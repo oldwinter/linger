@@ -293,6 +293,7 @@ export class TrayModule implements Module {
       {
         status,
         preventSleep: power.alwaysOn(),
+        preventSleepPausedOnBattery: power.pausedOnBattery(),
         enrolled: !!this.#ctx!.config.get().computerId,
         computerUseApps: this.#computerUseApps(),
         update,
