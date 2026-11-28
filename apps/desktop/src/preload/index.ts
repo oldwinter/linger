@@ -136,6 +136,11 @@ const api: LingerDesktopApi = {
     detect: () => ipcRenderer.invoke(IPC.herdrCoreDetect),
     startServer: () => ipcRenderer.invoke(IPC.herdrCoreStartServer),
   },
+  localModelsStorage: {
+    openFolder: () => ipcRenderer.invoke(IPC.localModelsStorageOpenFolder),
+    revealPath: (targetPath) =>
+      ipcRenderer.invoke(IPC.localModelsStorageRevealPath, targetPath),
+  },
   ...(process.platform === "darwin"
     ? {
         permissions: {

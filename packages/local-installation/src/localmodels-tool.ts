@@ -1233,8 +1233,9 @@ already_cached = (
     bifrost_action["action"] == "reuse"
     or (archive.is_file() and harness.digest(str(archive)) == artifact["sha256"])
 )
+fetch_artifact = getattr(harness, "fetch_artifact", None) or getattr(harness, "_fetch")
 if not already_cached:
-    harness._fetch(tools_dir, artifact, lambda _line: None)
+    fetch_artifact(tools_dir, artifact, lambda _line: None)
 print(json.dumps({
     "ok": True,
     "cached": already_cached,

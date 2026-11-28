@@ -849,6 +849,16 @@ home> --stop-local-models` under `ELECTRON_RUN_AS_NODE`, detached, with
   or channel bodies.
 - Every IPC handler checks that the sender frame is on the configured server
   origin and validates input with zod. The SPA cannot change the server URL.
+  `localModelsStorage` (`src/main/local-models-storage.ts`, exposed on
+  `window.lingerDesktop.localModelsStorage`) additionally requires the main
+  window's `mainFrame`. Its root is `<base_dir>/models`, where `base_dir` is
+  the `LINGER_LOCALMODELS_BASE_DIR` of the environment the Computer daemon
+  launches with (`ComputerDaemonModule.localmodelsBaseDirectory()`), never
+  renderer input. It canonicalizes with `realpath` to enforce strict
+  containment, passes only the root itself to `shell.openPath`, reveals every
+  file or directory below it with `shell.showItemInFolder` (a macOS `.app`
+  bundle is never launched), and reports a headless Linux session or a
+  failing `xdg-open` as `OPEN_FAILED`.
 - Keep Electron imports out of files with unit tests; inject Electron APIs.
 
 ## Local Full Stack
@@ -901,6 +911,11 @@ building a package.
   the source package; the setup page does not show it. Keys come from the
   instance's `user.env` there too: the checkout's `.env` is not read.
 - `LINGER_DESKTOP_USER_DATA`: separate user data directory.
+- `LINGER_LOCAL_SPEECH`: `on` shows and runs local speech, which release
+  packages keep off; the installer passes it to the services. Set it in the
+  app's environment to try local speech in a release build (for example
+  `LINGER_LOCAL_SPEECH=on /Applications/Linger.app/Contents/MacOS/Linger`).
+  `pnpm --filter @linger/desktop dev` sets it to `on` unless it is set.
 - `LINGER_COMPUTER_DAEMON`: daemon executable to run instead of the bundled
   one (`resources/computer/` when packaged, `dist/computer/` from source).
 - `LINGER_BRIDGE_STATE_DIR`: where an older version's bridge kept its state,
