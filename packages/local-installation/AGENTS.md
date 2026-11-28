@@ -473,10 +473,12 @@ During POSIX `stopLease`, draining descendants are polled by PID
 (`posixLivePids`: `/bin/ps -p ... -o pid=,stat=` on macOS, `/proc/<pid>/stat`
 on Linux, excluding zombies) with full `nativeLeaseProcesses` refreshes once
 tracked PIDs exit or every 500 ms so newly spawned descendants are caught and
-reused PIDs cannot stall shutdown; after `SIGKILL` to the supervisor,
-`stopLease` waits briefly for the supervisor PID to exit before running the
-post-supervisor lease and process-group confirmation, and skips any extra scan
-once that loop settles cleanly.
+reused PIDs cannot stall shutdown; once drained descendants exit, `stopLease`
+waits briefly for the supervisor PID to self-exit (so it can finish reaping,
+flushing redacted logs, and writing its `stop_requested` exit line) before
+escalating to `SIGKILL` and waiting for exit, then runs the post-supervisor
+lease and process-group confirmation and skips any extra scan once that loop
+settles cleanly.
 On macOS every identity check reads `ps` start times in the C locale, and
 `nativeLeaseProcesses` streams the current user's processes in one
 `ps ewwx -U <uid>` invocation so busy hosts with 1,000+ processes avoid
