@@ -192,10 +192,12 @@ func (t Tool) commandArgs(environment map[string]string, args []string) *exec.Cm
 		ensureSiblingDirectories(t.StateDirectory, toolsDir, bifrostDir)
 		effective["LOCALMODELS_TOOLS_DIR"] = toolsDir
 		effective["LOCALMODELS_BIFROST_DIR"] = bifrostDir
+		readOnlyOrStop := isReadOnlyOrStopSubcommand(args)
 		effective["LOCALMODELS_BIFROST_ADDR"] = resolveBifrostAddr(
 			t.StateDirectory,
 			toolsDir,
-			!isReadOnlyOrStopSubcommand(args),
+			!readOnlyOrStop || isSetupInspectArgs(args),
+			!readOnlyOrStop,
 		)
 	}
 	if overlay == nil && legacy == nil {
@@ -727,7 +729,7 @@ func readSavedBifrostAddr(addrFile string) (string, int, bool) {
 	return parseLoopbackBifrostAddr(string(raw))
 }
 
-func resolveBifrostAddr(stateDir, toolsDir string, allocate bool) string {
+func resolveBifrostAddr(stateDir, toolsDir string, allocate, persist bool) string {
 	if allocate {
 		bifrostAddrMu.Lock()
 		defer bifrostAddrMu.Unlock()
@@ -749,10 +751,12 @@ func resolveBifrostAddr(stateDir, toolsDir string, allocate bool) string {
 		return defaultBifrostAddr
 	}
 	addr := fmt.Sprintf("%s:%d", defaultBifrostHost, port)
-	parentDir := filepath.Dir(filepath.Clean(stateDir))
-	if dirExists(parentDir) {
-		_ = privatefs.EnsureDir(parentDir)
-		_ = privatefs.WriteFile(addrFile, []byte(addr+"\n"), false)
+	if persist {
+		parentDir := filepath.Dir(filepath.Clean(stateDir))
+		if dirExists(parentDir) {
+			_ = privatefs.EnsureDir(parentDir)
+			_ = privatefs.WriteFile(addrFile, []byte(addr+"\n"), false)
+		}
 	}
 	return addr
 }

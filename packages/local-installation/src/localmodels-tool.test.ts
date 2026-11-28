@@ -1585,33 +1585,130 @@ test("stopLocalmodels and read-only commands isolate paths without allocating or
     code: "ENOENT",
   });
 
-  // Read-only setup inspect also stays isolated without allocating or persisting a port.
-  const inspectRun = vi.fn(async () => ({ code: 0, stdout: "{}", stderr: "" }));
+  // Other read-only commands stay isolated without probing or persisting a port.
+  const bindingRun = vi.fn(async () => ({ code: 0, stdout: "{}", stderr: "" }));
+  const unusedFreePort = vi.fn(async () => 49888);
   await runLocalmodels(
     f.home,
-    ["setup", "inspect", "--json"],
+    ["setup", "binding", "--plan", path.join(f.home, "plan.json"), "--json"],
     {},
-    { run: inspectRun },
+    { run: bindingRun, freePort: unusedFreePort },
   );
-  const inspectEnv = (
-    inspectRun.mock.calls[0] as unknown as [
+  const bindingEnv = (
+    bindingRun.mock.calls[0] as unknown as [
       string,
       string[],
       { env: NodeJS.ProcessEnv },
     ]
   )[2].env;
-  expect(inspectEnv.LOCALMODELS_TOOLS_DIR).toBe(
+  expect(bindingEnv.LOCALMODELS_TOOLS_DIR).toBe(
     localmodelsToolsDirectory(f.home),
   );
-  expect(inspectEnv.LOCALMODELS_BIFROST_ADDR).toBe("127.0.0.1:18480");
+  expect(bindingEnv.LOCALMODELS_BIFROST_ADDR).toBe("127.0.0.1:18480");
+  expect(unusedFreePort).not.toHaveBeenCalled();
   await expect(stat(localmodelsBifrostAddrFile(f.home))).rejects.toMatchObject({
     code: "ENOENT",
   });
 
-  // When this home already persisted an address, stopLocalmodels passes it cleanly.
+  // Read-only setup inspect probes a free port without persisting bifrost-addr:
+  // it uses 18480 when free, or falls back to a free port when another process
+  // holds 18480 (such as a side-by-side Linger home).
+  const inspectFreeRun = vi.fn(async () => ({
+    code: 0,
+    stdout: "{}",
+    stderr: "",
+  }));
+  await runLocalmodels(
+    f.home,
+    ["setup", "inspect", "--json"],
+    {},
+    {
+      run: inspectFreeRun,
+      portFree: async () => true,
+      freePort: async (_reserved, opts) => {
+        expect(opts?.preferred).toBe(18480);
+        return 18480;
+      },
+    },
+  );
+  const inspectFreeEnv = (
+    inspectFreeRun.mock.calls[0] as unknown as [
+      string,
+      string[],
+      { env: NodeJS.ProcessEnv },
+    ]
+  )[2].env;
+  expect(inspectFreeEnv.LOCALMODELS_TOOLS_DIR).toBe(
+    localmodelsToolsDirectory(f.home),
+  );
+  expect(inspectFreeEnv.LOCALMODELS_BIFROST_ADDR).toBe("127.0.0.1:18480");
+  await expect(stat(localmodelsBifrostAddrFile(f.home))).rejects.toMatchObject({
+    code: "ENOENT",
+  });
+
+  const inspectOccupiedRun = vi.fn(async () => ({
+    code: 0,
+    stdout: "{}",
+    stderr: "",
+  }));
+  await runLocalmodels(
+    f.home,
+    ["setup", "inspect", "--json"],
+    {},
+    {
+      run: inspectOccupiedRun,
+      portFree: async (port) => port !== 18480,
+      freePort: async (_reserved, opts) => {
+        expect(opts?.preferred).toBe(18480);
+        return 49444;
+      },
+    },
+  );
+  const inspectOccupiedEnv = (
+    inspectOccupiedRun.mock.calls[0] as unknown as [
+      string,
+      string[],
+      { env: NodeJS.ProcessEnv },
+    ]
+  )[2].env;
+  expect(inspectOccupiedEnv.LOCALMODELS_BIFROST_ADDR).toBe("127.0.0.1:49444");
+  await expect(stat(localmodelsBifrostAddrFile(f.home))).rejects.toMatchObject({
+    code: "ENOENT",
+  });
+
+  // When an unowned persisted bifrost-addr is held by another listener, setup
+  // inspect probes a free port without overwriting bifrost-addr on disk.
   await writeFile(localmodelsBifrostAddrFile(f.home), "127.0.0.1:49555\n", {
     mode: 0o600,
   });
+  const inspectStaleRun = vi.fn(async () => ({
+    code: 0,
+    stdout: "{}",
+    stderr: "",
+  }));
+  await runLocalmodels(
+    f.home,
+    ["setup", "inspect", "--json"],
+    {},
+    {
+      run: inspectStaleRun,
+      portFree: async (port) => port !== 49555,
+      freePort: async () => 49666,
+    },
+  );
+  const inspectStaleEnv = (
+    inspectStaleRun.mock.calls[0] as unknown as [
+      string,
+      string[],
+      { env: NodeJS.ProcessEnv },
+    ]
+  )[2].env;
+  expect(inspectStaleEnv.LOCALMODELS_BIFROST_ADDR).toBe("127.0.0.1:49666");
+  expect(
+    (await readFile(localmodelsBifrostAddrFile(f.home), "utf8")).trim(),
+  ).toBe("127.0.0.1:49555");
+
+  // When this home already persisted an address, stopLocalmodels passes it cleanly.
   invokedEnvs.length = 0;
   await stopLocalmodels(
     f.home,

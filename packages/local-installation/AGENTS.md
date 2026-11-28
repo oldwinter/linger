@@ -295,8 +295,10 @@ The Bifrost address comes from `<tools>/owned.json` (`gateway.bifrost.addr`)
 when present, else `<home>/runtime/localmodels/bifrost-addr`, and on commands
 that may plan or start Bifrost defaults to `127.0.0.1:18480` when free across
 loopback and local interfaces or allocates and persists an ephemeral port free
-across local interfaces when `18480` is held by another process; stop and
-read-only calls never probe or allocate a port.
+across local interfaces when `18480` is held by another process; read-only
+`setup inspect` probes a free port the same way without writing `bifrost-addr`
+(so side-by-side homes do not falsely report `gateway-port-in-use`), while stop
+and other read-only calls never probe or allocate a port.
 A home whose Quick Install ran before per-home isolation (0.1.6 and earlier)
 keeps its plan's deployments, Pi profile and Bifrost in localmodels' default
 `~/.local/share/localmodels/tools`, so it stays there: when the home has no

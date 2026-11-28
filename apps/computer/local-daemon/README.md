@@ -209,7 +209,9 @@ sibling `tools` (`LOCALMODELS_TOOLS_DIR`), `bifrost`
 (`LOCALMODELS_BIFROST_DIR`), and `bifrost-addr` (`LOCALMODELS_BIFROST_ADDR`).
 The Daemon prefers the address in `<tools>/owned.json`. On start and apply
 calls, it checks port availability on loopback and local interfaces before
-choosing an unowned address. The default address is `127.0.0.1:18480`.
+choosing and persisting an unowned address; read-only `setup inspect` probes a
+free port the same way without persisting `bifrost-addr`. The default address
+is `127.0.0.1:18480`.
 Gateway registration failures can rotate the unowned address for the next
 attempt.
 
