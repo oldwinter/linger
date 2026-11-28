@@ -50,6 +50,21 @@ export type LocalAccountSignIn =
   | { readonly ok: true }
   | { readonly ok: false; readonly message: string };
 
+export type LocalModelsStorageErrorCode =
+  | "NOT_AVAILABLE"
+  | "NOT_FOUND"
+  | "OUTSIDE_ROOT"
+  | "INVALID_PATH"
+  | "OPEN_FAILED";
+
+export type LocalModelsStorageActionResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly code: LocalModelsStorageErrorCode;
+      readonly message?: string;
+    };
+
 export type DesktopPermissionId = "screen_recording" | "accessibility";
 
 // A permission step this app takes on its own Mac. Linger is this app, so
@@ -218,6 +233,13 @@ export interface LingerDesktopApi {
   // Local direct herdr-core bridge (sub-ms loopback HTTP + WS attach).
   // Older desktop builds lack it, so Web falls back to the TeamHub API path.
   readonly herdrCore?: DesktopHerdrCoreApi;
+  // Local model storage folder opener and file revealer scoped strictly to the
+  // main-process-resolved models directory. Older desktop apps lack it, so the
+  // page falls back to copy-only path display.
+  readonly localModelsStorage?: {
+    openFolder(): Promise<LocalModelsStorageActionResult>;
+    revealPath(targetPath: string): Promise<LocalModelsStorageActionResult>;
+  };
 }
 
 export interface DesktopHerdrCoreDetection {
@@ -276,6 +298,8 @@ export const IPC = {
   herdrCoreGetBridge: "herdr-core.get-bridge",
   herdrCoreDetect: "herdr-core.detect",
   herdrCoreStartServer: "herdr-core.start-server",
+  localModelsStorageOpenFolder: "local-models-storage.open-folder",
+  localModelsStorageRevealPath: "local-models-storage.reveal-path",
   localAccountAvailable: "local-account.available",
   localAccountSignIn: "local-account.sign-in",
   localServerOwned: "local-server.owned",

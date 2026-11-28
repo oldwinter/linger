@@ -18,6 +18,7 @@ import type { DriverUpdaterHost } from "./driver-updater.js";
 import type { EnrollmentModule } from "./enrollment.js";
 import type { HerdrCoreBridgeHost } from "./herdr-core/module.js";
 import type { LanguageModule } from "./language.js";
+import type { LocalModelsStorageHost } from "./local-models-storage.js";
 import type { LocalServerModule } from "./local-server.js";
 import type { Module, ModuleContext } from "./modules.js";
 import { sameOrigin } from "./navigation.js";
@@ -82,6 +83,12 @@ const driverInstallRequestInput = z
   })
   .strict();
 
+const storageTargetPathInput = z
+  .string()
+  .min(1)
+  .max(4096)
+  .refine((value) => !value.includes("\0"), "Path must not contain NUL bytes");
+
 const view = (grant: WorkspaceGrant): WorkspaceGrantView => ({ ...grant });
 
 /** The part of Electron's `app` that the unread badge uses; Windows has none. */
@@ -119,6 +126,7 @@ export class DesktopIpcModule implements Module {
   readonly #tray: DesktopTrayHost | undefined;
   readonly #driverUpdater: DriverUpdaterHost | undefined;
   readonly #herdrCoreBridge: HerdrCoreBridgeHost | undefined;
+  readonly #localModelsStorage: LocalModelsStorageHost | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
   constructor(options: {
@@ -128,6 +136,7 @@ export class DesktopIpcModule implements Module {
     tray?: DesktopTrayHost;
     driverUpdater?: DriverUpdaterHost;
     herdrCoreBridge?: HerdrCoreBridgeHost;
+    localModelsStorage?: LocalModelsStorageHost;
   }) {
     this.#badge = options.badge;
     this.#defaultDisplayName = options.defaultDisplayName;
@@ -135,6 +144,7 @@ export class DesktopIpcModule implements Module {
     this.#tray = options.tray;
     this.#driverUpdater = options.driverUpdater;
     this.#herdrCoreBridge = options.herdrCoreBridge;
+    this.#localModelsStorage = options.localModelsStorage;
   }
 
   async start(ctx: ModuleContext): Promise<void> {
@@ -305,6 +315,45 @@ export class DesktopIpcModule implements Module {
       handle(IPC.herdrCoreGetBridge, () => herdrCoreBridge.getConnectionInfo());
       handle(IPC.herdrCoreDetect, () => herdrCoreBridge.detect());
       handle(IPC.herdrCoreStartServer, () => herdrCoreBridge.startServer());
+    }
+
+    const handleMainFrame = (
+      channel: string,
+      handler: (...args: unknown[]) => unknown,
+    ): void => {
+      ipcMain.handle(channel, (event: IpcMainInvokeEvent, ...args) => {
+        const serverUrl = ctx.config.get().serverUrl;
+        const origin = event.senderFrame?.origin;
+        const contents = windows.webContents();
+        if (
+          !serverUrl ||
+          !origin ||
+          !sameOrigin(origin, serverUrl) ||
+          !contents ||
+          !contents.mainFrame ||
+          event.sender !== contents ||
+          event.senderFrame !== contents.mainFrame
+        ) {
+          ctx.log.warn("ipc.rejected_origin", { channel });
+          throw new Error("Not allowed");
+        }
+        return handler(...args);
+      });
+      this.#unsubscribe.push(() => ipcMain.removeHandler(channel));
+    };
+
+    const localModelsStorage = this.#localModelsStorage;
+    if (localModelsStorage) {
+      handleMainFrame(IPC.localModelsStorageOpenFolder, () =>
+        localModelsStorage.openFolder(),
+      );
+      handleMainFrame(IPC.localModelsStorageRevealPath, (targetPath) => {
+        const parsed = storageTargetPathInput.safeParse(targetPath);
+        if (!parsed.success) {
+          return { ok: false, code: "INVALID_PATH" } as const;
+        }
+        return localModelsStorage.revealPath(parsed.data);
+      });
     }
 
     const push = (): void => {

@@ -122,6 +122,12 @@ build:assets` to check the initial JS budget.
   total. When the pool reports `external_holders`, only those apps count as
   Other apps and the rest of the `used_bytes` no holder accounts for shows as
   System & engine; without the field, all of that rest counts as Other apps.
+  For the Computer's owner (`viewer_is_owner`), `model-storage-location.tsx`
+  shows the global `host.models_dir` in `MemorySummaryCard` and
+  `AdvancedDialog -> Hardware` plus per-model `model.storage` paths and file
+  lists in `ModelFacts` (preferring `storage.disk_bytes` for `On disk`), with
+  Copy path everywhere and OS-labelled local Open/Reveal controls only when
+  `isLocalDesktop` and `window.lingerDesktop.localModelsStorage` are present.
   Opening the page or
   reconnecting an offline Computer auto-refreshes `model-source` and triggers a
   fresh `POST .../local-models` memory snapshot for the owner, while
@@ -148,7 +154,11 @@ build:assets` to check the initial JS budget.
   cloud setup, browser-local microphone selection (`localStorage` only) with
   clash-safe live level testing (`use-microphone-test.ts`), and dictation
   `Stop after silence` timers (applied to Pocket Notes and Voice Mode
-  dictation only, never Live Voice or Meeting Recording).
+  dictation only, never Live Voice or Meeting Recording). Every local speech
+  entry (the Models `Voice` tab, the local tab and Advanced section of
+  Settings › Voice, and local quick setup in the voice key dialog) shows only
+  when the Voice media policy reports `local_speech_enabled: true`; otherwise
+  Settings › Voice is cloud setup, language and microphone only.
 - `src/i18n`: the interface languages (English and Simplified Chinese).
   `messages.ts` re-exports the React-free core from
   `@linger/service-kit/messages`, which the desktop shell shares,

@@ -979,11 +979,16 @@ describe("LocalServerModule resume coordination", () => {
     it.each([502, 503])(
       "treats /readyz %i as unreachable during launch and watch even when / answers 200",
       async (degradedStatus) => {
-        let readyStatus = degradedStatus;
+        // /readyz stays degraded until this many resumes have run, so the
+        // server turns healthy the moment the expected resume finishes and
+        // the 30 ms watch cannot race the assertions into an extra recovery.
+        let healthyAfterRuns = 1;
         const probe = vi.fn(async (input: string | URL | Request) => {
           const url = new URL(requestUrlText(input));
           if (url.pathname === "/readyz") {
-            return new Response(null, { status: readyStatus });
+            return new Response(null, {
+              status: runs(f) >= healthyAfterRuns ? 200 : degradedStatus,
+            });
           }
           return new Response(null, { status: 200 });
         }) as typeof fetch;
@@ -991,9 +996,6 @@ describe("LocalServerModule resume coordination", () => {
           fetch: probe,
           watchMs: 30,
           unreachableGraceMs: 30,
-        });
-        f.showStarting.mockImplementationOnce(() => {
-          readyStatus = 200;
         });
         await f.host.start();
         await waitForInstaller(() =>
@@ -1005,7 +1007,7 @@ describe("LocalServerModule resume coordination", () => {
         await new Promise((resolve) => setTimeout(resolve, 100));
         expect(runs(f)).toBe(1);
 
-        readyStatus = degradedStatus;
+        healthyAfterRuns = 2;
         await waitForInstaller(() => expect(runs(f)).toBe(2));
         expect(recoveries(f)).toEqual([{ trigger: "watch" }]);
         await f.host.stop("quit");

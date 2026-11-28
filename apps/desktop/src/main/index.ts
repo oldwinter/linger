@@ -40,6 +40,7 @@ import { EnrollmentModule } from "./enrollment.js";
 import { GlobalShortcutModule } from "./global-shortcut.js";
 import { HerdrCoreBridgeModule } from "./herdr-core/module.js";
 import { LanguageModule } from "./language.js";
+import { LocalModelsStorage } from "./local-models-storage.js";
 import {
   LocalServerModule,
   signInWithPassword,
@@ -413,6 +414,12 @@ async function main(): Promise<void> {
       tray,
       driverUpdater,
       herdrCoreBridge,
+      localModelsStorage: new LocalModelsStorage({
+        resolveBaseDir: () => daemon.localmodelsBaseDirectory(),
+        openPath: (directoryPath) => shell.openPath(directoryPath),
+        openWithXdg,
+        showItemInFolder: (filePath) => shell.showItemInFolder(filePath),
+      }),
     }),
   ];
   const host = new ModuleHost(modules, { config, log, bus });
