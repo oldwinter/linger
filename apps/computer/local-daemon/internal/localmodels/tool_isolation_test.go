@@ -291,6 +291,25 @@ func TestCommandArgsBifrostAddrDefaultFallbackPersistenceAndOwnedPrecedence(t *t
 			t.Fatalf("fallback addr = %q, want persisted 127.0.0.1:49321", got)
 		}
 	})
+
+	t.Run("setup inspect probes a free fallback port when 18480 is occupied without persisting bifrost-addr", func(t *testing.T) {
+		prevFree, prevPick := bifrostPortFree, bifrostPickPort
+		t.Cleanup(func() { bifrostPortFree, bifrostPickPort = prevFree, prevPick })
+		bifrostPortFree = func(port int) bool {
+			return port != defaultBifrostPort && loopbackPortFree(port)
+		}
+		bifrostPickPort = allocateBifrostPort
+
+		tool, stateDir := newTool(t)
+		cmd := tool.commandArgs(nil, []string{"-P", "-s", "-m", "localmodels", "setup", "inspect", "--json"})
+		probed := envValue(t, cmd.Env, "LOCALMODELS_BIFROST_ADDR")
+		if probed == defaultBifrostAddr || !strings.HasPrefix(probed, "127.0.0.1:") {
+			t.Fatalf("setup inspect addr = %q, want non-18480 loopback addr", probed)
+		}
+		if _, err := os.Stat(BifrostAddrFile(stateDir)); !os.IsNotExist(err) {
+			t.Fatalf("setup inspect must not create bifrost-addr, err = %v", err)
+		}
+	})
 }
 
 func listenNonLoopbackTest(t *testing.T) (int, bool) {

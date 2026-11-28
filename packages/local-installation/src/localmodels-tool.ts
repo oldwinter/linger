@@ -701,6 +701,7 @@ interface BifrostAddressDependencies {
 
 interface RunCommandControl extends BifrostAddressDependencies {
   allocateBifrostAddr?: boolean;
+  persistBifrostAddr?: boolean;
   resolveBundledPi?: typeof resolveBundledPi;
 }
 
@@ -1027,6 +1028,9 @@ async function readSavedBifrostAddress(
     return undefined;
   }
 }
+function isSetupInspectCommand(args: readonly string[]): boolean {
+  return args[0] === "setup" && args[1] === "inspect";
+}
 function isReadOnlyOrStopCommand(args: readonly string[]): boolean {
   const [group, verb] = args;
   if (group === "harness" || group === "debug") return true;
@@ -1046,6 +1050,17 @@ function isReadOnlyOrStopCommand(args: readonly string[]): boolean {
     return verb === "inspect" || verb === "review" || verb === "binding";
   return false;
 }
+function bifrostAddrPolicy(args: readonly string[]): {
+  allocate: boolean;
+  persist: boolean;
+} {
+  // Read-only `setup inspect` plans against LOCALMODELS_BIFROST_ADDR, so it
+  // probes a free port (matching install-time allocation) without persisting
+  // `bifrost-addr` on disk; other read-only and stop commands never probe.
+  if (isSetupInspectCommand(args)) return { allocate: true, persist: false };
+  const allocate = !isReadOnlyOrStopCommand(args);
+  return { allocate, persist: allocate };
+}
 function stripInheritedEnvironment(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const cleaned: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(base)) {
@@ -1057,16 +1072,18 @@ function stripInheritedEnvironment(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 /**
  * Resolves the per-home loopback Bifrost address: prefers this home's owned
  * gateway record, then its persisted bifrost-addr file, and on allocating
- * calls picks 127.0.0.1:18480 when free or persists an ephemeral free port
- * when another process holds 18480. Read-only and stop calls never probe or
- * persist a port.
+ * calls picks 127.0.0.1:18480 when free or an ephemeral free port when
+ * another process holds 18480. Persists the chosen port unless `persist` is
+ * false (used by read-only `setup inspect`). Non-allocating read-only and stop
+ * calls never probe or persist a port.
  */
 export async function resolveLocalmodelsBifrostAddr(
   home: string,
-  options: { allocate?: boolean } = {},
+  options: { allocate?: boolean; persist?: boolean } = {},
   dependencies: BifrostAddressDependencies = {},
 ): Promise<string> {
   const allocate = options.allocate ?? true;
+  const persist = options.persist ?? true;
   const toolsDir = localmodelsToolsDirectory(home);
   const addrFile = localmodelsBifrostAddrFile(home);
   const checkFree =
@@ -1085,11 +1102,13 @@ export async function resolveLocalmodelsBifrostAddr(
     if (!allocate) return DEFAULT_BIFROST_ADDR;
     const port = await pickFree(new Set(), { preferred: DEFAULT_BIFROST_PORT });
     const addr = `${DEFAULT_BIFROST_HOST}:${port}`;
-    await privateDirectory(path.dirname(addrFile));
-    await atomicPrivate(addrFile, `${addr}\n`);
+    if (persist) {
+      await privateDirectory(path.dirname(addrFile));
+      await atomicPrivate(addrFile, `${addr}\n`);
+    }
     return addr;
   };
-  if (!allocate || dependencies.portFree || dependencies.freePort)
+  if (!allocate || !persist || dependencies.portFree || dependencies.freePort)
     return resolveOnce();
   const key = path.resolve(home);
   const pending = resolvingBifrostAddr.get(key);
@@ -1116,6 +1135,7 @@ export async function runLocalmodels(
     resolveBundledPi?: typeof resolveBundledPi;
   } & BifrostAddressDependencies = {},
 ) {
+  const policy = bifrostAddrPolicy(args);
   return runLocalmodelsCommand(
     home,
     args,
@@ -1123,7 +1143,8 @@ export async function runLocalmodels(
     () => ensureLocalmodelsTool(home, options),
     dependencies.run,
     {
-      allocateBifrostAddr: !isReadOnlyOrStopCommand(args),
+      allocateBifrostAddr: policy.allocate,
+      persistBifrostAddr: policy.persist,
       portFree: dependencies.portFree,
       freePort: dependencies.freePort,
       resolveBundledPi: dependencies.resolveBundledPi,
@@ -1182,13 +1203,15 @@ async function localmodelsIsolation(
   const bifrost = localmodelsBifrostDirectory(home);
   await privateDirectory(tools);
   await privateDirectory(bifrost);
+  const policy = bifrostAddrPolicy(args);
   return {
     LOCALMODELS_TOOLS_DIR: tools,
     LOCALMODELS_BIFROST_DIR: bifrost,
     LOCALMODELS_BIFROST_ADDR: await resolveLocalmodelsBifrostAddr(
       home,
       {
-        allocate: control.allocateBifrostAddr ?? !isReadOnlyOrStopCommand(args),
+        allocate: control.allocateBifrostAddr ?? policy.allocate,
+        persist: control.persistBifrostAddr ?? policy.persist,
       },
       control,
     ),
@@ -1386,7 +1409,7 @@ async function runLocalmodelsCommand(
   if (!tool) throw new Error("The installed localmodels tool kit is missing.");
   const checkedAt = Date.now();
   const env = await localmodelsEnvironment(home, tool, args, options, control);
-  const isSetupInspect = args[0] === "setup" && args[1] === "inspect";
+  const isSetupInspect = isSetupInspectCommand(args);
   const resolvedBundledPi =
     options.bundledPi !== undefined
       ? (options.bundledPi ?? undefined)
