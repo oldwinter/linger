@@ -526,6 +526,37 @@ describe("stopLease on macOS", () => {
     ]);
   });
 
+  it("waits for the supervisor to self-exit after descendants drain instead of sending SIGKILL", async () => {
+    const start = "Wed Nov 18 06:04:14 2026";
+    await writeLeaseRecord(250, start);
+    table = [
+      { pid: 250, pgid: 250, uid: 501, state: "Ss", start, lease },
+      { pid: 251, pgid: 250, uid: 501, state: "S", start, lease },
+    ];
+    let supervisorPolls = 0;
+    installDarwinTable((pid, signal) => {
+      if (pid === 251 && signal === "SIGINT") {
+        table = table.filter((entry) => entry.pid !== 251);
+      }
+    });
+    const baseHandler = output.psHandler!;
+    output.psHandler = (args) => {
+      if (args[0] === "-p" && args[1] === "250" && args[3] === "stat=") {
+        supervisorPolls += 1;
+        // Supervisor finishes flushing logs and exits on its own on the second poll.
+        if (supervisorPolls >= 2) {
+          table = table.filter((entry) => entry.pid !== 250);
+        }
+      }
+      return baseHandler(args);
+    };
+
+    await stopNativeProcess(root, "web", 2_000);
+
+    expect(supervisorPolls).toBe(2);
+    expect(signalled).toEqual([{ pid: 251, signal: "SIGINT" }]);
+  });
+
   it("refuses with NATIVE_PROCESS_REPLACED when the recorded PID belongs to another process", async () => {
     const start = "Wed Nov 18 06:04:14 2026";
     await writeLeaseRecord(400, start);
