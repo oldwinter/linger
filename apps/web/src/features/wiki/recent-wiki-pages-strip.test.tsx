@@ -4,7 +4,9 @@ import { MemoryRouter, useLocation } from "react-router";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { teamHubIdentityQueryKey } from "@/features/rooms/room-queries";
+import { translate } from "@/i18n/language";
 
+import { wikiMessages as m } from "./wiki.messages";
 import {
   type RecentWikiPage,
   readRecentWikiPages,
@@ -69,7 +71,7 @@ describe("Recently opened Wiki pages strip", () => {
     renderStrip();
 
     const strip = screen.getByRole("region", {
-      name: "Recently opened Wiki pages",
+      name: translate(m.recentlyOpenedPages),
     });
     expect(
       within(strip)
@@ -79,17 +81,19 @@ describe("Recently opened Wiki pages strip", () => {
       ["Design notes", "/t/tenant-a/documents/design"],
       ["Lev8", "/t/tenant-a/wiki-preview?page=projects%2Flev8.md"],
     ]);
-    expect(within(strip).getByRole("button", { name: "Clear" })).toBeVisible();
+    expect(
+      within(strip).getByRole("button", { name: translate(m.clearRecent) }),
+    ).toBeVisible();
   });
 
   it("renders nothing before the person has opened a Wiki page", () => {
     renderStrip();
 
     expect(
-      screen.queryByRole("region", { name: "Recently opened Wiki pages" }),
+      screen.queryByRole("region", { name: translate(m.recentlyOpenedPages) }),
     ).not.toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: "Clear" }),
+      screen.queryByRole("button", { name: translate(m.clearRecent) }),
     ).not.toBeInTheDocument();
   });
 
@@ -99,13 +103,15 @@ describe("Recently opened Wiki pages strip", () => {
     ]);
     renderStrip();
 
-    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.clearRecent) }),
+    );
 
     expect(
-      screen.queryByRole("region", { name: "Recently opened Wiki pages" }),
+      screen.queryByRole("region", { name: translate(m.recentlyOpenedPages) }),
     ).not.toBeInTheDocument();
     expect(
-      screen.queryByText("No recently opened pages"),
+      screen.queryByText(translate(m.noRecentlyOpenedPages)),
     ).not.toBeInTheDocument();
     expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
   });
@@ -114,10 +120,14 @@ describe("Recently opened Wiki pages strip", () => {
     writeRecentWikiPages("account-a", "tenant-a", pageEntries());
     renderStrip();
 
-    fireEvent.click(screen.getByRole("button", { name: "Forget Q3 plan" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(m.forgetNamed, { name: "Q3 plan" }),
+      }),
+    );
 
     const strip = screen.getByRole("region", {
-      name: "Recently opened Wiki pages",
+      name: translate(m.recentlyOpenedPages),
     });
     expect(
       within(strip)
@@ -137,7 +147,9 @@ describe("Recently opened Wiki pages strip", () => {
     renderStrip();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Forget Design notes" }),
+      screen.getByRole("button", {
+        name: translate(m.forgetNamed, { name: "Design notes" }),
+      }),
     );
 
     expect(screen.getByTestId("location")).toHaveTextContent(
@@ -149,19 +161,33 @@ describe("Recently opened Wiki pages strip", () => {
     writeRecentWikiPages("account-a", "tenant-a", pageEntries());
     renderStrip();
 
-    fireEvent.click(screen.getByRole("button", { name: "Forget Q3 plan" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(m.forgetNamed, { name: "Q3 plan" }),
+      }),
+    );
 
-    expect(screen.getByRole("button", { name: "Forget Brief" })).toHaveFocus();
+    expect(
+      screen.getByRole("button", {
+        name: translate(m.forgetNamed, { name: "Brief" }),
+      }),
+    ).toHaveFocus();
   });
 
   it("moves focus to the previous entry when the last one is forgotten", () => {
     writeRecentWikiPages("account-a", "tenant-a", pageEntries());
     renderStrip();
 
-    fireEvent.click(screen.getByRole("button", { name: "Forget Brief" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(m.forgetNamed, { name: "Brief" }),
+      }),
+    );
 
     expect(
-      screen.getByRole("button", { name: "Forget Q3 plan" }),
+      screen.getByRole("button", {
+        name: translate(m.forgetNamed, { name: "Q3 plan" }),
+      }),
     ).toHaveFocus();
   });
 
@@ -172,16 +198,20 @@ describe("Recently opened Wiki pages strip", () => {
     renderStrip();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Forget Design notes" }),
+      screen.getByRole("button", {
+        name: translate(m.forgetNamed, { name: "Design notes" }),
+      }),
     );
 
     const strip = screen.getByRole("region", {
-      name: "Recently opened Wiki pages",
+      name: translate(m.recentlyOpenedPages),
     });
     expect(within(strip).queryAllByRole("link")).toHaveLength(0);
-    expect(within(strip).queryByRole("button", { name: "Clear" })).toBeNull();
+    expect(
+      within(strip).queryByRole("button", { name: translate(m.clearRecent) }),
+    ).toBeNull();
     const status = screen.getByRole("status");
-    expect(status).toHaveTextContent("No recently opened pages");
+    expect(status).toHaveTextContent(translate(m.noRecentlyOpenedPages));
     expect(status).toHaveFocus();
     expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
   });
@@ -191,7 +221,9 @@ describe("Recently opened Wiki pages strip", () => {
     renderStrip();
 
     expect(
-      screen.getByRole("button", { name: "Forget Design notes" }),
+      screen.getByRole("button", {
+        name: translate(m.forgetNamed, { name: "Design notes" }),
+      }),
     ).toHaveClass("size-6");
   });
 });
