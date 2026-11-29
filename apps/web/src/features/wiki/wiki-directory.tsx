@@ -426,7 +426,7 @@ export function WikiDirectory({
                       {t(m.keep)}
                     </button>
                     <button
-                      data-voice-risk="never"
+                      data-voice-close
                       className="min-h-7 max-sm:min-h-11 max-sm:min-w-11 rounded-full border border-border bg-card px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:border-foreground/15 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                       disabled={!display.ready}
                       aria-label={t(m.hidePage, { title: page.title })}
