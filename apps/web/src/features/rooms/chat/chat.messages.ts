@@ -48,6 +48,11 @@ export const chatMessages = defineMessages("chat", {
   earlierConversation: "Earlier conversation",
   backToNow: "Back to now",
   roomAtTime: "The room at {time}",
+  newMessages: "New messages",
+  jumpToNewMessages: "Jump to new messages",
+  restoreToDraft: "Restore to draft",
+  roomAgreed: "The room agreed",
+  agreed: "Agreed",
   // Room notices.
   noticeAgentCreated:
     "<author>{author}</author> created <agent>{agent}</agent> and added it to this Room",

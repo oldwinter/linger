@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
 
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
@@ -34,7 +34,6 @@ function humanAvatarTint(seed: string) {
 export function ActorAvatar({
   actorId,
   animate = false,
-  asHuman,
   avatarKey,
   cheer,
   kind,
@@ -45,11 +44,6 @@ export function ActorAvatar({
   actorId?: string;
   /** Plays an Agent figure's motion; Humans and uploaded images stay still. */
   animate?: boolean;
-  /**
-   * Another Me wears this person while you are with them: their picture, or
-   * their initials when they have not set one. The Agent's name stays.
-   */
-  asHuman?: { actorId: string; name: string };
   avatarKey?: AgentAvatarKey | string;
   /** Each new value makes an Agent's figure lean in and smile once. */
   cheer?: number;
@@ -101,22 +95,34 @@ export function ActorAvatar({
   const title = showTitle ? shownName : undefined;
   const label = t(commonMessages.avatar, { name: shownName });
   const uploadedImage = useActorAvatarImage(actorId);
-  const wornFace = useActorAvatarImage(asHuman?.actorId);
   const agentRecord = useAgentAvatarRecord(
     kind === "agent" ? actorId : undefined,
   );
   // Fade an uploaded photo in as it paints, so it does not pop over the tint.
+  // Checking `complete` on attach ensures cached photos never stay hidden, and
+  // load failures fall back to initials instead of an invisible tile.
   const [loadedSrc, setLoadedSrc] = useState<string>();
+  const [failedSrc, setFailedSrc] = useState<string>();
+  const handleImageRef = useCallback(
+    (node: HTMLImageElement | null) => {
+      if (node && uploadedImage && node.complete && node.naturalWidth > 0) {
+        setLoadedSrc(uploadedImage);
+      }
+    },
+    [uploadedImage],
+  );
   // Humans and Agents share one tile: the same box and the same rounded
   // square, so a mixed row of faces lines up.
   const shapeClass = "rounded-[20%]";
 
-  if (uploadedImage && kind === "human") {
+  if (uploadedImage && kind === "human" && failedSrc !== uploadedImage) {
     return (
       <img
         alt={label}
         className={`shrink-0 object-cover ${shapeClass} ${sizeClass}`}
+        onError={() => setFailedSrc(uploadedImage)}
         onLoad={() => setLoadedSrc(uploadedImage)}
+        ref={handleImageRef}
         src={uploadedImage}
         style={{
           opacity: loadedSrc === uploadedImage ? 1 : 0,
@@ -124,34 +130,6 @@ export function ActorAvatar({
         }}
         title={title}
       />
-    );
-  }
-
-  if (kind === "agent" && asHuman) {
-    if (wornFace) {
-      return (
-        <img
-          alt={`${displayName} avatar`}
-          className={`shrink-0 object-cover ${shapeClass} ${sizeClass}`}
-          onLoad={() => setLoadedSrc(wornFace)}
-          src={wornFace}
-          style={{
-            opacity: loadedSrc === wornFace ? 1 : 0,
-            transition: "opacity 200ms ease",
-          }}
-          title={title}
-        />
-      );
-    }
-    return (
-      <span
-        aria-label={`${displayName} avatar`}
-        className={`flex shrink-0 items-center justify-center font-semibold tracking-[0.02em] ${shapeClass} ${humanAvatarTint(asHuman.actorId)} ${sizeClass} ${textSizeClass}`}
-        role="img"
-        title={title}
-      >
-        {actorInitials(asHuman.name)}
-      </span>
     );
   }
 

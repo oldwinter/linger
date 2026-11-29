@@ -22,10 +22,17 @@ export interface WorkingNowRoom {
 export function workingNowRooms(
   rooms: readonly TeamHubRoomListItem[],
   runningRoomIds: readonly string[],
+  activeRoomId?: string,
 ): WorkingNowRoom[] {
   const running = new Set(runningRoomIds);
   return rooms.flatMap((room) => {
-    if (room.kind === "thread" || !running.has(room.id)) return [];
+    if (
+      room.kind === "thread" ||
+      room.id === activeRoomId ||
+      !running.has(room.id)
+    ) {
+      return [];
+    }
     const message = room.latest_message;
     return [
       {

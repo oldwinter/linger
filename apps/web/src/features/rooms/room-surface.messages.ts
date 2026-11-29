@@ -69,4 +69,6 @@ export const roomSurfaceMessages = defineMessages("chat", {
   noPinnedMatch: "No pinned messages match “{query}”.",
   clearSearch: "Clear search",
   pinnedCountOf: "{shown} of {total}",
+  watchWork: "Watch the work",
+  copyRoomLink: "Copy Room link",
 });

@@ -2,9 +2,12 @@ import { Link01Icon } from "@hugeicons/core-free-icons";
 
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
+import { useT } from "@/i18n/use-translation";
 
 import { RoomCopyStatus, useRoomClipboardCopy } from "./room-copy-feedback";
+import { roomListMessages } from "./room-list.messages";
 import { roomChatPath } from "./room-routes";
+import { roomSurfaceMessages } from "./room-surface.messages";
 
 /** The Room header's overflow menu. */
 export function RoomHeaderMenu({
@@ -18,6 +21,7 @@ export function RoomHeaderMenu({
   roomId: string;
   tenantId: string;
 }) {
+  const t = useT();
   const link = useRoomClipboardCopy(() => roomChatPath(tenantId, roomId));
   return (
     <>
@@ -28,12 +32,12 @@ export function RoomHeaderMenu({
           ...actions,
           {
             icon: <Icon icon={Link01Icon} size={14} />,
-            label: "Copy Room link",
+            label: t(roomSurfaceMessages.copyRoomLink),
             onSelect: link.copy,
             separatorBefore: actions.length > 0,
           },
         ]}
-        label={`More actions for ${name}`}
+        label={t(roomListMessages.moreActions, { name })}
       />
     </>
   );

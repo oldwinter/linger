@@ -963,7 +963,14 @@
     "viewInAgentInfo": "在 Agent 信息中查看",
     "viewProfile": "查看个人资料",
     "whoCanManage": "管理权限",
-    "widgetActions": "小组件操作"
+    "widgetActions": "小组件操作",
+    "newMessages": "新消息",
+    "jumpToNewMessages": "跳到新消息",
+    "restoreToDraft": "恢复到草稿",
+    "roomAgreed": "Room 达成一致",
+    "agreed": "已达成一致",
+    "watchWork": "查看实时进度",
+    "copyRoomLink": "复制 Room 链接"
   },
   "collaboration": {
     "accessLost": "你已失去这项协作的访问权限。",
@@ -2430,26 +2437,16 @@
     "moreChanges": "本周还有更多变更未全部显示。"
   },
   "liveRunCapsule": {
-    "regionLabel": "进行中的 Agent 运行",
-    "agentWorking": "{name} 正在工作",
-    "moreWorking": "另有 {count} 个",
     "expandDetails": "展开实时运行详情",
     "collapseDetails": "收起实时运行详情",
     "stepProgress": "{completed}/{total}",
     "noPlanYet": "暂未发布步骤计划。",
-    "workingFallback": "正在处理你的请求…",
     "steerLabel": "向 {name} 发送引导或后续消息",
     "steerPlaceholder": "给 {name} 发送后续引导…",
     "steerAction": "引导",
     "steerSending": "发送中…",
     "steerSent": "已向 {name} 发送后续消息。",
-    "steerFailed": "无法发送后续消息，请重试。",
-    "openActivity": "打开活动",
-    "stopRun": "停止",
-    "stoppingRun": "停止中…",
-    "stopRunAria": "停止 {name} 的运行",
-    "stopFailed": "无法停止本次运行。",
-    "activeRuns": "进行中的运行"
+    "steerFailed": "无法发送后续消息，请重试。"
   },
   "localModels": {
     "actionDownload": "下载",
@@ -3733,7 +3730,18 @@
     },
     "viewSaveProgress": "查看保存进度",
     "voiceUnavailable": "语音连接不可用，点击重试。",
-    "whoIsAwake": "查看谁在线"
+    "whoIsAwake": "查看谁在线",
+    "roomListActions": "Room 列表操作",
+    "copyRoomListMarkdown": "以 Markdown 复制 Room 列表",
+    "workingNow": "正在工作",
+    "workingReplies": "已完成的回复",
+    "workingPhaseOnYourMessage": "正在处理你的消息",
+    "workingPhaseReplying": "正在回复",
+    "workingPhaseWorking": "正在工作",
+    "awayRecapTitle": "你离开期间",
+    "dismissRecap": "关闭摘要",
+    "dismiss": "关闭",
+    "anotherMeArrived": "Another Me 发来新消息"
   },
   "roomSettings": {
     "addFailed": "无法添加 {names}。请重试这些成员；已成功添加的成员已保存。",
@@ -4051,7 +4059,9 @@
     },
     "workingThroughTask": "正在逐步完成任务",
     "workingWithImages": "正在处理图片",
-    "loadingLocalModel": "正在加载本地模型…"
+    "loadingLocalModel": "正在加载本地模型…",
+    "selectedAgentSuffix": "（已选）",
+    "autoRotateAll": "自动轮播全部"
   },
   "search": {
     "actionJumpCatchUp": "前往补看消息",

@@ -401,10 +401,9 @@ describe("RoomSecondaryNavigation attention", () => {
       });
       expect(resume).toHaveAttribute("href", "/t/tenant-a/rooms/catch-up");
       expect(resume).toHaveTextContent("Resume catch up");
-      expect(screen.getByRole("button", { name: "All" })).toHaveClass(
-        "bg-primary",
-        "text-primary-foreground",
-      );
+      const allFilter = screen.getByRole("button", { name: "All" });
+      expect(allFilter).toHaveAttribute("aria-pressed", "true");
+      expect(allFilter).toHaveClass("bg-card", "text-foreground", "shadow-sm");
     } finally {
       window.sessionStorage.clear();
     }
@@ -1029,9 +1028,66 @@ describe("Another Me card", () => {
 
     rerender(renderCard({ active: true, failed: [anotherMe.id] }));
     expect(card().parentElement).toHaveAttribute("data-active", "true");
+    // Opening Another Me keeps its own Agent character portrait on the enlarged card.
+    expect(card().querySelector(".agent-avatar-tile img")).not.toBeNull();
     expect(
       within(card()).getByRole("img", { name: "Last run failed" }),
     ).toBeVisible();
+  });
+
+  it("omits the currently open Room from Working now to avoid duplicating the active chat", () => {
+    const anotherMe = {
+      ...deletedDirectRoom(),
+      direct_peer: {
+        display_name: "Linger",
+        id: "actor-another-me",
+        kind: "agent" as const,
+        tenant_id: "tenant-a",
+      },
+      direct_peer_active: true,
+      id: "room-another-me",
+      name: "Linger",
+    };
+    const other = room("room-other", 0, 0);
+    const { rerender } = render(
+      <MemoryRouter>
+        <RoomSecondaryNavigation
+          activeRoomId={anotherMe.id}
+          anotherMeRoomId={anotherMe.id}
+          onCloseMobile={() => undefined}
+          onCreateRoom={() => undefined}
+          rooms={[anotherMe, other]}
+          runningRoomIds={[anotherMe.id]}
+          tenant={{
+            id: "tenant-a",
+            name: "Northstar",
+            created_at: "2026-07-24T09:00:00Z",
+          }}
+        />
+      </MemoryRouter>,
+    );
+    expect(
+      screen.queryByRole("region", { name: "Working now" }),
+    ).not.toBeInTheDocument();
+
+    rerender(
+      <MemoryRouter>
+        <RoomSecondaryNavigation
+          activeRoomId={other.id}
+          anotherMeRoomId={anotherMe.id}
+          onCloseMobile={() => undefined}
+          onCreateRoom={() => undefined}
+          rooms={[anotherMe, other]}
+          runningRoomIds={[anotherMe.id]}
+          tenant={{
+            id: "tenant-a",
+            name: "Northstar",
+            created_at: "2026-07-24T09:00:00Z",
+          }}
+        />
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole("region", { name: "Working now" })).toBeVisible();
   });
 
   it("shows how long the Agent has been working", () => {
