@@ -26,7 +26,7 @@ export function SettingsGroup({
   return (
     <section aria-label={ariaLabel ?? label} className="px-1.5">
       {label ? (
-        <div className="flex min-h-8 items-center gap-1.5 px-1.5 pb-1">
+        <div className="flex min-h-7 items-center gap-1.5 px-1.5 pb-1">
           <h3 className="text-xs font-medium text-app-muted">{label}</h3>
           {meta ? (
             <span className="text-xs tabular-nums text-app-muted">

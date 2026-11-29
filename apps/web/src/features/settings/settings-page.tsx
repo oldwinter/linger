@@ -128,7 +128,7 @@ function SettingsLink({
   return (
     <NavLink
       className={({ isActive }) =>
-        `flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2 py-1.5 text-[13px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none md:gap-2 md:text-sm ${
+        `flex h-9 shrink-0 items-center gap-1.5 rounded-md px-2 py-1.5 text-[13px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none md:gap-2 md:text-sm ${
           isActive
             ? "bg-app-hover text-app-ink"
             : "text-app-muted hover:bg-app-hover hover:text-app-ink"
