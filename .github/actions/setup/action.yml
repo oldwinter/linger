@@ -90,9 +90,12 @@ runs:
         go-version-file: apps/teamhub/go.mod
         cache: false
     # No install scripts: none of the checks that run here loads a native addon.
-    # On a restored tree this only verifies it against the lockfile.
+    # On a restored tree this only verifies it against the lockfile. Keep the
+    # virtual store inside node_modules so the cached tree above stays self-contained.
     - shell: bash
       if: inputs.install == 'true'
+      env:
+        pnpm_config_enable_global_virtual_store: "false"
       run: pnpm install --frozen-lockfile --ignore-scripts
     # Saved before any check runs, so tool caches such as node_modules/.vite
     # never enter the entry.

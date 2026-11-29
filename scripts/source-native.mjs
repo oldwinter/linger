@@ -138,7 +138,12 @@ export function planNativeCommand(
     command: pnpm,
     args: pnpmInstallArguments(projects, existsSync(store) ? store : undefined),
     cwd: repo,
-    env,
+    env: {
+      ...env,
+      // Native checkouts install from a checkout-local store and must keep
+      // their node_modules self-contained across source updates.
+      pnpm_config_enable_global_virtual_store: "false",
+    },
   });
   switch (operation) {
     case "prepare":

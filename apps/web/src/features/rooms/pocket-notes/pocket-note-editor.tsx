@@ -137,7 +137,7 @@ export function PocketNoteEditor({
               textblockTypeInputRule(
                 /^(#{1,6}) $/u,
                 schema.nodes.heading,
-                (match) => ({
+                (match: RegExpMatchArray) => ({
                   level: match[1]!.length,
                 }),
               ),

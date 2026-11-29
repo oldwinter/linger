@@ -1,5 +1,5 @@
 import { focusManager, onlineManager } from "@tanstack/react-query";
-import { afterEach, vi } from "vitest";
+import { afterEach, expect, vi } from "vitest";
 
 import { resetThemeForTest } from "@/app/theme";
 import { clearToasts } from "@/components/ui/toast-store";
@@ -20,7 +20,12 @@ setRoomDiagnosticsEnabledForTest(true);
 let cleanupRenderedComponents: (() => void) | undefined;
 let resetRoomTimelineReadingPositions: (() => void) | undefined;
 if (typeof document !== "undefined") {
-  await import("@testing-library/jest-dom/vitest");
+  // Extend vitest's expect directly instead of importing jest-dom/vitest,
+  // which relies on hoisted `vitest` resolution and fails under pnpm GVS.
+  const { default: _default, ...jestDomMatchers } =
+    await import("@testing-library/jest-dom/matchers");
+  void _default;
+  expect.extend(jestDomMatchers);
   // motion-utils owns the global config motion/react reads; loading all of
   // motion/react here cost every DOM test file ~0.1 s though few render it.
   const { MotionGlobalConfig } = await import("motion-utils");

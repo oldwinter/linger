@@ -3,7 +3,12 @@ packages:
   - "contracts/generated/typescript"
   - "packages/*"
 verifyDepsBeforeRun: error
-enableGlobalVirtualStore: false
+# Local worktrees share one global virtual store under the pnpm store so each
+# checkout keeps lightweight symlinks instead of cloning ~166k files into its
+# own node_modules/.pnpm. CI, Docker images, and offline native bundles set
+# pnpm_config_enable_global_virtual_store=false so their node_modules trees
+# remain self-contained.
+enableGlobalVirtualStore: true
 autoInstallPeers: false
 allowBuilds:
   "@google/genai": false

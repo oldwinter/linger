@@ -5,6 +5,8 @@ FROM ${NODE_IMAGE} AS dependency-manifests
 ARG NPM_REGISTRY=https://registry.npmjs.org
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
+# Keep container node_modules self-contained instead of symlinking into the BuildKit cache mount.
+ENV pnpm_config_enable_global_virtual_store=false
 # better-sqlite3 compiles against the image's own Node headers.
 ENV npm_config_nodedir=/usr/local
 RUN apt-get update \
@@ -81,6 +83,7 @@ FROM ${NODE_IMAGE} AS computer-dependencies
 ARG NPM_REGISTRY=https://registry.npmjs.org
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
+ENV pnpm_config_enable_global_virtual_store=false
 RUN npm install --global pnpm@11.7.0 --registry="$NPM_REGISTRY" \
     && npm config set registry "$NPM_REGISTRY" --location=user
 

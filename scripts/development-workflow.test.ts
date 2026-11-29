@@ -154,6 +154,49 @@ describe("active product development commands", () => {
     expect(npmConfig).toMatch(/^package-manager-strict-version=true$/m);
   });
 
+  it("enables the global virtual store locally while keeping CI, images, and offline bundles self-contained", async () => {
+    const policy = parse(await readRepositoryFile("pnpm-workspace.yaml")) as {
+      enableGlobalVirtualStore?: boolean;
+    };
+    expect(policy.enableGlobalVirtualStore).toBe(true);
+
+    for (const file of [
+      "apps/web/Dockerfile",
+      "apps/node-services/Dockerfile",
+      ".github/actions/setup/action.yml",
+      ".github/actions/desktop-build/action.yml",
+      "scripts/prepare-source-dependencies.mjs",
+      "scripts/source-native.mjs",
+      "apps/desktop/scripts/build-native-runtime.mjs",
+    ]) {
+      const content = await readRepositoryFile(file);
+      expect(content, file).toContain(
+        "pnpm_config_enable_global_virtual_store",
+      );
+    }
+
+    const { root, env } = await createPnpmPolicyFixture();
+    try {
+      await writeFile(
+        path.join(root, "a", "pnpm-workspace.yaml"),
+        stringify({ packages: [], enableGlobalVirtualStore: true }),
+      );
+      const { stdout } = await runPnpm(
+        ["config", "get", "enableGlobalVirtualStore"],
+        {
+          cwd: path.join(root, "a"),
+          env: {
+            ...env,
+            pnpm_config_enable_global_virtual_store: "false",
+          },
+        },
+      );
+      expect(stdout.trim()).toBe("false");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("copies pnpm patches before every Node image install", async () => {
     const dockerignore = await readRepositoryFile(".dockerignore");
     expect(dockerignore).toMatch(/^!patches$/m);

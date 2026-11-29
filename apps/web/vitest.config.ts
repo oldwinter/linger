@@ -11,6 +11,14 @@ const domFiles = partitionTestFiles(root, "src/**/*.test.tsx");
 export default defineConfig({
   plugins: [react(), hugeiconsPerIconImports()],
   test: {
+    // @mantine/hooks imports react-dom without declaring it as a peer dependency,
+    // so Node ESM cannot resolve it from pnpm's global virtual store unless
+    // Vitest transforms it through Vite's resolver.
+    server: {
+      deps: {
+        inline: [/@blocknote\/mantine/, /@mantine\//],
+      },
+    },
     testTimeout: 15_000,
     hookTimeout: 15_000,
     setupFiles: ["src/test/setup.ts"],
@@ -69,5 +77,6 @@ export default defineConfig({
     alias: {
       "@": fileURLToPath(new URL("./src", import.meta.url)),
     },
+    dedupe: ["react", "react-dom"],
   },
 });

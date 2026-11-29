@@ -5,6 +5,8 @@ FROM --platform=$BUILDPLATFORM node:26.5.0-bookworm-slim@sha256:2d49d876e96237d7
 ARG NPM_REGISTRY=https://registry.npmjs.org
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
+# Keep container node_modules self-contained instead of symlinking into the BuildKit cache mount.
+ENV pnpm_config_enable_global_virtual_store=false
 
 RUN npm install --global pnpm@11.7.0 --registry="$NPM_REGISTRY" \
     && npm config set registry "$NPM_REGISTRY" --location=user \
