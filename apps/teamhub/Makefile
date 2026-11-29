@@ -8,9 +8,25 @@ NODE_ENV_RUNNER := node ../../scripts/with-local-env.mjs --
 TEAMHUB_TEST_POSTGRES_PORT ?= 0
 RELIABILITY_COUNT ?= 3
 
-# Keep tool targets relative to this Makefile's working directory. GNU Make
-# cannot parse an absolute target path when the repository path contains spaces.
-TOOLS_BIN := .tools/bin
+# Share compiled Go tool binaries across local worktrees when the user cache
+# path is absolute and contains no spaces (GNU Make cannot parse target paths
+# with spaces). CI keeps checkout-local .tools/bin so actions/cache hits as before.
+EMPTY :=
+SPACE := $(EMPTY) $(EMPTY)
+SHARED_TOOLS_BASE := $(if $(filter /%,$(strip $(XDG_CACHE_HOME))),$(strip $(XDG_CACHE_HOME)),$(if $(filter /%,$(strip $(HOME))),$(strip $(HOME))/.cache))
+SHARED_TOOLS_BIN := $(if $(SHARED_TOOLS_BASE),$(SHARED_TOOLS_BASE)/linger/teamhub-tools)
+ifeq ($(CI),true)
+DEFAULT_TOOLS_BIN := .tools/bin
+else ifneq ($(SHARED_TOOLS_BIN),)
+ifeq ($(findstring $(SPACE),$(SHARED_TOOLS_BIN)),)
+DEFAULT_TOOLS_BIN := $(SHARED_TOOLS_BIN)
+else
+DEFAULT_TOOLS_BIN := .tools/bin
+endif
+else
+DEFAULT_TOOLS_BIN := .tools/bin
+endif
+TOOLS_BIN ?= $(DEFAULT_TOOLS_BIN)
 GO_TOOLCHAIN_VERSION := $(shell go env GOVERSION)
 GOLANGCI_LINT_VERSION := v2.8.0
 GOVULNCHECK_VERSION := v1.1.4
@@ -37,12 +53,14 @@ generate: $(SQLC_PREREQ)
 sqlc-verify: $(SQLC_PREREQ)
 	SQLC_BIN='$(SQLC_RUN)' ./scripts/verify-generated.sh
 
-# A versioned binary under TOOLS_BIN lets CI cache sqlc instead of rebuilding it.
+# A versioned binary under TOOLS_BIN lets CI and local worktrees reuse sqlc
+# instead of rebuilding it.
 $(SQLC_DEFAULT_BIN):
 	mkdir -p $(TOOLS_BIN)
 	gobin=$$(mktemp -d '$(abspath $(TOOLS_BIN))/install.XXXXXX') && \
+		trap 'rm -rf "$$gobin"' EXIT && \
 		GOTOOLCHAIN=$(GO_TOOLCHAIN_VERSION) GOBIN="$$gobin" go install github.com/sqlc-dev/sqlc/cmd/sqlc@$(SQLC_VERSION) && \
-		mv "$$gobin/sqlc" $@ && rmdir "$$gobin"
+		mv -f "$$gobin/sqlc" $@
 
 fmt:
 	gofmt -w cmd internal tests ../../skills
@@ -59,12 +77,14 @@ static:
 	go vet ./...
 	cd ../../skills && go vet ./...
 
-# A private GOBIN per install: parallel root make check targets may install at once.
+# A private GOBIN per install: parallel root make check targets and concurrent
+# worktrees sharing TOOLS_BIN may install at once.
 $(GOLANGCI_LINT):
 	mkdir -p $(TOOLS_BIN)
 	gobin=$$(mktemp -d '$(abspath $(TOOLS_BIN))/install.XXXXXX') && \
+		trap 'rm -rf "$$gobin"' EXIT && \
 		GOTOOLCHAIN=$(GO_TOOLCHAIN_VERSION) GOBIN="$$gobin" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) && \
-		mv "$$gobin/golangci-lint" $@ && rmdir "$$gobin"
+		mv -f "$$gobin/golangci-lint" $@
 
 # Root make check lints TeamHub and the Daemon in parallel; golangci-lint
 # otherwise refuses a second concurrent run.
@@ -144,8 +164,10 @@ smoke-agent-compose:
 
 $(GOVULNCHECK):
 	mkdir -p $(TOOLS_BIN)
-	GOTOOLCHAIN=$(GO_TOOLCHAIN_VERSION) GOBIN='$(abspath $(TOOLS_BIN))' go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
-	mv $(TOOLS_BIN)/govulncheck $@
+	gobin=$$(mktemp -d '$(abspath $(TOOLS_BIN))/install.XXXXXX') && \
+		trap 'rm -rf "$$gobin"' EXIT && \
+		GOTOOLCHAIN=$(GO_TOOLCHAIN_VERSION) GOBIN="$$gobin" go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) && \
+		mv -f "$$gobin/govulncheck" $@
 
 vulncheck: $(GOVULNCHECK)
 	$(GOVULNCHECK) ./...
