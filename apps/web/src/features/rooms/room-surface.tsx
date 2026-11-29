@@ -967,14 +967,20 @@ function RoomHeader({
             opens the Agent or Room page in the side panel, collapsing only
             when that page is already active. */}
         <div
-          className="relative flex h-8 min-w-0 max-w-full items-center gap-2 rounded-full bg-card pl-1 pr-3 shadow-outline transition-colors duration-150 hover:bg-accent"
+          className="relative flex h-8 min-w-0 max-w-full items-center gap-2 rounded-full bg-app-surface pl-1 pr-3 shadow-outline transition-colors duration-150 hover:bg-app-hover"
           title={room.name}
         >
           <button
             type="button"
             aria-expanded={detailsOpen}
-            aria-label={`${detailsOpen ? "Close" : "Open"} ${room.name} details`}
+            aria-label={t(
+              detailsOpen
+                ? roomSurfaceMessages.closeDetails
+                : roomSurfaceMessages.openDetails,
+              { name: room.name },
+            )}
             className="flex shrink-0 items-center justify-center rounded-full after:absolute after:inset-0 after:rounded-full after:content-[''] focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:outline-app-focus"
+            data-voice-close={detailsOpen || undefined}
             onClick={() => {
               if (detailsOpen) onTogglePanel();
               else if (headerPeer) onOpenAgent(headerPeer.id);

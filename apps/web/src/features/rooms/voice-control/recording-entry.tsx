@@ -17,6 +17,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { useT } from "@/i18n/use-translation";
 
 import { roomListMessages } from "../room-list.messages";
+import { recordingMessages } from "./recording.messages";
 import { useOptionalVoiceModeSession } from "../chat/voice-mode/voice-mode-session";
 import { LazyVoiceKeyDialog } from "./lazy-voice-key-dialog";
 import { openRecordingWindow } from "./recording-window-store";
@@ -280,8 +281,9 @@ export function RecordingEntry({
               />
               <span className="min-w-0 flex-1">{error}</span>
               <button
-                aria-label="Dismiss recording error"
-                className="flex size-5 shrink-0 items-center justify-center rounded text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                aria-label={t(recordingMessages.dismissRecordingError)}
+                className="flex size-8 shrink-0 items-center justify-center rounded text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                data-voice-close
                 onClick={() => setError(undefined)}
                 type="button"
               >

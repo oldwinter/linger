@@ -10,6 +10,7 @@ import {
 import type { ComponentProps, ReactNode } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { chatMessages } from "./chat.messages";
 
 import type {
   TeamHubMessage,
@@ -777,12 +778,15 @@ describe("Room Message timeline cards", () => {
     const labels = screen
       .getAllByRole("menuitem")
       .map((item) => item.textContent);
-    expect(labels.slice(labels.indexOf("Reply with quote"))).toEqual([
-      "Reply with quote",
-      "Reply to thread",
-    ]);
+    expect(
+      labels.slice(labels.indexOf(translate(chatMessages.replyWithQuote))),
+    ).toEqual([translate(chatMessages.replyWithQuote), "Reply to thread"]);
 
-    fireEvent.click(screen.getByRole("menuitem", { name: "Reply with quote" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", {
+        name: translate(chatMessages.replyWithQuote),
+      }),
+    );
 
     expect(onReply).not.toHaveBeenCalled();
     expect(onReplyWithQuote).toHaveBeenCalledWith({
@@ -805,7 +809,9 @@ describe("Room Message timeline cards", () => {
     );
 
     expect(
-      screen.queryByRole("menuitem", { name: "Reply with quote" }),
+      screen.queryByRole("menuitem", {
+        name: translate(chatMessages.replyWithQuote),
+      }),
     ).toBeNull();
   });
 
@@ -908,7 +914,11 @@ describe("Room Message timeline cards", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "More message actions" }),
     );
-    fireEvent.click(screen.getByRole("menuitem", { name: "Copy as quote" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", {
+        name: translate(chatMessages.copyAsQuote),
+      }),
+    );
 
     await waitFor(() =>
       expect(writeText).toHaveBeenCalledWith(
@@ -936,7 +946,11 @@ describe("Room Message timeline cards", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "More message actions" }),
     );
-    fireEvent.click(screen.getByRole("menuitem", { name: "Copy as quote" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", {
+        name: translate(chatMessages.copyAsQuote),
+      }),
+    );
 
     await waitFor(() =>
       expect(
@@ -3304,8 +3318,8 @@ describe("Room Message timeline cards", () => {
       screen.getAllByRole("menuitem").map((item) => item.textContent),
     ).toEqual([
       "Copy link",
-      "Copy text",
-      "Copy as quote",
+      translate(chatMessages.copyText),
+      translate(chatMessages.copyAsQuote),
       "Forward message",
       "Reply to thread",
     ]);

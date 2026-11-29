@@ -7,6 +7,11 @@ import {
   within,
 } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { translate } from "@/i18n/language";
+import { commonMessages } from "@/i18n/common.messages";
+import { roomListMessages } from "./room-list.messages";
+import { roomSurfaceMessages } from "./room-surface.messages";
+import { chatMessages } from "./chat/chat.messages";
 
 import { writeClipboardText } from "@/lib/clipboard";
 import { createHttpTeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -46,7 +51,9 @@ describe("Copy Room link", () => {
 
     await openCopyRoomLink("Codex");
 
-    expect(await screen.findByRole("status")).toHaveTextContent("Copied");
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      translate(commonMessages.copied),
+    );
     expect(copy).toHaveBeenCalledWith("/t/tenant-a/rooms/room-direct/chat");
   });
 
@@ -57,7 +64,9 @@ describe("Copy Room link", () => {
 
     await openCopyRoomLink("Launch");
 
-    expect(await screen.findByRole("status")).toHaveTextContent("Copied");
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      translate(commonMessages.copied),
+    );
     expect(copy).toHaveBeenCalledWith("/t/tenant-a/rooms/room-direct/chat");
   });
 
@@ -72,7 +81,9 @@ describe("Copy Room link", () => {
 
     await openCopyRoomLink("Launch Thread");
 
-    expect(await screen.findByRole("status")).toHaveTextContent("Copied");
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      translate(commonMessages.copied),
+    );
     expect(copy).toHaveBeenCalledWith("/t/tenant-a/rooms/room-thread-7/chat");
   });
 
@@ -84,8 +95,10 @@ describe("Copy Room link", () => {
 
     await openCopyRoomLink("Launch");
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("Copy failed");
-    expect(screen.queryByText("Copied")).toBeNull();
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      translate(chatMessages.copyFailed),
+    );
+    expect(screen.queryByText(translate(commonMessages.copied))).toBeNull();
   });
 
   it("reports a refused clipboard write from the row menu too", async () => {
@@ -94,8 +107,10 @@ describe("Copy Room link", () => {
 
     await openCopyRoomLink("Codex");
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("Copy failed");
-    expect(screen.queryByText("Copied")).toBeNull();
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      translate(chatMessages.copyFailed),
+    );
+    expect(screen.queryByText(translate(commonMessages.copied))).toBeNull();
   });
 });
 
@@ -196,11 +211,15 @@ describe("Mark as read", () => {
     renderAgentRowMenu();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "More actions for Codex" }),
+      screen.getByRole("button", {
+        name: translate(roomListMessages.moreActions, { name: "Codex" }),
+      }),
     );
 
     expect(
-      await screen.findByRole("menuitem", { name: "Copy Room link" }),
+      await screen.findByRole("menuitem", {
+        name: translate(roomSurfaceMessages.copyRoomLink),
+      }),
     ).toBeVisible();
     expect(screen.queryByRole("menuitem", { name: "Mark as read" })).toBeNull();
   });
@@ -227,10 +246,12 @@ describe("Mark as read", () => {
     await openMenuItem("Codex", "Mark as read");
 
     fireEvent.click(
-      screen.getByRole("button", { name: "More actions for Codex" }),
+      screen.getByRole("button", {
+        name: translate(roomListMessages.moreActions, { name: "Codex" }),
+      }),
     );
     const menu = await screen.findByRole("menu", {
-      name: "More actions for Codex",
+      name: translate(roomListMessages.moreActions, { name: "Codex" }),
     });
     expect(
       within(menu).getByRole("menuitem", { name: "Mark as read" }),
@@ -387,12 +408,14 @@ function runtimeFor(server: TeamHubTestServer) {
 }
 
 async function openCopyRoomLink(name: string) {
-  await openMenuItem(name, "Copy Room link");
+  await openMenuItem(name, translate(roomSurfaceMessages.copyRoomLink));
 }
 
 async function openMenuItem(name: string, item: string) {
   fireEvent.click(
-    screen.getByRole("button", { name: `More actions for ${name}` }),
+    screen.getByRole("button", {
+      name: translate(roomListMessages.moreActions, { name }),
+    }),
   );
   fireEvent.click(await screen.findByRole("menuitem", { name: item }));
 }

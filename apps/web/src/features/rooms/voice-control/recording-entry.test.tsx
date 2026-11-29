@@ -15,6 +15,8 @@ import {
   type VoiceCaptureState,
   type VoiceControlContextValue,
 } from "./voice-control-context";
+import { translate } from "@/i18n/language";
+import { recordingMessages } from "./recording.messages";
 
 const recordingWindow = vi.hoisted(() => ({ open: vi.fn() }));
 vi.mock("./recording-window-store", () => ({
@@ -92,7 +94,9 @@ describe("RecordingEntry voice connection", () => {
     expect(alert.className).not.toMatch(/\bsr-only\b/);
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Dismiss recording error" }),
+      screen.getByRole("button", {
+        name: translate(recordingMessages.dismissRecordingError),
+      }),
     );
     expect(screen.queryByRole("alert")).toBeNull();
 

@@ -21,6 +21,7 @@ export const recordingMessages = defineMessages("recording", {
   resume: "Resume",
   stopRecording: "Stop recording",
   closeRecording: "Close recording",
+  dismissRecordingError: "Dismiss recording error",
   stop: "Stop",
   confirmStopTitle: "Stop recording?",
   confirmStopBody:
