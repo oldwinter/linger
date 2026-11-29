@@ -194,6 +194,6 @@ describe("Recently opened Wiki pages strip", () => {
 
     expect(
       screen.getByRole("button", { name: translate(m.forgetNamed, { name: "Design notes" }) }),
-    ).toHaveClass("size-6");
+    ).toHaveClass("size-8");
   });
 });
