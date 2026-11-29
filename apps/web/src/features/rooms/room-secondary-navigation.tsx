@@ -852,7 +852,7 @@ function FilterEmptyState({
   const t = useT();
   return (
     <div className="rounded-lg px-2 py-3">
-      <p className="text-xs leading-4 text-muted-foreground">
+      <p className="text-xs leading-4 text-app-muted">
         {t(
           mode === "unread"
             ? roomListMessages.noUnreadRooms
@@ -860,7 +860,7 @@ function FilterEmptyState({
         )}
       </p>
       <button
-        className="mt-1 text-xs font-medium text-foreground underline underline-offset-2 transition-colors hover:text-app-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="mt-1 text-xs font-medium text-app-ink underline underline-offset-2 transition-colors hover:text-app-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         onClick={onShowAll}
         type="button"
       >

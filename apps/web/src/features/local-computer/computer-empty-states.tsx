@@ -24,15 +24,15 @@ export function UnavailableComputer({
 }) {
   const t = useT();
   return (
-    <div className="flex flex-col items-center rounded-xl border border-border bg-card px-6 py-14 text-center">
+    <div className="flex flex-col items-center rounded-xl border border-border bg-app-surface px-6 py-14 text-center">
       <div className="max-w-md">
-        <span className="mx-auto flex size-12 items-center justify-center rounded-xl bg-muted/70 text-muted-foreground">
+        <span className="mx-auto flex size-12 items-center justify-center rounded-xl bg-app-hover/70 text-app-muted">
           <Icon icon={AlertCircleIcon} size={22} />
         </span>
-        <h2 className="mt-4 text-lg font-medium text-foreground">
+        <h2 className="mt-4 text-lg font-medium text-app-ink">
           {t(computersMessages.unavailableTitle)}
         </h2>
-        <p className="mt-1.5 text-sm text-muted-foreground">
+        <p className="mt-1.5 text-sm text-app-muted">
           {t(computersMessages.unavailableBody)}
         </p>
         <div className="mt-6 flex justify-center gap-2">
@@ -89,12 +89,12 @@ export function ConnectComputerDialog({
 export function NoComputers({ onConnect }: { onConnect?: () => void }) {
   const t = useT();
   return (
-    <div className="flex flex-col items-center rounded-2xl bg-card px-6 py-14 text-center shadow-outline">
+    <div className="flex flex-col items-center rounded-2xl bg-app-surface px-6 py-14 text-center shadow-outline">
       <ComputerDeviceIcon online size={56} />
-      <h2 className="mt-4 text-lg font-medium text-foreground">
+      <h2 className="mt-4 text-lg font-medium text-app-ink">
         {t(computersMessages.noComputersTitle)}
       </h2>
-      <p className="mt-1.5 max-w-sm text-sm text-muted-foreground">
+      <p className="mt-1.5 max-w-sm text-sm text-app-muted">
         {t(computersMessages.noComputersBody)}
       </p>
       {onConnect ? (
