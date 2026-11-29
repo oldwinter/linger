@@ -6,7 +6,9 @@ import { WorkspaceTreeContext } from "@/features/library/workspace-tree";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { teamHubIdentityQueryKey } from "@/features/rooms/room-queries";
+import { translate } from "@/i18n/language";
 import { WikiPreviewPage } from "./wiki-preview-page";
+import { wikiMessages as m } from "./wiki.messages";
 import { readRecentWikiPages } from "./recent-wiki-pages";
 import {
   serveWikiDocuments,
@@ -185,6 +187,8 @@ it("offers the mobile drawer toggle and Back to Wiki link on both loaded and mis
   for (const link of backLinks) {
     expect(link).toHaveAttribute("href", "/t/tenant-northstar/library/wiki");
   }
-  fireEvent.click(screen.getByRole("button", { name: "Open Library pages" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: translate(m.openLibraryPages) }),
+  );
   expect(setOpen).toHaveBeenCalledWith(true);
 });

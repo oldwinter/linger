@@ -2,6 +2,7 @@ import { Copy01Icon } from "@hugeicons/core-free-icons";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 
 import {
@@ -9,6 +10,7 @@ import {
   type WikiCollectionListPage,
 } from "./wiki-collection-markdown";
 import { useWikiCopyFeedback, WikiCopyFeedback } from "./wiki-copy-feedback";
+import { wikiMessages as m } from "./wiki.messages";
 
 /**
  * Copies the collection page's list exactly as shown. The caller passes the
@@ -21,6 +23,7 @@ export function WikiCollectionCopyList({
   label: string;
   pages: readonly WikiCollectionListPage[];
 }) {
+  const t = useT();
   const feedback = useWikiCopyFeedback();
 
   function copyList() {
@@ -41,7 +44,7 @@ export function WikiCollectionCopyList({
         disabled={pages.length === 0}
         onClick={copyList}
         size="compact"
-        title="Copy the pages shown as a Markdown list"
+        title={t(m.copyPagesAsMarkdownList)}
         tone="ghost"
       >
         <Icon icon={Copy01Icon} className="shrink-0" size={14} />

@@ -16,7 +16,9 @@ import {
   clearAllRecentWikiPages,
   recordRecentWikiPage,
 } from "./recent-wiki-pages";
+import { translate } from "@/i18n/language";
 import { WikiHomePage } from "./wiki-home-page";
+import { wikiMessages as m } from "./wiki.messages";
 import {
   serveWikiDocuments,
   serveWikiStatus,
@@ -62,10 +64,10 @@ it("waits with the page Another Me finished yesterday until it is opened", async
     </QueryClientProvider>,
   );
   const callout = await screen.findByRole("complementary", {
-    name: "Updated yesterday by Another Me",
+    name: translate(m.updatedYesterdayByAnotherMe),
   });
   expect(
-    within(callout).getByText("Updated yesterday by Another Me"),
+    within(callout).getByText(translate(m.updatedYesterdayByAnotherMe)),
   ).toBeVisible();
   expect(within(callout).getByRole("link", { name: "Launch" })).toHaveAttribute(
     "href",
