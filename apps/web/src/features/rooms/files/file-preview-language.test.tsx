@@ -245,6 +245,13 @@ describe("File previews in the language on screen", () => {
       preview.zoomPdfIn,
     ])
       expect(screen.getByRole("button", { name })).toBeVisible();
+    expect(
+      screen.getByRole("textbox", { name: preview.pdfPageNumber }),
+    ).toBeVisible();
+    expect(screen.getByLabelText(preview.pdfZoomLevel)).toBeVisible();
+    const resetZoom = screen.getByRole("button", { name: "Fit width" });
+    expect(resetZoom).toHaveAttribute("title", preview.resetPdfZoom);
+    expect(resetZoom).toHaveAttribute("data-voice-risk", "confirm");
   });
 
   it("names the Mermaid zoom controls in Chinese", async () => {

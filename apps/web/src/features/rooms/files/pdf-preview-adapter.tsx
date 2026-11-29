@@ -414,7 +414,7 @@ export function PdfPreviewAdapter({
             </span>
             <span>Page</span>
             <input
-              aria-label="PDF page number"
+              aria-label={t(m.pdfPageNumber)}
               className="h-7 w-12 rounded-md border border-input bg-card px-1.5 text-center text-xs tabular-nums text-app-ink outline-none transition-colors hover:border-border-hover focus:border-foreground focus:ring-2 focus:ring-ring"
               inputMode="numeric"
               onBlur={commitPageInput}
@@ -460,7 +460,7 @@ export function PdfPreviewAdapter({
           <Icon icon={ZoomOutAreaIcon} />
         </Button>
         <span
-          aria-label="PDF zoom level"
+          aria-label={t(m.pdfZoomLevel)}
           className="min-w-11 text-center text-xs tabular-nums text-app-muted"
         >
           {zoomPercent}%
@@ -475,10 +475,11 @@ export function PdfPreviewAdapter({
           <Icon icon={ZoomInAreaIcon} />
         </Button>
         <Button
+          data-voice-risk="confirm"
           disabled={atDefaultZoom}
           onClick={() => changeScale(1)}
           size="compact"
-          title="Reset zoom"
+          title={t(m.resetPdfZoom)}
           tone="ghost"
         >
           Fit width
