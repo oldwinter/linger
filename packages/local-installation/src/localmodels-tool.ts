@@ -1232,6 +1232,11 @@ const PREFETCH_BIFROST_PYTHON = `
 import json, os, platform, sys
 from pathlib import Path
 from localmodels import gateway_bifrost, harness, hosts
+try:
+    from localmodels.harness_core import fetch_artifact
+except ImportError:
+    # Kits before 0.1.0.dev63 keep the fetch helper private in harness.
+    fetch_artifact = harness._fetch
 
 tools_dir = Path(os.path.expanduser(hosts.tools_dir()))
 lock = harness.load_lock()
@@ -1256,7 +1261,6 @@ already_cached = (
     bifrost_action["action"] == "reuse"
     or (archive.is_file() and harness.digest(str(archive)) == artifact["sha256"])
 )
-fetch_artifact = getattr(harness, "fetch_artifact", None) or getattr(harness, "_fetch")
 if not already_cached:
     fetch_artifact(tools_dir, artifact, lambda _line: None)
 print(json.dumps({
