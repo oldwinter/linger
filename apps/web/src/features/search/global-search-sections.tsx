@@ -95,13 +95,13 @@ export function GlobalSearchField({
           <span className="ml-1 inline-flex h-8 shrink-0 items-center gap-2 rounded-full bg-(--app-field-surface) pl-2.5 pr-1 text-xs font-medium text-foreground shadow-outline">
             <Icon className="text-app-subtle" icon={HashtagIcon} size={16} />
             <span className="max-w-40 truncate" title={roomScope.name}>
-              {roomScope.label ?? "This Room"}
+              {roomScope.label ?? t(m.thisRoom)}
             </span>
             <button
               aria-label={t(m.removeScope, {
-                scope: roomScope.label ?? "This Room",
+                scope: roomScope.label ?? t(m.thisRoom),
               })}
-              className="grid size-6 shrink-0 place-items-center rounded-full text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground"
+              className="grid size-6 shrink-0 place-items-center rounded-full text-app-subtle transition-colors duration-150 hover:bg-app-hover hover:text-app-ink"
               data-voice-risk="never"
               onClick={onClearRoomScope}
               type="button"
@@ -118,7 +118,7 @@ export function GlobalSearchField({
               aria-label={t(m.removeScope, {
                 scope: scopeText(scope.label, t),
               })}
-              className="grid size-6 shrink-0 place-items-center rounded-full text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground"
+              className="grid size-6 shrink-0 place-items-center rounded-full text-app-subtle transition-colors duration-150 hover:bg-app-hover hover:text-app-ink"
               onClick={() => enterScope("all")}
               type="button"
             >
@@ -143,8 +143,8 @@ export function GlobalSearchField({
         />
         {query.length > 0 ? (
           <button
-            aria-label="Clear search"
-            className="grid size-6 shrink-0 place-items-center rounded-full text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            aria-label={t(m.clearSearch)}
+            className="grid size-8 shrink-0 place-items-center rounded-full text-app-subtle transition-colors duration-150 hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
             onClick={() => {
               onQueryChange("");
               inputRef.current?.focus();
@@ -155,8 +155,8 @@ export function GlobalSearchField({
           </button>
         ) : null}
         <button
-          aria-label="Close search"
-          className="h-7 shrink-0 rounded-full border border-border px-2.5 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:border-foreground/15 hover:bg-accent hover:text-foreground"
+          aria-label={t(m.closeSearch)}
+          className="inline-flex h-8 shrink-0 items-center rounded-full border border-app-border px-2.5 text-xs font-medium text-app-subtle transition-colors duration-150 hover:border-app-border-strong hover:bg-app-hover hover:text-app-ink"
           onClick={onClose}
           type="button"
         >
@@ -186,13 +186,15 @@ export function GlobalSearchKindFilter({
   if (options.length <= 2) return null;
   return (
     <div
-      aria-label="Filter search results by kind"
-      className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border/60 px-3 py-1.5"
+      aria-label={t(m.filterByKind)}
+      className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-app-border/60 px-3 py-1.5"
       role="group"
     >
       {options.map((option) => {
         const label =
-          option.tab === "all" ? "All" : scopeText(SCOPES[option.tab].label, t);
+          option.tab === "all"
+            ? t(m.allKinds)
+            : scopeText(SCOPES[option.tab].label, t);
         const pressed = option.tab === kind;
         const empty = option.count === 0;
         return (
@@ -203,7 +205,7 @@ export function GlobalSearchKindFilter({
               "inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-transparent px-2.5 text-xs font-medium transition-colors duration-150",
               pressed
                 ? "bg-(--app-field-surface) text-foreground shadow-outline"
-                : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                : "text-app-subtle hover:bg-app-hover hover:text-app-ink",
               !pressed && empty && "opacity-45 disabled:pointer-events-none",
             )}
             disabled={!pressed && empty}
@@ -497,11 +499,11 @@ function SectionHeader({
 }) {
   const t = useT();
   return (
-    <div className="flex h-7 items-center px-3 text-xs text-app-subtle">
+    <div className="flex h-8 items-center px-3 text-xs text-app-subtle">
       {section.label}
       {section.seeAll ? (
         <button
-          className="-mr-1.5 ml-auto inline-flex h-6 items-center gap-0.5 rounded-md px-1.5 text-xs text-app-subtle transition-colors hover:bg-app-hover hover:text-app-ink"
+          className="-mr-1.5 ml-auto inline-flex h-8 items-center gap-0.5 rounded-md px-1.5 text-xs text-app-subtle transition-colors hover:bg-app-hover hover:text-app-ink"
           onClick={() => enterScope(section.seeAll!)}
           type="button"
         >
@@ -511,7 +513,7 @@ function SectionHeader({
       ) : section.action ? (
         <button
           aria-label={section.action.ariaLabel}
-          className="-mr-1.5 ml-auto inline-flex h-6 items-center rounded-md px-1.5 text-xs text-app-subtle transition-colors hover:bg-app-hover hover:text-app-ink"
+          className="-mr-1.5 ml-auto inline-flex h-8 items-center rounded-md px-1.5 text-xs text-app-subtle transition-colors hover:bg-app-hover hover:text-app-ink"
           onClick={() => {
             section.action!.onSelect();
             inputRef.current?.focus();
@@ -563,7 +565,7 @@ export function GlobalSearchFooter({
         {recentSelected ? (
           <span className="flex items-center gap-2">
             <ShortcutKey>Delete</ShortcutKey>
-            Remove recent
+            {t(m.legendRemoveRecent)}
           </span>
         ) : null}
       </div>

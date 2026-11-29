@@ -210,8 +210,8 @@ export function ResultRow({
         </button>
         <button
           aria-keyshortcuts="Delete"
-          aria-label={`Remove recent search ${result.text}`}
-          className="relative z-[1] mr-2 grid size-6 shrink-0 place-items-center rounded-md text-app-subtle opacity-60 transition-[opacity,color,background-color] duration-150 hover:bg-app-hover hover:text-app-ink hover:opacity-100 focus-visible:opacity-100"
+          aria-label={t(m.removeRecentSearch, { query: result.text })}
+          className="relative z-[1] mr-2 grid size-8 shrink-0 place-items-center rounded-md text-app-subtle opacity-60 transition-[opacity,color,background-color] duration-150 hover:bg-app-hover hover:text-app-ink hover:opacity-100 focus-visible:opacity-100"
           onClick={() => onRemoveRecent(result.text)}
           type="button"
         >

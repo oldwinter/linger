@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defineGlobalProperty } from "@/test/global-properties";
 
 import { createAppQueryClient } from "@/app/query-client";
+import { translate } from "@/i18n/language";
 import {
   voiceClose,
   voiceOpenResult,
@@ -42,6 +43,7 @@ import {
 } from "./global-search-recent";
 import type { SearchRoomScope } from "./room-search-scope";
 import { isGlobalSearchShortcut } from "./search-shortcut";
+import { searchMessages as m } from "./global-search.messages";
 
 const TENANT = "tenant-northstar";
 const INPUT_NAME = "Search messages, docs, people, agents and rooms";
@@ -72,7 +74,12 @@ describe("Global search dialog", () => {
       "placeholder",
       "Search messages, docs, members, rooms and places",
     );
-    expect(screen.getByRole("button", { name: "Close search" })).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: translate(m.closeSearch) }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: translate(m.closeSearch) }),
+    ).toHaveClass("h-8");
     expect(screen.getByRole("listbox")).toHaveClass("workspace-scrollbar");
     // Types are scopes the person steps into, not tabs or filter selects.
     expect(screen.queryByRole("tablist")).toBeNull();
@@ -80,7 +87,7 @@ describe("Global search dialog", () => {
       screen.queryByRole("combobox", { name: /Filter search/ }),
     ).toBeNull();
     expect(
-      screen.queryByRole("group", { name: "Filter search results by kind" }),
+      screen.queryByRole("group", { name: translate(m.filterByKind) }),
     ).toBeNull();
     expect(screen.getByText("Search in")).toBeVisible();
     expect(
@@ -100,7 +107,7 @@ describe("Global search dialog", () => {
       room: { id: "room-all", name: "All hands" },
     });
     const input = screen.getByRole("combobox", { name: INPUT_NAME });
-    expect(screen.getByText("This Room")).toBeVisible();
+    expect(screen.getByText(translate(m.thisRoom))).toBeVisible();
     expect(input).toHaveAttribute("placeholder", "Search messages");
     expect(
       screen.queryByRole("button", { name: "Remove Messages scope" }),
@@ -117,9 +124,11 @@ describe("Global search dialog", () => {
     expect(harness.searchDocuments).not.toHaveBeenCalled();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Remove This Room scope" }),
+      screen.getByRole("button", {
+        name: translate(m.removeScope, { scope: translate(m.thisRoom) }),
+      }),
     );
-    expect(screen.queryByText("This Room")).toBeNull();
+    expect(screen.queryByText(translate(m.thisRoom))).toBeNull();
     expect(input).toHaveFocus();
     await waitFor(() =>
       expect(searchRequests(harness.searchMessages)).toContainEqual({
@@ -145,7 +154,9 @@ describe("Global search dialog", () => {
       const input = screen.getByRole("combobox", { name: INPUT_NAME });
       const removeScope = () =>
         screen.queryByRole("button", {
-          name: `Remove ${room.label ?? "This Room"} scope`,
+          name: translate(m.removeScope, {
+            scope: room.label ?? translate(m.thisRoom),
+          }),
         });
       expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(true);
       expect(fireEvent.keyDown(input, { key: "Tab", shiftKey: true })).toBe(
@@ -325,9 +336,11 @@ describe("Global search dialog", () => {
     const messageRows = () =>
       results().queryAllByRole("option", { name: /Count regression message/ });
     await waitFor(() => expect(messageRows()).toHaveLength(3));
-    fireEvent.click(
-      screen.getByRole("button", { name: /See all in Messages/ }),
-    );
+    const seeAll = screen.getByRole("button", {
+      name: translate(m.seeAllIn, { scope: translate(m.messagesLabel) }),
+    });
+    expect(seeAll).toHaveClass("h-8");
+    fireEvent.click(seeAll);
     expect(
       screen.getByRole("button", { name: "Remove Messages scope" }),
     ).toBeVisible();
@@ -379,11 +392,14 @@ describe("Global search dialog", () => {
     fireEvent.change(input, { target: { value: "zqx" } });
 
     const chips = await screen.findByRole("group", {
-      name: "Filter search results by kind",
+      name: translate(m.filterByKind),
     });
     const chip = (name: string) => within(chips).getByRole("button", { name });
     await waitFor(() => expect(chip("Docs 4")).toBeEnabled());
-    expect(chip("All 5")).toHaveAttribute("aria-pressed", "true");
+    expect(chip(`${translate(m.allKinds)} 5`)).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
     expect(chip("Messages 1")).toHaveAttribute("aria-pressed", "false");
     // Empty kinds stay visible and cannot be chosen.
     expect(chip("Members 0")).toBeDisabled();
@@ -396,7 +412,10 @@ describe("Global search dialog", () => {
 
     fireEvent.click(chip("Docs 4"));
     expect(chip("Docs 4")).toHaveAttribute("aria-pressed", "true");
-    expect(chip("All 5")).toHaveAttribute("aria-pressed", "false");
+    expect(chip(`${translate(m.allKinds)} 5`)).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
     expect(input).toHaveFocus();
     // The chosen kind shows every loaded row and no other kind's row.
     expect(
@@ -439,7 +458,7 @@ describe("Global search dialog", () => {
     fireEvent.change(input, { target: { value: "zqx" } });
 
     const chips = await screen.findByRole("group", {
-      name: "Filter search results by kind",
+      name: translate(m.filterByKind),
     });
     const chip = (name: string) => within(chips).getByRole("button", { name });
     await waitFor(() => expect(chip("Docs 1")).toBeEnabled());
@@ -449,7 +468,10 @@ describe("Global search dialog", () => {
     harness.searchDocuments.mockReturnValue(emptySearchPage);
     fireEvent.change(input, { target: { value: "zqx freeze" } });
     await waitFor(() =>
-      expect(chip("All 1")).toHaveAttribute("aria-pressed", "true"),
+      expect(chip(`${translate(m.allKinds)} 1`)).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      ),
     );
     expect(chip("Docs 0")).toBeDisabled();
     // The dialog shows the remaining kinds instead of an empty list.
@@ -482,10 +504,10 @@ describe("Global search dialog", () => {
     fireEvent.change(input, { target: { value: "deploy" } });
 
     await results().findByRole("option", { name: /Deploy to test/ });
-    expect(screen.getByText("This Room")).toBeVisible();
+    expect(screen.getByText(translate(m.thisRoom))).toBeVisible();
     // A Room-scoped search has only Messages, so no kind filter row is needed.
     expect(
-      screen.queryByRole("group", { name: "Filter search results by kind" }),
+      screen.queryByRole("group", { name: translate(m.filterByKind) }),
     ).toBeNull();
     expect(harness.searchDocuments).not.toHaveBeenCalled();
   });
@@ -496,18 +518,23 @@ describe("Global search dialog", () => {
 
     await results().findByRole("option", { name: /Codex/ });
     expect(
-      screen.queryByRole("group", { name: "Filter search results by kind" }),
+      screen.queryByRole("group", { name: translate(m.filterByKind) }),
     ).toBeNull();
   });
 
   it("clears the query via the Clear search button and skips the 2-character hint in Rooms", async () => {
     await renderDialog();
     const input = screen.getByRole("combobox", { name: INPUT_NAME });
-    expect(screen.queryByRole("button", { name: "Clear search" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: translate(m.clearSearch) }),
+    ).toBeNull();
 
     fireEvent.click(results().getByRole("option", { name: /^Rooms/ }));
     fireEvent.change(input, { target: { value: "z" } });
-    const clearButton = screen.getByRole("button", { name: "Clear search" });
+    const clearButton = screen.getByRole("button", {
+      name: translate(m.clearSearch),
+    });
+    expect(clearButton).toHaveClass("size-8");
     expect(clearButton).toBeVisible();
     expect(
       await screen.findByText("Nothing in Rooms. Try searching everywhere."),
@@ -516,7 +543,9 @@ describe("Global search dialog", () => {
     fireEvent.click(clearButton);
     expect(input).toHaveValue("");
     expect(input).toHaveFocus();
-    expect(screen.queryByRole("button", { name: "Clear search" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: translate(m.clearSearch) }),
+    ).toBeNull();
   });
 
   it("returns to All when the dialog closes and opens again", async () => {
@@ -540,7 +569,7 @@ describe("Global search dialog", () => {
     fireEvent.change(input, { target: { value: "zqx" } });
 
     let chips = await screen.findByRole("group", {
-      name: "Filter search results by kind",
+      name: translate(m.filterByKind),
     });
     await waitFor(() =>
       expect(
@@ -559,7 +588,7 @@ describe("Global search dialog", () => {
     fireEvent.change(reopened, { target: { value: "zqx" } });
 
     chips = await screen.findByRole("group", {
-      name: "Filter search results by kind",
+      name: translate(m.filterByKind),
     });
     await waitFor(() =>
       expect(
@@ -998,9 +1027,11 @@ describe("Global search dialog", () => {
     const harness = await renderDialog();
     const input = screen.getByRole("combobox", { name: INPUT_NAME });
 
-    fireEvent.click(
-      screen.getByRole("button", { name: "Remove recent search deploy" }),
-    );
+    const removeRecent = screen.getByRole("button", {
+      name: translate(m.removeRecentSearch, { query: "deploy" }),
+    });
+    expect(removeRecent).toHaveClass("size-8");
+    fireEvent.click(removeRecent);
 
     expect(readGlobalSearchStore(TENANT).queries).toEqual(["freeze"]);
     expect(results().queryByRole("option", { name: "deploy" })).toBeNull();
@@ -1023,7 +1054,7 @@ describe("Global search dialog", () => {
       "aria-activedescendant",
       results().getAllByRole("option")[4]!.id,
     );
-    expect(screen.getByText("Remove recent")).toBeVisible();
+    expect(screen.getByText(translate(m.legendRemoveRecent))).toBeVisible();
 
     fireEvent.keyDown(input, { key: "Delete" });
 
@@ -1053,12 +1084,16 @@ describe("Global search dialog", () => {
     });
     expect(screen.queryByText("Recent")).toBeNull();
     expect(
-      screen.getByRole("button", { name: "Remove This Room scope" }),
+      screen.getByRole("button", {
+        name: translate(m.removeScope, { scope: translate(m.thisRoom) }),
+      }),
     ).toBeVisible();
     expect(harness.searchMessages).not.toHaveBeenCalled();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Remove This Room scope" }),
+      screen.getByRole("button", {
+        name: translate(m.removeScope, { scope: translate(m.thisRoom) }),
+      }),
     );
 
     expect(await screen.findByText("Recent")).toBeVisible();
@@ -1076,7 +1111,9 @@ describe("Global search dialog", () => {
     expect(recent.parentElement).toHaveAttribute("role", "presentation");
     expect(recent.closest('[role="listbox"]')).toBe(listbox);
     expect(
-      screen.getByRole("button", { name: "Remove recent search deploy" }),
+      screen.getByRole("button", {
+        name: translate(m.removeRecentSearch, { query: "deploy" }),
+      }),
     ).toHaveAttribute("aria-keyshortcuts", "Delete");
   });
 
