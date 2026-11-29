@@ -3,6 +3,7 @@ import { BubbleChatIcon } from "@hugeicons/core-free-icons";
 import { Fragment, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { commonMessages } from "@/i18n/common.messages";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 
@@ -326,7 +327,7 @@ export function MeetingOutcomes({
       </div>
       {copyStatus === "copied" ? (
         <p className="mb-2 text-xs text-app-muted" role="status">
-          Copied
+          {t(commonMessages.copied)}
         </p>
       ) : null}
       {copyStatus === "failed" ? (

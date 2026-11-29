@@ -34,6 +34,11 @@ export const wikiTimelineMessages = defineMessages("wikiTimeline", {
   copyFailedSelectReport:
     "Copy failed. Select the report text and copy it yourself.",
   sendToRoom: "Send to Room",
+  loadingRooms: "Loading Rooms…",
+  roomsUnavailable: "Rooms are unavailable.",
+  noRoomsAvailable: "No Rooms available.",
+  sentToRoom: "Sent to {room}.",
+  reportCouldNotBeSent: "The report could not be sent to the Room.",
 
   // Ruler.
   noDated: "No dated sessions or events yet.",

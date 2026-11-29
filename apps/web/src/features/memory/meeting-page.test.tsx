@@ -40,6 +40,7 @@ import type {
   TeamHubRoomListItem,
 } from "@/features/teamhub/teamhub-types";
 
+import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 
 import { meetingPath } from "./meeting-routes";
@@ -727,7 +728,9 @@ describe("MeetingPage", () => {
         ].join("\n"),
       ),
     );
-    expect(await screen.findByText("Copied")).toBeVisible();
+    expect(
+      await screen.findByText(translate(commonMessages.copied)),
+    ).toBeVisible();
   });
 
   it("says when copying the actions fails instead of claiming success", async () => {
@@ -744,7 +747,7 @@ describe("MeetingPage", () => {
     expect(
       await screen.findByText(translate(m.copyFailedSelectActions)),
     ).toBeVisible();
-    expect(screen.queryByText("Copied")).toBeNull();
+    expect(screen.queryByText(translate(commonMessages.copied))).toBeNull();
   });
 
   it("opens a meeting that ended with no decision on the last words", async () => {
@@ -816,7 +819,9 @@ describe("MeetingPage", () => {
         ).toString(),
       ),
     );
-    expect(await screen.findByText("Copied")).toBeVisible();
+    expect(
+      await screen.findByText(translate(commonMessages.copied)),
+    ).toBeVisible();
   });
 
   it("says when copying the link fails instead of claiming success", async () => {
@@ -831,7 +836,7 @@ describe("MeetingPage", () => {
     );
 
     expect(await screen.findByText(translate(m.copyFailed))).toBeVisible();
-    expect(screen.queryByText("Copied")).toBeNull();
+    expect(screen.queryByText(translate(commonMessages.copied))).toBeNull();
   });
 
   it("keeps the transcript you are reading when the summary arrives", async () => {
@@ -921,7 +926,9 @@ describe("MeetingPage", () => {
         ].join("\n"),
       ),
     );
-    expect(await screen.findByText("Copied")).toBeVisible();
+    expect(
+      await screen.findByText(translate(commonMessages.copied)),
+    ).toBeVisible();
   });
 
   it("offers Copy transcript only once the transcript text has loaded", async () => {
@@ -977,7 +984,7 @@ describe("MeetingPage", () => {
     fireEvent.click(copy);
 
     expect(await screen.findByText(translate(m.copyFailed))).toBeVisible();
-    expect(screen.queryByText("Copied")).toBeNull();
+    expect(screen.queryByText(translate(commonMessages.copied))).toBeNull();
   });
 
   it("shows the search match count and the honest no-match state", async () => {
@@ -1170,7 +1177,9 @@ describe("MeetingPage", () => {
     );
 
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(summary));
-    expect(await screen.findByText("Copied")).toBeVisible();
+    expect(
+      await screen.findByText(translate(commonMessages.copied)),
+    ).toBeVisible();
   });
 
   it("offers Copy summary only when the summary has content", async () => {
@@ -1202,7 +1211,7 @@ describe("MeetingPage", () => {
     );
 
     expect(await screen.findByText(translate(m.copyFailed))).toBeVisible();
-    expect(screen.queryByText("Copied")).toBeNull();
+    expect(screen.queryByText(translate(commonMessages.copied))).toBeNull();
   });
 
   it("offers Copy actions only when the meeting has Actions", async () => {
@@ -1268,7 +1277,9 @@ describe("MeetingPage", () => {
     ).toBeVisible();
     fireEvent.click(screen.getByRole("menuitem", { name: "product-v0" }));
 
-    expect(await screen.findByText("Sent to product-v0.")).toBeVisible();
+    expect(
+      await screen.findByText(translate(m.sentToRoom, { room: "product-v0" })),
+    ).toBeVisible();
     expect(screen.queryByRole("menu")).toBeNull();
     expect(posts).toHaveLength(1);
     expect(posts[0]!.body.raw_message).toBe(sharedMessage(entry));
@@ -1313,7 +1324,9 @@ describe("MeetingPage", () => {
     ).toBeVisible();
     fireEvent.click(screen.getByRole("menuitem", { name: "product-v0" }));
 
-    expect(await screen.findByText("Sent to product-v0.")).toBeVisible();
+    expect(
+      await screen.findByText(translate(m.sentToRoom, { room: "product-v0" })),
+    ).toBeVisible();
     expect(keys).toHaveLength(2);
     expect(keys[0]).toBe(keys[1]);
   });
@@ -1351,7 +1364,9 @@ describe("MeetingPage", () => {
     ).toBeVisible();
     fireEvent.click(screen.getByRole("menuitem", { name: "product-v0" }));
 
-    expect(await screen.findByText("Sent to product-v0.")).toBeVisible();
+    expect(
+      await screen.findByText(translate(m.sentToRoom, { room: "product-v0" })),
+    ).toBeVisible();
     expect(keys).toHaveLength(2);
     expect(keys[0]).not.toBe(keys[1]);
     expect(keys[1]).toBe(
@@ -1417,7 +1432,9 @@ describe("MeetingPage", () => {
         Response.json(sentMessage("room-product-v0", 1), { status: 201 }),
       ),
     );
-    expect(await screen.findByText("Sent to product-v0.")).toBeVisible();
+    expect(
+      await screen.findByText(translate(m.sentToRoom, { room: "product-v0" })),
+    ).toBeVisible();
   });
 
   it("keeps a playing recording in place when the summary arrives", async () => {

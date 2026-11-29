@@ -63,9 +63,9 @@ export function MeetingShareAction({
     (room) => room.kind !== "thread",
   );
   const roomItems: ActionMenuItem[] = rooms.isPending
-    ? [{ disabled: true, label: "Loading Rooms…" }]
+    ? [{ disabled: true, label: t(m.loadingRooms) }]
     : rooms.error
-      ? [{ disabled: true, label: "Rooms are unavailable." }]
+      ? [{ disabled: true, label: t(m.roomsUnavailable) }]
       : sendableRooms.length
         ? sendableRooms.map((room) => ({
             disabled: send.isPending,
@@ -79,18 +79,18 @@ export function MeetingShareAction({
             label: room.name,
             onSelect: () => send.mutate(room),
           }))
-        : [{ disabled: true, label: "No Rooms available." }];
+        : [{ disabled: true, label: t(m.noRoomsAvailable) }];
 
   return (
     <>
       {sent ? (
         <span className="text-xs leading-4 text-app-muted" role="status">
-          Sent to {sent.roomName}.
+          {t(m.sentToRoom, { room: sent.roomName })}
         </span>
       ) : null}
       {send.isError ? (
         <span className="text-xs leading-4 text-app-danger" role="alert">
-          {send.error.message || "The meeting could not be sent to the Room."}
+          {send.error.message || t(m.meetingCouldNotBeSent)}
         </span>
       ) : null}
       {/* A landed Message remounts the menu closed; a refusal leaves it open
