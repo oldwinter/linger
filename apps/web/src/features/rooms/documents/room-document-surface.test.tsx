@@ -57,6 +57,11 @@ import {
   commentThreadResponse,
 } from "./document-comment-test-data";
 import { DocumentMentionMessageComposer } from "./room-document-comment-composer";
+import { meetingsMessages } from "@/features/memory/meetings.messages";
+import { libraryMessages } from "@/features/library/library.messages";
+import { workItemsMessages } from "@/features/work-items/work-items.messages";
+import { commonMessages } from "@/i18n/common.messages";
+import { wikiMessages } from "@/features/wiki/wiki.messages";
 
 // PDF canvas rendering belongs to its adapter tests, not Document controls.
 vi.mock("@/features/rooms/files/pdf-preview-adapter-loader", () => ({
@@ -453,8 +458,12 @@ describe("Unified Document legacy convergence", () => {
     expect(within(actions).getAllByRole("button")).toEqual([
       screen.getByRole("button", { name: "Table of contents" }),
       screen.getByRole("button", { name: "Copy link" }),
-      screen.getByRole("button", { name: "Send to Room" }),
-      screen.getByRole("button", { name: "More Wiki page actions" }),
+      screen.getByRole("button", {
+        name: translate(meetingsMessages.sendToRoom),
+      }),
+      screen.getByRole("button", {
+        name: translate(wikiMessages.moreWikiPageActions),
+      }),
     ]);
     expect(
       within(actions).queryByRole("button", { name: "More Document actions" }),
@@ -494,8 +503,12 @@ describe("Unified Document legacy convergence", () => {
     expect(within(actions).getAllByRole("button")).toEqual([
       screen.getByRole("button", { name: "Table of contents" }),
       screen.getByRole("button", { name: "Copy link" }),
-      screen.getByRole("button", { name: "Send to Room" }),
-      screen.getByRole("button", { name: "More Wiki page actions" }),
+      screen.getByRole("button", {
+        name: translate(meetingsMessages.sendToRoom),
+      }),
+      screen.getByRole("button", {
+        name: translate(wikiMessages.moreWikiPageActions),
+      }),
     ]);
     expect(
       within(actions).queryByRole("button", { name: "More Document actions" }),
@@ -504,9 +517,15 @@ describe("Unified Document legacy convergence", () => {
     expect(screen.queryByRole("menuitem", { name: "Delete" })).toBeNull();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "More Wiki page actions" }),
+      screen.getByRole("button", {
+        name: translate(wikiMessages.moreWikiPageActions),
+      }),
     );
-    fireEvent.click(screen.getByRole("menuitem", { name: "Download" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", {
+        name: translate(libraryMessages.download),
+      }),
+    );
 
     await waitFor(() => expect(downloadLatest).toHaveBeenCalledOnce());
     expect(downloadLatest).toHaveBeenCalledWith(document.id);
@@ -563,9 +582,15 @@ describe("Unified Document legacy convergence", () => {
     );
 
     fireEvent.click(
-      await screen.findByRole("button", { name: "More Wiki page actions" }),
+      await screen.findByRole("button", {
+        name: translate(wikiMessages.moreWikiPageActions),
+      }),
     );
-    fireEvent.click(screen.getByRole("menuitem", { name: "Download" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", {
+        name: translate(libraryMessages.download),
+      }),
+    );
     await waitFor(() =>
       expect(downloadedArtifacts.trigger).toHaveBeenCalledOnce(),
     );
@@ -573,9 +598,15 @@ describe("Unified Document legacy convergence", () => {
     expect(await saved.text()).toBe("# Casey example\n\nSaved bytes.\n");
 
     fireEvent.click(
-      screen.getByRole("button", { name: "More Wiki page actions" }),
+      screen.getByRole("button", {
+        name: translate(wikiMessages.moreWikiPageActions),
+      }),
     );
-    fireEvent.click(screen.getByRole("menuitem", { name: "Copy as Markdown" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", {
+        name: translate(workItemsMessages.copyAsMarkdown),
+      }),
+    );
 
     await waitFor(() => expect(writeText).toHaveBeenCalledOnce());
     expect(writeText).toHaveBeenCalledWith(await saved.text());
@@ -585,7 +616,7 @@ describe("Unified Document legacy convergence", () => {
       ".room-document-header-actions",
     ) as HTMLElement;
     expect(await within(actions).findByRole("status")).toHaveTextContent(
-      "Copied",
+      translate(commonMessages.copied),
     );
   });
 
@@ -628,13 +659,19 @@ describe("Unified Document legacy convergence", () => {
     );
 
     fireEvent.click(
-      await screen.findByRole("button", { name: "Send to Room" }),
+      await screen.findByRole("button", {
+        name: translate(meetingsMessages.sendToRoom),
+      }),
     );
     fireEvent.click(
       await screen.findByRole("menuitem", { name: "product-v0" }),
     );
 
-    expect(await screen.findByText("Sent to product-v0.")).toBeVisible();
+    expect(
+      await screen.findByText(
+        translate(meetingsMessages.sentToRoom, { room: "product-v0" }),
+      ),
+    ).toBeVisible();
     expect(posts).toHaveLength(1);
     expect(posts[0]!.path).toBe("/v0/rooms/room-product-v0/messages");
     expect(posts[0]!.body.raw_message).toBe(
@@ -2445,7 +2482,11 @@ describe("Unified Document page", () => {
     );
 
     expect(await screen.findByText("Room BlockNote editor")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Send to Room" })).toBeVisible();
+    expect(
+      screen.getByRole("button", {
+        name: translate(meetingsMessages.sendToRoom),
+      }),
+    ).toBeVisible();
 
     fireEvent.click(
       screen.getByRole("button", { name: "More Document actions" }),
@@ -2477,7 +2518,9 @@ describe("Unified Document page", () => {
 
     expect(await screen.findByText("Room BlockNote editor")).toBeVisible();
     expect(
-      screen.queryByRole("button", { name: "Send to Room" }),
+      screen.queryByRole("button", {
+        name: translate(meetingsMessages.sendToRoom),
+      }),
     ).not.toBeInTheDocument();
   });
 

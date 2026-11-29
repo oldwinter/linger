@@ -232,4 +232,5 @@ export const workItemsMessages = defineMessages("workItems", {
   assigning: "Assigning…",
   submitComment: "Submit",
   commentCouldNotBeAdded: "The comment could not be added.",
+  workItemCouldNotBeSent: "The Work Item could not be sent to the Room.",
 });

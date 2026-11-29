@@ -21,6 +21,8 @@ import {
 } from "@/test/teamhub-test-runtime";
 
 import { RoomDocumentShareAction } from "./room-document-share-action";
+import { meetingsMessages } from "@/features/memory/meetings.messages";
+import { translate } from "@/i18n/language";
 
 const MESSAGES_PATH = "/v0/rooms/{roomId}/messages";
 const EXPECTED_BODY = [
@@ -34,12 +36,20 @@ describe("Send a Document to a Room", () => {
     const posts = capturePosts(runtime);
     renderAction(runtime);
 
-    fireEvent.click(screen.getByRole("button", { name: "Send to Room" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(meetingsMessages.sendToRoom),
+      }),
+    );
     fireEvent.click(
       await screen.findByRole("menuitem", { name: "product-v0" }),
     );
 
-    expect(await screen.findByText("Sent to product-v0.")).toBeVisible();
+    expect(
+      await screen.findByText(
+        translate(meetingsMessages.sentToRoom, { room: "product-v0" }),
+      ),
+    ).toBeVisible();
     expect(screen.queryByRole("menu")).toBeNull();
     expect(posts).toHaveLength(1);
     expect(posts[0]!.path).toBe("/v0/rooms/room-product-v0/messages");
@@ -54,7 +64,11 @@ describe("Send a Document to a Room", () => {
     const keys = refuseFirstPost(runtime);
     renderAction(runtime);
 
-    fireEvent.click(screen.getByRole("button", { name: "Send to Room" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(meetingsMessages.sendToRoom),
+      }),
+    );
     fireEvent.click(
       await screen.findByRole("menuitem", { name: "product-v0" }),
     );
@@ -65,7 +79,11 @@ describe("Send a Document to a Room", () => {
     expect(screen.getByRole("menu")).toBeVisible();
     fireEvent.click(screen.getByRole("menuitem", { name: "product-v0" }));
 
-    expect(await screen.findByText("Sent to product-v0.")).toBeVisible();
+    expect(
+      await screen.findByText(
+        translate(meetingsMessages.sentToRoom, { room: "product-v0" }),
+      ),
+    ).toBeVisible();
     expect(keys).toHaveLength(2);
     expect(keys[0]).toBe(keys[1]);
     expect(keys[0]).toBe(
@@ -78,14 +96,22 @@ describe("Send a Document to a Room", () => {
     const keys = refuseFirstPost(runtime);
     renderAction(runtime);
 
-    fireEvent.click(screen.getByRole("button", { name: "Send to Room" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(meetingsMessages.sendToRoom),
+      }),
+    );
     fireEvent.click(await screen.findByRole("menuitem", { name: "all" }));
     expect(
       await screen.findByText("You are not allowed to post in this Room."),
     ).toBeVisible();
     fireEvent.click(screen.getByRole("menuitem", { name: "product-v0" }));
 
-    expect(await screen.findByText("Sent to product-v0.")).toBeVisible();
+    expect(
+      await screen.findByText(
+        translate(meetingsMessages.sentToRoom, { room: "product-v0" }),
+      ),
+    ).toBeVisible();
     expect(keys).toHaveLength(2);
     expect(keys[0]).not.toBe(keys[1]);
     expect(keys[1]).toBe(
@@ -106,7 +132,11 @@ describe("Send a Document to a Room", () => {
     );
     renderAction(runtime);
 
-    fireEvent.click(screen.getByRole("button", { name: "Send to Room" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(meetingsMessages.sendToRoom),
+      }),
+    );
     fireEvent.click(
       await screen.findByRole("menuitem", { name: "product-v0" }),
     );
@@ -119,7 +149,11 @@ describe("Send a Document to a Room", () => {
     act(() =>
       answer!(Response.json(sentMessage("room-product-v0"), { status: 201 })),
     );
-    expect(await screen.findByText("Sent to product-v0.")).toBeVisible();
+    expect(
+      await screen.findByText(
+        translate(meetingsMessages.sentToRoom, { room: "product-v0" }),
+      ),
+    ).toBeVisible();
   });
 });
 

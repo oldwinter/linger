@@ -8,6 +8,7 @@ import { useState } from "react";
 
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
+import { meetingsMessages } from "@/features/memory/meetings.messages";
 import { roomMessageSender } from "@/features/rooms/chat/room-message-sender";
 import { tenantRoomsQueryOptions } from "@/features/rooms/room-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -15,9 +16,11 @@ import type {
   TeamHubRoomListItem,
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
+import { useT } from "@/i18n/use-translation";
 
 import { dashboardWorkItemUrl } from "./work-item-routes";
 import { workItemShare, workItemShareIdempotencyKey } from "./work-item-share";
+import { workItemsMessages as workM } from "./work-items.messages";
 
 /**
  * Sends the Work Item to one Room as one Message built from the Copy as
@@ -31,6 +34,7 @@ export function WorkItemShareAction({
   item: TeamHubWorkItem;
   tenantId: string;
 }) {
+  const t = useT();
   const { client } = useTeamHubRuntime();
   const rooms = useQuery(tenantRoomsQueryOptions(client, tenantId));
   const share = workItemShare({
@@ -56,9 +60,9 @@ export function WorkItemShareAction({
     (room) => room.kind !== "thread",
   );
   const roomItems: ActionMenuItem[] = rooms.isPending
-    ? [{ disabled: true, label: "Loading Rooms…" }]
+    ? [{ disabled: true, label: t(meetingsMessages.loadingRooms) }]
     : rooms.error
-      ? [{ disabled: true, label: "Rooms are unavailable." }]
+      ? [{ disabled: true, label: t(meetingsMessages.roomsUnavailable) }]
       : sendableRooms.length
         ? sendableRooms.map((room) => ({
             disabled: send.isPending,
@@ -72,18 +76,18 @@ export function WorkItemShareAction({
             label: room.name,
             onSelect: () => send.mutate(room),
           }))
-        : [{ disabled: true, label: "No Rooms available." }];
+        : [{ disabled: true, label: t(meetingsMessages.noRoomsAvailable) }];
 
   return (
     <>
       {sent ? (
         <span className="text-xs leading-4 text-app-muted" role="status">
-          Sent to {sent.roomName}.
+          {t(meetingsMessages.sentToRoom, { room: sent.roomName })}
         </span>
       ) : null}
       {send.isError ? (
         <span className="text-xs leading-4 text-app-danger" role="alert">
-          {send.error.message || "The Work Item could not be sent to the Room."}
+          {send.error.message || t(workM.workItemCouldNotBeSent)}
         </span>
       ) : null}
       {/* A landed Message remounts the menu closed; a refusal leaves it open
@@ -91,9 +95,10 @@ export function WorkItemShareAction({
           header's existing icon-button size. */}
       <ActionMenu
         buttonClassName="app-dialog-close"
+        data-voice-risk="never"
         items={roomItems}
         key={sent ? `sent:${sent.roomId}` : "unsent"}
-        label="Send to Room"
+        label={t(meetingsMessages.sendToRoom)}
         placement="bottom-end"
         trigger={<Icon icon={MessageAdd01Icon} size={16} />}
       />

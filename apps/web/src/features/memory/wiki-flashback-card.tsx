@@ -1,4 +1,6 @@
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
+import { wikiMessages as m } from "@/features/wiki/wiki.messages";
+import { useT } from "@/i18n/use-translation";
 import { dayKey } from "@/lib/date-format";
 
 import { formatReportDay, plain } from "../wiki/wiki-daily-card";
@@ -26,19 +28,26 @@ export function WikiFlashbackCard({
   reports: readonly TeamHubMemoryEntry[] | undefined;
   onOpen: (day: string) => void;
 }) {
+  const t = useT();
   const flashback = flashbackReport(reports, dayKey(new Date()));
   if (!flashback) return null;
   const { day, entry, label } = flashback;
+  const visibleLabel =
+    label === "One month ago" ? t(m.oneMonthAgo) : t(m.oneYearAgo);
+  const ariaLabel =
+    label === "One month ago"
+      ? t(m.openDailyFromOneMonthAgo, { day: formatReportDay(day) })
+      : t(m.openDailyFromOneYearAgo, { day: formatReportDay(day) });
   return (
     <div className="flex shrink-0 px-4 pt-3">
       <button
-        aria-label={`Open the Daily report from ${label.toLowerCase()} (${formatReportDay(day)})`}
-        className="flex max-w-full flex-col items-start gap-1 rounded-lg border border-app-border bg-app-surface px-3 py-2 text-left hover:bg-app-sidebar"
+        aria-label={ariaLabel}
+        className="flex max-w-full flex-col items-start gap-1 rounded-lg border border-app-border bg-app-surface px-3 py-2 text-left hover:bg-app-sidebar focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
         onClick={() => onOpen(day)}
         type="button"
       >
         <span className="text-xs text-app-muted">
-          {label} · <time dateTime={day}>{formatReportDay(day)}</time>
+          {visibleLabel} · <time dateTime={day}>{formatReportDay(day)}</time>
         </span>
         {previewLines(entry).map((line) => (
           <span
