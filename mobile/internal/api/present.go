@@ -2,19 +2,22 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 )
 
 // PresentError translates transport, timeout, and structured APIError values
-// into calm, localized user-facing copy without raw HTTP status/code prefixes.
-// A server-authored diagnostic follows the localized copy behind a localized
-// "Details" label, so troubleshooting text survives without being the message.
+// into calm, localized user-facing copy. A server-authored diagnostic follows
+// the localized copy behind a localized "Details" label, so troubleshooting
+// text survives without being the message; an unmapped 4xx names its code in
+// the localized sentence for support.
 func PresentError(err error) string {
 	msg := presentErrorMessage(err)
 	if detail := PresentErrorDetail(err); detail != "" {
@@ -73,10 +76,13 @@ func PresentErrorDetail(err error) string {
 	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
-		if apiErr.IsUnauthenticated() {
+		if apiErr.IsUnauthenticated() || apiErr.IsConflict() {
 			return ""
 		}
 		return strings.TrimSpace(apiErr.Message)
+	}
+	if isImplementationDetail(err) {
+		return ""
 	}
 	if errors.Is(err, ErrTLSFingerprintMismatch) ||
 		errors.Is(err, ErrPlainHTTPDisallowed) ||
@@ -98,6 +104,16 @@ func PresentErrorDetail(err error) string {
 		return ""
 	}
 	return strings.TrimSpace(err.Error())
+}
+
+// isImplementationDetail reports errors whose text describes local decoding or
+// filesystem plumbing rather than an actionable server response. They stay in
+// logs; a toast gets only the localized generic copy.
+func isImplementationDetail(err error) bool {
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	var pathErr *os.PathError
+	return errors.As(err, &syntaxErr) || errors.As(err, &typeErr) || errors.As(err, &pathErr)
 }
 
 func presentAPIErrorMessage(e *APIError) string {

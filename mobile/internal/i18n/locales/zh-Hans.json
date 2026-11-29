@@ -97,7 +97,7 @@
   "err.network_unreachable": "无法连接到主机，请检查 Wi-Fi 或 Tailscale 后重试。",
   "err.tls_mismatch": "主机安全指纹已变化，请重新配对以核验身份。",
   "err.plain_http_disallowed": "使用明文 HTTP 需在“高级选项”中明确开启允许。",
-  "err.detail_suffix": "　—　详情：{detail}",
+  "err.detail_suffix": " — 详情：{detail}",
   "err.request_failed": "服务器拒绝了该请求（{code}）。",
   "err.unexpected": "出了点问题，请重试。",
 
@@ -1438,7 +1438,6 @@
   "voice.err.capture_error": "麦克风采集中断。",
   "voice.err.runtime_disconnected": "语音运行时已断开。",
   "voice.err.connection_lost": "语音连接已断开。",
-  "voice.err.generic": "语音会话出错（{code}）。",
   "voice.transcript.title": "实时字幕",
   "voice.transcript.empty": "语音转写内容与智能体实时字幕将显示在此处。",
   "voice.transcript.you": "我",

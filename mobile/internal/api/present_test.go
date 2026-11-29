@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 
@@ -151,12 +152,38 @@ func TestPresentErrorKeepsServerDetailLocalized(t *testing.T) {
 		t.Fatalf("zh-Hans presentation lost the server detail: %q", gotZH)
 	}
 
-	// Known structured statuses keep localized copy and still carry the server text.
+	// A conflict already tells the user to reload; repeating the server's
+	// revision text adds noise instead of action.
 	i18n.SetPreference(config.LanguageEN)
 	conflict := &api.APIError{StatusCode: http.StatusConflict, Code: "REVISION_CONFLICT", Message: "revision 7 is stale"}
 	gotConflict := api.PresentError(conflict)
-	if !strings.HasPrefix(gotConflict, i18n.Tp(i18n.LocaleEN, "err.conflict", nil)) || !strings.Contains(gotConflict, "revision 7 is stale") {
+	if gotConflict != i18n.Tp(i18n.LocaleEN, "err.conflict", nil) {
 		t.Fatalf("conflict presentation = %q", gotConflict)
+	}
+	if detail := api.PresentErrorDetail(conflict); detail != "" {
+		t.Fatalf("conflict detail = %q, want empty", detail)
+	}
+
+	// Server 5xx bodies keep their diagnostic text.
+	i18n.SetPreference(config.LanguageEN)
+	server5xx := &api.APIError{StatusCode: http.StatusInternalServerError, Code: "INTERNAL", Message: "workspace index rebuild failed"}
+	got5xx := api.PresentError(server5xx)
+	if !strings.HasPrefix(got5xx, i18n.Tp(i18n.LocaleEN, "err.server_error", nil)) || !strings.Contains(got5xx, "workspace index rebuild failed") {
+		t.Fatalf("5xx presentation = %q", got5xx)
+	}
+
+	// Local decoding and filesystem plumbing never reaches the user.
+	for _, implementationErr := range []error{
+		&json.SyntaxError{Offset: 12},
+		&json.UnmarshalTypeError{Value: "object", Type: nil},
+		&os.PathError{Op: "open", Path: "/tmp/cache.db", Err: errors.New("permission denied")},
+	} {
+		if got := api.PresentError(implementationErr); got != i18n.Tp(i18n.LocaleEN, "err.unexpected", nil) {
+			t.Fatalf("implementation detail presentation = %q", got)
+		}
+		if got := api.PresentErrorDetail(implementationErr); got != "" {
+			t.Fatalf("implementation detail = %q, want empty", got)
+		}
 	}
 
 	// Session expiry has actionable localized copy and no noisy detail.

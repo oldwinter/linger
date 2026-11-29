@@ -723,8 +723,10 @@ func WeekdayLabel(day string) string {
 	}
 }
 
-// VoiceErrorLabel localizes a voice session error code. Unknown codes render a
-// localized generic message that keeps the code for diagnostics.
+// VoiceErrorLabel localizes a voice session error code. API codes reuse the
+// shared err.* copy so an expired session or revoked permission stays
+// actionable; unmapped codes render the generic failure message and leave the
+// raw code to the caller's diagnostic detail.
 func VoiceErrorLabel(code string) string {
 	trimmed := strings.TrimSpace(code)
 	switch strings.ToUpper(trimmed) {
@@ -752,7 +754,21 @@ func VoiceErrorLabel(code string) string {
 		return T("voice.err.runtime_disconnected")
 	case "CONNECTION_LOST":
 		return T("voice.err.connection_lost")
+	case "UNAUTHENTICATED", "SESSION_EXPIRED":
+		return T("err.session_expired")
+	case "FORBIDDEN":
+		return T("err.forbidden")
+	case "NOT_FOUND":
+		return T("err.not_found")
+	case "RATE_LIMITED":
+		return T("err.rate_limited")
+	case "SERVICE_UNAVAILABLE":
+		return T("err.service_unavailable")
+	case "INVALID_LIVEKIT_ENDPOINT":
+		return T("voice.err.livekit_connect_failed")
+	case "VOICE_ERROR":
+		return T("err.unexpected")
 	default:
-		return Tf("voice.err.generic", map[string]any{"code": trimmed})
+		return T("err.unexpected")
 	}
 }

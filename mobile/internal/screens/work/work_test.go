@@ -12,6 +12,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/cache"
+	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/screens/work"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
 	"github.com/oldwinter/linger/mobile/internal/theme"
@@ -359,9 +360,10 @@ func TestWorkRoutineSlowSaveBusyStateAndErrorPreservation(t *testing.T) {
 	// Release gate -> server returns error -> form stays open with error banner & preserved text!
 	closeGate()
 	srv.RoutineSaveGate = nil
+	conflictCopy := i18n.T("err.conflict")
 	waitUntil(t, 10*time.Second, func() bool {
 		tt.Frame()
-		return tt.HasText("revision mismatch")
+		return tt.HasText(conflictCopy)
 	})
 	if info, ok := tt.AccessByRole(ui.RoleTextField, "Title"); !ok || info.Value != "Morning Standup Digest v2" {
 		t.Fatalf("routine draft lost after save error: ok=%v val=%q", ok, info.Value)
@@ -373,7 +375,7 @@ func TestWorkRoutineSlowSaveBusyStateAndErrorPreservation(t *testing.T) {
 		settle(tt)
 		return !tt.HasText("Save Routine") && tt.HasText("Morning Standup Digest v2")
 	})
-	if tt.HasText("revision mismatch") {
+	if tt.HasText(conflictCopy) {
 		t.Fatal("stale routine error remained after recovery")
 	}
 

@@ -174,7 +174,7 @@ func (ctl *Controller) viewMessageRow(c *ui.Context, snap state.Snapshot, roomID
 				}
 				ui.Text(c, i18n.FormatRoomTime(m.CreatedAt)).FontSize(11).TextColor(ex.TextSubtle).NoWrap()
 			})
-			moreBtn := ui.Row(c).MinHeight(theme.TouchTarget).MinWidth(36).Padding(4, 8).Radius(8).
+			moreBtn := ui.Row(c).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).Padding(4, 8).Radius(8).
 				AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 				Role(ui.RoleButton).Label(i18n.T("chat.msg_actions_a11y"))
 			if moreBtn.Pressed() {
@@ -583,7 +583,7 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 						ui.Row(c.Key(up.ID)).MinHeight(theme.TouchTarget).Padding(4, 9).Radius(999).Background(ex.MutedBg).
 							Border(0.75, ex.SubtleBorder).Gap(6).AlignItems(ui.Center).Children(func() {
 							ui.Text(c, up.Filename).FontSize(11.5).FontWeight(500).TextColor(t.Text).MaxLines(1)
-							rmBtn := ui.Row(c).Size(22, 22).AlignItems(ui.Center).Justify(ui.Center).Role(ui.RoleButton).Label(i18n.Tf("chat.remove_att_a11y", map[string]any{"name": up.Filename}))
+							rmBtn := ui.Row(c).Size(theme.TouchTarget, theme.TouchTarget).AlignItems(ui.Center).Justify(ui.Center).Role(ui.RoleButton).Label(i18n.Tf("chat.remove_att_a11y", map[string]any{"name": up.Filename}))
 							rmBtn.Children(func() { ui.Text(c, "×").FontSize(14).TextColor(t.Danger) })
 							if rmBtn.Clicked() {
 								ctl.removeUploadAsync(roomID, up.ID)

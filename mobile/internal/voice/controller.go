@@ -357,7 +357,8 @@ func (c *Controller) Connect(ctx context.Context, roomID, roomName, purpose stri
 	// 1. Fetch & enforce TeamHub Voice Media Policy strictly (never bypass policy).
 	pol, err := cl.GetVoiceMediaPolicyC2(ctx, tid)
 	if err != nil {
-		c.failSetup(myGen, PhaseError, apiErrorCode(err), api.PresentErrorDetail(err))
+		code := apiErrorCode(err)
+		c.failSetup(myGen, PhaseError, code, voiceFailureDetail(err, code))
 		return err
 	}
 	if !c.isGenCurrent(myGen) {
@@ -449,10 +450,10 @@ func (c *Controller) Connect(ctx context.Context, roomID, roomName, purpose stri
 				}
 			}
 			c.mu.Unlock()
-			c.failSetup(myGen, PhasePolicyBlocked, code, api.PresentErrorDetail(err))
+			c.failSetup(myGen, PhasePolicyBlocked, code, voiceFailureDetail(err, code))
 			return err
 		}
-		c.failSetup(myGen, PhaseError, code, api.PresentErrorDetail(err))
+		c.failSetup(myGen, PhaseError, code, voiceFailureDetail(err, code))
 		return err
 	}
 
@@ -470,7 +471,8 @@ func (c *Controller) Connect(ctx context.Context, roomID, roomName, purpose stri
 	cred, err := cl.CreateVoiceSessionCredential(ctx, sess.ID)
 	if err != nil {
 		cleanupSession()
-		c.failSetup(myGen, PhaseError, apiErrorCode(err), api.PresentErrorDetail(err))
+		code := apiErrorCode(err)
+		c.failSetup(myGen, PhaseError, code, voiceFailureDetail(err, code))
 		return err
 	}
 	if !c.isGenCurrent(myGen) {
@@ -1310,6 +1312,16 @@ func (c *Controller) appendEntryLocked(entry TranscriptEntry) {
 	if len(c.snap.Entries) > maxTranscriptEntries {
 		c.snap.Entries = c.snap.Entries[len(c.snap.Entries)-maxTranscriptEntries:]
 	}
+}
+
+// voiceFailureDetail keeps the raw code as diagnostics when the server sent no
+// message, so the banner's "Details" suffix never shows a bare code as its
+// message.
+func voiceFailureDetail(err error, code string) string {
+	if detail := api.PresentErrorDetail(err); detail != "" {
+		return detail
+	}
+	return strings.TrimSpace(code)
 }
 
 func apiErrorCode(err error) string {

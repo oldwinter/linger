@@ -8,13 +8,15 @@ import (
 	"testing"
 )
 
-// TestLaunchBackgroundDefersToSystemAppearance guards the cold-start surface.
-// The pinned MyGo writes one universal launch color (an iOS colorset without
-// appearance variants, an Android values/ color without values-night), so a
-// configured color cannot follow the system. Leaving it unset lets iOS use the
-// system launch background and Android's Theme.MyGo (Theme.DeviceDefault.DayNight)
-// supply the matching light or dark color.
-func TestLaunchBackgroundDefersToSystemAppearance(t *testing.T) {
+// TestLaunchConfigLeavesBackgroundToPlatform only guards the configuration: a
+// fixed light launch color must not come back. The pinned MyGo writes one
+// universal launch color (an iOS colorset without appearance variants, an
+// Android values/ color without values-night), so a configured color cannot
+// follow the system. Leaving it unset lets iOS use the system launch background
+// and Android's Theme.MyGo (Theme.DeviceDefault.DayNight) choose the platform
+// color. This test does not observe a cold start; that remains unverified
+// without a simulator or device.
+func TestLaunchConfigLeavesBackgroundToPlatform(t *testing.T) {
 	_, file, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("cannot resolve caller path")

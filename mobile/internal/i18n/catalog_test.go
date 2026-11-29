@@ -338,8 +338,22 @@ func TestLabelHelpersAndWindowTitle(t *testing.T) {
 	if got := VoiceErrorLabel("connection_lost"); got != Tp(LocaleZhHans, "voice.err.connection_lost", nil) {
 		t.Errorf("VoiceErrorLabel(connection_lost) = %q", got)
 	}
-	if got := VoiceErrorLabel("UNMAPPED_FAILURE_42"); !strings.Contains(got, "UNMAPPED_FAILURE_42") {
-		t.Errorf("VoiceErrorLabel(unknown) = %q, want localized generic carrying the code", got)
+	for code, key := range map[string]string{
+		"UNAUTHENTICATED":          "err.session_expired",
+		"SESSION_EXPIRED":          "err.session_expired",
+		"FORBIDDEN":                "err.forbidden",
+		"NOT_FOUND":                "err.not_found",
+		"RATE_LIMITED":             "err.rate_limited",
+		"SERVICE_UNAVAILABLE":      "err.service_unavailable",
+		"INVALID_LIVEKIT_ENDPOINT": "voice.err.livekit_connect_failed",
+		"VOICE_ERROR":              "err.unexpected",
+	} {
+		if got, want := VoiceErrorLabel(code), Tp(LocaleZhHans, key, nil); got != want {
+			t.Errorf("VoiceErrorLabel(%s) = %q, want %q", code, got, want)
+		}
+	}
+	if got := VoiceErrorLabel("UNMAPPED_FAILURE_42"); got != Tp(LocaleZhHans, "err.unexpected", nil) {
+		t.Errorf("VoiceErrorLabel(unknown) = %q, want localized generic", got)
 	}
 	if got := VoiceErrorLabel(""); got != "" {
 		t.Errorf("VoiceErrorLabel(empty) = %q, want empty", got)

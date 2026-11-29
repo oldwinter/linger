@@ -389,3 +389,42 @@ func TestVoiceScreenLocalizesStructuredErrorCodes(t *testing.T) {
 		t.Fatalf("expected raw diagnostic retained as localized detail, texts=%v", tt.Texts())
 	}
 }
+
+func TestVoiceScreenShowsActionableCopyForAPIErrorCodes(t *testing.T) {
+	srv, _, scr, _, _, _ := setupVoiceScreenHarness(t)
+	i18n.SetPreference(config.LanguageZhHans)
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+
+	srv.ConfigureVoiceMedia(func(pol *api.VoiceMediaPolicy, st *testutil.VoiceServerState) {
+		pol.LiveEnabled = boolPtr(true)
+		st.FailCreateCode = "SESSION_EXPIRED"
+		st.FailCreateStatus = 401
+		st.FailCreateMessage = "session expired"
+	})
+
+	scr.Open("room_general", "Product Launch")
+	waitUI(t, func() bool { return scr.Controller().Snapshot().Policy != nil })
+	if err := scr.Controller().Connect(context.Background(), "room_general", "Product Launch", api.VoicePurposeChatLive); err == nil {
+		t.Fatal("expected session creation failure")
+	}
+	snap := scr.Controller().Snapshot()
+	if snap.Phase != voicecore.PhaseError || snap.ErrorCode != "SESSION_EXPIRED" {
+		t.Fatalf("snapshot = %+v, want PhaseError SESSION_EXPIRED", snap)
+	}
+	if snap.ErrorMessage != "SESSION_EXPIRED" {
+		t.Fatalf("ErrorMessage = %q, want raw code as detail", snap.ErrorMessage)
+	}
+
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ui.Column(c).Fill().Background(c.Theme().Background).Children(func() {
+			scr.ViewBody(c)
+		})
+	}, testutil.StandardMobileViewports[1])
+	tt.Frame()
+	want := i18n.Tp("zh-Hans", "err.session_expired", nil) +
+		i18n.Tp("zh-Hans", "err.detail_suffix", map[string]any{"detail": "SESSION_EXPIRED"})
+	if !tt.HasText(want) {
+		t.Fatalf("expected actionable 401 copy with detail %q, texts=%v", want, tt.Texts())
+	}
+}

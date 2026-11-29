@@ -1438,7 +1438,6 @@
   "voice.err.capture_error": "Microphone capture stopped unexpectedly.",
   "voice.err.runtime_disconnected": "Voice runtime disconnected.",
   "voice.err.connection_lost": "Voice connection was lost.",
-  "voice.err.generic": "Voice session error ({code}).",
   "voice.transcript.title": "Live Transcript",
   "voice.transcript.empty": "Speech transcripts and live agent subtitles will appear here.",
   "voice.transcript.you": "You",
