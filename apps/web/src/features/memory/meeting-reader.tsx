@@ -554,7 +554,9 @@ export function MeetingReader({
           <p className="mt-1 text-xs text-app-muted">{t(m.readOnly)}</p>
           {toldSentence ? (
             <p className="mt-3 text-sm text-app-ink">
-              <span className="text-app-muted">The part you would tell. </span>
+              <span className="text-app-muted">
+                {t(m.partYouWouldTellSentence)}{" "}
+              </span>
               {toldSentence}
             </p>
           ) : null}
@@ -567,11 +569,11 @@ export function MeetingReader({
           ) : null}
           {linkCopyState === "failed" ? (
             <span className="text-xs leading-4 text-app-danger" role="alert">
-              Copy failed
+              {t(m.copyFailed)}
             </span>
           ) : null}
           <Button onClick={copyLink} size="compact" tone="ghost">
-            Copy link
+            {t(m.copyLink)}
           </Button>
           {meeting.summary_ready ? (
             <MeetingShareAction
@@ -651,7 +653,7 @@ export function MeetingReader({
                       className="text-xs leading-4 text-app-danger"
                       role="alert"
                     >
-                      Copy failed
+                      {t(m.copyFailed)}
                     </span>
                   ) : null}
                   {summaryMarkdown.trim() ? (
@@ -660,7 +662,7 @@ export function MeetingReader({
                       size="compact"
                       tone="secondary"
                     >
-                      Copy summary
+                      {t(m.copySummary)}
                     </Button>
                   ) : null}
                 </div>
@@ -1085,7 +1087,7 @@ function MeetingVersionReader({
           ) : null}
           {copyState === "failed" ? (
             <span className="text-xs leading-4 text-app-danger" role="alert">
-              Copy failed
+              {t(m.copyFailed)}
             </span>
           ) : null}
           <Button
@@ -1094,7 +1096,7 @@ function MeetingVersionReader({
             size="compact"
             tone="secondary"
           >
-            {partSpeaker ? "Copy this part" : "Copy transcript"}
+            {partSpeaker ? t(m.copyThisPart) : t(m.copyTranscript)}
           </Button>
         </>
       ) : null}

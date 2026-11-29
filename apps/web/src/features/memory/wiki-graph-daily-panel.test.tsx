@@ -78,10 +78,12 @@ describe("WikiGraphDailyPanel report sharing", () => {
     expect(dialog.contains(document.activeElement)).toBe(true);
     expect(dialog.parentElement).toBe(document.body);
     fireEvent.click(
-      await within(dialog).findByRole("button", { name: "Send to Room" }),
+      await within(dialog).findByRole("button", {
+        name: translate(m.sendToRoom),
+      }),
     );
     const menu = await within(dialog).findByRole("menu", {
-      name: "Send to Room",
+      name: translate(m.sendToRoom),
     });
     fireEvent.keyDown(within(menu).getByRole("menuitem", { name: "all" }), {
       key: "Escape",
@@ -89,7 +91,7 @@ describe("WikiGraphDailyPanel report sharing", () => {
     expect(screen.queryByRole("menu")).toBeNull();
     expect(onClose).not.toHaveBeenCalled();
     expect(
-      within(dialog).getByRole("button", { name: "Send to Room" }),
+      within(dialog).getByRole("button", { name: translate(m.sendToRoom) }),
     ).toHaveFocus();
     fireEvent(dialog, new Event("cancel", { cancelable: true }));
     expect(onClose).toHaveBeenCalledOnce();
@@ -118,9 +120,7 @@ describe("WikiGraphDailyPanel report sharing", () => {
     );
 
     expect(
-      await screen.findByText(
-        "Copy failed. Select the report text and copy it yourself.",
-      ),
+      await screen.findByText(translate(m.copyFailedSelectReport)),
     ).toBeVisible();
     expect(screen.queryByText("Copied")).toBeNull();
   });
@@ -148,7 +148,7 @@ describe("WikiGraphDailyPanel report sharing", () => {
     renderPanel(runtime);
 
     fireEvent.click(
-      await screen.findByRole("button", { name: "Send to Room" }),
+      await screen.findByRole("button", { name: translate(m.sendToRoom) }),
     );
     expect(await screen.findByRole("menuitem", { name: "all" })).toBeVisible();
     expect(roomList).toHaveBeenCalledTimes(1);
@@ -179,7 +179,7 @@ describe("WikiGraphDailyPanel report sharing", () => {
     renderPanel(runtime);
 
     fireEvent.click(
-      await screen.findByRole("button", { name: "Send to Room" }),
+      await screen.findByRole("button", { name: translate(m.sendToRoom) }),
     );
     fireEvent.click(await screen.findByRole("menuitem", { name: "all" }));
 

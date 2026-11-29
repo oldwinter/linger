@@ -30,6 +30,10 @@ export const wikiTimelineMessages = defineMessages("wikiTimeline", {
   clearReportSearch: "Clear report search",
   noReportsMatch: "No reports match.",
   copyReport: "Copy report",
+  alsoOnThisDay: "Also on this day",
+  copyFailedSelectReport:
+    "Copy failed. Select the report text and copy it yourself.",
+  sendToRoom: "Send to Room",
 
   // Ruler.
   noDated: "No dated sessions or events yet.",

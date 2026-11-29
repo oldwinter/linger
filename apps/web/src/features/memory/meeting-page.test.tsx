@@ -742,9 +742,7 @@ describe("MeetingPage", () => {
     );
 
     expect(
-      await screen.findByText(
-        "Copy failed. Select the actions and copy them yourself.",
-      ),
+      await screen.findByText(translate(m.copyFailedSelectActions)),
     ).toBeVisible();
     expect(screen.queryByText("Copied")).toBeNull();
   });
@@ -806,7 +804,9 @@ describe("MeetingPage", () => {
     const writeText = stubClipboard(() => Promise.resolve());
     renderPage(runtime, `?entry=${entry.id}`);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Copy link" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: translate(m.copyLink) }),
+    );
 
     await waitFor(() =>
       expect(writeText).toHaveBeenCalledWith(
@@ -826,9 +826,11 @@ describe("MeetingPage", () => {
     stubClipboard(() => Promise.reject(new Error("Not allowed")));
     renderPage(runtime, `?entry=${entry.id}`);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Copy link" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: translate(m.copyLink) }),
+    );
 
-    expect(await screen.findByText("Copy failed")).toBeVisible();
+    expect(await screen.findByText(translate(m.copyFailed))).toBeVisible();
     expect(screen.queryByText("Copied")).toBeNull();
   });
 
@@ -898,7 +900,9 @@ describe("MeetingPage", () => {
     const writeText = stubClipboard(() => Promise.resolve());
     renderPage(runtime, `?entry=${entry.id}&file=transcript`);
 
-    const copy = await screen.findByRole("button", { name: "Copy transcript" });
+    const copy = await screen.findByRole("button", {
+      name: translate(m.copyTranscript),
+    });
     await waitFor(() => expect(copy).toBeEnabled());
     fireEvent.click(copy);
 
@@ -949,7 +953,9 @@ describe("MeetingPage", () => {
     );
     renderPage(runtime, `?entry=${entry.id}&file=transcript`);
 
-    const copy = await screen.findByRole("button", { name: "Copy transcript" });
+    const copy = await screen.findByRole("button", {
+      name: translate(m.copyTranscript),
+    });
     expect(copy).toBeDisabled();
 
     releaseContent();
@@ -964,11 +970,13 @@ describe("MeetingPage", () => {
     stubClipboard(() => Promise.reject(new Error("Not allowed")));
     renderPage(runtime, `?entry=${entry.id}&file=transcript`);
 
-    const copy = await screen.findByRole("button", { name: "Copy transcript" });
+    const copy = await screen.findByRole("button", {
+      name: translate(m.copyTranscript),
+    });
     await waitFor(() => expect(copy).toBeEnabled());
     fireEvent.click(copy);
 
-    expect(await screen.findByText("Copy failed")).toBeVisible();
+    expect(await screen.findByText(translate(m.copyFailed))).toBeVisible();
     expect(screen.queryByText("Copied")).toBeNull();
   });
 
@@ -1131,7 +1139,7 @@ describe("MeetingPage", () => {
     ).toBe(transcriptText);
 
     fireEvent.click(
-      within(reader).getByRole("button", { name: "Copy transcript" }),
+      within(reader).getByRole("button", { name: translate(m.copyTranscript) }),
     );
     await waitFor(() =>
       expect(writeText).toHaveBeenCalledWith(
@@ -1158,7 +1166,7 @@ describe("MeetingPage", () => {
     renderPage(runtime, `?entry=${entry.id}&file=summary`);
 
     fireEvent.click(
-      await screen.findByRole("button", { name: "Copy summary" }),
+      await screen.findByRole("button", { name: translate(m.copySummary) }),
     );
 
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(summary));
@@ -1177,7 +1185,9 @@ describe("MeetingPage", () => {
     expect(
       screen.getByRole("menuitem", { name: "Download summary" }),
     ).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Copy summary" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: translate(m.copySummary) }),
+    ).toBeNull();
   });
 
   it("says when copying the summary fails instead of claiming success", async () => {
@@ -1188,10 +1198,10 @@ describe("MeetingPage", () => {
     renderPage(runtime, `?entry=${entry.id}&file=summary`);
 
     fireEvent.click(
-      await screen.findByRole("button", { name: "Copy summary" }),
+      await screen.findByRole("button", { name: translate(m.copySummary) }),
     );
 
-    expect(await screen.findByText("Copy failed")).toBeVisible();
+    expect(await screen.findByText(translate(m.copyFailed))).toBeVisible();
     expect(screen.queryByText("Copied")).toBeNull();
   });
 
@@ -1251,7 +1261,7 @@ describe("MeetingPage", () => {
     renderPage(runtime, `?entry=${entry.id}`);
 
     fireEvent.click(
-      await screen.findByRole("button", { name: "Send to Room" }),
+      await screen.findByRole("button", { name: translate(m.sendToRoom) }),
     );
     expect(
       await screen.findByRole("menuitem", { name: "product-v0" }),
@@ -1292,7 +1302,7 @@ describe("MeetingPage", () => {
     renderPage(runtime, `?entry=${entry.id}`);
 
     fireEvent.click(
-      await screen.findByRole("button", { name: "Send to Room" }),
+      await screen.findByRole("button", { name: translate(m.sendToRoom) }),
     );
     fireEvent.click(
       await screen.findByRole("menuitem", { name: "product-v0" }),
@@ -1333,7 +1343,7 @@ describe("MeetingPage", () => {
     renderPage(runtime, `?entry=${entry.id}`);
 
     fireEvent.click(
-      await screen.findByRole("button", { name: "Send to Room" }),
+      await screen.findByRole("button", { name: translate(m.sendToRoom) }),
     );
     fireEvent.click(await screen.findByRole("menuitem", { name: "all" }));
     expect(
@@ -1358,7 +1368,9 @@ describe("MeetingPage", () => {
     expect(
       await screen.findByRole("article", { name: "Meeting" }),
     ).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Send to Room" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: translate(m.sendToRoom) }),
+    ).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Meeting actions" }));
     expect(
       screen.queryByRole("menuitem", { name: "Keep as a page" }),
@@ -1389,7 +1401,7 @@ describe("MeetingPage", () => {
     ).toBeVisible();
     fireEvent.keyDown(document, { key: "Escape" });
     fireEvent.click(
-      await screen.findByRole("button", { name: "Send to Room" }),
+      await screen.findByRole("button", { name: translate(m.sendToRoom) }),
     );
     fireEvent.click(
       await screen.findByRole("menuitem", { name: "product-v0" }),

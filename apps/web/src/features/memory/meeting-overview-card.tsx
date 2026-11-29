@@ -331,7 +331,7 @@ export function MeetingOutcomes({
       ) : null}
       {copyStatus === "failed" ? (
         <p className="mb-2 text-xs text-app-danger" role="alert">
-          Copy failed. Select the actions and copy them yourself.
+          {t(m.copyFailedSelectActions)}
         </p>
       ) : null}
       {progress && progress.total > 0 ? (

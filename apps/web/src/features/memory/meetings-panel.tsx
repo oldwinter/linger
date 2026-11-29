@@ -409,7 +409,7 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
                     onClick={jumpToToday}
                     type="button"
                   >
-                    Jump to today
+                    {t(m.jumpToToday)}
                   </button>
                 ) : null}
                 <label className="flex h-9 w-full items-center gap-2 rounded-lg border border-border bg-card px-3 text-muted-foreground transition-colors hover:border-border-hover focus-within:border-foreground focus-within:ring-2 focus-within:ring-ring/40 sm:w-64">

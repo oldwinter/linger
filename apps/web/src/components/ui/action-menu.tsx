@@ -56,6 +56,7 @@ export function ActionMenu({
   label,
   menuClassName = "app-popover-card fixed z-[100] w-[232px] p-1",
   trigger = <Icon icon={MoreHorizontalIcon} size={16} />,
+  "data-voice-risk": triggerVoiceRisk,
 }: {
   buttonClassName?: string;
   header?: ReactNode;
@@ -70,6 +71,8 @@ export function ActionMenu({
   label: string;
   menuClassName?: string;
   trigger?: ReactNode;
+  /** What Voice Mode risks by clicking the trigger, as `data-voice-risk`. */
+  "data-voice-risk"?: "confirm" | "never";
 }) {
   const [open, setOpen] = useState(false);
   // A hover-opened menu closes on its own delay, so its next click belongs to
@@ -232,6 +235,7 @@ export function ActionMenu({
         aria-haspopup="menu"
         aria-label={label}
         className={buttonClassName}
+        data-voice-risk={triggerVoiceRisk}
         onPointerEnter={(event) => {
           if (!openOnHover || event.pointerType === "touch") return;
           cancelHoverClose();
