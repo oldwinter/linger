@@ -21,7 +21,9 @@ import { filterWikiGraph, wikiPageKey } from "./wiki-display-state";
 import type { WikiGraphData } from "@/features/memory/wiki-graph-model";
 import type { TeamHubPersonalProfileDocument } from "@/features/teamhub/teamhub-types";
 import { teamHubIdentityQueryKey } from "@/features/rooms/room-queries";
+import { translate } from "@/i18n/language";
 import { readRecentWikiPages, writeRecentWikiPages } from "./recent-wiki-pages";
+import { wikiMessages as m } from "./wiki.messages";
 
 // Exercise Profile navigation and content with the real renderer, independently
 // of the test server's first transform of the lazy Profile module.
@@ -385,7 +387,7 @@ describe("Wiki directory", () => {
     expect(screen.queryByRole("link", { name: /alpha/ })).toBeNull();
     expect(screen.getByRole("link", { name: /beta/ })).toBeVisible();
     fireEvent.click(
-      screen.getByRole("button", { name: "Clear Projects search" }),
+      screen.getByRole("button", { name: translate(m.clearCollectionSearch, { label: translate(m.projects) }) }),
     );
     expect(search).toHaveValue("");
     expect(screen.getByText("2 projects")).toBeVisible();
@@ -557,7 +559,7 @@ describe("Wiki directory", () => {
     await setup("/t/tenant-northstar/library/wiki?tab=wiki");
 
     const strip = await screen.findByRole("region", {
-      name: "Recently opened Wiki pages",
+      name: translate(m.recentlyOpenedPages),
     });
     expect(screen.getByRole("link", { name: "Alpha notes" })).toHaveAttribute(
       "href",
@@ -648,8 +650,8 @@ describe("Wiki directory", () => {
     ).toBeNull();
     expect(within(files).queryByRole("link", { name: "beta" })).toBeNull();
     const status = within(files).getByRole("status");
-    expect(status).toHaveTextContent("Hidden beta");
-    expect(within(status).getByRole("button", { name: "Undo" })).toBeVisible();
+    expect(status).toHaveTextContent(translate(m.hiddenPage, { title: "beta" }));
+    expect(within(status).getByRole("button", { name: translate(m.undo) })).toBeVisible();
     expect(
       runtime.server.requestsTo("DELETE", "/v0/documents/{documentId}"),
     ).toHaveLength(0);
@@ -684,9 +686,9 @@ describe("Wiki directory", () => {
     const files = screen.getByRole("navigation", { name: "Projects files" });
     expect(within(files).queryByRole("link", { name: "beta" })).toBeNull();
     const status = within(files).getByRole("status");
-    expect(status).toHaveTextContent("Hidden beta");
+    expect(status).toHaveTextContent(translate(m.hiddenPage, { title: "beta" }));
 
-    fireEvent.click(within(status).getByRole("button", { name: "Undo" }));
+    fireEvent.click(within(status).getByRole("button", { name: translate(m.undo) }));
     expect(within(files).getByRole("link", { name: "beta" })).toBeVisible();
     expect(within(files).queryByRole("status")).toBeNull();
   });
@@ -700,7 +702,7 @@ describe("Wiki directory", () => {
     ).toBeVisible();
 
     fireEvent.change(
-      within(files).getByRole("searchbox", { name: "Filter Projects" }),
+      within(files).getByRole("searchbox", { name: translate(m.filterCollection, { label: translate(m.projects) }) }),
       { target: { value: "BET" } },
     );
 
@@ -720,7 +722,7 @@ describe("Wiki directory", () => {
       name: "Projects files",
     });
     const filter = await within(files).findByRole("searchbox", {
-      name: "Filter Projects",
+      name: translate(m.filterCollection, { label: translate(m.projects) }),
     });
 
     fireEvent.change(filter, { target: { value: "alpha beta" } });
@@ -736,7 +738,7 @@ describe("Wiki directory", () => {
       name: "Projects files",
     });
     const filter = await within(files).findByRole("searchbox", {
-      name: "Filter Projects",
+      name: translate(m.filterCollection, { label: translate(m.projects) }),
     });
 
     fireEvent.change(filter, { target: { value: "alpha" } });
@@ -762,7 +764,7 @@ describe("Wiki directory", () => {
     );
 
     fireEvent.click(
-      within(files).getByRole("button", { name: "Clear Projects filter" }),
+      within(files).getByRole("button", { name: translate(m.clearCollectionFilter, { label: translate(m.projects) }) }),
     );
     expect(filter).toHaveValue("");
     expect(
@@ -782,7 +784,7 @@ describe("Wiki directory", () => {
       await within(projects).findByRole("link", { name: "alpha" }),
     ).toBeVisible();
     fireEvent.change(
-      within(projects).getByRole("searchbox", { name: "Filter Projects" }),
+      within(projects).getByRole("searchbox", { name: translate(m.filterCollection, { label: translate(m.projects) }) }),
       { target: { value: "alpha" } },
     );
 
@@ -795,7 +797,7 @@ describe("Wiki directory", () => {
       await within(topics).findByRole("link", { name: "beta" }),
     ).toBeVisible();
     expect(
-      within(topics).getByRole("searchbox", { name: "Filter Topics" }),
+      within(topics).getByRole("searchbox", { name: translate(m.filterCollection, { label: translate(m.topics) }) }),
     ).toHaveValue("");
   });
   it("keeps the filter out of browser storage", async () => {
@@ -808,7 +810,7 @@ describe("Wiki directory", () => {
     ).toBeVisible();
     const before = Object.entries(window.localStorage).sort();
     fireEvent.change(
-      within(files).getByRole("searchbox", { name: "Filter Projects" }),
+      within(files).getByRole("searchbox", { name: translate(m.filterCollection, { label: translate(m.projects) }) }),
       { target: { value: "beta" } },
     );
 
@@ -823,7 +825,7 @@ describe("Wiki directory", () => {
       name: "Projects files",
     });
     const filter = await within(files).findByRole("searchbox", {
-      name: "Filter Projects",
+      name: translate(m.filterCollection, { label: translate(m.projects) }),
     });
     expect(filter).not.toHaveFocus();
 
@@ -849,7 +851,7 @@ describe("Wiki directory", () => {
       name: "Projects files",
     });
     const filter = await within(files).findByRole("searchbox", {
-      name: "Filter Projects",
+      name: translate(m.filterCollection, { label: translate(m.projects) }),
     });
     filter.focus();
 
@@ -863,7 +865,7 @@ describe("Wiki directory", () => {
       name: "Projects files",
     });
     const filter = await within(files).findByRole("searchbox", {
-      name: "Filter Projects",
+      name: translate(m.filterCollection, { label: translate(m.projects) }),
     });
     const elsewhere = document.createElement("input");
     document.body.append(elsewhere);
@@ -880,7 +882,7 @@ describe("Wiki directory", () => {
       name: "Projects files",
     });
     const filter = await within(files).findByRole("searchbox", {
-      name: "Filter Projects",
+      name: translate(m.filterCollection, { label: translate(m.projects) }),
     });
     const composing = new KeyboardEvent("keydown", {
       bubbles: true,
@@ -900,7 +902,7 @@ describe("Wiki directory", () => {
       name: "Projects files",
     });
     const filter = await within(files).findByRole("searchbox", {
-      name: "Filter Projects",
+      name: translate(m.filterCollection, { label: translate(m.projects) }),
     });
 
     expect(fireEvent.keyDown(document.body, { key: "/", metaKey: true })).toBe(
@@ -915,7 +917,7 @@ describe("Wiki directory", () => {
       name: "Projects files",
     });
     const filter = await within(files).findByRole("searchbox", {
-      name: "Filter Projects",
+      name: translate(m.filterCollection, { label: translate(m.projects) }),
     });
     const dialog = document.createElement("div");
     dialog.setAttribute("role", "dialog");
@@ -934,7 +936,7 @@ describe("Wiki directory", () => {
       name: "Projects files",
     });
     const filter = await within(files).findByRole("searchbox", {
-      name: "Filter Projects",
+      name: translate(m.filterCollection, { label: translate(m.projects) }),
     });
     fireEvent.change(filter, { target: { value: "BET" } });
     expect(within(files).queryByRole("link", { name: "alpha" })).toBeNull();

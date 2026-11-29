@@ -5,6 +5,7 @@ import { Link } from "react-router";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useRecentDocumentsAccountId } from "@/features/library/use-recent-documents";
+import { useT } from "@/i18n/use-translation";
 
 import {
   clearRecentWikiPages,
@@ -13,6 +14,7 @@ import {
   removeRecentWikiPage,
   subscribeRecentWikiPages,
 } from "./recent-wiki-pages";
+import { wikiMessages as m } from "./wiki.messages";
 
 /** Where a removal hands focus: another entry's Forget control, or the status. */
 type RemovalFocus = { entryId: string } | "empty";
@@ -24,6 +26,7 @@ type RemovalFocus = { entryId: string } | "empty";
  * opened.
  */
 export function RecentWikiPagesStrip({ tenantId }: { tenantId: string }) {
+  const t = useT();
   const accountId = useRecentDocumentsAccountId();
   const [entries, setEntries] = useState<RecentWikiPage[]>(() =>
     readRecentWikiPages(accountId, tenantId),
@@ -76,10 +79,10 @@ export function RecentWikiPagesStrip({ tenantId }: { tenantId: string }) {
   }
   return (
     <section
-      aria-label="Recently opened Wiki pages"
+      aria-label={t(m.recentlyOpenedPages)}
       className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-2"
     >
-      <h3 className="text-xs font-medium text-app-muted">Recently opened</h3>
+      <h3 className="text-xs font-medium text-app-muted">{t(m.recentlyOpened)}</h3>
       {entries.length === 0 ? (
         <p
           className="text-xs text-app-muted"
@@ -87,7 +90,7 @@ export function RecentWikiPagesStrip({ tenantId }: { tenantId: string }) {
           role="status"
           tabIndex={-1}
         >
-          No recently opened pages
+          {t(m.noRecentlyOpenedPages)}
         </p>
       ) : (
         <>
@@ -102,7 +105,7 @@ export function RecentWikiPagesStrip({ tenantId }: { tenantId: string }) {
                     <span className="truncate">{entry.name}</span>
                   </Link>
                   <button
-                    aria-label={`Forget ${entry.name}`}
+                    aria-label={t(m.forgetNamed, { name: entry.name })}
                     className="flex size-6 shrink-0 items-center justify-center rounded-full text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     onClick={() => forget(entry.id)}
                     ref={(node) => {
@@ -123,7 +126,7 @@ export function RecentWikiPagesStrip({ tenantId }: { tenantId: string }) {
             size="compact"
             tone="ghost"
           >
-            Clear
+            {t(m.clearRecent)}
           </Button>
         </>
       )}

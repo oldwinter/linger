@@ -283,7 +283,7 @@ export function WikiDirectory({
               <label className="select-pill mb-2 w-full cursor-text pr-1.5 focus-within:ring-2 focus-within:ring-app-focus">
                 <Icon icon={Search01Icon} size={14} />
                 <input
-                  aria-label={`Filter ${t(wikiCollections[collection].label)}`}
+                  aria-label={t(m.filterCollection, { label: t(wikiCollections[collection].label) })}
                   className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-app-placeholder"
                   onChange={(event) =>
                     setFilter({ collection, text: event.target.value })
@@ -296,7 +296,7 @@ export function WikiDirectory({
                     clearFilter();
                     event.currentTarget.blur();
                   }}
-                  placeholder={`Filter ${t(wikiCollections[collection].label).toLowerCase()}`}
+                  placeholder={t(m.filterCollection, { label: t(wikiCollections[collection].label) })}
                   ref={filterRef}
                   role="searchbox"
                   type="text"
@@ -304,7 +304,7 @@ export function WikiDirectory({
                 />
                 {filterText ? (
                   <button
-                    aria-label={`Clear ${t(wikiCollections[collection].label)} filter`}
+                    aria-label={t(m.clearCollectionFilter, { label: t(wikiCollections[collection].label) })}
                     className="flex size-5 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
                     onClick={clearFilter}
                     type="button"
@@ -320,7 +320,7 @@ export function WikiDirectory({
                 role="status"
               >
                 <span className="min-w-0 truncate">
-                  Hidden {hiddenNotice.title}
+                  {t(m.hiddenPage, { title: hiddenNotice.title })}
                 </span>
                 <span aria-hidden="true" className="shrink-0">
                   ·
@@ -333,10 +333,10 @@ export function WikiDirectory({
                   }}
                   type="button"
                 >
-                  Undo
+                  {t(m.undo)}
                 </button>
                 <button
-                  aria-label="Dismiss hidden notice"
+                  aria-label={t(m.dismissHiddenNotice)}
                   className="ml-auto flex size-5 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
                   onClick={() => setHiddenNotice(null)}
                   type="button"
