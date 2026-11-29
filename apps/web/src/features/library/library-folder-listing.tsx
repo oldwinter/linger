@@ -123,7 +123,7 @@ export function LibraryFolderListing({
     <>
       {bulkBar}
       <div className="workspace-file-filters">
-        <label className="flex h-8 w-full items-center gap-2 rounded-lg border border-border bg-card px-2.5 text-muted-foreground transition-colors hover:border-border-hover focus-within:border-foreground focus-within:ring-2 focus-within:ring-ring/40 sm:w-64">
+        <label className="flex h-9 w-full items-center gap-2 rounded-lg border border-border bg-card px-2.5 text-muted-foreground transition-colors hover:border-border-hover focus-within:border-foreground focus-within:ring-2 focus-within:ring-ring/40 sm:w-64">
           <Icon icon={Search01Icon} size={14} />
           <input
             aria-label={t(m.searchDocumentsAndFolders)}
@@ -144,7 +144,7 @@ export function LibraryFolderListing({
           {searchQuery ? (
             <button
               aria-label={t(m.clearSearch)}
-              className="flex size-5 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+              className="flex size-8 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
               onClick={() => onSearchQueryChange("")}
               type="button"
             >
@@ -218,7 +218,7 @@ export function LibraryFolderListing({
             ) : null}
             <button
               data-voice-close=""
-              className="min-h-8 shrink-0 rounded-md px-2 text-xs text-app-muted hover:bg-app-hover hover:text-app-body"
+              className="min-h-8 shrink-0 rounded-md px-2 text-xs text-app-muted hover:bg-app-hover hover:text-app-body focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
               onClick={onDismissError}
               type="button"
             >
@@ -256,7 +256,7 @@ export function LibraryFolderListing({
                       ) : null}
                       {failure.id && onDismissFailedUpload ? (
                         <button
-                          className="min-h-7 rounded-md px-1.5 text-app-muted hover:bg-app-hover hover:text-app-body"
+                          className="min-h-8 rounded-md px-1.5 text-app-muted hover:bg-app-hover hover:text-app-body focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
                           data-voice-close=""
                           onClick={() => onDismissFailedUpload(failure.id!)}
                           type="button"

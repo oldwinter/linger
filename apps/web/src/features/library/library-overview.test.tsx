@@ -325,7 +325,15 @@ describe("Library Home", () => {
 
     // Inline Clear button clears search.
     fireEvent.change(search, { target: { value: "daily" } });
-    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    const clear = screen.getByRole("button", {
+      name: translate(m.clearSearch),
+    });
+    expect(clear).toHaveClass(
+      "size-8",
+      "focus-visible:ring-2",
+      "focus-visible:ring-app-focus",
+    );
+    fireEvent.click(clear);
     expect(search).toHaveValue("");
   });
 

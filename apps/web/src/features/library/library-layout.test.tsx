@@ -14,7 +14,11 @@ import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 
+import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
+
 import { LibraryLayout } from "./library-layout";
+import { librarySubpagesMessages as subpages } from "./library-subpages.messages";
 import { useWorkspaceTree } from "./workspace-tree";
 
 function createTestStorage(): Storage {
@@ -41,6 +45,7 @@ describe("Library layout", () => {
   });
 
   afterEach(() => {
+    resetLanguageForTest();
     vi.restoreAllMocks();
   });
 
@@ -160,20 +165,26 @@ describe("Library layout", () => {
     const { router } = renderWorkspace(
       "/t/tenant-northstar/documents/document-plan",
     );
-    const opener = screen.getByRole("button", { name: "Open Library pages" });
+    const opener = screen.getByRole("button", {
+      name: translate(subpages.openLibraryPages),
+    });
     expect(opener).toHaveAttribute("aria-expanded", "false");
     expect(
       screen.queryByRole("complementary", { name: "Library sidebar" }),
     ).toBeNull();
 
     fireEvent.click(opener);
-    const dialog = screen.getByRole("dialog", { name: "Library pages" });
+    const dialog = screen.getByRole("dialog", {
+      name: translate(subpages.libraryPagesTitle),
+    });
     expect(opener).toHaveAttribute("aria-expanded", "true");
     expect(
       within(dialog).getByRole("complementary", { name: "Library sidebar" }),
     ).toBeVisible();
     expect(
-      within(dialog).getAllByRole("button", { name: "Close Library pages" }),
+      within(dialog).getAllByRole("button", {
+        name: translate(subpages.closeLibraryPages),
+      }),
     ).toHaveLength(1);
     const cancel = new Event("cancel", { cancelable: true });
     fireEvent(dialog, cancel);
@@ -183,7 +194,9 @@ describe("Library layout", () => {
 
     fireEvent.click(opener);
     fireEvent.click(
-      screen.getByRole("button", { name: "Close Library pages" }),
+      screen.getByRole("button", {
+        name: translate(subpages.closeLibraryPages),
+      }),
     );
     expect(opener).toHaveAttribute("aria-expanded", "false");
 
@@ -199,9 +212,36 @@ describe("Library layout", () => {
       router.navigate("/t/tenant-northstar/documents/document-plan"),
     );
     expect(
-      screen.getByRole("button", { name: "Open Library pages" }),
+      screen.getByRole("button", {
+        name: translate(subpages.openLibraryPages),
+      }),
     ).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("names the Library pages drawer in Chinese", async () => {
+    await setLanguage("zh-CN");
+    const matchMedia = window.matchMedia.bind(window);
+    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      ...matchMedia(query),
+      matches: query === "(width < 40rem)",
+    }));
+    renderWorkspace("/t/tenant-northstar/documents/document-plan");
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(subpages.openLibraryPages),
+      }),
+    );
+    expect(
+      screen.getByRole("dialog", {
+        name: zhCN.librarySubpages.libraryPagesTitle,
+      }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", {
+        name: zhCN.librarySubpages.closeLibraryPages,
+      }),
+    ).toBeVisible();
   });
 
   it("opens My pages to show where an opened Document of mine is kept", async () => {
@@ -286,7 +326,7 @@ function TestLibrarySurface({ children }: { children: string }) {
         onClick={() => tree.setOpen(true)}
         type="button"
       >
-        Open Library pages
+        {translate(subpages.openLibraryPages)}
       </button>
       <p>{children}</p>
     </>
