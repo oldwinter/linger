@@ -45,6 +45,7 @@ import { selectMountedTaskTabs } from "./task-keep-alive";
 import type { TaskAnchorResolution } from "./task-tab-types";
 import { UrlPreviewPanel } from "./url-preview-panel";
 import { PanelLoading } from "./panel-loading";
+import { routinesMessages } from "./routines.messages";
 import { sidePanelMessages as m } from "./side-panel.messages";
 
 // Opening Agent info or tasks should not load the document editor.
@@ -730,7 +731,9 @@ function MountedPanelTab({
     }
     if (tab.kind === "routines") {
       return (
-        <Suspense fallback={<PanelLoading label="Loading routines" />}>
+        <Suspense
+          fallback={<PanelLoading label={t(routinesMessages.loading)} />}
+        >
           <div className="flex h-full min-h-0 flex-col bg-sidebar/50 px-2 pt-4">
             <RemindersPanel
               hidden={hidden || !sidebarOpen}

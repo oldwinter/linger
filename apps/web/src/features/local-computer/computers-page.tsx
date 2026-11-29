@@ -249,7 +249,7 @@ export function ComputersPage() {
           {showBackButton ? (
             <button
               aria-label={t(computersMessages.allComputers)}
-              className="-ml-2 inline-flex h-7 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+              className="-ml-2 inline-flex min-h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
               onClick={showDirectory}
               type="button"
             >

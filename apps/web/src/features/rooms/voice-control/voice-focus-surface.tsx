@@ -974,8 +974,6 @@ function focusSubtitle(
   return undefined;
 }
 
-// The server's failure codes are worded here in English until they are
-// translated with the other server-sent text; the client's own fallback is not.
 function captureFailureDescription(reason: unknown, t: Translate): string {
   const message =
     reason instanceof Error
@@ -986,11 +984,11 @@ function captureFailureDescription(reason: unknown, t: Translate): string {
   switch (message) {
     case "transcript_incomplete":
     case "transcript_integrity_lost":
-      return "The transcript could not be fully confirmed, so saving is incomplete.";
+      return t(m.transcriptCouldNotBeFullyConfirmed);
     case "materialization_failed":
-      return "Failed to generate the recording file.";
+      return t(m.failedToGenerateRecordingFile);
     case "provider_unavailable":
-      return "The recording service is temporarily unavailable, so saving could not finish.";
+      return t(m.recordingServiceTemporarilyUnavailable);
     case "Voice Capture failed":
     case undefined:
     case "":

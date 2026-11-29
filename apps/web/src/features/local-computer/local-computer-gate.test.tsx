@@ -28,6 +28,8 @@ import {
   teamHubErrorResponse,
   type TestRouteHandler,
 } from "@/test/teamhub-test-server";
+import { commonMessages } from "@/i18n/common.messages";
+import { translate } from "@/i18n/language";
 
 type LocalComputer = TeamHubLocalComputerPage["items"][number];
 
@@ -252,7 +254,11 @@ describe("Local Computer gate", () => {
     expect(alert).toHaveTextContent("Could not reach TeamHub.");
     expect(within(gate).queryByText(/Waiting for your computer/)).toBeNull();
 
-    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    fireEvent.click(
+      within(alert).getByRole("button", {
+        name: translate(commonMessages.retry),
+      }),
+    );
     expect(await within(gate).findByText("New Mac is online.")).toBeVisible();
     expect(listComputers).toHaveBeenCalledTimes(2);
   });

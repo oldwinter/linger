@@ -226,6 +226,8 @@ export const computersMessages = defineMessages("computers", {
   gateIntro:
     "Your Agents run on your own computer with Claude Code, Codex or Pi. Connect one to start.",
   gateReady: "Your computer is ready. Creating your Another Me...",
+  couldNotCheckComputersRightNow: "Could not check your computers right now.",
+  retrying: "Retrying…",
   installTheCli: "Install the CLI",
   setUpAiApp: "Set up an AI app",
   availableOnceOnline: "Available once your computer is online.",

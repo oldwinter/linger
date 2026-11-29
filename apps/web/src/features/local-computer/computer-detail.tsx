@@ -566,7 +566,7 @@ function HorizontalRailSection({
               <div className="flex items-center gap-0.5">
                 <button
                   aria-label={t(computersMessages.scrollLeft)}
-                  className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-30"
+                  className="inline-flex size-8 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:pointer-events-none disabled:opacity-30"
                   disabled={!edges.left}
                   onClick={() => scroll(-1)}
                   type="button"
@@ -575,7 +575,7 @@ function HorizontalRailSection({
                 </button>
                 <button
                   aria-label={t(computersMessages.scrollRight)}
-                  className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-30"
+                  className="inline-flex size-8 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:pointer-events-none disabled:opacity-30"
                   disabled={!edges.right}
                   onClick={() => scroll(1)}
                   type="button"

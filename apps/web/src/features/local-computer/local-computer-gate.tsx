@@ -13,6 +13,7 @@ import type {
   TeamHubLocalComputerPage,
   TeamHubLocalRuntimeType,
 } from "@/features/teamhub/teamhub-types";
+import { commonMessages } from "@/i18n/common.messages";
 import { RichMessage, useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -96,14 +97,14 @@ export function LocalComputerGate({
       <section
         aria-labelledby="local-computer-gate-title"
         aria-modal="true"
-        className="workspace-scrollbar flex max-h-full w-full max-w-[560px] flex-col overflow-x-hidden overflow-y-auto rounded-2xl border border-border bg-card text-foreground shadow-lg"
+        className="workspace-scrollbar flex max-h-full w-full max-w-[560px] flex-col overflow-x-hidden overflow-y-auto rounded-2xl border border-app-border bg-app-surface text-foreground shadow-lg"
         role="dialog"
       >
         <header className="px-4 pb-4 pt-5 sm:px-6">
           <h2 className="text-lg" id="local-computer-gate-title">
             {t(computersMessages.gateTitle)}
           </h2>
-          <p className="mt-1 text-sm text-muted-foreground">
+          <p className="mt-1 text-sm text-app-muted">
             {t(computersMessages.gateIntro)}
           </p>
           {desktop ? null : (
@@ -118,15 +119,17 @@ export function LocalComputerGate({
                 <span>
                   {computers.error instanceof Error && computers.error.message
                     ? computers.error.message
-                    : "Could not check your computers right now."}
+                    : t(computersMessages.couldNotCheckComputersRightNow)}
                 </span>
                 <button
-                  className="font-medium underline underline-offset-2 disabled:opacity-50"
+                  className="font-medium underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
                   disabled={computers.isFetching}
                   onClick={() => void computers.refetch()}
                   type="button"
                 >
-                  {computers.isFetching ? "Retrying…" : "Retry"}
+                  {computers.isFetching
+                    ? t(computersMessages.retrying)
+                    : t(commonMessages.retry)}
                 </button>
               </span>
             </FormFeedback>

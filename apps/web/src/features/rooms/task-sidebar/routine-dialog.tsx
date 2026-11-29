@@ -260,7 +260,7 @@ export function RoutineDialog({
                 role="group"
               >
                 <span className="text-xs font-medium text-foreground">
-                  Delete?
+                  {t(m.deleteQuestion)}
                 </span>
                 <Button
                   aria-label={t(m.confirmDeleteRoutine)}
@@ -276,7 +276,7 @@ export function RoutineDialog({
                   tone="danger"
                   type="button"
                 >
-                  {remove.isPending ? "Deleting…" : "Confirm delete"}
+                  {remove.isPending ? t(m.deleting) : t(m.confirmDelete)}
                 </Button>
                 <Button
                   disabled={busy}
@@ -315,10 +315,10 @@ export function RoutineDialog({
                 setError(null);
                 runNow.mutate();
               }}
-              title={isDirty ? "Save changes before running now" : undefined}
+              title={isDirty ? t(m.saveChangesBeforeRunningNow) : undefined}
               type="button"
             >
-              {runNow.isPending ? "Running…" : t(m.runNow)}
+              {runNow.isPending ? t(m.running) : t(m.runNow)}
             </Button>
           ) : null}
           <Button
@@ -428,7 +428,7 @@ export function RoutineDialog({
           ) : null}
           {isDirty ? (
             <p className="text-xs text-muted-foreground" id={runNowHintId}>
-              Save changes before running now.
+              {t(m.saveChangesBeforeRunningNowHint)}
             </p>
           ) : null}
           {error ? (

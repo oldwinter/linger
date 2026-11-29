@@ -87,4 +87,11 @@ export const routinesMessages = defineMessages("routines", {
   saveFailed: "Could not save routine.",
   deleteFailed: "Could not delete routine.",
   runFailed: "Could not run routine.",
+  deleteQuestion: "Delete?",
+  confirmDelete: "Confirm delete",
+  deleting: "Deleting…",
+  running: "Running…",
+  saveChangesBeforeRunningNow: "Save changes before running now",
+  saveChangesBeforeRunningNowHint: "Save changes before running now.",
+  updateFailed: "Could not update routine.",
 });

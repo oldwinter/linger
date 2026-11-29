@@ -161,14 +161,17 @@ export function AgentInfoContent({
       >
         {details}
         {runtimeDetails ? (
-          <section aria-label="Model & Runtime" className="px-1.5">
+          <section
+            aria-label={t(agentInfoMessages.modelAndRuntime)}
+            className="px-1.5"
+          >
             <button
               aria-expanded={showRuntimeDetails}
-              className="flex min-h-7 w-full items-center justify-between gap-1.5 rounded-md px-1.5 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="flex min-h-8 w-full items-center justify-between gap-1.5 rounded-md px-1.5 text-xs font-medium text-app-muted transition-colors duration-150 hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
               onClick={() => setShowRuntimeDetails((value) => !value)}
               type="button"
             >
-              <span>Model &amp; Runtime</span>
+              <span>{t(agentInfoMessages.modelAndRuntime)}</span>
               <Icon
                 icon={showRuntimeDetails ? ArrowDown01Icon : ArrowRight01Icon}
                 size={14}

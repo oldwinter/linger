@@ -125,6 +125,11 @@ export const recordingMessages = defineMessages("recording", {
 
   // Why the recording or the microphone did not work.
   saveFailed: "The recording could not be saved.",
+  transcriptCouldNotBeFullyConfirmed:
+    "The transcript could not be fully confirmed, so saving is incomplete.",
+  failedToGenerateRecordingFile: "Failed to generate the recording file.",
+  recordingServiceTemporarilyUnavailable:
+    "The recording service is temporarily unavailable, so saving could not finish.",
   microphoneBlocked:
     "Microphone access was blocked. Allow it in the browser, then start recording again.",
   noMicrophone:
