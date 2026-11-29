@@ -13,6 +13,7 @@ export const authMessages = defineMessages("auth", {
   hidePassword: "Hide password",
   language: "Interface language",
   signIn: "Sign in",
+  signingIn: "Signing in...",
   logIn: "Log in",
   working: "Working...",
   artTitleFirst: "Your personal AI.",
@@ -37,4 +38,7 @@ export const authMessages = defineMessages("auth", {
   logoutUnconfirmed: "Could not confirm logout. Please retry.",
   logoutUnsavedDocuments:
     "Some Document edits are not saved yet. Log out and discard them?",
+  logoutUnsavedDocumentsTitle: "Unsaved Document edits",
+  logoutStay: "Stay",
+  logoutAnyway: "Log out anyway",
 });

@@ -13,6 +13,8 @@ export const sharedDocumentMessages = defineMessages("sharedDocument", {
   readOnly: "Read only",
   download: "Download",
   signInToEdit: "Sign in to edit",
+  signInToEditDescription:
+    "Sign in to edit this shared document without leaving this page.",
   saving: "Saving...",
   uploadVersion: "Upload version",
   fileContent: "File content",

@@ -482,11 +482,13 @@ function LinkedBrowser({
       </div>
       {confirmingDisconnect ? (
         <div
-          aria-label="Confirm browser disconnection"
+          aria-label={t(computersMessages.confirmBrowserDisconnection)}
           className="flex flex-wrap items-center gap-2"
           role="group"
         >
-          <span className="text-sm text-foreground">Disconnect Chrome?</span>
+          <span className="text-sm text-foreground">
+            {t(computersMessages.disconnectChrome)}
+          </span>
           <Button
             disabled={disabled}
             loading={disconnecting}

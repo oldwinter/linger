@@ -284,6 +284,8 @@ export const computersMessages = defineMessages("computers", {
   replaceToken: "Replace token",
   disconnect: "Disconnect",
   disconnecting: "Disconnecting…",
+  confirmBrowserDisconnection: "Confirm browser disconnection",
+  disconnectChrome: "Disconnect Chrome?",
   extensionToken: "Extension token",
   pasteTokenFromExtension: "Paste the token from Playwright Extension",
   noExtensionYet: "No extension yet? <link>Install Playwright Extension</link>",
