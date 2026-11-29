@@ -126,7 +126,11 @@ export function DocumentCommentDraftGuard({
                 {t(workItemsMessages.continueEditing)}
               </Button>
               {!request.pending ? (
-                <Button onClick={discardAndClose} tone="danger">
+                <Button
+                  data-voice-risk="never"
+                  onClick={discardAndClose}
+                  tone="danger"
+                >
                   {t(workItemsMessages.discardAndClose)}
                 </Button>
               ) : null}

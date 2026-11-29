@@ -1269,32 +1269,12 @@ function mergeFocusedWorkItem(
 }
 
 /** The filters in force, named the way the header names them. */
-const priorityMessages: Record<
-  WorkItemDashboardPriority,
-  typeof m.priorityLow
-> = {
+const priorityMessages: Record<WorkItemDashboardPriority, Message<string>> = {
   high: m.priorityHigh,
   low: m.priorityLow,
   medium: m.priorityMedium,
   urgent: m.priorityUrgent,
 };
-
-const executionMessages: Record<
-  WorkItemDashboardExecutionStatus,
-  typeof m.executionAgentCanceled
-> = {
-  canceled: m.executionAgentCanceled,
-  failed: m.executionAgentFailed,
-  idle: m.executionAgentIdle,
-  running: m.executionAgentRunning,
-  waiting_for_approval: m.executionWaitingForApproval,
-};
-
-const assignmentMessages = {
-  all: m.assignmentAll,
-  mine: m.assignmentMine,
-  unassigned: m.assignmentUnassigned,
-} as const;
 
 function activeFilterLabels(
   filters: WorkItemDashboardFilters,
