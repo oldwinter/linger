@@ -150,7 +150,7 @@ export function RoomCreateMembers({
           aria-expanded={open}
           aria-haspopup="dialog"
           aria-label={t(m.chooseExisting)}
-          className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-app-focus disabled:opacity-50"
+          className="flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-app-focus disabled:opacity-50"
           disabled={disabled}
           onClick={() => {
             setSearch("");
