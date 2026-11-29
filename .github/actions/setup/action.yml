@@ -90,10 +90,14 @@ runs:
         go-version-file: apps/teamhub/go.mod
         cache: false
     # No install scripts: none of the checks that run here loads a native addon.
-    # On a restored tree this only verifies it against the lockfile.
+    # On a restored tree this only verifies it against the lockfile. Keep the
+    # virtual store inside node_modules and export the setting to GITHUB_ENV so
+    # subsequent pnpm invocations match verifyDepsBeforeRun against the cached tree.
     - shell: bash
       if: inputs.install == 'true'
-      run: pnpm install --frozen-lockfile --ignore-scripts
+      run: |
+        echo "pnpm_config_enable_global_virtual_store=false" >>"$GITHUB_ENV"
+        pnpm_config_enable_global_virtual_store=false pnpm install --frozen-lockfile --ignore-scripts
     # Saved before any check runs, so tool caches such as node_modules/.vite
     # never enter the entry.
     - uses: actions/cache/save@v6

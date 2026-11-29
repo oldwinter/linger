@@ -395,6 +395,11 @@ export async function buildRuntime(
     const web = path.join(root, "web");
     await mkdir(source);
     await run("tar", ["-xzf", archive, "-C", source, "--strip-components=1"]);
+    const selfContainedPnpmEnv = {
+      ...process.env,
+      // Keep the temporary source checkout and deployed externals tree self-contained.
+      pnpm_config_enable_global_virtual_store: "false",
+    };
     await timed("install", () =>
       run(
         "pnpm",
@@ -409,7 +414,7 @@ export async function buildRuntime(
           "--reporter",
           "append-only",
         ],
-        { cwd: source },
+        { cwd: source, env: selfContainedPnpmEnv },
       ),
     );
     const [, { bundled, packages }, downloadedNode] = await Promise.all([
@@ -426,7 +431,7 @@ export async function buildRuntime(
             "build:assets",
             "--skip-precompress",
           ],
-          { cwd: source },
+          { cwd: source, env: selfContainedPnpmEnv },
         );
         await cp(path.join(webSource, "dist"), path.join(web, "dist"), {
           recursive: true,
@@ -478,7 +483,7 @@ export async function buildRuntime(
               ...(platform.libc ? [`--libc=${platform.libc}`] : []),
               deployed,
             ],
-            { cwd: source },
+            { cwd: source, env: selfContainedPnpmEnv },
           );
           const builtins = new Set(builtinModules);
           const roots = new Set(RUNTIME_PACKAGES);

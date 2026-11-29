@@ -30,6 +30,26 @@ grep -F -- '-parallel 4' <<<"$parallel_output" >/dev/null || fail 'PARALLEL over
 assert_expands_to test-integration "go test ./tests/integration/layout -count=1"
 assert_expands_to test "./tests/integration/layout"
 
+ci_lint=$(CI=true make --no-print-directory -n -C "$repo_root" lint-go)
+grep -F -- "$repo_root/.tools/bin/golangci-lint-" <<<"$ci_lint" >/dev/null || \
+	fail 'CI=true must keep golangci-lint under checkout-local .tools/bin'
+
+shared_cache=$(mktemp -d)
+trap 'rm -rf "$shared_cache"' EXIT
+local_lint=$(CI=false XDG_CACHE_HOME="$shared_cache" make --no-print-directory -n -C "$repo_root" lint-go)
+grep -F -- "$shared_cache/linger/teamhub-tools/golangci-lint-" <<<"$local_lint" >/dev/null || \
+	fail 'local lint-go did not share TOOLS_BIN under XDG_CACHE_HOME'
+
+spaced_cache="$shared_cache/with space"
+mkdir -p "$spaced_cache"
+spaced_lint=$(CI=false XDG_CACHE_HOME="$spaced_cache" make --no-print-directory -n -C "$repo_root" lint-go)
+grep -F -- "$repo_root/.tools/bin/golangci-lint-" <<<"$spaced_lint" >/dev/null || \
+	fail 'XDG_CACHE_HOME with spaces did not fall back to .tools/bin'
+
+override_lint=$(CI=false XDG_CACHE_HOME="$shared_cache" TOOLS_BIN=.tools/bin make --no-print-directory -n -C "$repo_root" lint-go)
+grep -F -- "$repo_root/.tools/bin/golangci-lint-" <<<"$override_lint" >/dev/null || \
+	fail 'explicit TOOLS_BIN override did not take precedence'
+
 
 grep -F -- 'down -v --remove-orphans' "$repo_root/scripts/lib/compose-cleanup.sh" >/dev/null || \
 	fail 'shared Compose cleanup does not remove declared Volumes'

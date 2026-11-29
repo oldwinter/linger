@@ -132,13 +132,19 @@ export function planNativeCommand(
   // VCS stamping would run git, which on a Mac without Xcode Command Line
   // Tools opens Apple's installer instead.
   const env = { GOMAXPROCS: "2", GOFLAGS: "-p=2 -buildvcs=false" };
+  // Native checkouts install from a checkout-local store and must keep both
+  // pnpm install and later pnpm commands on the same non-GVS setting.
+  const pnpmEnv = {
+    ...env,
+    pnpm_config_enable_global_virtual_store: "false",
+  };
   const teamhub = path.join(repo, "apps/teamhub");
   const store = path.join(repo, NATIVE_DEPENDENCY_STORE);
   const install = (projects) => ({
     command: pnpm,
     args: pnpmInstallArguments(projects, existsSync(store) ? store : undefined),
     cwd: repo,
-    env,
+    env: pnpmEnv,
   });
   switch (operation) {
     case "prepare":
@@ -241,7 +247,7 @@ export function planNativeCommand(
           "apps/node-services/scripts/dev-supervisor.ts",
         ],
         cwd: repo,
-        env,
+        env: pnpmEnv,
       };
     case "web":
       // Web's production files behind its static host, which proxies the API
@@ -257,7 +263,7 @@ export function planNativeCommand(
         command: pnpm,
         args: ["--filter", "@linger/web", "dev"],
         cwd: repo,
-        env,
+        env: pnpmEnv,
       };
     default:
       throw new Error(`Unknown native source operation: ${operation}`);

@@ -91,7 +91,9 @@ runs:
           find ~/.cache/go-build -type f -exec touch -m -d '2 hours ago' {} +
         fi
     - shell: bash
-      run: pnpm install --frozen-lockfile --ignore-scripts
+      run: |
+        echo "pnpm_config_enable_global_virtual_store=false" >>"$GITHUB_ENV"
+        pnpm_config_enable_global_virtual_store=false pnpm install --frozen-lockfile --ignore-scripts
     # Pinned binary downloads reused across releases: Electron, PowerShell 7,
     # Cua driver, native PostgreSQL + voice tools, rcodesign, and the pinned
     # Node.js distribution.

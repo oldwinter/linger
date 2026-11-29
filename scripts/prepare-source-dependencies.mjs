@@ -140,7 +140,14 @@ export async function prepareSourceDependencies(
         ...pnpmInstallArguments(NATIVE_SERVICE_PROJECTS, store),
         ...(native ? [] : ["--ignore-scripts"]),
       ],
-      { cwd: tree },
+      {
+        cwd: tree,
+        // Keep the archived pnpm-store free of global virtual store links.
+        env: {
+          ...process.env,
+          pnpm_config_enable_global_virtual_store: "false",
+        },
+      },
     );
     await mkdir(options.output, { recursive: true });
     const archive = path.join(options.output, fileName);
