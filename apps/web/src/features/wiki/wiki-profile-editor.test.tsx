@@ -1,6 +1,8 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { translate } from "@/i18n/language";
 import { WikiProfileEditor } from "./wiki-profile-editor";
+import { wikiMessages as m } from "./wiki.messages";
 
 const markdown = "# Avery\n\n## Background\n\nAvery leads research.";
 
@@ -60,7 +62,7 @@ describe("WikiProfileEditor", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     const dialog = screen.getByRole("dialog", {
-      name: "Discard unsaved changes?",
+      name: translate(m.discardUnsavedChanges),
     });
     expect(onCancel).not.toHaveBeenCalled();
 
@@ -68,14 +70,16 @@ describe("WikiProfileEditor", () => {
       within(dialog).getByRole("button", { name: "Keep editing" }),
     );
     expect(
-      screen.queryByRole("dialog", { name: "Discard unsaved changes?" }),
+      screen.queryByRole("dialog", {
+        name: translate(m.discardUnsavedChanges),
+      }),
     ).toBeNull();
     expect(text).toHaveValue(edited);
     expect(onCancel).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     const reopened = screen.getByRole("dialog", {
-      name: "Discard unsaved changes?",
+      name: translate(m.discardUnsavedChanges),
     });
     fireEvent.click(
       within(reopened).getByRole("button", { name: "Discard changes" }),

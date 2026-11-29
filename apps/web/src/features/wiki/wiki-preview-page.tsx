@@ -76,11 +76,11 @@ export function WikiPreviewPage() {
     <Button
       aria-controls={WORKSPACE_TREE_ID}
       aria-expanded={workspaceTree.open}
-      aria-label="Open Library pages"
+      aria-label={t(m.openLibraryPages)}
       className="sm:hidden"
       onClick={() => workspaceTree.setOpen(true)}
       size="icon"
-      title="Library pages"
+      title={t(m.libraryPages)}
       tone="ghost"
     >
       <Icon icon={SidebarLeftIcon} size={16} />

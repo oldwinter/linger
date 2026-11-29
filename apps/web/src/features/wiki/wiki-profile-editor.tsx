@@ -109,7 +109,7 @@ export function WikiProfileEditor({
           }
           onClose={() => setDiscardConfirmOpen(false)}
           size="sm"
-          title="Discard unsaved changes?"
+          title={t(m.discardUnsavedChanges)}
         >
           {null}
         </ModalDialog>

@@ -10,8 +10,10 @@ import {
   createTestTeamHubRuntime,
   type TestTeamHubRuntime,
 } from "@/test/teamhub-test-runtime";
+import { translate } from "@/i18n/language";
 
 import { WikiConnectionsPanel } from "./wiki-connections-panel";
+import { wikiMessages as m } from "./wiki.messages";
 import { writeRecentWikiPages } from "./recent-wiki-pages";
 import { serveWikiDocuments, wikiDocument } from "./wiki.test-support";
 
@@ -97,12 +99,12 @@ it("lists both link directions and opens each page", async () => {
     "href",
     "/t/tenant-northstar/documents/topic-gamma",
   );
-  expect(screen.getByRole("region", { name: "Links to" })).toContainElement(
-    screen.getByRole("link", { name: "Bob" }),
-  );
-  expect(screen.getByRole("region", { name: "Linked from" })).toContainElement(
-    screen.getByRole("link", { name: "Gamma" }),
-  );
+  expect(
+    screen.getByRole("region", { name: translate(m.linksTo) }),
+  ).toContainElement(screen.getByRole("link", { name: "Bob" }));
+  expect(
+    screen.getByRole("region", { name: translate(m.linkedFrom) }),
+  ).toContainElement(screen.getByRole("link", { name: "Gamma" }));
 });
 
 it("shows the words of the one page that points back", async () => {
@@ -121,7 +123,7 @@ it("shows the words of the one page that points back", async () => {
   renderPanel(runtime, "projects/alpha");
 
   const back = await screen.findByRole("region", {
-    name: "The page that points back",
+    name: translate(m.pointedBackPage),
   });
   expect(back).toHaveTextContent("Maya keeps the notes.");
   expect(within(back).getByRole("link", { name: "Maya" })).toHaveAttribute(
@@ -147,7 +149,7 @@ it("strips raw Markdown headings, emphasis, frontmatter, and wikilinks from the 
   renderPanel(runtime, "projects/alpha");
 
   const back = await screen.findByRole("region", {
-    name: "The page that points back",
+    name: translate(m.pointedBackPage),
   });
   expect(back).toHaveTextContent("Maya leads Alpha and Roadmap.");
   expect(back.textContent).not.toContain("**");

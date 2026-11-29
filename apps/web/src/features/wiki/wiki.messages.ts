@@ -105,6 +105,7 @@ export const wikiMessages = defineMessages("wiki", {
     "Your profile is not available yet. Add a source under Sources to create it.",
   editProfile: "Edit profile",
   editYourProfile: "Edit your profile",
+  discardUnsavedChanges: "Discard unsaved changes?",
   editProfileForm: "Edit Profile",
   editHint:
     "Keep the five <code>##</code> sections. Under Background, <code>### Timeline</code> lists <code>- years · organization</code> entries with years only (<code>2019</code> start, <code>–2013</code> end, <code>≤2013</code> ended by then, <code>Present</code> ongoing); any other <code>###</code> starts a point.",
@@ -141,6 +142,11 @@ export const wikiMessages = defineMessages("wiki", {
   linkNotWikiPage: "This link does not point to an available Wiki page.",
   linkCouldNotOpen:
     "This linked Wiki page could not be opened. It may be unavailable or you may no longer have access. Please try again.",
+  linksTo: "Links to",
+  linkedFrom: "Linked from",
+  pointedBackPage: "The page that points back",
+  showFewer: "Show fewer",
+  showAll: "Show all {count}",
 
   // Wiki overview quick actions and search.
   surpriseMe: "Surprise me",
@@ -169,4 +175,8 @@ export const wikiMessages = defineMessages("wiki", {
   undo: "Undo",
   dismissHiddenNotice: "Dismiss hidden notice",
   clearCollectionSearch: "Clear {label} search",
+  copyPagesAsMarkdownList: "Copy the pages shown as a Markdown list",
+  openLibraryPages: "Open Library pages",
+  libraryPages: "Library pages",
+  updatedYesterdayByAnotherMe: "Updated yesterday by Another Me",
 });

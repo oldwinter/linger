@@ -6,6 +6,7 @@ import { Icon } from "@/components/ui/icon";
 import { useRecentDocumentsAccountId } from "@/features/library/use-recent-documents";
 import type { WikiGraphNode } from "@/features/memory/wiki-graph-model";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
+import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import {
@@ -18,6 +19,7 @@ import { mutualPage } from "./wiki-mutual-page";
 import { useWikiPageHrefs } from "./wiki-page-links";
 import { WikiReachNote } from "./wiki-reach-note";
 import { pageKeyForHref, wikiReach } from "./wiki-reach";
+import { wikiMessages as m } from "./wiki.messages";
 
 /** Connections shown per direction before "Show all" reveals the rest. */
 const VISIBLE_CONNECTIONS = 6;
@@ -45,6 +47,7 @@ export function WikiConnectionsPanel({
   const hrefs = useWikiPageHrefs(tenantId);
   const accountId = useRecentDocumentsAccountId();
   const [recent, setRecent] = useState<RecentWikiPage[]>([]);
+  const t = useT();
   useEffect(() => {
     const refresh = () => setRecent(readRecentWikiPages(accountId, tenantId));
     refresh();
@@ -85,8 +88,8 @@ export function WikiConnectionsPanel({
           </summary>
           {connections ? (
             <div className="mt-3 grid gap-4 sm:grid-cols-2">
-              <ConnectionList entries={linksTo} title="Links to" />
-              <ConnectionList entries={linkedFrom} title="Linked from" />
+              <ConnectionList entries={linksTo} title={t(m.linksTo)} />
+              <ConnectionList entries={linkedFrom} title={t(m.linkedFrom)} />
             </div>
           ) : null}
           {partner ? (
@@ -105,10 +108,11 @@ function PointedBackPage({
   href?: string;
   page: WikiGraphNode;
 }) {
+  const t = useT();
   const title = page.title.trim() || page.id;
   const plainBody = pointedBackPlainText(page.body);
   return (
-    <section aria-label="The page that points back" className="mt-4">
+    <section aria-label={t(m.pointedBackPage)} className="mt-4">
       <h3 className="text-sm font-medium text-app-ink">
         {href ? (
           <Link
@@ -149,6 +153,7 @@ function ConnectionList({
   title: string;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const t = useT();
   if (!entries.length) return null;
   const shown = expanded ? entries : entries.slice(0, VISIBLE_CONNECTIONS);
   return (
@@ -175,7 +180,7 @@ function ConnectionList({
           onClick={() => setExpanded((value) => !value)}
           type="button"
         >
-          {expanded ? "Show fewer" : `Show all ${entries.length}`}
+          {expanded ? t(m.showFewer) : t(m.showAll, { count: entries.length })}
         </button>
       ) : null}
     </section>
