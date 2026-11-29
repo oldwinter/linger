@@ -88,8 +88,8 @@ export function BrowserPreferencesSettings() {
       aria-labelledby={headingId}
       className="rounded-2xl border border-border bg-background p-6"
     >
-      <div className="flex min-h-7 items-center justify-between gap-3">
-        <h2 className="text-sm font-medium text-foreground" id={headingId}>
+      <div className="flex min-h-8 items-center justify-between gap-3">
+        <h2 className="text-sm font-medium text-app-ink" id={headingId}>
           {t(m.thisBrowser)}
         </h2>
         {confirming ? null : (
