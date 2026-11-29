@@ -28,6 +28,9 @@ import type {
   TeamHubWorkItemPriority,
   TeamHubWorkItemTimelineEntry,
 } from "@/features/teamhub/teamhub-types";
+import { commonMessages } from "@/i18n/common.messages";
+import { type Translate } from "@/i18n/language";
+import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { dateTimeFormat } from "@/lib/date-format";
 
@@ -49,8 +52,8 @@ import {
   workItemPriorityBadgeClassName,
   workItemPriorityLabel,
   workItemStateLabel,
-  workItemStateLabels,
 } from "./work-item-labels";
+import { workItemsMessages as m } from "./work-items.messages";
 import {
   tenantWorkItemCommentsQueryOptions,
   tenantWorkItemTargetQueryOptions,
@@ -84,6 +87,8 @@ interface PeekTransition {
   label: string;
   resolution?: NonNullable<TeamHubWorkItem["resolution"]>;
   state: TeamHubWorkItem["state"];
+  /** English starts with "Close", so Voice Mode needs the close marker. */
+  voiceClose?: boolean;
 }
 
 type PeekDismissal = "close" | "full-page" | "work-room" | "cancel-edit";
@@ -106,6 +111,7 @@ export function WorkItemPeek({
   workItem: TeamHubWorkItem;
 }) {
   const { client } = useTeamHubRuntime();
+  const t = useT();
   const navigate = useNavigate();
   const target = useQuery(
     tenantWorkItemTargetQueryOptions(client, tenantId, workItem.id),
@@ -217,11 +223,11 @@ export function WorkItemPeek({
   // The drawer outlives the card, so archiving says where the Item went
   // instead of leaving a board behind it that silently lost a card.
   const archiveStatus = unarchive.isSuccess
-    ? "Unarchived."
+    ? t(m.archiveStatusUnarchived)
     : archive.isSuccess
       ? boardShowsArchived
-        ? "Archived."
-        : "Archived. The board hides it until the Archived filter is on."
+        ? t(m.archiveStatusArchived)
+        : t(m.archiveStatusArchivedHidden)
       : undefined;
   function toggleArchive() {
     if (archivePending) return;
@@ -244,7 +250,7 @@ export function WorkItemPeek({
   const shownTimeline = allTimeline
     ? timelineEntries
     : timelineEntries.slice(-timelineLimit);
-  const transitions = allowedTransitions(item);
+  const transitions = allowedTransitions(item, t);
   // The note carries the whole loaded discussion, whatever the short view shows.
   function copyComments() {
     commentsCopy.copy(
@@ -256,7 +262,7 @@ export function WorkItemPeek({
         })),
         title: item.title,
       }),
-      "Copied",
+      t(commonMessages.copied),
     );
   }
 
@@ -264,12 +270,14 @@ export function WorkItemPeek({
     <ModalDialog
       className="work-item-peek"
       closeOnBackdrop
-      description={`${item.kind === "issue" ? "Issue" : "Task"} #${item.number}`}
+      description={t(item.kind === "issue" ? m.issueNumber : m.taskNumber, {
+        number: item.number,
+      })}
       footer={
         <div className="flex w-full flex-col gap-3">
           {closeBlocked && draftPending ? (
             <p className="text-sm text-app-muted" role="status">
-              Wait for saving or sending to finish before leaving.
+              {t(m.waitForDraftFinish)}
             </p>
           ) : null}
           <div className="flex flex-wrap items-center gap-2">
@@ -292,10 +300,11 @@ export function WorkItemPeek({
                 search,
               }}
             >
-              Open full page
+              {t(m.openFullPage)}
             </Link>
             {transitions.map((option) => (
               <Button
+                data-voice-close={option.voiceClose || undefined}
                 disabled={transition.isPending}
                 key={`${option.state}:${option.resolution ?? ""}`}
                 onClick={() =>
@@ -318,12 +327,13 @@ export function WorkItemPeek({
             ))}
             <Button
               aria-busy={archivePending || undefined}
+              data-voice-risk="never"
               disabled={archivePending}
               onClick={toggleArchive}
               size="compact"
               tone="secondary"
             >
-              {archived ? "Unarchive" : "Archive"}
+              {archived ? t(m.unarchive) : t(m.archive)}
             </Button>
           </div>
         </div>
@@ -341,7 +351,7 @@ export function WorkItemPeek({
       <div className="space-y-5 px-5 py-4">
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <span className="rounded-full bg-app-selected px-2 py-0.5 font-medium text-app-ink">
-            {workItemStateLabel(item)}
+            {workItemStateLabel(item, t)}
           </span>
           <span
             className={cn(
@@ -350,10 +360,12 @@ export function WorkItemPeek({
             )}
             data-priority={item.priority}
           >
-            {item.priority}
+            {workItemPriorityLabel(item.priority, t)}
           </span>
           <span className="text-app-muted">
-            Updated {peekDateFormatter.format(new Date(item.updated_at))}
+            {t(m.updatedAt, {
+              date: peekDateFormatter.format(new Date(item.updated_at)),
+            })}
           </span>
           {item.work_room_id ? (
             <Link
@@ -372,7 +384,7 @@ export function WorkItemPeek({
               }}
               to={workRoomPath(tenantId, item.work_room_id)}
             >
-              Open work Room
+              {t(m.openWorkRoomLink)}
             </Link>
           ) : null}
         </div>
@@ -399,7 +411,7 @@ export function WorkItemPeek({
         ) : (
           <div className="flex items-start gap-3">
             <p className="min-w-0 flex-1 whitespace-pre-wrap text-sm leading-6 text-app-body">
-              {item.description || "No description."}
+              {item.description || t(m.noDescription)}
             </p>
             <Button
               id={editButtonId}
@@ -407,13 +419,15 @@ export function WorkItemPeek({
               size="compact"
               tone="secondary"
             >
-              Edit
+              {t(commonMessages.edit)}
             </Button>
           </div>
         )}
 
-        <section aria-label="Assignees" className="space-y-2">
-          <h3 className="text-xs font-medium text-app-muted">Assignees</h3>
+        <section aria-label={t(m.assignees)} className="space-y-2">
+          <h3 className="text-xs font-medium text-app-muted">
+            {t(m.assignees)}
+          </h3>
           {item.assignees.length ? (
             <ul className="space-y-1.5">
               {item.assignees.map(({ actor }) => (
@@ -432,11 +446,13 @@ export function WorkItemPeek({
                       (unassign.isPending && unassign.variables === actor.id) ||
                       undefined
                     }
-                    aria-label={`Unassign ${actor.display_name}`}
+                    aria-label={t(m.unassignNamed, {
+                      name: actor.display_name,
+                    })}
                     disabled={assignmentPending}
                     onClick={() => unassignActor(actor.id)}
                     size="compactIcon"
-                    title={`Unassign ${actor.display_name}`}
+                    title={t(m.unassignNamed, { name: actor.display_name })}
                     tone="ghost"
                   >
                     <Icon icon={Cancel01Icon} size={14} />
@@ -445,7 +461,7 @@ export function WorkItemPeek({
               ))}
             </ul>
           ) : (
-            <p className="text-sm text-app-muted">Unassigned</p>
+            <p className="text-sm text-app-muted">{t(m.unassigned)}</p>
           )}
           <div className="flex flex-wrap items-center gap-2">
             {currentActorId ? (
@@ -456,7 +472,7 @@ export function WorkItemPeek({
                 size="compact"
                 tone="secondary"
               >
-                {assignedToMe ? "Unassign me" : "Assign to me"}
+                {assignedToMe ? t(m.unassignMe) : t(m.assignToMe)}
               </Button>
             ) : null}
             <WorkItemAssigneePicker
@@ -473,30 +489,30 @@ export function WorkItemPeek({
           ) : null}
         </section>
 
-        <section aria-label="Recent comments" className="space-y-2">
+        <section aria-label={t(m.recentComments)} className="space-y-2">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-xs font-medium text-app-muted">
-              Recent comments
+              {t(m.recentComments)}
             </h3>
             <PeekCopyButton
               copiedLabel={commentsCopy.copiedLabel}
               disabled={!visibleComments.length}
               icon={Copy01Icon}
-              label="Copy comments"
+              label={t(m.copyComments)}
               onCopy={copyComments}
               state={commentsCopy.state}
             />
           </div>
           {comments.isPending ? (
-            <p className="text-xs text-app-muted">Loading comments…</p>
+            <p className="text-xs text-app-muted">{t(m.loadingComments)}</p>
           ) : null}
           {comments.isError ? (
             <p className="text-xs text-app-danger" role="alert">
-              Comments could not be loaded.
+              {t(m.commentsCouldNotBeLoaded)}
             </p>
           ) : null}
           {comments.isSuccess && !shownComments.length ? (
-            <p className="text-sm text-app-muted">No comments yet.</p>
+            <p className="text-sm text-app-muted">{t(m.noComments)}</p>
           ) : null}
           <ul className="space-y-3">
             {shownComments.map((comment) => (
@@ -519,18 +535,20 @@ export function WorkItemPeek({
           workItemId={workItem.id}
         />
 
-        <section aria-label="Timeline" className="space-y-2">
-          <h3 className="text-xs font-medium text-app-muted">Timeline</h3>
+        <section aria-label={t(m.timeline)} className="space-y-2">
+          <h3 className="text-xs font-medium text-app-muted">
+            {t(m.timeline)}
+          </h3>
           {timeline.isPending ? (
-            <p className="text-xs text-app-muted">Loading timeline…</p>
+            <p className="text-xs text-app-muted">{t(m.loadingTimeline)}</p>
           ) : null}
           {timeline.isError ? (
             <p className="text-xs text-app-danger" role="alert">
-              Timeline could not be loaded.
+              {t(m.timelineCouldNotBeLoaded)}
             </p>
           ) : null}
           {timeline.isSuccess && !shownTimeline.length ? (
-            <p className="text-sm text-app-muted">No activity yet.</p>
+            <p className="text-sm text-app-muted">{t(m.noActivityYet)}</p>
           ) : null}
           <ol className="space-y-2">
             {shownTimeline.map((entry) => (
@@ -545,7 +563,7 @@ export function WorkItemPeek({
                   {peekDateFormatter.format(new Date(timelineEntryTime(entry)))}
                 </time>
                 <span className="text-app-body">
-                  {timelineEntryLabel(entry)}
+                  {timelineEntryLabel(entry, t)}
                 </span>
               </li>
             ))}
@@ -562,7 +580,7 @@ export function WorkItemPeek({
 
         {target.isError ? (
           <p className="text-xs text-app-danger" role="alert">
-            The latest Work Item details could not be loaded.
+            {t(m.workItemDetailsLoadFailed)}
           </p>
         ) : null}
         {transition.error ? (
@@ -583,9 +601,9 @@ export function WorkItemPeek({
           description={
             editStatus === "dirty"
               ? dismissal !== "cancel-edit" && commentStatus === "dirty"
-                ? "Your changes and comment have not been saved or sent."
-                : "Your changes have not been saved."
-              : "Your comment has not been sent."
+                ? t(m.unsavedChangesAndComment)
+                : t(m.unsavedChanges)
+              : t(m.unsavedComment)
           }
           footer={
             <>
@@ -595,22 +613,26 @@ export function WorkItemPeek({
                 onClick={continueEditing}
                 tone="primary"
               >
-                Continue editing
+                {t(m.continueEditing)}
               </Button>
-              <Button onClick={() => finishDismissal(dismissal)} tone="danger">
+              <Button
+                data-voice-risk="never"
+                onClick={() => finishDismissal(dismissal)}
+                tone="danger"
+              >
                 {dismissal === "cancel-edit"
-                  ? "Discard edits"
+                  ? t(m.discardEdits)
                   : dismissal === "full-page"
-                    ? "Discard and open page"
+                    ? t(m.discardAndOpenPage)
                     : dismissal === "work-room"
-                      ? "Discard and open Room"
-                      : "Discard and close"}
+                      ? t(m.discardAndOpenRoom)
+                      : t(m.discardAndClose)}
               </Button>
             </>
           }
           onClose={continueEditing}
           size="sm"
-          title="Discard unsaved work?"
+          title={t(m.discardUnsavedWork)}
         >
           {null}
         </ModalDialog>
@@ -627,12 +649,13 @@ function PeekCopyLink({
   tenantId: string;
   workItem: TeamHubWorkItem;
 }) {
+  const t = useT();
   const { copiedLabel, copyLink, state } = useWorkItemCopy(tenantId, workItem);
   return (
     <PeekCopyButton
       copiedLabel={copiedLabel}
       icon={Copy01Icon}
-      label="Copy link"
+      label={t(m.copyLink)}
       onCopy={copyLink}
       state={state}
     />
@@ -647,6 +670,7 @@ function PeekCopyMarkdown({
   tenantId: string;
   workItem: TeamHubWorkItem;
 }) {
+  const t = useT();
   const { copiedLabel, copyMarkdown, state } = useWorkItemCopy(
     tenantId,
     workItem,
@@ -655,7 +679,7 @@ function PeekCopyMarkdown({
     <PeekCopyButton
       copiedLabel={copiedLabel}
       icon={Note01Icon}
-      label="Copy as Markdown"
+      label={t(m.copyAsMarkdown)}
       onCopy={copyMarkdown}
       state={state}
     />
@@ -745,6 +769,7 @@ function PeekListToggle({
   /** Every entry already loaded for this peek. */
   total: number;
 }) {
+  const t = useT();
   const buttonRef = useRef<HTMLButtonElement>(null);
   // Captured on click, consumed by the render that shows the new height, so an
   // unrelated render in between cannot move the scroll.
@@ -776,7 +801,11 @@ function PeekListToggle({
       ref={buttonRef}
       type="button"
     >
-      {expanded ? "Show fewer" : `Show all ${total} ${noun}s`}
+      {expanded
+        ? t(m.showFewer)
+        : t(noun === "comment" ? m.showAllComments : m.showAllEvents, {
+            count: total,
+          })}
     </button>
   );
 }
@@ -800,6 +829,7 @@ function WorkItemEditForm({
   onDraftStatusChange: (status: WorkItemDraftStatus) => void;
   tenantId: string;
 }) {
+  const t = useT();
   const update = useUpdateWorkItem(tenantId, item.id);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const [baseline] = useState(item);
@@ -859,7 +889,7 @@ function WorkItemEditForm({
     <form className="space-y-3" onSubmit={handleSubmit}>
       <label className="block">
         <span className="mb-1.5 block text-sm font-medium text-app-ink">
-          Title
+          {t(m.titleLabel)}
         </span>
         <input
           aria-invalid={titleTooLong || undefined}
@@ -868,34 +898,34 @@ function WorkItemEditForm({
           }`}
           disabled={update.isPending}
           onChange={(event) => setTitle(event.target.value)}
-          placeholder="What needs to be done?"
+          placeholder={t(m.titlePlaceholder)}
           ref={titleInputRef}
           value={title}
         />
       </label>
       {titleTooLong ? (
         <span className="block text-sm text-app-danger" role="alert">
-          A title can be at most {WORK_ITEM_TITLE_LIMIT} characters long.
+          {t(m.titleTooLong, { limit: WORK_ITEM_TITLE_LIMIT })}
         </span>
       ) : null}
 
       <label className="block">
         <span className="mb-1.5 block text-sm font-medium text-app-ink">
-          Description
+          {t(m.descriptionLabel)}
         </span>
         <textarea
           className="ui-field-control min-h-20 w-full"
           disabled={update.isPending}
           onChange={(event) => setDescription(event.target.value)}
-          placeholder="Add details"
+          placeholder={t(m.descriptionPlaceholder)}
           value={description}
         />
       </label>
 
       <label className="block text-sm font-medium text-app-body">
-        Priority
+        {t(m.priority)}
         <Select
-          aria-label="Priority"
+          aria-label={t(m.priority)}
           className="mt-1 w-full"
           disabled={update.isPending}
           onValueChange={(value) =>
@@ -905,7 +935,7 @@ function WorkItemEditForm({
         >
           {workItemPriorities.map((option) => (
             <SelectItem key={option} value={option}>
-              {workItemPriorityLabel(option)}
+              {workItemPriorityLabel(option, t)}
             </SelectItem>
           ))}
         </Select>
@@ -925,7 +955,7 @@ function WorkItemEditForm({
           tone="primary"
           type="submit"
         >
-          Save
+          {t(commonMessages.save)}
         </Button>
         <Button
           disabled={update.isPending}
@@ -933,7 +963,7 @@ function WorkItemEditForm({
           size="compact"
           tone="secondary"
         >
-          Cancel
+          {t(commonMessages.cancel)}
         </Button>
       </div>
     </form>
@@ -944,31 +974,44 @@ function WorkItemEditForm({
  * TeamHub refuses a transition on a managed Task, whose execution is owned by
  * its Agent, so the peek offers none there.
  */
-function allowedTransitions(item: TeamHubWorkItem): PeekTransition[] {
+function allowedTransitions(
+  item: TeamHubWorkItem,
+  t: Translate,
+): PeekTransition[] {
   if (item.task_execution) return [];
   switch (item.state) {
     case "open":
       return [
-        { label: "Start", state: "in_progress" },
-        { label: "Resolve", resolution: "completed", state: "resolved" },
+        { label: t(m.actionStart), state: "in_progress" },
         {
-          label: "Close as not planned",
+          label: t(m.actionResolve),
+          resolution: "completed",
+          state: "resolved",
+        },
+        {
+          label: t(m.actionCloseAsNotPlanned),
           resolution: "not_planned",
           state: "resolved",
+          voiceClose: true,
         },
       ];
     case "in_progress":
       return [
-        { label: "Move to Todo", state: "open" },
-        { label: "Resolve", resolution: "completed", state: "resolved" },
+        { label: t(m.actionMoveToTodo), state: "open" },
         {
-          label: "Close as not planned",
+          label: t(m.actionResolve),
+          resolution: "completed",
+          state: "resolved",
+        },
+        {
+          label: t(m.actionCloseAsNotPlanned),
           resolution: "not_planned",
           state: "resolved",
+          voiceClose: true,
         },
       ];
     case "resolved":
-      return [{ label: "Reopen", state: "open" }];
+      return [{ label: t(m.actionReopen), state: "open" }];
   }
 }
 
@@ -984,12 +1027,15 @@ function timelineEntryTime(entry: TeamHubWorkItemTimelineEntry) {
     : entry.activity.occurred_at;
 }
 
-function timelineEntryLabel(entry: TeamHubWorkItemTimelineEntry) {
+function timelineEntryLabel(entry: TeamHubWorkItemTimelineEntry, t: Translate) {
   if (entry.type === "comment") {
-    return `${entry.comment.author.display_name} commented`;
+    return t(m.timelineCommented, { name: entry.comment.author.display_name });
   }
   const { activity } = entry;
-  return `${activity.actor.display_name} ${activityAction(activity)}`;
+  return t(m.timelineActorAction, {
+    action: activityAction(activity, t),
+    name: activity.actor.display_name,
+  });
 }
 
 function activityAction(
@@ -997,39 +1043,42 @@ function activityAction(
     TeamHubWorkItemTimelineEntry,
     { type: "activity" }
   >["activity"],
+  t: Translate,
 ) {
   switch (activity.kind) {
     case "created":
-      return "created the item";
+      return t(m.timelineCreated);
     case "metadata_updated":
-      return "updated the item";
+      return t(m.timelineUpdated);
     case "state_transitioned":
       return activity.to_state
-        ? `moved the item to ${workItemStateLabels[activity.to_state]}`
-        : "changed the item state";
+        ? t(m.timelineMovedTo, {
+            state: workItemStateLabel({ state: activity.to_state }, t),
+          })
+        : t(m.timelineChangedState);
     case "archived":
-      return "archived the item";
+      return t(m.timelineArchived);
     case "unarchived":
-      return "unarchived the item";
+      return t(m.timelineUnarchived);
     case "assignment_added":
-      return "added an assignee";
+      return t(m.timelineAssigneeAdded);
     case "assignment_removed":
-      return "removed an assignee";
+      return t(m.timelineAssigneeRemoved);
     case "access_grant_added":
-      return "granted access";
+      return t(m.timelineAccessGranted);
     case "access_grant_removed":
-      return "revoked access";
+      return t(m.timelineAccessRevoked);
     case "comment_edited":
-      return "edited a comment";
+      return t(m.timelineCommentEdited);
     case "comment_deleted":
-      return "deleted a comment";
+      return t(m.timelineCommentDeleted);
     case "work_room_created":
-      return "created the work Room";
+      return t(m.timelineWorkRoomCreated);
     case "execution_control_requested":
-      return "requested an execution change";
+      return t(m.timelineExecutionChangeRequested);
     case "task_recovery_decision":
-      return "made a recovery decision";
+      return t(m.timelineRecoveryDecision);
     case "mandate_recorded":
-      return "recorded a mandate";
+      return t(m.timelineMandateRecorded);
   }
 }

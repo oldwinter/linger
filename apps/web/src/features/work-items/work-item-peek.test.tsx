@@ -21,8 +21,12 @@ import type {
   TeamHubWorkItemComment,
   TeamHubWorkItemTimelineEntry,
 } from "@/features/teamhub/teamhub-types";
+import { commonMessages } from "@/i18n/common.messages";
+import { translate } from "@/i18n/language";
 
+import { workItemStateLabel } from "./work-item-labels";
 import { WorkItemsPage } from "./work-items-page";
+import { workItemsMessages as m } from "./work-items.messages";
 
 const WORK_ITEMS_PATH = "/v0/tenants/{tenantId}/work-items";
 const COMMENTS_PATH = "/v0/work-items/{workItemId}/comments";
@@ -72,21 +76,30 @@ describe("Work Item peek", () => {
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
     });
-    expect(within(dialog).getByText("Issue #42")).toBeVisible();
+    expect(
+      within(dialog).getByText(translate(m.issueNumber, { number: 42 })),
+    ).toBeVisible();
     expect(within(dialog).getByText("Email login returns 500.")).toBeVisible();
-    expect(within(dialog).getByText("Open")).toBeVisible();
-    expect(within(dialog).getByText("high")).toBeVisible();
+    expect(within(dialog).getByText(translate(m.stateOpen))).toBeVisible();
+    expect(within(dialog).getByText(translate(m.priorityHigh))).toBeVisible();
     expect(within(dialog).getAllByText("Codex").length).toBeGreaterThan(0);
     expect(await within(dialog).findByText("Second note")).toBeVisible();
     expect(
-      within(dialog).getByText("Jenny Bin created the item"),
+      within(dialog).getByText(
+        translate(m.timelineActorAction, {
+          action: translate(m.timelineCreated),
+          name: "Jenny Bin",
+        }),
+      ),
     ).toBeVisible();
-    expect(within(dialog).getByRole("button", { name: "Start" })).toBeVisible();
     expect(
-      within(dialog).getByRole("button", { name: "Resolve" }),
+      within(dialog).getByRole("button", { name: translate(m.actionStart) }),
     ).toBeVisible();
     expect(
-      within(dialog).getByRole("link", { name: "Open full page" }),
+      within(dialog).getByRole("button", { name: translate(m.actionResolve) }),
+    ).toBeVisible();
+    expect(
+      within(dialog).getByRole("link", { name: translate(m.openFullPage) }),
     ).toHaveAttribute("href", "/t/tenant-northstar/work-items/workitem-login");
   });
 
@@ -115,7 +128,9 @@ describe("Work Item peek", () => {
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Start" }));
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: translate(m.actionStart) }),
+    );
 
     await waitFor(() =>
       expect(posted).toEqual([{ expected_version: 1, state: "in_progress" }]),
@@ -125,14 +140,16 @@ describe("Work Item peek", () => {
       TRANSITION_PATH,
     );
     expect(transitionRequest?.headers.get("Idempotency-Key")).toMatch(/^web:/u);
-    expect(await within(dialog).findByText("In progress")).toBeVisible();
+    expect(
+      await within(dialog).findByText(translate(m.stateInProgress)),
+    ).toBeVisible();
     await waitFor(() =>
       expect(
         runtime.server.requestsTo("GET", WORK_ITEMS_PATH).length,
       ).toBeGreaterThan(1),
     );
     const inProgress = await screen.findByRole("region", {
-      name: "In progress",
+      name: translate(m.stateInProgress),
     });
     expect(
       await within(inProgress).findByText("Fix login failure"),
@@ -178,7 +195,7 @@ describe("Work Item peek", () => {
       renderPage(runtime);
       const dialog = await openPeek("Fix login failure");
       const textarea = within(dialog).getByRole("textbox", {
-        name: "Add a comment",
+        name: translate(m.addCommentLabel),
       });
       fireEvent.change(textarea, {
         target: { value: "Keep these details until I finish checking." },
@@ -195,25 +212,32 @@ describe("Work Item peek", () => {
       } else {
         fireEvent.click(
           within(dialog).getByRole(exit === "Close" ? "button" : "link", {
-            name: exit,
+            name:
+              exit === "Close"
+                ? translate(commonMessages.close)
+                : translate(m.openFullPage),
           }),
         );
       }
 
       const confirmation = await screen.findByRole("dialog", {
-        name: "Discard unsaved work?",
+        name: translate(m.discardUnsavedWork),
       });
       expect(
-        within(confirmation).getByText("Your comment has not been sent."),
+        within(confirmation).getByText(translate(m.unsavedComment)),
       ).toBeVisible();
       expect(
-        within(confirmation).getByRole("button", { name: "Continue editing" }),
+        within(confirmation).getByRole("button", {
+          name: translate(m.continueEditing),
+        }),
       ).toHaveFocus();
       expect(screen.getByTestId("location")).toHaveTextContent(
         "/t/tenant-northstar/dashboard",
       );
       fireEvent.click(
-        within(confirmation).getByRole("button", { name: "Continue editing" }),
+        within(confirmation).getByRole("button", {
+          name: translate(m.continueEditing),
+        }),
       );
 
       expect(confirmation).not.toBeInTheDocument();
@@ -251,7 +275,7 @@ describe("Work Item peek", () => {
     });
     expect(screen.queryByText("Agent-owned work")).not.toBeInTheDocument();
     const fullPage = within(dialog).getByRole("link", {
-      name: "Open full page",
+      name: translate(m.openFullPage),
     });
     expect(fullPage).toHaveAttribute(
       "href",
@@ -279,19 +303,28 @@ describe("Work Item peek", () => {
     renderPage(runtime, "/t/tenant-northstar/dashboard?room=room-all");
     const dialog = await openPeek("Fix login failure");
     fireEvent.change(
-      within(dialog).getByRole("textbox", { name: "Add a comment" }),
+      within(dialog).getByRole("textbox", {
+        name: translate(m.addCommentLabel),
+      }),
       { target: { value: "Check this in the morning." } },
     );
-    fireEvent.click(within(dialog).getByRole("button", { name: "Edit" }));
-    fireEvent.change(within(dialog).getByLabelText("Description"), {
-      target: { value: "My revised investigation notes." },
-    });
     fireEvent.click(
-      within(dialog).getByRole("link", { name: "Open full page" }),
+      within(dialog).getByRole("button", {
+        name: translate(commonMessages.edit),
+      }),
+    );
+    fireEvent.change(
+      within(dialog).getByLabelText(translate(m.descriptionLabel)),
+      {
+        target: { value: "My revised investigation notes." },
+      },
+    );
+    fireEvent.click(
+      within(dialog).getByRole("link", { name: translate(m.openFullPage) }),
     );
 
     const confirmation = await screen.findByRole("dialog", {
-      name: "Discard unsaved work?",
+      name: translate(m.discardUnsavedWork),
     });
     expect(confirmation).toHaveTextContent(
       "Your changes and comment have not been saved or sent.",
@@ -301,7 +334,7 @@ describe("Work Item peek", () => {
     );
     fireEvent.click(
       within(confirmation).getByRole("button", {
-        name: "Discard and open page",
+        name: translate(m.discardAndOpenPage),
       }),
     );
 
@@ -328,12 +361,16 @@ describe("Work Item peek", () => {
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Start" }));
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: translate(m.actionStart) }),
+    );
 
     expect(await within(dialog).findByRole("alert")).toHaveTextContent(
       "Work Item changed elsewhere.",
     );
-    expect(within(dialog).getByRole("button", { name: "Start" })).toBeEnabled();
+    expect(
+      within(dialog).getByRole("button", { name: translate(m.actionStart) }),
+    ).toBeEnabled();
   });
 
   it("posts a comment and refreshes the comments and timeline", async () => {
@@ -374,13 +411,15 @@ describe("Work Item peek", () => {
     });
     expect(await within(dialog).findByText("First note")).toBeVisible();
     const textarea = within(dialog).getByRole("textbox", {
-      name: "Add a comment",
+      name: translate(m.addCommentLabel),
     });
 
     fireEvent.change(textarea, {
       target: { value: "  Thanks, looking now.  " },
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Submit" }));
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: translate(m.submitComment) }),
+    );
 
     expect(
       await within(dialog).findByText("Thanks, looking now."),
@@ -441,9 +480,11 @@ describe("Work Item peek", () => {
       name: "Fix login failure",
     });
     const textarea = await within(dialog).findByRole("textbox", {
-      name: "Add a comment",
+      name: translate(m.addCommentLabel),
     });
-    const submit = within(dialog).getByRole("button", { name: "Submit" });
+    const submit = within(dialog).getByRole("button", {
+      name: translate(m.submitComment),
+    });
 
     expect(submit).toBeDisabled();
     fireEvent.change(textarea, { target: { value: "   " } });
@@ -460,13 +501,13 @@ describe("Work Item peek", () => {
     fireEvent(dialog, new Event("cancel", { bubbles: true, cancelable: true }));
     fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
     fireEvent.click(
-      within(dialog).getByRole("link", { name: "Open full page" }),
+      within(dialog).getByRole("link", { name: translate(m.openFullPage) }),
     );
     expect(within(dialog).getByRole("status")).toHaveTextContent(
       "Wait for saving or sending to finish before leaving.",
     );
     expect(
-      screen.queryByRole("dialog", { name: "Discard unsaved work?" }),
+      screen.queryByRole("dialog", { name: translate(m.discardUnsavedWork) }),
     ).not.toBeInTheDocument();
     expect(textarea).toHaveValue("Thanks, looking now.");
     expect(screen.getByTestId("location")).toHaveTextContent(
@@ -515,9 +556,11 @@ describe("Work Item peek", () => {
       name: "Fix login failure",
     });
     const textarea = await within(dialog).findByRole("textbox", {
-      name: "Add a comment",
+      name: translate(m.addCommentLabel),
     });
-    const submit = within(dialog).getByRole("button", { name: "Submit" });
+    const submit = within(dialog).getByRole("button", {
+      name: translate(m.submitComment),
+    });
 
     fireEvent.change(textarea, { target: { value: "Thanks, looking now." } });
     fireEvent.click(submit);
@@ -530,7 +573,7 @@ describe("Work Item peek", () => {
 
     fireEvent(dialog, new Event("cancel", { bubbles: true, cancelable: true }));
     const confirmation = await screen.findByRole("dialog", {
-      name: "Discard unsaved work?",
+      name: translate(m.discardUnsavedWork),
     });
     fireEvent(
       confirmation,
@@ -579,13 +622,13 @@ describe("Work Item peek", () => {
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
     });
-    expect(within(dialog).getByText("Unassigned")).toBeVisible();
+    expect(within(dialog).getByText(translate(m.unassigned))).toBeVisible();
     expect(
-      within(dialog).queryByRole("button", { name: "Unassign me" }),
+      within(dialog).queryByRole("button", { name: translate(m.unassignMe) }),
     ).toBeNull();
 
     fireEvent.click(
-      within(dialog).getByRole("button", { name: "Assign to me" }),
+      within(dialog).getByRole("button", { name: translate(m.assignToMe) }),
     );
 
     await waitFor(() =>
@@ -597,9 +640,11 @@ describe("Work Item peek", () => {
     );
     expect(request?.headers.get("Idempotency-Key")).toMatch(/^web:/u);
     expect(await within(dialog).findByText(human.display_name)).toBeVisible();
-    expect(within(dialog).queryByText("Unassigned")).toBeNull();
+    expect(within(dialog).queryByText(translate(m.unassigned))).toBeNull();
     expect(
-      await within(dialog).findByRole("button", { name: "Unassign me" }),
+      await within(dialog).findByRole("button", {
+        name: translate(m.unassignMe),
+      }),
     ).toBeVisible();
     await waitFor(() =>
       expect(
@@ -643,7 +688,7 @@ describe("Work Item peek", () => {
     expect(within(dialog).getByText("Codex")).toBeVisible();
 
     fireEvent.click(
-      within(dialog).getByRole("button", { name: "Unassign me" }),
+      within(dialog).getByRole("button", { name: translate(m.unassignMe) }),
     );
 
     await waitFor(() =>
@@ -660,7 +705,9 @@ describe("Work Item peek", () => {
     );
     expect(within(dialog).getByText("Codex")).toBeVisible();
     expect(
-      await within(dialog).findByRole("button", { name: "Assign to me" }),
+      await within(dialog).findByRole("button", {
+        name: translate(m.assignToMe),
+      }),
     ).toBeVisible();
   });
 
@@ -686,7 +733,7 @@ describe("Work Item peek", () => {
       name: "Fix login failure",
     });
     const control = within(dialog).getByRole("button", {
-      name: "Assign to me",
+      name: translate(m.assignToMe),
     });
 
     fireEvent.click(control);
@@ -719,15 +766,15 @@ describe("Work Item peek", () => {
       name: "Fix login failure",
     });
     fireEvent.click(
-      within(dialog).getByRole("button", { name: "Assign to me" }),
+      within(dialog).getByRole("button", { name: translate(m.assignToMe) }),
     );
 
     expect(await within(dialog).findByRole("alert")).toHaveTextContent(
       "This Actor cannot be assigned right now.",
     );
-    expect(within(dialog).getByText("Unassigned")).toBeVisible();
+    expect(within(dialog).getByText(translate(m.unassigned))).toBeVisible();
     expect(
-      within(dialog).getByRole("button", { name: "Assign to me" }),
+      within(dialog).getByRole("button", { name: translate(m.assignToMe) }),
     ).toBeEnabled();
   });
 
@@ -755,17 +802,17 @@ describe("Work Item peek", () => {
 
     expect(await within(picker).findByText("Maya Chen")).toBeVisible();
     expect(
-      within(picker).getByRole("region", { name: "People" }),
+      within(picker).getByRole("region", { name: translate(m.people) }),
     ).toBeVisible();
     expect(
-      within(picker).getByRole("region", { name: "Agents" }),
+      within(picker).getByRole("region", { name: translate(m.agents) }),
     ).toBeVisible();
     expect(within(picker).getByText("Lev8 GTM")).toBeVisible();
     expect(within(picker).queryByText("Codex")).toBeNull();
     // Five Actors are short enough to scan without a search field.
     expect(
       within(picker).queryByRole("searchbox", {
-        name: "Search people and agents",
+        name: translate(m.searchPeopleAndAgents),
       }),
     ).toBeNull();
   });
@@ -807,7 +854,7 @@ describe("Work Item peek", () => {
     expect(request?.headers.get("Idempotency-Key")).toMatch(/^web:/u);
     await waitFor(() =>
       expect(
-        screen.queryByRole("dialog", { name: "Assign someone" }),
+        screen.queryByRole("dialog", { name: translate(m.assignSomeone) }),
       ).not.toBeInTheDocument(),
     );
     expect(await within(dialog).findByText("Maya Chen")).toBeVisible();
@@ -855,16 +902,16 @@ describe("Work Item peek", () => {
 
     fireEvent.click(option);
     await waitFor(() => expect(option).toBeDisabled());
-    expect(within(picker).getByText("Assigning…")).toBeVisible();
+    expect(within(picker).getByText(translate(m.assigning))).toBeVisible();
     fireEvent.click(option);
     expect(
-      screen.getByRole("dialog", { name: "Assign someone" }),
+      screen.getByRole("dialog", { name: translate(m.assignSomeone) }),
     ).toBeVisible();
 
     finish();
     await waitFor(() =>
       expect(
-        screen.queryByRole("dialog", { name: "Assign someone" }),
+        screen.queryByRole("dialog", { name: translate(m.assignSomeone) }),
       ).not.toBeInTheDocument(),
     );
     expect(runtime.server.requestsTo("PUT", ASSIGNMENT_PATH)).toHaveLength(1);
@@ -898,12 +945,12 @@ describe("Work Item peek", () => {
       "This Actor cannot be assigned right now.",
     );
     expect(
-      screen.getByRole("dialog", { name: "Assign someone" }),
+      screen.getByRole("dialog", { name: translate(m.assignSomeone) }),
     ).toBeVisible();
     const option = within(picker).getByRole("button", { name: "Maya Chen" });
     expect(option).toHaveAttribute("aria-current", "true");
     expect(option).toBeEnabled();
-    expect(within(dialog).getByText("Unassigned")).toBeVisible();
+    expect(within(dialog).getByText(translate(m.unassigned))).toBeVisible();
   });
 
   it("retries the same choice with its idempotency key", async () => {
@@ -957,7 +1004,7 @@ describe("Work Item peek", () => {
     );
     await waitFor(() =>
       expect(
-        screen.queryByRole("dialog", { name: "Assign someone" }),
+        screen.queryByRole("dialog", { name: translate(m.assignSomeone) }),
       ).not.toBeInTheDocument(),
     );
     expect(await within(dialog).findByText("Maya Chen")).toBeVisible();
@@ -987,7 +1034,7 @@ describe("Work Item peek", () => {
     });
     const picker = await openAssigneePicker(dialog);
     const search = await within(picker).findByRole("searchbox", {
-      name: "Search people and agents",
+      name: translate(m.searchPeopleAndAgents),
     });
 
     fireEvent.change(search, { target: { value: "maya" } });
@@ -1036,7 +1083,9 @@ describe("Work Item peek", () => {
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Archive" }));
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: translate(m.archive) }),
+    );
 
     await waitFor(() => expect(posted).toEqual([{ expected_version: 1 }]));
     const [request] = runtime.server.requestsTo("POST", ARCHIVE_PATH);
@@ -1048,10 +1097,10 @@ describe("Work Item peek", () => {
       "Archived. The board hides it until the Archived filter is on.",
     );
     expect(
-      within(dialog).getByRole("button", { name: "Unarchive" }),
+      within(dialog).getByRole("button", { name: translate(m.unarchive) }),
     ).toBeVisible();
     expect(
-      within(dialog).queryByRole("button", { name: "Archive" }),
+      within(dialog).queryByRole("button", { name: translate(m.archive) }),
     ).toBeNull();
     await waitFor(() =>
       expect(
@@ -1067,7 +1116,9 @@ describe("Work Item peek", () => {
       screen.queryByRole("link", { name: /Fix login failure/ }),
     ).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Archived" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.archived) }),
+    );
 
     expect(
       await screen.findByRole("link", { name: /Fix login failure/ }),
@@ -1097,10 +1148,12 @@ describe("Work Item peek", () => {
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Archive" }));
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: translate(m.archive) }),
+    );
 
     const status = await within(dialog).findByRole("status");
-    expect(status.textContent).toBe("Archived.");
+    expect(status.textContent).toBe(translate(m.archiveStatusArchived));
   });
 
   it("unarchives the Item and returns it to the board", async () => {
@@ -1131,7 +1184,9 @@ describe("Work Item peek", () => {
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Unarchive" }));
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: translate(m.unarchive) }),
+    );
 
     await waitFor(() => expect(posted).toEqual([{ expected_version: 1 }]));
     const [request] = runtime.server.requestsTo("POST", UNARCHIVE_PATH);
@@ -1144,10 +1199,10 @@ describe("Work Item peek", () => {
       "Unarchived.",
     );
     expect(
-      within(dialog).getByRole("button", { name: "Archive" }),
+      within(dialog).getByRole("button", { name: translate(m.archive) }),
     ).toBeVisible();
     expect(
-      within(dialog).queryByRole("button", { name: "Unarchive" }),
+      within(dialog).queryByRole("button", { name: translate(m.unarchive) }),
     ).toBeNull();
 
     fireEvent(dialog, new Event("cancel", { bubbles: true, cancelable: true }));
@@ -1187,7 +1242,9 @@ describe("Work Item peek", () => {
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
     });
-    const control = within(dialog).getByRole("button", { name: "Archive" });
+    const control = within(dialog).getByRole("button", {
+      name: translate(m.archive),
+    });
 
     fireEvent.click(control);
     await waitFor(() => expect(control).toBeDisabled());
@@ -1214,7 +1271,9 @@ describe("Work Item peek", () => {
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Archive" }));
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: translate(m.archive) }),
+    );
 
     expect(await within(dialog).findByRole("alert")).toHaveTextContent(
       "Work Item changed elsewhere.",
@@ -1223,10 +1282,10 @@ describe("Work Item peek", () => {
       screen.getByRole("dialog", { name: "Fix login failure" }),
     ).toBeVisible();
     expect(
-      within(dialog).getByRole("button", { name: "Archive" }),
+      within(dialog).getByRole("button", { name: translate(m.archive) }),
     ).toBeEnabled();
     expect(within(dialog).queryByRole("status")).toBeNull();
-    expect(within(dialog).getByText("Open")).toBeVisible();
+    expect(within(dialog).getByText(translate(m.stateOpen))).toBeVisible();
   });
 
   it("saves only the fields the person changed under the item's revision", async () => {
@@ -1260,14 +1319,25 @@ describe("Work Item peek", () => {
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Edit" }));
-    fireEvent.change(within(dialog).getByLabelText("Title"), {
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: translate(commonMessages.edit),
+      }),
+    );
+    fireEvent.change(within(dialog).getByLabelText(translate(m.titleLabel)), {
       target: { value: "  Fix login redirect  " },
     });
-    fireEvent.change(within(dialog).getByLabelText("Description"), {
-      target: { value: "Email login loops." },
-    });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    fireEvent.change(
+      within(dialog).getByLabelText(translate(m.descriptionLabel)),
+      {
+        target: { value: "Email login loops." },
+      },
+    );
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: translate(commonMessages.save),
+      }),
+    );
 
     await waitFor(() =>
       expect(posted).toEqual([
@@ -1288,9 +1358,13 @@ describe("Work Item peek", () => {
       name: "Fix login redirect",
     });
     expect(within(updatedDialog).getByText("Email login loops.")).toBeVisible();
-    expect(within(updatedDialog).getByText("high")).toBeVisible();
     expect(
-      within(updatedDialog).queryByRole("button", { name: "Save" }),
+      within(updatedDialog).getByText(translate(m.priorityHigh)),
+    ).toBeVisible();
+    expect(
+      within(updatedDialog).queryByRole("button", {
+        name: translate(commonMessages.save),
+      }),
     ).toBeNull();
     await waitFor(() =>
       expect(
@@ -1329,15 +1403,27 @@ describe("Work Item peek", () => {
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Edit" }));
-    fireEvent.click(within(dialog).getByRole("combobox", { name: "Priority" }));
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: translate(commonMessages.edit),
+      }),
+    );
+    fireEvent.click(
+      within(dialog).getByRole("combobox", { name: translate(m.priority) }),
+    );
     fireEvent.click(await screen.findByRole("option", { name: "Urgent" }));
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: translate(commonMessages.save),
+      }),
+    );
 
     await waitFor(() =>
       expect(posted).toEqual([{ expected_version: 1, priority: "urgent" }]),
     );
-    expect(await within(dialog).findByText("urgent")).toBeVisible();
+    expect(
+      await within(dialog).findByText(translate(m.priorityUrgent)),
+    ).toBeVisible();
     expect(within(dialog).getByText("Fix login failure")).toBeVisible();
   });
 
@@ -1353,9 +1439,15 @@ describe("Work Item peek", () => {
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Edit" }));
-    const title = within(dialog).getByLabelText("Title");
-    const save = within(dialog).getByRole("button", { name: "Save" });
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: translate(commonMessages.edit),
+      }),
+    );
+    const title = within(dialog).getByLabelText(translate(m.titleLabel));
+    const save = within(dialog).getByRole("button", {
+      name: translate(commonMessages.save),
+    });
 
     fireEvent.change(title, { target: { value: "   " } });
     expect(save).toBeDisabled();
@@ -1365,7 +1457,7 @@ describe("Work Item peek", () => {
     fireEvent.change(title, { target: { value: "t".repeat(241) } });
     expect(save).toBeDisabled();
     expect(
-      within(dialog).getByText("A title can be at most 240 characters long."),
+      within(dialog).getByText(translate(m.titleTooLong, { limit: 240 })),
     ).toBeVisible();
     expect(runtime.server.requestsTo("PATCH", WORK_ITEM_PATH)).toHaveLength(0);
   });
@@ -1387,31 +1479,51 @@ describe("Work Item peek", () => {
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Edit" }));
-    fireEvent.change(within(dialog).getByLabelText("Title"), {
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: translate(commonMessages.edit),
+      }),
+    );
+    fireEvent.change(within(dialog).getByLabelText(translate(m.titleLabel)), {
       target: { value: "Draft title" },
     });
     const commentInput = within(dialog).getByRole("textbox", {
-      name: "Add a comment",
+      name: translate(m.addCommentLabel),
     });
     fireEvent.change(commentInput, {
       target: { value: "Keep my separate comment." },
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: translate(commonMessages.cancel),
+      }),
+    );
 
     const confirmation = await screen.findByRole("dialog", {
-      name: "Discard unsaved work?",
+      name: translate(m.discardUnsavedWork),
     });
-    expect(confirmation).toHaveTextContent("Your changes have not been saved.");
+    expect(confirmation).toHaveTextContent(translate(m.unsavedChanges));
     fireEvent.click(
-      within(confirmation).getByRole("button", { name: "Continue editing" }),
+      within(confirmation).getByRole("button", {
+        name: translate(m.continueEditing),
+      }),
     );
-    expect(within(dialog).getByLabelText("Title")).toHaveValue("Draft title");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(within(dialog).getByLabelText(translate(m.titleLabel))).toHaveValue(
+      "Draft title",
+    );
     fireEvent.click(
-      await screen.findByRole("button", { name: "Discard edits" }),
+      within(dialog).getByRole("button", {
+        name: translate(commonMessages.cancel),
+      }),
     );
-    expect(within(dialog).queryByRole("button", { name: "Save" })).toBeNull();
+    fireEvent.click(
+      await screen.findByRole("button", { name: translate(m.discardEdits) }),
+    );
+    expect(
+      within(dialog).queryByRole("button", {
+        name: translate(commonMessages.save),
+      }),
+    ).toBeNull();
     expect(within(dialog).getByText("Email login returns 500.")).toBeVisible();
     expect(screen.getByRole("dialog")).toHaveAccessibleName(
       "Fix login failure",
@@ -1420,12 +1532,18 @@ describe("Work Item peek", () => {
     expect(commentInput).toHaveValue("Keep my separate comment.");
     await waitFor(() =>
       expect(
-        within(dialog).getByRole("button", { name: "Edit" }),
+        within(dialog).getByRole("button", {
+          name: translate(commonMessages.edit),
+        }),
       ).toHaveFocus(),
     );
 
-    fireEvent.click(within(dialog).getByRole("button", { name: "Edit" }));
-    expect(within(dialog).getByLabelText("Title")).toHaveValue(
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: translate(commonMessages.edit),
+      }),
+    );
+    expect(within(dialog).getByLabelText(translate(m.titleLabel))).toHaveValue(
       "Fix login failure",
     );
   });
@@ -1445,19 +1563,31 @@ describe("Work Item peek", () => {
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Edit" }));
-    fireEvent.change(within(dialog).getByLabelText("Title"), {
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: translate(commonMessages.edit),
+      }),
+    );
+    fireEvent.change(within(dialog).getByLabelText(translate(m.titleLabel)), {
       target: { value: "Fix login redirect" },
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: translate(commonMessages.save),
+      }),
+    );
 
     expect(await within(dialog).findByRole("alert")).toHaveTextContent(
       "Work Item changed elsewhere.",
     );
-    expect(within(dialog).getByLabelText("Title")).toHaveValue(
+    expect(within(dialog).getByLabelText(translate(m.titleLabel))).toHaveValue(
       "Fix login redirect",
     );
-    expect(within(dialog).getByRole("button", { name: "Save" })).toBeEnabled();
+    expect(
+      within(dialog).getByRole("button", {
+        name: translate(commonMessages.save),
+      }),
+    ).toBeEnabled();
     expect(screen.getByRole("dialog")).toHaveAccessibleName(
       "Fix login failure",
     );
@@ -1466,12 +1596,14 @@ describe("Work Item peek", () => {
     ).toBeVisible();
     fireEvent(dialog, new Event("cancel", { bubbles: true, cancelable: true }));
     const confirmation = await screen.findByRole("dialog", {
-      name: "Discard unsaved work?",
+      name: translate(m.discardUnsavedWork),
     });
     fireEvent.click(
-      within(confirmation).getByRole("button", { name: "Continue editing" }),
+      within(confirmation).getByRole("button", {
+        name: translate(m.continueEditing),
+      }),
     );
-    expect(within(dialog).getByLabelText("Title")).toHaveValue(
+    expect(within(dialog).getByLabelText(translate(m.titleLabel))).toHaveValue(
       "Fix login redirect",
     );
     expect(within(dialog).getByRole("alert")).toHaveTextContent(
@@ -1504,31 +1636,41 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     const dialog = await openPeek("Fix login failure");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Edit" }));
-    const description = within(dialog).getByLabelText("Description");
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: translate(commonMessages.edit),
+      }),
+    );
+    const description = within(dialog).getByLabelText(
+      translate(m.descriptionLabel),
+    );
     fireEvent.change(description, {
       target: { value: "The response never arrives." },
     });
-    const save = within(dialog).getByRole("button", { name: "Save" });
+    const save = within(dialog).getByRole("button", {
+      name: translate(commonMessages.save),
+    });
     fireEvent.click(save);
     fireEvent.click(save);
 
     await waitFor(() => expect(save).toBeDisabled());
     expect(description).toBeDisabled();
     expect(
-      within(dialog).getByRole("button", { name: "Cancel" }),
+      within(dialog).getByRole("button", {
+        name: translate(commonMessages.cancel),
+      }),
     ).toBeDisabled();
     fireEvent.click(dialog);
     fireEvent(dialog, new Event("cancel", { bubbles: true, cancelable: true }));
     fireEvent.click(
-      within(dialog).getByRole("link", { name: "Open full page" }),
+      within(dialog).getByRole("link", { name: translate(m.openFullPage) }),
     );
     expect(within(dialog).getByRole("status")).toHaveTextContent(
       "Wait for saving or sending to finish before leaving.",
     );
     expect(description).toHaveValue("The response never arrives.");
     expect(
-      screen.queryByRole("dialog", { name: "Discard unsaved work?" }),
+      screen.queryByRole("dialog", { name: translate(m.discardUnsavedWork) }),
     ).not.toBeInTheDocument();
     await waitFor(() =>
       expect(runtime.server.requestsTo("PATCH", WORK_ITEM_PATH)).toHaveLength(
@@ -1539,7 +1681,9 @@ describe("Work Item peek", () => {
     finish();
     await waitFor(() =>
       expect(
-        within(dialog).queryByRole("button", { name: "Save" }),
+        within(dialog).queryByRole("button", {
+          name: translate(commonMessages.save),
+        }),
       ).not.toBeInTheDocument(),
     );
     expect(
@@ -1562,25 +1706,35 @@ describe("Work Item peek", () => {
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Edit" }));
-    fireEvent.change(within(dialog).getByLabelText("Title"), {
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: translate(commonMessages.edit),
+      }),
+    );
+    fireEvent.change(within(dialog).getByLabelText(translate(m.titleLabel)), {
       target: { value: "Draft title" },
     });
 
     fireEvent(dialog, new Event("cancel", { bubbles: true, cancelable: true }));
     const confirmation = await screen.findByRole("dialog", {
-      name: "Discard unsaved work?",
+      name: translate(m.discardUnsavedWork),
     });
-    expect(within(dialog).getByLabelText("Title")).toHaveValue("Draft title");
+    expect(within(dialog).getByLabelText(translate(m.titleLabel))).toHaveValue(
+      "Draft title",
+    );
     fireEvent.click(
-      within(confirmation).getByRole("button", { name: "Continue editing" }),
+      within(confirmation).getByRole("button", {
+        name: translate(m.continueEditing),
+      }),
     );
     expect(confirmation).not.toBeInTheDocument();
-    expect(within(dialog).getByLabelText("Title")).toHaveValue("Draft title");
+    expect(within(dialog).getByLabelText(translate(m.titleLabel))).toHaveValue(
+      "Draft title",
+    );
 
     fireEvent(dialog, new Event("cancel", { bubbles: true, cancelable: true }));
     fireEvent.click(
-      await screen.findByRole("button", { name: "Discard and close" }),
+      await screen.findByRole("button", { name: translate(m.discardAndClose) }),
     );
     await waitFor(() =>
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
@@ -1593,10 +1747,14 @@ describe("Work Item peek", () => {
     const reopened = await screen.findByRole("dialog", {
       name: "Fix login failure",
     });
-    fireEvent.click(within(reopened).getByRole("button", { name: "Edit" }));
-    expect(within(reopened).getByLabelText("Title")).toHaveValue(
-      "Fix login failure",
+    fireEvent.click(
+      within(reopened).getByRole("button", {
+        name: translate(commonMessages.edit),
+      }),
     );
+    expect(
+      within(reopened).getByLabelText(translate(m.titleLabel)),
+    ).toHaveValue("Fix login failure");
   });
 
   it("counts the hidden comments and events on one control per section", async () => {
@@ -1610,16 +1768,18 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     const dialog = await openPeek("Fix login failure");
-    const comments = peekSection(dialog, "Recent comments");
-    const timeline = peekSection(dialog, "Timeline");
+    const comments = peekSection(dialog, translate(m.recentComments));
+    const timeline = peekSection(dialog, translate(m.timeline));
 
     expect(
       await within(comments).findByRole("button", {
-        name: "Show all 5 comments",
+        name: translate(m.showAllComments, { count: 5 }),
       }),
     ).toBeVisible();
     expect(
-      within(timeline).getByRole("button", { name: "Show all 10 events" }),
+      within(timeline).getByRole("button", {
+        name: translate(m.showAllEvents, { count: 10 }),
+      }),
     ).toBeVisible();
     expect(within(comments).getAllByRole("listitem")).toHaveLength(3);
     expect(within(timeline).getAllByRole("listitem")).toHaveLength(8);
@@ -1638,13 +1798,13 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     const dialog = await openPeek("Fix login failure");
-    const comments = peekSection(dialog, "Recent comments");
-    const timeline = peekSection(dialog, "Timeline");
+    const comments = peekSection(dialog, translate(m.recentComments));
+    const timeline = peekSection(dialog, translate(m.timeline));
     const locationBefore = screen.getByTestId("location").textContent;
 
     fireEvent.click(
       await within(comments).findByRole("button", {
-        name: "Show all 5 comments",
+        name: translate(m.showAllComments, { count: 5 }),
       }),
     );
     const allComments = within(comments).getAllByRole("listitem");
@@ -1653,32 +1813,38 @@ describe("Work Item peek", () => {
     expect(allComments[0]).toHaveTextContent("Note 5");
     expect(allComments.at(-1)).toHaveTextContent("Note 1");
     expect(
-      within(comments).getByRole("button", { name: "Show fewer" }),
+      within(comments).getByRole("button", { name: translate(m.showFewer) }),
     ).toBeVisible();
 
     fireEvent.click(
-      within(timeline).getByRole("button", { name: "Show all 10 events" }),
+      within(timeline).getByRole("button", {
+        name: translate(m.showAllEvents, { count: 10 }),
+      }),
     );
     expect(within(timeline).getAllByRole("listitem")).toHaveLength(10);
     expect(
-      within(timeline).getByRole("button", { name: "Show fewer" }),
+      within(timeline).getByRole("button", { name: translate(m.showFewer) }),
     ).toBeVisible();
 
     fireEvent.click(
-      within(comments).getByRole("button", { name: "Show fewer" }),
+      within(comments).getByRole("button", { name: translate(m.showFewer) }),
     );
     expect(within(comments).getAllByRole("listitem")).toHaveLength(3);
     expect(
-      within(comments).getByRole("button", { name: "Show all 5 comments" }),
+      within(comments).getByRole("button", {
+        name: translate(m.showAllComments, { count: 5 }),
+      }),
     ).toBeVisible();
     expect(within(comments).getByText("Note 5")).toBeVisible();
 
     fireEvent.click(
-      within(timeline).getByRole("button", { name: "Show fewer" }),
+      within(timeline).getByRole("button", { name: translate(m.showFewer) }),
     );
     expect(within(timeline).getAllByRole("listitem")).toHaveLength(8);
     expect(
-      within(timeline).getByRole("button", { name: "Show all 10 events" }),
+      within(timeline).getByRole("button", {
+        name: translate(m.showAllEvents, { count: 10 }),
+      }),
     ).toBeVisible();
     expect(screen.getByTestId("location").textContent).toBe(locationBefore);
   });
@@ -1694,8 +1860,8 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     const dialog = await openPeek("Fix login failure");
-    const comments = peekSection(dialog, "Recent comments");
-    const timeline = peekSection(dialog, "Timeline");
+    const comments = peekSection(dialog, translate(m.recentComments));
+    const timeline = peekSection(dialog, translate(m.timeline));
 
     await waitFor(() =>
       expect(within(comments).getAllByRole("listitem")).toHaveLength(3),
@@ -1717,8 +1883,8 @@ describe("Work Item peek", () => {
 
     renderPage(runtime);
     const dialog = await openPeek("Fix login failure");
-    const comments = peekSection(dialog, "Recent comments");
-    const timeline = peekSection(dialog, "Timeline");
+    const comments = peekSection(dialog, translate(m.recentComments));
+    const timeline = peekSection(dialog, translate(m.timeline));
     const commentsRequests = runtime.server.requestsTo(
       "GET",
       COMMENTS_PATH,
@@ -1730,11 +1896,13 @@ describe("Work Item peek", () => {
 
     fireEvent.click(
       await within(comments).findByRole("button", {
-        name: "Show all 5 comments",
+        name: translate(m.showAllComments, { count: 5 }),
       }),
     );
     fireEvent.click(
-      within(timeline).getByRole("button", { name: "Show all 10 events" }),
+      within(timeline).getByRole("button", {
+        name: translate(m.showAllEvents, { count: 10 }),
+      }),
     );
 
     expect(within(comments).getAllByRole("listitem")).toHaveLength(5);
@@ -1766,11 +1934,11 @@ describe("Work Item peek", () => {
     const dialog = await openPeek("Fix login failure");
     fireEvent.click(
       await within(dialog).findByRole("button", {
-        name: "Show all 5 comments",
+        name: translate(m.showAllComments, { count: 5 }),
       }),
     );
     expect(
-      within(dialog).getByRole("button", { name: "Show fewer" }),
+      within(dialog).getByRole("button", { name: translate(m.showFewer) }),
     ).toBeVisible();
 
     fireEvent(dialog, new Event("cancel", { bubbles: true, cancelable: true }));
@@ -1779,14 +1947,14 @@ describe("Work Item peek", () => {
     );
 
     const reopened = await openPeek("Ship settings");
-    const comments = peekSection(reopened, "Recent comments");
+    const comments = peekSection(reopened, translate(m.recentComments));
     expect(
       await within(comments).findByRole("button", {
-        name: "Show all 5 comments",
+        name: translate(m.showAllComments, { count: 5 }),
       }),
     ).toBeVisible();
     expect(
-      within(reopened).queryByRole("button", { name: "Show fewer" }),
+      within(reopened).queryByRole("button", { name: translate(m.showFewer) }),
     ).not.toBeInTheDocument();
     expect(within(comments).getAllByRole("listitem")).toHaveLength(3);
   });
@@ -1810,7 +1978,9 @@ describe("Work Item peek", () => {
     renderPage(runtime);
     const withoutRoom = await openPeek("Work without room");
     expect(
-      within(withoutRoom).queryByRole("link", { name: "Open work Room" }),
+      within(withoutRoom).queryByRole("link", {
+        name: translate(m.openWorkRoomLink),
+      }),
     ).not.toBeInTheDocument();
     fireEvent(
       withoutRoom,
@@ -1822,7 +1992,7 @@ describe("Work Item peek", () => {
 
     const withRoom = await openPeek("Work with room");
     const roomLink = within(withRoom).getByRole("link", {
-      name: "Open work Room",
+      name: translate(m.openWorkRoomLink),
     });
     expect(roomLink).toHaveAttribute(
       "href",
@@ -1862,7 +2032,9 @@ describe("Work Item peek", () => {
     renderPage(runtime);
     const dialog = await openPeek("Fix login failure");
     fireEvent.click(
-      within(dialog).getByRole("button", { name: "Unassign Codex" }),
+      within(dialog).getByRole("button", {
+        name: translate(m.unassignNamed, { name: "Codex" }),
+      }),
     );
 
     await waitFor(() =>
@@ -1900,7 +2072,9 @@ describe("Work Item peek", () => {
     renderPage(runtime);
     const dialog = await openPeek("Fix login failure");
     fireEvent.click(
-      within(dialog).getByRole("button", { name: "Close as not planned" }),
+      within(dialog).getByRole("button", {
+        name: translate(m.actionCloseAsNotPlanned),
+      }),
     );
 
     await waitFor(() =>
@@ -1909,7 +2083,9 @@ describe("Work Item peek", () => {
       ]),
     );
     expect(
-      await within(dialog).findByText("Resolved · Not planned"),
+      await within(dialog).findByText(
+        workItemStateLabel({ resolution: "not_planned", state: "resolved" }),
+      ),
     ).toBeVisible();
     const closed = await screen.findByRole("region", { name: "Closed" });
     expect(await within(closed).findByText("Fix login failure")).toBeVisible();
@@ -1935,7 +2111,9 @@ describe("Work Item peek", () => {
     renderPage(runtime);
 
     const urgentDialog = await openPeek("Urgent outage");
-    const urgentBadge = within(urgentDialog).getByText("urgent");
+    const urgentBadge = within(urgentDialog).getByText(
+      translate(m.priorityUrgent),
+    );
     expect(urgentBadge).toHaveAttribute("data-priority", "urgent");
     expect(urgentBadge).toHaveClass(
       "bg-(--app-status-danger-surface)",
@@ -1946,7 +2124,7 @@ describe("Work Item peek", () => {
     );
 
     const highDialog = await openPeek("High priority item");
-    const highBadge = within(highDialog).getByText("high");
+    const highBadge = within(highDialog).getByText(translate(m.priorityHigh));
     expect(highBadge).toHaveAttribute("data-priority", "high");
     expect(highBadge).toHaveClass(
       "bg-(--app-status-warning-surface)",
@@ -1999,8 +2177,10 @@ function renderPage(
 }
 
 async function openAssigneePicker(peek: HTMLElement) {
-  fireEvent.click(within(peek).getByRole("button", { name: "Assign someone" }));
-  return screen.findByRole("dialog", { name: "Assign someone" });
+  fireEvent.click(
+    within(peek).getByRole("button", { name: translate(m.assignSomeone) }),
+  );
+  return screen.findByRole("dialog", { name: translate(m.assignSomeone) });
 }
 
 async function openPeek(title: string) {
