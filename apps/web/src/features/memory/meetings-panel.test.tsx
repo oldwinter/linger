@@ -358,7 +358,9 @@ describe("Meetings panel", () => {
     expect(
       within(calendar).getByRole("button", { name: "2026-09-23: 1 meeting" }),
     ).toHaveAttribute("aria-pressed", "true");
-    fireEvent.click(screen.getByRole("button", { name: "Jump to today" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.jumpToToday) }),
+    );
     expect(
       within(calendar).getByRole("button", { name: "2026-10-01: 2 meetings" }),
     ).toHaveAttribute("aria-pressed", "true");

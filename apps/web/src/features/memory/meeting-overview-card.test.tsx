@@ -1,7 +1,10 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
+import { translate } from "@/i18n/language";
+
 import type { MeetingTopic } from "./meeting-overview";
+import { meetingsMessages as m } from "./meetings.messages";
 import {
   MeetingKeywords,
   MeetingOutcomes,
@@ -227,7 +230,7 @@ describe("MeetingOverviewCard", () => {
     );
     expect(screen.queryByText("Copied")).toBeNull();
     expect(screen.getByRole("alert")).toHaveTextContent(
-      "Copy failed. Select the actions and copy them yourself.",
+      translate(m.copyFailedSelectActions),
     );
   });
 

@@ -386,10 +386,12 @@ export function WikiGraphDailyPanel({
             </h2>
             {otherYears.length ? (
               <nav
-                aria-label="Also on this day"
+                aria-label={t(m.alsoOnThisDay)}
                 className="mt-1 flex flex-wrap items-center gap-1"
               >
-                <span className="text-xs text-app-muted">Also on this day</span>
+                <span className="text-xs text-app-muted">
+                  {t(m.alsoOnThisDay)}
+                </span>
                 {otherYears.map((item) => (
                   <Button
                     key={item.day}
@@ -420,13 +422,14 @@ export function WikiGraphDailyPanel({
                     size: "icon",
                     tone: "ghost",
                   })}
+                  data-voice-risk="never"
                   items={roomItems}
-                  label="Send to Room"
+                  label={t(m.sendToRoom)}
                   placement="bottom-end"
                   trigger={
                     <span
                       className="inline-flex items-center"
-                      title="Send to Room"
+                      title={t(m.sendToRoom)}
                     >
                       <Icon icon={MessageAdd01Icon} size={16} />
                     </span>
@@ -461,9 +464,7 @@ export function WikiGraphDailyPanel({
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border px-4 py-1.5 text-xs">
             {copyNotice === "copied" ? <span role="status">Copied</span> : null}
             {copyNotice === "failed" ? (
-              <span role="alert">
-                Copy failed. Select the report text and copy it yourself.
-              </span>
+              <span role="alert">{t(m.copyFailedSelectReport)}</span>
             ) : null}
             {sentReport ? (
               <span role="status" className="inline-flex items-center gap-1">

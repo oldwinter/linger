@@ -104,4 +104,16 @@ export const meetingsMessages = defineMessages("meetings", {
   turnTodosIntoReminders: "Turn to-dos into reminders",
   tellThisStory: "Tell this story",
   carryDecision: "Carry a decision",
+
+  // Copy, share, and calendar jump on the meeting page.
+  jumpToToday: "Jump to today",
+  partYouWouldTellSentence: "The part you would tell.",
+  copyLink: "Copy link",
+  copyFailed: "Copy failed",
+  copySummary: "Copy summary",
+  copyThisPart: "Copy this part",
+  copyTranscript: "Copy transcript",
+  copyFailedSelectActions:
+    "Copy failed. Select the actions and copy them yourself.",
+  sendToRoom: "Send to Room",
 });

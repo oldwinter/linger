@@ -16,8 +16,10 @@ import type {
   TeamHubMemoryEntry,
   TeamHubRoomListItem,
 } from "@/features/teamhub/teamhub-types";
+import { useT } from "@/i18n/use-translation";
 
 import { meetingPath } from "./meeting-routes";
+import { meetingsMessages as m } from "./meetings.messages";
 import { meetingShare, meetingShareIdempotencyKey } from "./meeting-share";
 
 /**
@@ -32,6 +34,7 @@ export function MeetingShareAction({
   entry: TeamHubMemoryEntry;
   tenantId: string;
 }) {
+  const t = useT();
   const { client } = useTeamHubRuntime();
   const rooms = useQuery(tenantRoomsQueryOptions(client, tenantId));
   const share = meetingShare({
@@ -94,14 +97,15 @@ export function MeetingShareAction({
           on the Room that can be tried again. */}
       <ActionMenu
         buttonClassName={buttonClassName({ size: "compact", tone: "ghost" })}
+        data-voice-risk="never"
         items={roomItems}
         key={sent ? `sent:${sent.roomId}` : "unsent"}
-        label="Send to Room"
+        label={t(m.sendToRoom)}
         placement="bottom-end"
         trigger={
           <span className="inline-flex items-center gap-1.5">
             <Icon icon={MessageAdd01Icon} size={16} />
-            Send to Room
+            {t(m.sendToRoom)}
           </span>
         }
       />
