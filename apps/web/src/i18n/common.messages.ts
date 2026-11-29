@@ -4,6 +4,7 @@ import { defineMessages } from "./messages";
 export const commonMessages = defineMessages("common", {
   close: "Close",
   loadingApp: "Loading Linger",
+  loadingAppStatus: "Loading Linger…",
   loadingRoom: "Loading Room...",
   unavailableTitle: "Web client unavailable",
   unavailableBody: "The application could not finish loading.",
