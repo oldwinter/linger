@@ -30,6 +30,7 @@ import {
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { translate } from "@/i18n/language";
 import { documentPageMessages } from "./document-page.messages";
+import { documentCommentsMessages } from "./document-comments.messages";
 
 import {
   createHttpTeamHubClient,
@@ -2139,7 +2140,7 @@ describe("Unified Document page", () => {
     fireEvent.click(screen.getByRole("button", { name: "Comments" }));
 
     const confirmation = screen.getByRole("dialog", {
-      name: "Discard comment drafts?",
+      name: translate(documentCommentsMessages.discardCommentDrafts),
     });
     fireEvent(
       confirmation,
@@ -2994,7 +2995,9 @@ it("provides a close button, copy feedback, and room-removal error handling in D
   // Header copy link shows Copied status.
   await chooseDocumentAction("Copy link");
   expect(
-    await screen.findByRole("status", { name: "Copy link status" }),
+    await screen.findByRole("status", {
+      name: translate(documentPageMessages.copyLinkStatus),
+    }),
   ).toHaveTextContent("Copied");
 
   // Share dialog close button, copy feedback, and caught room removal failure.

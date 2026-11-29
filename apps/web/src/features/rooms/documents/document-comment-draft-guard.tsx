@@ -12,6 +12,10 @@ import {
 
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { workItemsMessages } from "@/features/work-items/work-items.messages";
+import { useT } from "@/i18n/use-translation";
+
+import { documentCommentsMessages as m } from "./document-comments.messages";
 
 interface CommentDraftStatus {
   dirty: boolean;
@@ -37,6 +41,7 @@ export function DocumentCommentDraftGuard({
 }: {
   children: ReactNode;
 }) {
+  const t = useT();
   const drafts = useRef(new Map<string, CommentDraftStatus>());
   const [request, setRequest] = useState<CommentsCloseRequest | null>(null);
   const clearFinishedRequest = useCallback(() => {
@@ -107,8 +112,8 @@ export function DocumentCommentDraftGuard({
           closeOnBackdrop
           description={
             request.pending
-              ? "Wait for the current comment request to finish before closing comments."
-              : "Closing comments will discard unsent comments and unsaved edits."
+              ? t(m.waitForCommentRequest)
+              : t(m.closingCommentsDiscardsDrafts)
           }
           footer={
             <>
@@ -118,11 +123,15 @@ export function DocumentCommentDraftGuard({
                 onClick={continueEditing}
                 tone="primary"
               >
-                Continue editing
+                {t(workItemsMessages.continueEditing)}
               </Button>
               {!request.pending ? (
-                <Button onClick={discardAndClose} tone="danger">
-                  Discard and close
+                <Button
+                  data-voice-risk="never"
+                  onClick={discardAndClose}
+                  tone="danger"
+                >
+                  {t(workItemsMessages.discardAndClose)}
                 </Button>
               ) : null}
             </>
@@ -131,8 +140,8 @@ export function DocumentCommentDraftGuard({
           size="sm"
           title={
             request.pending
-              ? "Comment is still saving"
-              : "Discard comment drafts?"
+              ? t(m.commentStillSaving)
+              : t(m.discardCommentDrafts)
           }
         >
           {null}

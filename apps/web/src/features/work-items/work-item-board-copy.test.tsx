@@ -13,6 +13,9 @@ import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 
 import { WorkItemsPage } from "./work-items-page";
+import { translate } from "@/i18n/language";
+import { workItemsMessages as m } from "./work-items.messages";
+import { workItemsViewMessages as vm } from "./work-items-view.messages";
 
 const WORK_ITEMS_PATH = "/v0/tenants/{tenantId}/work-items";
 
@@ -58,7 +61,7 @@ describe("Copy the Work Items board as Markdown", () => {
         [
           "# Work Items",
           "",
-          "Priority High · Sort Recently updated",
+          `${translate(m.filterPrioritySummary, { label: translate(m.priorityHigh) })} · Sort Recently updated`,
           "",
           "## Todo",
           `- [Fix login failure](${origin}/t/tenant-northstar/dashboard/workitem-login) · High priority · Assigned to Codex`,
@@ -104,7 +107,9 @@ describe("Copy the selected Work Item links", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("checkbox", { name: "Select Beta item" }),
+      await screen.findByRole("checkbox", {
+        name: translate(vm.selectItem, { title: "Beta item" }),
+      }),
     );
     fireEvent.click(screen.getByRole("button", { name: "Copy links" }));
 
@@ -121,10 +126,14 @@ describe("Copy the selected Work Item links", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("checkbox", { name: "Select Gamma item" }),
+      await screen.findByRole("checkbox", {
+        name: translate(vm.selectItem, { title: "Gamma item" }),
+      }),
     );
     fireEvent.click(
-      screen.getByRole("checkbox", { name: "Select Alpha item" }),
+      screen.getByRole("checkbox", {
+        name: translate(vm.selectItem, { title: "Alpha item" }),
+      }),
     );
     fireEvent.click(screen.getByRole("button", { name: "Copy links" }));
 
@@ -142,9 +151,15 @@ describe("Copy the selected Work Item links", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("checkbox", { name: "Select Alpha item" }),
+      await screen.findByRole("checkbox", {
+        name: translate(vm.selectItem, { title: "Alpha item" }),
+      }),
     );
-    fireEvent.click(screen.getByRole("checkbox", { name: "Select Beta item" }));
+    fireEvent.click(
+      screen.getByRole("checkbox", {
+        name: translate(vm.selectItem, { title: "Beta item" }),
+      }),
+    );
     fireEvent.change(
       screen.getByRole("searchbox", { name: "Filter by title" }),
       { target: { value: "Alpha" } },
@@ -182,10 +197,14 @@ describe("Copy the selected Work Item links", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("checkbox", { name: "Select Closed item" }),
+      await screen.findByRole("checkbox", {
+        name: translate(vm.selectItem, { title: "Closed item" }),
+      }),
     );
     fireEvent.click(
-      screen.getByRole("checkbox", { name: "Select Alpha item" }),
+      screen.getByRole("checkbox", {
+        name: translate(vm.selectItem, { title: "Alpha item" }),
+      }),
     );
     expect(screen.getByText("2 selected")).toBeVisible();
 
@@ -204,13 +223,17 @@ describe("Copy the selected Work Item links", () => {
     const runtime = seededRuntime();
 
     renderPage(runtime);
-    await screen.findByRole("checkbox", { name: "Select Alpha item" });
+    await screen.findByRole("checkbox", {
+      name: translate(vm.selectItem, { title: "Alpha item" }),
+    });
     expect(
       screen.queryByRole("button", { name: "Copy links" }),
     ).not.toBeInTheDocument();
 
     fireEvent.click(
-      screen.getByRole("checkbox", { name: "Select Alpha item" }),
+      screen.getByRole("checkbox", {
+        name: translate(vm.selectItem, { title: "Alpha item" }),
+      }),
     );
     expect(screen.getByRole("button", { name: "Copy links" })).toBeEnabled();
 
@@ -232,13 +255,17 @@ describe("Copy the selected Work Item links", () => {
 
     renderPage(runtime);
     fireEvent.click(
-      await screen.findByRole("checkbox", { name: "Select Alpha item" }),
+      await screen.findByRole("checkbox", {
+        name: translate(vm.selectItem, { title: "Alpha item" }),
+      }),
     );
     fireEvent.click(screen.getByRole("button", { name: "Copy links" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent("Copy failed");
     expect(
-      screen.getByRole("checkbox", { name: "Select Alpha item" }),
+      screen.getByRole("checkbox", {
+        name: translate(vm.selectItem, { title: "Alpha item" }),
+      }),
     ).toBeChecked();
     expect(screen.getByText("1 selected")).toBeVisible();
     expect(screen.getByRole("button", { name: "Copy links" })).toBeEnabled();

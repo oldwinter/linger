@@ -19,6 +19,8 @@ import {
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { WorkItemsPage } from "./work-items-page";
+import { translate } from "@/i18n/language";
+import { workItemsViewMessages as vm } from "./work-items-view.messages";
 
 function renderDashboard(
   runtime: TestTeamHubRuntime,
@@ -155,7 +157,7 @@ describe("Work Items Dashboard Phase 3 features", () => {
     // Selection works in List view too.
     fireEvent.click(
       within(table).getByRole("checkbox", {
-        name: "Select Fix release script",
+        name: translate(vm.selectItem, { title: "Fix release script" }),
       }),
     );
     expect(screen.getByText("1 selected")).toBeVisible();

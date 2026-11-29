@@ -4,6 +4,7 @@ import { defineMessages } from "@/i18n/messages";
 export const sharedDocumentMessages = defineMessages("sharedDocument", {
   title: "Shared file",
   refresh: "Refresh file",
+  saveBeforeRefreshing: "Save your changes before refreshing",
   unavailableWithChanges:
     "The link is unavailable. Your unsaved changes are still here.",
   unavailable: "This link is unavailable or has been revoked.",

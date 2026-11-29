@@ -16,7 +16,9 @@ import {
   createTestTeamHubRuntime,
   type TestTeamHubRuntime,
 } from "@/test/teamhub-test-runtime";
+import { workItemsMessages as m } from "./work-items.messages";
 import type { TestRouteHandler } from "@/test/teamhub-test-server";
+import { translate } from "@/i18n/language";
 
 import { tenantWorkItemsDashboardQueryPrefix } from "./work-item-queries";
 import { WorkItemsPage } from "./work-items-page";
@@ -45,10 +47,12 @@ describe("Duplicate a Work Item", () => {
 
     fireEvent.click(
       await screen.findByRole("button", {
-        name: "Actions for Fix login failure",
+        name: translate(m.actionsFor, { title: "Fix login failure" }),
       }),
     );
-    fireEvent.click(screen.getByRole("menuitem", { name: "Duplicate" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: translate(m.duplicate) }),
+    );
 
     const dialog = await screen.findByRole("dialog", { name: "New issue" });
     expect(within(dialog).getByLabelText("Title")).toHaveValue(

@@ -19,6 +19,8 @@ import {
 } from "@/test/teamhub-test-runtime";
 
 import { WorkItemsPage } from "./work-items-page";
+import { translate } from "@/i18n/language";
+import { workItemsViewMessages as vm } from "./work-items-view.messages";
 
 const ARCHIVE_PATH = "/v0/work-items/{workItemId}/archive";
 const WORK_ITEMS_PATH = "/v0/tenants/{tenantId}/work-items";
@@ -79,7 +81,9 @@ describe("Work Items selection", () => {
     expect(await screen.findByText("1 selected")).toBeVisible();
     expect(selectBox("Gamma item")).toBeChecked();
     expect(
-      screen.queryByRole("checkbox", { name: "Select Alpha item" }),
+      screen.queryByRole("checkbox", {
+        name: translate(vm.selectItem, { title: "Alpha item" }),
+      }),
     ).toBeNull();
   });
 
@@ -402,7 +406,9 @@ function expectNoSelection() {
 }
 
 function selectBox(title: string) {
-  return screen.getByRole("checkbox", { name: `Select ${title}` });
+  return screen.getByRole("checkbox", {
+    name: translate(vm.selectItem, { title }),
+  });
 }
 
 function ringedCardId() {

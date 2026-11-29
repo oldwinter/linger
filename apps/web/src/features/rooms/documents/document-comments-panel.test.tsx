@@ -22,6 +22,9 @@ import { DocumentCommentDraftGuard } from "./document-comment-draft-guard";
 import { commentThreadResponse as threadFixture } from "./document-comment-test-data";
 
 import { DocumentCommentsPanel } from "./document-comments-panel";
+import { translate } from "@/i18n/language";
+import { workItemsMessages } from "@/features/work-items/work-items.messages";
+import { documentCommentsMessages as comments } from "./document-comments.messages";
 
 describe("Version Document Comments panel", () => {
   it("renders the selected excerpt as a reference without a filename or status tabs", async () => {
@@ -162,14 +165,18 @@ describe("Version Document Comments panel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close comments" }));
 
     const dialog = screen.getByRole("dialog", {
-      name: "Discard comment drafts?",
+      name: translate(comments.discardCommentDrafts),
     });
     expect(onClose).not.toHaveBeenCalled();
     fireEvent.click(
-      within(dialog).getByRole("button", { name: "Continue editing" }),
+      within(dialog).getByRole("button", {
+        name: translate(workItemsMessages.continueEditing),
+      }),
     );
     expect(
-      screen.queryByRole("dialog", { name: "Discard comment drafts?" }),
+      screen.queryByRole("dialog", {
+        name: translate(comments.discardCommentDrafts),
+      }),
     ).toBeNull();
     expect(composer).toHaveValue("Unsent file comment");
 
@@ -180,11 +187,13 @@ describe("Version Document Comments panel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close comments" }));
 
     const replyDialog = screen.getByRole("dialog", {
-      name: "Discard comment drafts?",
+      name: translate(comments.discardCommentDrafts),
     });
     expect(onClose).not.toHaveBeenCalled();
     fireEvent.click(
-      within(replyDialog).getByRole("button", { name: "Discard and close" }),
+      within(replyDialog).getByRole("button", {
+        name: translate(workItemsMessages.discardAndClose),
+      }),
     );
     expect(onClose).toHaveBeenCalledOnce();
     expect(
@@ -212,11 +221,11 @@ describe("Version Document Comments panel", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Close comments" }));
     const pendingDialog = screen.getByRole("dialog", {
-      name: "Comment is still saving",
+      name: translate(comments.commentStillSaving),
     });
     expect(
       within(pendingDialog).queryByRole("button", {
-        name: "Discard and close",
+        name: translate(workItemsMessages.discardAndClose),
       }),
     ).toBeNull();
     expect(onClose).not.toHaveBeenCalled();
@@ -224,7 +233,9 @@ describe("Version Document Comments panel", () => {
     await act(async () => finishCreate());
     await waitFor(() => expect(composer).toHaveValue(""));
     expect(
-      screen.queryByRole("dialog", { name: "Comment is still saving" }),
+      screen.queryByRole("dialog", {
+        name: translate(comments.commentStillSaving),
+      }),
     ).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Close comments" }));
