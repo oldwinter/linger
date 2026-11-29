@@ -328,7 +328,7 @@ describe("MeetingPage", () => {
     // The recording carries its own playback speed, named as a speed.
     expect(
       within(summaryPanel).getByRole("combobox", {
-        name: /Playback speed/,
+        name: new RegExp(translate(m.playbackSpeed, { rate: ".+" })),
       }),
     ).toBeInTheDocument();
     expect(
@@ -653,11 +653,13 @@ describe("MeetingPage", () => {
     serveMeetings(runtime, [entry]);
     const router = renderPage(runtime, `?entry=${entry.id}&file=summary`);
     const track = await screen.findByRole("button", {
-      name: "Track action: Send the deck to Dana.",
+      name: translate(m.trackAction, { text: "Send the deck to Dana." }),
     });
     // Only Action items are trackable; the drawn-out decision stays plain.
     expect(
-      screen.queryByRole("button", { name: "Track action: Ship the beta." }),
+      screen.queryByRole("button", {
+        name: translate(m.trackAction, { text: "Ship the beta." }),
+      }),
     ).toBeNull();
     fireEvent.click(track);
     expect(readRoomComposerDraft(anotherMeScope).body).toBe(
@@ -684,7 +686,7 @@ describe("MeetingPage", () => {
     renderPage(runtime, `?entry=${entry.id}&file=summary`);
     fireEvent.click(
       await screen.findByRole("button", {
-        name: "Track action: Send the deck to Dana.",
+        name: translate(m.trackAction, { text: "Send the deck to Dana." }),
       }),
     );
     expect(readRoomComposerDraft(anotherMeScope).body).toBe(
@@ -704,7 +706,9 @@ describe("MeetingPage", () => {
     await waitFor(() => expect(anotherMe).toHaveBeenCalled());
     await act(async () => {});
     expect(
-      screen.queryByRole("button", { name: /^Track action:/u }),
+      screen.queryByRole("button", {
+        name: new RegExp(`^${translate(m.trackAction, { text: ".*" })}`),
+      }),
     ).toBeNull();
   });
 
@@ -1532,7 +1536,9 @@ describe("MeetingPage", () => {
       await screen.findByRole("alert", { name: "Meetings list unavailable." }),
     ).toBeVisible();
 
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(commonMessages.retry) }),
+    );
     expect(
       await screen.findByRole("article", { name: "Meeting" }),
     ).toBeVisible();

@@ -121,4 +121,34 @@ export const meetingsMessages = defineMessages("meetings", {
   noRoomsAvailable: "No Rooms available.",
   sentToRoom: "Sent to {room}.",
   meetingCouldNotBeSent: "The meeting could not be sent to the Room.",
+
+  // Player edges, pace, speed, and the carry-bar that stays after leaving.
+  startFromTheBeginning: "Start from the beginning",
+  stopThePace: "Stop the pace",
+  hearThePaceTheySpoke: "Hear the pace they spoke",
+  hearingThePaceTheySpoke: "Hearing the pace they spoke",
+  playbackSpeed: "Playback speed, {rate}",
+  speedUnavailable: "Speed unavailable",
+  stopTheOpenAndTheClose: "Stop the open and the close",
+  hearTheOpenAndTheClose: "Hear the open and the close",
+  hearingTheOpenAndTheClose: "Hearing the open and the close",
+  meetingStillPlaying: "Meeting still playing",
+
+  // Session overview: what was said, Track, speakers, and live recording.
+  playTopicFrom: "Play {title} from {time}",
+  hideWhatWasSaid: "Hide what was said",
+  whatWasSaid: "What was said",
+  readingTheRecording: "Reading the recording.",
+  nothingFromTheRecordingBeginsInThisStretch:
+    "Nothing from the recording begins in this stretch.",
+  recordingCouldNotBeRead: "The recording could not be read.",
+  trackAction: "Track action: {text}",
+  track: "Track",
+  whosePart: "Whose part",
+  everyone: "Everyone",
+  speakersPart: "{speaker}'s part",
+  recordingNow: "Recording now",
+
+  // List-load fallback on the meeting page (singular unavailable already exists).
+  meetingsUnavailable: "Meetings are unavailable.",
 });

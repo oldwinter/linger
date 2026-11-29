@@ -48,6 +48,7 @@ function TopicTime({
   onPlayTopic?: (seconds: number) => void;
   topic: MeetingTopic;
 }) {
+  const t = useT();
   const time = topic.time;
   if (!time) return null;
   const start = onPlayTopic ? topicStartSeconds(time) : null;
@@ -58,7 +59,7 @@ function TopicTime({
   }
   return (
     <button
-      aria-label={`Play ${topic.title} from ${time}`}
+      aria-label={t(m.playTopicFrom, { title: topic.title, time })}
       className={`${className} underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
       onClick={() => onPlayTopic(start)}
       type="button"
@@ -75,32 +76,35 @@ function TopicSpoken({
   lines: string[] | "empty" | "failed" | "loading" | undefined;
   onRead: () => void;
 }) {
+  const t = useT();
+  const hiding = Boolean(lines && lines !== "loading");
   return (
     <div className="px-2 pb-1">
       <button
         className="text-xs text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        data-voice-close={hiding || undefined}
         onClick={onRead}
         type="button"
       >
-        {lines && lines !== "loading" ? "Hide what was said" : "What was said"}
+        {hiding ? t(m.hideWhatWasSaid) : t(m.whatWasSaid)}
       </button>
       {lines === "loading" ? (
         <p className="mt-1 text-xs text-app-muted" role="status">
-          Reading the recording.
+          {t(m.readingTheRecording)}
         </p>
       ) : null}
       {lines === "empty" ? (
         <p className="mt-1 text-xs text-app-muted" role="status">
-          Nothing from the recording begins in this stretch.
+          {t(m.nothingFromTheRecordingBeginsInThisStretch)}
         </p>
       ) : null}
       {lines === "failed" ? (
         <p className="mt-1 text-xs text-app-danger" role="alert">
-          The recording could not be read.
+          {t(m.recordingCouldNotBeRead)}
         </p>
       ) : null}
       {Array.isArray(lines) ? (
-        <ul aria-label="What was said" className="mt-1 flex flex-col gap-1">
+        <ul aria-label={t(m.whatWasSaid)} className="mt-1 flex flex-col gap-1">
           {lines.map((line, index) => (
             <li
               className="text-xs leading-5 text-app-body"
@@ -388,13 +392,13 @@ export function MeetingOutcomes({
               </div>
               {item.label === "Action" && onTrack ? (
                 <Button
-                  aria-label={`Track action: ${item.text}`}
+                  aria-label={t(m.trackAction, { text: item.text })}
                   className="ml-auto"
                   onClick={() => onTrack(item.text)}
                   size="compact"
                   tone="ghost"
                 >
-                  Track
+                  {t(m.track)}
                 </Button>
               ) : null}
             </li>

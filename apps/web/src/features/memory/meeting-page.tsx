@@ -54,6 +54,7 @@ import {
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { meetingsMessages as m } from "./meetings.messages";
@@ -167,7 +168,7 @@ export function MeetingPage() {
               aria-label={
                 meetings.error instanceof Error && meetings.error.message
                   ? meetings.error.message
-                  : "Meetings are unavailable."
+                  : t(m.meetingsUnavailable)
               }
               className="mx-auto max-w-3xl px-6 py-10"
               role="alert"
@@ -175,7 +176,7 @@ export function MeetingPage() {
               <p className="text-sm text-app-danger">
                 {meetings.error instanceof Error && meetings.error.message
                   ? meetings.error.message
-                  : "Meetings are unavailable."}
+                  : t(m.meetingsUnavailable)}
               </p>
               <Button
                 className="mt-3"
@@ -183,7 +184,7 @@ export function MeetingPage() {
                 size="compact"
                 tone="secondary"
               >
-                <Icon icon={RefreshIcon} size={14} /> Retry
+                <Icon icon={RefreshIcon} size={14} /> {t(commonMessages.retry)}
               </Button>
             </div>
           ) : listed && selected.error ? (

@@ -1,5 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { translate } from "@/i18n/language";
+import { meetingsMessages as m } from "./meetings.messages";
 
 import { formatPlaybackTime, MeetingAudioPlayer } from "./meeting-audio-player";
 import {
@@ -55,12 +57,18 @@ function loadDuration(audio: HTMLAudioElement, duration: number) {
 
 /** Opens the speed list and picks one rate. */
 async function chooseRate(label: string) {
-  fireEvent.click(screen.getByRole("combobox", { name: /Playback speed/ }));
+  fireEvent.click(
+    screen.getByRole("combobox", {
+      name: new RegExp(translate(m.playbackSpeed, { rate: ".+" })),
+    }),
+  );
   fireEvent.click(await screen.findByRole("option", { name: label }));
 }
 
 const speedTrigger = () =>
-  screen.getByRole("combobox", { name: /Playback speed/ });
+  screen.getByRole("combobox", {
+    name: new RegExp(translate(m.playbackSpeed, { rate: ".+" })),
+  });
 
 describe("MeetingAudioPlayer", () => {
   it("formats playback time with hours only when needed", () => {
@@ -79,7 +87,7 @@ describe("MeetingAudioPlayer", () => {
       />,
     );
     expect(
-      screen.getByRole("button", { name: "Play recording" }),
+      screen.getByRole("button", { name: translate(m.playRecording) }),
     ).toBeDisabled();
     expect(
       screen.getByRole("slider", { name: "Seek recording" }),
@@ -162,11 +170,13 @@ describe("MeetingAudioPlayer", () => {
     fireEvent.loadedMetadata(audio);
     expect(screen.getByText("0:00 / 2:05")).toBeVisible();
 
-    fireEvent.click(screen.getByRole("button", { name: "Play recording" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.playRecording) }),
+    );
     expect(play).toHaveBeenCalledOnce();
     fireEvent.play(audio);
     expect(
-      screen.getByRole("button", { name: "Pause recording" }),
+      screen.getByRole("button", { name: translate(m.pauseRecording) }),
     ).toBeVisible();
 
     audio.currentTime = 42;
@@ -240,7 +250,9 @@ describe("MeetingAudioPlayer", () => {
     fireEvent.loadedMetadata(audio);
     audio.currentTime = 42;
     fireEvent.timeUpdate(audio);
-    fireEvent.click(screen.getByRole("button", { name: "Play recording" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.playRecording) }),
+    );
     fireEvent.play(audio);
 
     await chooseRate("1.25x");
@@ -249,7 +261,7 @@ describe("MeetingAudioPlayer", () => {
     expect(audio.currentTime).toBe(42);
     expect(screen.getByText("0:42 / 2:05")).toBeVisible();
     expect(
-      screen.getByRole("button", { name: "Pause recording" }),
+      screen.getByRole("button", { name: translate(m.pauseRecording) }),
     ).toBeVisible();
     expect(play).toHaveBeenCalledOnce();
   });
@@ -284,7 +296,9 @@ describe("MeetingAudioPlayer", () => {
 
     expect(audio.playbackRate).toBe(1.25);
     expect(speedTrigger()).toHaveTextContent("1.25x");
-    expect(screen.getByRole("status")).toHaveTextContent("Speed unavailable");
+    expect(screen.getByRole("status")).toHaveTextContent(
+      translate(m.speedUnavailable),
+    );
     await waitFor(() =>
       expect(screen.queryByRole("status")).not.toBeInTheDocument(),
     );
@@ -352,7 +366,7 @@ describe("MeetingAudioPlayer resume", () => {
     expect(audio.currentTime).toBe(80);
     expect(screen.getByText(/Resumed at 1:20 \/ 2:05/)).toBeVisible();
     expect(
-      screen.getByRole("button", { name: "Play recording" }),
+      screen.getByRole("button", { name: translate(m.playRecording) }),
     ).toBeVisible();
   });
 
@@ -413,7 +427,7 @@ describe("MeetingAudioPlayer resume", () => {
     expect(audio.currentTime).toBe(80);
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Start from the beginning" }),
+      screen.getByRole("button", { name: translate(m.startFromTheBeginning) }),
     );
 
     expect(audio.currentTime).toBe(0);
@@ -491,7 +505,7 @@ describe("MeetingAudioPlayer keyboard", () => {
     setPaused(false);
     fireEvent.play(audio);
     expect(
-      screen.getByRole("button", { name: "Pause recording" }),
+      screen.getByRole("button", { name: translate(m.pauseRecording) }),
     ).toBeVisible();
 
     expect(fireEvent.keyDown(surface, { key: " " })).toBe(false);
@@ -533,7 +547,9 @@ describe("MeetingAudioPlayer keyboard", () => {
 
   it("leaves a focused control its own Space", () => {
     const { play } = renderOnMeetingSurface();
-    const button = screen.getByRole("button", { name: "Play recording" });
+    const button = screen.getByRole("button", {
+      name: translate(m.playRecording),
+    });
 
     expect(fireEvent.keyDown(button, { key: " " })).toBe(true);
     expect(play).not.toHaveBeenCalled();
@@ -729,7 +745,9 @@ describe("MeetingAudioPlayer speed memory", () => {
     );
     const audio = view.container.querySelector("audio")!;
     loadDuration(audio, 125);
-    fireEvent.click(screen.getByRole("button", { name: "Play recording" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.playRecording) }),
+    );
     fireEvent.play(audio);
     audio.currentTime = 42;
     fireEvent.timeUpdate(audio);
@@ -771,7 +789,9 @@ describe("MeetingAudioPlayer speed memory", () => {
         src="blob:recording"
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "Play recording" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.playRecording) }),
+    );
     expect(carriedMeetingSnapshot()).toBeUndefined();
   });
   it("slows a rush and speeds a sparse stretch without saving that speed", () => {
@@ -799,7 +819,9 @@ describe("MeetingAudioPlayer speed memory", () => {
     expect(audio.playbackRate).toBe(2);
     expect(readMeetingPlaybackSpeed("account-a")).toBe(1);
     expect(speedTrigger()).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "Stop the pace" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.stopThePace) }),
+    );
     expect(onHearPace).toHaveBeenCalledOnce();
   });
 

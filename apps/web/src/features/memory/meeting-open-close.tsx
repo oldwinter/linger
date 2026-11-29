@@ -1,5 +1,9 @@
 import { useRef, useState } from "react";
 
+import { useT } from "@/i18n/use-translation";
+
+import { meetingsMessages as m } from "./meetings.messages";
+
 /** Each edge is long enough to hear a sentence, short enough to hold in mind. */
 const MEETING_EDGE_SECONDS = 12;
 
@@ -50,6 +54,7 @@ export function MeetingOpenAndClose({
   const openRef = useRef<HTMLAudioElement>(null);
   const closeRef = useRef<HTMLAudioElement>(null);
   const [hearing, setHearing] = useState(false);
+  const t = useT();
 
   if (!windows) return null;
 
@@ -101,13 +106,11 @@ export function MeetingOpenAndClose({
         onClick={hearing ? stop : start}
         type="button"
       >
-        {hearing
-          ? "Stop the open and the close"
-          : "Hear the open and the close"}
+        {hearing ? t(m.stopTheOpenAndTheClose) : t(m.hearTheOpenAndTheClose)}
       </button>
       {hearing ? (
         <span className="text-[11px] leading-4 text-app-muted" role="status">
-          Hearing the open and the close
+          {t(m.hearingTheOpenAndTheClose)}
         </span>
       ) : null}
     </div>
