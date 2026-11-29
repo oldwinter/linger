@@ -154,4 +154,17 @@ export const wikiMessages = defineMessages("wiki", {
     one: "Read {count} page written so far",
     other: "Read {count} pages written so far",
   },
+
+  // Recently opened pages on the Wiki home, and directory filter chrome.
+  recentlyOpened: "Recently opened",
+  recentlyOpenedPages: "Recently opened Wiki pages",
+  noRecentlyOpenedPages: "No recently opened pages",
+  forgetNamed: "Forget {name}",
+  clearRecent: "Clear",
+  filterCollection: "Filter {label}",
+  clearCollectionFilter: "Clear {label} filter",
+  hiddenPage: "Hidden {title}",
+  undo: "Undo",
+  dismissHiddenNotice: "Dismiss hidden notice",
+  clearCollectionSearch: "Clear {label} search",
 });

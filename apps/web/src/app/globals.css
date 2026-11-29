@@ -2051,10 +2051,10 @@ a[href][aria-disabled="true"],
   max-width: 640px;
 }
 
-/* Keep compact hover tools at the 24px minimum target. */
+/* Keep compact hover tools at the 32px minimum target. */
 .message-row-actions button {
-  min-width: 24px;
-  min-height: 24px;
+  min-width: 32px;
+  min-height: 32px;
 }
 
 /* The timeline fades out under the header's bottom edge instead of meeting it
@@ -2450,8 +2450,8 @@ a[href][aria-disabled="true"],
 }
 
 .room-message-card {
-  /* Four 24px targets, three 2px gaps, 4px padding and a 4px bubble gap. */
-  --message-actions-room: 112px;
+  /* Four 32px targets, three 2px gaps, 4px padding and a 4px bubble gap. */
+  --message-actions-room: 142px;
   position: relative;
   display: grid;
   grid-template-columns: var(--chat-avatar-size) minmax(0, 1fr);
@@ -4030,8 +4030,8 @@ button.question-choice:focus-visible {
 }
 
 .message-row-actions .message-inline-action-button {
-  width: 24px;
-  height: 24px;
+  width: 32px;
+  height: 32px;
   border-radius: 8px;
   background: transparent;
   color: var(--app-muted);

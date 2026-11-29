@@ -14,7 +14,7 @@ export function MessageTimelineEmptyState() {
       <span className="mx-auto flex size-11 items-center justify-center rounded-lg bg-app-rail text-app-muted">
         <Icon icon={Message01Icon} size={20} />
       </span>
-      <h2 className="mt-4 text-base font-semibold">
+      <h2 className="mt-4 text-base font-semibold text-app-ink">
         {t(chatMessages.emptyTimelineTitle)}
       </h2>
       <p className="mt-1 text-sm text-app-muted">
