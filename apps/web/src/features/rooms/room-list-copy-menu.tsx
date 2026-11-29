@@ -3,8 +3,10 @@ import { Copy01Icon } from "@hugeicons/core-free-icons";
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
+import { useT } from "@/i18n/use-translation";
 
 import { RoomCopyStatus, useRoomClipboardCopy } from "./room-copy-feedback";
+import { roomListMessages } from "./room-list.messages";
 import { roomListMarkdown } from "./room-list-markdown";
 
 /**
@@ -20,6 +22,7 @@ export function RoomListCopyMenu({
   rooms: readonly TeamHubRoomListItem[];
   tenantId: string;
 }) {
+  const t = useT();
   const { copy, state } = useRoomClipboardCopy(() =>
     roomListMarkdown({ origin: window.location.origin, rooms, tenantId }),
   );
@@ -31,11 +34,11 @@ export function RoomListCopyMenu({
           {
             disabled: rooms.length === 0,
             icon: <Icon icon={Copy01Icon} size={14} />,
-            label: "Copy Room list as Markdown",
+            label: t(roomListMessages.copyRoomListMarkdown),
             onSelect: copy,
           },
         ]}
-        label="Room list actions"
+        label={t(roomListMessages.roomListActions)}
       />
       {state === "idle" ? null : (
         <span className="absolute right-0 top-full z-10 mt-1 whitespace-nowrap rounded-md bg-card px-1.5 py-0.5 shadow-outline">

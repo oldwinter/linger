@@ -1,4 +1,3 @@
-import { useQuery } from "@tanstack/react-query";
 import { lazy, Suspense, useEffect, useRef } from "react";
 
 import { FileDropTarget } from "@/components/ui/file-drop-target";
@@ -12,8 +11,6 @@ import { RoomReadStateSync } from "./room-read-state-sync";
 import { AnotherMeIntro } from "./another-me-intro";
 import { AnotherMeBackgroundFailureBanner } from "./another-me-background-failure-banner";
 import { MessageVoiceSelectionControl } from "./voice-mode/message-voice-selection-control";
-import { anotherMeQueryOptions } from "../room-queries";
-import { AnotherMeMirrorProvider } from "./another-me-mirror";
 import { useRoomChatData } from "./use-room-chat-data";
 import { useRoomChatConversationState } from "./use-room-chat-conversation-state";
 import { useRoomChatTimelineActions } from "./use-room-chat-timeline-actions";
@@ -37,7 +34,6 @@ export function RoomChatImpl() {
     client,
     createIssueMessage,
     forwardMessage,
-    identity,
     room,
     roomId,
     setCreateIssueMessage,
@@ -45,12 +41,6 @@ export function RoomChatImpl() {
     tenantId,
   } = data;
   const { currentActor, interactions, onboarding, timeline } = state;
-  const anotherMe = useQuery(anotherMeQueryOptions(client, tenantId));
-  const human = identity.actors.find((actor) => actor.tenant_id === tenantId);
-  const mirror =
-    anotherMe.data?.room_id === roomId && human
-      ? { actorId: human.id, name: human.display_name }
-      : undefined;
   const markedRoomIdRef = useRef<string | null>(null);
   useEffect(() => {
     if (markedRoomIdRef.current === roomId) return;
@@ -58,87 +48,81 @@ export function RoomChatImpl() {
     performance.mark("room.chat_ready");
   }, [roomId]);
   return (
-    <AnotherMeMirrorProvider value={mirror}>
-      <div className="room-chat-layout flex min-h-0 flex-1">
-        {onboarding.introPlaying && onboarding.agent ? (
-          <AnotherMeIntro
-            agent={onboarding.agent}
-            humanName={currentActor?.display_name ?? ""}
-            onDone={onboarding.finishIntro}
+    <div className="room-chat-layout flex min-h-0 flex-1">
+      {onboarding.introPlaying && onboarding.agent ? (
+        <AnotherMeIntro
+          agent={onboarding.agent}
+          humanName={currentActor?.display_name ?? ""}
+          onDone={onboarding.finishIntro}
+        />
+      ) : null}
+      {actions.arrivedTask ? (
+        <Suspense fallback={null}>
+          <TaskConversationDialog
+            onClose={actions.clearArrivedTask}
+            originRoomId={roomId}
+            taskId={actions.arrivedTask.id}
+            tenantId={tenantId}
+            title={actions.arrivedTask.title}
           />
-        ) : null}
-        {actions.arrivedTask ? (
-          <Suspense fallback={null}>
-            <TaskConversationDialog
-              onClose={actions.clearArrivedTask}
-              originRoomId={roomId}
-              taskId={actions.arrivedTask.id}
-              tenantId={tenantId}
-              title={actions.arrivedTask.title}
-            />
-          </Suspense>
-        ) : null}
-        <FileDropTarget
-          canAccept={() =>
-            interactions.composerRef.current?.canAcceptFiles() ?? false
-          }
-          className="room-chat-column relative flex min-h-0 min-w-0 flex-1 flex-col"
-          key={`${tenantId}/${roomId}`}
-          onFiles={(files) => {
-            interactions.composerRef.current?.addFiles(files);
-          }}
-          subtitle={t(composerMessages.dropFilesLimit)}
-          testId="room-chat-file-drop-target"
-          title={t(composerMessages.dropFilesTitle)}
-        >
-          <AnotherMeBackgroundFailureBanner
+        </Suspense>
+      ) : null}
+      <FileDropTarget
+        canAccept={() =>
+          interactions.composerRef.current?.canAcceptFiles() ?? false
+        }
+        className="room-chat-column relative flex min-h-0 min-w-0 flex-1 flex-col"
+        key={`${tenantId}/${roomId}`}
+        onFiles={(files) => {
+          interactions.composerRef.current?.addFiles(files);
+        }}
+        subtitle={t(composerMessages.dropFilesLimit)}
+        testId="room-chat-file-drop-target"
+        title={t(composerMessages.dropFilesTitle)}
+      >
+        <AnotherMeBackgroundFailureBanner
+          client={client}
+          roomId={roomId}
+          tenantId={tenantId}
+        />
+        <RoomChatTimelineSection actions={actions} data={data} state={state} />
+        {forwardMessage ? (
+          <MessageForwardDialog
             client={client}
-            roomId={roomId}
+            message={forwardMessage}
+            onClose={() => setForwardMessage(null)}
             tenantId={tenantId}
           />
-          <RoomChatTimelineSection
+        ) : null}
+        {createIssueMessage ? (
+          <WorkItemCreateDialog
+            initial={messageWorkItemDraft({
+              authorName:
+                actions.actorDisplayNames[createIssueMessage.author.id] ??
+                createIssueMessage.author.display_name,
+              createdAt: createIssueMessage.created_at,
+              message: createIssueMessage.raw_message,
+              roomId: createIssueMessage.room_id,
+            })}
+            onClose={() => setCreateIssueMessage(null)}
+            rooms={[{ id: room.id, kind: room.kind, name: room.name }]}
+            tenantId={tenantId}
+          />
+        ) : null}
+        <MessageVoiceSelectionControl root={timeline.timelineElement} />
+        <div>
+          <RoomChatComposerSection
             actions={actions}
             data={data}
             state={state}
           />
-          {forwardMessage ? (
-            <MessageForwardDialog
-              client={client}
-              message={forwardMessage}
-              onClose={() => setForwardMessage(null)}
-              tenantId={tenantId}
-            />
-          ) : null}
-          {createIssueMessage ? (
-            <WorkItemCreateDialog
-              initial={messageWorkItemDraft({
-                authorName:
-                  actions.actorDisplayNames[createIssueMessage.author.id] ??
-                  createIssueMessage.author.display_name,
-                createdAt: createIssueMessage.created_at,
-                message: createIssueMessage.raw_message,
-                roomId: createIssueMessage.room_id,
-              })}
-              onClose={() => setCreateIssueMessage(null)}
-              rooms={[{ id: room.id, kind: room.kind, name: room.name }]}
-              tenantId={tenantId}
-            />
-          ) : null}
-          <MessageVoiceSelectionControl root={timeline.timelineElement} />
-          <div>
-            <RoomChatComposerSection
-              actions={actions}
-              data={data}
-              state={state}
-            />
-          </div>
-          <RoomReadStateSync
-            roomId={roomId}
-            tenantId={tenantId}
-            throughRoomSeq={data.lastAppliedRoomSeq}
-          />
-        </FileDropTarget>
-      </div>
-    </AnotherMeMirrorProvider>
+        </div>
+        <RoomReadStateSync
+          roomId={roomId}
+          tenantId={tenantId}
+          throughRoomSeq={data.lastAppliedRoomSeq}
+        />
+      </FileDropTarget>
+    </div>
   );
 }

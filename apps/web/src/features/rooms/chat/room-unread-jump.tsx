@@ -1,5 +1,8 @@
 import { Button } from "@/components/ui/button";
+import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+
+import { chatMessages } from "./chat.messages";
 
 /**
  * Floats over the timeline once the "New messages" divider leaves the viewport.
@@ -12,6 +15,7 @@ export function RoomUnreadJump({
   aboveLatest?: boolean;
   onJump: () => void;
 }) {
+  const t = useT();
   return (
     <div
       className={cn(
@@ -25,7 +29,7 @@ export function RoomUnreadJump({
         size="compact"
         tone="subtle"
       >
-        Jump to new messages
+        {t(chatMessages.jumpToNewMessages)}
       </Button>
     </div>
   );

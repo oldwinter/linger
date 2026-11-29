@@ -11,7 +11,6 @@ import {
   earlierConversationEnd,
 } from "./earlier-conversation";
 import { formatMessageTime, timelineMessages } from "./message-grouping";
-import { useWritingSeat } from "./writing-seat";
 import { JumpToLatestButton } from "./jump-to-latest-button";
 import { MessageTimeline } from "./message-timeline";
 import { roomAgreedMessage } from "./room-agreed";
@@ -39,11 +38,9 @@ export function RoomChatTimelineSection({
     actorItems,
     linkedInTimeline,
     linkedMessage,
-    identity,
     linkedMessageId,
     members,
     messages,
-    roomId,
     navigation,
     setCreateIssueMessage,
     setForwardMessage,
@@ -82,16 +79,6 @@ export function RoomChatTimelineSection({
   useEffect(() => {
     if (conversation.pendingMessages.length > 0) setAsOf(undefined);
   }, [conversation.pendingMessages.length]);
-  const writingSeatText = useWritingSeat({
-    accountId: identity.account.id,
-    roomId,
-    tenantId,
-  });
-  // A voice draft or a message already on its way owns the end of the room.
-  const writingSeat =
-    voiceLiveDraft || conversation.pendingMessages.length > 0
-      ? undefined
-      : writingSeatText;
   const unreadDivider = useMemo(
     () =>
       readBoundary
@@ -110,18 +97,27 @@ export function RoomChatTimelineSection({
         : unreadDivider.index;
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <EarlierConversationBar
-        beganAt={beganAt ? formatMessageTime(beganAt, translation) : undefined}
-        canGoEarlier={earlierEnd !== undefined}
-        onEarlier={() => {
-          if (earlierEnd) setAsOf(earlierEnd);
-        }}
-        onNow={() => setAsOf(undefined)}
-        rewound={asOf !== undefined}
-      />
+      {asOf !== undefined ? (
+        <EarlierConversationBar
+          beganAt={
+            beganAt ? formatMessageTime(beganAt, translation) : undefined
+          }
+          canGoEarlier={earlierEnd !== undefined}
+          onEarlier={() => {
+            if (earlierEnd) setAsOf(earlierEnd);
+          }}
+          onNow={() => setAsOf(undefined)}
+          rewound
+        />
+      ) : null}
       <RoomTimelineViewport
         agentWorking={conversation.streamingRunStatuses.some(isRunWorking)}
         awayFromLatest={asOf !== undefined || timeline.awayFromLatest}
+        onEarlierConversation={
+          asOf === undefined && earlierEnd !== undefined
+            ? () => setAsOf(earlierEnd)
+            : undefined
+        }
         onJumpToLatest={() => {
           setAsOf(undefined);
           timeline.scrollToLatest();
@@ -151,7 +147,6 @@ export function RoomChatTimelineSection({
         messages={visibleMessages}
         messagesArriving={onboarding.messagesHeld}
         voiceLiveDraft={voiceLiveDraft ?? undefined}
-        writingSeat={writingSeat}
         runStatuses={conversation.streamingRunStatuses}
         runtimePresentationEventsByRunStatusId={
           agentStreaming.runtimePresentationEventsByRunStatusId

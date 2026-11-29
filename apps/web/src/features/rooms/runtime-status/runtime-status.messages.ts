@@ -41,6 +41,8 @@ export const runtimeStatusMessages = defineMessages("runtimeStatus", {
     one: "{count} agent working",
     other: "{count} agents working",
   },
+  selectedAgentSuffix: " (Selected)",
+  autoRotateAll: "Auto-rotate all",
   dismissAgentStatus: "Dismiss {name}'s status",
   // Stop and Resend beside the status line.
   stopAgentTask: "Stop {name}'s task",

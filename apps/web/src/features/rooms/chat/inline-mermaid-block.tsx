@@ -40,7 +40,30 @@ export function InlineMermaidBlock({
   const renderKey = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const [mode, setMode] = useState<MermaidViewMode>("diagram");
   const [state, setState] = useState<RenderState>({ kind: "loading" });
+  const [darkTheme, setDarkTheme] = useState(
+    () =>
+      typeof document !== "undefined" &&
+      document.documentElement.dataset.theme === "dark",
+  );
   const svgHostRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (
+      typeof document === "undefined" ||
+      typeof MutationObserver === "undefined"
+    ) {
+      return;
+    }
+    const syncTheme = () =>
+      setDarkTheme(document.documentElement.dataset.theme === "dark");
+    syncTheme();
+    const observer = new MutationObserver(syncTheme);
+    observer.observe(document.documentElement, {
+      attributeFilter: ["data-theme"],
+      attributes: true,
+    });
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -61,15 +84,12 @@ export function InlineMermaidBlock({
         const [{ default: mermaid }, { default: DOMPurify }] =
           await Promise.all([import("mermaid"), import("dompurify")]);
         if (cancelled) return;
-        const dark =
-          typeof document !== "undefined" &&
-          document.documentElement.dataset.theme === "dark";
         mermaid.initialize({
           htmlLabels: false,
           maxTextSize: MAX_MERMAID_SOURCE_LENGTH,
           securityLevel: "strict",
           startOnLoad: false,
-          theme: dark ? "dark" : "neutral",
+          theme: darkTheme ? "dark" : "neutral",
         });
         await mermaid.parse(trimmed);
         if (cancelled) return;
@@ -96,7 +116,7 @@ export function InlineMermaidBlock({
     return () => {
       cancelled = true;
     };
-  }, [code, renderKey]);
+  }, [code, darkTheme, renderKey]);
 
   useEffect(() => {
     const host = svgHostRef.current;

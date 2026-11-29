@@ -36,9 +36,9 @@ describe("RuntimeHistoryView", () => {
     expect(userMessage.closest("details")).toBeNull();
     expect(screen.getByText("Inspecting Room context")).toBeVisible();
     expect(screen.queryByText("Recorded data")).not.toBeInTheDocument();
-    expect(container.querySelector('[aria-label="Activity log"]')).toHaveClass(
-      "bg-white",
-    );
+    const activityLog = container.querySelector('[aria-label="Activity log"]');
+    expect(activityLog).toHaveClass("bg-app-surface");
+    expect(activityLog).not.toHaveClass("bg-white");
   });
 
   it("groups native tool names without dumping input or output", () => {

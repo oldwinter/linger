@@ -80,4 +80,40 @@ describe("InlineMermaidBlock", () => {
     ).toBeVisible();
     expect(container.querySelector("pre code")?.textContent).toBe(code);
   });
+
+  it("re-renders with matching Mermaid theme when document data-theme changes", async () => {
+    document.documentElement.dataset.theme = "light";
+    mermaidMock.parse.mockResolvedValue(true);
+    mermaidMock.render.mockResolvedValue({
+      svg: '<svg viewBox="0 0 100 40" xmlns="http://www.w3.org/2000/svg"><rect width="100" height="40" /></svg>',
+    });
+
+    try {
+      render(
+        <InlineMermaidBlock
+          code={"graph TD\n  A-->B"}
+          copied={false}
+          copyLabel="Copy code"
+          lineCount={2}
+          onCopy={vi.fn()}
+        />,
+      );
+
+      await waitFor(() =>
+        expect(mermaidMock.initialize).toHaveBeenCalledWith(
+          expect.objectContaining({ theme: "neutral" }),
+        ),
+      );
+
+      document.documentElement.dataset.theme = "dark";
+
+      await waitFor(() =>
+        expect(mermaidMock.initialize).toHaveBeenCalledWith(
+          expect.objectContaining({ theme: "dark" }),
+        ),
+      );
+    } finally {
+      delete document.documentElement.dataset.theme;
+    }
+  });
 });

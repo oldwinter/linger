@@ -328,6 +328,10 @@ describe("Room Chat", () => {
     ).not.toBeInTheDocument();
     const composer = screen.getByLabelText("Message Room");
     const dock = screen.getByTestId("agent-streaming-status-dock");
+    expect(screen.getAllByTestId("agent-streaming-status-dock")).toHaveLength(
+      1,
+    );
+    expect(screen.queryByTestId("live-run-capsule")).not.toBeInTheDocument();
     expect(
       dock.compareDocumentPosition(composer) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();

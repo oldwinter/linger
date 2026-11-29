@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 
 import { agentAvatarAppearance, type AgentAvatarKey } from "./agent-avatar";
 
@@ -37,11 +37,22 @@ export function AgentAvatarPortrait({
 }) {
   const appearance = agentAvatarAppearance(avatarKey);
   const uploaded = appearance.kind === "image" && image;
-  const src = uploaded ? image : `/agent-avatars/${appearance.figure}.svg`;
+  const fallbackFigureSrc = `/agent-avatars/${appearance.figure}.svg`;
+  const [failedImageSrc, setFailedImageSrc] = useState<string>();
+  const useUploaded = Boolean(uploaded && failedImageSrc !== image);
+  const src = useUploaded ? image! : fallbackFigureSrc;
   // Fade each portrait in as it paints so swapping the placeholder figure for
-  // the uploaded image reads as one soft step, not a pop. Comparing the loaded
-  // source to the current one re-arms the fade whenever the source changes.
+  // the uploaded image reads as one soft step, not a pop. Checking `complete`
+  // on attach guarantees cached SVGs and photos reveal immediately.
   const [loadedSrc, setLoadedSrc] = useState<string>();
+  const handleImageRef = useCallback(
+    (node: HTMLImageElement | null) => {
+      if (node && src && node.complete && node.naturalWidth > 0) {
+        setLoadedSrc(src);
+      }
+    },
+    [src],
+  );
   const shown = !src || loadedSrc === src;
   const [cheering, setCheering] = useState(false);
   useEffect(() => {
@@ -56,13 +67,18 @@ export function AgentAvatarPortrait({
   // The next move loads the motion again, a short wait the HTTP cache keeps
   // small; Lottie mutates the parsed data, so it is not kept between moves.
   const [moving, setMoving] = useState(false);
-  if ((animate || holding) && !moving && !uploaded && !prefersReducedMotion()) {
+  if (
+    (animate || holding) &&
+    !moving &&
+    !useUploaded &&
+    !prefersReducedMotion()
+  ) {
     setMoving(true);
   }
   return (
     <span
       className={`agent-avatar-tile ${className}`}
-      data-kind={uploaded ? "image" : "figure"}
+      data-kind={useUploaded ? "image" : "figure"}
       data-presentation={presentation}
       style={{ backgroundColor: appearance.color }}
     >
@@ -71,14 +87,22 @@ export function AgentAvatarPortrait({
         decoding="async"
         loading="lazy"
         draggable={false}
+        onError={() => {
+          if (useUploaded && image) {
+            setFailedImageSrc(image);
+          } else {
+            setLoadedSrc(src);
+          }
+        }}
         onLoad={() => setLoadedSrc(src)}
+        ref={handleImageRef}
         src={src}
         style={{
           opacity: shown ? 1 : 0,
           transition: "opacity 200ms ease",
         }}
       />
-      {moving && appearance.kind !== "image" ? (
+      {moving && !useUploaded ? (
         <Suspense fallback={null}>
           <AgentAvatarMotion
             blink={blink}

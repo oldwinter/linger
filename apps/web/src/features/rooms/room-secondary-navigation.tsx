@@ -33,7 +33,6 @@ import { surprisePath } from "./surprise-room";
 import { whoIsAwakePath } from "./who-is-awake";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import { myRulesQueryOptions } from "@/features/settings/my-rules-queries";
-import { teamHubIdentityQueryOptions } from "./room-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -405,13 +404,13 @@ export function RoomSecondaryNavigation({
         // one line; a hairline fades in under it once the list scrolls.
         <header
           aria-label={t(roomListMessages.messageActions)}
-          className="app-secondary-navigation-header room-secondary-navigation-header relative z-40 flex h-(--app-header-height) shrink-0 items-center justify-between gap-2 pl-px pr-4"
+          className="app-secondary-navigation-header room-secondary-navigation-header relative z-40 flex h-(--app-header-height) shrink-0 items-center justify-between gap-1 pl-px pr-4"
           role="toolbar"
         >
           <span className="room-secondary-navigation-title truncate">
             {t(roomListMessages.messages)}
           </span>
-          <div className="flex items-center gap-0.5">
+          <div className="flex shrink-0 items-center gap-0">
             {accountId ? (
               <QuietRemindersControl accountId={accountId} variant="toolbar" />
             ) : null}
@@ -484,17 +483,17 @@ export function RoomSecondaryNavigation({
         className="room-secondary-navigation-list workspace-scrollbar flex-1 space-y-2 overflow-y-auto pb-1 pt-1.5"
         ref={listRef}
       >
-        <div className="mx-1.5 flex flex-col gap-1 min-[360px]:mx-2">
+        <div className="flex flex-col gap-1.5">
           {onCollapse ? searchButton : null}
           <div
             aria-label={t(roomListMessages.roomShortcuts)}
-            className="flex h-6 items-center gap-0.5 rounded-md bg-muted/45 p-0.5"
+            className="flex h-7 items-center gap-0.5 rounded-lg bg-muted/50 p-0.5"
             role="group"
           >
             <Link
               aria-keyshortcuts="Control+j Meta+j"
               aria-label={t(roomListMessages.jumpAnywhere)}
-              className="flex h-5 min-w-0 flex-auto items-center justify-center gap-1 rounded-sm px-1 text-[11px] text-muted-foreground transition-colors hover:bg-card hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring min-[360px]:px-1.5"
+              className="flex h-6 min-w-0 flex-auto items-center justify-center gap-1 rounded-md px-1 text-[11px] text-muted-foreground transition-colors hover:bg-card hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring min-[360px]:px-1.5"
               onClick={onCloseMobile}
               title={t(roomListMessages.jumpAnywhereShortcut, {
                 shortcut: jumpShortcutLabel(),
@@ -513,11 +512,11 @@ export function RoomSecondaryNavigation({
             </Link>
             <span
               aria-hidden="true"
-              className="h-2.5 w-px shrink-0 bg-border/60"
+              className="h-3 w-px shrink-0 bg-border/60"
             />
             <Link
               aria-label={t(roomListMessages.whoIsAwake)}
-              className="flex h-5 min-w-0 flex-auto items-center justify-center rounded-sm px-1 text-[11px] text-muted-foreground transition-colors hover:bg-card hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring min-[360px]:px-1.5"
+              className="flex h-6 min-w-0 flex-auto items-center justify-center rounded-md px-1 text-[11px] text-muted-foreground transition-colors hover:bg-card hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring min-[360px]:px-1.5"
               onClick={onCloseMobile}
               title={t(roomListMessages.whoIsAwake)}
               to={whoIsAwakePath(tenant.id)}
@@ -528,11 +527,11 @@ export function RoomSecondaryNavigation({
             </Link>
             <span
               aria-hidden="true"
-              className="h-2.5 w-px shrink-0 bg-border/60"
+              className="h-3 w-px shrink-0 bg-border/60"
             />
             <Link
               aria-label={t(roomListMessages.surpriseMe)}
-              className="flex h-5 min-w-0 flex-auto items-center justify-center rounded-sm px-1 text-[11px] text-muted-foreground transition-colors hover:bg-card hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring min-[360px]:px-1.5"
+              className="flex h-6 min-w-0 flex-auto items-center justify-center rounded-md px-1 text-[11px] text-muted-foreground transition-colors hover:bg-card hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring min-[360px]:px-1.5"
               onClick={onCloseMobile}
               title={t(roomListMessages.surpriseMe)}
               to={surprisePath(tenant.id)}
@@ -546,7 +545,7 @@ export function RoomSecondaryNavigation({
         {!showingAwayRecap && catchUpAction ? (
           <Link
             aria-label={catchUpAction.ariaLabel}
-            className="mx-2 flex items-center justify-between rounded-lg bg-app-hover px-2.5 py-1.5 text-xs font-medium text-app-ink hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex items-center justify-between rounded-lg bg-app-hover px-2.5 py-1.5 text-xs font-medium text-app-ink hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             onClick={catchUpAction.onClick}
             to={`/t/${tenant.id}/rooms/catch-up`}
           >
@@ -559,7 +558,7 @@ export function RoomSecondaryNavigation({
         <WorkingNowStrip
           finished={runsYouStarted.finished}
           onNavigate={onCloseMobile}
-          rooms={workingNowRooms(rooms, runningRoomIds)}
+          rooms={workingNowRooms(rooms, runningRoomIds, activeRoomId)}
           tenantId={tenant.id}
         />
         {/* While the list loads only its skeleton shows; the card and list
@@ -814,7 +813,7 @@ function RoomFilterChoice({
   return (
     <div
       aria-label={t(roomListMessages.roomFilter)}
-      className="mx-2 mb-1 flex items-center gap-0.5 rounded-lg bg-card p-0.5 shadow-outline"
+      className="mb-1 flex items-center gap-0.5 rounded-lg bg-muted/70 p-0.5"
       role="group"
     >
       {filterChoices.map((choice) => {
@@ -825,8 +824,8 @@ function RoomFilterChoice({
             className={cn(
               "flex h-6 min-w-0 flex-1 items-center justify-center truncate rounded-md px-1.5 text-2xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
               active
-                ? "bg-primary text-primary-foreground"
-                : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                ? "bg-card text-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground",
             )}
             key={choice.mode}
             onClick={() =>
@@ -1223,15 +1222,6 @@ function AnotherMeCard({
 }) {
   const t = useT();
   const name = room.direct_peer?.display_name ?? "Another Me";
-  const { client } = useTeamHubRuntime();
-  const identity = useQuery(teamHubIdentityQueryOptions(client));
-  const human = identity.data?.actors.find(
-    (actor) => actor.tenant_id === tenantId,
-  );
-  const wornFace =
-    active && human
-      ? { actorId: human.id, name: human.display_name }
-      : undefined;
   const quiet = useAnotherMeQuiet(accountId);
   const agentRecord = useAgentAvatarRecord(room.direct_peer?.id);
   const brand = agentAvatarAppearance(
@@ -1321,11 +1311,10 @@ function AnotherMeCard({
         onClick={onNavigate}
         to={`/t/${tenantId}/rooms/${room.id}/chat`}
       >
-        <span className="another-me-card-avatar shrink-0">
+        <span className="another-me-card-avatar flex shrink-0 items-center self-stretch">
           <ActorAvatar
             actorId={room.direct_peer?.id}
             animate={hovered || working}
-            asHuman={wornFace}
             kind="agent"
             name={name}
             size="card"
@@ -1351,7 +1340,7 @@ function AnotherMeCard({
       </Link>
       {shadowLine ? (
         <Link
-          className="mt-1 block truncate px-1 text-xs text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="another-me-card-shadow-line block truncate px-2.5 pt-1 pb-2 text-xs text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           to={`/t/${tenantId}/settings/my-rules`}
         >
           {shadowLine}

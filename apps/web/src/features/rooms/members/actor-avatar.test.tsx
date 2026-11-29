@@ -103,7 +103,7 @@ describe("ActorAvatar", () => {
     expect(fallback.querySelector(".agent-avatar-tile img")).not.toBeNull();
   });
 
-  it("wears the person's picture while keeping Another Me's name", async () => {
+  it("falls back to initials when a human profile picture fails to load", async () => {
     const runtime = createTestTeamHubRuntime();
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -111,7 +111,7 @@ describe("ActorAvatar", () => {
     const identity = runtime.seed.identity;
     const actor = identity.actors[0]!;
     queryClient.setQueryData(accountProfileQueryKey(actor.tenant_id), {
-      avatar_image: "data:image/png;base64,AAAA",
+      avatar_image: "data:image/png;base64,BROKEN",
       name: actor.display_name,
     });
 
@@ -123,11 +123,9 @@ describe("ActorAvatar", () => {
             tenantId={actor.tenant_id}
           >
             <ActorAvatar
-              actorId="actor-another-me"
-              asHuman={{ actorId: actor.id, name: actor.display_name }}
-              avatarKey="figure:dog:5A8F66"
-              kind="agent"
-              name="Another Me"
+              actorId={actor.id}
+              kind="human"
+              name={actor.display_name}
               size="nav"
             />
           </ActorAvatarImageProvider>
@@ -135,16 +133,17 @@ describe("ActorAvatar", () => {
       </QueryClientProvider>,
     );
 
-    const avatar = await screen.findByRole("img", {
-      name: "Another Me avatar",
+    const image = await screen.findByRole("img", {
+      name: `${actor.display_name} avatar`,
     });
-    await waitFor(() =>
-      expect(avatar).toHaveAttribute(
-        "src",
-        expect.stringContaining("data:image/png"),
-      ),
-    );
-    expect(avatar.querySelector(".agent-avatar-tile")).toBeNull();
+    image.dispatchEvent(new Event("error"));
+    await waitFor(() => {
+      const fallback = screen.getByRole("img", {
+        name: `${actor.display_name} avatar`,
+      });
+      expect(fallback.tagName).toBe("SPAN");
+      expect(fallback.textContent).toBeTruthy();
+    });
   });
 
   it("shows the Settings profile picture wherever the Actor appears", async () => {

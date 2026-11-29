@@ -1,5 +1,13 @@
 import { ArrowDown01Icon, Cancel01Icon } from "@hugeicons/core-free-icons";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  type ReactNode,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
@@ -10,6 +18,7 @@ import { translate, type Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { isRunWorking } from "@/features/teamhub/run-status";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubRoomRunCancelResult,
   TeamHubRoomRunRedeliverResult,
@@ -38,6 +47,8 @@ import {
 } from "../runtime-status/runtime-failure-message";
 import type { AgentAvatarStatus } from "../members/agent-avatar-status-context";
 import { ActorAvatar } from "../members/actor-avatar";
+import { liveRunCapsuleMessages } from "./live-run-capsule.messages";
+import type { MessageComposition } from "./message-composer";
 import { AgentRunResendButton, AgentRunStopButton } from "./room-run-controls";
 import {
   useAgentStatusLine,
@@ -45,6 +56,18 @@ import {
   type AgentStatusLineItem,
   type AgentStatusLineShown,
 } from "./agent-status-line";
+
+const LiveRunDetailsPanel = lazy(async () => ({
+  default: (await import("./live-run-capsule")).LiveRunDetailsPanel,
+}));
+
+export interface AgentStreamingLiveRunControls {
+  client: TeamHubClient;
+  onSendSteer: (composition: MessageComposition) => Promise<void> | void;
+  roomId: string;
+  roomKind?: "direct" | "room" | "thread";
+  tenantId: string;
+}
 
 const EMPTY_RUN_STATUSES: TeamHubRunStatus[] = [];
 const EMPTY_RUNTIME_EVENTS: Readonly<
@@ -536,6 +559,7 @@ const EMPTY_AGENT_RUNTIME_UPDATED_AT: Readonly<Record<string, string>> = {};
 export function AgentStreamingStatusDock({
   agentRuntimeUpdatedAtByActorId = EMPTY_AGENT_RUNTIME_UPDATED_AT,
   cancelRoomRun,
+  liveRunControls,
   redeliverRoomRun,
   runStatuses = EMPTY_RUN_STATUSES,
   onViewActivity,
@@ -550,6 +574,8 @@ export function AgentStreamingStatusDock({
     runId: string,
     requestId: string,
   ) => Promise<TeamHubRoomRunCancelResult>;
+  /** Enables the in-place expandable plan checklist and quick steer drawer. */
+  liveRunControls?: AgentStreamingLiveRunControls;
   /** Resends a finished Run's unconfirmed follow-ups to its Agent. */
   redeliverRoomRun?: (runId: string) => Promise<TeamHubRoomRunRedeliverResult>;
   runStatuses?: readonly TeamHubRunStatus[];
@@ -641,6 +667,7 @@ export function AgentStreamingStatusDock({
     <AgentStreamingStatusDockBody
       cancelRoomRun={cancelRoomRun}
       entries={entries}
+      liveRunControls={liveRunControls}
       onDismiss={(runStatusId) =>
         setDismissedRunStatusIds((prev) =>
           prev.includes(runStatusId) ? prev : [...prev, runStatusId],
@@ -648,6 +675,9 @@ export function AgentStreamingStatusDock({
       }
       onViewActivity={onViewActivity}
       redeliverRoomRun={redeliverRoomRun}
+      runtimePresentationEventsByRunStatusId={
+        runtimePresentationEventsByRunStatusId
+      }
       scopeKey={scopeKey}
       t={t}
       waitingDecisionSince={waitingDecisionSince}
@@ -658,9 +688,11 @@ export function AgentStreamingStatusDock({
 function AgentStreamingStatusDockBody({
   cancelRoomRun,
   entries,
+  liveRunControls,
   onDismiss,
   onViewActivity,
   redeliverRoomRun,
+  runtimePresentationEventsByRunStatusId,
   scopeKey,
   t,
   waitingDecisionSince,
@@ -670,6 +702,7 @@ function AgentStreamingStatusDockBody({
     requestId: string,
   ) => Promise<TeamHubRoomRunCancelResult>;
   entries: readonly AgentStreamingDockEntry[];
+  liveRunControls?: AgentStreamingLiveRunControls;
   onDismiss: (runStatusId: string) => void;
   onViewActivity?: (
     runStatusId: string,
@@ -681,6 +714,9 @@ function AgentStreamingStatusDockBody({
     runId?: string,
   ) => void;
   redeliverRoomRun?: (runId: string) => Promise<TeamHubRoomRunRedeliverResult>;
+  runtimePresentationEventsByRunStatusId: Readonly<
+    Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
+  >;
   scopeKey: readonly string[];
   t: Translate;
   waitingDecisionSince?: ReadonlyMap<string, string>;
@@ -689,6 +725,7 @@ function AgentStreamingStatusDockBody({
   // hover/focus state automatically without leaving rotation paused.
   const [hovered, setHovered] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const menuWrapperRef = useRef<HTMLSpanElement>(null);
   const workingEntries = useMemo(
@@ -744,7 +781,7 @@ function AgentStreamingStatusDockBody({
   );
   const line = useAgentStatusLine(
     activeLineTargets,
-    hovered || menuOpen || Boolean(selectedEntry),
+    hovered || menuOpen || detailsOpen || Boolean(selectedEntry),
   );
 
   const failedCount = entries.filter(
@@ -760,6 +797,17 @@ function AgentStreamingStatusDockBody({
       ? t(m.openAgentStatusActivity)
       : t(m.openAgentsWorkingActivity);
   const shownEntry = entries.find((entry) => entry.key === line.current?.id);
+  const shownLiveRun =
+    shownEntry?.runtimeStatus && isLiveAgentRunStatus(shownEntry.runtimeStatus)
+      ? shownEntry.runtimeStatus.runStatus
+      : undefined;
+  const planSteps = shownEntry?.runtimeStatus?.plan?.steps ?? [];
+  const completedPlanSteps = planSteps.filter(
+    (step) => step.status === "completed",
+  ).length;
+  const detailsVisible = Boolean(
+    detailsOpen && liveRunControls && shownLiveRun,
+  );
   const shownActivity = shownEntry?.runtimeStatus
     ? {
         runStatusId: shownEntry.runtimeStatus.runStatus.id,
@@ -789,7 +837,7 @@ function AgentStreamingStatusDockBody({
               size="micro"
             />
           ),
-          label: `${entry.agent.display_name}${entry.key === selectedEntry?.key ? " (Selected)" : ""} · ${statusLineText(dockEntryLine(entry, waitingDecisionSince, t), t)}`,
+          label: `${entry.agent.display_name}${entry.key === selectedEntry?.key ? t(m.selectedAgentSuffix) : ""} · ${statusLineText(dockEntryLine(entry, waitingDecisionSince, t), t)}`,
           onSelect: () => {
             setMenuOpen(false);
             setSelectedAgentId(entry.key);
@@ -798,7 +846,7 @@ function AgentStreamingStatusDockBody({
         ...(selectedEntry
           ? [
               {
-                label: "Auto-rotate all",
+                label: t(m.autoRotateAll),
                 onSelect: () => {
                   setMenuOpen(false);
                   setSelectedAgentId(null);
@@ -886,6 +934,46 @@ function AgentStreamingStatusDockBody({
             />
           </span>
         ) : null}
+        {liveRunControls && shownLiveRun ? (
+          <button
+            aria-expanded={detailsVisible}
+            aria-label={t(
+              detailsVisible
+                ? liveRunCapsuleMessages.collapseDetails
+                : liveRunCapsuleMessages.expandDetails,
+            )}
+            className={cn(
+              "inline-flex h-6 shrink-0 items-center justify-center gap-1 rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus",
+              planSteps.length > 0
+                ? "rounded-full bg-muted px-2 text-2xs font-medium text-foreground tabular-nums hover:bg-accent"
+                : "w-6",
+            )}
+            onClick={() => setDetailsOpen((value) => !value)}
+            title={t(
+              detailsVisible
+                ? liveRunCapsuleMessages.collapseDetails
+                : liveRunCapsuleMessages.expandDetails,
+            )}
+            type="button"
+          >
+            {planSteps.length > 0 ? (
+              <span>
+                {t(liveRunCapsuleMessages.stepProgress, {
+                  completed: completedPlanSteps,
+                  total: planSteps.length,
+                })}
+              </span>
+            ) : null}
+            <Icon
+              className={cn(
+                "shrink-0 transition-transform duration-150",
+                detailsVisible && "rotate-180",
+              )}
+              icon={ArrowDown01Icon}
+              size={14}
+            />
+          </button>
+        ) : null}
         {onViewActivity && shownActivity && shownEntry ? (
           <button
             className="shrink-0 rounded-md px-1.5 py-0.5 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
@@ -914,6 +1002,21 @@ function AgentStreamingStatusDockBody({
           </>
         ) : null}
       </div>
+      {detailsVisible && liveRunControls && shownLiveRun ? (
+        <Suspense fallback={null}>
+          <LiveRunDetailsPanel
+            client={liveRunControls.client}
+            onSendSteer={liveRunControls.onSendSteer}
+            roomId={liveRunControls.roomId}
+            roomKind={liveRunControls.roomKind}
+            run={shownLiveRun}
+            streamedEvents={
+              runtimePresentationEventsByRunStatusId[shownLiveRun.id]
+            }
+            tenantId={liveRunControls.tenantId}
+          />
+        </Suspense>
+      ) : null}
     </div>
   );
 }

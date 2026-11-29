@@ -1526,6 +1526,10 @@ a[href][aria-disabled="true"],
     background: var(--app-work-surface);
     box-shadow: inset 0 0 0 1px rgb(0 0 0 / 10%);
   }
+
+  :root[data-theme="dark"] .app-shell {
+    box-shadow: inset 0 0 0 1px rgb(255 255 255 / 8%);
+  }
 }
 
 /* Only the primary rail animates, and only while it is toggling. The shell moves
@@ -1613,7 +1617,7 @@ a[href][aria-disabled="true"],
 /* The list header starts under the traffic lights, so its title moves clear. */
 :root[data-desktop-shell][data-desktop-chrome="inset"]
   .room-secondary-navigation-header {
-  padding-left: 24px;
+  padding-left: 16px;
 }
 .primary-navigation-list-toggle {
   display: flex;
@@ -1648,7 +1652,12 @@ a[href][aria-disabled="true"],
   }
   :root[data-desktop-shell] .room-secondary-navigation-header {
     height: 44px;
-    padding-inline: 10px;
+    padding-inline: 10px 8px;
+  }
+  :root[data-desktop-shell] .room-secondary-navigation-header .xs-nav-btn,
+  :root[data-desktop-shell] .room-secondary-navigation-collapse {
+    width: 26px;
+    height: 26px;
   }
   :root[data-desktop-shell] .room-secondary-navigation-search {
     height: 30px;
@@ -1754,19 +1763,24 @@ a[href][aria-disabled="true"],
     > svg {
     opacity: 1;
   }
-  :root[data-desktop-shell] .room-secondary-navigation-list .workspace-nav-row {
+  :root[data-desktop-shell]
+    .room-secondary-navigation-list
+    .workspace-nav-row:not(.another-me-card-link) {
     gap: 6px;
     border-radius: 12px;
     padding-block: 10px;
   }
   :root[data-desktop-shell]
     .room-secondary-navigation-list
-    .workspace-nav-row
+    .workspace-nav-row:not(.another-me-card-link)
     > span
     > span
     + span {
     font-size: 12px;
     font-weight: 300;
+  }
+  :root[data-desktop-shell] .another-me-card {
+    border-radius: 12px;
   }
 
   /* The desktop chat title stays centred over the conversation; even
@@ -3076,6 +3090,8 @@ a[href][aria-disabled="true"],
 }
 
 :root[data-theme="dark"] .another-me-card[data-active="true"] {
+  --am-text: var(--app-ink);
+  --am-sub-opacity: 0.78;
   border-color: color-mix(in srgb, var(--am-brand) 38%, transparent);
   background-color: color-mix(in srgb, var(--am-brand) 24%, var(--app-surface));
 }
@@ -3090,7 +3106,7 @@ a[href][aria-disabled="true"],
   align-items: center;
   gap: 10px;
   padding: 10px 8px;
-  border-radius: 8px;
+  border-radius: inherit;
   transition:
     padding 0.45s var(--am-ease),
     gap 0.45s var(--am-ease);
@@ -3101,7 +3117,9 @@ a[href][aria-disabled="true"],
   outline-offset: -3px;
 }
 
-.another-me-card[data-active="true"] .another-me-card-link {
+.app-secondary-navigation
+  .another-me-card[data-active="true"]
+  .another-me-card-link {
   gap: 14px;
   padding: 0 12px 0 0;
 }
@@ -3117,8 +3135,8 @@ a[href][aria-disabled="true"],
 .another-me-card[data-active="true"]
   .another-me-card-avatar
   .agent-avatar-tile {
-  width: 64px;
-  height: 64px;
+  width: 68px;
+  height: 68px;
   border-radius: 0;
 }
 
@@ -3131,7 +3149,9 @@ a[href][aria-disabled="true"],
   color: var(--am-text);
 }
 
-.another-me-card[data-active="true"] .another-me-card-sub {
+.another-me-card[data-active="true"] .another-me-card-sub,
+.another-me-card[data-active="true"] .another-me-card-shadow-line,
+.another-me-card[data-active="true"] .row-reveal-hide .text-app-muted {
   color: var(--am-text);
   opacity: var(--am-sub-opacity);
 }
@@ -4839,6 +4859,12 @@ button.question-choice:focus-visible {
   transform: none;
   opacity: 1;
 }
+.app-navigation[data-expanded="false"]
+  .room-rail-link:focus-visible
+  .room-rail-badge {
+  position: static;
+  margin-left: 2px;
+}
 
 @media (hover: hover) and (pointer: fine) {
   /* Keep targets anchored: moving a hovered link or its neighbours can move
@@ -4861,6 +4887,12 @@ button.question-choice:focus-visible {
     position: static;
     transform: none;
     opacity: 1;
+  }
+  .app-navigation[data-expanded="false"]
+    .room-rail-link:hover
+    .room-rail-badge {
+    position: static;
+    margin-left: 2px;
   }
   .app-navigation[data-expanded="true"]
     .room-rail-link:not([aria-current="page"]):hover {

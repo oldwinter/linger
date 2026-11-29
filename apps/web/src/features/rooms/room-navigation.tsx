@@ -403,11 +403,7 @@ function RailActionCenterButton({
       title={ariaLabel}
       type="button"
     >
-      <Icon
-        className="room-rail-glyph pointer-events-none shrink-0"
-        icon={Activity01Icon}
-        size={18}
-      />
+      <RoomRailGlyph icon={Activity01Icon} />
       <span className="primary-navigation-label truncate">{label}</span>
       {count > 0 ? (
         <span
@@ -419,7 +415,7 @@ function RailActionCenterButton({
                     ? "bg-app-info text-primary-foreground"
                     : "bg-(--app-unread) text-(--app-unread-foreground)"
                 }`
-              : `pointer-events-none absolute top-1 left-5 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full px-1 text-[9px] leading-none font-semibold tabular-nums ${
+              : `room-rail-badge pointer-events-none absolute top-0.5 right-0.5 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full px-1 text-[9px] leading-none font-semibold tabular-nums ${
                   hasRunning
                     ? "bg-app-info text-primary-foreground motion-safe:animate-pulse"
                     : "bg-(--app-unread) text-(--app-unread-foreground)"
@@ -472,11 +468,7 @@ function RailSearchButton({
       title={t(navigationMessages.searchShortcut, { shortcut })}
       type="button"
     >
-      <Icon
-        className="room-rail-glyph pointer-events-none shrink-0"
-        icon={Search01Icon}
-        size={16}
-      />
+      <RoomRailGlyph icon={Search01Icon} />
       <span className="primary-navigation-label truncate">
         {t(navigationMessages.search)}
       </span>

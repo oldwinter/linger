@@ -96,6 +96,15 @@ describe("working now", () => {
     expect(workingPhaseLabel("on-your-message")).toBe("On your message");
     expect(workingPhaseLabel("replying")).toBe("Replying");
   });
+
+  it("omits the currently open Room when activeRoomId is given", () => {
+    const rooms = workingNowRooms(
+      [room("room-open"), room("room-elsewhere")],
+      ["room-open", "room-elsewhere"],
+      "room-open",
+    );
+    expect(rooms.map((item) => item.id)).toEqual(["room-elsewhere"]);
+  });
 });
 
 describe("trackRunsYouStarted", () => {

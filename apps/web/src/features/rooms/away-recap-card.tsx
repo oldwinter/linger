@@ -4,6 +4,7 @@ import { Link } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
+import { useT } from "@/i18n/use-translation";
 
 import {
   awayRecap,
@@ -12,6 +13,7 @@ import {
   writeAwayRecapDismissal,
   type AwayRecap,
 } from "./away-recap";
+import { roomListMessages as m } from "./room-list.messages";
 
 export interface AwayRecapCatchUp {
   ariaLabel: string;
@@ -44,6 +46,7 @@ export function AwayRecapCard({
   rooms: readonly TeamHubRoomListItem[];
   tenantId: string;
 }) {
+  const t = useT();
   const recap = useMemo(
     () => awayRecap(rooms, activeRoomId),
     [activeRoomId, rooms],
@@ -73,23 +76,24 @@ export function AwayRecapCard({
   };
   return (
     <section
-      aria-label="While you were away"
+      aria-label={t(m.awayRecapTitle)}
       className="rounded-lg bg-app-surface p-2 shadow-outline"
     >
       <div className="flex items-start gap-1 px-1">
         <div className="min-w-0 flex-1">
           <h2 className="text-xs font-medium text-foreground">
-            While you were away
+            {t(m.awayRecapTitle)}
           </h2>
           <p className="mt-0.5 text-xs leading-4 text-muted-foreground">
             {summaryText(recap)}
           </p>
         </div>
         <button
-          aria-label="Dismiss recap"
+          aria-label={t(m.dismissRecap)}
           className="flex size-6 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          data-voice-close
           onClick={dismiss}
-          title="Dismiss"
+          title={t(m.dismiss)}
           type="button"
         >
           <Icon icon={Cancel01Icon} size={14} />

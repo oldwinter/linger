@@ -34,7 +34,7 @@ import {
   VoiceLiveDraftRow,
   type VoiceLiveDraft,
 } from "./voice-mode/voice-live-draft";
-import { WritingSeatRow } from "./writing-seat-row";
+import { chatMessages } from "./chat.messages";
 import type { RoomCardDecision } from "../cards/room-message-card-contract";
 import type { DocumentCardMetadata } from "../files/document-card-metadata";
 import {
@@ -86,8 +86,8 @@ interface MessageTimelineProps {
   messagesArriving?: boolean;
   runStatuses?: readonly TeamHubRunStatus[];
   voiceLiveDraft?: VoiceLiveDraft;
-  /** Unsent composer words, shown in the writer's place until they are sent. */
-  writingSeat?: string;
+  /** Steps the timeline back to the previous conversation stretch when scrolled up. */
+  onEarlierConversation?: () => void;
   memberActorIds?: ReadonlySet<string>;
   mentionableActorIds?: ReadonlySet<string>;
   onCancel: (clientId: string) => Promise<void> | void;
@@ -151,7 +151,7 @@ export function MessageTimeline({
   messagesArriving = false,
   runStatuses = EMPTY_RUN_STATUSES,
   voiceLiveDraft,
-  writingSeat,
+  onEarlierConversation,
   memberActorIds = EMPTY_STATIC_AGENT_ACTOR_IDS,
   mentionableActorIds = EMPTY_STATIC_AGENT_ACTOR_IDS,
   onCancel,
@@ -243,10 +243,7 @@ export function MessageTimeline({
     [runStatuses, runtimePresentationEventsByRunStatusId, t],
   );
   const hasTimelineContent = Boolean(
-    candidateMessages.length ||
-    pendingMessages.length ||
-    voiceLiveDraft ||
-    writingSeat,
+    candidateMessages.length || pendingMessages.length || voiceLiveDraft,
   );
   const avatarContext = useMemo(
     () => ({
@@ -291,7 +288,7 @@ export function MessageTimeline({
         ) : null}
         {index === unreadDividerIndex ? (
           <div
-            aria-label="New messages"
+            aria-label={t(chatMessages.newMessages)}
             className="flex items-center gap-2.5 py-1.5"
             ref={unreadDividerRef}
             role="separator"
@@ -301,7 +298,7 @@ export function MessageTimeline({
               className="h-px flex-1 bg-(--app-unread)/40"
             />
             <span className="shrink-0 text-2xs font-medium text-(--app-unread)">
-              New messages
+              {t(chatMessages.newMessages)}
             </span>
             <span
               aria-hidden="true"
@@ -388,6 +385,13 @@ export function MessageTimeline({
       >
         {/* Earlier Messages load as the reader scrolls near the top. */}
         {loadingOlder ? <LoadingOlderMessages /> : null}
+        {onEarlierConversation ? (
+          <div className="mb-2 flex justify-center">
+            <Button onClick={onEarlierConversation} size="compact" tone="ghost">
+              {t(chatMessages.earlierConversation)}
+            </Button>
+          </div>
+        ) : null}
 
         {hasTimelineContent ? (
           <div className="room-message-list flex flex-col gap-1">
@@ -474,17 +478,6 @@ export function MessageTimeline({
               <VoiceLiveDraftRow
                 draft={voiceLiveDraft}
                 startsGroup={pendingMessages.length === 0 && startsOwnGroup}
-              />
-            ) : writingSeat ? (
-              <WritingSeatRow
-                actorId={currentActorId}
-                name={
-                  (currentActorId
-                    ? actorDisplayNames[currentActorId]
-                    : undefined) ?? t(commonMessages.you)
-                }
-                startsGroup={pendingMessages.length === 0 && startsOwnGroup}
-                text={writingSeat}
               />
             ) : null}
           </div>
