@@ -9,15 +9,18 @@ import { useState } from "react";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { wikiTimelineMessages } from "@/features/memory/wiki-timeline.messages";
 import { roomMessageSender } from "@/features/rooms/chat/room-message-sender";
 import { documentDownloadContent } from "@/features/rooms/documents/document-download-content";
 import { tenantRoomsQueryOptions } from "@/features/rooms/room-queries";
-import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
+import { useT } from "@/i18n/use-translation";
 
 import { wikiPageShare, wikiPageShareIdempotencyKey } from "./wiki-page-share";
 import { wikiDocumentPath } from "./wiki-routes";
+import { wikiMessages as wikiM } from "./wiki.messages";
 
 /**
  * Sends this Wiki page to one Room as one Message: its title, a bounded
@@ -36,6 +39,7 @@ export function WikiSendToRoom({
   title: string;
   updatedAt: string;
 }) {
+  const t = useT();
   const { client } = useTeamHubRuntime();
   const rooms = useQuery(tenantRoomsQueryOptions(client, tenantId));
   const [sent, setSent] = useState<{ roomId: string; roomName: string }>();
@@ -67,9 +71,9 @@ export function WikiSendToRoom({
     (room) => room.kind !== "thread",
   );
   const roomItems: ActionMenuItem[] = rooms.isPending
-    ? [{ disabled: true, label: "Loading Rooms…" }]
+    ? [{ disabled: true, label: t(wikiTimelineMessages.loadingRooms) }]
     : rooms.error
-      ? [{ disabled: true, label: "Rooms are unavailable." }]
+      ? [{ disabled: true, label: t(wikiTimelineMessages.roomsUnavailable) }]
       : sendableRooms.length
         ? sendableRooms.map((room) => ({
             disabled: send.isPending,
@@ -83,18 +87,18 @@ export function WikiSendToRoom({
             label: room.name,
             onSelect: () => send.mutate(room),
           }))
-        : [{ disabled: true, label: "No Rooms available." }];
+        : [{ disabled: true, label: t(wikiTimelineMessages.noRoomsAvailable) }];
 
   return (
     <>
       {sent ? (
         <span className="text-xs leading-4 text-app-muted" role="status">
-          Sent to {sent.roomName}.
+          {t(wikiTimelineMessages.sentToRoom, { room: sent.roomName })}
         </span>
       ) : null}
       {send.isError ? (
         <span className="text-xs leading-4 text-app-danger" role="alert">
-          {send.error.message || "Could not send"}
+          {send.error.message || t(wikiM.couldNotSend)}
         </span>
       ) : null}
       {/* A landed Message remounts the menu closed; a refusal leaves it open
@@ -104,9 +108,10 @@ export function WikiSendToRoom({
           size: "compactIcon",
           tone: "ghost",
         })}
+        data-voice-risk="never"
         items={roomItems}
         key={sent ? `sent:${sent.roomId}` : "unsent"}
-        label="Send to Room"
+        label={t(wikiTimelineMessages.sendToRoom)}
         placement="bottom-end"
         trigger={<Icon icon={MessageAdd01Icon} size={16} />}
       />
@@ -121,6 +126,6 @@ async function pageMarkdown(client: TeamHubClient, documentId: string) {
       await documentDownloadContent(client, documentId)
     ).blob.text();
   } catch {
-    throw new Error("Could not send");
+    throw new Error();
   }
 }

@@ -105,4 +105,5 @@ export const documentPageMessages = defineMessages("documentPage", {
   markMomentMarking: "Marking",
   markMomentAction: "Mark it",
   markMomentError: "The moment could not be marked.",
+  documentCouldNotBeSent: "The Document could not be sent to the Room.",
 });

@@ -37,6 +37,7 @@ import { translate } from "@/i18n/language";
 
 import { WikiGraphPage } from "./wiki-graph-page";
 import { wikiTimelineMessages as m } from "./wiki-timeline.messages";
+import { wikiMessages as wikiM } from "@/features/wiki/wiki.messages";
 
 afterEach(() => vi.restoreAllMocks());
 // jsdom supplies no scroll geometry; the real-service proof verifies movement.
@@ -647,9 +648,9 @@ describe("WikiGraphPage flashback", () => {
     renderPage(runtime);
 
     const card = await screen.findByRole("button", {
-      name: /Daily report from one month ago/,
+      name: translate(wikiM.openDailyFromOneMonthAgo, { day: "Oct 15" }),
     });
-    expect(card).toHaveTextContent("One month ago");
+    expect(card).toHaveTextContent(translate(wikiM.oneMonthAgo));
     expect(card).toHaveTextContent("Oct 15");
     expect(card).toHaveTextContent("Shipped the flashback.");
     expect(card).toHaveTextContent("Reviewed the graph.");
@@ -685,7 +686,12 @@ describe("WikiGraphPage flashback", () => {
 
     await screen.findByRole("region", { name: "Daily timeline" });
     expect(
-      screen.queryByRole("button", { name: /One month ago|One year ago/ }),
+      screen.queryByRole("button", {
+        name: translate(wikiM.openDailyFromOneMonthAgo, { day: "Oct 15" }),
+      }) ||
+        screen.queryByRole("button", {
+          name: translate(wikiM.openDailyFromOneYearAgo, { day: "Oct 15" }),
+        }),
     ).toBeNull();
   });
 });

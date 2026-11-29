@@ -8,6 +8,7 @@ import {
   useState,
 } from "react";
 
+import { wikiMessages as wikiM } from "@/features/wiki/wiki.messages";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 
@@ -220,12 +221,12 @@ export function WikiKnowledgeGraph({
             }}
             type="button"
           >
-            {playing ? "Stop the year" : "Play the year"}
+            {playing ? t(wikiM.stopTheYear) : t(wikiM.playTheYear)}
           </button>
         ) : null}
         {playing && landed ? (
           <p className="text-sm text-foreground" role="status">
-            {quiet ? `${landed}, after a quiet stretch` : landed}
+            {quiet ? t(wikiM.afterAQuietStretch, { name: landed }) : landed}
           </p>
         ) : reelNotice ? (
           <p className="text-sm text-app-muted" role="status">

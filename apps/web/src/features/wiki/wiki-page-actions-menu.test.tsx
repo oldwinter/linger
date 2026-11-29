@@ -16,6 +16,11 @@ import type { TeamHubArtifactContent } from "@/features/teamhub/teamhub-types";
 import { createDocumentTestRuntime, respond } from "@/test/document-scenarios";
 
 import { WikiPageActionsMenu } from "./wiki-page-actions-menu";
+import { libraryMessages } from "@/features/library/library.messages";
+import { workItemsMessages } from "@/features/work-items/work-items.messages";
+import { commonMessages } from "@/i18n/common.messages";
+import { translate } from "@/i18n/language";
+import { wikiMessages as m } from "./wiki.messages";
 
 const markdown = "# Casey example\n\nA paragraph.\n";
 
@@ -51,7 +56,7 @@ function renderMenu(
 
 function openMenu() {
   fireEvent.click(
-    screen.getByRole("button", { name: "More Wiki page actions" }),
+    screen.getByRole("button", { name: translate(m.moreWikiPageActions) }),
   );
 }
 
@@ -73,12 +78,18 @@ describe("WikiPageActionsMenu", () => {
     expect(download).not.toHaveBeenCalled();
     expect(writeText).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("menuitem", { name: "Copy as Markdown" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", {
+        name: translate(workItemsMessages.copyAsMarkdown),
+      }),
+    );
 
     await waitFor(() => expect(writeText).toHaveBeenCalledOnce());
     expect(writeText).toHaveBeenCalledWith(markdown);
     expect(download).toHaveBeenCalledWith("document-wiki");
-    expect(await screen.findByRole("status")).toHaveTextContent("Copied");
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      translate(commonMessages.copied),
+    );
     expect(screen.queryByRole("menu")).toBeNull();
   });
 
@@ -97,13 +108,23 @@ describe("WikiPageActionsMenu", () => {
     renderMenu(runtime);
 
     openMenu();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Copy as Markdown" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", {
+        name: translate(workItemsMessages.copyAsMarkdown),
+      }),
+    );
 
     openMenu();
     expect(
-      screen.getByRole("menuitem", { name: "Copy as Markdown" }),
+      screen.getByRole("menuitem", {
+        name: translate(workItemsMessages.copyAsMarkdown),
+      }),
     ).toBeDisabled();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Copy as Markdown" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", {
+        name: translate(workItemsMessages.copyAsMarkdown),
+      }),
+    );
     expect(download).toHaveBeenCalledOnce();
     expect(writeText).not.toHaveBeenCalled();
 
@@ -124,9 +145,15 @@ describe("WikiPageActionsMenu", () => {
     renderMenu(runtime);
 
     openMenu();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Copy as Markdown" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", {
+        name: translate(workItemsMessages.copyAsMarkdown),
+      }),
+    );
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("Copy failed");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      translate(workItemsMessages.copyFailed),
+    );
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
@@ -139,9 +166,15 @@ describe("WikiPageActionsMenu", () => {
     renderMenu(runtime);
 
     openMenu();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Copy as Markdown" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", {
+        name: translate(workItemsMessages.copyAsMarkdown),
+      }),
+    );
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("Copy failed");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      translate(workItemsMessages.copyFailed),
+    );
     expect(writeText).not.toHaveBeenCalled();
   });
 
@@ -150,7 +183,11 @@ describe("WikiPageActionsMenu", () => {
     renderMenu(createDocumentTestRuntime(), onExport);
 
     openMenu();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Download" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", {
+        name: translate(libraryMessages.download),
+      }),
+    );
 
     expect(onExport).toHaveBeenCalledOnce();
     expect(screen.queryByRole("menu")).toBeNull();
@@ -161,8 +198,16 @@ describe("WikiPageActionsMenu", () => {
     renderMenu(createDocumentTestRuntime(), onExport, true);
 
     openMenu();
-    expect(screen.getByRole("menuitem", { name: "Download" })).toBeDisabled();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Download" }));
+    expect(
+      screen.getByRole("menuitem", {
+        name: translate(libraryMessages.download),
+      }),
+    ).toBeDisabled();
+    fireEvent.click(
+      screen.getByRole("menuitem", {
+        name: translate(libraryMessages.download),
+      }),
+    );
 
     expect(onExport).not.toHaveBeenCalled();
   });

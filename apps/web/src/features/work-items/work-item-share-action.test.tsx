@@ -24,6 +24,8 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import { WorkItemsPage } from "./work-items-page";
+import { meetingsMessages } from "@/features/memory/meetings.messages";
+import { translate } from "@/i18n/language";
 
 const MESSAGES_PATH = "/v0/rooms/{roomId}/messages";
 const EXPECTED_MARKDOWN = [
@@ -42,13 +44,19 @@ describe("Send a Work Item to a Room", () => {
 
     const dialog = await openPeek();
     fireEvent.click(
-      within(dialog).getByRole("button", { name: "Send to Room" }),
+      within(dialog).getByRole("button", {
+        name: translate(meetingsMessages.sendToRoom),
+      }),
     );
     fireEvent.click(
       await screen.findByRole("menuitem", { name: "product-v0" }),
     );
 
-    expect(await screen.findByText("Sent to product-v0.")).toBeVisible();
+    expect(
+      await screen.findByText(
+        translate(meetingsMessages.sentToRoom, { room: "product-v0" }),
+      ),
+    ).toBeVisible();
     expect(screen.queryByRole("menu")).toBeNull();
     expect(posts).toHaveLength(1);
     expect(posts[0]!.path).toBe("/v0/rooms/room-product-v0/messages");
@@ -66,7 +74,9 @@ describe("Send a Work Item to a Room", () => {
 
     const dialog = await openPeek();
     fireEvent.click(
-      within(dialog).getByRole("button", { name: "Send to Room" }),
+      within(dialog).getByRole("button", {
+        name: translate(meetingsMessages.sendToRoom),
+      }),
     );
     fireEvent.click(
       await screen.findByRole("menuitem", { name: "product-v0" }),
@@ -78,7 +88,11 @@ describe("Send a Work Item to a Room", () => {
     expect(screen.getByRole("menu")).toBeVisible();
     fireEvent.click(screen.getByRole("menuitem", { name: "product-v0" }));
 
-    expect(await screen.findByText("Sent to product-v0.")).toBeVisible();
+    expect(
+      await screen.findByText(
+        translate(meetingsMessages.sentToRoom, { room: "product-v0" }),
+      ),
+    ).toBeVisible();
     expect(keys).toHaveLength(2);
     expect(keys[0]).toBe(keys[1]);
     expect(keys[0]).toBe("work-item-share:workitem-login:1:room-product-v0");
@@ -92,7 +106,9 @@ describe("Send a Work Item to a Room", () => {
 
     const dialog = await openPeek();
     fireEvent.click(
-      within(dialog).getByRole("button", { name: "Send to Room" }),
+      within(dialog).getByRole("button", {
+        name: translate(meetingsMessages.sendToRoom),
+      }),
     );
     fireEvent.click(await screen.findByRole("menuitem", { name: "all" }));
     expect(
@@ -100,7 +116,11 @@ describe("Send a Work Item to a Room", () => {
     ).toBeVisible();
     fireEvent.click(screen.getByRole("menuitem", { name: "product-v0" }));
 
-    expect(await screen.findByText("Sent to product-v0.")).toBeVisible();
+    expect(
+      await screen.findByText(
+        translate(meetingsMessages.sentToRoom, { room: "product-v0" }),
+      ),
+    ).toBeVisible();
     expect(keys).toHaveLength(2);
     expect(keys[0]).not.toBe(keys[1]);
     expect(keys[1]).toBe("work-item-share:workitem-login:1:room-product-v0");
@@ -122,7 +142,9 @@ describe("Send a Work Item to a Room", () => {
 
     const dialog = await openPeek();
     fireEvent.click(
-      within(dialog).getByRole("button", { name: "Send to Room" }),
+      within(dialog).getByRole("button", {
+        name: translate(meetingsMessages.sendToRoom),
+      }),
     );
     fireEvent.click(
       await screen.findByRole("menuitem", { name: "product-v0" }),
@@ -136,7 +158,11 @@ describe("Send a Work Item to a Room", () => {
     act(() =>
       answer!(Response.json(sentMessage("room-product-v0"), { status: 201 })),
     );
-    expect(await screen.findByText("Sent to product-v0.")).toBeVisible();
+    expect(
+      await screen.findByText(
+        translate(meetingsMessages.sentToRoom, { room: "product-v0" }),
+      ),
+    ).toBeVisible();
   });
 });
 
