@@ -285,7 +285,9 @@ export function MessageForwardDialog({
               role="alert"
             >
               <span>
-                {kind === "room" ? "Rooms" : "Agents"} could not be loaded.
+                {kind === "room"
+                  ? t(chatMessages.roomsCouldNotBeLoaded)
+                  : t(chatMessages.agentsCouldNotBeLoaded)}
               </span>
               <Button
                 loading={activeQuery.isFetching}
@@ -305,8 +307,8 @@ export function MessageForwardDialog({
                       : chatMessages.noMatchingAgents,
                   )
                 : kind === "room"
-                  ? "No other rooms available."
-                  : "No agents available."}
+                  ? t(chatMessages.noOtherRoomsAvailable)
+                  : t(chatMessages.noAgentsAvailable)}
             </p>
           ) : (
             targets.map((target) => {

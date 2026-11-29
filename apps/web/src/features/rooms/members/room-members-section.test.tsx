@@ -409,7 +409,11 @@ describe("RoomMembersSection", () => {
     await screen.findByRole("region", { name: "Room members" });
     fireEvent.change(await searchMembers(), { target: { value: "zzz" } });
 
-    expect(screen.getByText("No members match “zzz”.")).toBeVisible();
+    expect(
+      screen.getByText(
+        translate(roomSettingsMessages.noMembersMatch, { query: "zzz" }),
+      ),
+    ).toBeVisible();
     expect(screen.getByText("0 of 5")).toBeVisible();
     const clear = screen.getByRole("button", {
       name: translate(roomSettingsMessages.clearMemberSearch),
@@ -476,7 +480,11 @@ describe("RoomMembersSection", () => {
       ).getByRole("button", { name: "Remove" }),
     );
 
-    expect(await screen.findByText("No members match “maya”.")).toBeVisible();
+    expect(
+      await screen.findByText(
+        translate(roomSettingsMessages.noMembersMatch, { query: "maya" }),
+      ),
+    ).toBeVisible();
     expect(screen.getByText("0 of 4")).toBeVisible();
   });
 

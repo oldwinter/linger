@@ -41,6 +41,7 @@ import {
 } from "../room-queries";
 import { eligibleRoomAgents } from "../agent-admission";
 import { roomSettingsMessages as m } from "../room-settings.messages";
+import { roomSurfaceMessages } from "../room-surface.messages";
 import { ActorAvatar } from "./actor-avatar";
 import { agentInfoMessages } from "./agent-info.messages";
 import { AgentStatus } from "./agent-status";
@@ -255,14 +256,14 @@ export function RoomMembersSection({
         {filtering && search.count === 0 ? (
           <div className="flex flex-col items-center gap-2 px-2 py-6 text-center">
             <p className="text-xs text-app-muted">
-              No members match “{query.trim()}”.
+              {t(m.noMembersMatch, { query: query.trim() })}
             </p>
             <Button
               onClick={() => setQuery("")}
               size="compact"
               tone="secondary"
             >
-              Clear search
+              {t(roomSurfaceMessages.clearSearch)}
             </Button>
           </div>
         ) : (
