@@ -415,7 +415,7 @@ function RailActionCenterButton({
                     ? "bg-app-info text-primary-foreground"
                     : "bg-(--app-unread) text-(--app-unread-foreground)"
                 }`
-              : `room-rail-badge pointer-events-none absolute top-0.5 right-0.5 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full px-1 text-[9px] leading-none font-semibold tabular-nums ${
+              : `room-rail-badge pointer-events-none absolute top-0.5 right-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-2xs leading-none font-semibold tabular-nums ${
                   hasRunning
                     ? "bg-app-info text-primary-foreground motion-safe:animate-pulse"
                     : "bg-(--app-unread) text-(--app-unread-foreground)"

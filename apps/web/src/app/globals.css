@@ -1489,7 +1489,7 @@ a[href][aria-disabled="true"],
 }
 
 .workspace-nav-row {
-  min-height: 2.125rem;
+  min-height: 2.25rem;
 }
 
 .room-file-library {
@@ -1654,22 +1654,17 @@ a[href][aria-disabled="true"],
     height: 44px;
     padding-inline: 10px 8px;
   }
-  :root[data-desktop-shell] .room-secondary-navigation-header .xs-nav-btn,
-  :root[data-desktop-shell] .room-secondary-navigation-collapse {
-    width: 26px;
-    height: 26px;
-  }
   :root[data-desktop-shell] .room-secondary-navigation-search {
-    height: 30px;
+    height: 32px;
     gap: 7px;
     border-radius: 9999px;
-    background: rgb(0 0 0 / 5%);
+    background: var(--app-surface);
     padding-inline: 12px;
     box-shadow: none;
     font-size: 14px;
   }
   :root[data-desktop-shell] .room-secondary-navigation-search:hover {
-    background: rgb(0 0 0 / 8%);
+    background: var(--app-hover);
   }
   /* The list sits on the frame, as the bar along the top does. The rail
      and the navigation around it stack above the page for the rail's
@@ -1695,7 +1690,7 @@ a[href][aria-disabled="true"],
     font-size: 14px;
     font-weight: 500;
     text-transform: uppercase;
-    color: rgb(0 0 0 / 40%);
+    color: var(--app-muted);
   }
   :root[data-desktop-shell]
     .room-secondary-navigation-list
@@ -1703,7 +1698,7 @@ a[href][aria-disabled="true"],
     > div
     > h2
     > button:hover {
-    color: rgb(0 0 0 / 60%);
+    color: var(--app-ink);
   }
   :root[data-desktop-shell]
     .room-secondary-navigation-list
@@ -1719,7 +1714,7 @@ a[href][aria-disabled="true"],
   :root[data-desktop-shell]
     .room-secondary-navigation-list
     .group:is([class~="bg-muted"], :hover) {
-    background: rgb(128 128 128 / 10%);
+    background: var(--app-hover);
   }
 
   /* Rail: larger stops, the open module marked by a darker icon only. The
@@ -2703,8 +2698,8 @@ a[href][aria-disabled="true"],
 
 .composer-attach-button,
 .message-composer-send {
-  width: 28px;
-  height: 28px;
+  width: 32px;
+  height: 32px;
   border-radius: var(--composer-action-radius);
 }
 
@@ -4680,8 +4675,8 @@ button.question-choice:focus-visible {
   align-items: center;
   justify-content: center;
   flex: none;
-  width: 28px;
-  height: 28px;
+  width: 32px;
+  height: 32px;
   border-radius: 6px;
   color: var(--app-muted);
   cursor: pointer;
@@ -4758,7 +4753,8 @@ button.question-choice:focus-visible {
   color: hsl(var(--town-foreground));
 }
 .xs-nav-btn:focus-visible,
-.xs-nav-search:focus-visible {
+.xs-nav-search:focus-visible,
+.room-secondary-navigation-collapse:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--app-ring);
 }
@@ -5679,36 +5675,6 @@ button.question-choice:focus-visible {
   --app-card-shadow:
     0 0 0 1px rgb(255 255 255 / 7%), 0 2px 6px rgb(0 0 0 / 40%),
     0 8px 24px rgb(0 0 0 / 50%);
-}
-
-@media (min-width: 48rem) {
-  :root[data-desktop-shell][data-theme="dark"]
-    .room-secondary-navigation-search {
-    background: rgb(255 255 255 / 6%);
-  }
-
-  :root[data-desktop-shell][data-theme="dark"]
-    .room-secondary-navigation-search:hover {
-    background: rgb(255 255 255 / 10%);
-  }
-
-  :root[data-desktop-shell][data-theme="dark"]
-    .room-secondary-navigation-list
-    > section
-    > div
-    > h2
-    > button {
-    color: rgb(255 255 255 / 45%);
-  }
-
-  :root[data-desktop-shell][data-theme="dark"]
-    .room-secondary-navigation-list
-    > section
-    > div
-    > h2
-    > button:hover {
-    color: rgb(255 255 255 / 70%);
-  }
 }
 
 :root[data-theme="dark"] .bn-container {

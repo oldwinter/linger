@@ -380,7 +380,7 @@ export function RoomSecondaryNavigation({
     <button
       aria-keyshortcuts="Control+k Meta+k"
       aria-label={t(roomListMessages.search)}
-      className="room-secondary-navigation-search flex h-7 w-full min-w-0 shrink items-center justify-between gap-1.5 rounded-lg bg-card px-2.5 text-xs text-muted-foreground shadow-outline transition-colors duration-150 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring max-md:h-11"
+      className="room-secondary-navigation-search flex h-8 w-full min-w-0 shrink items-center justify-between gap-1.5 rounded-lg bg-app-surface px-2.5 text-xs text-app-muted shadow-outline transition-colors duration-150 hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring max-md:h-11"
       onClick={() => {
         onOpenSearch?.();
         onCloseMobile();
@@ -427,7 +427,7 @@ export function RoomSecondaryNavigation({
           <button
             data-voice-close
             aria-label={t(roomListMessages.hideChatList)}
-            className="room-secondary-navigation-collapse flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink"
+            className="room-secondary-navigation-collapse flex size-8 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink"
             onClick={onCollapse}
             title={t(roomListMessages.hideChatList)}
             type="button"
@@ -487,13 +487,13 @@ export function RoomSecondaryNavigation({
           {onCollapse ? searchButton : null}
           <div
             aria-label={t(roomListMessages.roomShortcuts)}
-            className="flex h-7 items-center gap-0.5 rounded-lg bg-muted/50 p-0.5"
+            className="flex min-h-8 items-center gap-0.5 rounded-lg bg-app-hover p-0.5"
             role="group"
           >
             <Link
               aria-keyshortcuts="Control+j Meta+j"
               aria-label={t(roomListMessages.jumpAnywhere)}
-              className="flex h-6 min-w-0 flex-auto items-center justify-center gap-1 rounded-md px-1 text-[11px] text-muted-foreground transition-colors hover:bg-card hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring min-[360px]:px-1.5"
+              className="flex min-h-8 min-w-0 flex-auto items-center justify-center gap-1 rounded-md px-1 text-[11px] text-app-muted transition-colors hover:bg-app-surface hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring min-[360px]:px-1.5"
               onClick={onCloseMobile}
               title={t(roomListMessages.jumpAnywhereShortcut, {
                 shortcut: jumpShortcutLabel(),
@@ -516,7 +516,7 @@ export function RoomSecondaryNavigation({
             />
             <Link
               aria-label={t(roomListMessages.whoIsAwake)}
-              className="flex h-6 min-w-0 flex-auto items-center justify-center rounded-md px-1 text-[11px] text-muted-foreground transition-colors hover:bg-card hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring min-[360px]:px-1.5"
+              className="flex min-h-8 min-w-0 flex-auto items-center justify-center rounded-md px-1 text-[11px] text-app-muted transition-colors hover:bg-app-surface hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring min-[360px]:px-1.5"
               onClick={onCloseMobile}
               title={t(roomListMessages.whoIsAwake)}
               to={whoIsAwakePath(tenant.id)}
@@ -531,7 +531,7 @@ export function RoomSecondaryNavigation({
             />
             <Link
               aria-label={t(roomListMessages.surpriseMe)}
-              className="flex h-6 min-w-0 flex-auto items-center justify-center rounded-md px-1 text-[11px] text-muted-foreground transition-colors hover:bg-card hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring min-[360px]:px-1.5"
+              className="flex min-h-8 min-w-0 flex-auto items-center justify-center rounded-md px-1 text-[11px] text-app-muted transition-colors hover:bg-app-surface hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring min-[360px]:px-1.5"
               onClick={onCloseMobile}
               title={t(roomListMessages.surpriseMe)}
               to={surprisePath(tenant.id)}
@@ -545,7 +545,7 @@ export function RoomSecondaryNavigation({
         {!showingAwayRecap && catchUpAction ? (
           <Link
             aria-label={catchUpAction.ariaLabel}
-            className="flex items-center justify-between rounded-lg bg-app-hover px-2.5 py-1.5 text-xs font-medium text-app-ink hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex items-center justify-between rounded-lg bg-app-hover px-2.5 py-1.5 text-xs font-medium text-app-ink hover:bg-app-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             onClick={catchUpAction.onClick}
             to={`/t/${tenant.id}/rooms/catch-up`}
           >
@@ -813,7 +813,7 @@ function RoomFilterChoice({
   return (
     <div
       aria-label={t(roomListMessages.roomFilter)}
-      className="mb-1 flex items-center gap-0.5 rounded-lg bg-muted/70 p-0.5"
+      className="mb-1 flex items-center gap-0.5 rounded-lg bg-app-hover p-0.5"
       role="group"
     >
       {filterChoices.map((choice) => {
@@ -822,10 +822,10 @@ function RoomFilterChoice({
           <button
             aria-pressed={active}
             className={cn(
-              "flex h-6 min-w-0 flex-1 items-center justify-center truncate rounded-md px-1.5 text-2xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              "flex min-h-8 min-w-0 flex-1 items-center justify-center truncate rounded-md px-1.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
               active
-                ? "bg-card text-foreground shadow-sm"
-                : "text-muted-foreground hover:text-foreground",
+                ? "bg-app-surface text-app-ink shadow-sm"
+                : "text-app-muted hover:text-app-ink",
             )}
             key={choice.mode}
             onClick={() =>
