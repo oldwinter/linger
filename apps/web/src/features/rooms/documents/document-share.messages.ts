@@ -65,6 +65,7 @@ export const documentShareMessages = defineMessages("documentShare", {
   canView: "Can view",
   canEdit: "Can edit",
   resetLink: "Reset link",
+  resetSharedLink: "Reset shared link?",
   copySharedLink: "Copy shared link",
   sharedLinkCopyFailed: "Could not copy the link.",
   linkSharingUnavailable: "Link sharing is unavailable.",

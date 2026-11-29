@@ -688,13 +688,13 @@ function RoutineDeleteButton({
   if (armed) {
     return (
       <div
-        aria-label="Confirm routine deletion"
+        aria-label={t(m.confirmRoutineDeletion)}
         className="flex shrink-0 items-center gap-1.5"
         role="group"
       >
         <span className="text-xs font-medium text-foreground">Delete?</span>
         <Button
-          aria-label="Confirm delete routine"
+          aria-label={t(m.confirmDeleteRoutine)}
           data-voice-risk="never"
           disabled={remove.isPending}
           loading={remove.isPending}

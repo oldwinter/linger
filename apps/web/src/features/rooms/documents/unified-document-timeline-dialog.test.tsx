@@ -20,6 +20,8 @@ import type {
   TeamHubDocumentHistoryEntry,
 } from "@/features/teamhub/teamhub-types";
 
+import { translate } from "@/i18n/language";
+import { documentPageMessages } from "./document-page.messages";
 import { UnifiedDocumentTimelineDialog } from "./unified-document-timeline-dialog";
 
 describe("UnifiedDocumentTimelineDialog", () => {
@@ -125,7 +127,7 @@ describe("UnifiedDocumentTimelineDialog", () => {
     );
     expect(restore).not.toHaveBeenCalled();
     const confirmDialog = screen.getByRole("dialog", {
-      name: "Restore checkpoint?",
+      name: translate(documentPageMessages.restoreCheckpointConfirm),
     });
     fireEvent.click(
       within(confirmDialog).getByRole("button", { name: "Restore" }),

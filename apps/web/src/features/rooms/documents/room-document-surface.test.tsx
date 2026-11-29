@@ -28,6 +28,8 @@ import {
   type TestRouteRequest,
 } from "@/test/teamhub-test-server";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { translate } from "@/i18n/language";
+import { documentPageMessages } from "./document-page.messages";
 
 import {
   createHttpTeamHubClient,
@@ -2288,7 +2290,7 @@ describe("Unified Document page", () => {
     ).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Restore checkpoint" }));
     const confirmDialog = screen.getByRole("dialog", {
-      name: "Restore checkpoint?",
+      name: translate(documentPageMessages.restoreCheckpointConfirm),
     });
     fireEvent.click(
       within(confirmDialog).getByRole("button", { name: "Restore" }),

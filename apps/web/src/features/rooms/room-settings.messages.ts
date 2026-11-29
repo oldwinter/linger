@@ -54,6 +54,7 @@ export const roomSettingsMessages = defineMessages("roomSettings", {
   youOwner: "(you, owner)",
   chooseMembers: "Choose members",
   searchMembers: "Search members",
+  clearMemberSearch: "Clear member search",
   searchMembersPlaceholder: "Search members...",
   membersLoadFailed: "Some members could not be loaded.",
   noMatchingMembers: "No matching members.",

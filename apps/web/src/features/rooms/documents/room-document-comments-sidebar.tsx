@@ -157,7 +157,7 @@ export function RoomDocumentCommentsController({
         </Button>
       </div>
       <div
-        aria-label="Comment filter"
+        aria-label={t(m.commentFilter)}
         className="flex shrink-0 gap-1 px-3 pb-2"
         role="group"
       >

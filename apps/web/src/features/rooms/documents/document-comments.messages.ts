@@ -8,6 +8,7 @@ import { defineMessages } from "@/i18n/messages";
 export const documentCommentsMessages = defineMessages("documentComments", {
   allComments: "All Document comments",
   comments: "Comments",
+  commentFilter: "Comment filter",
   closeComments: "Close comments",
   loadingComments: "Loading comments...",
   loadFailed: "Comments could not be loaded.",

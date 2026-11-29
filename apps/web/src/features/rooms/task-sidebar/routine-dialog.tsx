@@ -255,7 +255,7 @@ export function RoutineDialog({
           {routine ? (
             confirmingDelete ? (
               <div
-                aria-label="Confirm routine deletion"
+                aria-label={t(m.confirmRoutineDeletion)}
                 className="mr-auto flex items-center gap-1.5"
                 role="group"
               >
@@ -263,7 +263,7 @@ export function RoutineDialog({
                   Delete?
                 </span>
                 <Button
-                  aria-label="Confirm delete routine"
+                  aria-label={t(m.confirmDeleteRoutine)}
                   data-voice-risk="never"
                   disabled={busy}
                   loading={remove.isPending}

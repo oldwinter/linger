@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 
+import { translate } from "@/i18n/language";
+import { chatMessages } from "./chat.messages";
 import { ThreadCopyAction, ThreadLinkCopyAction } from "./thread-copy";
 
 const tenantId = "tenant-1";
@@ -100,7 +102,9 @@ describe("ThreadLinkCopyAction", () => {
     const writeText = stubClipboard(() => Promise.resolve());
     render(<ThreadLinkCopyAction path="/t/tenant-1/rooms/room-thread/chat" />);
 
-    fireEvent.click(screen.getByRole("button", { name: "Copy link" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(chatMessages.copyLink) }),
+    );
 
     await waitFor(() =>
       expect(writeText).toHaveBeenCalledWith(
@@ -114,7 +118,9 @@ describe("ThreadLinkCopyAction", () => {
     const writeText = stubClipboard(() => Promise.resolve());
     render(<ThreadLinkCopyAction />);
 
-    const copy = screen.getByRole("button", { name: "Copy link" });
+    const copy = screen.getByRole("button", {
+      name: translate(chatMessages.copyLink),
+    });
     expect(copy).toBeDisabled();
     fireEvent.click(copy);
     expect(writeText).not.toHaveBeenCalled();
@@ -128,7 +134,9 @@ describe("ThreadLinkCopyAction", () => {
     });
     render(<ThreadLinkCopyAction path="/t/tenant-1/rooms/room-thread/chat" />);
 
-    fireEvent.click(screen.getByRole("button", { name: "Copy link" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(chatMessages.copyLink) }),
+    );
 
     await waitFor(() =>
       expect(screen.getByRole("alert")).toHaveTextContent("Copy failed"),

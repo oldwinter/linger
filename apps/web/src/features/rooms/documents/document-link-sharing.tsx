@@ -184,7 +184,7 @@ export function DocumentLinkSharing({
             if (!pending) setResetConfirmOpen(false);
           }}
           size="sm"
-          title="Reset shared link?"
+          title={t(m.resetSharedLink)}
         >
           {null}
         </ModalDialog>

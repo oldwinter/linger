@@ -10,6 +10,8 @@ import { expect, it, vi } from "vitest";
 import { defineGlobalProperty } from "@/test/global-properties";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { DocumentLinkPolicy } from "@/features/teamhub/teamhub-document-links";
+import { translate } from "@/i18n/language";
+import { documentShareMessages } from "./document-share.messages";
 import { DocumentLinkSharing } from "./document-link-sharing";
 
 it("creates a read link, changes its role, and revokes the current version", async () => {
@@ -114,7 +116,7 @@ it("explains how to regenerate a copyable URL when an active link has no cached 
 
   fireEvent.click(screen.getByRole("button", { name: "Reset link" }));
   const confirmDialog = screen.getByRole("dialog", {
-    name: "Reset shared link?",
+    name: translate(documentShareMessages.resetSharedLink),
   });
   expect(confirmDialog).toHaveTextContent(
     "Previously shared links will immediately stop working.",
@@ -125,13 +127,15 @@ it("explains how to regenerate a copyable URL when an active link has no cached 
     within(confirmDialog).getByRole("button", { name: "Cancel" }),
   );
   expect(
-    screen.queryByRole("dialog", { name: "Reset shared link?" }),
+    screen.queryByRole("dialog", {
+      name: translate(documentShareMessages.resetSharedLink),
+    }),
   ).toBeNull();
   expect(client.documentLinks.set).not.toHaveBeenCalled();
 
   fireEvent.click(screen.getByRole("button", { name: "Reset link" }));
   const reopenedDialog = screen.getByRole("dialog", {
-    name: "Reset shared link?",
+    name: translate(documentShareMessages.resetSharedLink),
   });
   fireEvent.click(
     within(reopenedDialog).getByRole("button", { name: "Reset link" }),

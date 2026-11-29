@@ -17,7 +17,9 @@ import {
   type TestRouteRequest,
 } from "@/test/teamhub-test-server";
 
+import { translate } from "@/i18n/language";
 import { formatTimeOfDay } from "./routine-cadence";
+import { routinesMessages } from "./routines.messages";
 import { RemindersPanel } from "./reminders-panel";
 
 const AGENT = "agent-1";
@@ -348,7 +350,9 @@ describe("RemindersPanel", () => {
     expect(deleteRoutine).not.toHaveBeenCalled();
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
     fireEvent.click(
-      within(dialog).getByRole("button", { name: "Confirm delete routine" }),
+      within(dialog).getByRole("button", {
+        name: translate(routinesMessages.confirmDeleteRoutine),
+      }),
     );
     await waitFor(() =>
       expect(deletedRoutines(deleteRoutine)).toContainEqual(["routine_1", 1]),
@@ -416,7 +420,7 @@ describe("RemindersPanel", () => {
         fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
         fireEvent.click(
           within(dialog).getByRole("button", {
-            name: "Confirm delete routine",
+            name: translate(routinesMessages.confirmDeleteRoutine),
           }),
         );
       } else {
@@ -896,7 +900,9 @@ describe("minute-interval routines", () => {
     expect(deleteRoutine).not.toHaveBeenCalled();
     expect(screen.getByText("Delete?")).toBeVisible();
     fireEvent.click(
-      screen.getByRole("button", { name: "Confirm delete routine" }),
+      screen.getByRole("button", {
+        name: translate(routinesMessages.confirmDeleteRoutine),
+      }),
     );
     await waitFor(() =>
       expect(deletedRoutines(deleteRoutine)).toContainEqual([
@@ -938,7 +944,9 @@ describe("minute-interval routines", () => {
     expect(await screen.findByText("Check build")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Delete routine" }));
     fireEvent.click(
-      screen.getByRole("button", { name: "Confirm delete routine" }),
+      screen.getByRole("button", {
+        name: translate(routinesMessages.confirmDeleteRoutine),
+      }),
     );
     expect(await screen.findByRole("alert")).toHaveTextContent(
       /revision is out of date/i,

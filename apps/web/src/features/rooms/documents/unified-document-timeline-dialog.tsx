@@ -222,7 +222,7 @@ export function UnifiedDocumentTimelineDialog({
             if (!restore.isPending) setConfirmRestoreOpen(false);
           }}
           size="sm"
-          title="Restore checkpoint?"
+          title={t(m.restoreCheckpointConfirm)}
         >
           {restore.error ? (
             <p className="px-5 py-3 text-sm text-app-danger" role="alert">

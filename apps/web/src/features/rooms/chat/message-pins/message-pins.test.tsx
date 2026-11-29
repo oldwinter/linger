@@ -32,6 +32,8 @@ import {
   type TestRouteHandler,
 } from "@/test/teamhub-test-server";
 
+import { translate } from "@/i18n/language";
+import { chatMessages } from "../chat.messages";
 import { roomPinsQueryKey, roomPinsQueryOptions } from "../../room-queries";
 import { roomMessageUrl } from "../../room-routes";
 import { MessageTimeline } from "../message-timeline";
@@ -1071,7 +1073,7 @@ describe("Pinned messages copy", () => {
 
     fireEvent.click(
       within(rows[0]!).getByRole("button", {
-        name: "Copy link to this message",
+        name: translate(chatMessages.copyLinkToThisMessage),
       }),
     );
 
@@ -1103,7 +1105,7 @@ describe("Pinned messages copy", () => {
 
     fireEvent.click(
       within(rows[0]!).getByRole("button", {
-        name: "Copy link to this message",
+        name: translate(chatMessages.copyLinkToThisMessage),
       }),
     );
 

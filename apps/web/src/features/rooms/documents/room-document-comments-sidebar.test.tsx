@@ -14,6 +14,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TeamHubDocumentThreadStore } from "./room-document-comments";
 import { RoomDocumentCommentComposer } from "./room-document-comment-composer";
 import { DocumentCommentDraftGuard } from "./document-comment-draft-guard";
+import { translate } from "@/i18n/language";
+import { documentCommentsMessages } from "./document-comments.messages";
 import {
   RoomDocumentCommentsController,
   RoomDocumentCommentsOpenProvider,
@@ -249,6 +251,11 @@ describe("Room Document Comments popover", () => {
     });
     renderController({ open: true, showTrigger: false });
 
+    expect(
+      screen.getByRole("group", {
+        name: translate(documentCommentsMessages.commentFilter),
+      }),
+    ).toBeVisible();
     expect(screen.getByText("Open discussion")).toBeVisible();
     expect(screen.queryByText("Resolved discussion")).toBeNull();
 

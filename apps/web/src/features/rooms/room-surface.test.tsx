@@ -32,6 +32,8 @@ import {
   type TeamHubRuntime,
   TeamHubRuntimeProvider,
 } from "@/features/teamhub/teamhub-runtime";
+import { translate } from "@/i18n/language";
+import { chatMessages } from "./chat/chat.messages";
 
 import type { SearchRoomScope } from "@/features/search/room-search-scope";
 
@@ -341,7 +343,9 @@ describe("RoomSurface command availability", () => {
 
     const sidebar = await openPanelLauncher();
     fireEvent.click(
-      await within(sidebar).findByRole("button", { name: "Search thread" }),
+      await within(sidebar).findByRole("button", {
+        name: translate(chatMessages.searchThread),
+      }),
     );
 
     expect(openRoomSearch).toHaveBeenCalledWith({
