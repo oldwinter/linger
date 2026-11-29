@@ -1145,19 +1145,19 @@ function MeetingVersionReader({
         <label className="flex h-8 min-w-0 flex-1 basis-56 items-center gap-2 rounded-lg border border-border bg-card px-2.5 text-muted-foreground transition-colors hover:border-border-hover focus-within:border-foreground focus-within:ring-2 focus-within:ring-ring/40">
           <Icon icon={Search01Icon} size={14} />
           <input
-            aria-label="Search transcript"
+            aria-label={t(m.searchTranscript)}
             className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-app-placeholder disabled:opacity-60"
             disabled={!transcriptText}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="Search transcript"
+            placeholder={t(m.searchTranscript)}
             role="searchbox"
             type="text"
             value={query}
           />
           {query ? (
             <button
-              aria-label="Clear transcript search"
-              className="flex size-5 shrink-0 items-center justify-center rounded-full hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+              aria-label={t(m.clearTranscriptSearch)}
+              className="flex size-8 shrink-0 items-center justify-center rounded-full hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
               onClick={() => setQuery("")}
               type="button"
             >
@@ -1168,17 +1168,17 @@ function MeetingVersionReader({
         {searching ? (
           <span className="text-xs tabular-nums text-app-muted" role="status">
             {match.count
-              ? `${match.count} ${match.count === 1 ? "match" : "matches"}`
-              : "No matches"}
+              ? t(m.matchCount, { count: match.count })
+              : t(m.noMatches)}
           </span>
         ) : null}
         {searching && match.count ? (
           <span className="text-xs tabular-nums text-app-muted">
-            {current + 1} of {match.count}
+            {t(m.matchPosition, { current: current + 1, count: match.count })}
           </span>
         ) : null}
         <Button
-          aria-label="Previous match"
+          aria-label={t(m.previousMatch)}
           disabled={!match.count}
           onClick={() =>
             setPosition(previousMatchPosition(current, match.count))
@@ -1189,7 +1189,7 @@ function MeetingVersionReader({
           <Icon icon={ArrowUp01Icon} size={14} />
         </Button>
         <Button
-          aria-label="Next match"
+          aria-label={t(m.nextMatch)}
           disabled={!match.count}
           onClick={() => setPosition(nextMatchPosition(current, match.count))}
           size="compactIcon"

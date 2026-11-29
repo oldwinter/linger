@@ -3,8 +3,10 @@ import { useRef, useState } from "react";
 import { Link } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
+import { useT } from "@/i18n/use-translation";
 
 import { releaseCarriedMeeting, useCarriedMeeting } from "./meeting-carry";
+import { meetingsMessages as m } from "./meetings.messages";
 import { rememberMeetingPosition } from "./meeting-resume";
 
 /** Between time-update saves, so the bar does not write on every frame. */
@@ -15,6 +17,7 @@ const saveIntervalMs = 5000;
  * bottom of the workspace until the listener leaves it behind.
  */
 export function MeetingCarryBar() {
+  const t = useT();
   const carried = useCarriedMeeting();
   const audioRef = useRef<HTMLAudioElement>(null);
   const lastSavedAt = useRef(0);
@@ -92,7 +95,7 @@ export function MeetingCarryBar() {
         {meeting.title}
       </Link>
       <button
-        aria-label="Leave the recording"
+        aria-label={t(m.leaveRecording)}
         className="flex size-8 shrink-0 items-center justify-center rounded-full text-app-muted hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
         onClick={leaveBehind}
         type="button"

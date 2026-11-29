@@ -358,18 +358,18 @@ function PeriodCards({
           <label className="flex h-9 w-full items-center gap-2 rounded-lg border border-border bg-card px-3 text-muted-foreground transition-colors hover:border-border-hover focus-within:border-foreground focus-within:ring-2 focus-within:ring-ring/40 sm:w-64">
             <Icon icon={Search01Icon} size={16} />
             <input
-              aria-label="Search reports"
+              aria-label={t(m.searchReports)}
               className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-app-placeholder"
               onChange={(event) => setQuery(event.target.value)}
-              placeholder="Search by date or text"
+              placeholder={t(m.searchReportsPlaceholder)}
               role="searchbox"
               type="text"
               value={query}
             />
             {query ? (
               <button
-                aria-label="Clear report search"
-                className="flex size-6 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                aria-label={t(m.clearReportSearch)}
+                className="flex size-8 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
                 onClick={() => setQuery("")}
                 type="button"
               >
@@ -396,7 +396,7 @@ function PeriodCards({
           {t(daily ? m.noDailyCards : m.noWeeklyCards)}
         </p>
       ) : !cards.length ? (
-        <p className="p-6 text-sm text-app-muted">No reports match.</p>
+        <p className="p-6 text-sm text-app-muted">{t(m.noReportsMatch)}</p>
       ) : (
         <>
           {/* eslint-disable-next-line jsx-a11y/no-static-element-interactions -- pointer dragging for the report track; keyboard scrolling works through its tabIndex */}

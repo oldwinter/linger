@@ -435,8 +435,8 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
                   />
                   {query ? (
                     <button
-                      aria-label="Clear search"
-                      className="flex size-5 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      aria-label={t(m.clearSearch)}
+                      className="flex size-8 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       onClick={() => setQuery("")}
                       type="button"
                     >

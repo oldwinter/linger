@@ -22,7 +22,10 @@ import {
 } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
+import { translate } from "@/i18n/language";
+
 import { WikiGraphDailyPanel } from "./wiki-graph-daily-panel";
+import { wikiTimelineMessages as m } from "./wiki-timeline.messages";
 
 const day = "2026-09-01";
 const reportContent = [
@@ -97,7 +100,9 @@ describe("WikiGraphDailyPanel report sharing", () => {
     const writeText = stubClipboard(() => Promise.resolve());
     renderPanel(runtime);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Copy report" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: translate(m.copyReport) }),
+    );
 
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(sharedText));
     expect(await screen.findByText("Copied")).toBeVisible();
@@ -108,7 +113,9 @@ describe("WikiGraphDailyPanel report sharing", () => {
     stubClipboard(() => Promise.reject(new Error("Not allowed")));
     renderPanel(runtime);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Copy report" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: translate(m.copyReport) }),
+    );
 
     expect(
       await screen.findByText(

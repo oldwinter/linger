@@ -33,7 +33,10 @@ import {
   teamHubErrorResponse,
   type TestRouteHandler,
 } from "@/test/teamhub-test-server";
+import { translate } from "@/i18n/language";
+
 import { WikiGraphPage } from "./wiki-graph-page";
+import { wikiTimelineMessages as m } from "./wiki-timeline.messages";
 
 afterEach(() => vi.restoreAllMocks());
 // jsdom supplies no scroll geometry; the real-service proof verifies movement.
@@ -578,7 +581,7 @@ describe("WikiGraphPage report search", () => {
     renderPage(runtime);
 
     const search = await screen.findByRole("searchbox", {
-      name: "Search reports",
+      name: translate(m.searchReports),
     });
     expect(
       await screen.findByRole("button", { name: "Open Daily for 2026-09-01" }),
@@ -598,13 +601,13 @@ describe("WikiGraphPage report search", () => {
     ).toBeVisible();
 
     fireEvent.change(search, { target: { value: "nothing like this" } });
-    expect(await screen.findByText("No reports match.")).toBeVisible();
+    expect(await screen.findByText(translate(m.noReportsMatch))).toBeVisible();
     expect(
       screen.queryByRole("button", { name: "Open Daily for 2026-09-02" }),
     ).toBeNull();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Clear report search" }),
+      screen.getByRole("button", { name: translate(m.clearReportSearch) }),
     );
     expect(
       await screen.findByRole("button", { name: "Open Daily for 2026-09-01" }),
@@ -612,7 +615,7 @@ describe("WikiGraphPage report search", () => {
     expect(
       screen.getByRole("button", { name: "Open Daily for 2026-09-02" }),
     ).toBeVisible();
-    expect(screen.queryByText("No reports match.")).toBeNull();
+    expect(screen.queryByText(translate(m.noReportsMatch))).toBeNull();
   });
 });
 

@@ -407,10 +407,10 @@ export function WikiGraphDailyPanel({
             {share?.text ? (
               <>
                 <Button
-                  aria-label="Copy report"
+                  aria-label={t(m.copyReport)}
                   onClick={() => void copyReport(share)}
                   size="icon"
-                  title="Copy report"
+                  title={t(m.copyReport)}
                   tone="ghost"
                 >
                   <Icon icon={Copy01Icon} size={16} />

@@ -30,6 +30,7 @@ export const meetingsMessages = defineMessages("meetings", {
   dayToday: "{day} · Today",
   search: "Search meetings",
   searchPlaceholder: "Search by date or time",
+  clearSearch: "Clear search",
   noneOnDay: "No meetings on {day}.",
   meetingsOn: "Meetings on {date}",
   summaryOf: "Summary of Meeting {when}",
@@ -72,6 +73,13 @@ export const meetingsMessages = defineMessages("meetings", {
   loadingTranscript: "Loading transcript…",
   previewUnavailable: "Preview unavailable. Download the recording to open it.",
   previewUnavailableListen: "Preview unavailable · download to listen",
+  searchTranscript: "Search transcript",
+  clearTranscriptSearch: "Clear transcript search",
+  previousMatch: "Previous match",
+  nextMatch: "Next match",
+  noMatches: "No matches",
+  matchCount: { one: "{count} match", other: "{count} matches" },
+  matchPosition: "{current} of {count}",
 
   // The summary as the reader presents it.
   overview: "Meeting overview",
@@ -91,6 +99,7 @@ export const meetingsMessages = defineMessages("meetings", {
 
   // Meeting reader actions.
   askRecording: "Ask the recording",
+  leaveRecording: "Leave the recording",
   keepAsPage: "Keep as a page",
   turnTodosIntoReminders: "Turn to-dos into reminders",
   tellThisStory: "Tell this story",

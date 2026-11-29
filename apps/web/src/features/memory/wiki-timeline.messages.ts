@@ -25,6 +25,11 @@ export const wikiTimelineMessages = defineMessages("wikiTimeline", {
   week: "Week",
   searchPages: "Search pages",
   noReports: "No reports available.",
+  searchReports: "Search reports",
+  searchReportsPlaceholder: "Search by date or text",
+  clearReportSearch: "Clear report search",
+  noReportsMatch: "No reports match.",
+  copyReport: "Copy report",
 
   // Ruler.
   noDated: "No dated sessions or events yet.",

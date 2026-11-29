@@ -20,9 +20,12 @@ import {
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
 
+import { translate } from "@/i18n/language";
+
 import { MeetingCarryBar } from "./meeting-carry-bar";
 import { carriedMeetingSnapshot, releaseCarriedMeeting } from "./meeting-carry";
 import { MeetingReader, type MeetingTab } from "./meeting-reader";
+import { meetingsMessages as m } from "./meetings.messages";
 
 function StatefulMeetingReader({ entry }: { entry: TeamHubMemoryEntry }) {
   const [tab, setTab] = useState<MeetingTab>("summary");
@@ -226,7 +229,7 @@ describe("meeting playback carry", () => {
     expect(dispose).not.toHaveBeenCalled();
 
     fireEvent.click(
-      within(bar).getByRole("button", { name: "Leave the recording" }),
+      within(bar).getByRole("button", { name: translate(m.leaveRecording) }),
     );
     expect(
       screen.queryByRole("region", { name: "Meeting still playing" }),
