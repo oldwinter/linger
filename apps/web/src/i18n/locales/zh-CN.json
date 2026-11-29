@@ -5056,7 +5056,14 @@
     "retryMeetings": "重试加载会议",
     "retryProfile": "重试加载个人资料",
     "retryWiki": "重试加载 Wiki",
+    "searchCollectionCount": {
+      "other": "{count} 个集合"
+    },
     "searchCompanies": "搜索公司",
+    "searchMatchCount": {
+      "other": "{count} 个匹配"
+    },
+    "searchMatchesAcross": "{matches}，分布在 {collections}",
     "searchPeople": "搜索人物",
     "searchProjects": "搜索项目",
     "searchResults": "搜索结果",

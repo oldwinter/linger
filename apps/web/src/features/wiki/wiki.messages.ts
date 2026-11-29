@@ -158,6 +158,15 @@ export const wikiMessages = defineMessages("wiki", {
   clearSearch: "Clear search",
   searchResults: "Search results",
   noPagesMatch: "No pages match “{query}”.",
+  searchMatchCount: {
+    one: "{count} match",
+    other: "{count} matches",
+  },
+  searchCollectionCount: {
+    one: "{count} collection",
+    other: "{count} collections",
+  },
+  searchMatchesAcross: "{matches} across {collections}",
   readPagesWrittenSoFar: {
     one: "Read {count} page written so far",
     other: "Read {count} pages written so far",
