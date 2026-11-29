@@ -6,6 +6,7 @@ import { wikiCollections } from "./wiki-display-state";
 import { wikiPreviewPath } from "./wiki-routes";
 import { wikiPageExcerpt } from "./wiki-live-focus";
 import type { WikiPreviewPage } from "./wiki-preview-pages";
+import { wikiMessages as m } from "./wiki.messages";
 
 /**
  * The page Another Me just wrote, on one surface. It changes when a later
@@ -24,11 +25,11 @@ export function WikiLiveWriting({
   const excerpt = wikiPageExcerpt(page.markdown);
   return (
     <section
-      aria-label="Wiki being written"
+      aria-label={t(m.wikiBeingWritten)}
       className="mb-6 flex flex-col gap-3 rounded-2xl border border-app-border bg-app-canvas px-5 py-5"
     >
       <p className="text-sm text-app-muted">
-        Another Me just wrote · {t(wikiCollections[page.collection].label)}
+        {t(m.anotherMeJustWrote)} {t(wikiCollections[page.collection].label)}
       </p>
       <h2 className="text-2xl text-foreground">{page.name}</h2>
       {page.description ? (
@@ -42,12 +43,10 @@ export function WikiLiveWriting({
           className="inline-flex h-9 items-center rounded-lg bg-app-ink px-3 text-sm text-app-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
           to={wikiPreviewPath(tenantId, page.path)}
         >
-          Open page
+          {t(m.openPage)}
         </Link>
         <p className="text-sm text-app-muted">
-          {count === 1
-            ? "1 page written so far"
-            : `${count} pages written so far`}
+          {t(m.pagesWrittenSoFar, { count })}
         </p>
       </div>
     </section>

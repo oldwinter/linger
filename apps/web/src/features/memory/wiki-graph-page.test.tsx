@@ -28,6 +28,7 @@ import type {
   TeamHubMemoryEntry,
 } from "@/features/teamhub/teamhub-types";
 
+import { formatReportDay } from "@/features/wiki/wiki-daily-card";
 import { serveWikiStatus, wikiStatus } from "@/features/wiki/wiki.test-support";
 import {
   teamHubErrorResponse,
@@ -37,6 +38,7 @@ import { translate } from "@/i18n/language";
 
 import { WikiGraphPage } from "./wiki-graph-page";
 import { wikiTimelineMessages as m } from "./wiki-timeline.messages";
+import { wikiMessages as wikiM } from "@/features/wiki/wiki.messages";
 
 afterEach(() => vi.restoreAllMocks());
 // jsdom supplies no scroll geometry; the real-service proof verifies movement.
@@ -646,11 +648,12 @@ describe("WikiGraphPage flashback", () => {
 
     renderPage(runtime);
 
+    const dayLabel = formatReportDay("2026-10-15");
     const card = await screen.findByRole("button", {
-      name: /Daily report from one month ago/,
+      name: translate(wikiM.openDailyFromOneMonthAgo, { day: dayLabel }),
     });
-    expect(card).toHaveTextContent("One month ago");
-    expect(card).toHaveTextContent("Oct 15");
+    expect(card).toHaveTextContent(translate(wikiM.oneMonthAgo));
+    expect(card).toHaveTextContent(dayLabel);
     expect(card).toHaveTextContent("Shipped the flashback.");
     expect(card).toHaveTextContent("Reviewed the graph.");
     expect(card).not.toHaveTextContent("Private source scaffolding");
@@ -684,8 +687,14 @@ describe("WikiGraphPage flashback", () => {
     renderPage(runtime);
 
     await screen.findByRole("region", { name: "Daily timeline" });
+    const dayLabel = formatReportDay("2026-10-15");
     expect(
-      screen.queryByRole("button", { name: /One month ago|One year ago/ }),
+      screen.queryByRole("button", {
+        name: translate(wikiM.openDailyFromOneMonthAgo, { day: dayLabel }),
+      }) ||
+        screen.queryByRole("button", {
+          name: translate(wikiM.openDailyFromOneYearAgo, { day: dayLabel }),
+        }),
     ).toBeNull();
   });
 });

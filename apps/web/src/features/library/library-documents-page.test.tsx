@@ -57,6 +57,12 @@ import {
 } from "./library-documents-page";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { formatDateTime, formatUpdatedAt } from "@/lib/date-format";
+import { translate } from "@/i18n/language";
+
+import { libraryMessages } from "./library.messages";
+
+const selectFile = (fileName: string) =>
+  translate(libraryMessages.selectFile, { fileName });
 
 const composingRenameKeys = [
   { key: "Enter", isComposing: true, keyCode: 13 },
@@ -2222,10 +2228,14 @@ describe("Library Documents", () => {
 
     const files = await screen.findByLabelText("My pages documents");
     fireEvent.click(
-      within(files).getByRole("checkbox", { name: "Select Alpha plan.md" }),
+      within(files).getByRole("checkbox", {
+        name: selectFile("Alpha plan.md"),
+      }),
     );
     fireEvent.click(
-      within(files).getByRole("checkbox", { name: "Select Bravo plan.md" }),
+      within(files).getByRole("checkbox", {
+        name: selectFile("Bravo plan.md"),
+      }),
     );
     expect(
       screen.getByRole("group", { name: "Selected documents" }),
@@ -2327,10 +2337,14 @@ describe("Library Documents", () => {
 
     const files = await screen.findByLabelText("My pages documents");
     fireEvent.click(
-      within(files).getByRole("checkbox", { name: "Select Alpha plan.md" }),
+      within(files).getByRole("checkbox", {
+        name: selectFile("Alpha plan.md"),
+      }),
     );
     fireEvent.click(
-      within(files).getByRole("checkbox", { name: "Select Bravo plan.md" }),
+      within(files).getByRole("checkbox", {
+        name: selectFile("Bravo plan.md"),
+      }),
     );
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
     const dialog = await screen.findByRole("dialog", {
@@ -2345,7 +2359,9 @@ describe("Library Documents", () => {
     expect(trashed).toEqual([bravo.id]);
     const remaining = await screen.findByLabelText("My pages documents");
     expect(
-      within(remaining).getByRole("checkbox", { name: "Select Alpha plan.md" }),
+      within(remaining).getByRole("checkbox", {
+        name: selectFile("Alpha plan.md"),
+      }),
     ).toBeChecked();
     expect(
       within(remaining).queryByRole("checkbox", {
@@ -2366,10 +2382,14 @@ describe("Library Documents", () => {
 
     const files = await screen.findByLabelText("My pages documents");
     fireEvent.click(
-      within(files).getByRole("checkbox", { name: "Select Bravo plan.md" }),
+      within(files).getByRole("checkbox", {
+        name: selectFile("Bravo plan.md"),
+      }),
     );
     fireEvent.click(
-      within(files).getByRole("checkbox", { name: "Select Alpha plan.md" }),
+      within(files).getByRole("checkbox", {
+        name: selectFile("Alpha plan.md"),
+      }),
     );
     fireEvent.click(screen.getByRole("button", { name: "Copy links" }));
 
@@ -2388,10 +2408,14 @@ describe("Library Documents", () => {
     ).toHaveTextContent("2 selected");
     const remaining = await screen.findByLabelText("My pages documents");
     expect(
-      within(remaining).getByRole("checkbox", { name: "Select Alpha plan.md" }),
+      within(remaining).getByRole("checkbox", {
+        name: selectFile("Alpha plan.md"),
+      }),
     ).toBeChecked();
     expect(
-      within(remaining).getByRole("checkbox", { name: "Select Bravo plan.md" }),
+      within(remaining).getByRole("checkbox", {
+        name: selectFile("Bravo plan.md"),
+      }),
     ).toBeChecked();
   });
 
@@ -2412,7 +2436,7 @@ describe("Library Documents", () => {
 
     const files = await screen.findByLabelText("My pages documents");
     fireEvent.click(
-      within(files).getByRole("checkbox", { name: "Select untitled.md" }),
+      within(files).getByRole("checkbox", { name: selectFile("untitled.md") }),
     );
     fireEvent.click(screen.getByRole("button", { name: "Copy links" }));
 
@@ -2420,7 +2444,9 @@ describe("Library Documents", () => {
     expect(screen.queryByText("Copied")).toBeNull();
     const remaining = await screen.findByLabelText("My pages documents");
     expect(
-      within(remaining).getByRole("checkbox", { name: "Select untitled.md" }),
+      within(remaining).getByRole("checkbox", {
+        name: selectFile("untitled.md"),
+      }),
     ).toBeChecked();
     expect(screen.getByRole("button", { name: "Copy links" })).toBeEnabled();
   });

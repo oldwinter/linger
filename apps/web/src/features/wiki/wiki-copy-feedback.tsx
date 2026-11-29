@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 
+import { workItemsMessages } from "@/features/work-items/work-items.messages";
+import { commonMessages } from "@/i18n/common.messages";
+import { useT } from "@/i18n/use-translation";
+
 /** Long enough to read, matching the other copy actions. */
 const copiedDurationMs = 1200;
 
@@ -38,16 +42,17 @@ export function useWikiCopyFeedback() {
 
 /** The shared "Copied" and "Copy failed" feedback beside a Wiki copy action. */
 export function WikiCopyFeedback({ state }: { state: WikiCopyState }) {
+  const t = useT();
   return (
     <>
       {state === "copied" ? (
         <span className="text-xs leading-4 text-app-muted" role="status">
-          Copied
+          {t(commonMessages.copied)}
         </span>
       ) : null}
       {state === "failed" ? (
         <span className="text-xs leading-4 text-app-danger" role="alert">
-          Copy failed
+          {t(workItemsMessages.copyFailed)}
         </span>
       ) : null}
     </>

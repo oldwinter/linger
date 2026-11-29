@@ -128,7 +128,7 @@ async function renderMeetingPlayback() {
     </QueryClientProvider>,
   );
   const button = await screen.findByRole("button", {
-    name: "Play recording",
+    name: translate(m.playRecording),
   });
   await waitFor(() => expect(button).toBeEnabled());
   const audio = document.querySelector("audio");
@@ -155,7 +155,9 @@ describe("meeting playback carry", () => {
     async (clearWhen) => {
       const { audio, dispose, queryClient, router } =
         await renderMeetingPlayback();
-      fireEvent.click(screen.getByRole("button", { name: "Play recording" }));
+      fireEvent.click(
+        screen.getByRole("button", { name: translate(m.playRecording) }),
+      );
       fireEvent.play(audio);
       audio.currentTime = 42;
       fireEvent.timeUpdate(audio);
@@ -179,7 +181,9 @@ describe("meeting playback carry", () => {
         await router.navigate("/t/tenant-northstar/dashboard");
       });
       expect(
-        screen.queryByRole("region", { name: "Meeting still playing" }),
+        screen.queryByRole("region", {
+          name: translate(m.meetingStillPlaying),
+        }),
       ).toBeNull();
       expect(document.querySelector("audio")).toBeNull();
       expect(dispose).toHaveBeenCalledOnce();
@@ -197,7 +201,9 @@ describe("meeting playback carry", () => {
       router,
       url,
     } = await renderMeetingPlayback();
-    fireEvent.click(screen.getByRole("button", { name: "Play recording" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.playRecording) }),
+    );
     fireEvent.play(audio);
     audio.currentTime = 42;
     fireEvent.timeUpdate(audio);
@@ -207,7 +213,9 @@ describe("meeting playback carry", () => {
     });
 
     expect(screen.getByRole("heading", { name: "Dashboard" })).toBeVisible();
-    const bar = screen.getByRole("region", { name: "Meeting still playing" });
+    const bar = screen.getByRole("region", {
+      name: translate(m.meetingStillPlaying),
+    });
     expect(bar).toBeVisible();
     expect(within(bar).getByRole("link")).toHaveAttribute("href", meetingPath);
     expect(dispose).not.toHaveBeenCalled();
@@ -232,10 +240,10 @@ describe("meeting playback carry", () => {
       within(bar).getByRole("button", { name: translate(m.leaveRecording) }),
     );
     expect(
-      screen.queryByRole("region", { name: "Meeting still playing" }),
+      screen.queryByRole("region", { name: translate(m.meetingStillPlaying) }),
     ).toBeNull();
     const pagePlayer = await screen.findByRole("button", {
-      name: "Play recording",
+      name: translate(m.playRecording),
     });
     await waitFor(() => expect(pagePlayer).toBeEnabled());
     expect(document.querySelectorAll("audio")).toHaveLength(1);
@@ -257,7 +265,9 @@ describe("meeting playback carry", () => {
     async (state) => {
       const { audio, dispose, router } = await renderMeetingPlayback();
       if (state !== "not started") {
-        fireEvent.click(screen.getByRole("button", { name: "Play recording" }));
+        fireEvent.click(
+          screen.getByRole("button", { name: translate(m.playRecording) }),
+        );
         fireEvent.play(audio);
         audio.currentTime = 42;
         fireEvent.timeUpdate(audio);
@@ -270,7 +280,7 @@ describe("meeting playback carry", () => {
             value: false,
           });
           fireEvent.click(
-            screen.getByRole("button", { name: "Pause recording" }),
+            screen.getByRole("button", { name: translate(m.pauseRecording) }),
           );
           fireEvent.pause(audio);
         } else {
@@ -283,7 +293,9 @@ describe("meeting playback carry", () => {
       });
 
       expect(
-        screen.queryByRole("region", { name: "Meeting still playing" }),
+        screen.queryByRole("region", {
+          name: translate(m.meetingStillPlaying),
+        }),
       ).toBeNull();
       expect(document.querySelector("audio")).toBeNull();
       expect(dispose).toHaveBeenCalledOnce();
@@ -293,7 +305,9 @@ describe("meeting playback carry", () => {
   it("keeps the audio player mounted without ejecting to the carry bar when switching from Summary to Transcript while playing", async () => {
     const { audio, dispose, getContentLocation } =
       await renderMeetingPlayback();
-    fireEvent.click(screen.getByRole("button", { name: "Play recording" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.playRecording) }),
+    );
     fireEvent.play(audio);
     audio.currentTime = 42;
     fireEvent.timeUpdate(audio);
@@ -307,7 +321,7 @@ describe("meeting playback carry", () => {
     expect(document.querySelector("audio")).toBe(audio);
     expect(carriedMeetingSnapshot()).toBeUndefined();
     expect(
-      screen.queryByRole("region", { name: "Meeting still playing" }),
+      screen.queryByRole("region", { name: translate(m.meetingStillPlaying) }),
     ).toBeNull();
     expect(dispose).not.toHaveBeenCalled();
     expect(getContentLocation).toHaveBeenCalledOnce();

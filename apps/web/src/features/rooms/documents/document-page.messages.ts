@@ -107,4 +107,5 @@ export const documentPageMessages = defineMessages("documentPage", {
   markMomentError: "The moment could not be marked.",
   copyFailed: "Copy failed",
   copyLinkStatus: "Copy link status",
+  documentCouldNotBeSent: "The Document could not be sent to the Room.",
 });

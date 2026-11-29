@@ -2,14 +2,20 @@ import { RefreshIcon } from "@hugeicons/core-free-icons";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import type { TeamHubPersonalWikiRefreshOutcome } from "@/features/teamhub/teamhub-types";
+import type { Message } from "@/i18n/messages";
+import { useT } from "@/i18n/use-translation";
 
 import { useRequestWikiRefresh } from "./wiki-refresh";
+import { wikiMessages as m } from "./wiki.messages";
 
-const outcomeText: Record<TeamHubPersonalWikiRefreshOutcome, string> = {
-  accepted: "Wiki refresh started.",
-  already_latest: "Your Wiki is already up to date.",
-  in_progress: "A Wiki refresh is already running.",
-  no_sources: "Add a source before refreshing your Wiki.",
+const outcomeMessage: Record<
+  TeamHubPersonalWikiRefreshOutcome,
+  Message<string>
+> = {
+  accepted: m.refreshStarted,
+  already_latest: m.alreadyUpToDate,
+  in_progress: m.refreshAlreadyRunning,
+  no_sources: m.addSourceBeforeRefresh,
 };
 
 /**
@@ -23,19 +29,20 @@ export function WikiRefreshButton({
   refreshing: boolean;
   tenantId: string;
 }) {
+  const t = useT();
   const request = useRequestWikiRefresh(tenantId);
   const message = request.error
-    ? request.error.message || "Wiki refresh could not start."
+    ? request.error.message || t(m.refreshCouldNotStart)
     : request.isPending || refreshing
       ? null
       : request.data
-        ? outcomeText[request.data.outcome]
+        ? t(outcomeMessage[request.data.outcome])
         : null;
   return (
     <div className="ml-auto flex items-center gap-3">
       {message ? (
         <span
-          className="text-xs text-muted-foreground"
+          className="text-xs text-app-muted"
           role={request.error ? "alert" : "status"}
         >
           {message}
@@ -47,14 +54,12 @@ export function WikiRefreshButton({
         onClick={() => request.mutate()}
         size="compact"
         title={
-          refreshing
-            ? "A Wiki refresh is already running"
-            : "Refresh your Wiki from its sources"
+          refreshing ? t(m.refreshAlreadyRunningTitle) : t(m.refreshFromSources)
         }
         tone="ghost"
       >
         <Icon icon={RefreshIcon} size={14} className="shrink-0" />
-        {refreshing ? "Refreshing…" : "Refresh Wiki"}
+        {refreshing ? t(m.refreshing) : t(m.refreshWiki)}
       </Button>
     </div>
   );

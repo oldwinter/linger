@@ -398,7 +398,7 @@ function WikiOverview({
         ) : null}
       </div>
       <RecentWikiPagesStrip tenantId={tenantId} />
-      <label className="mb-5 flex h-9 w-full items-center gap-2 rounded-lg border border-border bg-card px-3 text-muted-foreground transition-colors hover:border-border-hover focus-within:border-foreground focus-within:ring-2 focus-within:ring-ring/40">
+      <label className="mb-5 flex h-9 w-full items-center gap-2 rounded-lg border border-app-border bg-app-surface px-3 text-app-muted transition-colors hover:border-app-border-strong focus-within:border-app-ink focus-within:ring-2 focus-within:ring-app-focus/40">
         <Icon icon={Search01Icon} size={14} />
         <input
           aria-label={t(m.searchWikiPages)}
@@ -418,7 +418,7 @@ function WikiOverview({
         {query ? (
           <button
             aria-label={t(m.clearSearch)}
-            className="flex size-5 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex size-8 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
             onClick={() => setQuery("")}
             type="button"
           >
@@ -432,8 +432,8 @@ function WikiOverview({
           className="flex flex-col gap-6 pt-1"
         >
           {totalMatches === 0 ? (
-            <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-border py-12 text-center">
-              <p className="text-sm text-muted-foreground">
+            <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-app-border py-12 text-center">
+              <p className="text-sm text-app-muted">
                 {t(m.noPagesMatch, { query: needle })}
               </p>
               <Button
@@ -446,8 +446,13 @@ function WikiOverview({
             </div>
           ) : (
             <>
-              <p className="text-sm text-muted-foreground" role="status">
-                {`${totalMatches} ${totalMatches === 1 ? "match" : "matches"} across ${searchGroups.length} ${searchGroups.length === 1 ? "collection" : "collections"}`}
+              <p className="text-sm text-app-muted" role="status">
+                {t(m.searchMatchesAcross, {
+                  matches: t(m.searchMatchCount, { count: totalMatches }),
+                  collections: t(m.searchCollectionCount, {
+                    count: searchGroups.length,
+                  }),
+                })}
               </p>
               {searchGroups.map((group) => (
                 <section aria-label={group.label} key={group.label}>

@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WikiGraphData, WikiGraphNode } from "./wiki-graph-model";
 import { WikiKnowledgeGraph } from "./wiki-knowledge-graph";
 import { REEL_BEAT_MS } from "./year-reel";
+import { translate } from "@/i18n/language";
+import { wikiMessages as wikiM } from "@/features/wiki/wiki.messages";
 
 function node(
   id: string,
@@ -69,23 +71,24 @@ describe("WikiKnowledgeGraph", () => {
     fireEvent.change(screen.getByRole("searchbox", { name: "Search pages" }), {
       target: { value: "Lev8" },
     });
-    const connected = screen.getByRole("region", { name: "Connected pages" });
+    const connected = screen.getByRole("region", {
+      name: translate(wikiM.connectedPages),
+    });
     expect(connected).toHaveTextContent("Lev8 Outbound");
-    expect(connected).toHaveTextContent("Mentioned by");
+    expect(connected).toHaveTextContent(translate(wikiM.mentionedBy));
     fireEvent.click(
       within(connected).getByRole("button", { name: "Kickoff meeting" }),
     );
     expect(
-      screen.getByRole("region", { name: "Connected pages" }),
+      screen.getByRole("region", { name: translate(wikiM.connectedPages) }),
     ).toHaveTextContent("Lev8 Outbound");
     expect(screen.getByRole("searchbox", { name: "Search pages" })).toHaveValue(
       "Kickoff meeting",
     );
     expect(
-      within(screen.getByRole("region", { name: "Connected pages" })).getByRole(
-        "heading",
-        { name: "Kickoff meeting" },
-      ),
+      within(
+        screen.getByRole("region", { name: translate(wikiM.connectedPages) }),
+      ).getByRole("heading", { name: "Kickoff meeting" }),
     ).toBeVisible();
   });
 
@@ -196,19 +199,23 @@ describe("WikiKnowledgeGraph", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     vi.setSystemTime(new Date("2026-09-03T12:00:00+08:00"));
     render(<WikiKnowledgeGraph graph={graph} />);
-    fireEvent.click(screen.getByRole("button", { name: "Play the year" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(wikiM.playTheYear) }),
+    );
     expect(screen.getByRole("status")).toHaveTextContent("Kickoff meeting");
     expect(screen.getByRole("status")).not.toHaveTextContent("quiet");
     act(() => {
       vi.advanceTimersByTime(REEL_BEAT_MS);
     });
     expect(screen.getByRole("status")).toHaveTextContent(
-      "Review meeting, after a quiet stretch",
+      translate(wikiM.afterAQuietStretch, { name: "Review meeting" }),
     );
     act(() => {
       vi.advanceTimersByTime(REEL_BEAT_MS);
     });
     expect(screen.getByRole("status")).toHaveTextContent("That's the year.");
-    expect(screen.getByRole("button", { name: "Play the year" })).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: translate(wikiM.playTheYear) }),
+    ).toBeVisible();
   });
 });

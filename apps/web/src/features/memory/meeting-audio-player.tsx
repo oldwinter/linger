@@ -594,7 +594,7 @@ export function MeetingAudioPlayer({
               onClick={startFromBeginning}
               type="button"
             >
-              Start from the beginning
+              {t(m.startFromTheBeginning)}
             </button>
           </p>
         ) : null}
@@ -614,21 +614,21 @@ export function MeetingAudioPlayer({
               onClick={onHearPace}
               type="button"
             >
-              {hearingPace ? "Stop the pace" : "Hear the pace they spoke"}
+              {hearingPace ? t(m.stopThePace) : t(m.hearThePaceTheySpoke)}
             </button>
             {hearingPace ? (
               <span
                 className="text-[11px] leading-4 text-app-muted"
                 role="status"
               >
-                Hearing the pace they spoke
+                {t(m.hearingThePaceTheySpoke)}
               </span>
             ) : null}
           </div>
         ) : null}
       </div>
       <Select
-        aria-label={`Playback speed, ${rateLabel(rate)}`}
+        aria-label={t(m.playbackSpeed, { rate: rateLabel(rate) })}
         className="shrink-0"
         disabled={!ready || hearingPace}
         onValueChange={chooseRate}
@@ -643,7 +643,7 @@ export function MeetingAudioPlayer({
       </Select>
       {rateNotice ? (
         <span className="shrink-0 text-[11px] text-app-danger" role="status">
-          Speed unavailable
+          {t(m.speedUnavailable)}
         </span>
       ) : null}
       <button

@@ -72,7 +72,9 @@ describe("MeetingOverviewCard", () => {
       .fn()
       .mockResolvedValue(["Speaker 1 We should ship Friday."]);
     render(<MeetingOverviewCard onReadSpoken={onReadSpoken} topics={topics} />);
-    fireEvent.click(screen.getByRole("button", { name: "What was said" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.whatWasSaid) }),
+    );
     expect(onReadSpoken).toHaveBeenCalledWith("00:00:33 – 00:03:51");
     expect(
       await screen.findByText("Speaker 1 We should ship Friday."),
@@ -169,7 +171,9 @@ describe("MeetingOverviewCard", () => {
       />,
     );
     fireEvent.click(
-      screen.getByRole("button", { name: "Track action: Prepare designs." }),
+      screen.getByRole("button", {
+        name: translate(m.trackAction, { text: "Prepare designs." }),
+      }),
     );
     expect(onTrack).toHaveBeenCalledWith("Prepare designs.");
     expect(screen.getAllByRole("button")).toHaveLength(1);

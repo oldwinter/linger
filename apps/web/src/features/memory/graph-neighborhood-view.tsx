@@ -1,3 +1,6 @@
+import { wikiMessages as m } from "@/features/wiki/wiki.messages";
+import { useT } from "@/i18n/use-translation";
+
 import { pageTitle, type WikiGraphNode } from "./wiki-graph-model";
 import type { GraphNeighborhood } from "./graph-neighborhood";
 
@@ -9,10 +12,11 @@ export function GraphNeighborhoodView({
   neighborhood: GraphNeighborhood;
   onOpen: (node: WikiGraphNode) => void;
 }) {
+  const t = useT();
   const { also, center, links, mentionedBy } = neighborhood;
   return (
     <section
-      aria-label="Connected pages"
+      aria-label={t(m.connectedPages)}
       className="mx-4 mb-4 flex flex-col gap-3 rounded-2xl border border-app-border bg-app-canvas px-4 py-4"
     >
       <p className="text-sm text-app-muted">{center.category}</p>
@@ -20,15 +24,17 @@ export function GraphNeighborhoodView({
       {center.description ? (
         <p className="text-sm text-app-muted">{center.description}</p>
       ) : null}
-      <NeighborGroup label="Links to" nodes={links} onOpen={onOpen} />
-      <NeighborGroup label="Mentioned by" nodes={mentionedBy} onOpen={onOpen} />
+      <NeighborGroup label={t(m.linksTo)} nodes={links} onOpen={onOpen} />
+      <NeighborGroup
+        label={t(m.mentionedBy)}
+        nodes={mentionedBy}
+        onOpen={onOpen}
+      />
       {links.length === 0 && mentionedBy.length === 0 ? (
-        <p className="text-sm text-app-muted">
-          Nothing else in the Wiki links here.
-        </p>
+        <p className="text-sm text-app-muted">{t(m.nothingElseLinksHere)}</p>
       ) : null}
       {also.length > 0 ? (
-        <NeighborGroup label="Also matches" nodes={also} onOpen={onOpen} />
+        <NeighborGroup label={t(m.alsoMatches)} nodes={also} onOpen={onOpen} />
       ) : null}
     </section>
   );

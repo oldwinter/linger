@@ -5,6 +5,8 @@ import { describe, expect, it } from "vitest";
 import { useWikiLiveFocus, wikiPageExcerpt } from "./wiki-live-focus";
 import { WikiLiveWriting } from "./wiki-live-writing";
 import type { WikiPreviewPage } from "./wiki-preview-pages";
+import { translate } from "@/i18n/language";
+import { wikiMessages as m } from "./wiki.messages";
 
 function page(
   key: string,
@@ -42,12 +44,18 @@ describe("live Wiki writing", () => {
         <WikiLiveWriting count={2} page={tom} tenantId="tenant-northstar" />
       </MemoryRouter>,
     );
-    const stage = screen.getByRole("region", { name: "Wiki being written" });
+    const stage = screen.getByRole("region", {
+      name: translate(m.wikiBeingWritten),
+    });
     expect(stage).toHaveTextContent("Tom Becker");
     expect(stage).toHaveTextContent("People");
     expect(stage).toHaveTextContent("Body of Tom Becker.");
-    expect(stage).toHaveTextContent("2 pages written so far");
-    expect(screen.getByRole("link", { name: "Open page" })).toHaveAttribute(
+    expect(stage).toHaveTextContent(
+      translate(m.pagesWrittenSoFar, { count: 2 }),
+    );
+    expect(
+      screen.getByRole("link", { name: translate(m.openPage) }),
+    ).toHaveAttribute(
       "href",
       "/t/tenant-northstar/wiki-preview?page=contacts%2Ftom.md",
     );

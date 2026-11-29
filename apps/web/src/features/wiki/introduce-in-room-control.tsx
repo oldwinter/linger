@@ -5,15 +5,18 @@ import { useState } from "react";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { wikiTimelineMessages } from "@/features/memory/wiki-timeline.messages";
 import { roomMessageSender } from "@/features/rooms/chat/room-message-sender";
 import { tenantRoomsQueryOptions } from "@/features/rooms/room-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
+import { useT } from "@/i18n/use-translation";
 
 import {
   introductionIdempotencyKey,
   introductionMessage,
 } from "./introduce-in-room";
+import { wikiMessages as wikiM } from "./wiki.messages";
 
 /**
  * Posts the introduction into a Room as one message. The introduction page
@@ -26,6 +29,7 @@ export function IntroduceInRoom({
   paragraphs: readonly string[];
   tenantId: string;
 }) {
+  const t = useT();
   const { client } = useTeamHubRuntime();
   const rooms = useQuery(tenantRoomsQueryOptions(client, tenantId));
   const text = introductionMessage(paragraphs);
@@ -48,9 +52,9 @@ export function IntroduceInRoom({
     (room) => room.kind !== "thread",
   );
   const items: ActionMenuItem[] = rooms.isPending
-    ? [{ disabled: true, label: "Loading Rooms…" }]
+    ? [{ disabled: true, label: t(wikiTimelineMessages.loadingRooms) }]
     : rooms.error
-      ? [{ disabled: true, label: "Rooms are unavailable." }]
+      ? [{ disabled: true, label: t(wikiTimelineMessages.roomsUnavailable) }]
       : sendable.length
         ? sendable.map((room) => ({
             disabled: send.isPending,
@@ -64,18 +68,18 @@ export function IntroduceInRoom({
             label: room.name,
             onSelect: () => send.mutate(room),
           }))
-        : [{ disabled: true, label: "No Rooms available." }];
+        : [{ disabled: true, label: t(wikiTimelineMessages.noRoomsAvailable) }];
 
   return (
     <div className="flex flex-wrap items-center gap-3">
       {sent ? (
         <span className="text-sm text-muted-foreground" role="status">
-          Introduced in {sent.roomName}.
+          {t(wikiM.introducedInRoom, { room: sent.roomName })}
         </span>
       ) : null}
       {send.isError ? (
         <span className="text-sm text-destructive" role="alert">
-          {send.error.message || "Could not introduce you"}
+          {send.error.message || t(wikiM.couldNotIntroduceYou)}
         </span>
       ) : null}
       <ActionMenu
@@ -85,9 +89,9 @@ export function IntroduceInRoom({
         })}
         items={items}
         key={sent ? `sent:${sent.roomId}` : "unsent"}
-        label="Introduce you in a Room"
+        label={t(wikiM.introduceInRoom)}
         placement="bottom-start"
-        trigger="Introduce you in a Room"
+        trigger={t(wikiM.introduceInRoom)}
       />
     </div>
   );

@@ -346,7 +346,7 @@ function DocumentRow({
       <div className="flex min-w-0 items-center gap-3">
         {onToggleSelected ? (
           <input
-            aria-label={`Select ${fileName}`}
+            aria-label={t(m.selectFile, { fileName })}
             checked={selected}
             className="size-4 shrink-0 accent-primary"
             onChange={() => onToggleSelected(document.id)}

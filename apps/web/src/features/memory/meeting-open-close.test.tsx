@@ -1,5 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { translate } from "@/i18n/language";
+import { meetingsMessages as m } from "./meetings.messages";
 
 import { MeetingOpenAndClose, meetingOpenAndClose } from "./meeting-open-close";
 
@@ -22,7 +24,9 @@ describe("MeetingOpenAndClose", () => {
   it("stays quiet when the recording has no middle", () => {
     render(<MeetingOpenAndClose duration={30} src="blob:recording" />);
     expect(
-      screen.queryByRole("button", { name: "Hear the open and the close" }),
+      screen.queryByRole("button", {
+        name: translate(m.hearTheOpenAndTheClose),
+      }),
     ).toBeNull();
   });
 
@@ -37,14 +41,14 @@ describe("MeetingOpenAndClose", () => {
       />,
     );
     fireEvent.click(
-      screen.getByRole("button", { name: "Hear the open and the close" }),
+      screen.getByRole("button", { name: translate(m.hearTheOpenAndTheClose) }),
     );
     const [opening, closing] = container.querySelectorAll("audio");
     expect(onEngage).toHaveBeenCalledOnce();
     expect(opening?.currentTime).toBe(0);
     expect(closing?.currentTime).toBe(78);
     expect(screen.getByRole("status").textContent).toBe(
-      "Hearing the open and the close",
+      translate(m.hearingTheOpenAndTheClose),
     );
 
     opening!.currentTime = 12;
@@ -52,7 +56,7 @@ describe("MeetingOpenAndClose", () => {
     expect(HTMLMediaElement.prototype.pause).toHaveBeenCalled();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "Stop the open and the close" }),
+      screen.getByRole("button", { name: translate(m.stopTheOpenAndTheClose) }),
     );
     expect(screen.queryByRole("status")).toBeNull();
     expect(closing?.paused).toBe(true);

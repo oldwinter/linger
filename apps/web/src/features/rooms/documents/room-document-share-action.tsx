@@ -9,6 +9,7 @@ import { useState } from "react";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { meetingsMessages } from "@/features/memory/meetings.messages";
 import { roomMessageSender } from "@/features/rooms/chat/room-message-sender";
 import { tenantRoomsQueryOptions } from "@/features/rooms/room-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -16,9 +17,11 @@ import type {
   TeamHubDocument,
   TeamHubRoomListItem,
 } from "@/features/teamhub/teamhub-types";
+import { useT } from "@/i18n/use-translation";
 
 import { documentDetailPath } from "../files/document-detail-routes";
 
+import { documentPageMessages as docM } from "./document-page.messages";
 import {
   roomDocumentShare,
   roomDocumentShareIdempotencyKey,
@@ -36,6 +39,7 @@ export function RoomDocumentShareAction({
   document: TeamHubDocument;
   tenantId: string;
 }) {
+  const t = useT();
   const { client } = useTeamHubRuntime();
   const rooms = useQuery(tenantRoomsQueryOptions(client, tenantId));
   const share = roomDocumentShare({
@@ -64,9 +68,9 @@ export function RoomDocumentShareAction({
     (room) => room.kind !== "thread",
   );
   const roomItems: ActionMenuItem[] = rooms.isPending
-    ? [{ disabled: true, label: "Loading Rooms…" }]
+    ? [{ disabled: true, label: t(meetingsMessages.loadingRooms) }]
     : rooms.error
-      ? [{ disabled: true, label: "Rooms are unavailable." }]
+      ? [{ disabled: true, label: t(meetingsMessages.roomsUnavailable) }]
       : sendableRooms.length
         ? sendableRooms.map((room) => ({
             disabled: send.isPending,
@@ -80,18 +84,18 @@ export function RoomDocumentShareAction({
             label: room.name,
             onSelect: () => send.mutate(room),
           }))
-        : [{ disabled: true, label: "No Rooms available." }];
+        : [{ disabled: true, label: t(meetingsMessages.noRoomsAvailable) }];
 
   return (
     <>
       {sent ? (
         <span className="text-xs leading-4 text-app-muted" role="status">
-          Sent to {sent.roomName}.
+          {t(meetingsMessages.sentToRoom, { room: sent.roomName })}
         </span>
       ) : null}
       {send.isError ? (
         <span className="text-xs leading-4 text-app-danger" role="alert">
-          {send.error.message || "The Document could not be sent to the Room."}
+          {send.error.message || t(docM.documentCouldNotBeSent)}
         </span>
       ) : null}
       {/* A landed Message remounts the menu closed; a refusal leaves it open
@@ -101,9 +105,10 @@ export function RoomDocumentShareAction({
           size: "compactIcon",
           tone: "ghost",
         })}
+        data-voice-risk="never"
         items={roomItems}
         key={sent ? `sent:${sent.roomId}` : "unsent"}
-        label="Send to Room"
+        label={t(meetingsMessages.sendToRoom)}
         placement="bottom-end"
         trigger={<Icon icon={MessageAdd01Icon} size={16} />}
       />

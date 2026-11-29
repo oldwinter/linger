@@ -7,10 +7,12 @@ import type {
   TeamHubMessageCreateInput,
 } from "@/features/teamhub/teamhub-types";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { translate } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { IntroduceInRoom } from "./introduce-in-room-control";
 import { introductionMessage } from "./introduce-in-room";
+import { wikiMessages } from "./wiki.messages";
 
 const paragraphs = ["This is Jenny.", "Talk to Jenny like this: plainly."];
 
@@ -64,14 +66,16 @@ describe("IntroduceInRoom", () => {
   it("posts the introduction into the chosen room", async () => {
     const posts = renderControl();
     fireEvent.click(
-      screen.getByRole("button", { name: "Introduce you in a Room" }),
+      screen.getByRole("button", {
+        name: translate(wikiMessages.introduceInRoom),
+      }),
     );
     fireEvent.click(
       await screen.findByRole("menuitem", { name: "product-v0" }),
     );
     await waitFor(() =>
       expect(screen.getByRole("status")).toHaveTextContent(
-        "Introduced in product-v0.",
+        translate(wikiMessages.introducedInRoom, { room: "product-v0" }),
       ),
     );
     expect(posts).toEqual([

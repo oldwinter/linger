@@ -8,6 +8,8 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { WikiCollectionPage } from "./wiki-collection-page";
 import { serveWikiStatus } from "./wiki.test-support";
+import { translate } from "@/i18n/language";
+import { wikiMessages as m } from "./wiki.messages";
 
 const atlas = `---\n${JSON.stringify({ type: "Project", title: "Project Atlas", description: "Delivery analytics migration" })}\n---\n\n# Project Atlas\n\nBudget USD 210,000.\n`;
 const tom = `---\n${JSON.stringify({ type: "Contact", title: "Tom Becker", description: "Northwind sponsor" })}\n---\n\n# Tom Becker\n\nSponsors the rollout.\n`;
@@ -73,7 +75,9 @@ describe("Wiki writing walk", () => {
     expect(screen.getByText("1 of 2 · Projects")).toBeVisible();
     expect(screen.getByText("Delivery analytics migration")).toBeVisible();
     expect(screen.getByText("Budget USD 210,000.")).toBeVisible();
-    expect(screen.getByRole("link", { name: "Open page" })).toHaveAttribute(
+    expect(
+      screen.getByRole("link", { name: translate(m.openPage) }),
+    ).toHaveAttribute(
       "href",
       "/t/tenant-northstar/wiki-preview?page=projects%2Fatlas.md",
     );
@@ -82,7 +86,7 @@ describe("Wiki writing walk", () => {
     expect(screen.getByRole("heading", { name: "Tom Becker" })).toBeVisible();
     expect(screen.getByText("Sponsors the rollout.")).toBeVisible();
 
-    fireEvent.click(screen.getByRole("link", { name: "Open page" }));
+    fireEvent.click(screen.getByRole("link", { name: translate(m.openPage) }));
     expect(router.state.location.pathname).toBe(
       "/t/tenant-northstar/wiki-preview",
     );

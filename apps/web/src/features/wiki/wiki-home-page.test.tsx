@@ -186,11 +186,15 @@ it("shows the pages a refresh has written as ordinary cards that open as pages",
   expect(
     screen.getByRole("link", { name: "Read 2 pages written so far" }),
   ).toHaveAttribute("href", "/t/tenant-northstar/library/wiki/writing");
-  const writing = screen.getByRole("region", { name: "Wiki being written" });
+  const writing = screen.getByRole("region", {
+    name: translate(m.wikiBeingWritten),
+  });
   expect(writing).toHaveTextContent("Tom Becker");
-  expect(writing).toHaveTextContent("2 pages written so far");
+  expect(writing).toHaveTextContent(
+    translate(m.pagesWrittenSoFar, { count: 2 }),
+  );
   expect(
-    within(writing).getByRole("link", { name: "Open page" }),
+    within(writing).getByRole("link", { name: translate(m.openPage) }),
   ).toHaveAttribute(
     "href",
     "/t/tenant-northstar/wiki-preview?page=contacts%2Ftom.md",
@@ -356,11 +360,11 @@ it("searches pages across Projects, Topics, People, and Companies on the Wiki ta
   renderWikiHome(runtime);
 
   const search = await screen.findByRole("searchbox", {
-    name: "Search Wiki pages",
+    name: translate(m.searchWikiPages),
   });
   expect(search).toHaveAttribute(
     "placeholder",
-    "Search pages across all collections...",
+    translate(m.searchWikiPlaceholder),
   );
   expect(
     document
@@ -369,9 +373,16 @@ it("searches pages across Projects, Topics, People, and Companies on the Wiki ta
   ).toBe(true);
 
   fireEvent.change(search, { target: { value: "atlas" } });
-  const results = screen.getByRole("region", { name: "Search results" });
+  const results = screen.getByRole("region", {
+    name: translate(m.searchResults),
+  });
   expect(
-    within(results).getByText("2 matches across 2 collections"),
+    within(results).getByText(
+      translate(m.searchMatchesAcross, {
+        matches: translate(m.searchMatchCount, { count: 2 }),
+        collections: translate(m.searchCollectionCount, { count: 2 }),
+      }),
+    ),
   ).toBeVisible();
   expect(
     within(results).getByRole("link", { name: /Atlas Launch/ }),
@@ -390,17 +401,23 @@ it("searches pages across Projects, Topics, People, and Companies on the Wiki ta
   // No matches state offers Clear search.
   fireEvent.change(search, { target: { value: "nonexistent" } });
   expect(
-    within(results).getByText("No pages match “nonexistent”."),
+    within(results).getByText(
+      translate(m.noPagesMatch, { query: "nonexistent" }),
+    ),
   ).toBeVisible();
   fireEvent.click(
-    within(results).getByRole("button", { name: "Clear search" }),
+    within(results).getByRole("button", { name: translate(m.clearSearch) }),
   );
   expect(search).toHaveValue("");
-  expect(screen.queryByRole("region", { name: "Search results" })).toBeNull();
+  expect(
+    screen.queryByRole("region", { name: translate(m.searchResults) }),
+  ).toBeNull();
 
   // Inline clear button clears query.
   fireEvent.change(search, { target: { value: "Maya" } });
-  fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: translate(m.clearSearch) }),
+  );
   expect(search).toHaveValue("");
 });
 

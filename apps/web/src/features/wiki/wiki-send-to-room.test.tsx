@@ -19,8 +19,11 @@ import {
   createTestTeamHubRuntime,
   type TestTeamHubRuntime,
 } from "@/test/teamhub-test-runtime";
+import { wikiTimelineMessages } from "@/features/memory/wiki-timeline.messages";
+import { translate } from "@/i18n/language";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
+import { wikiMessages } from "./wiki.messages";
 import { WikiSendToRoom } from "./wiki-send-to-room";
 
 const MESSAGES_PATH = "/v0/rooms/{roomId}/messages";
@@ -111,7 +114,11 @@ function sentMessage(roomId: string): TeamHubMessage {
 }
 
 async function chooseRoom(name: string) {
-  fireEvent.click(screen.getByRole("button", { name: "Send to Room" }));
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: translate(wikiTimelineMessages.sendToRoom),
+    }),
+  );
   fireEvent.click(await screen.findByRole("menuitem", { name }));
 }
 
@@ -128,7 +135,11 @@ describe("WikiSendToRoom", () => {
 
     await chooseRoom("product-v0");
 
-    expect(await screen.findByText("Sent to product-v0.")).toBeVisible();
+    expect(
+      await screen.findByText(
+        translate(wikiTimelineMessages.sentToRoom, { room: "product-v0" }),
+      ),
+    ).toBeVisible();
     expect(screen.queryByRole("menu")).toBeNull();
     expect(posts).toHaveLength(1);
     expect(posts[0]!.path).toBe("/v0/rooms/room-product-v0/messages");
@@ -155,7 +166,11 @@ describe("WikiSendToRoom", () => {
 
     fireEvent.click(screen.getByRole("menuitem", { name: "product-v0" }));
 
-    expect(await screen.findByText("Sent to product-v0.")).toBeVisible();
+    expect(
+      await screen.findByText(
+        translate(wikiTimelineMessages.sentToRoom, { room: "product-v0" }),
+      ),
+    ).toBeVisible();
     expect(keys).toHaveLength(2);
     expect(keys[0]).toBe(keys[1]);
     expect(keys[0]).toBe(
@@ -178,7 +193,11 @@ describe("WikiSendToRoom", () => {
 
     fireEvent.click(screen.getByRole("menuitem", { name: "product-v0" }));
 
-    expect(await screen.findByText("Sent to product-v0.")).toBeVisible();
+    expect(
+      await screen.findByText(
+        translate(wikiTimelineMessages.sentToRoom, { room: "product-v0" }),
+      ),
+    ).toBeVisible();
     expect(keys).toHaveLength(2);
     expect(keys[0]).not.toBe(keys[1]);
     expect(keys[1]).toBe(
@@ -212,7 +231,11 @@ describe("WikiSendToRoom", () => {
     act(() =>
       answer!(Response.json(sentMessage("room-product-v0"), { status: 201 })),
     );
-    expect(await screen.findByText("Sent to product-v0.")).toBeVisible();
+    expect(
+      await screen.findByText(
+        translate(wikiTimelineMessages.sentToRoom, { room: "product-v0" }),
+      ),
+    ).toBeVisible();
   });
 
   it("reports a page whose content cannot be obtained and posts nothing", async () => {
@@ -226,7 +249,7 @@ describe("WikiSendToRoom", () => {
     await chooseRoom("product-v0");
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Could not send",
+      translate(wikiMessages.couldNotSend),
     );
     expect(posts).toHaveLength(0);
   });

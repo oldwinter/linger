@@ -47,7 +47,7 @@ describe("MeetingCarryBar", () => {
   it("names the meeting that is still playing and links back to it", () => {
     renderBar();
     expect(
-      screen.getByRole("region", { name: "Meeting still playing" }),
+      screen.getByRole("region", { name: translate(m.meetingStillPlaying) }),
     ).toBeVisible();
     expect(
       screen.getByRole("link", { name: "Monday standup" }),
@@ -61,7 +61,7 @@ describe("MeetingCarryBar", () => {
     );
     expect(carriedMeetingSnapshot()).toBeUndefined();
     expect(
-      screen.queryByRole("region", { name: "Meeting still playing" }),
+      screen.queryByRole("region", { name: translate(m.meetingStillPlaying) }),
     ).toBeNull();
   });
 });
