@@ -151,11 +151,6 @@ export function createAppRoutes(
     },
     {
       ErrorBoundary: FullPageRouteErrorSurface,
-      lazy: loadSharedDocumentPage,
-      path: "/shared-documents",
-    },
-    {
-      ErrorBoundary: FullPageRouteErrorSurface,
       path: "/shared-room-history",
       lazy: async () => {
         const { SharedRoomHistoryPage } =
