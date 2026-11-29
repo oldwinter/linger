@@ -1082,7 +1082,7 @@ function MeetingVersionReader({
         <>
           {copyState === "copied" ? (
             <span className="text-xs leading-4 text-app-muted" role="status">
-              Copied
+              {t(commonMessages.copied)}
             </span>
           ) : null}
           {copyState === "failed" ? (

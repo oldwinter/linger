@@ -23,6 +23,7 @@ import { roomMessageSender } from "@/features/rooms/chat/room-message-sender";
 import { tenantRoomsQueryOptions } from "@/features/rooms/room-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { resolveMemoryDocumentLink } from "./memory-document-links";
 import {
@@ -319,9 +320,9 @@ export function WikiGraphDailyPanel({
   const roomItems: ActionMenuItem[] = !share
     ? []
     : rooms.isPending
-      ? [{ disabled: true, label: "Loading Rooms…" }]
+      ? [{ disabled: true, label: t(m.loadingRooms) }]
       : rooms.error
-        ? [{ disabled: true, label: "Rooms are unavailable." }]
+        ? [{ disabled: true, label: t(m.roomsUnavailable) }]
         : sendableRooms.length
           ? sendableRooms.map((room) => ({
               disabled: send.isPending,
@@ -334,7 +335,7 @@ export function WikiGraphDailyPanel({
               label: room.name,
               onSelect: () => send.mutate({ room, share }),
             }))
-          : [{ disabled: true, label: "No Rooms available." }];
+          : [{ disabled: true, label: t(m.noRoomsAvailable) }];
 
   async function copyReport(target: ReportShare) {
     let state: CopyNotice["state"];
@@ -462,13 +463,15 @@ export function WikiGraphDailyPanel({
         </header>
         {copyNotice || sentReport || sendRefused ? (
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border px-4 py-1.5 text-xs">
-            {copyNotice === "copied" ? <span role="status">Copied</span> : null}
+            {copyNotice === "copied" ? (
+              <span role="status">{t(commonMessages.copied)}</span>
+            ) : null}
             {copyNotice === "failed" ? (
               <span role="alert">{t(m.copyFailedSelectReport)}</span>
             ) : null}
             {sentReport ? (
               <span role="status" className="inline-flex items-center gap-1">
-                Sent to {sentReport.roomName}.
+                {t(m.sentToRoom, { room: sentReport.roomName })}
                 <Link
                   className="underline underline-offset-2"
                   to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(sentReport.roomId)}/chat?message=${encodeURIComponent(sentReport.messageId)}`}
@@ -479,8 +482,7 @@ export function WikiGraphDailyPanel({
             ) : null}
             {sendRefused ? (
               <span role="alert">
-                {send.error?.message ||
-                  "The report could not be sent to the Room."}
+                {send.error?.message || t(m.reportCouldNotBeSent)}
               </span>
             ) : null}
           </div>
