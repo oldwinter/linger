@@ -220,7 +220,7 @@ export function RoomMembersSection({
         ) : null}
         {!membersPending && memberItems.length > 0 ? (
           <div className="flex items-center justify-between gap-2 px-3 py-2">
-            <label className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-lg border border-border bg-card px-2.5 text-muted-foreground transition-colors hover:border-border-hover focus-within:border-foreground focus-within:ring-2 focus-within:ring-ring/40">
+            <label className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-lg border border-border bg-card px-2.5 text-muted-foreground transition-colors hover:border-border-hover focus-within:border-foreground focus-within:ring-2 focus-within:ring-ring/40">
               <Icon icon={Search01Icon} size={14} />
               <input
                 aria-label={t(m.searchMembers)}
@@ -233,8 +233,8 @@ export function RoomMembersSection({
               />
               {query ? (
                 <button
-                  aria-label="Clear member search"
-                  className="flex size-5 shrink-0 items-center justify-center rounded-full hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                  aria-label={t(m.clearMemberSearch)}
+                  className="flex size-8 shrink-0 items-center justify-center rounded-full hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
                   onClick={() => setQuery("")}
                   type="button"
                 >

@@ -14,6 +14,8 @@ export const chatMessages = defineMessages("chat", {
   replyToThread: "Reply to thread",
   addReaction: "Add reaction",
   copyMessage: "Copy message",
+  copyLink: "Copy link",
+  copyLinkToThisMessage: "Copy link to this message",
   linkCopied: "Link copied",
   copyFailed: "Copy failed",
   moreMessageActions: "More message actions",
@@ -115,6 +117,7 @@ export const chatMessages = defineMessages("chat", {
   openingThread: "Opening Thread…",
   threadStillOpening: "Thread is still opening.",
   threadTimeline: "Thread timeline",
+  searchThread: "Search thread",
   replies: "Replies",
   loadEarlierReplies: "Load earlier replies",
   // A Room the reader has left.
@@ -184,6 +187,8 @@ export const chatMessages = defineMessages("chat", {
   forwardRooms: "Rooms",
   selectedForwardTargets: "Selected forward targets",
   removeSelectedTarget: "Remove selected target",
+  noMatchingRooms: "No matching rooms.",
+  noMatchingAgents: "No matching agents.",
   targetSelected: "Selected",
   selectTarget: "Select",
   // An email drafted on a canvas.

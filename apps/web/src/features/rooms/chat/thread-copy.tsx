@@ -6,6 +6,7 @@ import { Icon } from "@/components/ui/icon";
 import { showToast } from "@/components/ui/toast-store";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
+import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 
 import { chatMessages } from "./chat.messages";
@@ -65,6 +66,7 @@ export function ThreadCopyAction({
  * Copy thread's, which copies the conversation itself.
  */
 export function ThreadLinkCopyAction({ path }: { path?: string }) {
+  const t = useT();
   const feedback = useCopyFeedback();
 
   function copy() {
@@ -94,12 +96,12 @@ export function ThreadLinkCopyAction({ path }: { path?: string }) {
     <div className="flex items-center gap-2">
       <CopyFeedback state={feedback.state} />
       <Button
-        aria-label="Copy link"
+        aria-label={t(chatMessages.copyLink)}
         className="!rounded-lg border-0 text-app-muted"
         disabled={!path}
         onClick={copy}
         size="compactIcon"
-        title="Copy link"
+        title={t(chatMessages.copyLink)}
         tone="ghost"
       >
         <Icon icon={Link01Icon} size={16} />

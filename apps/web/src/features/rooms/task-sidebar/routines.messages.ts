@@ -22,6 +22,8 @@ export const routinesMessages = defineMessages("routines", {
   newRoutine: "New routine",
   editRoutine: "Edit routine",
   deleteRoutine: "Delete routine",
+  confirmRoutineDeletion: "Confirm routine deletion",
+  confirmDeleteRoutine: "Confirm delete routine",
   pauseRoutine: "Pause routine",
   enableRoutine: "Enable routine",
   watchingApp: "Watching {app}",

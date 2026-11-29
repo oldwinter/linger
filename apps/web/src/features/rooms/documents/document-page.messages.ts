@@ -65,6 +65,7 @@ export const documentPageMessages = defineMessages("documentPage", {
     "This checkpoint is identical to the previous checkpoint.",
   checkpointEmpty: "This checkpoint has no content.",
   restoreCheckpoint: "Restore checkpoint",
+  restoreCheckpointConfirm: "Restore checkpoint?",
   alreadyCurrent: "Already current.",
   restored: "Restored.",
   revisionInconsistent: "History Revision identity is inconsistent.",

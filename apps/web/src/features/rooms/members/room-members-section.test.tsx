@@ -16,6 +16,7 @@ import {
 } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { translate } from "@/i18n/language";
 import { writeClipboardText } from "@/lib/clipboard";
 
 import {
@@ -24,6 +25,7 @@ import {
   tenantActorsQueryOptions,
 } from "../room-queries";
 
+import { roomSettingsMessages } from "../room-settings.messages";
 import { RoomMembersSection } from "./room-members-section";
 
 vi.mock("@/lib/clipboard", () => ({ writeClipboardText: vi.fn() }));
@@ -409,7 +411,11 @@ describe("RoomMembersSection", () => {
 
     expect(screen.getByText("No members match “zzz”.")).toBeVisible();
     expect(screen.getByText("0 of 5")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    const clear = screen.getByRole("button", {
+      name: translate(roomSettingsMessages.clearMemberSearch),
+    });
+    expect(clear).toHaveClass("size-8");
+    fireEvent.click(clear);
 
     expect(await searchMembers()).toHaveValue("");
     expect(

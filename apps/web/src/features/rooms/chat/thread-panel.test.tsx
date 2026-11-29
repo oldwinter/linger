@@ -37,6 +37,8 @@ import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
 import { roomMessagesQueryKey } from "../room-queries";
 import { requestThreadComposerFocus } from "./thread-composer-focus";
 import { roomMessageSender } from "./room-message-sender";
+import { translate } from "@/i18n/language";
+import { chatMessages } from "./chat.messages";
 import { ThreadPanel } from "./thread-panel";
 import {
   openPanelTab,
@@ -229,7 +231,9 @@ describe("ThreadPanel", () => {
     );
 
     fireEvent.click(
-      await screen.findByRole("button", { name: "Search thread" }),
+      await screen.findByRole("button", {
+        name: translate(chatMessages.searchThread),
+      }),
     );
 
     expect(openRoomSearch).toHaveBeenCalledWith({
@@ -1354,7 +1358,11 @@ describe("ThreadPanel", () => {
     const header = summary.closest("header")!;
     expect(summary).toHaveClass("min-w-0", "flex-1", "truncate");
     expect(header).toHaveClass("flex", "h-9", "shrink-0");
-    for (const name of ["Search thread", "Copy thread", "Copy link"]) {
+    for (const name of [
+      translate(chatMessages.searchThread),
+      "Copy thread",
+      translate(chatMessages.copyLink),
+    ]) {
       expect(within(header).getByRole("button", { name })).toBeVisible();
     }
     // The facts read from the query the panel already runs.
@@ -1404,7 +1412,9 @@ describe("ThreadPanel", () => {
     await screen.findByText("A reply.");
     // Copy link is its own action, not Copy thread's.
     expect(screen.getByRole("button", { name: "Copy thread" })).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Copy link" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(chatMessages.copyLink) }),
+    );
 
     await waitFor(() =>
       expect(writeText).toHaveBeenCalledWith(

@@ -22,6 +22,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { tenantActorsQueryOptions } from "../room-queries";
+import { roomSurfaceMessages } from "../room-surface.messages";
 import { chatMessages } from "./chat.messages";
 
 type TargetKind = "agent" | "room";
@@ -214,7 +215,7 @@ export function MessageForwardDialog({
           {query ? (
             <div className="absolute right-1.5 flex items-center">
               <Button
-                aria-label="Clear search"
+                aria-label={t(roomSurfaceMessages.clearSearch)}
                 disabled={sending}
                 onClick={() => setQuery("")}
                 size="compactIcon"
@@ -298,7 +299,11 @@ export function MessageForwardDialog({
           ) : targets.length === 0 ? (
             <p className="px-3 py-5 text-center text-sm text-app-muted">
               {query.trim()
-                ? `No matching ${kind === "room" ? "rooms" : "agents"}.`
+                ? t(
+                    kind === "room"
+                      ? chatMessages.noMatchingRooms
+                      : chatMessages.noMatchingAgents,
+                  )
                 : kind === "room"
                   ? "No other rooms available."
                   : "No agents available."}

@@ -14,6 +14,9 @@ import {
   teamHubErrorResponse,
   type TestRouteHandler,
 } from "@/test/teamhub-test-server";
+import { translate } from "@/i18n/language";
+import { roomSurfaceMessages } from "../room-surface.messages";
+import { chatMessages } from "./chat.messages";
 import { MessageForwardDialog } from "./message-forward-dialog";
 
 const forwardPath = "/v0/rooms/{roomId}/messages/{messageId}/forward";
@@ -266,13 +269,19 @@ describe("MessageForwardDialog", () => {
 
     // Filtering out the selected target still keeps its readable label on the chip.
     fireEvent.change(search, { target: { value: "no-such-target" } });
-    expect(screen.getByText("No matching agents.")).toBeVisible();
+    expect(
+      screen.getByText(translate(chatMessages.noMatchingAgents)),
+    ).toBeVisible();
     const selectedChips = screen.getByLabelText("Selected forward targets");
     expect(selectedChips).toHaveTextContent("Codex");
     expect(selectedChips).not.toHaveTextContent("actor-codex");
 
     // Switching tabs preserves the Agent selection and excludes the current room.
-    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(roomSurfaceMessages.clearSearch),
+      }),
+    );
     fireEvent.click(screen.getByRole("button", { name: "Rooms" }));
     await screen.findByRole("button", { name: /^gtm-launch\s*Select$/u });
     expect(

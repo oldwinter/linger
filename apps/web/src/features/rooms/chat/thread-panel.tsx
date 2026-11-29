@@ -386,7 +386,7 @@ function ThreadPanelContent({
         <div className="flex shrink-0 items-center gap-1">
           {threadRoomId && openRoomSearch ? (
             <Button
-              aria-label="Search thread"
+              aria-label={t(chatMessages.searchThread)}
               className="!rounded-lg border-0 text-app-muted"
               onClick={() =>
                 openRoomSearch({
@@ -396,7 +396,7 @@ function ThreadPanelContent({
                 })
               }
               size="compactIcon"
-              title="Search thread"
+              title={t(chatMessages.searchThread)}
               tone="ghost"
             >
               <Icon icon={Search01Icon} size={16} />
