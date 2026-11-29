@@ -11,11 +11,13 @@ import { RouteContentBoundary } from "@/features/rooms/route-content-boundary";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { useT } from "@/i18n/use-translation";
 
 import { libraryFolderBackPath } from "./library-folder-back";
 import { MyDocumentsTree } from "./library-documents-page";
 import { sectionHasSidebar, workspaceSection } from "./library-section";
 import { LibrarySidebar } from "./library-sidebar";
+import { librarySubpagesMessages as subpages } from "./library-subpages.messages";
 import { WORKSPACE_TREE_ID, WorkspaceTreeContext } from "./workspace-tree";
 
 /**
@@ -28,6 +30,7 @@ export function LibraryLayout() {
   const queryClient = useQueryClient();
   const location = useLocation();
   const params = useParams();
+  const t = useT();
   const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
   const documentId = params.documentId;
   const section = workspaceSection(location.pathname);
@@ -86,8 +89,8 @@ export function LibraryLayout() {
           <div className="library-layout-body relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
             {hasList ? (
               <NavigationDrawer
-                ariaLabel="Library pages"
-                closeLabel="Close Library pages"
+                ariaLabel={t(subpages.libraryPagesTitle)}
+                closeLabel={t(subpages.closeLibraryPages)}
                 mobileBreakpoint="sm"
                 onClose={() => setTreeOpenAt(null)}
                 open={treeOpen}

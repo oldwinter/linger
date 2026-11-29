@@ -194,6 +194,7 @@ export const libraryMessages = defineMessages("library", {
   moveDestinationFolders: "Move destination folders",
   expandFolder: "Expand {name}",
   collapseFolder: "Collapse {name}",
+  selectFile: "Select {fileName}",
   selectFolder: "Select {name}",
   current: "Current",
   noFoldersFound: "No folders found.",

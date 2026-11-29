@@ -4,6 +4,7 @@ import { defineMessages } from "@/i18n/messages";
 export const librarySubpagesMessages = defineMessages("librarySubpages", {
   openLibraryPages: "Open Library pages",
   libraryPagesTitle: "Library pages",
+  closeLibraryPages: "Close Library pages",
   backToLibrary: "Back to the library",
   weekInMemory: "The week in memory",
   weekTitle: "What changed this week",

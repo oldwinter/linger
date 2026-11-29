@@ -2408,6 +2408,7 @@
     "searchDocumentsAndFoldersPlaceholder": "搜索文档和文件夹",
     "searchFolders": "搜索文件夹",
     "searchFoldersPlaceholder": "搜索文件夹…",
+    "selectFile": "选择 {fileName}",
     "selectFolder": "选择 {name}",
     "selectedCount": "已选 {count} 项",
     "selectedDocuments": "已选文档",
@@ -2464,6 +2465,7 @@
   "librarySubpages": {
     "openLibraryPages": "打开资料库页面",
     "libraryPagesTitle": "资料库页面",
+    "closeLibraryPages": "关闭资料库页面",
     "backToLibrary": "返回资料库",
     "weekInMemory": "本周记忆",
     "weekTitle": "本周变更",
