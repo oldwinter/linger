@@ -1,6 +1,57 @@
 /** Ignore a reader parked at the top; new words there should come into view. */
 const TOP_SLACK_PX = 24;
 
+/** Prefer `CSS.escape`; fall back when the environment has no CSS global. */
+function escapeCssIdent(value: string): string {
+  const escape = globalThis.CSS?.escape;
+  if (escape) return escape(value);
+  return escapeCssIdentFallback(value);
+}
+
+// CSSOM "escape a CSS ident" so special block ids still match `CSS.escape`.
+function escapeCssIdentFallback(value: string): string {
+  let result = "";
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code === 0x0000) {
+      result += "\uFFFD";
+      continue;
+    }
+    const firstDigit = index === 0 && code >= 0x30 && code <= 0x39;
+    const dashedDigit =
+      index === 1 &&
+      code >= 0x30 &&
+      code <= 0x39 &&
+      value.charCodeAt(0) === 0x2d;
+    if (
+      (code >= 0x0001 && code <= 0x001f) ||
+      code === 0x007f ||
+      firstDigit ||
+      dashedDigit
+    ) {
+      result += `\\${code.toString(16)} `;
+      continue;
+    }
+    if (index === 0 && value.length === 1 && code === 0x002d) {
+      result += `\\${value[index]}`;
+      continue;
+    }
+    if (
+      code >= 0x0080 ||
+      code === 0x002d ||
+      code === 0x005f ||
+      (code >= 0x0030 && code <= 0x0039) ||
+      (code >= 0x0041 && code <= 0x005a) ||
+      (code >= 0x0061 && code <= 0x007a)
+    ) {
+      result += value[index];
+      continue;
+    }
+    result += `\\${value[index]}`;
+  }
+  return result;
+}
+
 export interface ReadingPlace {
   blockId: string;
   /** Block top relative to the scrollport top, before the remote edit. */
@@ -46,7 +97,7 @@ export function readingPlaceDelta(
   place: ReadingPlace,
 ): number | undefined {
   const block = scrollport.querySelector<HTMLElement>(
-    `.bn-block-outer[data-id="${CSS.escape(place.blockId)}"]`,
+    `.bn-block-outer[data-id="${escapeCssIdent(place.blockId)}"]`,
   );
   if (!block) return;
   const offset =

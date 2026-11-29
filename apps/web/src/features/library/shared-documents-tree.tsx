@@ -756,7 +756,7 @@ function renderSharedTreeLevel(input: {
             tabIndex={input.focusedNodeId === item.id ? 0 : -1}
           >
             <div
-              className={`group flex h-[33px] min-w-0 items-center gap-1 rounded-md hover:bg-app-hover focus-within:bg-app-hover ${input.dragTargetId === item.id ? "bg-app-selected" : ""}`}
+              className={`group flex h-9 min-w-0 items-center gap-1 rounded-md hover:bg-app-hover focus-within:bg-app-hover ${input.dragTargetId === item.id ? "bg-app-selected" : ""}`}
             >
               {isRenaming ? (
                 <FolderRenameInput
@@ -770,7 +770,7 @@ function renderSharedTreeLevel(input: {
               ) : (
                 <>
                   <button
-                    className="flex h-[33px] min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-left text-[14px] leading-[18px] text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-app-focus"
+                    className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-left text-[14px] leading-[18px] text-app-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-app-focus"
                     onClick={() => input.onToggle(item.id)}
                     type="button"
                   >
@@ -789,7 +789,7 @@ function renderSharedTreeLevel(input: {
                   </button>
                   <ActionMenu
                     placement="right-start"
-                    buttonClassName="row-reveal-action flex size-7 shrink-0 items-center justify-center rounded-lg text-app-muted transition-colors hover:bg-accent hover:text-app-ink aria-expanded:bg-accent aria-expanded:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                    buttonClassName="row-reveal-action flex size-8 shrink-0 items-center justify-center rounded-lg text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink aria-expanded:bg-app-hover aria-expanded:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
                     items={[
                       {
                         icon: <Icon icon={FolderAddIcon} size={14} />,
@@ -841,7 +841,7 @@ function renderSharedTreeLevel(input: {
       return (
         <div
           aria-label={fileName}
-          className={`group my-0.5 flex min-h-[33px] min-w-0 items-center gap-1 rounded-md ${
+          className={`group my-0.5 flex min-h-9 min-w-0 items-center gap-1 rounded-md ${
             current
               ? "bg-app-selected"
               : "hover:bg-app-hover focus-within:bg-app-hover"
@@ -867,7 +867,7 @@ function renderSharedTreeLevel(input: {
         >
           <Link
             aria-current={current ? "page" : undefined}
-            className={`flex min-h-[33px] min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1 text-[14px] leading-[18px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-app-focus ${
+            className={`flex min-h-9 min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1 text-[14px] leading-[18px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-app-focus ${
               current ? "text-app-ink" : "text-app-body"
             }`}
             onFocus={() => void preloadUnifiedDocumentPage()}
@@ -887,7 +887,7 @@ function renderSharedTreeLevel(input: {
           </Link>
           <ActionMenu
             placement="right-start"
-            buttonClassName="row-reveal-action flex size-7 shrink-0 items-center justify-center rounded-lg text-app-muted transition-colors hover:bg-accent hover:text-app-ink aria-expanded:bg-accent aria-expanded:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+            buttonClassName="row-reveal-action flex size-8 shrink-0 items-center justify-center rounded-lg text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink aria-expanded:bg-app-hover aria-expanded:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
             items={[
               {
                 icon: <Icon icon={Copy01Icon} size={14} />,

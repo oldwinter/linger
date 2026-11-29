@@ -62,4 +62,32 @@ describe("readingPlaceDelta", () => {
       readingPlaceDelta(scrollport, { blockId: "block-a", offset: 40 }),
     ).toBeUndefined();
   });
+
+  it("looks up a special block id when CSS.escape is missing", () => {
+    const blockId = String.raw`block"a.1[id]`;
+    const scrollport = document.createElement("div");
+    const block = document.createElement("div");
+    block.className = "bn-block-outer";
+    block.dataset.id = blockId;
+    scrollport.append(block);
+    scrollport.getBoundingClientRect = () => rect(0);
+    block.getBoundingClientRect = () => rect(120);
+    Object.defineProperty(scrollport, "scrollTop", {
+      configurable: true,
+      value: 200,
+      writable: true,
+    });
+
+    const css = Object.getOwnPropertyDescriptor(globalThis, "CSS");
+    Object.defineProperty(globalThis, "CSS", {
+      configurable: true,
+      value: undefined,
+    });
+    try {
+      expect(readingPlaceDelta(scrollport, { blockId, offset: 40 })).toBe(80);
+    } finally {
+      if (css) Object.defineProperty(globalThis, "CSS", css);
+      else delete (globalThis as { CSS?: unknown }).CSS;
+    }
+  });
 });

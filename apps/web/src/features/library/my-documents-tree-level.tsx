@@ -99,7 +99,7 @@ type TreeDocumentPlacement = Extract<
 >;
 
 const rowActionButtonClass =
-  "row-reveal-action flex size-7 shrink-0 items-center justify-center rounded-lg text-app-muted transition-colors hover:bg-accent hover:text-app-ink aria-expanded:bg-accent aria-expanded:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus";
+  "row-reveal-action flex size-8 shrink-0 items-center justify-center rounded-lg text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink aria-expanded:bg-app-hover aria-expanded:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus";
 
 export function revealCurrentTreeNode(
   node: HTMLElement | null,
@@ -281,7 +281,7 @@ function renderFolderNode(item: DocumentTreeFolder, input: TreeLevelInput) {
       tabIndex={input.focusedNodeId === item.id ? 0 : -1}
     >
       <div
-        className={`group flex h-[33px] min-w-0 items-center gap-1 rounded-md hover:bg-app-hover focus-within:bg-app-hover ${input.externalDrop?.parentId === item.id ? "bg-app-selected" : ""}`}
+        className={`group flex h-9 min-w-0 items-center gap-1 rounded-md hover:bg-app-hover focus-within:bg-app-hover ${input.externalDrop?.parentId === item.id ? "bg-app-selected" : ""}`}
       >
         {isRenaming ? (
           <FolderRenameInput
@@ -347,7 +347,7 @@ export function FolderRenameInput({
   return (
     <input
       aria-label={ariaLabel}
-      className="h-[33px] min-w-0 flex-1 rounded-md border border-app-focus bg-app-surface px-2 text-[14px] leading-[18px] outline-none"
+      className="h-9 min-w-0 flex-1 rounded-md border border-app-focus bg-app-surface px-2 text-[14px] leading-[18px] outline-none"
       onBlur={() => {
         if (settledRef.current) return;
         const trimmed = value.trim();
@@ -387,7 +387,7 @@ function renderFolderLabel(
   return (
     <>
       <button
-        className="flex h-[33px] min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-left text-[14px] leading-[18px] text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-app-focus"
+        className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-left text-[14px] leading-[18px] text-app-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-app-focus"
         onClick={() => input.onToggle(item.id)}
         type="button"
       >
@@ -467,11 +467,11 @@ function renderDocumentNode(
   return (
     <RevealingRow
       ariaLabel={fileName}
-      className={`group my-0.5 flex h-[33px] min-w-0 items-center gap-1 rounded-md ${
+      className={`group my-0.5 flex h-9 min-w-0 items-center gap-1 rounded-md ${
         // The row carries the open-file tint, so the title fade beneath
         // the revealed actions never fades the tint too.
         document.id === input.activeDocumentId
-          ? "bg-muted"
+          ? "bg-app-selected"
           : "hover:bg-app-hover focus-within:bg-app-hover"
       }`}
       current={document.id === input.activeDocumentId}
@@ -495,10 +495,10 @@ function renderDocumentNode(
         aria-current={
           document.id === input.activeDocumentId ? "page" : undefined
         }
-        className={`flex h-[33px] min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-[14px] leading-[18px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-app-focus ${
+        className={`flex h-9 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-[14px] leading-[18px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-app-focus ${
           document.id === input.activeDocumentId
-            ? "text-foreground"
-            : "text-muted-foreground"
+            ? "text-app-ink"
+            : "text-app-muted"
         }`}
         onFocus={() => void preloadUnifiedDocumentPage()}
         onPointerEnter={() => void preloadUnifiedDocumentPage()}
@@ -574,7 +574,7 @@ function renderUploadNode(upload: PendingDocumentUpload, t: Translate) {
         upload.status === "uploading" ? m.uploadUploading : m.uploadQueued,
         { filename: upload.filename },
       )}
-      className="my-0.5 flex h-[33px] min-w-0 items-center gap-2 rounded-md px-2 text-[14px] leading-[18px] text-app-muted"
+      className="my-0.5 flex h-9 min-w-0 items-center gap-2 rounded-md px-2 text-[14px] leading-[18px] text-app-muted"
       key={upload.id}
       // eslint-disable-next-line jsx-a11y/role-has-required-aria-props -- selection is not tracked for this tree item
       role="treeitem"
