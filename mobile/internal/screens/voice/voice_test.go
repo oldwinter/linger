@@ -411,8 +411,8 @@ func TestVoiceScreenShowsActionableCopyForAPIErrorCodes(t *testing.T) {
 	if snap.Phase != voicecore.PhaseError || snap.ErrorCode != "SESSION_EXPIRED" {
 		t.Fatalf("snapshot = %+v, want PhaseError SESSION_EXPIRED", snap)
 	}
-	if snap.ErrorMessage != "SESSION_EXPIRED" {
-		t.Fatalf("ErrorMessage = %q, want raw code as detail", snap.ErrorMessage)
+	if snap.ErrorMessage != "" {
+		t.Fatalf("ErrorMessage = %q, want no bare-code detail for a mapped 401", snap.ErrorMessage)
 	}
 
 	tt := testutil.NewPhoneTester(func(c *ui.Context) {
@@ -422,9 +422,11 @@ func TestVoiceScreenShowsActionableCopyForAPIErrorCodes(t *testing.T) {
 		})
 	}, testutil.StandardMobileViewports[1])
 	tt.Frame()
-	want := i18n.Tp("zh-Hans", "err.session_expired", nil) +
-		i18n.Tp("zh-Hans", "err.detail_suffix", map[string]any{"detail": "SESSION_EXPIRED"})
+	want := i18n.Tp("zh-Hans", "err.session_expired", nil)
 	if !tt.HasText(want) {
-		t.Fatalf("expected actionable 401 copy with detail %q, texts=%v", want, tt.Texts())
+		t.Fatalf("expected actionable 401 copy %q, texts=%v", want, tt.Texts())
+	}
+	if tt.HasText(i18n.Tp("zh-Hans", "err.detail_suffix", map[string]any{"detail": "SESSION_EXPIRED"})) {
+		t.Fatalf("401 banner should not expose the bare code, texts=%v", tt.Texts())
 	}
 }

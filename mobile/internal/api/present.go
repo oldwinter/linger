@@ -137,7 +137,7 @@ func presentAPIErrorMessage(e *APIError) string {
 		return i18n.T("err.forbidden")
 	case e.StatusCode == http.StatusNotFound || code == "NOT_FOUND":
 		return i18n.T("err.not_found")
-	case e.StatusCode == http.StatusConflict || code == "CONFLICT" || code == "REVISION_CONFLICT":
+	case e.IsConflict():
 		return i18n.T("err.conflict")
 	case e.StatusCode == http.StatusTooManyRequests || code == "RATE_LIMITED":
 		return i18n.T("err.rate_limited")

@@ -205,3 +205,32 @@ func TestPresentErrorKeepsServerDetailLocalized(t *testing.T) {
 		t.Fatalf("PresentErrorDetail(timeout) = %q, want empty", got)
 	}
 }
+
+func TestIsConflictMatchesPresentedConflictCopy(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+	i18n.SetPreference(config.LanguageEN)
+	cases := []struct {
+		name     string
+		err      *api.APIError
+		conflict bool
+	}{
+		{"status_409", &api.APIError{StatusCode: http.StatusConflict, Code: "ANY", Message: "stale"}, true},
+		{"code_conflict", &api.APIError{StatusCode: http.StatusUnprocessableEntity, Code: "CONFLICT", Message: "stale"}, true},
+		{"code_revision", &api.APIError{StatusCode: http.StatusUnprocessableEntity, Code: "REVISION_CONFLICT", Message: "stale"}, true},
+		{"code_stale", &api.APIError{StatusCode: http.StatusUnprocessableEntity, Code: "STALE_REVISION", Message: "stale"}, true},
+		{"other_422", &api.APIError{StatusCode: http.StatusUnprocessableEntity, Code: "VALIDATION_FAILED", Message: "bad field"}, false},
+	}
+	for _, tc := range cases {
+		if got := tc.err.IsConflict(); got != tc.conflict {
+			t.Errorf("%s: IsConflict = %v, want %v", tc.name, got, tc.conflict)
+		}
+		if tc.conflict {
+			if got := api.PresentError(tc.err); got != i18n.Tp(i18n.LocaleEN, "err.conflict", nil) {
+				t.Errorf("%s: conflict copy = %q", tc.name, got)
+			}
+			if detail := api.PresentErrorDetail(tc.err); detail != "" {
+				t.Errorf("%s: conflict detail = %q, want empty", tc.name, detail)
+			}
+		}
+	}
+}

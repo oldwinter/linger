@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -358,7 +359,7 @@ func (c *Controller) Connect(ctx context.Context, roomID, roomName, purpose stri
 	pol, err := cl.GetVoiceMediaPolicyC2(ctx, tid)
 	if err != nil {
 		code := apiErrorCode(err)
-		c.failSetup(myGen, PhaseError, code, voiceFailureDetail(err, code))
+		c.failSetup(myGen, PhaseError, code, voiceFailureDetail(err))
 		return err
 	}
 	if !c.isGenCurrent(myGen) {
@@ -450,10 +451,10 @@ func (c *Controller) Connect(ctx context.Context, roomID, roomName, purpose stri
 				}
 			}
 			c.mu.Unlock()
-			c.failSetup(myGen, PhasePolicyBlocked, code, voiceFailureDetail(err, code))
+			c.failSetup(myGen, PhasePolicyBlocked, code, voiceFailureDetail(err))
 			return err
 		}
-		c.failSetup(myGen, PhaseError, code, voiceFailureDetail(err, code))
+		c.failSetup(myGen, PhaseError, code, voiceFailureDetail(err))
 		return err
 	}
 
@@ -472,7 +473,7 @@ func (c *Controller) Connect(ctx context.Context, roomID, roomName, purpose stri
 	if err != nil {
 		cleanupSession()
 		code := apiErrorCode(err)
-		c.failSetup(myGen, PhaseError, code, voiceFailureDetail(err, code))
+		c.failSetup(myGen, PhaseError, code, voiceFailureDetail(err))
 		return err
 	}
 	if !c.isGenCurrent(myGen) {
@@ -1314,20 +1315,42 @@ func (c *Controller) appendEntryLocked(entry TranscriptEntry) {
 	}
 }
 
-// voiceFailureDetail keeps the raw code as diagnostics when the server sent no
-// message, so the banner's "Details" suffix never shows a bare code as its
-// message.
-func voiceFailureDetail(err error, code string) string {
-	if detail := api.PresentErrorDetail(err); detail != "" {
-		return detail
+// voiceFailureDetail keeps the server message, or the raw transport failure for
+// an unreachable host/timeout. It never promotes a bare code into the banner;
+// a code with no actionable copy stays in the snapshot for diagnostics.
+func voiceFailureDetail(err error) string {
+	var apiErr *api.APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.IsUnauthenticated() || apiErr.IsConflict() {
+			return ""
+		}
+		return strings.TrimSpace(apiErr.Message)
 	}
-	return strings.TrimSpace(code)
+	if isTransportFailure(err) {
+		return strings.TrimSpace(err.Error())
+	}
+	return ""
+}
+
+func isTransportFailure(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
 }
 
 func apiErrorCode(err error) string {
 	var apiErr *api.APIError
 	if errors.As(err, &apiErr) && apiErr.Code != "" {
 		return apiErr.Code
+	}
+	if isTransportFailure(err) {
+		var netErr net.Error
+		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+			return "TIMEOUT"
+		}
+		return "NETWORK"
 	}
 	return "VOICE_ERROR"
 }

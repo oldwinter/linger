@@ -768,6 +768,10 @@ func VoiceErrorLabel(code string) string {
 		return T("voice.err.livekit_connect_failed")
 	case "VOICE_ERROR":
 		return T("err.unexpected")
+	case "TIMEOUT":
+		return T("err.timeout")
+	case "NETWORK":
+		return T("err.network_unreachable")
 	default:
 		return T("err.unexpected")
 	}
