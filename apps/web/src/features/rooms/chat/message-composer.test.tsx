@@ -8,6 +8,7 @@ import {
 import { createRef } from "react";
 import { describe, expect, it, vi } from "vitest";
 
+import { composerMessages } from "./composer.messages";
 import {
   MessageComposer,
   type MessageComposerHandle,
@@ -18,9 +19,10 @@ import {
 } from "./message-composer-references";
 import type { StagedQuoteReply } from "./quote-reply";
 import { TEAMHUB_MESSAGE_MAX_LENGTH } from "./use-composer-draft";
-import { defineGlobalProperty } from "@/test/global-properties";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { createTeamHubMessageContent } from "@/features/teamhub/teamhub-message-content";
+import { translate } from "@/i18n/language";
+import { defineGlobalProperty } from "@/test/global-properties";
 
 describe("MessageComposer", () => {
   it("remeasures wrapping after a width change without resubscribing on rerenders", () => {
@@ -2214,7 +2216,9 @@ describe("Message Composer reference tokens", () => {
 
       act(() => ref.current?.stageQuoteReply(staged));
 
-      const strip = screen.getByLabelText("Quoted reply");
+      const strip = screen.getByLabelText(
+        translate(composerMessages.quotedReply),
+      );
       expect(strip).toHaveTextContent("Ada Lovelace");
       expect(strip).toHaveTextContent("The migration finished.");
       expect(editor).toHaveValue(`${staged.quote}\n\n`);
@@ -2240,10 +2244,12 @@ describe("Message Composer reference tokens", () => {
 
       expect(editor).toHaveValue(`${second.quote}\n\n`);
       expect(editor.value).not.toContain("Ada Lovelace");
-      expect(screen.getAllByLabelText("Quoted reply")).toHaveLength(1);
-      expect(screen.getByLabelText("Quoted reply")).toHaveTextContent(
-        "Grace Hopper",
-      );
+      expect(
+        screen.getAllByLabelText(translate(composerMessages.quotedReply)),
+      ).toHaveLength(1);
+      expect(
+        screen.getByLabelText(translate(composerMessages.quotedReply)),
+      ).toHaveTextContent("Grace Hopper");
     });
 
     it("sends the quote and the text typed under it as one message", async () => {
@@ -2264,7 +2270,9 @@ describe("Message Composer reference tokens", () => {
           expect.objectContaining({ body: `${staged.quote}\n\nShip it.` }),
         ),
       );
-      expect(screen.queryByLabelText("Quoted reply")).toBeNull();
+      expect(
+        screen.queryByLabelText(translate(composerMessages.quotedReply)),
+      ).toBeNull();
       expect(editor).toHaveValue("");
     });
 
@@ -2275,11 +2283,17 @@ describe("Message Composer reference tokens", () => {
 
       act(() => ref.current?.stageQuoteReply(stagedReply()));
       fireEvent.click(
-        screen.getByRole("button", { name: "Remove quote of Ada Lovelace" }),
+        screen.getByRole("button", {
+          name: translate(composerMessages.removeQuoteOf, {
+            name: "Ada Lovelace",
+          }),
+        }),
       );
 
       expect(editor).toHaveValue("");
-      expect(screen.queryByLabelText("Quoted reply")).toBeNull();
+      expect(
+        screen.queryByLabelText(translate(composerMessages.quotedReply)),
+      ).toBeNull();
     });
 
     it("keeps the typed text when the quote is dismissed", () => {
@@ -2293,11 +2307,17 @@ describe("Message Composer reference tokens", () => {
         target: { value: `${staged.quote}\n\nKeep me.` },
       });
       fireEvent.click(
-        screen.getByRole("button", { name: "Remove quote of Ada Lovelace" }),
+        screen.getByRole("button", {
+          name: translate(composerMessages.removeQuoteOf, {
+            name: "Ada Lovelace",
+          }),
+        }),
       );
 
       expect(editor).toHaveValue("Keep me.");
-      expect(screen.queryByLabelText("Quoted reply")).toBeNull();
+      expect(
+        screen.queryByLabelText(translate(composerMessages.quotedReply)),
+      ).toBeNull();
     });
 
     it("dismisses a suggestion before the staged quote on Escape", () => {
@@ -2333,11 +2353,15 @@ describe("Message Composer reference tokens", () => {
       fireEvent.keyDown(editor, { key: "Escape" });
 
       expect(screen.queryByRole("listbox")).toBeNull();
-      expect(screen.getByLabelText("Quoted reply")).toBeVisible();
+      expect(
+        screen.getByLabelText(translate(composerMessages.quotedReply)),
+      ).toBeVisible();
 
       fireEvent.keyDown(editor, { key: "Escape" });
 
-      expect(screen.queryByLabelText("Quoted reply")).toBeNull();
+      expect(
+        screen.queryByLabelText(translate(composerMessages.quotedReply)),
+      ).toBeNull();
       expect(editor).toHaveValue("@");
     });
 
