@@ -104,7 +104,7 @@ export function PanelTabStrip({
         data-testid="panel-launcher-toolbar"
       >
         <ActionMenu
-          buttonClassName="flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          buttonClassName="flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           items={createItems}
           label={t(m.addPanelView)}
           trigger={<Icon icon={PlusSignIcon} size={16} />}
@@ -114,7 +114,7 @@ export function PanelTabStrip({
           <button
             aria-label={resizeLabel}
             aria-pressed={maximized}
-            className="panel-maximize-control flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            className="panel-maximize-control flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
             onClick={onToggleMaximize}
             title={resizeLabel}
             type="button"
@@ -124,7 +124,7 @@ export function PanelTabStrip({
           <button
             data-voice-close
             aria-label={hideLabel}
-            className="flex size-7 items-center justify-center rounded-lg bg-card text-foreground shadow-outline transition-colors hover:bg-muted"
+            className="flex size-8 items-center justify-center rounded-lg bg-card text-foreground shadow-outline transition-colors hover:bg-muted"
             onClick={onCollapse}
             title={hideLabel}
             type="button"
@@ -277,7 +277,7 @@ export function PanelTabStrip({
                 <button
                   data-voice-close
                   aria-label={t(m.closeTab, { title: label })}
-                  className={`panel-tab-close mr-1 flex size-8 shrink-0 self-center items-center justify-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground ${
+                  className={`panel-tab-close mr-1 flex size-8 shrink-0 self-center items-center justify-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-app-focus ${
                     selected
                       ? "opacity-100"
                       : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
@@ -292,7 +292,7 @@ export function PanelTabStrip({
           })}
         </div>
         <ActionMenu
-          buttonClassName="flex size-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          buttonClassName="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           items={createItems}
           label={t(m.addPanelView)}
           trigger={<Icon icon={PlusSignIcon} size={16} />}
@@ -303,7 +303,7 @@ export function PanelTabStrip({
         <button
           aria-label={resizeLabel}
           aria-pressed={maximized}
-          className="panel-maximize-control flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          className="panel-maximize-control flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           onClick={onToggleMaximize}
           title={resizeLabel}
           type="button"
@@ -313,7 +313,7 @@ export function PanelTabStrip({
         <button
           data-voice-close
           aria-label={hideLabel}
-          className="flex size-7 items-center justify-center rounded-lg bg-card text-foreground shadow-outline transition-colors hover:bg-muted"
+          className="flex size-8 items-center justify-center rounded-lg bg-card text-foreground shadow-outline transition-colors hover:bg-muted"
           onClick={onCollapse}
           title={hideLabel}
           type="button"
