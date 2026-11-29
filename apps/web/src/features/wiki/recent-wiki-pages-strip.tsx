@@ -108,7 +108,7 @@ export function RecentWikiPagesStrip({ tenantId }: { tenantId: string }) {
                   </Link>
                   <button
                     aria-label={t(m.forgetNamed, { name: entry.name })}
-                    className="flex size-6 shrink-0 items-center justify-center rounded-full text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="flex size-8 shrink-0 items-center justify-center rounded-full text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     onClick={() => forget(entry.id)}
                     ref={(node) => {
                       if (node) forgetRefs.current.set(entry.id, node);

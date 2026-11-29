@@ -571,7 +571,7 @@ describe("MessageComposer", () => {
     const remove = await screen.findByRole("button", {
       name: "Remove plan.md",
     });
-    expect(remove).toHaveClass("size-6", "[@media(pointer:coarse)]:size-8");
+    expect(remove).toHaveClass("size-8", "[@media(pointer:coarse)]:size-8");
     expect(remove).not.toHaveClass("opacity-0");
     fireEvent.click(remove);
 
@@ -1377,7 +1377,7 @@ describe("MessageComposer", () => {
     expect(overlay?.querySelectorAll("[data-reference-kind]")).toHaveLength(2);
   });
 
-  it("enlarges image attachment remove controls to at least 24px (32px on coarse pointers)", async () => {
+  it("enlarges image attachment remove controls to 32px (including coarse pointers)", async () => {
     const originalCreateObjectUrl = URL.createObjectURL;
     const originalRevokeObjectUrl = URL.revokeObjectURL;
     defineGlobalProperty(URL, "createObjectURL", {
@@ -1398,7 +1398,7 @@ describe("MessageComposer", () => {
       const remove = await screen.findByRole("button", {
         name: "Remove photo.png",
       });
-      expect(remove).toHaveClass("size-6", "[@media(pointer:coarse)]:size-8");
+      expect(remove).toHaveClass("size-8", "[@media(pointer:coarse)]:size-8");
     } finally {
       defineGlobalProperty(URL, "createObjectURL", {
         configurable: true,

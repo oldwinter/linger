@@ -1580,7 +1580,7 @@ function AttachmentPreview({
         <button
           data-voice-risk="never"
           aria-label={t(composerMessages.removeFile, { name: file.name })}
-          className="pointer-events-none absolute right-0 top-0 flex size-6 items-center justify-center rounded-bl bg-foreground/60 text-background opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 focus-visible:outline-2 focus-visible:outline-app-focus [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:size-8"
+          className="pointer-events-none absolute right-0 top-0 flex size-8 items-center justify-center rounded-bl bg-foreground/60 text-background opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 focus-visible:outline-2 focus-visible:outline-app-focus [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:size-8"
           onClick={onRemove}
           type="button"
         >
@@ -1655,7 +1655,7 @@ function AttachmentPreview({
       <button
         data-voice-risk="never"
         aria-label={t(composerMessages.removeFile, { name: file.name })}
-        className="flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground/70 hover:text-muted-foreground focus-visible:outline-2 focus-visible:outline-app-focus [@media(pointer:coarse)]:size-8"
+        className="flex size-8 shrink-0 items-center justify-center rounded text-muted-foreground/70 hover:text-muted-foreground focus-visible:outline-2 focus-visible:outline-app-focus [@media(pointer:coarse)]:size-8"
         onClick={onRemove}
         type="button"
       >
