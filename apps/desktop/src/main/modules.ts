@@ -1,9 +1,16 @@
 import { EventEmitter } from "node:events";
 
 import type { Language } from "../i18n/language.js";
-import type { ComputerUseApp } from "./computer-daemon.js";
 import type { ConfigStore } from "./config.js";
 import type { Logger } from "./log.js";
+
+// One desktop application currently controlled by an active Computer Use task.
+export interface ComputerUseApp {
+  readonly bundleId: string;
+  readonly appName: string;
+  readonly pid: number;
+  readonly windowIds: readonly number[];
+}
 
 export type StopReason = "quit" | "update" | "logout";
 

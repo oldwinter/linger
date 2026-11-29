@@ -26,7 +26,8 @@ import {
   applyDevLocalmodelsEnvironment,
   ensureDevLocalmodelsDirectories,
 } from "./dev-localmodels.js";
-import type { Module, ModuleContext } from "./modules.js";
+import type { ComputerUseApp, Module, ModuleContext } from "./modules.js";
+export type { ComputerUseApp };
 import {
   SYSTEM_PERMISSION_IDS,
   type SystemPermissions,
@@ -88,14 +89,6 @@ export interface ComputerDaemonOptions {
   // Development override pointing the daemon's localmodels runner at a local
   // llm-inference-lab checkout, even when connecting directly to `pnpm dev`.
   readonly devLocalmodels?: LocalmodelsComputerTool;
-}
-
-// One desktop application currently controlled by an active Computer Use task.
-export interface ComputerUseApp {
-  readonly bundleId: string;
-  readonly appName: string;
-  readonly pid: number;
-  readonly windowIds: readonly number[];
 }
 
 function parseComputerUseApps(raw: unknown): ComputerUseApp[] {
