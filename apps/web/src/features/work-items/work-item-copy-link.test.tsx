@@ -14,6 +14,9 @@ import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 
 import { WorkItemsPage } from "./work-items-page";
 
+import { translate } from "@/i18n/language";
+import { workItemsMessages as m } from "./work-items.messages";
+
 const WORK_ITEM_LINK = "/t/tenant-northstar/dashboard/workitem-login";
 
 describe("Copy Work Item link", () => {
@@ -24,15 +27,20 @@ describe("Copy Work Item link", () => {
 
     renderPage(runtime);
 
+    const menu = await screen.findByRole("button", {
+      name: translate(m.actionsFor, { title: "Fix login failure" }),
+    });
+    expect(menu).toHaveClass("size-8");
+    expect(menu).toHaveClass("focus-visible:ring-app-focus");
+    fireEvent.click(menu);
     fireEvent.click(
-      await screen.findByRole("button", {
-        name: "Actions for Fix login failure",
-      }),
+      screen.getByRole("menuitem", { name: translate(m.copyLink) }),
     );
-    fireEvent.click(screen.getByRole("menuitem", { name: "Copy link" }));
 
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(WORK_ITEM_LINK));
-    expect(await screen.findByRole("status")).toHaveTextContent("Link copied");
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      translate(m.linkCopied),
+    );
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
@@ -49,12 +57,16 @@ describe("Copy Work Item link", () => {
 
     fireEvent.click(
       await screen.findByRole("button", {
-        name: "Actions for Fix login failure",
+        name: translate(m.actionsFor, { title: "Fix login failure" }),
       }),
     );
-    fireEvent.click(screen.getByRole("menuitem", { name: "Copy link" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: translate(m.copyLink) }),
+    );
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("Copy failed");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      translate(m.copyFailed),
+    );
   });
 
   it("copies the same link from the peek header", async () => {
@@ -73,7 +85,9 @@ describe("Copy Work Item link", () => {
     fireEvent.click(screen.getByRole("button", { name: "Copy link" }));
 
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(WORK_ITEM_LINK));
-    expect(await screen.findByRole("status")).toHaveTextContent("Link copied");
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      translate(m.linkCopied),
+    );
     expect(dialog).toBeVisible();
   });
 });

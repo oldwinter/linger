@@ -14,6 +14,9 @@ import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 
 import { WorkItemsPage } from "./work-items-page";
 
+import { translate } from "@/i18n/language";
+import { workItemsMessages as m } from "./work-items.messages";
+
 const MARKDOWN = [
   "# Fix login failure",
   "Open · High",
@@ -31,14 +34,16 @@ describe("Copy Work Item as Markdown", () => {
 
     fireEvent.click(
       await screen.findByRole("button", {
-        name: "Actions for Fix login failure",
+        name: translate(m.actionsFor, { title: "Fix login failure" }),
       }),
     );
-    fireEvent.click(screen.getByRole("menuitem", { name: "Copy as Markdown" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: translate(m.copyAsMarkdown) }),
+    );
 
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(MARKDOWN));
     expect(await screen.findByRole("status")).toHaveTextContent(
-      "Markdown copied",
+      translate(m.markdownCopied),
     );
   });
 
@@ -55,11 +60,13 @@ describe("Copy Work Item as Markdown", () => {
     const dialog = await screen.findByRole("dialog", {
       name: "Fix login failure",
     });
-    fireEvent.click(screen.getByRole("button", { name: "Copy as Markdown" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.copyAsMarkdown) }),
+    );
 
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(MARKDOWN));
     expect(await screen.findByRole("status")).toHaveTextContent(
-      "Markdown copied",
+      translate(m.markdownCopied),
     );
     expect(dialog).toBeVisible();
   });
@@ -77,12 +84,16 @@ describe("Copy Work Item as Markdown", () => {
 
     fireEvent.click(
       await screen.findByRole("button", {
-        name: "Actions for Fix login failure",
+        name: translate(m.actionsFor, { title: "Fix login failure" }),
       }),
     );
-    fireEvent.click(screen.getByRole("menuitem", { name: "Copy as Markdown" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: translate(m.copyAsMarkdown) }),
+    );
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("Copy failed");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      translate(m.copyFailed),
+    );
   });
 });
 

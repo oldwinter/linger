@@ -61,7 +61,6 @@ import {
   WORK_ITEM_DASHBOARD_ASSIGNMENTS,
   WORK_ITEM_DASHBOARD_EXECUTION_STATUSES,
   WORK_ITEM_DASHBOARD_PRIORITIES,
-  WORK_ITEM_DASHBOARD_PRIORITY_LABELS,
   workItemDashboardFiltersSearch,
   type WorkItemDashboardAssignment,
   type WorkItemDashboardExecutionStatus,
@@ -169,20 +168,6 @@ const sortMessages: Record<WorkItemDashboardSort, Message<string>> = {
   priority: m.sortPriority,
   updated: m.sortUpdated,
 };
-
-const executionLabels: Record<WorkItemDashboardExecutionStatus, string> = {
-  canceled: "Agent canceled",
-  failed: "Agent failed",
-  idle: "Agent idle",
-  running: "Agent running",
-  waiting_for_approval: "Waiting for approval",
-};
-
-const assignmentLabels = {
-  all: "All",
-  mine: "Mine",
-  unassigned: "Unassigned",
-} as const;
 
 const sortLabels: Record<WorkItemDashboardSort, string> = {
   newest: "Newest first",
@@ -484,7 +469,7 @@ function WorkItemsLoadedView({
     }),
   );
   const boardMarkdown = workItemBoardMarkdown({
-    filters: activeFilterLabels(filters, roomFilter.options),
+    filters: activeFilterLabels(filters, roomFilter.options, t),
     origin: window.location.origin,
     sections: exportSections,
     sortLabel: sortLabels[sort],
@@ -503,7 +488,7 @@ function WorkItemsLoadedView({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h1 className="text-2xl text-foreground">{t(m.dashboard)}</h1>
-            <p className="mt-0.5 text-sm text-muted-foreground">
+            <p className="mt-0.5 text-sm text-app-muted">
               {filteredItems.length === items.length
                 ? t(m.itemCount, { count: items.length })
                 : t(m.filteredCount, {
@@ -515,16 +500,16 @@ function WorkItemsLoadedView({
           <div className="flex flex-wrap items-center gap-2">
             <div
               aria-label={t(vm.viewMode)}
-              className="inline-flex items-center rounded-lg border border-border bg-muted/60 p-0.5"
+              className="inline-flex items-center rounded-lg border border-app-border bg-app-hover/60 p-0.5"
               role="group"
             >
               <button
                 aria-pressed={viewMode === "board"}
                 className={cn(
-                  "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  "inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus",
                   viewMode === "board"
-                    ? "bg-card text-foreground shadow-xs"
-                    : "text-muted-foreground hover:text-foreground",
+                    ? "bg-app-surface text-app-ink shadow-xs"
+                    : "text-app-muted hover:text-app-ink",
                 )}
                 onClick={() => onUpdateViewMode("board")}
                 type="button"
@@ -535,10 +520,10 @@ function WorkItemsLoadedView({
               <button
                 aria-pressed={viewMode === "list"}
                 className={cn(
-                  "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  "inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus",
                   viewMode === "list"
-                    ? "bg-card text-foreground shadow-xs"
-                    : "text-muted-foreground hover:text-foreground",
+                    ? "bg-app-surface text-app-ink shadow-xs"
+                    : "text-app-muted hover:text-app-ink",
                 )}
                 onClick={() => onUpdateViewMode("list")}
                 type="button"
@@ -565,7 +550,7 @@ function WorkItemsLoadedView({
             className="mt-3 flex flex-wrap items-center gap-2"
             role="group"
           >
-            <label className="select-pill min-h-9 min-w-0 flex-1 cursor-text pr-1.5 focus-within:ring-2 focus-within:ring-app-focus sm:min-h-0 sm:w-52 sm:flex-none">
+            <label className="select-pill min-h-9 min-w-0 flex-1 cursor-text pr-1.5 focus-within:ring-2 focus-within:ring-app-focus sm:w-52 sm:flex-none">
               <Icon icon={Search01Icon} size={14} />
               <input
                 aria-label={t(m.filterByTitle)}
@@ -581,7 +566,7 @@ function WorkItemsLoadedView({
               {filters.text ? (
                 <button
                   aria-label={t(m.clearTitleFilter)}
-                  className="flex size-5 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                  className="flex size-8 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
                   onClick={() => onUpdateFilters({ ...filters, text: "" })}
                   type="button"
                 >
@@ -1284,29 +1269,73 @@ function mergeFocusedWorkItem(
 }
 
 /** The filters in force, named the way the header names them. */
+const priorityMessages: Record<
+  WorkItemDashboardPriority,
+  typeof m.priorityLow
+> = {
+  high: m.priorityHigh,
+  low: m.priorityLow,
+  medium: m.priorityMedium,
+  urgent: m.priorityUrgent,
+};
+
+const executionMessages: Record<
+  WorkItemDashboardExecutionStatus,
+  typeof m.executionAgentCanceled
+> = {
+  canceled: m.executionAgentCanceled,
+  failed: m.executionAgentFailed,
+  idle: m.executionAgentIdle,
+  running: m.executionAgentRunning,
+  waiting_for_approval: m.executionWaitingForApproval,
+};
+
+const assignmentMessages = {
+  all: m.assignmentAll,
+  mine: m.assignmentMine,
+  unassigned: m.assignmentUnassigned,
+} as const;
+
 function activeFilterLabels(
   filters: WorkItemDashboardFilters,
   roomOptions: readonly { id: string; label: string }[],
+  t: ReturnType<typeof useT>,
 ) {
   const labels: string[] = [];
   if (filters.room) {
     labels.push(
-      `Room ${roomOptions.find((option) => option.id === filters.room)?.label ?? filters.room}`,
+      t(m.filterRoomSummary, {
+        name:
+          roomOptions.find((option) => option.id === filters.room)?.label ??
+          filters.room,
+      }),
     );
   }
   if (filters.priority) {
     labels.push(
-      `Priority ${WORK_ITEM_DASHBOARD_PRIORITY_LABELS[filters.priority]}`,
+      t(m.filterPrioritySummary, {
+        label: t(priorityMessages[filters.priority]),
+      }),
     );
   }
   if (filters.assignment !== "all") {
-    labels.push(`Assignment ${assignmentLabels[filters.assignment]}`);
+    labels.push(
+      t(m.filterAssignmentSummary, {
+        label: t(assignmentMessages[filters.assignment]),
+      }),
+    );
   }
   if (filters.execution) {
-    labels.push(`Execution ${executionLabels[filters.execution]}`);
+    labels.push(
+      t(m.filterExecutionSummary, {
+        label: t(executionMessages[filters.execution]),
+      }),
+    );
   }
-  if (filters.text.trim()) labels.push(`Title “${filters.text.trim()}”`);
-  if (filters.archived) labels.push("Archived");
+  if (filters.text.trim()) {
+    labels.push(t(m.filterTitleSummary, { text: filters.text.trim() }));
+  }
+  if (filters.archived) labels.push(t(m.archived));
   return labels;
 }
 
@@ -1595,7 +1624,7 @@ function WorkItemColumn({
                   )}
                 >
                   <input
-                    aria-label={`Select ${item.title}`}
+                    aria-label={t(vm.selectItem, { title: item.title })}
                     checked={isSelected(item.id)}
                     className="size-4 cursor-pointer accent-primary"
                     onChange={() => onToggleSelected(item.id)}
@@ -1611,7 +1640,7 @@ function WorkItemColumn({
                 </span>
               </div>
               <Link
-                className="mt-1 block px-3 text-xs text-muted-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="mt-1 block px-3 text-xs text-app-muted underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
                 to={workItemStoryPath(tenantId, item.id)}
               >
                 {t(m.whatHappened)}

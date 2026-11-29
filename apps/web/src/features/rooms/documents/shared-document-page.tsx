@@ -109,7 +109,7 @@ function SharedDocumentSurface({
     retry: false,
   });
   const refreshTitle = dirty
-    ? "Save your changes before refreshing"
+    ? t(sharedDocumentMessages.saveBeforeRefreshing)
     : t(sharedDocumentMessages.refresh);
   const sharedFilename = file.data?.filename;
 

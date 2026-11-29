@@ -15,6 +15,9 @@ import {
   useDocumentCommentsClose,
 } from "./document-comment-draft-guard";
 import { DocumentMentionMessageComposer } from "./room-document-comment-composer";
+import { translate } from "@/i18n/language";
+import { workItemsMessages } from "@/features/work-items/work-items.messages";
+import { documentCommentsMessages as comments } from "./document-comments.messages";
 
 describe("Document comment draft dismissal", () => {
   it("closes a clean composer and treats its initial edit text as unchanged", () => {
@@ -37,10 +40,12 @@ describe("Document comment draft dismissal", () => {
     fireEvent.click(screen.getByRole("button", { name: "Comments" }));
 
     const confirmation = screen.getByRole("dialog", {
-      name: "Discard comment drafts?",
+      name: translate(comments.discardCommentDrafts),
     });
     expect(
-      within(confirmation).getByRole("button", { name: "Continue editing" }),
+      within(confirmation).getByRole("button", {
+        name: translate(workItemsMessages.continueEditing),
+      }),
     ).toHaveFocus();
     fireEvent(
       confirmation,
@@ -73,10 +78,12 @@ describe("Document comment draft dismissal", () => {
 
     await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
     const pending = screen.getByRole("dialog", {
-      name: "Comment is still saving",
+      name: translate(comments.commentStillSaving),
     });
     expect(
-      within(pending).queryByRole("button", { name: "Discard and close" }),
+      within(pending).queryByRole("button", {
+        name: translate(workItemsMessages.discardAndClose),
+      }),
     ).not.toBeInTheDocument();
     expect(screen.getByRole("complementary")).toBeVisible();
     expect(input).toHaveAttribute("readonly");
@@ -84,7 +91,9 @@ describe("Document comment draft dismissal", () => {
     await act(async () => response.reject(new Error("Comment request failed")));
 
     expect(
-      screen.queryByRole("dialog", { name: "Comment is still saving" }),
+      screen.queryByRole("dialog", {
+        name: translate(comments.commentStillSaving),
+      }),
     ).not.toBeInTheDocument();
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Comment request failed",
@@ -92,7 +101,11 @@ describe("Document comment draft dismissal", () => {
     expect(input).not.toHaveAttribute("readonly");
     expect(input).toHaveValue("Retain the reply when the request fails.");
     fireEvent.click(screen.getByRole("button", { name: "Comments" }));
-    fireEvent.click(screen.getByRole("button", { name: "Continue editing" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(workItemsMessages.continueEditing),
+      }),
+    );
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() => expect(input).toHaveValue(""));
     expect(onSubmit).toHaveBeenCalledTimes(2);

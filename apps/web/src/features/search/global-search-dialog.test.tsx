@@ -72,7 +72,7 @@ describe("Global search dialog", () => {
     );
     expect(screen.getByRole("combobox", { name: INPUT_NAME })).toHaveAttribute(
       "placeholder",
-      "Search messages, docs, members, rooms and places",
+      translate(m.placeholderAll),
     );
     expect(
       screen.getByRole("button", { name: translate(m.closeSearch) }),
@@ -123,11 +123,12 @@ describe("Global search dialog", () => {
     );
     expect(harness.searchDocuments).not.toHaveBeenCalled();
 
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: translate(m.removeScope, { scope: translate(m.thisRoom) }),
-      }),
-    );
+    const clearRoomScope = screen.getByRole("button", {
+      name: translate(m.removeScope, { scope: translate(m.thisRoom) }),
+    });
+    expect(clearRoomScope).toHaveClass("size-8");
+    expect(clearRoomScope).toHaveClass("focus-visible:ring-app-focus");
+    fireEvent.click(clearRoomScope);
     expect(screen.queryByText(translate(m.thisRoom))).toBeNull();
     expect(input).toHaveFocus();
     await waitFor(() =>
@@ -169,6 +170,8 @@ describe("Global search dialog", () => {
         true,
       );
       expect(removeScope()).toBeVisible();
+      expect(removeScope()).toHaveClass("size-8");
+      expect(removeScope()).toHaveClass("focus-visible:ring-app-focus");
 
       fireEvent.change(input, { target: { value: "deploy" } });
       expect(fireEvent.keyDown(input, { key: "Backspace" })).toBe(true);
@@ -361,10 +364,7 @@ describe("Global search dialog", () => {
     expect(
       screen.queryByRole("button", { name: "Remove Messages scope" }),
     ).toBeNull();
-    expect(input).toHaveAttribute(
-      "placeholder",
-      "Search messages, docs, members, rooms and places",
-    );
+    expect(input).toHaveAttribute("placeholder", translate(m.placeholderAll));
   });
 
   it("filters loaded results by kind with counted chips and keeps arrow keys", async () => {
@@ -396,6 +396,8 @@ describe("Global search dialog", () => {
     });
     const chip = (name: string) => within(chips).getByRole("button", { name });
     await waitFor(() => expect(chip("Docs 4")).toBeEnabled());
+    expect(chip("Docs 4")).toHaveClass("h-8");
+    expect(chip("Docs 4")).toHaveClass("focus-visible:ring-app-focus");
     expect(chip(`${translate(m.allKinds)} 5`)).toHaveAttribute(
       "aria-pressed",
       "true",

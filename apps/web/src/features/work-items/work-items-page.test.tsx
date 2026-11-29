@@ -33,6 +33,9 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { tenantWorkItemTargetQueryKey } from "./work-item-queries";
 import { WorkItemsPage } from "./work-items-page";
+import { translate } from "@/i18n/language";
+import { workItemsMessages as m } from "./work-items.messages";
+import { workItemsViewMessages as vm } from "./work-items-view.messages";
 
 const download = vi.hoisted(() => ({ triggerArtifactDownload: vi.fn() }));
 
@@ -857,7 +860,19 @@ describe("Dashboard page", () => {
 
     renderPage(runtime);
     await screen.findByText("Plan the release");
-    const input = screen.getByRole("searchbox", { name: "Filter by title" });
+    const boardView = screen.getByRole("button", {
+      name: translate(vm.viewBoard),
+    });
+    const listView = screen.getByRole("button", {
+      name: translate(vm.viewList),
+    });
+    expect(boardView).toHaveClass("h-8");
+    expect(boardView).toHaveClass("focus-visible:ring-app-focus");
+    expect(listView).toHaveClass("h-8");
+    expect(listView).toHaveClass("focus-visible:ring-app-focus");
+    const input = screen.getByRole("searchbox", {
+      name: translate(m.filterByTitle),
+    });
 
     fireEvent.change(input, { target: { value: "release PLAN" } });
 
@@ -871,7 +886,12 @@ describe("Dashboard page", () => {
       "/t/tenant-northstar/dashboard?q=release+PLAN",
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Clear title filter" }));
+    const clearTitle = screen.getByRole("button", {
+      name: translate(m.clearTitleFilter),
+    });
+    expect(clearTitle).toHaveClass("size-8");
+    expect(clearTitle).toHaveClass("focus-visible:ring-app-focus");
+    fireEvent.click(clearTitle);
 
     await waitFor(() =>
       expect(screen.getByText("Review the budget")).toBeVisible(),
@@ -1756,10 +1776,14 @@ describe("Dashboard page", () => {
     expect(lowBadge).toHaveClass("text-app-muted");
 
     fireEvent.click(
-      screen.getByRole("checkbox", { name: "Select Outage fix" }),
+      screen.getByRole("checkbox", {
+        name: translate(vm.selectItem, { title: "Outage fix" }),
+      }),
     );
     fireEvent.click(
-      screen.getByRole("checkbox", { name: "Select Release blocker" }),
+      screen.getByRole("checkbox", {
+        name: translate(vm.selectItem, { title: "Release blocker" }),
+      }),
     );
     const compareLink = screen.getByRole("link", { name: "Read side by side" });
     expect(compareLink).toHaveClass("ui-button-compact");

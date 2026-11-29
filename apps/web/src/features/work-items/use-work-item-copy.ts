@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
+import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 
 import { workItemMarkdown } from "./work-item-markdown";
@@ -8,6 +9,7 @@ import {
   dashboardWorkItemPath,
   dashboardWorkItemUrl,
 } from "./work-item-routes";
+import { workItemsMessages as m } from "./work-items.messages";
 
 export type WorkItemCopyState = "idle" | "copied" | "failed";
 
@@ -78,6 +80,7 @@ export function useWorkItemCopy(
   tenantId: string,
   item: TeamHubWorkItem,
 ): WorkItemCopy {
+  const t = useT();
   const { clear, copy, copiedLabel, state } = useWorkItemClipboardCopy();
 
   return {
@@ -85,14 +88,14 @@ export function useWorkItemCopy(
     copiedLabel,
     copy,
     copyLink: () =>
-      copy(dashboardWorkItemPath(tenantId, item.id), "Link copied"),
+      copy(dashboardWorkItemPath(tenantId, item.id), t(m.linkCopied)),
     copyMarkdown: () =>
       copy(
         workItemMarkdown({
           item,
           link: dashboardWorkItemUrl(tenantId, item.id),
         }),
-        "Markdown copied",
+        t(m.markdownCopied),
       ),
     state,
   };

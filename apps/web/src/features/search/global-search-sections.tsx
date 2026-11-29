@@ -75,7 +75,7 @@ export function GlobalSearchField({
   const t = useT();
   const placeholder = scope
     ? scopeText(scope.placeholder, t)
-    : "Search messages, docs, members, rooms and places";
+    : t(m.placeholderAll);
   return (
     <>
       <div className="flex h-12 shrink-0 items-center gap-2 pl-4 pr-3">
@@ -92,7 +92,7 @@ export function GlobalSearchField({
           <Spinner className="global-search-lead-busy" size={14} />
         </span>
         {roomScope ? (
-          <span className="ml-1 inline-flex h-8 shrink-0 items-center gap-2 rounded-full bg-(--app-field-surface) pl-2.5 pr-1 text-xs font-medium text-foreground shadow-outline">
+          <span className="ml-1 inline-flex min-h-9 shrink-0 items-center gap-2 rounded-full bg-(--app-field-surface) pl-2.5 pr-1 text-xs font-medium text-foreground shadow-outline">
             <Icon className="text-app-subtle" icon={HashtagIcon} size={16} />
             <span className="max-w-40 truncate" title={roomScope.name}>
               {roomScope.label ?? t(m.thisRoom)}
@@ -101,7 +101,7 @@ export function GlobalSearchField({
               aria-label={t(m.removeScope, {
                 scope: roomScope.label ?? t(m.thisRoom),
               })}
-              className="grid size-6 shrink-0 place-items-center rounded-full text-app-subtle transition-colors duration-150 hover:bg-app-hover hover:text-app-ink"
+              className="grid size-8 shrink-0 place-items-center rounded-full text-app-subtle transition-colors duration-150 hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
               data-voice-risk="never"
               onClick={onClearRoomScope}
               type="button"
@@ -110,7 +110,7 @@ export function GlobalSearchField({
             </button>
           </span>
         ) : scope && tab !== "all" ? (
-          <span className="ml-1 inline-flex h-8 shrink-0 items-center gap-2 rounded-full bg-(--app-field-surface) pl-2.5 pr-1 text-xs font-medium text-foreground shadow-outline">
+          <span className="ml-1 inline-flex min-h-9 shrink-0 items-center gap-2 rounded-full bg-(--app-field-surface) pl-2.5 pr-1 text-xs font-medium text-foreground shadow-outline">
             <Icon className="text-app-subtle" icon={scope.icon} size={16} />
             {scopeText(scope.label, t)}
             <button
@@ -118,7 +118,7 @@ export function GlobalSearchField({
               aria-label={t(m.removeScope, {
                 scope: scopeText(scope.label, t),
               })}
-              className="grid size-6 shrink-0 place-items-center rounded-full text-app-subtle transition-colors duration-150 hover:bg-app-hover hover:text-app-ink"
+              className="grid size-8 shrink-0 place-items-center rounded-full text-app-subtle transition-colors duration-150 hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
               onClick={() => enterScope("all")}
               type="button"
             >
@@ -203,7 +203,7 @@ export function GlobalSearchKindFilter({
             aria-label={`${label} ${option.count}`}
             aria-pressed={pressed}
             className={cn(
-              "inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-transparent px-2.5 text-xs font-medium transition-colors duration-150",
+              "inline-flex h-8 shrink-0 items-center gap-1 rounded-full border border-transparent px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus",
               pressed
                 ? "bg-(--app-field-surface) text-foreground shadow-outline"
                 : "text-app-subtle hover:bg-app-hover hover:text-app-ink",
@@ -461,7 +461,7 @@ function StartViewQuickCommands({
             const index = navigation.length + actionIndex;
             return (
               <button
-                className="flex h-10 w-full items-center gap-2.5 rounded-lg px-2 text-left text-sm text-app-ink transition-colors duration-150 hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="flex h-10 w-full items-center gap-2.5 rounded-lg px-2 text-left text-sm text-app-ink transition-colors duration-150 hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
                 key={command.id}
                 onClick={() => onRun(command)}
                 onKeyDown={(event) => onButtonKeyDown(event, index)}
@@ -470,7 +470,7 @@ function StartViewQuickCommands({
                 }}
                 type="button"
               >
-                <span className="grid size-7 shrink-0 place-items-center rounded-md bg-muted text-muted-foreground">
+                <span className="grid size-7 shrink-0 place-items-center rounded-md bg-app-surface text-app-muted">
                   <Icon icon={placeIcon(command.id)} size={14} />
                 </span>
                 <span className="min-w-0 flex-1 truncate font-medium">

@@ -53,4 +53,10 @@ export const documentCommentsMessages = defineMessages("documentComments", {
   addCommentToSelection: "Add comment to selected text",
   saveBeforeCommenting: "Save the Document before creating or editing Comments",
   newSelectionComment: "New selection comment",
+  commentStillSaving: "Comment is still saving",
+  discardCommentDrafts: "Discard comment drafts?",
+  waitForCommentRequest:
+    "Wait for the current comment request to finish before closing comments.",
+  closingCommentsDiscardsDrafts:
+    "Closing comments will discard unsent comments and unsaved edits.",
 });

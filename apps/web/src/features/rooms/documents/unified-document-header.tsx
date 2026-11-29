@@ -363,15 +363,19 @@ function UnifiedDocumentHeader({
           {presence}
           {linkCopyState === "copied" ? (
             <span
-              aria-label="Copy link status"
+              aria-label={t(m.copyLinkStatus)}
               className="text-xs leading-4 text-app-muted"
               role="status"
             >
               {t(commonMessages.copied)}
             </span>
           ) : linkCopyState === "failed" ? (
-            <span className="text-xs leading-4 text-app-danger" role="alert">
-              Copy failed
+            <span
+              aria-label={t(m.copyLinkStatus)}
+              className="text-xs leading-4 text-app-danger"
+              role="alert"
+            >
+              {t(m.copyFailed)}
             </span>
           ) : null}
         </>

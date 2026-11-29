@@ -24,7 +24,9 @@ import {
 import { defineGlobalProperty } from "@/test/global-properties";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import { translate } from "@/i18n/language";
 import { SharedDocumentPage } from "./shared-document-page";
+import { sharedDocumentMessages } from "./shared-document.messages";
 
 vi.mock("@/components/read-only-blocknote-document-loader", () => ({
   ReadOnlyBlockNoteDocumentLoader: ({
@@ -159,7 +161,7 @@ it("saves with the exact downloaded base and capability, preserving edits on rev
   expect(refresh).toBeDisabled();
   expect(refresh).toHaveAttribute(
     "title",
-    "Save your changes before refreshing",
+    translate(sharedDocumentMessages.saveBeforeRefreshing),
   );
   expect(screen.getByRole("status")).toHaveTextContent(
     "Unsaved changes — save before refreshing",

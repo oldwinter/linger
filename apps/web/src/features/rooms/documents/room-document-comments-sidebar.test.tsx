@@ -15,6 +15,7 @@ import type { TeamHubDocumentThreadStore } from "./room-document-comments";
 import { RoomDocumentCommentComposer } from "./room-document-comment-composer";
 import { DocumentCommentDraftGuard } from "./document-comment-draft-guard";
 import { translate } from "@/i18n/language";
+import { workItemsMessages } from "@/features/work-items/work-items.messages";
 import { documentCommentsMessages } from "./document-comments.messages";
 import {
   RoomDocumentCommentsController,
@@ -133,10 +134,12 @@ describe("Room Document Comments popover", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close comments" }));
 
     const confirmation = screen.getByRole("dialog", {
-      name: "Discard comment drafts?",
+      name: translate(documentCommentsMessages.discardCommentDrafts),
     });
     expect(
-      within(confirmation).getByRole("button", { name: "Continue editing" }),
+      within(confirmation).getByRole("button", {
+        name: translate(workItemsMessages.continueEditing),
+      }),
     ).toHaveFocus();
     expect(blockNote.stopPendingComment).not.toHaveBeenCalled();
     fireEvent(
@@ -151,7 +154,11 @@ describe("Room Document Comments popover", () => {
     ).toBeVisible();
 
     fireEvent.click(screen.getByRole("button", { name: "Close comments" }));
-    fireEvent.click(screen.getByRole("button", { name: "Discard and close" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(workItemsMessages.discardAndClose),
+      }),
+    );
     expect(
       screen.queryByRole("textbox", { name: "New Document comment" }),
     ).not.toBeInTheDocument();
