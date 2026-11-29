@@ -193,6 +193,16 @@ export const chatMessages = defineMessages("chat", {
   noAgentsAvailable: "No agents available.",
   roomsCouldNotBeLoaded: "Rooms could not be loaded.",
   agentsCouldNotBeLoaded: "Agents could not be loaded.",
+  loadingRooms: "Loading rooms...",
+  loadingAgents: "Loading agents...",
+  forwarded: "Forwarded",
+  forwardedPartial: {
+    one: "Forwarded to {confirmed} of {selected} targets. Retry the {count} remaining target.",
+    other:
+      "Forwarded to {confirmed} of {selected} targets. Retry the {count} remaining targets.",
+  },
+  forwardConfirmFailed:
+    "Could not confirm forwarding. Retry the selected targets.",
   targetSelected: "Selected",
   selectTarget: "Select",
   // An email drafted on a canvas.

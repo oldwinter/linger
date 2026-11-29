@@ -156,10 +156,14 @@ export function MessageForwardDialog({
       );
       setError(
         confirmed.length
-          ? `Forwarded to ${confirmed.length} of ${selected.length} targets. Retry the ${remaining.length} remaining ${remaining.length === 1 ? "target" : "targets"}.`
+          ? translate(chatMessages.forwardedPartial, {
+              confirmed: confirmed.length,
+              selected: selected.length,
+              count: remaining.length,
+            })
           : targetChanged
             ? translate(chatMessages.forwardTargetChanged)
-            : "Could not confirm forwarding. Retry the selected targets.",
+            : translate(chatMessages.forwardConfirmFailed),
       );
     } finally {
       sendingRef.current = false;
@@ -277,7 +281,9 @@ export function MessageForwardDialog({
               role="status"
             >
               <Spinner size={16} />
-              Loading {kind === "room" ? "rooms" : "agents"}...
+              {kind === "room"
+                ? t(chatMessages.loadingRooms)
+                : t(chatMessages.loadingAgents)}
             </div>
           ) : activeQuery.isError ? (
             <div
@@ -326,7 +332,7 @@ export function MessageForwardDialog({
                   <span className="text-sm text-app-ink">{target.label}</span>
                   <span className="text-xs text-app-muted">
                     {confirmed
-                      ? "Forwarded"
+                      ? t(chatMessages.forwarded)
                       : checked
                         ? t(chatMessages.targetSelected)
                         : t(chatMessages.selectTarget)}

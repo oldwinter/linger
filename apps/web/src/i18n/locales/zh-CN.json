@@ -831,11 +831,16 @@
     "formerMember": "已离开的成员",
     "forward": "转发",
     "forwardAgents": "Agent",
+    "forwardConfirmFailed": "无法确认转发。请重试所选目标。",
     "forwardFailed": "消息转发失败。你可能没有权限分享其中的某个文档。",
     "forwardMessage": "转发消息",
     "forwardRooms": "Room",
     "forwardTargetChanged": "转发过程中目标发生了变化，请刷新后重试。",
     "forwardTo": "转发给",
+    "forwarded": "已转发",
+    "forwardedPartial": {
+      "other": "已转发至 {selected} 个目标中的 {confirmed} 个。请重试剩余的 {count} 个目标。"
+    },
     "fullNotesReady": "完整会议纪要已生成",
     "fullNotesSoon": "完整会议纪要将在几分钟后生成，可在<link>资料库 › 会议</link>中查看",
     "handOff": "交接",
@@ -856,6 +861,7 @@
     "linkCopied": "已复制链接",
     "listSeparator": "、",
     "loadEarlierReplies": "加载更早的回复",
+    "loadingAgents": "正在加载 Agent…",
     "loadingConversation": "正在加载对话",
     "loadingConversationStatus": "正在加载对话…",
     "loadingDocumentBody": "正在加载文档正文",
@@ -865,6 +871,7 @@
     "loadingImage": "正在加载图片…",
     "loadingPanelSidebar": "正在加载侧边栏",
     "loadingPinnedMessages": "正在加载置顶消息",
+    "loadingRooms": "正在加载 Room…",
     "loadingRoute": "正在加载 {name}",
     "loadingRouteStatus": "正在加载 {name}…",
     "loadingSidebar": "正在加载侧边栏…",
@@ -3817,6 +3824,7 @@
     "loadingMembers": "正在加载成员…",
     "loadingSnapshots": "正在加载已分享的快照…",
     "members": "成员",
+    "membersFilteredCount": "{count} / {n}",
     "membersLoadFailed": "部分成员无法加载。",
     "messageCount": {
       "other": "{count} 条消息"
