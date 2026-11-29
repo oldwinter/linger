@@ -423,7 +423,7 @@ export function MessageTimeline({
               }
               return (
                 <div
-                  aria-label="Said at the same moment"
+                  aria-label={t(chatMessages.saidAtTheSameMoment)}
                   className="grid items-start gap-x-4 md:grid-cols-2"
                   key={message.id}
                   role="group"

@@ -33,6 +33,7 @@ import { useT } from "@/i18n/use-translation";
 import { canDeleteTenantAgent } from "./members/agent-permissions";
 import { RoomCopyStatus, useRoomClipboardCopy } from "./room-copy-feedback";
 import { roomListMessages } from "./room-list.messages";
+import { roomSurfaceMessages } from "./room-surface.messages";
 import {
   clearRoomMentionSnooze,
   muteRoomMention,
@@ -305,6 +306,7 @@ export function RoomMentionMenu({
   tenantId: string;
 }) {
   const markRead = useRoomMarkRead(tenantId);
+  const t = useT();
   function snooze(choice: "hour" | "morning") {
     const now = new Date();
     setRoomMentionSnooze(
@@ -322,7 +324,7 @@ export function RoomMentionMenu({
     ? [
         {
           icon: <Icon icon={BellIcon} size={14} />,
-          label: "Unmute mentions",
+          label: t(roomListMessages.unmuteMentions),
           onSelect: () => unmuteRoomMention(accountId, roomId),
           separatorBefore: true,
         },
@@ -330,19 +332,19 @@ export function RoomMentionMenu({
     : [
         {
           icon: <Icon icon={Clock01Icon} size={14} />,
-          label: "Snooze mentions for 1 hour",
+          label: t(roomListMessages.snoozeMentionsFor1Hour),
           onSelect: () => snooze("hour"),
         },
         {
           icon: <Icon icon={AlarmClockIcon} size={14} />,
-          label: "Snooze mentions until tomorrow morning",
+          label: t(roomListMessages.snoozeMentionsUntilTomorrowMorning),
           onSelect: () => snooze("morning"),
         },
         ...(snoozed
           ? [
               {
                 icon: <Icon icon={BellOffIcon} size={14} />,
-                label: "Turn off snoozing",
+                label: t(roomListMessages.turnOffSnoozing),
                 onSelect: () =>
                   clearRoomMentionSnooze(accountId, roomId, new Date()),
                 separatorBefore: true,
@@ -354,7 +356,7 @@ export function RoomMentionMenu({
     ? [
         {
           icon: <Icon icon={BellIcon} size={14} />,
-          label: "Bring Room back",
+          label: t(roomListMessages.bringRoomBack),
           onSelect: () => clearRoomSnooze(accountId, roomId, new Date()),
           separatorBefore: true,
         },
@@ -362,13 +364,13 @@ export function RoomMentionMenu({
     : [
         {
           icon: <Icon icon={Clock01Icon} size={14} />,
-          label: "Snooze Room for 1 hour",
+          label: t(roomListMessages.snoozeRoomFor1Hour),
           onSelect: () => snoozeRoom("hour"),
           separatorBefore: true,
         },
         {
           icon: <Icon icon={Moon02Icon} size={14} />,
-          label: "Snooze Room until tomorrow morning",
+          label: t(roomListMessages.snoozeRoomUntilTomorrowMorning),
           onSelect: () => snoozeRoom("morning"),
         },
       ];
@@ -381,7 +383,7 @@ export function RoomMentionMenu({
       : [
           {
             icon: <Icon icon={BellOffIcon} size={14} />,
-            label: "Mute mentions",
+            label: t(roomListMessages.muteMentions),
             onSelect: () => muteRoomMention(accountId, roomId, new Date()),
             separatorBefore: true,
           },
@@ -393,7 +395,7 @@ export function RoomMentionMenu({
       <ActionMenu
         buttonClassName={roomNavActionClass}
         items={items}
-        label={`More actions for ${name}`}
+        label={t(roomListMessages.moreActions, { name })}
         placement="right-start"
       />
     </>
@@ -453,7 +455,7 @@ export function AgentRowMenu({
           },
           {
             icon: <Icon icon={Link01Icon} size={14} />,
-            label: "Copy Room link",
+            label: t(roomSurfaceMessages.copyRoomLink),
             onSelect: link.copy,
           },
           ...roomMarkReadItems(markRead, roomId, markReadThrough),

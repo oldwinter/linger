@@ -71,4 +71,6 @@ export const roomSurfaceMessages = defineMessages("chat", {
   pinnedCountOf: "{shown} of {total}",
   watchWork: "Watch the work",
   copyRoomLink: "Copy Room link",
+  openDetails: "Open {name} details",
+  closeDetails: "Close {name} details",
 });

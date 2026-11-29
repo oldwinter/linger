@@ -112,7 +112,9 @@ function SharedHistory({ token }: { token: string }) {
                 }}
                 tone="secondary"
               >
-                {watching ? "Stop watching" : "Watch it happen"}
+                {watching
+                  ? t(sharedConversationMessages.stopWatching)
+                  : t(sharedConversationMessages.watchItHappen)}
               </Button>
               {speaker ? (
                 <p className="text-sm text-foreground" role="status">

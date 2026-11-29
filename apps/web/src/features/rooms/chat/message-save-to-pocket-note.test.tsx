@@ -6,6 +6,8 @@ import {
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { describe, expect, it } from "vitest";
+import { translate } from "@/i18n/language";
+import { chatMessages } from "./chat.messages";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -117,7 +119,9 @@ function message(): TeamHubMessage {
 function chooseSave() {
   fireEvent.click(screen.getByRole("button", { name: "More message actions" }));
   fireEvent.click(
-    screen.getByRole("menuitem", { name: "Save to Pocket Note" }),
+    screen.getByRole("menuitem", {
+      name: translate(chatMessages.saveToPocketNote),
+    }),
   );
 }
 
@@ -191,7 +195,7 @@ describe("Save to Pocket Note", () => {
       screen.getByRole("button", { name: "More message actions" }),
     );
     const item = screen.getByRole("menuitem", {
-      name: "Save to Pocket Note",
+      name: translate(chatMessages.saveToPocketNote),
     });
     expect(item).toBeDisabled();
     fireEvent.click(item);

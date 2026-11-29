@@ -13,4 +13,6 @@ export const sharedConversationMessages = defineMessages("sharedConversation", {
   messageFrom: "Message from {name}",
   imageUnavailable: "Image unavailable: {filename}",
   loadingImage: "Loading image...",
+  watchItHappen: "Watch it happen",
+  stopWatching: "Stop watching",
 });

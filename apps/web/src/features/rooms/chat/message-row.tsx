@@ -369,8 +369,8 @@ function ConversationMessageRow({
         void onTogglePin(message, isPinned).catch(() =>
           setPinError(
             isPinned
-              ? "Could not unpin the message."
-              : "Could not pin the message.",
+              ? translate(chatMessages.couldNotUnpinMessage)
+              : translate(chatMessages.couldNotPinMessage),
           ),
         );
       }
@@ -965,7 +965,7 @@ function ConversationMessageActions({
 
   overflowItems.push({
     icon: <Icon icon={Link01Icon} size={14} />,
-    label: "Copy link",
+    label: t(chatMessages.copyLink),
     // Absolute, so the link opens from a document or another app.
     onSelect: () =>
       copyToClipboard(
@@ -975,13 +975,13 @@ function ConversationMessageActions({
   });
   overflowItems.push({
     icon: <Icon icon={Copy01Icon} size={14} />,
-    label: "Copy text",
+    label: t(chatMessages.copyText),
     onSelect: () =>
       copyToClipboard("text", messagePlainText(message.raw_message)),
   });
   overflowItems.push({
     icon: <Icon icon={TextQuoteIcon} size={14} />,
-    label: "Copy as quote",
+    label: t(chatMessages.copyAsQuote),
     onSelect: () =>
       copyToClipboard(
         "quote",
@@ -996,7 +996,7 @@ function ConversationMessageActions({
     overflowItems.push({
       disabled: pocketSave === "saving",
       icon: <Icon icon={NoteEditIcon} size={14} />,
-      label: "Save to Pocket Note",
+      label: t(chatMessages.saveToPocketNote),
       onSelect: saveToPocketNote,
     });
   }
@@ -1011,14 +1011,14 @@ function ConversationMessageActions({
   if (onCreateIssueMessage) {
     overflowItems.push({
       icon: <Icon icon={CheckListIcon} size={14} />,
-      label: "Create issue",
+      label: t(chatMessages.createIssue),
       onSelect: () => onCreateIssueMessage(message),
     });
   }
   if (onReplyWithQuote) {
     overflowItems.push({
       icon: <Icon icon={TextQuoteIcon} size={14} />,
-      label: "Reply with quote",
+      label: t(chatMessages.replyWithQuote),
       onSelect: () =>
         onReplyWithQuote(
           quoteReplyFromMessage({
@@ -1045,7 +1045,7 @@ function ConversationMessageActions({
   if (onTogglePin) {
     overflowItems.push({
       icon: <Icon icon={isPinned ? PinOffIcon : PinIcon} size={14} />,
-      label: isPinned ? "Unpin message" : "Pin message",
+      label: t(isPinned ? chatMessages.unpinMessage : chatMessages.pinMessage),
       onSelect: onTogglePin,
     });
   }
@@ -1106,7 +1106,7 @@ function ConversationMessageActions({
           messageCopyStatus === "copied"
             ? t(commonMessages.copied)
             : messageCopyStatus === "failed"
-              ? "Copy failed"
+              ? t(chatMessages.copyFailed)
               : t(chatMessages.copyMessage)
         }
       >
@@ -1141,7 +1141,7 @@ function ConversationMessageActions({
         >
           {copyFeedback.status === "copied"
             ? t(commonMessages.copied)
-            : "Copy failed"}
+            : t(chatMessages.copyFailed)}
         </span>
       ) : null}
       {pocketSave === "saved" || pocketSave === "failed" ? (

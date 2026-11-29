@@ -238,7 +238,7 @@ describe("ThreadPanel", () => {
 
     expect(openRoomSearch).toHaveBeenCalledWith({
       id: "room-thread-1",
-      label: "Thread · Thread root",
+      label: `${translate(chatMessages.thread)} · Thread root`,
       name: "Thread root",
     });
     // Opening search leaves the Thread itself alone.
