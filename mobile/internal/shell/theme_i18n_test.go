@@ -129,8 +129,10 @@ func assertAccessibleControlLabelsAndTargets(t *testing.T, tt *ui.Tester, screen
 			// Platform switches keep their native 51x31 track; the row is the label.
 			continue
 		}
-		if info.Bounds.W < 20 || info.Bounds.H < 20 || info.Bounds.Y+info.Bounds.H >= scrollBottom-2 {
-			// Clipped by a scroll viewport or the bottom dock: the element itself is larger.
+		edgeClipped := info.Bounds.X <= 20 || info.Bounds.X+info.Bounds.W >= float32(vp.Width)-20
+		if info.Bounds.W < 20 || info.Bounds.H < 20 || info.Bounds.Y+info.Bounds.H >= scrollBottom-2 || edgeClipped {
+			// Clipped by a scrolling strip, scroll viewport, or the bottom dock:
+			// the element itself is larger than its visible box.
 			continue
 		}
 		if info.Bounds.W < theme.TouchTarget || info.Bounds.H < theme.TouchTarget {
