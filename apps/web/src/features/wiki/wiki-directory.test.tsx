@@ -639,18 +639,28 @@ describe("Wiki directory", () => {
     const { runtime, unmount, pages } = await setup(
       "/t/tenant-northstar/documents/alpha",
     );
-    const keep = await screen.findByRole("button", { name: "Keep alpha" });
+    const keep = await screen.findByRole("button", {
+      name: translate(m.keepPage, { title: "alpha" }),
+    });
     await waitFor(() => expect(keep).toBeEnabled());
     fireEvent.click(keep);
-    fireEvent.click(screen.getByRole("button", { name: "Hide beta" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(m.hidePage, { title: "beta" }),
+      }),
+    );
     const files = screen.getByRole("navigation", { name: "Projects files" });
     expect(within(files).getByRole("link", { name: "alpha" })).toBeVisible();
     expect(within(files).queryByText("Kept")).toBeNull();
     expect(
-      within(files).queryByRole("button", { name: "Keep alpha" }),
+      within(files).queryByRole("button", {
+        name: translate(m.keepPage, { title: "alpha" }),
+      }),
     ).toBeNull();
     expect(
-      within(files).queryByRole("button", { name: "Hide alpha" }),
+      within(files).queryByRole("button", {
+        name: translate(m.hidePage, { title: "alpha" }),
+      }),
     ).toBeNull();
     expect(within(files).queryByRole("link", { name: "beta" })).toBeNull();
     const status = within(files).getByRole("status");
@@ -674,10 +684,14 @@ describe("Wiki directory", () => {
     ).toBeVisible();
     expect(within(restored).queryByText("Kept")).toBeNull();
     expect(
-      within(restored).queryByRole("button", { name: "Keep alpha" }),
+      within(restored).queryByRole("button", {
+        name: translate(m.keepPage, { title: "alpha" }),
+      }),
     ).toBeNull();
     expect(
-      within(restored).queryByRole("button", { name: "Hide alpha" }),
+      within(restored).queryByRole("button", {
+        name: translate(m.hidePage, { title: "alpha" }),
+      }),
     ).toBeNull();
     expect(
       within(
@@ -687,7 +701,9 @@ describe("Wiki directory", () => {
   });
   it("restores a hidden Wiki page immediately when clicking Undo", async () => {
     await setup("/t/tenant-northstar/documents/alpha");
-    const hideBeta = await screen.findByRole("button", { name: "Hide beta" });
+    const hideBeta = await screen.findByRole("button", {
+      name: translate(m.hidePage, { title: "beta" }),
+    });
     await waitFor(() => expect(hideBeta).toBeEnabled());
     fireEvent.click(hideBeta);
 
