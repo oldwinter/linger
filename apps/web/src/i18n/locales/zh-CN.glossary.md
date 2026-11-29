@@ -176,7 +176,8 @@ elsewhere.
 | Session (a Wiki page)         | 会话记录                   | Not `会话`, which is the browser session.         |
 | Playhead (of the Timeline)    | 游标                       | The marker a day or week rests under.             |
 | Email (an address)            | 邮箱                       | `邮件` is a message that is sent.                 |
-| Keep (a Wiki page)            | 保留                       | The opposite of Delete in the Wiki directory.     |
+| Keep (a Wiki page)            | 保留                       | The opposite of Hide in the Wiki directory.       |
+| Hide (a Wiki page)            | 隐藏                       | The Wiki directory action; not Delete.            |
 | Session (a sign-in)           | 登录 / 浏览器会话          | `会话` only for the browser session.              |
 | Panel, Panel view             | 面板、面板视图             | A view in the Room's side panel.                  |
 | Collaboration                 | 协作                       | The panel on how a Room's Agents work together.   |

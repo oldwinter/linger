@@ -54,6 +54,8 @@ export const wikiMessages = defineMessages("wiki", {
   retryWiki: "Retry Wiki",
   keep: "Keep",
   keepPage: "Keep {title}",
+  hide: "Hide",
+  hidePage: "Hide {title}",
   deletePage: "Delete {title}",
 
   // The sidebar trees: generated pages and Meetings.
