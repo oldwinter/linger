@@ -219,16 +219,16 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div
           aria-label={t(m.range)}
-          className="inline-flex w-fit gap-0.5 rounded-lg bg-muted p-0.5"
+          className="inline-flex w-fit gap-0.5 rounded-lg bg-app-hover p-0.5"
           role="radiogroup"
         >
           {meetingRanges.map((candidate) => (
             <button
               aria-checked={candidate.id === range}
-              className={`h-7 rounded-md px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none ${
+              className={`min-h-8 rounded-md px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none ${
                 candidate.id === range
-                  ? "bg-card text-foreground shadow-sm"
-                  : "text-muted-foreground hover:text-foreground"
+                  ? "bg-app-surface text-app-ink shadow-sm"
+                  : "text-app-muted hover:text-app-ink"
               }`}
               key={candidate.id}
               onClick={() => chooseRange(candidate.id)}
@@ -529,7 +529,7 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
                                 <button
                                   data-voice-risk="never"
                                   aria-label={t(m.deleteNamed, { name })}
-                                  className="flex size-6 shrink-0 items-center justify-center rounded text-app-muted opacity-0 transition-opacity hover:text-app-danger focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover:opacity-100 [@media(hover:none)]:opacity-100"
+                                  className="flex size-8 shrink-0 items-center justify-center rounded text-app-muted opacity-0 transition-opacity hover:text-app-danger focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus group-hover:opacity-100 [@media(hover:none)]:opacity-100"
                                   onClick={() =>
                                     setDeleting({
                                       captureId: meeting.captureId,

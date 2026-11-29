@@ -50,7 +50,7 @@ export function MeetingCarryBar() {
 
   return (
     <section
-      aria-label="Meeting still playing"
+      aria-label={t(m.meetingStillPlaying)}
       className="flex shrink-0 items-center gap-3 border-t border-app-border bg-app-surface px-3 py-2"
       key={meeting.meetingId}
     >
@@ -72,7 +72,7 @@ export function MeetingCarryBar() {
         title={meeting.filename}
       />
       <button
-        aria-label={playing ? "Pause recording" : "Play recording"}
+        aria-label={playing ? t(m.pauseRecording) : t(m.playRecording)}
         className="flex size-8 shrink-0 items-center justify-center rounded-full bg-app-ink text-app-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
         onClick={() => {
           const audio = audioRef.current;

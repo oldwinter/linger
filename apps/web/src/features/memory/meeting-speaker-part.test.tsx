@@ -1,5 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { translate } from "@/i18n/language";
+import { meetingsMessages as m } from "./meetings.messages";
 
 import { MeetingSpeakerPart } from "./meeting-speaker-part";
 
@@ -16,10 +18,9 @@ describe("MeetingSpeakerPart", () => {
     const view = render(
       <MeetingSpeakerPart lines={[]} onSelect={onSelect} speakers={speakers} />,
     );
-    expect(screen.getByRole("button", { name: "Everyone" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
+    expect(
+      screen.getByRole("button", { name: translate(m.everyone) }),
+    ).toHaveAttribute("aria-pressed", "true");
     fireEvent.click(screen.getByRole("button", { name: "Speaker 1" }));
     expect(onSelect).toHaveBeenCalledWith("Speaker 1");
 
@@ -31,7 +32,9 @@ describe("MeetingSpeakerPart", () => {
         speakers={speakers}
       />,
     );
-    const part = screen.getByRole("article", { name: "Speaker 1's part" });
+    const part = screen.getByRole("article", {
+      name: translate(m.speakersPart, { speaker: "Speaker 1" }),
+    });
     expect(part).toHaveTextContent("First.");
     expect(part).toHaveTextContent("4 minutes passed");
     expect(part).toHaveTextContent("Again.");
@@ -49,6 +52,8 @@ describe("MeetingSpeakerPart", () => {
         speakers={["Speaker 1"]}
       />,
     );
-    expect(screen.queryByRole("group", { name: "Whose part" })).toBeNull();
+    expect(
+      screen.queryByRole("group", { name: translate(m.whosePart) }),
+    ).toBeNull();
   });
 });
