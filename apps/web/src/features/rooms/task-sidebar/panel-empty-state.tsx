@@ -126,7 +126,7 @@ export function PanelEmptyState({
                 {t(routinesMessages.routines)}
               </span>
               <span className="mt-0.5 block text-xs text-app-muted">
-                Scheduled reminders and recurring tasks in this room
+                {t(m.routinesHint)}
               </span>
             </span>
             <Icon

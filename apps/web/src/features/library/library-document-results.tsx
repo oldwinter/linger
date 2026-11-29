@@ -216,10 +216,10 @@ export function LibraryDocumentResults({
     if (isFiltered) {
       return (
         <div className="flex flex-col items-center justify-center gap-3 border-y border-app-border py-16 text-center">
-          <p className="text-sm text-app-muted">No matching documents</p>
+          <p className="text-sm text-app-muted">{t(m.noMatchingDocuments)}</p>
           {onClearFilters ? (
             <Button onClick={onClearFilters} size="default" tone="secondary">
-              Clear filters
+              {t(m.clearFilters)}
             </Button>
           ) : null}
         </div>
@@ -237,7 +237,7 @@ export function LibraryDocumentResults({
               tone="primary"
             >
               <Icon icon={FileAddIcon} size={14} />
-              New file
+              {t(m.newFile)}
             </Button>
             <Button
               disabled={emptyActions.busy}
@@ -246,7 +246,7 @@ export function LibraryDocumentResults({
               tone="secondary"
             >
               <Icon icon={FileImportIcon} size={14} />
-              Import
+              {t(m.importFile)}
             </Button>
           </div>
         ) : null}

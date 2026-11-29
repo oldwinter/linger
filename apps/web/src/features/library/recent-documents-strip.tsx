@@ -93,7 +93,7 @@ export function RecentDocumentsStrip({ tenantId }: { tenantId: string }) {
           role="status"
           tabIndex={-1}
         >
-          No recently opened documents
+          {t(m.noRecentlyOpenedDocuments)}
         </p>
       ) : (
         <>
@@ -115,7 +115,7 @@ export function RecentDocumentsStrip({ tenantId }: { tenantId: string }) {
                     </span>
                   </Link>
                   <button
-                    aria-label={`Forget ${entry.name}`}
+                    aria-label={t(m.forgetNamed, { name: entry.name })}
                     className="flex size-6 shrink-0 items-center justify-center rounded-full text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     onClick={() => forget(entry.id)}
                     ref={(node) => {

@@ -27,8 +27,10 @@ import {
   useTeamHubRuntime,
   TeamHubRuntimeProvider,
 } from "@/features/teamhub/teamhub-runtime";
+import { translate } from "@/i18n/language";
 
 import { LibraryLayout } from "./library-layout";
+import { libraryMessages as m } from "./library.messages";
 import { LibrarySidebar } from "./library-sidebar";
 import {
   LibraryDocumentsPage,
@@ -226,7 +228,9 @@ describe("Library Home", () => {
     fireEvent.click(
       await screen.findByRole("button", { name: "Create in My pages" }),
     );
-    const newFile = await screen.findByRole("menuitem", { name: "New file" });
+    const newFile = await screen.findByRole("menuitem", {
+      name: translate(m.newFile),
+    });
     await waitFor(() => expect(newFile).toBeEnabled());
     fireEvent.click(newFile);
 
@@ -293,8 +297,10 @@ describe("Library Home", () => {
 
     // Filtered empty state offers Clear filters.
     fireEvent.change(search, { target: { value: "no-such-file" } });
-    expect(screen.getByText("No matching documents")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(screen.getByText(translate(m.noMatchingDocuments))).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.clearFilters) }),
+    );
     expect(search).toHaveValue("");
     expect(
       screen.getByRole("button", { name: "Open folder Design" }),
@@ -329,11 +335,13 @@ describe("Library Home", () => {
 
     renderHome(runtime);
 
+    expect(await screen.findByText(translate(m.ownedEmpty))).toBeVisible();
     expect(
-      await screen.findByText("No documents created by you"),
+      screen.getByRole("button", { name: translate(m.newFile) }),
     ).toBeVisible();
-    expect(screen.getByRole("button", { name: "New file" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "Import" })).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: translate(m.importFile) }),
+    ).toBeVisible();
   });
 
   it("renames, moves, and deletes folders directly from Library home via folder ActionMenu", async () => {

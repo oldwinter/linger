@@ -213,7 +213,7 @@ function PasswordField({
       suffix={
         <button
           aria-label={t(visible ? m.hidePassword : m.showPassword)}
-          className="grid size-7 place-items-center rounded-md text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          className="grid size-8 place-items-center rounded-md text-app-muted outline-none hover:bg-app-hover hover:text-app-ink focus-visible:ring-2 focus-visible:ring-ring"
           onClick={() => setVisible((current) => !current)}
           type="button"
         >
