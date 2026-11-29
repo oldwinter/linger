@@ -74,7 +74,7 @@ export function DesktopNotificationsSettings({
   return (
     <section className="rounded-2xl border border-border bg-background p-6">
       <div className="flex min-h-7 items-center justify-between gap-3">
-        <h2 className="text-sm font-medium text-foreground">
+        <h2 className="text-sm font-medium text-app-ink">
           {t(m.desktopNotifications)}
         </h2>
         {permission === "default" ? (

@@ -37,6 +37,7 @@ export const sidePanelMessages = defineMessages("sidePanel", {
   },
   browseSharedFiles: "Browse files shared in this conversation",
   collaborationHint: "Agent responsibilities and relationships",
+  routinesHint: "Scheduled reminders and recurring tasks in this room",
   terminalsHint: "Live herdr-core terminals and coding agents",
   launcherFooter:
     "Open a message thread, document, or routine to view it here. Your chat stays in place.",
