@@ -417,7 +417,7 @@ export function WikiDirectory({
                 "keep" ? (
                   <div className="row-reveal-action wiki-display-actions flex shrink-0 gap-1">
                     <button
-                      className="min-h-7 max-sm:min-h-11 max-sm:min-w-11 rounded-full bg-secondary px-2.5 text-xs font-medium text-secondary-foreground transition-colors hover:bg-primary/9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                      className="min-h-8 max-sm:min-h-11 max-sm:min-w-11 rounded-full bg-secondary px-2.5 text-xs font-medium text-secondary-foreground transition-colors hover:bg-primary/9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                       disabled={!display.ready}
                       aria-label={t(m.keepPage, { title: page.title })}
                       type="button"
@@ -427,7 +427,7 @@ export function WikiDirectory({
                     </button>
                     <button
                       data-voice-close
-                      className="min-h-7 max-sm:min-h-11 max-sm:min-w-11 rounded-full border border-border bg-card px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:border-foreground/15 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                      className="min-h-8 max-sm:min-h-11 max-sm:min-w-11 rounded-full border border-app-border bg-app-surface px-2.5 text-xs font-medium text-app-muted transition-colors hover:border-app-border-strong hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
                       disabled={!display.ready}
                       aria-label={t(m.hidePage, { title: page.title })}
                       type="button"
