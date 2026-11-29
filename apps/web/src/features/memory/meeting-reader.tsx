@@ -584,10 +584,10 @@ export function MeetingReader({
           ) : null}
           {onAskAnotherMe ? (
             <Button onClick={onAskAnotherMe} size="compact" tone="secondary">
-              Ask Another Me
+              {t(m.askAnotherMe)}
             </Button>
           ) : null}
-          <ActionMenu items={actionMenuItems} label="Meeting actions" />
+          <ActionMenu items={actionMenuItems} label={t(m.meetingActions)} />
         </div>
       </header>
       {deleting ? (
