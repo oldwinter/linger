@@ -189,6 +189,10 @@ export const chatMessages = defineMessages("chat", {
   removeSelectedTarget: "Remove selected target",
   noMatchingRooms: "No matching rooms.",
   noMatchingAgents: "No matching agents.",
+  noOtherRoomsAvailable: "No other rooms available.",
+  noAgentsAvailable: "No agents available.",
+  roomsCouldNotBeLoaded: "Rooms could not be loaded.",
+  agentsCouldNotBeLoaded: "Agents could not be loaded.",
   targetSelected: "Selected",
   selectTarget: "Select",
   // An email drafted on a canvas.

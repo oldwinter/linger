@@ -58,6 +58,7 @@ export const roomSettingsMessages = defineMessages("roomSettings", {
   searchMembersPlaceholder: "Search members...",
   membersLoadFailed: "Some members could not be loaded.",
   noMatchingMembers: "No matching members.",
+  noMembersMatch: "No members match “{query}”.",
 
   shareNotice:
     "Anyone with the link can read messages sent up to now, without signing in. New messages and later changes are not included. Files appear as cards; source documents stay private.",

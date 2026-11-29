@@ -343,7 +343,7 @@ describe("MessageForwardDialog", () => {
     });
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Agents could not be loaded.",
+      translate(chatMessages.agentsCouldNotBeLoaded),
     );
     failActors = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
