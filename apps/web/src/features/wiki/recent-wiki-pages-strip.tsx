@@ -82,7 +82,9 @@ export function RecentWikiPagesStrip({ tenantId }: { tenantId: string }) {
       aria-label={t(m.recentlyOpenedPages)}
       className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-2"
     >
-      <h3 className="text-xs font-medium text-app-muted">{t(m.recentlyOpened)}</h3>
+      <h3 className="text-xs font-medium text-app-muted">
+        {t(m.recentlyOpened)}
+      </h3>
       {entries.length === 0 ? (
         <p
           className="text-xs text-app-muted"
