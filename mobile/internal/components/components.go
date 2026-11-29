@@ -335,7 +335,7 @@ func AvatarBadge(c *ui.Context, name string, size float32) ui.Element {
 		rad = 6
 	}
 	return ui.Row(c).Size(size, size).Radius(rad).Background(bg).Shrink(0).
-		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.22)).
+		InsetShadow(0, 1, 0, 0, theme.Elevation.Inset).
 		AlignItems(ui.Center).Justify(ui.Center).Label(name).Children(func() {
 		ui.Text(c, initials).FontSize(size * 0.38).FontWeight(700).LetterSpacing(-0.2).
 			TextColor(theme.Extra(c.Theme()).OnAvatar).NoWrap()
@@ -462,7 +462,7 @@ func PrimaryTouchButton(c *ui.Context, label string, disabled bool) ui.Element {
 		Role(ui.RoleButton).Label(label).Disabled(disabled)
 	if !disabled {
 		if !t.Dark {
-			btn.Shadow(0, 2, 6, 0, ui.RGBA(20, 20, 16, 0.14))
+			btn.Shadow(0, 2, 6, 0, theme.Elevation.Raised)
 		}
 		if btn.Pressed() {
 			btn.Background(t.AccentPressed).Scale(0.985, 0.985)
@@ -491,7 +491,7 @@ func CompactPrimaryButton(c *ui.Context, label string, icon theme.IconFunc, disa
 		Role(ui.RoleButton).Label(label).Disabled(disabled)
 	if !disabled {
 		if !t.Dark {
-			btn.Shadow(0, 1, 5, 0, ui.RGBA(20, 20, 16, 0.12))
+			btn.Shadow(0, 1, 5, 0, theme.Elevation.RaisedSoft)
 		}
 		if btn.Pressed() {
 			btn.Background(t.AccentPressed).Scale(0.98, 0.98)

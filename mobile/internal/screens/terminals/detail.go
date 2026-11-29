@@ -259,7 +259,7 @@ func (s *Screen) viewDetail(c *ui.Context) {
 		s.detailScroll.Y = math.MaxFloat32
 	}
 
-	plateCol := TerminalPlateColors(t)
+	plateCol := theme.TerminalPlateColors(t)
 	lineCount := countTerminalLines(output)
 
 	ui.Column(c).Fill().Background(t.Background).Children(func() {
@@ -399,9 +399,9 @@ func (s *Screen) viewDetail(c *ui.Context) {
 					dotCol := plateCol.Muted
 					switch attMode {
 					case herdr.AttachModeWebSocket:
-						dotCol = ui.Hex("#64BF7A")
+						dotCol = theme.TerminalStatusOnline
 					case herdr.AttachModePolling:
-						dotCol = ui.Hex("#6CB2EA")
+						dotCol = theme.TerminalStatusPolling
 					}
 					ui.Box(c).Size(7, 7).Radius(3.5).Background(dotCol).Shrink(0)
 					ui.Text(c, streamModeLabel(attMode)).FontSize(11.5).FontWeight(600).TextColor(plateCol.Ink).NoWrap()

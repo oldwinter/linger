@@ -43,38 +43,6 @@ type Deps struct {
 	OnNotify      func()
 }
 
-// PlateColors exposes the terminal monospace plate palette for rendering and WCAG contrast tests.
-type PlateColors struct {
-	Bg       ui.Color
-	HeaderBg ui.Color
-	Border   ui.Color
-	Ink      ui.Color
-	Muted    ui.Color
-	PillBg   ui.Color
-}
-
-// TerminalPlateColors returns Town-harmonized dark terminal plate colors for light or dark theme.
-func TerminalPlateColors(t *ui.Theme) PlateColors {
-	if t != nil && t.Dark {
-		return PlateColors{
-			Bg:       ui.Hex("#0C0C0A"),
-			HeaderBg: ui.Hex("#161613"),
-			Border:   ui.RGBA(243, 242, 235, 0.12),
-			Ink:      ui.Hex("#F3F2EB"),
-			Muted:    ui.Hex("#AAA89C"),
-			PillBg:   ui.Hex("#242420"),
-		}
-	}
-	return PlateColors{
-		Bg:       ui.Hex("#161613"),
-		HeaderBg: ui.Hex("#1F1F1B"),
-		Border:   ui.RGBA(23, 23, 20, 0.16),
-		Ink:      ui.Hex("#F3F2EB"),
-		Muted:    ui.Hex("#B5B3A7"),
-		PillBg:   ui.Hex("#2B2B25"),
-	}
-}
-
 // DisabledButtonColors returns WCAG AA compliant background, foreground, and border colors
 // for disabled terminal controls (send button, quick keys) across Town Light and Town Dark.
 func DisabledButtonColors(t *ui.Theme) (bg, fg, border ui.Color) {
@@ -988,7 +956,7 @@ func quickKeyButton(c *ui.Context, keyID, label string, primary, disabled bool) 
 		btn.Border(0.75, borderCol)
 	case primary:
 		if !t.Dark {
-			btn.Shadow(0, 1, 4, 0, ui.RGBA(20, 20, 16, 0.12))
+			btn.Shadow(0, 1, 4, 0, theme.Elevation.RaisedSoft)
 		}
 		if btn.Pressed() {
 			btn.Background(t.AccentPressed).Scale(0.96, 0.96)
@@ -1022,7 +990,7 @@ func sendTouchButton(c *ui.Context, keyID, label string, disabled bool) ui.Eleme
 		btn.Border(0.75, borderCol)
 	} else {
 		if !t.Dark {
-			btn.Shadow(0, 2, 6, 0, ui.RGBA(20, 20, 16, 0.14))
+			btn.Shadow(0, 2, 6, 0, theme.Elevation.Raised)
 		}
 		if btn.Pressed() {
 			btn.Background(t.AccentPressed).Scale(0.98, 0.98)

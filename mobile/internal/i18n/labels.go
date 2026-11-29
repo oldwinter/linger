@@ -722,3 +722,37 @@ func WeekdayLabel(day string) string {
 		return day
 	}
 }
+
+// VoiceErrorLabel localizes a voice session error code. Unknown codes render a
+// localized generic message that keeps the code for diagnostics.
+func VoiceErrorLabel(code string) string {
+	trimmed := strings.TrimSpace(code)
+	switch strings.ToUpper(trimmed) {
+	case "":
+		return ""
+	case "NOT_CONNECTED":
+		return T("voice.err.not_connected")
+	case "PERMISSION_ERROR":
+		return T("voice.err.permission_error")
+	case "PERMISSION_DENIED":
+		return T("voice.err.permission_denied")
+	case "AUDIO_CAPTURE_ERROR":
+		return T("voice.err.audio_capture_error")
+	case "AUDIO_PLAYBACK_ERROR":
+		return T("voice.err.audio_playback_error")
+	case "LIVEKIT_CONNECT_FAILED":
+		return T("voice.err.livekit_connect_failed")
+	case "LIVEKIT_LOOPBACK_UNREACHABLE":
+		return T("voice.err.loopback_unreachable")
+	case "OPUS_ENCODER_ERROR":
+		return T("voice.err.opus_encoder_error")
+	case "CAPTURE_ERROR":
+		return T("voice.err.capture_error")
+	case "RUNTIME_DISCONNECTED":
+		return T("voice.err.runtime_disconnected")
+	case "CONNECTION_LOST":
+		return T("voice.err.connection_lost")
+	default:
+		return Tf("voice.err.generic", map[string]any{"code": trimmed})
+	}
+}

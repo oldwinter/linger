@@ -244,7 +244,7 @@ func (ctl *Controller) viewMessageRow(c *ui.Context, snap state.Snapshot, roomID
 					bubble := ui.Themed(c, &ownTheme).FillWidth().Background(ex.OwnBubbleBg).
 						Radius(18, 18, 5, 18).Padding(11, 14).Gap(8)
 					if !t.Dark {
-						bubble.Shadow(0, 2, 8, 0, ui.RGBA(20, 20, 16, 0.14))
+						bubble.Shadow(0, 2, 8, 0, theme.Elevation.Raised)
 					}
 					bubble.Children(func() {
 						renderBody(ex.OwnBubbleText)

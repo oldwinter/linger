@@ -60,7 +60,7 @@ func ActionSheet(c *ui.Context, open *bool, o mobile.ActionSheetOptions, actions
 	scrollable := need > winH*0.86
 	detent := min(max(need/max(winH, 1), 0.22), 0.90)
 
-	bg := ui.RGBA(0, 0, 0, 0)
+	bg := ui.Transparent
 	mobile.Sheet(c, open, mobile.SheetOptions{
 		Detents:    []float32{detent},
 		NoGrabber:  true,

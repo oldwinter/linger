@@ -40,6 +40,21 @@ var Nature = NaturePalette{
 	Fawn:      ui.Hex("#B07F77"),
 }
 
+// ElevationTokens holds the shadow and inset-highlight colors shared by tactile controls,
+// chat bubbles, and sculpted avatars.
+type ElevationTokens struct {
+	Raised     ui.Color
+	RaisedSoft ui.Color
+	Inset      ui.Color
+}
+
+// Elevation exposes Linger's shared raised-surface shadows and inset highlights.
+var Elevation = ElevationTokens{
+	Raised:     ui.RGBA(20, 20, 16, 0.14),
+	RaisedSoft: ui.RGBA(20, 20, 16, 0.12),
+	Inset:      ui.RGBA(255, 255, 255, 0.22),
+}
+
 // ExtraTokens holds Town surface, elevation, brand spark, and chat tokens beyond ui.Theme.
 type ExtraTokens struct {
 	SidebarBg     ui.Color
@@ -53,6 +68,8 @@ type ExtraTokens struct {
 	Brand         ui.Color
 	BrandText     ui.Color
 	BrandTint     ui.Color
+	OnBrand       ui.Color
+	OnDanger      ui.Color
 	Info          ui.Color
 	InfoTint      ui.Color
 	DangerTint    ui.Color
@@ -79,6 +96,8 @@ var (
 		Brand:         ui.Hex("#E58A28"),
 		BrandText:     ui.Hex("#9B5309"),
 		BrandTint:     ui.RGBA(229, 138, 40, 0.12),
+		OnBrand:       ui.Hex("#171714"),
+		OnDanger:      ui.Hex("#FFFFFF"),
 		Info:          ui.Hex("#1B6DA3"),
 		InfoTint:      ui.RGBA(27, 109, 163, 0.10),
 		DangerTint:    ui.RGBA(196, 59, 31, 0.09),
@@ -103,6 +122,8 @@ var (
 		Brand:         ui.Hex("#F5A442"),
 		BrandText:     ui.Hex("#F7B45E"),
 		BrandTint:     ui.RGBA(245, 164, 66, 0.16),
+		OnBrand:       ui.Hex("#171714"),
+		OnDanger:      ui.Hex("#171714"),
 		Info:          ui.Hex("#6CB2EA"),
 		InfoTint:      ui.RGBA(108, 178, 234, 0.15),
 		DangerTint:    ui.RGBA(245, 131, 102, 0.15),
@@ -188,6 +209,50 @@ func Extra(t *ui.Theme) ExtraTokens {
 	}
 	return townLightExtra
 }
+
+// TerminalPalette holds the monospace terminal plate colors. The plate stays dark in both
+// Town themes, so it ships one palette per appearance rather than reusing ui.Theme tokens.
+type TerminalPalette struct {
+	Bg       ui.Color
+	HeaderBg ui.Color
+	Border   ui.Color
+	Ink      ui.Color
+	Muted    ui.Color
+	PillBg   ui.Color
+}
+
+var (
+	terminalPaletteLight = TerminalPalette{
+		Bg:       ui.Hex("#161613"),
+		HeaderBg: ui.Hex("#1F1F1B"),
+		Border:   ui.RGBA(23, 23, 20, 0.16),
+		Ink:      ui.Hex("#F3F2EB"),
+		Muted:    ui.Hex("#B5B3A7"),
+		PillBg:   ui.Hex("#2B2B25"),
+	}
+	terminalPaletteDark = TerminalPalette{
+		Bg:       ui.Hex("#0C0C0A"),
+		HeaderBg: ui.Hex("#161613"),
+		Border:   ui.RGBA(243, 242, 235, 0.12),
+		Ink:      ui.Hex("#F3F2EB"),
+		Muted:    ui.Hex("#AAA89C"),
+		PillBg:   ui.Hex("#242420"),
+	}
+)
+
+// TerminalPlateColors returns the terminal plate palette matching t.Dark.
+func TerminalPlateColors(t *ui.Theme) TerminalPalette {
+	if t != nil && t.Dark {
+		return terminalPaletteDark
+	}
+	return terminalPaletteLight
+}
+
+// Terminal attach status dot colors read on the dark plate in both themes.
+var (
+	TerminalStatusOnline  = ui.Hex("#64BF7A")
+	TerminalStatusPolling = ui.Hex("#6CB2EA")
+)
 
 // Resolve picks TownLight or TownDark according to user preference and system appearance.
 func Resolve(pref config.ThemePreference, systemDark bool) *ui.Theme {

@@ -1,6 +1,11 @@
 package theme
 
 import (
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/egoist/mygo"
@@ -60,5 +65,41 @@ func TestMyGoThemeAndSystemBarMapping(t *testing.T) {
 	}
 	if got := ToSystemBarStyle(config.ThemeDark); got != mygo.BarStyleLight {
 		t.Fatalf("ToSystemBarStyle(dark) = %q, want %q", got, mygo.BarStyleLight)
+	}
+}
+
+func TestNoMagicColorsOutsideThemePackage(t *testing.T) {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("cannot resolve caller path")
+	}
+	mobileRoot := filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
+	literal := regexp.MustCompile(`ui\.(?:Hex|RGBA)\(`)
+	for _, sub := range []string{"components", "screens", "shell"} {
+		root := filepath.Join(mobileRoot, "internal", sub)
+		err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+				return nil
+			}
+			data, rErr := os.ReadFile(p)
+			if rErr != nil {
+				return rErr
+			}
+			for i, line := range strings.Split(string(data), "\n") {
+				if strings.HasPrefix(strings.TrimSpace(line), "//") {
+					continue
+				}
+				if literal.MatchString(line) {
+					t.Errorf("%s:%d: color literal outside internal/theme; add a semantic token there", p, i+1)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", root, err)
+		}
 	}
 }

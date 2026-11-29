@@ -545,7 +545,7 @@ func (s *Shell) navTabSpecs(c *ui.Context, snap state.Snapshot) []navTabSpec {
 			ActiveIcon: theme.IconRoomsActive,
 			Badge:      roomsBadge,
 			BadgeColor: t.Danger,
-			BadgeText:  ui.Hex("#FFFFFF"),
+			BadgeText:  ex.OnDanger,
 		},
 		{
 			Index:      state.TabLive,
@@ -554,7 +554,7 @@ func (s *Shell) navTabSpecs(c *ui.Context, snap state.Snapshot) []navTabSpec {
 			ActiveIcon: theme.IconLiveActive,
 			Badge:      liveBadge,
 			BadgeColor: ex.Brand,
-			BadgeText:  ui.Hex("#171714"),
+			BadgeText:  ex.OnBrand,
 		},
 		{
 			Index:      state.TabWork,
@@ -607,7 +607,7 @@ func (s *Shell) viewNavRail(c *ui.Context, snap state.Snapshot, activeTab int, m
 		Margin(-m.SafeTop, 0, -bleedBottom, -m.SafeLeft).
 		Gap(8).AlignItems(ui.Center).Shrink(0).
 		BorderWidth(0, 0.75, 0, 0).BorderColor(ex.SubtleBorder).
-		Role(ui.RoleTabList).Label("Navigation")
+		Role(ui.RoleTabList).Label(i18n.T("nav.navigation"))
 	if m.Height > 0 {
 		rail.Height(m.Height - (m.SafeBottom - bleedBottom))
 	} else {
@@ -721,7 +721,7 @@ func (s *Shell) viewBottomBar(c *ui.Context, snap state.Snapshot, activeTab int,
 		Margin(0, -m.SafeRight, -safeBottom, -m.SafeLeft).
 		Gap(2).Shrink(0).
 		BorderWidth(0.75, 0, 0, 0).BorderColor(ex.SubtleBorder).
-		Role(ui.RoleTabList).Label("Navigation")
+		Role(ui.RoleTabList).Label(i18n.T("nav.navigation"))
 	if (m.SafeLeft > 0 || m.SafeRight > 0) && m.Width > 0 {
 		// Bleed edge-to-edge under horizontal safe-area insets (e.g. iPhone Duo cover
 		// screen's right-edge Dynamic Island status pillar or landscape phone cutouts).

@@ -80,3 +80,33 @@ func TestHapticsToggleState(t *testing.T) {
 		t.Fatal("expected HapticsEnabled() true after enable")
 	}
 }
+
+func TestBrandDangerAndTerminalStatusContrast(t *testing.T) {
+	themes := []struct {
+		name string
+		th   *ui.Theme
+	}{
+		{"TownLight", theme.TownLight()},
+		{"TownDark", theme.TownDark()},
+	}
+	for _, tc := range themes {
+		ex := theme.Extra(tc.th)
+		plate := theme.TerminalPlateColors(tc.th)
+		pairs := []struct {
+			label string
+			fg    ui.Color
+			bg    ui.Color
+			min   float64
+		}{
+			{"OnBrand on Brand", ex.OnBrand, ex.Brand, 4.5},
+			{"OnDanger on Danger", ex.OnDanger, tc.th.Danger, 4.5},
+			{"terminal online dot on plate header", theme.TerminalStatusOnline, plate.HeaderBg, 3.0},
+			{"terminal polling dot on plate header", theme.TerminalStatusPolling, plate.HeaderBg, 3.0},
+		}
+		for _, p := range pairs {
+			if ratio := contrastRatio(p.fg, p.bg); ratio < p.min {
+				t.Errorf("%s %s contrast %.2f:1 < %.1f:1", tc.name, p.label, ratio, p.min)
+			}
+		}
+	}
+}

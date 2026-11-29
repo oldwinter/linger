@@ -279,12 +279,10 @@ func (s *Screen) ViewBody(c *ui.Context) {
 					s.viewPermissionPromptCard(c)
 				}
 
-				// Transient / connection error banner with retry.
+				// Transient / connection error banner with retry. Localize the structured
+				// error code instead of rendering the controller's diagnostic string.
 				if vsnap.Phase == voicecore.PhaseError {
-					errText := vsnap.ErrorMessage
-					if vsnap.ErrorCode == "LIVEKIT_LOOPBACK_UNREACHABLE" {
-						errText = i18n.T("voice.err.loopback_unreachable")
-					}
+					errText := i18n.VoiceErrorLabel(vsnap.ErrorCode)
 					if strings.TrimSpace(errText) == "" {
 						errText = i18n.T("voice.status.error")
 					}

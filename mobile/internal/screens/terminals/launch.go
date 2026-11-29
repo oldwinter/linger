@@ -93,7 +93,7 @@ func (s *Screen) viewLaunchSheet(c *ui.Context, machines []herdr.MachineView) {
 										if selected {
 											ui.Row(c).Size(20, 20).Radius(10).Background(ex.Brand).
 												AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
-												theme.IconBox(c, 12, ui.Hex("#FFFFFF"), theme.IconCheck)
+												theme.IconBox(c, 12, ex.OnBrand, theme.IconCheck)
 											})
 										} else {
 											ui.Box(c).Size(20, 20).Radius(10).Background(t.Surface).
