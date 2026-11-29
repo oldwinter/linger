@@ -13,7 +13,9 @@ import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
+import { translate } from "@/i18n/language";
 
+import { meetingsMessages as m } from "./meetings.messages";
 import {
   MeetingsPanel,
   meetingsRangeFromSearch,
@@ -263,7 +265,9 @@ describe("Meetings panel", () => {
     ).toEqual([
       "Meeting Oct 1, 13:15Q4 Launch Sync · Agreed to launch the mobile client on Friday.",
     ]);
-    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.clearSearch) }),
+    );
     expect(search).toHaveValue("");
     expect(within(today).getAllByRole("link")).toHaveLength(3);
 

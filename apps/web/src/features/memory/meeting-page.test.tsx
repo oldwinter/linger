@@ -40,8 +40,11 @@ import type {
   TeamHubRoomListItem,
 } from "@/features/teamhub/teamhub-types";
 
+import { translate } from "@/i18n/language";
+
 import { meetingPath } from "./meeting-routes";
 import { MeetingPage } from "./meeting-page";
+import { meetingsMessages as m } from "./meetings.messages";
 
 beforeAll(async () => {
   // Exercise the real preview without timing its cold module transform.
@@ -977,26 +980,36 @@ describe("MeetingPage", () => {
 
     const reader = await screen.findByRole("article", { name: "Meeting" });
     const search = within(reader).getByRole("searchbox", {
-      name: "Search transcript",
+      name: translate(m.searchTranscript),
     });
     await waitFor(() => expect(search).toBeEnabled());
 
     fireEvent.change(search, { target: { value: "like" } });
-    expect(within(reader).getByRole("status")).toHaveTextContent("2 matches");
-    expect(within(reader).getByText("1 of 2")).toBeVisible();
+    expect(within(reader).getByRole("status")).toHaveTextContent(
+      translate(m.matchCount, { count: 2 }),
+    );
+    expect(
+      within(reader).getByText(
+        translate(m.matchPosition, { current: 1, count: 2 }),
+      ),
+    ).toBeVisible();
 
     fireEvent.change(search, { target: { value: "BLINKS" } });
-    expect(within(reader).getByRole("status")).toHaveTextContent("1 match");
+    expect(within(reader).getByRole("status")).toHaveTextContent(
+      translate(m.matchCount, { count: 1 }),
+    );
 
     fireEvent.change(search, {
       target: { value: "blinks screenshot" },
     });
-    expect(within(reader).getByRole("status")).toHaveTextContent("No matches");
+    expect(within(reader).getByRole("status")).toHaveTextContent(
+      translate(m.noMatches),
+    );
     expect(
-      within(reader).getByRole("button", { name: "Next match" }),
+      within(reader).getByRole("button", { name: translate(m.nextMatch) }),
     ).toBeDisabled();
     expect(
-      within(reader).getByRole("button", { name: "Previous match" }),
+      within(reader).getByRole("button", { name: translate(m.previousMatch) }),
     ).toBeDisabled();
   });
 
@@ -1008,22 +1021,40 @@ describe("MeetingPage", () => {
 
     const reader = await screen.findByRole("article", { name: "Meeting" });
     const search = within(reader).getByRole("searchbox", {
-      name: "Search transcript",
+      name: translate(m.searchTranscript),
     });
     await waitFor(() => expect(search).toBeEnabled());
     fireEvent.change(search, { target: { value: "like" } });
 
-    const next = within(reader).getByRole("button", { name: "Next match" });
-    const previous = within(reader).getByRole("button", {
-      name: "Previous match",
+    const next = within(reader).getByRole("button", {
+      name: translate(m.nextMatch),
     });
-    expect(within(reader).getByText("1 of 2")).toBeVisible();
+    const previous = within(reader).getByRole("button", {
+      name: translate(m.previousMatch),
+    });
+    expect(
+      within(reader).getByText(
+        translate(m.matchPosition, { current: 1, count: 2 }),
+      ),
+    ).toBeVisible();
     fireEvent.click(next);
-    expect(within(reader).getByText("2 of 2")).toBeVisible();
+    expect(
+      within(reader).getByText(
+        translate(m.matchPosition, { current: 2, count: 2 }),
+      ),
+    ).toBeVisible();
     fireEvent.click(next);
-    expect(within(reader).getByText("1 of 2")).toBeVisible();
+    expect(
+      within(reader).getByText(
+        translate(m.matchPosition, { current: 1, count: 2 }),
+      ),
+    ).toBeVisible();
     fireEvent.click(previous);
-    expect(within(reader).getByText("2 of 2")).toBeVisible();
+    expect(
+      within(reader).getByText(
+        translate(m.matchPosition, { current: 2, count: 2 }),
+      ),
+    ).toBeVisible();
   });
 
   it("paints the marks inside the rendered transcript turns", async () => {
@@ -1047,7 +1078,7 @@ describe("MeetingPage", () => {
 
     const reader = await screen.findByRole("article", { name: "Meeting" });
     const search = within(reader).getByRole("searchbox", {
-      name: "Search transcript",
+      name: translate(m.searchTranscript),
     });
     await waitFor(() => expect(search).toBeEnabled());
     fireEvent.change(search, { target: { value: "recording" } });
@@ -1074,14 +1105,18 @@ describe("MeetingPage", () => {
     });
     const transcriptText = transcript.textContent;
     const search = within(reader).getByRole("searchbox", {
-      name: "Search transcript",
+      name: translate(m.searchTranscript),
     });
     await waitFor(() => expect(search).toBeEnabled());
     fireEvent.change(search, { target: { value: "like" } });
-    expect(within(reader).getByRole("status")).toHaveTextContent("2 matches");
+    expect(within(reader).getByRole("status")).toHaveTextContent(
+      translate(m.matchCount, { count: 2 }),
+    );
 
     fireEvent.click(
-      within(reader).getByRole("button", { name: "Clear transcript search" }),
+      within(reader).getByRole("button", {
+        name: translate(m.clearTranscriptSearch),
+      }),
     );
 
     expect(search).toHaveValue("");

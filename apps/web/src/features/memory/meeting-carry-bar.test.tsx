@@ -2,6 +2,8 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMemoryRouter, RouterProvider } from "react-router";
 
+import { translate } from "@/i18n/language";
+
 import { MeetingCarryBar } from "./meeting-carry-bar";
 import {
   carriedMeetingFromLeave,
@@ -10,6 +12,7 @@ import {
   currentMeetingPlaybackSession,
   releaseCarriedMeeting,
 } from "./meeting-carry";
+import { meetingsMessages as m } from "./meetings.messages";
 
 const source = {
   filename: "recording.m4a",
@@ -54,7 +57,7 @@ describe("MeetingCarryBar", () => {
   it("leaves the recording behind", () => {
     renderBar();
     fireEvent.click(
-      screen.getByRole("button", { name: "Leave the recording" }),
+      screen.getByRole("button", { name: translate(m.leaveRecording) }),
     );
     expect(carriedMeetingSnapshot()).toBeUndefined();
     expect(
