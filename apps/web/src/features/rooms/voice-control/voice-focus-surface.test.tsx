@@ -12,6 +12,8 @@ import { RecordingEntry } from "./recording-entry";
 import { VoiceFocusSurface } from "./voice-focus-surface";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { translate } from "@/i18n/language";
+import { recordingMessages } from "./recording.messages";
 
 describe("RecordingEntry", () => {
   it("shows saving only while recovery is still running", () => {
@@ -419,7 +421,7 @@ describe("VoiceFocusSurface", () => {
   it.each([
     {
       reason: new Error("transcript_incomplete"),
-      message: "The transcript could not be fully confirmed",
+      message: translate(recordingMessages.transcriptCouldNotBeFullyConfirmed),
     },
     {
       reason: new Error("Save service is temporarily unavailable"),

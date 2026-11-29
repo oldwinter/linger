@@ -692,7 +692,9 @@ function RoutineDeleteButton({
         className="flex shrink-0 items-center gap-1.5"
         role="group"
       >
-        <span className="text-xs font-medium text-foreground">Delete?</span>
+        <span className="text-xs font-medium text-foreground">
+          {t(m.deleteQuestion)}
+        </span>
         <Button
           aria-label={t(m.confirmDeleteRoutine)}
           data-voice-risk="never"
@@ -703,7 +705,7 @@ function RoutineDeleteButton({
           tone="danger"
           type="button"
         >
-          {remove.isPending ? "Deleting…" : "Confirm delete"}
+          {remove.isPending ? t(m.deleting) : t(m.confirmDelete)}
         </Button>
         <Button
           disabled={remove.isPending}
@@ -721,7 +723,7 @@ function RoutineDeleteButton({
     <button
       data-voice-risk="never"
       aria-label={t(m.deleteRoutine)}
-      className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+      className="flex size-8 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
       disabled={remove.isPending}
       onClick={() => {
         onError(null);
@@ -792,7 +794,7 @@ function RoutineSwitch({
       onToggleError(
         cause instanceof Error && cause.message
           ? cause.message
-          : "Could not update routine.",
+          : t(m.updateFailed),
       ),
   });
   return (

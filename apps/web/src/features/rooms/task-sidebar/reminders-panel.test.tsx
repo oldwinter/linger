@@ -345,7 +345,9 @@ describe("RemindersPanel", () => {
     ).toBeNull();
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
     expect(deleteRoutine).not.toHaveBeenCalled();
-    expect(within(dialog).getByText("Delete?")).toBeVisible();
+    expect(
+      within(dialog).getByText(translate(routinesMessages.deleteQuestion)),
+    ).toBeVisible();
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(deleteRoutine).not.toHaveBeenCalled();
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
@@ -898,7 +900,9 @@ describe("minute-interval routines", () => {
     // Delete asks for confirmation from the row before deleting.
     fireEvent.click(screen.getByRole("button", { name: "Delete routine" }));
     expect(deleteRoutine).not.toHaveBeenCalled();
-    expect(screen.getByText("Delete?")).toBeVisible();
+    expect(
+      screen.getByText(translate(routinesMessages.deleteQuestion)),
+    ).toBeVisible();
     fireEvent.click(
       screen.getByRole("button", {
         name: translate(routinesMessages.confirmDeleteRoutine),
@@ -1118,7 +1122,9 @@ describe("minute-interval routines", () => {
     const runNow = within(dialog).getByRole("button", { name: "Run now" });
     expect(runNow).toBeEnabled();
     expect(
-      within(dialog).queryByText("Save changes before running now."),
+      within(dialog).queryByText(
+        translate(routinesMessages.saveChangesBeforeRunningNowHint),
+      ),
     ).toBeNull();
 
     const instruction = within(dialog).getByLabelText("Instruction");
@@ -1127,7 +1133,9 @@ describe("minute-interval routines", () => {
     });
     expect(runNow).toBeDisabled();
     expect(
-      within(dialog).getByText("Save changes before running now."),
+      within(dialog).getByText(
+        translate(routinesMessages.saveChangesBeforeRunningNowHint),
+      ),
     ).toBeVisible();
     fireEvent.click(runNow);
     expect(runRoutine).not.toHaveBeenCalled();
@@ -1138,7 +1146,9 @@ describe("minute-interval routines", () => {
     });
     expect(runNow).toBeEnabled();
     expect(
-      within(dialog).queryByText("Save changes before running now."),
+      within(dialog).queryByText(
+        translate(routinesMessages.saveChangesBeforeRunningNowHint),
+      ),
     ).toBeNull();
   });
 

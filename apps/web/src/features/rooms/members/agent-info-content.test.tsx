@@ -17,6 +17,8 @@ import {
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { AgentInfoContent } from "./agent-info-content";
+import { translate } from "@/i18n/language";
+import { agentInfoMessages } from "./agent-info.messages";
 
 async function setup(
   options: {
@@ -304,7 +306,7 @@ describe("Agent Info", () => {
       runtimeDetails: <p>Local · Mac Studio · Codex</p>,
     });
     const toggle = await screen.findByRole("button", {
-      name: "Model & Runtime",
+      name: translate(agentInfoMessages.modelAndRuntime),
     });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByText("Local · Mac Studio · Codex")).toBeNull();

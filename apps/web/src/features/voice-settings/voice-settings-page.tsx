@@ -322,13 +322,13 @@ export function VoiceSettingsPage() {
         )}
 
         {/* Shared Language row (applies to both local & cloud) */}
-        <div className="rounded-xl border border-border bg-card px-5 py-4">
+        <div className="rounded-xl border border-app-border bg-app-surface px-5 py-4">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0 flex-1">
               <p className="text-sm font-medium text-foreground">
                 {t(m.languageLabel)}
               </p>
-              <p className="mt-0.5 text-xs text-muted-foreground">
+              <p className="mt-0.5 text-xs text-app-muted">
                 {t(
                   localSpeech
                     ? m.languageDescription
@@ -368,14 +368,14 @@ export function VoiceSettingsPage() {
         >
           {t(m.microphoneHeading)}
         </h2>
-        <div className="divide-y divide-border rounded-xl border border-border bg-card">
+        <div className="divide-y divide-app-border rounded-xl border border-app-border bg-app-surface">
           <MicrophoneInputRow tenantId={tenantId} />
           <div className="flex flex-col gap-3 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0 flex-1">
               <p className="text-sm font-medium text-foreground">
                 {t(m.silenceTimeoutLabel)}
               </p>
-              <p className="mt-0.5 text-xs text-muted-foreground">
+              <p className="mt-0.5 text-xs text-app-muted">
                 {t(m.silenceTimeoutDescription)}
               </p>
             </div>
@@ -411,14 +411,14 @@ export function VoiceSettingsPage() {
           >
             {t(m.advancedHeading)}
           </h2>
-          <div className="divide-y divide-border rounded-xl border border-border bg-card">
+          <div className="divide-y divide-app-border rounded-xl border border-app-border bg-app-surface">
             <div className="px-5 py-4">
               <label className="flex cursor-pointer items-center justify-between gap-4">
                 <span className="min-w-0 flex-1">
                   <span className="block text-sm font-medium text-foreground">
                     {t(m.useGpuLabel)}
                   </span>
-                  <span className="mt-0.5 block text-xs text-muted-foreground">
+                  <span className="mt-0.5 block text-xs text-app-muted">
                     {t(m.useGpuDescription)}
                   </span>
                 </span>
@@ -438,7 +438,7 @@ export function VoiceSettingsPage() {
                 />
               </label>
               {noSupportedGpu ? (
-                <p className="mt-2 text-xs text-muted-foreground">
+                <p className="mt-2 text-xs text-app-muted">
                   {t(m.useGpuNoGpuCaption)}
                 </p>
               ) : null}
@@ -449,7 +449,7 @@ export function VoiceSettingsPage() {
                 <p className="text-sm font-medium text-foreground">
                   {t(m.keepLoadedLabel)}
                 </p>
-                <p className="mt-0.5 text-xs text-muted-foreground">
+                <p className="mt-0.5 text-xs text-app-muted">
                   {t(m.keepLoadedDescription)}
                 </p>
               </div>
@@ -533,7 +533,7 @@ function SpeechProviderTabs({
         >
           <button
             aria-selected={tab.id === value}
-            className="workspace-view-tab inline-flex h-9 shrink-0 items-center gap-1.5 rounded-t-md px-3 text-sm font-medium text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+            className="workspace-view-tab inline-flex h-9 shrink-0 items-center gap-1.5 rounded-t-md px-3 text-sm font-medium text-app-muted transition-colors duration-150 hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
             onClick={() => onChange(tab.id)}
             onKeyDown={(event) => handleKeyDown(event, index)}
             role="tab"
@@ -602,7 +602,7 @@ function CloudSpeechSection({
   });
 
   return (
-    <div className="space-y-4 rounded-xl border border-border bg-card p-5">
+    <div className="space-y-4 rounded-xl border border-app-border bg-app-surface p-5">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0 flex-1 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
@@ -616,9 +616,7 @@ function CloudSpeechSection({
               <StatusPill tone="success">{t(m.cloudUsingBadge)}</StatusPill>
             ) : null}
           </div>
-          <p className="text-xs text-muted-foreground">
-            {t(m.cloudDescription)}
-          </p>
+          <p className="text-xs text-app-muted">{t(m.cloudDescription)}</p>
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -668,7 +666,7 @@ function CloudSpeechSection({
       ) : null}
 
       {sonioxKey?.source === "environment" ? (
-        <p className="text-xs text-muted-foreground">
+        <p className="text-xs text-app-muted">
           <RichMessage
             message={voiceKeyMessages.keyFromEnvironmentNotice}
             tags={{
@@ -681,7 +679,7 @@ function CloudSpeechSection({
           />
         </p>
       ) : sonioxKey?.can_save === false ? (
-        <p className="text-xs text-muted-foreground">
+        <p className="text-xs text-app-muted">
           <RichMessage
             message={voiceKeyMessages.cannotSaveHere}
             tags={{
@@ -695,9 +693,9 @@ function CloudSpeechSection({
           />
         </p>
       ) : showKeyForm ? (
-        <div className="space-y-4 border-t border-border/70 pt-4 text-sm text-app-body">
+        <div className="space-y-4 border-t border-app-border/70 pt-4 text-sm text-app-body">
           {!configured ? (
-            <p className="text-xs text-muted-foreground">
+            <p className="text-xs text-app-muted">
               {t(m.cloudNotConfiguredHint)}
             </p>
           ) : null}
@@ -846,7 +844,7 @@ function MicrophoneInputRow({ tenantId }: { tenantId: string }) {
           <p className="text-sm font-medium text-foreground">
             {t(m.inputLabel)}
           </p>
-          <p className="mt-0.5 text-xs text-muted-foreground">
+          <p className="mt-0.5 text-xs text-app-muted">
             {t(m.inputDescription)}
           </p>
         </div>
@@ -899,15 +897,15 @@ function MicrophoneInputRow({ tenantId }: { tenantId: string }) {
       </div>
 
       {micTest.blockedByActiveSession ? (
-        <p className="mt-2 text-xs text-muted-foreground" role="status">
+        <p className="mt-2 text-xs text-app-muted" role="status">
           {t(m.inputActiveSessionHint)}
         </p>
       ) : null}
 
       <AutoHeight open={micTest.testing}>
         <div className="pt-3">
-          <div className="rounded-lg border border-border/80 bg-muted/35 px-3.5 py-2.5">
-            <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+          <div className="rounded-lg border border-app-border/80 bg-app-hover/35 px-3.5 py-2.5">
+            <div className="flex items-center justify-between gap-2 text-xs text-app-muted">
               <span>{t(m.inputTestingHint)}</span>
               <span className="tabular-nums">{meterPercent}%</span>
             </div>
@@ -916,7 +914,7 @@ function MicrophoneInputRow({ tenantId }: { tenantId: string }) {
               aria-valuemax={100}
               aria-valuemin={0}
               aria-valuenow={meterPercent}
-              className="mt-2 h-2 w-full overflow-hidden rounded-full bg-muted"
+              className="mt-2 h-2 w-full overflow-hidden rounded-full bg-app-hover"
               role="meter"
             >
               <div
@@ -929,7 +927,7 @@ function MicrophoneInputRow({ tenantId }: { tenantId: string }) {
       </AutoHeight>
 
       {micTest.timedOut ? (
-        <p className="mt-2 text-xs text-muted-foreground" role="status">
+        <p className="mt-2 text-xs text-app-muted" role="status">
           {t(m.inputTestTimedOut)}
         </p>
       ) : null}

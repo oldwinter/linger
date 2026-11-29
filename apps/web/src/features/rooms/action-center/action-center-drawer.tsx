@@ -128,7 +128,7 @@ export function ActionCenterDrawer({
                 {t(m.title)}
               </h2>
             </div>
-            <p className="mt-0.5 text-xs text-muted-foreground">
+            <p className="mt-0.5 text-xs text-app-muted">
               {isEmpty
                 ? t(m.subtitle)
                 : t(m.summaryCounts, {
@@ -139,7 +139,7 @@ export function ActionCenterDrawer({
           </div>
           <button
             aria-label={t(m.closeDrawer)}
-            className="flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex size-8 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
             data-voice-close
             onClick={onClose}
             ref={closeButtonRef}
@@ -152,14 +152,14 @@ export function ActionCenterDrawer({
 
         <div className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto px-4 py-4">
           {isEmpty ? (
-            <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border bg-app-surface-soft/40 px-5 py-10 text-center">
+            <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-app-border bg-app-surface-soft/40 px-5 py-10 text-center">
               <span className="flex size-9 items-center justify-center rounded-full bg-app-status-success-surface text-app-status-success-text">
                 <Icon icon={Tick02Icon} size={18} />
               </span>
               <p className="mt-3 text-sm font-medium text-foreground">
                 {t(m.emptyTitle)}
               </p>
-              <p className="mt-1 max-w-xs text-xs leading-5 text-muted-foreground">
+              <p className="mt-1 max-w-xs text-xs leading-5 text-app-muted">
                 {t(m.emptyDescription)}
               </p>
             </div>
