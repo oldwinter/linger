@@ -422,8 +422,11 @@
     "logIn": "登录",
     "loginSubtitle": "欢迎回到 Linger。",
     "loginTitle": "登录",
+    "logoutAnyway": "仍要退出登录",
+    "logoutStay": "留下",
     "logoutUnconfirmed": "无法确认是否已退出登录，请重试。",
     "logoutUnsavedDocuments": "有些文档的修改还没有保存。要退出登录并放弃这些修改吗？",
+    "logoutUnsavedDocumentsTitle": "未保存的文档修改",
     "nudgeEvening": "下班前说一声：演示文稿准备好了。",
     "nudgeEveningTime": "下午 5:00",
     "nudgeMidday": "代码我看过了，有两点建议。",
@@ -436,6 +439,7 @@
     "sessionNotEstablished": "Linger 无法建立浏览器会话。请使用安全的工作区地址，或联系工作区管理员。",
     "showPassword": "显示密码",
     "signIn": "登录",
+    "signingIn": "正在登录…",
     "teamHubUnreachable": "无法连接 TeamHub，请重试。",
     "timedOut": "这一步超时了，请重试。你上一次的请求可能已经完成。",
     "working": "正在处理…"
@@ -1316,6 +1320,7 @@
     "computersSummary": {
       "other": "{count} 台电脑"
     },
+    "confirmBrowserDisconnection": "确认断开浏览器连接",
     "confirmReplacement": "确认替换本地电脑",
     "connect": "连接",
     "connectChrome": "连接 Chrome",
@@ -1344,6 +1349,7 @@
     "diagnosticRuntime": "Runtime",
     "directoryLabel": "本地电脑列表",
     "disconnect": "断开连接",
+    "disconnectChrome": "断开 Chrome？",
     "disconnecting": "正在断开连接…",
     "extensionNotFound": "未找到 Playwright Extension。请在 Chrome 中安装并启用它，然后重新连接。",
     "extensionToken": "扩展程序令牌",
@@ -4173,6 +4179,7 @@
     "saveFailed": "无法保存这个版本。",
     "saving": "正在保存…",
     "signInToEdit": "登录后编辑",
+    "signInToEditDescription": "登录后即可编辑这份共享文档，无需离开当前页面。",
     "title": "共享的文件",
     "unavailable": "这个链接不可用，或已被撤销。",
     "unavailableWithChanges": "链接已不可用。你尚未保存的更改还在这里。",

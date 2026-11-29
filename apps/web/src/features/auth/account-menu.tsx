@@ -301,20 +301,20 @@ export function LogoutConfirmationDialog() {
       footer={
         <>
           <Button onClick={pending.cancel} tone="secondary">
-            Stay
+            {t(authMessages.logoutStay)}
           </Button>
           <Button
             data-voice-risk="never"
             onClick={pending.confirm}
             tone="danger"
           >
-            Log out anyway
+            {t(authMessages.logoutAnyway)}
           </Button>
         </>
       }
       onClose={pending.cancel}
       size="sm"
-      title="Unsaved Document edits"
+      title={t(authMessages.logoutUnsavedDocumentsTitle)}
     >
       {null}
     </ModalDialog>

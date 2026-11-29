@@ -17,6 +17,7 @@ import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Spinner } from "@/components/ui/spinner";
+import { authMessages } from "@/features/auth/auth.messages";
 import { useDesktopLocalAccount } from "@/features/auth/desktop-local-account";
 import { useTeamHubAuthentication } from "@/features/auth/teamhub-authentication";
 import { artifactFileKind } from "@/features/rooms/files/artifact-file-kind";
@@ -429,6 +430,7 @@ function SharedDocumentSignInDialog({
   onAuthenticated: (session: TeamHubSession) => void;
   onClose: () => void;
 }) {
+  const t = useT();
   const localAccount = useDesktopLocalAccount();
   const authentication = useTeamHubAuthentication({
     onAuthenticated: ({ session }) => {
@@ -440,12 +442,12 @@ function SharedDocumentSignInDialog({
   return (
     <ModalDialog
       closeOnBackdrop={!isSubmitting}
-      description="Sign in to edit this shared document without leaving this page."
+      description={t(sharedDocumentMessages.signInToEditDescription)}
       onClose={() => {
         if (!isSubmitting) onClose();
       }}
       size="sm"
-      title="Sign in to edit"
+      title={t(sharedDocumentMessages.signInToEdit)}
     >
       <div className="space-y-4 px-5 py-4">
         {localAccount ? (
@@ -459,7 +461,7 @@ function SharedDocumentSignInDialog({
             type="button"
           >
             <Icon icon={ComputerIcon} size={16} />
-            <span>Sign in with this computer&apos;s account</span>
+            <span>{t(authMessages.localAccountSignIn)}</span>
           </Button>
         ) : null}
         <form
@@ -471,17 +473,17 @@ function SharedDocumentSignInDialog({
         >
           <Field
             autoComplete="email"
-            label="Email"
+            label={t(authMessages.email)}
             onChange={(event) =>
               authentication.changeField("email", event.target.value)
             }
-            placeholder="you@company.com"
+            placeholder={t(authMessages.emailPlaceholder)}
             type="email"
             value={email}
           />
           <Field
             autoComplete="current-password"
-            label="Password"
+            label={t(authMessages.password)}
             onChange={(event) =>
               authentication.changeField("password", event.target.value)
             }
@@ -496,7 +498,7 @@ function SharedDocumentSignInDialog({
               tone="secondary"
               type="button"
             >
-              Cancel
+              {t(commonMessages.cancel)}
             </Button>
             <Button
               disabled={isSubmitting}
@@ -504,7 +506,9 @@ function SharedDocumentSignInDialog({
               tone="primary"
               type="submit"
             >
-              {isSubmitting ? "Signing in..." : "Sign in"}
+              {isSubmitting
+                ? t(authMessages.signingIn)
+                : t(authMessages.signIn)}
             </Button>
           </div>
         </form>
