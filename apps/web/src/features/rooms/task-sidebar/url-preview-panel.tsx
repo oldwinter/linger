@@ -522,7 +522,7 @@ function NativeViewSurface({
     };
   }, [hidden, id, view]);
 
-  return <div className="h-full w-full bg-white" ref={ref} />;
+  return <div className="h-full w-full bg-app-surface" ref={ref} />;
 }
 
 /**
@@ -631,7 +631,7 @@ function FramedUrlPreview({
         ) : (
           <FramingCheck url={currentUrl}>
             <iframe
-              className="h-full w-full border-0 bg-white"
+              className="h-full w-full border-0 bg-app-surface"
               key={frameKey}
               name={frameName}
               ref={frameRef}

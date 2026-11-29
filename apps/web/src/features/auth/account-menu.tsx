@@ -197,7 +197,7 @@ export function AccountMenu({
             <div className="mt-2.5 border-t border-border pt-2.5">
               <div
                 aria-label={t(themeMessages.appearance)}
-                className="grid grid-cols-3 gap-0.5 rounded-lg bg-muted p-0.5"
+                className="grid grid-cols-3 gap-0.5 rounded-lg bg-app-hover p-0.5"
                 role="radiogroup"
               >
                 {(
@@ -228,10 +228,10 @@ export function AccountMenu({
                     <button
                       aria-checked={active}
                       className={cn(
-                        "flex min-h-7 items-center justify-center gap-1 rounded-md px-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+                        "flex min-h-8 items-center justify-center gap-1 rounded-md px-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
                         active
-                          ? "bg-card text-foreground shadow-sm"
-                          : "text-muted-foreground hover:text-foreground",
+                          ? "bg-app-surface text-app-ink shadow-sm"
+                          : "text-app-muted hover:text-app-ink",
                       )}
                       key={option.value}
                       onClick={(event) => {
@@ -250,8 +250,8 @@ export function AccountMenu({
             </div>
           </>
         }
-        iconClassName="flex size-4 shrink-0 items-center justify-center text-muted-foreground"
-        itemClassName="flex min-h-[33px] w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm outline-none hover:bg-accent focus:bg-accent disabled:pointer-events-none disabled:opacity-50 max-md:min-h-11"
+        iconClassName="flex size-4 shrink-0 items-center justify-center text-app-muted"
+        itemClassName="flex min-h-9 w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm outline-none hover:bg-app-hover focus:bg-app-hover disabled:pointer-events-none disabled:opacity-50 max-md:min-h-11"
         items={[
           ...updateItems,
           {

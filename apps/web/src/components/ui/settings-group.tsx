@@ -27,23 +27,21 @@ export function SettingsGroup({
     <section aria-label={ariaLabel ?? label} className="px-1.5">
       {label ? (
         <div className="flex min-h-7 items-center gap-1.5 px-1.5 pb-1">
-          <h3 className="text-xs font-medium text-muted-foreground">{label}</h3>
+          <h3 className="text-xs font-medium text-app-muted">{label}</h3>
           {meta ? (
-            <span className="text-xs tabular-nums text-muted-foreground/80">
-              {meta}
-            </span>
+            <span className="text-xs tabular-nums text-app-muted">{meta}</span>
           ) : null}
           {action ? (
             <span className="ml-auto flex items-center gap-0.5">{action}</span>
           ) : null}
         </div>
       ) : null}
-      <div className="overflow-hidden rounded-xl bg-card shadow-outline">
+      <div className="overflow-hidden rounded-xl bg-app-surface shadow-outline">
         {/* Pulls the first row's top hairline under the rounded edge. */}
         <div className="-mt-px">{children}</div>
       </div>
       {footer ? (
-        <div className="px-1.5 pt-1.5 text-xs leading-4 text-muted-foreground">
+        <div className="px-1.5 pt-1.5 text-xs leading-4 text-app-muted">
           {footer}
         </div>
       ) : null}
@@ -67,7 +65,7 @@ export function SettingsRow({
       {icon !== undefined ? (
         <span
           aria-hidden="true"
-          className="flex w-5 shrink-0 items-center justify-center text-muted-foreground"
+          className="flex w-5 shrink-0 items-center justify-center text-app-muted"
         >
           {icon}
         </span>
@@ -96,14 +94,14 @@ export function SettingsRowText({
       <span
         className={cn(
           "block truncate text-sm font-medium leading-5",
-          muted ? "text-muted-foreground" : "text-foreground",
+          muted ? "text-app-muted" : "text-app-ink",
           titleClassName,
         )}
       >
         {title}
       </span>
       {description ? (
-        <span className="mt-px block text-xs leading-4 text-muted-foreground">
+        <span className="mt-px block text-xs leading-4 text-app-muted">
           {description}
         </span>
       ) : null}
@@ -120,7 +118,7 @@ export function SettingsGroupAction({
   return (
     <button
       className={cn(
-        "inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-45",
+        "inline-flex h-8 items-center gap-1 rounded-md px-1.5 text-xs font-medium text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-45",
         className,
       )}
       type={type}
