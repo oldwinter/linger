@@ -141,7 +141,7 @@ export function ShortcutsSettingsPage() {
         {query ? (
           <button
             aria-label={t(m.clearFilter)}
-            className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex size-8 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             onClick={() => setQuery("")}
             type="button"
           >

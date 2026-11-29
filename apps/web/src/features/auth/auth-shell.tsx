@@ -66,7 +66,7 @@ function AuthLanguageSwitcher() {
   return (
     <div
       aria-label={t(m.language)}
-      className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-border bg-card/90 p-0.5 text-xs backdrop-blur-sm"
+      className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-border bg-app-surface/90 p-0.5 text-xs backdrop-blur-sm"
       role="group"
     >
       {LANGUAGES.map(({ name, tag }) => {
@@ -77,8 +77,8 @@ function AuthLanguageSwitcher() {
             className={cn(
               "min-h-8 rounded-full px-2.5 py-1 font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
               active
-                ? "bg-foreground text-background"
-                : "text-muted-foreground hover:text-foreground",
+                ? "bg-app-ink text-app-surface"
+                : "text-app-muted hover:text-app-ink",
             )}
             disabled={switching}
             key={tag}
