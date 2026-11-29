@@ -44,6 +44,7 @@ import {
   type TeamHubClient,
 } from "@/features/teamhub/teamhub-client";
 import type { TeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
@@ -1153,14 +1154,15 @@ function createSettingsRoute(): RouteObject {
 }
 
 export function InitialAppLoading() {
+  const t = useT();
   return (
     <main
       aria-busy="true"
-      aria-label="Loading Linger"
+      aria-label={t(commonMessages.loadingApp)}
       className="flex min-h-dvh items-center justify-center gap-2 bg-app-canvas text-sm text-app-muted"
     >
       <Spinner />
-      Loading Linger…
+      {t(commonMessages.loadingAppStatus)}
     </main>
   );
 }
