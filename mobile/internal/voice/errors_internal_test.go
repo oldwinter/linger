@@ -3,17 +3,22 @@ package voice
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/i18n"
 )
 
 func TestAPIErrorCodeClassifiesTransportFailures(t *testing.T) {
 	timeout := &net.OpError{Op: "dial", Net: "tcp", Err: context.DeadlineExceeded}
 	refused := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
 	unknown := errors.New("voice runtime exploded")
+	tlsMismatch := &url.Error{Op: "Get", URL: "https://host", Err: fmt.Errorf("%w: got pin, want pin", api.ErrTLSFingerprintMismatch)}
+	plainHTTP := &url.Error{Op: "Get", URL: "http://host", Err: api.ErrPlainHTTPDisallowed}
 	cases := []struct {
 		name string
 		err  error
@@ -25,6 +30,8 @@ func TestAPIErrorCodeClassifiesTransportFailures(t *testing.T) {
 		{"dns", &net.DNSError{Err: "no such host", Name: "host.invalid"}, "NETWORK"},
 		{"unknown", unknown, "VOICE_ERROR"},
 		{"api_code", &api.APIError{StatusCode: 403, Code: "FORBIDDEN"}, "FORBIDDEN"},
+		{"tls_mismatch", tlsMismatch, "TLS_MISMATCH"},
+		{"plain_http", plainHTTP, "PLAIN_HTTP"},
 	}
 	for _, tc := range cases {
 		if got := apiErrorCode(tc.err); got != tc.want {
@@ -47,5 +54,38 @@ func TestVoiceFailureDetailKeepsTransportTextWithoutBareCodes(t *testing.T) {
 	}
 	if got := voiceFailureDetail(errors.New("unmapped")); got != "" {
 		t.Fatalf("unknown detail = %q, want empty", got)
+	}
+}
+
+func TestVoiceTLSAndPlainHTTPFailuresUseSecurityCopy(t *testing.T) {
+	tlsErr := &url.Error{Op: "Get", URL: "https://host", Err: fmt.Errorf("%w: got pin, want pin", api.ErrTLSFingerprintMismatch)}
+	plainErr := &url.Error{Op: "Get", URL: "http://host", Err: api.ErrPlainHTTPDisallowed}
+	cases := []struct {
+		name string
+		err  error
+		key  string
+	}{
+		{"tls_mismatch", tlsErr, "err.tls_mismatch"},
+		{"plain_http", plainErr, "err.plain_http_disallowed"},
+	}
+	networkCopy := i18n.Tp(i18n.LocaleEN, "err.network_unreachable", nil)
+	for _, tc := range cases {
+		if isTransportFailure(tc.err) {
+			t.Errorf("%s: classified as transport failure", tc.name)
+		}
+		detail := voiceFailureDetail(tc.err)
+		if detail == "" {
+			t.Errorf("%s: detail is empty, want raw sentinel text", tc.name)
+		}
+		banner := i18n.VoiceErrorLabel(apiErrorCode(tc.err)) + i18n.DetailSuffix(detail)
+		if !strings.HasPrefix(banner, i18n.Tp(i18n.LocaleEN, tc.key, nil)) {
+			t.Errorf("%s: banner = %q, want %q", tc.name, banner, i18n.Tp(i18n.LocaleEN, tc.key, nil))
+		}
+		if strings.Contains(banner, networkCopy) {
+			t.Errorf("%s: banner wrongly advises network checks: %q", tc.name, banner)
+		}
+		if !strings.Contains(banner, detail) {
+			t.Errorf("%s: banner lost detail: %q", tc.name, banner)
+		}
 	}
 }

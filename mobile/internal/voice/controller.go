@@ -1326,6 +1326,9 @@ func voiceFailureDetail(err error) string {
 		}
 		return strings.TrimSpace(apiErr.Message)
 	}
+	if errors.Is(err, api.ErrTLSFingerprintMismatch) || errors.Is(err, api.ErrPlainHTTPDisallowed) {
+		return strings.TrimSpace(err.Error())
+	}
 	if isTransportFailure(err) {
 		return strings.TrimSpace(err.Error())
 	}
@@ -1333,6 +1336,11 @@ func voiceFailureDetail(err error) string {
 }
 
 func isTransportFailure(err error) bool {
+	if errors.Is(err, api.ErrTLSFingerprintMismatch) || errors.Is(err, api.ErrPlainHTTPDisallowed) {
+		// *url.Error implements net.Error, but a pin/transport-security failure
+		// needs its own copy rather than "check Wi-Fi or Tailscale".
+		return false
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
@@ -1344,6 +1352,12 @@ func apiErrorCode(err error) string {
 	var apiErr *api.APIError
 	if errors.As(err, &apiErr) && apiErr.Code != "" {
 		return apiErr.Code
+	}
+	if errors.Is(err, api.ErrTLSFingerprintMismatch) {
+		return "TLS_MISMATCH"
+	}
+	if errors.Is(err, api.ErrPlainHTTPDisallowed) {
+		return "PLAIN_HTTP"
 	}
 	if isTransportFailure(err) {
 		var netErr net.Error

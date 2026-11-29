@@ -772,6 +772,10 @@ func VoiceErrorLabel(code string) string {
 		return T("err.timeout")
 	case "NETWORK":
 		return T("err.network_unreachable")
+	case "TLS_MISMATCH":
+		return T("err.tls_mismatch")
+	case "PLAIN_HTTP":
+		return T("err.plain_http_disallowed")
 	default:
 		return T("err.unexpected")
 	}

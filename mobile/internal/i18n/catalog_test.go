@@ -347,6 +347,10 @@ func TestLabelHelpersAndWindowTitle(t *testing.T) {
 		"SERVICE_UNAVAILABLE":      "err.service_unavailable",
 		"INVALID_LIVEKIT_ENDPOINT": "voice.err.livekit_connect_failed",
 		"VOICE_ERROR":              "err.unexpected",
+		"TIMEOUT":                  "err.timeout",
+		"NETWORK":                  "err.network_unreachable",
+		"TLS_MISMATCH":             "err.tls_mismatch",
+		"PLAIN_HTTP":               "err.plain_http_disallowed",
 	} {
 		if got, want := VoiceErrorLabel(code), Tp(LocaleZhHans, key, nil); got != want {
 			t.Errorf("VoiceErrorLabel(%s) = %q, want %q", code, got, want)
