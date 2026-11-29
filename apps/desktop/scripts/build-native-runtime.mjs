@@ -431,7 +431,7 @@ export async function buildRuntime(
             "build:assets",
             "--skip-precompress",
           ],
-          { cwd: source },
+          { cwd: source, env: selfContainedPnpmEnv },
         );
         await cp(path.join(webSource, "dist"), path.join(web, "dist"), {
           recursive: true,

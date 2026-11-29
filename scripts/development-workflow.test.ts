@@ -175,6 +175,16 @@ describe("active product development commands", () => {
       );
     }
 
+    for (const file of [
+      ".github/actions/setup/action.yml",
+      ".github/actions/desktop-build/action.yml",
+    ]) {
+      const content = await readRepositoryFile(file);
+      expect(content, file).toContain(
+        'pnpm_config_enable_global_virtual_store=false" >>"$GITHUB_ENV"',
+      );
+    }
+
     const { root, env } = await createPnpmPolicyFixture();
     try {
       await writeFile(
