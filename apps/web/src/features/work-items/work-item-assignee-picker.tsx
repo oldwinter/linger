@@ -6,9 +6,11 @@ import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { tenantActorsQueryOptions } from "@/features/rooms/room-queries";
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { useT } from "@/i18n/use-translation";
 
 import { updateFailureMessage } from "./work-item-failure";
 import { useAssignWorkItem } from "./work-item-queries";
+import { workItemsMessages as m } from "./work-items.messages";
 
 /** A candidate list longer than this gets a search field above it. */
 const searchThreshold = 8;
@@ -37,6 +39,7 @@ export function WorkItemAssigneePicker({
   tenantId: string;
   workItemId: string;
 }) {
+  const t = useT();
   const { client } = useTeamHubRuntime();
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
@@ -174,11 +177,11 @@ export function WorkItemAssigneePicker({
         ref={triggerRef}
         type="button"
       >
-        Assign someone
+        {t(m.assignSomeone)}
       </button>
       {open ? (
         <dialog
-          aria-label="Assign someone"
+          aria-label={t(m.assignSomeone)}
           className="app-floating-enter fixed inset-auto z-[100] m-0 flex flex-col overflow-hidden rounded-md bg-popover p-1 text-foreground shadow-md"
           onKeyDown={(event) => {
             if (event.key === "Escape") {
@@ -213,13 +216,13 @@ export function WorkItemAssigneePicker({
         >
           {showSearch ? (
             <input
-              aria-label="Search people and agents"
+              aria-label={t(m.searchPeopleAndAgents)}
               className="min-h-9 w-full shrink-0 rounded-md bg-transparent px-2 text-sm outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring"
               onChange={(event) => setSearch(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === "Enter") event.preventDefault();
               }}
-              placeholder="Search people and agents..."
+              placeholder={t(m.searchPeopleAndAgentsPlaceholder)}
               ref={searchRef}
               role="searchbox"
               value={search}
@@ -228,30 +231,30 @@ export function WorkItemAssigneePicker({
           <div className="workspace-scrollbar min-h-0 overflow-y-auto">
             {actors.isPending ? (
               <p className="p-2 text-xs text-muted-foreground" role="status">
-                Loading people and agents…
+                {t(m.loadingPeopleAndAgents)}
               </p>
             ) : null}
             {actors.isError ? (
               <p className="p-2 text-xs text-app-danger" role="alert">
-                People and agents could not be loaded.
+                {t(m.peopleAndAgentsLoadFailed)}
               </p>
             ) : null}
             {actors.isSuccess && !matches.length ? (
               <p className="p-2 text-xs text-muted-foreground">
                 {needle
-                  ? "No people or agents match."
-                  : "No one available to assign."}
+                  ? t(m.noPeopleOrAgentsMatch)
+                  : t(m.noOneAvailableToAssign)}
               </p>
             ) : null}
             {groups.map(({ actors: groupActors, kind }) => {
               if (!groupActors.length) return null;
               return (
                 <section
-                  aria-label={kind === "human" ? "People" : "Agents"}
+                  aria-label={kind === "human" ? t(m.people) : t(m.agents)}
                   key={kind}
                 >
                   <h4 className="px-2 pb-1 pt-2 text-xs text-muted-foreground">
-                    {kind === "human" ? "People" : "Agents"}
+                    {kind === "human" ? t(m.people) : t(m.agents)}
                   </h4>
                   {groupActors.map((actor) => (
                     <button
@@ -282,7 +285,7 @@ export function WorkItemAssigneePicker({
             })}
             {assign.isPending ? (
               <p className="p-2 text-xs text-muted-foreground" role="status">
-                Assigning…
+                {t(m.assigning)}
               </p>
             ) : null}
             {assign.error ? (

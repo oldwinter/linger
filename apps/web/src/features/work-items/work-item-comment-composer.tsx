@@ -2,8 +2,10 @@ import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 
 import { Button } from "@/components/ui/button";
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
+import { useT } from "@/i18n/use-translation";
 
 import { useCreateWorkItemComment } from "./work-item-queries";
+import { workItemsMessages as m } from "./work-items.messages";
 
 export type WorkItemDraftStatus = "clean" | "dirty" | "pending";
 
@@ -20,6 +22,7 @@ export function WorkItemCommentComposer({
   tenantId: string;
   workItemId: string;
 }) {
+  const t = useT();
   const createComment = useCreateWorkItemComment(tenantId, workItemId);
   const [body, setBody] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -72,34 +75,35 @@ export function WorkItemCommentComposer({
         className="block text-xs font-medium text-app-muted"
         htmlFor={inputId}
       >
-        Add a comment
+        {t(m.addCommentLabel)}
       </label>
       <textarea
         className="block min-h-16 w-full resize-y rounded-lg border border-app-border bg-app-surface px-2.5 py-2 text-sm text-app-ink outline-none placeholder:text-app-placeholder focus-visible:border-app-border-strong focus-visible:ring-2 focus-visible:ring-app-focus"
         disabled={createComment.isPending}
         id={inputId}
         onChange={(event) => setBody(event.target.value)}
-        placeholder="Write a comment…"
+        placeholder={t(m.addCommentPlaceholder)}
         ref={textareaRef}
         rows={2}
         value={body}
       />
       <div className="flex justify-end">
         <Button
+          data-voice-risk="confirm"
           disabled={!text}
           loading={createComment.isPending}
           size="compact"
           tone="primary"
           type="submit"
         >
-          Submit
+          {t(m.submitComment)}
         </Button>
       </div>
       {createComment.error ? (
         <p className="text-xs text-app-danger" role="alert">
           {createComment.error instanceof Error && createComment.error.message
             ? createComment.error.message
-            : "The comment could not be added."}
+            : t(m.commentCouldNotBeAdded)}
         </p>
       ) : null}
     </form>
