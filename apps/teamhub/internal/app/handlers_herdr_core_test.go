@@ -144,7 +144,7 @@ func TestHerdrCoreOpCacheIdempotencyAndConflict(t *testing.T) {
 	hashB := sha256.Sum256([]byte("req-b"))
 	want := agentapi.AgentHerdrCoreCallResponse{
 		ComputerId: "comp-1",
-		ToolName:   agentapi.HerdrCoreToolNameRun,
+		ToolName:   agentapi.Run,
 		Result:     map[string]any{"address": "t9"},
 	}
 	cache.store("agent-1:op-1", hashA, want, now)

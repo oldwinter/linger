@@ -1091,14 +1091,14 @@ func (a *App) callAgentHerdrCore(c *gin.Context) {
 	if !a.decodeAgentRequest(c, &request) {
 		return
 	}
-	if !request.ToolName.Valid() || request.ToolName == agentapi.HerdrCoreToolNameAnswer {
+	if !request.ToolName.Valid() || request.ToolName == agentapi.Answer {
 		a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, "Unsupported herdr-core tool name")
 		return
 	}
 	if request.Arguments == nil {
 		request.Arguments = map[string]any{}
 	}
-	if request.ToolName == agentapi.HerdrCoreToolNameSend {
+	if request.ToolName == agentapi.Send {
 		if rawIf, hasIf := request.Arguments["if"]; hasIf && rawIf != nil {
 			ifStr, ok := rawIf.(string)
 			if !ok || !httpapi.HerdrCoreTerminalSendRequestIf(ifStr).Valid() {

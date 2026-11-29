@@ -15,7 +15,6 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
@@ -677,16 +676,18 @@ func (d *decisionAnswerStep) apply(ctx context.Context, tx pgx.Tx, queries *stor
 			return decisionOutcome{}, errors.New("connection authorizer is not configured")
 		}
 		if err := d.service.connections.SetAgentConnectionWritePolicyInTx(ctx, tx, d.accountID, writeRequest.ConnectionID, authority.RequestedByActorID, "always_allow"); err != nil {
-			switch {
-			case errors.Is(err, externalsource.ErrNotFound):
-				return decisionOutcome{}, ErrForbidden
-			case errors.Is(err, externalsource.ErrNotActive):
-				return decisionOutcome{}, ErrConflict
-			case errors.Is(err, externalsource.ErrInvalid):
-				return decisionOutcome{}, ErrInvalid
-			default:
-				return decisionOutcome{}, err
+			var kindErr interface{ ExternalSourceErrorKind() string }
+			if errors.As(err, &kindErr) {
+				switch kindErr.ExternalSourceErrorKind() {
+				case "not_found":
+					return decisionOutcome{}, ErrForbidden
+				case "not_active":
+					return decisionOutcome{}, ErrConflict
+				case "invalid":
+					return decisionOutcome{}, ErrInvalid
+				}
 			}
+			return decisionOutcome{}, err
 		}
 	case authority.Kind == DecisionKindConnectionAuth && answer.Decision == "approve":
 		if status, err = d.service.beginConnectionAuthorization(ctx, tx, authority, answer.ConnectionID, d.accountID); err != nil {
