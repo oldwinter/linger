@@ -22,9 +22,17 @@ vi.mock("electron", () => ({
       setTemplateImage: () => {},
     }),
   },
+  nativeTheme: {
+    shouldUseDarkColors: false,
+    on: () => {},
+    off: () => {},
+  },
 }));
 
-vi.mock("./tray-icon.js", () => ({ renderTrayIcon: () => Buffer.alloc(0) }));
+vi.mock("./tray-icon.js", () => ({
+  renderComputerUseBadgeIcon: () => Buffer.alloc(0),
+  renderTrayIcon: () => Buffer.alloc(0),
+}));
 
 import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
 
@@ -44,6 +52,12 @@ const startTray = async (systemLanguages: string[] = ["en-US"]) => {
     [
       stubModule("Config"),
       language,
+      {
+        ...stubModule("ComputerDaemon"),
+        computerUseApps: () => [],
+        stopComputerUseApp: () => {},
+        stopAllComputerUse: () => {},
+      } as never,
       { ...stubModule("Status"), current: () => ({ ...status }) } as never,
       { ...stubModule("PowerGuard"), alwaysOn: () => false } as never,
       stubModule("WindowManager"),
