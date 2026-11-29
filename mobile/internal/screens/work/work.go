@@ -367,7 +367,7 @@ func (s *Screen) View(c *ui.Context) {
 						refreshLabel = i18n.T("common.syncing")
 					}
 					refBtn := components.CompactSecondaryButton(c, refreshLabel, theme.IconRefresh, loading)
-					refBtn.MinHeight(40)
+					refBtn.MinHeight(theme.TouchTarget)
 					if refBtn.Clicked() {
 						go s.Refresh(context.Background())
 					}

@@ -357,7 +357,7 @@ func (c *Controller) Connect(ctx context.Context, roomID, roomName, purpose stri
 	// 1. Fetch & enforce TeamHub Voice Media Policy strictly (never bypass policy).
 	pol, err := cl.GetVoiceMediaPolicyC2(ctx, tid)
 	if err != nil {
-		c.failSetup(myGen, PhaseError, apiErrorCode(err), api.PresentError(err))
+		c.failSetup(myGen, PhaseError, apiErrorCode(err), api.PresentErrorDetail(err))
 		return err
 	}
 	if !c.isGenCurrent(myGen) {
@@ -449,10 +449,10 @@ func (c *Controller) Connect(ctx context.Context, roomID, roomName, purpose stri
 				}
 			}
 			c.mu.Unlock()
-			c.failSetup(myGen, PhasePolicyBlocked, code, api.PresentError(err))
+			c.failSetup(myGen, PhasePolicyBlocked, code, api.PresentErrorDetail(err))
 			return err
 		}
-		c.failSetup(myGen, PhaseError, code, api.PresentError(err))
+		c.failSetup(myGen, PhaseError, code, api.PresentErrorDetail(err))
 		return err
 	}
 
@@ -470,7 +470,7 @@ func (c *Controller) Connect(ctx context.Context, roomID, roomName, purpose stri
 	cred, err := cl.CreateVoiceSessionCredential(ctx, sess.ID)
 	if err != nil {
 		cleanupSession()
-		c.failSetup(myGen, PhaseError, apiErrorCode(err), api.PresentError(err))
+		c.failSetup(myGen, PhaseError, apiErrorCode(err), api.PresentErrorDetail(err))
 		return err
 	}
 	if !c.isGenCurrent(myGen) {

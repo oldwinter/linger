@@ -363,8 +363,9 @@ func TestVoiceScreenLocalizesStructuredErrorCodes(t *testing.T) {
 		return scr.Controller().Snapshot().Policy != nil
 	})
 
+	connectErr := errors.New("dial tcp 127.0.0.1:7880: connect: connection refused")
 	transport.mu.Lock()
-	transport.connectErr = errors.New("dial tcp 127.0.0.1:7880: connect: connection refused")
+	transport.connectErr = connectErr
 	transport.mu.Unlock()
 	if err := scr.Controller().Connect(context.Background(), "room_general", "Product Launch", api.VoicePurposeChatLive); err == nil {
 		t.Fatal("expected transport connect error")
@@ -384,7 +385,7 @@ func TestVoiceScreenLocalizesStructuredErrorCodes(t *testing.T) {
 	if !tt.HasText(want) {
 		t.Fatalf("expected localized voice error %q, texts=%v", want, tt.Texts())
 	}
-	if tt.HasText("dial tcp") {
-		t.Fatalf("raw controller error leaked into UI, texts=%v", tt.Texts())
+	if !tt.HasText(i18n.Tp("zh-Hans", "err.detail_suffix", map[string]any{"detail": connectErr.Error()})) {
+		t.Fatalf("expected raw diagnostic retained as localized detail, texts=%v", tt.Texts())
 	}
 }

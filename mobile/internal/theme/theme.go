@@ -40,6 +40,9 @@ var Nature = NaturePalette{
 	Fawn:      ui.Hex("#B07F77"),
 }
 
+// TouchTarget is the minimum side of an interactive control on phone and tablet.
+const TouchTarget float32 = 44
+
 // ElevationTokens holds the shadow and inset-highlight colors shared by tactile controls,
 // chat bubbles, and sculpted avatars.
 type ElevationTokens struct {
@@ -155,7 +158,7 @@ func TownLight() *ui.Theme {
 		AccentText:      ui.Hex("#FAFAF6"),
 		InactiveAccent:  ui.Hex("#5C5A52"),
 		Danger:          ui.Hex("#C43B1F"),
-		Warning:         ui.Hex("#B46A00"),
+		Warning:         ui.Hex("#965700"),
 		Success:         ui.Hex("#2E7A46"),
 		Selection:       ui.RGBA(229, 138, 40, 0.22),
 		Focus:           ui.RGBA(24, 24, 21, 0.35),

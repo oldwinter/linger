@@ -541,7 +541,7 @@ func (s *Screen) viewTopActionRow(c *ui.Context, computers []api.LocalComputer, 
 					if !online {
 						dotCol = t.Warning
 					}
-					chip := ui.Row(c.Key("comp_"+comp.ComputerID)).MinHeight(36).Padding(5, 10).Radius(999).
+					chip := ui.Row(c.Key("comp_"+comp.ComputerID)).MinHeight(theme.TouchTarget).Padding(5, 10).Radius(999).
 						Background(bg).Border(0.75, borderCol).AlignItems(ui.Center).Gap(5).Shrink(0).
 						Role(ui.RoleButton).Label(i18n.Tf("terminals.list.computer_a11y", map[string]any{"name": comp.DisplayName})).Checked(active)
 					if !active && chip.Pressed() {
@@ -561,7 +561,7 @@ func (s *Screen) viewTopActionRow(c *ui.Context, computers []api.LocalComputer, 
 
 		if !unavailable {
 			launchBtn := components.CompactPrimaryButton(c, i18n.T("terminals.launch_short"), nil, false)
-			launchBtn.MinHeight(38).Padding(7, 12)
+			launchBtn.MinHeight(theme.TouchTarget).Padding(7, 12)
 			if launchBtn.Clicked() {
 				components.HapticLight()
 				s.openLaunchSheet()
@@ -578,7 +578,7 @@ func (s *Screen) viewTopActionRow(c *ui.Context, computers []api.LocalComputer, 
 		if loading {
 			refBg, refFg, _ = DisabledButtonColors(t)
 		}
-		refBtn := ui.Row(c.Key("terminals_sync_btn")).Size(38, 38).Radius(19).Background(refBg).
+		refBtn := ui.Row(c.Key("terminals_sync_btn")).Size(theme.TouchTarget, theme.TouchTarget).Radius(theme.TouchTarget / 2).Background(refBg).
 			AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 			Role(ui.RoleButton).Label(syncLbl).Disabled(loading)
 		if !loading {
@@ -689,7 +689,7 @@ func (s *Screen) viewMachineChips(c *ui.Context, machines []herdr.MachineView, t
 					fg = t.AccentText
 					borderCol = t.Accent
 				}
-				chip := ui.Row(c.Key("mach_"+opt.id)).MinHeight(34).Padding(5, 11).Radius(999).
+				chip := ui.Row(c.Key("mach_"+opt.id)).MinHeight(theme.TouchTarget).Padding(5, 11).Radius(999).
 					Background(bg).Border(0.75, borderCol).AlignItems(ui.Center).Gap(5).Shrink(0).
 					Role(ui.RoleButton).Label(i18n.Tf("terminals.list.machine_a11y", map[string]any{"name": opt.label})).Checked(active)
 				if !active && chip.Pressed() {
@@ -760,7 +760,7 @@ func (s *Screen) viewBlockedInbox(c *ui.Context, blocked []herdr.Terminal, m lay
 						ui.Text(c, meta).FontSize(11.5).TextColor(t.TextMuted).MaxLines(1)
 					})
 					inspBtn := components.CompactSecondaryButton(c, i18n.T("terminals.blocked.inspect_btn"), nil, false)
-					inspBtn.MinHeight(38).Padding(7, 12)
+					inspBtn.MinHeight(theme.TouchTarget).Padding(7, 12)
 					if inspBtn.Clicked() {
 						components.HapticLight()
 						s.enterDetail(term.Address)

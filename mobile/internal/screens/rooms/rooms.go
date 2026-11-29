@@ -454,7 +454,7 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 					catchIconCol = ex.Brand
 					catchBorder = ex.Brand.Alpha(0.28)
 				}
-				catchBtn := ui.Row(c).Grow(1).Basis(0).MinHeight(38).Padding(7, catchPadH).Radius(12).
+				catchBtn := ui.Row(c).Grow(1).Basis(0).MinHeight(theme.TouchTarget).Padding(7, catchPadH).Radius(12).
 					Background(catchBg).Border(0.75, catchBorder).
 					AlignItems(ui.Center).Justify(ui.Start).Gap(catchGap).
 					Role(ui.RoleButton).Label(catchLabel)
@@ -481,7 +481,7 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 				}
 
 				newBtn := components.CompactPrimaryButton(c, i18n.T("rooms.new_room"), theme.IconPlus, snap.ActiveHost == nil)
-				newBtn.MinHeight(38)
+				newBtn.MinHeight(theme.TouchTarget)
 				if inSplitPane {
 					newBtn.Padding(6, 10)
 				}
@@ -773,7 +773,7 @@ func (ctl *Controller) viewNewRoomSheet(c *ui.Context, snap state.Snapshot) {
 							for _, act := range snap.Actors {
 								act := act
 								checked := ctl.selectedPeers[act.ID]
-								chk := ui.Checkbox(c.Key(act.ID), &checked, act.DisplayName+" ("+i18n.ActorRoleLabel(act.Kind)+")").MinHeight(38)
+								chk := ui.Checkbox(c.Key(act.ID), &checked, act.DisplayName+" ("+i18n.ActorRoleLabel(act.Kind)+")").MinHeight(theme.TouchTarget)
 								if chk.Changed() {
 									ctl.selectedPeers[act.ID] = checked
 								}

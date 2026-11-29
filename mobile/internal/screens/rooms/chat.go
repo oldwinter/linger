@@ -55,7 +55,7 @@ func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, 
 					ui.Text(c, i18n.Tf("chat.reply_count_bar", map[string]any{"count": len(msgs)})).FontSize(12).FontWeight(500).TextColor(ex.TextSubtle).Grow(1).Basis(0)
 				}
 				inspBtn := components.CompactSecondaryButton(c, i18n.T("chat.inspector"), theme.IconSliders, false)
-				inspBtn.MinHeight(32).Label(i18n.T("rooms.title.inspector"))
+				inspBtn.MinHeight(theme.TouchTarget).Label(i18n.T("rooms.title.inspector"))
 				if inspBtn.Clicked() {
 					ctl.openInspector(roomID, snap)
 				}
@@ -174,7 +174,7 @@ func (ctl *Controller) viewMessageRow(c *ui.Context, snap state.Snapshot, roomID
 				}
 				ui.Text(c, i18n.FormatRoomTime(m.CreatedAt)).FontSize(11).TextColor(ex.TextSubtle).NoWrap()
 			})
-			moreBtn := ui.Row(c).MinHeight(36).MinWidth(36).Padding(4, 8).Radius(8).
+			moreBtn := ui.Row(c).MinHeight(theme.TouchTarget).MinWidth(36).Padding(4, 8).Radius(8).
 				AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 				Role(ui.RoleButton).Label(i18n.T("chat.msg_actions_a11y"))
 			if moreBtn.Pressed() {
@@ -294,7 +294,7 @@ func (ctl *Controller) viewMessageRow(c *ui.Context, snap state.Snapshot, roomID
 						rxBg = ex.BrandTint
 						rxBorder = ex.Brand.Alpha(0.32)
 					}
-					pill := ui.Row(c.Key("rx_"+rx.ReactionID)).MinHeight(36).Padding(4, 10).Radius(999).
+					pill := ui.Row(c.Key("rx_"+rx.ReactionID)).MinHeight(theme.TouchTarget).Padding(4, 10).Radius(999).
 						Background(rxBg).Border(0.75, rxBorder).AlignItems(ui.Center).
 						Role(ui.RoleButton).Label(i18n.Tf("chat.react_a11y", map[string]any{"emoji": rx.ReactionID}))
 					pill.Children(func() {
@@ -305,7 +305,7 @@ func (ctl *Controller) viewMessageRow(c *ui.Context, snap state.Snapshot, roomID
 					}
 				}
 				if hasThreadReplies {
-					thBtn := ui.Row(c).MinHeight(36).Padding(4, 10).Radius(999).Background(ex.BrandTint).
+					thBtn := ui.Row(c).MinHeight(theme.TouchTarget).Padding(4, 10).Radius(999).Background(ex.BrandTint).
 						Border(0.75, ex.Brand.Alpha(0.28)).AlignItems(ui.Center).Role(ui.RoleButton).Label(i18n.T("chat.thread_btn"))
 					thBtn.Children(func() {
 						ui.Text(c, i18n.Tf("chat.thread_replies", map[string]any{"count": m.Thread.ReplyCount})+" ›").FontSize(11.5).FontWeight(600).TextColor(ex.BrandText).NoWrap()
@@ -580,7 +580,7 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 					}
 					for _, up := range uploads {
 						up := up
-						ui.Row(c.Key(up.ID)).MinHeight(30).Padding(4, 9).Radius(999).Background(ex.MutedBg).
+						ui.Row(c.Key(up.ID)).MinHeight(theme.TouchTarget).Padding(4, 9).Radius(999).Background(ex.MutedBg).
 							Border(0.75, ex.SubtleBorder).Gap(6).AlignItems(ui.Center).Children(func() {
 							ui.Text(c, up.Filename).FontSize(11.5).FontWeight(500).TextColor(t.Text).MaxLines(1)
 							rmBtn := ui.Row(c).Size(22, 22).AlignItems(ui.Center).Justify(ui.Center).Role(ui.RoleButton).Label(i18n.Tf("chat.remove_att_a11y", map[string]any{"name": up.Filename}))
@@ -1142,7 +1142,7 @@ func ghostActionButton(c *ui.Context, label string, onTap func()) {
 func composerToolChip(c *ui.Context, label string, onTap func()) {
 	t := c.Theme()
 	ex := theme.Extra(t)
-	btn := ui.Row(c).MinHeight(30).Padding(4, 9).Radius(999).Background(ex.MutedBg).
+	btn := ui.Row(c).MinHeight(theme.TouchTarget).Padding(4, 9).Radius(999).Background(ex.MutedBg).
 		AlignItems(ui.Center).Justify(ui.Center).Role(ui.RoleButton).Label(label)
 	if btn.Pressed() {
 		btn.Background(t.SurfacePressed)

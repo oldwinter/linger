@@ -463,7 +463,7 @@ func (s *Screen) viewWorkItemDetailSheet(c *ui.Context) {
 				// Assignees section
 				components.SectionCard(c, i18n.T("work.issues.assignees"), "", func() {
 					addBtn := components.SecondaryTouchButton(c, i18n.T("work.issues.assign_btn"), s.detailBusy)
-					addBtn.MinHeight(34).Padding(6, 10)
+					addBtn.MinHeight(theme.TouchTarget).Padding(6, 10)
 					if addBtn.Clicked() {
 						s.assigneeSheet = true
 					}
@@ -475,7 +475,7 @@ func (s *Screen) viewWorkItemDetailSheet(c *ui.Context) {
 					ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
 						for _, a := range wi.Assignees {
 							a := a
-							chip := ui.Row(c.Key(a.Actor.ID)).MinHeight(34).Padding(4, 10).Radius(999).
+							chip := ui.Row(c.Key(a.Actor.ID)).MinHeight(theme.TouchTarget).Padding(4, 10).Radius(999).
 								Background(theme.Extra(t).MutedBg).AlignItems(ui.Center).Gap(6).
 								Role(ui.RoleButton).Label(i18n.Tf("work.issues.remove_assignee_a11y", map[string]any{"name": a.Actor.DisplayName}))
 							chip.Children(func() {
@@ -509,7 +509,7 @@ func (s *Screen) viewWorkItemDetailSheet(c *ui.Context) {
 									ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
 										ui.Text(c, cm.Author.DisplayName).FontSize(12).FontWeight(600).TextColor(t.Text)
 										ui.Row(c).Gap(6).Children(func() {
-											eb := ui.Row(c).MinHeight(36).PaddingX(10).Radius(8).Background(t.Surface).
+											eb := ui.Row(c).MinHeight(theme.TouchTarget).PaddingX(10).Radius(8).Background(t.Surface).
 												AlignItems(ui.Center).Role(ui.RoleButton).Label(i18n.T("work.issues.edit_comment_a11y"))
 											eb.Children(func() {
 												ui.Text(c, i18n.T("common.edit")).FontSize(11.5).FontWeight(600).TextColor(t.Accent)
@@ -519,7 +519,7 @@ func (s *Screen) viewWorkItemDetailSheet(c *ui.Context) {
 												s.editingCommentVer = cm.Version
 												s.editingCommentBody = cm.Body
 											}
-											db := ui.Row(c).MinHeight(36).PaddingX(10).Radius(8).Background(t.Surface).
+											db := ui.Row(c).MinHeight(theme.TouchTarget).PaddingX(10).Radius(8).Background(t.Surface).
 												AlignItems(ui.Center).Role(ui.RoleButton).Label(i18n.T("work.issues.delete_comment_a11y"))
 											db.Children(func() {
 												ui.Text(c, i18n.T("common.delete")).FontSize(11.5).FontWeight(600).TextColor(t.Danger)

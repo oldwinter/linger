@@ -74,7 +74,7 @@ func (s *Screen) viewProfileSection(c *ui.Context) {
 						lbl = i18n.T("common.cancel")
 					}
 					btn := components.SecondaryTouchButton(c, lbl, pp == nil || pp.Current == nil)
-					btn.MinHeight(34).Padding(4, 10)
+					btn.MinHeight(theme.TouchTarget).Padding(4, 10)
 					if btn.Clicked() {
 						s.ppEditing = !s.ppEditing
 						if s.ppEditing && pp != nil && pp.Current != nil {

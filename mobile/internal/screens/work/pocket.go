@@ -151,7 +151,7 @@ func (s *Screen) viewPocketSegment(c *ui.Context) {
 									Radius(12).Background(theme.Extra(t).MutedBg).Border(0.75, theme.Extra(t).SubtleBorder)
 								card.Children(func() {
 									ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-										hdr := ui.Row(c).Grow(1).Basis(0).MinHeight(36).AlignItems(ui.Center).
+										hdr := ui.Row(c).Grow(1).Basis(0).MinHeight(theme.TouchTarget).AlignItems(ui.Center).
 											Role(ui.RoleButton).Label(i18n.Tf("work.pocket.note_a11y", map[string]any{"date": n.Date}))
 										hdr.Children(func() {
 											ui.Text(c, n.Date).FontSize(13).FontWeight(600).TextColor(t.Text)
@@ -163,7 +163,7 @@ func (s *Screen) viewPocketSegment(c *ui.Context) {
 												s.pocketExpandedDate = n.Date
 											}
 										}
-										delBtn := ui.Row(c).MinHeight(36).PaddingX(10).Radius(8).Background(t.Surface).
+										delBtn := ui.Row(c).MinHeight(theme.TouchTarget).PaddingX(10).Radius(8).Background(t.Surface).
 											AlignItems(ui.Center).Role(ui.RoleButton).Label(i18n.Tf("work.pocket.delete_a11y", map[string]any{"date": n.Date}))
 										delBtn.Children(func() {
 											ui.Text(c, i18n.T("common.delete")).FontSize(11).FontWeight(600).TextColor(t.Danger)

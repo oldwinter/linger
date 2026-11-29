@@ -361,7 +361,7 @@ func (s *Screen) View(c *ui.Context) {
 						s.submitLiveSearch()
 					}
 					searchBtn := components.CompactPrimaryButton(c, i18n.T("library.search.btn"), nil, s.searchBusy || strings.TrimSpace(s.searchQuery) == "")
-					searchBtn.MinHeight(38)
+					searchBtn.MinHeight(theme.TouchTarget)
 					if searchBtn.Clicked() {
 						s.submitLiveSearch()
 					}
@@ -382,7 +382,7 @@ func (s *Screen) View(c *ui.Context) {
 							refLabel = i18n.T("common.syncing")
 						}
 						refBtn := components.CompactSecondaryButton(c, refLabel, theme.IconRefresh, loading)
-						refBtn.MinHeight(40)
+						refBtn.MinHeight(theme.TouchTarget)
 						if refBtn.Clicked() {
 							go s.Refresh(context.Background())
 						}

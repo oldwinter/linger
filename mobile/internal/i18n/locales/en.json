@@ -97,6 +97,9 @@
   "err.network_unreachable": "Couldn't reach host — check Wi-Fi or Tailscale and retry.",
   "err.tls_mismatch": "Host security fingerprint changed — re-pair to verify.",
   "err.plain_http_disallowed": "Plain HTTP requires explicit opt-in under Advanced.",
+  "err.detail_suffix": " — Details: {detail}",
+  "err.request_failed": "The server rejected this request ({code}).",
+  "err.unexpected": "Something went wrong. Try again.",
 
   "role.owner": "Owner",
   "role.member": "Member",

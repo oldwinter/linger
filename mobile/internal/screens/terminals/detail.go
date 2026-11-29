@@ -269,7 +269,7 @@ func (s *Screen) viewDetail(c *ui.Context) {
 				BorderWidth(0, 0, 0.75, 0).BorderColor(ex.Divider).Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 					backBtn := components.CompactSecondaryButton(c, i18n.T("terminals.detail.back_list"), theme.IconBack, false)
-					backBtn.MinHeight(40)
+					backBtn.MinHeight(theme.TouchTarget)
 					if backBtn.Clicked() {
 						components.HapticLight()
 						s.exitDetail()
@@ -291,7 +291,7 @@ func (s *Screen) viewDetail(c *ui.Context) {
 						liveBg = t.Accent
 						liveFg = t.AccentText
 					}
-					liveBtn := ui.Row(c.Key("detail_live_toggle")).MinHeight(40).Padding(7, 12).Radius(999).
+					liveBtn := ui.Row(c.Key("detail_live_toggle")).MinHeight(theme.TouchTarget).Padding(7, 12).Radius(999).
 						Background(liveBg).AlignItems(ui.Center).Justify(ui.Center).Gap(6).Shrink(0).
 						Role(ui.RoleButton).Label(streamLbl).Checked(attActive).Disabled(liveDisabled)
 					if !liveDisabled && !attActive {
@@ -322,7 +322,7 @@ func (s *Screen) viewDetail(c *ui.Context) {
 					}
 
 					refBtn := components.CompactSecondaryButton(c, i18n.T("common.refresh"), theme.IconRefresh, detailBusy)
-					refBtn.MinHeight(40)
+					refBtn.MinHeight(theme.TouchTarget)
 					if refBtn.Clicked() {
 						components.HapticLight()
 						go s.refreshDetailSnapshot(context.Background(), addr)

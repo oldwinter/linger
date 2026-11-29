@@ -107,7 +107,7 @@ func StatusBanner(c *ui.Context, tone Tone, message, actionLabel string, onActio
 		})
 		ui.Text(c, message).Grow(1).Basis(0).FontSize(13).LineHeight(1.35).TextColor(t.Text)
 		if actionLabel != "" && onAction != nil {
-			btn := ui.Row(c).MinHeight(40).Padding(6, 12).Radius(999).Background(t.Surface).
+			btn := ui.Row(c).MinHeight(theme.TouchTarget).Padding(6, 12).Radius(999).Background(t.Surface).
 				Border(0.75, fg.Alpha(0.28)).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 				Role(ui.RoleButton).Label(actionLabel)
 			if btn.Pressed() {
@@ -254,7 +254,7 @@ func SegmentedControl(c *ui.Context, selected *int, labels ...string) bool {
 				bg = ex.ElevatedBg
 				fg = t.Text
 			}
-			seg := ui.Row(c.Key(i)).Grow(1).Basis(0).MinHeight(40).PaddingX(padX).Radius(9).
+			seg := ui.Row(c.Key(i)).Grow(1).Basis(0).MinHeight(theme.TouchTarget).PaddingX(padX).Radius(9).
 				Background(bg).AlignItems(ui.Center).Justify(ui.Center).
 				Role(ui.RoleTab).Label(label).Checked(on)
 			if on {
@@ -298,7 +298,7 @@ func FilterPillBar(c *ui.Context, selected *int, labels ...string) bool {
 					fg = t.AccentText
 					borderCol = t.Accent
 				}
-				pill := ui.Row(c.Key(i)).MinHeight(40).PaddingX(10).Radius(999).
+				pill := ui.Row(c.Key(i)).MinHeight(theme.TouchTarget).PaddingX(10).Radius(999).
 					Background(bg).Border(0.75, borderCol).
 					AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 					Role(ui.RoleTab).Label(label).Checked(on)
@@ -392,7 +392,7 @@ func ConnectionHealthChip(c *ui.Context, hostName string, connected, tlsPinned, 
 		label = i18n.T("conn.badge.reconnecting")
 	}
 	_, dotCol := toneColors(t, tone)
-	chip := ui.Row(c).MinHeight(36).Padding(5, 10).Radius(999).Background(t.Surface).
+	chip := ui.Row(c).MinHeight(theme.TouchTarget).Padding(5, 10).Radius(999).Background(t.Surface).
 		AlignItems(ui.Center).Gap(6).Shrink(0).
 		Role(ui.RoleButton).Label(i18n.Tf("conn.badge.a11y", map[string]any{"label": label}))
 	ApplyCardElevation(chip, t)
@@ -486,7 +486,7 @@ func CompactPrimaryButton(c *ui.Context, label string, icon theme.IconFunc, disa
 	if disabled {
 		bg = ex.MutedBg
 	}
-	btn := ui.Row(c).MinHeight(40).Padding(8, 13).Radius(999).Background(bg).
+	btn := ui.Row(c).MinHeight(theme.TouchTarget).Padding(8, 13).Radius(999).Background(bg).
 		AlignItems(ui.Center).Justify(ui.Center).Gap(5).Shrink(0).
 		Role(ui.RoleButton).Label(label).Disabled(disabled)
 	if !disabled {
@@ -547,7 +547,7 @@ func CompactSecondaryButton(c *ui.Context, label string, icon theme.IconFunc, di
 	if disabled {
 		bg = ex.MutedBg
 	}
-	btn := ui.Row(c).MinHeight(40).Padding(7, 12).Radius(999).Background(bg).
+	btn := ui.Row(c).MinHeight(theme.TouchTarget).Padding(7, 12).Radius(999).Background(bg).
 		AlignItems(ui.Center).Justify(ui.Center).Gap(5).Shrink(0).
 		Role(ui.RoleButton).Label(label).Disabled(disabled)
 	if !disabled {

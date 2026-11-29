@@ -286,6 +286,7 @@ func (s *Screen) ViewBody(c *ui.Context) {
 					if strings.TrimSpace(errText) == "" {
 						errText = i18n.T("voice.status.error")
 					}
+					errText += i18n.DetailSuffix(vsnap.ErrorMessage)
 					components.ErrorInline(c, errText, func() {
 						s.launchAsync(func() {
 							_ = s.ctl.Connect(context.Background(), roomID, roomName, vsnap.Purpose)

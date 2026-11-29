@@ -84,7 +84,7 @@ func (s *Screen) viewDocsSegment(c *ui.Context) {
 									bg = t.Accent
 									fg = t.AccentText
 								}
-								chip := ui.Row(c.Key(rm.ID)).MinHeight(34).PaddingX(12).Radius(999).Background(bg).
+								chip := ui.Row(c.Key(rm.ID)).MinHeight(theme.TouchTarget).PaddingX(12).Radius(999).Background(bg).
 									AlignItems(ui.Center).Shrink(0).Role(ui.RoleTab).Label(i18n.Tf("library.docs.room_chip_a11y", map[string]any{"name": rm.Name})).Checked(on)
 								chip.Children(func() {
 									ui.Text(c, rm.Name).FontSize(12).FontWeight(600).TextColor(fg).NoWrap()
@@ -826,7 +826,7 @@ func (s *Screen) viewDocCommentsSheet(c *ui.Context) {
 								btnLbl = i18n.T("library.docs.reopen_btn")
 							}
 							resBtn := components.SecondaryTouchButton(c, btnLbl, false)
-							resBtn.MinHeight(32).Padding(4, 10)
+							resBtn.MinHeight(theme.TouchTarget).Padding(4, 10)
 							if resBtn.Clicked() {
 								s.resolveDocThreadAsync(th.ID, !th.Resolved)
 							}
@@ -849,7 +849,7 @@ func (s *Screen) viewDocCommentsSheet(c *ui.Context) {
 							})
 						} else {
 							rb := components.SecondaryTouchButton(c, i18n.T("library.docs.reply_btn"), false)
-							rb.MinHeight(32)
+							rb.MinHeight(theme.TouchTarget)
 							if rb.Clicked() {
 								s.replyThreadID = th.ID
 								s.replyInput = ""

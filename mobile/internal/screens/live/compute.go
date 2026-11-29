@@ -114,24 +114,24 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 					})
 					ui.Row(c).FillWidth().Gap(6).Children(func() {
 						permBtn := components.CompactSecondaryButton(c, i18n.T("live.compute.permissions_btn"), nil, false)
-						permBtn.Grow(1).Basis(0).MinHeight(34).Padding(6, 6)
+						permBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget).Padding(6, 6)
 						if permBtn.Clicked() {
 							ctl.openPermissionsSheet(comp.ComputerID)
 						}
 						brBtn := components.CompactSecondaryButton(c, i18n.T("live.compute.chrome_link_btn"), nil, false)
-						brBtn.Grow(1).Basis(0).MinHeight(34).Padding(6, 6)
+						brBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget).Padding(6, 6)
 						if brBtn.Clicked() {
 							ctl.openBrowserSheet(comp.ComputerID)
 						}
 						scanBtn := components.CompactSecondaryButton(c, i18n.T("live.compute.scan_skills_btn"), nil, false)
-						scanBtn.Grow(1).Basis(0).MinHeight(34).Padding(6, 6)
+						scanBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget).Padding(6, 6)
 						if scanBtn.Clicked() {
 							ctl.scanSkillsAsync(snap.TenantID, comp.ComputerID)
 						}
 					})
 					if ctl.nav.OnOpenTerminals != nil {
 						termBtn := components.CompactSecondaryButton(c, i18n.T("terminals.live_entry_btn"), theme.IconTerminal, false)
-						termBtn.FillWidth().MinHeight(36)
+						termBtn.FillWidth().MinHeight(theme.TouchTarget)
 						if termBtn.Clicked() {
 							ctl.nav.OnOpenTerminals(comp.ComputerID)
 						}
@@ -180,7 +180,7 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 				if isCurrent {
 					segLabel = label + " \u2713"
 				}
-				btn := ui.Row(c.Key("ms_" + m)).Grow(1).Basis(0).MinHeight(40).PaddingX(6).Radius(9).
+				btn := ui.Row(c.Key("ms_" + m)).Grow(1).Basis(0).MinHeight(theme.TouchTarget).PaddingX(6).Radius(9).
 					Background(bg).AlignItems(ui.Center).Justify(ui.Center).
 					Role(ui.RoleTab).Label(label).Checked(isCurrent).Disabled(disabled)
 				if !disabled && !isCurrent && btn.Pressed() {
@@ -387,7 +387,7 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 								lbl = i18n.T("live.compute.canceling")
 							}
 							b := components.DangerTouchButton(c, lbl, busy)
-							b.MinHeight(40)
+							b.MinHeight(theme.TouchTarget)
 							if b.Clicked() {
 								ctl.actOnLocalModelAsync(lm.Computer.ComputerID, mod.ID, mod.Name, "cancel_pull", nil)
 							}
@@ -418,7 +418,7 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 								}
 							}
 							rm := components.DangerTouchButton(c, i18n.T("common.remove"), busy)
-							rm.MinHeight(40)
+							rm.MinHeight(theme.TouchTarget)
 							if rm.Clicked() {
 								ctl.mu.Lock()
 								ctl.removeModelID = mod.ID
@@ -436,7 +436,7 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 								ctl.actOnLocalModelAsync(lm.Computer.ComputerID, mod.ID, mod.Name, "unload", nil)
 							}
 							rm := components.DangerTouchButton(c, i18n.T("common.remove"), busy)
-							rm.MinHeight(40)
+							rm.MinHeight(theme.TouchTarget)
 							if rm.Clicked() {
 								ctl.mu.Lock()
 								ctl.removeModelID = mod.ID
@@ -875,7 +875,7 @@ func (ctl *Controller) viewBYOKSheet(c *ui.Context, snap state.Snapshot) {
 							if m.Name != nil && *m.Name != "" {
 								lbl = *m.Name + " (" + m.ID + ")"
 							}
-							row := ui.Row(c.Key("bm_"+m.ID)).FillWidth().MinHeight(40).Padding(6, 8).Radius(8).
+							row := ui.Row(c.Key("bm_"+m.ID)).FillWidth().MinHeight(theme.TouchTarget).Padding(6, 8).Radius(8).
 								AlignItems(ui.Center).Role(ui.RoleButton).Label(i18n.Tf("live.compute.select_model_a11y", map[string]any{"id": m.ID}))
 							row.Children(func() { ui.Text(c, lbl).FontSize(13).TextColor(t.Accent) })
 							if row.Clicked() {
