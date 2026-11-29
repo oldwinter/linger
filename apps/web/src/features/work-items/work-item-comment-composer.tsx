@@ -89,6 +89,7 @@ export function WorkItemCommentComposer({
       />
       <div className="flex justify-end">
         <Button
+          data-voice-risk="confirm"
           disabled={!text}
           loading={createComment.isPending}
           size="compact"
