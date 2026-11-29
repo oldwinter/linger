@@ -116,7 +116,7 @@ export function MoveFolderPickerDialog({
           />
           <input
             aria-label={t(m.searchFolders)}
-            className="h-10 w-full rounded-lg border border-border bg-card pl-10 pr-9 text-sm text-foreground outline-none transition-colors placeholder:text-app-placeholder hover:border-border-hover focus:border-foreground focus:ring-2 focus:ring-ring"
+            className="h-10 w-full rounded-lg border border-border bg-card pl-10 pr-10 text-sm text-foreground outline-none transition-colors placeholder:text-app-placeholder hover:border-border-hover focus:border-foreground focus:ring-2 focus:ring-ring"
             onChange={(event) => setQuery(event.target.value)}
             placeholder={t(m.searchFoldersPlaceholder)}
             role="searchbox"
@@ -126,7 +126,7 @@ export function MoveFolderPickerDialog({
           {query ? (
             <button
               aria-label={t(m.clearFolderSearch)}
-              className="absolute right-2 top-1/2 flex size-7 -translate-y-1/2 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+              className="absolute right-2 top-1/2 flex size-8 -translate-y-1/2 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
               onClick={() => setQuery("")}
               type="button"
             >
@@ -135,7 +135,7 @@ export function MoveFolderPickerDialog({
           ) : null}
         </label>
 
-        <div className="workspace-scrollbar mt-3 min-h-56 overflow-y-auto rounded-lg border border-border bg-card p-1 sm:max-h-[48vh]">
+        <div className="workspace-scrollbar mt-3 min-h-56 overflow-y-auto rounded-lg border border-app-border bg-app-surface p-1 sm:max-h-[48vh]">
           {normalizedQuery ? (
             <FolderSearchResults
               currentTargetId={currentTargetId}
