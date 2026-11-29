@@ -83,5 +83,6 @@
   min-height: 120px;
   max-width: none;
   border: 0;
+  background: transparent;
   pointer-events: none;
 }
