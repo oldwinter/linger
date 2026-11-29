@@ -3,8 +3,27 @@ import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
+import { translate } from "@/i18n/language";
 
 import { AwayRecapCard } from "./away-recap-card";
+import { roomListMessages as m } from "./room-list.messages";
+
+function recapSummary(
+  messageCount: number,
+  roomCount: number,
+  mentionCount: number,
+) {
+  const messages = translate(m.awayRecapNewMessages, { count: messageCount });
+  const rooms = translate(m.awayRecapInRooms, { count: roomCount });
+  if (mentionCount === 0) {
+    return translate(m.awayRecapSummary, { messages, rooms });
+  }
+  return translate(m.awayRecapSummaryWithMentions, {
+    mentions: translate(m.awayRecapMentions, { count: mentionCount }),
+    messages,
+    rooms,
+  });
+}
 
 const DAY = "2026-07-24T";
 const DISMISSAL_KEY = "away-recap-dismissed.v1:account-a:tenant-a";
@@ -113,17 +132,20 @@ describe("AwayRecapCard", () => {
     ]);
 
     expect(
-      screen.getByRole("heading", { name: "While you were away" }),
+      screen.getByRole("heading", { name: translate(m.awayRecapTitle) }),
     ).toBeVisible();
+    expect(screen.getByText(recapSummary(12, 4, 1))).toBeVisible();
     expect(
-      screen.getByText("12 new messages in 4 rooms, 1 mention"),
-    ).toBeVisible();
+      screen.getByRole("button", { name: translate(m.dismissRecap) }),
+    ).toHaveClass("size-8", "focus-visible:ring-app-focus");
     expect(screen.getByText("Ship the draft")).toBeVisible();
     expect(screen.getByText("Ready to go")).toBeVisible();
     expect(screen.getByText("Restarted the worker")).toBeVisible();
     expect(screen.queryByText("Old news")).not.toBeInTheDocument();
     expect(
-      screen.getByRole("link", { name: "Catch up, 4 chats" }),
+      screen.getByRole("link", {
+        name: translate(m.catchUpChats, { count: 4 }),
+      }),
     ).toHaveAttribute("href", "/t/tenant-a/rooms/catch-up");
   });
 
@@ -146,7 +168,7 @@ describe("AwayRecapCard", () => {
     );
     expect(screen.queryByText("room-design")).not.toBeInTheDocument();
     expect(
-      screen.getByRole("heading", { name: "While you were away" }),
+      screen.getByRole("heading", { name: translate(m.awayRecapTitle) }),
     ).toBeVisible();
     expect(screen.getByText("room-release")).toBeVisible();
   });
@@ -159,23 +181,25 @@ describe("AwayRecapCard", () => {
       }),
     ];
     const first = renderCard(rooms);
-    fireEvent.click(screen.getByRole("button", { name: "Dismiss recap" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.dismissRecap) }),
+    );
 
     expect(
-      screen.queryByRole("heading", { name: "While you were away" }),
+      screen.queryByRole("heading", { name: translate(m.awayRecapTitle) }),
     ).not.toBeInTheDocument();
     expect(localStorage.getItem(DISMISSAL_KEY)).toBe(`${DAY}11:00:00Z`);
     first.unmount();
 
     const again = renderCard(rooms);
     expect(
-      screen.queryByRole("heading", { name: "While you were away" }),
+      screen.queryByRole("heading", { name: translate(m.awayRecapTitle) }),
     ).not.toBeInTheDocument();
     again.unmount();
 
     const otherAccount = renderCard(rooms, { accountId: "account-b" });
     expect(
-      screen.getByRole("heading", { name: "While you were away" }),
+      screen.getByRole("heading", { name: translate(m.awayRecapTitle) }),
     ).toBeVisible();
     otherAccount.unmount();
 
@@ -187,11 +211,9 @@ describe("AwayRecapCard", () => {
       }),
     ]);
     expect(
-      screen.getByRole("heading", { name: "While you were away" }),
+      screen.getByRole("heading", { name: translate(m.awayRecapTitle) }),
     ).toBeVisible();
-    expect(
-      screen.getByText("6 new messages in 2 rooms, 1 mention"),
-    ).toBeVisible();
+    expect(screen.getByText(recapSummary(6, 2, 1))).toBeVisible();
   });
 
   it("shows nothing when no Room has unread Messages", () => {
@@ -201,7 +223,7 @@ describe("AwayRecapCard", () => {
     ]);
 
     expect(
-      screen.queryByRole("heading", { name: "While you were away" }),
+      screen.queryByRole("heading", { name: translate(m.awayRecapTitle) }),
     ).not.toBeInTheDocument();
   });
 });

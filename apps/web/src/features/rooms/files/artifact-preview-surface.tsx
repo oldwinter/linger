@@ -281,7 +281,7 @@ function ArtifactPreviewSidebarActions({
       {openDocumentHref ? (
         <a
           aria-label={t(m.openDocument)}
-          className="flex size-7 items-center justify-center rounded-sm text-app-muted transition-colors hover:bg-accent hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="flex size-8 items-center justify-center rounded-sm text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
           href={openDocumentHref}
           title={t(m.openDocument)}
         >
@@ -290,7 +290,7 @@ function ArtifactPreviewSidebarActions({
       ) : null}
       <button
         aria-label={t(m.downloadFile, { name: displayName })}
-        className="flex size-7 items-center justify-center rounded-sm text-app-muted transition-colors hover:bg-accent hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+        className="flex size-8 items-center justify-center rounded-sm text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-40"
         disabled={!preview || isDownloading}
         onClick={onDownload}
         title={t(m.download)}

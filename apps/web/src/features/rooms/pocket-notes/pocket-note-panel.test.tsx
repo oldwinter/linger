@@ -16,9 +16,11 @@ import type {
   TeamHubPocketNotePage,
 } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { translate } from "@/i18n/language";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import PocketNotePanel from "./pocket-note-panel";
+import { pocketNotesMessages as m } from "./pocket-notes.messages";
 
 const download = vi.hoisted(() => ({ triggerArtifactDownload: vi.fn() }));
 const clipboard = vi.hoisted(() => ({ writeClipboardText: vi.fn() }));
@@ -282,7 +284,7 @@ describe("PocketNotePanel search", () => {
       hasMore ? page(notes(), "2026-09-30") : page(notes()),
     );
     await openAllNotes();
-    return screen.getByRole("searchbox", { name: "Search notes" });
+    return screen.getByRole("searchbox", { name: translate(m.searchNotes) });
   }
 
   it("filters the list to notes holding every word and highlights them", async () => {
@@ -306,7 +308,18 @@ describe("PocketNotePanel search", () => {
       screen.queryByText("Shipped the graph preview"),
     ).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Clear note search" }));
+    const clear = screen.getByRole("button", {
+      name: translate(m.clearNoteSearch),
+    });
+    expect(clear).toHaveClass("size-8", "hover:bg-app-hover");
+    expect(clear).not.toHaveClass("sm:size-5", "size-6");
+    expect(search.closest("label")).toHaveClass(
+      "h-9",
+      "border-app-border",
+      "bg-app-surface",
+    );
+    expect(search.closest("label")).not.toHaveClass("sm:h-8");
+    fireEvent.click(clear);
 
     expect(search).toHaveValue("");
     expect(screen.getByText("Shipped the graph preview")).toBeVisible();
@@ -322,7 +335,9 @@ describe("PocketNotePanel search", () => {
       screen.getByRole("button", { name: "Load earlier notes" }),
     ).toBeVisible();
 
-    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.clearSearch) }),
+    );
 
     expect(screen.getByText("Shipped the graph preview")).toBeVisible();
     expect(screen.getByText("Reviewed the flashback card")).toBeVisible();
@@ -361,9 +376,12 @@ describe("PocketNotePanel month groups", () => {
       ]),
     );
     await openAllNotes();
-    fireEvent.change(screen.getByRole("searchbox", { name: "Search notes" }), {
-      target: { value: "idea" },
-    });
+    fireEvent.change(
+      screen.getByRole("searchbox", { name: translate(m.searchNotes) }),
+      {
+        target: { value: "idea" },
+      },
+    );
 
     const headings = screen.getAllByRole("heading");
     expect(headings.map((heading) => heading.textContent)).toEqual([
@@ -516,9 +534,12 @@ describe("PocketNotePanel jump to today", () => {
     placeList({ card: [600, 718], container: [100, 540] });
     expect(jumpButton()).toBeVisible();
 
-    fireEvent.change(screen.getByRole("searchbox", { name: "Search notes" }), {
-      target: { value: "yesterday" },
-    });
+    fireEvent.change(
+      screen.getByRole("searchbox", { name: translate(m.searchNotes) }),
+      {
+        target: { value: "yesterday" },
+      },
+    );
 
     expect(jumpButton()).not.toBeInTheDocument();
   });
@@ -551,7 +572,9 @@ describe("PocketNotePanel jump to today", () => {
   it("keeps a search that shows today after the jump", async () => {
     renderPanel(async () => page(notes()));
     await openAllNotes();
-    const search = screen.getByRole("searchbox", { name: "Search notes" });
+    const search = screen.getByRole("searchbox", {
+      name: translate(m.searchNotes),
+    });
     fireEvent.change(search, { target: { value: "first" } });
     placeList({ card: [600, 718], container: [100, 540] });
 
@@ -567,7 +590,9 @@ describe("PocketNotePanel jump to today", () => {
       page([note("2026-09-30", "Yesterday's idea")]),
     );
     await openAllNotes();
-    const search = screen.getByRole("searchbox", { name: "Search notes" });
+    const search = screen.getByRole("searchbox", {
+      name: translate(m.searchNotes),
+    });
     fireEvent.change(search, { target: { value: "Yesterday" } });
 
     fireEvent.click(screen.getByRole("button", { name: /^Delete / }));

@@ -3393,6 +3393,7 @@
   "pocketNotes": {
     "allNotes": "全部笔记",
     "backToAllNotes": "返回全部笔记",
+    "backToTheNote": "返回笔记",
     "clearNoteSearch": "清除笔记搜索",
     "clearSearch": "清除搜索",
     "closeNotes": "关闭笔记",
@@ -3410,6 +3411,7 @@
     "couldNotDownload": "无法下载笔记，请重试。",
     "couldNotLoad": "无法加载笔记",
     "couldNotSave": "无法保存 · 继续输入会再试一次",
+    "couldNotSendTryAgain": "无法发送。请重试。",
     "deleteNote": "删除笔记",
     "deletePage": "删除“{page}”这一页",
     "deletePageQuestion": "要删除“{page}”这一页吗？",
@@ -3428,6 +3430,7 @@
     "microphoneOtherTab": "麦克风正在另一个标签页中使用。",
     "noNotesMatch": "没有匹配“{query}”的笔记。",
     "nothingWritten": "还没有写内容",
+    "openChat": "打开对话",
     "pageCount": {
       "other": "{count} 页"
     },
@@ -3442,9 +3445,14 @@
     "saving": "正在保存…",
     "searchNotes": "搜索笔记",
     "searchPlaceholder": "按日期或内容搜索",
+    "send": "发送",
+    "sending": "正在发送",
+    "sentToAnotherMe": "已发送给 Another Me",
     "stopDictation": "停止听写",
+    "tellAnotherMe": "告诉 Another Me",
     "today": "今天",
     "todayNote": "今天的笔记",
+    "todayNoteInChat": "今天的笔记已出现在该对话中。",
     "todayTitle": "今天 · {date}",
     "unsyncedLocalDraft": "未同步的本地草稿",
     "unsyncedLocalDraftDetail": "目前仅保存在此设备上，同步后生效。"
@@ -3858,6 +3866,17 @@
     "workingPhaseReplying": "正在回复",
     "workingPhaseWorking": "正在工作",
     "awayRecapTitle": "你离开期间",
+    "awayRecapInRooms": {
+      "other": "在 {count} 个 Room 中"
+    },
+    "awayRecapMentions": {
+      "other": "{count} 条提及"
+    },
+    "awayRecapNewMessages": {
+      "other": "{count} 条新消息"
+    },
+    "awayRecapSummary": "{messages}{rooms}",
+    "awayRecapSummaryWithMentions": "{messages}{rooms}，{mentions}",
     "dismissRecap": "关闭摘要",
     "dismiss": "关闭",
     "anotherMeArrived": "Another Me 发来新消息"

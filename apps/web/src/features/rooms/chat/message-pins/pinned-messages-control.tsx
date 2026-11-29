@@ -258,7 +258,7 @@ export function PinnedMessagesControl({
                 </div>
               </div>
               {!isPending && !isError && pins.length > 0 ? (
-                <label className="mb-1 flex h-8 shrink-0 items-center gap-2 rounded-lg border border-border bg-card px-2.5 text-muted-foreground transition-colors hover:border-border-hover focus-within:border-foreground focus-within:ring-2 focus-within:ring-ring/40">
+                <label className="mb-1 flex h-9 shrink-0 items-center gap-2 rounded-lg border border-app-border bg-app-surface px-2.5 text-app-muted transition-colors hover:border-app-border-strong focus-within:border-foreground focus-within:ring-2 focus-within:ring-app-focus/40">
                   <Icon icon={Search01Icon} size={14} />
                   <input
                     aria-label={t(m.searchPinnedMessages)}
@@ -273,7 +273,7 @@ export function PinnedMessagesControl({
                   {query ? (
                     <button
                       aria-label={t(m.clearPinnedSearch)}
-                      className="flex size-5 shrink-0 items-center justify-center rounded-full hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                      className="flex size-8 shrink-0 items-center justify-center rounded-full hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
                       onClick={() => changeQuery("")}
                       type="button"
                     >

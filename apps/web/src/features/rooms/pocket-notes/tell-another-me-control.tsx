@@ -3,7 +3,10 @@ import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { commonMessages } from "@/i18n/common.messages";
+import { useT } from "@/i18n/use-translation";
 
+import { pocketNotesMessages as m } from "./pocket-notes.messages";
 import {
   sendPocketNoteToAnotherMe,
   pocketTellMessage,
@@ -25,6 +28,7 @@ export function TellAnotherMe({
   roomId: string;
 }) {
   const { client } = useTeamHubRuntime();
+  const t = useT();
   const [step, setStep] = useState<"note" | "confirm" | "sent">("note");
   const [sending, setSending] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -70,7 +74,7 @@ export function TellAnotherMe({
           size="compact"
           tone="secondary"
         >
-          Tell Another Me
+          {t(m.tellAnotherMe)}
         </Button>
       </div>
     );
@@ -78,47 +82,48 @@ export function TellAnotherMe({
 
   return (
     <section
-      aria-label="Tell Another Me"
+      aria-label={t(m.tellAnotherMe)}
       className="absolute inset-0 z-10 flex flex-col gap-3 bg-popover px-5 py-4"
     >
       {step === "sent" ? (
         <>
           <h2 className="text-sm font-semibold text-foreground">
-            Sent to Another Me
+            {t(m.sentToAnotherMe)}
           </h2>
           <p className="text-sm text-muted-foreground">
-            Today's note is in that chat.
+            {t(m.todayNoteInChat)}
           </p>
           <div className="mt-auto flex items-center gap-2">
             <Button onClick={onOpenChat} size="compact" tone="primary">
-              Open chat
+              {t(m.openChat)}
             </Button>
             <Button onClick={() => setStep("note")} size="compact" tone="ghost">
-              Back to the note
+              {t(m.backToTheNote)}
             </Button>
           </div>
         </>
       ) : (
         <>
           <h2 className="text-sm font-semibold text-foreground">
-            Tell Another Me
+            {t(m.tellAnotherMe)}
           </h2>
           <p className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto whitespace-pre-wrap text-sm text-foreground">
             {message}
           </p>
           {failed ? (
             <p className="text-sm text-destructive" role="alert">
-              Could not send. Try again.
+              {t(m.couldNotSendTryAgain)}
             </p>
           ) : null}
           <div className="flex items-center gap-2">
             <Button
+              data-voice-risk="never"
               disabled={sending}
               onClick={() => void send()}
               size="compact"
               tone="primary"
             >
-              {sending ? "Sending" : "Send"}
+              {sending ? t(m.sending) : t(m.send)}
             </Button>
             <Button
               disabled={sending}
@@ -126,7 +131,7 @@ export function TellAnotherMe({
               size="compact"
               tone="ghost"
             >
-              Back
+              {t(commonMessages.back)}
             </Button>
           </div>
         </>

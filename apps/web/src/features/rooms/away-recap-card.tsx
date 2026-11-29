@@ -70,9 +70,9 @@ export function AwayRecapCard({
     setLocalDismissedAt(cutoff);
   }
   const catchUpLink: AwayRecapCatchUp = catchUp ?? {
-    ariaLabel: `Catch up, ${recap.roomCount} ${recap.roomCount === 1 ? "chat" : "chats"}`,
+    ariaLabel: t(m.catchUpChats, { count: recap.roomCount }),
     count: recap.roomCount,
-    label: "Catch up",
+    label: t(m.catchUp),
   };
   return (
     <section
@@ -84,13 +84,13 @@ export function AwayRecapCard({
           <h2 className="text-xs font-medium text-foreground">
             {t(m.awayRecapTitle)}
           </h2>
-          <p className="mt-0.5 text-xs leading-4 text-muted-foreground">
-            {summaryText(recap)}
+          <p className="mt-0.5 text-xs leading-4 text-app-muted">
+            {summaryText(recap, t)}
           </p>
         </div>
         <button
           aria-label={t(m.dismissRecap)}
-          className="flex size-6 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="flex size-8 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
           data-voice-close
           onClick={dismiss}
           title={t(m.dismiss)}
@@ -117,14 +117,14 @@ export function AwayRecapCard({
                   {row.unreadCount}
                 </span>
               </span>
-              <span className="truncate text-xs leading-4 text-muted-foreground">
+              <span className="truncate text-xs leading-4 text-app-muted">
                 {row.snippet}
               </span>
             </Link>
           </li>
         ))}
       </ul>
-      <div className="mt-1.5 border-t border-border/50 pt-1.5">
+      <div className="mt-1.5 border-t border-app-border/50 pt-1.5">
         <Link
           aria-label={catchUpLink.ariaLabel}
           className="flex items-center justify-between rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -141,15 +141,15 @@ export function AwayRecapCard({
   );
 }
 
-function summaryText(recap: AwayRecap) {
-  const messages = `${recap.messageCount} new ${
-    recap.messageCount === 1 ? "message" : "messages"
-  }`;
-  const rooms = `in ${recap.roomCount} ${
-    recap.roomCount === 1 ? "room" : "rooms"
-  }`;
-  if (recap.mentionCount === 0) return `${messages} ${rooms}`;
-  return `${messages} ${rooms}, ${recap.mentionCount} ${
-    recap.mentionCount === 1 ? "mention" : "mentions"
-  }`;
+function summaryText(recap: AwayRecap, t: ReturnType<typeof useT>) {
+  const messages = t(m.awayRecapNewMessages, { count: recap.messageCount });
+  const rooms = t(m.awayRecapInRooms, { count: recap.roomCount });
+  if (recap.mentionCount === 0) {
+    return t(m.awayRecapSummary, { messages, rooms });
+  }
+  return t(m.awayRecapSummaryWithMentions, {
+    mentions: t(m.awayRecapMentions, { count: recap.mentionCount }),
+    messages,
+    rooms,
+  });
 }
