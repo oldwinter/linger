@@ -298,7 +298,7 @@ function TreeMessage({
       aria-busy={busy || undefined}
       // Sits under the collection label like My pages' empty state: the
       // tree's 16px indent plus 14px lands on the same 30px column.
-      className="flex items-center gap-2 py-3 pl-[14px] pr-2 text-xs text-muted-foreground"
+      className="flex items-center gap-2 py-3 pl-[14px] pr-2 text-xs text-app-muted"
     >
       {busy ? <Spinner size={14} /> : null}
       {children}
