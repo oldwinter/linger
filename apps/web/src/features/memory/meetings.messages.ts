@@ -116,4 +116,9 @@ export const meetingsMessages = defineMessages("meetings", {
   copyFailedSelectActions:
     "Copy failed. Select the actions and copy them yourself.",
   sendToRoom: "Send to Room",
+  loadingRooms: "Loading Rooms…",
+  roomsUnavailable: "Rooms are unavailable.",
+  noRoomsAvailable: "No Rooms available.",
+  sentToRoom: "Sent to {room}.",
+  meetingCouldNotBeSent: "The meeting could not be sent to the Room.",
 });

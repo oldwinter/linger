@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
+import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 
 import type { MeetingTopic } from "./meeting-overview";
@@ -218,7 +219,9 @@ describe("MeetingOverviewCard", () => {
         title="To-do list"
       />,
     );
-    expect(screen.getByRole("status")).toHaveTextContent("Copied");
+    expect(screen.getByRole("status")).toHaveTextContent(
+      translate(commonMessages.copied),
+    );
 
     rerender(
       <MeetingOutcomes
@@ -228,7 +231,7 @@ describe("MeetingOverviewCard", () => {
         title="To-do list"
       />,
     );
-    expect(screen.queryByText("Copied")).toBeNull();
+    expect(screen.queryByText(translate(commonMessages.copied))).toBeNull();
     expect(screen.getByRole("alert")).toHaveTextContent(
       translate(m.copyFailedSelectActions),
     );

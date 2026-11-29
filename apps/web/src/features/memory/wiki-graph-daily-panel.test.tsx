@@ -22,6 +22,7 @@ import {
 } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
+import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 
 import { WikiGraphDailyPanel } from "./wiki-graph-daily-panel";
@@ -107,7 +108,9 @@ describe("WikiGraphDailyPanel report sharing", () => {
     );
 
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(sharedText));
-    expect(await screen.findByText("Copied")).toBeVisible();
+    expect(
+      await screen.findByText(translate(commonMessages.copied)),
+    ).toBeVisible();
   });
 
   it("says when the clipboard refuses instead of claiming success", async () => {
@@ -122,7 +125,7 @@ describe("WikiGraphDailyPanel report sharing", () => {
     expect(
       await screen.findByText(translate(m.copyFailedSelectReport)),
     ).toBeVisible();
-    expect(screen.queryByText("Copied")).toBeNull();
+    expect(screen.queryByText(translate(commonMessages.copied))).toBeNull();
   });
 
   it("sends the report to the chosen Room and links to the message", async () => {
@@ -154,7 +157,9 @@ describe("WikiGraphDailyPanel report sharing", () => {
     expect(roomList).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole("menuitem", { name: "product-v0" }));
 
-    expect(await screen.findByText("Sent to product-v0.")).toBeVisible();
+    expect(
+      await screen.findByText(translate(m.sentToRoom, { room: "product-v0" })),
+    ).toBeVisible();
     expect(posts).toHaveLength(1);
     expect(posts[0]!.body.raw_message).toBe(sharedText);
     expect(posts[0]!.idempotencyKey).toBe(
