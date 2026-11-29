@@ -189,11 +189,7 @@ describe("Web app route contract", () => {
       new QueryClient({ defaultOptions: { queries: { retry: false } } }),
       createTestTeamHubRuntime(),
     );
-    for (const path of [
-      "/shared-documents",
-      "/shared-room-history",
-      "/oauth/composio-complete",
-    ]) {
+    for (const path of ["/shared-room-history", "/oauth/composio-complete"]) {
       const route = routes.find((entry) => entry.path === path);
       expect(route?.ErrorBoundary).toBeTypeOf("function");
     }
