@@ -174,7 +174,7 @@ function WikiCollectionContent({ collection }: { collection: WikiCollection }) {
         {query ? (
           <button
             aria-label={t(m.clearCollectionSearch, { label })}
-            className="flex size-5 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+            className="flex size-8 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
             onClick={() => setQuery("")}
             type="button"
           >

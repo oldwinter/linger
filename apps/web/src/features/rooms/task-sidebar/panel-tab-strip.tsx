@@ -176,7 +176,7 @@ export function PanelTabStrip({
             const { label, name: visibleLabel } = panelTabText(tab, t);
             return (
               <div
-                className={`panel-tab-item group relative flex h-7 shrink-0 items-stretch rounded-full motion-safe:transition-transform motion-safe:duration-150 motion-safe:ease-out ${isGhost ? "outline outline-1 outline-dashed outline-app-focus bg-app-hover [&>button]:opacity-25" : ""} ${
+                className={`panel-tab-item group relative flex h-8 shrink-0 items-stretch rounded-full motion-safe:transition-transform motion-safe:duration-150 motion-safe:ease-out ${isGhost ? "outline outline-1 outline-dashed outline-app-focus bg-app-hover [&>button]:opacity-25" : ""} ${
                   selected
                     ? "min-w-[140px] max-w-[220px] bg-card text-foreground shadow-outline"
                     : "min-w-[116px] max-w-[180px] bg-transparent text-muted-foreground hover:bg-muted/50 hover:text-foreground"
@@ -277,7 +277,7 @@ export function PanelTabStrip({
                 <button
                   data-voice-close
                   aria-label={t(m.closeTab, { title: label })}
-                  className={`panel-tab-close mr-1 flex size-5 shrink-0 self-center items-center justify-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground ${
+                  className={`panel-tab-close mr-1 flex size-8 shrink-0 self-center items-center justify-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground ${
                     selected
                       ? "opacity-100"
                       : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"

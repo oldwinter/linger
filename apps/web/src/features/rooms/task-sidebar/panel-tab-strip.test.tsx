@@ -55,7 +55,7 @@ describe("PanelTabStrip", () => {
     );
     expect(selectedTab).toHaveAttribute("data-active", "true");
     expect(selectedTab.parentElement).toHaveClass(
-      "h-7",
+      "h-8",
       "min-w-[140px]",
       "max-w-[220px]",
       "shrink-0",
@@ -77,7 +77,7 @@ describe("PanelTabStrip", () => {
     );
     expect(selectedTab.querySelector("svg")).toHaveAttribute("width", "16");
     expect(screen.getByRole("button", { name: "Close notes.md" })).toHaveClass(
-      "size-5",
+      "size-8",
     );
     const add = screen.getByRole("button", { name: "Add panel view" });
     const reset = screen.getByRole("button", { name: "Maximize sidebar" });
