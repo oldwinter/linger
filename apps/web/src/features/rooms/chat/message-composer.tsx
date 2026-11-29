@@ -1263,10 +1263,11 @@ function StagedQuoteStrip({
   onDismiss: () => void;
   reply: StagedQuoteReply | null;
 }) {
+  const t = useT();
   if (!reply) return null;
   return (
     <div
-      aria-label="Quoted reply"
+      aria-label={t(composerMessages.quotedReply)}
       className="mb-2 flex min-h-8 items-center gap-2 border-l-2 border-app-accent-border bg-app-surface-soft px-2 py-1 text-xs"
     >
       <span className="shrink-0 font-semibold">{reply.authorName}</span>
@@ -1274,10 +1275,13 @@ function StagedQuoteStrip({
         {reply.preview}
       </span>
       <Button
-        aria-label={`Remove quote of ${reply.authorName}`}
+        data-voice-risk="never"
+        aria-label={t(composerMessages.removeQuoteOf, {
+          name: reply.authorName,
+        })}
         onClick={onDismiss}
         size="compactIcon"
-        title="Remove quote"
+        title={t(composerMessages.removeQuote)}
         tone="ghost"
       >
         <Icon icon={Cancel01Icon} size={14} />

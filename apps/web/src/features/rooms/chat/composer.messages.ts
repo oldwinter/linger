@@ -25,6 +25,9 @@ export const composerMessages = defineMessages("composer", {
   replyContext: "Selected reply context",
   removeFromReplyContext: "Remove {name} from reply context",
   removeReplyContext: "Remove reply context",
+  quotedReply: "Quoted reply",
+  removeQuoteOf: "Remove quote of {name}",
+  removeQuote: "Remove quote",
 
   // Attachments.
   attachFile: "Attach file",
