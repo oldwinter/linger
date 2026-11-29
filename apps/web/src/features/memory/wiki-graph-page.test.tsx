@@ -28,6 +28,7 @@ import type {
   TeamHubMemoryEntry,
 } from "@/features/teamhub/teamhub-types";
 
+import { formatReportDay } from "@/features/wiki/wiki-daily-card";
 import { serveWikiStatus, wikiStatus } from "@/features/wiki/wiki.test-support";
 import {
   teamHubErrorResponse,
@@ -647,11 +648,12 @@ describe("WikiGraphPage flashback", () => {
 
     renderPage(runtime);
 
+    const dayLabel = formatReportDay("2026-10-15");
     const card = await screen.findByRole("button", {
-      name: translate(wikiM.openDailyFromOneMonthAgo, { day: "Oct 15" }),
+      name: translate(wikiM.openDailyFromOneMonthAgo, { day: dayLabel }),
     });
     expect(card).toHaveTextContent(translate(wikiM.oneMonthAgo));
-    expect(card).toHaveTextContent("Oct 15");
+    expect(card).toHaveTextContent(dayLabel);
     expect(card).toHaveTextContent("Shipped the flashback.");
     expect(card).toHaveTextContent("Reviewed the graph.");
     expect(card).not.toHaveTextContent("Private source scaffolding");
@@ -685,12 +687,13 @@ describe("WikiGraphPage flashback", () => {
     renderPage(runtime);
 
     await screen.findByRole("region", { name: "Daily timeline" });
+    const dayLabel = formatReportDay("2026-10-15");
     expect(
       screen.queryByRole("button", {
-        name: translate(wikiM.openDailyFromOneMonthAgo, { day: "Oct 15" }),
+        name: translate(wikiM.openDailyFromOneMonthAgo, { day: dayLabel }),
       }) ||
         screen.queryByRole("button", {
-          name: translate(wikiM.openDailyFromOneYearAgo, { day: "Oct 15" }),
+          name: translate(wikiM.openDailyFromOneYearAgo, { day: dayLabel }),
         }),
     ).toBeNull();
   });

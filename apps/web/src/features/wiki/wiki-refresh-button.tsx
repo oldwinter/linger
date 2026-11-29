@@ -2,6 +2,7 @@ import { RefreshIcon } from "@hugeicons/core-free-icons";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import type { TeamHubPersonalWikiRefreshOutcome } from "@/features/teamhub/teamhub-types";
+import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 
 import { useRequestWikiRefresh } from "./wiki-refresh";
@@ -9,7 +10,7 @@ import { wikiMessages as m } from "./wiki.messages";
 
 const outcomeMessage: Record<
   TeamHubPersonalWikiRefreshOutcome,
-  typeof m.refreshStarted
+  Message<string>
 > = {
   accepted: m.refreshStarted,
   already_latest: m.alreadyUpToDate,
