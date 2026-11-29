@@ -403,7 +403,11 @@ describe("RoomSecondaryNavigation attention", () => {
       expect(resume).toHaveTextContent("Resume catch up");
       const allFilter = screen.getByRole("button", { name: "All" });
       expect(allFilter).toHaveAttribute("aria-pressed", "true");
-      expect(allFilter).toHaveClass("bg-app-surface", "text-app-ink", "shadow-sm");
+      expect(allFilter).toHaveClass(
+        "bg-app-surface",
+        "text-app-ink",
+        "shadow-sm",
+      );
     } finally {
       window.sessionStorage.clear();
     }
