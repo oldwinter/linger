@@ -246,7 +246,7 @@ function MeetingLink({
     <Link
       aria-current={current ? "page" : undefined}
       aria-label={t(m.meetingLabel, { date: meeting.date, time: meeting.time })}
-      className={`flex h-[33px] w-full min-w-0 items-center gap-2 rounded-md pl-[26px] pr-2 text-left text-[14px] leading-[18px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-app-focus ${current ? "bg-muted text-foreground" : "text-muted-foreground hover:bg-app-hover"}`}
+      className={`flex h-9 w-full min-w-0 items-center gap-2 rounded-md pl-[26px] pr-2 text-left text-[14px] leading-[18px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-app-focus ${current ? "bg-app-selected text-app-ink" : "text-app-muted hover:bg-app-hover"}`}
       onClick={onOpen}
       ref={ref}
       title={t(m.meetingTitle, { date: meeting.date, time: meeting.time })}
