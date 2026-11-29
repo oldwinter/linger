@@ -5,7 +5,7 @@ import reactHooks from "eslint-plugin-react-hooks";
 import tseslint from "typescript-eslint";
 
 const typedFiles = [
-  "apps/{web,node-services,voice-runtime,computer,teamhub-cli,desktop,linger-installer}/**/*.{ts,tsx,mts,cts}",
+  "apps/{web,node-services,voice-runtime,computer,teamhub-cli,desktop,linger-installer,chrome-extension}/**/*.{ts,tsx,mts,cts}",
   "packages/**/*.{ts,tsx,mts,cts}",
 ];
 

@@ -15,6 +15,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
@@ -402,6 +403,8 @@ type DecisionAnswerCommand struct {
 	Decision            string
 	Comment             string
 	ConnectionID        string
+	Remember            bool
+	ApprovalScope       string
 	Answers             map[string]any
 	Links               []string
 	AttachmentUploadIDs []string
@@ -413,6 +416,8 @@ type decisionAnswer struct {
 	Decision            string         `json:"decision"`
 	Comment             string         `json:"comment,omitempty"`
 	ConnectionID        string         `json:"connection_id,omitempty"`
+	Remember            bool           `json:"remember,omitempty"`
+	ApprovalScope       string         `json:"approval_scope,omitempty"`
 	Backend             string         `json:"backend,omitempty"`
 	Answers             map[string]any `json:"answers,omitempty"`
 	Links               []string       `json:"links,omitempty"`
@@ -426,6 +431,8 @@ func normalizeDecisionAnswer(kind string, view []byte, command DecisionAnswerCom
 	if utf8.RuneCountInString(command.Comment) > 10000 ||
 		kind != DecisionKindQuestion && len(command.Answers) > 0 ||
 		kind != DecisionKindConnectionAuth && command.ConnectionID != "" ||
+		kind != DecisionKindConnectorWrite && command.Remember ||
+		kind != DecisionKindRuntimePermission && command.ApprovalScope != "" ||
 		kind != DecisionKindProfileSetupSources && (len(command.Links) > 0 || len(command.AttachmentUploadIDs) > 0) {
 		return decisionAnswer{}, "", ErrInvalid
 	}
@@ -461,10 +468,24 @@ func normalizeDecisionAnswer(kind string, view []byte, command DecisionAnswerCom
 			return decisionAnswer{}, "", ErrInvalid
 		}
 		return decisionAnswer{Decision: command.Decision, ConnectionID: command.ConnectionID}, "denied", nil
-	case DecisionKindProviderKey, DecisionKindBrowserConnection, DecisionKindComputerPermission, DecisionKindSearchKey:
-		// Only a saved Composio or web search key, the owner's own
-		// connection, or the Computer's report that every permission is
-		// granted answers the card otherwise.
+	case DecisionKindBrowserConnection:
+		// Connecting answers the card from the Computer confirmation path.
+		// From the card itself, the owner can decline once ("deny") or skip and
+		// remember to use Linger's built-in local browser ("skipped").
+		if command.Comment != "" {
+			return decisionAnswer{}, "", ErrInvalid
+		}
+		switch command.Decision {
+		case "deny":
+			return decisionAnswer{Decision: "deny"}, "denied", nil
+		case "skipped":
+			return decisionAnswer{Decision: "skipped"}, "answered", nil
+		default:
+			return decisionAnswer{}, "", ErrInvalid
+		}
+	case DecisionKindProviderKey, DecisionKindComputerPermission, DecisionKindSearchKey:
+		// Only a saved Composio or web search key, or the Computer's report
+		// that every permission is granted answers the card otherwise.
 		if command.Decision != "deny" || command.Comment != "" {
 			return decisionAnswer{}, "", ErrInvalid
 		}
@@ -481,11 +502,38 @@ func normalizeDecisionAnswer(kind string, view []byte, command DecisionAnswerCom
 		if command.Decision != "approve" && command.Decision != "deny" || command.Decision == "approve" && command.Comment != "" {
 			return decisionAnswer{}, "", ErrInvalid
 		}
+		if command.Remember {
+			if kind != DecisionKindConnectorWrite || command.Decision != "approve" {
+				return decisionAnswer{}, "", ErrInvalid
+			}
+			var stored ConnectorWriteView
+			if err := json.Unmarshal(view, &stored); err != nil || !stored.CanRemember {
+				return decisionAnswer{}, "", ErrInvalid
+			}
+		}
+		if command.ApprovalScope != "" {
+			if kind != DecisionKindRuntimePermission || command.Decision != "approve" {
+				return decisionAnswer{}, "", ErrInvalid
+			}
+			switch command.ApprovalScope {
+			case "once":
+			case "task", "always":
+				var stored RuntimePermissionCard
+				if err := json.Unmarshal(view, &stored); err != nil || stored.ComputerApp == nil || strings.TrimSpace(stored.ComputerApp.BundleID) == "" {
+					return decisionAnswer{}, "", ErrInvalid
+				}
+				if command.ApprovalScope == "always" && (!stored.ComputerApp.CanRemember || strings.TrimSpace(stored.ComputerApp.ComputerID) == "") {
+					return decisionAnswer{}, "", ErrInvalid
+				}
+			default:
+				return decisionAnswer{}, "", ErrInvalid
+			}
+		}
 		status := "denied"
 		if command.Decision == "approve" {
 			status = "approved"
 		}
-		return decisionAnswer{Decision: command.Decision, Comment: command.Comment}, status, nil
+		return decisionAnswer{Decision: command.Decision, Comment: command.Comment, Remember: command.Remember, ApprovalScope: command.ApprovalScope}, status, nil
 	}
 }
 
@@ -500,6 +548,11 @@ func (s *Service) DecideDecision(
 ) (CreateResult, error) {
 	if command.ExpectedVersion < 1 {
 		return CreateResult{}, ErrInvalid
+	}
+	if command.Decision == "skipped" && s.browserSkipper != nil {
+		if err := s.skipBrowserConnectionBeforeDecision(ctx, s.pool, accountID, decisionID, command); err != nil {
+			return CreateResult{}, err
+		}
 	}
 	return s.decideCard(ctx, &decisionAnswerStep{
 		service: s, id: decisionID, command: command, accountID: accountID,
@@ -565,11 +618,76 @@ func (d *decisionAnswerStep) apply(ctx context.Context, tx pgx.Tx, queries *stor
 		return decisionOutcome{}, err
 	}
 	// lifetime restarts the card's clock at the decision: an approved Runtime
-	// permission lapses, an authorization in progress expires.
+	// permission lapses, an authorization in progress expires. Persistent
+	// "always" grants clear expires_at so the card never flips to expired.
 	var lifetime float64
+	var clearExpiry bool
 	switch {
 	case authority.Kind == DecisionKindRuntimePermission && status == "approved":
-		lifetime = runtimePermissionApprovalTTL.Seconds()
+		if answer.ApprovalScope == "always" {
+			clearExpiry = true
+			var stored RuntimePermissionCard
+			if err := json.Unmarshal(authority.View, &stored); err != nil || stored.ComputerApp == nil ||
+				strings.TrimSpace(stored.ComputerApp.BundleID) == "" || strings.TrimSpace(stored.ComputerApp.ComputerID) == "" {
+				return decisionOutcome{}, ErrInvalid
+			}
+			computerID := strings.TrimSpace(stored.ComputerApp.ComputerID)
+			var computerOwnerActorID string
+			err := tx.QueryRow(ctx, `SELECT owner_actor_id FROM local_computers
+				WHERE computer_id=$1 AND owner_tenant_id=$2 AND status <> 'removed' FOR SHARE`,
+				computerID, authority.TenantID).Scan(&computerOwnerActorID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return decisionOutcome{}, ErrNotFound
+			}
+			if err != nil {
+				return decisionOutcome{}, err
+			}
+			if computerOwnerActorID != authority.CallerActorID {
+				return decisionOutcome{}, ErrForbidden
+			}
+			bundleID := strings.ToLower(strings.TrimSpace(stored.ComputerApp.BundleID))
+			if utf8.RuneCountInString(bundleID) > 255 {
+				return decisionOutcome{}, ErrInvalid
+			}
+			appName := strings.TrimSpace(stored.ComputerApp.AppName)
+			if appName == "" {
+				appName = strings.TrimSpace(stored.ComputerApp.BundleID)
+			}
+			if utf8.RuneCountInString(appName) > 200 {
+				appName = string([]rune(appName)[:200])
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO local_computer_app_grants(
+				id, tenant_id, computer_id, owner_actor_id, agent_actor_id, bundle_id, app_name, status
+			) VALUES($1,$2,$3,$4,$5,$6,$7,'active')
+			ON CONFLICT (tenant_id, computer_id, agent_actor_id, lower(bundle_id)) WHERE status='active'
+			DO UPDATE SET app_name=EXCLUDED.app_name, updated_at=clock_timestamp()`,
+				idgen.New("local_computer_app_grant"), authority.TenantID, computerID,
+				computerOwnerActorID, authority.RequestedByActorID, bundleID, appName); err != nil {
+				return decisionOutcome{}, err
+			}
+		} else {
+			lifetime = runtimePermissionApprovalTTL.Seconds()
+		}
+	case authority.Kind == DecisionKindConnectorWrite && answer.Decision == "approve" && answer.Remember:
+		var writeRequest ConnectorWriteRequest
+		if err := json.Unmarshal(authority.Request, &writeRequest); err != nil || writeRequest.ConnectionID == "" {
+			return decisionOutcome{}, ErrInvalid
+		}
+		if d.service.connections == nil {
+			return decisionOutcome{}, errors.New("connection authorizer is not configured")
+		}
+		if err := d.service.connections.SetAgentConnectionWritePolicyInTx(ctx, tx, d.accountID, writeRequest.ConnectionID, authority.RequestedByActorID, "always_allow"); err != nil {
+			switch {
+			case errors.Is(err, externalsource.ErrNotFound):
+				return decisionOutcome{}, ErrForbidden
+			case errors.Is(err, externalsource.ErrNotActive):
+				return decisionOutcome{}, ErrConflict
+			case errors.Is(err, externalsource.ErrInvalid):
+				return decisionOutcome{}, ErrInvalid
+			default:
+				return decisionOutcome{}, err
+			}
+		}
 	case authority.Kind == DecisionKindConnectionAuth && answer.Decision == "approve":
 		if status, err = d.service.beginConnectionAuthorization(ctx, tx, authority, answer.ConnectionID, d.accountID); err != nil {
 			return decisionOutcome{}, err
@@ -581,8 +699,8 @@ func (d *decisionAnswerStep) apply(ctx context.Context, tx pgx.Tx, queries *stor
 	var expiresAt pgtype.Timestamptz
 	if err := tx.QueryRow(ctx, `UPDATE decisions SET status=$2, answer=$3, decided_at=clock_timestamp(), decided_by_actor_id=$5,
  finished_at=CASE WHEN $2 IN ('denied','answered','succeeded') THEN clock_timestamp() END,
- expires_at=CASE WHEN $4::float8>0 THEN clock_timestamp()+make_interval(secs => $4::float8) ELSE expires_at END
- WHERE id=$1 AND status IN ('pending','authorizing') RETURNING expires_at`, d.id, status, encoded, lifetime, authority.CallerActorID).Scan(&expiresAt); err != nil {
+ expires_at=CASE WHEN $6::boolean THEN NULL WHEN $4::float8>0 THEN clock_timestamp()+make_interval(secs => $4::float8) ELSE expires_at END
+ WHERE id=$1 AND status IN ('pending','authorizing') RETURNING expires_at`, d.id, status, encoded, lifetime, authority.CallerActorID, clearExpiry).Scan(&expiresAt); err != nil {
 		return decisionOutcome{}, err
 	}
 	switch {
@@ -918,7 +1036,7 @@ func decisionNoticeText(decisionID string, decision decisionRecord) (string, err
 		}
 		return providerKeyNoticeText(decisionID, view, decision.Status, decision.AlterEgoTaskID.Valid), nil
 	case DecisionKindBrowserConnection:
-		return browserConnectionNoticeText(decisionID, decision.Status, decision.AlterEgoTaskID.Valid), nil
+		return browserConnectionNoticeText(decisionID, decision.Status, answer, decision.AlterEgoTaskID.Valid), nil
 	case DecisionKindComputerPermission:
 		var view computerPermissionView
 		if err := json.Unmarshal(decision.View, &view); err != nil {

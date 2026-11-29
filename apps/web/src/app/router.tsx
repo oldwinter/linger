@@ -565,12 +565,6 @@ async function loadConnectComputerPage() {
   return { Component: ConnectComputerPage };
 }
 
-async function loadSharedDocumentPage() {
-  const { SharedDocumentPage } =
-    await import("@/features/rooms/documents/shared-document-page");
-  return { Component: SharedDocumentPage };
-}
-
 async function loadLibraryLayout() {
   const { LibraryLayout } = await import("@/features/library/library-layout");
   return { Component: LibraryLayout };

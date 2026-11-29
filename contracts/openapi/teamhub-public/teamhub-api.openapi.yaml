@@ -750,6 +750,60 @@ paths:
           $ref: '../components/common.yaml#/components/responses/BadGateway'
         '503':
           $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/browser-connection/pairing:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    post:
+      tags: [Local Computers]
+      operationId: postLocalComputerBrowserPairing
+      summary: Start asynchronous Chrome extension pairing on one owned Local Computer.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '../components/browser-connection.yaml#/components/schemas/BrowserPairingStartRequest'
+      responses:
+        '200':
+          description: Browser connection status with the pending pairing code.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/browser-connection.yaml#/components/schemas/BrowserConnectionStatus'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+    delete:
+      tags: [Local Computers]
+      operationId: deleteLocalComputerBrowserPairing
+      summary: Cancel a pending Chrome extension pairing request on one owned Local Computer.
+      responses:
+        '200':
+          description: Browser connection status after cancelling pairing.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/browser-connection.yaml#/components/schemas/BrowserConnectionStatus'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
   /v0/tenants/{tenantId}/local-computers/{computerId}/local-models:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -1107,6 +1161,49 @@ paths:
                   $ref: '../components/room-events.yaml#/components/schemas/SessionExpiredSseEvent'
         '401':
           $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/app-grants:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    get:
+      tags: [Local Computers]
+      operationId: listLocalComputerAppGrants
+      summary: List active per-app desktop control grants on one owned Local Computer.
+      responses:
+        '200':
+          description: Active desktop app grants for this Local Computer.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/computer-permissions.yaml#/components/schemas/LocalComputerAppGrantList'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/app-grants/{grantId}:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+      - name: grantId
+        in: path
+        required: true
+        schema:
+          $ref: '../components/common.yaml#/components/schemas/Id'
+    delete:
+      tags: [Local Computers]
+      operationId: revokeLocalComputerAppGrant
+      summary: Revoke one per-app desktop control grant on an owned Local Computer.
+      responses:
+        '204':
+          description: Desktop app grant revoked.
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
         '404':
           $ref: '../components/common.yaml#/components/responses/NotFound'
   /v0/tenants/{tenantId}/local-computers/{computerId}/permissions:
@@ -2103,7 +2200,12 @@ paths:
         room_creation creates its Room in this request. A connection_auth approval names the
         Connection the Human chose and ends authorizing until its OAuth completes. An
         AnotherMe sources card's answer becomes the Human's own Message in the same request; its
-        uploads fail as message creation does. A repeated submission carries a stale card version
+        uploads fail as message creation does. Skipping a browser_connection card persists the
+        owner's built-in browser preference on the Local Computer before settling the card; a
+        failed skip keeps the card pending and returns 404 LOCAL_COMPUTER_NOT_FOUND, 409
+        BROWSER_CONNECTION_UNSUPPORTED, 502 BROWSER_CONNECTION_FAILED (or a Computer failure code
+        in BrowserConnectionErrorCode), or 503 LOCAL_COMPUTER_OFFLINE /
+        BROWSER_CONNECTION_TIMEOUT. A repeated submission carries a stale card version
         and gets 409.
       requestBody:
         required: true
@@ -2128,6 +2230,10 @@ paths:
           $ref: '../components/common.yaml#/components/responses/NotFound'
         '409':
           $ref: '../components/common.yaml#/components/responses/Conflict'
+        '502':
+          $ref: '../components/browser-connection.yaml#/components/responses/BrowserConnectionBadGateway'
+        '503':
+          $ref: '../components/browser-connection.yaml#/components/responses/BrowserConnectionServiceUnavailable'
   /v0/decisions/{decisionId}/screenshot:
     parameters:
       - $ref: '#/components/parameters/DecisionId'
@@ -3604,8 +3710,6 @@ paths:
           $ref: '../components/common.yaml#/components/responses/NotFound'
         '409':
           $ref: '../components/common.yaml#/components/responses/Conflict'
-  /v0/documents/{documentId}/link-share:
-    $ref: '../paths/document-link-shares.yaml#/manage'
   /v0/rooms/{roomId}/history-shares:
     $ref: '../paths/room-history-shares.yaml#/manage'
   /v0/rooms/{roomId}/history-shares/create:
@@ -3618,54 +3722,6 @@ paths:
     $ref: '../paths/room-history-shares.yaml#/read'
   /v0/shared-room-history/asset:
     $ref: '../paths/room-history-shares.yaml#/asset'
-  /v0/shared-documents/resolve:
-    $ref: '../paths/document-link-shares.yaml#/resolve'
-  /v0/shared-documents/content:
-    $ref: '../paths/document-link-shares.yaml#/content'
-  /v0/documents/{documentId}/collaborators:
-    parameters:
-      - $ref: '#/components/parameters/DocumentId'
-    get:
-      tags: [Documents]
-      operationId: getDocumentShareView
-      summary: Explain the caller's effective role and the Document's Direct and Context sources.
-      responses:
-        '200':
-          description: Caller-scoped Share view.
-          content:
-            application/json:
-              schema:
-                $ref: '../components/room-documents.yaml#/components/schemas/DocumentShareViewV2'
-        '401':
-          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
-        '404':
-          $ref: '../components/common.yaml#/components/responses/NotFound'
-    post:
-      tags: [Documents]
-      operationId: createDocumentDirectCollaborator
-      summary: Share the Document directly with one active Agent.
-      description: A repeated submission finds the Agent already a collaborator and gets 409.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '../components/room-documents.yaml#/components/schemas/DocumentDirectCollaboratorCreateRequest'
-      responses:
-        '201':
-          description: Direct collaborator source created or exactly replayed.
-          content:
-            application/json:
-              schema:
-                $ref: '../components/room-documents.yaml#/components/schemas/DocumentAccessSourceV2'
-        '400':
-          $ref: '../components/common.yaml#/components/responses/BadRequest'
-        '401':
-          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
-        '404':
-          $ref: '../components/common.yaml#/components/responses/NotFound'
-        '409':
-          $ref: '../components/common.yaml#/components/responses/Conflict'
   /v0/documents/{documentId}/agent-mention-candidates:
     parameters:
       - $ref: '#/components/parameters/DocumentId'
@@ -3686,74 +3742,6 @@ paths:
           $ref: '../components/common.yaml#/components/responses/Unauthenticated'
         '404':
           $ref: '../components/common.yaml#/components/responses/NotFound'
-  /v0/documents/{documentId}/collaborators/{sourceId}:
-    parameters:
-      - $ref: '#/components/parameters/DocumentId'
-      - name: sourceId
-        in: path
-        required: true
-        schema:
-          $ref: '../components/common.yaml#/components/schemas/Id'
-    patch:
-      tags: [Documents]
-      operationId: updateDocumentDirectCollaborator
-      summary: Change one Human Direct collaborator source with source-level CAS.
-      description: A repeated submission carries a stale expected_version and gets 409 DOCUMENT_COLLABORATOR_CONFLICT.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '../components/room-documents.yaml#/components/schemas/DocumentDirectCollaboratorUpdateRequest'
-      responses:
-        '200':
-          description: Direct collaborator source updated or exactly replayed.
-          content:
-            application/json:
-              schema:
-                $ref: '../components/room-documents.yaml#/components/schemas/DocumentAccessSourceV2'
-        '400':
-          $ref: '../components/common.yaml#/components/responses/BadRequest'
-        '401':
-          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
-        '404':
-          $ref: '../components/common.yaml#/components/responses/NotFound'
-        '409':
-          $ref: '../components/common.yaml#/components/responses/Conflict'
-  /v0/documents/{documentId}/collaborators/{sourceId}/revoke:
-    parameters:
-      - $ref: '#/components/parameters/DocumentId'
-      - name: sourceId
-        in: path
-        required: true
-        schema:
-          $ref: '../components/common.yaml#/components/schemas/Id'
-    post:
-      tags: [Documents]
-      operationId: revokeDocumentDirectCollaborator
-      summary: Revoke one Human Direct collaborator source with source-level CAS.
-      description: A repeated submission carries a stale expected_version and gets 409 DOCUMENT_COLLABORATOR_CONFLICT.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '../components/room-documents.yaml#/components/schemas/DocumentDirectCollaboratorRevokeRequest'
-      responses:
-        '200':
-          description: Direct collaborator source revoked or exactly replayed.
-          content:
-            application/json:
-              schema:
-                $ref: '../components/room-documents.yaml#/components/schemas/DocumentAccessSourceV2'
-        '400':
-          $ref: '../components/common.yaml#/components/responses/BadRequest'
-        '401':
-          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
-        '404':
-          $ref: '../components/common.yaml#/components/responses/NotFound'
-        '409':
-          $ref: '../components/common.yaml#/components/responses/Conflict'
   /v0/documents/{documentId}/room-bindings/{roomId}/remove:
     parameters:
       - $ref: '#/components/parameters/DocumentId'

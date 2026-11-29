@@ -543,6 +543,7 @@ export class RunnerConnections {
               "herdr_core_status_kind",
               "local_models_admission_v2",
               "local_model_loading_status",
+              "browser_pairing",
             ],
           }
         : {}),

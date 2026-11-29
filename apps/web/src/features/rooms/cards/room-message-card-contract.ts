@@ -6,6 +6,7 @@ export type DecisionMessageCard = Extract<
 >;
 
 export interface RoomCardDecision {
+  approvalScope?: "once" | "task" | "always";
   connectionId?: string;
   answers?: Record<string, string | string[]>;
   attachmentUploadIds?: string[];
@@ -14,6 +15,7 @@ export interface RoomCardDecision {
   feedback?: string;
   links?: string[];
   messageId: string;
+  remember?: boolean;
   /** The decision the card names. */
   requestId: string;
 }

@@ -564,3 +564,10 @@ func ValidDocumentTitle(title string) bool {
 	count := utf8.RuneCountInString(title)
 	return count >= 1 && count <= MaxDocumentTitleCharacters
 }
+
+// canBindDocumentForAccess reports whether the Human may bind the Document
+// to another Context or list it in the shareable view. Only the Document's
+// content owner may.
+func canBindDocumentForAccess(access *AccessEnvelopeV2) bool {
+	return access != nil && access.ContentRole == "owner"
+}

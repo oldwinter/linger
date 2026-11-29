@@ -495,5 +495,30 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   for their stored subject. The request response returns the permission groups
   used to select that subject. CLI `--wait` checks the same Computer and
   subject throughout polling.
+- Per-app macOS Computer Use runtime permission cards (`internal/permissionreview`,
+  `internal/typedcard`) support three approval scopes: `once` (single-use per
+  `ComputerActionDigest`), `task` (covers all Runs of an `alter_ego` Task, or in
+  a Meta Room is atomically bound on first use to one Run via
+  `ClaimRuntimeComputerTaskApproval` so an approval decided after the asking Run
+  ends covers the resumed Run without leaking to later unrelated Runs), and
+  `always` (persisted in `local_computer_app_grants` after verifying Computer
+  ownership in `local_computers`). Computer owners inspect and revoke active
+  persistent app grants via
+  `GET /v0/tenants/{tenantId}/local-computers/{computerId}/app-grants` and
+  `DELETE /v0/tenants/{tenantId}/local-computers/{computerId}/app-grants/{grantId}`
+  (`internal/app/handlers_local_computer_app_grants.go`,
+  `internal/typedcard/local_computer_app_grants.go`).
+- Delegated Connected App grants (`external_connection_agent_grants.write_policy`)
+  enforce a 3-tier confirmation model (`internal/agentconnectedapps/access.go`):
+  known reads (`readTools`, Composio `readOnlyHint` without destructive
+  hints/verbs, and read-only Linear GraphQL queries) run immediately, and safe
+  preparatory writes (`directWriteTools`) run unless `write_policy` is
+  `always_ask`; rememberable workspace writes (`workspaceWriteTools`) follow
+  `write_policy` (`auto` posts a card with `can_remember: true`, `always_allow`
+  runs immediately, `always_ask` posts without remember); strict actions
+  (`strictConfirmTools`, destructive hints/verbs, and all unlisted tools) always
+  require confirmation with `can_remember: false`. Approving a rememberable
+  `connector_write` card with `remember: true` updates `write_policy` to
+  `always_allow` atomically via `SetAgentConnectionWritePolicyInTx`.
 - Do not add write-only audit, event, or provenance tables. A new audit table
   needs a named product or compliance reader in the same pull request.

@@ -84,8 +84,10 @@ func TestNormalizeDecisionAnswerForConnectionAndRoomKinds(t *testing.T) {
 		{DecisionKindProviderKey, DecisionAnswerCommand{Decision: "configured"}, ""},
 		{DecisionKindProviderKey, DecisionAnswerCommand{Decision: "approve"}, ""},
 		{DecisionKindBrowserConnection, DecisionAnswerCommand{Decision: "deny"}, "denied"},
+		{DecisionKindBrowserConnection, DecisionAnswerCommand{Decision: "skipped"}, "answered"},
 		{DecisionKindBrowserConnection, DecisionAnswerCommand{Decision: "connected"}, ""},
 		{DecisionKindBrowserConnection, DecisionAnswerCommand{Decision: "deny", Comment: "no"}, ""},
+		{DecisionKindBrowserConnection, DecisionAnswerCommand{Decision: "skipped", Comment: "no"}, ""},
 		{DecisionKindComputerPermission, DecisionAnswerCommand{Decision: "deny"}, "denied"},
 		{DecisionKindComputerPermission, DecisionAnswerCommand{Decision: "granted"}, ""},
 		{DecisionKindComputerPermission, DecisionAnswerCommand{Decision: "approve"}, ""},
@@ -94,6 +96,9 @@ func TestNormalizeDecisionAnswerForConnectionAndRoomKinds(t *testing.T) {
 		{DecisionKindRoomCreation, DecisionAnswerCommand{Decision: "deny"}, ""},
 		{DecisionKindRoomCreation, DecisionAnswerCommand{Decision: "approve", Comment: "ok"}, ""},
 		{DecisionKindConnectorWrite, DecisionAnswerCommand{Decision: "approve", ConnectionID: "connection_notion"}, ""},
+		{DecisionKindConnectorWrite, DecisionAnswerCommand{Decision: "approve", Remember: true}, ""},
+		{DecisionKindConnectorWrite, DecisionAnswerCommand{Decision: "deny", Remember: true}, ""},
+		{DecisionKindAgentChange, DecisionAnswerCommand{Decision: "approve", Remember: true}, ""},
 	} {
 		answer, status, err := normalizeDecisionAnswer(test.kind, nil, test.command)
 		if test.status == "" {
@@ -105,6 +110,56 @@ func TestNormalizeDecisionAnswerForConnectionAndRoomKinds(t *testing.T) {
 		if err != nil || status != test.status || answer.Decision != test.command.Decision || answer.ConnectionID != test.command.ConnectionID {
 			t.Fatalf("%s %+v: answer=%+v status=%q err=%v", test.kind, test.command, answer, status, err)
 		}
+	}
+
+	rememberView, _ := json.Marshal(ConnectorWriteView{Kind: "change", App: "linear", Title: "Create Linear issue", CanRemember: true})
+	noRememberView, _ := json.Marshal(ConnectorWriteView{Kind: "message", App: "gmail", Title: "Send an email", CanRemember: false})
+	answer, status, err := normalizeDecisionAnswer(DecisionKindConnectorWrite, rememberView, DecisionAnswerCommand{Decision: "approve", Remember: true})
+	if err != nil || status != "approved" || !answer.Remember {
+		t.Fatalf("remember approve on can_remember=true: answer=%+v status=%q err=%v", answer, status, err)
+	}
+	if _, _, err := normalizeDecisionAnswer(DecisionKindConnectorWrite, noRememberView, DecisionAnswerCommand{Decision: "approve", Remember: true}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("remember approve on can_remember=false: err=%v, want ErrInvalid", err)
+	}
+	if _, _, err := normalizeDecisionAnswer(DecisionKindConnectorWrite, rememberView, DecisionAnswerCommand{Decision: "deny", Remember: true}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("remember deny: err=%v, want ErrInvalid", err)
+	}
+
+	appPermView, _ := json.Marshal(RuntimePermissionCard{
+		Kind: "gui", Title: "Allow Nova to control Safari", Tool: "mcp__computer__click", Input: "{}",
+		ComputerApp: &RuntimePermissionComputerApp{BundleID: "com.apple.Safari", AppName: "Safari", ComputerID: "computer_1", CanRemember: true},
+	})
+	appPermNoRemember, _ := json.Marshal(RuntimePermissionCard{
+		Kind: "gui", Title: "Allow Nova to control Safari", Tool: "mcp__computer__click", Input: "{}",
+		ComputerApp: &RuntimePermissionComputerApp{BundleID: "com.apple.Safari", AppName: "Safari", ComputerID: "", CanRemember: false},
+	})
+	plainPermView, _ := json.Marshal(RuntimePermissionCard{
+		Kind: "code", Title: "Run git push", Tool: "Bash", Input: `{"command":"git push"}`,
+	})
+	for _, scope := range []string{"once", "task", "always"} {
+		ans, st, err := normalizeDecisionAnswer(DecisionKindRuntimePermission, appPermView, DecisionAnswerCommand{Decision: "approve", ApprovalScope: scope})
+		if err != nil || st != "approved" || ans.ApprovalScope != scope {
+			t.Fatalf("approval_scope=%s: answer=%+v status=%q err=%v", scope, ans, st, err)
+		}
+	}
+	if _, _, err := normalizeDecisionAnswer(DecisionKindRuntimePermission, appPermNoRemember, DecisionAnswerCommand{Decision: "approve", ApprovalScope: "always"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("always on can_remember=false: err=%v, want ErrInvalid", err)
+	}
+	if _, _, err := normalizeDecisionAnswer(DecisionKindRuntimePermission, plainPermView, DecisionAnswerCommand{Decision: "approve", ApprovalScope: "task"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("task on plain runtime_permission: err=%v, want ErrInvalid", err)
+	}
+	if _, _, err := normalizeDecisionAnswer(DecisionKindRuntimePermission, appPermView, DecisionAnswerCommand{Decision: "deny", ApprovalScope: "task"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("task on deny: err=%v, want ErrInvalid", err)
+	}
+	if _, _, err := normalizeDecisionAnswer(DecisionKindConnectorWrite, rememberView, DecisionAnswerCommand{Decision: "approve", ApprovalScope: "task"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("approval_scope on connector_write: err=%v, want ErrInvalid", err)
+	}
+	notice := runtimePermissionNoticeText("decision_1", RuntimePermissionCard{
+		Title:       "Allow Nova to control Safari",
+		ComputerApp: &RuntimePermissionComputerApp{BundleID: "com.apple.Safari", AppName: "Safari"},
+	}, "approved", "")
+	if !strings.Contains(notice, "Safari") || !strings.Contains(notice, "com.apple.Safari") {
+		t.Fatalf("per-app notice=%q", notice)
 	}
 }
 
@@ -139,9 +194,11 @@ func TestConnectionNoticesTellRoomAgentsAndAlterEgos(t *testing.T) {
 		{DecisionKindProviderKey, "denied", `{"decision":"deny"}`, view, pgtype.Text{}, "did not add the Composio API key, so every connected app stays unavailable"},
 		{DecisionKindProviderKey, "answered", `{"decision":"configured"}`, view, task, "The Sponsor added the Composio API key. Run the command that needed notion again"},
 		{DecisionKindBrowserConnection, "answered", `{"decision":"connected"}`, chrome, pgtype.Text{}, "the user connected their everyday Chrome"},
+		{DecisionKindBrowserConnection, "answered", `{"decision":"skipped"}`, chrome, pgtype.Text{}, "chose to skip connecting their Chrome and use Linger's built-in browser. Continue the browser task now."},
 		{DecisionKindBrowserConnection, "denied", `{"decision":"deny"}`, chrome, pgtype.Text{}, "declined to connect their everyday Chrome"},
 		{DecisionKindBrowserConnection, "expired", "", chrome, pgtype.Text{}, "expired: the user did not connect their everyday Chrome"},
 		{DecisionKindBrowserConnection, "answered", `{"decision":"connected"}`, chrome, task, "The Sponsor connected their everyday Chrome"},
+		{DecisionKindBrowserConnection, "answered", `{"decision":"skipped"}`, chrome, task, "The Sponsor chose to skip connecting their Chrome and use Linger's built-in browser. Continue the browser task now."},
 		{DecisionKindBrowserConnection, "denied", `{"decision":"deny"}`, chrome, task, "The Sponsor declined to connect their everyday Chrome"},
 		{DecisionKindBrowserConnection, "expired", "", chrome, task, "expired before the Sponsor connected it"},
 		{DecisionKindComputerPermission, "answered", `{"decision":"granted"}`, permission, pgtype.Text{},

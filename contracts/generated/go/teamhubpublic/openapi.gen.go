@@ -488,6 +488,72 @@ func (e AnotherMePlacementBlockerReason) Valid() bool {
 	}
 }
 
+// Defines values for BrowserConnectionErrorCode.
+const (
+	BrowserConnectionErrorBrowserBusy           BrowserConnectionErrorCode = "BROWSER_BUSY"
+	BrowserConnectionErrorBrowserUnavailable    BrowserConnectionErrorCode = "BROWSER_UNAVAILABLE"
+	BrowserConnectionErrorExtensionUnavailable  BrowserConnectionErrorCode = "BROWSER_EXTENSION_UNAVAILABLE"
+	BrowserConnectionErrorFailed                BrowserConnectionErrorCode = "BROWSER_CONNECTION_FAILED"
+	BrowserConnectionErrorInvalid               BrowserConnectionErrorCode = "BROWSER_CONNECTION_INVALID"
+	BrowserConnectionErrorInvalidToken          BrowserConnectionErrorCode = "INVALID_BROWSER_TOKEN"
+	BrowserConnectionErrorLocalComputerNotFound BrowserConnectionErrorCode = "LOCAL_COMPUTER_NOT_FOUND"
+	BrowserConnectionErrorLocalComputerOffline  BrowserConnectionErrorCode = "LOCAL_COMPUTER_OFFLINE"
+	BrowserConnectionErrorTimeout               BrowserConnectionErrorCode = "BROWSER_CONNECTION_TIMEOUT"
+	BrowserConnectionErrorTokenRejected         BrowserConnectionErrorCode = "BROWSER_TOKEN_REJECTED"
+	BrowserConnectionErrorUnavailable           BrowserConnectionErrorCode = "BROWSER_CONNECTION_UNAVAILABLE"
+	BrowserConnectionErrorUnsupported           BrowserConnectionErrorCode = "BROWSER_CONNECTION_UNSUPPORTED"
+)
+
+// Valid indicates whether the value is a known member of the BrowserConnectionErrorCode enum.
+func (e BrowserConnectionErrorCode) Valid() bool {
+	switch e {
+	case BrowserConnectionErrorBrowserBusy:
+		return true
+	case BrowserConnectionErrorBrowserUnavailable:
+		return true
+	case BrowserConnectionErrorExtensionUnavailable:
+		return true
+	case BrowserConnectionErrorFailed:
+		return true
+	case BrowserConnectionErrorInvalid:
+		return true
+	case BrowserConnectionErrorInvalidToken:
+		return true
+	case BrowserConnectionErrorLocalComputerNotFound:
+		return true
+	case BrowserConnectionErrorLocalComputerOffline:
+		return true
+	case BrowserConnectionErrorTimeout:
+		return true
+	case BrowserConnectionErrorTokenRejected:
+		return true
+	case BrowserConnectionErrorUnavailable:
+		return true
+	case BrowserConnectionErrorUnsupported:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for BrowserConnectionExtension.
+const (
+	BrowserConnectionExtensionLinger     BrowserConnectionExtension = "linger"
+	BrowserConnectionExtensionPlaywright BrowserConnectionExtension = "playwright"
+)
+
+// Valid indicates whether the value is a known member of the BrowserConnectionExtension enum.
+func (e BrowserConnectionExtension) Valid() bool {
+	switch e {
+	case BrowserConnectionExtensionLinger:
+		return true
+	case BrowserConnectionExtensionPlaywright:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for BrowserConnectionStatusBrowser.
 const (
 	BrowserConnectionBrowserChrome BrowserConnectionStatusBrowser = "chrome"
@@ -569,6 +635,33 @@ func (e BrowserConnectionStatusState) Valid() bool {
 	case BrowserConnectionStateTokenInvalid:
 		return true
 	case BrowserConnectionStateUnsupported:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for BrowserPairingStateState.
+const (
+	BrowserPairingStateCancelled BrowserPairingStateState = "cancelled"
+	BrowserPairingStateExpired   BrowserPairingStateState = "expired"
+	BrowserPairingStateFailed    BrowserPairingStateState = "failed"
+	BrowserPairingStatePending   BrowserPairingStateState = "pending"
+	BrowserPairingStateVerifying BrowserPairingStateState = "verifying"
+)
+
+// Valid indicates whether the value is a known member of the BrowserPairingStateState enum.
+func (e BrowserPairingStateState) Valid() bool {
+	switch e {
+	case BrowserPairingStateCancelled:
+		return true
+	case BrowserPairingStateExpired:
+		return true
+	case BrowserPairingStateFailed:
+		return true
+	case BrowserPairingStatePending:
+		return true
+	case BrowserPairingStateVerifying:
 		return true
 	default:
 		return false
@@ -857,6 +950,27 @@ func (e DecisionAnswerDecision) Valid() bool {
 	case DecisionAnswerSkipped:
 		return true
 	case DecisionAnswerSubmit:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for DecisionApprovalScope.
+const (
+	DecisionApprovalScopeAlways DecisionApprovalScope = "always"
+	DecisionApprovalScopeOnce   DecisionApprovalScope = "once"
+	DecisionApprovalScopeTask   DecisionApprovalScope = "task"
+)
+
+// Valid indicates whether the value is a known member of the DecisionApprovalScope enum.
+func (e DecisionApprovalScope) Valid() bool {
+	switch e {
+	case DecisionApprovalScopeAlways:
+		return true
+	case DecisionApprovalScopeOnce:
+		return true
+	case DecisionApprovalScopeTask:
 		return true
 	default:
 		return false
@@ -1379,48 +1493,6 @@ func (e DocumentCreateRequestRepresentationFormat) Valid() bool {
 	}
 }
 
-// Defines values for DocumentDirectCollaboratorCreateRequestRole.
-const (
-	DocumentDirectCollaboratorCreateRequestRoleEditor  DocumentDirectCollaboratorCreateRequestRole = "editor"
-	DocumentDirectCollaboratorCreateRequestRoleManager DocumentDirectCollaboratorCreateRequestRole = "manager"
-	DocumentDirectCollaboratorCreateRequestRoleViewer  DocumentDirectCollaboratorCreateRequestRole = "viewer"
-)
-
-// Valid indicates whether the value is a known member of the DocumentDirectCollaboratorCreateRequestRole enum.
-func (e DocumentDirectCollaboratorCreateRequestRole) Valid() bool {
-	switch e {
-	case DocumentDirectCollaboratorCreateRequestRoleEditor:
-		return true
-	case DocumentDirectCollaboratorCreateRequestRoleManager:
-		return true
-	case DocumentDirectCollaboratorCreateRequestRoleViewer:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for DocumentDirectCollaboratorUpdateRequestRole.
-const (
-	DocumentDirectCollaboratorUpdateRequestRoleEditor  DocumentDirectCollaboratorUpdateRequestRole = "editor"
-	DocumentDirectCollaboratorUpdateRequestRoleManager DocumentDirectCollaboratorUpdateRequestRole = "manager"
-	DocumentDirectCollaboratorUpdateRequestRoleViewer  DocumentDirectCollaboratorUpdateRequestRole = "viewer"
-)
-
-// Valid indicates whether the value is a known member of the DocumentDirectCollaboratorUpdateRequestRole enum.
-func (e DocumentDirectCollaboratorUpdateRequestRole) Valid() bool {
-	switch e {
-	case DocumentDirectCollaboratorUpdateRequestRoleEditor:
-		return true
-	case DocumentDirectCollaboratorUpdateRequestRoleManager:
-		return true
-	case DocumentDirectCollaboratorUpdateRequestRoleViewer:
-		return true
-	default:
-		return false
-	}
-}
-
 // Defines values for DocumentHistoryCheckpointStatus.
 const (
 	DocumentHistoryCheckpointStatusCompleted DocumentHistoryCheckpointStatus = "completed"
@@ -1484,24 +1556,6 @@ func (e DocumentHistoryTrigger) Valid() bool {
 	}
 }
 
-// Defines values for DocumentLinkAccessRole.
-const (
-	DocumentLinkAccessRoleEditor DocumentLinkAccessRole = "editor"
-	DocumentLinkAccessRoleViewer DocumentLinkAccessRole = "viewer"
-)
-
-// Valid indicates whether the value is a known member of the DocumentLinkAccessRole enum.
-func (e DocumentLinkAccessRole) Valid() bool {
-	switch e {
-	case DocumentLinkAccessRoleEditor:
-		return true
-	case DocumentLinkAccessRoleViewer:
-		return true
-	default:
-		return false
-	}
-}
-
 // Defines values for DocumentLinkScopeV2.
 const (
 	DocumentLinkScopeV2AnyoneWithLink DocumentLinkScopeV2 = "anyone_with_link"
@@ -1523,57 +1577,21 @@ func (e DocumentLinkScopeV2) Valid() bool {
 	}
 }
 
-// Defines values for DocumentLinkShareRole.
-const (
-	DocumentLinkShareRoleEditor DocumentLinkShareRole = "editor"
-	DocumentLinkShareRoleViewer DocumentLinkShareRole = "viewer"
-)
-
-// Valid indicates whether the value is a known member of the DocumentLinkShareRole enum.
-func (e DocumentLinkShareRole) Valid() bool {
-	switch e {
-	case DocumentLinkShareRoleEditor:
-		return true
-	case DocumentLinkShareRoleViewer:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for DocumentLinkShareStatus.
-const (
-	DocumentLinkShareStatusActive  DocumentLinkShareStatus = "active"
-	DocumentLinkShareStatusRevoked DocumentLinkShareStatus = "revoked"
-)
-
-// Valid indicates whether the value is a known member of the DocumentLinkShareStatus enum.
-func (e DocumentLinkShareStatus) Valid() bool {
-	switch e {
-	case DocumentLinkShareStatusActive:
-		return true
-	case DocumentLinkShareStatusRevoked:
-		return true
-	default:
-		return false
-	}
-}
-
 // Defines values for DocumentRoomBindingResultV1Role.
 const (
-	DocumentRoomBindingResultV1RoleEditor  DocumentRoomBindingResultV1Role = "editor"
-	DocumentRoomBindingResultV1RoleManager DocumentRoomBindingResultV1Role = "manager"
-	DocumentRoomBindingResultV1RoleViewer  DocumentRoomBindingResultV1Role = "viewer"
+	Editor  DocumentRoomBindingResultV1Role = "editor"
+	Manager DocumentRoomBindingResultV1Role = "manager"
+	Viewer  DocumentRoomBindingResultV1Role = "viewer"
 )
 
 // Valid indicates whether the value is a known member of the DocumentRoomBindingResultV1Role enum.
 func (e DocumentRoomBindingResultV1Role) Valid() bool {
 	switch e {
-	case DocumentRoomBindingResultV1RoleEditor:
+	case Editor:
 		return true
-	case DocumentRoomBindingResultV1RoleManager:
+	case Manager:
 		return true
-	case DocumentRoomBindingResultV1RoleViewer:
+	case Viewer:
 		return true
 	default:
 		return false
@@ -1643,51 +1661,6 @@ func (e DocumentSegmentPresentation) Valid() bool {
 	case DocumentSegmentPresentationCard:
 		return true
 	case DocumentSegmentPresentationInline:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for DocumentShareSourceV2CallerAccessState.
-const (
-	Inactive  DocumentShareSourceV2CallerAccessState = "inactive"
-	NotCaller DocumentShareSourceV2CallerAccessState = "not_caller"
-	Remaining DocumentShareSourceV2CallerAccessState = "remaining"
-	Winning   DocumentShareSourceV2CallerAccessState = "winning"
-)
-
-// Valid indicates whether the value is a known member of the DocumentShareSourceV2CallerAccessState enum.
-func (e DocumentShareSourceV2CallerAccessState) Valid() bool {
-	switch e {
-	case Inactive:
-		return true
-	case NotCaller:
-		return true
-	case Remaining:
-		return true
-	case Winning:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for DocumentShareSourceV2SourceGroup.
-const (
-	DocumentShareSourceV2SourceGroupContext DocumentShareSourceV2SourceGroup = "context"
-	DocumentShareSourceV2SourceGroupDirect  DocumentShareSourceV2SourceGroup = "direct"
-	DocumentShareSourceV2SourceGroupLink    DocumentShareSourceV2SourceGroup = "link"
-)
-
-// Valid indicates whether the value is a known member of the DocumentShareSourceV2SourceGroup enum.
-func (e DocumentShareSourceV2SourceGroup) Valid() bool {
-	switch e {
-	case DocumentShareSourceV2SourceGroupContext:
-		return true
-	case DocumentShareSourceV2SourceGroupDirect:
-		return true
-	case DocumentShareSourceV2SourceGroupLink:
 		return true
 	default:
 		return false
@@ -1826,6 +1799,27 @@ func (e ExternalConnectionStatus) Valid() bool {
 	case ExternalConnectionStatusRevokePending:
 		return true
 	case ExternalConnectionStatusRevoked:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ExternalConnectionWritePolicy.
+const (
+	AlwaysAllow ExternalConnectionWritePolicy = "always_allow"
+	AlwaysAsk   ExternalConnectionWritePolicy = "always_ask"
+	Auto        ExternalConnectionWritePolicy = "auto"
+)
+
+// Valid indicates whether the value is a known member of the ExternalConnectionWritePolicy enum.
+func (e ExternalConnectionWritePolicy) Valid() bool {
+	switch e {
+	case AlwaysAllow:
+		return true
+	case AlwaysAsk:
+		return true
+	case Auto:
 		return true
 	default:
 		return false
@@ -4358,24 +4352,6 @@ func (e SearchKeyDecisionViewReason) Valid() bool {
 	}
 }
 
-// Defines values for SetDocumentLinkShareRole.
-const (
-	Editor SetDocumentLinkShareRole = "editor"
-	Viewer SetDocumentLinkShareRole = "viewer"
-)
-
-// Valid indicates whether the value is a known member of the SetDocumentLinkShareRole enum.
-func (e SetDocumentLinkShareRole) Valid() bool {
-	switch e {
-	case Editor:
-		return true
-	case Viewer:
-		return true
-	default:
-		return false
-	}
-}
-
 // Defines values for SkillManifestAccessScope.
 const (
 	SkillManifestAccessScopeOwner    SkillManifestAccessScope = "owner"
@@ -4744,19 +4720,19 @@ func (e SystemTelemetryThermalState) Valid() bool {
 
 // Defines values for TaskAttemptSummaryStatus.
 const (
-	Passed  TaskAttemptSummaryStatus = "passed"
-	Running TaskAttemptSummaryStatus = "running"
-	Stopped TaskAttemptSummaryStatus = "stopped"
+	TaskAttemptSummaryStatusPassed  TaskAttemptSummaryStatus = "passed"
+	TaskAttemptSummaryStatusRunning TaskAttemptSummaryStatus = "running"
+	TaskAttemptSummaryStatusStopped TaskAttemptSummaryStatus = "stopped"
 )
 
 // Valid indicates whether the value is a known member of the TaskAttemptSummaryStatus enum.
 func (e TaskAttemptSummaryStatus) Valid() bool {
 	switch e {
-	case Passed:
+	case TaskAttemptSummaryStatusPassed:
 		return true
-	case Running:
+	case TaskAttemptSummaryStatusRunning:
 		return true
-	case Stopped:
+	case TaskAttemptSummaryStatusStopped:
 		return true
 	default:
 		return false
@@ -6354,15 +6330,48 @@ type BrowserConnectionDecisionView struct {
 	ComputerId string `json:"computer_id"`
 }
 
-// BrowserConnectionStatus The browser that browser tools of this owner's Agents drive on one Local Computer. It never contains the Playwright Extension token.
+// BrowserConnectionError The common error body with error.code narrowed to BrowserConnectionErrorCode.
+type BrowserConnectionError struct {
+	// Code error.code returned when forwarding a browser connection action (including skipping a browser_connection decision card) to a Local Computer fails. LOCAL_COMPUTER_NOT_FOUND (404): the Computer is not found for this owner. BROWSER_CONNECTION_UNSUPPORTED (409): the Computer must be upgraded before browser connection management works. BROWSER_CONNECTION_FAILED (502): the Computer could not complete or save the browser preference; known Computer failure codes (BROWSER_TOKEN_REJECTED, BROWSER_EXTENSION_UNAVAILABLE, BROWSER_UNAVAILABLE, BROWSER_BUSY, BROWSER_CONNECTION_INVALID, INVALID_BROWSER_TOKEN) are also returned with 502. LOCAL_COMPUTER_OFFLINE, BROWSER_CONNECTION_TIMEOUT, and BROWSER_CONNECTION_UNAVAILABLE are returned with 503.
+	Code    BrowserConnectionErrorCode `json:"code"`
+	Details *[]ErrorDetail             `json:"details,omitempty"`
+
+	// Message Human-readable summary safe to display; clients branch on code, not message.
+	Message   string `json:"message"`
+	RequestId string `json:"request_id"`
+	Retryable *bool  `json:"retryable,omitempty"`
+}
+
+// BrowserConnectionErrorCode error.code returned when forwarding a browser connection action (including skipping a browser_connection decision card) to a Local Computer fails. LOCAL_COMPUTER_NOT_FOUND (404): the Computer is not found for this owner. BROWSER_CONNECTION_UNSUPPORTED (409): the Computer must be upgraded before browser connection management works. BROWSER_CONNECTION_FAILED (502): the Computer could not complete or save the browser preference; known Computer failure codes (BROWSER_TOKEN_REJECTED, BROWSER_EXTENSION_UNAVAILABLE, BROWSER_UNAVAILABLE, BROWSER_BUSY, BROWSER_CONNECTION_INVALID, INVALID_BROWSER_TOKEN) are also returned with 502. LOCAL_COMPUTER_OFFLINE, BROWSER_CONNECTION_TIMEOUT, and BROWSER_CONNECTION_UNAVAILABLE are returned with 503.
+type BrowserConnectionErrorCode string
+
+// BrowserConnectionErrorResponse defines model for BrowserConnectionErrorResponse.
+type BrowserConnectionErrorResponse struct {
+	// Error The common error body with error.code narrowed to BrowserConnectionErrorCode.
+	Error BrowserConnectionError `json:"error"`
+}
+
+// BrowserConnectionExtension Which browser extension backs this user Chrome connection.
+type BrowserConnectionExtension string
+
+// BrowserConnectionStatus The browser that browser tools of this owner's Agents drive on one Local Computer. It never contains any extension credential.
 type BrowserConnectionStatus struct {
 	Browser *BrowserConnectionStatusBrowser `json:"browser,omitempty"`
 
 	// ConfiguredAt UTC timestamp in RFC 3339 format with an explicit offset.
-	ConfiguredAt *Timestamp                      `json:"configured_at,omitempty"`
-	Message      *string                         `json:"message,omitempty"`
-	Mode         BrowserConnectionStatusMode     `json:"mode"`
-	Platform     BrowserConnectionStatusPlatform `json:"platform"`
+	ConfiguredAt *Timestamp `json:"configured_at,omitempty"`
+
+	// Extension Which browser extension backs this user Chrome connection.
+	Extension          *BrowserConnectionExtension `json:"extension,omitempty"`
+	ExtensionInstalled *bool                       `json:"extension_installed,omitempty"`
+	FileAccessAllowed  *bool                       `json:"file_access_allowed,omitempty"`
+	Message            *string                     `json:"message,omitempty"`
+	Mode               BrowserConnectionStatusMode `json:"mode"`
+
+	// Pairing Status of an in-flight asynchronous Chrome extension pairing request.
+	Pairing          *BrowserPairingState            `json:"pairing,omitempty"`
+	PairingSupported *bool                           `json:"pairing_supported,omitempty"`
+	Platform         BrowserConnectionStatusPlatform `json:"platform"`
 
 	// Profile A Chrome profile directory name inside the user's Chrome data directory.
 	Profile *BrowserProfile              `json:"profile,omitempty"`
@@ -6383,6 +6392,27 @@ type BrowserConnectionStatusPlatform string
 
 // BrowserConnectionStatusState defines model for BrowserConnectionStatus.State.
 type BrowserConnectionStatusState string
+
+// BrowserPairingStartRequest Optional Chrome profile hint when starting asynchronous extension pairing.
+type BrowserPairingStartRequest struct {
+	// Profile A Chrome profile directory name inside the user's Chrome data directory.
+	Profile *BrowserProfile `json:"profile,omitempty"`
+}
+
+// BrowserPairingState Status of an in-flight asynchronous Chrome extension pairing request.
+type BrowserPairingState struct {
+	Code      *string `json:"code,omitempty"`
+	ErrorCode *string `json:"error_code,omitempty"`
+
+	// ExpiresAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ExpiresAt *Timestamp               `json:"expires_at,omitempty"`
+	Message   *string                  `json:"message,omitempty"`
+	RequestId *string                  `json:"request_id,omitempty"`
+	State     BrowserPairingStateState `json:"state"`
+}
+
+// BrowserPairingStateState defines model for BrowserPairingState.State.
+type BrowserPairingStateState string
 
 // BrowserProfile A Chrome profile directory name inside the user's Chrome data directory.
 type BrowserProfile = string
@@ -6621,6 +6651,9 @@ type ConnectorWriteDecisionView struct {
 	// App Connected application key, such as gmail or slack.
 	App string `json:"app"`
 
+	// CanRemember Whether approving this write may also remember "Always allow" for non-destructive workspace writes on this connection.
+	CanRemember *bool `json:"can_remember,omitempty"`
+
 	// Fields Target and key values of a change, in display order.
 	Fields *[]ConnectorConfirmationField `json:"fields,omitempty"`
 
@@ -6696,6 +6729,9 @@ type DecisionAnswer struct {
 	// Answers Map of question id to the Human's answer; only with submit.
 	Answers *map[string]DecisionAnswerValue `json:"answers,omitempty"`
 
+	// ApprovalScope Scope of a runtime_permission approval: once (single retry), task (for the current Context lifetime), or always (persistent per-app grant on the Local Computer).
+	ApprovalScope *DecisionApprovalScope `json:"approval_scope,omitempty"`
+
 	// AttachmentUploadIds Message attachment uploads a profile_setup_sources "done" answer attaches to the Human's message; same rules as message creation.
 	AttachmentUploadIds *[]AttachmentUploadToken `json:"attachment_upload_ids,omitempty"`
 
@@ -6708,14 +6744,17 @@ type DecisionAnswer struct {
 	// ConnectionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	ConnectionId *Id `json:"connection_id,omitempty"`
 
-	// Decision approve or deny for connector_write, agent_change, runtime_permission, connection_auth and room_creation; deny or connected (recorded by TeamHub once the owner connects Chrome) for browser_connection; deny or configured (recorded by TeamHub once a Composio key is saved) for provider_key and search_key (with the backend whose key was saved); deny or granted (recorded by TeamHub once the Computer reports every permission granted) for computer_permission; submit for question; connected or skipped for profile_setup_apps; done or skipped for profile_setup_sources.
+	// Decision approve or deny for connector_write, agent_change, runtime_permission, connection_auth and room_creation; deny, skipped, or connected (recorded by TeamHub once the owner connects Chrome) for browser_connection; deny or configured (recorded by TeamHub once a Composio key is saved) for provider_key and search_key (with the backend whose key was saved); deny or granted (recorded by TeamHub once the Computer reports every permission granted) for computer_permission; submit for question; connected or skipped for profile_setup_apps; done or skipped for profile_setup_sources.
 	Decision DecisionAnswerDecision `json:"decision"`
 
 	// Links Absolute http(s) URLs a profile_setup_sources "done" answer shares; trimmed and deduplicated by TeamHub.
 	Links *[]string `json:"links,omitempty"`
+
+	// Remember Whether a connector_write approval also saved "always_allow" for future non-destructive writes on this connection.
+	Remember *bool `json:"remember,omitempty"`
 }
 
-// DecisionAnswerDecision approve or deny for connector_write, agent_change, runtime_permission, connection_auth and room_creation; deny or connected (recorded by TeamHub once the owner connects Chrome) for browser_connection; deny or configured (recorded by TeamHub once a Composio key is saved) for provider_key and search_key (with the backend whose key was saved); deny or granted (recorded by TeamHub once the Computer reports every permission granted) for computer_permission; submit for question; connected or skipped for profile_setup_apps; done or skipped for profile_setup_sources.
+// DecisionAnswerDecision approve or deny for connector_write, agent_change, runtime_permission, connection_auth and room_creation; deny, skipped, or connected (recorded by TeamHub once the owner connects Chrome) for browser_connection; deny or configured (recorded by TeamHub once a Composio key is saved) for provider_key and search_key (with the backend whose key was saved); deny or granted (recorded by TeamHub once the Computer reports every permission granted) for computer_permission; submit for question; connected or skipped for profile_setup_apps; done or skipped for profile_setup_sources.
 type DecisionAnswerDecision string
 
 // DecisionAnswerValue A radio or checkbox answer names option ids. Any other value is the Human's own written answer, which every option question accepts, so a checkbox answer holds up to 20 options and one written answer.
@@ -6728,6 +6767,9 @@ type DecisionAnswerValue0 = string
 
 // DecisionAnswerValue1 defines model for .
 type DecisionAnswerValue1 = []string
+
+// DecisionApprovalScope Scope of a runtime_permission approval: once (single retry), task (for the current Context lifetime), or always (persistent per-app grant on the Local Computer).
+type DecisionApprovalScope string
 
 // DecisionKind profile_setup_apps and profile_setup_sources are the AnotherMe setup cards; only TeamHub opens them, never an Agent.
 type DecisionKind string
@@ -6751,8 +6793,11 @@ type DecisionQuestionOption struct {
 
 // DecisionRequest The answer the card's kind takes, with the fields DecisionAnswer describes for it.
 type DecisionRequest struct {
-	Answers             *map[string]DecisionAnswerValue `json:"answers,omitempty"`
-	AttachmentUploadIds *[]AttachmentUploadToken        `json:"attachment_upload_ids,omitempty"`
+	Answers *map[string]DecisionAnswerValue `json:"answers,omitempty"`
+
+	// ApprovalScope Scope of a runtime_permission approval: once (single retry), task (for the current Context lifetime), or always (persistent per-app grant on the Local Computer).
+	ApprovalScope       *DecisionApprovalScope   `json:"approval_scope,omitempty"`
+	AttachmentUploadIds *[]AttachmentUploadToken `json:"attachment_upload_ids,omitempty"`
 
 	// Comment A reason with deny (required for room_creation), or a note with submit.
 	Comment *string `json:"comment,omitempty"`
@@ -6762,6 +6807,9 @@ type DecisionRequest struct {
 	Decision        DecisionRequestDecision `json:"decision"`
 	ExpectedVersion int64                   `json:"expected_version"`
 	Links           *[]string               `json:"links,omitempty"`
+
+	// Remember Save "always_allow" for non-destructive writes on this connection; only valid with approve on a connector_write card with can_remember=true.
+	Remember *bool `json:"remember,omitempty"`
 }
 
 // DecisionRequestDecision defines model for DecisionRequest.Decision.
@@ -6829,7 +6877,7 @@ type DecisionRequestedMessageCard struct {
 	// SearchKey The view of a search_key decision: the web search backend the card shows. origin is requested when the Agent's command named it, and suggested when the command named none and nothing was usable, so TeamHub picked the first backend in its order that still needs a key. reason says why: no key is saved (missing), the provider refused the saved one (rejected), or the keyless You.com searches are used up (free_limit). The Human may add a key for any other backend instead; saving any web search key answers the card configured with that backend.
 	SearchKey *SearchKeyDecisionView `json:"search_key,omitempty"`
 
-	// Status For connector_write and agent_change, approved and executing mean TeamHub is running the approved request, and unknown means a run stopped midway and may have taken effect; TeamHub does not run it again. A question or AnotherMe setup card ends answered. An approved runtime_permission lets the Agent retry that one call until expires_at, and ends consumed once it does. An approved connection_auth is authorizing until the OAuth it started completes (succeeded), fails, or expires. A provider_key ends answered when someone saves a Composio key, denied when its Human declines. A browser_connection ends answered when its owner connects, denied when they decline. A room_creation ends succeeded with its Room created, or denied. A computer_permission ends answered once every permission it asks for is granted, denied when its owner declines. A search_key ends answered when someone saves any web search key, denied when its Human declines.
+	// Status For connector_write and agent_change, approved and executing mean TeamHub is running the approved request, and unknown means a run stopped midway and may have taken effect; TeamHub does not run it again. A question or AnotherMe setup card ends answered. An approved runtime_permission lets the Agent retry that one call until expires_at, and ends consumed once it does. An approved connection_auth is authorizing until the OAuth it started completes (succeeded), fails, or expires. A provider_key ends answered when someone saves a Composio key, denied when its Human declines. A browser_connection ends answered when its owner connects or skips to the built-in browser, denied when they decline. A room_creation ends succeeded with its Room created, or denied. A computer_permission ends answered once every permission it asks for is granted, denied when its owner declines. A search_key ends answered when someone saves any web search key, denied when its Human declines.
 	Status DecisionStatus `json:"status"`
 
 	// Title What the card asks; a question card's prompt.
@@ -6837,7 +6885,7 @@ type DecisionRequestedMessageCard struct {
 	Version int64  `json:"version"`
 }
 
-// DecisionStatus For connector_write and agent_change, approved and executing mean TeamHub is running the approved request, and unknown means a run stopped midway and may have taken effect; TeamHub does not run it again. A question or AnotherMe setup card ends answered. An approved runtime_permission lets the Agent retry that one call until expires_at, and ends consumed once it does. An approved connection_auth is authorizing until the OAuth it started completes (succeeded), fails, or expires. A provider_key ends answered when someone saves a Composio key, denied when its Human declines. A browser_connection ends answered when its owner connects, denied when they decline. A room_creation ends succeeded with its Room created, or denied. A computer_permission ends answered once every permission it asks for is granted, denied when its owner declines. A search_key ends answered when someone saves any web search key, denied when its Human declines.
+// DecisionStatus For connector_write and agent_change, approved and executing mean TeamHub is running the approved request, and unknown means a run stopped midway and may have taken effect; TeamHub does not run it again. A question or AnotherMe setup card ends answered. An approved runtime_permission lets the Agent retry that one call until expires_at, and ends consumed once it does. An approved connection_auth is authorizing until the OAuth it started completes (succeeded), fails, or expires. A provider_key ends answered when someone saves a Composio key, denied when its Human declines. A browser_connection ends answered when its owner connects or skips to the built-in browser, denied when they decline. A room_creation ends succeeded with its Room created, or denied. A computer_permission ends answered once every permission it asks for is granted, denied when its owner declines. A search_key ends answered when someone saves any web search key, denied when its Human declines.
 type DecisionStatus string
 
 // DirectRoomOpenRequest defines model for DirectRoomOpenRequest.
@@ -7283,31 +7331,6 @@ type DocumentCreateRequest struct {
 // DocumentCreateRequestRepresentationFormat User-facing representation for the native BlockNote Draft. Defaults to markdown.
 type DocumentCreateRequestRepresentationFormat string
 
-// DocumentDirectCollaboratorCreateRequest defines model for DocumentDirectCollaboratorCreateRequest.
-type DocumentDirectCollaboratorCreateRequest struct {
-	Role DocumentDirectCollaboratorCreateRequestRole `json:"role"`
-
-	// TargetActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	TargetActorId Id `json:"target_actor_id"`
-}
-
-// DocumentDirectCollaboratorCreateRequestRole defines model for DocumentDirectCollaboratorCreateRequest.Role.
-type DocumentDirectCollaboratorCreateRequestRole string
-
-// DocumentDirectCollaboratorRevokeRequest defines model for DocumentDirectCollaboratorRevokeRequest.
-type DocumentDirectCollaboratorRevokeRequest struct {
-	ExpectedVersion int64 `json:"expected_version"`
-}
-
-// DocumentDirectCollaboratorUpdateRequest defines model for DocumentDirectCollaboratorUpdateRequest.
-type DocumentDirectCollaboratorUpdateRequest struct {
-	ExpectedVersion int64                                       `json:"expected_version"`
-	Role            DocumentDirectCollaboratorUpdateRequestRole `json:"role"`
-}
-
-// DocumentDirectCollaboratorUpdateRequestRole defines model for DocumentDirectCollaboratorUpdateRequest.Role.
-type DocumentDirectCollaboratorUpdateRequestRole string
-
 // DocumentDraftTitleUpdateRequest defines model for DocumentDraftTitleUpdateRequest.
 type DocumentDraftTitleUpdateRequest struct {
 	Title string `json:"title"`
@@ -7325,13 +7348,6 @@ type DocumentFolderCreateRequest struct {
 
 	// ParentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	ParentId *Id `json:"parent_id,omitempty"`
-}
-
-// DocumentGeneralAccessV1 defines model for DocumentGeneralAccessV1.
-type DocumentGeneralAccessV1 struct {
-	// CanonicalUrl Stable Product Client URL. Reading or copying it never mutates authorization state.
-	CanonicalUrl string              `json:"canonical_url"`
-	Scope        DocumentLinkScopeV2 `json:"scope"`
 }
 
 // DocumentHistoryCheckpoint defines model for DocumentHistoryCheckpoint.
@@ -7397,48 +7413,8 @@ type DocumentHistoryRestoreResultStatus string
 // DocumentHistoryTrigger defines model for DocumentHistoryTrigger.
 type DocumentHistoryTrigger string
 
-// DocumentLinkAccess defines model for DocumentLinkAccess.
-type DocumentLinkAccess struct {
-	DocumentId string                 `json:"document_id"`
-	LinkId     string                 `json:"link_id"`
-	Role       DocumentLinkAccessRole `json:"role"`
-	TenantId   string                 `json:"tenant_id"`
-	Version    int64                  `json:"version"`
-}
-
-// DocumentLinkAccessRole defines model for DocumentLinkAccess.Role.
-type DocumentLinkAccessRole string
-
 // DocumentLinkScopeV2 defines model for DocumentLinkScopeV2.
 type DocumentLinkScopeV2 string
-
-// DocumentLinkShare defines model for DocumentLinkShare.
-type DocumentLinkShare struct {
-	DocumentId string                  `json:"document_id"`
-	Id         string                  `json:"id"`
-	Role       DocumentLinkShareRole   `json:"role"`
-	Status     DocumentLinkShareStatus `json:"status"`
-
-	// Token Returned only on creation or reset. Never persisted as plaintext.
-	Token *string `json:"token,omitempty"`
-
-	// Url Public Web URL with the capability in its fragment; returned only with a new token.
-	Url     *string `json:"url,omitempty"`
-	Version int64   `json:"version"`
-}
-
-// DocumentLinkShareRole defines model for DocumentLinkShare.Role.
-type DocumentLinkShareRole string
-
-// DocumentLinkShareStatus defines model for DocumentLinkShare.Status.
-type DocumentLinkShareStatus string
-
-// DocumentManagementCapabilitiesV2 defines model for DocumentManagementCapabilitiesV2.
-type DocumentManagementCapabilitiesV2 struct {
-	CanChangeOwnership      bool `json:"can_change_ownership"`
-	CanUpdateExternalPolicy bool `json:"can_update_external_policy"`
-	CanUpdateLinkPolicy     bool `json:"can_update_link_policy"`
-}
 
 // DocumentMetadataUpdateRequest defines model for DocumentMetadataUpdateRequest.
 type DocumentMetadataUpdateRequest struct {
@@ -7582,34 +7558,6 @@ type DocumentSegment struct {
 // DocumentSegmentPresentation Optional presentation intent. inline preserves an in-text @Document reference; card presents a delivered Document with the shared Human/Agent Document card; canvas presents the card and asks clients viewing the Room live to open the Document in the side panel. Omitted values remain inline for historical compatibility.
 type DocumentSegmentPresentation string
 
-// DocumentShareSourceV2 defines model for DocumentShareSourceV2.
-type DocumentShareSourceV2 struct {
-	// CallerAccessState Explains whether this source currently determines or still contributes to the caller's effective role.
-	CallerAccessState *DocumentShareSourceV2CallerAccessState `json:"caller_access_state,omitempty"`
-	Label             string                                  `json:"label"`
-	Source            DocumentAccessSourceV2                  `json:"source"`
-
-	// SourceGroup Stable Share panel group for this provenance source.
-	SourceGroup *DocumentShareSourceV2SourceGroup `json:"source_group,omitempty"`
-	TargetActor *ActorRef                         `json:"target_actor,omitempty"`
-}
-
-// DocumentShareSourceV2CallerAccessState Explains whether this source currently determines or still contributes to the caller's effective role.
-type DocumentShareSourceV2CallerAccessState string
-
-// DocumentShareSourceV2SourceGroup Stable Share panel group for this provenance source.
-type DocumentShareSourceV2SourceGroup string
-
-// DocumentShareViewV2 defines model for DocumentShareViewV2.
-type DocumentShareViewV2 struct {
-	CallerContentRole      DocumentContentRoleV2             `json:"caller_content_role"`
-	CanManageCollaborators bool                              `json:"can_manage_collaborators"`
-	GeneralAccess          *DocumentGeneralAccessV1          `json:"general_access,omitempty"`
-	ManagementCapabilities *DocumentManagementCapabilitiesV2 `json:"management_capabilities,omitempty"`
-	SchemaVersion          int                               `json:"schema_version"`
-	Sources                []DocumentShareSourceV2           `json:"sources"`
-}
-
 // DocumentStateBytes defines model for DocumentStateBytes.
 type DocumentStateBytes = string
 
@@ -7689,13 +7637,10 @@ type DocumentVersionUploadRequest struct {
 	Content openapi_types.File `json:"content"`
 
 	// ExpectedCurrentVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	ExpectedCurrentVersionId Id     `json:"expected_current_version_id"`
-	Filename                 string `json:"filename"`
-
-	// LinkToken Optional editor capability; revalidated on every write and replay, without creating an Actor grant.
-	LinkToken            *string `json:"link_token,omitempty"`
-	MediaType            *string `json:"media_type,omitempty"`
-	RepresentationFormat string  `json:"representation_format"`
+	ExpectedCurrentVersionId Id      `json:"expected_current_version_id"`
+	Filename                 string  `json:"filename"`
+	MediaType                *string `json:"media_type,omitempty"`
+	RepresentationFormat     string  `json:"representation_format"`
 }
 
 // Error defines model for Error.
@@ -7823,6 +7768,9 @@ type ExternalConnectionAgentAccess struct {
 
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId Id `json:"tenant_id"`
+
+	// WritePolicy Controls whether non-destructive workspace writes on this delegated connection ask on a card, run automatically, or always prompt.
+	WritePolicy ExternalConnectionWritePolicy `json:"write_policy"`
 }
 
 // ExternalConnectionAgentAccessList defines model for ExternalConnectionAgentAccessList.
@@ -7845,6 +7793,9 @@ type ExternalConnectionStatus string
 type ExternalConnectionStatusCheckRequest struct {
 	ExpectedRevision int64 `json:"expected_revision"`
 }
+
+// ExternalConnectionWritePolicy Controls whether non-destructive workspace writes on this delegated connection ask on a card, run automatically, or always prompt.
+type ExternalConnectionWritePolicy string
 
 // ExternalProviderKeyStatus Where the Composio API key comes from. The key itself is never returned.
 type ExternalProviderKeyStatus struct {
@@ -8258,6 +8209,27 @@ type LocalComputerPlatform string
 
 // LocalComputerStatus defines model for LocalComputer.Status.
 type LocalComputerStatus string
+
+// LocalComputerAppGrant defines model for LocalComputerAppGrant.
+type LocalComputerAppGrant struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId     Id     `json:"agent_actor_id"`
+	AgentDisplayName string `json:"agent_display_name"`
+	AppName          string `json:"app_name"`
+	BundleId         string `json:"bundle_id"`
+	ComputerId       string `json:"computer_id"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+}
+
+// LocalComputerAppGrantList defines model for LocalComputerAppGrantList.
+type LocalComputerAppGrantList struct {
+	Items []LocalComputerAppGrant `json:"items"`
+}
 
 // LocalComputerCredentialBundle defines model for LocalComputerCredentialBundle.
 type LocalComputerCredentialBundle struct {
@@ -10107,16 +10079,6 @@ type ReferenceSegment struct {
 // ReferenceSegmentTargetType user references a Human Actor; agent references an Agent Actor.
 type ReferenceSegmentTargetType string
 
-// ResolveDocumentLinkShare defines model for ResolveDocumentLinkShare.
-type ResolveDocumentLinkShare struct {
-	Token string `json:"token"`
-}
-
-// RevokeDocumentLinkShare defines model for RevokeDocumentLinkShare.
-type RevokeDocumentLinkShare struct {
-	ExpectedVersion int64 `json:"expected_version"`
-}
-
 // Room A member-scoped collaboration space. Current Room members can read the complete Room history, including data committed before they joined. Non-members and callers from another Tenant receive the same not-found response even if they know the Room ID.
 type Room struct {
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
@@ -10696,8 +10658,19 @@ type RoutineUpdateRequest struct {
 // RoutineWeekday defines model for RoutineWeekday.
 type RoutineWeekday string
 
+// RuntimePermissionComputerApp Per-app desktop control approval metadata when a runtime_permission card grants window-scoped control of one macOS application.
+type RuntimePermissionComputerApp struct {
+	AppName     string `json:"app_name"`
+	BundleId    string `json:"bundle_id"`
+	CanRemember bool   `json:"can_remember"`
+	ComputerId  string `json:"computer_id"`
+}
+
 // RuntimePermissionDecisionView The view of a runtime_permission decision: a tool call that needs the sponsor's approval. title is built by rules from the call and host evidence, never by the judge model; tool and input are the full call.
 type RuntimePermissionDecisionView struct {
+	// ComputerApp Per-app desktop control approval metadata when a runtime_permission card grants window-scoped control of one macOS application.
+	ComputerApp *RuntimePermissionComputerApp `json:"computer_app,omitempty"`
+
 	// Input The shell command or the native tool input as JSON.
 	Input string `json:"input"`
 
@@ -10820,19 +10793,15 @@ type Session struct {
 	Identity CurrentIdentity `json:"identity"`
 }
 
-// SetDocumentLinkShare defines model for SetDocumentLinkShare.
-type SetDocumentLinkShare struct {
-	ExpectedVersion int64                    `json:"expected_version"`
-	Reset           *bool                    `json:"reset,omitempty"`
-	Role            SetDocumentLinkShareRole `json:"role"`
-}
-
-// SetDocumentLinkShareRole defines model for SetDocumentLinkShare.Role.
-type SetDocumentLinkShareRole string
-
 // SetExternalConnectionAgentAccessRequest defines model for SetExternalConnectionAgentAccessRequest.
 type SetExternalConnectionAgentAccessRequest struct {
 	Granted bool `json:"granted"`
+
+	// RequireActive When true with granted=true, requires an existing active grant and returns 409 instead of activating a missing or revoked grant.
+	RequireActive *bool `json:"require_active,omitempty"`
+
+	// WritePolicy Controls whether non-destructive workspace writes on this delegated connection ask on a card, run automatically, or always prompt.
+	WritePolicy *ExternalConnectionWritePolicy `json:"write_policy,omitempty"`
 }
 
 // SetExternalConnectionAutoRemindersRequest defines model for SetExternalConnectionAutoRemindersRequest.
@@ -12549,22 +12518,14 @@ type BadGateway = ErrorResponse
 // BadRequest defines model for BadRequest.
 type BadRequest = ErrorResponse
 
+// BrowserConnectionBadGateway defines model for BrowserConnectionBadGateway.
+type BrowserConnectionBadGateway = BrowserConnectionErrorResponse
+
+// BrowserConnectionServiceUnavailable defines model for BrowserConnectionServiceUnavailable.
+type BrowserConnectionServiceUnavailable = BrowserConnectionErrorResponse
+
 // Conflict defines model for Conflict.
 type Conflict = ErrorResponse
-
-// FileError defines model for FileError.
-type FileError struct {
-	Error struct {
-		BaseVersionId    *string `json:"base_version_id,omitempty"`
-		Code             string  `json:"code"`
-		CurrentVersionId *string `json:"current_version_id,omitempty"`
-		Details          *struct {
-			// RetryAfterSeconds Advisory delay for latest_not_ready.
-			RetryAfterSeconds int32 `json:"retry_after_seconds"`
-		} `json:"details,omitempty"`
-		Message string `json:"message"`
-	} `json:"error"`
-}
 
 // Forbidden defines model for Forbidden.
 type Forbidden = ErrorResponse
@@ -13142,15 +13103,6 @@ type UpdateDocumentMetadataJSONRequestBody = DocumentMetadataUpdateRequest
 // PlanRoomDocumentAssetJSONRequestBody defines body for PlanRoomDocumentAsset for application/json ContentType.
 type PlanRoomDocumentAssetJSONRequestBody = DocumentAssetUploadRequest
 
-// CreateDocumentDirectCollaboratorJSONRequestBody defines body for CreateDocumentDirectCollaborator for application/json ContentType.
-type CreateDocumentDirectCollaboratorJSONRequestBody = DocumentDirectCollaboratorCreateRequest
-
-// UpdateDocumentDirectCollaboratorJSONRequestBody defines body for UpdateDocumentDirectCollaborator for application/json ContentType.
-type UpdateDocumentDirectCollaboratorJSONRequestBody = DocumentDirectCollaboratorUpdateRequest
-
-// RevokeDocumentDirectCollaboratorJSONRequestBody defines body for RevokeDocumentDirectCollaborator for application/json ContentType.
-type RevokeDocumentDirectCollaboratorJSONRequestBody = DocumentDirectCollaboratorRevokeRequest
-
 // CreateRoomDocumentCommentThreadJSONRequestBody defines body for CreateRoomDocumentCommentThread for application/json ContentType.
 type CreateRoomDocumentCommentThreadJSONRequestBody = DocumentCommentThreadCreateRequest
 
@@ -13159,12 +13111,6 @@ type UpdateDocumentDraftTitleJSONRequestBody = DocumentDraftTitleUpdateRequest
 
 // DuplicateDocumentJSONRequestBody defines body for DuplicateDocument for application/json ContentType.
 type DuplicateDocumentJSONRequestBody = DocumentDuplicateRequest
-
-// RevokeDocumentLinkShareJSONRequestBody defines body for RevokeDocumentLinkShare for application/json ContentType.
-type RevokeDocumentLinkShareJSONRequestBody = RevokeDocumentLinkShare
-
-// SetDocumentLinkShareJSONRequestBody defines body for SetDocumentLinkShare for application/json ContentType.
-type SetDocumentLinkShareJSONRequestBody = SetDocumentLinkShare
 
 // SendMailCanvasJSONRequestBody defines body for SendMailCanvas for application/json ContentType.
 type SendMailCanvasJSONRequestBody = SendMailCanvasRequest
@@ -13250,12 +13196,6 @@ type CreateVoiceSessionJSONRequestBody = VoiceSessionCreateRequest
 // UpdateRoutineJSONRequestBody defines body for UpdateRoutine for application/json ContentType.
 type UpdateRoutineJSONRequestBody = RoutineUpdateRequest
 
-// DownloadSharedDocumentJSONRequestBody defines body for DownloadSharedDocument for application/json ContentType.
-type DownloadSharedDocumentJSONRequestBody = ResolveDocumentLinkShare
-
-// ResolveDocumentLinkShareJSONRequestBody defines body for ResolveDocumentLinkShare for application/json ContentType.
-type ResolveDocumentLinkShareJSONRequestBody = ResolveDocumentLinkShare
-
 // ReadRoomHistoryShareAssetJSONRequestBody defines body for ReadRoomHistoryShareAsset for application/json ContentType.
 type ReadRoomHistoryShareAssetJSONRequestBody = ReadRoomHistoryShare
 
@@ -13294,6 +13234,9 @@ type CreateLocalComputerEnrollmentJSONRequestBody = LocalComputerEnrollmentCreat
 
 // PutLocalComputerBrowserConnectionJSONRequestBody defines body for PutLocalComputerBrowserConnection for application/json ContentType.
 type PutLocalComputerBrowserConnectionJSONRequestBody = BrowserConnectionConfigureRequest
+
+// PostLocalComputerBrowserPairingJSONRequestBody defines body for PostLocalComputerBrowserPairing for application/json ContentType.
+type PostLocalComputerBrowserPairingJSONRequestBody = BrowserPairingStartRequest
 
 // ActOnLocalComputerModelJSONRequestBody defines body for ActOnLocalComputerModel for application/json ContentType.
 type ActOnLocalComputerModelJSONRequestBody = LocalModelActionRequest

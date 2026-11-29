@@ -1,20 +1,25 @@
 package localtools
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
@@ -31,8 +36,11 @@ type cuaSession struct {
 	// permitted caches a Windows UI Automation check; it cannot change while
 	// the driver process runs at the same integrity level.
 	permitted bool
-	ended     bool
-	unknown   *actionReceipt
+	// pooled marks a session whose underlying client was returned to the
+	// Manager's idle pool on close.
+	pooled  bool
+	ended   bool
+	unknown *actionReceipt
 	// servicePID is the macOS Cua service this session talks to, or 0.
 	servicePID int
 	// lost marks a session whose service has exited; the Operation opens a
@@ -48,8 +56,15 @@ type cuaSession struct {
 	named map[int]float64
 	// input is, per macOS app, when the Agent last sent it input.
 	input map[int]time.Time
+	// winKnown tracks known top-level window_ids per pid on Windows so
+	// withWindowState can surface newly opened owned dialogs immediately.
+	winKnown map[int]map[float64]bool
 	// snapshots carries the Agent's tokens over the Computer's own reads.
 	snapshots *snapshotRows
+	// windowShare keeps macOS's per-window ScreenCaptureKit indicator active
+	// and cancels the Operation immediately if the user clicks "Stop Sharing".
+	windowShare *windowShareWatcher
+	frame       windowFrame
 }
 
 func (c *cuaSession) checkDesktop() error {
@@ -78,10 +93,14 @@ const checkPermissionsTool = "check_permissions"
 // cuaTools are the Cua 0.35.4 tools an Agent may call. Both platforms ship the
 // same catalog; Cua owns the platform-specific input routes.
 var cuaTools = map[string]bool{"list_windows": true, "get_window_state": true, "get_desktop_state": true, "get_screen_size": true, "get_cursor_position": true,
-	"click": true, "double_click": true, "right_click": true, "move_cursor": true, "drag": true, "scroll": true, "type_text": true, "press_key": true, "hotkey": true,
+	"click": true, "double_click": true, "right_click": true, "move_cursor": true, "drag": true, "scroll": true, "type_text": true, "set_value": true, "press_key": true, "hotkey": true,
 	"clipboard_read": true, "clipboard_write": true, "launch_app": true, "bring_to_front": true, "set_window_frame": true}
 
 func (m *Manager) openCua(ctx context.Context, op *operation) (*cuaSession, []tool, error) {
+	return m.openCuaWithCatalog(ctx, op, true)
+}
+
+func (m *Manager) openCuaWithCatalog(ctx context.Context, op *operation, needCatalog bool) (*cuaSession, []tool, error) {
 	if !filepath.IsAbs(m.options.CuaPath) {
 		return nil, nil, errors.New("managed Cua driver is not installed; repair the Computer installation")
 	}
@@ -91,9 +110,15 @@ func (m *Manager) openCua(ctx context.Context, op *operation) (*cuaSession, []to
 	servicePID := 0
 	if runtime.GOOS == "windows" {
 		// Each Operation owns one in-process driver in the signed-in session;
-		// Windows needs no permission grant beyond UI Automation.
+		// Windows needs no permission grant beyond UI Automation. Skip Cua's
+		// internal post-action window-change wait because withWindowState
+		// performs the post-input read directly.
 		if err := interactiveSession(); err != nil {
 			return nil, nil, err
+		}
+		environment = append(append([]string{}, m.env...), cuaServiceEnvironment...)
+		if themeDir := cuaCursorThemeDir(m.options.CuaPath); themeDir != "" {
+			environment = append(environment, "CUA_DRIVER_CURSOR_THEME_DIR="+themeDir)
 		}
 		// Applications that launch_app starts belong to the user. Only the
 		// driver joins the Operation's Job Object, so task end never closes
@@ -107,17 +132,44 @@ func (m *Manager) openCua(ctx context.Context, op *operation) (*cuaSession, []to
 		// The signed application owns TCC permissions. Embedded mode here applies
 		// only to the proxy: it must not auto-launch another, prompting service.
 		environment = append(environment, "CUA_DRIVER_EMBEDDED=1")
+		if themeDir := cuaCursorThemeDir(m.options.CuaPath); themeDir != "" {
+			environment = append(environment, "CUA_DRIVER_CURSOR_THEME_DIR="+themeDir)
+		}
 		arguments = []string{"mcp", "--socket", socket}
 		servicePID = cuaServicePID(socket)
 	}
-	client, err := startClientWith(ctx, run, m.options.CuaPath, arguments, op.spec.WorkingDirectory, environment)
+	var client *mcpClient
+	var permitted bool
+	if !needCatalog {
+		client, permitted = m.checkoutIdleCua(servicePID)
+	}
+	var err error
+	if client == nil {
+		cwd := m.options.StateDirectory
+		if cwd == "" {
+			cwd = op.spec.WorkingDirectory
+		}
+		client, err = startClientWith(ctx, run, m.options.CuaPath, arguments, cwd, environment)
+	}
 	var session *cuaSession
 	if client != nil {
-		session = &cuaSession{op: op, client: client, label: "linger-" + rand.Text(), servicePID: servicePID, snapshots: newSnapshotRows(&m.cuaInputGeneration)}
-		client.observe = session.snapshots.observe
+		var watcher *windowShareWatcher
+		if runtime.GOOS == "darwin" && op != nil {
+			watcher = newWindowShareWatcher(m.options.WindowShareHelperPath, func(event windowShareStoppedEvent) {
+				m.removeComputerUseWindow(op, event.WindowID)
+				if event.StoppedByUser && op.cancel != nil {
+					op.cancel()
+				}
+			})
+		}
+		session = &cuaSession{op: op, client: client, label: "linger-" + rand.Text(), servicePID: servicePID, permitted: permitted, snapshots: newSnapshotRows(&m.cuaInputGeneration), windowShare: watcher}
+		client.setObserve(session.snapshots.observe)
 	}
 	if err != nil {
 		return session, nil, err
+	}
+	if !needCatalog {
+		return session, nil, nil
 	}
 	catalog, err := client.tools(ctx)
 	if err != nil {
@@ -128,8 +180,16 @@ func (m *Manager) openCua(ctx context.Context, op *operation) (*cuaSession, []to
 		if !cuaTools[item.Name] && (item.Name != "run_script" || runtime.GOOS != "darwin") {
 			continue
 		}
+		if runtime.GOOS == "darwin" && item.Name == "get_desktop_state" {
+			continue
+		}
 		if runtime.GOOS == "windows" && windowsHiddenTools[item.Name] {
 			continue
+		}
+		if compact, ok := macCompactTools[item.Name]; ok && runtime.GOOS == "darwin" {
+			// Codex shows these tools directly, so the model sees every schema
+			// field; only the fields the Computer routes stay.
+			item.InputSchema = compact.schema()
 		}
 		var input map[string]any
 		if json.Unmarshal(item.InputSchema, &input) != nil {
@@ -137,6 +197,9 @@ func (m *Manager) openCua(ctx context.Context, op *operation) (*cuaSession, []to
 		}
 		if props, ok := input["properties"].(map[string]any); ok {
 			delete(props, "session")
+			if item.Name == "click" {
+				props["visual"] = map[string]any{"type": "string", "enum": []string{"always", "if_changed"}, "description": "Read the named window after the click. if_changed omits identical pixels."}
+			}
 		}
 		if required, ok := input["required"].([]any); ok {
 			kept := []any{}
@@ -158,7 +221,7 @@ func (m *Manager) openCua(ctx context.Context, op *operation) (*cuaSession, []to
 			if runtime.GOOS == "darwin" {
 				item.Description += macInputResult
 			} else {
-				item.Description += " With pid and window_id, the result ends with what changed in that window since your last read, as text with a new snapshot_id. The read replaces the snapshot, so use the new snapshot's tokens next. A screenshot follows only when the window has no readable tree. Send several inputs planned on one snapshot as one run_actions call."
+				item.Description += " With pid and window_id, the result ends with the updated window state as text with a new snapshot_id. The read replaces the snapshot, so use the new snapshot's tokens next. A screenshot follows only when the window has no readable tree. Send several inputs planned on one snapshot as one run_actions call."
 			}
 		}
 		if item.Name == "launch_app" && runtime.GOOS == "darwin" {
@@ -166,13 +229,20 @@ func (m *Manager) openCua(ctx context.Context, op *operation) (*cuaSession, []to
 			item.InputSchema = schema(map[string]any{"bundle_id": map[string]string{"type": "string", "description": "Preferred, for example com.apple.TextEdit."}, "name": map[string]string{"type": "string", "description": "App name, when the bundle id is unknown."}, "urls": map[string]any{"type": "array", "items": map[string]string{"type": "string"}, "description": "Files or folders to open in the app."},
 				"agent_browser": map[string]string{"type": "boolean", "description": "Open the URLs in the Computer's own browser window, which keeps working while other windows cover it on the user's desktop. Only a site's home page opens there, such as https://www.example.com/. With no bundle_id it is the first installed of Chrome, Edge, Firefox and Safari; a bundle_id of com.google.Chrome, com.microsoft.edgemac, org.mozilla.firefox or com.apple.Safari picks one. In Chrome and Safari it is a window of the Computer's own in the user's everyday browser, with the user's sign-ins; in Chrome it opens one site per call. Edge and Firefox run as separate instances with their own sign-ins."}})
 		}
+		if item.Name == "launch_app" && runtime.GOOS == "windows" {
+			props, _ := input["properties"].(map[string]any)
+			if props == nil {
+				props = map[string]any{}
+				input["properties"] = props
+			}
+			props["agent_browser"] = map[string]string{"type": "boolean", "description": "Open one site's home page in a new window of the user's everyday Chrome, Edge, or Firefox on Windows without remote debugging, keeping the user's sign-ins and applying humanlike pacing and blocker guardrails. Optional name or bundle_id selects chrome, edge, or firefox."}
+			item.InputSchema, _ = json.Marshal(input)
+		}
 		if item.Name == "get_desktop_state" {
 			item.Description += " Read-only whole-screen view; act through the window tools with a pid and window_id. A system privacy prompt about CuaDriver belongs to the user: never answer it, and keep working through the window tools."
 		}
 		if compact, ok := macCompactTools[item.Name]; ok && runtime.GOOS == "darwin" {
-			// Codex shows these tools directly, so the model sees every schema
-			// field; only the fields the Computer routes stay.
-			item.Description, item.InputSchema = compact.description, compact.schema()
+			item.Description = compact.description
 		}
 		if item.Name == "run_script" {
 			item.Description, item.InputSchema = macScriptDescription, macScriptSchema()
@@ -193,12 +263,94 @@ func (m *Manager) openCua(ctx context.Context, op *operation) (*cuaSession, []to
 		batchProperties["read"] = map[string]any{"type": "object", "description": "get_window_state arguments for the read after the last step; defaults to the last step's window with since: \"latest\"."}
 	}
 	tools = append(tools, tool{Name: "run_actions", Description: batchDescription, InputSchema: schema(batchProperties, "actions")})
-	if runtime.GOOS == "darwin" {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
 		tools = append(tools, tool{Name: "report_blocker", Description: reportBlockerDescription, InputSchema: reportBlockerSchema()})
+	}
+	if runtime.GOOS == "windows" {
+		tools = append(tools, tool{
+			Name:        "open_url",
+			Description: "Open an http(s) URL or a safe local file:// URL inside the workspace or user's home in the user's default browser so the user can view it. To inspect or automate a web page or workspace HTML file yourself, use ui.page(url) instead.",
+			InputSchema: schema(map[string]any{"url": map[string]string{"type": "string", "description": "An http://, https://, or safe local file:// URL."}}, "url"),
+		})
 	}
 	tools = append(tools, tool{Name: checkPermissionsTool, Description: "Read Cua application permissions without prompting. Also reports an unresolved prior action.", InputSchema: schema(map[string]any{})})
 	return session, tools, nil
 }
+
+// macKeyDescriptions replace Cua's descriptions of the macOS key tools,
+// whose background and restore-the-previous-app delivery the Computer does
+// not use.
+var macKeyDescriptions = map[string]string{
+	"press_key": "Press and release one key, with optional modifiers. Keys: return, tab, escape, up, down, left, right, space, delete, home, end, pageup, pagedown, f1-f12, any letter or digit.",
+	"hotkey":    "Press a key combination such as [\"cmd\", \"s\"]: modifiers (cmd, shift, option, ctrl, fn) first, one other key last.",
+	"type_text": "Type text. It does not press Return, Escape or arrows; use press_key for those.",
+}
+
+// MacToolGuide describes macOS targeting and permission requirements to the Runtime.
+const MacToolGuide = `Use computer.ui_exec for desktop and browser interaction. Within the script use ui.window for a specific macOS window, ui.page for the managed browser, and ui.computer for native methods. Window actions use the latest observation and return the updated window. Use the full app name and the requested window title to discover the target.
+Search with ` + "`teamhub web search`" + `; never open a search engine's results page with ui.page. When ui.page meets a CAPTCHA, a block page or a sign-in wall, read the humanlike-browse skill and open that site's home page in the Computer's own browser window with ui.computer.launch_app({agent_browser:true, urls:[homeURL]}). When a site in that window asks for a CAPTCHA, verification or login, reports a rate limit, or makes the requested item unavailable, call ui.computer.report_blocker({kind,url}) and stop. Keep the task on that window; respect its input pacing and limits. The user's everyday Chrome accepts no synthetic keys. For Save or Open sheets, read the app's focused window and use max_depth: 3.
+macOS permissions: ui.page and ui.browser need none, so a browser script error is a script bug, not a permission problem. ui.window and ui.computer need CuaDriver's Accessibility and Screen Recording; shell screenshots need Linger's Screen Recording. Before the first shell screenshot, or when one fails or comes back blank, run ` + "`teamhub computer permissions status`" + `; if Linger lacks screen_recording, run ` + "`teamhub computer permissions request --for shell --permissions screen_recording`" + ` and end the turn for the owner's permission card. When ui.window or ui.computer reports a missing permission, run the computer-use request command that status prints and end the turn. Never tell the user to open System Settings and never operate privacy prompts yourself.
+To connect the user's everyday signed-in Chrome, or when a browser call returns BROWSER_CONNECTION_REQUIRED or BROWSER_CONNECTION_INVALID, run ` + "`teamhub browser connect`" + ` to post a browser connection card and end the turn to wait for the result; never ask for the extension token in a message or ask to relaunch Chrome with --remote-debugging-port.`
+
+// macCompactTool is the macOS shape of one Cua tool: the fields the Computer
+// routes, without Cua's delivery modes, scopes and capture ids.
+type macCompactTool struct {
+	description string
+	properties  map[string]any
+	required    []string
+}
+
+func (t macCompactTool) schema() json.RawMessage {
+	encoded, _ := json.Marshal(schema(t.properties, t.required...))
+	return encoded
+}
+
+var (
+	macPID      = map[string]any{"type": "integer"}
+	macWindowID = map[string]any{"type": "integer", "description": "Omit to use the app's focused window."}
+	macToken    = map[string]any{"type": "string", "description": "\"<snapshot_id>:N\" from the latest read."}
+	macPixel    = map[string]any{"type": "number", "description": "Pixels of the window's latest screenshot."}
+	macString   = map[string]any{"type": "string"}
+)
+
+// macLocator names an input's target by role and label instead of a token:
+// Cua finds it when the input runs, so it outlives later reads.
+var (
+	macRole  = map[string]any{"type": "string", "description": "Instead of element_token: the element's role from a read, such as AXButton; found when the input runs, and the window needs window_id."}
+	macLabel = map[string]any{"type": "string", "description": "With role: the element's exact label or value as the read shows it."}
+	macNth   = map[string]any{"type": "integer", "description": "With role and name: which of several equal elements, from 0."}
+)
+
+var macPointer = map[string]any{"pid": macPID, "window_id": macWindowID, "element_token": macToken, "x": macPixel, "y": macPixel, "role": macRole, "name": macLabel, "nth": macNth,
+	"modifier":      map[string]any{"type": "array", "items": macString, "description": "Keys held during the click, such as [\"cmd\"] to add a Finder row to the selection; needs window_id."},
+	"action":        map[string]any{"type": "string", "description": "An accessibility action other than press, from the element's actions in the read, such as show_alternate_ui to reveal hover-only controls."},
+	"delivery_mode": map[string]any{"type": "string", "enum": []string{"background", "foreground"}, "description": "Default background. foreground sends a real pointer click at x,y: the Computer brings the window to the front first and the pointer moves. Use it only where a background click had no effect, such as a web page control that reacts only to a real pointer; needs window_id."}}
+
+var macCompactTools = map[string]macCompactTool{
+	"click":        {"Click an element by element_token from the latest get_window_state read, by role and name, or a point x,y of the window's latest screenshot." + macInputResult, macPointer, []string{"pid"}},
+	"double_click": {"Double-click an element by element_token, by role and name, or a point x,y of the window's latest screenshot." + macInputResult, macPointer, []string{"pid"}},
+	"right_click":  {"Right-click an element by element_token, by role and name, or a point x,y, to open its context menu; read the window to see the menu." + macInputResult, macPointer, []string{"pid"}},
+	"hotkey":       {macKeyDescriptions["hotkey"] + macKeyRouting + macInputResult, map[string]any{"pid": macPID, "keys": map[string]any{"type": "array", "items": macString}, "window_id": macWindowID}, []string{"pid", "keys"}},
+	"press_key":    {macKeyDescriptions["press_key"] + macKeyRouting + macInputResult, map[string]any{"pid": macPID, "key": macString, "modifiers": map[string]any{"type": "array", "items": macString}, "window_id": macWindowID, "element_token": macToken}, []string{"pid", "key"}},
+	"type_text":    {macKeyDescriptions["type_text"] + macKeyRouting + macInputResult, map[string]any{"pid": macPID, "text": macString, "window_id": macWindowID, "element_token": macToken, "role": macRole, "name": macLabel, "nth": macNth}, []string{"pid", "text"}},
+	"set_value":    {"Set an element's value directly by element_token from the latest get_window_state read, or by role and name (works on AXSlider, AXTextField, AXCheckBox, etc.)." + macInputResult, map[string]any{"pid": macPID, "window_id": macWindowID, "element_token": macToken, "value": map[string]any{"description": "Value to set (string, number, or boolean)."}, "role": macRole, "name": macLabel, "nth": macNth}, []string{"pid", "value"}},
+	"scroll":       {"Scroll a window, or the element element_token, by amount lines in direction." + macInputResult, map[string]any{"pid": macPID, "window_id": macWindowID, "element_token": macToken, "role": macRole, "name": macLabel, "nth": macNth, "direction": map[string]any{"type": "string", "enum": []string{"up", "down", "left", "right"}}, "amount": map[string]any{"type": "integer"}}, []string{"pid", "direction"}},
+	"get_window_state": {macWindowStateDescription, map[string]any{
+		"pid": macPID, "window_id": macWindowID, "since": map[string]any{"type": "string", "description": "\"latest\" returns only what changed since your last read of this window."},
+		"query": macString, "max_depth": map[string]any{"type": "integer"}, "max_elements": map[string]any{"type": "integer"},
+		"timeout_ms": map[string]any{"type": "integer"}, "include_screenshot": map[string]any{"type": "boolean"},
+	}, []string{"pid"}},
+}
+
+// macWindowStateDescription replaces Cua's, whose reads include a screenshot
+// by default; on macOS the Computer reads text unless pixels are asked for.
+const macWindowStateDescription = "Read a window as text: its accessibility tree as Markdown rows. Row [N] is addressed by element_token \"<snapshot_id>:N\", with snapshot_id from the response header. A read walks at most 500 nodes; narrow it with query (a case-insensitive substring) or raise max_elements. since:\"latest\" returns only what changed since your last read of this window, with a new snapshot_id. Without window_id, reads the app's focused window, including a sheet or panel that an input just opened. A Save or Open sheet shows its controls with max_depth:3; a deeper read also walks its file list and can run out of time. Each read replaces the window's snapshot and stales the old tokens. No screenshot is included; pass include_screenshot:true to see pixels, for example when the tree does not show what you need. A window without a readable tree is returned as a screenshot."
+
+// macKeyRouting describes how the Computer delivers macOS keys.
+const macKeyRouting = " The input goes to the focused field of the app with this pid, as a person's keys do: a sheet, panel or rename field that has focus receives it. Pass only pid to follow the app's focus; also pass window_id to require that this window holds the focus. The Computer first brings the app to the front and leaves it there; if the user has since brought another app forward, nothing is sent."
+
+// macInputResult describes the readback for explicitly targeted input.
+const macInputResult = " With pid and window_id, the result includes the changed window state and fresh element tokens. Without a window_id, read the focused window when you need the effect."
 
 // cuaQuietEnvironment keeps the pinned driver offline: no telemetry and no
 // update check. Computer upgrades replace it with a reviewed release.
@@ -279,13 +431,25 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 	case "run_actions":
 		return c.runActions(ctx, args)
 	case "report_blocker":
-		if runtime.GOOS == "darwin" {
+		if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
 			return c.reportBlocker(args)
+		}
+	case "open_url":
+		if runtime.GOOS == "windows" {
+			return c.callWindowsOpenURL(ctx, args)
 		}
 	}
 	arguments, err := cuaCallArguments(args)
 	if err != nil {
 		return nil, err
+	}
+	visual := ""
+	if value, ok := arguments["visual"]; ok {
+		visual, _ = value.(string)
+		if name != "click" || ctx.Value(cuaInternalInput{}) != nil || !validVisualWindow(arguments, visual) {
+			return nil, fmt.Errorf("visual requires a single click with pid, window_id and mode always or if_changed: %w", errNotSent)
+		}
+		delete(arguments, "visual")
 	}
 	if runtime.GOOS == "windows" {
 		if err := windowsInputRefusal(name, arguments, func() bool { return c.chromiumTarget(arguments) }); err != nil {
@@ -354,7 +518,7 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 	if name == "run_script" && scriptTarget != nil {
 		target = scriptTarget
 	}
-	if paced {
+	if paced && runtime.GOOS == "darwin" {
 		if err := c.checkAgentChromeTabs(ctx, target["pid"], target["window_id"]); err != nil {
 			return nil, err
 		}
@@ -366,7 +530,7 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		if err != nil {
 			return nil, err
 		}
-		if err := scriptArguments(ctx, arguments, c.reviewScope(), scriptInputs, chrome); err != nil {
+		if err := scriptArguments(ctx, arguments, c.reviewScope(), scriptInputs, chrome, c.op.buildScriptAppAllowlist(ctx, args)); err != nil {
 			return nil, err
 		}
 	}
@@ -436,6 +600,9 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		confirmed = pickConfirmed
 		return nil, err
 	}
+	if runtime.GOOS == "darwin" {
+		c.trackActiveWindow(ctx, arguments)
+	}
 	if name == "launch_app" && runtime.GOOS == "darwin" {
 		if c.snapshots != nil {
 			c.snapshots.sent(name)
@@ -443,6 +610,36 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		result, err := c.launchApp(ctx, arguments)
 		confirmed = !errors.Is(err, errOutcomeUnknown)
 		return result, err
+	}
+	if name == "launch_app" && runtime.GOOS == "windows" {
+		if own, _ := arguments["agent_browser"].(bool); own {
+			selector, _ := arguments["bundle_id"].(string)
+			if selector == "" {
+				selector, _ = arguments["name"].(string)
+			}
+			rawURLs, _ := arguments["urls"].([]any)
+			var addresses []string
+			for _, item := range rawURLs {
+				u, ok := item.(string)
+				if !ok || strings.TrimSpace(u) == "" || strings.HasPrefix(u, "-") {
+					return nil, fmt.Errorf("launch_app urls must be http:// or https:// URLs: %w", errNotSent)
+				}
+				addresses = append(addresses, strings.TrimSpace(u))
+			}
+			result, err := c.launchWindowsAgentBrowser(ctx, selector, addresses)
+			confirmed = !errors.Is(err, errOutcomeUnknown)
+			return result, err
+		}
+		rawURLs, _ := arguments["urls"].([]any)
+		var addresses []string
+		for _, item := range rawURLs {
+			if u, ok := item.(string); ok {
+				addresses = append(addresses, u)
+			}
+		}
+		if err := c.op.refuseOtherBrowserOnChromeSite(addresses); err != nil {
+			return nil, err
+		}
 	}
 	if appKeys || runtime.GOOS == "darwin" && foregroundInput(name, arguments) {
 		focusStarted := time.Now()
@@ -500,12 +697,22 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		sent, known := scriptInputsSent(result)
 		sentNone = known && sent == 0
 	}
-	if paced && (err == nil || name == "run_script") && !sentNone {
+	if paced && runtime.GOOS == "darwin" && (err == nil || name == "run_script") && !sentNone {
 		if note := c.recordAgentChromeTabs(ctx, target["pid"], target["window_id"], len(scriptReads) > 0); note != "" && result != nil {
 			result = withNote(result, note)
 		}
 	}
-	return c.finishInput(ctx, name, arguments, appKeys, namedWindow, result, err)
+	// A driver reply ends the journal entry even when it cannot confirm the
+	// effect. The public unknown receipt blocks writes only in this Operation.
+	if err == nil && runtime.GOOS == "darwin" {
+		switch name {
+		case "click":
+			err = editorFocusError(result)
+		case "run_script":
+			err = scriptInputError(result)
+		}
+	}
+	return c.finishInput(ctx, name, arguments, appKeys, namedWindow, visual, result, err)
 }
 
 // cuaReadTools send no input.
@@ -544,6 +751,40 @@ func (c *cuaSession) needsFocus(ctx context.Context, name string, args json.RawM
 		}
 	}
 	return pid <= 0 || c.op.manager.chromiumProcess(ctx, int(pid))
+}
+
+// callWindowsOpenURL journals Windows open_url so it cannot run while an
+// earlier desktop action has an unconfirmed cleanup receipt.
+func (c *cuaSession) callWindowsOpenURL(ctx context.Context, args json.RawMessage) (output json.RawMessage, callErr error) {
+	if c.op != nil && c.op.manager != nil {
+		c.op.manager.retryCleanup()
+		if c.op.manager.journal != nil {
+			receipt, err := c.op.manager.journal.begin(ctx, actionIdentity{AgentID: c.op.spec.AgentID, OperationID: c.op.identity.OperationID, Session: c.label, Background: !holdsFocus(ctx)})
+			if err != nil {
+				return nil, err
+			}
+			confirmed := true
+			defer func() {
+				if !confirmed {
+					c.mu.Lock()
+					c.unknown = receipt
+					c.mu.Unlock()
+					c.op.markUnknown()
+				}
+				if err := receipt.finish(confirmed); err != nil {
+					c.mu.Lock()
+					c.unknown = receipt
+					c.mu.Unlock()
+					c.op.markUnknown()
+					callErr = errors.Join(callErr, mcpproxy.ErrCleanupUnconfirmed, err)
+				}
+			}()
+			output, callErr = c.openWindowsURL(args)
+			confirmed = !errors.Is(callErr, errOutcomeUnknown)
+			return output, callErr
+		}
+	}
+	return c.openWindowsURL(args)
 }
 
 // checkPermissionsCall answers check_permissions, which sends no input.
@@ -585,13 +826,398 @@ func cuaCallArguments(args json.RawMessage) (map[string]any, error) {
 	return arguments, nil
 }
 
+// claimAgentChromeInput reports whether the call reaches the Computer's own
+// Chrome and, if so, claims it for this Operation.
+func (c *cuaSession) claimAgentChromeInput(ctx context.Context, name string, arguments map[string]any) (bool, error) {
+	// The Computer's own browser takes input and window changes from one
+	// Operation at a time. A script may reach any app from its body, and an
+	// input without a pid may reach it by its element_token alone, so both
+	// take the lease while that Chrome runs.
+	agentChrome := false
+	leased := inputTools[name] || windowTools[name]
+	if _, pid := arguments["pid"]; runtime.GOOS == "darwin" && (name == "run_script" || leased && !pid) {
+		own, err := c.agentChromeRunning(ctx)
+		if err != nil {
+			return false, err
+		}
+		agentChrome = own > 0
+	} else if leased {
+		var err error
+		if agentChrome, err = c.isAgentChrome(ctx, arguments["pid"], arguments["window_id"]); err != nil {
+			return false, err
+		}
+	}
+	if agentChrome {
+		if err := c.claimAgentChrome(); err != nil {
+			return false, err
+		}
+	}
+	if modifiers, _ := arguments["modifier"].([]any); agentChrome && len(modifiers) > 0 && arguments["delivery_mode"] != "foreground" {
+		return false, fmt.Errorf("COMPUTER_INPUT_NOT_SENT: a click with modifier keys needs the window in front, and the Computer's own browser is never brought forward for it; click the link without modifier keys instead: %w", errNotSent)
+	}
+	return agentChrome, nil
+}
+
+// prepareInput resolves the call's target and defaults before any session
+// starts. appKeys reports macOS keys that go to the app's focused field, and
+// textRead a macOS window read the Computer turned into text.
+func (c *cuaSession) prepareInput(ctx context.Context, name string, arguments map[string]any, agentChrome bool, scriptTarget map[string]any) (appKeys, textRead bool, err error) {
+	modifiedClick(name, arguments)
+	if name == "run_script" && agentChrome && scriptTarget != nil {
+		if err := c.startSession(ctx, "auto"); err != nil {
+			return false, false, err
+		}
+		if err := c.wakeAgentChrome(ctx, scriptTarget["pid"], scriptTarget["window_id"]); err != nil {
+			return false, false, err
+		}
+	}
+	if runtime.GOOS == "darwin" && located(name, arguments) {
+		arguments["session"] = c.label
+		if err := c.startSession(ctx, "auto"); err != nil {
+			return false, false, err
+		}
+		if err := c.locate(ctx, name, arguments); err != nil {
+			return false, false, err
+		}
+		delete(arguments, "session")
+	}
+	// On macOS, keys without an element or point go to the front app's
+	// focused field through Cua's desktop session, as a person's keys do.
+	// The Computer's own browser is never brought forward: its keys go to its
+	// window in the background, which works while it is hidden.
+	appKeys = runtime.GOOS == "darwin" && keyboardInput(name, arguments)
+	if appKeys && agentChrome {
+		if err := c.agentChromeKeys(ctx, arguments); err != nil {
+			return false, false, err
+		}
+		appKeys = false
+	}
+	if agentChrome && name == "type_text" && arguments["delay_ms"] == nil {
+		arguments["delay_ms"] = agentChromeTypeDelay
+	}
+	if pid, ok := arguments["pid"].(float64); ok && runtime.GOOS == "darwin" {
+		if window, ok := arguments["window_id"].(float64); ok {
+			c.mu.Lock()
+			if c.named == nil {
+				c.named = map[int]float64{}
+			}
+			c.named[int(pid)] = window
+			c.mu.Unlock()
+		}
+	}
+	// Like Codex's getAXState, macOS and Windows reads are text unless the
+	// Agent asks for pixels. A window without a readable tree is read again
+	// with them.
+	if name == "get_window_state" && (runtime.GOOS == "darwin" || runtime.GOOS == "windows") {
+		if _, ok := arguments["include_screenshot"]; !ok && arguments["include_accessibility_tree"] != false {
+			arguments["include_screenshot"], textRead = false, true
+		}
+		// Cua stops at 250 nodes, which cuts a Finder or Windows tree; the
+		// Agent then navigates blindly or misses controls.
+		if _, ok := arguments["max_elements"]; !ok {
+			arguments["max_elements"] = float64(500)
+		}
+		// Cua's 1000 ms walk budget cuts a browser page or rich UIA tree,
+		// and a cut tree reads as degraded, so the read fell back to a
+		// screenshot the model then had to read again as text.
+		if _, ok := arguments["timeout_ms"]; !ok {
+			arguments["timeout_ms"] = float64(windowReadTimeoutMs)
+		}
+	}
+	if appKeys {
+		if _, ok := arguments["scope"]; ok {
+			return false, false, fmt.Errorf("COMPUTER_TARGET_REQUIRED: on macOS, keys go to the app named by pid, not to the desktop: %w", errNotSent)
+		}
+		if _, ok := arguments["target"]; ok {
+			return false, false, fmt.Errorf("COMPUTER_TARGET_REQUIRED: on macOS, name the app with pid and optionally window_id, not target: %w", errNotSent)
+		}
+	}
+	return appKeys, textRead, nil
+}
+
+// startInputSessions starts the Cua sessions the call needs and returns the
+// session label its driver call names.
+func (c *cuaSession) startInputSessions(ctx context.Context, name string, arguments map[string]any, appKeys bool) (string, error) {
+	label, scope := c.label, "auto"
+	if desktopScoped(name, arguments) {
+		label, scope = c.desktopLabel(), "desktop"
+	}
+	scopes := []string{scope}
+	if appKeys {
+		// Focusing the app reads and fronts windows in the window session;
+		// keys to the app's focus go through the desktop session.
+		scopes = []string{"auto", "desktop"}
+		// The Computer chooses the delivery of keys without an element.
+		delete(arguments, "delivery_mode")
+	}
+	for _, scope := range scopes {
+		if err := c.startSession(ctx, scope); err != nil {
+			return "", err
+		}
+	}
+	return label, nil
+}
+
+// pickFocusedWindow names the app's focused window for a macOS read without
+// window_id. owner is the app's recorded key window when the read picked
+// another one, such as a Save panel, whose controls macOS lists under the
+// window it belongs to; picked lists the app's windows when the Computer
+// chose the window. confirmed reports whether a failure left no unknown
+// outcome.
+func (c *cuaSession) pickFocusedWindow(ctx context.Context, name string, arguments map[string]any) (owner any, picked []listedWindow, confirmed bool, err error) {
+	if _, ok := arguments["window_id"]; ok || name != "get_window_state" || runtime.GOOS != "darwin" || arguments["pid"] == nil {
+		return nil, nil, true, nil
+	}
+	// Like Codex's getAXState, a read without a window reads the app's
+	// focused window, where its keys go.
+	number, _ := arguments["pid"].(float64)
+	c.mu.Lock()
+	sent := c.input[int(number)]
+	c.mu.Unlock()
+	if wait := time.Until(sent.Add(inputSettle)); wait > 0 {
+		if err := sleepContext(ctx, wait); err != nil {
+			return nil, nil, true, err
+		}
+	}
+	windows, top, err := c.focusedWindow(ctx, arguments["pid"])
+	if err != nil {
+		return nil, nil, !errors.Is(err, errOutcomeUnknown), err
+	}
+	if top == nil {
+		return nil, nil, true, fmt.Errorf("COMPUTER_WINDOW_NOT_FOUND: the app with pid %v shows no window", arguments["pid"])
+	}
+	arguments["window_id"] = top.WindowID
+	c.mu.Lock()
+	record, recorded := c.focus[int(number)]
+	c.mu.Unlock()
+	if recorded && record.window != top.WindowID {
+		owner = record.window
+	}
+	return owner, windows, true, nil
+}
+
+// sendInput makes the driver call: keys to the app's focus, or the tool itself.
+func (c *cuaSession) sendInput(ctx context.Context, name string, arguments map[string]any, appKeys, agentChrome bool) (json.RawMessage, error) {
+	if appKeys {
+		return c.sendKeys(ctx, name, arguments, int(arguments["pid"].(float64)))
+	}
+	if name == "bring_to_front" && isModalPanel(ctx, arguments["pid"], arguments["window_id"]) {
+		// Cua fronts only ordinary windows. The dialog is already above the
+		// app's other windows, so bringing the app forward puts it in front.
+		window := arguments["window_id"]
+		delete(arguments, "window_id")
+		result, err := c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
+		if err == nil && !failed(result) {
+			result = withNote(result, fmt.Sprintf("Window %v is this app's open dialog, which stays above its other windows, so the app was brought forward with it in front.", window))
+		}
+		return result, err
+	}
+	result, err := c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
+	if err == nil && runtime.GOOS == "darwin" && name == "double_click" && arguments["delivery_mode"] != "foreground" && !agentChrome && isDoubleClickFallbackError(result) {
+		// Finder list/outline rows can refuse AXOpen or report an unresolvable
+		// screen center in background mode, so nothing was sent. Open the row
+		// as a person does: a double-click on the app in front.
+		arguments["delivery_mode"] = "foreground"
+		if err = c.focusApp(ctx, name, arguments); err == nil {
+			result, err = c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
+			if err == nil && isDoubleClickFallbackError(result) {
+				result = withNote(result, "The element cannot be opened by double_click: click or select it, then send hotkey cmd+o or cmd+down to open the selected item in Finder.")
+			}
+		}
+	}
+	return result, err
+}
+
+func isDoubleClickFallbackError(result json.RawMessage) bool {
+	if !failed(result) {
+		return false
+	}
+	var reply cuaResult
+	if json.Unmarshal(result, &reply) == nil && reply.Structured.Effect == "refused" {
+		if reply.Structured.Code == "cannot_resolve_screen_center" || reply.Structured.Code == "element_frame_unavailable" {
+			return true
+		}
+	}
+	return strings.Contains(string(result), "AXOpen returned -25205")
+}
+
+// An unconfirmed focus write must keep its outcome when the driver receipt is compacted.
+func editorFocusError(result json.RawMessage) error {
+	var reply cuaResult
+	if json.Unmarshal(result, &reply) == nil && reply.IsError {
+		switch {
+		case reply.Structured.Code == "editor_focus_refused" && reply.Structured.Effect == "refused":
+			return errEditorFocusRefused
+		case reply.Structured.Code == "focus_unconfirmed" && reply.Structured.Effect == "unverifiable":
+			return errEditorFocusUnconfirmed
+		}
+	}
+	return nil
+}
+
+var (
+	errEditorFocusRefused     = fmt.Errorf("editor focus was refused before dispatch: %w", errNotSent)
+	errEditorFocusUnconfirmed = fmt.Errorf("editor focus could not be verified after dispatch: %w", errOutcomeUnknown)
+)
+
+// annotateInputResult adds the notes that tell the Agent why a sent call had
+// no useful effect.
+func (c *cuaSession) annotateInputResult(name string, result json.RawMessage) json.RawMessage {
+	if (failed(result) || bytes.Contains(result, []byte(`"degraded_reason"`))) && c.checkDesktop() != nil {
+		// The screen locked during the call, as during a long script.
+		result = withNote(result, "COMPUTER_DESKTOP_LOCKED: the screen locked during this call, so the steps after that failed. Tell the user and stop until they unlock it; do not try other routes.")
+	}
+	if runtime.GOOS == "darwin" && name == "click" && strings.Contains(string(result), "AXMenuBarItem") {
+		// An open menu bar menu holds the app's input until it closes, as
+		// Finder did after the Agent opened File to reach Put Back.
+		result = withNote(result, "This click opened a menu bar menu, and the app takes no other input until it closes: click a menu item from the latest read, or press_key escape with only pid.")
+	}
+	if runtime.GOOS == "darwin" && name == "click" {
+		// TextEdit's text view refuses AXPress, and a menu item whose title
+		// changed since the read is not found; the Agent retried both.
+		if strings.Contains(string(result), "AXPress) returned -25206") {
+			result = withNote(result, "This element does not take a press. To write in a text area, send type_text with only pid: it goes to the focused field.")
+		} else if strings.Contains(string(result), "invoke_menu: path segment") {
+			result = withNote(result, "The menu item was not found by its title. Send the item's keyboard shortcut instead, such as cmd+shift+t for Format > Make Plain Text in TextEdit.")
+		}
+	}
+	return result
+}
+
+// rereadWindow reads a window again when the first read cannot stand: a
+// rejected delta, a picked window that closed, an empty sheet, or a tree that
+// was not readable in time.
+func (c *cuaSession) rereadWindow(ctx context.Context, name string, arguments map[string]any, result json.RawMessage, err error, owner any, picked []listedWindow, textRead bool) (json.RawMessage, error) {
+	var reply cuaResult
+	since, _ := arguments["since"].(string)
+	if err == nil && name == "get_window_state" && since != "" &&
+		json.Unmarshal(result, &reply) == nil && reply.IsError &&
+		reply.Structured.Tool == name && reply.Structured.Code == "typed_output_mismatch" &&
+		reply.Structured.Detail == "returned_element_count does not match elements" {
+		// Cua 0.35.4 can reject its own delta-tree count. Read the same window
+		// once without the delta baseline; never replay an input or a lost call.
+		delete(arguments, "since")
+		result, err = c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
+	}
+	if err == nil && picked != nil && cuaWindowNotFound(result) {
+		// The picked window closed before the read, as a Go to Folder sheet
+		// does after Return. Read the app's window again.
+		if owner == nil {
+			top, topErr := c.topWindow(ctx, arguments["pid"])
+			if topErr == nil && top != nil && top.WindowID != arguments["window_id"] {
+				owner = top.WindowID
+			}
+		}
+		if owner != nil {
+			arguments["window_id"] = owner
+			result, err = c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
+			owner = nil
+		}
+	}
+	var read cuaResult
+	if err == nil && picked != nil && json.Unmarshal(result, &read) == nil && !read.IsError && read.Structured.Degraded == "" {
+		// A readable focused window becomes the app's key window, so a later
+		// empty sheet falls back to the document it belongs to, not to the
+		// window that held the keys before cmd+n opened this one.
+		c.record(int(arguments["pid"].(float64)), arguments["window_id"].(float64), picked)
+	}
+	read = cuaResult{}
+	if err == nil && owner != nil && json.Unmarshal(result, &read) == nil && !read.IsError && read.Structured.Degraded != "" {
+		arguments["window_id"] = owner
+		result, err = c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
+		read = cuaResult{}
+	}
+	if err == nil && textRead && json.Unmarshal(result, &read) == nil && !read.IsError && read.Structured.Degraded != "" {
+		// A tree that was only slow to walk, or not yet rebuilt after an
+		// input, is still text: read it once more with a longer budget. Only
+		// a window that is still unreadable then is shown as pixels.
+		if sleepContext(ctx, windowRetryDelay) == nil {
+			retry := maps.Clone(arguments)
+			retry["timeout_ms"] = float64(windowRetryTimeoutMs)
+			if again, againErr := c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": retry}); againErr == nil {
+				var reread cuaResult
+				if json.Unmarshal(again, &reread) == nil && !reread.IsError && reread.Structured.Degraded == "" {
+					result, read = again, reread
+				}
+			}
+		}
+		if read.Structured.Degraded != "" {
+			delete(arguments, "include_screenshot")
+			result, err = c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
+		}
+	}
+	return result, err
+}
+
+// finishInput records what the call changed and shapes its result for the
+// Agent.
+func (c *cuaSession) finishInput(ctx context.Context, name string, arguments map[string]any, appKeys, namedWindow bool, visual string, result json.RawMessage, err error) (json.RawMessage, error) {
+	if (inputTools[name] || appKeys) && runtime.GOOS == "darwin" {
+		c.stampInput(arguments["pid"])
+	}
+	if name == "bring_to_front" && runtime.GOOS == "darwin" && err == nil && !failed(result) {
+		// The Agent chose this app; later inputs may bring their apps
+		// forward from it.
+		if front, frontErr := frontmostPID(ctx); frontErr == nil && arguments["pid"] == float64(front) {
+			c.mu.Lock()
+			c.leased = front
+			c.mu.Unlock()
+			if window, ok := arguments["window_id"].(float64); ok {
+				c.remember(ctx, front, window)
+			}
+		}
+	}
+	if err == nil && runtime.GOOS == "windows" && !failed(result) && name == "list_windows" {
+		c.recordWindowsKnown(name, arguments, result)
+	}
+	if err == nil && name == "get_window_state" && arguments["include_accessibility_tree"] != false {
+		c.op.reads.observe(result)
+		c.readAgentChromeWindow(arguments["pid"], arguments["window_id"])
+	}
+	if err == nil && name == "get_window_state" && !failed(result) {
+		result = compactDiffResult(result)
+	}
+	if err == nil && inputTools[name] && ctx.Value(cuaInternalInput{}) == nil && (runtime.GOOS != "darwin" || namedWindow) {
+		result = c.withWindowState(ctx, name, arguments, result, visual)
+	}
+	if err == nil && (name == "get_window_state" || name == "list_windows" || inputTools[name]) && ctx.Value(cuaInternalInput{}) == nil && !failed(result) {
+		if name == "list_windows" {
+			if appFilter, _ := arguments["app"].(string); strings.TrimSpace(appFilter) != "" {
+				var listed struct {
+					Structured struct {
+						Windows []json.RawMessage `json:"windows"`
+					} `json:"structuredContent"`
+				}
+				if json.Unmarshal(result, &listed) == nil && len(listed.Structured.Windows) == 0 {
+					result = withNote(result, fmt.Sprintf("No windows matched app=%q. Process names can differ from window titles; call list_windows({}) without an app filter and match by window title instead.", appFilter))
+				}
+			}
+		}
+		if note := modalPanelNote(ctx, arguments["pid"], arguments["window_id"]); note != "" {
+			result = withNote(result, note)
+		}
+	}
+	if err == nil && name == "run_script" {
+		result = compactScriptResult(result)
+	}
+	if err == nil && textResultTools[name] {
+		result = withoutStructured(result)
+	}
+	if err == nil {
+		// Window reads, desktop reads and the read after a batch all carry
+		// screenshots; results without one pass through unchanged.
+		result = compactScreenshots(result)
+	}
+	return result, err
+}
+
 // textResultTools are the Cua tools whose text content says all their
 // structuredContent does. Claude Code shows a result's structuredContent as
 // JSON in place of its text, so a window read reached the model as escaped
 // Markdown wrapped in capture metadata, and a script's result as its full
 // call log. list_windows keeps it: its text only counts the windows.
 var textResultTools = map[string]bool{"get_window_state": true, "run_script": true, "click": true, "double_click": true, "right_click": true,
-	"drag": true, "scroll": true, "type_text": true, "press_key": true, "hotkey": true}
+	"drag": true, "scroll": true, "type_text": true, "set_value": true, "press_key": true, "hotkey": true}
 
 // withoutStructured drops a result's structuredContent.
 func withoutStructured(result json.RawMessage) json.RawMessage {
@@ -652,19 +1278,1298 @@ func (c *cuaSession) startSession(ctx context.Context, scope string) error {
 	if started {
 		return nil
 	}
-	result, err := c.client.request(ctx, "tools/call", map[string]any{"name": "start_session", "arguments": map[string]any{"session": label, "capture_scope": scope}})
+	captureScope := scope
+	if runtime.GOOS == "darwin" {
+		captureScope = "window"
+	}
+	arguments := map[string]any{"session": label, "capture_scope": captureScope}
+	hasCursorTheme := c.op != nil && c.op.manager != nil && cuaCursorThemeDir(c.op.manager.options.CuaPath) != ""
+	if hasCursorTheme {
+		arguments["cursor_theme"] = lingerCursorThemeID
+		arguments["cursor_motion"] = map[string]any{
+			"style": "signature_arc",
+			"effects": map[string]any{
+				"glow":   "on",
+				"ripple": "on",
+				"squish": "on",
+			},
+		}
+	}
+	result, err := c.client.request(ctx, "tools/call", map[string]any{"name": "start_session", "arguments": arguments})
+	if hasCursorTheme && ctx.Err() == nil && (err != nil || !confirmedStartSession(result, label)) {
+		result, err = c.client.request(ctx, "tools/call", map[string]any{
+			"name":      "start_session",
+			"arguments": map[string]any{"session": label, "capture_scope": captureScope},
+		})
+	}
 	if err != nil {
 		return err
 	}
-	var start cuaResult
-	if json.Unmarshal(result, &start) != nil || start.Structured.Session != label || start.Structured.Active == nil || !*start.Structured.Active {
+	if !confirmedStartSession(result, label) {
 		return errUnconfirmedSession
 	}
 	return nil
 }
 
+func confirmedStartSession(result json.RawMessage, label string) bool {
+	var start cuaResult
+	return json.Unmarshal(result, &start) == nil && !start.IsError && start.Structured.Session == label && start.Structured.Active != nil && *start.Structured.Active
+}
+
+func (c *cuaSession) trackActiveWindow(ctx context.Context, arguments map[string]any) {
+	var pid int
+	var windowID uint32
+	if rawPID, ok := arguments["pid"].(float64); ok && rawPID > 0 {
+		pid = int(rawPID)
+	}
+	if rawWin, ok := arguments["window_id"].(float64); ok && rawWin > 0 {
+		windowID = uint32(rawWin)
+	}
+	if (pid == 0 || windowID == 0) && c.op != nil {
+		if token, ok := arguments["element_token"].(string); ok && token != "" {
+			if key, found := c.op.reads.window(token); found {
+				if pid == 0 && key.pid > 0 {
+					pid = int(key.pid)
+				}
+				if windowID == 0 && key.window > 0 {
+					windowID = uint32(key.window)
+				}
+			}
+		}
+	}
+	if windowID == 0 {
+		return
+	}
+	bundleID, appName, _ := pidAppIdentity(ctx, pid)
+	if (bundleID == "" || isIsolatedCapableBrowserBundle(bundleID)) && isIsolatedAntiBotBrowserPID(ctx, c.op, pid) {
+		bundleID = IsolatedAntiBotBrowserBundleID
+		appName = IsolatedAntiBotBrowserAppName
+	}
+	if c.op != nil && c.op.manager != nil {
+		c.op.manager.recordComputerUseWindow(c.op, pid, bundleID, appName, windowID)
+	}
+	if c.windowShare != nil {
+		c.windowShare.watchWindow(windowID, pid, appName, bundleID)
+	}
+}
+
 // cuaInternalInput marks inputs run_actions sends, which read the window
 // themselves.
+type cuaInternalInput struct{}
+
+func (c *cuaSession) checkWindowToken(arguments map[string]any) error {
+	if runtime.GOOS == "darwin" && arguments["window_id"] != nil && c.snapshots != nil && c.snapshots.staleWindowToken(arguments) {
+		return fmt.Errorf("COMPUTER_STALE_SNAPSHOT: read the target window again before sending input: %w", errNotSent)
+	}
+	return nil
+}
+
+func validVisualWindow(arguments map[string]any, mode string) bool {
+	pid, _ := arguments["pid"].(float64)
+	window, _ := arguments["window_id"].(float64)
+	return (mode == "always" || mode == "if_changed") && pid > 0 && pid == float64(int(pid)) && window > 0 && window == float64(int(window))
+}
+
+func isImagePart(item json.RawMessage) bool {
+	var part struct{ Type string }
+	return json.Unmarshal(item, &part) == nil && part.Type == "image"
+}
+
+// runActions sends inputs planned on one snapshot in order and reads the last
+// window once. Each step is its own driver call: an input does not replace the
+// snapshot, so later steps keep their tokens, and a token from an older read
+// is refused instead of rebound to another element with the same label, as
+// Cua run_steps would.
+func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json.RawMessage, error) {
+	var params struct {
+		Actions []map[string]any `json:"actions"`
+		Read    map[string]any   `json:"read"`
+	}
+	if json.Unmarshal(args, &params) != nil || len(params.Actions) == 0 || len(params.Actions) > maxBatchActions {
+		return nil, fmt.Errorf("actions must list 1 to %d steps", maxBatchActions)
+	}
+	names := make([]string, len(params.Actions))
+	for i, step := range params.Actions {
+		names[i], _ = step["tool"].(string)
+		if !inputTools[names[i]] {
+			return nil, fmt.Errorf("step %d: tool must be one of the window input tools", i+1)
+		}
+		delete(step, "tool")
+		for key := range step {
+			if key == "session" || strings.HasPrefix(key, "_") {
+				return nil, fmt.Errorf("step %d: %s is owned by the Computer", i+1, key)
+			}
+		}
+		// All tokens in the batch were chosen before its first input.
+		if err := c.checkWindowToken(step); err != nil {
+			return nil, fmt.Errorf("step %d: batch was not sent: %w", i+1, err)
+		}
+	}
+	internal := context.WithValue(ctx, cuaInternalInput{}, true)
+	var reports []json.RawMessage
+	first := 0
+	total := len(params.Actions)
+	stopped := func(message string) (json.RawMessage, error) {
+		note, _ := json.Marshal(map[string]string{"type": "text", "text": message})
+		return json.Marshal(map[string]any{
+			"isError": true, "content": append(reports, note),
+			"structuredContent": map[string]any{"outcome": "failed", "completed_steps": first},
+		})
+	}
+	// send runs steps first..last (0-based) as one driver call and keeps its
+	// report. A failure names the completed prefix, the state of the failed
+	// steps and the suffix that was never sent, so only inputs proven unsent
+	// are resent.
+	send := func(last int, name string, arguments any) (json.RawMessage, error) {
+		encoded, _ := json.Marshal(arguments)
+		result, err := c.call(internal, name, encoded)
+		steps := fmt.Sprintf("Step %d", first+1)
+		if last > first {
+			steps = fmt.Sprintf("Steps %d-%d", first+1, last+1)
+		}
+		rest := ""
+		if last+2 == total {
+			rest = fmt.Sprintf(" Step %d was not sent.", total)
+		} else if last+1 < total {
+			rest = fmt.Sprintf(" Steps %d-%d were not sent.", last+2, total)
+		}
+		done := map[bool]string{true: "Step 1 completed. ", false: fmt.Sprintf("Steps 1-%d completed. ", first)}[first == 1]
+		if first == 0 {
+			done = ""
+		}
+		switch {
+		case err == nil:
+		case errors.Is(err, errOutcomeUnknown), errors.Is(err, mcpproxy.ErrCleanupUnconfirmed):
+			return nil, fmt.Errorf("%s%s has an unknown outcome: do not resend it. Further writes in this Operation are blocked: %w.%s", done, steps, err, rest)
+		case errors.Is(err, errNotSent):
+			if first > 0 {
+				return stopped(fmt.Sprintf("%sDo not replay the completed steps. %s was not sent: %s.%s", done, steps, err, rest))
+			}
+			return nil, fmt.Errorf("%s was not sent: %w.%s", steps, err, rest)
+		default:
+			return nil, fmt.Errorf("%s%s failed and may have taken effect: read the window before resending it: %w.%s", done, steps, err, rest)
+		}
+		var reply struct {
+			IsError bool              `json:"isError"`
+			Content []json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(result, &reply) == nil && reply.IsError {
+			hint := ""
+			if isDoubleClickFallbackError(result) {
+				// Finder rows can refuse AXOpen or report no screen center, and
+				// the foreground double-click failed too; open them with keys.
+				hint = " The element cannot be opened by double_click: click it, then send hotkey cmd+o or cmd+down, which opens the selected item in Finder."
+			}
+			note, _ := json.Marshal(map[string]string{"type": "text", "text": fmt.Sprintf("%s%s failed; the driver report below says which of them ran, and a failed step may have taken effect: read the window before resending it.%s%s", done, steps, rest, hint)})
+			refused, _ := json.Marshal(map[string]any{"isError": true, "content": append(append(reports, note), reply.Content...)})
+			return refused, nil
+		}
+		reports = append(reports, reply.Content...)
+		first = last + 1
+		return nil, nil
+	}
+	var target map[string]any
+	for i, step := range params.Actions {
+		if names[i] == "type_text" && i > 0 && (names[i-1] == "hotkey" || names[i-1] == "press_key") {
+			// A shortcut such as cmd+shift+n or cmd+shift+g opens the field
+			// the text is for a moment later; text sent before it lands in
+			// the window, where a paste would drop copied files.
+			if err := sleepContext(ctx, inputSettle); err != nil {
+				return nil, fmt.Errorf("Steps 1-%d completed; steps %d-%d were not sent: %w", i, i+1, total, err)
+			}
+		}
+		if refused, err := send(i, names[i], step); refused != nil || err != nil {
+			return refused, err
+		}
+		if step["pid"] != nil {
+			target = map[string]any{"pid": step["pid"], "window_id": step["window_id"], "session": c.label}
+		}
+	}
+	if runtime.GOOS == "darwin" && params.Read == nil && target != nil {
+		// Every input call ends with a read, as Codex's REPL ends a script
+		// with getAXState, so the Agent never spends a turn only to look.
+		params.Read = map[string]any{"pid": target["pid"], "since": "latest"}
+		if target["window_id"] != nil {
+			params.Read["window_id"] = target["window_id"]
+		}
+	}
+	if runtime.GOOS == "darwin" && params.Read != nil {
+		encoded, _ := json.Marshal(params.Read)
+		read, err := c.call(ctx, "get_window_state", encoded)
+		if err != nil {
+			if errors.Is(err, errNotSent) && !errors.Is(err, mcpproxy.ErrCleanupUnconfirmed) && !errors.Is(err, errOutcomeUnknown) {
+				return stopped(fmt.Sprintf("All %d steps completed. Do not replay them. Only the final read was not sent: %s", total, err))
+			}
+			return nil, fmt.Errorf("Steps 1-%d completed; the read after them failed: %w", total, err)
+		}
+		var reply struct {
+			Content []json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(read, &reply) == nil {
+			reports = append(reports, reply.Content...)
+		}
+	}
+	result, _ := json.Marshal(map[string]any{"content": reports})
+	if target == nil || runtime.GOOS == "darwin" {
+		// On macOS the read above already shows the effect.
+		return result, nil
+	}
+	if target["window_id"] == nil {
+		top, err := c.topWindow(ctx, target["pid"])
+		if err != nil || top == nil {
+			return result, nil //nolint:nilerr // the input was sent; a failed window lookup only skips the readback
+		}
+		target["window_id"] = top.WindowID
+	}
+	return c.withWindowState(ctx, "run_actions", target, result, ""), nil
+}
+
+// inputTools change a window. Their results report delivery, and often an
+// unverifiable effect, but not what the window shows afterwards.
+var inputTools = map[string]bool{"click": true, "double_click": true, "right_click": true, "drag": true, "scroll": true, "type_text": true, "set_value": true, "press_key": true, "hotkey": true}
+
+// windowTools move or raise a window without sending it input.
+var windowTools = map[string]bool{"bring_to_front": true, "set_window_frame": true}
+
+// windowViewDelay lets an input's effect render before the read for actions
+// that commonly open menus, dialogs, or focus changes (click, press_key,
+// hotkey, select_menu, run_actions).
+var windowViewDelay = 100 * time.Millisecond
+
+// windowQuickViewDelay is a shorter render settle for in-place inputs
+// (scroll, set_value, type_text, hover) that rarely spawn new windows.
+var windowQuickViewDelay = 30 * time.Millisecond
+
+func viewDelayForTool(toolName string) time.Duration {
+	switch toolName {
+	case "scroll", "set_value", "type_text", "hover":
+		return windowQuickViewDelay
+	default:
+		return windowViewDelay
+	}
+}
+
+// windowRetryDelay is how long a failed read waits before its one retry.
+var windowRetryDelay = 400 * time.Millisecond
+
+// windowReadTimeoutMs is the walk budget of a macOS text read that names no
+// timeout_ms. Cua's own default of 1000 ms is enough for a native window and
+// too little for a browser page of a thousand nodes.
+const windowReadTimeoutMs = 4000
+
+// windowRetryTimeoutMs is the budget of the one text re-read of a window
+// whose first read came back degraded.
+const windowRetryTimeoutMs = 6000
+
+// withWindowState appends what an input changed in its window, as text and
+// optionally pixels, so the Agent sees the effect and the new element tokens
+// without another model turn. Like any read, it replaces the window's snapshot.
+// A window without a readable tree gets a display-only screenshot instead.
+func (c *cuaSession) withWindowState(ctx context.Context, toolName string, arguments map[string]any, result json.RawMessage, visual string) json.RawMessage {
+	pid, window := arguments["pid"], arguments["window_id"]
+	var reply struct {
+		IsError bool              `json:"isError"`
+		Content []json.RawMessage `json:"content"`
+	}
+	var merged map[string]json.RawMessage
+	if pid == nil || window == nil || json.Unmarshal(result, &reply) != nil || reply.IsError || json.Unmarshal(result, &merged) != nil {
+		return result
+	}
+	if visual != "" {
+		// Only the post-click read supplies pixels for this observation.
+		reply.Content = slices.DeleteFunc(reply.Content, isImagePart)
+	}
+	setValueCheck := c.prepareSetValueCheck(toolName, arguments)
+	if sleepContext(ctx, viewDelayForTool(toolName)) != nil && visual == "" {
+		return result
+	}
+	type readOutcome struct {
+		content     []json.RawMessage
+		sinceStatus string
+		reindexed   bool
+	}
+	readMeta := func(args map[string]any) readOutcome {
+		args["pid"], args["window_id"], args["session"] = pid, window, arguments["session"]
+		data, err := c.client.request(ctx, "tools/call", map[string]any{"name": "get_window_state", "arguments": args})
+		if err == nil && args["include_accessibility_tree"] != false {
+			c.op.reads.observe(data)
+		}
+		var view struct {
+			IsError    bool              `json:"isError"`
+			Content    []json.RawMessage `json:"content"`
+			Structured struct {
+				Degraded    string `json:"degraded_reason"`
+				SinceStatus string `json:"since_status"`
+				TreeDiff    string `json:"tree_diff"`
+			} `json:"structuredContent"`
+		}
+		if err != nil || json.Unmarshal(data, &view) != nil || view.IsError || (visual == "" && view.Structured.Degraded != "") {
+			return readOutcome{}
+		}
+		reindexed := view.Structured.SinceStatus == "reindexed" || strings.HasPrefix(view.Structured.TreeDiff, "reindexed:")
+		return readOutcome{content: view.Content, sinceStatus: view.Structured.SinceStatus, reindexed: reindexed}
+	}
+	read := func(args map[string]any) []json.RawMessage {
+		return readMeta(args).content
+	}
+	var added []json.RawMessage
+	wasReindexed := false
+	wasUnchanged := false
+	if visual != "" {
+		merged["visual_status"] = json.RawMessage(`"unavailable"`)
+		if ctx.Err() == nil {
+			added = c.frame.visualRead(runtime.GOOS, read, merged)
+		}
+	} else {
+		if c.snapshots.hasBaseline(pid, window) {
+			// Request a compact delta when a baseline exists for this window;
+			// ui.window() merges delta rows into its cached tree. Fall back to
+			// a full tree if the delta fails or reindexes.
+			delta := readMeta(map[string]any{"include_screenshot": false, "since": "latest", "max_elements": float64(500), "timeout_ms": float64(windowReadTimeoutMs)})
+			if delta.content != nil {
+				if delta.reindexed {
+					wasReindexed = true
+				} else {
+					added = delta.content
+					if delta.sinceStatus == "diff" {
+						added = compactDiffContent(added)
+					}
+					wasUnchanged = delta.sinceStatus == "no_change"
+				}
+			}
+		}
+		if added == nil {
+			added = read(map[string]any{"include_screenshot": false, "max_elements": float64(500), "timeout_ms": float64(windowReadTimeoutMs)})
+		}
+		if added == nil && sleepContext(ctx, windowRetryDelay) == nil {
+			// A window that has just opened can be unreadable for a moment.
+			added = read(map[string]any{"include_screenshot": false, "max_elements": float64(500), "timeout_ms": float64(windowRetryTimeoutMs)})
+		}
+		if added == nil {
+			for _, item := range read(map[string]any{"include_accessibility_tree": false, "display_only": true}) {
+				var kind struct {
+					Type string `json:"type"`
+				}
+				if json.Unmarshal(item, &kind) == nil && kind.Type == "image" {
+					added = append(added, item)
+				}
+			}
+		}
+	}
+	readUnavailable := added == nil
+	if added == nil {
+		// The input ran; only the read failed, so its effect is not known.
+		note, _ := json.Marshal(map[string]string{"type": "text", "text": "COMPUTER_VIEW_UNAVAILABLE: the window could not be read after this input, so its effect is not shown; read it with get_window_state before relying on the effect."})
+		added = []json.RawMessage{note}
+	} else if setValueCheck.active {
+		if noteText := c.verifySetValueReadback(setValueCheck, pid, window, added, wasUnchanged); noteText != "" {
+			if note, err := json.Marshal(map[string]string{"type": "text", "text": noteText}); err == nil {
+				added = append(added, note)
+			}
+		}
+	}
+	if c.shouldProbeOwnedWindows(runtime.GOOS, toolName, pid, readUnavailable, wasReindexed, wasUnchanged) {
+		if ownedNotes := c.detectNewOwnedWindows(ctx, runtime.GOOS, pid, window, arguments["session"]); len(ownedNotes) > 0 {
+			added = append(added, ownedNotes...)
+		}
+	}
+	merged["content"], _ = json.Marshal(append(reply.Content, added...))
+	combined, _ := json.Marshal(merged)
+	if visual != "" {
+		return combined
+	}
+	return compactScreenshots(combined)
+}
+
+const setValueReadbackMismatchNote = "NOTE: set_value readback did not match written text; if this is a controlled input, click/focus it or use isolated anti-bot browser typing."
+
+type setValueCheck struct {
+	active  bool
+	role    string
+	label   string
+	written string
+	index   int
+}
+
+func isSecureInputRole(role string) bool {
+	lower := strings.ToLower(role)
+	return strings.Contains(lower, "secure") || strings.Contains(lower, "password")
+}
+
+func isTextInputRole(role string) bool {
+	lower := strings.ToLower(role)
+	return strings.Contains(lower, "textfield") ||
+		strings.Contains(lower, "textarea") ||
+		strings.Contains(lower, "searchfield") ||
+		strings.Contains(lower, "textbox") ||
+		strings.Contains(lower, "combobox") ||
+		lower == "edit" ||
+		lower == "document"
+}
+
+func (c *cuaSession) prepareSetValueCheck(toolName string, arguments map[string]any) setValueCheck {
+	if toolName != "set_value" {
+		return setValueCheck{}
+	}
+	written, ok := arguments["value"].(string)
+	if !ok || strings.TrimSpace(written) == "" {
+		return setValueCheck{}
+	}
+	role, _ := arguments["role"].(string)
+	label, _ := arguments["name"].(string)
+	index := -1
+	if role == "" {
+		token, _ := arguments["element_token"].(string)
+		if token == "" {
+			return setValueCheck{}
+		}
+		if _, num, cut := strings.Cut(token, ":"); cut {
+			if parsed, err := strconv.Atoi(num); err == nil {
+				index = parsed
+			}
+		}
+		var row string
+		var found bool
+		if c.op != nil {
+			_, row, found = c.op.reads.row(token)
+		}
+		if !found && c.snapshots != nil {
+			row, found = c.snapshots.rowByToken(token)
+		}
+		if !found {
+			return setValueCheck{}
+		}
+		role, label = rowTarget(row)
+	}
+	if role == "" || isSecureInputRole(role) {
+		return setValueCheck{}
+	}
+	return setValueCheck{
+		active:  true,
+		role:    role,
+		label:   label,
+		written: written,
+		index:   index,
+	}
+}
+
+func (c *cuaSession) verifySetValueReadback(check setValueCheck, pid, window any, added []json.RawMessage, wasUnchanged bool) string {
+	var text strings.Builder
+	for _, raw := range added {
+		var part struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(raw, &part) == nil && part.Type == "text" {
+			text.WriteString(part.Text)
+			text.WriteByte('\n')
+		}
+	}
+	joined := text.String()
+	if strings.TrimSpace(joined) == "" {
+		return ""
+	}
+	isDiff := wasUnchanged || strings.Contains(joined, "since_status=diff") || strings.Contains(joined, "since_status=no_change")
+	var rows map[int]string
+	if !isDiff {
+		matches := treeRow.FindAllStringSubmatch(joined, -1)
+		if len(matches) > 0 {
+			rows = make(map[int]string, len(matches))
+			for _, m := range matches {
+				if idx, err := strconv.Atoi(m[1]); err == nil {
+					rows[idx] = m[2]
+				}
+			}
+		}
+	}
+	if len(rows) == 0 && c.op != nil {
+		if p, okP := asFloat64(pid); okP {
+			if w, okW := asFloat64(window); okW {
+				rows = c.op.reads.rowsFor(int64(p), int64(w))
+			}
+		}
+	}
+	if len(rows) == 0 {
+		return ""
+	}
+	var candidates []string
+	if check.label != "" {
+		for _, row := range rows {
+			role, label := rowTarget(row)
+			if role == check.role && label == check.label {
+				candidates = append(candidates, row)
+			}
+		}
+	} else if check.index >= 0 {
+		if row, ok := rows[check.index]; ok {
+			if role, label := rowTarget(row); role == check.role && label == "" {
+				candidates = append(candidates, row)
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		return ""
+	}
+	sawMismatch := false
+	for _, row := range candidates {
+		if rowReflectsWrittenValue(row, check.written) {
+			return ""
+		}
+		_, hasVal := rowValue(row)
+		if hasVal || isTextInputRole(check.role) {
+			sawMismatch = true
+		}
+	}
+	if sawMismatch {
+		return setValueReadbackMismatchNote
+	}
+	return ""
+}
+
+func rowReflectsWrittenValue(row, written string) bool {
+	val, hasVal := rowValue(row)
+	if !hasVal {
+		return false
+	}
+	if isMaskedValue(val) {
+		return true
+	}
+	trimmedVal := strings.TrimSpace(val)
+	trimmedWritten := strings.TrimSpace(written)
+	if val == written || (trimmedWritten != "" && trimmedVal == trimmedWritten) {
+		return true
+	}
+	if strings.HasSuffix(trimmedVal, "...") || strings.HasSuffix(trimmedVal, "\u2026") {
+		prefix := strings.TrimSuffix(strings.TrimSuffix(trimmedVal, "..."), "\u2026")
+		if len(prefix) >= 20 && strings.HasPrefix(trimmedWritten, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isMaskedValue(val string) bool {
+	if val == "" {
+		return false
+	}
+	for _, r := range val {
+		switch r {
+		case '*', '\u2022', '\u25cf', '\u25aa', '\u25e6':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func rowValue(row string) (string, bool) {
+	_, rest, ok := strings.Cut(strings.TrimSpace(row), " ")
+	if !ok {
+		return "", false
+	}
+	rest = strings.TrimSpace(rest)
+	switch {
+	case strings.HasPrefix(rest, `"`):
+		if consumed := quotedPrefixEnd(rest); consumed > 0 {
+			rest = strings.TrimSpace(rest[consumed:])
+		}
+	case strings.HasPrefix(rest, "("):
+		if _, after, found := strings.Cut(rest[1:], ")"); found {
+			rest = strings.TrimSpace(after)
+		}
+	}
+	if strings.HasPrefix(rest, "= ") {
+		after := strings.TrimSpace(rest[2:])
+		if strings.HasPrefix(after, `"`) {
+			return quotedPrefix(after)
+		}
+	}
+	if idx := strings.Index(rest, `value="`); idx >= 0 {
+		return quotedPrefix(rest[idx+len("value="):])
+	}
+	return "", false
+}
+
+func quotedPrefixEnd(text string) int {
+	for end := 1; end < len(text); end++ {
+		switch text[end] {
+		case '\\':
+			end++
+		case '"':
+			return end + 1
+		}
+	}
+	return 0
+}
+
+func (c *cuaSession) hasWinKnown(pid any) bool {
+	p, ok := asFloat64(pid)
+	if !ok || p <= 0 {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.winKnown != nil && c.winKnown[int(p)] != nil
+}
+
+// shouldProbeOwnedWindows avoids per-input list_windows round trips and false
+// positives on sibling windows: it probes only on Windows, only after
+// list_windows has established a baseline for pid, only for actions that can
+// open dialogs, and only when the target window's readback was empty,
+// unchanged, or reindexed.
+func (c *cuaSession) shouldProbeOwnedWindows(platform, toolName string, pid any, readUnavailable, wasReindexed, wasUnchanged bool) bool {
+	if platform != "windows" || !c.hasWinKnown(pid) {
+		return false
+	}
+	switch toolName {
+	case "click", "double_click", "press_key", "hotkey", "run_actions":
+	default:
+		return false
+	}
+	return readUnavailable || wasReindexed || wasUnchanged
+}
+
+// recordWindowsKnown remembers visible top-level window IDs per pid from
+// list_windows on Windows so post-input probes can detect newly spawned owned
+// dialogs without false-positiving on pre-existing sibling windows.
+func (c *cuaSession) recordWindowsKnown(name string, arguments map[string]any, result json.RawMessage) {
+	if name != "list_windows" {
+		return
+	}
+	var listed struct {
+		IsError    bool `json:"isError"`
+		Structured struct {
+			Windows *[]listedWindow `json:"windows"`
+		} `json:"structuredContent"`
+	}
+	if json.Unmarshal(result, &listed) != nil || listed.IsError || listed.Structured.Windows == nil {
+		return
+	}
+	filterPID, hasFilter := asFloat64(arguments["pid"])
+	grouped := map[int]map[float64]bool{}
+	if hasFilter && filterPID > 0 {
+		grouped[int(filterPID)] = map[float64]bool{}
+	}
+	for _, item := range *listed.Structured.Windows {
+		p := item.PID
+		if p <= 0 && hasFilter {
+			p = filterPID
+		}
+		if p <= 0 || item.WindowID <= 0 {
+			continue
+		}
+		if grouped[int(p)] == nil {
+			grouped[int(p)] = map[float64]bool{}
+		}
+		grouped[int(p)][item.WindowID] = true
+	}
+	c.mu.Lock()
+	if c.winKnown == nil {
+		c.winKnown = map[int]map[float64]bool{}
+	}
+	for pid, known := range grouped {
+		c.winKnown[pid] = known
+	}
+	c.mu.Unlock()
+}
+
+// detectNewOwnedWindows checks whether a Windows input spawned a new top-level
+// window belonging to the same pid (such as a Save dialog or Extract wizard).
+func (c *cuaSession) detectNewOwnedWindows(ctx context.Context, platform string, pid, currentWindow, session any) []json.RawMessage {
+	if platform != "windows" {
+		return nil
+	}
+	p, okP := asFloat64(pid)
+	w, okW := asFloat64(currentWindow)
+	if !okP || !okW || p <= 0 {
+		return nil
+	}
+	c.mu.Lock()
+	hasBaseline := c.winKnown != nil && c.winKnown[int(p)] != nil
+	c.mu.Unlock()
+	if !hasBaseline {
+		return nil
+	}
+	data, err := c.client.request(ctx, "tools/call", map[string]any{"name": "list_windows", "arguments": map[string]any{"pid": p, "session": session}})
+	if err != nil {
+		return nil
+	}
+	var listed struct {
+		IsError    bool `json:"isError"`
+		Structured struct {
+			Windows *[]listedWindow `json:"windows"`
+		} `json:"structuredContent"`
+	}
+	if json.Unmarshal(data, &listed) != nil || listed.IsError || listed.Structured.Windows == nil {
+		return nil
+	}
+	c.mu.Lock()
+	prev := c.winKnown[int(p)]
+	current := map[float64]bool{}
+	if w > 0 {
+		current[w] = true
+	}
+	var notes []json.RawMessage
+	for _, item := range *listed.Structured.Windows {
+		if item.WindowID <= 0 {
+			continue
+		}
+		if item.PID > 0 && int(item.PID) != int(p) {
+			continue
+		}
+		current[item.WindowID] = true
+		if item.WindowID == w || !item.IsOnScreen {
+			continue
+		}
+		if prev != nil && !prev[item.WindowID] {
+			note, _ := json.Marshal(map[string]string{
+				"type": "text",
+				"text": fmt.Sprintf("NEW_OWNED_WINDOW window_id=%v title=%q", item.WindowID, item.Title),
+			})
+			notes = append(notes, note)
+		}
+	}
+	c.winKnown[int(p)] = current
+	c.mu.Unlock()
+	return notes
+}
+
+// foregroundInputTools send real HID events in foreground mode.
+var foregroundInputTools = map[string]bool{"click": true, "double_click": true, "right_click": true, "drag": true, "scroll": true, "type_text": true, "press_key": true, "hotkey": true}
+
+// modifiedClick sends a click with modifier keys, such as a cmd-click that
+// adds a Finder row to the selection, as a foreground event: Cua holds a
+// modifier only for those.
+func modifiedClick(name string, arguments map[string]any) {
+	modifiers, _ := arguments["modifier"].([]any)
+	if runtime.GOOS == "darwin" && len(modifiers) > 0 && (name == "click" || name == "double_click" || name == "right_click") {
+		arguments["delivery_mode"] = "foreground"
+	}
+}
+
+// foregroundInput reports whether a call asks Cua for real HID events.
+func foregroundInput(name string, arguments map[string]any) bool {
+	return foregroundInputTools[name] && arguments["delivery_mode"] == "foreground"
+}
+
+// keyboardInput reports whether an input carries keys without an element or
+// a screen point. On macOS such keys go to the focused field of the front
+// app, as a person's keys do.
+func keyboardInput(name string, arguments map[string]any) bool {
+	_, token := arguments["element_token"]
+	_, x := arguments["x"]
+	return !token && !x && !located(name, arguments) && (name == "press_key" || name == "hotkey" || name == "type_text")
+}
+
+// located reports whether an input names its target by role and label
+// instead of an element_token or a point. Only input tools take such a
+// target; launch_app's name is an app name.
+func located(name string, arguments map[string]any) bool {
+	_, role := arguments["role"]
+	_, label := arguments["name"]
+	return inputTools[name] && (role || label)
+}
+
+// locatorTools take a role and label target on macOS.
+var locatorTools = map[string]bool{"click": true, "double_click": true, "right_click": true, "scroll": true, "type_text": true, "set_value": true}
+
+// locate replaces an input's role and label target with the token of the one
+// element that has exactly that role and label, or value, in a fresh read of
+// its window, so the target stays valid across the Agent's reads. A label
+// that matches only part of another element's never counts: a vanished
+// Delete must not become Delete all. Several matches need nth.
+func (c *cuaSession) locate(ctx context.Context, name string, arguments map[string]any) error {
+	if !locatorTools[name] {
+		return fmt.Errorf("COMPUTER_TARGET_REQUIRED: %s takes no role and name target: %w", name, errNotSent)
+	}
+	if _, token := arguments["element_token"]; token {
+		return fmt.Errorf("COMPUTER_TARGET_REQUIRED: name the target by element_token or by role and name, not both: %w", errNotSent)
+	}
+	role, _ := arguments["role"].(string)
+	label, _ := arguments["name"].(string)
+	// A name of only white space would match every element without a label.
+	label = sameSpaces(label)
+	if role == "" || label == "" || arguments["pid"] == nil || arguments["window_id"] == nil {
+		return fmt.Errorf("COMPUTER_TARGET_REQUIRED: a role and name target needs pid, window_id, role and name: %w", errNotSent)
+	}
+	read, err := c.client.request(ctx, "tools/call", map[string]any{"name": "get_window_state", "arguments": map[string]any{
+		"pid": arguments["pid"], "window_id": arguments["window_id"], "tree_format": "elements", "include_screenshot": false,
+		"max_elements": 6000, "timeout_ms": float64(windowReadTimeoutMs), "session": arguments["session"]}})
+	if err != nil {
+		return err
+	}
+	var state struct {
+		Structured struct {
+			// elements_complete is false for every browser window, whose
+			// toolbar Cua cannot prove whole, so only these two count.
+			Truncated bool `json:"truncated"`
+			Returned  *int `json:"returned_element_count"`
+			Total     *int `json:"total_element_count"`
+			Elements  []struct {
+				Token string `json:"element_token"`
+				Role  string `json:"role"`
+				Label string `json:"label"`
+				Value any    `json:"value"`
+			} `json:"elements"`
+		} `json:"structuredContent"`
+	}
+	_ = json.Unmarshal(read, &state)
+	if state.Structured.Truncated || state.Structured.Returned != nil && state.Structured.Total != nil && *state.Structured.Returned < *state.Structured.Total {
+		// An element left out of the read could be a second match.
+		return fmt.Errorf("COMPUTER_TARGET_UNREADABLE: window %v was read only in part, so a %s labeled %q cannot be proven to be the only one; use an element_token from a read: %w", arguments["window_id"], role, label, errNotSent)
+	}
+	var matches []string
+	for _, element := range state.Structured.Elements {
+		value, _ := element.Value.(string)
+		if element.Role == role && (sameSpaces(element.Label) == label || sameSpaces(value) == label) {
+			matches = append(matches, element.Token)
+		}
+	}
+	nth, hasNth := arguments["nth"].(float64)
+	switch {
+	case len(matches) == 0:
+		return fmt.Errorf("COMPUTER_TARGET_NOT_FOUND: window %v shows no %s with exactly the label %q: %w", arguments["window_id"], role, label, errNotSent)
+	case !hasNth && len(matches) > 1:
+		return fmt.Errorf("COMPUTER_TARGET_AMBIGUOUS: window %v shows %d %s elements labeled %q; pass nth, from 0, or an element_token: %w", arguments["window_id"], len(matches), role, label, errNotSent)
+	case hasNth && (nth < 0 || int(nth) >= len(matches)):
+		return fmt.Errorf("COMPUTER_TARGET_NOT_FOUND: window %v shows %d %s elements labeled %q, so nth %v is out of range: %w", arguments["window_id"], len(matches), role, label, nth, errNotSent)
+	}
+	arguments["element_token"] = matches[int(nth)]
+	delete(arguments, "role")
+	delete(arguments, "name")
+	delete(arguments, "nth")
+	return nil
+}
+
+// sameSpaces writes every run of white space as one space: a page label may
+// hold a no-break space, which reads the same as the space the Agent writes.
+func sameSpaces(text string) string {
+	return strings.Join(strings.Fields(text), " ")
+}
+
+// listedWindow is one window from Cua list_windows.
+type listedWindow struct {
+	WindowID   float64 `json:"window_id"`
+	PID        float64 `json:"pid"`
+	Title      string  `json:"title"`
+	AppName    string  `json:"app_name"`
+	Layer      int     `json:"layer"`
+	ZIndex     int     `json:"z_index"`
+	IsOnScreen bool    `json:"is_on_screen"`
+	// OnCurrentSpace is false for a window on another Space than the one
+	// the user is on; Cua leaves it out when it cannot tell.
+	OnCurrentSpace *bool `json:"on_current_space"`
+	Bounds         struct {
+		Width  float64 `json:"width"`
+		Height float64 `json:"height"`
+	} `json:"bounds"`
+}
+
+// frontmostPID returns the pid of the macOS front application.
+var frontmostPID = func(ctx context.Context) (int, error) {
+	front, err := exec.CommandContext(ctx, "/usr/bin/lsappinfo", "front").Output()
+	if err != nil {
+		return 0, err
+	}
+	return lsappPID(ctx, strings.TrimSpace(string(front)))
+}
+
+// lsappPID returns the pid of a running application, named by bundle id,
+// name or Launch Services ASN.
+func lsappPID(ctx context.Context, app string) (int, error) {
+	info, err := exec.CommandContext(ctx, "/usr/bin/lsappinfo", "info", "-only", "pid", app).Output()
+	if err != nil {
+		return 0, err
+	}
+	_, value, _ := strings.Cut(strings.TrimSpace(string(info)), "=")
+	pid, err := strconv.Atoi(strings.TrimSpace(value))
+	if err == nil && pid > 0 {
+		return pid, nil
+	}
+	// lsappinfo resolves a bundle id or name only while one instance runs.
+	// With a second instance, such as a test Chrome with its own profile,
+	// the first registered one is the instance Launch Services opens URLs in.
+	for _, key := range []string{"bundleid", "name"} {
+		found, findErr := exec.CommandContext(ctx, "/usr/bin/lsappinfo", "find", key+"="+app).Output()
+		asn, _, _ := strings.Cut(strings.TrimSpace(string(found)), " ")
+		if findErr != nil || !strings.HasPrefix(asn, "ASN:") {
+			continue
+		}
+		return lsappPID(ctx, strings.TrimSuffix(asn, ":"))
+	}
+	if list, listErr := exec.CommandContext(ctx, "/usr/bin/lsappinfo", "list").Output(); listErr == nil {
+		if pid := lsappListPID(string(list), app); pid > 0 {
+			return pid, nil
+		}
+	}
+	return 0, fmt.Errorf("%s is not running", app)
+}
+
+// topWindow returns the app's key window: the recorded key window, or a
+// window opened in front of it since; without a record, the front window by
+// z_index. It returns nil when the app shows no window.
+func (c *cuaSession) topWindow(ctx context.Context, pid any) (*listedWindow, error) {
+	_, top, err := c.focusedWindow(ctx, pid)
+	return top, err
+}
+
+// focusedWindow is topWindow that also returns the app's windows.
+func (c *cuaSession) focusedWindow(ctx context.Context, pid any) ([]listedWindow, *listedWindow, error) {
+	windows, err := c.appWindows(ctx, pid)
+	if err != nil || len(windows) == 0 {
+		return nil, nil, err
+	}
+	number, _ := pid.(float64)
+	c.mu.Lock()
+	record, ok := c.focus[int(number)]
+	c.mu.Unlock()
+	if !ok {
+		return windows, &windows[0], nil
+	}
+	// A recorded window that closed or was minimized no longer holds the keys.
+	index := slices.IndexFunc(windows, func(item listedWindow) bool { return item.WindowID == record.window && item.IsOnScreen })
+	if index < 0 {
+		return windows, &windows[0], nil
+	}
+	key, base, opened := &windows[index], windows[index].ZIndex, false
+	for i := range windows {
+		// An off-screen helper window, such as a Save panel's accessory
+		// view, never holds the keys. A titled window opened since the
+		// record wins even below it: Cua ranks a new TextEdit document under
+		// the documents TextEdit restored. An untitled one, such as a sheet,
+		// must rank above it, since Finder shows short-lived untitled windows.
+		w := windows[i]
+		if w.IsOnScreen && !record.known[w.WindowID] && (w.ZIndex > base || w.Title != "") && (!opened || w.ZIndex > key.ZIndex) {
+			key, opened = &windows[i], true
+		}
+	}
+	return windows, key, nil
+}
+
+// remember records window as the key window of the front app pid.
+func (c *cuaSession) remember(ctx context.Context, pid int, window float64) {
+	windows, err := c.appWindows(ctx, float64(pid))
+	if err != nil {
+		return
+	}
+	c.record(pid, window, windows)
+}
+
+// record sets window as the key window of app pid, with windows as the
+// windows the app showed then.
+func (c *cuaSession) record(pid int, window float64, windows []listedWindow) {
+	known := map[float64]bool{}
+	for _, item := range windows {
+		known[item.WindowID] = true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.focus == nil {
+		c.focus = map[int]focusRecord{}
+	}
+	c.focus[pid] = focusRecord{window: window, known: known}
+}
+
+// errNotSent marks an input the Computer refused before any of it reached
+// the driver, so resending it after a fix cannot repeat an effect.
+var errNotSent = errors.New("nothing was sent")
+
+// focusApp puts the app of a macOS key or foreground input in front and
+// leaves it there, so the input reaches the app's focused field.
+//
+// It brings an app forward only on the Operation's first input or from the
+// Computer's own previous app: when the user has brought another app to the
+// front since, the user has taken over and nothing is sent. It never fronts
+// a window of an app that is already in front, which would end a rename
+// field or close a menu, and never redirects input to another window.
+func (c *cuaSession) focusApp(ctx context.Context, name string, arguments map[string]any) error {
+	pid, window := arguments["pid"], arguments["window_id"]
+	number, ok := pid.(float64)
+	if !ok {
+		return fmt.Errorf("COMPUTER_TARGET_REQUIRED: keys and foreground input need the pid of the app: %w", errNotSent)
+	}
+	if _, ok := window.(float64); window != nil && !ok {
+		return fmt.Errorf("COMPUTER_TARGET_REQUIRED: window_id must be a number: %w", errNotSent)
+	}
+	if window == nil && !keyboardInput(name, arguments) {
+		return fmt.Errorf("COMPUTER_TARGET_REQUIRED: foreground input at an element or point needs pid and window_id: %w", errNotSent)
+	}
+	// A modal dialog is in front of the app's ordinary windows without being
+	// one of them, so the front-window check and bring_to_front do not know it.
+	panel := window != nil && isModalPanel(ctx, pid, window)
+	var fronted any
+	for attempt := range 4 {
+		front, err := c.checkFront(ctx, int(number))
+		if err != nil {
+			return err
+		}
+		if front == int(number) && fronted != nil {
+			c.remember(ctx, front, fronted.(float64))
+		}
+		top, err := c.topWindow(ctx, pid)
+		if err != nil {
+			return err
+		}
+		if front == int(number) {
+			if top != nil {
+				c.mu.Lock()
+				_, recorded := c.focus[front]
+				c.mu.Unlock()
+				if !recorded {
+					c.remember(ctx, front, top.WindowID)
+				}
+			}
+			if window != nil && !panel && (top == nil || top.WindowID != window) {
+				above := "no window of this app is shown"
+				if top != nil {
+					above = fmt.Sprintf("window %v %q of this app is in front of it and would receive the input", top.WindowID, top.Title)
+				}
+				return fmt.Errorf("COMPUTER_INPUT_NOT_SENT: window %v is not the app's front window; %s: %w. To type into the app's focused field, pass only pid. To use window %v, call bring_to_front with it first", window, above, errNotSent, window)
+			}
+			c.mu.Lock()
+			c.leased = front
+			c.mu.Unlock()
+			return nil
+		}
+		if attempt == 3 {
+			return fmt.Errorf("COMPUTER_INPUT_NOT_SENT: the app with pid %v did not come to the front; the front app has pid %d: %w", pid, front, errNotSent)
+		}
+		if attempt > 0 {
+			// macOS can refuse the first activation of a window that has just opened.
+			if err := sleepContext(ctx, 300*time.Millisecond); err != nil {
+				return err
+			}
+		}
+		// A window the Agent named, or else the app's key window, comes
+		// forward with the app.
+		fronted = window
+		if panel {
+			fronted = nil
+		} else if fronted == nil {
+			c.mu.Lock()
+			named, ok := c.named[int(number)]
+			c.mu.Unlock()
+			if ok && c.shows(ctx, pid, named) {
+				fronted = named
+			} else if top != nil {
+				fronted = top.WindowID
+			}
+		}
+		arguments := map[string]any{"pid": pid, "session": c.label}
+		if fronted != nil {
+			arguments["window_id"] = fronted
+		}
+		// Cua reports an activation it could not fully verify as an error,
+		// although the app may have come to the front; the next pass checks.
+		if _, err := c.client.request(ctx, "tools/call", map[string]any{"name": "bring_to_front", "arguments": arguments}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// shows reports whether the app still shows window.
+func (c *cuaSession) shows(ctx context.Context, pid any, window float64) bool {
+	windows, err := c.appWindows(ctx, pid)
+	return err == nil && slices.ContainsFunc(windows, func(item listedWindow) bool { return item.WindowID == window })
+}
+
+// checkFront returns the front app's pid, or refuses when the user has
+// brought an app forward that is neither the target nor the Computer's own.
+func (c *cuaSession) checkFront(ctx context.Context, target int) (int, error) {
+	front, err := frontmostPID(ctx)
+	if err != nil {
+		return 0, err
+	}
+	c.mu.Lock()
+	leased := c.leased
+	c.mu.Unlock()
+	if front != target && leased != 0 && front != leased {
+		return 0, fmt.Errorf("COMPUTER_USER_TOOK_OVER: the user brought the app with pid %d to the front, so the Computer does not take the screen back by itself: %w. Ask the user, or call bring_to_front to continue", front, errNotSent)
+	}
+	return front, nil
+}
+
+// pasteboardScript keeps the pasteboard's items while text passes through
+// it: "save" archives every item before it touches the pasteboard, puts the
+// text there, marked transient for clipboard managers, and prints the change
+// count and the archive; "restore <count>" puts the archive back unless the
+// pasteboard changed since, so a file the Agent copied in Finder survives.
+const pasteboardScript = `ObjC.import('AppKit');
+function run(argv) {
+	const pb = $.NSPasteboard.generalPasteboard;
+	const input = $.NSString.alloc.initWithDataEncoding($.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile, $.NSUTF8StringEncoding);
+	if (argv[0] === 'save') {
+		const saved = $.NSMutableArray.array;
+		const items = pb.pasteboardItems;
+		for (let i = 0; i < items.count; i++) {
+			const item = items.objectAtIndex(i);
+			const kept = $.NSMutableDictionary.dictionary;
+			for (let j = 0; j < item.types.count; j++) {
+				const type = item.types.objectAtIndex(j);
+				const data = item.dataForType(type);
+				if (!data.isNil()) kept.setObjectForKey(data, type);
+			}
+			saved.addObject(kept);
+		}
+		const archived = $.NSPropertyListSerialization.dataWithPropertyListFormatOptionsError(saved, $.NSPropertyListBinaryFormat_v1_0, 0, null).base64EncodedStringWithOptions(0).js;
+		pb.clearContents;
+		pb.setStringForType(input, $.NSPasteboardTypeString);
+		// Clipboard managers skip transient and concealed items.
+		pb.setStringForType($(''), 'org.nspasteboard.TransientType');
+		pb.setStringForType($(''), 'org.nspasteboard.ConcealedType');
+		return pb.changeCount + '\n' + archived;
+	}
+	if (Number(pb.changeCount) !== Number(argv[1])) return 'changed';
+	const data = $.NSData.alloc.initWithBase64EncodedStringOptions(input, 1);
+	const saved = $.NSPropertyListSerialization.propertyListWithDataOptionsFormatError(data, 0, null, null);
+	const items = $.NSMutableArray.array;
+	for (let i = 0; i < saved.count; i++) {
+		const kept = saved.objectAtIndex(i);
+		const item = $.NSPasteboardItem.alloc.init;
+		for (let j = 0; j < kept.allKeys.count; j++) {
+			const type = kept.allKeys.objectAtIndex(j);
+			item.setDataForType(kept.objectForKey(type), type);
+		}
+		items.addObject(item);
+	}
+	pb.clearContents;
+	if (items.count > 0) pb.writeObjects(items);
+	return 'restored';
+}
+`
+
+// setClipboard puts text on the pasteboard and returns how to put the
+// earlier items back. Saving and restoring run outside the call's context: a
+// cancelled call must not leave the user's pasteboard half replaced.
+var setClipboard = func(ctx context.Context, text string) (func(), error) {
+	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), pasteboardTimeout)
+	defer cancel()
+	command := exec.CommandContext(save, "/usr/bin/osascript", "-l", "JavaScript", "-e", pasteboardScript, "save")
+	command.Stdin = strings.NewReader(text)
+	output, err := command.Output()
+	if err != nil {
+		return nil, err
+	}
+	count, archive, _ := strings.Cut(strings.TrimSpace(string(output)), "\n")
+	return func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pasteboardTimeout)
+		defer cancel()
+		restore := exec.CommandContext(ctx, "/usr/bin/osascript", "-l", "JavaScript", "-e", pasteboardScript, "restore", count)
+		restore.Stdin = strings.NewReader(archive)
+		if err := restore.Run(); err != nil {
+			slog.Warn("cua.pasteboard.restore_failed", "error", err)
+		}
+	}, nil
+}
+
+// pasteboardTimeout bounds one pasteboard save or restore.
+const pasteboardTimeout = 5 * time.Second
+
+// pasteSettle is how long an app gets to read the pasteboard after cmd+v
+// before the earlier items go back.
+var pasteSettle = 200 * time.Millisecond
+
+// typedChunk is how many characters go to the front app between checks that
+// the user has not brought another app forward.
+const typedChunk = 16
+
+// sendKeys sends macOS keys or text once the app is in front, checking the
+// front app before each key and each chunk of text. Without a window the
+// keys go to the front app's focused field through Cua's desktop session;
+// with one, Cua delivers them to that exact window and refuses when it does
+// not hold the focus.
+func (c *cuaSession) sendKeys(ctx context.Context, name string, arguments map[string]any, pid int) (json.RawMessage, error) {
+	keys := map[string]any{}
+	for _, field := range []string{"key", "keys", "modifiers", "delay_ms"} {
+		if value, ok := arguments[field]; ok {
+			keys[field] = value
+		}
+	}
+	if arguments["window_id"] == nil {
+		keys["scope"], keys["session"] = "desktop", c.desktopLabel()
+	} else {
+		keys["pid"], keys["window_id"], keys["delivery_mode"], keys["session"] = arguments["pid"], arguments["window_id"], "foreground", c.label
+	}
+	text, _ := arguments["text"].(string)
+	if name == "type_text" && arguments["window_id"] == nil {
+		// Cua inserts text into the app's focused element through
+		// accessibility: bound to the pid, atomic, and free of autocorrect.
+		// It refuses before sending when it cannot tell which window has the
+		// focus, as in Finder with several windows or an Open or Save panel;
+		// the text is then typed to the front app.
+		if front, err := c.checkFront(ctx, pid); err != nil || front != pid {
+			if err == nil {
+				err = fmt.Errorf("COMPUTER_INPUT_NOT_SENT: the app with pid %d is no longer in front: %w", pid, errNotSent)
+			}
+			return nil, err
+		}
+		result, err := c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": map[string]any{"pid": arguments["pid"], "text": text, "session": c.label}})
+		if err != nil || !failed(result) || !axRefused(result) {
+			return result, err
+		}
+		// Like Codex's paste, the text goes through the pasteboard in one
+		// keystroke; typing it key by key takes seconds.
+		if front, err := c.checkFront(ctx, pid); err != nil || front != pid {
+			if err == nil {
+				err = fmt.Errorf("COMPUTER_INPUT_NOT_SENT: the app with pid %d is no longer in front: %w", pid, errNotSent)
+			}
+			return nil, err
+		}
+		restore, err := setClipboard(ctx, text)
+		if err != nil {
+			return nil, fmt.Errorf("COMPUTER_INPUT_NOT_SENT: could not place the text on the pasteboard: %v: %w", err, errNotSent) //nolint:errorlint // the cause is detail; the call classifies as not sent only
+		}
+		// A cancelled request returns before the driver answers, and a cmd+v
+		// it runs later would paste the restored pasteboard, so this one
+		// request outlives a cancellation.
+		paste, cancel := context.WithTimeout(context.WithoutCancel(ctx), pasteboardTimeout)
+		result, err = c.client.request(paste, "tools/call", map[string]any{"name": "hotkey", "arguments": map[string]any{"keys": []string{"cmd", "v"}, "scope": "desktop", "session": c.desktopLabel()}})
+		cancel()
+		// Like Codex's paste, leave the pasteboard as it was, even when the
+		// call is cancelled: the Agent or the user may paste it next.
+		time.Sleep(pasteSettle)
+		restore()
+		if err != nil || failed(result) {
+			return result, err
+		}
+		pasted, _ := json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": fmt.Sprintf("Pasted %d characters into the focused field of the front app.", len([]rune(text)))}}})
+		return pasted, nil
+	}
+	runes := []rune(text)
+	var result json.RawMessage
+	for sent := 0; sent == 0 || sent < len(runes); {
+		front, err := c.checkFront(ctx, pid)
+		if err == nil && front != pid {
+			err = fmt.Errorf("COMPUTER_INPUT_NOT_SENT: the app with pid %d is no longer in front: %w", pid, errNotSent)
+		}
+		if err != nil {
+			if sent > 0 {
+				return nil, fmt.Errorf("COMPUTER_INPUT_PARTIAL: typed the first %d of %d characters, then stopped: %v; read the field before typing the rest", sent, len(runes), err) //nolint:errorlint // a partial input must not inherit the cause's classification
+			}
+			return nil, err
+		}
+		end := len(runes)
+		if name == "type_text" {
+			end = min(sent+typedChunk, len(runes))
+			keys["text"] = string(runes[sent:end])
+		}
+		if result, err = c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": keys}); err != nil {
+			if sent > 0 {
+				err = fmt.Errorf("typed the first %d of %d characters before this failure: %w", sent, len(runes), err)
+			}
+			return nil, err
+		}
+		if failed(result) {
+			if sent > 0 {
+				return nil, fmt.Errorf("COMPUTER_INPUT_PARTIAL: typed the first %d of %d characters, then the driver refused the rest; read the field before typing the rest", sent, len(runes))
+			}
+			return result, nil
+		}
+		sent = max(end, 1)
+	}
+	return result, nil
+}
 
 // axRefused reports whether Cua refused accessibility text insertion before
 // sending anything: Cua marks a result whose actuator never ran with effect
@@ -731,10 +2636,20 @@ func (c *cuaSession) requirePermissions(ctx context.Context) error {
 	return errors.New("COMPUTER_PERMISSION_REQUIRED: " + owner + " lacks Accessibility or Screen Recording. Run `teamhub computer permissions request --for computer-use --permissions accessibility,screen_recording` to post a permission card for the user, then end your turn; the card wakes you once they grant them. Never operate System Settings or privacy prompts yourself")
 }
 
-// desktopScoped tools read or move across the whole screen. They run in the
+// desktopScoped tools read or act across the whole screen. They run in the
 // desktop session; everything else stays window-scoped.
 func desktopScoped(name string, arguments map[string]any) bool {
-	return name == "get_desktop_state" || name == "get_screen_size" || name == "get_cursor_position" || (name == "move_cursor" && arguments["scope"] == "desktop")
+	return desktopScopedForOS(runtime.GOOS, name, arguments)
+}
+
+func desktopScopedForOS(goos, name string, arguments map[string]any) bool {
+	if name == "get_desktop_state" || name == "get_screen_size" || name == "get_cursor_position" {
+		return true
+	}
+	if goos != "darwin" || arguments["scope"] != "desktop" {
+		return false
+	}
+	return name == "move_cursor" || name == "drag"
 }
 
 func (c *cuaSession) drain() error {
@@ -791,11 +2706,37 @@ func (c *cuaSession) endSession(ctx context.Context, label string) error {
 }
 
 func (c *cuaSession) close() error {
+	if c == nil {
+		return nil
+	}
+	if c.op != nil && c.op.manager != nil {
+		c.op.manager.clearComputerUseOperation(c.op)
+	}
+	if c.windowShare != nil {
+		c.windowShare.close()
+	}
+	if c.isPooled() {
+		return nil
+	}
 	err := c.drain()
 	if err == nil {
 		err = c.client.close()
 	}
 	return err
+}
+
+const maxBatchActions = 20
+
+func schema(properties map[string]any, required ...string) json.RawMessage {
+	if properties == nil {
+		properties = map[string]any{}
+	}
+	value := map[string]any{"type": "object", "properties": properties, "additionalProperties": false}
+	if len(required) > 0 {
+		value["required"] = required
+	}
+	data, _ := json.Marshal(value)
+	return data
 }
 
 func sleepContext(ctx context.Context, wait time.Duration) error {
@@ -805,4 +2746,183 @@ func sleepContext(ctx context.Context, wait time.Duration) error {
 	case <-time.After(wait):
 		return nil
 	}
+}
+
+// launchAppWait bounds how long a launched app may take to show a window.
+var launchAppWait = 5 * time.Second
+
+// reviewScope is the scope a reviewed Run's Skill script reviews belong to,
+// or empty when the Run's calls are not reviewed. It uses the executor's own
+// test, so it names the Reviewer's ScriptScope exactly when one exists.
+func (c *cuaSession) reviewScope() string {
+	if !c.op.spec.ReviewsPermissions() {
+		return ""
+	}
+	return permission.ScriptScope(c.op.spec.AgentID, c.op.spec.ScopeID)
+}
+
+// launchApp opens a macOS app through Launch Services in the background, as
+// `open -g` does, and returns its pid and windows. Cua launch_app keeps the
+// app it starts from coming to the front, so later keys could not reach it.
+
+func (c *cuaSession) launchApp(ctx context.Context, arguments map[string]any) (json.RawMessage, error) {
+	bundle, _ := arguments["bundle_id"].(string)
+	name, _ := arguments["name"].(string)
+	urls, _ := arguments["urls"].([]any)
+	var addresses []string
+	for _, item := range urls {
+		url, ok := item.(string)
+		if !ok || url == "" || strings.HasPrefix(url, "-") {
+			return nil, errors.New("launch_app urls must be paths or URLs")
+		}
+		addresses = append(addresses, url)
+	}
+	if own, _ := arguments["agent_browser"].(bool); own {
+		b, err := pickAgentBrowser(bundle)
+		if err != nil {
+			return nil, err
+		}
+		return c.launchAgentChrome(ctx, b, addresses)
+	}
+	app, flag := bundle, "-b"
+	if app == "" {
+		app, flag = name, "-a"
+	}
+	if app == "" {
+		return nil, errors.New("launch_app needs bundle_id or name")
+	}
+	open := append([]string{"-g", flag, app}, addresses...)
+	if err := c.op.refuseOtherBrowserOnChromeSite(addresses); err != nil {
+		return nil, err
+	}
+	// Launch Services may hand a URL to the Computer's own browser when it is
+	// the instance it knows, so opening that browser app takes its lease.
+	if agentBrowserApp(bundle, name) {
+		own, err := c.agentChromeRunning(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if own > 0 {
+			if err := c.claimAgentChrome(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	before := map[float64]bool{}
+	running := false
+	if pid, err := lsappPID(ctx, app); err == nil {
+		running = true
+		windows, err := c.appWindows(ctx, pid)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range windows {
+			before[item.WindowID] = true
+		}
+	}
+	if output, err := exec.CommandContext(ctx, "/usr/bin/open", open...).CombinedOutput(); err != nil {
+		// open -a knows an app by its file name only. A name the bundle
+		// declares, such as "Bambu Studio" for BambuStudio.app, opens by path.
+		path := ""
+		if flag == "-a" && ctx.Err() == nil {
+			path = appPathByName(ctx, app)
+		}
+		if path == "" {
+			return nil, fmt.Errorf("launch_app: %s: %w", strings.TrimSpace(string(output)), err)
+		}
+		if output, err := exec.CommandContext(ctx, "/usr/bin/open", append([]string{"-g", "-a", path}, addresses...)...).CombinedOutput(); err != nil {
+			return nil, fmt.Errorf("launch_app: %s: %w", strings.TrimSpace(string(output)), err)
+		}
+		// lsappinfo may not know the name as given, such as one in another
+		// case, so the running app is found by the path that opened it.
+		app = path
+	}
+	deadline := time.Now().Add(launchAppWait)
+	if running && len(urls) > 0 {
+		// A running app opens the URLs in a window it already shows, such as
+		// a new tab in Chrome, so no new window will appear to wait for.
+		if err := sleepContext(ctx, inputSettle); err != nil {
+			return nil, err
+		}
+	}
+	for {
+		pid, pidErr := lsappPID(ctx, app)
+		var windows []listedWindow
+		if pidErr == nil {
+			var err error
+			if windows, err = c.appWindows(ctx, pid); err != nil {
+				return nil, err
+			}
+		}
+		opened := slices.ContainsFunc(windows, func(item listedWindow) bool { return !before[item.WindowID] })
+		if pidErr == nil && (opened || (len(urls) == 0 || running) && len(windows) > 0) || time.Now().After(deadline) {
+			if pidErr != nil {
+				return nil, fmt.Errorf("launch_app: %s did not start", app)
+			}
+			text := fmt.Sprintf("Opened %s (pid %d) in the background.", app, pid)
+			listed := []map[string]any{}
+			for _, item := range windows {
+				text += fmt.Sprintf("\n- %q [window_id: %v]", item.Title, item.WindowID)
+				if !before[item.WindowID] {
+					text += " new"
+				}
+				if !item.IsOnScreen {
+					text += " not on this screen"
+				}
+				listed = append(listed, map[string]any{"window_id": item.WindowID, "title": item.Title, "new": !before[item.WindowID], "on_screen": item.IsOnScreen})
+			}
+			if runtime.GOOS == "darwin" && len(windows) > 0 {
+				tracked := windows[0]
+				for _, item := range windows {
+					if !before[item.WindowID] {
+						tracked = item
+						break
+					}
+				}
+				c.trackActiveWindow(ctx, map[string]any{"pid": float64(pid), "window_id": tracked.WindowID})
+			}
+			note := "Keys and text with only this pid go to the app's focused field; the Computer brings the app to the front first."
+			if running && len(urls) > 0 {
+				note = "The app was running, so it opened the URLs in its front window, the first one listed. " + note
+			}
+			text += "\n" + note
+			return json.Marshal(map[string]any{"content": []any{map[string]string{"type": "text", "text": text}}, "structuredContent": map[string]any{"pid": pid, "windows": listed, "note": note}})
+		}
+		if err := sleepContext(ctx, 150*time.Millisecond); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// includeAppWindow keeps ordinary windows (Layer == 0) plus on-screen floating
+// utility and modal panels (NSFloatingWindowLevel = 3, NSModalPanelWindowLevel = 8)
+// larger than 40x40, while excluding menu bars and status items (Layer >= 24).
+func includeAppWindow(item listedWindow) bool {
+	if item.Layer == 0 {
+		return true
+	}
+	return (item.Layer == 3 || item.Layer == 8) && item.IsOnScreen && item.Bounds.Width > 40 && item.Bounds.Height > 40
+}
+
+// appWindows lists an app's ordinary windows and floating panels, front first.
+func (c *cuaSession) appWindows(ctx context.Context, pid any) ([]listedWindow, error) {
+	result, err := c.client.request(ctx, "tools/call", map[string]any{"name": "list_windows", "arguments": map[string]any{"pid": pid, "session": c.label}})
+	if err != nil {
+		return nil, err
+	}
+	var listed struct {
+		Structured struct {
+			Windows []listedWindow `json:"windows"`
+		} `json:"structuredContent"`
+	}
+	_ = json.Unmarshal(result, &listed)
+	windows := slices.DeleteFunc(listed.Structured.Windows, func(item listedWindow) bool { return !includeAppWindow(item) })
+	// A minimized window or one on another Space does not hold the keys.
+	slices.SortStableFunc(windows, func(a, b listedWindow) int {
+		if a.IsOnScreen != b.IsOnScreen {
+			return map[bool]int{true: -1, false: 1}[a.IsOnScreen]
+		}
+		return b.ZIndex - a.ZIndex
+	})
+	return windows, nil
 }

@@ -9,10 +9,6 @@ import {
 } from "./teamhub-authentication";
 import { resolveTeamHubBaseUrl } from "./teamhub-base-url";
 import {
-  createTeamHubDocumentLinks,
-  type TeamHubDocumentLinks,
-} from "./teamhub-document-links";
-import {
   createTeamHubDocumentTransferClient,
   type TeamHubDocumentTransferClient,
 } from "./teamhub-document-transfer-client";
@@ -40,7 +36,6 @@ export interface TeamHubClient
     TeamHubRunStatusClient {
   /** The typed TeamHub API for features that call a contract path directly. */
   api: TeamHubApi;
-  documentLinks: TeamHubDocumentLinks;
   roomHistory: TeamHubRoomHistory;
 }
 
@@ -88,7 +83,6 @@ export function createHttpTeamHubClient(
   return {
     api,
     roomHistory: createTeamHubRoomHistory(api),
-    documentLinks: createTeamHubDocumentLinks(api),
     ...externalSources,
     ...personalProfile,
     ...personalWiki,

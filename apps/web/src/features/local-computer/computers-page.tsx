@@ -26,6 +26,7 @@ import { useT } from "@/i18n/use-translation";
 
 import { projectAgentAvailabilitySnapshots } from "./agent-availability";
 import { ComputerBrowserConnection } from "./browser-connection/computer-browser-connection";
+import { ComputerAppGrants } from "./computer-app-grants";
 import { computerCanDoPath } from "./computer-can-do";
 import { ComputerDetail } from "./computer-detail";
 import { ComputerDirectory } from "./computer-directory";
@@ -293,6 +294,12 @@ export function ComputersPage() {
               agentAvailabilities={agentAvailabilities}
               agents={selectedAgents}
               teamHubApi={client.api}
+              appGrants={
+                <ComputerAppGrants
+                  computerId={selectedComputer.computer_id}
+                  tenantId={tenantId}
+                />
+              }
               browserConnection={(variant) => (
                 <ComputerBrowserConnection
                   computerId={selectedComputer.computer_id}

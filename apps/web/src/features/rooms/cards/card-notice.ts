@@ -118,13 +118,23 @@ export function cardNoticeLines(
 
   switch (card.kind) {
     case "runtime_permission":
+      if (card.answer?.approval_scope === "always") {
+        return [line(cardsMessages.noticeAlwaysAllowed, { title, who })];
+      }
+      if (card.answer?.approval_scope === "task") {
+        return [line(cardsMessages.noticeAllowedForTask, { title, who })];
+      }
       return [
         card.status === "consumed"
           ? line(cardsMessages.noticeAllowedOnceRan, { title, who })
           : line(cardsMessages.noticeAllowedOnce, { title, who }),
       ];
     case "browser_connection":
-      return [line(cardsMessages.noticeConnectedChrome, { who })];
+      return [
+        card.answer?.decision === "skipped"
+          ? line(cardsMessages.noticeSkippedChrome, { who })
+          : line(cardsMessages.noticeConnectedChrome, { who }),
+      ];
     case "provider_key":
       return [line(cardsMessages.noticeAddedComposioKey, { who })];
     case "search_key": {

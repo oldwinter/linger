@@ -96,6 +96,7 @@ export function ComputerDetail({
   activeRuntime,
   agentAvailabilities,
   agents,
+  appGrants,
   browserConnection,
   canDoHref,
   cliInstallAvailable = true,
@@ -111,6 +112,8 @@ export function ComputerDetail({
   activeRuntime?: TeamHubLocalRuntimeType;
   agentAvailabilities: ReadonlyMap<string, AgentAvailability>;
   agents: TeamHubTenantAgent[];
+  /** Persistent per-app desktop grants rendered inside Access; the page owns its TeamHub reads. */
+  appGrants?: ReactNode;
   /** The browser status as a progress chip or an Access row; the page owns its TeamHub reads. */
   browserConnection?: (variant: "chip" | "row") => ReactNode;
   /** Where the owner asks macOS what this computer may do. */
@@ -352,6 +355,7 @@ export function ComputerDetail({
           >
             <div className="divide-y divide-border/60">
               {browserConnection?.("row")}
+              {appGrants}
               <WorkspaceRows computer={computer} />
             </div>
           </DisclosureItem>
