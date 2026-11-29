@@ -10,6 +10,16 @@ describe("ActionMenu", () => {
     vi.unstubAllGlobals();
   });
 
+  it("uses 36px menu items and a 32px trigger by default", () => {
+    render(<ActionMenu label="Actions" items={[{ label: "Rename" }]} />);
+    const trigger = screen.getByRole("button", { name: "Actions" });
+    expect(trigger).toHaveClass("size-8");
+    fireEvent.click(trigger);
+    expect(screen.getByRole("menuitem", { name: "Rename" })).toHaveClass(
+      "min-h-9",
+    );
+  });
+
   it("keeps hover menus reachable without stealing focus and closes after leaving", async () => {
     render(
       <>

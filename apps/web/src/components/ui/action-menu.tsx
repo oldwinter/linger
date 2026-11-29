@@ -43,7 +43,7 @@ export interface ActionMenuItem {
 }
 
 export function ActionMenu({
-  buttonClassName = "flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+  buttonClassName = "flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
   header,
   followAnchor = false,
   openOnHover = false,
@@ -51,7 +51,7 @@ export function ActionMenu({
   initialFocusIndex = 0,
   placement = "bottom-end",
   iconClassName = "flex size-4 shrink-0 items-center justify-center",
-  itemClassName = "flex min-h-[33px] w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm outline-none hover:bg-accent focus:bg-accent disabled:pointer-events-none disabled:opacity-50",
+  itemClassName = "flex min-h-9 w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm outline-none hover:bg-accent focus:bg-accent disabled:pointer-events-none disabled:opacity-50",
   items,
   label,
   menuClassName = "app-popover-card fixed z-[100] w-[232px] p-1",
@@ -613,7 +613,7 @@ function ActionSubmenu({
             />
           ) : null}
           <button
-            className={`flex min-h-[33px] w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm outline-none hover:bg-accent focus:bg-accent disabled:pointer-events-none disabled:opacity-50 ${
+            className={`flex min-h-9 w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm outline-none hover:bg-accent focus:bg-accent disabled:pointer-events-none disabled:opacity-50 ${
               child.danger ? "text-destructive" : "text-foreground"
             }`}
             data-voice-risk={child.voiceRisk}
