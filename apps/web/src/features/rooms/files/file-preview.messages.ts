@@ -104,6 +104,10 @@ export const filePreviewMessages = defineMessages("filePreview", {
   pdfPageOfTotal: "{page} / {total}",
   pdfLoading: "Loading",
   pdfPage: "PDF page {page}",
+  pdfPageLabel: "Page",
+  pdfPageOf: "of {total}",
+  fitWidth: "Fit width",
+  pdfPageViewport: "PDF page viewport",
   renderingPdf: "Rendering PDF...",
 
   // Office.

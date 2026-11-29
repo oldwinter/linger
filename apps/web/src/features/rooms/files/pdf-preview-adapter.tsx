@@ -412,10 +412,10 @@ export function PdfPreviewAdapter({
                 total: document.numPages,
               })}
             </span>
-            <span>Page</span>
+            <span>{t(m.pdfPageLabel)}</span>
             <input
               aria-label={t(m.pdfPageNumber)}
-              className="h-7 w-12 rounded-md border border-input bg-card px-1.5 text-center text-xs tabular-nums text-app-ink outline-none transition-colors hover:border-border-hover focus:border-foreground focus:ring-2 focus:ring-ring"
+              className="h-8 w-12 rounded-md border border-app-border bg-app-surface px-1.5 text-center text-xs tabular-nums text-app-ink outline-none transition-colors hover:border-app-border-strong focus:border-app-ink focus:ring-2 focus:ring-app-focus"
               inputMode="numeric"
               onBlur={commitPageInput}
               onChange={(event) => setPageInput(event.target.value)}
@@ -429,7 +429,9 @@ export function PdfPreviewAdapter({
               type="text"
               value={displayedPageInput}
             />
-            <span className="whitespace-nowrap">of {document.numPages}</span>
+            <span className="whitespace-nowrap">
+              {t(m.pdfPageOf, { total: document.numPages })}
+            </span>
           </form>
         ) : (
           <span className="min-w-24 text-center text-xs text-app-muted">
@@ -482,11 +484,11 @@ export function PdfPreviewAdapter({
           title={t(m.resetPdfZoom)}
           tone="ghost"
         >
-          Fit width
+          {t(m.fitWidth)}
         </Button>
       </div>
       <div
-        aria-label="PDF page viewport"
+        aria-label={t(m.pdfPageViewport)}
         className="relative min-h-0 flex-1 overflow-auto p-6 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-app-focus"
         onScroll={(event) => {
           if (!readingPosition || rendering) return;

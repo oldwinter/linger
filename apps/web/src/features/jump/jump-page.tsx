@@ -95,8 +95,8 @@ export function JumpPage() {
               {t(commonMessages.back)}
             </Button>
           </div>
-          <p className="mt-2 text-sm text-muted-foreground">{t(m.subtitle)}</p>
-          <p className="mt-2.5 inline-flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-1.5 text-xs text-muted-foreground">
+          <p className="mt-2 text-sm text-app-muted">{t(m.subtitle)}</p>
+          <p className="mt-2.5 inline-flex items-center gap-2 rounded-lg border border-app-border bg-app-surface px-3 py-1.5 text-xs text-app-muted">
             <Icon className="shrink-0" icon={Search01Icon} size={14} />
             <span>{t(m.searchHint, { shortcut: searchShortcut })}</span>
           </p>
@@ -115,7 +115,7 @@ export function JumpPage() {
             aria-autocomplete="list"
             aria-controls="jump-places"
             aria-expanded={!loading && places.length > 0}
-            className="rounded-2xl border border-border bg-card px-4 py-3 text-sm text-foreground shadow-xs placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="rounded-2xl border border-app-border bg-app-surface px-4 py-3 text-sm text-app-ink shadow-xs placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
             id="jump-query"
             ref={inputRef}
             onChange={(event) => {
@@ -154,11 +154,11 @@ export function JumpPage() {
           </div>
         ) : null}
         {loading ? (
-          <p className="text-sm text-muted-foreground" role="status">
+          <p className="text-sm text-app-muted" role="status">
             {t(m.loading)}
           </p>
         ) : places.length === 0 ? (
-          <p className="text-sm text-muted-foreground" role="status">
+          <p className="text-sm text-app-muted" role="status">
             {t(m.noMatch)}
           </p>
         ) : (
@@ -172,7 +172,9 @@ export function JumpPage() {
               <li
                 aria-selected={index === active}
                 className={
-                  index === active ? "rounded-2xl bg-accent" : "rounded-2xl"
+                  index === active
+                    ? "rounded-2xl bg-app-selected"
+                    : "rounded-2xl"
                 }
                 id={`jump-place-${place.id}`}
                 key={place.id}
@@ -182,12 +184,12 @@ export function JumpPage() {
                 role="option"
               >
                 <Link
-                  className="flex items-baseline justify-between gap-3 rounded-2xl px-4 py-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="flex items-baseline justify-between gap-3 rounded-2xl px-4 py-3 text-sm text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
                   onMouseMove={() => setActiveIndex(index)}
                   to={place.path}
                 >
                   <span>{place.title}</span>
-                  <span className="shrink-0 text-muted-foreground">
+                  <span className="shrink-0 text-app-muted">
                     {place.detail}
                   </span>
                 </Link>

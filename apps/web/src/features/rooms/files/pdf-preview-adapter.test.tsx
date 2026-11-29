@@ -125,7 +125,9 @@ describe("PdfPreviewAdapter task lifecycle", () => {
     expect(
       screen.getByRole("textbox", { name: translate(m.pdfPageNumber) }),
     ).toHaveValue("2");
-    expect(screen.getByText("of 2")).toBeVisible();
+    expect(
+      screen.getByText(translate(m.pdfPageOf, { total: 2 })),
+    ).toBeVisible();
     expect(screen.getByLabelText(translate(m.pdfZoomLevel))).toHaveTextContent(
       "120%",
     );
@@ -234,7 +236,9 @@ describe("PdfPreviewAdapter task lifecycle", () => {
       name: translate(m.pdfPageNumber),
     });
     expect(input).toHaveValue("1");
-    expect(screen.getByText("of 50")).toBeVisible();
+    expect(
+      screen.getByText(translate(m.pdfPageOf, { total: 50 })),
+    ).toBeVisible();
 
     fireEvent.change(input, { target: { value: "42" } });
     fireEvent.submit(input.closest("form")!);
@@ -273,7 +277,9 @@ describe("PdfPreviewAdapter task lifecycle", () => {
     );
 
     const zoomLabel = screen.getByLabelText(translate(m.pdfZoomLevel));
-    const fitWidth = screen.getByRole("button", { name: "Fit width" });
+    const fitWidth = screen.getByRole("button", {
+      name: translate(m.fitWidth),
+    });
     expect(zoomLabel).toHaveTextContent("100%");
     expect(fitWidth).toBeDisabled();
 

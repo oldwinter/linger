@@ -81,7 +81,7 @@ function ToastCard({ toast }: { toast: ToastRecord }) {
       <span className="min-w-0 flex-1 break-words">{toast.message}</span>
       {toast.action ? (
         <button
-          className="shrink-0 rounded-md px-2 py-1 text-xs font-medium text-foreground underline-offset-2 transition-colors hover:bg-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+          className="min-h-8 shrink-0 rounded-md px-2 text-xs font-medium text-app-ink underline-offset-2 transition-colors hover:bg-app-hover hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
           onClick={() => {
             toast.action?.onClick();
             dismissToast(toast.id);
@@ -93,7 +93,7 @@ function ToastCard({ toast }: { toast: ToastRecord }) {
       ) : null}
       <button
         aria-label={t(commonMessages.close)}
-        className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+        className="flex size-8 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
         data-voice-close=""
         onClick={() => dismissToast(toast.id)}
         type="button"
