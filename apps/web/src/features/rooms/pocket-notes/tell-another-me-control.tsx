@@ -117,6 +117,7 @@ export function TellAnotherMe({
           ) : null}
           <div className="flex items-center gap-2">
             <Button
+              data-voice-risk="never"
               disabled={sending}
               onClick={() => void send()}
               size="compact"
