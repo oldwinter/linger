@@ -8,6 +8,8 @@ import {
   type TestTeamHubRuntime,
 } from "@/test/teamhub-test-runtime";
 import { SharedRoomHistoryPage } from "./shared-room-history-page";
+import { translate } from "@/i18n/language";
+import { sharedConversationMessages } from "./shared-conversation.messages";
 let runtime: TestTeamHubRuntime;
 // The fixtures carry only the fields the page reads.
 let read: Mock<(...args: unknown[]) => Promise<unknown>>;
@@ -136,13 +138,19 @@ describe("shared Room history", () => {
     });
     open();
     fireEvent.click(
-      await screen.findByRole("button", { name: "Watch it happen" }),
+      await screen.findByRole("button", {
+        name: translate(sharedConversationMessages.watchItHappen),
+      }),
     );
     expect(
       screen.getByRole("article", { current: "step" }),
     ).toHaveAccessibleName("Message from Alice");
     expect(screen.getByRole("status")).toHaveTextContent("Alice");
-    fireEvent.click(screen.getByRole("button", { name: "Stop watching" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(sharedConversationMessages.stopWatching),
+      }),
+    );
     expect(screen.queryByRole("article", { current: "step" })).toBeNull();
   });
 });

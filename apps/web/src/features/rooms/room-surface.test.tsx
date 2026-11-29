@@ -1,4 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { roomSurfaceMessages } from "./room-surface.messages";
+import { roomListMessages } from "./room-list.messages";
 // These component tests control panel data readiness. Load the real module
 // before their assertions; production E2E covers delayed panel code loading.
 import "./task-sidebar/room-task-sidebar";
@@ -156,7 +158,9 @@ describe("RoomSurface command availability", () => {
         within(header).queryByRole("link", { name: "Add a document" }),
       ).not.toBeInTheDocument();
       fireEvent.click(
-        within(header).getByRole("button", { name: "More actions for all" }),
+        within(header).getByRole("button", {
+          name: translate(roomListMessages.moreActions, { name: "all" }),
+        }),
       );
       for (const name of [
         "Search this Room",
@@ -165,7 +169,7 @@ describe("RoomSurface command availability", () => {
         "Who can manage",
         "Hand off",
         "Step out",
-        "Copy Room link",
+        translate(roomSurfaceMessages.copyRoomLink),
       ]) {
         expect(screen.getByRole("menuitem", { name })).toBeEnabled();
       }
@@ -177,7 +181,9 @@ describe("RoomSurface command availability", () => {
         name: "all",
       });
       fireEvent.click(
-        within(header).getByRole("button", { name: "More actions for all" }),
+        within(header).getByRole("button", {
+          name: translate(roomListMessages.moreActions, { name: "all" }),
+        }),
       );
       fireEvent.click(screen.getByRole("menuitem", { name: "Add a document" }));
       expect(router.state.location.pathname).toBe(
@@ -205,7 +211,9 @@ describe("RoomSurface command availability", () => {
         within(header).queryByRole("button", { name: "Search this Room" }),
       ).not.toBeInTheDocument();
       fireEvent.click(
-        within(header).getByRole("button", { name: "More actions for all" }),
+        within(header).getByRole("button", {
+          name: translate(roomListMessages.moreActions, { name: "all" }),
+        }),
       );
       expect(
         screen.getByRole("menuitem", { name: "Steer this run" }),
@@ -234,7 +242,9 @@ describe("RoomSurface command availability", () => {
         within(header).queryByRole("button", { name: "Delete Room" }),
       ).not.toBeInTheDocument();
       fireEvent.click(
-        within(header).getByRole("button", { name: "More actions for Codex" }),
+        within(header).getByRole("button", {
+          name: translate(roomListMessages.moreActions, { name: "Codex" }),
+        }),
       );
       fireEvent.click(screen.getByRole("menuitem", { name: "Delete Room" }));
       expect(
@@ -350,7 +360,9 @@ describe("RoomSurface command availability", () => {
 
     expect(openRoomSearch).toHaveBeenCalledWith({
       id: expect.stringMatching(/^room-thread-/u),
-      label: expect.stringMatching(/^Thread · /u),
+      label: expect.stringMatching(
+        new RegExp(`^${translate(chatMessages.thread)} · `),
+      ),
       name: expect.any(String),
     });
     // Search is an overlay: the Room route and the open Thread stay as they
@@ -436,7 +448,11 @@ describe("RoomSurface command availability", () => {
     await renderRoomSurface();
 
     fireEvent.click(
-      await screen.findByRole("button", { name: /^Open .* details$/ }),
+      await screen.findByRole("button", {
+        name: new RegExp(
+          `^${translate(roomSurfaceMessages.openDetails, { name: ".*" })}$`,
+        ),
+      }),
     );
     // Renaming in place is what proves the panel is still usable.
     fireEvent.click(await screen.findByRole("button", { name: /^Rename / }));
@@ -476,7 +492,7 @@ describe("RoomSurface command availability", () => {
       within(header).queryByRole("button", { name: "Room settings" }),
     ).not.toBeInTheDocument();
     const settings = within(header).getByRole("button", {
-      name: "Open all details",
+      name: translate(roomSurfaceMessages.openDetails, { name: "all" }),
     });
     expect(
       within(header).queryByRole("link", { name: "Hand off" }),
@@ -500,7 +516,9 @@ describe("RoomSurface command availability", () => {
     const router = await renderRoomSurface();
     const header = await screen.findByRole("banner");
     fireEvent.click(
-      within(header).getByRole("button", { name: "More actions for all" }),
+      within(header).getByRole("button", {
+        name: translate(roomListMessages.moreActions, { name: "all" }),
+      }),
     );
     fireEvent.click(await screen.findByRole("menuitem", { name: label }));
     await waitFor(() =>
@@ -514,7 +532,7 @@ describe("RoomSurface command availability", () => {
   it("keeps the overflow actions keyboard reachable and returns focus on Escape", async () => {
     await renderRoomSurface();
     const more = await screen.findByRole("button", {
-      name: "More actions for all",
+      name: translate(roomListMessages.moreActions, { name: "all" }),
     });
     more.focus();
     fireEvent.click(more);
@@ -544,7 +562,9 @@ describe("RoomSurface command availability", () => {
     );
     expect(watch).toHaveAttribute("title", "Watch the work");
     fireEvent.click(
-      screen.getByRole("button", { name: "More actions for all" }),
+      screen.getByRole("button", {
+        name: translate(roomListMessages.moreActions, { name: "all" }),
+      }),
     );
     fireEvent.click(
       await screen.findByRole("menuitem", { name: "Steer this run" }),
@@ -559,7 +579,9 @@ describe("RoomSurface command availability", () => {
   it("omits inactive run commands, group-only actions, and room participation from a direct chat menu", async () => {
     await renderRoomSurface("room-dm-codex");
     fireEvent.click(
-      await screen.findByRole("button", { name: "More actions for Codex" }),
+      await screen.findByRole("button", {
+        name: translate(roomListMessages.moreActions, { name: "Codex" }),
+      }),
     );
     expect(screen.queryByRole("link", { name: "Watch the work" })).toBeNull();
     expect(
@@ -575,7 +597,9 @@ describe("RoomSurface command availability", () => {
     expect(screen.queryByRole("menuitem", { name: "Step out" })).toBeNull();
     expect(screen.getByRole("menuitem", { name: "Hand off" })).toBeVisible();
     expect(
-      screen.getByRole("menuitem", { name: "Copy Room link" }),
+      screen.getByRole("menuitem", {
+        name: translate(roomSurfaceMessages.copyRoomLink),
+      }),
     ).toBeVisible();
   });
 
@@ -587,7 +611,9 @@ describe("RoomSurface command availability", () => {
     }));
     await renderRoomSurface("room-all", "", runtime);
     fireEvent.click(
-      await screen.findByRole("button", { name: "More actions for all" }),
+      await screen.findByRole("button", {
+        name: translate(roomListMessages.moreActions, { name: "all" }),
+      }),
     );
     fireEvent.click(await screen.findByRole("menuitem", { name: "Routines" }));
     const sidebar = await screen.findByRole("complementary", {
@@ -632,7 +658,11 @@ describe("RoomSurface command availability", () => {
     await renderRoomSurface("room-gtm-launch");
 
     fireEvent.click(
-      await screen.findByRole("button", { name: /^Open .* details$/ }),
+      await screen.findByRole("button", {
+        name: new RegExp(
+          `^${translate(roomSurfaceMessages.openDetails, { name: ".*" })}$`,
+        ),
+      }),
     );
     await screen.findByTestId("panel-room-settings");
     expect(
@@ -1017,7 +1047,7 @@ describe("RoomSurface command availability", () => {
   it("opens Agent editing from the Direct Room header avatar", async () => {
     await renderRoomSurface("room-dm-codex");
     const avatar = await screen.findByRole("button", {
-      name: "Open Codex details",
+      name: translate(roomSurfaceMessages.openDetails, { name: "Codex" }),
     });
     expect(
       within(avatar).getByRole("img", { name: "Codex avatar" }),
@@ -1036,12 +1066,16 @@ describe("RoomSurface command availability", () => {
     ).toBeVisible();
     // A second click on the header chip folds the panel away again.
     expect(avatar).toHaveAttribute("aria-expanded", "true");
-    expect(avatar).toHaveAccessibleName("Close Codex details");
+    expect(avatar).toHaveAccessibleName(
+      translate(roomSurfaceMessages.closeDetails, { name: "Codex" }),
+    );
     fireEvent.click(avatar);
     await waitFor(() =>
       expect(avatar).toHaveAttribute("aria-expanded", "false"),
     );
-    expect(avatar).toHaveAccessibleName("Open Codex details");
+    expect(avatar).toHaveAccessibleName(
+      translate(roomSurfaceMessages.openDetails, { name: "Codex" }),
+    );
   });
 
   it("switches to Room details when clicking the header chip while another sidebar tab is active", async () => {
@@ -1057,7 +1091,9 @@ describe("RoomSurface command availability", () => {
     );
     await within(sidebar).findByRole("tab", { name: "Files" });
 
-    const chip = screen.getByRole("button", { name: "Open all details" });
+    const chip = screen.getByRole("button", {
+      name: translate(roomSurfaceMessages.openDetails, { name: "all" }),
+    });
     expect(chip).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(chip);
 
@@ -1065,7 +1101,9 @@ describe("RoomSurface command availability", () => {
       await within(sidebar).findByTestId("panel-room-settings"),
     ).toBeVisible();
     expect(chip).toHaveAttribute("aria-expanded", "true");
-    expect(chip).toHaveAccessibleName("Close all details");
+    expect(chip).toHaveAccessibleName(
+      translate(roomSurfaceMessages.closeDetails, { name: "all" }),
+    );
   });
 
   it("defaults the Agent DM sidebar to Agent info and offers it beside Documents", async () => {
@@ -1638,7 +1676,11 @@ describe("RoomSurface command availability", () => {
     await renderRoomSurface("room-all", "", runtime);
 
     fireEvent.click(
-      await screen.findByRole("button", { name: /^Open .* details$/ }),
+      await screen.findByRole("button", {
+        name: new RegExp(
+          `^${translate(roomSurfaceMessages.openDetails, { name: ".*" })}$`,
+        ),
+      }),
     );
     // The header is ready before the Actors needed by the members section.
     expect(

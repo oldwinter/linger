@@ -16,6 +16,8 @@ import {
 import { Suspense } from "react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { translate } from "@/i18n/language";
+import { chatMessages } from "./chat.messages";
 
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import {
@@ -729,7 +731,11 @@ describe("Room Chat replied Run", () => {
         name: "More message actions",
       }),
     );
-    fireEvent.click(screen.getByRole("menuitem", { name: "Create issue" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", {
+        name: translate(chatMessages.createIssue),
+      }),
+    );
 
     const description = messageQuoteText({
       authorName: "Maya Chen",
@@ -746,7 +752,9 @@ describe("Room Chat replied Run", () => {
     ).toHaveTextContent("#all");
 
     fireEvent.click(
-      within(dialog).getByRole("button", { name: "Create issue" }),
+      within(dialog).getByRole("button", {
+        name: translate(chatMessages.createIssue),
+      }),
     );
 
     await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
@@ -783,7 +791,9 @@ describe("Room Chat replied Run", () => {
       )[0]!,
     );
     fireEvent.click(
-      await screen.findByRole("menuitem", { name: "Reply with quote" }),
+      await screen.findByRole("menuitem", {
+        name: translate(chatMessages.replyWithQuote),
+      }),
     );
 
     const strip = screen.getByLabelText("Quoted reply");
@@ -834,7 +844,9 @@ describe("Room Chat replied Run", () => {
       )[0]!,
     );
     expect(
-      screen.queryByRole("menuitem", { name: "Reply with quote" }),
+      screen.queryByRole("menuitem", {
+        name: translate(chatMessages.replyWithQuote),
+      }),
     ).toBeNull();
     fireEvent.keyDown(document, { key: "Escape" });
 

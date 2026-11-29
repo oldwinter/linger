@@ -562,7 +562,7 @@ describe("PinnedMessagesControl", () => {
     fireEvent.click(within(rows[0]!).getByRole("button", { name: "Unpin" }));
 
     expect(await within(dialog).findByRole("alert")).toHaveTextContent(
-      "Could not unpin the message.",
+      translate(chatMessages.couldNotUnpinMessage),
     );
     expect(deletePin).toHaveBeenCalledTimes(1);
     expect(within(dialog).getByText("Ship it")).toBeInTheDocument();
@@ -1344,7 +1344,9 @@ describe("Message Pin action", () => {
       screen.getByRole("button", { name: "More message actions" }),
     );
     fireEvent.click(
-      await screen.findByRole("menuitem", { name: "Pin message" }),
+      await screen.findByRole("menuitem", {
+        name: translate(chatMessages.pinMessage),
+      }),
     );
     expect(onTogglePin).toHaveBeenCalledWith(
       expect.objectContaining({ id: "message-1" }),
@@ -1359,7 +1361,9 @@ describe("Message Pin action", () => {
       screen.getAllByRole("button", { name: "More message actions" }).at(-1)!,
     );
     fireEvent.click(
-      await screen.findByRole("menuitem", { name: "Unpin message" }),
+      await screen.findByRole("menuitem", {
+        name: translate(chatMessages.unpinMessage),
+      }),
     );
     expect(onTogglePin).toHaveBeenLastCalledWith(
       expect.objectContaining({ id: "message-1" }),
@@ -1374,10 +1378,12 @@ describe("Message Pin action", () => {
       screen.getByRole("button", { name: "More message actions" }),
     );
     fireEvent.click(
-      await screen.findByRole("menuitem", { name: "Pin message" }),
+      await screen.findByRole("menuitem", {
+        name: translate(chatMessages.pinMessage),
+      }),
     );
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Could not pin the message.",
+      translate(chatMessages.couldNotPinMessage),
     );
   });
 });

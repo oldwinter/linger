@@ -3,6 +3,9 @@ import { defineGlobalProperty } from "@/test/global-properties";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { translate } from "@/i18n/language";
+import { commonMessages } from "@/i18n/common.messages";
+import { chatMessages } from "./chat.messages";
 
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 
@@ -23,14 +26,18 @@ describe("Copy message text", () => {
     const writeText = stubClipboard(() => Promise.resolve());
     renderTimeline("First line.\n\n- **Second** line.\n\n\n");
 
-    openMenu("Copy text");
+    openMenu(translate(chatMessages.copyText));
 
     await waitFor(() =>
       expect(writeText).toHaveBeenCalledWith("First line.\n\nSecond line.\n"),
     );
-    await waitFor(() => expect(statusTexts()).toContain("Copied"));
+    await waitFor(() =>
+      expect(statusTexts()).toContain(translate(commonMessages.copied)),
+    );
     expect(
-      screen.queryByRole("menuitem", { name: "Copy text" }),
+      screen.queryByRole("menuitem", {
+        name: translate(chatMessages.copyText),
+      }),
     ).not.toBeInTheDocument();
   });
 
@@ -40,7 +47,7 @@ describe("Copy message text", () => {
       "Thanks @Casey Example, see [the runbook](https://example.com/runbook).",
     );
 
-    openMenu("Copy text");
+    openMenu(translate(chatMessages.copyText));
 
     await waitFor(() =>
       expect(writeText).toHaveBeenCalledWith(
@@ -57,22 +64,28 @@ describe("Copy message text", () => {
     });
     renderTimeline("A message worth copying.");
 
-    openMenu("Copy text");
+    openMenu(translate(chatMessages.copyText));
 
-    await waitFor(() => expect(statusTexts()).toContain("Copy failed"));
-    expect(statusTexts()).not.toContain("Copied");
+    await waitFor(() =>
+      expect(statusTexts()).toContain(translate(chatMessages.copyFailed)),
+    );
+    expect(statusTexts()).not.toContain(translate(commonMessages.copied));
   });
 
   it("confirms and reports failures for inline Copy message via role=status", async () => {
     const writeText = stubClipboard(() => Promise.resolve());
     renderTimeline("Inline copy body");
 
-    fireEvent.click(screen.getByRole("button", { name: "Copy message" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(chatMessages.copyMessage) }),
+    );
 
     await waitFor(() =>
       expect(writeText).toHaveBeenCalledWith("Inline copy body"),
     );
-    await waitFor(() => expect(statusTexts()).toContain("Copied"));
+    await waitFor(() =>
+      expect(statusTexts()).toContain(translate(commonMessages.copied)),
+    );
 
     stubClipboard(() => Promise.reject(new Error("Clipboard is denied")));
     defineGlobalProperty(document, "execCommand", {
@@ -80,9 +93,13 @@ describe("Copy message text", () => {
       value: vi.fn(() => false),
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Copy message" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(chatMessages.copyMessage) }),
+    );
 
-    await waitFor(() => expect(statusTexts()).toContain("Copy failed"));
+    await waitFor(() =>
+      expect(statusTexts()).toContain(translate(chatMessages.copyFailed)),
+    );
   });
 });
 

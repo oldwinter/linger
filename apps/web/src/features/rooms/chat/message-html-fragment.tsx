@@ -222,7 +222,9 @@ function FragmentHostActions({ html, title }: { html: string; title: string }) {
           )}
           role={copyState === "failed" ? "alert" : "status"}
         >
-          {copyState === "copied" ? t(commonMessages.copied) : "Copy failed"}
+          {copyState === "copied"
+            ? t(commonMessages.copied)
+            : t(chatMessages.copyFailed)}
         </span>
       ) : null}
       <ActionMenu

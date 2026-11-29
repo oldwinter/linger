@@ -391,7 +391,7 @@ function ThreadPanelContent({
               onClick={() =>
                 openRoomSearch({
                   id: threadRoomId,
-                  label: `Thread · ${threadTitle}`,
+                  label: `${t(chatMessages.thread)} · ${threadTitle}`,
                   name: threadTitle,
                 })
               }
@@ -581,7 +581,7 @@ function useThreadRoom(
           setThreadOpenError(
             cause instanceof Error && cause.message.trim()
               ? cause.message
-              : "Could not open this Thread.",
+              : translate(chatMessages.couldNotOpenThisThread),
           );
         }
       });
