@@ -29,9 +29,7 @@ export function SettingsGroup({
         <div className="flex min-h-7 items-center gap-1.5 px-1.5 pb-1">
           <h3 className="text-xs font-medium text-app-muted">{label}</h3>
           {meta ? (
-            <span className="text-xs tabular-nums text-app-muted">
-              {meta}
-            </span>
+            <span className="text-xs tabular-nums text-app-muted">{meta}</span>
           ) : null}
           {action ? (
             <span className="ml-auto flex items-center gap-0.5">{action}</span>
