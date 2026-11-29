@@ -6,7 +6,7 @@
   max-height: 640px;
   min-height: 280px;
   overflow: hidden;
-  background: white;
+  background: var(--app-surface);
 }
 
 .mermaid-svg-preview__toolbar {
@@ -83,5 +83,6 @@
   min-height: 120px;
   max-width: none;
   border: 0;
+  background: transparent;
   pointer-events: none;
 }

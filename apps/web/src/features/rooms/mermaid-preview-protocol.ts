@@ -12,6 +12,7 @@ export interface MermaidPreviewRequest {
   kind: "linger.mermaid.render";
   requestId: string;
   source: string;
+  theme?: "dark" | "neutral";
 }
 
 export type MermaidPreviewResponse =

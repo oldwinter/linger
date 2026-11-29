@@ -96,7 +96,7 @@
 
 .room-document-mermaid__preview {
   min-height: 240px;
-  background: white;
+  background: var(--app-surface);
 }
 
 .room-document-mermaid__preview > p {

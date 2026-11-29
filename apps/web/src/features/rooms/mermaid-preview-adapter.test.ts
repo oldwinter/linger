@@ -38,6 +38,8 @@ describe("Mermaid preview adapter", () => {
     expect(document).toContain("default-src 'none'");
     expect(document).not.toContain("<script");
     expect(document).toContain("<svg></svg>");
+    expect(document).toContain("background:transparent");
+    expect(document).not.toContain("background:#fff");
   });
 
   it("preserves every label when Mermaid emits HTML line breaks and entities", () => {

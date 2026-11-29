@@ -51,6 +51,7 @@ export async function renderMermaidSvg(
     kind: "linger.mermaid.render",
     requestId,
     source,
+    theme: resolveParentMermaidTheme(),
   };
 
   return new Promise<string>((resolve, reject) => {
@@ -124,7 +125,7 @@ export function sanitizeMermaidSvg(svg: string) {
 }
 
 export function createMermaidSandboxDocument(svg: string) {
-  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#fff}body>svg{display:block;width:100%;height:100%;max-width:none!important}</style></head><body>${svg}</body></html>`;
+  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent}body>svg{display:block;width:100%;height:100%;max-width:none!important}</style></head><body>${svg}</body></html>`;
 }
 
 function normalizeMermaidLabels(svg: string) {
@@ -206,6 +207,17 @@ function isRuntimeResponse(value: unknown): value is MermaidPreviewResponse {
     typeof candidate.requestId === "string" &&
     typeof candidate.error === "string"
   );
+}
+
+function resolveParentMermaidTheme(): "dark" | "neutral" {
+  if (document.documentElement.dataset.theme === "dark") return "dark";
+  if (document.documentElement.style.colorScheme === "dark") return "dark";
+  if (document.documentElement.dataset.theme === "light") return "neutral";
+  if (document.documentElement.style.colorScheme === "light") return "neutral";
+  return typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-color-scheme: dark)").matches
+    ? "dark"
+    : "neutral";
 }
 
 function abortError() {
