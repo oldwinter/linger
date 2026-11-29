@@ -387,7 +387,11 @@ describe("Wiki directory", () => {
     expect(screen.queryByRole("link", { name: /alpha/ })).toBeNull();
     expect(screen.getByRole("link", { name: /beta/ })).toBeVisible();
     fireEvent.click(
-      screen.getByRole("button", { name: translate(m.clearCollectionSearch, { label: translate(m.projects) }) }),
+      screen.getByRole("button", {
+        name: translate(m.clearCollectionSearch, {
+          label: translate(m.projects),
+        }),
+      }),
     );
     expect(search).toHaveValue("");
     expect(screen.getByText("2 projects")).toBeVisible();
@@ -650,8 +654,12 @@ describe("Wiki directory", () => {
     ).toBeNull();
     expect(within(files).queryByRole("link", { name: "beta" })).toBeNull();
     const status = within(files).getByRole("status");
-    expect(status).toHaveTextContent(translate(m.hiddenPage, { title: "beta" }));
-    expect(within(status).getByRole("button", { name: translate(m.undo) })).toBeVisible();
+    expect(status).toHaveTextContent(
+      translate(m.hiddenPage, { title: "beta" }),
+    );
+    expect(
+      within(status).getByRole("button", { name: translate(m.undo) }),
+    ).toBeVisible();
     expect(
       runtime.server.requestsTo("DELETE", "/v0/documents/{documentId}"),
     ).toHaveLength(0);
@@ -686,9 +694,13 @@ describe("Wiki directory", () => {
     const files = screen.getByRole("navigation", { name: "Projects files" });
     expect(within(files).queryByRole("link", { name: "beta" })).toBeNull();
     const status = within(files).getByRole("status");
-    expect(status).toHaveTextContent(translate(m.hiddenPage, { title: "beta" }));
+    expect(status).toHaveTextContent(
+      translate(m.hiddenPage, { title: "beta" }),
+    );
 
-    fireEvent.click(within(status).getByRole("button", { name: translate(m.undo) }));
+    fireEvent.click(
+      within(status).getByRole("button", { name: translate(m.undo) }),
+    );
     expect(within(files).getByRole("link", { name: "beta" })).toBeVisible();
     expect(within(files).queryByRole("status")).toBeNull();
   });
@@ -702,7 +714,9 @@ describe("Wiki directory", () => {
     ).toBeVisible();
 
     fireEvent.change(
-      within(files).getByRole("searchbox", { name: translate(m.filterCollection, { label: translate(m.projects) }) }),
+      within(files).getByRole("searchbox", {
+        name: translate(m.filterCollection, { label: translate(m.projects) }),
+      }),
       { target: { value: "BET" } },
     );
 
@@ -764,7 +778,11 @@ describe("Wiki directory", () => {
     );
 
     fireEvent.click(
-      within(files).getByRole("button", { name: translate(m.clearCollectionFilter, { label: translate(m.projects) }) }),
+      within(files).getByRole("button", {
+        name: translate(m.clearCollectionFilter, {
+          label: translate(m.projects),
+        }),
+      }),
     );
     expect(filter).toHaveValue("");
     expect(
@@ -784,7 +802,9 @@ describe("Wiki directory", () => {
       await within(projects).findByRole("link", { name: "alpha" }),
     ).toBeVisible();
     fireEvent.change(
-      within(projects).getByRole("searchbox", { name: translate(m.filterCollection, { label: translate(m.projects) }) }),
+      within(projects).getByRole("searchbox", {
+        name: translate(m.filterCollection, { label: translate(m.projects) }),
+      }),
       { target: { value: "alpha" } },
     );
 
@@ -797,7 +817,9 @@ describe("Wiki directory", () => {
       await within(topics).findByRole("link", { name: "beta" }),
     ).toBeVisible();
     expect(
-      within(topics).getByRole("searchbox", { name: translate(m.filterCollection, { label: translate(m.topics) }) }),
+      within(topics).getByRole("searchbox", {
+        name: translate(m.filterCollection, { label: translate(m.topics) }),
+      }),
     ).toHaveValue("");
   });
   it("keeps the filter out of browser storage", async () => {
@@ -810,7 +832,9 @@ describe("Wiki directory", () => {
     ).toBeVisible();
     const before = Object.entries(window.localStorage).sort();
     fireEvent.change(
-      within(files).getByRole("searchbox", { name: translate(m.filterCollection, { label: translate(m.projects) }) }),
+      within(files).getByRole("searchbox", {
+        name: translate(m.filterCollection, { label: translate(m.projects) }),
+      }),
       { target: { value: "beta" } },
     );
 

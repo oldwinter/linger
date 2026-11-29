@@ -285,7 +285,10 @@ export function ConnectedAppsPage() {
         ) : (
           <>
             <div className="mb-3 flex flex-wrap items-center gap-2">
-              <label className="select-pill h-8 min-h-8 min-w-0 flex-1 cursor-text pr-1.5 focus-within:ring-2 focus-within:ring-app-focus sm:max-w-xs" style={{ height: "2rem" }}>
+              <label
+                className="select-pill h-8 min-h-8 min-w-0 flex-1 cursor-text pr-1.5 focus-within:ring-2 focus-within:ring-app-focus sm:max-w-xs"
+                style={{ height: "2rem" }}
+              >
                 <Icon icon={Search01Icon} size={14} />
                 <input
                   aria-label={t(m.searchConnectors)}

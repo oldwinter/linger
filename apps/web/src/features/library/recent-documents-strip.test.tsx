@@ -58,7 +58,9 @@ describe("Recently opened strip", () => {
     ]);
     renderStrip();
 
-    const strip = screen.getByRole("region", { name: translate(m.recentlyOpened) });
+    const strip = screen.getByRole("region", {
+      name: translate(m.recentlyOpened),
+    });
     const links = within(strip).getAllByRole("link");
     expect(links.map((link) => link.getAttribute("href"))).toEqual([
       "/t/tenant-a/documents/document-design",
@@ -67,7 +69,9 @@ describe("Recently opened strip", () => {
     expect(
       within(strip).getByRole("link", { name: "Design notes, md" }),
     ).toBeVisible();
-    expect(within(strip).getByRole("button", { name: translate(m.clearRecent) })).toBeVisible();
+    expect(
+      within(strip).getByRole("button", { name: translate(m.clearRecent) }),
+    ).toBeVisible();
   });
 
   it("renders nothing before the person has opened a Document", () => {
@@ -87,7 +91,9 @@ describe("Recently opened strip", () => {
     ]);
     renderStrip();
 
-    fireEvent.click(screen.getByRole("button", { name: translate(m.clearRecent) }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.clearRecent) }),
+    );
 
     expect(
       screen.queryByRole("region", { name: translate(m.recentlyOpened) }),
@@ -103,9 +109,15 @@ describe("Recently opened strip", () => {
     ]);
     renderStrip();
 
-    fireEvent.click(screen.getByRole("button", { name: translate(m.forgetNamed, { name: "Q3 plan" }) }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(m.forgetNamed, { name: "Q3 plan" }),
+      }),
+    );
 
-    const strip = screen.getByRole("region", { name: translate(m.recentlyOpened) });
+    const strip = screen.getByRole("region", {
+      name: translate(m.recentlyOpened),
+    });
     expect(
       within(strip)
         .getAllByRole("link")
@@ -124,7 +136,9 @@ describe("Recently opened strip", () => {
     renderStrip();
 
     fireEvent.click(
-      screen.getByRole("button", { name: translate(m.forgetNamed, { name: "Design notes" }) }),
+      screen.getByRole("button", {
+        name: translate(m.forgetNamed, { name: "Design notes" }),
+      }),
     );
 
     expect(screen.getByTestId("location")).toHaveTextContent(
@@ -140,9 +154,17 @@ describe("Recently opened strip", () => {
     ]);
     renderStrip();
 
-    fireEvent.click(screen.getByRole("button", { name: translate(m.forgetNamed, { name: "Q3 plan" }) }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(m.forgetNamed, { name: "Q3 plan" }),
+      }),
+    );
 
-    expect(screen.getByRole("button", { name: translate(m.forgetNamed, { name: "Brief" }) })).toHaveFocus();
+    expect(
+      screen.getByRole("button", {
+        name: translate(m.forgetNamed, { name: "Brief" }),
+      }),
+    ).toHaveFocus();
   });
 
   it("moves focus to the previous entry when the last one is forgotten", () => {
@@ -153,10 +175,16 @@ describe("Recently opened strip", () => {
     ]);
     renderStrip();
 
-    fireEvent.click(screen.getByRole("button", { name: translate(m.forgetNamed, { name: "Brief" }) }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(m.forgetNamed, { name: "Brief" }),
+      }),
+    );
 
     expect(
-      screen.getByRole("button", { name: translate(m.forgetNamed, { name: "Q3 plan" }) }),
+      screen.getByRole("button", {
+        name: translate(m.forgetNamed, { name: "Q3 plan" }),
+      }),
     ).toHaveFocus();
   });
 
@@ -167,12 +195,18 @@ describe("Recently opened strip", () => {
     renderStrip();
 
     fireEvent.click(
-      screen.getByRole("button", { name: translate(m.forgetNamed, { name: "Design notes" }) }),
+      screen.getByRole("button", {
+        name: translate(m.forgetNamed, { name: "Design notes" }),
+      }),
     );
 
-    const strip = screen.getByRole("region", { name: translate(m.recentlyOpened) });
+    const strip = screen.getByRole("region", {
+      name: translate(m.recentlyOpened),
+    });
     expect(within(strip).queryAllByRole("link")).toHaveLength(0);
-    expect(within(strip).queryByRole("button", { name: translate(m.clearRecent) })).toBeNull();
+    expect(
+      within(strip).queryByRole("button", { name: translate(m.clearRecent) }),
+    ).toBeNull();
     const status = screen.getByRole("status");
     expect(status).toHaveTextContent(translate(m.noRecentlyOpenedDocuments));
     expect(status).toHaveFocus();
@@ -185,7 +219,9 @@ describe("Recently opened strip", () => {
     ]);
     renderStrip();
 
-    const strip = screen.getByRole("region", { name: translate(m.recentlyOpened) });
+    const strip = screen.getByRole("region", {
+      name: translate(m.recentlyOpened),
+    });
     fireEvent.click(within(strip).getByText("md"));
 
     expect(screen.getByTestId("location")).toHaveTextContent(
@@ -200,7 +236,9 @@ describe("Recently opened strip", () => {
     renderStrip();
 
     expect(
-      screen.getByRole("button", { name: translate(m.forgetNamed, { name: "Design notes" }) }),
+      screen.getByRole("button", {
+        name: translate(m.forgetNamed, { name: "Design notes" }),
+      }),
     ).toHaveClass("size-8");
   });
 });
