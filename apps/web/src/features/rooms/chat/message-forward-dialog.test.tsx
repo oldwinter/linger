@@ -126,13 +126,22 @@ describe("MessageForwardDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Forward" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Forwarded to 1 of 2 targets",
+      translate(chatMessages.forwardedPartial, {
+        confirmed: 1,
+        selected: 2,
+        count: 1,
+      }),
     );
     const selected = screen.getByLabelText("Selected forward targets");
     expect(within(selected).getAllByRole("button")).toHaveLength(1);
     expect(selected).toHaveTextContent("product-v0");
     expect(
-      screen.getByRole("button", { name: /^gtm-launch\s*Forwarded$/u }),
+      screen.getByRole("button", {
+        name: new RegExp(
+          `^gtm-launch\\s*${translate(chatMessages.forwarded)}$`,
+          "u",
+        ),
+      }),
     ).toBeDisabled();
     expect(onClose).not.toHaveBeenCalled();
 
@@ -168,7 +177,7 @@ describe("MessageForwardDialog", () => {
     fireEvent.click(await screen.findByRole("button", { name: /^Codex/u }));
     fireEvent.click(screen.getByRole("button", { name: "Forward" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Could not confirm forwarding",
+      translate(chatMessages.forwardConfirmFailed),
     );
     expect(screen.getByRole("alert")).not.toHaveTextContent("permission");
     fireEvent.click(screen.getByRole("button", { name: "Forward" }));
@@ -239,7 +248,11 @@ describe("MessageForwardDialog", () => {
         }
       });
       expect(await screen.findByRole("alert")).toHaveTextContent(
-        "Forwarded to 1 of 2 targets",
+        translate(chatMessages.forwardedPartial, {
+          confirmed: 1,
+          selected: 2,
+          count: 1,
+        }),
       );
       expect(forward).toBeEnabled();
       expect(
@@ -286,7 +299,10 @@ describe("MessageForwardDialog", () => {
     await screen.findByRole("button", { name: /^gtm-launch\s*Select$/u });
     expect(
       screen.queryByRole("button", {
-        name: /^all\s*(Select|Selected|Forwarded)$/i,
+        name: new RegExp(
+          `^all\\s*(${translate(chatMessages.selectTarget)}|${translate(chatMessages.targetSelected)}|${translate(chatMessages.forwarded)})$`,
+          "i",
+        ),
       }),
     ).toBeNull();
     expect(screen.getByLabelText("Selected forward targets")).toHaveTextContent(
@@ -336,7 +352,9 @@ describe("MessageForwardDialog", () => {
       </QueryClientProvider>,
     );
 
-    expect(screen.getByRole("status")).toHaveTextContent("Loading agents...");
+    expect(screen.getByRole("status")).toHaveTextContent(
+      translate(chatMessages.loadingAgents),
+    );
 
     await act(async () => {
       pending.resolve(teamHubErrorResponse(503, "SERVICE_UNAVAILABLE"));

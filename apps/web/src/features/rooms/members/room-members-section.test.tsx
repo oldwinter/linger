@@ -387,7 +387,14 @@ describe("RoomMembersSection", () => {
     expect(
       screen.queryByRole("button", { name: "Open Codex profile" }),
     ).not.toBeInTheDocument();
-    expect(screen.getByText("1 of 5")).toBeVisible();
+    expect(
+      screen.getByText(
+        translate(roomSettingsMessages.membersFilteredCount, {
+          count: 1,
+          n: 5,
+        }),
+      ),
+    ).toBeVisible();
   });
 
   it("highlights the matched part of a name", async () => {
@@ -414,7 +421,14 @@ describe("RoomMembersSection", () => {
         translate(roomSettingsMessages.noMembersMatch, { query: "zzz" }),
       ),
     ).toBeVisible();
-    expect(screen.getByText("0 of 5")).toBeVisible();
+    expect(
+      screen.getByText(
+        translate(roomSettingsMessages.membersFilteredCount, {
+          count: 0,
+          n: 5,
+        }),
+      ),
+    ).toBeVisible();
     const clear = screen.getByRole("button", {
       name: translate(roomSettingsMessages.clearMemberSearch),
     });
@@ -425,7 +439,14 @@ describe("RoomMembersSection", () => {
     expect(
       screen.getByRole("button", { name: "Open Codex profile" }),
     ).toBeVisible();
-    expect(screen.queryByText("0 of 5")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(
+        translate(roomSettingsMessages.membersFilteredCount, {
+          count: 0,
+          n: 5,
+        }),
+      ),
+    ).not.toBeInTheDocument();
   });
 
   it("starts the search over when the panel opens again", async () => {
@@ -453,7 +474,14 @@ describe("RoomMembersSection", () => {
     const { rerenderPanel } = await renderPanel(runtime);
     await screen.findByRole("region", { name: "Room members" });
     fireEvent.change(await searchMembers(), { target: { value: "maya" } });
-    expect(screen.getByText("1 of 5")).toBeVisible();
+    expect(
+      screen.getByText(
+        translate(roomSettingsMessages.membersFilteredCount, {
+          count: 1,
+          n: 5,
+        }),
+      ),
+    ).toBeVisible();
 
     rerenderPanel({ roomId: "room-dm-codex" });
 
@@ -485,7 +513,14 @@ describe("RoomMembersSection", () => {
         translate(roomSettingsMessages.noMembersMatch, { query: "maya" }),
       ),
     ).toBeVisible();
-    expect(screen.getByText("0 of 4")).toBeVisible();
+    expect(
+      screen.getByText(
+        translate(roomSettingsMessages.membersFilteredCount, {
+          count: 0,
+          n: 4,
+        }),
+      ),
+    ).toBeVisible();
   });
 
   it("copies the Room's members while a filter is active", async () => {

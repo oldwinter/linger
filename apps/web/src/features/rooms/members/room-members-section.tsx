@@ -248,7 +248,10 @@ export function RoomMembersSection({
                 aria-live="polite"
                 className="shrink-0 text-2xs text-app-subtle"
               >
-                {search.count} of {memberItems.length}
+                {t(m.membersFilteredCount, {
+                  count: search.count,
+                  n: memberItems.length,
+                })}
               </span>
             ) : null}
           </div>
