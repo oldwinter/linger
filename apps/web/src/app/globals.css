@@ -2655,7 +2655,7 @@ a[href][aria-disabled="true"],
 .message-composer-box {
   border: 1px solid var(--app-border);
   border-radius: var(--composer-radius);
-  background: var(--color-card);
+  background: var(--app-surface);
   padding: 8px;
   box-shadow: var(--chat-card-shadow);
   transition: border-color var(--app-micro-duration) var(--app-emphasized-curve);
