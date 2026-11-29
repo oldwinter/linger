@@ -280,10 +280,15 @@ export function WikiDirectory({
         ) : (
           <>
             {pages.length > 0 || newPages.length > 0 ? (
-              <label className="select-pill mb-2 h-8 min-h-8 w-full cursor-text pr-1.5 focus-within:ring-2 focus-within:ring-app-focus" style={{ height: "2rem" }}>
+              <label
+                className="select-pill mb-2 h-8 min-h-8 w-full cursor-text pr-1.5 focus-within:ring-2 focus-within:ring-app-focus"
+                style={{ height: "2rem" }}
+              >
                 <Icon icon={Search01Icon} size={14} />
                 <input
-                  aria-label={t(m.filterCollection, { label: t(wikiCollections[collection].label) })}
+                  aria-label={t(m.filterCollection, {
+                    label: t(wikiCollections[collection].label),
+                  })}
                   className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-app-placeholder"
                   onChange={(event) =>
                     setFilter({ collection, text: event.target.value })
@@ -296,7 +301,9 @@ export function WikiDirectory({
                     clearFilter();
                     event.currentTarget.blur();
                   }}
-                  placeholder={t(m.filterCollection, { label: t(wikiCollections[collection].label) })}
+                  placeholder={t(m.filterCollection, {
+                    label: t(wikiCollections[collection].label),
+                  })}
                   ref={filterRef}
                   role="searchbox"
                   type="text"
@@ -304,7 +311,9 @@ export function WikiDirectory({
                 />
                 {filterText ? (
                   <button
-                    aria-label={t(m.clearCollectionFilter, { label: t(wikiCollections[collection].label) })}
+                    aria-label={t(m.clearCollectionFilter, {
+                      label: t(wikiCollections[collection].label),
+                    })}
                     className="flex size-8 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
                     onClick={clearFilter}
                     type="button"
@@ -338,6 +347,7 @@ export function WikiDirectory({
                 <button
                   aria-label={t(m.dismissHiddenNotice)}
                   className="ml-auto flex size-8 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                  data-voice-close
                   onClick={() => setHiddenNotice(null)}
                   type="button"
                 >
