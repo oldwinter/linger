@@ -5286,32 +5286,6 @@ button.question-choice:focus-visible {
   line-height: 18px;
 }
 
-.panel-tab-item {
-  container: panel-tab / inline-size;
-}
-
-@container panel-tab (max-width: 80px) {
-  .panel-tab-title,
-  .panel-tab-status {
-    display: none;
-  }
-
-  .panel-tab-initial {
-    display: block;
-  }
-
-  .panel-tab-item > [role="tab"] {
-    gap: 3px;
-    padding-inline: 4px;
-  }
-
-  .panel-tab-close {
-    width: 20px;
-    margin-right: 2px;
-    opacity: 1;
-  }
-}
-
 .agent-connector-switch {
   appearance: none;
   position: relative;

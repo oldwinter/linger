@@ -176,7 +176,7 @@ export function PanelTabStrip({
             const { label, name: visibleLabel } = panelTabText(tab, t);
             return (
               <div
-                className={`panel-tab-item group relative flex h-8 shrink-0 items-stretch rounded-full motion-safe:transition-transform motion-safe:duration-150 motion-safe:ease-out ${isGhost ? "outline outline-1 outline-dashed outline-app-focus bg-app-hover [&>button]:opacity-25" : ""} ${
+                className={`group relative flex h-8 shrink-0 items-stretch rounded-full motion-safe:transition-transform motion-safe:duration-150 motion-safe:ease-out ${isGhost ? "outline outline-1 outline-dashed outline-app-focus bg-app-hover [&>button]:opacity-25" : ""} ${
                   selected
                     ? "min-w-[140px] max-w-[220px] bg-card text-foreground shadow-outline"
                     : "min-w-[116px] max-w-[180px] bg-transparent text-muted-foreground hover:bg-muted/50 hover:text-foreground"
@@ -255,7 +255,7 @@ export function PanelTabStrip({
                   {status ? (
                     <span
                       aria-hidden
-                      className={`panel-tab-status size-1.5 shrink-0 rounded-full ${
+                      className={`size-1.5 shrink-0 rounded-full ${
                         status === "failed"
                           ? "bg-app-danger"
                           : status === "awaitingConfirm"
@@ -264,20 +264,14 @@ export function PanelTabStrip({
                       }`}
                     />
                   ) : null}
-                  <span className="panel-tab-title min-w-0 flex-1 truncate font-medium">
+                  <span className="min-w-0 flex-1 truncate font-medium">
                     {visibleLabel}
-                  </span>
-                  <span
-                    aria-hidden="true"
-                    className="panel-tab-initial hidden font-medium"
-                  >
-                    {Array.from(label)[0]}
                   </span>
                 </button>
                 <button
                   data-voice-close
                   aria-label={t(m.closeTab, { title: label })}
-                  className={`panel-tab-close mr-1 flex size-8 shrink-0 self-center items-center justify-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-app-focus ${
+                  className={`mr-1 flex size-8 shrink-0 self-center items-center justify-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-app-focus ${
                     selected
                       ? "opacity-100"
                       : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
