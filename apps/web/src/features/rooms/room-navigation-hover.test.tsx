@@ -76,7 +76,7 @@ describe("collapsed navigation hover targets", () => {
     );
     expect(
       desktopMessageRule?.style.getPropertyValue("--message-actions-room"),
-    ).toBe("112px");
+    ).toBe("142px");
 
     const coarseCardRule = rules
       .filter(
