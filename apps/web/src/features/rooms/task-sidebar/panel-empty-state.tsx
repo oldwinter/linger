@@ -30,25 +30,25 @@ export function PanelEmptyState({
 }) {
   const t = useT();
   const rowClassName =
-    "flex w-full items-center gap-3 rounded-xl bg-card p-3 text-left shadow-outline transition-colors duration-150 hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+    "flex w-full items-center gap-3 rounded-xl bg-app-surface p-3 text-left shadow-outline transition-colors duration-150 hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
   return (
     <div
-      className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto bg-card px-5 py-10"
+      className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto bg-app-surface px-5 py-10"
       data-testid="panel-launcher"
     >
       <div className="mx-auto max-w-sm">
         <div className="mb-6">
           <span
-            className="mb-4 grid size-11 place-items-center rounded-xl bg-muted text-muted-foreground"
+            className="mb-4 grid size-11 place-items-center rounded-xl bg-app-hover text-app-muted"
             aria-hidden="true"
           >
             <Icon icon={LayoutLeftIcon} size={20} />
           </span>
-          <h2 className="text-base font-semibold text-foreground">
+          <h2 className="text-base font-semibold text-app-ink">
             {t(m.launcherTitle)}
           </h2>
-          <p className="mt-1 text-sm text-muted-foreground">
+          <p className="mt-1 text-sm text-app-muted">
             {agent ? t(m.launcherBodyWithAgent) : t(m.launcherBody)}
           </p>
         </div>
@@ -67,15 +67,15 @@ export function PanelEmptyState({
                 size="nav"
               />
               <span className="min-w-0 flex-1">
-                <span className="block text-sm font-semibold text-foreground">
+                <span className="block text-sm font-semibold text-app-ink">
                   {t(m.agentInfo)}
                 </span>
-                <span className="mt-0.5 block truncate text-xs text-muted-foreground">
+                <span className="mt-0.5 block truncate text-xs text-app-muted">
                   {t(m.agentInfoHint, { name: agent.display_name })}
                 </span>
               </span>
               <Icon
-                className="shrink-0 text-muted-foreground"
+                className="shrink-0 text-app-muted"
                 icon={ArrowUpRight01Icon}
                 size={14}
               />
@@ -94,17 +94,17 @@ export function PanelEmptyState({
               <Icon icon={File01Icon} size={16} />
             </span>
             <span className="min-w-0 flex-1">
-              <span className="block text-sm font-semibold text-foreground">
+              <span className="block text-sm font-semibold text-app-ink">
                 {t(m.filesTab)}
               </span>
-              <span className="mt-0.5 block text-xs text-muted-foreground">
+              <span className="mt-0.5 block text-xs text-app-muted">
                 {documentCount > 0
                   ? t(m.sharedDocumentCount, { count: documentCount })
                   : t(m.browseSharedFiles)}
               </span>
             </span>
             <Icon
-              className="shrink-0 text-muted-foreground"
+              className="shrink-0 text-app-muted"
               icon={ArrowUpRight01Icon}
               size={14}
             />
@@ -122,15 +122,15 @@ export function PanelEmptyState({
               <Icon icon={Clock01Icon} size={16} />
             </span>
             <span className="min-w-0 flex-1">
-              <span className="block text-sm font-semibold text-foreground">
+              <span className="block text-sm font-semibold text-app-ink">
                 {t(routinesMessages.routines)}
               </span>
-              <span className="mt-0.5 block text-xs text-muted-foreground">
+              <span className="mt-0.5 block text-xs text-app-muted">
                 {t(m.routinesHint)}
               </span>
             </span>
             <Icon
-              className="shrink-0 text-muted-foreground"
+              className="shrink-0 text-app-muted"
               icon={ArrowUpRight01Icon}
               size={14}
             />
@@ -148,15 +148,15 @@ export function PanelEmptyState({
               <Icon icon={HierarchyIcon} size={16} />
             </span>
             <span className="min-w-0 flex-1">
-              <span className="block text-sm font-semibold text-foreground">
+              <span className="block text-sm font-semibold text-app-ink">
                 {t(m.collaboration)}
               </span>
-              <span className="mt-0.5 block text-xs text-muted-foreground">
+              <span className="mt-0.5 block text-xs text-app-muted">
                 {t(m.collaborationHint)}
               </span>
             </span>
             <Icon
-              className="shrink-0 text-muted-foreground"
+              className="shrink-0 text-app-muted"
               icon={ArrowUpRight01Icon}
               size={14}
             />
@@ -174,21 +174,21 @@ export function PanelEmptyState({
               <Icon icon={ComputerTerminal01Icon} size={16} />
             </span>
             <span className="min-w-0 flex-1">
-              <span className="block text-sm font-semibold text-foreground">
+              <span className="block text-sm font-semibold text-app-ink">
                 {t(m.terminals)}
               </span>
-              <span className="mt-0.5 block text-xs text-muted-foreground">
+              <span className="mt-0.5 block text-xs text-app-muted">
                 {t(m.terminalsHint)}
               </span>
             </span>
             <Icon
-              className="shrink-0 text-muted-foreground"
+              className="shrink-0 text-app-muted"
               icon={ArrowUpRight01Icon}
               size={14}
             />
           </button>
         </div>
-        <p className="mt-6 pt-4 text-xs text-muted-foreground">
+        <p className="mt-6 pt-4 text-xs text-app-muted">
           {t(m.launcherFooter)}
         </p>
       </div>
