@@ -356,11 +356,11 @@ it("searches pages across Projects, Topics, People, and Companies on the Wiki ta
   renderWikiHome(runtime);
 
   const search = await screen.findByRole("searchbox", {
-    name: "Search Wiki pages",
+    name: translate(m.searchWikiPages),
   });
   expect(search).toHaveAttribute(
     "placeholder",
-    "Search pages across all collections...",
+    translate(m.searchWikiPlaceholder),
   );
   expect(
     document
@@ -369,9 +369,16 @@ it("searches pages across Projects, Topics, People, and Companies on the Wiki ta
   ).toBe(true);
 
   fireEvent.change(search, { target: { value: "atlas" } });
-  const results = screen.getByRole("region", { name: "Search results" });
+  const results = screen.getByRole("region", {
+    name: translate(m.searchResults),
+  });
   expect(
-    within(results).getByText("2 matches across 2 collections"),
+    within(results).getByText(
+      translate(m.searchMatchesAcross, {
+        matches: translate(m.searchMatchCount, { count: 2 }),
+        collections: translate(m.searchCollectionCount, { count: 2 }),
+      }),
+    ),
   ).toBeVisible();
   expect(
     within(results).getByRole("link", { name: /Atlas Launch/ }),
@@ -390,17 +397,23 @@ it("searches pages across Projects, Topics, People, and Companies on the Wiki ta
   // No matches state offers Clear search.
   fireEvent.change(search, { target: { value: "nonexistent" } });
   expect(
-    within(results).getByText("No pages match “nonexistent”."),
+    within(results).getByText(
+      translate(m.noPagesMatch, { query: "nonexistent" }),
+    ),
   ).toBeVisible();
   fireEvent.click(
-    within(results).getByRole("button", { name: "Clear search" }),
+    within(results).getByRole("button", { name: translate(m.clearSearch) }),
   );
   expect(search).toHaveValue("");
-  expect(screen.queryByRole("region", { name: "Search results" })).toBeNull();
+  expect(
+    screen.queryByRole("region", { name: translate(m.searchResults) }),
+  ).toBeNull();
 
   // Inline clear button clears query.
   fireEvent.change(search, { target: { value: "Maya" } });
-  fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: translate(m.clearSearch) }),
+  );
   expect(search).toHaveValue("");
 });
 
