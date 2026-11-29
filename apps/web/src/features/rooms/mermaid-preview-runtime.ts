@@ -24,6 +24,7 @@ async function render(
     if (request.source.length > mermaidPreviewMaxSourceLength) {
       throw new Error("Mermaid source is too large to preview safely.");
     }
+    initializeMermaid(runtime, resolveMermaidTheme(request.theme));
     await runtime.parse(request.source);
     const result = await runtime.render(
       mermaidPreviewRenderId(request.requestId),
@@ -69,15 +70,45 @@ function isRenderRequest(value: unknown): value is MermaidPreviewRequest {
 async function loadMermaid() {
   try {
     const { default: runtime } = await import("mermaid");
-    runtime.initialize({
-      htmlLabels: false,
-      maxTextSize: mermaidPreviewMaxSourceLength,
-      securityLevel: "strict",
-      startOnLoad: false,
-      theme: "neutral",
-    });
+    initializeMermaid(runtime, resolveMermaidTheme());
     return runtime;
   } catch {
     return undefined;
   }
+}
+
+function initializeMermaid(
+  runtime: Awaited<ReturnType<typeof loadMermaid>> & {},
+  theme: "dark" | "neutral",
+) {
+  runtime.initialize({
+    htmlLabels: false,
+    maxTextSize: mermaidPreviewMaxSourceLength,
+    securityLevel: "strict",
+    startOnLoad: false,
+    theme,
+  });
+}
+
+function resolveMermaidTheme(
+  requestTheme?: "dark" | "neutral",
+): "dark" | "neutral" {
+  if (requestTheme === "dark" || requestTheme === "neutral")
+    return requestTheme;
+  if (document.documentElement.dataset.theme === "dark") return "dark";
+  const colorScheme =
+    document.documentElement.style.colorScheme ||
+    (typeof getComputedStyle === "function"
+      ? getComputedStyle(document.documentElement).colorScheme
+      : "");
+  if (
+    /(?:^|\s)dark(?:\s|$)/.test(colorScheme) &&
+    !/(?:^|\s)light(?:\s|$)/.test(colorScheme)
+  ) {
+    return "dark";
+  }
+  return typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-color-scheme: dark)").matches
+    ? "dark"
+    : "neutral";
 }

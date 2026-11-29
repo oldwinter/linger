@@ -51,6 +51,7 @@ export async function renderMermaidSvg(
     kind: "linger.mermaid.render",
     requestId,
     source,
+    theme: resolveParentMermaidTheme(),
   };
 
   return new Promise<string>((resolve, reject) => {
@@ -206,6 +207,17 @@ function isRuntimeResponse(value: unknown): value is MermaidPreviewResponse {
     typeof candidate.requestId === "string" &&
     typeof candidate.error === "string"
   );
+}
+
+function resolveParentMermaidTheme(): "dark" | "neutral" {
+  if (document.documentElement.dataset.theme === "dark") return "dark";
+  if (document.documentElement.style.colorScheme === "dark") return "dark";
+  if (document.documentElement.dataset.theme === "light") return "neutral";
+  if (document.documentElement.style.colorScheme === "light") return "neutral";
+  return typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-color-scheme: dark)").matches
+    ? "dark"
+    : "neutral";
 }
 
 function abortError() {
