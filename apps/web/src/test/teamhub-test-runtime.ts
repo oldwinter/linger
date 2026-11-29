@@ -895,14 +895,21 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     )
     .on(
       "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/app-grants",
+      () => ({ items: [] }),
+    )
+    .on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/app-grants/{grantId}",
+      () => new Response(null, { status: 204 }),
+    )
+    .on(
+      "GET",
       "/v0/tenants/{tenantId}/personal-wiki/graph",
       () =>
         new Response("<!doctype html><title>Graph</title>", {
           headers: { "content-type": "text/html" },
         }),
-    )
-    .on("GET", "/v0/documents/{documentId}/link-share", () =>
-      notFound("DOCUMENT_LINK_SHARE_NOT_FOUND"),
     )
     .on("GET", "/v0/documents/{documentId}/comment-threads", () => page([]))
     .on("GET", "/v0/documents/{documentId}/agent-mention-candidates", () =>

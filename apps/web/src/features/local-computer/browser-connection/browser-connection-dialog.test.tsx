@@ -39,6 +39,7 @@ const connected: TeamHubBrowserConnectionStatus = {
 type BrowserRoute = (
   method: string,
   body: unknown,
+  pathSuffix?: string,
 ) => Promise<TeamHubBrowserConnectionStatus>;
 
 const mac = {
@@ -62,7 +63,7 @@ function setup(
   const route = vi.fn(browser);
   const request = vi.fn(async (path: string, init: SentRequestInit) => {
     const match =
-      /^\/v0\/tenants\/[^/]+\/local-computers\/([^/]+)\/browser-connection$/.exec(
+      /^\/v0\/tenants\/[^/]+\/local-computers\/([^/]+)\/browser-connection(\/pairing)?$/.exec(
         path,
       );
     if (!computers.some(({ computer_id }) => computer_id === match?.[1]))
@@ -70,6 +71,7 @@ function setup(
     return route(
       init.method ?? "GET",
       init.body ? JSON.parse(init.body as string) : undefined,
+      match?.[2] ?? "",
     );
   });
   const api = createTeamHubApi({
@@ -139,7 +141,7 @@ describe("BrowserConnectionDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Replace token" }));
     expect(screen.getByLabelText("Extension token")).toHaveValue("");
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(route).toHaveBeenCalledWith("PUT", { extension_token: pasted });
+    expect(route).toHaveBeenCalledWith("PUT", { extension_token: pasted }, "");
     expect(request).not.toHaveBeenCalledWith(
       expect.stringContaining(token),
       expect.anything(),
@@ -232,7 +234,7 @@ describe("BrowserConnectionDialog", () => {
     });
 
     expect(await screen.findByLabelText("Extension token")).toBeVisible();
-    expect(route).toHaveBeenCalledWith("DELETE", undefined);
+    expect(route).toHaveBeenCalledWith("DELETE", undefined, "");
   });
 
   it("sets loading on Connect while configuring", async () => {
@@ -323,7 +325,7 @@ describe("BrowserConnectionDialog", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Connect" }));
     expect(await screen.findByRole("status")).toHaveTextContent("Connected");
-    expect(route).toHaveBeenCalledWith("PUT", { extension_token: token });
+    expect(route).toHaveBeenCalledWith("PUT", { extension_token: token }, "");
     fireEvent.click(screen.getByRole("button", { name: "Replace token" }));
     expect(screen.getByLabelText("Extension token")).toHaveValue("");
   });
@@ -367,7 +369,7 @@ describe("BrowserConnectionDialog", () => {
     expect(
       await screen.findByRole("button", { name: "Replace token" }),
     ).toBeVisible();
-    expect(route).toHaveBeenCalledWith("PUT", { extension_token: token });
+    expect(route).toHaveBeenCalledWith("PUT", { extension_token: token }, "");
   });
 
   it("offers no form when the Computer cannot reuse Chrome", async () => {
@@ -381,5 +383,102 @@ describe("BrowserConnectionDialog", () => {
     await waitFor(() =>
       expect(screen.queryByLabelText("Extension token")).toBeNull(),
     );
+  });
+
+  it("starts and cancels async Linger pairing and allows switching to legacy token", async () => {
+    const pairingIdle: TeamHubBrowserConnectionStatus = {
+      ...isolated,
+      extension_installed: true,
+      pairing_supported: true,
+    };
+    const pairingPending: TeamHubBrowserConnectionStatus = {
+      ...pairingIdle,
+      pairing: {
+        code: "4821",
+        expires_at: "2026-10-22T10:05:00.000Z",
+        request_id: "pair-1",
+        state: "pending",
+      },
+    };
+    const { route } = setup(async (method, _body, suffix) => {
+      if (suffix === "/pairing" && method === "POST") return pairingPending;
+      if (suffix === "/pairing" && method === "DELETE") return pairingIdle;
+      return pairingIdle;
+    });
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Connect Chrome" }),
+    );
+    expect(await screen.findByText("4821")).toBeVisible();
+    expect(route).toHaveBeenCalledWith("POST", {}, "/pairing");
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(
+      await screen.findByRole("button", { name: "Connect Chrome" }),
+    ).toBeVisible();
+    expect(route).toHaveBeenCalledWith("DELETE", undefined, "/pairing");
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Use Playwright Extension token instead",
+      }),
+    );
+    expect(await screen.findByLabelText("Extension token")).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Use Linger extension pairing instead",
+      }),
+    );
+    expect(
+      await screen.findByRole("button", { name: "Connect Chrome" }),
+    ).toBeVisible();
+  });
+
+  it("shows file-access hint for Linger connections without file URL access", async () => {
+    setup(async () => ({
+      ...connected,
+      extension: "linger",
+      file_access_allowed: false,
+      pairing_supported: true,
+    }));
+
+    expect(await screen.findByText(/Allow access to file URLs/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeVisible();
+  });
+
+  it("links to the Linger Chrome Web Store listing when the extension is not installed", async () => {
+    setup(async () => ({
+      ...isolated,
+      extension_installed: false,
+      pairing_supported: true,
+    }));
+
+    expect(
+      await screen.findByRole("link", {
+        name: /Install Linger Chrome Extension/,
+      }),
+    ).toHaveAttribute(
+      "href",
+      "https://chromewebstore.google.com/detail/linger/iimfdanpgnpccnaobfpiiofkegjeckjh",
+    );
+  });
+
+  it("keeps Disconnect visible when a replacement pairing failed on an active connection", async () => {
+    setup(async () => ({
+      ...connected,
+      extension: "linger",
+      pairing: {
+        error_code: "BROWSER_CONNECTION_TIMEOUT",
+        message: "Chrome did not answer in time.",
+        request_id: "pair-replace-1",
+        state: "failed",
+      },
+      pairing_supported: true,
+    }));
+
+    expect(
+      await screen.findByRole("button", { name: "Disconnect" }),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeVisible();
   });
 });

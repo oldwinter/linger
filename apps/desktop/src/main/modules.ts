@@ -4,6 +4,14 @@ import type { Language } from "../i18n/language.js";
 import type { ConfigStore } from "./config.js";
 import type { Logger } from "./log.js";
 
+// One desktop application currently controlled by an active Computer Use task.
+export interface ComputerUseApp {
+  readonly bundleId: string;
+  readonly appName: string;
+  readonly pid: number;
+  readonly windowIds: readonly number[];
+}
+
 export type StopReason = "quit" | "update" | "logout";
 
 /** The local instance name the desktop shell installs and manages. */
@@ -25,6 +33,7 @@ export interface BusEvents {
   "computer.renamed": [];
   // The local server's installer reported new runtime or localmodels paths.
   "computer.runtime": [];
+  "computer_use.changed": [apps: readonly ComputerUseApp[]];
   "diagnostics.changed": [];
   "driver-update.busy": [busy: boolean];
   "driver-update.changed": [];

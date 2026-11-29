@@ -27,6 +27,7 @@ export const cardsMessages = defineMessages("cards", {
 
   // Approve or deny, with a reason.
   approve: "Approve",
+  alwaysAllowApp: "Always allow {app}",
   deny: "Deny",
   approvalActions: "Approval actions",
   closeReason: "Close the reason",
@@ -55,6 +56,10 @@ export const cardsMessages = defineMessages("cards", {
   applying: "Applying…",
   allowOnce: "Allow once",
   allowedOnce: "Allowed once",
+  allowForThisTask: "Allow for this task",
+  allowedForThisTask: "Allowed for this task",
+  alwaysAllowed: "Always allowed",
+  windowOnlyCapture: "Window-only capture",
   running: "Running…",
   sent: "Sent",
   dontSend: "Don't send",
@@ -223,6 +228,8 @@ export const cardsMessages = defineMessages("cards", {
   // A browser connection.
   labelBrowserConnection: "Browser connection requested",
   everydayChrome: "Everyday Chrome",
+  skipAndRemember: "Skip and remember",
+  skippedBuiltInBrowser: "Skipped · built-in browser",
   browserConnectionFailed: "Failed: the connection did not complete",
 
   // A system permission of a Computer.
@@ -257,7 +264,10 @@ export const cardsMessages = defineMessages("cards", {
   noticeDeclinedWithReason: "{who} declined “{title}”: “{reason}”",
   noticeAllowedOnce: "{who} allowed “{title}” once",
   noticeAllowedOnceRan: "{who} allowed “{title}” once, and it ran",
+  noticeAllowedForTask: "{who} allowed “{title}” for this task",
+  noticeAlwaysAllowed: "{who} always allowed “{title}”",
   noticeConnectedChrome: "{who} connected Chrome",
+  noticeSkippedChrome: "{who} skipped Chrome and chose the built-in browser",
   noticeAddedComposioKey: "{who} added the Composio API key",
   noticeAddedSearchKey: "{who} added a {backend} key",
   noticeAddedSearchKeyInstead:

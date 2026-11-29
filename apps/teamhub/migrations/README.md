@@ -46,6 +46,8 @@ whitelist function that uses the resulting schema.
 | 00896            | 00900        | message_continues                         |
 | 00897            | 00902        | drop_agent_templates                      |
 | 00898            | 00904        | voice_settings                            |
+| 00899            | 00905        | connected_app_write_policy                |
+| 00900            | 00906        | local_computer_app_grants                 |
 
 This sequence supports an empty database and an existing fork database,
 including one at version `00869`. Goose records numeric versions without a

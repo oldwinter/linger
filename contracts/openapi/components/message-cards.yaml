@@ -178,6 +178,29 @@ components:
           $ref: "#/components/schemas/RuntimePermissionPage"
         screenshot:
           $ref: "#/components/schemas/RuntimePermissionScreenshot"
+        computer_app:
+          $ref: "#/components/schemas/RuntimePermissionComputerApp"
+    RuntimePermissionComputerApp:
+      type: object
+      additionalProperties: false
+      required: [bundle_id, app_name, computer_id, can_remember]
+      description: >-
+        Per-app desktop control approval metadata when a runtime_permission
+        card grants window-scoped control of one macOS application.
+      properties:
+        bundle_id:
+          type: string
+          minLength: 1
+          maxLength: 255
+        app_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        computer_id:
+          type: string
+          pattern: "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        can_remember:
+          type: boolean
     QuestionDecisionView:
       type: object
       additionalProperties: false
@@ -305,6 +328,9 @@ components:
           type: string
           maxLength: 8001
           description: The full call arguments as JSON.
+        can_remember:
+          type: boolean
+          description: Whether approving this write may also remember "Always allow" for non-destructive workspace writes on this connection.
     AgentChangeDecisionView:
       type: object
       additionalProperties: false
@@ -601,12 +627,25 @@ components:
         connection_auth is authorizing until the OAuth it started completes
         (succeeded), fails, or expires. A provider_key ends answered when
         someone saves a Composio key, denied when its Human declines. A
-        browser_connection ends answered when its owner connects, denied when
-        they decline. A room_creation
+        browser_connection ends answered when its owner connects or skips to the
+        built-in browser, denied when they decline. A room_creation
         ends succeeded with its Room created, or denied. A computer_permission
         ends answered once every permission it asks for is granted, denied when
         its owner declines. A search_key ends answered when someone saves any
         web search key, denied when its Human declines.
+    DecisionApprovalScope:
+      type: string
+      enum: [once, task, always]
+      x-enum-varnames:
+        [
+          DecisionApprovalScopeOnce,
+          DecisionApprovalScopeTask,
+          DecisionApprovalScopeAlways,
+        ]
+      description: >-
+        Scope of a runtime_permission approval: once (single retry), task (for
+        the current Context lifetime), or always (persistent per-app grant on
+        the Local Computer).
     DecisionAnswer:
       type: object
       additionalProperties: false
@@ -638,9 +677,10 @@ components:
             ]
           description: >-
             approve or deny for connector_write, agent_change,
-            runtime_permission, connection_auth and room_creation; deny or
-            connected (recorded by TeamHub once the owner connects Chrome) for
-            browser_connection; deny or configured (recorded by TeamHub once
+            runtime_permission, connection_auth and room_creation; deny,
+            skipped, or connected (recorded by TeamHub once the owner connects
+            Chrome) for browser_connection; deny or configured (recorded by
+            TeamHub once
             a Composio key is saved) for provider_key and search_key (with the
             backend whose key was saved); deny or granted (recorded by TeamHub once
             the Computer reports every permission granted) for
@@ -654,6 +694,11 @@ components:
         connection_id:
           $ref: "./common.yaml#/components/schemas/Id"
           description: The Connection a connection_auth approval chose.
+        remember:
+          type: boolean
+          description: Whether a connector_write approval also saved "always_allow" for future non-destructive writes on this connection.
+        approval_scope:
+          $ref: "#/components/schemas/DecisionApprovalScope"
         backend:
           $ref: "./web-search.yaml#/components/schemas/WebSearchKeyBackend"
           description: >-
@@ -804,6 +849,11 @@ components:
           allOf:
             - $ref: "./common.yaml#/components/schemas/Id"
           description: The Connection a connection_auth approval chose; only with its approve.
+        remember:
+          type: boolean
+          description: Save "always_allow" for non-destructive writes on this connection; only valid with approve on a connector_write card with can_remember=true.
+        approval_scope:
+          $ref: "#/components/schemas/DecisionApprovalScope"
         answers:
           type: object
           additionalProperties:

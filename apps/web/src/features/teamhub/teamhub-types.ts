@@ -30,6 +30,10 @@ export type TeamHubTaskSubscriptionSourceType =
 export type TeamHubLocalRuntimeType = components["schemas"]["LocalRuntimeType"];
 export type TeamHubLocalComputerPage =
   components["schemas"]["LocalComputerPage"];
+export type TeamHubLocalComputerAppGrant =
+  components["schemas"]["LocalComputerAppGrant"];
+export type TeamHubLocalComputerAppGrantList =
+  components["schemas"]["LocalComputerAppGrantList"];
 export type TeamHubBrowserConnectionStatus =
   components["schemas"]["BrowserConnectionStatus"];
 export type TeamHubTenantAgent = components["schemas"]["TenantAgent"];
@@ -44,8 +48,6 @@ export type TeamHubAgentVisibilityScope =
   components["schemas"]["AgentVisibilityScope"];
 export type TeamHubSkillManifest = components["schemas"]["SkillManifest"];
 export type TeamHubDocument = components["schemas"]["Document"];
-export type TeamHubDocumentShareViewV2 =
-  components["schemas"]["DocumentShareViewV2"];
 export type TeamHubDocumentContentRole =
   components["schemas"]["DocumentContentRoleV2"];
 export type TeamHubDocumentAgentMentionCandidate =
@@ -64,7 +66,6 @@ export type TeamHubDocumentVersion = components["schemas"]["DocumentVersion"];
 export type TeamHubDocumentPreviewSession =
   components["schemas"]["DocumentPreviewSession"];
 export interface TeamHubDocumentVersionUpload {
-  linkToken?: components["schemas"]["DocumentVersionUploadRequest"]["link_token"];
   expectedCurrentVersionId: string;
   file: File;
   representationFormat: string;
@@ -127,6 +128,8 @@ export type TeamHubExternalProviderKeyStatus =
   components["schemas"]["ExternalProviderKeyStatus"];
 export type TeamHubExternalConnectionList =
   components["schemas"]["ExternalConnectionList"];
+export type TeamHubExternalConnectionWritePolicy =
+  components["schemas"]["ExternalConnectionWritePolicy"];
 export type TeamHubExternalConnectionAgentAccess =
   components["schemas"]["ExternalConnectionAgentAccess"];
 export type TeamHubExternalConnectionAgentAccessList =

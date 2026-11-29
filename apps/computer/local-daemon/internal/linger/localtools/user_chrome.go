@@ -2,8 +2,8 @@ package localtools
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -186,6 +186,10 @@ func versionAtLeast(version string, minimum [3]int) bool {
 // Preferences or Preferences. Unreadable preferences report false so that
 // Chrome decides.
 func extensionFileAccessOff(profileDirectory string) bool {
+	return extensionFileAccessOffFor(profileDirectory, playwrightExtensionID)
+}
+
+func extensionFileAccessOffFor(profileDirectory, extensionID string) bool {
 	read := false
 	for _, name := range []string{"Secure Preferences", "Preferences"} {
 		encoded, err := os.ReadFile(filepath.Join(profileDirectory, name))
@@ -203,11 +207,53 @@ func extensionFileAccessOff(profileDirectory string) bool {
 			continue
 		}
 		read = true
-		if setting := prefs.Extensions.Settings[playwrightExtensionID].AllowFileAccess; setting != nil && *setting {
+		if setting := prefs.Extensions.Settings[extensionID].AllowFileAccess; setting != nil && *setting {
 			return false
 		}
 	}
 	return read
+}
+
+// ExtensionInstalledInProfile reports whether extensionID is installed in
+// profile under Chrome's user data directory. In addition to the standard
+// Extensions/<id> folder used by store installs, it inspects Preferences and
+// Secure Preferences so Developer Mode unpacked extensions are detected too.
+func ExtensionInstalledInProfile(data, profile, extensionID string) bool {
+	if data == "" || profile == "" || extensionID == "" {
+		return false
+	}
+	if info, err := os.Stat(filepath.Join(data, profile, "Extensions", extensionID)); err == nil && info.IsDir() {
+		return true
+	}
+	for _, name := range []string{"Secure Preferences", "Preferences"} {
+		encoded, err := os.ReadFile(filepath.Join(data, profile, name))
+		if err != nil {
+			continue
+		}
+		var prefs struct {
+			Extensions struct {
+				Settings map[string]struct {
+					State    *int   `json:"state"`
+					Location int    `json:"location"`
+					Path     string `json:"path"`
+				} `json:"settings"`
+			} `json:"extensions"`
+		}
+		if json.Unmarshal(encoded, &prefs) != nil {
+			continue
+		}
+		entry, ok := prefs.Extensions.Settings[extensionID]
+		if !ok {
+			continue
+		}
+		if entry.State != nil && *entry.State != 1 {
+			continue
+		}
+		if entry.Path != "" || entry.Location != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // userChromeSeat names what one task holds in the owner's everyday Chrome:
@@ -220,22 +266,70 @@ func userChromeSeat(env []string, profile, agentID string) string {
 	return profile
 }
 
+func userChromeSeatForConnection(env []string, chrome *browserConnection, agentID string) string {
+	if chrome != nil && chrome.effectiveExtensionKind() == browserExtensionLinger {
+		return chrome.Profile + "\x00" + agentID
+	}
+	return userChromeSeat(env, chrome.Profile, agentID)
+}
+
 // findUserChrome resolves the Chrome profile with the Playwright Extension.
 // The extension token belongs to one profile; Chrome opens the connect page
 // in exactly that profile.
 func findUserChrome(env []string, requested string) (userChromeInstall, error) {
+	return findUserChromeForExtension(env, requested, playwrightExtensionID)
+}
+
+// findUserChromeForLinger resolves the Chrome profile with an installed Linger
+// extension, preferring the Chrome Web Store build over the unpacked dev build.
+func findUserChromeForLinger(env []string, requested string) (userChromeInstall, string, error) {
+	var lastErr error
+	for _, extensionID := range LingerExtensionIDs() {
+		chrome, err := findUserChromeForExtension(env, requested, extensionID)
+		if err == nil {
+			return chrome, extensionID, nil
+		}
+		lastErr = err
+		var browserErr *BrowserCommandError
+		if errors.As(err, &browserErr) && browserErr.Code == "BROWSER_UNAVAILABLE" {
+			return userChromeInstall{}, "", err
+		}
+	}
+	return userChromeInstall{}, "", lastErr
+}
+
+// installedLingerExtensionID returns the Linger extension ID installed in
+// profile (preferring the Chrome Web Store build over the unpacked dev build),
+// falling back to PrimaryLingerExtensionID when none is detected on disk.
+func installedLingerExtensionID(env []string, profile string) string {
+	if data := chromeUserDataDirectory(env); data != "" && profile != "" {
+		for _, extensionID := range LingerExtensionIDs() {
+			if ExtensionInstalledInProfile(data, profile, extensionID) {
+				return extensionID
+			}
+		}
+	}
+	return PrimaryLingerExtensionID()
+}
+
+func findUserChromeForExtension(env []string, requested, extensionID string) (userChromeInstall, error) {
 	executable := chromeExecutable(env)
 	if executable == "" {
 		return userChromeInstall{}, &BrowserCommandError{"BROWSER_UNAVAILABLE", "install Google Chrome to connect the everyday browser", false}
 	}
 	data := chromeUserDataDirectory(env)
 	installed := func(profile string) bool {
-		info, err := os.Stat(filepath.Join(data, profile, "Extensions", playwrightExtensionID))
-		return err == nil && info.IsDir()
+		return ExtensionInstalledInProfile(data, profile, extensionID)
+	}
+	extensionLabel := "Playwright Extension"
+	installHint := "install the Playwright Extension in Chrome, then copy its token"
+	if extensionID != playwrightExtensionID {
+		extensionLabel = "Linger Chrome extension"
+		installHint = "install the Linger Chrome extension in Chrome and try again"
 	}
 	if requested != "" {
 		if !installed(requested) {
-			return userChromeInstall{}, &BrowserCommandError{"BROWSER_EXTENSION_UNAVAILABLE", "install the Playwright Extension in the Chrome profile " + requested, false}
+			return userChromeInstall{}, &BrowserCommandError{"BROWSER_EXTENSION_UNAVAILABLE", "install the " + extensionLabel + " in the Chrome profile " + requested, false}
 		}
 		return userChromeInstall{executable, requested}, nil
 	}
@@ -258,69 +352,5 @@ func findUserChrome(env []string, requested string) (userChromeInstall, error) {
 			return userChromeInstall{executable, profile}, nil
 		}
 	}
-	return userChromeInstall{}, &BrowserCommandError{"BROWSER_EXTENSION_UNAVAILABLE", "install the Playwright Extension in Chrome, then copy its token", false}
-}
-
-// defaultBrowserNote names a non-Chromium default browser. Its sign-ins cannot
-// be reused; browser tools keep the dedicated Agent Chrome.
-func defaultBrowserNote(env []string) string {
-	name := defaultBrowserName(env)
-	if name == "" || name == "chrome" || name == "chromium" {
-		return ""
-	}
-	return "The default browser (" + name + ") cannot be connected; Agents use their own Chrome, which does not have the user's sign-ins."
-}
-
-func defaultBrowserName(env []string) string {
-	switch runtime.GOOS {
-	case "darwin":
-		home := environmentValue(env, "HOME")
-		if home == "" {
-			return ""
-		}
-		output, err := exec.Command("/usr/bin/plutil", "-convert", "json", "-o", "-", filepath.Join(home, "Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist")).Output()
-		if err != nil {
-			return ""
-		}
-		var handlers struct {
-			LSHandlers []struct {
-				Scheme string `json:"LSHandlerURLScheme"`
-				Role   string `json:"LSHandlerRoleAll"`
-			} `json:"LSHandlers"`
-		}
-		if json.Unmarshal(output, &handlers) != nil {
-			return ""
-		}
-		for _, handler := range handlers.LSHandlers {
-			if handler.Scheme == "https" {
-				return browserFamily(handler.Role)
-			}
-		}
-	case "windows":
-		return browserFamily(windowsDefaultBrowserProgID())
-	}
-	return ""
-}
-
-func browserFamily(identifier string) string {
-	value := strings.ToLower(identifier)
-	switch {
-	case value == "":
-		return ""
-	case strings.Contains(value, "chrome"):
-		return "chrome"
-	case strings.Contains(value, "chromium"):
-		return "chromium"
-	case strings.Contains(value, "safari"):
-		return "Safari"
-	case strings.Contains(value, "firefox"):
-		return "Firefox"
-	case strings.Contains(value, "edge"), strings.HasPrefix(value, "msedge"):
-		return "Microsoft Edge"
-	case strings.Contains(value, "brave"):
-		return "Brave"
-	case strings.Contains(value, "arc"):
-		return "Arc"
-	}
-	return identifier
+	return userChromeInstall{}, &BrowserCommandError{"BROWSER_EXTENSION_UNAVAILABLE", installHint, false}
 }

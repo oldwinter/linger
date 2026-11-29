@@ -39,6 +39,8 @@ import {
   createLocalComputerRouteHandlers,
   LocalComputerHttpError,
   registerLocalAsrTranscribeRoute,
+  registerLocalComputerBrowserPairingRoutes,
+  registerLocalComputerBrowserSkipRoute,
   registerLocalComputerCompatibilityRoutes,
   registerLocalComputerModelRoutes,
   registerLocalComputerModelSourceRoutes,
@@ -801,6 +803,8 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
   app.post(herdrCorePath, handlers.callLocalComputerHerdrCore);
   app.all(herdrCorePath, (context) => methodNotAllowed(context, "POST"));
   registerLocalComputerCompatibilityRoutes(app, handlers);
+  registerLocalComputerBrowserSkipRoute(app, handlers);
+  registerLocalComputerBrowserPairingRoutes(app, handlers);
   registerLocalComputerPermissionRoutes(app, handlers);
   registerLocalComputerModelRoutes(app, handlers);
   registerLocalComputerSpeechRoutes(app, handlers);

@@ -53,12 +53,12 @@ export function BrowserConnectionDecision({
   const [error, setError] = useState("");
   const owner = currentActorId === card.decision_owner.id;
 
-  async function decline() {
+  async function decide(decision: "deny" | "skipped") {
     setBusy(true);
     setError("");
     try {
       await onDecision({
-        decision: "deny",
+        decision,
         expectedVersion: card.version,
         messageId,
         requestId: card.decision_id,
@@ -103,11 +103,19 @@ export function BrowserConnectionDecision({
             </Button>
             <Button
               disabled={busy}
-              onClick={() => void decline()}
+              onClick={() => void decide("deny")}
               size="large"
               tone="subtle"
             >
               {t(cardsMessages.notNow)}
+            </Button>
+            <Button
+              disabled={busy}
+              onClick={() => void decide("skipped")}
+              size="large"
+              tone="ghost"
+            >
+              {t(cardsMessages.skipAndRemember)}
             </Button>
           </CardActions>
         ) : null}
@@ -134,6 +142,12 @@ function browserResult(card: DecisionMessageCard): {
 } {
   if (card.answer?.decision === "connected")
     return { icon: Tick02Icon, text: cardsMessages.connected, tone: "success" };
+  if (card.answer?.decision === "skipped")
+    return {
+      icon: Cancel01Icon,
+      text: cardsMessages.skippedBuiltInBrowser,
+      tone: "muted",
+    };
   switch (card.status) {
     case "denied":
       return {

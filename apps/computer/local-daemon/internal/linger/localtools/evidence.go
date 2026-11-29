@@ -32,6 +32,23 @@ var evidenceTimeout = 5 * time.Second
 // permission request.
 const maxScreenshotBytes = 262144 / 4 * 3
 
+// guardTarget runs a desktop target resolver only while the Operation's tools are open.
+func (op *operation) guardTarget(resolve func(context.Context, string, json.RawMessage) *permission.Desktop) func(context.Context, string, json.RawMessage) *permission.Desktop {
+	return func(ctx context.Context, name string, input json.RawMessage) *permission.Desktop {
+		op.mu.Lock()
+		if op.closing {
+			op.mu.Unlock()
+			return nil
+		}
+		op.active.Add(1)
+		op.mu.Unlock()
+		defer op.active.Done()
+		ctx, cancel := context.WithTimeout(ctx, evidenceTimeout)
+		defer cancel()
+		return resolve(ctx, name, input)
+	}
+}
+
 // guard runs an evidence collector only while the Operation's tools are open.
 func (op *operation) guard(collect func(context.Context, string, json.RawMessage) *permission.Evidence) func(context.Context, string, json.RawMessage) *permission.Evidence {
 	return func(ctx context.Context, name string, input json.RawMessage) *permission.Evidence {
@@ -128,7 +145,7 @@ func (op *operation) browserScreenshot(ctx context.Context) *permission.Screensh
 	if err != nil {
 		return nil
 	}
-	output := filepath.Clean(op.browserOutput())
+	output := filepath.Clean(op.activeBrowserOutput())
 	for _, link := range screenshotLink.FindAllStringSubmatch(string(result), -1) {
 		if path := filepath.Join(op.spec.WorkingDirectory, filepath.FromSlash(link[1])); filepath.Dir(path) == output {
 			_ = os.Remove(path)
@@ -147,9 +164,12 @@ func (op *operation) computerEvidence(ctx context.Context, name string, input js
 	cua := op.cua
 	op.cuaMu.Unlock()
 	if cua == nil || cua.retired() {
+		if target := op.resolveAppTarget(ctx, name, input); target != nil {
+			return &permission.Evidence{Desktop: target}
+		}
 		return nil
 	}
-	return cua.evidence(ctx, input)
+	return cua.evidence(ctx, name, input)
 }
 
 // desktopSteps are the steps a desktop call sends: the call itself, or the
@@ -172,7 +192,7 @@ func desktopSteps(input json.RawMessage) []map[string]any {
 	return steps
 }
 
-func (c *cuaSession) evidence(ctx context.Context, input json.RawMessage) *permission.Evidence {
+func (c *cuaSession) evidence(ctx context.Context, name string, input json.RawMessage) *permission.Evidence {
 	desktop := &permission.Desktop{}
 	var window *windowKey
 	var app any
@@ -202,7 +222,20 @@ func (c *cuaSession) evidence(ctx context.Context, input json.RawMessage) *permi
 		}
 	}
 	if window == nil {
+		if target := c.op.resolveAppTarget(ctx, name, input); target != nil {
+			desktop.BundleID = target.BundleID
+			if desktop.App == "" {
+				desktop.App = target.App
+			}
+			return &permission.Evidence{Desktop: desktop}
+		}
 		return nil
+	}
+	if bundleID, appName, ok := pidAppIdentity(ctx, int(window.pid)); ok {
+		desktop.BundleID = bundleID
+		if desktop.App == "" {
+			desktop.App = appName
+		}
 	}
 	windows, _ := c.appWindows(ctx, float64(window.pid))
 	for _, listed := range windows {
@@ -606,17 +639,21 @@ func applyDiff(previous map[int]string, text string) map[int]string {
 		if match[1] == "" {
 			return nil
 		}
-		first, _ := strconv.Atoi(match[1])
-		last, _ := strconv.Atoi(match[2])
-		moved, _ := strconv.Atoi(match[3])
+		first, err1 := strconv.Atoi(match[1])
+		last, err2 := strconv.Atoi(match[2])
+		moved, err3 := strconv.Atoi(match[3])
+		if err1 != nil || err2 != nil || err3 != nil {
+			return nil
+		}
 		shifts = append(shifts, shift{first, last, moved - first})
 	}
 	removed := map[int]bool{}
 	changes := diffRow.FindAllStringSubmatch(text, -1)
 	for _, match := range changes {
 		if match[1] == "-" {
-			index, _ := strconv.Atoi(match[2])
-			removed[index] = true
+			if index, err := strconv.Atoi(match[2]); err == nil {
+				removed[index] = true
+			}
 		}
 	}
 	rows := make(map[int]string, len(previous))
@@ -674,4 +711,46 @@ func (w *windowReads) row(token string) (windowKey, string, bool) {
 	}
 	row, found := current.rows[index]
 	return key, row, found
+}
+
+// rowsFor returns a copy of the latest observed rows for (pid, window), or nil.
+func (w *windowReads) rowsFor(pid, window int64) map[int]string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	current := w.windows[windowKey{pid: pid, window: window}]
+	if current == nil || len(current.rows) == 0 {
+		return nil
+	}
+	out := make(map[int]string, len(current.rows))
+	for k, v := range current.rows {
+		out[k] = v
+	}
+	return out
+}
+
+// hasWindow reports whether (pid, window) was already observed in this Operation.
+func (w *windowReads) hasWindow(pid, window int64) bool {
+	if pid <= 0 || window <= 0 {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, ok := w.windows[windowKey{pid: pid, window: window}]
+	return ok
+}
+
+// windowIDsForPIDs returns every observed window ID whose owning PID is in pids.
+func (w *windowReads) windowIDsForPIDs(pids map[int]bool) []int {
+	if len(pids) == 0 {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var ids []int
+	for key := range w.windows {
+		if key.window > 0 && pids[int(key.pid)] {
+			ids = append(ids, int(key.window))
+		}
+	}
+	return ids
 }

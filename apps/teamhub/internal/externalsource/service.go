@@ -20,12 +20,22 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
+type sentinelError struct {
+	kind string
+	msg  string
+}
+
+func (e sentinelError) Error() string { return e.msg }
+
+func (e sentinelError) ExternalSourceErrorKind() string { return e.kind }
+
+// Sentinel errors returned by external source operations.
 var (
-	ErrInvalid     = errors.New("invalid external source request")
-	ErrNotFound    = errors.New("external connection not found")
-	ErrNotActive   = errors.New("external connection is not active")
-	ErrUnavailable = errors.New("external source provider is unavailable")
-	ErrConflict    = errors.New("external source request conflicts with current state")
+	ErrInvalid     error = sentinelError{kind: "invalid", msg: "invalid external source request"}
+	ErrNotFound    error = sentinelError{kind: "not_found", msg: "external connection not found"}
+	ErrNotActive   error = sentinelError{kind: "not_active", msg: "external connection is not active"}
+	ErrUnavailable       = errors.New("external source provider is unavailable")
+	ErrConflict          = errors.New("external source request conflicts with current state")
 )
 
 // Provider is the Composio surface connected apps import through: connection
