@@ -226,8 +226,8 @@ function FragmentHostActions({ html, title }: { html: string; title: string }) {
         </span>
       ) : null}
       <ActionMenu
-        buttonClassName="flex size-7 items-center justify-center rounded-md border border-transparent bg-app-surface text-app-muted opacity-0 shadow-sm transition-opacity hover:bg-app-hover hover:text-app-ink focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus group-hover:opacity-100 group-focus-within:opacity-100 aria-expanded:opacity-100 [@media(hover:none)]:opacity-100"
-        itemClassName="flex min-h-[33px] w-full items-center gap-2 whitespace-nowrap rounded-sm px-2 py-1.5 text-left text-sm outline-none hover:bg-accent focus:bg-accent disabled:pointer-events-none disabled:opacity-50"
+        buttonClassName="flex size-8 items-center justify-center rounded-md border border-transparent bg-app-surface text-app-muted opacity-0 shadow-sm transition-opacity hover:bg-app-hover hover:text-app-ink focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus group-hover:opacity-100 group-focus-within:opacity-100 aria-expanded:opacity-100 [@media(hover:none)]:opacity-100"
+        itemClassName="flex min-h-9 w-full items-center gap-2 whitespace-nowrap rounded-sm px-2 py-1.5 text-left text-sm outline-none hover:bg-accent focus:bg-accent disabled:pointer-events-none disabled:opacity-50"
         items={[
           {
             icon: (

@@ -259,7 +259,7 @@ export function WorkItemAssigneePicker({
                         choice?.actorId === actor.id ? "true" : undefined
                       }
                       aria-label={actor.display_name}
-                      className="flex min-h-[33px] w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm hover:bg-accent focus-visible:bg-accent focus-visible:outline-none disabled:opacity-50"
+                      className="flex min-h-9 w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm hover:bg-accent focus-visible:bg-accent focus-visible:outline-none disabled:opacity-50"
                       data-assignee-option
                       disabled={assign.isPending}
                       key={actor.id}

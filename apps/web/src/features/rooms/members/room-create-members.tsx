@@ -288,7 +288,7 @@ export function RoomCreateMembers({
                   return (
                     <button
                       aria-pressed={checked}
-                      className="flex min-h-[33px] w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm hover:bg-accent focus-visible:bg-accent focus-visible:outline-none disabled:opacity-50"
+                      className="flex min-h-9 w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm hover:bg-accent focus-visible:bg-accent focus-visible:outline-none disabled:opacity-50"
                       data-member-option
                       disabled={
                         disabled || (!checked && selected.length >= 100)
