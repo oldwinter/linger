@@ -53,6 +53,9 @@ vi.mock("pdfjs-dist/build/pdf.worker.min.mjs?url", () => ({
   default: "/pdf.worker.mjs",
 }));
 
+import { translate } from "@/i18n/language";
+
+import { filePreviewMessages as m } from "./file-preview.messages";
 import { PdfPreviewAdapter } from "./pdf-preview-adapter";
 
 describe("PdfPreviewAdapter task lifecycle", () => {
@@ -120,10 +123,12 @@ describe("PdfPreviewAdapter task lifecycle", () => {
     );
     expect(screen.getByLabelText("PDF page 2")).toBeVisible();
     expect(
-      screen.getByRole("textbox", { name: "PDF page number" }),
+      screen.getByRole("textbox", { name: translate(m.pdfPageNumber) }),
     ).toHaveValue("2");
     expect(screen.getByText("of 2")).toBeVisible();
-    expect(screen.getByLabelText("PDF zoom level")).toHaveTextContent("120%");
+    expect(screen.getByLabelText(translate(m.pdfZoomLevel))).toHaveTextContent(
+      "120%",
+    );
   });
 
   it("puts the page's words on the picture and copies them as a sentence", async () => {
@@ -225,7 +230,9 @@ describe("PdfPreviewAdapter task lifecycle", () => {
       expect(screen.queryByText("Rendering PDF...")).not.toBeInTheDocument(),
     );
 
-    const input = screen.getByRole("textbox", { name: "PDF page number" });
+    const input = screen.getByRole("textbox", {
+      name: translate(m.pdfPageNumber),
+    });
     expect(input).toHaveValue("1");
     expect(screen.getByText("of 50")).toBeVisible();
 
@@ -265,7 +272,7 @@ describe("PdfPreviewAdapter task lifecycle", () => {
       expect(screen.queryByText("Rendering PDF...")).not.toBeInTheDocument(),
     );
 
-    const zoomLabel = screen.getByLabelText("PDF zoom level");
+    const zoomLabel = screen.getByLabelText(translate(m.pdfZoomLevel));
     const fitWidth = screen.getByRole("button", { name: "Fit width" });
     expect(zoomLabel).toHaveTextContent("100%");
     expect(fitWidth).toBeDisabled();
@@ -295,7 +302,9 @@ describe("PdfPreviewAdapter task lifecycle", () => {
     const viewer = screen.getByRole("document", {
       name: "PDF preview slides.pdf",
     });
-    const input = screen.getByRole("textbox", { name: "PDF page number" });
+    const input = screen.getByRole("textbox", {
+      name: translate(m.pdfPageNumber),
+    });
 
     fireEvent.keyDown(viewer, { key: "ArrowRight" });
     await waitFor(() => expect(input).toHaveValue("2"));
