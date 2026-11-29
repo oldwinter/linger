@@ -97,6 +97,7 @@ export function MeetingCarryBar() {
       <button
         aria-label={t(m.leaveRecording)}
         className="flex size-8 shrink-0 items-center justify-center rounded-full text-app-muted hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+        data-voice-risk="never"
         onClick={leaveBehind}
         type="button"
       >
