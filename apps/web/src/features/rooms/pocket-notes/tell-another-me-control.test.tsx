@@ -4,12 +4,14 @@ import { createMemoryRouter, RouterProvider } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { translate } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import {
   teamHubErrorResponse,
   type TestRouteHandler,
 } from "@/test/teamhub-test-server";
 
+import { pocketNotesMessages as m } from "./pocket-notes.messages";
 import { closePocketNote } from "./pocket-note-hold";
 import { PocketNoteHost } from "./pocket-note-host";
 import { PocketNoteLauncher } from "./pocket-note-launcher";
@@ -80,19 +82,25 @@ describe("Tell Another Me today's note", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Pocket Notes" }));
     fireEvent.click(
-      await screen.findByRole("button", { name: "Tell Another Me" }),
+      await screen.findByRole("button", { name: translate(m.tellAnotherMe) }),
     );
-    const preview = screen.getByRole("region", { name: "Tell Another Me" });
+    const preview = screen.getByRole("region", {
+      name: translate(m.tellAnotherMe),
+    });
     expect(preview.textContent).toContain("From today's Pocket note:");
     expect(preview.textContent).toContain("Buy milk");
 
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    fireEvent.click(screen.getByRole("button", { name: translate(m.send) }));
     expect(
-      await screen.findByRole("heading", { name: "Sent to Another Me" }),
+      await screen.findByRole("heading", {
+        name: translate(m.sentToAnotherMe),
+      }),
     ).toBeVisible();
     expect(post).toHaveBeenCalledOnce();
 
-    fireEvent.click(screen.getByRole("button", { name: "Open chat" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.openChat) }),
+    );
     expect(router.state.location.pathname).toBe(
       "/t/tenant-northstar/rooms/room-another-me/chat",
     );
@@ -118,16 +126,16 @@ describe("Tell Another Me today's note", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Pocket Notes" }));
     fireEvent.click(
-      await screen.findByRole("button", { name: "Tell Another Me" }),
+      await screen.findByRole("button", { name: translate(m.tellAnotherMe) }),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    fireEvent.click(screen.getByRole("button", { name: translate(m.send) }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Could not send. Try again.",
+      translate(m.couldNotSendTryAgain),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    fireEvent.click(screen.getByRole("button", { name: translate(m.send) }));
     await waitFor(() =>
       expect(
-        screen.getByRole("heading", { name: "Sent to Another Me" }),
+        screen.getByRole("heading", { name: translate(m.sentToAnotherMe) }),
       ).toBeVisible(),
     );
     expect(keys).toHaveLength(2);
@@ -138,7 +146,7 @@ describe("Tell Another Me today's note", () => {
     renderNotes();
     fireEvent.click(screen.getByRole("button", { name: "Pocket Notes" }));
     const button = await screen.findByRole("button", {
-      name: "Tell Another Me",
+      name: translate(m.tellAnotherMe),
     });
     expect(button).not.toHaveClass("absolute");
     expect(button.parentElement).toHaveClass("absolute");

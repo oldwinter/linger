@@ -110,6 +110,20 @@ export const roomListMessages = defineMessages("roomList", {
   workingPhaseReplying: "Replying",
   workingPhaseWorking: "Working",
   awayRecapTitle: "While you were away",
+  awayRecapNewMessages: {
+    one: "{count} new message",
+    other: "{count} new messages",
+  },
+  awayRecapInRooms: {
+    one: "in {count} room",
+    other: "in {count} rooms",
+  },
+  awayRecapMentions: {
+    one: "{count} mention",
+    other: "{count} mentions",
+  },
+  awayRecapSummary: "{messages} {rooms}",
+  awayRecapSummaryWithMentions: "{messages} {rooms}, {mentions}",
   dismissRecap: "Dismiss recap",
   dismiss: "Dismiss",
   anotherMeArrived: "Another Me arrived",

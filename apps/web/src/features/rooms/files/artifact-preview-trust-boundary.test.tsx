@@ -9,7 +9,10 @@ import {
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubDocument } from "@/features/teamhub/teamhub-types";
 
+import { translate } from "@/i18n/language";
+
 import { ArtifactPreviewSurface } from "./artifact-preview-surface";
+import { filePreviewMessages as filePreview } from "./file-preview.messages";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 
@@ -290,6 +293,38 @@ describe("ArtifactPreviewSurface trust boundary", () => {
     expect(
       await screen.findByText("This format is available as a download only."),
     ).toBeVisible();
+  });
+
+  it("raises sidebar Open and Download hit targets to 32px and uses app tokens", async () => {
+    const { node, runtime } = await previewFixture();
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <ArtifactPreviewSurface
+            node={node}
+            openDocumentHref="/docs/product"
+            variant="sidebar"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const open = await screen.findByRole("link", {
+      name: translate(filePreview.openDocument),
+    });
+    expect(open).toHaveClass(
+      "size-8",
+      "hover:bg-app-hover",
+      "focus-visible:ring-app-focus",
+    );
+    const download = screen.getByRole("button", {
+      name: translate(filePreview.downloadFile, { name: node.title }),
+    });
+    expect(download).toHaveClass(
+      "size-8",
+      "hover:bg-app-hover",
+      "focus-visible:ring-app-focus",
+    );
   });
 });
 

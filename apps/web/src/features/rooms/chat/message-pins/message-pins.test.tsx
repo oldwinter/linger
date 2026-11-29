@@ -33,6 +33,8 @@ import {
 } from "@/test/teamhub-test-server";
 
 import { translate } from "@/i18n/language";
+
+import { roomSurfaceMessages as roomSurface } from "../../room-surface.messages";
 import { chatMessages } from "../chat.messages";
 import { roomPinsQueryKey, roomPinsQueryOptions } from "../../room-queries";
 import { roomMessageUrl } from "../../room-routes";
@@ -626,9 +628,19 @@ describe("PinnedMessagesControl", () => {
     expect(await within(dialog).findAllByRole("listitem")).toHaveLength(3);
 
     const field = within(dialog).getByRole("searchbox", {
-      name: "Search pinned messages",
+      name: translate(roomSurface.searchPinnedMessages),
     });
     fireEvent.change(field, { target: { value: "SHIP" } });
+    const clear = within(dialog).getByRole("button", {
+      name: translate(roomSurface.clearPinnedSearch),
+    });
+    expect(clear).toHaveClass("size-8", "hover:bg-app-hover");
+    expect(clear).not.toHaveClass("size-5");
+    expect(field.closest("label")).toHaveClass(
+      "h-9",
+      "border-app-border",
+      "bg-app-surface",
+    );
 
     const rows = within(dialog).getAllByRole("listitem");
     expect(rows).toHaveLength(1);

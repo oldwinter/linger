@@ -29,6 +29,7 @@ import {
   TeamHubTestServer,
   teamHubErrorResponse,
 } from "@/test/teamhub-test-server";
+import { translate } from "@/i18n/language";
 
 import {
   morningQuietUntil,
@@ -39,6 +40,7 @@ import * as avatarImages from "./members/actor-avatar-image";
 import { writeRoomComposerDraft, type RoomComposerDraft } from "./room-drafts";
 import { writeCatchUpWalk } from "./catch-up";
 import { clearRoomUnreadFilter } from "./room-unread-filter";
+import { roomListMessages as roomList } from "./room-list.messages";
 import { RoomSecondaryNavigation } from "./room-secondary-navigation";
 import { tenantRoomsQueryKey } from "./room-queries";
 import {
@@ -90,13 +92,27 @@ describe("RoomSecondaryNavigation attention", () => {
       </MemoryRouter>,
     );
 
-    const recap = screen.getByRole("region", { name: "While you were away" });
-    expect(recap).toHaveTextContent("3 new messages in 1 room, 1 mention");
+    const recap = screen.getByRole("region", {
+      name: translate(roomList.awayRecapTitle),
+    });
+    expect(recap).toHaveTextContent(
+      translate(roomList.awayRecapSummaryWithMentions, {
+        mentions: translate(roomList.awayRecapMentions, { count: 1 }),
+        messages: translate(roomList.awayRecapNewMessages, { count: 3 }),
+        rooms: translate(roomList.awayRecapInRooms, { count: 1 }),
+      }),
+    );
     // Catch up lives inside the recap card while it is open instead of stacking
     // a second standalone banner above it.
-    expect(screen.getAllByRole("link", { name: /^Catch up/ })).toHaveLength(1);
     expect(
-      within(recap).getByRole("link", { name: "Catch up, 2 chats" }),
+      screen.getAllByRole("link", {
+        name: translate(roomList.catchUpChats, { count: 2 }),
+      }),
+    ).toHaveLength(1);
+    expect(
+      within(recap).getByRole("link", {
+        name: translate(roomList.catchUpChats, { count: 2 }),
+      }),
     ).toHaveAttribute("href", "/t/tenant-a/rooms/catch-up");
     const messages = screen
       .getByRole("heading", { name: "Messages" })
@@ -107,14 +123,20 @@ describe("RoomSecondaryNavigation attention", () => {
     ).toBeTruthy();
 
     fireEvent.click(
-      within(recap).getByRole("button", { name: "Dismiss recap" }),
+      within(recap).getByRole("button", {
+        name: translate(roomList.dismissRecap),
+      }),
     );
     expect(
-      screen.queryByRole("region", { name: "While you were away" }),
+      screen.queryByRole("region", {
+        name: translate(roomList.awayRecapTitle),
+      }),
     ).not.toBeInTheDocument();
     // Dismissing the recap leaves the standalone Catch up link available.
     expect(
-      screen.getByRole("link", { name: "Catch up, 2 chats" }),
+      screen.getByRole("link", {
+        name: translate(roomList.catchUpChats, { count: 2 }),
+      }),
     ).toHaveAttribute("href", "/t/tenant-a/rooms/catch-up");
   });
 
@@ -1732,7 +1754,7 @@ describe("Room navigation unread filter", () => {
       ).getByTitle("1 unread mention"),
     ).toBeVisible();
     expect(
-      screen.getByRole("region", { name: "While you were away" }),
+      screen.getByRole("region", { name: translate(roomList.awayRecapTitle) }),
     ).toBeVisible();
   });
 
