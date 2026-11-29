@@ -78,20 +78,24 @@ describe("PanelTabStrip", () => {
     expect(selectedTab.querySelector("svg")).toHaveAttribute("width", "16");
     expect(screen.getByRole("button", { name: "Close notes.md" })).toHaveClass(
       "size-8",
+      "focus-visible:outline-none",
+      "focus-visible:ring-1",
+      "focus-visible:ring-inset",
+      "focus-visible:ring-app-focus",
     );
     const add = screen.getByRole("button", { name: "Add panel view" });
     const reset = screen.getByRole("button", { name: "Maximize sidebar" });
     expect(add.parentElement).toBe(tablist.parentElement);
     expect(add.previousElementSibling).toBe(tablist);
-    expect(add).toHaveClass("size-7");
+    expect(add).toHaveClass("size-8");
     expect(add.querySelector("svg")).toHaveAttribute("width", "16");
     expect(add.querySelector("svg")).toHaveAttribute("stroke-width", "2");
     expect(reset.parentElement).not.toBe(add.parentElement);
     expect(reset.parentElement).not.toHaveClass("border-l");
-    expect(reset).toHaveClass("size-7");
+    expect(reset).toHaveClass("size-8");
     expect(reset.querySelector("svg")).toHaveAttribute("width", "16");
     const hide = screen.getByRole("button", { name: "Hide sidebar" });
-    expect(hide).toHaveClass("size-7", "rounded-lg", "bg-card");
+    expect(hide).toHaveClass("size-8", "rounded-lg", "bg-card");
     expect(
       hide.querySelector('[data-testid="sidebar-visibility-fill"]'),
     ).toBeTruthy();
@@ -182,7 +186,7 @@ describe("PanelTabStrip", () => {
     expect(toolbar).not.toHaveClass("border-b");
     expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
     const add = screen.getByRole("button", { name: "Add panel view" });
-    expect(add).toHaveClass("size-7", "text-muted-foreground");
+    expect(add).toHaveClass("size-8", "text-muted-foreground");
     expect(add).not.toHaveClass("bg-card");
     expect(add).toBeEnabled();
     fireEvent.click(add);
@@ -193,7 +197,7 @@ describe("PanelTabStrip", () => {
     fireEvent.click(screen.getByRole("button", { name: "Maximize sidebar" }));
     expect(onToggleMaximize).toHaveBeenCalledOnce();
     expect(screen.getByRole("button", { name: "Hide sidebar" })).toHaveClass(
-      "size-7",
+      "size-8",
       "rounded-lg",
       "bg-card",
     );
