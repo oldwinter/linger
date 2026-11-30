@@ -213,6 +213,46 @@ describe("the Dashboard in the language on screen", () => {
       within(detail).getByRole("button", { name: words.postComment }),
     ).toHaveAttribute("data-voice-risk", "never");
   });
+
+  it("translates mandate attribution and bulk Copy links in Chinese", async () => {
+    await setLanguage("zh-CN");
+    const runtime = createTestTeamHubRuntime();
+    const human = runtime.seed.identity.actors[0]!;
+    runtime.seed.workItems = [
+      workItem(human, {
+        id: "workitem-mandate-zh",
+        mandate: {
+          event_external_id: "evt-1",
+          event_source: "manual",
+          guideline_version: 1,
+          owner_actor_id: human.id,
+          recorded_at: "2026-07-30T00:00:00Z",
+          revoked: true,
+          rule_id: "rule-1",
+          rule_text: "Triage nightly alerts",
+          strength: "create_and_delegate",
+        },
+        number: 12,
+        title: "Investigate nightly alert",
+      }),
+    ];
+
+    renderPage(runtime, "/t/tenant-northstar/dashboard");
+
+    expect(
+      await screen.findByText(
+        words.mandateCreatedAndDelegatedRevoked.replace(
+          "{rule}",
+          "Triage nightly alerts",
+        ),
+      ),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: words.selectAll }));
+    expect(
+      await screen.findByRole("button", { name: words.copyLinks }),
+    ).toBeVisible();
+  });
 });
 
 function workItem(

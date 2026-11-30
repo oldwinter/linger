@@ -519,7 +519,7 @@ function ThreadPanelContent({
             threadRoomId
               ? t(chatMessages.replyInThisThread)
               : threadOpenError
-                ? "Thread could not be opened"
+                ? t(chatMessages.threadCouldNotBeOpened)
                 : t(chatMessages.openingThread)
           }
           ref={composerRef}

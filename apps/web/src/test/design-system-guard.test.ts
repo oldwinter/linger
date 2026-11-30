@@ -12,6 +12,8 @@ const BLOCKING_BROWSER_DIALOG =
   /\b(?:window|globalThis)\.(?:confirm|alert|prompt)\s*\(/u;
 const ARBITRARY_HEX_CLASS = /\b(?:bg|text|border)-\[#[0-9a-fA-F]{3,8}\b/u;
 const POSITION_UTILITY = /(?:^|\s)(?:[a-z0-9-]+:)*(?:absolute|fixed)(?=\s|$)/u;
+const APP_COLOR_UTILITY =
+  /\b(?:bg|text|border|ring|outline|fill|stroke|from|to|via|divide|decoration|accent|caret)-(app-[a-z0-9-]+)\b/gu;
 
 describe("design-system guardrails", () => {
   it("uses placeholder:text-app-placeholder instead of muted text tokens", async () => {
@@ -56,9 +58,44 @@ describe("design-system guardrails", () => {
       "Use semantic tokens from visual-theme.css and globals.css instead of arbitrary hex utilities (`bg-[#...]`, `text-[#...]`, `border-[#...]`).",
     ).toEqual([]);
   });
+
+  it("declares every Tailwind app-* color utility in @theme inline in globals.css", async () => {
+    const globals = await readFile(join(srcRoot, "app/globals.css"), "utf8");
+    const themeColors = parseThemeInlineColors(globals);
+    const violations = await scanFiles(srcRoot, /\.tsx?$/u, (file, text) =>
+      findUndeclaredAppColorUtilities(text, themeColors).map(
+        ({ line, utility }) => `${file}:${line} (${utility})`,
+      ),
+    );
+    expect(
+      violations,
+      "Register every Tailwind `app-*` color utility in `@theme inline` in `src/app/globals.css` so Tailwind v4 emits CSS for it.",
+    ).toEqual([]);
+  });
+
+  it("inverts monochrome login wordmark and model brand logos in Town Dark mode", async () => {
+    const globals = await readFile(join(srcRoot, "app/globals.css"), "utf8");
+    expect(globals).toMatch(
+      /:root\[data-theme="dark"\]\s+\.auth-brand-wordmark[\s\S]*?filter:\s*invert\(1\)/u,
+    );
+    expect(globals).toMatch(
+      /:root\[data-theme="dark"\]\s+img\[data-brand-monochrome="true"\][\s\S]*?filter:\s*invert\(1\)/u,
+    );
+  });
 });
 
 describe("design-system guardrail detectors", () => {
+  it("detects undeclared Tailwind app-* color utilities while allowing declared tokens", () => {
+    const declared = new Set(["app-ink", "app-status-success-text"]);
+    const sample = [
+      'const ok = "text-app-ink text-app-status-success-text";',
+      'const bad = "bg-app-status-missing focus-visible:border-app-field-unknown";',
+    ].join("\n");
+    expect(findUndeclaredAppColorUtilities(sample, declared)).toEqual([
+      { line: 2, utility: "bg-app-status-missing" },
+      { line: 2, utility: "border-app-field-unknown" },
+    ]);
+  });
   it("detects competing position utilities on <Button> even across multiline props", () => {
     const sample = [
       "export function Bad() {",
@@ -275,4 +312,31 @@ function lineNumberAt(source: string, offset: number): number {
     if (source[index] === "\n") line += 1;
   }
   return line;
+}
+
+function parseThemeInlineColors(globalsCss: string): Set<string> {
+  const match = /@theme inline \{([\s\S]*?)\n\}/u.exec(globalsCss);
+  const colors = new Set<string>();
+  if (!match) return colors;
+  for (const entry of match[1]!.matchAll(/--color-([a-z0-9-]+):/gu)) {
+    colors.add(entry[1]!);
+  }
+  return colors;
+}
+
+function findUndeclaredAppColorUtilities(
+  source: string,
+  declared: ReadonlySet<string>,
+): { line: number; utility: string }[] {
+  const violations: { line: number; utility: string }[] = [];
+  const lines = source.split("\n");
+  for (let index = 0; index < lines.length; index += 1) {
+    for (const match of lines[index]!.matchAll(APP_COLOR_UTILITY)) {
+      const token = match[1]!;
+      if (!declared.has(token)) {
+        violations.push({ line: index + 1, utility: match[0] });
+      }
+    }
+  }
+  return violations;
 }

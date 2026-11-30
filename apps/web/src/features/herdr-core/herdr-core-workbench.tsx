@@ -333,18 +333,24 @@ export function HerdrCoreWorkbench({
   }
 
   function copyStartCommand() {
-    void navigator.clipboard?.writeText(START_COMMAND).then(() => {
-      setCopiedStartCmd(true);
-      window.setTimeout(() => setCopiedStartCmd(false), 1_500);
-    });
+    void navigator.clipboard
+      ?.writeText(START_COMMAND)
+      .then(() => {
+        setCopiedStartCmd(true);
+        window.setTimeout(() => setCopiedStartCmd(false), 1_500);
+      })
+      .catch(() => undefined);
   }
 
   function copySelectedAddress() {
     if (!selectedTerminal) return;
-    void navigator.clipboard?.writeText(selectedTerminal.address).then(() => {
-      setCopiedAddress(true);
-      window.setTimeout(() => setCopiedAddress(false), 1_500);
-    });
+    void navigator.clipboard
+      ?.writeText(selectedTerminal.address)
+      .then(() => {
+        setCopiedAddress(true);
+        window.setTimeout(() => setCopiedAddress(false), 1_500);
+      })
+      .catch(() => undefined);
   }
 
   const statusError =

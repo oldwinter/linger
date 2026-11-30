@@ -239,10 +239,13 @@ export function TerminalLightView({
 
   function copyLandedPath() {
     if (!landedPath) return;
-    void navigator.clipboard?.writeText(landedPath).then(() => {
-      setCopiedPath(true);
-      window.setTimeout(() => setCopiedPath(false), 1_500);
-    });
+    void navigator.clipboard
+      ?.writeText(landedPath)
+      .then(() => {
+        setCopiedPath(true);
+        window.setTimeout(() => setCopiedPath(false), 1_500);
+      })
+      .catch(() => undefined);
   }
 
   const blockedKindLabel = (() => {

@@ -1119,7 +1119,7 @@ function SpeechModelRow({
             <div
               className={cn(
                 "h-full rounded-full bg-app-info transition-[width] duration-200",
-                isVerifying && "animate-pulse",
+                isVerifying && "motion-safe:animate-pulse",
               )}
               data-download-step={download?.step}
               style={{ width: `${progressPercent}%` }}

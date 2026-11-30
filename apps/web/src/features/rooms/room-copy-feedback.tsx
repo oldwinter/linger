@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 
+import { commonMessages } from "@/i18n/common.messages";
+import { useT } from "@/i18n/use-translation";
+
 export type RoomCopyState = "idle" | "copied" | "failed";
 
 /** Long enough to read, matching the message menu's Copied tick. */
@@ -32,16 +35,17 @@ export function useRoomClipboardCopy(text: () => string) {
 
 /** A refused write keeps saying so until the next attempt. */
 export function RoomCopyStatus({ state }: { state: RoomCopyState }) {
+  const t = useT();
   if (state === "copied")
     return (
       <span className="text-xs leading-4 text-app-muted" role="status">
-        Copied
+        {t(commonMessages.copied)}
       </span>
     );
   if (state === "failed")
     return (
       <span className="text-xs leading-4 text-app-danger" role="alert">
-        Copy failed
+        {t(commonMessages.copyFailed)}
       </span>
     );
   return null;

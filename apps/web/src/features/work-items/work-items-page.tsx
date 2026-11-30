@@ -1639,13 +1639,18 @@ function WorkItemMandateNote({
 }: {
   mandate: NonNullable<TeamHubWorkItem["mandate"]>;
 }) {
+  const t = useT();
+  const message =
+    mandate.strength === "create_and_delegate"
+      ? mandate.revoked
+        ? m.mandateCreatedAndDelegatedRevoked
+        : m.mandateCreatedAndDelegated
+      : mandate.revoked
+        ? m.mandateCreatedRevoked
+        : m.mandateCreated;
   return (
     <span className="mt-2 block text-[12px] leading-4 text-app-subtle [overflow-wrap:anywhere]">
-      {mandate.strength === "create_and_delegate"
-        ? "Created and delegated"
-        : "Created"}{" "}
-      by Another Me under your rule “{mandate.rule_text}”
-      {mandate.revoked ? " · mandate revoked" : ""}
+      {t(message, { rule: mandate.rule_text })}
     </span>
   );
 }

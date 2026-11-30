@@ -74,6 +74,7 @@ export const agentInfoMessages = defineMessages("agentInfo", {
   profileLabel: "{name} profile",
   closeProfile: "Close profile",
   noPublicHandle: "No public handle",
+  member: "Member",
   handleMember: "{handle} · Member",
   human: "Human",
   agent: "Agent",

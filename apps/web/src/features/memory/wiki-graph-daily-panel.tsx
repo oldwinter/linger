@@ -301,7 +301,7 @@ export function WikiGraphDailyPanel({
                 className="underline underline-offset-2"
                 to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(sentReport.roomId)}/chat?message=${encodeURIComponent(sentReport.messageId)}`}
               >
-                Open message
+                {t(m.openMessage)}
               </Link>
             </span>
           ) : null}

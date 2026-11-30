@@ -330,8 +330,8 @@ export function RoutineDialog({
           >
             {save.isPending
               ? routine
-                ? "Saving…"
-                : "Creating…"
+                ? t(m.saving)
+                : t(m.creating)
               : routine
                 ? t(commonMessages.save)
                 : t(m.create)}

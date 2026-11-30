@@ -1,7 +1,7 @@
 import { LinkSquare02Icon } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { type FormEvent, useReducer } from "react";
+import { type FormEvent, type ReactNode, useReducer } from "react";
 import { Link, useInRouterContext } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -286,14 +286,19 @@ export function BrowserConnectionDialog({
               {lockedComputerId ? (
                 t(computersMessages.computerNoLongerConnected)
               ) : (
-                <>
-                  You don&apos;t have a Local Computer yet. Connect one in{" "}
-                  <ComputersSettingsLink
-                    onNavigate={requestClose}
-                    tenantId={tenantId}
-                  />{" "}
-                  first. Cloud Computers can&apos;t use your browser.
-                </>
+                <RichMessage
+                  message={computersMessages.noLocalComputerYet}
+                  tags={{
+                    link: (text) => (
+                      <ComputersSettingsLink
+                        onNavigate={requestClose}
+                        tenantId={tenantId}
+                      >
+                        {text}
+                      </ComputersSettingsLink>
+                    ),
+                  }}
+                />
               )}
             </FormFeedback>
           ) : (
@@ -517,9 +522,11 @@ export function BrowserConnectionDialog({
 }
 
 function ComputersSettingsLink({
+  children,
   onNavigate,
   tenantId,
 }: {
+  children: ReactNode;
   onNavigate: () => void;
   tenantId: string;
 }) {
@@ -530,13 +537,13 @@ function ComputersSettingsLink({
   if (inRouter) {
     return (
       <Link className={className} onClick={onNavigate} to={to}>
-        Settings › Computers
+        {children}
       </Link>
     );
   }
   return (
     <a className={className} href={to} onClick={onNavigate}>
-      Settings › Computers
+      {children}
     </a>
   );
 }

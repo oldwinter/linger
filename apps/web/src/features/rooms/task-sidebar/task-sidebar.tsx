@@ -833,6 +833,7 @@ function MountedPanelTab({
 }
 
 function EmptyThreadPanel({ hidden }: { hidden: boolean }) {
+  const t = useT();
   return (
     <div
       className={
@@ -849,11 +850,10 @@ function EmptyThreadPanel({ hidden }: { hidden: boolean }) {
           <Icon icon={Message01Icon} size={16} />
         </span>
         <h3 className="text-sm font-semibold text-foreground">
-          No thread selected
+          {t(m.noThreadSelected)}
         </h3>
         <p className="text-xs leading-5 text-app-muted">
-          Choose Reply in Thread on any message in this Room to follow and
-          continue the discussion here.
+          {t(m.noThreadSelectedBody)}
         </p>
       </div>
     </div>

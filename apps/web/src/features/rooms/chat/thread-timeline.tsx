@@ -2,6 +2,7 @@ import { Fragment, type PropsWithChildren, type ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT, useTranslation } from "@/i18n/use-translation";
 
 import { chatMessages } from "./chat.messages";
@@ -84,7 +85,7 @@ export function ThreadTimeline({
             <p className="min-w-0 flex-1">{openError}</p>
             {onRetryOpen ? (
               <Button onClick={onRetryOpen} size="compact" tone="secondary">
-                Retry
+                {t(commonMessages.retry)}
               </Button>
             ) : null}
           </div>
@@ -95,11 +96,11 @@ export function ThreadTimeline({
             role="alert"
           >
             <p className="min-w-0 flex-1">
-              Replies could not be loaded. Try again.
+              {t(chatMessages.repliesLoadFailed)}
             </p>
             {onRetry ? (
               <Button onClick={onRetry} size="compact" tone="secondary">
-                Retry
+                {t(commonMessages.retry)}
               </Button>
             ) : null}
           </div>

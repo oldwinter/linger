@@ -127,6 +127,7 @@ export const workItemsMessages = defineMessages("workItems", {
   exportAndShare: "Export & share",
   exportCsv: "Export CSV",
   copyBoardMarkdown: "Copy board as Markdown",
+  copyLinks: "Copy links",
   copyViewLink: "Copy view link",
   downloadFailed: "Download failed",
   copyFailed: "Copy failed",
@@ -242,4 +243,14 @@ export const workItemsMessages = defineMessages("workItems", {
   submitComment: "Submit",
   commentCouldNotBeAdded: "The comment could not be added.",
   workItemCouldNotBeSent: "The Work Item could not be sent to the Room.",
+  mandateCreated: "Created by Another Me under your rule “{rule}”",
+  mandateCreatedAndDelegated:
+    "Created and delegated by Another Me under your rule “{rule}”",
+  mandateCreatedRevoked:
+    "Created by Another Me under your rule “{rule}” · mandate revoked",
+  mandateCreatedAndDelegatedRevoked:
+    "Created and delegated by Another Me under your rule “{rule}” · mandate revoked",
+  mandateStoryCreated: "Created by Another Me under “{rule}”.",
+  mandateStoryCreatedAndHandedOff:
+    "Created and handed off by Another Me under “{rule}”.",
 });

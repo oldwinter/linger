@@ -138,7 +138,7 @@ export function HeaderAlertNotice({
       {open ? (
         <div className="absolute top-full right-0 z-30 pt-1.5">
           <div
-            className="flex w-72 items-start gap-2 rounded-xl bg-app-surface px-3 py-2.5 text-xs text-app-ink shadow-lg"
+            className="flex w-72 max-w-[calc(100vw-1.5rem)] items-start gap-2 rounded-xl bg-app-surface px-3 py-2.5 text-xs text-app-ink shadow-lg"
             role="alert"
           >
             <span

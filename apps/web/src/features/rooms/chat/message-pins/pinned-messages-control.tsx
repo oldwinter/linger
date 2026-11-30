@@ -359,7 +359,7 @@ export function PinnedMessagesControl({
                                 size="compact"
                                 tone="ghost"
                               >
-                                Go to message
+                                {t(m.goToMessage)}
                               </Button>
                               <Button
                                 disabled={unpinning}
@@ -367,7 +367,7 @@ export function PinnedMessagesControl({
                                 size="compact"
                                 tone="ghost"
                               >
-                                Unpin
+                                {t(m.unpin)}
                               </Button>
                               <PinnedMessageLinkCopy
                                 message={pin.message}
@@ -379,7 +379,7 @@ export function PinnedMessagesControl({
                                 className="mt-1 text-xs text-app-danger"
                                 role="alert"
                               >
-                                Could not unpin the message.
+                                {t(m.couldNotUnpinPinned)}
                               </p>
                             ) : null}
                           </li>

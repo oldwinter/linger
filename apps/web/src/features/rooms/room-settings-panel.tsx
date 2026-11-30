@@ -21,6 +21,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { roomDialogMessages } from "./room-dialogs.messages";
 import { roomSettingsMessages as m } from "./room-settings.messages";
+import { routinesMessages } from "./task-sidebar/routines.messages";
 import {
   requireRoomScope,
   roomQueryKey,
@@ -154,7 +155,7 @@ function RoomSettingsContent({
               {onOpenRoutines ? (
                 <PanelFooterAction onClick={onOpenRoutines}>
                   <Icon icon={Clock01Icon} size={14} />
-                  Routines
+                  {t(routinesMessages.routines)}
                 </PanelFooterAction>
               ) : null}
               {room.participation === "left" ? null : (

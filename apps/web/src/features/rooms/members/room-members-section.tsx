@@ -361,7 +361,7 @@ export function RoomMembersSection({
           size="compact"
           tone="secondary"
         >
-          Copy members
+          {t(m.copyMembers)}
         </Button>
         {copyState === "copied" ? (
           <span className="text-xs leading-4 text-app-muted" role="status">
@@ -370,7 +370,7 @@ export function RoomMembersSection({
         ) : null}
         {copyState === "failed" ? (
           <span className="text-xs leading-4 text-app-danger" role="alert">
-            Copy failed
+            {t(commonMessages.copyFailed)}
           </span>
         ) : null}
       </div>
@@ -563,7 +563,7 @@ function AddMemberDialog({
           ))
         ) : (
           <p className="p-4 text-center text-sm text-muted-foreground">
-            Everyone in this space is already in this Room.
+            {t(m.everyoneInSpaceAdded)}
           </p>
         )}
       </div>

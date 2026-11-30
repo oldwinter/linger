@@ -34,6 +34,7 @@ export const wikiTimelineMessages = defineMessages("wikiTimeline", {
   roomsUnavailable: "Rooms are unavailable.",
   noRoomsAvailable: "No Rooms available.",
   sentToRoom: "Sent to {room}.",
+  openMessage: "Open message",
   reportCouldNotBeSent: "The report could not be sent to the Room.",
 
   // Ruler.

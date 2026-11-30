@@ -17,6 +17,9 @@ import {
   createTestTeamHubRuntime,
 } from "@/test/teamhub-test-runtime";
 
+import { PinnedMessagesCopyAction } from "./chat/message-pins/pinned-messages-copy";
+import { ThreadCopyAction } from "./chat/thread-copy";
+import { RoomCopyStatus } from "./room-copy-feedback";
 import { RoomSettingsPanel } from "./room-settings-panel";
 import { RoomHistoryShareDialog } from "./sharing/room-history-share-dialog";
 
@@ -100,5 +103,46 @@ describe("Room settings in the language on screen", () => {
         name: words.openSharedLinkFrom.replace("{date}", date),
       }),
     ).toBeVisible();
+  });
+
+  it("translates Routines action, Copy members, Copy pins, Copy thread, and copy feedback in Chinese", async () => {
+    await setLanguage("zh-CN");
+    const runtime = createTestTeamHubRuntime();
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RoomSettingsPanel
+            onOpenRoutines={vi.fn()}
+            roomId="room-all"
+            tenantId="tenant-northstar"
+          />
+          <PinnedMessagesCopyAction
+            origin="https://linger.example"
+            pins={[]}
+            roomName="all"
+            tenantId="tenant-northstar"
+          />
+          <ThreadCopyAction actorDisplayNames={{}} messages={[]} />
+          <RoomCopyStatus state="copied" />
+          <RoomCopyStatus state="failed" />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByRole("button", { name: zhCN.routines.routines }),
+    ).toBeVisible();
+    expect(
+      await screen.findByRole("button", { name: words.copyMembers }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: zhCN.chat.copyPins }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: zhCN.chat.copyThread }),
+    ).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent(zhCN.common.copied);
+    expect(screen.getByRole("alert")).toHaveTextContent(zhCN.common.copyFailed);
   });
 });

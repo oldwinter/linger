@@ -217,10 +217,13 @@ export function HerdrCoreCockpitCard({
         : t(m.cockpitUnavailable);
 
   function copyStartCommand() {
-    void navigator.clipboard?.writeText(START_COMMAND).then(() => {
-      setCopiedCmd(true);
-      window.setTimeout(() => setCopiedCmd(false), 1_500);
-    });
+    void navigator.clipboard
+      ?.writeText(START_COMMAND)
+      .then(() => {
+        setCopiedCmd(true);
+        window.setTimeout(() => setCopiedCmd(false), 1_500);
+      })
+      .catch(() => undefined);
   }
 
   return (

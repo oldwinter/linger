@@ -610,6 +610,7 @@ function LaterTodayButton({
   laterAt: Date;
   routine: TeamHubScheduledRoutine;
 }) {
+  const t = useT();
   const queryClient = useQueryClient();
   const [failed, setFailed] = useState(false);
   const hold = useMutation({
@@ -643,11 +644,11 @@ function LaterTodayButton({
         onClick={() => hold.mutate()}
         type="button"
       >
-        {hold.isPending ? "Holding" : "Later today"}
+        {hold.isPending ? t(m.holdingReminder) : t(m.laterToday)}
       </button>
       {failed ? (
         <span className="text-xs text-destructive" role="alert">
-          Could not hold it.
+          {t(m.couldNotHoldReminder)}
         </span>
       ) : null}
     </span>
