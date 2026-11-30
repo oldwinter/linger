@@ -169,12 +169,6 @@ const sortMessages: Record<WorkItemDashboardSort, Message<string>> = {
   updated: m.sortUpdated,
 };
 
-const sortLabels: Record<WorkItemDashboardSort, string> = {
-  newest: "Newest first",
-  priority: "Most urgent",
-  updated: "Recently updated",
-};
-
 export function WorkItemsPage() {
   const { client } = useTeamHubRuntime();
   const location = useLocation();
@@ -472,7 +466,7 @@ function WorkItemsLoadedView({
     filters: activeFilterLabels(filters, roomFilter.options, t),
     origin: window.location.origin,
     sections: exportSections,
-    sortLabel: sortLabels[sort],
+    sortLabel: t(sortMessages[sort]),
     tenantId,
   });
   const boardCsv = workItemBoardCsv({

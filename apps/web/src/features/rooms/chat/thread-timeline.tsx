@@ -73,8 +73,8 @@ export function ThreadTimeline({
             <p className="text-[12px] font-medium text-app-muted">
               {t(chatMessages.openingThread)}
             </p>
-            <div className="h-16 animate-pulse rounded-lg bg-app-hover" />
-            <div className="h-16 animate-pulse rounded-lg bg-app-hover" />
+            <div className="h-16 motion-safe:animate-pulse rounded-lg bg-app-hover" />
+            <div className="h-16 motion-safe:animate-pulse rounded-lg bg-app-hover" />
           </div>
         ) : null}
         {openError ? (

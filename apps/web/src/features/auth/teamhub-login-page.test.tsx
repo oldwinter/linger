@@ -717,6 +717,27 @@ describe("TeamHubLoginPage in the desktop app", () => {
       expect(englishButton).toHaveAttribute("aria-pressed", "true"),
     );
   });
+
+  it("renders the inline Linger wordmark with currentColor letterforms and an uninverted brand dot", () => {
+    renderAuthenticationPage({});
+    const wordmark = screen.getByRole("img", { name: "Linger" });
+    expect(wordmark.tagName.toLowerCase()).toBe("svg");
+    expect(wordmark).toHaveClass("auth-brand-wordmark");
+
+    const paths = [...wordmark.querySelectorAll("path")];
+    const dotPaths = paths.filter(
+      (path) => path.getAttribute("data-wordmark-dot") === "true",
+    );
+    const letterPaths = paths.filter(
+      (path) => path.getAttribute("data-wordmark-dot") !== "true",
+    );
+    expect(dotPaths).toHaveLength(1);
+    expect(dotPaths[0]).toHaveClass("auth-brand-wordmark-dot");
+    expect(letterPaths.length).toBeGreaterThan(0);
+    for (const path of letterPaths) {
+      expect(path).toHaveAttribute("fill", "currentColor");
+    }
+  });
 });
 
 /**

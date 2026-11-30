@@ -13,7 +13,7 @@ const BLOCKING_BROWSER_DIALOG =
 const ARBITRARY_HEX_CLASS = /\b(?:bg|text|border)-\[#[0-9a-fA-F]{3,8}\b/u;
 const POSITION_UTILITY = /(?:^|\s)(?:[a-z0-9-]+:)*(?:absolute|fixed)(?=\s|$)/u;
 const APP_COLOR_UTILITY =
-  /\b(?:bg|text|border|ring|outline|fill|stroke|from|to|via|divide|decoration|accent|caret)-(app-[a-z0-9-]+)\b/gu;
+  /\b(?:bg|text|border(?:-[trblxyse])?|ring(?:-offset)?|shadow|outline|fill|stroke|from|to|via|divide|decoration|accent|caret)-(app-[a-z0-9-]+)\b/gu;
 
 describe("design-system guardrails", () => {
   it("uses placeholder:text-app-placeholder instead of muted text tokens", async () => {
@@ -59,9 +59,22 @@ describe("design-system guardrails", () => {
     ).toEqual([]);
   });
 
-  it("declares every Tailwind app-* color utility in @theme inline in globals.css", async () => {
-    const globals = await readFile(join(srcRoot, "app/globals.css"), "utf8");
-    const themeColors = parseThemeInlineColors(globals);
+  it("declares every Tailwind app-* color utility in @theme inline and defines its backing --app-* token", async () => {
+    const [globals, visualTheme] = await Promise.all([
+      readFile(join(srcRoot, "app/globals.css"), "utf8"),
+      readFile(join(srcRoot, "app/visual-theme.css"), "utf8"),
+    ]);
+    const themeEntries = parseThemeInlineColorEntries(globals);
+    const themeColors = new Set(themeEntries.keys());
+    const declaredVars = parseDeclaredCssVariables(visualTheme);
+    const missingBackingVars = [...themeEntries.entries()]
+      .filter(([, cssVar]) => cssVar !== null && !declaredVars.has(cssVar))
+      .map(([token, cssVar]) => `--color-${token} -> ${cssVar}`);
+    expect(
+      missingBackingVars,
+      "Every `--color-app-*` entry in `@theme inline` that references `var(--app-*)` must exist in `src/app/visual-theme.css`.",
+    ).toEqual([]);
+
     const violations = await scanFiles(srcRoot, /\.tsx?$/u, (file, text) =>
       findUndeclaredAppColorUtilities(text, themeColors).map(
         ({ line, utility }) => `${file}:${line} (${utility})`,
@@ -73,28 +86,59 @@ describe("design-system guardrails", () => {
     ).toEqual([]);
   });
 
-  it("inverts monochrome login wordmark and model brand logos in Town Dark mode", async () => {
+  it("styles the login wordmark via currentColor without inverting its brand dot, and inverts monochrome img logos in Town Dark", async () => {
     const globals = await readFile(join(srcRoot, "app/globals.css"), "utf8");
-    expect(globals).toMatch(
-      /:root\[data-theme="dark"\]\s+\.auth-brand-wordmark[\s\S]*?filter:\s*invert\(1\)/u,
+    const monochromeDarkBlock = findCssRuleBody(
+      globals,
+      ':root[data-theme="dark"] img[data-brand-monochrome="true"]',
     );
-    expect(globals).toMatch(
-      /:root\[data-theme="dark"\]\s+img\[data-brand-monochrome="true"\][\s\S]*?filter:\s*invert\(1\)/u,
+    expect(monochromeDarkBlock).not.toBeNull();
+    expect(monochromeDarkBlock).toMatch(/\bfilter:\s*invert\(1\)/u);
+
+    const wordmarkDarkBlock = findCssRuleBody(
+      globals,
+      ':root[data-theme="dark"] .auth-brand-wordmark',
     );
+    expect(wordmarkDarkBlock).not.toBeNull();
+    expect(wordmarkDarkBlock).toMatch(/\bcolor:\s*var\(--app-ink\)/u);
+    expect(wordmarkDarkBlock).not.toMatch(/\bfilter:\s*invert\(/u);
+
+    const wordmarkDotBlock = findCssRuleBody(
+      globals,
+      ".auth-brand-wordmark-dot",
+    );
+    expect(wordmarkDotBlock).not.toBeNull();
+    expect(wordmarkDotBlock).toMatch(/\bfill:\s*#fda946\b/iu);
   });
 });
 
 describe("design-system guardrail detectors", () => {
-  it("detects undeclared Tailwind app-* color utilities while allowing declared tokens", () => {
+  it("detects undeclared Tailwind app-* color utilities including directional borders, ring offsets, and shadows", () => {
     const declared = new Set(["app-ink", "app-status-success-text"]);
     const sample = [
-      'const ok = "text-app-ink text-app-status-success-text";',
-      'const bad = "bg-app-status-missing focus-visible:border-app-field-unknown";',
+      'const ok = "text-app-ink border-t-app-ink text-app-status-success-text";',
+      'const bad = "bg-app-status-missing focus-visible:border-app-field-unknown border-t-app-missing ring-offset-app-missing shadow-app-missing";',
     ].join("\n");
     expect(findUndeclaredAppColorUtilities(sample, declared)).toEqual([
       { line: 2, utility: "bg-app-status-missing" },
       { line: 2, utility: "border-app-field-unknown" },
+      { line: 2, utility: "border-t-app-missing" },
+      { line: 2, utility: "ring-offset-app-missing" },
+      { line: 2, utility: "shadow-app-missing" },
     ]);
+  });
+
+  it("scopes CSS rule extraction to the target selector declaration block", () => {
+    const sample = [
+      ':root[data-theme="dark"] .auth-brand-wordmark { color: var(--app-ink); }',
+      ':root[data-theme="dark"] img[data-brand-monochrome="true"] { filter: invert(1); }',
+    ].join("\n");
+    const wordmarkBlock = findCssRuleBody(
+      sample,
+      ':root[data-theme="dark"] .auth-brand-wordmark',
+    );
+    expect(wordmarkBlock).toContain("color: var(--app-ink)");
+    expect(wordmarkBlock).not.toContain("invert(1)");
   });
   it("detects competing position utilities on <Button> even across multiline props", () => {
     const sample = [
@@ -314,14 +358,39 @@ function lineNumberAt(source: string, offset: number): number {
   return line;
 }
 
-function parseThemeInlineColors(globalsCss: string): Set<string> {
+function parseThemeInlineColorEntries(
+  globalsCss: string,
+): Map<string, string | null> {
   const match = /@theme inline \{([\s\S]*?)\n\}/u.exec(globalsCss);
-  const colors = new Set<string>();
+  const colors = new Map<string, string | null>();
   if (!match) return colors;
-  for (const entry of match[1]!.matchAll(/--color-([a-z0-9-]+):/gu)) {
-    colors.add(entry[1]!);
+  for (const entry of match[1]!.matchAll(
+    /--color-([a-z0-9-]+):\s*([^;]+);/gu,
+  )) {
+    const varMatch = /var\((--app-[a-z0-9-]+)\)/u.exec(entry[2]!);
+    colors.set(entry[1]!, varMatch ? varMatch[1]! : null);
   }
   return colors;
+}
+
+function parseDeclaredCssVariables(css: string): Set<string> {
+  const vars = new Set<string>();
+  for (const match of css.matchAll(/(--[a-z0-9-]+)\s*:/gu)) {
+    vars.add(match[1]!);
+  }
+  return vars;
+}
+
+function findCssRuleBody(css: string, selector: string): string | null {
+  const escaped = selector
+    .replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")
+    .replace(/\s+/gu, "\\s+");
+  const pattern = new RegExp(
+    `(?:^|[\\n},])\\s*${escaped}(?:\\s*,[^{]*)?\\s*\\{([^}]*)\\}`,
+    "u",
+  );
+  const match = pattern.exec(css);
+  return match ? match[1]! : null;
 }
 
 function findUndeclaredAppColorUtilities(

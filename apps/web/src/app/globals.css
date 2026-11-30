@@ -478,6 +478,11 @@ a[href][aria-disabled="true"],
   display: block;
   width: 8rem;
   height: auto;
+  color: #141414;
+}
+
+.auth-brand-wordmark-dot {
+  fill: #fda946;
 }
 
 .linger-brand-mark {
@@ -5685,9 +5690,14 @@ button.question-choice:focus-visible {
   border-color: hsl(var(--town-border));
 }
 
+/* Keep the Linger wordmark letterforms light in Town Dark without inverting the
+   warm amber brand dot (#fda946). */
+:root[data-theme="dark"] .auth-brand-wordmark {
+  color: var(--app-ink);
+}
+
 /* Monochrome black SVGs rendered via <img> ignore CSS currentColor and vanish
    on Town Dark surfaces unless inverted. */
-:root[data-theme="dark"] .auth-brand-wordmark,
 :root[data-theme="dark"] img[data-brand-monochrome="true"] {
   filter: invert(1);
 }

@@ -2,12 +2,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { Suspense } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
+import { defineGlobalProperty } from "@/test/global-properties";
 import {
   createTestTeamHubRuntime,
   type TestTeamHubRuntime,
@@ -252,6 +253,21 @@ describe("the Dashboard in the language on screen", () => {
     expect(
       await screen.findByRole("button", { name: words.copyLinks }),
     ).toBeVisible();
+
+    const writeText = vi.fn(async () => undefined);
+    defineGlobalProperty(navigator, "clipboard", {
+      value: { writeText },
+    });
+    fireEvent.click(screen.getByRole("button", { name: words.exportAndShare }));
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: words.copyBoardMarkdown }),
+    );
+    expect(writeText).toHaveBeenCalledWith(
+      expect.stringContaining(words.sortUpdated),
+    );
+    expect(writeText).not.toHaveBeenCalledWith(
+      expect.stringContaining("Recently updated"),
+    );
   });
 });
 

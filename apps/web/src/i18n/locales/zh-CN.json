@@ -3934,6 +3934,7 @@
   },
   "routines": {
     "appListeners": "应用监听",
+    "chooseFutureTime": "请为一次性 Routine 选择未来的时间。",
     "chooseTime": "请选择时间",
     "chooseWeekday": "请至少选择一天。",
     "chooseWhen": "请选择 Routine 的运行时间。",
@@ -3991,6 +3992,8 @@
     "notWatchingApp": "未监听 {app}",
     "once": "一次",
     "onceAt": "一次 · {when}",
+    "pastDateTime": "该日期和时间已经过了，请选择未来的时间。",
+    "pastTimeToday": "今天的这个时间已经过了，请选择稍后的时间或其他日期。",
     "pauseRoutine": "暂停 Routine",
     "paused": "已暂停",
     "pausedRoutine": "已暂停“{name}”",

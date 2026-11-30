@@ -81,6 +81,10 @@ export const routinesMessages = defineMessages("routines", {
   create: "Create",
   chooseWhen: "Choose when the Routine runs.",
   chooseWeekday: "Choose at least one weekday.",
+  pastTimeToday:
+    "That time has already passed today. Choose a later time or another day.",
+  pastDateTime: "That date and time has already passed. Choose a future time.",
+  chooseFutureTime: "Choose a future time for a one-time routine.",
   instructionRequired: "Say what the Routine should do.",
   minuteIntervalAgentOnly:
     "Minute-interval routines can only be edited by an Agent.",

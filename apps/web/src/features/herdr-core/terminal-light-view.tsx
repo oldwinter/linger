@@ -17,6 +17,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -24,6 +25,7 @@ import { fileToBase64, HerdrCoreApiError, type HerdrCoreClient } from "./api";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import { terminalDisplayName, terminalStatusWord } from "./tree";
 import type { HerdrCoreTerminal } from "./types";
+import { useHerdrClipboard } from "./use-herdr-clipboard";
 
 const QUICK_KEYS = [
   { label: "y", keys: ["y", "enter"] },
@@ -68,7 +70,7 @@ export function TerminalLightView({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<ActionFeedback | null>(null);
   const [landedPath, setLandedPath] = useState<string | null>(null);
-  const [copiedPath, setCopiedPath] = useState(false);
+  const pathCopy = useHerdrClipboard();
   const [confirmingKill, setConfirmingKill] = useState(false);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
 
@@ -239,14 +241,19 @@ export function TerminalLightView({
 
   function copyLandedPath() {
     if (!landedPath) return;
-    void navigator.clipboard
-      ?.writeText(landedPath)
-      .then(() => {
-        setCopiedPath(true);
-        window.setTimeout(() => setCopiedPath(false), 1_500);
-      })
-      .catch(() => undefined);
+    pathCopy.copy(landedPath);
   }
+
+  const copiedPath = Boolean(
+    landedPath &&
+    pathCopy.state.status === "copied" &&
+    pathCopy.state.target === landedPath,
+  );
+  const copyPathFailed = Boolean(
+    landedPath &&
+    pathCopy.state.status === "failed" &&
+    pathCopy.state.target === landedPath,
+  );
 
   const blockedKindLabel = (() => {
     switch (terminal.status?.kind) {
@@ -556,6 +563,12 @@ export function TerminalLightView({
             </Button>
           </div>
         </div>
+      ) : null}
+
+      {copyPathFailed ? (
+        <p className="text-xs text-app-danger" role="alert">
+          {t(commonMessages.copyFailed)}
+        </p>
       ) : null}
 
       {/* Quick approval key bar + prompt/reply sender */}

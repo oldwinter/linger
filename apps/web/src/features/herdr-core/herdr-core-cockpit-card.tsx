@@ -6,12 +6,13 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { TeamHubApi } from "@/features/teamhub/teamhub-api";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -33,6 +34,7 @@ import type {
   HerdrCoreStatusResponse,
   HerdrCoreTerminal,
 } from "./types";
+import { useHerdrClipboard } from "./use-herdr-clipboard";
 
 export type HerdrCoreCockpitDensity = "compact" | "verbose";
 
@@ -97,7 +99,9 @@ export function HerdrCoreCockpitCard({
 }: HerdrCoreCockpitCardProps) {
   const t = useT();
   const isCompact = density === "compact";
-  const [copiedCmd, setCopiedCmd] = useState(false);
+  const startCmdCopy = useHerdrClipboard();
+  const copiedCmd = startCmdCopy.state.status === "copied";
+  const copyCmdFailed = startCmdCopy.state.status === "failed";
   const desktopApi = useMemo(() => getDesktopHerdrCoreApi(), []);
   const shouldProbeDesktopBridge =
     isDesktopLocalComputer &&
@@ -217,13 +221,7 @@ export function HerdrCoreCockpitCard({
         : t(m.cockpitUnavailable);
 
   function copyStartCommand() {
-    void navigator.clipboard
-      ?.writeText(START_COMMAND)
-      .then(() => {
-        setCopiedCmd(true);
-        window.setTimeout(() => setCopiedCmd(false), 1_500);
-      })
-      .catch(() => undefined);
+    startCmdCopy.copy(START_COMMAND);
   }
 
   return (
@@ -336,6 +334,14 @@ export function HerdrCoreCockpitCard({
                 />
                 <span>{copiedCmd ? t(m.copied) : t(m.copyCommand)}</span>
               </Button>
+              {copyCmdFailed ? (
+                <span
+                  className="text-[11px] font-medium text-app-danger"
+                  role="alert"
+                >
+                  {t(commonMessages.copyFailed)}
+                </span>
+              ) : null}
             </div>
           ) : null}
         </div>

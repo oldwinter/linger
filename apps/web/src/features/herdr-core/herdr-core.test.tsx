@@ -1055,3 +1055,247 @@ describe("HerdrCoreCockpitCard Magpie telemetry widget", () => {
     expect(screen.getByText("herdr-core offline")).toBeVisible();
   });
 });
+
+describe("herdr-core clipboard and reduced-motion hardening", () => {
+  function stubClipboard(
+    clipboard: { writeText: (value: string) => Promise<void> } | undefined,
+    execCommandResult: boolean,
+  ) {
+    defineGlobalProperty(navigator, "clipboard", {
+      configurable: true,
+      value: clipboard,
+    });
+    const execCommand = vi.fn(() => execCommandResult);
+    defineGlobalProperty(document, "execCommand", {
+      configurable: true,
+      value: execCommand,
+    });
+    return { execCommand };
+  }
+
+  it("routes HerdrCoreCockpitCard copy through writeClipboardText with fallback and failure alert", async () => {
+    const unavailableStatus: HerdrCoreStatusResponse = {
+      available: false,
+      version: null,
+      core_id: null,
+      core_name: null,
+      pid: null,
+      uptime_ms: null,
+      live_count: 0,
+      finished_count: 0,
+      blocked_count: 0,
+      working_count: 0,
+      machines: [],
+    };
+
+    // Rejection with failing execCommand reports Copy failed without setting Copied.
+    const rejectWrite = vi.fn(async () => {
+      throw new DOMException("Denied", "NotAllowedError");
+    });
+    stubClipboard({ writeText: rejectWrite }, false);
+    renderWithQuery(
+      <HerdrCoreCockpitCard computerId="comp-1" status={unavailableStatus} />,
+    );
+
+    const copyBtn = screen.getByRole("button", { name: "Copy command" });
+    fireEvent.click(copyBtn);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Copy failed");
+    expect(copyBtn).toHaveTextContent("Copy command");
+
+    // Undefined navigator.clipboard falls back to execCommand("copy") and succeeds.
+    const { execCommand } = stubClipboard(undefined, true);
+    fireEvent.click(copyBtn);
+    await waitFor(() => expect(copyBtn).toHaveTextContent("Copied"));
+    expect(execCommand).toHaveBeenCalledWith("copy");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("surfaces Copy failed across Workbench start command, Workbench header address, Sidebar list address, and Light View landed path", async () => {
+    const rejectWrite = vi.fn(async () => {
+      throw new Error("Permission denied");
+    });
+    stubClipboard({ writeText: rejectWrite }, false);
+
+    // 1. Unavailable Workbench start command copy failure.
+    const unavailableClient = createHerdrCoreClient({
+      computerId: "comp-1",
+      baseOrigin: "http://127.0.0.1:3000",
+      fetchImpl: vi.fn(
+        async () =>
+          new Response(JSON.stringify({ available: false }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+      ),
+    });
+    const unavailableView = renderWithQuery(
+      <HerdrCoreWorkbench client={unavailableClient} computerId="comp-1" />,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Copy command" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent("Copy failed");
+    unavailableView.unmount();
+
+    // 2. Live Workbench: header address, sidebar row address, and Light View landed file path.
+    const liveTerminal = sampleTerminal({
+      address: "t1",
+      name: "reviewer",
+    });
+    const liveClient: HerdrCoreClient = {
+      computerId: "comp-1",
+      transportMode: "teamhub_relay",
+      directBridge: null,
+      getStatus: vi.fn(async () => ({
+        available: true,
+        version: "0.1.21",
+        core_id: "core-1",
+        core_name: "mac",
+        pid: 1,
+        uptime_ms: 1000,
+        live_count: 1,
+        finished_count: 0,
+        blocked_count: 0,
+        working_count: 0,
+        machines: [],
+      })),
+      listTerminals: vi.fn(async () => ({
+        terminals: [liveTerminal],
+        machines: [],
+      })),
+      getTerminal: vi.fn(async () => ({ terminal: liveTerminal })),
+      readTerminal: vi.fn(async () => ({
+        text: "ready",
+        complete: true,
+        how: "screen",
+      })),
+      launchTerminal: vi.fn(async () => ({ terminal: liveTerminal })),
+      sendPrompt: vi.fn(async () => ({ started: true, turn: 1 })),
+      sendKeys: vi.fn(async () => ({ turn: 1 })),
+      interruptTerminal: vi.fn(async () => ({ outcome: "stopped" })),
+      killTerminal: vi.fn(async () => ({ killed: true })),
+      removeTerminal: vi.fn(async () => undefined),
+      labelTerminal: vi.fn(async () => ({ ok: true })),
+      putFile: vi.fn(async (input) => ({
+        path: `/tmp/herdr/${input.name}`,
+        name: input.name,
+      })),
+      listTemplates: vi.fn(async () => ({ templates: [] })),
+      listMachines: vi.fn(async () => ({ machines: [] })),
+      getDoc: vi.fn(async () => ({ value: { spaces: [] }, version: 1 })),
+      putDoc: vi.fn(async () => ({ version: 2 })),
+      buildAttachWsUrl: vi.fn(
+        () => "ws://127.0.0.1:49999/herdr-core/attach?address=t1",
+      ),
+    };
+
+    renderWithQuery(
+      <HerdrCoreWorkbench client={liveClient} computerId="comp-1" />,
+    );
+    expect(await screen.findByText("ready")).toBeVisible();
+
+    // Header copy-address button reports Copy failed.
+    fireEvent.click(screen.getByTestId("herdr-copy-address"));
+    await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(1));
+    expect(screen.getByRole("alert")).toHaveTextContent("Copy failed");
+
+    // Sidebar list row copy-address button also uses writeClipboardText and reports Copy failed.
+    const sidebar = screen.getByTestId("herdr-terminal-list");
+    fireEvent.click(
+      within(sidebar).getByRole("button", { name: "Copy address t1" }),
+    );
+    expect(await within(sidebar).findByRole("alert")).toHaveTextContent(
+      "Copy failed",
+    );
+
+    // Light view landed file copy-path button reports Copy failed on rejection and succeeds on fallback.
+    const lightView = screen.getByTestId("herdr-light-view");
+    const uploadInput = lightView.querySelector(
+      'input[type="file"]',
+    ) as HTMLInputElement;
+    const file = new File(["notes"], "notes.txt", { type: "text/plain" });
+    Object.defineProperty(file, "arrayBuffer", {
+      value: async () => new TextEncoder().encode("notes").buffer,
+    });
+    fireEvent.change(uploadInput, { target: { files: [file] } });
+    expect(
+      await within(lightView).findByText("File landed at /tmp/herdr/notes.txt"),
+    ).toBeVisible();
+
+    fireEvent.click(
+      within(lightView).getByRole("button", { name: "Copy path" }),
+    );
+    expect(await within(lightView).findByRole("alert")).toHaveTextContent(
+      "Copy failed",
+    );
+
+    stubClipboard(undefined, true);
+    fireEvent.click(
+      within(lightView).getByRole("button", { name: "Copy path" }),
+    );
+    await waitFor(() =>
+      expect(within(lightView).getByText("Copied")).toBeVisible(),
+    );
+    expect(within(lightView).queryByRole("alert")).toBeNull();
+  });
+
+  it("handles LazyXtermView landed path copy failure and gates pulse dots behind motion-safe", async () => {
+    defineGlobalProperty(globalThis, "WebSocket", {
+      configurable: true,
+      value: FakeWebSocket,
+    });
+    stubClipboard(
+      {
+        writeText: vi.fn(async () => {
+          throw new Error("Blocked");
+        }),
+      },
+      false,
+    );
+
+    const client = createHerdrCoreClient({
+      computerId: "comp-1",
+      baseOrigin: "http://127.0.0.1:3000",
+    });
+
+    const { container } = render(
+      <LazyXtermView address="t1" client={client} />,
+    );
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+
+    // Connecting phase dot uses motion-safe:animate-pulse rather than ungated animate-pulse.
+    const connectingDot = container.querySelector(
+      '[data-pty-phase="connecting"] > span[aria-hidden="true"]',
+    );
+    expect(connectingDot).toHaveClass("motion-safe:animate-pulse");
+    expect(connectingDot).not.toHaveClass("animate-pulse");
+
+    const ws = FakeWebSocket.instances[0]!;
+    act(() => {
+      ws.emitOpen();
+      ws.emitMessage(
+        JSON.stringify({
+          type: "put_result",
+          ok: true,
+          path: "/tmp/herdr/report.md",
+          name: "report.md",
+        }),
+      );
+    });
+
+    const copyButton = screen.getByRole("button", { name: "Copy path" });
+    fireEvent.click(copyButton);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Copy failed");
+    expect(copyButton).toHaveTextContent("Copy path");
+
+    // Closing transitions to reconnecting phase whose dot is also motion-safe gated.
+    act(() => {
+      ws.close();
+    });
+    const reconnectingDot = container.querySelector(
+      '[data-pty-phase="reconnecting"] > span[aria-hidden="true"]',
+    );
+    expect(reconnectingDot).toHaveClass("motion-safe:animate-pulse");
+    expect(reconnectingDot).not.toHaveClass("animate-pulse");
+  });
+});

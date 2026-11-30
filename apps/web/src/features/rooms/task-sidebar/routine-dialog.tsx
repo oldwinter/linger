@@ -141,8 +141,8 @@ export function RoutineDialog({
     new Date(draft.runAt).getTime() <= Date.now();
   const pastTimeHint = pastOnceTime
     ? draft.runAt.slice(0, 10) === localDay(0)
-      ? "That time has already passed today. Choose a later time or another day."
-      : "That date and time has already passed. Choose a future time."
+      ? t(m.pastTimeToday)
+      : t(m.pastDateTime)
     : null;
 
   const save = useMutation({
@@ -152,9 +152,7 @@ export function RoutineDialog({
         cadence.kind === "once" &&
         Date.parse(cadence.run_at ?? "") <= Date.now()
       ) {
-        throw new Error(
-          pastTimeHint ?? "Choose a future time for a one-time routine.",
-        );
+        throw new Error(pastTimeHint ?? translate(m.chooseFutureTime));
       }
       const nextName = name.trim() || routineName(draft);
       if (!draft.instruction.trim())
