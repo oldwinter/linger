@@ -1568,23 +1568,26 @@ function AttachmentPreview({
 
   if (isImage && objectUrl && attachment.status === "ready") {
     return (
-      <div className="group relative h-10 shrink-0">
+      <div className="group flex h-10 shrink-0 items-stretch [@media(pointer:coarse)]:h-11">
         <button
           aria-label={t(composerMessages.previewFile, { name: file.name })}
-          className="block h-10 overflow-hidden rounded-md border border-border focus-visible:outline-2 focus-visible:outline-app-focus"
+          className="block h-full overflow-hidden rounded-md border border-border focus-visible:outline-2 focus-visible:outline-app-focus"
           onClick={() => setPreviewOpen(true)}
           type="button"
         >
+          {/* A portrait photo is far narrower than the remove control at this
+              row height, so the control keeps a slot of its own and the
+              thumbnail never grows narrower than one tappable square. */}
           <img
             alt=""
-            className="h-full w-auto max-w-none object-cover"
+            className="h-full w-auto min-w-10 max-w-none object-cover [@media(pointer:coarse)]:min-w-11"
             src={objectUrl}
           />
         </button>
         <button
           data-voice-risk="never"
           aria-label={t(composerMessages.removeFile, { name: file.name })}
-          className="pointer-events-none absolute right-0 top-0 flex size-8 items-center justify-center rounded-bl bg-foreground/60 text-background opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 focus-visible:outline-2 focus-visible:outline-app-focus [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:size-8"
+          className="pointer-events-none ml-0.5 flex w-8 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-muted hover:text-foreground group-hover:pointer-events-auto group-hover:bg-muted/60 group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:bg-muted/60 group-focus-within:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-app-focus [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:bg-muted/60 [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:w-11"
           onClick={onRemove}
           type="button"
         >

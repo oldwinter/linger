@@ -1379,7 +1379,7 @@ describe("MessageComposer", () => {
     expect(overlay?.querySelectorAll("[data-reference-kind]")).toHaveLength(2);
   });
 
-  it("enlarges image attachment remove controls to 32px (including coarse pointers)", async () => {
+  it("keeps an image's remove control beside the thumbnail, not over it", async () => {
     const originalCreateObjectUrl = URL.createObjectURL;
     const originalRevokeObjectUrl = URL.revokeObjectURL;
     defineGlobalProperty(URL, "createObjectURL", {
@@ -1397,10 +1397,21 @@ describe("MessageComposer", () => {
         target: { files: [image] },
       });
 
-      const remove = await screen.findByRole("button", {
-        name: "Remove photo.png",
+      const preview = await screen.findByRole("button", {
+        name: "Preview photo.png",
       });
-      expect(remove).toHaveClass("size-8", "[@media(pointer:coarse)]:size-8");
+      const remove = screen.getByRole("button", { name: "Remove photo.png" });
+      // An overlaid control covered most of a portrait thumbnail, so the
+      // control sits in its own slot beside the image instead.
+      expect(remove.parentElement).toBe(preview.parentElement);
+      expect(preview.contains(remove)).toBe(false);
+      expect(remove).not.toHaveClass("absolute");
+      expect(preview.querySelector("img")).toHaveClass("min-w-10");
+      expect(remove).toHaveClass(
+        "w-8",
+        "[@media(pointer:coarse)]:w-11",
+        "group-hover:opacity-100",
+      );
     } finally {
       defineGlobalProperty(URL, "createObjectURL", {
         configurable: true,
