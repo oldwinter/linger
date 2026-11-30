@@ -7,7 +7,11 @@ import type {
 import { waitForVoiceDelay } from "@/features/teamhub/voice-request-scope";
 import { refreshVoiceMediaPolicy } from "@/features/voice-settings/voice-settings-queries";
 
-import type { VoiceModeModes } from "./voice-mode-session";
+/** Which Voice Mode the server allows for the current Human. */
+export interface VoiceModeModes {
+  dictation: boolean;
+  live: boolean;
+}
 
 const localSpeechWaitMs = 15_000;
 const localSpeechPollMs = 1_000;

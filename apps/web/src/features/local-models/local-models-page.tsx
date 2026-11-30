@@ -11,7 +11,14 @@ import {
   useQueryClient,
   useSuspenseQuery,
 } from "@tanstack/react-query";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 
 import { AutoHeight } from "@/components/ui/auto-height";
@@ -100,6 +107,7 @@ import {
   buildModelGroups,
   diskStorageSummary,
   downloadStopped,
+  formatGigabytes,
   hostBlocker,
   joinList,
   loadCheck,
@@ -792,6 +800,14 @@ function ComputerModels({
       {status && (shownTab === "byok" || shownTab === "voice") ? null : view ? (
         <>
           <ModelStorageSummaryRow isLocalDesktop={isLocalDesktop} view={view} />
+          {status?.mode === "subscription" ? (
+            <div className="mt-5">
+              <FormFeedback tone="info">
+                This computer currently uses Subscription. Switching away from
+                Subscription cannot be reversed from this page.
+              </FormFeedback>
+            </div>
+          ) : null}
           <Library
             blocker={blocker}
             computer={computer}

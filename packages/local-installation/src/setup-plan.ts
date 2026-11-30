@@ -11,7 +11,7 @@ import {
   recommendRuntimeFromDaemon,
   type DaemonRuntimeStatus,
 } from "./daemon-runtime-probe.js";
-import { DEFAULT_GPU_SHARING } from "./setup-selection.js";
+import { DEFAULT_GPU_SHARING, type SetupChoice } from "./setup-selection.js";
 import {
   isLibraryModel,
   listSetupModels,
@@ -20,9 +20,8 @@ import {
 } from "./setup-models.js";
 import { windowsPrivateRefusal } from "./windows-private.js";
 
-export { DEFAULT_GPU_SHARING };
+export { DEFAULT_GPU_SHARING, type SetupChoice };
 
-export type SetupChoice = "local-models" | "codex" | "claude" | "pi";
 export type RuntimeChoice = Exclude<SetupChoice, "local-models">;
 /**
  * Runtime and model source are separate: local models also run behind a

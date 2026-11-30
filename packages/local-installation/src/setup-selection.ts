@@ -5,8 +5,12 @@ import {
   loadInstance,
   type Instance,
 } from "./instance.js";
-import { DEFAULT_GPU_SHARING, type SetupChoice } from "./setup-plan.js";
-export { DEFAULT_GPU_SHARING };
+export type SetupChoice = "local-models" | "codex" | "claude" | "pi";
+
+/**
+ * Whether local-model planning shares GPUs that other programs also use.
+ */
+export const DEFAULT_GPU_SHARING = true;
 export function validateSetupChoice(
   value: unknown,
 ): asserts value is SetupChoice {

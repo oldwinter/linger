@@ -24,8 +24,11 @@ import {
 import type { VoiceLiveLine } from "./live/voice-live-arbiter";
 import type { VoiceModeState } from "./voice-mode-controller";
 import type { VoiceModePresentation } from "./voice-mode-presentation";
+import type { VoiceModeModes } from "./voice-mode-policy-wait";
 import type { VoiceTurnPrefix } from "./voice-mode-room-sender";
 import type { VoiceModeSessionEngine } from "./voice-mode-session-engine";
+
+export type { VoiceModeModes };
 
 export interface VoiceModeSessionTarget {
   accountId: string;
@@ -50,12 +53,6 @@ export type VoiceModeTurnSend = (
 export interface VoiceModeRoomBinding {
   onChange: (presentation: VoiceModePresentation) => void;
   prepareSend: (text: string, eventId: string) => VoiceModeTurnSend;
-}
-
-/** Which Voice Mode the server allows for the current Human. */
-export interface VoiceModeModes {
-  dictation: boolean;
-  live: boolean;
 }
 
 /** Present while the live model answers by voice. */

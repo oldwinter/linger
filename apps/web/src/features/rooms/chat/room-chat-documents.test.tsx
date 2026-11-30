@@ -878,7 +878,7 @@ describe("Room Chat", () => {
       "Documents outside this Room could not be loaded.",
     );
     const retry = within(alert).getByRole("button", { name: "Retry" });
-    expect(retry).toHaveClass("ui-button-compact");
+    expect(retry).toHaveClass("ui-button-icon-compact");
 
     failed = false;
     fireEvent.click(retry);

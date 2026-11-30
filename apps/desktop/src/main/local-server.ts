@@ -1365,26 +1365,22 @@ export class LocalServerModule implements Module {
       : process.execPath;
     const env = options.inspect ? await this.#inspectEnv() : this.#daemonEnv();
     const proxyEnv = await this.#systemProxyEnv();
-    const child = spawn(
-      node,
-      [
-        ...linuxNodeFdHygieneArgs(this.#options.platform),
-        this.#installerScript(),
-        "--home",
-        home,
-        ...args,
-      ],
-      {
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-        env: {
-          ...env,
-          ...proxyEnv,
-          ELECTRON_RUN_AS_NODE: "1",
-          LINGER_HOME: home,
-        },
+    const launch = this.#installerInvocation(node, [
+      this.#installerScript(),
+      "--home",
+      home,
+      ...args,
+    ]);
+    const child = spawn(launch.command, launch.args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      env: {
+        ...env,
+        ...proxyEnv,
+        ELECTRON_RUN_AS_NODE: "1",
+        LINGER_HOME: home,
       },
-    );
+    });
     child.stderr.resume();
     child.stdin.on("error", () => undefined);
     createInterface({ input: child.stdout }).on("line", (line) => {

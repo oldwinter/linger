@@ -26,9 +26,8 @@ import { createAppRoutes, InitialAppLoading } from "./router";
 afterEach(() => {
   vi.useRealTimers();
   resetDesktopLocalSignInStateForTest();
-  (
-    window as { lingerDesktop?: { localAccount?: DesktopLocalAccount } }
-  ).lingerDesktop = undefined;
+  delete (window as { lingerDesktop?: { localAccount?: DesktopLocalAccount } })
+    .lingerDesktop;
 });
 
 describe("Web app route contract", () => {

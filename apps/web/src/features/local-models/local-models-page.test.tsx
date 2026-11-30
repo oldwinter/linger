@@ -3660,22 +3660,20 @@ describe("Model source", () => {
     await renderPage(fixture);
     await findModels();
 
-    // Local model tab shows memory summary and Recheck memory.
-    expect(
-      screen.getByText("22.5 GB of 48 GB GPU memory in use"),
-    ).toBeVisible();
+    // Local model tab shows Recheck memory and Details controls.
     expect(
       screen.getByRole("button", { name: "Recheck memory" }),
     ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Details" })).toBeVisible();
 
     fireEvent.click(await screen.findByRole("tab", { name: /BYOK/u }));
 
-    // BYOK tab hides local memory summary and Recheck memory.
-    expect(
-      screen.queryByText("22.5 GB of 48 GB GPU memory in use"),
-    ).not.toBeInTheDocument();
+    // BYOK tab hides local memory controls.
     expect(
       screen.queryByRole("button", { name: "Recheck memory" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Details" }),
     ).not.toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText("API URL"), {
@@ -3691,7 +3689,7 @@ describe("Model source", () => {
     // Switching to Local model and back preserves every unsaved BYOK field.
     fireEvent.click(screen.getByRole("tab", { name: /Local model/u }));
     expect(
-      screen.getByText("22.5 GB of 48 GB GPU memory in use"),
+      screen.getByRole("button", { name: "Recheck memory" }),
     ).toBeVisible();
     fireEvent.click(screen.getByRole("tab", { name: /BYOK/u }));
 

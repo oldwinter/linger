@@ -1613,6 +1613,7 @@ async function runNativeSource(
           );
         }
         const baseEnv: NodeJS.ProcessEnv = {
+          ...process.env,
           ...tools.env,
           ...configured.env,
           SIMPLEX_REGION: region,

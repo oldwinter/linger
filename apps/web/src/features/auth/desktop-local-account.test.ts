@@ -12,9 +12,14 @@ import {
 } from "./desktop-local-account";
 
 function setDesktopLocalAccount(account?: DesktopLocalAccount) {
-  (
-    window as { lingerDesktop?: { localAccount?: DesktopLocalAccount } }
-  ).lingerDesktop = account ? { localAccount: account } : undefined;
+  const desktopWindow = window as {
+    lingerDesktop?: { localAccount?: DesktopLocalAccount };
+  };
+  if (account) {
+    desktopWindow.lingerDesktop = { localAccount: account };
+  } else {
+    delete desktopWindow.lingerDesktop;
+  }
 }
 
 beforeEach(() => {
