@@ -1361,9 +1361,9 @@ func (s *C2FakeServer) ForceBumpTodayPocketNote(text string) time.Time {
 
 func (s *C2FakeServer) handlePutTodayPocketNote(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Text              string     `json:"text"`
-		Body              string     `json:"body"`
-		ExpectedUpdatedAt *time.Time `json:"expected_updated_at"`
+		Text              string  `json:"text"`
+		Body              string  `json:"body"`
+		ExpectedUpdatedAt *string `json:"expected_updated_at"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	txt := req.Text
@@ -1378,25 +1378,43 @@ func (s *C2FakeServer) handlePutTodayPocketNote(w http.ResponseWriter, r *http.R
 		return
 	}
 	today := "2026-11-24"
+	todayIdx := -1
 	for i := range s.PocketNotes {
 		if s.PocketNotes[i].Date == today {
-			if req.ExpectedUpdatedAt != nil && !s.PocketNotes[i].UpdatedAt.Equal(*req.ExpectedUpdatedAt) {
+			todayIdx = i
+			break
+		}
+	}
+	if req.ExpectedUpdatedAt != nil {
+		trimmed := strings.TrimSpace(*req.ExpectedUpdatedAt)
+		if trimmed == "" {
+			if todayIdx >= 0 && s.PocketNotes[todayIdx].Text != "" {
+				writeJSONError(w, http.StatusConflict, "POCKET_NOTE_CONFLICT", "pocket note already exists for today")
+				return
+			}
+		} else {
+			expectedTS, err := time.Parse(time.RFC3339Nano, trimmed)
+			if err != nil {
+				writeJSONError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid expected_updated_at")
+				return
+			}
+			if todayIdx < 0 || !s.PocketNotes[todayIdx].UpdatedAt.Equal(expectedTS) {
 				writeJSONError(w, http.StatusConflict, "POCKET_NOTE_CONFLICT", "pocket note was updated on another device")
 				return
 			}
-			break
 		}
+	}
+	if txt == "" {
+		if todayIdx >= 0 {
+			s.PocketNotes = append(s.PocketNotes[:todayIdx], s.PocketNotes[todayIdx+1:]...)
+		}
+		writeJSON(w, http.StatusOK, api.PocketNoteRecord{Date: today, Text: "", UpdatedAt: time.Now().UTC()})
+		return
 	}
 	rec := api.PocketNoteRecord{Date: today, Text: txt, UpdatedAt: time.Now().UTC()}
-	replaced := false
-	for i := range s.PocketNotes {
-		if s.PocketNotes[i].Date == today {
-			s.PocketNotes[i] = rec
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
+	if todayIdx >= 0 {
+		s.PocketNotes[todayIdx] = rec
+	} else {
 		s.PocketNotes = append([]api.PocketNoteRecord{rec}, s.PocketNotes...)
 	}
 	writeJSON(w, http.StatusOK, rec)

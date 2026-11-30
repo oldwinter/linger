@@ -323,3 +323,119 @@ func TestDecisionCardRemoteControlUpgrades(t *testing.T) {
 		t.Fatalf("expected q_plat=[\"android\",\"ios\"], got %#v (wire=%s)", decoded["q_plat"], wireJSON)
 	}
 }
+
+func TestQuestionCardPreservesRadioSelectionWhenTypingOptionalNote(t *testing.T) {
+	rawJSON := func(v any) json.RawMessage {
+		b, _ := json.Marshal(v)
+		return b
+	}
+
+	// 1. Selecting a radio option AND entering an optional note must preserve the radio option ID
+	//    in Answers[q.ID] and forward the note in DecisionRequest.Comment.
+	var gotReq api.DecisionRequest
+	submitted := false
+	card := api.DecisionRequestedMessageCard{
+		DecisionID: "d_q_radio_note", Kind: "question", Status: "pending", Title: "Deploy window", Version: 4,
+		Question: rawJSON(api.QuestionDecisionView{
+			Questions: []api.DecisionQuestion{
+				{
+					ID:     "q_env",
+					Prompt: "Target environment?",
+					Input:  "radio",
+					Options: []api.DecisionQuestionOption{
+						{ID: "beta", Label: "Beta"},
+						{ID: "prod", Label: "Prod"},
+					},
+				},
+			},
+		}),
+	}
+	st := &components.DecisionCardState{}
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ui.Scroll(c).Fill().Background(c.Theme().Background).Children(func() {
+			ui.Column(c).FillWidth().Padding(12, 12).Children(func() {
+				components.DecisionCardView(c, "room_1", "Room", card, st, components.DecisionCardCallbacks{
+					OnDecide: func(_, _ string, req api.DecisionRequest) {
+						gotReq = req
+						submitted = true
+					},
+				})
+			})
+		})
+	}, testutil.StandardMobileViewports[1])
+	tt.Frame()
+
+	if err := tt.Click("Beta"); err != nil {
+		t.Fatalf("click Beta: %v", err)
+	}
+	tt.Frame()
+	info, ok := tt.AccessByRole(ui.RoleTextField, "Answer for Target environment?")
+	if !ok {
+		t.Fatalf("missing question note input field, texts=%v", tt.Texts())
+	}
+	tt.ClickAt(info.Bounds.X+info.Bounds.W/2, info.Bounds.Y+info.Bounds.H/2)
+	tt.Type("deploy after 5pm")
+	tt.Frame()
+
+	if err := tt.Click("Submit Answer"); err != nil {
+		t.Fatalf("click Submit Answer: %v", err)
+	}
+	tt.Frame()
+	if !submitted || gotReq.Decision != "submit" {
+		t.Fatalf("expected submit callback, submitted=%v req=%+v", submitted, gotReq)
+	}
+	wireJSON, err := json.Marshal(gotReq.Answers)
+	if err != nil {
+		t.Fatalf("marshal answers: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(wireJSON, &decoded); err != nil {
+		t.Fatalf("unmarshal answers: %v", err)
+	}
+	if decoded["q_env"] != "beta" {
+		t.Fatalf("radio selection was discarded by optional note: q_env=%#v (wire=%s)", decoded["q_env"], wireJSON)
+	}
+	if gotReq.Comment == nil || *gotReq.Comment != "deploy after 5pm" {
+		t.Fatalf("optional note was not forwarded in Comment: got %v", gotReq.Comment)
+	}
+
+	// 2. Typing a custom answer WITHOUT selecting any radio option still submits the written answer.
+	var customReq api.DecisionRequest
+	customSubmitted := false
+	stCustom := &components.DecisionCardState{}
+	ttCustom := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ui.Scroll(c).Fill().Background(c.Theme().Background).Children(func() {
+			ui.Column(c).FillWidth().Padding(12, 12).Children(func() {
+				components.DecisionCardView(c, "room_1", "Room", card, stCustom, components.DecisionCardCallbacks{
+					OnDecide: func(_, _ string, req api.DecisionRequest) {
+						customReq = req
+						customSubmitted = true
+					},
+				})
+			})
+		})
+	}, testutil.StandardMobileViewports[1])
+	ttCustom.Frame()
+	cInfo, ok := ttCustom.AccessByRole(ui.RoleTextField, "Answer for Target environment?")
+	if !ok {
+		t.Fatal("missing question custom answer input field")
+	}
+	ttCustom.ClickAt(cInfo.Bounds.X+cInfo.Bounds.W/2, cInfo.Bounds.Y+cInfo.Bounds.H/2)
+	ttCustom.Type("staging-eu")
+	ttCustom.Frame()
+	if err := ttCustom.Click("Submit Answer"); err != nil {
+		t.Fatalf("click Submit Answer (custom): %v", err)
+	}
+	ttCustom.Frame()
+	if !customSubmitted {
+		t.Fatal("expected custom answer submission")
+	}
+	cWire, _ := json.Marshal(customReq.Answers)
+	var cDecoded map[string]any
+	_ = json.Unmarshal(cWire, &cDecoded)
+	if cDecoded["q_env"] != "staging-eu" || customReq.Comment != nil {
+		t.Fatalf("unexpected custom answer payload: answers=%s comment=%v", cWire, customReq.Comment)
+	}
+}

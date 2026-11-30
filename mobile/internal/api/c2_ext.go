@@ -412,14 +412,17 @@ func (c *Client) ListPocketNotesC2(ctx context.Context, tenantID string, limit i
 	return out, err
 }
 
-// PutTodayPocketNoteWithExpected updates today's Pocket Note via PUT /v0/tenants/:tenantId/me/pocket-notes/today,
-// sending expected_updated_at when provided so TeamHub returns 409 POCKET_NOTE_CONFLICT on stale writes.
-func (c *Client) PutTodayPocketNoteWithExpected(ctx context.Context, tenantID, text string, expectedUpdatedAt *time.Time) (PocketNoteRecord, error) {
+// PutTodayPocketNoteWithExpected updates today's Pocket Note via PUT /v0/tenants/:tenantId/me/pocket-notes/today.
+// expectedUpdatedAt is tri-state matching TeamHub's PocketNoteUpdateRequest contract:
+//   - nil: unconditional write (omit expected_updated_at)
+//   - ptr(""): require today's page to currently be empty
+//   - ptr(RFC3339): require today's stored updated_at to match
+func (c *Client) PutTodayPocketNoteWithExpected(ctx context.Context, tenantID, text string, expectedUpdatedAt *string) (PocketNoteRecord, error) {
 	body := map[string]string{
 		"text": text,
 	}
-	if expectedUpdatedAt != nil && !expectedUpdatedAt.IsZero() {
-		body["expected_updated_at"] = expectedUpdatedAt.UTC().Format(time.RFC3339Nano)
+	if expectedUpdatedAt != nil {
+		body["expected_updated_at"] = strings.TrimSpace(*expectedUpdatedAt)
 	}
 	var out PocketNoteRecord
 	err := c.DoJSON(ctx, http.MethodPut, fmt.Sprintf("/v0/tenants/%s/me/pocket-notes/today", url.PathEscape(tenantID)), body, &out)

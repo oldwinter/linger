@@ -595,6 +595,12 @@ func TestTeamHubLatestWireContracts(t *testing.T) {
 	if err != nil || string(rawRadio) != `"beta"` {
 		t.Fatalf("radio DecisionAnswerValue JSON = %s (%v), want %q", rawRadio, err, "beta")
 	}
+	noteText := "deploy after 5pm"
+	radioWithNote := api.DecisionAnswerValue{Selected: []string{"beta"}, Text: &noteText}
+	rawRadioWithNote, err := json.Marshal(radioWithNote)
+	if err != nil || string(rawRadioWithNote) != `"beta"` {
+		t.Fatalf("radio DecisionAnswerValue with note must preserve Selected=\"beta\", got %s (%v)", rawRadioWithNote, err)
+	}
 	checkboxVal := api.DecisionAnswerValue{Selected: []string{"ios", "android"}, Multi: true}
 	rawCheckbox, err := json.Marshal(checkboxVal)
 	if err != nil || string(rawCheckbox) != `["ios","android"]` {

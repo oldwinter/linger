@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -95,12 +98,18 @@ func TestC2ExtendedEndpointsEndToEnd(t *testing.T) {
 		t.Fatalf("UploadTenantDocument: %+v (%v)", uploaded, err)
 	}
 
-	// Pocket note optimistic concurrency conflict detection
-	stale := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	// Pocket note optimistic concurrency conflict detection (stale timestamp & empty-day precondition)
+	stale := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
 	_, conflictErr := client.PutTodayPocketNoteWithExpected(ctx, srv.TenantID, "stale write", &stale)
 	var apiErr *api.APIError
 	if !errors.As(conflictErr, &apiErr) || !apiErr.IsCode("POCKET_NOTE_CONFLICT") {
 		t.Fatalf("expected POCKET_NOTE_CONFLICT on stale expected_updated_at, got %v", conflictErr)
+	}
+	emptyExpected := ""
+	_, emptyConflictErr := client.PutTodayPocketNoteWithExpected(ctx, srv.TenantID, "empty day write", &emptyExpected)
+	var emptyAPIErr *api.APIError
+	if !errors.As(emptyConflictErr, &emptyAPIErr) || !emptyAPIErr.IsCode("POCKET_NOTE_CONFLICT") {
+		t.Fatalf("expected POCKET_NOTE_CONFLICT when expected_updated_at=\"\" on populated day, got %v", emptyConflictErr)
 	}
 
 	// External connection agent write_policy grant
@@ -122,5 +131,59 @@ func TestC2ExtendedEndpointsEndToEnd(t *testing.T) {
 	}
 	if book.Rules[1].Status != "active" {
 		t.Fatalf("expected promoted rule active, got %+v", book.Rules[1])
+	}
+}
+
+func TestPutTodayPocketNoteExpectedUpdatedAtTriStateWire(t *testing.T) {
+	var rawBodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var decoded map[string]any
+		if err := json.Unmarshal(b, &decoded); err != nil {
+			t.Fatalf("unmarshal body: %v", err)
+		}
+		rawBodies = append(rawBodies, decoded)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"date":"2026-11-24","text":"ok","updated_at":"2026-11-24T12:00:00Z"}`))
+	}))
+	defer srv.Close()
+
+	cl, err := api.NewClient(api.ClientConfig{
+		BaseURL:        srv.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          "lmc_tok",
+		AllowPlainHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	ctx := context.Background()
+
+	// 1. nil -> omits expected_updated_at (unconditional overwrite)
+	if _, err := cl.PutTodayPocketNoteWithExpected(ctx, "ten_1", "force", nil); err != nil {
+		t.Fatalf("nil expected: %v", err)
+	}
+	// 2. ptr("") -> sends explicit "expected_updated_at": "" (empty-day precondition)
+	empty := ""
+	if _, err := cl.PutTodayPocketNoteWithExpected(ctx, "ten_1", "first note", &empty); err != nil {
+		t.Fatalf("empty expected: %v", err)
+	}
+	// 3. ptr(ts) -> sends explicit timestamp precondition
+	ts := "2026-11-24T12:00:00Z"
+	if _, err := cl.PutTodayPocketNoteWithExpected(ctx, "ten_1", "updated", &ts); err != nil {
+		t.Fatalf("timestamp expected: %v", err)
+	}
+
+	if len(rawBodies) != 3 {
+		t.Fatalf("expected 3 PUT bodies, got %d", len(rawBodies))
+	}
+	if _, has := rawBodies[0]["expected_updated_at"]; has {
+		t.Fatalf("nil expected should omit expected_updated_at, got %v", rawBodies[0])
+	}
+	if v, has := rawBodies[1]["expected_updated_at"]; !has || v != "" {
+		t.Fatalf("empty expected must send expected_updated_at:\"\", got %v", rawBodies[1])
+	}
+	if v, has := rawBodies[2]["expected_updated_at"]; !has || v != ts {
+		t.Fatalf("timestamp expected mismatch: got %v", rawBodies[2])
 	}
 }

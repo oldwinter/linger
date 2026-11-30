@@ -69,6 +69,9 @@ type Screen struct {
 	machines        []herdr.MachineView
 	templates       []herdr.TemplateInfo
 	busyAction      map[string]bool
+	cachedHerdr     *herdr.Client
+	cachedAPI       *api.Client
+	cachedCompID    string
 
 	// Active attach stream state (protected by mu).
 	attach             *herdr.AttachClient
@@ -1170,7 +1173,15 @@ func (s *Screen) activeClient() (*herdr.Client, string, bool) {
 					compID = strings.TrimSpace(snap.CompanionStatus.ComputerID)
 				}
 			}
-			return herdr.NewClientFromAPI(ac, compID), compID, offline
+			s.mu.Lock()
+			if s.cachedHerdr == nil || s.cachedAPI != ac || s.cachedCompID != compID {
+				s.cachedHerdr = herdr.NewClientFromAPI(ac, compID)
+				s.cachedAPI = ac
+				s.cachedCompID = compID
+			}
+			cached := s.cachedHerdr
+			s.mu.Unlock()
+			return cached, compID, offline
 		}
 	}
 	return nil, compID, offline

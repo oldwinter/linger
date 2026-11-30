@@ -85,9 +85,9 @@ type ClientConfig struct {
 type Client struct {
 	apiClient *api.Client
 
-	mu                 sync.RWMutex
-	computerID         string
-	useCompanionBridge bool
+	mu                    sync.RWMutex
+	computerID            string
+	useLegacyComputerPath bool
 }
 
 // NewClient constructs a herdr-core Client backed by a newly created *api.Client.
@@ -133,7 +133,7 @@ func (c *Client) SetComputerID(id string) {
 	c.mu.Lock()
 	if c.computerID != trimmed {
 		c.computerID = trimmed
-		c.useCompanionBridge = false
+		c.useLegacyComputerPath = false
 	}
 	c.mu.Unlock()
 }
@@ -157,30 +157,60 @@ func (c *Client) WithComputer(computerID string) *Client {
 	return NewClientFromAPI(c.apiClient, computerID)
 }
 
+func legacyComputerHerdrPath(cid string) string {
+	return "/api/v1/computers/" + url.PathEscape(cid) + "/herdr-core"
+}
+
 func (c *Client) basePrefix() (string, error) {
 	if c == nil || c.apiClient == nil {
 		return "", ErrNotConnected
 	}
 	c.mu.RLock()
 	cid := c.computerID
-	useBridge := c.useCompanionBridge
+	useLegacy := c.useLegacyComputerPath
 	c.mu.RUnlock()
 
-	if useBridge && c.apiClient.Mode() == api.AuthModeCompanion {
+	if c.apiClient.Mode() == api.AuthModeCompanion {
+		if useLegacy && cid != "" {
+			return legacyComputerHerdrPath(cid), nil
+		}
 		return companionHerdrBasePath, nil
 	}
 	if cid == "" {
-		if c.apiClient.Mode() == api.AuthModeCompanion {
-			return companionHerdrBasePath, nil
-		}
 		return "", ErrNotConnected
 	}
-	return "/api/v1/computers/" + url.PathEscape(cid) + "/herdr-core", nil
+	return legacyComputerHerdrPath(cid), nil
 }
 
-// doJSON sends a request to prefix+subPath and, in Companion Gateway mode, transparently
-// falls back from /api/v1/computers/{id}/herdr-core to /companion/v1/herdr-core when the
-// gateway does not expose /api/v1/* (HTTP 404).
+func (c *Client) alternatePrefix(triedPrefix string) (string, bool) {
+	if c == nil || c.apiClient == nil || c.apiClient.Mode() != api.AuthModeCompanion {
+		return "", false
+	}
+	c.mu.RLock()
+	cid := c.computerID
+	c.mu.RUnlock()
+	if triedPrefix == companionHerdrBasePath {
+		if cid == "" {
+			return "", false
+		}
+		return legacyComputerHerdrPath(cid), true
+	}
+	return companionHerdrBasePath, true
+}
+
+func (c *Client) setPreferLegacyPath(prefer bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.useLegacyComputerPath = prefer
+	c.mu.Unlock()
+}
+
+// doJSON sends a request to prefix+subPath. In Companion Gateway mode, it targets
+// /companion/v1/herdr-core directly (matching Desktop CompanionGateway) and falls back
+// transparently to /api/v1/computers/{id}/herdr-core on HTTP 404 when talking to a
+// relay that exposes the per-computer path instead.
 func (c *Client) doJSON(ctx context.Context, method, subPath string, body, out any, terminalScoped bool) error {
 	prefix, err := c.basePrefix()
 	if err != nil {
@@ -191,23 +221,18 @@ func (c *Client) doJSON(ctx context.Context, method, subPath string, body, out a
 		return nil
 	}
 	var apiErr *api.APIError
-	if prefix != companionHerdrBasePath &&
-		c.apiClient.Mode() == api.AuthModeCompanion &&
+	if altPrefix, hasAlt := c.alternatePrefix(prefix); hasAlt &&
 		errors.As(err, &apiErr) &&
 		apiErr.StatusCode == http.StatusNotFound &&
 		!strings.EqualFold(strings.TrimSpace(apiErr.Code), "TERMINAL_NOT_FOUND") {
-		fallbackErr := c.apiClient.DoJSON(ctx, method, companionHerdrBasePath+subPath, body, out)
+		fallbackErr := c.apiClient.DoJSON(ctx, method, altPrefix+subPath, body, out)
 		if fallbackErr == nil {
-			c.mu.Lock()
-			c.useCompanionBridge = true
-			c.mu.Unlock()
+			c.setPreferLegacyPath(altPrefix != companionHerdrBasePath)
 			return nil
 		}
 		var fbAPIErr *api.APIError
 		if errors.As(fallbackErr, &fbAPIErr) && fbAPIErr.StatusCode != http.StatusNotFound {
-			c.mu.Lock()
-			c.useCompanionBridge = true
-			c.mu.Unlock()
+			c.setPreferLegacyPath(altPrefix != companionHerdrBasePath)
 			return classifyError(fallbackErr, terminalScoped)
 		}
 	}
@@ -388,6 +413,13 @@ func (c *Client) AttachURL(address string, opts AttachOptions) (string, error) {
 	prefix, err := c.basePrefix()
 	if err != nil {
 		return "", err
+	}
+	return c.attachURLWithPrefix(prefix, address, opts)
+}
+
+func (c *Client) attachURLWithPrefix(prefix, address string, opts AttachOptions) (string, error) {
+	if c == nil || c.apiClient == nil {
+		return "", ErrNotConnected
 	}
 	address = strings.TrimSpace(address)
 	if address == "" {

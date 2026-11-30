@@ -81,7 +81,8 @@ func (s *Screen) startLiveAttach(address string) {
 	}
 	s.stopAttach()
 
-	att := cl.NewAttachClient(address, herdr.AttachOptions{
+	var att *herdr.AttachClient
+	att = cl.NewAttachClient(address, herdr.AttachOptions{
 		Cols:         80,
 		Rows:         28,
 		Observe:      false,
@@ -121,8 +122,14 @@ func (s *Screen) startLiveAttach(address string) {
 			s.mu.Lock()
 			for i := range s.terminals {
 				if s.terminals[i].Address == address {
-					cp := st
-					s.terminals[i].Status = &cp
+					if st.State == "" && st.Kind == "" && st.Msg == "" && st.Progress == nil && st.App == "" && st.Detail == "" && st.Title == "" {
+						s.terminals[i].Status = nil
+						s.terminals[i].OSCStatus = nil
+					} else {
+						cp := st
+						s.terminals[i].Status = &cp
+						s.terminals[i].OSCStatus = nil
+					}
 					break
 				}
 			}
@@ -131,14 +138,40 @@ func (s *Screen) startLiveAttach(address string) {
 		},
 		OnModeChanged: func(mode herdr.AttachMode) {
 			s.mu.Lock()
-			if s.attachAddr == address {
+			if s.attachAddr == address && s.attach == att {
 				s.attachMode = mode
 				if mode == herdr.AttachModeWebSocket || mode == herdr.AttachModePolling {
 					s.detailError = ""
+				} else if mode == herdr.AttachModeDisconnected {
+					s.attach = nil
 				}
 			}
 			s.mu.Unlock()
 			s.notify()
+		},
+		OnExit: func(exitCode *int, _ string) {
+			s.mu.Lock()
+			if s.attachAddr == address {
+				if s.attach == att {
+					s.attach = nil
+				}
+				s.attachMode = herdr.AttachModeDisconnected
+				for i := range s.terminals {
+					if s.terminals[i].Address == address {
+						s.terminals[i].State = "finished"
+						s.terminals[i].Status = nil
+						s.terminals[i].OSCStatus = nil
+						if exitCode != nil {
+							ec := *exitCode
+							s.terminals[i].ExitCode = &ec
+						}
+						break
+					}
+				}
+			}
+			s.mu.Unlock()
+			s.notify()
+			go s.refreshDetailSnapshot(context.Background(), address)
 		},
 		OnError: func(err error) {
 			if err == nil {
@@ -353,7 +386,9 @@ func (s *Screen) viewDetail(c *ui.Context) {
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 							ui.Text(c, i18n.T("terminals.detail.blocked_label")).FontSize(11).FontWeight(600).TextColor(ex.BrandText)
 							if kind := strings.TrimSpace(st.Kind); kind != "" {
-								components.StatusPill(c, i18n.TerminalBlockKindLabel(kind), components.ToneInfo)
+								if kindLbl := i18n.TerminalBlockKindLabel(kind); kindLbl != "" {
+									components.StatusPill(c, kindLbl, components.ToneInfo)
+								}
 							}
 						})
 						ui.Text(c, msg).FontSize(13).FontWeight(600).LineHeight(1.35).TextColor(t.Text).MaxLines(3)

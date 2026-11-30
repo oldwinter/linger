@@ -490,9 +490,11 @@ func renderQuestionCard(
 	btn.FillWidth()
 	if btn.Clicked() && cb.OnDecide != nil {
 		answers := make(map[string]api.DecisionAnswerValue, len(v.Questions))
+		var noteParts []string
 		for _, q := range v.Questions {
 			isMulti := strings.Contains(strings.ToLower(q.Input), "multi") || strings.Contains(strings.ToLower(q.Input), "check")
 			val := api.DecisionAnswerValue{Multi: isMulti}
+			txt := strings.TrimSpace(st.textAnswer[q.ID])
 			if isMulti {
 				if multi := st.multiChoice[q.ID]; len(multi) > 0 {
 					for id, on := range multi {
@@ -502,20 +504,38 @@ func renderQuestionCard(
 					}
 					sort.Strings(val.Selected)
 				}
+				if txt != "" {
+					tCopy := txt
+					val.Text = &tCopy
+				}
 			} else if sel := strings.TrimSpace(st.singleChoice[q.ID]); sel != "" {
 				val.Selected = []string{sel}
-			}
-			if txt := strings.TrimSpace(st.textAnswer[q.ID]); txt != "" {
+				// Preserve the selected radio option ID in Answers[q.ID] and forward any
+				// accompanying optional note in DecisionRequest.Comment.
+				if txt != "" {
+					if len(v.Questions) > 1 {
+						noteParts = append(noteParts, q.Prompt+": "+txt)
+					} else {
+						noteParts = append(noteParts, txt)
+					}
+				}
+			} else if txt != "" {
 				tCopy := txt
 				val.Text = &tCopy
 			}
 			answers[q.ID] = val
+		}
+		var commentPtr *string
+		if len(noteParts) > 0 {
+			joined := strings.Join(noteParts, "\n")
+			commentPtr = &joined
 		}
 		HapticSuccess()
 		st.SetBusy("submit")
 		cb.OnDecide(roomID, card.DecisionID, api.DecisionRequest{
 			Decision:        "submit",
 			ExpectedVersion: card.Version,
+			Comment:         commentPtr,
 			Answers:         answers,
 		})
 	}

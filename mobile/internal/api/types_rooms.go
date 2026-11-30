@@ -335,13 +335,15 @@ func (v DecisionAnswerValue) MarshalJSON() ([]byte, error) {
 		}
 		return json.Marshal(out)
 	}
+	if len(v.Selected) == 1 {
+		if trimmed := strings.TrimSpace(v.Selected[0]); trimmed != "" {
+			return json.Marshal(trimmed)
+		}
+	}
 	if v.Text != nil {
 		if trimmed := strings.TrimSpace(*v.Text); trimmed != "" {
 			return json.Marshal(trimmed)
 		}
-	}
-	if len(v.Selected) == 1 {
-		return json.Marshal(strings.TrimSpace(v.Selected[0]))
 	}
 	return json.Marshal("")
 }

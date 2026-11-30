@@ -93,9 +93,17 @@ func dialWebSocket(ctx context.Context, rawURL string, ac *api.Client) (*wsConn,
 		return nil, err
 	}
 
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
+	// Ensure context cancellation immediately aborts blocked handshake I/O (including http.ReadResponse).
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+	defer stopCancel()
+
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(10 * time.Second)
 	}
+	_ = conn.SetDeadline(deadline)
 
 	var keyBytes [16]byte
 	if _, err := rand.Read(keyBytes[:]); err != nil {
@@ -126,6 +134,9 @@ func dialWebSocket(ctx context.Context, rawURL string, ac *api.Client) (*wsConn,
 
 	if _, err := io.WriteString(conn, reqBuf.String()); err != nil {
 		_ = conn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, err
 	}
 
@@ -134,6 +145,9 @@ func dialWebSocket(ctx context.Context, rawURL string, ac *api.Client) (*wsConn,
 	resp, err := http.ReadResponse(br, reqStub)
 	if err != nil {
 		_ = conn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -147,6 +161,16 @@ func dialWebSocket(ctx context.Context, rawURL string, ac *api.Client) (*wsConn,
 	if strings.TrimSpace(resp.Header.Get("Sec-WebSocket-Accept")) != expectedAccept {
 		_ = conn.Close()
 		return nil, errors.New("herdr ws: invalid Sec-WebSocket-Accept header")
+	}
+
+	// Disarm handshake cancellation hook before clearing deadline; if ctx fired concurrently,
+	// fail cleanly rather than returning a closing socket.
+	if !stopCancel() {
+		_ = conn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, net.ErrClosed
 	}
 
 	// Clear handshake deadline for long-lived streaming reads.

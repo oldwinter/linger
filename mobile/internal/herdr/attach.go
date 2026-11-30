@@ -1,6 +1,7 @@
 package herdr
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -68,16 +69,20 @@ type AttachClient struct {
 	opts    AttachOptions
 	cb      AttachCallbacks
 
-	mu             sync.Mutex
-	mode           AttachMode
-	ws             *wsConn
-	cancel         context.CancelFunc
-	done           chan struct{}
-	pollWake       chan struct{}
-	lastPolled     string
-	modeExplicit   bool
-	terminalClosed bool
-	closed         bool
+	mu                    sync.Mutex
+	mode                  AttachMode
+	ws                    *wsConn
+	cancel                context.CancelFunc
+	done                  chan struct{}
+	pollWake              chan struct{}
+	lastPolled            string
+	pendingObserve        *bool
+	observeBeforePending  bool
+	lastUnmatchedAttached *bool
+	modeReady             chan struct{}
+	modeResult            chan error
+	terminalClosed        bool
+	closed                bool
 }
 
 // NewAttachClient creates an AttachClient bound to client and terminal address.
@@ -137,12 +142,12 @@ func (a *AttachClient) Connect(ctx context.Context) error {
 	}
 	a.mu.Unlock()
 
-	wsURL, err := a.client.AttachURL(a.address, opts)
-	if err != nil {
+	if _, err := a.client.AttachURL(a.address, opts); err != nil {
 		return err
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 
 	a.mu.Lock()
 	if a.closed {
@@ -151,47 +156,147 @@ func (a *AttachClient) Connect(ctx context.Context) error {
 		return errors.New("herdr: attach client already closed")
 	}
 	a.cancel = cancel
-	a.done = make(chan struct{})
+	a.done = done
 	a.mu.Unlock()
 
-	ws, dialErr := dialWebSocket(ctx, wsURL, a.client.API())
+	dialCtx, dialCancel := context.WithTimeout(runCtx, 10*time.Second)
+	stopParent := context.AfterFunc(ctx, dialCancel)
+	ws, dialErr := a.dialWSWithCompanionFallback(dialCtx, opts)
+	stopParent()
+	dialCancel()
+
 	if dialErr == nil {
 		a.mu.Lock()
 		if a.closed {
 			a.mu.Unlock()
 			_ = ws.Close()
-			close(a.done)
+			cancel()
+			close(done)
 			return nil
 		}
 		a.ws = ws
 		a.mode = AttachModeWebSocket
+		a.resolvePendingModeLocked(nil, nil)
 		a.mu.Unlock()
 		a.emitMode(AttachModeWebSocket)
 		go a.runSessionLoop(runCtx, ws, true)
 		return nil
 	}
 
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		cancel()
+		close(done)
+		return nil
+	}
+	a.mu.Unlock()
+
 	// Only hard-fail on explicit auth or plain-HTTP policy rejections; fall back to read polling otherwise.
 	var upErr *wsUpgradeError
 	if errors.As(dialErr, &upErr) && upErr.StatusCode == 401 {
 		a.mu.Lock()
 		a.cancel = nil
-		close(a.done)
 		a.mu.Unlock()
 		cancel()
+		close(done)
 		return &ClientError{StatusCode: 401, Sentinel: ErrUnauthorized, Message: upErr.Error(), Cause: dialErr}
 	}
 	if errors.Is(dialErr, ErrUnauthorized) {
 		a.mu.Lock()
 		a.cancel = nil
-		close(a.done)
 		a.mu.Unlock()
 		cancel()
+		close(done)
 		return dialErr
 	}
 
-	go a.runSessionLoop(runCtx, nil, false)
+	canUpgradeWS := true
+	if errors.As(dialErr, &upErr) && (upErr.StatusCode == 404 || upErr.StatusCode == 405 || upErr.StatusCode == 426 || upErr.StatusCode == 501) {
+		canUpgradeWS = false
+	}
+
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		cancel()
+		close(done)
+		return nil
+	}
+	a.mu.Unlock()
+
+	go a.runSessionLoop(runCtx, nil, canUpgradeWS)
 	return nil
+}
+
+func (a *AttachClient) dialWSWithCompanionFallback(ctx context.Context, opts AttachOptions) (*wsConn, error) {
+	prefix, err := a.client.basePrefix()
+	if err != nil {
+		return nil, err
+	}
+	wsURL, err := a.client.attachURLWithPrefix(prefix, a.address, opts)
+	if err != nil {
+		return nil, err
+	}
+	ws, dialErr := dialWebSocket(ctx, wsURL, a.client.API())
+	if dialErr == nil || ctx.Err() != nil {
+		return ws, dialErr
+	}
+	var upErr *wsUpgradeError
+	if errors.As(dialErr, &upErr) && upErr.StatusCode == 404 {
+		if altPrefix, hasAlt := a.client.alternatePrefix(prefix); hasAlt {
+			if altURL, urlErr := a.client.attachURLWithPrefix(altPrefix, a.address, opts); urlErr == nil {
+				altWS, altErr := dialWebSocket(ctx, altURL, a.client.API())
+				if altErr == nil {
+					a.client.setPreferLegacyPath(altPrefix != companionHerdrBasePath)
+					return altWS, nil
+				}
+				var altUp *wsUpgradeError
+				if errors.As(altErr, &altUp) && altUp.StatusCode != 404 {
+					return nil, altErr
+				}
+			}
+		}
+	}
+	return nil, dialErr
+}
+
+func (a *AttachClient) resolvePendingModeLocked(err error, newObserve *bool) {
+	if newObserve != nil {
+		a.opts.Observe = *newObserve
+	}
+	a.pendingObserve = nil
+	a.lastUnmatchedAttached = nil
+	if a.modeReady != nil {
+		close(a.modeReady)
+		a.modeReady = nil
+	}
+	if a.modeResult != nil {
+		select {
+		case a.modeResult <- err:
+		default:
+		}
+		a.modeResult = nil
+	}
+}
+
+func (a *AttachClient) waitModeSwitch(ctx context.Context) {
+	a.mu.Lock()
+	var ready chan struct{}
+	if a.pendingObserve != nil && !*a.pendingObserve && a.modeReady != nil {
+		ready = a.modeReady
+	}
+	a.mu.Unlock()
+	if ready == nil {
+		return
+	}
+	timer := time.NewTimer(1500 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ready:
+	case <-ctx.Done():
+	case <-timer.C:
+	}
 }
 
 // SendRaw writes raw PTY bytes directly as a binary WebSocket frame when interactive WS is attached.
@@ -199,6 +304,7 @@ func (a *AttachClient) SendRaw(data []byte) error {
 	if len(data) == 0 {
 		return nil
 	}
+	a.waitModeSwitch(context.Background())
 	a.mu.Lock()
 	mode := a.mode
 	ws := a.ws
@@ -217,6 +323,7 @@ func (a *AttachClient) SendRaw(data []byte) error {
 // Send transmits a prompt line over interactive WS as a binary PTY frame (matching herdr-core's
 // local-bridge binary stdin protocol), or delegates to HTTP terminal/send in polling or observe mode.
 func (a *AttachClient) Send(ctx context.Context, text string) error {
+	a.waitModeSwitch(ctx)
 	a.mu.Lock()
 	mode := a.mode
 	ws := a.ws
@@ -243,6 +350,7 @@ func (a *AttachClient) Keys(ctx context.Context, keys ...string) error {
 	if len(keys) == 0 {
 		return nil
 	}
+	a.waitModeSwitch(ctx)
 	a.mu.Lock()
 	mode := a.mode
 	ws := a.ws
@@ -324,21 +432,67 @@ func (a *AttachClient) Resize(_ context.Context, cols, rows int) error {
 }
 
 // SetMode switches observe-only vs interactive attach mode via a control frame over WS.
-func (a *AttachClient) SetMode(_ context.Context, observe bool) error {
+// State is only updated after the control frame write succeeds and the server confirms
+// (via an attached frame) or rejects (via an error frame) the switch.
+func (a *AttachClient) SetMode(ctx context.Context, observe bool) error {
 	a.mu.Lock()
-	a.opts.Observe = observe
-	a.modeExplicit = true
-	cols := a.opts.Cols
-	rows := a.opts.Rows
 	mode := a.mode
 	ws := a.ws
+	cols := a.opts.Cols
+	rows := a.opts.Rows
+	if mode != AttachModeWebSocket || ws == nil {
+		a.opts.Observe = observe
+		a.resolvePendingModeLocked(nil, nil)
+		a.mu.Unlock()
+		return nil
+	}
+	prevObserve := a.opts.Observe
+	if a.pendingObserve != nil {
+		a.resolvePendingModeLocked(nil, nil)
+	}
+	desired := observe
+	ready := make(chan struct{})
+	resCh := make(chan error, 1)
+	a.pendingObserve = &desired
+	a.observeBeforePending = prevObserve
+	a.modeReady = ready
+	a.modeResult = resCh
 	a.mu.Unlock()
 
-	if mode == AttachModeWebSocket && ws != nil {
-		obs := observe
-		return a.writeControl(ws, ControlFrame{Type: "mode", Observe: &obs, Cols: cols, Rows: rows})
+	obs := observe
+	if err := a.writeControl(ws, ControlFrame{Type: "mode", Observe: &obs, Cols: cols, Rows: rows}); err != nil {
+		a.mu.Lock()
+		if a.pendingObserve == &desired {
+			a.resolvePendingModeLocked(err, nil)
+		}
+		a.mu.Unlock()
+		return err
 	}
-	return nil
+
+	waitTimer := time.NewTimer(1500 * time.Millisecond)
+	defer waitTimer.Stop()
+	select {
+	case resErr := <-resCh:
+		return resErr
+	case <-ctx.Done():
+		a.mu.Lock()
+		if a.pendingObserve == &desired {
+			a.resolvePendingModeLocked(ctx.Err(), nil)
+		}
+		a.mu.Unlock()
+		return ctx.Err()
+	case <-waitTimer.C:
+		a.mu.Lock()
+		if a.pendingObserve == &desired {
+			confirmed := observe
+			if a.lastUnmatchedAttached != nil {
+				confirmed = *a.lastUnmatchedAttached
+			}
+			a.resolvePendingModeLocked(nil, &confirmed)
+		}
+		a.mu.Unlock()
+		return nil
+	}
 }
 
 // Close shuts down the WebSocket connection or polling loop and waits for cleanup.
@@ -353,10 +507,12 @@ func (a *AttachClient) Close() error {
 		return nil
 	}
 	a.closed = true
+	prevMode := a.mode
 	cancel := a.cancel
 	ws := a.ws
 	a.ws = nil
 	a.mode = AttachModeDisconnected
+	a.resolvePendingModeLocked(ErrNotConnected, nil)
 	done := a.done
 	a.mu.Unlock()
 
@@ -369,7 +525,9 @@ func (a *AttachClient) Close() error {
 	if done != nil {
 		<-done
 	}
-	a.emitMode(AttachModeDisconnected)
+	if prevMode != AttachModeDisconnected {
+		a.emitMode(AttachModeDisconnected)
+	}
 	return nil
 }
 
@@ -386,10 +544,18 @@ func (a *AttachClient) runSessionLoop(ctx context.Context, initialWS *wsConn, ca
 		a.mu.Lock()
 		ws := a.ws
 		a.ws = nil
+		a.resolvePendingModeLocked(ErrNotConnected, nil)
+		shouldEmitDisconnected := !a.closed && a.mode != AttachModeDisconnected
+		if shouldEmitDisconnected {
+			a.mode = AttachModeDisconnected
+		}
 		done := a.done
 		a.mu.Unlock()
 		if ws != nil {
 			_ = ws.Close()
+		}
+		if shouldEmitDisconnected {
+			a.emitMode(AttachModeDisconnected)
 		}
 		if done != nil {
 			close(done)
@@ -426,6 +592,7 @@ func (a *AttachClient) readWebSocketOnce(ctx context.Context, ws *wsConn) {
 		if a.ws == ws {
 			a.ws = nil
 		}
+		a.resolvePendingModeLocked(ErrNotConnected, nil)
 		a.mu.Unlock()
 	}()
 
@@ -455,11 +622,13 @@ func (a *AttachClient) readWebSocketOnce(ctx context.Context, ws *wsConn) {
 			})
 			continue
 		}
-		a.handleTextFrame(payload)
+		if a.handleTextFrame(payload) {
+			return
+		}
 	}
 }
 
-func (a *AttachClient) handleTextFrame(payload []byte) {
+func (a *AttachClient) handleTextFrame(payload []byte) bool {
 	var env struct {
 		Type     string          `json:"type"`
 		Data     string          `json:"data"`
@@ -490,7 +659,7 @@ func (a *AttachClient) handleTextFrame(payload []byte) {
 			Data: append([]byte(nil), payload...),
 			Text: string(payload),
 		})
-		return
+		return false
 	}
 
 	switch strings.ToLower(strings.TrimSpace(env.Type)) {
@@ -502,8 +671,21 @@ func (a *AttachClient) handleTextFrame(payload []byte) {
 		if env.Rows > 0 {
 			a.opts.Rows = env.Rows
 		}
-		if env.Observe != nil && !a.modeExplicit {
-			a.opts.Observe = *env.Observe
+		if env.Observe != nil {
+			obs := *env.Observe
+			if a.pendingObserve != nil {
+				if obs == *a.pendingObserve {
+					a.resolvePendingModeLocked(nil, &obs)
+				} else {
+					// Keep waiting for the matching attached or error response to our in-flight
+					// mode switch, recording the unmatched observe value in case the server
+					// authoritatively refused without sending an error frame.
+					cp := obs
+					a.lastUnmatchedAttached = &cp
+				}
+			} else {
+				a.opts.Observe = obs
+			}
 		}
 		a.mu.Unlock()
 		if env.Terminal != nil && (env.Terminal.Status != nil || env.Terminal.OSCStatus != nil) && a.cb.OnStatus != nil {
@@ -517,7 +699,7 @@ func (a *AttachClient) handleTextFrame(payload []byte) {
 			a.mu.Unlock()
 		}
 	case "pong":
-		return
+		return false
 	case "output", "data", "screen", "snapshot":
 		rawStr := env.Data
 		if rawStr == "" {
@@ -543,6 +725,7 @@ func (a *AttachClient) handleTextFrame(payload []byte) {
 			Why:      env.Why,
 		})
 	case "status":
+		statusCleared := bytes.Equal(bytes.TrimSpace(env.Status), []byte("null"))
 		st := OSCStatus{
 			State:    strings.TrimSpace(env.State),
 			Kind:     strings.TrimSpace(env.Kind),
@@ -552,7 +735,7 @@ func (a *AttachClient) handleTextFrame(payload []byte) {
 			Title:    env.Title,
 			Progress: env.Progress,
 		}
-		if len(env.Status) > 0 && string(env.Status) != "null" {
+		if len(env.Status) > 0 && !statusCleared {
 			var nested OSCStatus
 			if json.Unmarshal(env.Status, &nested) == nil {
 				if nested.State != "" {
@@ -578,11 +761,16 @@ func (a *AttachClient) handleTextFrame(payload []byte) {
 				}
 			}
 		}
-		if (st.State != "" || st.Msg != "" || st.Progress != nil) && a.cb.OnStatus != nil {
-			a.cb.OnStatus(st)
+		if a.cb.OnStatus != nil {
+			if statusCleared && st.State == "" && st.Msg == "" && st.Progress == nil {
+				a.cb.OnStatus(OSCStatus{})
+			} else if st.State != "" || st.Msg != "" || st.Progress != nil {
+				a.cb.OnStatus(st)
+			}
 		}
 	case "exit", "closed":
-		if strings.EqualFold(strings.TrimSpace(env.Reason), "terminal_closed") || strings.EqualFold(env.Type, "exit") {
+		ended := strings.EqualFold(strings.TrimSpace(env.Reason), "terminal_closed") || strings.EqualFold(env.Type, "exit")
+		if ended {
 			a.mu.Lock()
 			a.terminalClosed = true
 			a.mu.Unlock()
@@ -590,14 +778,23 @@ func (a *AttachClient) handleTextFrame(payload []byte) {
 		if a.cb.OnExit != nil {
 			a.cb.OnExit(env.ExitCode, env.Reason)
 		}
+		return ended
 	case "error":
+		ce := &ClientError{
+			Code:    env.Code,
+			Message: env.Message,
+		}
+		a.mu.Lock()
+		if a.pendingObserve != nil {
+			prev := a.observeBeforePending
+			a.resolvePendingModeLocked(ce, &prev)
+		}
+		a.mu.Unlock()
 		if a.cb.OnError != nil {
-			a.cb.OnError(&ClientError{
-				Code:    env.Code,
-				Message: env.Message,
-			})
+			a.cb.OnError(ce)
 		}
 	}
+	return false
 }
 
 func (a *AttachClient) runPollingLoop(ctx context.Context, retryWS bool) *wsConn {
@@ -669,30 +866,28 @@ func (a *AttachClient) runPollingLoop(ctx context.Context, retryWS bool) *wsConn
 			opts.Resumed = true
 			a.mu.Unlock()
 
-			wsURL, urlErr := a.client.AttachURL(a.address, opts)
-			if urlErr == nil {
-				dialCtx, dialCancel := context.WithTimeout(ctx, 8*time.Second)
-				ws, dialErr := dialWebSocket(dialCtx, wsURL, a.client.API())
-				dialCancel()
-				if dialErr == nil {
-					a.mu.Lock()
-					if a.closed || a.terminalClosed {
-						a.mu.Unlock()
-						_ = ws.Close()
-						return nil
-					}
-					a.ws = ws
-					a.mode = AttachModeWebSocket
+			dialCtx, dialCancel := context.WithTimeout(ctx, 8*time.Second)
+			ws, dialErr := a.dialWSWithCompanionFallback(dialCtx, opts)
+			dialCancel()
+			if dialErr == nil {
+				a.mu.Lock()
+				if a.closed || a.terminalClosed {
 					a.mu.Unlock()
-					a.emitMode(AttachModeWebSocket)
-					return ws
+					_ = ws.Close()
+					return nil
 				}
-				var upErr *wsUpgradeError
-				if errors.As(dialErr, &upErr) && (upErr.StatusCode == 401 || upErr.StatusCode == 404 || upErr.StatusCode == 405 || upErr.StatusCode == 501) {
-					// Endpoint no longer supports WS or auth expired; stop retry loop.
-					reconnectCh = nil
-					continue
-				}
+				a.ws = ws
+				a.mode = AttachModeWebSocket
+				a.resolvePendingModeLocked(nil, nil)
+				a.mu.Unlock()
+				a.emitMode(AttachModeWebSocket)
+				return ws
+			}
+			var upErr *wsUpgradeError
+			if errors.As(dialErr, &upErr) && (upErr.StatusCode == 401 || upErr.StatusCode == 404 || upErr.StatusCode == 405 || upErr.StatusCode == 501) {
+				// Endpoint no longer supports WS or auth expired; stop retry loop.
+				reconnectCh = nil
+				continue
 			}
 			reconnectDelay *= 2
 			if reconnectDelay > 30*time.Second {
