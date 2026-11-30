@@ -201,7 +201,7 @@ jobs:
         with:
           go-version-file: mobile/go.mod
           cache-dependency-path: mobile/go.sum
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
@@ -286,7 +286,7 @@ jobs:
           path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.RELEASE_VERSION }}-android-arm64.apk
           archive: false
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
 
   release:
     needs: [prepare, build, build-win32, windows-smoke, build-android]
@@ -295,6 +295,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+      actions: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -332,3 +333,100 @@ jobs:
         run: >-
           scripts/ci/desktop-release.sh github-release release
           "${{ needs.prepare.outputs.tag }}" "${{ needs.prepare.outputs.version }}"
+      # Published installers now live permanently on the GitHub Release, so
+      # prune staging artifacts for this run and any prior completed attempts
+      # of the same release to avoid exhausting the Actions storage quota.
+      - name: Prune published staging artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RUN_ID: ${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          prune_run_artifacts() {
+            local target_run_id="$1"
+            local match_prefix="${2:-}"
+            local deleted=0
+            local artifact_id
+            while IFS= read -r artifact_id; do
+              [ -n "$artifact_id" ] || continue
+              if gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id" >/dev/null; then
+                deleted=$((deleted + 1))
+              else
+                echo "::warning::Failed to delete staging artifact $artifact_id from run $target_run_id"
+              fi
+            done < <(
+              (
+                gh api --paginate \
+                  "repos/$GITHUB_REPOSITORY/actions/runs/$target_run_id/artifacts?per_page=100" \
+                  | jq -r --arg prefix "$match_prefix" '
+                      .artifacts[]?
+                      | select(
+                          .expired == false
+                          and (
+                            $prefix == ""
+                            or (.name | startswith($prefix + "macos-"))
+                            or (.name | startswith($prefix + "linux-"))
+                            or (.name | startswith($prefix + "windows-"))
+                            or (.name | startswith($prefix + "android-"))
+                          )
+                        )
+                      | .id
+                    '
+              ) || true
+            )
+            if [ "$deleted" -gt 0 ]; then
+              echo "Pruned $deleted staging artifact(s) from run $target_run_id."
+            fi
+          }
+
+          prune_run_artifacts "$RUN_ID"
+
+          workflow_id="$(
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" \
+              | jq -r '.workflow_id // empty' \
+              || true
+          )"
+          if [ -z "$workflow_id" ]; then
+            echo "::warning::Could not resolve workflow_id for run $RUN_ID; skipping prior-run artifact cleanup."
+            exit 0
+          fi
+
+          pruned_runs=" $RUN_ID "
+          if [ "$EVENT_NAME" = push ]; then
+            while IFS= read -r prior_run_id; do
+              [ -n "$prior_run_id" ] || continue
+              prune_run_artifacts "$prior_run_id"
+              pruned_runs+="$prior_run_id "
+            done < <(
+              (
+                gh api -X GET \
+                  -f branch="$RELEASE_TAG" \
+                  -f status=completed \
+                  -f per_page=20 \
+                  "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_id/runs" \
+                  | jq -r --arg run_id "$RUN_ID" \
+                    '.workflow_runs[]? | select((.id | tostring) != $run_id) | .id'
+              ) || true
+            )
+          fi
+
+          while IFS= read -r prior_run_id; do
+            [ -n "$prior_run_id" ] || continue
+            case "$pruned_runs" in
+              *" $prior_run_id "*) continue ;;
+            esac
+            prune_run_artifacts "$prior_run_id" "LingerX-${RELEASE_VERSION}-"
+          done < <(
+            (
+              gh api -X GET \
+                -f status=completed \
+                -f per_page=20 \
+                "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_id/runs" \
+                | jq -r --arg run_id "$RUN_ID" \
+                  '.workflow_runs[]? | select((.id | tostring) != $run_id) | .id'
+            ) || true
+          )
