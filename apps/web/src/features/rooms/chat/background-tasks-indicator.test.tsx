@@ -157,10 +157,25 @@ describe("BackgroundTasksPill", () => {
       vi.useRealTimers();
     }
   });
+
+  it("shifts upward above the status dock only when dockVisible is set", () => {
+    const { container, rerender } = render(
+      <BackgroundTasksPill now={now} tasks={tasks} />,
+    );
+    expect(container.firstElementChild).toHaveClass("bottom-2");
+    expect(container.firstElementChild).not.toHaveClass("bottom-10");
+
+    rerender(<BackgroundTasksPill dockVisible now={now} tasks={tasks} />);
+    expect(container.firstElementChild).toHaveClass("bottom-10");
+    expect(container.firstElementChild).not.toHaveClass("bottom-2");
+  });
 });
 
 describe("BackgroundTasksIndicator", () => {
-  function renderIndicator(items: TeamHubRoomBackgroundTask[]) {
+  function renderIndicator(
+    items: TeamHubRoomBackgroundTask[],
+    dockVisible?: boolean,
+  ) {
     const { client, server } = createTestTeamHubRuntime();
     let current = items;
     const list = vi.fn(() => ({ items: current }));
@@ -182,6 +197,7 @@ describe("BackgroundTasksIndicator", () => {
       >
         <BackgroundTasksIndicator
           client={client}
+          dockVisible={dockVisible}
           roomId="room-1"
           tenantId="tenant-1"
         />
@@ -200,15 +216,13 @@ describe("BackgroundTasksIndicator", () => {
     expect(container).toBeEmptyDOMElement();
   });
 
-  it("renders the pill in normal flow above the composer while Tasks run", async () => {
+  it("floats the pill while Tasks run", async () => {
     renderIndicator(tasks);
-    const pill = await screen.findByRole("button", {
-      name: "2 tasks running in the background",
-    });
-    expect(pill).toBeVisible();
-    const container = screen.getByTestId("background-tasks-indicator");
-    expect(container).not.toHaveClass("h-0");
-    expect(pill.parentElement).not.toHaveClass("absolute");
+    expect(
+      await screen.findByRole("button", {
+        name: "2 tasks running in the background",
+      }),
+    ).toBeVisible();
   });
 
   it("cancels one Task and drops it from the list", async () => {
@@ -260,6 +274,41 @@ describe("BackgroundTasksIndicator", () => {
         screen.queryByRole("region", { name: "Background tasks" }),
       ).not.toBeInTheDocument(),
     );
+  });
+
+  it("forwards dockVisible to offset the floating pill", async () => {
+    const { container } = renderIndicator(tasks, true);
+    await screen.findByRole("button", {
+      name: "2 tasks running in the background",
+    });
+    expect(container.querySelector(".bottom-10")).not.toBeNull();
+    expect(container.querySelector(".bottom-2")).toBeNull();
+  });
+
+  it("renders pre-fetched tasks without issuing a duplicate list query", async () => {
+    const { client, server } = createTestTeamHubRuntime();
+    const list = vi.fn(() => ({ items: [] }));
+    server.on("GET", "/v0/rooms/{roomId}/background-tasks", list);
+    const { container } = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <BackgroundTasksIndicator
+          client={client}
+          dockVisible
+          roomId="room-1"
+          tasks={tasks}
+          tenantId="tenant-1"
+        />
+      </QueryClientProvider>,
+    );
+    expect(
+      screen.getByRole("button", { name: "2 tasks running in the background" }),
+    ).toBeVisible();
+    expect(container.querySelector(".bottom-10")).not.toBeNull();
+    expect(list).not.toHaveBeenCalled();
   });
 });
 

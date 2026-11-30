@@ -12,11 +12,11 @@ import {
   NoteEditIcon,
   PinIcon,
   PinOffIcon,
-  RotateLeft01Icon,
   SentIcon,
   SmilePlusIcon,
   TextQuoteIcon,
   Tick02Icon,
+  Undo03Icon,
 } from "@hugeicons/core-free-icons";
 import { AnimatePresence, motion } from "motion/react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -77,6 +77,7 @@ import {
   messageBodyRuns,
   type MessageTextBlock,
 } from "./message-body-blocks";
+import { ChatNoticeRetryButton } from "./chat-notice-bar";
 import { messageQuoteText } from "./message-quote";
 import { messagePlainText } from "./message-plain-text";
 import { chatMessages } from "./chat.messages";
@@ -1297,52 +1298,51 @@ export function PendingMessageRow({
             )}
           </div>
         ))}
-        {message.status !== "sending" || slow ? (
-          <div className="mt-1 flex items-center justify-end gap-2 leading-[18px]">
-            <span className="text-xs text-muted-foreground">
-              {message.status === "sending"
-                ? t(chatMessages.sending)
-                : message.status === "unknown"
-                  ? t(chatMessages.deliveryUnknown)
-                  : t(chatMessages.notSent)}
+        {message.status === "sending" && slow ? (
+          <div className="mt-1 flex items-center justify-end gap-1.5 leading-[18px]">
+            <span className="text-xs text-app-muted">
+              {t(chatMessages.sending)}
             </span>
           </div>
         ) : null}
         {message.status === "failed" || message.status === "unknown" ? (
-          <div className="mt-2 flex flex-col items-end gap-2">
-            <span className="text-right text-sm text-destructive" role="alert">
-              {message.error ?? t(chatMessages.connectFailed)}
-            </span>
-            <div className="flex flex-wrap items-center justify-end gap-1.5">
+          <div
+            className="mt-1 flex items-center justify-end gap-1 text-xs"
+            role="alert"
+            title={message.error}
+          >
+            <span
+              aria-hidden="true"
+              className="size-1.5 shrink-0 rounded-full bg-app-danger"
+            />
+            <span className="text-app-muted">{t(chatMessages.notSent)}</span>
+            <ChatNoticeRetryButton onClick={() => onRetry(message.clientId)} />
+            {onRestoreToDraft &&
+            (message.body.trim().length > 0 ||
+              message.contextMessages.length > 0) ? (
               <Button
-                onClick={() => onRetry(message.clientId)}
-                size="compact"
-                tone="secondary"
-              >
-                <Icon icon={RotateLeft01Icon} size={16} />
-                {t(commonMessages.retry)}
-              </Button>
-              {onRestoreToDraft &&
-              (message.body.trim().length > 0 ||
-                message.contextMessages.length > 0) ? (
-                <Button
-                  onClick={() => void onRestoreToDraft(message.clientId)}
-                  size="compact"
-                  tone="ghost"
-                >
-                  <Icon icon={NoteEditIcon} size={16} />
-                  {t(chatMessages.restoreToDraft)}
-                </Button>
-              ) : null}
-              <Button
-                onClick={() => void onCancel(message.clientId)}
-                size="compact"
+                aria-label={t(chatMessages.restoreToDraft)}
+                className="size-7 shrink-0 text-app-subtle hover:text-app-ink"
+                onClick={() => void onRestoreToDraft(message.clientId)}
+                size="compactIcon"
+                title={t(chatMessages.restoreToDraft)}
                 tone="ghost"
+                type="button"
               >
-                <Icon icon={Cancel01Icon} size={16} />
-                {t(commonMessages.cancel)}
+                <Icon icon={NoteEditIcon} size={14} />
               </Button>
-            </div>
+            ) : null}
+            <Button
+              aria-label={t(commonMessages.cancel)}
+              className="size-7 shrink-0 text-app-subtle hover:text-app-ink"
+              onClick={() => void onCancel(message.clientId)}
+              size="compactIcon"
+              title={t(commonMessages.cancel)}
+              tone="ghost"
+              type="button"
+            >
+              <Icon icon={Undo03Icon} size={14} />
+            </Button>
           </div>
         ) : null}
       </div>

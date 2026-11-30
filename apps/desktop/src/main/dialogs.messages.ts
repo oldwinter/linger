@@ -9,6 +9,11 @@ export const dialogMessages = defineMessages("dialogs", {
   keepRunning: "Keep Running",
   cancel: "Cancel",
   startFailed: "LingerX failed to start: {error}",
+  configUnreadable: "LingerX couldn't start on this computer",
+  configUnreadableDetail:
+    "LingerX couldn't read its settings file {file}:\n{reason}\n\nFix or remove the file, then choose Try Again. Nothing was changed; your account and data are kept.",
+  showFile: "Show File",
+  quit: "Quit",
   setupTitle: "Set Up LingerX",
   chooseInstallFolder: "Choose Where to Install LingerX",
   choose: "Choose",

@@ -84,6 +84,7 @@ import {
   writeGpuSharing,
   validateSetupChoice,
   writeSetupChoice,
+  writeLinkedRuntimes,
 } from "./setup-selection.js";
 import {
   hasPendingLibraryModelsToRestore,
@@ -101,7 +102,7 @@ import { connectComputer, stopComputer } from "./computer.js";
 import { prepareLocalEnrollment } from "./local-enrollment.js";
 import { excerptLine, lineRedactor, redact } from "./redaction.js";
 import { runProcess } from "./process.js";
-import { systemProxyEnvironment } from "./service-proxy.js";
+import { DEFAULT_NO_PROXY, systemProxyEnvironment } from "./service-proxy.js";
 import {
   installAppleDeveloperTools,
   needsAppleDeveloperTools,
@@ -1026,6 +1027,15 @@ async function runNativeSource(
       const restoredSubscription =
         saved?.mode === "subscription" ? saved : undefined;
       await writeSetupChoice(current, choice);
+      // A setup that names its choice also names every runtime linked
+      // beside it; none leaves only the choice.
+      if (options.setupChoice)
+        await writeLinkedRuntimes(
+          current,
+          (options.linkedRuntimes ?? []).filter(
+            (runtime) => runtime !== choice,
+          ),
+        );
       if (options.shareGpu !== undefined)
         await writeGpuSharing(current, options.shareGpu);
       if (options.runtimeModel)
@@ -1280,6 +1290,9 @@ async function runNativeSource(
                     shareGpu: options.shareGpu,
                     signal,
                     onEvent: emit,
+                    ...(options.localModel
+                      ? { localModel: options.localModel }
+                      : {}),
                     localModelsApproval: options.localModelsApproval,
                     localModelsReplan: options.localModelsReplan,
                   });
@@ -1600,6 +1613,7 @@ async function runNativeSource(
           );
         }
         const baseEnv: NodeJS.ProcessEnv = {
+          ...process.env,
           ...tools.env,
           ...configured.env,
           SIMPLEX_REGION: region,
@@ -1852,9 +1866,13 @@ async function runNativeSource(
         // workers tunnel Soniox and xAI through it; a changed proxy restarts
         // them. Without one their settings stay as they were, so nothing
         // restarts for it.
-        const proxyEnv = systemProxyEnvironment({ ...process.env, ...env });
+        const proxyEnv = systemProxyEnvironment(env);
+        const noProxy = proxyEnv.NO_PROXY ?? proxyEnv.no_proxy;
         const proxied = proxyEnv.HTTPS_PROXY
-          ? { proxy: proxyEnv.HTTPS_PROXY }
+          ? {
+              proxy: proxyEnv.HTTPS_PROXY,
+              ...(noProxy && noProxy !== DEFAULT_NO_PROXY ? { noProxy } : {}),
+            }
           : {};
         const nodeServicesSettings = JSON.stringify({ ...shared, ...proxied });
         // TeamHub also restarts for a new identity key; the digest keeps the
@@ -2566,7 +2584,11 @@ async function runNativeSource(
       emit({
         kind: "log",
         stage,
-        message: `Native source installation ended in ${stage}: ${error.name}: ${error.message}\n`,
+        message: `Native source installation ended in ${stage}: ${error.name}: ${error.message}${
+          error.cause instanceof Error
+            ? ` (caused by ${error.cause.name}: ${error.cause.message})`
+            : ""
+        }\n`,
       });
     emit({ kind: "stage", stage, state: "failed", message: detail });
     return {

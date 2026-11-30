@@ -29,27 +29,34 @@ const TaskConversationDialog = lazy(() =>
  */
 export function BackgroundTasksIndicator({
   client,
+  dockVisible = false,
   roomId,
+  tasks: providedTasks,
   tenantId,
 }: {
   client: TeamHubClient;
+  dockVisible?: boolean;
   roomId: string;
+  tasks?: readonly TeamHubRoomBackgroundTask[];
   tenantId: string;
 }) {
-  const tasks = useRoomBackgroundTasks({ client, roomId, tenantId });
+  const fetchedTasks = useRoomBackgroundTasks({
+    client,
+    enabled: providedTasks === undefined,
+    roomId,
+    tenantId,
+  });
+  const tasks = providedTasks ?? fetchedTasks;
   const cancel = useCancelRoomBackgroundTask({ client, roomId, tenantId });
   // The opened Task stays open after it finishes and leaves the list.
   const [opened, setOpened] = useState<TeamHubRoomBackgroundTask>();
   return (
     <>
       {tasks.length ? (
-        // Sits in normal flow above the status dock so jump controls and
-        // Stop/Resend actions never collide with the background-task pill.
-        <div
-          className="room-readable flex justify-center pb-1.5"
-          data-testid="background-tasks-indicator"
-        >
+        // Floats over the bottom of the timeline instead of pushing the composer.
+        <div className="relative h-0" data-testid="background-tasks-indicator">
           <BackgroundTasksPill
+            dockVisible={dockVisible}
             onCancel={cancel}
             onOpen={setOpened}
             tasks={tasks}
@@ -74,11 +81,13 @@ export function BackgroundTasksIndicator({
 const RELATIVE_TIME_TICK_MS = 30_000;
 
 export function BackgroundTasksPill({
+  dockVisible = false,
   now,
   onCancel,
   onOpen,
   tasks,
 }: {
+  dockVisible?: boolean;
   now?: number;
   /** Stops one Task; it settles once the Task has left the list. */
   onCancel?: (taskId: string) => Promise<void>;
@@ -130,7 +139,13 @@ export function BackgroundTasksPill({
   }, [open]);
   const count = tasks.length;
   return (
-    <div className="relative z-20 inline-flex" ref={root}>
+    <div
+      className={cn(
+        "absolute left-1/2 z-20 -translate-x-1/2",
+        dockVisible ? "bottom-10" : "bottom-2",
+      )}
+      ref={root}
+    >
       {open ? (
         <section
           aria-label={t(m.backgroundTasks)}

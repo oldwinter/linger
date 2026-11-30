@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -1575,6 +1576,137 @@ func TestAntigravityProbeContextWindowsFromUsageUpdates(t *testing.T) {
 	})
 }
 
+func TestAntigravityProbeEmptyCatalogRecoveryAndSkipWindows(t *testing.T) {
+	shortenForTest(t, &antigravityProbeCatalogWait, 150*time.Millisecond)
+	shortenForTest(t, &antigravityProbeUsageWait, 120*time.Millisecond)
+	shortenForTest(t, &antigravityProbeUsageSettle, 25*time.Millisecond)
+
+	t.Run("recovers_from_config_option_update", func(t *testing.T) {
+		h := newAgyHarness(t, "turn", map[string]string{
+			agyFakeEmptySessionsEnv:     "1",
+			agyFakeConfigUpdateDelayEnv: "25",
+		})
+		probe, err := ProbeAntigravity(t.Context(), h.inv, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if probe.AuthenticationRequired || len(probe.Models.Models) != 2 {
+			t.Fatalf("probe = %+v, want 2 models recovered", probe)
+		}
+		// Because the cold session/new omitted models.availableModels, a single
+		// retry session/new runs to recover reasoning effort metadata too.
+		if got := len(h.requests(t)["session/new"]); got != 2 {
+			t.Fatalf("session/new count = %d, want 2 to recover models.availableModels efforts", got)
+		}
+		var proModel, flashModel *ModelOption
+		for i := range probe.Models.Models {
+			switch probe.Models.Models[i].ID {
+			case "gemini-pro":
+				proModel = &probe.Models.Models[i]
+			case "gemini-flash":
+				flashModel = &probe.Models.Models[i]
+			}
+		}
+		if proModel == nil || proModel.Effort == nil || len(proModel.Effort.Options) != 2 || proModel.Effort.Default != "low" {
+			t.Fatalf("gemini-pro = %+v, want 2 effort options with default low", proModel)
+		}
+		if flashModel == nil || flashModel.Effort == nil || len(flashModel.Effort.Options) != 1 || flashModel.Effort.Options[0].Value != "medium" {
+			t.Fatalf("gemini-flash = %+v, want medium effort option", flashModel)
+		}
+	})
+
+	t.Run("preserves_config_option_update_models_when_retry_still_empty", func(t *testing.T) {
+		h := newAgyHarness(t, "turn", map[string]string{
+			agyFakeEmptySessionsEnv:     "2",
+			agyFakeConfigUpdateDelayEnv: "25",
+		})
+		probe, err := ProbeAntigravity(t.Context(), h.inv, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if probe.AuthenticationRequired || len(probe.Models.Models) != 2 {
+			t.Fatalf("probe = %+v, want 2 fallback models preserved from config_option_update", probe)
+		}
+		if got := len(h.requests(t)["session/new"]); got != 2 {
+			t.Fatalf("session/new count = %d, want 2 (initial + single retry)", got)
+		}
+	})
+
+	t.Run("recovers_via_single_session_retry", func(t *testing.T) {
+		h := newAgyHarness(t, "turn", map[string]string{
+			agyFakeEmptySessionsEnv: "1",
+		})
+		probe, err := ProbeAntigravity(t.Context(), h.inv, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if probe.AuthenticationRequired || len(probe.Models.Models) != 2 {
+			t.Fatalf("probe = %+v, want 2 models recovered via retry session/new", probe)
+		}
+		if got := len(h.requests(t)["session/new"]); got != 2 {
+			t.Fatalf("session/new count = %d, want 2 (initial empty + single retry)", got)
+		}
+	})
+
+	t.Run("retry_auth_required_propagates_authentication_required", func(t *testing.T) {
+		h := newAgyHarness(t, "signed-out-on-retry", map[string]string{
+			agyFakeEmptySessionsEnv: "1",
+		})
+		probe, err := ProbeAntigravity(t.Context(), h.inv, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !probe.AuthenticationRequired || len(probe.Models.Models) != 0 {
+			t.Fatalf("probe = %+v, want AuthenticationRequired=true with empty models", probe)
+		}
+		if got := len(h.requests(t)["session/new"]); got != 2 {
+			t.Fatalf("session/new count = %d, want 2 (initial empty + auth-required retry)", got)
+		}
+	})
+
+	t.Run("discover_models_rejects_persistent_empty_catalog", func(t *testing.T) {
+		h := newAgyHarness(t, "turn", map[string]string{
+			agyFakeEmptySessionsEnv: "9",
+		})
+		models, err := DiscoverAntigravityModels(t.Context(), h.inv, "")
+		if err == nil || !strings.Contains(err.Error(), "no selectable models") || len(models.Models) != 0 {
+			t.Fatalf("DiscoverAntigravityModels() = %+v, err=%v; want no-selectable-models error", models, err)
+		}
+		if got := len(h.requests(t)["session/new"]); got != 2 {
+			t.Fatalf("session/new count = %d, want 2 (initial + single retry)", got)
+		}
+		if got := len(h.requests(t)["session/set_config_option"]); got != 0 {
+			t.Fatalf("set_config_option count = %d, want 0 when catalog is empty", got)
+		}
+	})
+
+	t.Run("skip_context_windows_omits_model_switching", func(t *testing.T) {
+		h := newAgyHarness(t, "turn", map[string]string{
+			agyFakeUsageWindowsEnv: `{
+				"gemini-pro": 1048576,
+				"gemini-flash": 200000
+			}`,
+		})
+		probe, err := ProbeAntigravityWithOptions(t.Context(), h.inv, AntigravityProbeOptions{
+			SkipContextWindows: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if probe.AuthenticationRequired || len(probe.Models.Models) != 2 {
+			t.Fatalf("probe = %+v, want 2 models", probe)
+		}
+		if got := len(h.requests(t)["session/set_config_option"]); got != 0 {
+			t.Fatalf("set_config_option count = %d, want 0 when SkipContextWindows is set", got)
+		}
+		for _, m := range probe.Models.Models {
+			if m.ContextWindow != 0 {
+				t.Fatalf("model %s ContextWindow = %d, want 0 when SkipContextWindows is set", m.ID, m.ContextWindow)
+			}
+		}
+	})
+}
+
 func TestAntigravityOutcomeCompactionCount(t *testing.T) {
 	t.Run("zero_when_no_checkpoints", func(t *testing.T) {
 		runtimeHome := t.TempDir()
@@ -1682,4 +1814,219 @@ func TestAntigravityOutcomeCompactionCount(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestAntigravityACPErrorFailureClassificationAndPropagation(t *testing.T) {
+	t.Run("acpErrorFailure_parses_structured_fields_only", func(t *testing.T) {
+		code, diag := acpErrorFailure(&acpError{Code: acpAuthRequired, Message: "sign in"})
+		if code != "authentication_required" || !diag.empty() {
+			t.Fatalf("auth = (%q, %+v)", code, diag)
+		}
+
+		code, diag = acpErrorFailure(&acpError{
+			Code:    -32603,
+			Message: "HTTP 401 unauthorized",
+			Data:    json.RawMessage(`{"status":429,"code":"RESOURCE_EXHAUSTED","message":"HTTP 503 UNAVAILABLE"}`),
+		})
+		if code != "rate_limited" || diag.StatusCode == nil || *diag.StatusCode != 429 {
+			t.Fatalf("top-level 429 = (%q, %+v)", code, diag)
+		}
+
+		code, diag = acpErrorFailure(&acpError{
+			Code:    -32603,
+			Message: "backend failed",
+			Data:    json.RawMessage(`{"error":{"http_status_code":503,"error_code":"UNAVAILABLE"}}`),
+		})
+		if code != "model_service_error" || diag.StatusCode == nil || *diag.StatusCode != 503 {
+			t.Fatalf("nested 503 = (%q, %+v)", code, diag)
+		}
+
+		// Nested fields take precedence while missing fields fall back to top-level.
+		code, diag = acpErrorFailure(&acpError{
+			Code:    -32603,
+			Message: "mixed",
+			Data:    json.RawMessage(`{"statusCode":403,"error":{"status":500,"reason":"PERMISSION_DENIED"}}`),
+		})
+		if code != "authentication_required" || diag.StatusCode == nil || *diag.StatusCode != 500 {
+			t.Fatalf("mixed nested status = (%q, %+v)", code, diag)
+		}
+
+		code, diag = acpErrorFailure(&acpError{
+			Code:    -32603,
+			Message: "mixed missing nested status",
+			Data:    json.RawMessage(`{"statusCode":403,"error":{"reason":"PERMISSION_DENIED"}}`),
+		})
+		if code != "authentication_required" || diag.StatusCode == nil || *diag.StatusCode != 403 {
+			t.Fatalf("mixed fallback status = (%q, %+v)", code, diag)
+		}
+
+		// Canonical Google/Gemini google.rpc.Status JSON error shapes.
+		code, diag = acpErrorFailure(&acpError{
+			Code:    -32603,
+			Message: "quota exceeded",
+			Data:    json.RawMessage(`{"error":{"code":429,"message":"quota exceeded","status":"RESOURCE_EXHAUSTED"}}`),
+		})
+		if code != "rate_limited" || diag.StatusCode == nil || *diag.StatusCode != 429 {
+			t.Fatalf("google rpc nested 429 = (%q, %+v)", code, diag)
+		}
+
+		code, diag = acpErrorFailure(&acpError{
+			Code:    -32603,
+			Message: "service unavailable",
+			Data:    json.RawMessage(`{"code":503,"status":"UNAVAILABLE"}`),
+		})
+		if code != "model_service_error" || diag.StatusCode == nil || *diag.StatusCode != 503 {
+			t.Fatalf("google rpc top-level 503 = (%q, %+v)", code, diag)
+		}
+
+		code, diag = acpErrorFailure(&acpError{
+			Code:    -32603,
+			Message: "resource exhausted",
+			Data:    json.RawMessage(`{"error":{"code":8,"status":"RESOURCE_EXHAUSTED"}}`),
+		})
+		if code != "rate_limited" || diag.StatusCode != nil {
+			t.Fatalf("google rpc grpc code 8 = (%q, %+v)", code, diag)
+		}
+
+		code, diag = acpErrorFailure(&acpError{
+			Code:    -32603,
+			Message: "rate limited",
+			Data:    json.RawMessage(`{"error":{"code":"rate_limit_exceeded"}}`),
+		})
+		if code != "rate_limited" || !diag.empty() {
+			t.Fatalf("nested rate_limit_exceeded = (%q, %+v)", code, diag)
+		}
+
+		// Prose and malformed fields produce empty structured diagnostics.
+		code, diag = acpErrorFailure(&acpError{
+			Code:    -32603,
+			Message: "HTTP 429 RESOURCE_EXHAUSTED",
+			Data:    json.RawMessage(`{"message":"HTTP 503 UNAVAILABLE","status":"429","code":"bad code"}`),
+		})
+		if code != "" || !diag.empty() {
+			t.Fatalf("prose = (%q, %+v), want empty", code, diag)
+		}
+	})
+
+	t.Run("runtime_prompt_auth_error", func(t *testing.T) {
+		h := newAgyHarness(t, "prompt-auth-error", nil)
+		run, err := h.runtime.Start(t.Context(), "hi", RunSpec{Dir: h.dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.FailureCode != "authentication_required" {
+			t.Fatalf("outcome=%+v", outcome)
+		}
+	})
+
+	t.Run("runtime_prompt_top_level_429", func(t *testing.T) {
+		h := newAgyHarness(t, "prompt-error-429", nil)
+		run, err := h.runtime.Start(t.Context(), "hi", RunSpec{Dir: h.dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.FailureCode != "rate_limited" ||
+			outcome.Diagnostics.StatusCode == nil || *outcome.Diagnostics.StatusCode != 429 {
+			t.Fatalf("outcome=%+v diagnostics=%+v", outcome, outcome.Diagnostics)
+		}
+	})
+
+	t.Run("runtime_prompt_nested_503", func(t *testing.T) {
+		h := newAgyHarness(t, "prompt-error-nested-503", nil)
+		run, err := h.runtime.Start(t.Context(), "hi", RunSpec{Dir: h.dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.FailureCode != "model_service_error" ||
+			outcome.Diagnostics.StatusCode == nil || *outcome.Diagnostics.StatusCode != 503 {
+			t.Fatalf("outcome=%+v diagnostics=%+v", outcome, outcome.Diagnostics)
+		}
+	})
+
+	t.Run("runtime_prompt_prose_only_ignored", func(t *testing.T) {
+		h := newAgyHarness(t, "prompt-error-prose", nil)
+		run, err := h.runtime.Start(t.Context(), "hi", RunSpec{Dir: h.dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.FailureCode != "" ||
+			outcome.Diagnostics.Code != "" || outcome.Diagnostics.StatusCode != nil {
+			t.Fatalf("outcome=%+v diagnostics=%+v", outcome, outcome.Diagnostics)
+		}
+	})
+
+	t.Run("runtime_prompt_429_preserves_structured_diagnostics_on_process_exit", func(t *testing.T) {
+		h := newAgyHarness(t, "prompt-error-429-exit", nil)
+		run, err := h.runtime.Start(t.Context(), "hi", RunSpec{Dir: h.dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.FailureCode != "rate_limited" ||
+			outcome.Diagnostics.StatusCode == nil || *outcome.Diagnostics.StatusCode != 429 {
+			t.Fatalf("outcome=%+v diagnostics=%+v", outcome, outcome.Diagnostics)
+		}
+		if outcome.Diagnostics.ExitCode != nil && *outcome.Diagnostics.ExitCode != 17 {
+			t.Fatalf("unexpected merged exitCode=%d", *outcome.Diagnostics.ExitCode)
+		}
+	})
+
+	t.Run("cancelled_turn_clears_concurrent_acp_error_diagnostics", func(t *testing.T) {
+		runCtx, cancelRun := context.WithCancel(t.Context())
+		defer cancelRun()
+
+		stdinReader, stdinWriter, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = stdinReader.Close()
+			_ = stdinWriter.Close()
+		})
+
+		conn := newACPConn(agyCancelOnWrite{
+			cancel: cancelRun,
+			err: &acpError{
+				Code:    -32603,
+				Message: "upstream unavailable",
+				Data:    json.RawMessage(`{"status":503,"code":"UNAVAILABLE"}`),
+			},
+		}, nil)
+		close(conn.closed)
+
+		exited := make(chan struct{})
+		close(exited)
+		proc := &acpProcess{
+			cmd:              &exec.Cmd{},
+			stdin:            stdinWriter,
+			conn:             conn,
+			exited:           exited,
+			sessionID:        "sess-cancelled",
+			systemPromptHash: antigravityPromptHash(""),
+		}
+		turn := newAntigravityTurn(runCtx, cancelRun, Profile{}, RunSpec{Dir: t.TempDir()}, proc, true, false, releaseFence{}, nil)
+		if err := proc.bind(turn); err != nil {
+			t.Fatal(err)
+		}
+
+		turn.drive("hi", nil)
+		outcome := <-turn.outcome
+		if outcome.Status != statusAborted || outcome.FailureCode != "" || !outcome.Diagnostics.empty() {
+			t.Fatalf("outcome=%+v diagnostics=%+v, want aborted with empty failure code and diagnostics", outcome, outcome.Diagnostics)
+		}
+	})
+}
+
+type agyCancelOnWrite struct {
+	cancel context.CancelFunc
+	err    error
+}
+
+func (w agyCancelOnWrite) Write(_ []byte) (int, error) {
+	w.cancel()
+	return 0, w.err
 }

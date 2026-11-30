@@ -7,9 +7,9 @@ export function SettingsPageHeading({
 }) {
   return (
     <header>
-      <h1 className="text-2xl text-app-ink">{title}</h1>
+      <h1 className="text-2xl text-foreground">{title}</h1>
       {description ? (
-        <p className="mt-1.5 text-sm text-app-muted">{description}</p>
+        <p className="mt-1.5 text-sm text-muted-foreground">{description}</p>
       ) : null}
     </header>
   );

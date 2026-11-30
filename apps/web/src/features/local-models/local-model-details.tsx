@@ -214,7 +214,7 @@ function gatewayFactValue(
   return <span className="text-app-warning">{t(m.gatewayPiUnavailable)}</span>;
 }
 
-function SpecTile({
+export function SpecTile({
   gauge,
   label,
   subline,
@@ -265,14 +265,16 @@ function SpecTile({
   );
 }
 
-function MetaItem({
+export function MetaItem({
   label,
   subline,
   value,
+  wrapSubline = false,
 }: {
   label: string;
   subline?: ReactNode;
   value: ReactNode;
+  wrapSubline?: boolean;
 }) {
   return (
     <div className="min-w-0">
@@ -283,7 +285,12 @@ function MetaItem({
         {value}
       </span>
       {subline ? (
-        <span className="mt-0.5 block truncate text-[11px] text-muted-foreground/75">
+        <span
+          className={cn(
+            "mt-0.5 block text-[11px] text-muted-foreground/75",
+            wrapSubline ? "leading-snug" : "truncate",
+          )}
+        >
           {subline}
         </span>
       ) : null}

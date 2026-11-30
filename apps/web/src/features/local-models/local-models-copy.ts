@@ -13,7 +13,6 @@ import {
   postureSummary,
   type HostBlockerReason,
   type LocalModelRefusalDetails,
-  type MemoryGuidance,
 } from "./local-models-rules";
 
 export { architectureCopy };
@@ -738,41 +737,3 @@ export const byokProtocolLabels: Record<Schemas["ByokProtocol"], string> = {
   "openai-chat": "OpenAI Chat Completions",
   "openai-responses": "OpenAI Responses",
 };
-
-const memoryGuidanceMessages = {
-  blocked_download: {
-    body: m.guidanceBlockedDownloadBody,
-    bodyGpu: m.guidanceBlockedDownloadBodyGpu,
-    title: m.guidanceBlockedDownloadTitle,
-    titleGpu: m.guidanceBlockedDownloadTitleGpu,
-  },
-  blocked_load: {
-    body: m.guidanceBlockedLoadBody,
-    bodyGpu: m.guidanceBlockedLoadBodyGpu,
-    title: m.guidanceBlockedLoadTitle,
-    titleGpu: m.guidanceBlockedLoadTitleGpu,
-  },
-  constrained_pool: {
-    body: m.guidanceConstrainedBody,
-    bodyGpu: m.guidanceConstrainedBodyGpu,
-    title: m.guidanceConstrainedTitle,
-    titleGpu: m.guidanceConstrainedTitleGpu,
-  },
-} satisfies Record<
-  MemoryGuidance["kind"],
-  Record<"body" | "bodyGpu", Message> &
-    Record<"title" | "titleGpu", Message<string>>
->;
-
-/** Guidance telling the owner how freeing external memory unlocks larger models. */
-export function memoryGuidanceCopy(guidance: MemoryGuidance, t: Translate) {
-  const copy = memoryGuidanceMessages[guidance.kind];
-  return {
-    body: t(guidance.gpu ? copy.bodyGpu : copy.body, {
-      free: formatGigabytes(guidance.freeBytes, t),
-      other: formatGigabytes(guidance.otherBytes, t),
-      total: formatGigabytes(guidance.totalBytes, t),
-    }),
-    title: t(guidance.gpu ? copy.titleGpu : copy.title),
-  };
-}

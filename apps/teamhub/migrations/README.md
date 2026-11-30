@@ -48,6 +48,8 @@ whitelist function that uses the resulting schema.
 | 00898            | 00904        | voice_settings                            |
 | 00899            | 00905        | connected_app_write_policy                |
 | 00900            | 00906        | local_computer_app_grants                 |
+| 00901            | 00907        | run_status_visibility                     |
+| 00902            | 00908        | migrate_agent_avatars_to_animal_icons     |
 
 This sequence supports an empty database and an existing fork database,
 including one at version `00869`. Goose records numeric versions without a

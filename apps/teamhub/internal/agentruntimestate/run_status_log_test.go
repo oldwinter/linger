@@ -71,3 +71,81 @@ func TestNormalizeOfferedPresentationEventLoadingLocalModelStage(t *testing.T) {
 		}
 	}
 }
+
+func TestRoomRunStatusIncludesVisibilityAndActiveStartingQueueAhead(t *testing.T) {
+	ahead := int32(3)
+	for _, kind := range []httpapi.RoomRunVisibilityKind{
+		httpapi.Foreground,
+		httpapi.Starting,
+		httpapi.BackgroundCallback,
+		httpapi.BackgroundCheck,
+		httpapi.BackgroundProactive,
+		httpapi.BackgroundRoutine,
+	} {
+		status := RoomRunStatus(RoomRunStatusFields{
+			RunID: "run-1", RoomID: "room-1", RunStatus: "queued",
+			AgentActorID: "actor-1", AgentKind: "agent", AgentDisplayName: "Codex",
+			VisibilityKind: string(kind), QueueAhead: &ahead, VisibilityTitle: "Voxel pelican",
+		})
+		if status.VisibilityKind == nil || *status.VisibilityKind != kind {
+			t.Fatalf("kind=%s got %v", kind, status.VisibilityKind)
+		}
+		if kind == httpapi.Starting {
+			if status.QueueAhead == nil || *status.QueueAhead != 3 {
+				t.Fatalf("starting status omitted queue_ahead: %v", status.QueueAhead)
+			}
+		} else if status.QueueAhead != nil {
+			t.Fatalf("kind=%s unexpectedly carried queue_ahead=%d", kind, *status.QueueAhead)
+		}
+		if status.VisibilityTitle == nil || *status.VisibilityTitle != "Voxel pelican" {
+			t.Fatalf("visibility_title=%v", status.VisibilityTitle)
+		}
+	}
+
+	terminal := RoomRunStatus(RoomRunStatusFields{
+		RunID: "run-1", RoomID: "room-1", RunStatus: "canceled",
+		AgentActorID: "actor-1", AgentKind: "agent", AgentDisplayName: "Codex",
+		VisibilityKind: string(httpapi.Starting), QueueAhead: &ahead,
+	})
+	if terminal.QueueAhead != nil {
+		t.Fatalf("terminal status kept queue_ahead=%d", *terminal.QueueAhead)
+	}
+}
+
+func TestRoomRunStatusMarksQueuedRunsOnlyWhileQueued(t *testing.T) {
+	queued := RoomRunStatus(RoomRunStatusFields{
+		RunID: "run-queued", RoomID: "room-1", RunStatus: "queued",
+		AgentActorID: "actor-1", AgentKind: "agent", AgentDisplayName: "Codex",
+	})
+	if queued.Queued == nil || !*queued.Queued {
+		t.Fatalf("queued run status Queued=%v, want true", queued.Queued)
+	}
+
+	for _, status := range []string{"running", "succeeded", "failed", "canceled"} {
+		got := RoomRunStatus(RoomRunStatusFields{
+			RunID: "run-" + status, RoomID: "room-1", RunStatus: status,
+			AgentActorID: "actor-1", AgentKind: "agent", AgentDisplayName: "Codex",
+		})
+		if got.Queued != nil {
+			t.Fatalf("status=%s unexpectedly set Queued=%t", status, *got.Queued)
+		}
+	}
+}
+
+func TestNormalizeOfferedQueuedStatusWithQueueAhead(t *testing.T) {
+	if _, err := normalizeOfferedPresentationEvent(json.RawMessage(`{"type":"status.changed","status":"queued","queue_ahead":2}`)); err != nil {
+		t.Fatalf("expected queued status with queue_ahead=2 to normalize: %v", err)
+	}
+	if _, err := normalizeOfferedPresentationEvent(json.RawMessage(`{"type":"status.changed","status":"queued","queue_ahead":0}`)); err != nil {
+		t.Fatalf("expected queued status with queue_ahead=0 to normalize: %v", err)
+	}
+	for _, invalid := range []string{
+		`{"type":"status.changed","status":"queued","queue_ahead":-1}`,
+		`{"type":"status.changed","status":"working","queue_ahead":1}`,
+		`{"type":"status.changed","status":"thinking","queue_ahead":0}`,
+	} {
+		if _, err := normalizeOfferedPresentationEvent(json.RawMessage(invalid)); err == nil {
+			t.Fatalf("expected %s to fail validation", invalid)
+		}
+	}
+}

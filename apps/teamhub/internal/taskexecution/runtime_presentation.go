@@ -152,6 +152,9 @@ func presentationRunFields(rows []store.ListTaskRuntimePresentationRunsRow) []ag
 			AgentDisplayName: row.AgentDisplayName,
 			EventOrdinal:     row.EventOrdinal,
 			StopReason:       row.StopReason,
+			VisibilityKind:   row.VisibilityKind,
+			QueueAhead:       agentruntimestate.OptionalQueueAhead(row.QueueAhead),
+			VisibilityTitle:  row.VisibilityTitle,
 			CreatedAt:        row.CreatedAt,
 			UpdatedAt:        row.UpdatedAt,
 		})

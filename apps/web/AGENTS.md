@@ -58,8 +58,9 @@ build:assets` to check the initial JS budget.
   decides fit, availability, placement, the recommendation and memory; the page
   only orders and labels them, picks the Make room default (including
   external-app cleanup & `Recheck memory` prompts when other apps occupy pool
-  memory or unified memory is constrained), shows an explicit `Memory guidance`
-  banner and `Recheck memory` button (`POST .../local-models`), lets owners
+  memory or unified memory is constrained), keeps memory in each model row and
+  `Details` rather than a page-level summary, offers a header `Recheck memory`
+  button (`POST .../local-models`), lets owners
   pick among installed local models in `SwitchToLocalNotice` or click
   `Use for Agents` on a loaded row, highlights Thinking Machines' Inkling 2
   Mini in a featured spotlight frame (`featured-model-spotlight.tsx`) wrapping
@@ -123,11 +124,13 @@ build:assets` to check the initial JS budget.
   Other apps and the rest of the `used_bytes` no holder accounts for shows as
   System & engine; without the field, all of that rest counts as Other apps.
   For the Computer's owner (`viewer_is_owner`), `model-storage-location.tsx`
-  shows the global `host.models_dir` in `MemorySummaryCard` and
-  `AdvancedDialog -> Hardware` plus per-model `model.storage` paths and file
-  lists in `ModelFacts` (preferring `storage.disk_bytes` for `On disk`), with
-  Copy path everywhere and OS-labelled local Open/Reveal controls only when
-  `isLocalDesktop` and `window.lingerDesktop.localModelsStorage` are present.
+  shows the global `host.models_dir` path in `AdvancedDialog -> Hardware` plus
+  per-model `model.storage` paths and file lists in `ModelFacts` (preferring
+  `storage.disk_bytes` for `On disk`), with Copy path on every shown path and
+  OS-labelled local Open/Reveal controls only when `isLocalDesktop` and
+  `window.lingerDesktop.localModelsStorage` are present. The Models page itself
+  shows only a `Model storage` row that opens the folder, and only on the local
+  Desktop once the folder exists.
   Opening the page or
   reconnecting an offline Computer auto-refreshes `model-source` and triggers a
   fresh `POST .../local-models` memory snapshot for the owner, while
@@ -147,18 +150,47 @@ build:assets` to check the initial JS budget.
   render unavailable sensors honestly and badge estimated decode bandwidth as
   `est.`.
 - `src/features/voice-settings`: Settings › Voice (`settings/voice`) and the
-  shared `VoiceLocalModelsSection` mounted in both Settings › Voice and the
-  orthogonal `Voice` tab of Settings › Models. Manages local speech models
-  (`local-speech` invalidation hints, GPU/CPU device pills and fallback
-  notices, mandatory license disclosure for custom-licensed models), Soniox
-  cloud setup, browser-local microphone selection (`localStorage` only) with
-  clash-safe live level testing (`use-microphone-test.ts`), and dictation
-  `Stop after silence` timers (applied to Pocket Notes and Voice Mode
-  dictation only, never Live Voice or Meeting Recording). Every local speech
-  entry (the Models `Voice` tab, the local tab and Advanced section of
-  Settings › Voice, and local quick setup in the voice key dialog) shows only
-  when the Voice media policy reports `local_speech_enabled: true`; otherwise
-  Settings › Voice is cloud setup, language and microphone only.
+  shared `VoiceLocalModelsSection` mounted in Settings › Voice, the orthogonal
+  `Voice` tab of Settings › Models, and the `Voice model` subsection under
+  Settings › Models › Local model. Settings › Voice renders `Soniox Cloud` and
+  local speech models in one unified list without provider tabs (configured
+  Soniox Cloud first, unconfigured last), sharing the same 3-part expanded spec
+  layout (`SpecTile` / `MetaItem`), `Remove from Computer` inside expanded
+  local rows, inline Refresh in the heading row, and shared Language + Use GPU
+  controls (silence auto-stop and idle-unload TTL are fixed to defaults of `0`
+  and `900s`). Manages local speech models (`local-speech` invalidation hints,
+  background `load` prewarm on selection, GPU/CPU badges and fallback notices,
+  and a mandatory pre-download license confirmation dialog for custom-licensed
+  models), Soniox cloud setup, and browser-local microphone selection
+  (`localStorage` only) with clash-safe live level testing
+  (`use-microphone-test.ts`). Changing speech config or active speech provider
+  retires idle live `VoiceControlProvider` sessions so the next recording picks
+  up the new provider/model immediately without interrupting active captures. A
+  runtime in state `error` shows a danger card naming the model, with the
+  Computer's detail folded under Technical details, and Try again (a `load`
+  action), Use another downloaded model, Switch to Cloud and Save diagnostics,
+  and that model's row reads Failed to load instead of In use; the Models
+  `Voice` tab's dot then turns red (Speech model failed to load) instead of In
+  use. The microphone test is labelled as an input level check only (not
+  transcription). An accepted download stays Downloading until its model leaves
+  the state it was requested from (or 60 seconds pass), reads Starting
+  download until the first bytes arrive, and never shows progress running
+  backwards: bytes that restart after Verifying keep showing Verifying. A
+  download or load answered `LOCAL_SPEECH_ACTION_UNCONFIRMED` (the kit
+  started after the answer deadline) waits the same way, and says the
+  action was not confirmed only if nothing moved. Progress shows sizes and
+  speed in KB below 1 MB, plus the time left. Every local speech
+  entry (the Models `Voice` tab, `Voice model` under `Local model`, the local
+  speech rows and Use GPU switch in Settings › Voice, and local quick setup in
+  the voice key dialog) shows only when the Voice media policy reports
+  `local_speech_enabled: true`; otherwise Settings › Voice is cloud setup,
+  language and microphone only. Every `useVoiceMediaPolicy` reader reads the
+  policy again on its Tenant's `computers` and `local-speech` hints and on a
+  stream resync, and a Voice Mode click whose policy offers no mode reads it
+  again and, while the saved choice is local speech, waits up to 15 seconds for
+  the Computer to report it (the button's hint says so) before asking for a
+  cloud key, so a Room opened before the Computer reconnects after a restart
+  still starts local speech.
 - `src/i18n`: the interface languages (English and Simplified Chinese).
   `messages.ts` re-exports the React-free core from
   `@linger/service-kit/messages`, which the desktop shell shares,
@@ -204,17 +236,21 @@ build:assets` to check the initial JS budget.
   dividers, and the footer use the chat metadata tokens. Its titles keep their
   own scale, with desktop content inset toward the middle on both sides and
   the left copy and timeline inset by two additional 40px grid cells. Linger
-  uses the red panda portrait on its warm brown tile.
+  uses the fox portrait on its blue tile.
 - The login header uses the transparent horizontal Linger wordmark in
   `public/linger-wordmark.svg`, with the proportions of `assets/logo-horizontal.svg`.
-- The Another Me Chat opens with a danger banner while TeamHub's Another Me
-  carries `background_failure` (three or more failed background model calls
-  in a row), worded from its reason code (an unknown code reads as unknown).
-  It links directly to Models or Computers settings for recovery, can be
-  dismissed for the current session for its active reason code (kept in memory
-  per Room and cleared on sign-out), and reappears if the reason changes, if
-  TeamHub clears the streak (observed by `RoomShell` even while viewing another
-  Room), or on reload.
+- The Another Me Chat shows a collapsed header alert icon while TeamHub's
+  Another Me carries `background_failure` (three or more failed background
+  model calls in a row), revealing the explanation (naming the configured
+  runtime when known), a link to Settings › Computers, and a dismiss action on
+  hover, focus, or click. Its dismissal persists in `sessionStorage` per Room for
+  the active reason code (cleared on sign-out or when a new session starts) and
+  reappears if the reason changes or if TeamHub clears the streak (observed by
+  `RoomShell` even while viewing another Room). Ended Agent Runs (failed,
+  stopped, or with unconfirmed follow-ups) plus deleted-Agent and left-Room
+  notices render as centered timeline pills, while local Runtime notices above
+  the composer use the same `sessionStorage`-backed dismissal store and reappear
+  on a different issue or after a confirmed healthy state.
 - Switching between Meeting and Voice Mode ends the previous session and
   releases its microphone before the new mode starts. Meeting saving can
   continue in the background. The sidebar Meeting entry spins only while a
@@ -231,8 +267,15 @@ build:assets` to check the initial JS budget.
   microphone, and the controls (mute, reply sound, conversation, hang up). It
   says Waking up until the call listens and, in Live, until the runtime's
   `linger.voice_provider_ready` attribute says the live model is connected
-  (a runtime without it counts as connected); meanwhile Another Me rests grey
-  and breathes, with every control already in place, then it leans in once.
+  (a runtime without it counts as connected), and in dictation while the
+  runtime's `linger.voice_asr_loading` attribute says a local speech model is
+  still loading (the bar then says Loading speech model); meanwhile Another
+  Me rests grey and breathes, with every control already in place, then it
+  leans in once. A Runtime failure code starting `local_asr_` reads, with the
+  next steps, as a local speech model that failed to load for the Runtime's
+  `local_asr_model_` family, as an offline Computer for
+  `local_asr_local_computer_offline`, and otherwise as local speech
+  recognition that is not responding.
   In the Room the Human's live words fade in phrase by phrase as in the
   window, and leave the moment the turn shows in the outbox. Both Meeting and
   Voice Mode stay in the page in browsers: neither opens browser picture-in-picture,

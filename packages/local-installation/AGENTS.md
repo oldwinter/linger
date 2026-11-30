@@ -104,16 +104,20 @@ locks per artifact under `tools/native/components/.locks/<key>` with bounded
 The services' `voice`
 setting tracks only the tools, so a key change never restarts them through
 it. A native process restarts when its generated environment changes.
-The desktop passes the system proxy it resolved for Soniox as
-`LINGER_SYSTEM_HTTPS_PROXY` (`service-proxy.ts`). When the person set no
-`HTTPS_PROXY` themselves, Native gives only TeamHub and node-services
-`HTTPS_PROXY` with loopback added to `NO_PROXY`. TeamHub then sends every
+The desktop passes the HTTP(S) proxy it resolved from the login shell or OS
+system proxy as `LINGER_SYSTEM_HTTPS_PROXY` and any login-shell `NO_PROXY`
+entries as `LINGER_SYSTEM_NO_PROXY` (`service-proxy.ts`). When the person set
+no `HTTPS_PROXY` themselves and `LINGER_SYSTEM_HTTPS_PROXY` is a valid
+`http://`/`https://` URL, Native gives only TeamHub and node-services
+`HTTPS_PROXY` with `LINGER_SYSTEM_NO_PROXY` and loopback merged into `NO_PROXY`
+(under the existing `NO_PROXY`/`no_proxy` casing). TeamHub then sends every
 https call to the outside through it (voice key checks and file
 transcription, Composio, web search, connected-app file transfers), and the
-node-services voice workers tunnel Soniox and xAI through it. Native records the proxy in
-their settings, so a changed or removed system proxy restarts them on the
-next start; without one their settings are unchanged. The installer's own
-commands, LiveKit, the local models and the web server never get it.
+node-services voice workers tunnel Soniox and xAI through it. Native records
+the proxy (and any non-default `noProxy`) in their settings, so a changed or
+removed proxy or bypass list restarts them on the next start; without a proxy
+their settings are unchanged. The installer's own commands, LiveKit, the local
+models and the web server never get it.
 
 Adopting a legacy environment keeps nonempty values already set in `user.env`.
 Adoption and saved key updates recognize plain, exported and whitespace-formatted
@@ -172,14 +176,25 @@ the Go `local-daemon` via `linger-computer-daemon probe-runtimes --json`
 owns hardware/memory evaluation, local-model stack admission/lifecycle, and
 managed harness installation and profile descriptors. When no daemon binary is
 available, those entrypoints fall back cleanly to `localmodels` `harness`
-status. `managedRuntimeEnvironment` prefers `probeRuntimesWithDaemon` plus saved
-`model-source.json` profile directories and falls back to
-`inspectSelectedRuntimeDescriptors` (`localmodels harness status`) when the
-daemon probe is unavailable; `inspectRuntimeDescriptors` and `readManagedModel`
-still read `localmodels` descriptors only and never probe `local-daemon`.
-Cross-version updates pass `reuseInstalledIfCompatible: true`, reusing an
-already-installed runtime via daemon probe when its version meets the pinned
-`runtimeBaselines` (preserving saved profile directories and skipping
+status. On a home with no private Harness copy (`<home>/runtime/harness`
+missing, as on every fresh install), Codex and Claude Code are checked by the
+daemon alone (`inspectRuntimeWithDaemon`): `inspectRuntime` never starts the
+`localmodels` kit for them, and `prepareRuntime` reuses a runtime the daemon
+finds ready or awaiting sign-in instead of downloading a private copy. Only a
+runtime the daemon cannot find still installs through `localmodels harness
+apply` for now; BYOK passes `managedHarness: true` because it writes its
+model profile into that private copy. Legacy homes that already have a
+private Harness keep the `localmodels` plus daemon reconcile path. Byte
+progress carries `subject` (`bundled` for files copied from the package,
+`dependency`, `kit`, `harness` with `name`, `gateway`, `model`, `engine`) so
+callers word only real downloads as downloads. `managedRuntimeEnvironment`
+prefers `probeRuntimesWithDaemon` plus saved `model-source.json` profile
+directories and falls back to `inspectSelectedRuntimeDescriptors` (`localmodels
+harness status`) when the daemon probe is unavailable; `inspectRuntimeDescriptors`
+and `readManagedModel` still read `localmodels` descriptors only and never probe
+`local-daemon`. Cross-version updates pass `reuseInstalledIfCompatible: true`,
+reusing an already-installed runtime via daemon probe when its version meets
+the pinned `runtimeBaselines` (preserving saved profile directories and skipping
 `harness plan/apply`) while resolving `managedRuntimeEnvironment` lazily only
 when falling through to `harness plan/apply`. Local bundled `.tar.gz` native
 dependencies and cold `localmodels` kit unpacks compute per-file SHA-256 hashes
@@ -350,7 +365,9 @@ when `stack up` fails or the binding still needs repair (such as
 `pi-extensions-unavailable`). Structured `localmodels.stack-error/v1`,
 `localmodels.stack-plan-error/v1`, `stack apply` result, and
 `localmodels.stack-up/v1` failures are translated to
-redacted human-readable messages with their `causeCode` in `details.causeCode`,
+redacted human-readable messages with their `causeCode` in `details.causeCode`
+(a `stack-error/v1` without one gives its `code`, and its own `message`
+follows the known explanation of its cause instead of being replaced by it),
 and an unreviewable saved plan returns `LOCAL_MODELS_RECOVERY_REQUIRED` with
 `STACK_PLAN_INVALID`. Quit-time and upgrade `stopLocalmodels`
 (`localmodels-tool.ts`) records all active library models (`loaded`, `loading`,
@@ -382,6 +399,41 @@ earlier release left stopped, which the new kit cannot bring back as saved,
 never locks the person out. On cold resume, a saved `local`
 source preserves local mode and prepares its runtime instead of letting an older
 `setup-choice.json` overwrite `model-source.json` back to `subscription`.
+`linked-runtimes.json` (`setup-selection.ts`) lists the subscription
+runtimes (`codex`, `claude`) a setup signed in beside its `codex` or `claude`
+choice; a job that names a choice rewrites it (none leaves only the choice),
+and `inspectRuntimeDescriptors` reports those that are installed after the
+chosen one, so the Computer runs either while the choice stays the default.
+A new instance's owner is `DEFAULT_OWNER_EMAIL` (`admin@gmail.com`,
+`account.ts`) with a generated password unless the caller names others;
+`ensureLocalAccount` leaves an existing `local-account.json` as it is, so an
+upgrade keeps its sign-in. `writeLocalLoginPassword` replaces only the
+password there after TeamHub accepted a change (same checks as a read,
+written beside the file and renamed over it, owner-only). A plan whose model
+names a quantization carries `libraryModel` (`<id>:<quant>`,
+`LIBRARY_MODEL_ID`), which setup downloads on in the background when the
+person leaves the local model's installation for another source.
+`inspectSetup` also lists every model the kit's catalog offers there
+(`listSetupModels`, `setup-models.ts`) as `models` with `totalMemoryBytes`,
+for the setup page's model picker: `library status --json` gives each model,
+its download, memory and whether it fits (or needs more memory, or can never
+fit), and `stack hardware --json` (which takes no GPU-sharing flag; its
+estimates are for the model alone) gives the kit's quality score, the
+estimated decode speed and its `smartest`/`fastest` picks. A score of 0 means
+unscored and is left out. A failing library report leaves the list empty
+(the page keeps the planned model alone) and a failing hardware report
+leaves it without estimates; neither fails the inspection. `checkSetupModel`
+prices one picked model for this computer with `stack plan --llm <id>
+--decision none --defer-services --offline` (omitting `--quant` first so
+Strata/PolyStrata recipes and single-variant llama.cpp entries succeed without
+hitting the llama.cpp-only `--quant` guard, retrying with `--quant <q>` only
+when a multi-variant entry defaults to another quant or refuses with
+`MEMORY_INSUFFICIENT` / `DISK_INSUFFICIENT`, and keeping the first refusal if
+that retry returns `STACK_PLAN_FAILED` or no structured code), into a
+temporary file: whether it fits, else the kit's refusal code
+(such as `MEMORY_INSUFFICIENT` or `DISK_INSUFFICIENT`), `PLAN_FAILED` when it
+names none, or `MODEL_SUBSTITUTED` when the plan picked another model; and
+its memory, download and disk needs.
 Deployments, that check and the quit-time stop share one lock per home
 (`withLocalModelsLock`); the check waits up to 180 s for it, past the stop's
 150 s hard exit, then reports `LOCAL_MODELS_RECOVERY_REQUIRED` (or
@@ -507,7 +559,11 @@ locale still prints the recorded birth for the live leader holding the
 lease, and is otherwise left as it is. A start
 that fails before its record is kept ends what it launched: by the lease,
 or, when the lease cannot be proved, by the group of the supervisor it has
-not reaped yet, whose PID cannot belong to another program. Before the
+not reaped yet, whose PID cannot belong to another program. A supervisor
+gets 30 seconds to report ready, and such a rollback 15 seconds; on a heavily
+loaded host one lease listing can outlast that, so the rollback fails only
+when a fresh listing taken after a kill pass past the deadline still finds
+the lease. Before the
 services start, `reclaimNativeOrphans` also ends, on POSIX, a supervisor
 whose command line names a job file in this instance's process directory
 under a lease no record holds, once its environment proves that lease; an

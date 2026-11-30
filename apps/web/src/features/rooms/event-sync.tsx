@@ -108,9 +108,10 @@ async function applyRoomEvent(
           queryKey: tenantRoomsQueryKey(tenantId),
         })
       : undefined,
-    // A message moves the Tenant's Room activity, not Agent availability; the
-    // Runs it wakes announce their own status.
-    event.event_type === "message.created"
+    // A message or Run status change updates the Tenant's Room activity
+    // immediately so the sidebar stays aligned with active Room Runs.
+    event.event_type === "message.created" ||
+    event.event_type === "agent_run.status_changed"
       ? refreshActiveQueries(queryClient, [
           tenantRoomActivityQueryKey(tenantId),
         ])
@@ -164,6 +165,11 @@ async function applyInvalidation(
           ),
         ]),
         refreshAgentStatus(queryClient, tenantId),
+      ]);
+      return;
+    case "room-run-status":
+      await refreshActiveQueries(queryClient, [
+        tenantRoomActivityQueryKey(tenantId),
       ]);
       return;
     case "agents":

@@ -241,14 +241,23 @@ func TestPiResidentRespawnsOnShapeMismatch(t *testing.T) {
 
 // Scenario 58.
 func TestPiResidentNotParkedAfterUncleanTurn(t *testing.T) {
-	for _, tc := range []struct{ prompt, status string }{
-		{"fail", statusFailed}, {"no_assistant", statusFailed}, {"aborted", statusAborted},
-		{"pending", statusCompleted}, {"streaming", statusCompleted},
+	for _, tc := range []struct {
+		name, prompt, status, failureCode string
+		contextWindow                     int
+	}{
+		{"fail", "fail", statusFailed, "", 0},
+		{"length_output_cap", "length", statusFailed, "", 0},
+		{"length_context_ceiling", "length", statusFailed, "context_too_long", 5},
+		{"api_error_context", "api_error_context", statusFailed, "context_too_long", 0},
+		{"no_assistant", "no_assistant", statusFailed, "", 0},
+		{"aborted", "aborted", statusAborted, "", 0},
+		{"pending", "pending", statusCompleted, "", 0},
+		{"streaming", "streaming", statusCompleted, "", 0},
 	} {
-		t.Run(tc.prompt, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			h := piNewResidentHome(t, nil)
-			_, outcome := h.turn(tc.prompt, RunSpec{AssignSessionID: "unclean"})
-			if outcome.Status != tc.status || !outcome.ExitConfirmed || outcome.ExitUnconfirmed {
+			_, outcome := h.turn(tc.prompt, RunSpec{AssignSessionID: "unclean", ContextWindow: tc.contextWindow})
+			if outcome.Status != tc.status || outcome.FailureCode != tc.failureCode || !outcome.ExitConfirmed || outcome.ExitUnconfirmed {
 				t.Fatalf("outcome = %+v", outcome)
 			}
 			if _, _, ok := residentEntryOf(piResidents, h.sessionDir("unclean")); ok {
@@ -257,6 +266,34 @@ func TestPiResidentNotParkedAfterUncleanTurn(t *testing.T) {
 			h.assertLockFree("unclean")
 		})
 	}
+	t.Run("reused_turn_applies_context_window_to_length", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			contextWindow int
+			wantCode      string
+		}{
+			{"output_cap", 200000, ""},
+			{"context_ceiling", 5, "context_too_long"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := piNewResidentHome(t, nil)
+				h.createParked("reuse-length", RunSpec{ContextWindow: tc.contextWindow})
+				_, outcome := h.turn("length", RunSpec{ResumeID: "reuse-length", ContextWindow: tc.contextWindow})
+				if outcome.Status != statusFailed || outcome.FailureCode != tc.wantCode || !outcome.ExitConfirmed || h.parked("reuse-length") != nil {
+					t.Fatalf("outcome = %+v", outcome)
+				}
+			})
+		}
+		t.Run("live_get_state_overrides_stale_spec_window_on_reuse", func(t *testing.T) {
+			h := piNewResidentHome(t, map[string]string{"PI_FAKE_CONTEXT_WINDOW": "16384"})
+			h.createParked("reuse-live-window", RunSpec{ContextWindow: 200000})
+			_, outcome := h.turn("length_overflow", RunSpec{ResumeID: "reuse-live-window", ContextWindow: 200000})
+			if outcome.Status != statusFailed || outcome.FailureCode != "context_too_long" || outcome.Diagnostics.Code != "contextWindowExceeded" ||
+				!outcome.ExitConfirmed || h.parked("reuse-live-window") != nil {
+				t.Fatalf("outcome = %+v", outcome)
+			}
+		})
+	})
 	t.Run("timeout", func(t *testing.T) {
 		h := piNewResidentHome(t, nil)
 		if _, outcome := h.turn("hold", RunSpec{AssignSessionID: "unclean", Budget: 300 * time.Millisecond}); outcome.Status != statusTimeout {
@@ -640,5 +677,133 @@ func TestPiTempLeaseFollowsProcess(t *testing.T) {
 	}
 	if _, err := os.Stat(temp); !os.IsNotExist(err) {
 		t.Fatalf("temp directory after stop: %v", err)
+	}
+}
+
+func TestPiResidentRecyclesWhenContextWindowChanges(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "localmodels", "state")
+	agentDir := filepath.Join(root, "localmodels", "tools", "gateway-home", ".pi", "agent")
+	if err := os.MkdirAll(agentDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h := piNewResidentHome(t, map[string]string{"PI_CODING_AGENT_DIR": agentDir})
+	refreshDigest := func() {
+		t.Helper()
+		digest, err := piFileFingerprint(filepath.Join(agentDir, "settings.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.profile.PiConfigDigest = digest
+	}
+
+	// First turn at 128K syncs thresholds (16384, 16384) off-lock and parks the process.
+	if err := SyncPiCompactionModelOverride(agentDir, "local-llama/qwen3.5", 131072, stateDir); err != nil {
+		t.Fatal(err)
+	}
+	refreshDigest()
+	_, firstOutcome := h.turn("first", RunSpec{
+		AssignSessionID: "cw-change-session",
+		Model:           "local-llama/qwen3.5",
+		ContextWindow:   131072,
+	})
+	if firstOutcome.Status != statusCompleted || h.lines("spawn") != 1 {
+		t.Fatalf("first outcome=%+v spawns=%d", firstOutcome, h.lines("spawn"))
+	}
+
+	// Second turn with the same 128K context window reuses the parked process.
+	if err := SyncPiCompactionModelOverride(agentDir, "local-llama/qwen3.5", 131072, stateDir); err != nil {
+		t.Fatal(err)
+	}
+	refreshDigest()
+	eventsSecond, secondOutcome := h.turn("second", RunSpec{
+		ResumeID:      "cw-change-session",
+		Model:         "local-llama/qwen3.5",
+		ContextWindow: 131072,
+	})
+	if reused, ok := piEventReused(eventsSecond); secondOutcome.Status != statusCompleted || h.lines("spawn") != 1 || !ok || !reused {
+		t.Fatalf("second outcome=%+v spawns=%d reused=(%v,%v)", secondOutcome, h.lines("spawn"), reused, ok)
+	}
+
+	// Model reloads with a 16K window: settings.json updates to (6144, 2048) and
+	// the refreshed PiConfigDigest recycles the stale parked process through settings.
+	if err := SyncPiCompactionModelOverride(agentDir, "local-llama/qwen3.5", 16384, stateDir); err != nil {
+		t.Fatal(err)
+	}
+	refreshDigest()
+	eventsThird, thirdOutcome := h.turn("third", RunSpec{
+		ResumeID:      "cw-change-session",
+		Model:         "local-llama/qwen3.5",
+		ContextWindow: 16384,
+	})
+	if reused, ok := piEventReused(eventsThird); thirdOutcome.Status != statusCompleted || h.lines("spawn") != 2 || (ok && reused) {
+		t.Fatalf("third outcome=%+v spawns=%d reused=(%v,%v)", thirdOutcome, h.lines("spawn"), reused, ok)
+	}
+
+	loaded := piLoadCompactionSettings(agentDir)
+	if got := piResolveKeepRecentTokens(loaded, "local-llama/qwen3.5"); got != 2048 {
+		t.Fatalf("updated keepRecentTokens = %d, want 2048", got)
+	}
+}
+
+func TestPiRuntimeNeverWritesPersonalSettings(t *testing.T) {
+	personalHome := t.TempDir()
+	personalAgentDir := filepath.Join(personalHome, ".pi", "agent")
+	const original = "{\"defaultProvider\":\"anthropic\",\"defaultModel\":\"claude-sonnet\"}\n"
+	piWriteAgentSettings(t, personalAgentDir, original)
+
+	h := piNewResidentHome(t, map[string]string{
+		"HOME":                personalHome,
+		"PI_CODING_AGENT_DIR": personalAgentDir,
+	})
+
+	if _, outcome := h.turn("hello", RunSpec{
+		Model:         "anthropic/claude-sonnet",
+		ContextWindow: 16384,
+	}); outcome.Status != statusCompleted {
+		t.Fatalf("outcome = %+v", outcome)
+	}
+	after, err := os.ReadFile(filepath.Join(personalAgentDir, "settings.json"))
+	if err != nil || string(after) != original {
+		t.Fatalf("personal settings.json changed to %q (%v)", after, err)
+	}
+}
+
+func TestPiContextWindowTierSwitchRespawnsResident(t *testing.T) {
+	h := piNewResidentHome(t, nil)
+	skillDir := filepath.Join(h.dir, ".agents", "skills", "docx")
+	if err := os.MkdirAll(skillDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: docx\ndescription: Word helper\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.createParked("tier-session", RunSpec{ContextWindow: 16 * 1024})
+	if h.lines("spawn") != 1 {
+		t.Fatalf("initial spawns = %d, want 1", h.lines("spawn"))
+	}
+
+	// Same 16K tier keeps the parked process.
+	if _, outcome := h.turn("same tier", RunSpec{ResumeID: "tier-session", ContextWindow: 16 * 1024}); outcome.Status != statusCompleted {
+		t.Fatalf("same tier resume = %+v", outcome)
+	}
+	if h.lines("spawn") != 1 {
+		t.Fatalf("spawns after same-tier resume = %d, want 1", h.lines("spawn"))
+	}
+
+	// Switching above 16K must respawn rather than reusing a minimal-tier process.
+	if _, outcome := h.turn("compact tier", RunSpec{ResumeID: "tier-session", ContextWindow: 32 * 1024}); outcome.Status != statusCompleted {
+		t.Fatalf("compact tier resume = %+v", outcome)
+	}
+	if h.lines("spawn") != 2 {
+		t.Fatalf("spawns after tier upgrade = %d, want 2", h.lines("spawn"))
+	}
+
+	// Switching back to 16K must respawn again.
+	if _, outcome := h.turn("minimal tier", RunSpec{ResumeID: "tier-session", ContextWindow: 16 * 1024}); outcome.Status != statusCompleted {
+		t.Fatalf("minimal tier resume = %+v", outcome)
+	}
+	if h.lines("spawn") != 3 {
+		t.Fatalf("spawns after tier downgrade = %d, want 3", h.lines("spawn"))
 	}
 }

@@ -11,6 +11,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import * as fsPromises from "node:fs/promises";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import path from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
@@ -18,7 +20,9 @@ import { ZipFile } from "yazl";
 
 import type { ComputerDaemonModule } from "./computer-daemon.js";
 import type { DesktopConfig } from "./config.js";
+import { createProxiedFetch } from "./system-proxy.js";
 import { stubModule, tempDirectory, testHost } from "./test-support.js";
+import { updateFetch } from "./update-fetch.js";
 import {
   type SpawnSetup,
   type UpdateState,
@@ -32,6 +36,11 @@ const RELEASES = "https://github.com/oldwinter/linger/releases";
 const PACKAGE = Buffer.from("new app archive");
 
 vi.mock("node:fs/promises", { spy: true });
+vi.mock("./update-fetch.js", { spy: true });
+const { updateFetch: realUpdateFetch } =
+  await vi.importActual<typeof import("./update-fetch.js")>(
+    "./update-fetch.js",
+  );
 
 // Capture unfaked setTimeout so deferred-cleanup helpers wait real wall-clock
 // time while tests fake setTimeout and clearTimeout.
@@ -262,6 +271,51 @@ describe("UpdaterModule", () => {
     await waitFor(() => updater.state().kind === "ready");
     expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
     await host.stop("quit");
+  });
+
+  it("downloads through Node's HTTP client and fails cleanly when the connection drops mid-package", async () => {
+    const feed = release("0.17.0");
+    let drops = 1;
+    const server = http.createServer((request, response) => {
+      const body = feed.files[`https://github.com${request.url}`];
+      if (!body) {
+        response.writeHead(404, { connection: "close" });
+        response.end();
+        return;
+      }
+      response.writeHead(200, {
+        "content-length": body.length,
+        connection: "close",
+      });
+      if (request.url!.endsWith(".tar.gz") && drops-- > 0)
+        response.write(body.subarray(0, 4), () => response.socket?.destroy());
+      else response.end(body);
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const { port } = server.address() as AddressInfo;
+    // The feed stays https; only the host is swapped for the local server.
+    vi.mocked(updateFetch).mockImplementation((url) =>
+      realUpdateFetch(new URL(url.pathname, `http://127.0.0.1:${port}`)),
+    );
+    vi.stubGlobal("fetch", () => {
+      throw new Error("The updater must not use the global fetch");
+    });
+    try {
+      const { updater, downloads } = await setup(feed, { fetch: undefined });
+      await updater.check();
+      expect(updater.state().kind).toBe("failed");
+      expect(readdirSync(downloads)).toEqual([]);
+      await updater.check();
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+      expect(vi.mocked(updateFetch)).toHaveBeenCalledTimes(6);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.mocked(updateFetch).mockReset();
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 
   it("applies exponential backoff capped at checkIntervalMs and deduplicates repeated update.check_failed warnings", async () => {
@@ -1980,6 +2034,88 @@ describe("UpdaterModule deferred startup cleanup", () => {
     } finally {
       releaseCleanup?.();
       rmSpy?.mockRestore();
+    }
+  });
+
+  it("checks and downloads updates through createProxiedFetch for login-shell and system proxies", async () => {
+    const feed = release("0.17.0");
+    const requestedViaProxy: string[] = [];
+    const setProxy = vi.fn(async () => undefined);
+    const defaultFetch = vi.fn(async () => {
+      throw new Error("should not bypass login-shell proxy");
+    });
+    const proxiedFetch = createProxiedFetch({
+      env: {},
+      loginShellEnv: Promise.resolve({
+        HTTPS_PROXY: "http://127.0.0.1:7890",
+        NO_PROXY: "corp.example",
+      }),
+      defaultFetch,
+      createProxySession: () => ({
+        setProxy,
+        fetch: async (input, init) => {
+          expect(typeof input).toBe("string");
+          // Electron's net.fetch / session.fetch rejects 3xx under redirect:"manual".
+          if (init?.redirect === "manual")
+            throw new Error("Redirect was cancelled");
+          const target = typeof input === "string" ? input : input.url;
+          requestedViaProxy.push(target);
+          return feed.fetch(new URL(target));
+        },
+      }),
+    });
+
+    const { updater, host } = await setup(feed, { fetch: proxiedFetch });
+    try {
+      await updater.check();
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+      expect(defaultFetch).not.toHaveBeenCalled();
+      expect(setProxy).toHaveBeenCalledTimes(1);
+      expect(setProxy).toHaveBeenCalledWith({
+        mode: "fixed_servers",
+        proxyRules: "https=http://127.0.0.1:7890",
+        proxyBypassRules: "corp.example,localhost,127.0.0.1,[::1],<local>",
+      });
+      expect(requestedViaProxy).toEqual([
+        `${RELEASES}/latest/download/manifest.json`,
+        `${RELEASES}/latest/download/manifest.json.sig`,
+        `${RELEASES}/download/v0.17.0/LingerX-0.17.0-macos-arm64.app.tar.gz`,
+      ]);
+    } finally {
+      await host.stop("quit");
+    }
+
+    const directFeed = release("0.17.1");
+    const requestedViaSystem: string[] = [];
+    const createProxySession = vi.fn();
+    const systemProxiedFetch = createProxiedFetch({
+      env: {},
+      loginShellEnv: Promise.resolve({}),
+      defaultFetch: async (input, init) => {
+        expect(typeof input).toBe("string");
+        if (init?.redirect === "manual")
+          throw new Error("Redirect was cancelled");
+        const target = typeof input === "string" ? input : input.url;
+        requestedViaSystem.push(target);
+        return directFeed.fetch(new URL(target));
+      },
+      createProxySession,
+    });
+    const second = await setup(directFeed, { fetch: systemProxiedFetch });
+    try {
+      await second.updater.check();
+      expect(second.updater.state()).toEqual({
+        kind: "ready",
+        version: "0.17.1",
+      });
+      expect(createProxySession).not.toHaveBeenCalled();
+      expect(requestedViaSystem).toEqual([
+        `${RELEASES}/latest/download/manifest.json`,
+        `${RELEASES}/latest/download/manifest.json.sig`,
+        `${RELEASES}/download/v0.17.1/LingerX-0.17.1-macos-arm64.app.tar.gz`,
+      ]);
+    } finally {
+      await second.host.stop("quit");
     }
   });
 });

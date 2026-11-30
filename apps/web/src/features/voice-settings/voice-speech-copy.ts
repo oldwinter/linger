@@ -7,6 +7,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
+import { formatRemainingTime } from "@/features/local-models/local-models-rules";
 
 import { voiceSettingsMessages as m } from "./voice-settings.messages";
 
@@ -27,17 +28,6 @@ const fallbackMessages: Record<
   runtime_oom_fallback: m.fallbackRuntimeOomFallback,
   vulkan_unavailable: m.fallbackVulkanUnavailable,
   yielded_to_llm: m.fallbackYieldedToLlm,
-};
-
-const deviceMessages: Record<
-  TeamHubLocalSpeechEffectiveDevice,
-  Message<string>
-> = {
-  cpu: m.deviceCpu,
-  cuda: m.deviceCuda,
-  directml: m.deviceDirectml,
-  metal: m.deviceMetal,
-  vulkan: m.deviceVulkan,
 };
 
 const actionErrorMessages: Record<
@@ -74,19 +64,6 @@ export function fallbackReasonCopy(
   return t(fallbackMessages[reason]);
 }
 
-export function fallbackBannerTone(
-  reason: TeamHubLocalSpeechFallbackReason,
-): "info" | "warning" {
-  return reason === "cpu_optimal_for_int8" ? "info" : "warning";
-}
-
-export function effectiveDeviceLabel(
-  device: TeamHubLocalSpeechEffectiveDevice,
-  t: Translate,
-): string {
-  return t(deviceMessages[device]);
-}
-
 export function isGpuDevice(
   device: TeamHubLocalSpeechEffectiveDevice | null | undefined,
 ): boolean {
@@ -117,7 +94,11 @@ export function formatSpeechSize(bytes: number, t: Translate): string {
   if (mb >= 1024) {
     return t(m.sizeGb, { gb: (mb / 1024).toFixed(1) });
   }
-  return t(m.sizeMb, { mb: Math.max(1, Math.round(mb)) });
+  // On a slow link the first megabyte and the speed stay below 1 MB.
+  if (mb < 1) {
+    return t(m.sizeKb, { kb: Math.max(1, Math.round(bytes / 1024)) });
+  }
+  return t(m.sizeMb, { mb: Math.round(mb) });
 }
 
 export function formatSpeechDownloadPercent(
@@ -139,11 +120,29 @@ export function formatSpeechDownloadStats(
   if (download.step === "verify") {
     return t(m.downloadStepVerify);
   }
+  // Until the first bytes arrive the kit is still resolving the source.
+  if (download.done_bytes === 0) {
+    return t(m.downloadStarting);
+  }
   const percent = formatSpeechDownloadPercent(download);
   const done = formatSpeechSize(download.done_bytes, t);
   const total = formatSpeechSize(download.total_bytes, t);
   if (download.bytes_per_second > 0) {
     const speed = formatSpeechSize(download.bytes_per_second, t);
+    const remaining = download.total_bytes - download.done_bytes;
+    if (remaining > 0) {
+      const left = formatRemainingTime(
+        Math.ceil(remaining / download.bytes_per_second),
+        t,
+      );
+      return t(m.downloadProgressStatsWithTimeLeft, {
+        done,
+        left,
+        percent,
+        speed,
+        total,
+      });
+    }
     return t(m.downloadProgressStatsWithSpeed, { done, percent, speed, total });
   }
   return t(m.downloadProgressStats, { done, percent, total });
@@ -155,6 +154,9 @@ export function speechModelDescription(
 ): string {
   if (model.id === "sensevoice-small" || model.quality_rating === "fast-cjk") {
     return t(m.modelSensevoiceDescription);
+  }
+  if (model.id === "qwen3-asr-0.6b") {
+    return t(m.modelQwen3AsrDescription);
   }
   if (
     model.id === "whisper-large-v3-turbo" ||
@@ -174,6 +176,60 @@ export function speechModelQualityLabel(
     : t(m.qualityHighAccuracy);
 }
 
+export interface SpeechModelDetailsMeta {
+  readonly parameters?: string;
+  readonly publisher?: string;
+  readonly quant?: string;
+  readonly sourceLabel?: string;
+  readonly sourceUrl?: string;
+}
+
+const knownSpeechModelMeta: Readonly<Record<string, SpeechModelDetailsMeta>> = {
+  "qwen3-asr-0.6b": {
+    parameters: "600M",
+    publisher: "Qwen",
+    quant: "INT8",
+    sourceLabel: "huggingface.co/Qwen/Qwen3-ASR-0.6B",
+    sourceUrl: "https://huggingface.co/Qwen/Qwen3-ASR-0.6B",
+  },
+  "sensevoice-small": {
+    parameters: "234M",
+    publisher: "FunAudioLLM",
+    quant: "INT8",
+    sourceLabel: "huggingface.co/FunAudioLLM/SenseVoiceSmall",
+    sourceUrl: "https://huggingface.co/FunAudioLLM/SenseVoiceSmall",
+  },
+  "whisper-large-v3-turbo": {
+    parameters: "809M",
+    publisher: "OpenAI",
+    quant: "Q5_0",
+    sourceLabel: "huggingface.co/openai/whisper-large-v3-turbo",
+    sourceUrl: "https://huggingface.co/openai/whisper-large-v3-turbo",
+  },
+};
+
+function extractQuantFromModelName(name: string): string | undefined {
+  const match = /\(([A-Za-z0-9_.-]+)\)\s*$/u.exec(name.trim());
+  return match?.[1];
+}
+
+/** Strips trailing parenthesized quantization tags so titles match Main models. */
+export function speechModelDisplayName(name: string): string {
+  const cleaned = name.replace(/\s*\([A-Za-z0-9_.-]+\)\s*$/u, "").trim();
+  return cleaned || name;
+}
+
+export function speechModelDetailsMeta(
+  model: TeamHubLocalSpeechModel,
+): SpeechModelDetailsMeta {
+  if (Object.hasOwn(knownSpeechModelMeta, model.id)) {
+    return knownSpeechModelMeta[model.id]!;
+  }
+  return {
+    quant: extractQuantFromModelName(model.name),
+  };
+}
+
 /** Formats canonical license identifiers into human-readable display names. */
 export function formatLicenseDisplayName(license: string): string {
   if (license === "FunASR-MODEL-LICENSE-1.1") {
@@ -182,12 +238,15 @@ export function formatLicenseDisplayName(license: string): string {
   return license;
 }
 
+const PERMISSIVE_SPEECH_LICENSES = new Set(["MIT", "APACHE-2.0"]);
+
 /** Whether a speech model requires prominent opt-in license disclosure. */
 export function requiresLicenseDisclosure(
   model: TeamHubLocalSpeechModel,
 ): boolean {
   return (
-    Boolean(model.commercial_notice) || model.license.toUpperCase() !== "MIT"
+    Boolean(model.commercial_notice) ||
+    !PERMISSIVE_SPEECH_LICENSES.has(model.license.toUpperCase())
   );
 }
 
@@ -211,30 +270,5 @@ export function speechLanguageOptions(t: Translate): readonly SelectOption[] {
     { label: t(m.languageRu), value: "ru" },
     { label: t(m.languageAr), value: "ar" },
     { label: t(m.languageHi), value: "hi" },
-  ];
-}
-
-export function silenceTimeoutOptions(
-  t: Translate,
-): readonly SelectOption<number>[] {
-  return [
-    { label: t(m.silenceNever), value: 0 },
-    { label: t(m.silence3s), value: 3 },
-    { label: t(m.silence5s), value: 5 },
-    { label: t(m.silence10s), value: 10 },
-    { label: t(m.silence30s), value: 30 },
-    { label: t(m.silence60s), value: 60 },
-  ];
-}
-
-export function keepLoadedOptions(
-  t: Translate,
-): readonly SelectOption<number>[] {
-  return [
-    { label: t(m.keepLoadedImmediate), value: 0 },
-    { label: t(m.keepLoaded5m), value: 300 },
-    { label: t(m.keepLoaded15m), value: 900 },
-    { label: t(m.keepLoaded30m), value: 1800 },
-    { label: t(m.keepLoadedNever), value: -1 },
   ];
 }

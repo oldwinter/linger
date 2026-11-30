@@ -4,6 +4,7 @@ import { isRunWorking } from "@/features/teamhub/run-status";
 import { useT, useTranslation } from "@/i18n/use-translation";
 
 import { chatMessages } from "./chat.messages";
+import { composerMessages } from "./composer.messages";
 
 import { EarlierConversationBar } from "./earlier-conversation-bar";
 import {
@@ -34,6 +35,7 @@ export function RoomChatTimelineSection({
   state,
 }: RoomChatTimelineSectionProps) {
   const translation = useTranslation();
+  const { t } = translation;
   const {
     actorItems,
     linkedInTimeline,
@@ -42,6 +44,7 @@ export function RoomChatTimelineSection({
     members,
     messages,
     navigation,
+    room,
     setCreateIssueMessage,
     setForwardMessage,
     tenantId,
@@ -51,6 +54,7 @@ export function RoomChatTimelineSection({
     conversation,
     currentActorId,
     delivery,
+    dock,
     documentMetadata,
     documentTitles,
     interactions,
@@ -95,6 +99,12 @@ export function RoomChatTimelineSection({
       : unreadDivider.kind === "beyond-page"
         ? 0
         : unreadDivider.index;
+  const terminalNotice =
+    room.participation === "left"
+      ? t(chatMessages.leftRoom)
+      : actions.directPeerState.deleted
+        ? t(composerMessages.agentDeleted)
+        : undefined;
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {asOf !== undefined ? (
@@ -111,8 +121,10 @@ export function RoomChatTimelineSection({
         />
       ) : null}
       <RoomTimelineViewport
+        agentRuntimeUpdatedAtByActorId={dock.agentRuntimeUpdatedAtByActorId}
         agentWorking={conversation.streamingRunStatuses.some(isRunWorking)}
         awayFromLatest={asOf !== undefined || timeline.awayFromLatest}
+        bottomClearance={state.timelineBottomClearance}
         onEarlierConversation={
           asOf === undefined && earlierEnd !== undefined
             ? () => setAsOf(earlierEnd)
@@ -147,10 +159,14 @@ export function RoomChatTimelineSection({
         messages={visibleMessages}
         messagesArriving={onboarding.messagesHeld}
         voiceLiveDraft={voiceLiveDraft ?? undefined}
+        redeliverRoomRun={dock.redeliverRoomRun}
         runStatuses={conversation.streamingRunStatuses}
         runtimePresentationEventsByRunStatusId={
           agentStreaming.runtimePresentationEventsByRunStatusId
         }
+        scopeKey={dock.scopeKey}
+        terminalNotice={terminalNotice}
+        waitingDecisionSince={dock.waitingDecisionSince}
         mentionableActorIds={new Set(mentionOptions.map((actor) => actor.id))}
         memberActorIds={new Set(members.items.map((member) => member.actor.id))}
         onCancel={delivery.cancelMessage}

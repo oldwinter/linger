@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
@@ -302,6 +303,10 @@ func TestPiModelAbort(t *testing.T) {
 			_, outcome := piCollect(t, run)
 			if outcome.Status != tc.status || outcome.Error != "Request was aborted" || !outcome.ExitConfirmed {
 				t.Fatalf("outcome = %+v", outcome)
+			}
+			// The model's own error words are what the person reads in the failure.
+			if tc.mode == "model-error" && outcome.PublicDetail != "Request was aborted" {
+				t.Fatalf("public detail = %q", outcome.PublicDetail)
 			}
 		})
 	}
@@ -780,12 +785,14 @@ func TestPiPlatformLaunchArgumentsAndEnvironment(t *testing.T) {
 		// prestart and Start produce identical piShapeFor argv when ManagedMCPExtension is set on Windows.
 		piEnableResidency(t, DefaultResidentCap)
 		prePlan := piLaunchPlan{
-			program:    rt.profile.Program,
-			spec:       RunSpec{Dir: h.dir, SystemPrompt: "brief"},
-			canSyncMCP: rt.canSyncMCP(),
+			program:               rt.profile.Program,
+			effectiveSystemPrompt: "brief",
+			spec:                  RunSpec{Dir: h.dir, SystemPrompt: "brief"},
+			canSyncMCP:            rt.canSyncMCP(),
 		}
 		startPlan := piLaunchPlan{
-			program: rt.profile.Program,
+			program:               rt.profile.Program,
+			effectiveSystemPrompt: "brief",
 			spec: RunSpec{
 				Dir:                h.dir,
 				SystemPrompt:       "brief",
@@ -796,11 +803,11 @@ func TestPiPlatformLaunchArgumentsAndEnvironment(t *testing.T) {
 		}
 		prestartArgs := rt.args(prePlan, piInstructionsName, prePlan.canSyncMCP)
 		startArgs := rt.args(startPlan, piInstructionsName, true)
-		preShape, err := piShapeFor(prePlan.program, prestartArgs, rt.profile, prePlan.spec, "")
+		preShape, err := piShapeFor(prePlan.program, prestartArgs, rt.profile, prePlan.spec, prePlan.effectiveSystemPrompt, "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		startShape, err := piShapeFor(startPlan.program, startArgs, rt.profile, startPlan.spec, "computer")
+		startShape, err := piShapeFor(startPlan.program, startArgs, rt.profile, startPlan.spec, startPlan.effectiveSystemPrompt, "computer")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -944,7 +951,7 @@ func TestPiExtensionNodePath(t *testing.T) {
 }
 
 func TestPiThinkingLevels(t *testing.T) {
-	for effort, want := range map[string]string{"": "", "none": "off", "off": "off", "minimal": "minimal", "xhigh": "xhigh", "max": "max"} {
+	for effort, want := range map[string]string{"": "", "none": "off", "off": "off", "minimal": "minimal", "medium": "medium", "xhigh": "xhigh", "max": "max"} {
 		if got, err := piThinkingLevel(effort); err != nil || got != want {
 			t.Errorf("%q -> %q, %v", effort, got, err)
 		}
@@ -1137,5 +1144,554 @@ func TestPiEffortSupportDefaults(t *testing.T) {
 	}
 	if piEffortSupport(all, "") != nil {
 		t.Fatal("no permitted level still offered effort")
+	}
+}
+
+func TestPiRuntimePropagatesStructuredDiagnosticsAndMergesProcessExit(t *testing.T) {
+	t.Run("settled_error_propagates_diagnostics", func(t *testing.T) {
+		h := piNewHarness(t, "model-error-diagnostics", nil)
+		_, outcome := piCollect(t, h.start(t.Context(), "go", RunSpec{Model: piDefaultModel}))
+		if outcome.Status != statusFailed || outcome.FailureCode != "rate_limited" ||
+			outcome.Diagnostics.StatusCode == nil || *outcome.Diagnostics.StatusCode != 429 {
+			t.Fatalf("outcome = %+v, diagnostics = %+v", outcome, outcome.Diagnostics)
+		}
+	})
+
+	t.Run("crash_after_error_merges_exit_code_without_overwriting_structured_fields", func(t *testing.T) {
+		h := piNewHarness(t, "model-error-diagnostics-crash", nil)
+		_, outcome := piCollect(t, h.start(t.Context(), "go", RunSpec{Model: piDefaultModel}))
+		if outcome.Status != statusFailed || outcome.FailureCode != "model_service_error" ||
+			outcome.Diagnostics.StatusCode == nil || *outcome.Diagnostics.StatusCode != 503 ||
+			outcome.Diagnostics.ExitCode == nil || *outcome.Diagnostics.ExitCode != 23 {
+			t.Fatalf("outcome = %+v, diagnostics = %+v", outcome, outcome.Diagnostics)
+		}
+	})
+}
+
+func TestPiErrorClassificationAndCompactionEndOutcomes(t *testing.T) {
+	t.Run("structured_api_error_and_length_outcomes_skip_stop_hook", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			mode          string
+			contextWindow int
+			liveWindow    string
+			maxTokens     string
+			wantCode      string
+			wantDiag      string
+			wantStatus    int
+			wantErrSub    string
+		}{
+			{
+				name:       "api-error-llama-numeric",
+				mode:       "api-error-llama-numeric",
+				wantCode:   "context_too_long",
+				wantDiag:   "contextWindowExceeded",
+				wantErrSub: "exceed_context_size_error",
+			},
+			{
+				name:       "api-error-auth",
+				mode:       "api-error-auth",
+				wantCode:   "authentication_required",
+				wantErrSub: "invalid_api_key",
+			},
+			{
+				name:       "api-error-rate-limit",
+				mode:       "api-error-rate-limit",
+				wantCode:   "rate_limited",
+				wantErrSub: "rate_limit_exceeded",
+			},
+			{
+				name:       "api-error-anthropic-rate-limit",
+				mode:       "api-error-anthropic-rate-limit",
+				wantCode:   "rate_limited",
+				wantErrSub: "rate_limit_error",
+			},
+			{
+				name:       "api-error-model-not-found",
+				mode:       "api-error-model-not-found",
+				wantCode:   "model_unavailable",
+				wantErrSub: "model_not_found",
+			},
+			{
+				name:       "api-error-service",
+				mode:       "api-error-service",
+				wantCode:   "model_service_error",
+				wantErrSub: "overloaded_error",
+			},
+			{
+				name:       "api-error-bodyless-429",
+				mode:       "api-error-bodyless-429",
+				wantCode:   "",
+				wantStatus: 429,
+				wantErrSub: "429 status code (no body)",
+			},
+			{
+				name:       "api-error-429-insufficient-quota",
+				mode:       "api-error-429-insufficient-quota",
+				wantCode:   "",
+				wantStatus: 429,
+				wantErrSub: "insufficient_quota",
+			},
+			{
+				name:       "compaction-overflow",
+				mode:       "compaction-overflow",
+				wantCode:   "context_too_long",
+				wantDiag:   "contextWindowExceeded",
+				wantErrSub: "invalid_request_error",
+			},
+			{
+				name:          "length-context-clamped-via-telemetry",
+				mode:          "length-context-clamped",
+				contextWindow: 16384,
+				wantCode:      "context_too_long",
+				wantDiag:      "contextWindowExceeded",
+				wantErrSub:    "stopReason=length",
+			},
+			{
+				name:          "length-unclamped-output-cap-via-telemetry",
+				mode:          "length-unclamped-output-cap",
+				contextWindow: 16384,
+				wantCode:      "",
+				wantDiag:      "",
+				wantErrSub:    "stopReason=length",
+			},
+			{
+				name:          "length-clamped-does-not-leak-across-assistant-messages",
+				mode:          "length-clamped-no-leak",
+				contextWindow: 16384,
+				wantCode:      "",
+				wantDiag:      "",
+				wantErrSub:    "stopReason=length",
+			},
+			{
+				name:          "length-overflow-live-get-state-overrides-stale-spec",
+				mode:          "length-overflow",
+				contextWindow: 200000,
+				liveWindow:    "16384",
+				wantCode:      "context_too_long",
+				wantDiag:      "contextWindowExceeded",
+				wantErrSub:    "stopReason=length",
+			},
+			{
+				name:          "length-overflow-at-ceiling",
+				mode:          "length-overflow",
+				contextWindow: 16384,
+				wantCode:      "context_too_long",
+				wantDiag:      "contextWindowExceeded",
+				wantErrSub:    "stopReason=length",
+			},
+			{
+				name:          "length-max-tokens-large-window",
+				mode:          "length-max-tokens",
+				contextWindow: 200000,
+				wantCode:      "",
+				wantDiag:      "",
+				wantErrSub:    "stopReason=length",
+			},
+			{
+				name:          "length-near-window-max-tokens-4096",
+				mode:          "length-near-window",
+				contextWindow: 16384,
+				maxTokens:     "4096",
+				wantCode:      "",
+				wantDiag:      "",
+				wantErrSub:    "stopReason=length",
+			},
+			{
+				name:          "length-near-window-unknown-max-tokens",
+				mode:          "length-near-window",
+				contextWindow: 16384,
+				wantCode:      "",
+				wantDiag:      "",
+				wantErrSub:    "stopReason=length",
+			},
+			{
+				name:          "length-output-cap-at-window",
+				mode:          "length-output-cap-at-window",
+				contextWindow: 16384,
+				maxTokens:     "4096",
+				wantCode:      "",
+				wantDiag:      "",
+				wantErrSub:    "stopReason=length",
+			},
+			{
+				name:          "length-window-below-max-tokens",
+				mode:          "length-window-below-max",
+				contextWindow: 16384,
+				maxTokens:     "8192",
+				wantCode:      "context_too_long",
+				wantDiag:      "contextWindowExceeded",
+				wantErrSub:    "stopReason=length",
+			},
+			{
+				name:          "length-zero-output-overflow",
+				mode:          "length-zero-output-overflow",
+				contextWindow: 16384,
+				wantCode:      "context_too_long",
+				wantDiag:      "contextWindowExceeded",
+				wantErrSub:    "stopReason=length",
+			},
+			{
+				name:          "length-thinking-at-ceiling",
+				mode:          "length-thinking",
+				contextWindow: 8016,
+				wantCode:      "context_too_long",
+				wantDiag:      "contextWindowExceeded",
+				wantErrSub:    "stopReason=length",
+			},
+			{
+				name:       "length-after-tool-unknown-window",
+				mode:       "length-after-tool",
+				wantCode:   "",
+				wantDiag:   "",
+				wantErrSub: "stopReason=length",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var extra map[string]string
+				if tc.liveWindow != "" || tc.maxTokens != "" {
+					extra = map[string]string{}
+					if tc.liveWindow != "" {
+						extra["PI_FAKE_CONTEXT_WINDOW"] = tc.liveWindow
+					}
+					if tc.maxTokens != "" {
+						extra["PI_FAKE_MAX_TOKENS"] = tc.maxTokens
+					}
+				}
+				h := piNewHarness(t, tc.mode, extra)
+				stopHookCalls := 0
+				_, outcome := piCollect(t, h.start(t.Context(), "go", RunSpec{
+					ContextWindow: tc.contextWindow,
+					StopHook: func(context.Context, StopHookRequest) StopHookDecision {
+						stopHookCalls++
+						return StopHookDecision{Action: "block", Reason: "must not trigger"}
+					},
+				}))
+				if outcome.Status != statusFailed || !outcome.ExitConfirmed || outcome.FailureCode != tc.wantCode ||
+					outcome.Diagnostics.Code != tc.wantDiag || outcome.Diagnostics.ExitCode == nil || *outcome.Diagnostics.ExitCode != 0 ||
+					!strings.Contains(outcome.Error, tc.wantErrSub) || outcome.PublicDetail != outcome.Error {
+					t.Fatalf("outcome = %+v, want failureCode=%q diagCode=%q errSub=%q", outcome, tc.wantCode, tc.wantDiag, tc.wantErrSub)
+				}
+				if tc.wantStatus != 0 && (outcome.Diagnostics.StatusCode == nil || *outcome.Diagnostics.StatusCode != tc.wantStatus) {
+					t.Fatalf("outcome.Diagnostics.StatusCode = %v, want %d", outcome.Diagnostics.StatusCode, tc.wantStatus)
+				}
+				if stopHookCalls != 0 {
+					t.Fatalf("stopHookCalls = %d, want 0", stopHookCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("compaction_end_retry_success_completes_with_count_and_clears_failure", func(t *testing.T) {
+		h := piNewHarness(t, "compaction-retry-success", nil)
+		_, outcome := piCollect(t, h.start(t.Context(), "go", RunSpec{}))
+		if outcome.Status != statusCompleted || outcome.Error != "" || outcome.PublicDetail != "" ||
+			outcome.FailureCode != "" || outcome.Diagnostics.Code != "" ||
+			outcome.CompactionCount == nil || *outcome.CompactionCount != 1 {
+			t.Fatalf("outcome = %+v", outcome)
+		}
+	})
+
+	t.Run("compaction_end_overflow_after_clean_reply_preserves_completion", func(t *testing.T) {
+		for _, mode := range []string{"compaction-overflow-after-stop", "compaction-overflow-structured-after-stop"} {
+			t.Run(mode, func(t *testing.T) {
+				h := piNewHarness(t, mode, nil)
+				_, outcome := piCollect(t, h.start(t.Context(), "go", RunSpec{}))
+				if outcome.Status != statusCompleted || outcome.Output != "done" || outcome.Error != "" ||
+					outcome.PublicDetail != "" || outcome.FailureCode != "" || outcome.Diagnostics.Code != "" {
+					t.Fatalf("outcome = %+v", outcome)
+				}
+			})
+		}
+	})
+
+	t.Run("scheduler_cancel_during_compaction_after_length_or_overflow_preserves_cancelled", func(t *testing.T) {
+		for _, mode := range []string{"length-compact-cancel", "overflow-compact-cancel"} {
+			t.Run(mode, func(t *testing.T) {
+				h := piNewHarness(t, mode, nil)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				run := h.start(ctx, "go", RunSpec{ContextWindow: 16384})
+				for event := range run.Events {
+					if event.Kind == EventModelResponse {
+						cancel()
+						break
+					}
+				}
+				_, outcome := piCollect(t, run)
+				if outcome.Status != piStatusCancelled || !outcome.ExitConfirmed || outcome.FailureCode != "" ||
+					outcome.Diagnostics.Code != "" || outcome.Error != "operation cancelled" {
+					t.Fatalf("outcome = %+v", outcome)
+				}
+			})
+		}
+	})
+
+	t.Run("budget_timeout_after_overflow_or_length_keeps_empty_failure_code", func(t *testing.T) {
+		for _, mode := range []string{"overflow-timeout", "length-timeout"} {
+			t.Run(mode, func(t *testing.T) {
+				h := piNewHarness(t, mode, nil)
+				_, outcome := piCollect(t, h.start(t.Context(), "go", RunSpec{
+					Budget:        250 * time.Millisecond,
+					ContextWindow: 16384,
+				}))
+				if outcome.Status != statusTimeout || outcome.FailureCode != "" || outcome.Diagnostics.Code != "" ||
+					outcome.PublicDetail != "operation timed out" {
+					t.Fatalf("outcome = %+v", outcome)
+				}
+			})
+		}
+	})
+
+	t.Run("one_shot_invoke_pi_model_distinguishes_length_output_cap_and_context_ceiling", func(t *testing.T) {
+		program, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Low usage on unknown/large window stays a generic failure (not context_too_long).
+		for _, tc := range []struct {
+			name          string
+			prompt        string
+			contextWindow string
+			maxTokens     string
+			wantCode      string
+			wantDiag      string
+		}{
+			{
+				name:     "unknown_window_low_usage",
+				prompt:   "length",
+				wantCode: "",
+				wantDiag: "",
+			},
+			{
+				name:          "large_window_max_tokens_output_cap",
+				prompt:        "length-max-tokens",
+				contextWindow: "200000",
+				wantCode:      "",
+				wantDiag:      "",
+			},
+			{
+				name:          "near_window_with_max_tokens_4096",
+				prompt:        "length-near-window",
+				contextWindow: "16384",
+				maxTokens:     "4096",
+				wantCode:      "",
+				wantDiag:      "",
+			},
+			{
+				name:          "near_window_with_unknown_max_tokens",
+				prompt:        "length-near-window",
+				contextWindow: "16384",
+				wantCode:      "",
+				wantDiag:      "",
+			},
+			{
+				name:          "exact_window_hitting_max_tokens_output_cap",
+				prompt:        "length-output-cap-at-window",
+				contextWindow: "16384",
+				maxTokens:     "4096",
+				wantCode:      "",
+				wantDiag:      "",
+			},
+			{
+				name:          "exact_window_below_max_tokens_output_cap",
+				prompt:        "length-window-below-max",
+				contextWindow: "16384",
+				maxTokens:     "8192",
+				wantCode:      "context_too_long",
+				wantDiag:      "contextWindowExceeded",
+			},
+			{
+				name:          "zero_output_near_full_window_overflow",
+				prompt:        "length-zero-output-overflow",
+				contextWindow: "16384",
+				wantCode:      "context_too_long",
+				wantDiag:      "contextWindowExceeded",
+			},
+			{
+				name:          "context_ceiling_overflow",
+				prompt:        "length-overflow",
+				contextWindow: "16384",
+				wantCode:      "context_too_long",
+				wantDiag:      "contextWindowExceeded",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				env := map[string]string{piFakeEnv: "invoke-clamp"}
+				if tc.contextWindow != "" {
+					env["PI_FAKE_CONTEXT_WINDOW"] = tc.contextWindow
+				}
+				if tc.maxTokens != "" {
+					env["PI_FAKE_MAX_TOKENS"] = tc.maxTokens
+				}
+				outcome, _, err := InvokePiModel(t.Context(), Profile{
+					Program: program,
+					Env:     env,
+				}, t.TempDir(), "", "", tc.prompt, "low")
+				if err != nil || outcome.Status != statusFailed || outcome.FailureCode != tc.wantCode ||
+					outcome.Diagnostics.Code != tc.wantDiag || !outcome.ExitConfirmed {
+					t.Fatalf("InvokePiModel outcome = %+v, err=%v, want code=%q diag=%q", outcome, err, tc.wantCode, tc.wantDiag)
+				}
+			})
+		}
+	})
+}
+
+func TestPiMinimalSkillIndexFor16KContextWindow(t *testing.T) {
+	argv := filepath.Join(t.TempDir(), "argv")
+	h := piNewHarness(t, "finish", map[string]string{piFakeArgvEnv: argv})
+
+	// Populate the real built-in SKILL.md files to verify yaml.v3 parsing and total size.
+	builtinRoot := filepath.Join("..", "..", "..", "..", "..", "..", "skills", "builtin")
+	builtinDirs, err := os.ReadDir(builtinRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var allBuiltins []string
+	for _, entry := range builtinDirs {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		versions, verErr := os.ReadDir(filepath.Join(builtinRoot, entry.Name()))
+		if verErr != nil {
+			t.Fatal(verErr)
+		}
+		var latest string
+		for _, v := range versions {
+			if v.IsDir() {
+				latest = v.Name()
+			}
+		}
+		if latest == "" {
+			continue
+		}
+		raw, readErr := os.ReadFile(filepath.Join(builtinRoot, entry.Name(), latest, "SKILL.md"))
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		allBuiltins = append(allBuiltins, entry.Name())
+		destDir := filepath.Join(h.dir, ".agents", "skills", entry.Name())
+		if err := os.MkdirAll(destDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(destDir, "SKILL.md"), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(allBuiltins) < 20 {
+		t.Fatalf("loaded %d built-in skills, want at least 20 (%v)", len(allBuiltins), allBuiltins)
+	}
+
+	fullIndex := piMinimalSkillIndex(h.dir)
+	for _, name := range allBuiltins {
+		if !strings.Contains(fullIndex, name+": ") {
+			t.Fatalf("all-builtin minimal index missing description for %q:\n%s", name, fullIndex)
+		}
+	}
+	if maxBudget := len(allBuiltins) * 75; len(fullIndex) > maxBudget {
+		t.Fatalf("all-%d minimal skill index exceeded budget (%d): %d chars\n%s", len(allBuiltins), maxBudget, len(fullIndex), fullIndex)
+	}
+
+	// Replace with custom/folded-YAML/override/multibyte skills to verify dynamic parsing.
+	if err := os.RemoveAll(filepath.Join(h.dir, ".agents", "skills")); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"pdf":          "---\nname: pdf\ndescription: Custom user PDF helper overrides any builtin wording\n---\n",
+		"custom-audit": "---\nname: custom-audit\ndescription: >\n  Audit deployment manifests cleanly\n  and verify configs\n---\n",
+		"accent-notes": "---\nname: accent-notes\ndescription: \"Caf\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9 r\u00e9sum\u00e9\u00e9\u00e9\u00e9 na\u00efve\u00e9\u00e9\u00e9 \u00fcber\u00e9\u00e9\u00e9\u00e9 \u00e0\u00e7\u00ea\u00ee\u00f4\u00fb\u00e9\u00e8 \u00eb\u00ef\u00fc\u00f6\u00df\u00e9\u00f1\u00e4\u00e9\u00e9\u00e9 extra\"\n---\n",
+	} {
+		dir := filepath.Join(h.dir, ".agents", "skills", name)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	staticPrefix := "STATIC_PART\n\n<!-- LINGER_STATIC_PREFIX_END -->\n\nDYNAMIC_PART"
+	_, outcome := piCollect(t, h.start(t.Context(), "go", RunSpec{
+		AssignSessionID: "minimal-16k",
+		SystemPrompt:    staticPrefix,
+		ContextWindow:   16 * 1024,
+	}))
+	if outcome.Status != statusCompleted {
+		t.Fatalf("16K run outcome = %+v", outcome)
+	}
+	argvBytes, _ := os.ReadFile(argv)
+	if strings.Contains(string(argvBytes), "--skill") {
+		t.Fatalf("16K launch should omit --skill, got argv %q", argvBytes)
+	}
+	instructions, err := os.ReadFile(filepath.Join(h.root, "minimal-16k", piInstructionsName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := string(instructions)
+	if !utf8.ValidString(prompt) {
+		t.Fatalf("minimal skill index produced invalid UTF-8: %q", prompt)
+	}
+	if !strings.HasPrefix(prompt, staticPrefix+"\n\n<skills>") {
+		t.Fatalf("minimal skill index should follow dynamic prompt after StaticPrefixEndMarker:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "pdf: Custom user PDF helper overrides any builtin") ||
+		!strings.Contains(prompt, "custom-audit: Audit deployment manifests cleanly and verify configs") ||
+		!strings.Contains(prompt, "accent-notes: Caf\u00e9") {
+		t.Fatalf("missing dynamically parsed skills in minimal index:\n%s", prompt)
+	}
+	for _, line := range strings.Split(prompt, "\n") {
+		if after, ok := strings.CutPrefix(line, "accent-notes: "); ok {
+			if n := utf8.RuneCountInString(after); n != piSkillHintMaxRunes {
+				t.Fatalf("accent-notes hint rune count = %d, want %d (%q)", n, piSkillHintMaxRunes, after)
+			}
+			if strings.Contains(after, "extra") {
+				t.Fatalf("accent-notes hint should truncate before trailing word: %q", after)
+			}
+		}
+	}
+	if strings.Contains(prompt, "custom-audit: >") || strings.Contains(prompt, "collaborate") {
+		t.Fatalf("unexpected folded indicator or unmaterialized skill in minimal index:\n%s", prompt)
+	}
+
+	// Context window above 16K keeps --skill and omits the inline index.
+	_, outcome = piCollect(t, h.start(t.Context(), "go", RunSpec{
+		AssignSessionID: "compact-32k",
+		SystemPrompt:    staticPrefix,
+		ContextWindow:   32 * 1024,
+	}))
+	if outcome.Status != statusCompleted {
+		t.Fatalf("32K run outcome = %+v", outcome)
+	}
+	argvBytes, _ = os.ReadFile(argv)
+	if !strings.Contains(string(argvBytes), "--skill\n"+filepath.Join(h.dir, ".agents", "skills")) {
+		t.Fatalf("32K launch should pass --skill, got argv %q", argvBytes)
+	}
+	compactInstructions, err := os.ReadFile(filepath.Join(h.root, "compact-32k", piInstructionsName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(compactInstructions) != staticPrefix {
+		t.Fatalf("32K instructions should equal SystemPrompt without inline index, got %q", compactInstructions)
+	}
+}
+
+func TestPiMinimalSkillsThresholdMatchesNode(t *testing.T) {
+	tsPath := filepath.Join("..", "..", "..", "..", "..", "node-services", "src", "agent", "prompt", "instruction-tier.ts")
+	raw, err := os.ReadFile(tsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	re := regexp.MustCompile(`export const MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW = (\d+)\s*\*\s*1024`)
+	m := re.FindSubmatch(raw)
+	if len(m) != 2 {
+		t.Fatalf("could not parse MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW from %s", tsPath)
+	}
+	kib, err := strconv.Atoi(string(m[1]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := kib * 1024; got != piMinimalSkillsMaxContextWindow {
+		t.Fatalf("Node threshold = %d, Daemon piMinimalSkillsMaxContextWindow = %d", got, piMinimalSkillsMaxContextWindow)
 	}
 }

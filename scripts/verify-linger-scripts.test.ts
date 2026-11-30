@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -12,11 +13,17 @@ import {
 import net from "node:net";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { deflateRawSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { snapshotHostProcesses } from "../.agents/skills/verify-linger/scripts/host-helpers.mjs";
+import {
+  buildWindowsProcessListScript,
+  isDirectRun,
+  parseWindowsCimProcesses,
+  parseWindowsNetstatListeners,
+  snapshotHostProcesses,
+} from "../.agents/skills/verify-linger/scripts/host-helpers.mjs";
 import {
   compareSemver,
   detectOldPathProcesses,
@@ -767,6 +774,171 @@ describe("verify-linger host-helpers", () => {
     expect(snap.ports.localModels).toEqual([4100, 4101]);
     expect("all" in snap).toBe(false);
   });
+
+  it("parses Windows netstat.exe -ano TCP and optional UDP listeners across locales", () => {
+    const output = [
+      "",
+      "Active Connections",
+      "",
+      "  Proto  Local Address          Foreign Address        State           PID",
+      "  TCP    127.0.0.1:41234        0.0.0.0:0              LISTENING       1001",
+      "  TCP    127.0.0.1:41234        0.0.0.0:0              LISTENING       1001",
+      "  TCP    [::1]:41235            [::]:0                 EN \u00c9COUTE       1002",
+      "  TCP    [::]:445               [::]:0                 ABH\u00d6REN         1003",
+      "  TCP    [fe80::1%12]:8443      [::]:0                 \u4fa6\u542c            1004",
+      "  TCP    127.0.0.1:41234        127.0.0.1:52001        ESTABLISHED     1001",
+      "  TCP    127.0.0.1:52001        127.0.0.1:41234        TIME_WAIT       0",
+      "  TCP    127.0.0.1:41234        127.0.0.1:52002        CLOSE_WAIT      1001",
+      "  TCP    127.0.0.1:41236        0.0.0.0:0              LISTENING       0",
+      "  TCP    127.0.0.1:41237        0.0.0.0:0              1001",
+      "  UDP    0.0.0.0:7882           *:*                                    1005",
+      "  UDP    0.0.0.0:7882           *:*                                    1005",
+      "  UDP    [::]:5353              *:*                                    1006",
+      "  UDP    [::1]:55123            *:*                                    1002",
+      "  UDP    0.0.0.0:*              *:*                                    1005",
+      "  UDP    [::]:*                 *:*                                    1006",
+      "  UDP    0.0.0.0:5354           *:*                                    0",
+      "   ",
+    ].join("\r\n");
+
+    const tcpOnly = parseWindowsNetstatListeners(output);
+    expect(tcpOnly).toEqual([
+      { pid: 1001, address: "127.0.0.1", port: 41234, protocol: "tcp" },
+      { pid: 1002, address: "[::1]", port: 41235, protocol: "tcp" },
+      { pid: 1003, address: "[::]", port: 445, protocol: "tcp" },
+      { pid: 1004, address: "[fe80::1%12]", port: 8443, protocol: "tcp" },
+    ]);
+
+    const withUdp = parseWindowsNetstatListeners(output, { includeUdp: true });
+    expect(withUdp).toEqual([
+      ...tcpOnly,
+      { pid: 1005, address: "0.0.0.0", port: 7882, protocol: "udp" },
+      { pid: 1006, address: "[::]", port: 5353, protocol: "udp" },
+      { pid: 1002, address: "[::1]", port: 55123, protocol: "udp" },
+    ]);
+  });
+
+  it("parses Windows CIM process JSON envelopes, single objects, filtering, and special command-line characters", () => {
+    expect(parseWindowsCimProcesses("")).toEqual([]);
+    expect(parseWindowsCimProcesses("   \r\n  ")).toEqual([]);
+    expect(parseWindowsCimProcesses(JSON.stringify({ p: [] }))).toEqual([]);
+    expect(parseWindowsCimProcesses(JSON.stringify({ p: null }))).toEqual([]);
+
+    const specialCmd =
+      '"C:\\Program Files\\Linger\\Linger.exe" --arg "has\\tliteral\ttab" --quote "\\"quoted\\""';
+    const envelopeJson = `\uFEFF${JSON.stringify({
+      p: [
+        { p: 101, q: 4, l: specialCmd },
+        { p: 102, q: null, l: "C:\\Tools\\node.exe installer.js" },
+        { p: 103, q: 4, l: "" },
+        { p: 104, q: 4, l: "   \t  " },
+        { p: 105, q: 4, l: null },
+        { p: 0, q: 0, l: "System Idle Process" },
+        { p: -5, q: 4, l: "negative-pid.exe" },
+        { p: "bad", q: 4, l: "nan-pid.exe" },
+        { p: 106.5, q: 4, l: "float-pid.exe" },
+      ],
+    })}`;
+    expect(parseWindowsCimProcesses(envelopeJson)).toEqual([
+      { pid: 101, ppid: 4, cmd: specialCmd },
+      { pid: 102, ppid: 0, cmd: "C:\\Tools\\node.exe installer.js" },
+    ]);
+
+    // PowerShell ConvertTo-Json single-item shapes: { p: { ... } } and bare object.
+    expect(
+      parseWindowsCimProcesses(
+        JSON.stringify({
+          p: { p: 201, q: 10, l: '"C:\\Linger\\node.exe" --home C:\\home' },
+        }),
+      ),
+    ).toEqual([
+      { pid: 201, ppid: 10, cmd: '"C:\\Linger\\node.exe" --home C:\\home' },
+    ]);
+
+    expect(
+      parseWindowsCimProcesses(
+        JSON.stringify({
+          p: 202,
+          q: 11,
+          l: "C:\\Linger\\teamhub.exe --port 8080",
+        }),
+      ),
+    ).toEqual([
+      { pid: 202, ppid: 11, cmd: "C:\\Linger\\teamhub.exe --port 8080" },
+    ]);
+
+    // Bare JSON array shape.
+    expect(
+      parseWindowsCimProcesses(
+        JSON.stringify([{ p: 203, l: "C:\\Linger\\daemon.exe" }]),
+      ),
+    ).toEqual([{ pid: 203, ppid: 0, cmd: "C:\\Linger\\daemon.exe" }]);
+  });
+
+  it("builds a UTF-16LE-encodable Windows process listing script with native Win32 fallback and UTF-8 stdout", () => {
+    const script = buildWindowsProcessListScript();
+    const encoded = Buffer.from(script, "utf16le").toString("base64");
+    expect(Buffer.from(encoded, "base64").toString("utf16le")).toBe(script);
+    // PowerShell single-quoted here-string terminators must start at column 0.
+    expect(script).toMatch(/\n'@\n/);
+    expect(script).toContain(
+      "$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')",
+    );
+    expect(script).toContain("Get-CimInstance Win32_Process");
+    expect(script).toContain("NtQueryInformationProcess");
+    expect(script).toContain("OpenProcess(0x1000u, false, pid)");
+    expect(script).toContain("rl <= 131072");
+    expect(script).toContain("[Console]::OpenStandardOutput()");
+  });
+
+  it("detects direct runs across direct, relative, symlinked, empty/non-matching, and win32 case-insensitive paths", () => {
+    const dir = makeTempDir("linger-direct-run-");
+    const realDir = path.join(dir, "real");
+    mkdirSync(realDir, { recursive: true });
+    const entryFile = path.join(realDir, "entry.mjs");
+    writeFileSync(entryFile, "export {};\n");
+    const metaUrl = pathToFileURL(realpathSync(entryFile)).href;
+
+    expect(isDirectRun(metaUrl, entryFile)).toBe(true);
+
+    const networkFaultsPath = path.join(
+      skillsScriptDir,
+      "verify-network-faults.mjs",
+    );
+    const relativeScriptPath = path.relative(process.cwd(), networkFaultsPath);
+    expect(path.isAbsolute(relativeScriptPath)).toBe(false);
+    expect(
+      isDirectRun(pathToFileURL(networkFaultsPath).href, relativeScriptPath),
+    ).toBe(true);
+
+    if (process.platform !== "win32") {
+      const symlinkDir = path.join(dir, "linked");
+      symlinkSync(realDir, symlinkDir);
+      const symlinkEntry = path.join(symlinkDir, "entry.mjs");
+      expect(isDirectRun(metaUrl, symlinkEntry)).toBe(true);
+      expect(isDirectRun(pathToFileURL(symlinkEntry).href, entryFile)).toBe(
+        true,
+      );
+    }
+
+    expect(isDirectRun(metaUrl)).toBe(false);
+    expect(isDirectRun(metaUrl, null)).toBe(false);
+    expect(isDirectRun(metaUrl, "")).toBe(false);
+    expect(isDirectRun(metaUrl, "   ")).toBe(false);
+    expect(isDirectRun(metaUrl, path.join(realDir, "other.mjs"))).toBe(false);
+    expect(isDirectRun(metaUrl, path.join(dir, "nonexistent.mjs"))).toBe(false);
+
+    // Use a non-existent path so realpath falls back to path.resolve and keeps
+    // exact casing even on case-insensitive filesystems such as macOS APFS.
+    const syntheticPath = path.join(dir, "MixedCaseDir", "VerifyEntry.mjs");
+    const syntheticUrl = pathToFileURL(syntheticPath).href;
+    expect(
+      isDirectRun(syntheticUrl, syntheticPath.toLowerCase(), "win32"),
+    ).toBe(true);
+    expect(
+      isDirectRun(syntheticUrl, syntheticPath.toLowerCase(), "linux"),
+    ).toBe(false);
+  });
 });
 
 describe("verify-local-client security & privacy audit helpers", () => {
@@ -774,11 +946,14 @@ describe("verify-local-client security & privacy audit helpers", () => {
     expect(isLoopbackAddress("127.0.0.1")).toBe(true);
     expect(isLoopbackAddress("::1")).toBe(true);
     expect(isLoopbackAddress("[::1]")).toBe(true);
+    expect(isLoopbackAddress("[::1%1]")).toBe(true);
+    expect(isLoopbackAddress("[::1]%lo0")).toBe(true);
     expect(isLoopbackAddress("localhost")).toBe(true);
     expect(isLoopbackAddress("0.0.0.0")).toBe(false);
     expect(isLoopbackAddress("*")).toBe(false);
     expect(isLoopbackAddress("::")).toBe(false);
     expect(isLoopbackAddress("[::]")).toBe(false);
+    expect(isLoopbackAddress("[fe80::1%12]")).toBe(false);
     expect(isLoopbackAddress("192.168.1.42")).toBe(false);
   });
 
@@ -818,6 +993,49 @@ describe("verify-local-client security & privacy audit helpers", () => {
     expect(result.udp).toHaveLength(1);
     expect(result.udp[0]?.note).toBe("windows-livekit-udp");
     expect(result.windowsLivekitUdp).toHaveLength(1);
+  });
+
+  it("classifies parsed Windows netstat.exe -ano IPv4/IPv6 TCP and UDP entries accurately", () => {
+    const netstatOutput = [
+      "Active Connections",
+      "  Proto  Local Address          Foreign Address        State           PID",
+      "  TCP    127.0.0.1:8080         0.0.0.0:0              LISTENING       11",
+      "  TCP    [::1]:4319             [::]:0                 EN \u00c9COUTE       12",
+      "  TCP    [::]:9998              [::]:0                 LISTENING       13",
+      "  TCP    [fe80::1%12]:8443      [::]:0                 ABH\u00d6REN         14",
+      "  UDP    0.0.0.0:7882           *:*                                    15",
+      "  UDP    [::]:5353              *:*                                    16",
+    ].join("\r\n");
+    const cmdByPid = new Map<number, string>([
+      [11, "teamhub.exe"],
+      [12, "node.exe node-services"],
+      [13, "exposed-ipv6.exe"],
+      [14, "exposed-link-local.exe"],
+      [15, "C:\\Users\\alice\\.simplexai\\livekit-server.exe"],
+      [16, "mdns.exe"],
+    ]);
+    const parsed = parseWindowsNetstatListeners(netstatOutput, {
+      includeUdp: true,
+    }).map((entry) => ({
+      ...entry,
+      cmd: cmdByPid.get(entry.pid) ?? "",
+    }));
+
+    const result = classifyListenerExposure(parsed);
+    expect(result.loopbackTcp.map((l) => [l.pid, l.address, l.port])).toEqual([
+      [11, "127.0.0.1", 8080],
+      [12, "[::1]", 4319],
+    ]);
+    expect(result.exposedTcp.map((l) => [l.pid, l.address, l.port])).toEqual([
+      [13, "[::]", 9998],
+      [14, "[fe80::1%12]", 8443],
+    ]);
+    expect(result.udp.map((l) => [l.pid, l.address, l.port])).toEqual([
+      [15, "0.0.0.0", 7882],
+      [16, "[::]", 5353],
+    ]);
+    expect(result.windowsLivekitUdp.map((l) => l.pid)).toEqual([15]);
+    expect(result.windowsLivekitUdp[0]?.note).toBe("windows-livekit-udp");
   });
 
   it("mirrors Desktop diagnostics exclusion rules accurately", () => {
@@ -1048,5 +1266,25 @@ describe("verify-linger CLI --help smoke", () => {
     );
     expect(res.status).toBe(2);
     expect(res.stderr).toContain("--confirm-disposable-host");
+  }, 10_000);
+
+  it("verify-network-faults.mjs --help executes main() through a symlinked directory on POSIX", () => {
+    if (process.platform === "win32") return;
+    const dir = makeTempDir("linger-verify-symlink-");
+    const symlinkDir = path.join(dir, "scripts-link");
+    symlinkSync(skillsScriptDir, symlinkDir);
+
+    const res = spawnSync(
+      process.execPath,
+      [path.join(symlinkDir, "verify-network-faults.mjs"), "--help"],
+      {
+        cwd: repoRoot,
+        encoding: "utf8",
+        windowsHide: true,
+      },
+    );
+    expect(res.error).toBeUndefined();
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain("Usage:");
   }, 10_000);
 });

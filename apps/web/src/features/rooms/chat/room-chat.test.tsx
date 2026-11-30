@@ -355,6 +355,34 @@ describe("Room Chat", () => {
     expect(opened.activityRunStatusId ?? opened.anchorMessageId).toBeTruthy();
   });
 
+  it("reserves timeline bottom clearance when both the status dock and background tasks pill are visible", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/rooms/{roomId}/background-tasks", () => ({
+      items: [
+        {
+          id: "task-bg-1",
+          title: "Prepare quarterly brief",
+          requirement: "Collect notes and summarize.",
+          created_at: "2026-10-28T14:05:00Z",
+        },
+      ],
+    }));
+
+    await act(async () => {
+      await renderRoomChat(runtime, await loadedRoomChatQueryClient(runtime));
+    });
+
+    await screen.findByTestId("agent-streaming-status-dock");
+    await screen.findByRole("button", {
+      name: "1 task running in the background",
+    });
+    expect(document.querySelector(".bottom-10")).not.toBeNull();
+    const timelineLane = document.querySelector(
+      ".room-timeline > .room-readable",
+    );
+    expect(timelineLane).toHaveClass("pb-20");
+  });
+
   it("shows the Run a sent message wakes until its pushed Run status ends", async () => {
     const fixture = createTestTeamHubRuntime();
     const createMessage = vi.spyOn(
@@ -488,9 +516,13 @@ describe("Room Chat", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
 
-    expect(
-      (await screen.findAllByText("Fixture staging failed."))[0],
-    ).toBeVisible();
+    const notSent = await screen.findByText("Not sent");
+    expect(notSent).toBeVisible();
+    expect(notSent.closest('[role="alert"]')).toHaveAttribute(
+      "title",
+      "Fixture staging failed.",
+    );
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeVisible();
     expect(screen.queryByLabelText("Selected reply context")).toBeNull();
     expect(screen.getByLabelText("Message Room")).toHaveValue("");
     fireEvent.change(screen.getByLabelText("Message Room"), {
@@ -620,8 +652,13 @@ describe("Room Chat", () => {
     fireEvent.change(editor, { target: { value: "Ambiguous delivery" } });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
 
-    expect(await screen.findByText("Delivery status unknown")).toBeVisible();
-    expect(screen.getByText(/It may have sent/)).toBeVisible();
+    const notSent = await screen.findByText("Not sent");
+    expect(notSent).toBeVisible();
+    expect(notSent.closest('[role="alert"]')).toHaveAttribute(
+      "title",
+      "It may have sent. Retry won't send it twice.",
+    );
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
 
     await waitFor(() => expect(createMessage).toHaveBeenCalledTimes(2));
@@ -879,7 +916,12 @@ describe("Room Chat replied Run", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
 
-    expect(await screen.findByText("Message rejected")).toBeVisible();
+    const notSent = await screen.findByText("Not sent");
+    expect(notSent).toBeVisible();
+    expect(notSent.closest('[role="alert"]')).toHaveAttribute(
+      "title",
+      "Message rejected",
+    );
     expect(editor).toHaveValue("");
 
     const retryButton = screen.getByRole("button", { name: "Retry" });
@@ -887,9 +929,9 @@ describe("Room Chat replied Run", () => {
       name: "Restore to draft",
     });
     const cancelButton = screen.getByRole("button", { name: "Cancel" });
-    expect(retryButton).toHaveClass("ui-button-compact");
-    expect(restoreButton).toHaveClass("ui-button-compact");
-    expect(cancelButton).toHaveClass("ui-button-compact");
+    expect(retryButton).toHaveClass("ui-button-icon-compact");
+    expect(restoreButton).toHaveClass("ui-button-icon-compact");
+    expect(cancelButton).toHaveClass("ui-button-icon-compact");
 
     fireEvent.click(restoreButton);
 
@@ -897,7 +939,7 @@ describe("Room Chat replied Run", () => {
       expect(editor).toHaveValue("Draft that failed on first send"),
     );
     await waitFor(() =>
-      expect(screen.queryByText("Message rejected")).not.toBeInTheDocument(),
+      expect(screen.queryByText("Not sent")).not.toBeInTheDocument(),
     );
     expect(editor).toHaveFocus();
   });
@@ -1018,5 +1060,55 @@ describe("Room Chat replied Run", () => {
       expect(markSpy).toHaveBeenCalledWith("room.chat_ready"),
     );
     markSpy.mockRestore();
+  });
+
+  it("excludes the current human user from @ autocomplete while still rendering mentions targeting them", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const jenny = runtime.seed.actors.find(
+      (actor) => actor.id === "actor-jenny",
+    )!;
+    const codex = runtime.seed.actors.find(
+      (actor) => actor.id === "actor-codex",
+    )!;
+    const mentionSelfMessage: TeamHubMessage = {
+      ...message("message-mentions-self", "@Jenny_Bin please review this"),
+      author: codex,
+      segments: [
+        {
+          content: "@Jenny_Bin",
+          target: jenny.id,
+          target_type: "user",
+          type: "reference",
+        },
+        { content: " please review this", type: "text" },
+      ],
+    };
+    runtime.server.on("GET", "/v0/rooms/{roomId}/messages", () => ({
+      items: [mentionSelfMessage],
+      page: { has_more: false },
+      snapshot_room_seq: 1,
+    }));
+
+    const queryClient = await loadedRoomChatQueryClient(runtime);
+    await act(async () => {
+      await renderRoomChat(runtime, queryClient);
+    });
+
+    // Mention targeting the signed-in human renders as a resolved mention button.
+    const selfMention = await screen.findByRole("button", {
+      name: "@Jenny_Bin",
+    });
+    expect(selfMention).toBeVisible();
+
+    // Typing @ in the composer lists other Room members but never the current user.
+    const editor = await screen.findByLabelText("Message Room");
+    fireEvent.change(editor, { target: { value: "@" } });
+    expect(
+      await screen.findByRole("option", { name: /^Maya Chen/ }),
+    ).toBeVisible();
+    expect(screen.getByRole("option", { name: /^Codex/ })).toBeVisible();
+    expect(
+      screen.queryByRole("option", { name: /^Jenny Bin/ }),
+    ).not.toBeInTheDocument();
   });
 });

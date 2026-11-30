@@ -8,6 +8,7 @@ import {
   app,
   desktopCapturer,
   dialog,
+  net,
   powerMonitor,
   powerSaveBlocker,
   session,
@@ -17,6 +18,7 @@ import {
 
 import { lingerHome } from "@linger/local-installation/home";
 
+import { matchLanguage, translator } from "../i18n/language.js";
 import { quitRequested } from "./app-window.js";
 import { CredentialStore } from "./computer-credential.js";
 import {
@@ -24,7 +26,7 @@ import {
   protectWithDaemon,
   spawnDaemon,
 } from "./computer-daemon.js";
-import { ConfigStore } from "./config.js";
+import { openConfig, type UnreadableConfig } from "./config.js";
 import { DesktopIpcModule } from "./desktop-ipc.js";
 import { readDevLocalmodelsOverride } from "./dev-localmodels.js";
 import { dialogMessages } from "./dialogs.messages.js";
@@ -63,6 +65,7 @@ import { markStartMenuShortcut } from "./start-menu-shortcut.js";
 import { StatusModule } from "./status.js";
 import { stopActiveRoomRunsBeforeQuit } from "./stop-tasks.js";
 import { SystemPermissions } from "./system-permissions.js";
+import { createProxiedFetch } from "./system-proxy.js";
 import { TrayModule } from "./tray.js";
 import { updateNotice } from "./tray-menu.js";
 import { UpdaterModule, updateInstallFor } from "./updater.js";
@@ -135,10 +138,18 @@ async function main(): Promise<void> {
     });
   const background = process.argv.includes("--background");
   const envServer = parseServerUrl(process.env.LINGER_SERVER_URL ?? "");
-  const config = new ConfigStore(
+  // A config.json that exists but cannot be read stops the start here,
+  // before any module could take this computer for a new one.
+  const config = await openConfig(
     path.join(userData, "config.json"),
     envServer ? { serverUrl: envServer } : {},
+    log,
+    askAboutUnreadableConfig,
   );
+  if (!config) {
+    app.exit(0);
+    return;
+  }
   const defaultDisplayName = os.hostname();
   const daemonDirectory = path.join(userData, "computer");
   const credentials = new CredentialStore(
@@ -177,6 +188,17 @@ async function main(): Promise<void> {
       : undefined;
   };
   const loginShell = resolveLoginShell(log);
+  const outboundFetch = createProxiedFetch({
+    env: process.env,
+    loginShellEnv: loginShell,
+    defaultFetch: (input, init) => net.fetch(input, init),
+    createProxySession: () =>
+      session.fromPartition("linger-outbound-proxy", { cache: false }),
+    onResolved: ({ source, ms }) =>
+      log.info("desktop.outbound_proxy", { source, ms }),
+    onError: (error) =>
+      log.warn("desktop.outbound_proxy_failed", { error: String(error) }),
+  });
   const daemonPath = daemonExecutable();
   const nodeBinaryName = process.platform === "win32" ? "node.exe" : "node";
   const localServer = new LocalServerModule({
@@ -213,6 +235,7 @@ async function main(): Promise<void> {
       process.platform === "linux" ? openWithXdg(url) : shell.openExternal(url),
     // The system proxy (fixed or PAC) the voice services reach Soniox with.
     resolveProxy: (url) => session.defaultSession.resolveProxy(url),
+    loginShellEnv: loginShell,
   });
   // Until this computer is connected, the setup window comes first.
   const needsSetup = !config.get().computerId;
@@ -296,6 +319,7 @@ async function main(): Promise<void> {
       : undefined,
     downloadDirectory: path.join(userData, "updates"),
     logDirectory: path.join(userData, "logs"),
+    fetch: outboundFetch,
     prepareUpdate: (stagedPath, signal) =>
       localServer.prepareUpdateTool(stagedPath, signal),
     announce: (state) => {
@@ -526,6 +550,35 @@ async function main(): Promise<void> {
       language.t(dialogMessages.startFailed, { error: String(error) }),
     );
     app.exit(1);
+  }
+}
+
+// Asks what to do about a config.json that exists but cannot be read: true
+// to read it again (Try Again), false to quit. Show File points at it. The
+// settings are what is unreadable, so the dialog speaks the system's
+// language.
+async function askAboutUnreadableConfig({
+  file,
+  reason,
+}: UnreadableConfig): Promise<boolean> {
+  const t = translator(matchLanguage(app.getPreferredSystemLanguages()));
+  for (;;) {
+    const { response } = await dialog.showMessageBox({
+      type: "error",
+      title: "LingerX",
+      message: t(dialogMessages.configUnreadable),
+      detail: t(dialogMessages.configUnreadableDetail, { file, reason }),
+      buttons: [
+        t(dialogMessages.tryAgain),
+        t(dialogMessages.showFile),
+        t(dialogMessages.quit),
+      ],
+      defaultId: 0,
+      cancelId: 2,
+      noLink: true,
+    });
+    if (response !== 1) return response === 0;
+    shell.showItemInFolder(file);
   }
 }
 
