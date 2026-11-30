@@ -92,7 +92,7 @@ func (s *Screen) startLiveAttach(address string) {
 		OnOutput: func(out herdr.AttachOutput) {
 			clean := herdr.SanitizeTerminalText(out.Text)
 			s.mu.Lock()
-			if s.attachAddr != address {
+			if s.attachAddr != address || s.attach != att {
 				s.mu.Unlock()
 				return
 			}
@@ -120,6 +120,10 @@ func (s *Screen) startLiveAttach(address string) {
 		},
 		OnStatus: func(st herdr.OSCStatus) {
 			s.mu.Lock()
+			if s.attachAddr != address || s.attach != att {
+				s.mu.Unlock()
+				return
+			}
 			for i := range s.terminals {
 				if s.terminals[i].Address == address {
 					if st.State == "" && st.Kind == "" && st.Msg == "" && st.Progress == nil && st.App == "" && st.Detail == "" && st.Title == "" {
@@ -150,11 +154,11 @@ func (s *Screen) startLiveAttach(address string) {
 			s.notify()
 		},
 		OnExit: func(exitCode *int, _ string) {
+			matched := false
 			s.mu.Lock()
-			if s.attachAddr == address {
-				if s.attach == att {
-					s.attach = nil
-				}
+			if s.attachAddr == address && s.attach == att {
+				matched = true
+				s.attach = nil
 				s.attachMode = herdr.AttachModeDisconnected
 				for i := range s.terminals {
 					if s.terminals[i].Address == address {
@@ -170,19 +174,24 @@ func (s *Screen) startLiveAttach(address string) {
 				}
 			}
 			s.mu.Unlock()
-			s.notify()
-			go s.refreshDetailSnapshot(context.Background(), address)
+			if matched {
+				s.notify()
+				go s.refreshDetailSnapshot(context.Background(), address)
+			}
 		},
 		OnError: func(err error) {
 			if err == nil {
 				return
 			}
 			s.mu.Lock()
-			if s.attachAddr == address {
+			matched := s.attachAddr == address && s.attach == att
+			if matched {
 				s.detailError = presentHerdrError(err)
 			}
 			s.mu.Unlock()
-			s.notify()
+			if matched {
+				s.notify()
+			}
 		},
 	})
 

@@ -1124,6 +1124,163 @@ func TestAttachClientTerminalClosedTransitionsToDisconnected(t *testing.T) {
 	}
 }
 
+func TestAttachClientCoreDisconnectedFallsBackToPollingWithoutOnExit(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		wsAttempts int
+		pollCount  int
+	)
+	polled := make(chan struct{}, 1)
+	reconnected := make(chan struct{}, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/terminal/read") {
+			mu.Lock()
+			pollCount++
+			mu.Unlock()
+			select {
+			case polled <- struct{}{}:
+			default:
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(herdr.ReadResult{Text: "polled fallback output\n", Complete: true, How: "screen"})
+			return
+		}
+		key := r.Header.Get("Sec-WebSocket-Key")
+		h := sha1.New() //nolint:gosec // RFC 6455 test server handshake
+		_, _ = io.WriteString(h, key+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+		accept := base64.StdEncoding.EncodeToString(h.Sum(nil))
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n" +
+			"Upgrade: websocket\r\n" +
+			"Connection: Upgrade\r\n" +
+			"Sec-WebSocket-Accept: " + accept + "\r\n\r\n")
+		_ = rw.Flush()
+
+		mu.Lock()
+		wsAttempts++
+		attempt := wsAttempts
+		mu.Unlock()
+
+		writeServerWSFrame(rw, 0x1, []byte(`{"type":"attached","cols":80,"rows":24,"observe":false}`))
+		if attempt == 1 {
+			writeServerWSFrame(rw, 0x1, []byte(`{"type":"closed","reason":"core_disconnected"}`))
+			_ = rw.Flush()
+			return
+		}
+		writeServerWSFrame(rw, 0x2, []byte("resumed live output\n"))
+		_ = rw.Flush()
+		select {
+		case reconnected <- struct{}{}:
+		default:
+		}
+		_, _, _ = readServerMaskedWSFrame(rw.Reader)
+	}))
+	defer srv.Close()
+
+	cl, err := herdr.NewClient(herdr.ClientConfig{
+		BaseURL:        srv.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          "lmc_core_disc",
+		AllowPlainHTTP: true,
+		ComputerID:     "comp_1",
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	var (
+		cbMu      sync.Mutex
+		modes     []herdr.AttachMode
+		exitCalls int
+		outputs   []string
+	)
+	enteredPoll := make(chan struct{}, 1)
+	gotResumed := make(chan struct{}, 1)
+	att := cl.NewAttachClient("t1", herdr.AttachOptions{
+		Cols:                 80,
+		Rows:                 24,
+		PollInterval:         25 * time.Millisecond,
+		ReconnectInitialWait: 80 * time.Millisecond,
+	}, herdr.AttachCallbacks{
+		OnOutput: func(out herdr.AttachOutput) {
+			cbMu.Lock()
+			outputs = append(outputs, out.Text)
+			cbMu.Unlock()
+			if strings.Contains(out.Text, "resumed live output") {
+				select {
+				case gotResumed <- struct{}{}:
+				default:
+				}
+			}
+		},
+		OnModeChanged: func(mode herdr.AttachMode) {
+			cbMu.Lock()
+			modes = append(modes, mode)
+			cbMu.Unlock()
+			if mode == herdr.AttachModePolling {
+				select {
+				case enteredPoll <- struct{}{}:
+				default:
+				}
+			}
+		},
+		OnExit: func(_ *int, _ string) {
+			cbMu.Lock()
+			exitCalls++
+			cbMu.Unlock()
+		},
+	})
+	if err := att.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+
+	select {
+	case <-enteredPoll:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for AttachModePolling after core_disconnected; mode=%q", att.Mode())
+	}
+	select {
+	case <-polled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for fallback polling read after core_disconnected")
+	}
+	select {
+	case <-reconnected:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for WS auto-reconnect after core_disconnected")
+	}
+	select {
+	case <-gotResumed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for resumed WS output after reconnect")
+	}
+
+	if err := att.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if att.Mode() != herdr.AttachModeDisconnected {
+		t.Fatalf("Mode after Close = %q, want disconnected", att.Mode())
+	}
+
+	cbMu.Lock()
+	defer cbMu.Unlock()
+	if exitCalls != 0 {
+		t.Fatalf("OnExit fired %d times on core_disconnected, want 0", exitCalls)
+	}
+	if len(modes) < 4 || modes[0] != herdr.AttachModeWebSocket || modes[1] != herdr.AttachModePolling || modes[2] != herdr.AttachModeWebSocket || modes[len(modes)-1] != herdr.AttachModeDisconnected {
+		t.Fatalf("unexpected mode sequence for core_disconnected recovery: %v", modes)
+	}
+}
+
 func TestAttachClientSetModeErrorRevertMidSwitchWindowAndStatusNull(t *testing.T) {
 	var (
 		mu              sync.Mutex

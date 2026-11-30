@@ -774,11 +774,11 @@ func (a *AttachClient) handleTextFrame(payload []byte) bool {
 			a.mu.Lock()
 			a.terminalClosed = true
 			a.mu.Unlock()
+			if a.cb.OnExit != nil {
+				a.cb.OnExit(env.ExitCode, env.Reason)
+			}
 		}
-		if a.cb.OnExit != nil {
-			a.cb.OnExit(env.ExitCode, env.Reason)
-		}
-		return ended
+		return true
 	case "error":
 		ce := &ClientError{
 			Code:    env.Code,

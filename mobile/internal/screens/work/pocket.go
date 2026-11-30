@@ -819,15 +819,6 @@ func (s *Screen) todayDate() string {
 	return time.Now().Format("2006-01-02")
 }
 
-func (s *Screen) todayPocketTextFromList(items []api.PocketNoteRecord, today string) string {
-	for _, it := range items {
-		if it.Date == today {
-			return it.Text
-		}
-	}
-	return ""
-}
-
 func maxInt(a, b int) int {
 	if a > b {
 		return a
