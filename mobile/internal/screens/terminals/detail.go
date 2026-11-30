@@ -259,7 +259,7 @@ func (s *Screen) viewDetail(c *ui.Context) {
 		s.detailScroll.Y = math.MaxFloat32
 	}
 
-	plateCol := TerminalPlateColors(t)
+	plateCol := theme.TerminalPlateColors(t)
 	lineCount := countTerminalLines(output)
 
 	ui.Column(c).Fill().Background(t.Background).Children(func() {
@@ -269,7 +269,7 @@ func (s *Screen) viewDetail(c *ui.Context) {
 				BorderWidth(0, 0, 0.75, 0).BorderColor(ex.Divider).Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 					backBtn := components.CompactSecondaryButton(c, i18n.T("terminals.detail.back_list"), theme.IconBack, false)
-					backBtn.MinHeight(40)
+					backBtn.MinHeight(theme.TouchTarget)
 					if backBtn.Clicked() {
 						components.HapticLight()
 						s.exitDetail()
@@ -291,7 +291,7 @@ func (s *Screen) viewDetail(c *ui.Context) {
 						liveBg = t.Accent
 						liveFg = t.AccentText
 					}
-					liveBtn := ui.Row(c.Key("detail_live_toggle")).MinHeight(40).Padding(7, 12).Radius(999).
+					liveBtn := ui.Row(c.Key("detail_live_toggle")).MinHeight(theme.TouchTarget).Padding(7, 12).Radius(999).
 						Background(liveBg).AlignItems(ui.Center).Justify(ui.Center).Gap(6).Shrink(0).
 						Role(ui.RoleButton).Label(streamLbl).Checked(attActive).Disabled(liveDisabled)
 					if !liveDisabled && !attActive {
@@ -322,7 +322,7 @@ func (s *Screen) viewDetail(c *ui.Context) {
 					}
 
 					refBtn := components.CompactSecondaryButton(c, i18n.T("common.refresh"), theme.IconRefresh, detailBusy)
-					refBtn.MinHeight(40)
+					refBtn.MinHeight(theme.TouchTarget)
 					if refBtn.Clicked() {
 						components.HapticLight()
 						go s.refreshDetailSnapshot(context.Background(), addr)
@@ -399,9 +399,9 @@ func (s *Screen) viewDetail(c *ui.Context) {
 					dotCol := plateCol.Muted
 					switch attMode {
 					case herdr.AttachModeWebSocket:
-						dotCol = ui.Hex("#64BF7A")
+						dotCol = theme.TerminalStatusOnline
 					case herdr.AttachModePolling:
-						dotCol = ui.Hex("#6CB2EA")
+						dotCol = theme.TerminalStatusPolling
 					}
 					ui.Box(c).Size(7, 7).Radius(3.5).Background(dotCol).Shrink(0)
 					ui.Text(c, streamModeLabel(attMode)).FontSize(11.5).FontWeight(600).TextColor(plateCol.Ink).NoWrap()

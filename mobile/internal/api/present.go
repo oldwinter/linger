@@ -2,18 +2,31 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 )
 
 // PresentError translates transport, timeout, and structured APIError values
-// into calm, localized user-facing copy without raw HTTP status/code prefixes.
+// into calm, localized user-facing copy. A server-authored diagnostic follows
+// the localized copy behind a localized "Details" label, so troubleshooting
+// text survives without being the message; an unmapped 4xx names its code in
+// the localized sentence for support.
 func PresentError(err error) string {
+	msg := presentErrorMessage(err)
+	if detail := PresentErrorDetail(err); detail != "" {
+		msg += i18n.DetailSuffix(detail)
+	}
+	return msg
+}
+
+func presentErrorMessage(err error) string {
 	if err == nil {
 		return ""
 	}
@@ -26,7 +39,7 @@ func PresentError(err error) string {
 
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
-		return presentAPIError(apiErr)
+		return presentAPIErrorMessage(apiErr)
 	}
 
 	if errors.Is(err, ErrUnauthorized) {
@@ -50,10 +63,60 @@ func PresentError(err error) string {
 	if errors.As(err, &dnsErr) {
 		return i18n.T("err.network_unreachable")
 	}
+	return i18n.T("err.unexpected")
+}
+
+// PresentErrorDetail returns the raw diagnostic behind a presented error, or ""
+// when the localized copy already explains the failure. Callers that render
+// their own localized message (the voice session) use it to attach the server
+// text without duplicating PresentError's copy.
+func PresentErrorDetail(err error) string {
+	if err == nil {
+		return ""
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.IsUnauthenticated() || apiErr.IsConflict() {
+			return ""
+		}
+		return strings.TrimSpace(apiErr.Message)
+	}
+	if isImplementationDetail(err) {
+		return ""
+	}
+	if errors.Is(err, ErrTLSFingerprintMismatch) ||
+		errors.Is(err, ErrPlainHTTPDisallowed) ||
+		errors.Is(err, ErrUnauthorized) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) {
+		return ""
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return ""
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return ""
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return ""
+	}
 	return strings.TrimSpace(err.Error())
 }
 
-func presentAPIError(e *APIError) string {
+// isImplementationDetail reports errors whose text describes local decoding or
+// filesystem plumbing rather than an actionable server response. They stay in
+// logs; a toast gets only the localized generic copy.
+func isImplementationDetail(err error) bool {
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	var pathErr *os.PathError
+	return errors.As(err, &syntaxErr) || errors.As(err, &typeErr) || errors.As(err, &pathErr)
+}
+
+func presentAPIErrorMessage(e *APIError) string {
 	if e == nil {
 		return ""
 	}
@@ -74,10 +137,7 @@ func presentAPIError(e *APIError) string {
 		return i18n.T("err.forbidden")
 	case e.StatusCode == http.StatusNotFound || code == "NOT_FOUND":
 		return i18n.T("err.not_found")
-	case e.StatusCode == http.StatusConflict || code == "CONFLICT" || code == "REVISION_CONFLICT":
-		if msg := strings.TrimSpace(e.Message); msg != "" {
-			return msg
-		}
+	case e.IsConflict():
 		return i18n.T("err.conflict")
 	case e.StatusCode == http.StatusTooManyRequests || code == "RATE_LIMITED":
 		return i18n.T("err.rate_limited")
@@ -86,10 +146,10 @@ func presentAPIError(e *APIError) string {
 	case e.StatusCode >= 500:
 		return i18n.T("err.server_error")
 	}
-	if msg := strings.TrimSpace(e.Message); msg != "" {
-		return msg
+	if code == "" {
+		code = fmt.Sprintf("HTTP %d", e.StatusCode)
 	}
-	return i18n.T("err.server_error")
+	return i18n.Tf("err.request_failed", map[string]any{"code": code})
 }
 
 func formatByteLimit(b int64) string {

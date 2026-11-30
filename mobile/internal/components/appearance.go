@@ -87,13 +87,13 @@ func AppearanceQuickCard(
 		Role(ui.RoleGroup).Label(i18n.T("appearance.title"))
 	ApplyCardElevation(card, t)
 	card.Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
+		ui.Row(c).FillWidth().Shrink(0).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
 			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
 				theme.IconBox(c, 14, t.TextMuted, theme.IconSliders)
 				ui.Text(c, i18n.T("appearance.title")).FontSize(12.5).FontWeight(600).TextColor(t.TextMuted).NoWrap()
 			})
 			if onOpenPrefs != nil {
-				btn := ui.Row(c).MinHeight(32).Padding(3, 9).Radius(999).Background(ex.MutedBg).
+				btn := ui.Row(c).MinHeight(theme.TouchTarget).Padding(3, 9).Radius(999).Background(ex.MutedBg).
 					AlignItems(ui.Center).Gap(3).Role(ui.RoleButton).Label(i18n.T("appearance.all_prefs"))
 				if btn.Pressed() {
 					btn.Background(t.SurfacePressed)
@@ -109,7 +109,7 @@ func AppearanceQuickCard(
 		})
 
 		// Row 1: Theme pills (Auto | Light | Dark)
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+		ui.Row(c).FillWidth().Shrink(0).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 			ui.Text(c, i18n.T("appearance.theme")).FontSize(13).FontWeight(500).TextColor(t.Text).NoWrap()
 			ui.Row(c).Background(ex.MutedBg).Radius(10).Padding(2, 2).Gap(2).AlignItems(ui.Center).Children(func() {
 				for _, opt := range []config.ThemePreference{config.ThemeSystem, config.ThemeLight, config.ThemeDark} {
@@ -128,7 +128,7 @@ func AppearanceQuickCard(
 		InsetDivider(c, 0)
 
 		// Row 2: Language pills (Auto | EN | zh-Hans autonym)
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+		ui.Row(c).FillWidth().Shrink(0).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 			ui.Text(c, i18n.T("appearance.language")).FontSize(13).FontWeight(500).TextColor(t.Text).NoWrap()
 			ui.Row(c).Background(ex.MutedBg).Radius(10).Padding(2, 2).Gap(2).AlignItems(ui.Center).Children(func() {
 				for _, opt := range []config.LanguagePreference{config.LanguageSystem, config.LanguageEN, config.LanguageZhHans} {
@@ -155,7 +155,7 @@ func quickPill(c *ui.Context, key, label, a11yLabel string, active bool) bool {
 		bg = t.Accent
 		fg = t.AccentText
 	}
-	pill := ui.Row(c.Key(key)).MinHeight(34).Padding(4, 10).Radius(8).
+	pill := ui.Row(c.Key(key)).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).Shrink(0).Padding(4, 10).Radius(8).
 		Background(bg).AlignItems(ui.Center).Justify(ui.Center).
 		Role(ui.RoleTab).Label(a11yLabel).Selected(active)
 	if active && !t.Dark {

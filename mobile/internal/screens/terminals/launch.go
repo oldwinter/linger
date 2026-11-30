@@ -93,7 +93,7 @@ func (s *Screen) viewLaunchSheet(c *ui.Context, machines []herdr.MachineView) {
 										if selected {
 											ui.Row(c).Size(20, 20).Radius(10).Background(ex.Brand).
 												AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
-												theme.IconBox(c, 12, ui.Hex("#FFFFFF"), theme.IconCheck)
+												theme.IconBox(c, 12, ex.OnBrand, theme.IconCheck)
 											})
 										} else {
 											ui.Box(c).Size(20, 20).Radius(10).Background(t.Surface).
@@ -142,7 +142,7 @@ func (s *Screen) viewLaunchSheet(c *ui.Context, machines []herdr.MachineView) {
 										fg = t.AccentText
 										borderCol = t.Accent
 									}
-									chip := ui.Row(c.Key("lm_"+id)).MinHeight(40).Padding(6, 12).Radius(999).
+									chip := ui.Row(c.Key("lm_"+id)).MinHeight(theme.TouchTarget).Padding(6, 12).Radius(999).
 										Background(bg).Border(0.75, borderCol).AlignItems(ui.Center).Gap(5).Shrink(0).
 										Role(ui.RoleButton).Label(label).Checked(on).Disabled(s.launchBusy)
 									if !s.launchBusy && !on && chip.Pressed() {

@@ -148,18 +148,18 @@ func (ctl *Controller) ViewRunWatch(c *ui.Context, snap state.Snapshot, roomID, 
 				}
 				ui.Row(c).FillWidth().Gap(8).Children(func() {
 					syncBtn := components.SecondaryTouchButton(c, i18n.T("run.sync_events"), false)
-					syncBtn.Grow(1).Basis(0).MinHeight(40)
+					syncBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget)
 					if syncBtn.Clicked() {
 						go func() { _ = ctl.store.SyncRunPresentation(context.Background(), roomID, runID) }()
 					}
 					bgBtn := components.SecondaryTouchButton(c, i18n.T("run.background_tasks"), false)
-					bgBtn.Grow(1).Basis(0).MinHeight(40)
+					bgBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget)
 					if bgBtn.Clicked() {
 						ctl.openBackgroundTasks(roomID)
 					}
 				})
 				stopBtn := components.DangerTouchButton(c, i18n.T("run.stop_run"), runMeta != nil && runMeta.Status != "active")
-				stopBtn.FillWidth().MinHeight(40)
+				stopBtn.FillWidth().MinHeight(theme.TouchTarget)
 				if stopBtn.Clicked() {
 					ctl.mu.Lock()
 					ctl.watchRoomID = roomID
@@ -169,7 +169,7 @@ func (ctl *Controller) ViewRunWatch(c *ui.Context, snap state.Snapshot, roomID, 
 				}
 				if unconfirmedCount > 0 || (runMeta != nil && runMeta.Status != "active") {
 					redeliverBtn := components.SecondaryTouchButton(c, i18n.T("run.redeliver_inputs"), false)
-					redeliverBtn.FillWidth().MinHeight(40)
+					redeliverBtn.FillWidth().MinHeight(theme.TouchTarget)
 					if redeliverBtn.Clicked() {
 						go func() { _ = ctl.store.RedeliverRunInputs(context.Background(), roomID, runID) }()
 					}

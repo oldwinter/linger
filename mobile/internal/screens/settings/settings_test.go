@@ -13,6 +13,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/cache"
 	"github.com/oldwinter/linger/mobile/internal/components"
 	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/screens/settings"
 	"github.com/oldwinter/linger/mobile/internal/state"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
@@ -583,4 +584,14 @@ func TestSettingsGoldenSnapshots(t *testing.T) {
 		})
 	}, testutil.StandardMobileViewports[1])
 	testutil.MatchGolden(t, ttDark, "testdata/settings_overview_dark_390x844.png")
+
+	i18n.SetPreference(config.LanguageZhHans)
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+	ttZh := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ui.Column(c).Fill().Background(c.Theme().Background).Children(func() {
+			h.screen.View(c)
+		})
+	}, testutil.StandardMobileViewports[1])
+	testutil.MatchGolden(t, ttZh, "testdata/settings_overview_zh_light_390x844.png")
 }

@@ -95,6 +95,53 @@ func assertVisibleControlsHaveValidBounds(t *testing.T, tt *ui.Tester, screenNam
 	}
 }
 
+func assertAccessibleControlLabelsAndTargets(t *testing.T, tt *ui.Tester, screenName string, vp testutil.MobileViewport) {
+	t.Helper()
+	nodes := tt.AccessAll()
+	bottomBarTop := float32(0)
+	hasBottomBar := false
+	for _, info := range nodes {
+		if !info.Offscreen && info.Role == ui.RoleTab && info.Bounds.W >= 20 && info.Bounds.H >= 20 &&
+			info.Bounds.Y >= float32(vp.Height)-vp.Bottom-90 {
+			if !hasBottomBar || info.Bounds.Y > bottomBarTop {
+				bottomBarTop = info.Bounds.Y
+				hasBottomBar = true
+			}
+		}
+	}
+	scrollBottom := float32(vp.Height) - vp.Bottom - 4
+	if hasBottomBar {
+		scrollBottom = bottomBarTop - 8
+	}
+	for _, info := range nodes {
+		if info.Offscreen || info.Bounds.W <= 0 || info.Bounds.H <= 0 {
+			continue
+		}
+		switch info.Role {
+		case ui.RoleButton, ui.RoleTab, ui.RoleCheckBox, ui.RoleRadio, ui.RoleSlider, ui.RoleTextField, ui.RoleComboBox, ui.RoleSwitch:
+		default:
+			continue
+		}
+		if info.Name == "" && info.Value == "" && info.Placeholder == "" {
+			t.Fatalf("%s: interactive %v has no accessible name: %+v", screenName, info.Role, info)
+		}
+		if info.Role == ui.RoleSwitch {
+			// Platform switches keep their native 51x31 track; the row is the label.
+			continue
+		}
+		edgeClipped := info.Bounds.X <= 20 || info.Bounds.X+info.Bounds.W >= float32(vp.Width)-20
+		if info.Bounds.W < 20 || info.Bounds.H < 20 || info.Bounds.Y+info.Bounds.H >= scrollBottom-2 || edgeClipped {
+			// Clipped by a scrolling strip, scroll viewport, or the bottom dock:
+			// the element itself is larger than its visible box.
+			continue
+		}
+		if info.Bounds.W < theme.TouchTarget || info.Bounds.H < theme.TouchTarget {
+			t.Fatalf("%s: %q %v target %.0fx%.0f < %.0fpt: %+v",
+				screenName, info.Name, info.Role, info.Bounds.W, info.Bounds.H, theme.TouchTarget, info.Bounds)
+		}
+	}
+}
+
 func TestShellLiveThemeSystemLightDarkSwitching(t *testing.T) {
 	restoreI18nState(t)
 
@@ -430,6 +477,7 @@ func TestChineseLayoutSafetyAcrossPhoneViewports(t *testing.T) {
 			appShell.OpenConnect()
 			settleFrame(tt)
 			assertVisibleControlsHaveValidBounds(t, tt, "ConnectHub", vp)
+			assertAccessibleControlLabelsAndTargets(t, tt, "ConnectHub", vp)
 
 			// Rooms
 			store.SetActiveTab(state.TabRooms)
@@ -439,6 +487,7 @@ func TestChineseLayoutSafetyAcrossPhoneViewports(t *testing.T) {
 				t.Fatalf("%s: expected Chinese Catch-Up button, texts=%v", vp.Name, tt.Texts())
 			}
 			assertVisibleControlsHaveValidBounds(t, tt, "Rooms", vp)
+			assertAccessibleControlLabelsAndTargets(t, tt, "Rooms", vp)
 
 			// Live (Compute)
 			store.SetActiveTab(state.TabLive)
@@ -448,6 +497,7 @@ func TestChineseLayoutSafetyAcrossPhoneViewports(t *testing.T) {
 				t.Fatalf("%s: expected Chinese Desktop Companion Host, texts=%v", vp.Name, tt.Texts())
 			}
 			assertVisibleControlsHaveValidBounds(t, tt, "Live", vp)
+			assertAccessibleControlLabelsAndTargets(t, tt, "Live", vp)
 
 			// Live -> Terminals Pocket Command Center
 			appShell.OpenTerminals("")
@@ -456,6 +506,7 @@ func TestChineseLayoutSafetyAcrossPhoneViewports(t *testing.T) {
 				t.Fatalf("%s: expected Chinese Terminals title, texts=%v", vp.Name, tt.Texts())
 			}
 			assertVisibleControlsHaveValidBounds(t, tt, "Terminals", vp)
+			assertAccessibleControlLabelsAndTargets(t, tt, "Terminals", vp)
 			store.Routers[state.TabLive].Back()
 			settleFrame(tt)
 
@@ -466,6 +517,7 @@ func TestChineseLayoutSafetyAcrossPhoneViewports(t *testing.T) {
 				t.Fatalf("%s: expected Chinese Work segments, texts=%v", vp.Name, tt.Texts())
 			}
 			assertVisibleControlsHaveValidBounds(t, tt, "Work", vp)
+			assertAccessibleControlLabelsAndTargets(t, tt, "Work", vp)
 
 			// Library
 			store.SetActiveTab(state.TabLibrary)
@@ -474,6 +526,7 @@ func TestChineseLayoutSafetyAcrossPhoneViewports(t *testing.T) {
 				t.Fatalf("%s: expected Chinese Library segments, texts=%v", vp.Name, tt.Texts())
 			}
 			assertVisibleControlsHaveValidBounds(t, tt, "Library", vp)
+			assertAccessibleControlLabelsAndTargets(t, tt, "Library", vp)
 
 			// More Overview & Prefs
 			store.SetActiveTab(state.TabMore)
@@ -484,10 +537,12 @@ func TestChineseLayoutSafetyAcrossPhoneViewports(t *testing.T) {
 				t.Fatalf("%s: expected Chinese Appearance card in More Overview, texts=%v", vp.Name, tt.Texts())
 			}
 			assertVisibleControlsHaveValidBounds(t, tt, "MoreOverview", vp)
+			assertAccessibleControlLabelsAndTargets(t, tt, "MoreOverview", vp)
 
 			appShell.Settings().SelectSection(settings.SectionPreferences)
 			settleFrame(tt)
 			assertVisibleControlsHaveValidBounds(t, tt, "MorePrefs", vp)
+			assertAccessibleControlLabelsAndTargets(t, tt, "MorePrefs", vp)
 		})
 	}
 }

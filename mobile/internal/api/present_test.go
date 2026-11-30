@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 
@@ -118,6 +119,118 @@ func TestLimitBytesHandlesMalformedAndNonArrayDetails(t *testing.T) {
 		presented := api.PresentError(e)
 		if presented == "" || strings.HasPrefix(presented, "api ") {
 			t.Errorf("%s: unexpected PresentError: %q", tc.name, presented)
+		}
+	}
+}
+
+func TestPresentErrorKeepsServerDetailLocalized(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+	serverErr := &api.APIError{
+		StatusCode: http.StatusUnprocessableEntity,
+		Code:       "VALIDATION_FAILED",
+		Message:    "field content is required",
+	}
+
+	i18n.SetPreference(config.LanguageEN)
+	gotEN := api.PresentError(serverErr)
+	if !strings.HasPrefix(gotEN, i18n.Tp(i18n.LocaleEN, "err.request_failed", map[string]any{"code": "VALIDATION_FAILED"})) {
+		t.Fatalf("EN message is not the localized generic: %q", gotEN)
+	}
+	if !strings.Contains(gotEN, "field content is required") || !strings.Contains(gotEN, "Details:") {
+		t.Fatalf("EN presentation lost the server detail: %q", gotEN)
+	}
+	if detail := api.PresentErrorDetail(serverErr); detail != "field content is required" {
+		t.Fatalf("PresentErrorDetail = %q", detail)
+	}
+
+	i18n.SetPreference(config.LanguageZhHans)
+	gotZH := api.PresentError(serverErr)
+	if !strings.HasPrefix(gotZH, i18n.Tp(i18n.LocaleZhHans, "err.request_failed", map[string]any{"code": "VALIDATION_FAILED"})) {
+		t.Fatalf("zh-Hans message is not the localized generic: %q", gotZH)
+	}
+	if !strings.Contains(gotZH, "field content is required") || !strings.Contains(gotZH, "\u8be6\u60c5") {
+		t.Fatalf("zh-Hans presentation lost the server detail: %q", gotZH)
+	}
+
+	// A conflict already tells the user to reload; repeating the server's
+	// revision text adds noise instead of action.
+	i18n.SetPreference(config.LanguageEN)
+	conflict := &api.APIError{StatusCode: http.StatusConflict, Code: "REVISION_CONFLICT", Message: "revision 7 is stale"}
+	gotConflict := api.PresentError(conflict)
+	if gotConflict != i18n.Tp(i18n.LocaleEN, "err.conflict", nil) {
+		t.Fatalf("conflict presentation = %q", gotConflict)
+	}
+	if detail := api.PresentErrorDetail(conflict); detail != "" {
+		t.Fatalf("conflict detail = %q, want empty", detail)
+	}
+
+	// Server 5xx bodies keep their diagnostic text.
+	i18n.SetPreference(config.LanguageEN)
+	server5xx := &api.APIError{StatusCode: http.StatusInternalServerError, Code: "INTERNAL", Message: "workspace index rebuild failed"}
+	got5xx := api.PresentError(server5xx)
+	if !strings.HasPrefix(got5xx, i18n.Tp(i18n.LocaleEN, "err.server_error", nil)) || !strings.Contains(got5xx, "workspace index rebuild failed") {
+		t.Fatalf("5xx presentation = %q", got5xx)
+	}
+
+	// Local decoding and filesystem plumbing never reaches the user.
+	for _, implementationErr := range []error{
+		&json.SyntaxError{Offset: 12},
+		&json.UnmarshalTypeError{Value: "object", Type: nil},
+		&os.PathError{Op: "open", Path: "/tmp/cache.db", Err: errors.New("permission denied")},
+	} {
+		if got := api.PresentError(implementationErr); got != i18n.Tp(i18n.LocaleEN, "err.unexpected", nil) {
+			t.Fatalf("implementation detail presentation = %q", got)
+		}
+		if got := api.PresentErrorDetail(implementationErr); got != "" {
+			t.Fatalf("implementation detail = %q, want empty", got)
+		}
+	}
+
+	// Session expiry has actionable localized copy and no noisy detail.
+	expired := &api.APIError{StatusCode: http.StatusUnauthorized, Code: "SESSION_EXPIRED", Message: "expired"}
+	if got := api.PresentError(expired); strings.Contains(got, "Details:") {
+		t.Fatalf("session expiry should not append detail: %q", got)
+	}
+
+	// Unknown client errors are localized with the raw text kept as detail.
+	raw := errors.New("json: cannot unmarshal object")
+	gotRaw := api.PresentError(raw)
+	if !strings.HasPrefix(gotRaw, i18n.Tp(i18n.LocaleEN, "err.unexpected", nil)) || !strings.Contains(gotRaw, "cannot unmarshal") {
+		t.Fatalf("unexpected error presentation = %q", gotRaw)
+	}
+	if got := api.PresentError(context.DeadlineExceeded); strings.Contains(got, "Details:") {
+		t.Fatalf("timeout should not append detail: %q", got)
+	}
+	if got := api.PresentErrorDetail(context.DeadlineExceeded); got != "" {
+		t.Fatalf("PresentErrorDetail(timeout) = %q, want empty", got)
+	}
+}
+
+func TestIsConflictMatchesPresentedConflictCopy(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+	i18n.SetPreference(config.LanguageEN)
+	cases := []struct {
+		name     string
+		err      *api.APIError
+		conflict bool
+	}{
+		{"status_409", &api.APIError{StatusCode: http.StatusConflict, Code: "ANY", Message: "stale"}, true},
+		{"code_conflict", &api.APIError{StatusCode: http.StatusUnprocessableEntity, Code: "CONFLICT", Message: "stale"}, true},
+		{"code_revision", &api.APIError{StatusCode: http.StatusUnprocessableEntity, Code: "REVISION_CONFLICT", Message: "stale"}, true},
+		{"code_stale", &api.APIError{StatusCode: http.StatusUnprocessableEntity, Code: "STALE_REVISION", Message: "stale"}, true},
+		{"other_422", &api.APIError{StatusCode: http.StatusUnprocessableEntity, Code: "VALIDATION_FAILED", Message: "bad field"}, false},
+	}
+	for _, tc := range cases {
+		if got := tc.err.IsConflict(); got != tc.conflict {
+			t.Errorf("%s: IsConflict = %v, want %v", tc.name, got, tc.conflict)
+		}
+		if tc.conflict {
+			if got := api.PresentError(tc.err); got != i18n.Tp(i18n.LocaleEN, "err.conflict", nil) {
+				t.Errorf("%s: conflict copy = %q", tc.name, got)
+			}
+			if detail := api.PresentErrorDetail(tc.err); detail != "" {
+				t.Errorf("%s: conflict detail = %q, want empty", tc.name, detail)
+			}
 		}
 	}
 }

@@ -2,6 +2,7 @@ package voice_test
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sync"
 	"testing"
@@ -121,13 +122,17 @@ func (r *uiFakeRoom) Disconnect() error {
 }
 
 type uiFakeTransport struct {
-	mu   sync.Mutex
-	last *uiFakeRoom
+	mu         sync.Mutex
+	last       *uiFakeRoom
+	connectErr error
 }
 
 func (ft *uiFakeTransport) Connect(_ context.Context, _ voicecore.RoomConnectConfig, cb voicecore.RoomCallbacks) (voicecore.RoomSession, error) {
 	ft.mu.Lock()
 	defer ft.mu.Unlock()
+	if ft.connectErr != nil {
+		return nil, ft.connectErr
+	}
 	r := &uiFakeRoom{cb: cb}
 	ft.last = r
 	return r, nil
@@ -346,4 +351,82 @@ func TestVoiceScreenGoldenTownLightAndDark(t *testing.T) {
 		})
 	}, testutil.StandardMobileViewports[1])
 	testutil.MatchGolden(t, ttDark, "testdata/voice_connected_dark_390x844.png")
+}
+
+func TestVoiceScreenLocalizesStructuredErrorCodes(t *testing.T) {
+	_, _, scr, _, _, transport := setupVoiceScreenHarness(t)
+	i18n.SetPreference(config.LanguageZhHans)
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+
+	scr.Open("room_general", "Product Launch")
+	waitUI(t, func() bool {
+		return scr.Controller().Snapshot().Policy != nil
+	})
+
+	connectErr := errors.New("dial tcp 127.0.0.1:7880: connect: connection refused")
+	transport.mu.Lock()
+	transport.connectErr = connectErr
+	transport.mu.Unlock()
+	if err := scr.Controller().Connect(context.Background(), "room_general", "Product Launch", api.VoicePurposeChatLive); err == nil {
+		t.Fatal("expected transport connect error")
+	}
+	if snap := scr.Controller().Snapshot(); snap.Phase != voicecore.PhaseError || snap.ErrorCode != "LIVEKIT_CONNECT_FAILED" {
+		t.Fatalf("snapshot = %+v, want PhaseError LIVEKIT_CONNECT_FAILED", snap)
+	}
+
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ui.Column(c).Fill().Background(c.Theme().Background).Children(func() {
+			scr.ViewBody(c)
+		})
+	}, testutil.StandardMobileViewports[1])
+	tt.Frame()
+	want := i18n.Tp("zh-Hans", "voice.err.livekit_connect_failed", nil)
+	if !tt.HasText(want) {
+		t.Fatalf("expected localized voice error %q, texts=%v", want, tt.Texts())
+	}
+	if !tt.HasText(i18n.Tp("zh-Hans", "err.detail_suffix", map[string]any{"detail": connectErr.Error()})) {
+		t.Fatalf("expected raw diagnostic retained as localized detail, texts=%v", tt.Texts())
+	}
+}
+
+func TestVoiceScreenShowsActionableCopyForAPIErrorCodes(t *testing.T) {
+	srv, _, scr, _, _, _ := setupVoiceScreenHarness(t)
+	i18n.SetPreference(config.LanguageZhHans)
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+
+	srv.ConfigureVoiceMedia(func(pol *api.VoiceMediaPolicy, st *testutil.VoiceServerState) {
+		pol.LiveEnabled = boolPtr(true)
+		st.FailCreateCode = "SESSION_EXPIRED"
+		st.FailCreateStatus = 401
+		st.FailCreateMessage = "session expired"
+	})
+
+	scr.Open("room_general", "Product Launch")
+	waitUI(t, func() bool { return scr.Controller().Snapshot().Policy != nil })
+	if err := scr.Controller().Connect(context.Background(), "room_general", "Product Launch", api.VoicePurposeChatLive); err == nil {
+		t.Fatal("expected session creation failure")
+	}
+	snap := scr.Controller().Snapshot()
+	if snap.Phase != voicecore.PhaseError || snap.ErrorCode != "SESSION_EXPIRED" {
+		t.Fatalf("snapshot = %+v, want PhaseError SESSION_EXPIRED", snap)
+	}
+	if snap.ErrorMessage != "" {
+		t.Fatalf("ErrorMessage = %q, want no bare-code detail for a mapped 401", snap.ErrorMessage)
+	}
+
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ui.Column(c).Fill().Background(c.Theme().Background).Children(func() {
+			scr.ViewBody(c)
+		})
+	}, testutil.StandardMobileViewports[1])
+	tt.Frame()
+	want := i18n.Tp("zh-Hans", "err.session_expired", nil)
+	if !tt.HasText(want) {
+		t.Fatalf("expected actionable 401 copy %q, texts=%v", want, tt.Texts())
+	}
+	if tt.HasText(i18n.Tp("zh-Hans", "err.detail_suffix", map[string]any{"detail": "SESSION_EXPIRED"})) {
+		t.Fatalf("401 banner should not expose the bare code, texts=%v", tt.Texts())
+	}
 }

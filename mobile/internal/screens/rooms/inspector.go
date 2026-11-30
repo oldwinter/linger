@@ -11,6 +11,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/components"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/state"
+	"github.com/oldwinter/linger/mobile/internal/theme"
 )
 
 func (ctl *Controller) openInspector(roomID string, snap state.Snapshot) {
@@ -145,7 +146,7 @@ func (ctl *Controller) viewInspectorSheet(c *ui.Context, snap state.Snapshot) {
 								})
 								if m.Role != "owner" {
 									rmBtn := components.DangerTouchButton(c, i18n.T("common.remove"), false)
-									rmBtn.MinHeight(34)
+									rmBtn.MinHeight(theme.TouchTarget)
 									if rmBtn.Clicked() {
 										go func() {
 											if cl := ctl.store.Client(); cl != nil {

@@ -72,7 +72,7 @@ func (s *Screen) viewRoutinesSegment(c *ui.Context) {
 							if allOn {
 								allBg, allFg, allBorder = t.Accent, t.AccentText, t.Accent
 							}
-							allChip := ui.Row(c.Key("all")).MinHeight(34).PaddingX(12).Radius(999).
+							allChip := ui.Row(c.Key("all")).MinHeight(theme.TouchTarget).PaddingX(12).Radius(999).
 								Background(allBg).Border(0.75, allBorder).
 								AlignItems(ui.Center).Shrink(0).Role(ui.RoleTab).Label(allRoomsLabel).Checked(allOn)
 							allChip.Children(func() {
@@ -89,7 +89,7 @@ func (s *Screen) viewRoutinesSegment(c *ui.Context) {
 								if on {
 									bg, fg, borderCol = t.Accent, t.AccentText, t.Accent
 								}
-								chip := ui.Row(c.Key(rm.ID)).MinHeight(34).PaddingX(12).Radius(999).
+								chip := ui.Row(c.Key(rm.ID)).MinHeight(theme.TouchTarget).PaddingX(12).Radius(999).
 									Background(bg).Border(0.75, borderCol).
 									AlignItems(ui.Center).Shrink(0).Role(ui.RoleTab).Label(rm.Name).Checked(on)
 								chip.Children(func() {
@@ -159,18 +159,18 @@ func (s *Screen) viewRoutinesSegment(c *ui.Context) {
 								runLabel = i18n.T("work.routines.running")
 							}
 							runBtn := components.PrimaryTouchButton(c, runLabel, runBusy || rowBusy)
-							runBtn.Grow(1).Basis(0).MinHeight(38)
+							runBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget)
 							if runBtn.Clicked() {
 								components.HapticLight()
 								s.runRoutineNow(rt)
 							}
 							editBtn := components.SecondaryTouchButton(c, i18n.T("common.edit"), rowBusy)
-							editBtn.Grow(1).Basis(0).MinHeight(38)
+							editBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget)
 							if editBtn.Clicked() {
 								s.openEditRoutineSheet(rt)
 							}
 							delBtn := components.DangerTouchButton(c, i18n.T("common.delete"), rowBusy)
-							delBtn.MinHeight(38)
+							delBtn.MinHeight(theme.TouchTarget)
 							if delBtn.Clicked() {
 								cp := rt
 								s.routineDeleteItem = &cp
@@ -297,7 +297,7 @@ func (s *Screen) viewRoutineFormSheet(c *ui.Context) {
 										bg = t.Accent
 										fg = t.AccentText
 									}
-									chip := ui.Row(c.Key(rm.ID)).MinHeight(36).PaddingX(12).Radius(999).Background(bg).
+									chip := ui.Row(c.Key(rm.ID)).MinHeight(theme.TouchTarget).PaddingX(12).Radius(999).Background(bg).
 										AlignItems(ui.Center).Shrink(0).Role(ui.RoleTab).Label(i18n.Tf("work.routines.room_chip_a11y", map[string]any{"name": rm.Name})).Checked(on).Disabled(s.routineSaving)
 									chip.Children(func() {
 										ui.Text(c, rm.Name).FontSize(12).FontWeight(600).TextColor(fg).NoWrap()
@@ -341,7 +341,7 @@ func (s *Screen) viewRoutineFormSheet(c *ui.Context) {
 										bg = t.Accent
 										fg = t.AccentText
 									}
-									chip := ui.Row(c.Key(i)).MinHeight(36).PaddingX(10).Radius(8).Background(bg).
+									chip := ui.Row(c.Key(i)).MinHeight(theme.TouchTarget).PaddingX(10).Radius(8).Background(bg).
 										AlignItems(ui.Center).Role(ui.RoleCheckBox).Label(lbl).Checked(on).Disabled(s.routineSaving)
 									chip.Children(func() {
 										ui.Text(c, lbl).FontSize(12).FontWeight(600).TextColor(fg).NoWrap()

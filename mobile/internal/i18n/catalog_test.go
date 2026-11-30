@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode"
 
 	mygoi18n "github.com/egoist/mygo/i18n"
 	"github.com/oldwinter/linger/mobile/internal/config"
@@ -334,6 +335,34 @@ func TestLabelHelpersAndWindowTitle(t *testing.T) {
 		t.Fatalf("WindowTitle(Studio Mac) ZH = %q", WindowTitle("Studio Mac"))
 	}
 
+	if got := VoiceErrorLabel("connection_lost"); got != Tp(LocaleZhHans, "voice.err.connection_lost", nil) {
+		t.Errorf("VoiceErrorLabel(connection_lost) = %q", got)
+	}
+	for code, key := range map[string]string{
+		"UNAUTHENTICATED":          "err.session_expired",
+		"SESSION_EXPIRED":          "err.session_expired",
+		"FORBIDDEN":                "err.forbidden",
+		"NOT_FOUND":                "err.not_found",
+		"RATE_LIMITED":             "err.rate_limited",
+		"SERVICE_UNAVAILABLE":      "err.service_unavailable",
+		"INVALID_LIVEKIT_ENDPOINT": "voice.err.livekit_connect_failed",
+		"VOICE_ERROR":              "err.unexpected",
+		"TIMEOUT":                  "err.timeout",
+		"NETWORK":                  "err.network_unreachable",
+		"TLS_MISMATCH":             "err.tls_mismatch",
+		"PLAIN_HTTP":               "err.plain_http_disallowed",
+	} {
+		if got, want := VoiceErrorLabel(code), Tp(LocaleZhHans, key, nil); got != want {
+			t.Errorf("VoiceErrorLabel(%s) = %q, want %q", code, got, want)
+		}
+	}
+	if got := VoiceErrorLabel("UNMAPPED_FAILURE_42"); got != Tp(LocaleZhHans, "err.unexpected", nil) {
+		t.Errorf("VoiceErrorLabel(unknown) = %q, want localized generic", got)
+	}
+	if got := VoiceErrorLabel(""); got != "" {
+		t.Errorf("VoiceErrorLabel(empty) = %q, want empty", got)
+	}
+
 	checks := []struct {
 		name string
 		got  string
@@ -386,6 +415,56 @@ func TestCatalogLingerXBrandingInvariant(t *testing.T) {
 					t.Errorf("%s.json key %q contains legacy pre-rebrand string %q: %q", loc, k, bad, v)
 				}
 			}
+		}
+	}
+}
+
+func TestNoHardcodedUIVisibleLiterals(t *testing.T) {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("cannot resolve caller path")
+	}
+	mobileRoot := filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
+	patterns := []struct {
+		name string
+		re   *regexp.Regexp
+	}{
+		{"ui.Text", regexp.MustCompile(`ui\.Text\(c,\s*"([^"\\]*)"`)},
+		{"Label", regexp.MustCompile(`\.Label\("([^"\\]*)"\)`)},
+	}
+	roots := []string{
+		filepath.Join(mobileRoot, "internal", "components"),
+		filepath.Join(mobileRoot, "internal", "screens"),
+		filepath.Join(mobileRoot, "internal", "shell"),
+	}
+	for _, root := range roots {
+		err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() || !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+				return nil
+			}
+			data, rErr := os.ReadFile(p)
+			if rErr != nil {
+				return rErr
+			}
+			for i, line := range strings.Split(string(data), "\n") {
+				if strings.HasPrefix(strings.TrimSpace(line), "//") {
+					continue
+				}
+				for _, pat := range patterns {
+					for _, m := range pat.re.FindAllStringSubmatch(line, -1) {
+						if strings.ContainsFunc(m[1], unicode.IsLetter) {
+							t.Errorf("%s:%d: %s literal %q must come from the i18n catalog", p, i+1, pat.name, m[1])
+						}
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", root, err)
 		}
 	}
 }

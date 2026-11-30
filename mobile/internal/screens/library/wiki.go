@@ -123,7 +123,7 @@ func (s *Screen) viewKnowledgeGraph(c *ui.Context, graph *api.WikiGraphData, fal
 			if allOn {
 				allBg, allFg, allBorder = t.Accent, t.AccentText, t.Accent
 			}
-			allChip := ui.Row(c.Key("all")).MinHeight(38).PaddingX(13).Radius(999).
+			allChip := ui.Row(c.Key("all")).MinHeight(theme.TouchTarget).PaddingX(13).Radius(999).
 				Background(allBg).Border(0.75, allBorder).
 				AlignItems(ui.Center).Shrink(0).Role(ui.RoleTab).Label(i18n.T("library.wiki.all_cat_a11y")).Checked(allOn)
 			allChip.Children(func() {
@@ -141,7 +141,7 @@ func (s *Screen) viewKnowledgeGraph(c *ui.Context, graph *api.WikiGraphData, fal
 				if on {
 					bg, fg, borderCol = t.Accent, t.AccentText, t.Accent
 				}
-				chip := ui.Row(c.Key(cat)).MinHeight(38).PaddingX(13).Radius(999).
+				chip := ui.Row(c.Key(cat)).MinHeight(theme.TouchTarget).PaddingX(13).Radius(999).
 					Background(bg).Border(0.75, borderCol).
 					AlignItems(ui.Center).Shrink(0).Role(ui.RoleTab).Label(i18n.Tf("library.wiki.cat_a11y", map[string]any{"cat": catLbl})).Checked(on)
 				chip.Children(func() {
@@ -179,7 +179,7 @@ func (s *Screen) viewKnowledgeGraph(c *ui.Context, graph *api.WikiGraphData, fal
 			"links": len(visibleEdges),
 		})).FontSize(12).FontWeight(600).TextColor(t.TextMuted)
 		resetBtn := components.CompactSecondaryButton(c, i18n.T("library.wiki.reset_zoom"), nil, false)
-		resetBtn.MinHeight(36)
+		resetBtn.MinHeight(theme.TouchTarget)
 		if resetBtn.Clicked() {
 			s.graphZoom.Reset()
 		}
@@ -233,7 +233,7 @@ func (s *Screen) viewKnowledgeGraph(c *ui.Context, graph *api.WikiGraphData, fal
 			for _, n := range visibleNodes {
 				n := n
 				col := wikiCategoryColor(n.Category)
-				chip := ui.Row(c.Key("node:"+n.ID)).MinHeight(38).Padding(6, 11).Radius(999).
+				chip := ui.Row(c.Key("node:"+n.ID)).MinHeight(theme.TouchTarget).Padding(6, 11).Radius(999).
 					Background(t.Surface).AlignItems(ui.Center).Gap(7).
 					Role(ui.RoleButton).Label(i18n.Tf("library.wiki.open_node_a11y", map[string]any{"title": n.Title}))
 				components.ApplyCardElevation(chip, t)
@@ -311,7 +311,7 @@ func (s *Screen) viewWikiPageDetailSheet(c *ui.Context) {
 								lbl = target.Title
 							}
 							btn := components.SecondaryTouchButton(c, lbl, target == nil)
-							btn.MinHeight(34).Padding(4, 10).Label(i18n.Tf("library.wiki.jump_a11y", map[string]any{"title": lbl}))
+							btn.MinHeight(theme.TouchTarget).Padding(4, 10).Label(i18n.Tf("library.wiki.jump_a11y", map[string]any{"title": lbl}))
 							if btn.Clicked() && target != nil {
 								cp := *target
 								s.wikiSelectedNode = &cp

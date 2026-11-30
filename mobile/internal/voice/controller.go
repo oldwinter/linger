@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -357,7 +358,8 @@ func (c *Controller) Connect(ctx context.Context, roomID, roomName, purpose stri
 	// 1. Fetch & enforce TeamHub Voice Media Policy strictly (never bypass policy).
 	pol, err := cl.GetVoiceMediaPolicyC2(ctx, tid)
 	if err != nil {
-		c.failSetup(myGen, PhaseError, apiErrorCode(err), api.PresentError(err))
+		code := apiErrorCode(err)
+		c.failSetup(myGen, PhaseError, code, voiceFailureDetail(err))
 		return err
 	}
 	if !c.isGenCurrent(myGen) {
@@ -449,10 +451,10 @@ func (c *Controller) Connect(ctx context.Context, roomID, roomName, purpose stri
 				}
 			}
 			c.mu.Unlock()
-			c.failSetup(myGen, PhasePolicyBlocked, code, api.PresentError(err))
+			c.failSetup(myGen, PhasePolicyBlocked, code, voiceFailureDetail(err))
 			return err
 		}
-		c.failSetup(myGen, PhaseError, code, api.PresentError(err))
+		c.failSetup(myGen, PhaseError, code, voiceFailureDetail(err))
 		return err
 	}
 
@@ -470,7 +472,8 @@ func (c *Controller) Connect(ctx context.Context, roomID, roomName, purpose stri
 	cred, err := cl.CreateVoiceSessionCredential(ctx, sess.ID)
 	if err != nil {
 		cleanupSession()
-		c.failSetup(myGen, PhaseError, apiErrorCode(err), api.PresentError(err))
+		code := apiErrorCode(err)
+		c.failSetup(myGen, PhaseError, code, voiceFailureDetail(err))
 		return err
 	}
 	if !c.isGenCurrent(myGen) {
@@ -1312,10 +1315,56 @@ func (c *Controller) appendEntryLocked(entry TranscriptEntry) {
 	}
 }
 
+// voiceFailureDetail keeps the server message, or the raw transport failure for
+// an unreachable host/timeout. It never promotes a bare code into the banner;
+// a code with no actionable copy stays in the snapshot for diagnostics.
+func voiceFailureDetail(err error) string {
+	var apiErr *api.APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.IsUnauthenticated() || apiErr.IsConflict() {
+			return ""
+		}
+		return strings.TrimSpace(apiErr.Message)
+	}
+	if errors.Is(err, api.ErrTLSFingerprintMismatch) || errors.Is(err, api.ErrPlainHTTPDisallowed) {
+		return strings.TrimSpace(err.Error())
+	}
+	if isTransportFailure(err) {
+		return strings.TrimSpace(err.Error())
+	}
+	return ""
+}
+
+func isTransportFailure(err error) bool {
+	if errors.Is(err, api.ErrTLSFingerprintMismatch) || errors.Is(err, api.ErrPlainHTTPDisallowed) {
+		// *url.Error implements net.Error, but a pin/transport-security failure
+		// needs its own copy rather than "check Wi-Fi or Tailscale".
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
+}
+
 func apiErrorCode(err error) string {
 	var apiErr *api.APIError
 	if errors.As(err, &apiErr) && apiErr.Code != "" {
 		return apiErr.Code
+	}
+	if errors.Is(err, api.ErrTLSFingerprintMismatch) {
+		return "TLS_MISMATCH"
+	}
+	if errors.Is(err, api.ErrPlainHTTPDisallowed) {
+		return "PLAIN_HTTP"
+	}
+	if isTransportFailure(err) {
+		var netErr net.Error
+		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+			return "TIMEOUT"
+		}
+		return "NETWORK"
 	}
 	return "VOICE_ERROR"
 }

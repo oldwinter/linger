@@ -366,7 +366,7 @@ func renderQuestionCard(
 						}
 						for _, opt := range q.Options {
 							checked := st.multiChoice[q.ID][opt.ID]
-							chk := ui.Checkbox(c.Key(opt.ID), &checked, opt.Label).MinHeight(38).Disabled(!pending || busy)
+							chk := ui.Checkbox(c.Key(opt.ID), &checked, opt.Label).MinHeight(theme.TouchTarget).Disabled(!pending || busy)
 							if chk.Changed() {
 								st.multiChoice[q.ID][opt.ID] = checked
 							}
@@ -374,7 +374,7 @@ func renderQuestionCard(
 					} else {
 						cur := st.singleChoice[q.ID]
 						for _, opt := range q.Options {
-							rad := ui.Radio(c.Key(opt.ID), &cur, opt.ID, opt.Label).MinHeight(38).Disabled(!pending || busy)
+							rad := ui.Radio(c.Key(opt.ID), &cur, opt.ID, opt.Label).MinHeight(theme.TouchTarget).Disabled(!pending || busy)
 							if rad.Changed() {
 								st.singleChoice[q.ID] = cur
 							}
@@ -384,7 +384,7 @@ func renderQuestionCard(
 			}
 			if pending {
 				txt := st.textAnswer[q.ID]
-				in := ui.TextInput(c.Key("txt_"+q.ID), &txt).FillWidth().MinHeight(42).
+				in := ui.TextInput(c.Key("txt_"+q.ID), &txt).FillWidth().MinHeight(theme.TouchTarget).
 					Placeholder(i18n.T("decision.question.placeholder")).Label(i18n.Tf("decision.question.a11y", map[string]any{"title": q.Prompt})).Disabled(busy)
 				if in.Changed() {
 					st.textAnswer[q.ID] = txt

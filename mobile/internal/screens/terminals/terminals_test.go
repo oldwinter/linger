@@ -865,7 +865,7 @@ func TestTerminalsContrastTouchTargetsAndFoldables(t *testing.T) {
 		{"TownLight", theme.TownLight()},
 		{"TownDark", theme.TownDark()},
 	} {
-		pc := terminals.TerminalPlateColors(tc.th)
+		pc := theme.TerminalPlateColors(tc.th)
 		pairs := []struct {
 			label  string
 			fg, bg ui.Color

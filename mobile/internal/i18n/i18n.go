@@ -274,3 +274,21 @@ func WindowTitle(hostName string) string {
 	}
 	return Tf("app.title_with_host", map[string]any{"app": base, "host": hostName})
 }
+
+// maxErrorDetailRunes caps raw server diagnostics so a long payload cannot
+// dominate a toast or inline banner.
+const maxErrorDetailRunes = 240
+
+// DetailSuffix renders the localized troubleshooting suffix for raw server or
+// transport text. It returns "" for empty detail.
+func DetailSuffix(detail string) string {
+	detail = strings.TrimSpace(detail)
+	if detail == "" {
+		return ""
+	}
+	runes := []rune(detail)
+	if len(runes) > maxErrorDetailRunes {
+		detail = string(runes[:maxErrorDetailRunes-1]) + "\u2026"
+	}
+	return Tf("err.detail_suffix", map[string]any{"detail": detail})
+}

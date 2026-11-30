@@ -8,6 +8,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/screens/rooms"
 	"github.com/oldwinter/linger/mobile/internal/state"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
@@ -172,6 +173,24 @@ func TestChatSendFailurePreservesDraftAttachmentsAndReply(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("release-checklist.pdf") {
 		t.Fatalf("expected pending upload chip before send, texts=%v", tt.Texts())
+	}
+	for _, label := range []string{
+		i18n.T("chat.msg_actions_a11y"),
+		i18n.Tf("chat.remove_att_a11y", map[string]any{"name": "release-checklist.pdf"}),
+	} {
+		found := false
+		for _, info := range tt.AccessAll() {
+			if info.Name != label || info.Offscreen || info.Bounds.W <= 0 || info.Bounds.H <= 0 {
+				continue
+			}
+			found = true
+			if info.Bounds.W < theme.TouchTarget || info.Bounds.H < theme.TouchTarget {
+				t.Fatalf("%q target %.0fx%.0f < %.0fpt", label, info.Bounds.W, info.Bounds.H, theme.TouchTarget)
+			}
+		}
+		if !found {
+			t.Fatalf("missing accessible control %q", label)
+		}
 	}
 
 	// 3. Force SendMessage failure (503) and tap Send.

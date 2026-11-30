@@ -149,9 +149,17 @@ func (e *APIError) IsUnauthenticated() bool {
 	}
 }
 
-// IsConflict reports an optimistic-concurrency version conflict (HTTP 409).
+// IsConflict reports an optimistic-concurrency version conflict, by HTTP status
+// or by one of the conflict codes a gateway may return with another status.
 func (e *APIError) IsConflict() bool {
-	return e != nil && e.StatusCode == http.StatusConflict
+	if e == nil {
+		return false
+	}
+	switch strings.ToUpper(strings.TrimSpace(e.Code)) {
+	case "CONFLICT", "REVISION_CONFLICT", "STALE_REVISION":
+		return true
+	}
+	return e.StatusCode == http.StatusConflict
 }
 
 // ClientConfig configures a unified Linger Mobile API client.

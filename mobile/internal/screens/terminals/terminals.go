@@ -43,38 +43,6 @@ type Deps struct {
 	OnNotify      func()
 }
 
-// PlateColors exposes the terminal monospace plate palette for rendering and WCAG contrast tests.
-type PlateColors struct {
-	Bg       ui.Color
-	HeaderBg ui.Color
-	Border   ui.Color
-	Ink      ui.Color
-	Muted    ui.Color
-	PillBg   ui.Color
-}
-
-// TerminalPlateColors returns Town-harmonized dark terminal plate colors for light or dark theme.
-func TerminalPlateColors(t *ui.Theme) PlateColors {
-	if t != nil && t.Dark {
-		return PlateColors{
-			Bg:       ui.Hex("#0C0C0A"),
-			HeaderBg: ui.Hex("#161613"),
-			Border:   ui.RGBA(243, 242, 235, 0.12),
-			Ink:      ui.Hex("#F3F2EB"),
-			Muted:    ui.Hex("#AAA89C"),
-			PillBg:   ui.Hex("#242420"),
-		}
-	}
-	return PlateColors{
-		Bg:       ui.Hex("#161613"),
-		HeaderBg: ui.Hex("#1F1F1B"),
-		Border:   ui.RGBA(23, 23, 20, 0.16),
-		Ink:      ui.Hex("#F3F2EB"),
-		Muted:    ui.Hex("#B5B3A7"),
-		PillBg:   ui.Hex("#2B2B25"),
-	}
-}
-
 // DisabledButtonColors returns WCAG AA compliant background, foreground, and border colors
 // for disabled terminal controls (send button, quick keys) across Town Light and Town Dark.
 func DisabledButtonColors(t *ui.Theme) (bg, fg, border ui.Color) {
@@ -573,7 +541,7 @@ func (s *Screen) viewTopActionRow(c *ui.Context, computers []api.LocalComputer, 
 					if !online {
 						dotCol = t.Warning
 					}
-					chip := ui.Row(c.Key("comp_"+comp.ComputerID)).MinHeight(36).Padding(5, 10).Radius(999).
+					chip := ui.Row(c.Key("comp_"+comp.ComputerID)).MinHeight(theme.TouchTarget).Padding(5, 10).Radius(999).
 						Background(bg).Border(0.75, borderCol).AlignItems(ui.Center).Gap(5).Shrink(0).
 						Role(ui.RoleButton).Label(i18n.Tf("terminals.list.computer_a11y", map[string]any{"name": comp.DisplayName})).Checked(active)
 					if !active && chip.Pressed() {
@@ -593,7 +561,7 @@ func (s *Screen) viewTopActionRow(c *ui.Context, computers []api.LocalComputer, 
 
 		if !unavailable {
 			launchBtn := components.CompactPrimaryButton(c, i18n.T("terminals.launch_short"), nil, false)
-			launchBtn.MinHeight(38).Padding(7, 12)
+			launchBtn.MinHeight(theme.TouchTarget).Padding(7, 12)
 			if launchBtn.Clicked() {
 				components.HapticLight()
 				s.openLaunchSheet()
@@ -610,7 +578,7 @@ func (s *Screen) viewTopActionRow(c *ui.Context, computers []api.LocalComputer, 
 		if loading {
 			refBg, refFg, _ = DisabledButtonColors(t)
 		}
-		refBtn := ui.Row(c.Key("terminals_sync_btn")).Size(38, 38).Radius(19).Background(refBg).
+		refBtn := ui.Row(c.Key("terminals_sync_btn")).Size(theme.TouchTarget, theme.TouchTarget).Radius(theme.TouchTarget / 2).Background(refBg).
 			AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 			Role(ui.RoleButton).Label(syncLbl).Disabled(loading)
 		if !loading {
@@ -721,7 +689,7 @@ func (s *Screen) viewMachineChips(c *ui.Context, machines []herdr.MachineView, t
 					fg = t.AccentText
 					borderCol = t.Accent
 				}
-				chip := ui.Row(c.Key("mach_"+opt.id)).MinHeight(34).Padding(5, 11).Radius(999).
+				chip := ui.Row(c.Key("mach_"+opt.id)).MinHeight(theme.TouchTarget).Padding(5, 11).Radius(999).
 					Background(bg).Border(0.75, borderCol).AlignItems(ui.Center).Gap(5).Shrink(0).
 					Role(ui.RoleButton).Label(i18n.Tf("terminals.list.machine_a11y", map[string]any{"name": opt.label})).Checked(active)
 				if !active && chip.Pressed() {
@@ -792,7 +760,7 @@ func (s *Screen) viewBlockedInbox(c *ui.Context, blocked []herdr.Terminal, m lay
 						ui.Text(c, meta).FontSize(11.5).TextColor(t.TextMuted).MaxLines(1)
 					})
 					inspBtn := components.CompactSecondaryButton(c, i18n.T("terminals.blocked.inspect_btn"), nil, false)
-					inspBtn.MinHeight(38).Padding(7, 12)
+					inspBtn.MinHeight(theme.TouchTarget).Padding(7, 12)
 					if inspBtn.Clicked() {
 						components.HapticLight()
 						s.enterDetail(term.Address)
@@ -988,7 +956,7 @@ func quickKeyButton(c *ui.Context, keyID, label string, primary, disabled bool) 
 		btn.Border(0.75, borderCol)
 	case primary:
 		if !t.Dark {
-			btn.Shadow(0, 1, 4, 0, ui.RGBA(20, 20, 16, 0.12))
+			btn.Shadow(0, 1, 4, 0, theme.Elevation.RaisedSoft)
 		}
 		if btn.Pressed() {
 			btn.Background(t.AccentPressed).Scale(0.96, 0.96)
@@ -1022,7 +990,7 @@ func sendTouchButton(c *ui.Context, keyID, label string, disabled bool) ui.Eleme
 		btn.Border(0.75, borderCol)
 	} else {
 		if !t.Dark {
-			btn.Shadow(0, 2, 6, 0, ui.RGBA(20, 20, 16, 0.14))
+			btn.Shadow(0, 2, 6, 0, theme.Elevation.Raised)
 		}
 		if btn.Pressed() {
 			btn.Background(t.AccentPressed).Scale(0.98, 0.98)

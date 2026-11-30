@@ -722,3 +722,61 @@ func WeekdayLabel(day string) string {
 		return day
 	}
 }
+
+// VoiceErrorLabel localizes a voice session error code. API codes reuse the
+// shared err.* copy so an expired session or revoked permission stays
+// actionable; unmapped codes render the generic failure message and leave the
+// raw code to the caller's diagnostic detail.
+func VoiceErrorLabel(code string) string {
+	trimmed := strings.TrimSpace(code)
+	switch strings.ToUpper(trimmed) {
+	case "":
+		return ""
+	case "NOT_CONNECTED":
+		return T("voice.err.not_connected")
+	case "PERMISSION_ERROR":
+		return T("voice.err.permission_error")
+	case "PERMISSION_DENIED":
+		return T("voice.err.permission_denied")
+	case "AUDIO_CAPTURE_ERROR":
+		return T("voice.err.audio_capture_error")
+	case "AUDIO_PLAYBACK_ERROR":
+		return T("voice.err.audio_playback_error")
+	case "LIVEKIT_CONNECT_FAILED":
+		return T("voice.err.livekit_connect_failed")
+	case "LIVEKIT_LOOPBACK_UNREACHABLE":
+		return T("voice.err.loopback_unreachable")
+	case "OPUS_ENCODER_ERROR":
+		return T("voice.err.opus_encoder_error")
+	case "CAPTURE_ERROR":
+		return T("voice.err.capture_error")
+	case "RUNTIME_DISCONNECTED":
+		return T("voice.err.runtime_disconnected")
+	case "CONNECTION_LOST":
+		return T("voice.err.connection_lost")
+	case "UNAUTHENTICATED", "SESSION_EXPIRED":
+		return T("err.session_expired")
+	case "FORBIDDEN":
+		return T("err.forbidden")
+	case "NOT_FOUND":
+		return T("err.not_found")
+	case "RATE_LIMITED":
+		return T("err.rate_limited")
+	case "SERVICE_UNAVAILABLE":
+		return T("err.service_unavailable")
+	case "INVALID_LIVEKIT_ENDPOINT":
+		return T("voice.err.livekit_connect_failed")
+	case "VOICE_ERROR":
+		return T("err.unexpected")
+	case "TIMEOUT":
+		return T("err.timeout")
+	case "NETWORK":
+		return T("err.network_unreachable")
+	case "TLS_MISMATCH":
+		return T("err.tls_mismatch")
+	case "PLAIN_HTTP":
+		return T("err.plain_http_disallowed")
+	default:
+		return T("err.unexpected")
+	}
+}

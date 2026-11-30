@@ -415,7 +415,7 @@ func (s *Screen) viewVoiceCaptureSheet(c *ui.Context) {
 								ui.Text(c, i18n.T("library.memory.answering")).FontSize(12).TextColor(t.Accent)
 							}
 							taskBtn := components.SecondaryTouchButton(c, i18n.T("library.memory.send_to_task"), q.TaskTitle != nil)
-							taskBtn.MinHeight(32)
+							taskBtn.MinHeight(theme.TouchTarget)
 							if taskBtn.Clicked() {
 								s.sendVoiceQuestionTaskAsync(vc.ID, q.ID)
 							}

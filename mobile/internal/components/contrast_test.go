@@ -80,3 +80,72 @@ func TestHapticsToggleState(t *testing.T) {
 		t.Fatal("expected HapticsEnabled() true after enable")
 	}
 }
+
+func TestBrandDangerAndTerminalStatusContrast(t *testing.T) {
+	themes := []struct {
+		name string
+		th   *ui.Theme
+	}{
+		{"TownLight", theme.TownLight()},
+		{"TownDark", theme.TownDark()},
+	}
+	for _, tc := range themes {
+		ex := theme.Extra(tc.th)
+		plate := theme.TerminalPlateColors(tc.th)
+		pairs := []struct {
+			label string
+			fg    ui.Color
+			bg    ui.Color
+			min   float64
+		}{
+			{"OnBrand on Brand", ex.OnBrand, ex.Brand, 4.5},
+			{"OnDanger on Danger", ex.OnDanger, tc.th.Danger, 4.5},
+			{"terminal online dot on plate header", theme.TerminalStatusOnline, plate.HeaderBg, 3.0},
+			{"terminal polling dot on plate header", theme.TerminalStatusPolling, plate.HeaderBg, 3.0},
+		}
+		for _, p := range pairs {
+			if ratio := contrastRatio(p.fg, p.bg); ratio < p.min {
+				t.Errorf("%s %s contrast %.2f:1 < %.1f:1", tc.name, p.label, ratio, p.min)
+			}
+		}
+	}
+}
+
+func TestSemanticStatusContrastLightAndDark(t *testing.T) {
+	themes := []struct {
+		name string
+		th   *ui.Theme
+	}{
+		{"TownLight", theme.TownLight()},
+		{"TownDark", theme.TownDark()},
+	}
+	for _, tc := range themes {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := theme.Extra(tc.th)
+			pairs := []struct {
+				label string
+				fg    ui.Color
+				bg    ui.Color
+			}{
+				{"error on background", tc.th.Danger, tc.th.Background},
+				{"error on surface", tc.th.Danger, tc.th.Surface},
+				{"error on danger tint", tc.th.Danger, compositeOver(ex.DangerTint, tc.th.Surface)},
+				{"warning on background", tc.th.Warning, tc.th.Background},
+				{"warning on surface", tc.th.Warning, tc.th.Surface},
+				{"warning on warn tint", tc.th.Warning, compositeOver(ex.WarnTint, tc.th.Surface)},
+				{"success on background", tc.th.Success, tc.th.Background},
+				{"success on surface", tc.th.Success, tc.th.Surface},
+				{"success on ok tint", tc.th.Success, compositeOver(ex.OKTint, tc.th.Surface)},
+				{"selected accent text", tc.th.AccentText, tc.th.Accent},
+				{"selected chip text", tc.th.Text, ex.MutedBg},
+				{"selected segment text", tc.th.Text, ex.ElevatedBg},
+				{"brand text on brand tint", ex.BrandText, compositeOver(ex.BrandTint, tc.th.Surface)},
+			}
+			for _, p := range pairs {
+				if ratio := contrastRatio(p.fg, p.bg); ratio < 4.5 {
+					t.Errorf("%s contrast %.2f:1 < 4.5:1", p.label, ratio)
+				}
+			}
+		})
+	}
+}

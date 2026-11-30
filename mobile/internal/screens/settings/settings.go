@@ -467,14 +467,14 @@ func (s *Screen) viewOverviewSection(c *ui.Context, loading bool) {
 									rotLbl = i18n.T("settings.host.rotating")
 								}
 								rotBtn := components.SecondaryTouchButton(c, rotLbl, s.hostBusy)
-								rotBtn.Grow(1).Basis(0).MinHeight(38)
+								rotBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget)
 								if rotBtn.Clicked() {
 									s.rotateTokenAsync()
 								}
 							}
 
 							expBtn := components.SecondaryTouchButton(c, i18n.T("settings.host.export_diag"), false)
-							expBtn.Grow(1).Basis(0).MinHeight(38)
+							expBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget)
 							if expBtn.Clicked() {
 								s.exportDiagnostics()
 							}
@@ -482,7 +482,7 @@ func (s *Screen) viewOverviewSection(c *ui.Context, loading bool) {
 
 						if snap.ActiveHost != nil || s.client() != nil {
 							components.InsetDivider(c, 0)
-							signOutBtn := ui.Row(c).FillWidth().MinHeight(38).Padding(8, 12).Radius(10).
+							signOutBtn := ui.Row(c).FillWidth().MinHeight(theme.TouchTarget).Padding(8, 12).Radius(10).
 								Background(ex.DangerTint).Border(0.75, t.Danger.Alpha(0.24)).
 								AlignItems(ui.Center).Justify(ui.Center).
 								Role(ui.RoleButton).Label(i18n.T("settings.host.unpair_signout")).Disabled(s.hostBusy)
@@ -530,7 +530,7 @@ func (s *Screen) viewOverviewSection(c *ui.Context, loading bool) {
 						refLbl = i18n.T("common.syncing")
 					}
 					refBtn := components.CompactSecondaryButton(c, refLbl, theme.IconRefresh, loading)
-					refBtn.MinHeight(30)
+					refBtn.MinHeight(theme.TouchTarget)
 					if refBtn.Clicked() {
 						go s.Refresh(context.Background())
 					}
