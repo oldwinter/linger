@@ -175,7 +175,7 @@ type App struct {
 	accountProfiles                *account.ProfileService
 	skillPackageAuditState         atomic.Int32
 	retention                      *retention.Sweeper
-	herdrCoreOps                   *herdrCoreOpCache
+	herdrCoreOps                   herdrCoreOpCache
 }
 
 // Deps are the outside systems TeamHub calls, and the seams a test observes

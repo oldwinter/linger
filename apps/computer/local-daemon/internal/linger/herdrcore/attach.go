@@ -33,7 +33,7 @@ type AttachSession struct {
 
 	conn       *FramedConn
 	ownsConn   bool
-	frames     <-chan Frame
+	channel    *framedChannel
 	options    AttachOptions
 	readBuf    []byte
 	readMu     sync.Mutex
@@ -84,11 +84,11 @@ func (f *FramedConn) AttachWithOptions(ctx context.Context, params TerminalAttac
 	if result.Channel == ControlChannel {
 		return nil, errors.New("herdr-core returned control channel for attach")
 	}
-	frames := f.registerChannel(result.Channel)
+	channel := f.registerChannel(result.Channel)
 	return &AttachSession{
 		Result:     result,
 		conn:       f,
-		frames:     frames,
+		channel:    channel,
 		options:    options,
 		closedChan: make(chan struct{}),
 	}, nil
@@ -103,42 +103,66 @@ func (s *AttachSession) NextEvent(ctx context.Context) (AttachEvent, error) {
 		return AttachEvent{}, io.EOF
 	default:
 	}
+	if s.channel == nil {
+		return AttachEvent{}, io.EOF
+	}
+	// Drain buffered frames first so data delivered right before a remote close
+	// or EOF is never lost when both frames and closed are ready.
+	select {
+	case frame := <-s.channel.frames:
+		return s.decodeAttachFrame(frame)
+	default:
+	}
 	select {
 	case <-ctx.Done():
 		return AttachEvent{}, ctx.Err()
 	case <-s.closedChan:
 		return AttachEvent{}, io.EOF
-	case frame, ok := <-s.frames:
-		if !ok {
-			select {
-			case <-s.closedChan:
-				return AttachEvent{}, io.EOF
-			default:
-			}
-			if err := s.conn.readError(); err != nil && !errors.Is(err, io.EOF) {
-				return AttachEvent{}, err
-			}
-			return AttachEvent{}, io.EOF
+	case frame := <-s.channel.frames:
+		return s.decodeAttachFrame(frame)
+	case <-s.channel.done:
+		return s.closedEventResult()
+	case <-s.conn.closed:
+		return s.closedEventResult()
+	}
+}
+
+func (s *AttachSession) closedEventResult() (AttachEvent, error) {
+	select {
+	case <-s.closedChan:
+		return AttachEvent{}, io.EOF
+	default:
+	}
+	select {
+	case frame := <-s.channel.frames:
+		return s.decodeAttachFrame(frame)
+	default:
+	}
+	if err := s.conn.readError(); err != nil && !errors.Is(err, io.EOF) {
+		return AttachEvent{}, err
+	}
+	return AttachEvent{}, io.EOF
+}
+
+func (s *AttachSession) decodeAttachFrame(frame Frame) (AttachEvent, error) {
+	switch frame.Kind {
+	case FrameData:
+		if !s.options.ManualCredit && len(frame.Payload) > 0 {
+			_ = s.SendCredit(uint32(len(frame.Payload)))
 		}
-		switch frame.Kind {
-		case FrameData:
-			if !s.options.ManualCredit && len(frame.Payload) > 0 {
-				_ = s.SendCredit(uint32(len(frame.Payload)))
-			}
-			return AttachEvent{Kind: FrameData, Data: frame.Payload}, nil
-		case FrameResize:
-			cols, rows, err := DecodeResize(frame.Payload)
-			if err != nil {
-				return AttachEvent{}, err
-			}
-			return AttachEvent{Kind: FrameResize, Cols: cols, Rows: rows}, nil
-		case FrameFacts:
-			return AttachEvent{Kind: FrameFacts, Data: frame.Payload}, nil
-		case FrameClose:
-			return AttachEvent{Kind: FrameClose, Data: frame.Payload}, io.EOF
-		default:
-			return AttachEvent{Kind: frame.Kind, Data: frame.Payload}, nil
+		return AttachEvent{Kind: FrameData, Data: frame.Payload}, nil
+	case FrameResize:
+		cols, rows, err := DecodeResize(frame.Payload)
+		if err != nil {
+			return AttachEvent{}, err
 		}
+		return AttachEvent{Kind: FrameResize, Cols: cols, Rows: rows}, nil
+	case FrameFacts:
+		return AttachEvent{Kind: FrameFacts, Data: frame.Payload}, nil
+	case FrameClose:
+		return AttachEvent{Kind: FrameClose, Data: frame.Payload}, io.EOF
+	default:
+		return AttachEvent{Kind: frame.Kind, Data: frame.Payload}, nil
 	}
 }
 
@@ -162,7 +186,11 @@ func (s *AttachSession) Read(p []byte) (int, error) {
 		}
 	}
 	n := copy(p, s.readBuf)
-	s.readBuf = s.readBuf[n:]
+	if n >= len(s.readBuf) {
+		s.readBuf = nil
+	} else {
+		s.readBuf = s.readBuf[n:]
+	}
 	return n, nil
 }
 

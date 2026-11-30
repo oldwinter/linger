@@ -310,13 +310,6 @@ export class DesktopIpcModule implements Module {
       });
     }
 
-    const herdrCoreBridge = this.#herdrCoreBridge;
-    if (herdrCoreBridge) {
-      handle(IPC.herdrCoreGetBridge, () => herdrCoreBridge.getConnectionInfo());
-      handle(IPC.herdrCoreDetect, () => herdrCoreBridge.detect());
-      handle(IPC.herdrCoreStartServer, () => herdrCoreBridge.startServer());
-    }
-
     const handleMainFrame = (
       channel: string,
       handler: (...args: unknown[]) => unknown,
@@ -341,6 +334,18 @@ export class DesktopIpcModule implements Module {
       });
       this.#unsubscribe.push(() => ipcMain.removeHandler(channel));
     };
+
+    const herdrCoreBridge = this.#herdrCoreBridge;
+    if (herdrCoreBridge) {
+      // Restrict bridge bearer token & host core startup strictly to the app's main frame.
+      handleMainFrame(IPC.herdrCoreGetBridge, () =>
+        herdrCoreBridge.getConnectionInfo(),
+      );
+      handleMainFrame(IPC.herdrCoreDetect, () => herdrCoreBridge.detect());
+      handleMainFrame(IPC.herdrCoreStartServer, () =>
+        herdrCoreBridge.startServer(),
+      );
+    }
 
     const localModelsStorage = this.#localModelsStorage;
     if (localModelsStorage) {

@@ -281,9 +281,10 @@ func (w *watcher) subscribeOnce(ctx context.Context) (bool, error) {
 	w.initSnapshot(stream.Snapshot.Seq, stream.Snapshot.Terminals)
 
 	streamCtx, cancelStream := context.WithCancel(ctx)
-	defer cancelStream()
 	packets := make(chan streamPacket, 32)
+	readerDone := make(chan struct{})
 	go func() {
+		defer close(readerDone)
 		for {
 			msg, nextErr := stream.Next(streamCtx)
 			select {
@@ -295,6 +296,11 @@ func (w *watcher) subscribeOnce(ctx context.Context) (bool, error) {
 				return
 			}
 		}
+	}()
+	defer func() {
+		cancelStream()
+		_ = stream.Close()
+		<-readerDone
 	}()
 
 	dirty := make(map[string]bool)

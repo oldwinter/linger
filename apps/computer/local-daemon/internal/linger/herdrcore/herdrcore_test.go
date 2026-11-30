@@ -963,3 +963,68 @@ func TestFramedConnEventsSubscribeAndCredit(t *testing.T) {
 		t.Fatalf("core=%+v", hello.Core)
 	}
 }
+
+func TestSocketValidationAndSessionNameSanitization(t *testing.T) {
+	// Invalid session names must fall back to DefaultSession.
+	for _, bad := range []string{"", "../escape", "a/b", `a\b`, ".", "..", "--flag", "-s", "bad\nname", strings.Repeat("x", 129)} {
+		if got := SessionName(map[string]string{"HC_SESSION": bad}); got != DefaultSession {
+			t.Errorf("SessionName(%q)=%q, want %q", bad, got, DefaultSession)
+		}
+	}
+	for _, good := range []string{"work", "ci_prod-1.2"} {
+		if got := SessionName(map[string]string{"HC_SESSION": good}); got != good {
+			t.Errorf("SessionName(%q)=%q, want %q", good, got, good)
+		}
+	}
+
+	// startConnectStdio must reject flag-like or traversal session names before exec.
+	badStdio := &Client{Executable: "/bin/true", Session: "--evil", UseConnectStdio: true}
+	if _, err := badStdio.ServerStatus(context.Background()); err == nil {
+		t.Fatal("expected error for invalid session name in connect stdio mode")
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	srv := newFakeCoreServer(t)
+	if err := validateUnixSocket(srv.socket); err != nil {
+		t.Fatalf("valid socket rejected: %v", err)
+	}
+
+	// Symlink pointing to a real socket must be rejected.
+	linkPath := filepath.Join(t.TempDir(), "link.sock")
+	if err := os.Symlink(srv.socket, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateUnixSocket(linkPath); err == nil {
+		t.Fatal("expected symlink socket to be rejected")
+	}
+	if (Installation{Socket: linkPath, Transport: TransportUnixSocket}).Running() {
+		t.Fatal("symlink socket must not report Running()")
+	}
+	if _, err := (&Client{Socket: linkPath}).ServerStatus(context.Background()); err == nil {
+		t.Fatal("client dialed symlink socket")
+	}
+
+	// Regular file must be rejected.
+	regularFile := filepath.Join(t.TempDir(), "regular.sock")
+	if err := os.WriteFile(regularFile, []byte("not-a-socket"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateUnixSocket(regularFile); err == nil {
+		t.Fatal("expected regular file to be rejected as socket")
+	}
+
+	// World-writable Unix socket must be rejected.
+	if err := os.Chmod(srv.socket, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateUnixSocket(srv.socket); err == nil {
+		t.Fatal("expected world-writable socket to be rejected")
+	}
+	if (Installation{Socket: srv.socket, Transport: TransportUnixSocket}).Running() {
+		t.Fatal("world-writable socket must not report Running()")
+	}
+	_ = os.Chmod(srv.socket, 0o600)
+}

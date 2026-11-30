@@ -1,10 +1,14 @@
 package herdrcore
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"net"
+	"sync"
 	"testing"
 	"time"
 )
@@ -212,4 +216,161 @@ func receiveFrame(t *testing.T, ch <-chan Frame) Frame {
 		t.Fatal("timed out waiting for frame")
 		return Frame{}
 	}
+}
+
+func TestFramedConnConcurrentDispatchAndCloseNoPanic(t *testing.T) {
+	srv := newFakeCoreServer(t)
+	srv.setTerminal(Terminal{Address: "t1", State: TerminalStateLive, Cwd: "/repo"})
+
+	client := &Client{Socket: srv.socket}
+	for range 8 {
+		session, err := client.AttachWithOptions(context.Background(), TerminalAttachParams{
+			Terminal: "t1",
+			Cols:     80,
+			Rows:     24,
+		}, AttachOptions{})
+		if err != nil {
+			t.Fatalf("AttachWithOptions: %v", err)
+		}
+
+		srv.mu.Lock()
+		peer := srv.attachChannels[session.Result.Channel]
+		srv.mu.Unlock()
+		if peer == nil {
+			t.Fatal("missing attach peer")
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			payload := bytes.Repeat([]byte("A"), 512)
+			for range 128 {
+				peer.writeMu.Lock()
+				writeErr := WriteFrame(peer.conn, Frame{
+					Channel: peer.channel,
+					Kind:    FrameData,
+					Payload: payload,
+				})
+				peer.writeMu.Unlock()
+				if writeErr != nil {
+					return
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, 256)
+			for range 16 {
+				if _, readErr := session.Read(buf); readErr != nil {
+					return
+				}
+			}
+		}()
+
+		time.Sleep(5 * time.Millisecond)
+		_ = session.Close()
+		wg.Wait()
+	}
+}
+
+func TestFramedConnControlReplyCleanupNoDeadlock(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		reader := bufio.NewReader(serverConn)
+		line, err := readJSONLine(reader)
+		if err != nil {
+			return
+		}
+		var helloReq struct {
+			ID json.RawMessage `json:"id"`
+		}
+		if json.Unmarshal(line, &helloReq) != nil {
+			return
+		}
+		helloResp, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      helloReq.ID,
+			"result": HelloResult{
+				Core:       CoreInfo{ID: "core-1", Name: "pipe"},
+				Framed:     true,
+				Generation: ProtocolGeneration,
+				Version:    "0.1.21",
+			},
+		})
+		if _, err := serverConn.Write(append(helloResp, '\n')); err != nil {
+			return
+		}
+
+		// Read first framed call (whose client ctx will be canceled), then send
+		// duplicate responses for that ID to prove readLoop never blocks.
+		firstFrame, err := ReadFrame(reader)
+		if err != nil {
+			return
+		}
+		var firstReq struct {
+			ID json.RawMessage `json:"id"`
+		}
+		_ = json.Unmarshal(firstFrame.Payload, &firstReq)
+		dupResp, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      firstReq.ID,
+			"result":  StatusResult{PID: 1},
+		})
+		for range 3 {
+			if err := WriteFrame(serverConn, Frame{Channel: ControlChannel, Kind: FrameData, Payload: dupResp}); err != nil {
+				return
+			}
+		}
+
+		secondFrame, err := ReadFrame(reader)
+		if err != nil {
+			return
+		}
+		var secondReq struct {
+			ID json.RawMessage `json:"id"`
+		}
+		_ = json.Unmarshal(secondFrame.Payload, &secondReq)
+		okResp, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      secondReq.ID,
+			"result":  StatusResult{PID: 999},
+		})
+		_ = WriteFrame(serverConn, Frame{Channel: ControlChannel, Kind: FrameData, Payload: okResp})
+	}()
+
+	client := &Client{
+		Dial: func(context.Context) (io.ReadWriteCloser, error) {
+			return clientConn, nil
+		},
+	}
+	fc, _, err := client.DialFramed(context.Background(), HelloParams{})
+	if err != nil {
+		t.Fatalf("DialFramed: %v", err)
+	}
+	defer fc.Close()
+
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	var ignored StatusResult
+	_ = fc.Call(cancelCtx, "server.status", nil, &ignored)
+
+	callCtx, callCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer callCancel()
+	var status StatusResult
+	if err := fc.Call(callCtx, "server.status", nil, &status); err != nil {
+		t.Fatalf("second Call after duplicate replies failed: %v", err)
+	}
+	if status.PID != 999 {
+		t.Fatalf("PID=%d, want 999", status.PID)
+	}
+	_ = fc.Close()
+	<-serverDone
 }

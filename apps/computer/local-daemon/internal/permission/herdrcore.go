@@ -80,7 +80,8 @@ func herdrCoreReadOnly(args []string) bool {
 const HerdrCoreUnreadMissing = "The command runs herdr-core (hc) with shell syntax the host does not read, so the delegated command, terminal input, or file edit is not shown separately."
 
 // herdrCoreMutatingPattern matches an hc or herdr-core invocation (bare,
-// full-path, or quoted) followed by optional flags and a mutating/delegating
+// full-path, or quoted) followed by optional flags (including spaced flag
+// values such as --session work or -s work) and a mutating/delegating
 // subcommand across spaces, tabs, or backslash-newline continuations. Read-only
 // invocations with unreadable redirect targets (such as `hc read t1 > ~/out`)
 // do not match.
@@ -88,7 +89,10 @@ var herdrCoreMutatingPattern = regexp.MustCompile(
 	`(^|[^A-Za-z0-9_.-])(?:` +
 		herdrShellWord("hc") + `|` + herdrShellWord("herdr-core") +
 		`)(?:[ \t]|\\\n)+` +
-		`(?:(?:--[A-Za-z0-9_=-]+|'--[A-Za-z0-9_=-]+'|"--[A-Za-z0-9_=-]+")(?:[ \t]|\\\n)+)*` +
+		`(?:(?:` +
+		`(?:--session|--socket|-s)(?:[ \t]|\\\n)+(?:[^\s;|&]+)` + `|` +
+		`(?:--[A-Za-z0-9_=-]+|'--[A-Za-z0-9_=-]+'|"--[A-Za-z0-9_=-]+"|-j)` +
+		`)(?:[ \t]|\\\n)+)*` +
 		`(?:` +
 		herdrShellWord("run") + `|` +
 		herdrShellWord("send") + `|` +
@@ -103,6 +107,7 @@ var herdrCoreMutatingPattern = regexp.MustCompile(
 		herdrShellWord("update") + `|` +
 		herdrShellWord("attach") + `|` +
 		herdrShellWord("connect") + `|` +
+		herdrShellWord("doc") + `(?:[ \t]|\\\n)+` + herdrShellWord("set") + `|` +
 		herdrShellWord("file") + `(?:[ \t]|\\\n)+(?:` + herdrShellWord("write") + `|` + herdrShellWord("edit") + `)|` +
 		herdrShellWord("machine") + `(?:[ \t]|\\\n)+(?:` +
 		herdrShellWord("add") + `|` + herdrShellWord("rm") + `|` + herdrShellWord("rename") + `|` + herdrShellWord("login") + `|` + herdrShellWord("update") + `)|` +
@@ -136,10 +141,22 @@ func isHerdrCoreBinary(word string) bool {
 }
 
 func herdrCoreDelegation(args []string) (Delegation, bool) {
-	// Skip leading global flags such as --json.
-	for len(args) > 0 && args[0] == "--json" {
-		args = args[1:]
+	// Skip leading global flags (such as --json, --session, --socket) so
+	// delegating subcommands cannot bypass delegation extraction or
+	// SystemPrivacyUI checks by prefixing global options.
+	for len(args) > 0 {
+		switch {
+		case args[0] == "--json" || args[0] == "-j":
+			args = args[1:]
+		case (args[0] == "--session" || args[0] == "-s" || args[0] == "--socket") && len(args) >= 2:
+			args = args[2:]
+		case strings.HasPrefix(args[0], "--session=") || strings.HasPrefix(args[0], "--socket="):
+			args = args[1:]
+		default:
+			goto parsedGlobalFlags
+		}
 	}
+parsedGlobalFlags:
 	if len(args) == 0 {
 		return Delegation{}, false
 	}
@@ -211,6 +228,9 @@ func herdrCoreDelegation(args []string) (Delegation, bool) {
 
 	case "file":
 		return herdrCoreFileDelegation(rest)
+
+	case "doc":
+		return herdrCoreDocDelegation(rest)
 
 	case "machine":
 		return herdrCoreMachineDelegation(rest)
@@ -286,6 +306,23 @@ func herdrCoreFileDelegation(args []string) (Delegation, bool) {
 		return Delegation{Kind: DelegationShellCommand, Target: target, Text: strings.Join(parts, " ")}, true
 	}
 	return Delegation{}, false
+}
+
+func herdrCoreDocDelegation(args []string) (Delegation, bool) {
+	if len(args) == 0 || args[0] != "set" {
+		return Delegation{}, false
+	}
+	operands, options, _ := hcParseArgs(args[1:], []string{"--on", "--version"}, false)
+	name := ""
+	if len(operands) > 0 {
+		name = operands[0]
+	}
+	target := hcFileTarget(options["--on"], name)
+	parts := []string{"doc set"}
+	if len(operands) > 0 {
+		parts = append(parts, operands...)
+	}
+	return Delegation{Kind: DelegationShellCommand, Target: target, Text: strings.Join(parts, " ")}, true
 }
 
 func herdrCoreMachineDelegation(args []string) (Delegation, bool) {

@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // DefaultSession is the session name herdr-core uses when HC_SESSION is unset.
@@ -80,12 +81,22 @@ func locateForOS(goos string, environment map[string]string) (Installation, bool
 }
 
 // SessionName returns the herdr-core session selected by HC_SESSION, falling
-// back to DefaultSession.
+// back to DefaultSession when unset or invalid.
 func SessionName(environment map[string]string) string {
-	if session := strings.TrimSpace(environment["HC_SESSION"]); session != "" {
+	if session := strings.TrimSpace(environment["HC_SESSION"]); isValidSessionName(session) {
 		return session
 	}
 	return DefaultSession
+}
+
+func isValidSessionName(session string) bool {
+	if session == "" || len(session) > 128 || session == "." || session == ".." || strings.HasPrefix(session, "-") {
+		return false
+	}
+	if strings.ContainsAny(session, `/\`) || strings.ContainsFunc(session, unicode.IsControl) {
+		return false
+	}
+	return true
 }
 
 // SocketPath returns herdr-core's Unix socket path from HC_SOCKET, else
@@ -122,15 +133,14 @@ func (i Installation) Version(ctx context.Context) string {
 	return strings.TrimSpace(text)
 }
 
-// Running reports whether a Unix-socket herdr-core server socket currently
+// Running reports whether a safe Unix-socket herdr-core server socket currently
 // exists on disk. For TransportConnectStdio installations (such as Windows),
 // use ProbeStatus so no core is accidentally started.
 func (i Installation) Running() bool {
 	if i.Transport != TransportUnixSocket || i.Socket == "" {
 		return false
 	}
-	info, err := os.Stat(i.Socket)
-	return err == nil && info.Mode()&os.ModeSocket != 0
+	return validateUnixSocket(i.Socket) == nil
 }
 
 // ProbeStatus queries server.status without starting a stopped core. On Unix

@@ -54,6 +54,7 @@ type herdrCoreAttachBridge struct {
 	wsWriteMu  sync.Mutex
 	mu         sync.Mutex
 	attach     *herdrcore.AttachSession
+	attachGate chan struct{}
 	observe    bool
 	cols       uint16
 	rows       uint16
@@ -89,7 +90,13 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 		return map[string]any{"status": "unavailable", "detail": "Runner Gateway bearer token is unavailable"}
 	}
 
+	// Reserve the session_id slot up front so concurrent attach requests cannot
+	// amplify upstream dials past herdrCoreStreamMaxSessions or race on the same
+	// session_id. A nil value denotes an in-flight reservation.
 	d.herdrCoreStreamsMu.Lock()
+	if d.herdrCoreStreams == nil {
+		d.herdrCoreStreams = make(map[string]*herdrCoreAttachBridge)
+	}
 	if len(d.herdrCoreStreams) >= herdrCoreStreamMaxSessions {
 		d.herdrCoreStreamsMu.Unlock()
 		return map[string]any{"status": "busy", "detail": "Maximum concurrent herdr-core attach sessions reached"}
@@ -98,7 +105,14 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 		d.herdrCoreStreamsMu.Unlock()
 		return map[string]any{"status": "conflict", "detail": "Attach session_id is already active"}
 	}
+	d.herdrCoreStreams[req.SessionID] = nil
 	d.herdrCoreStreamsMu.Unlock()
+	reserved := true
+	defer func() {
+		if reserved {
+			d.releaseHerdrCoreStreamReservation(req.SessionID)
+		}
+	}()
 
 	resizeNotifications := true
 	if req.ResizeNotifications != nil {
@@ -161,37 +175,23 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 		rows:                effectiveRows,
 	}
 
+	// Hold admissionMu across the draining check and stream registration so a
+	// bridge can never register after DrainWithReason runs closeHerdrCoreStreams
+	// and strand WaitForOperations.
 	d.admissionMu.Lock()
-	draining := d.draining
-	d.admissionMu.Unlock()
-	if draining || connectionCtx.Err() != nil {
+	if d.draining || connectionCtx.Err() != nil {
+		d.admissionMu.Unlock()
 		sessionCancel()
 		_ = wsConn.Close()
 		_ = attachSession.Close()
 		return map[string]any{"status": "unavailable", "detail": "Local Computer Daemon is draining or disconnected"}
 	}
-
 	d.herdrCoreStreamsMu.Lock()
-	if d.herdrCoreStreams == nil {
-		d.herdrCoreStreams = make(map[string]*herdrCoreAttachBridge)
-	}
-	if len(d.herdrCoreStreams) >= herdrCoreStreamMaxSessions {
-		d.herdrCoreStreamsMu.Unlock()
-		sessionCancel()
-		_ = wsConn.Close()
-		_ = attachSession.Close()
-		return map[string]any{"status": "busy", "detail": "Maximum concurrent herdr-core attach sessions reached"}
-	}
-	if _, exists := d.herdrCoreStreams[req.SessionID]; exists {
-		d.herdrCoreStreamsMu.Unlock()
-		sessionCancel()
-		_ = wsConn.Close()
-		_ = attachSession.Close()
-		return map[string]any{"status": "conflict", "detail": "Attach session_id is already active"}
-	}
 	d.herdrCoreStreams[req.SessionID] = bridge
 	d.herdrCoreStreamsWG.Add(1)
+	reserved = false
 	d.herdrCoreStreamsMu.Unlock()
+	d.admissionMu.Unlock()
 
 	if err := bridge.writeJSON(map[string]any{
 		"type":                 "attached",
@@ -220,6 +220,14 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 	return map[string]any{"status": "accepted", "session_id": req.SessionID}
 }
 
+func (d *Daemon) releaseHerdrCoreStreamReservation(sessionID string) {
+	d.herdrCoreStreamsMu.Lock()
+	if bridge, exists := d.herdrCoreStreams[sessionID]; exists && bridge == nil {
+		delete(d.herdrCoreStreams, sessionID)
+	}
+	d.herdrCoreStreamsMu.Unlock()
+}
+
 func (d *Daemon) unregisterHerdrCoreStream(sessionID string, bridge *herdrCoreAttachBridge) {
 	d.herdrCoreStreamsMu.Lock()
 	if d.herdrCoreStreams[sessionID] == bridge {
@@ -234,7 +242,9 @@ func (d *Daemon) closeHerdrCoreStreams(reason string) {
 	d.herdrCoreStreamsMu.Lock()
 	bridges := make([]*herdrCoreAttachBridge, 0, len(d.herdrCoreStreams))
 	for _, bridge := range d.herdrCoreStreams {
-		bridges = append(bridges, bridge)
+		if bridge != nil {
+			bridges = append(bridges, bridge)
+		}
 	}
 	d.herdrCoreStreamsMu.Unlock()
 	for _, bridge := range bridges {
@@ -247,7 +257,13 @@ func (d *Daemon) closeHerdrCoreStreams(reason string) {
 func (d *Daemon) ActiveHerdrCoreStreamCount() int {
 	d.herdrCoreStreamsMu.Lock()
 	defer d.herdrCoreStreamsMu.Unlock()
-	return len(d.herdrCoreStreams)
+	count := 0
+	for _, bridge := range d.herdrCoreStreams {
+		if bridge != nil {
+			count++
+		}
+	}
+	return count
 }
 
 func (b *herdrCoreAttachBridge) run() {
@@ -277,9 +293,18 @@ func (b *herdrCoreAttachBridge) run() {
 
 func (b *herdrCoreAttachBridge) pumpPTYToWS() {
 	for {
-		sess := b.currentAttach()
+		sess, gate := b.currentAttachAndGate()
 		if sess == nil {
 			return
+		}
+		if gate != nil {
+			select {
+			case <-gate:
+			case <-b.ctx.Done():
+				return
+			}
+			// Re-read in case the session closed or switched again while waiting.
+			continue
 		}
 		ev, err := sess.NextEvent(b.ctx)
 		if err != nil {
@@ -521,6 +546,7 @@ func (b *herdrCoreAttachBridge) switchMode(nextObserve bool, reqCols, reqRows in
 		return
 	}
 
+	gate := make(chan struct{})
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
@@ -529,6 +555,7 @@ func (b *herdrCoreAttachBridge) switchMode(nextObserve bool, reqCols, reqRows in
 	}
 	oldSess := b.attach
 	b.attach = newSess
+	b.attachGate = gate
 	b.observe = nextObserve
 	if newSess.Result.Terminal.Cols > 0 {
 		b.cols = newSess.Result.Terminal.Cols
@@ -558,15 +585,21 @@ func (b *herdrCoreAttachBridge) switchMode(nextObserve bool, reqCols, reqRows in
 		"resize_notifications": newSess.Result.ResizeNotifications,
 		"automatic_input":      newSess.Result.AutomaticInput,
 	})
+	b.mu.Lock()
+	if b.attachGate == gate {
+		b.attachGate = nil
+	}
+	b.mu.Unlock()
+	close(gate)
 }
 
 func (b *herdrCoreAttachBridge) handlePutControl(name, dataBase64 string) {
 	name = strings.TrimSpace(name)
-	if name == "" || len(name) > 256 || len(dataBase64) > herdrCoreStreamMaxPutBase64Len {
+	if !validHerdrCorePutFilename(name) || len(dataBase64) > herdrCoreStreamMaxPutBase64Len {
 		_ = b.writeJSON(map[string]any{
 			"type":  "put_result",
 			"ok":    false,
-			"error": "put requires a valid name and bounded data_base64",
+			"error": "put requires a safe filename and bounded data_base64",
 		})
 		return
 	}
@@ -633,13 +666,13 @@ func (b *herdrCoreAttachBridge) handleFactsFrame(data []byte) {
 	}
 }
 
-func (b *herdrCoreAttachBridge) currentAttach() *herdrcore.AttachSession {
+func (b *herdrCoreAttachBridge) currentAttachAndGate() (*herdrcore.AttachSession, chan struct{}) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
-		return nil
+		return nil, nil
 	}
-	return b.attach
+	return b.attach, b.attachGate
 }
 
 func (b *herdrCoreAttachBridge) currentAttachAndObserve() (*herdrcore.AttachSession, bool) {

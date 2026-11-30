@@ -171,6 +171,23 @@ func TestHerdrCoreDelegationsExtractTargetsAndText(t *testing.T) {
 			command: `/Users/cdd/.local/bin/hc exec 'rm -rf /tmp/x'`,
 			want:    []Delegation{{Kind: DelegationShellCommand, Target: "local", Text: "rm -rf /tmp/x"}},
 		},
+		// Global flags before subcommand must NOT bypass delegation extraction.
+		{
+			command: `hc --session work run --on vps 'cargo test'`,
+			want:    []Delegation{{Kind: DelegationShellCommand, Target: "vps", Text: "cargo test"}},
+		},
+		{
+			command: `hc --socket=/tmp/core.sock exec 'rm -rf /tmp/y'`,
+			want:    []Delegation{{Kind: DelegationShellCommand, Target: "local", Text: "rm -rf /tmp/y"}},
+		},
+		{
+			command: `hc -s prod send t7 'deploy'`,
+			want:    []Delegation{{Kind: DelegationTerminalInput, Target: "t7", Text: "deploy"}},
+		},
+		{
+			command: `hc doc set --on vps linger-workbench '{"k":1}'`,
+			want:    []Delegation{{Kind: DelegationShellCommand, Target: "vps:linger-workbench", Text: `doc set linger-workbench {"k":1}`}},
+		},
 		// Read-only commands extract nothing and do not trigger unread false positives.
 		{command: `hc ls`, want: nil, unread: false},
 		{command: `hc read t7 > ~/out.txt`, want: nil, unread: false},
@@ -187,6 +204,9 @@ func TestHerdrCoreDelegationsExtractTargetsAndText(t *testing.T) {
 		{command: `hc machine  add "$HOST"`, want: nil, unread: true},
 		{command: `hc server  stop && echo "$HOME"`, want: nil, unread: true},
 		{command: `/Users/cdd/.local/bin/hc --json send t7 "$MSG"`, want: nil, unread: true},
+		{command: `hc --session work run "$CMD"`, want: nil, unread: true},
+		{command: `hc --socket /tmp/core.sock send t7 "$MSG"`, want: nil, unread: true},
+		{command: `hc doc set linger-workbench "$DATA"`, want: nil, unread: true},
 	} {
 		delegations, unread := HerdrCoreDelegations(test.command)
 		if !reflect.DeepEqual(delegations, test.want) || unread != test.unread {
@@ -279,6 +299,10 @@ func TestReviewerDeniesSystemPrivacyUIViaHerdrCore(t *testing.T) {
 		`hc exec --on mac 'tcc''util reset All'`,
 		`hc send t7 'osascript -e '"'"'tell application "System Settings" to activate'"'"''`,
 		`hc machine add --name sneaky --via 'tcc''util reset Accessibility'`,
+		`hc --session work run 'tcc''util reset ScreenCapture'`,
+		`hc --socket /tmp/core.sock exec --on mac 'tcc''util reset All'`,
+		`hc --socket=/tmp/core.sock run 'tcc''util reset Accessibility'`,
+		`hc -s prod send t7 'osascript -e '"'"'tell application "System Settings" to activate'"'"''`,
 	} {
 		verdict := reviewer.Review(context.Background(), Request{Action: Action{Tool: "Bash", Command: cmd}})
 		if verdict.Decision != Deny || verdict.Message != SystemPrivacyUIMessage {
