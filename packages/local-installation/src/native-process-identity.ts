@@ -347,8 +347,11 @@ export async function linuxProcessStates(
         const closeParen = line.lastIndexOf(")");
         if (closeParen < 0) return undefined;
         const fields = line.slice(closeParen + 2).split(" ");
-        const group = Number(fields[2]);
-        if (!fields[0] || !Number.isSafeInteger(group)) return undefined;
+        const rawGroup = fields[2];
+        if (!fields[0] || !rawGroup || !/^\d+$/.test(rawGroup))
+          return undefined;
+        const group = Number(rawGroup);
+        if (!Number.isSafeInteger(group)) return undefined;
         return {
           pid: Number(pid),
           group,

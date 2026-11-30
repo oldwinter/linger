@@ -367,12 +367,14 @@ describe("parseLinuxProcStatState and posixLivePids on Linux", () => {
       [202, "truncated-without-paren"],
       [203, "203 (node) S 1 not-a-pgid 203"],
       [204, "204 (node) S 1 204 204 0"],
+      [205, "205 (node) S 1 "],
     ]);
     mockProc.uids = new Map([
       [201, uid],
       [202, uid],
       [203, uid],
       [204, uid],
+      [205, uid],
     ]);
     mockProc.status = new Map([
       [201, `Name:\tnode\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\n`],

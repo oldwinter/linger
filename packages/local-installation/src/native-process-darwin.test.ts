@@ -614,4 +614,71 @@ describe("stopLease on macOS", () => {
     await stopNativeProcess(root, "web", 500);
     expect(signalled).toEqual([]);
   });
+
+  it("fails closed on macOS when /bin/ps times out or exits abnormally during EPERM ownership check", async () => {
+    const start = "Wed Nov 18 06:04:14 2026";
+    const recordPath = path.join(root, "native", "processes", "web.json");
+
+    // Case 1: /bin/ps times out during uid lookup -> must throw and retain record.
+    await writeLeaseRecord(411, start);
+    table = [
+      {
+        pid: 411,
+        pgid: 411,
+        uid: 0,
+        state: "Ss",
+        start: "Thu Nov 19 09:00:00 2026",
+      },
+    ];
+    installDarwinTable();
+    const baseHandler = output.psHandler!;
+    output.psHandler = (args) => {
+      if (args[0] === "-p" && args[1] === "411" && args[3] === "uid=") {
+        throw Object.assign(new Error("ps timed out"), {
+          code: "COMMAND_TIMEOUT",
+        });
+      }
+      return baseHandler(args);
+    };
+    vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+      if (signal === 0 && pid === 411) {
+        throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+      }
+      if (signal === 0) {
+        throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" });
+      }
+      signalled.push({ pid, signal });
+      return true;
+    });
+
+    await expect(stopNativeProcess(root, "web", 500)).rejects.toMatchObject({
+      code: "COMMAND_TIMEOUT",
+    });
+    expect(await readFile(recordPath, "utf8")).toContain('"pid":411');
+    expect(signalled).toEqual([]);
+
+    // Case 2: /bin/ps exits with code > 1 -> must throw and retain record.
+    output.psHandler = (args) => {
+      if (args[0] === "-p" && args[1] === "411" && args[3] === "uid=") {
+        return { code: 2, stdout: "" };
+      }
+      return baseHandler(args);
+    };
+    await expect(stopNativeProcess(root, "web", 500)).rejects.toThrow(
+      "Native process ownership could not be inspected; identity record retained.",
+    );
+    expect(await readFile(recordPath, "utf8")).toContain('"pid":411');
+    expect(signalled).toEqual([]);
+
+    // Case 3: /bin/ps exits 1 (PID genuinely vanished) -> treated as gone.
+    output.psHandler = (args) => {
+      if (args[0] === "-p" && args[1] === "411" && args[3] === "uid=") {
+        return { code: 1, stdout: "" };
+      }
+      return baseHandler(args);
+    };
+    table = [];
+    await stopNativeProcess(root, "web", 500);
+    expect(signalled).toEqual([]);
+  });
 });

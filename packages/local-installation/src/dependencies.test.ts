@@ -1,5 +1,14 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { prepareDependencies } from "./dependencies.js";
@@ -153,5 +162,29 @@ it.each([
       path.join(freshOptions.home, "setup", "dependencies.sqlite"),
     );
     expect(info.mode & 0o777).toBe(0o600);
+
+    // A symlinked home with a trailing slash must be rejected without mutating
+    // the target directory's permissions or creating setup/ inside it.
+    const parent = await mkdtemp(path.join(tmpdir(), "linger-dep-sym-"));
+    roots.push(parent);
+    const realHome = path.join(parent, "real-home");
+    await mkdir(realHome, { mode: 0o755 });
+    await chmod(realHome, 0o755);
+    const symHome = path.join(parent, "sym-home");
+    await symlink(realHome, symHome);
+    await expect(
+      prepareDependencies(
+        {
+          home: `${symHome}/`,
+          dependency: "codex",
+          signal: new AbortController().signal,
+          onEvent: vi.fn(),
+          platform: "linux",
+        },
+        { localmodels: vi.fn(), probeRuntimes: noDaemon },
+      ),
+    ).rejects.toThrow("Instance directory must be an owned directory");
+    expect((await stat(realHome)).mode & 0o777).toBe(0o755);
+    expect(await readdir(realHome)).toEqual([]);
   },
 );

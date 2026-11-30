@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { constants as osConstants } from "node:os";
+import path from "node:path";
 import { windowsPrivatePath } from "./windows-private.js";
 
 // Owner-only files and directories, kept apart from instance.ts so callers
@@ -14,15 +16,20 @@ export interface ReadPrivateFileOptions {
 }
 
 export async function privateDirectory(directory: string): Promise<void> {
-  await mkdir(directory, { recursive: true, mode: 0o700 });
+  if (!directory)
+    throw new Error("Instance directory must be an owned directory");
+  // Resolve removes trailing separators while preserving root ("/"), so POSIX
+  // open(..., O_NOFOLLOW) checks the symlink itself instead of traversing it.
+  const target = path.resolve(directory);
+  await mkdir(target, { recursive: true, mode: 0o700 });
   if (process.platform === "win32") {
-    await windowsPrivatePath(directory, "directory", true);
+    await windowsPrivatePath(target, "directory", true);
     return;
   }
   let handle;
   try {
     handle = await open(
-      directory,
+      target,
       constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
     );
   } catch (error) {
@@ -98,8 +105,17 @@ export async function readPrivateFile(
       await handle.close();
     }
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code;
-    if (code === "ELOOP" || code === "EISDIR")
+    const err = error as NodeJS.ErrnoException;
+    const code = err?.code;
+    if (
+      code === "ELOOP" ||
+      code === "EISDIR" ||
+      code === "ENXIO" ||
+      code === "EOPNOTSUPP" ||
+      code === "ENOTSUP" ||
+      (osConstants.errno.EOPNOTSUPP !== undefined &&
+        err?.errno === -osConstants.errno.EOPNOTSUPP)
+    )
       throw new Error(options.invalidMessage, { cause: error });
     throw error;
   }

@@ -66,25 +66,104 @@ interface StoredModelSource {
   runtime_paths?: Partial<Record<NativeRuntime, string>>;
 }
 
-const PRIVATE_HOST_IPV4 =
-  /^(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})$/;
-const IPV6_LINK_LOCAL = /^fe[89ab][0-9a-f]:/;
-const IPV6_UNIQUE_LOCAL = /^f[cd][0-9a-f]{2}:/;
+const BLOCKED_METADATA_HOSTS = new Set([
+  "metadata.google.internal",
+  "metadata.goog",
+  "metadata",
+  "instance-data",
+  "instance-data.ec2.internal",
+]);
 
-function ipv4FromMappedIpv6(host: string): string | undefined {
-  const hexMatch = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
-  if (hexMatch) {
-    const hi = Number.parseInt(hexMatch[1]!, 16);
-    const lo = Number.parseInt(hexMatch[2]!, 16);
-    return `${hi >>> 8}.${hi & 0xff}.${lo >>> 8}.${lo & 0xff}`;
+function parseIpv4Octets(
+  host: string,
+): [number, number, number, number] | undefined {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!match) return undefined;
+  const octets: number[] = [];
+  for (let i = 1; i <= 4; i++) {
+    const value = Number(match[i]);
+    if (!Number.isInteger(value) || value < 0 || value > 255) return undefined;
+    octets.push(value);
   }
-  const dottedMatch = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(
-    host,
+  return octets as [number, number, number, number];
+}
+
+function ipv4FromWords(
+  hi: number,
+  lo: number,
+): [number, number, number, number] {
+  return [(hi >>> 8) & 0xff, hi & 0xff, (lo >>> 8) & 0xff, lo & 0xff];
+}
+
+function isBlockedIpv4([a, b, c, d]: [
+  number,
+  number,
+  number,
+  number,
+]): boolean {
+  // Unspecified / current network (0.0.0.0/8), link-local & AWS/GCP/Azure IMDS
+  // (169.254.0.0/16), and Alibaba Cloud IMDS (100.100.100.200).
+  return (
+    a === 0 ||
+    (a === 169 && b === 254) ||
+    (a === 100 && b === 100 && c === 100 && d === 200)
   );
-  return dottedMatch?.[1];
+}
+
+function isPrivateIpv4(octets: [number, number, number, number]): boolean {
+  if (isBlockedIpv4(octets)) return false;
+  const [a, b] = octets;
+  return (
+    a === 127 ||
+    a === 10 ||
+    (a === 192 && b === 168) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 100 && b >= 64 && b <= 127)
+  );
+}
+
+function parseIpv6Hextets(host: string): number[] | undefined {
+  const halves = host.split("::");
+  if (halves.length > 2) return undefined;
+  const parseSide = (
+    side: string,
+    allowDottedTail: boolean,
+  ): number[] | undefined => {
+    if (!side) return [];
+    const parts = side.split(":");
+    const words: number[] = [];
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i]!;
+      if (allowDottedTail && i === parts.length - 1 && part.includes(".")) {
+        const ipv4 = parseIpv4Octets(part);
+        if (!ipv4) return undefined;
+        words.push((ipv4[0] << 8) | ipv4[1], (ipv4[2] << 8) | ipv4[3]);
+        continue;
+      }
+      if (!/^[0-9a-f]{1,4}$/.test(part)) return undefined;
+      words.push(Number.parseInt(part, 16));
+    }
+    return words;
+  };
+  if (halves.length === 1) {
+    const words = parseSide(halves[0]!, true);
+    return words && words.length === 8 ? words : undefined;
+  }
+  const left = parseSide(halves[0]!, false);
+  const right = parseSide(halves[1]!, true);
+  if (!left || !right || left.length + right.length >= 8) return undefined;
+  return [
+    ...left,
+    ...new Array<number>(8 - left.length - right.length).fill(0),
+    ...right,
+  ];
 }
 
 export function isAllowedByokUrl(raw: string): boolean {
+  // Reject ASCII control characters before URL parsing because WHATWG URL
+  // silently strips CR, LF, and TAB while callers retain the raw baseUrl.
+  // eslint-disable-next-line no-control-regex -- Control characters are unsafe in URLs.
+  if (/[\x00-\x1f\x7f]/.test(raw)) return false;
   try {
     const url = new URL(raw.trim());
     if (
@@ -96,30 +175,103 @@ export function isAllowedByokUrl(raw: string): boolean {
       url.hash
     )
       return false;
-    const host = url.hostname.toLowerCase().replace(/^\[\s*|\s*\]$/g, "");
-    const mappedIpv4 = host.includes(":")
-      ? ipv4FromMappedIpv6(host)
-      : undefined;
-    const effectiveHost = mappedIpv4 ?? host;
-    const normalizedHost = effectiveHost.replace(/\.$/, "");
+    const rawHost = url.hostname.toLowerCase();
     if (
-      normalizedHost === "0.0.0.0" ||
-      normalizedHost === "::" ||
-      normalizedHost === "metadata.google.internal" ||
-      normalizedHost.startsWith("169.254.") ||
-      IPV6_LINK_LOCAL.test(normalizedHost)
-    )
-      return false;
-    if (url.protocol === "https:") return true;
-    if (host.includes(":")) {
-      if (mappedIpv4) return PRIVATE_HOST_IPV4.test(mappedIpv4);
-      return host === "::1" || IPV6_UNIQUE_LOCAL.test(host);
+      rawHost.startsWith("[") ||
+      rawHost.endsWith("]") ||
+      rawHost.includes(":")
+    ) {
+      const ipv6Host = rawHost.replace(/^\[|\]$/g, "");
+      const words = parseIpv6Hextets(ipv6Host);
+      if (!words) return false;
+      const [w0, w1, w2, w3, w4, w5, w6, w7] = words as [
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+      ];
+      const zeroPrefix96 =
+        w0 === 0 && w1 === 0 && w2 === 0 && w3 === 0 && w4 === 0 && w5 === 0;
+      const isLoopback = zeroPrefix96 && w6 === 0 && w7 === 1;
+      if (isLoopback) return true;
+      // Block unspecified (::) and deprecated IPv4-compatible IPv6 (::/96).
+      if (zeroPrefix96) return false;
+      // Block link-local fe80::/10.
+      if ((w0 & 0xffc0) === 0xfe80) return false;
+      // Block AWS EC2 IPv6 IMDS (fd00:ec2::254).
+      if (
+        w0 === 0xfd00 &&
+        w1 === 0x0ec2 &&
+        w2 === 0 &&
+        w3 === 0 &&
+        w4 === 0 &&
+        w5 === 0 &&
+        w6 === 0 &&
+        w7 === 0x0254
+      )
+        return false;
+      // Block Well-Known NAT64 (64:ff9b::/96) and Local-Use NAT64 (64:ff9b:1::/48).
+      if (
+        w0 === 0x0064 &&
+        w1 === 0xff9b &&
+        ((w2 === 0 && w3 === 0 && w4 === 0 && w5 === 0) || w2 === 0x0001)
+      )
+        return false;
+      // Block SIIT IPv4-translated addresses (::ffff:0:0:0/96).
+      if (
+        w0 === 0 &&
+        w1 === 0 &&
+        w2 === 0 &&
+        w3 === 0 &&
+        w4 === 0xffff &&
+        w5 === 0
+      )
+        return false;
+      // Check IPv4-mapped IPv6 (::ffff:0:0/96) against IPv4 policy.
+      if (
+        w0 === 0 &&
+        w1 === 0 &&
+        w2 === 0 &&
+        w3 === 0 &&
+        w4 === 0 &&
+        w5 === 0xffff
+      ) {
+        const mapped = ipv4FromWords(w6, w7);
+        if (isBlockedIpv4(mapped)) return false;
+        return url.protocol === "https:" || isPrivateIpv4(mapped);
+      }
+      // Block 6to4 (2002::/16) embedding private, loopback, or metadata IPv4.
+      if (w0 === 0x2002) {
+        const embedded = ipv4FromWords(w1, w2);
+        if (isBlockedIpv4(embedded) || isPrivateIpv4(embedded)) return false;
+      }
+      // Block Teredo (2001:0000::/32) embedding private, loopback, or metadata IPv4.
+      if (w0 === 0x2001 && w1 === 0x0000) {
+        const embedded = ipv4FromWords(w6 ^ 0xffff, w7 ^ 0xffff);
+        if (isBlockedIpv4(embedded) || isPrivateIpv4(embedded)) return false;
+      }
+      if (url.protocol === "https:") return true;
+      // Allow Unique Local IPv6 (fc00::/7) over HTTP (AWS IMDS already excluded).
+      return (w0 & 0xfe00) === 0xfc00;
     }
+    if (rawHost.startsWith(".") || rawHost.includes("..")) return false;
+    const normalizedHost = rawHost.replace(/\.$/, "");
+    if (!normalizedHost) return false;
+    if (BLOCKED_METADATA_HOSTS.has(normalizedHost)) return false;
+    const ipv4 = parseIpv4Octets(normalizedHost);
+    if (ipv4) {
+      if (isBlockedIpv4(ipv4)) return false;
+      return url.protocol === "https:" || isPrivateIpv4(ipv4);
+    }
+    if (url.protocol === "https:") return true;
     return (
-      host === "localhost" ||
-      host.endsWith(".local") ||
-      !host.includes(".") ||
-      PRIVATE_HOST_IPV4.test(host)
+      normalizedHost === "localhost" ||
+      normalizedHost.endsWith(".local") ||
+      !normalizedHost.includes(".")
     );
   } catch {
     return false;

@@ -203,10 +203,20 @@ async function stillLive(pid: number): Promise<boolean> {
           "/bin/ps",
           ["-p", String(pid), "-o", "uid="],
           { timeoutMs: 5_000 },
-        ).catch(() => undefined);
-        const raw = ownerResult?.code === 0 ? ownerResult.stdout.trim() : "";
-        const owner = /^\d+$/.test(raw) ? Number(raw) : undefined;
-        if (owner === undefined || owner !== process.getuid?.()) return false;
+        );
+        if (ownerResult.code === 1) return false;
+        if (ownerResult.code !== 0)
+          throw new Error(
+            "Native process ownership could not be inspected; identity record retained.",
+            { cause: error },
+          );
+        const raw = ownerResult.stdout.trim();
+        if (!/^\d+$/.test(raw))
+          throw new Error(
+            "Native process ownership could not be inspected; identity record retained.",
+            { cause: error },
+          );
+        if (Number(raw) !== process.getuid?.()) return false;
       }
       return true;
     }

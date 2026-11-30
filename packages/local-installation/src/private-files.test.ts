@@ -9,6 +9,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -107,5 +108,39 @@ it.each(["write", "sync"] as const)(
     await expect(privateDirectory(dirLink)).rejects.toThrow(
       "Instance directory must be an owned directory",
     );
+
+    // Trailing separators must not cause POSIX open(..., O_NOFOLLOW) to traverse
+    // a symlinked directory and chmod its target.
+    const realTarget = path.join(root, "real-target");
+    await mkdir(realTarget, { mode: 0o755 });
+    await chmod(realTarget, 0o755);
+    const trailingLink = path.join(root, "trailing-link");
+    await symlink(realTarget, trailingLink);
+    await expect(privateDirectory(`${trailingLink}/`)).rejects.toThrow(
+      "Instance directory must be an owned directory",
+    );
+    await expect(privateDirectory(`${trailingLink}///`)).rejects.toThrow(
+      "Instance directory must be an owned directory",
+    );
+    await expect(privateDirectory(`${trailingLink}/.`)).rejects.toThrow(
+      "Instance directory must be an owned directory",
+    );
+    expect((await stat(realTarget)).mode & 0o777).toBe(0o755);
+
+    // Unix domain sockets must map to the configured invalidMessage rather than
+    // leaking raw OS/libuv errors.
+    const sockPath = path.join(root, "private.sock");
+    const server = net.createServer();
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(sockPath, () => resolve());
+    });
+    try {
+      await expect(readPrivate(sockPath)).rejects.toThrow(
+        "Instance settings must be private owned files",
+      );
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   },
 );

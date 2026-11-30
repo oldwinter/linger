@@ -684,7 +684,7 @@ interface InFlightToolPreparation {
   promise: Promise<ToolLocation>;
   controller: AbortController | undefined;
   waiters: number;
-  listeners: Set<(event: InstallerEvent) => void>;
+  listeners: Map<(event: InstallerEvent) => void, number>;
 }
 const preparing = new Map<string, InFlightToolPreparation>();
 const verifiedToolSession = new AsyncLocalStorage<Map<string, ToolLocation>>();
@@ -742,7 +742,8 @@ export async function ensureLocalmodelsTool(
   let pending = preparing.get(key);
   if (!pending) {
     const controller = new AbortController();
-    const listeners = new Set<(event: InstallerEvent) => void>();
+    const listeners = new Map<(event: InstallerEvent) => void, number>();
+    if (options.onEvent) listeners.set(options.onEvent, 1);
     const entry: InFlightToolPreparation = {
       promise: prepareLocalmodelsTool(
         home,
@@ -750,7 +751,13 @@ export async function ensureLocalmodelsTool(
           ...options,
           signal: controller.signal,
           onEvent: (event) => {
-            for (const listener of listeners) listener(event);
+            for (const listener of [...listeners.keys()]) {
+              try {
+                listener(event);
+              } catch {
+                // Isolate one caller's event sink so it cannot crash or block peers.
+              }
+            }
           },
         },
         dependencies,
@@ -766,9 +773,13 @@ export async function ensureLocalmodelsTool(
     };
     entry.promise.then(cleanup, cleanup);
     pending = entry;
+  } else if (options.onEvent) {
+    pending.listeners.set(
+      options.onEvent,
+      (pending.listeners.get(options.onEvent) ?? 0) + 1,
+    );
   }
   pending.waiters += 1;
-  if (options.onEvent) pending.listeners.add(options.onEvent);
   const signal = options.signal;
   let onAbort: (() => void) | undefined;
   try {
@@ -790,7 +801,11 @@ export async function ensureLocalmodelsTool(
     return result;
   } finally {
     if (signal && onAbort) signal.removeEventListener("abort", onAbort);
-    if (options.onEvent) pending.listeners.delete(options.onEvent);
+    if (options.onEvent) {
+      const remaining = (pending.listeners.get(options.onEvent) ?? 0) - 1;
+      if (remaining > 0) pending.listeners.set(options.onEvent, remaining);
+      else pending.listeners.delete(options.onEvent);
+    }
     pending.waiters -= 1;
     // Cancel the shared preparation only after every concurrent waiter leaves.
     if (pending.waiters === 0 && pending.controller) {

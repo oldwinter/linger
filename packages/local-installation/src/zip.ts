@@ -1,9 +1,15 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rm, rmdir } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { inflateRaw } from "node:zlib";
 
 const inflate = promisify(inflateRaw);
+
+export const DEFAULT_MAX_ZIP_BYTES = 2 * 1024 ** 3;
+export const DEFAULT_MAX_ZIP_ENTRY_BYTES = 512 * 1024 ** 2;
+export const DEFAULT_MAX_ZIP_ENTRIES = 100_000;
+const DEFAULT_MAX_COMPRESSION_RATIO = 100;
+const MIN_RATIO_CHECK_BYTES = 1024 * 1024;
 
 export interface ZipEntry {
   name: string;
@@ -12,7 +18,25 @@ export interface ZipEntry {
 }
 export interface ExtractZipOptions {
   strip?: number;
+  maxBytes?: number;
+  maxEntryBytes?: number;
+  maxEntries?: number;
+  maxCompressionRatio?: number;
 }
+interface EocdRecord {
+  count: number;
+  cdSize: number;
+  cdOffset: number;
+}
+interface PlannedZipEntry {
+  target: string;
+  directory: boolean;
+  method: number;
+  size: number;
+  start: number;
+  compressed: number;
+}
+
 function safeZipPath(name: string, strip: number): string[] | undefined {
   if (
     name.startsWith("/") ||
@@ -40,11 +64,77 @@ function isUnsupportedUnixFileType(
   directoryEntry: boolean,
 ): boolean {
   const hostOs = versionMadeBy >>> 8;
-  // Unix (3) and macOS (19) encode POSIX mode bits in the high 16 bits.
-  if (hostOs !== 3 && hostOs !== 19) return false;
+  // Unix (3) and macOS (19) encode POSIX mode bits in the high 16 bits, and
+  // some creators also populate those bits under MS-DOS (0).
+  if (hostOs !== 0 && hostOs !== 3 && hostOs !== 19) return false;
   const fileType = (externalAttr >>> 16) & 0o170000;
   if (fileType === 0) return false;
   return fileType !== (directoryEntry ? 0o040000 : 0o100000);
+}
+function validateLimit(value: number, label: string): number {
+  if (!Number.isSafeInteger(value) || value < 1)
+    throw new Error(`Invalid zip ${label}.`);
+  return value;
+}
+function locateEocd(data: Buffer): EocdRecord {
+  const candidates: EocdRecord[] = [];
+  let sawUnsupported = false;
+  const floor = Math.max(0, data.length - 65_557);
+  for (let at = data.length - 22; at >= floor; at--) {
+    if (data.readUInt32LE(at) !== 0x06054b50) continue;
+    const commentLength = data.readUInt16LE(at + 20);
+    if (at + 22 + commentLength !== data.length) continue;
+    const disk = data.readUInt16LE(at + 4);
+    const cdDisk = data.readUInt16LE(at + 6);
+    const entriesOnDisk = data.readUInt16LE(at + 8);
+    const count = data.readUInt16LE(at + 10);
+    const cdSize = data.readUInt32LE(at + 12);
+    const cdOffset = data.readUInt32LE(at + 16);
+    if (
+      disk === 0xffff ||
+      cdDisk === 0xffff ||
+      entriesOnDisk === 0xffff ||
+      count === 0xffff ||
+      cdSize === 0xffffffff ||
+      cdOffset === 0xffffffff
+    ) {
+      sawUnsupported = true;
+      continue;
+    }
+    if (disk !== 0 || cdDisk !== 0 || entriesOnDisk !== count) continue;
+    if (cdOffset + cdSize !== at) continue;
+    if (
+      count === 0
+        ? cdSize !== 0
+        : cdSize < 46 || data.readUInt32LE(cdOffset) !== 0x02014b50
+    )
+      continue;
+    candidates.push({ count, cdSize, cdOffset });
+  }
+  if (candidates.length === 0)
+    throw new Error(
+      sawUnsupported ? "Unsupported zip archive." : "Invalid zip archive.",
+    );
+  if (candidates.length > 1) throw new Error("Invalid zip archive.");
+  return candidates[0]!;
+}
+async function ensurePrivateDirectoryChain(
+  directory: string,
+  resolvedRoot: string,
+  createdDirs: string[],
+): Promise<void> {
+  const relative = path.relative(resolvedRoot, directory);
+  if (!relative) return;
+  let current = resolvedRoot;
+  for (const segment of relative.split(path.sep)) {
+    current = path.join(current, segment);
+    try {
+      await mkdir(current, { mode: 0o700 });
+      createdDirs.push(current);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+    }
+  }
 }
 /**
  * Minimal reader for verified release zips (Go and Node for Windows): stored
@@ -60,21 +150,34 @@ export async function extractZip(
   const strip = options.strip ?? 0;
   if (!Number.isSafeInteger(strip) || strip < 0)
     throw new Error("Invalid zip strip count.");
+  const maxBytes = validateLimit(
+    options.maxBytes ?? DEFAULT_MAX_ZIP_BYTES,
+    "byte limit",
+  );
+  const maxEntryBytes = validateLimit(
+    options.maxEntryBytes ?? DEFAULT_MAX_ZIP_ENTRY_BYTES,
+    "entry byte limit",
+  );
+  const maxEntries = validateLimit(
+    options.maxEntries ?? DEFAULT_MAX_ZIP_ENTRIES,
+    "entry limit",
+  );
+  const maxCompressionRatio = validateLimit(
+    options.maxCompressionRatio ?? DEFAULT_MAX_COMPRESSION_RATIO,
+    "compression ratio limit",
+  );
   const resolvedRoot = path.resolve(directory);
   const data = await readFile(file);
-  let end = -1;
-  for (let at = data.length - 22; at >= Math.max(0, data.length - 65_557); at--)
-    if (data.readUInt32LE(at) === 0x06054b50) {
-      end = at;
-      break;
-    }
-  if (end < 0) throw new Error("Invalid zip archive.");
-  const count = data.readUInt16LE(end + 10);
-  let offset = data.readUInt32LE(end + 16);
-  if (count === 0xffff || offset === 0xffffffff)
-    throw new Error("Unsupported zip archive.");
+  const { count, cdSize, cdOffset } = locateEocd(data);
+  if (count > maxEntries)
+    throw new Error("Zip archive exceeds extraction limit.");
+  const cdEnd = cdOffset + cdSize;
+  const planned: PlannedZipEntry[] = [];
+  const seenFiles = new Set<string>();
+  let totalBytes = 0;
+  let offset = cdOffset;
   for (let index = 0; index < count; index++) {
-    if (offset + 46 > data.length || data.readUInt32LE(offset) !== 0x02014b50)
+    if (offset + 46 > cdEnd || data.readUInt32LE(offset) !== 0x02014b50)
       throw new Error("Invalid zip archive.");
     const versionMadeBy = data.readUInt16LE(offset + 4);
     const flags = data.readUInt16LE(offset + 8);
@@ -87,7 +190,7 @@ export async function extractZip(
     const externalAttr = data.readUInt32LE(offset + 38);
     const local = data.readUInt32LE(offset + 42);
     const nextOffset = offset + 46 + nameLength + extraLength + commentLength;
-    if (nextOffset > data.length) throw new Error("Invalid zip archive.");
+    if (nextOffset > cdEnd) throw new Error("Invalid zip archive.");
     if (
       compressed === 0xffffffff ||
       size === 0xffffffff ||
@@ -119,27 +222,101 @@ export async function extractZip(
     )
       throw new Error("Unsafe zip entry.");
     if (directoryEntry) {
-      await mkdir(target, { recursive: true, mode: 0o700 });
+      planned.push({
+        target,
+        directory: true,
+        method,
+        size: 0,
+        start: 0,
+        compressed: 0,
+      });
       continue;
     }
     if (flags & 1 || (method !== 0 && method !== 8))
       throw new Error("Unsupported zip archive.");
-    if (local + 30 > data.length || data.readUInt32LE(local) !== 0x04034b50)
+    if (local + 30 > cdOffset || data.readUInt32LE(local) !== 0x04034b50)
       throw new Error("Invalid zip archive.");
     const start =
       local +
       30 +
       data.readUInt16LE(local + 26) +
       data.readUInt16LE(local + 28);
-    if (start + compressed > data.length)
-      throw new Error("Invalid zip archive.");
+    if (start + compressed > cdOffset) throw new Error("Invalid zip archive.");
     if (method === 0 && compressed !== size)
       throw new Error("Invalid zip archive.");
-    const raw = data.subarray(start, start + compressed);
-    const contents =
-      method === 0 ? raw : await inflate(raw, { maxOutputLength: size || 1 });
-    if (contents.length !== size) throw new Error("Invalid zip archive.");
-    await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-    await writeFile(target, contents, { mode: 0o700, flag: "wx" });
+    if (size > maxEntryBytes || totalBytes + size > maxBytes)
+      throw new Error("Zip archive exceeds extraction limit.");
+    if (
+      method === 8 &&
+      size > MIN_RATIO_CHECK_BYTES &&
+      (compressed === 0 || size / compressed > maxCompressionRatio)
+    )
+      throw new Error("Zip archive exceeds extraction limit.");
+    if (seenFiles.has(target)) throw new Error("Unsafe zip entry.");
+    seenFiles.add(target);
+    totalBytes += size;
+    planned.push({
+      target,
+      directory: false,
+      method,
+      size,
+      start,
+      compressed,
+    });
+  }
+  if (offset !== cdEnd) throw new Error("Invalid zip archive.");
+
+  const createdFiles: string[] = [];
+  const createdDirs: string[] = [];
+  try {
+    if (planned.length > 0)
+      await mkdir(resolvedRoot, { recursive: true, mode: 0o700 });
+    for (const entry of planned) {
+      if (entry.directory) {
+        await ensurePrivateDirectoryChain(
+          entry.target,
+          resolvedRoot,
+          createdDirs,
+        );
+        continue;
+      }
+      const raw = data.subarray(entry.start, entry.start + entry.compressed);
+      let contents: Buffer;
+      if (entry.method === 0) {
+        contents = raw;
+      } else {
+        try {
+          contents = await inflate(raw, { maxOutputLength: entry.size || 1 });
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException)?.code;
+          if (
+            code === "ERR_BUFFER_TOO_LARGE" ||
+            (typeof code === "string" && code.startsWith("Z_"))
+          )
+            throw new Error("Invalid zip archive.", { cause: error });
+          throw error;
+        }
+      }
+      if (contents.length !== entry.size)
+        throw new Error("Invalid zip archive.");
+      await ensurePrivateDirectoryChain(
+        path.dirname(entry.target),
+        resolvedRoot,
+        createdDirs,
+      );
+      const handle = await open(entry.target, "wx", 0o700);
+      createdFiles.push(entry.target);
+      try {
+        await handle.writeFile(contents);
+      } finally {
+        await handle.close();
+      }
+    }
+  } catch (error) {
+    for (let i = createdFiles.length - 1; i >= 0; i--)
+      await rm(createdFiles[i]!, { force: true }).catch(() => {});
+    for (let i = createdDirs.length - 1; i >= 0; i--)
+      await rmdir(createdDirs[i]!).catch(() => {});
+    throw error;
   }
 }
