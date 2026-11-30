@@ -54,9 +54,11 @@ jobs:
             printf 'mobile=true\ndesktop=true\n' >>"$GITHUB_OUTPUT"
             exit 0
           fi
+          changed="$(git -c core.quotePath=false diff --name-only "origin/${BASE_REF}...HEAD")"
           mobile=false
           desktop=false
           while IFS= read -r path; do
+            [ -n "$path" ] || continue
             case "$path" in
               .github/workflows/mobile-ci.yml)
                 mobile=true
@@ -69,7 +71,7 @@ jobs:
                 desktop=true
                 ;;
             esac
-          done < <(git diff --name-only "origin/${BASE_REF}...HEAD")
+          done <<<"$changed"
           printf 'mobile=%s\ndesktop=%s\n' "$mobile" "$desktop" >>"$GITHUB_OUTPUT"
 
   mobile-go-test:
