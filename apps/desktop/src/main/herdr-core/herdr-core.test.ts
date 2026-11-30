@@ -1725,4 +1725,156 @@ describe("HerdrCoreLocalBridge HTTP, put limits, observe enforcement, and Compan
       ).rejects.toThrow("Unix socket");
     }
   });
+
+  it("enforces MAX_CONTINUATION_FRAGMENTS on zero-byte continuation frames", () => {
+    const sock = new PassThrough();
+    let closedCode = 0;
+    let closedReason = "";
+    const conn = acceptWebSocket(
+      {
+        headers: {
+          upgrade: "websocket",
+          "sec-websocket-key": randomBytes(16).toString("base64"),
+          "sec-websocket-version": "13",
+        },
+      } as unknown as http.IncomingMessage,
+      sock,
+      Buffer.alloc(0),
+      {
+        onClose: (code, reason) => {
+          closedCode = code;
+          closedReason = reason;
+        },
+      },
+    );
+    expect(conn).not.toBeNull();
+
+    // Start fragmented TEXT message with fin=0, opcode=1, 0-byte masked payload.
+    const startFrame = Buffer.from([0x01, 0x80, 0x01, 0x02, 0x03, 0x04]);
+    // Zero-byte masked continuation frame (fin=0, opcode=0, len=0).
+    const emptyContinuation = Buffer.from([0x00, 0x80, 0x05, 0x06, 0x07, 0x08]);
+
+    // 1 initial frame + 4095 zero-byte continuations = 4096 (at limit, still open).
+    sock.emit(
+      "data",
+      Buffer.concat([startFrame, ...Array(4095).fill(emptyContinuation)]),
+    );
+    expect(conn?.closed).toBe(false);
+
+    // 4096th zero-byte continuation (4097th fragment) MUST trip 1009 close.
+    sock.emit("data", emptyContinuation);
+    expect(conn?.closed).toBe(true);
+    expect(closedCode).toBe(1009);
+    expect(closedReason).toContain("Too many continuation fragments");
+  });
+
+  it("handles synchronous encodeFrame and writable.write errors in HerdrCoreFramedSession.sendFrame without uncaught throw", async () => {
+    // 1. Synchronous writable.write throw fails pending RPCs, triggers onClose, and closes transport.
+    let closedTransport = false;
+    let onCloseError: Error | undefined;
+    const writeErr = new Error("EPIPE synchronous write failure");
+    const serverToClient = new PassThrough();
+    const clientToServer = new PassThrough();
+    let throwOnWrite = false;
+    const originalWrite = clientToServer.write.bind(clientToServer);
+    clientToServer.write = ((
+      chunk: unknown,
+      encodingOrCb?:
+        | BufferEncoding
+        | ((error: Error | null | undefined) => void),
+      cb?: (error: Error | null | undefined) => void,
+    ): boolean => {
+      if (throwOnWrite) {
+        throw writeErr;
+      }
+      if (typeof encodingOrCb === "function") {
+        return originalWrite(chunk, encodingOrCb);
+      }
+      if (encodingOrCb !== undefined) {
+        return originalWrite(chunk, encodingOrCb, cb);
+      }
+      return originalWrite(chunk);
+    }) as typeof clientToServer.write;
+
+    clientToServer.once("data", (chunk: Buffer) => {
+      const req = JSON.parse(chunk.toString("utf8").trim()) as {
+        readonly id: number;
+      };
+      serverToClient.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { generation: 1, framed: true, version: "0.1.21" },
+        })}\n`,
+      );
+    });
+
+    const { session } = await HerdrCoreFramedSession.connect(
+      {
+        connectTransport: async () => ({
+          readable: serverToClient,
+          writable: clientToServer,
+          close: () => {
+            closedTransport = true;
+            clientToServer.end();
+            serverToClient.end();
+          },
+        }),
+      },
+      {
+        onClose: (err) => {
+          onCloseError = err;
+        },
+      },
+    );
+
+    const pendingRpc = session.call("server.status", {}, 5_000);
+    throwOnWrite = true;
+    expect(() =>
+      session.sendData(1, Buffer.from("hello", "utf8")),
+    ).not.toThrow();
+    await expect(pendingRpc).rejects.toThrow("EPIPE synchronous write failure");
+    expect(onCloseError?.message).toBe("EPIPE synchronous write failure");
+    expect(closedTransport).toBe(true);
+
+    // 2. Oversized payload triggering encodeFrame throw also closes cleanly without escaping.
+    let oversizeClosedTransport = false;
+    let oversizeOnCloseError: Error | undefined;
+    const serverToClient2 = new PassThrough();
+    const clientToServer2 = new PassThrough();
+    clientToServer2.once("data", (chunk: Buffer) => {
+      const req = JSON.parse(chunk.toString("utf8").trim()) as {
+        readonly id: number;
+      };
+      serverToClient2.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { generation: 1, framed: true, version: "0.1.21" },
+        })}\n`,
+      );
+    });
+    const { session: session2 } = await HerdrCoreFramedSession.connect(
+      {
+        connectTransport: async () => ({
+          readable: serverToClient2,
+          writable: clientToServer2,
+          close: () => {
+            oversizeClosedTransport = true;
+            clientToServer2.end();
+            serverToClient2.end();
+          },
+        }),
+      },
+      {
+        onClose: (err) => {
+          oversizeOnCloseError = err;
+        },
+      },
+    );
+    const oversizedPayload = new Uint8Array(32 * 1024 * 1024 + 1);
+    expect(() => session2.sendData(1, oversizedPayload)).not.toThrow();
+    expect(oversizeOnCloseError?.message).toContain("exceeds limit");
+    expect(oversizeClosedTransport).toBe(true);
+  });
 });

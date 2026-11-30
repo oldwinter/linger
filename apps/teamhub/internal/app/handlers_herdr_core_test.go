@@ -418,12 +418,16 @@ func TestAllowHerdrCoreWSOriginRequiresExactSchemeAndHost(t *testing.T) {
 		cfg: config.Config{
 			PublicWebURL:       "https://app.example.com",
 			CORSAllowedOrigins: []string{"https://console.example.org:8443"},
+			TrustedProxies:     []string{"10.0.0.0/8", "::1/128"},
 		},
 	}
 
-	makeReq := func(host, origin, forwardedProto string, withTLS bool) *http.Request {
+	makeReq := func(host, origin, forwardedProto, remoteAddr string, withTLS bool) *http.Request {
 		req := httptest.NewRequest(http.MethodGet, "http://"+host+"/v0/computers/c1/herdr-core/attach", nil)
 		req.Host = host
+		if remoteAddr != "" {
+			req.RemoteAddr = remoteAddr
+		}
 		if origin != "" {
 			req.Header.Set("Origin", origin)
 		}
@@ -441,15 +445,31 @@ func TestAllowHerdrCoreWSOriginRequiresExactSchemeAndHost(t *testing.T) {
 		host           string
 		origin         string
 		forwardedProto string
+		remoteAddr     string
 		withTLS        bool
 		want           bool
 	}{
 		{name: "empty origin allowed for native clients", host: "api.example.com", origin: "", want: true},
 		{name: "matching http host and scheme", host: "127.0.0.1:8080", origin: "http://127.0.0.1:8080", want: true},
 		{name: "matching https via TLS", host: "api.example.com", origin: "https://api.example.com", withTLS: true, want: true},
-		{name: "matching https via X-Forwarded-Proto", host: "api.example.com", origin: "https://api.example.com", forwardedProto: "https", want: true},
+		{name: "matching https via trusted proxy X-Forwarded-Proto", host: "api.example.com", origin: "https://api.example.com", forwardedProto: "https", remoteAddr: "10.0.0.5:443", want: true},
+		{name: "matching https via multi-hop trusted proxy X-Forwarded-Proto", host: "api.example.com", origin: "https://api.example.com", forwardedProto: "https, http", remoteAddr: "10.0.0.5:443", want: true},
+		{name: "matching https via IPv6 trusted proxy", host: "api.example.com", origin: "https://api.example.com", forwardedProto: "HTTPS, http", remoteAddr: "[::1]:12345", want: true},
+		{name: "reject spoofed X-Forwarded-Proto from untrusted peer", host: "api.example.com", origin: "https://api.example.com", forwardedProto: "https", remoteAddr: "203.0.113.9:1234", want: false},
+		{name: "reject multi-hop X-Forwarded-Proto starting with http", host: "api.example.com", origin: "https://api.example.com", forwardedProto: "http, https", remoteAddr: "10.0.0.5:443", want: false},
 		{name: "matching PublicWebURL", host: "api.example.com", origin: "https://app.example.com", want: true},
+		{name: "matching PublicWebURL with explicit default https port", host: "api.example.com", origin: "https://app.example.com:443", want: true},
+		{name: "matching TLS host with explicit default https port in Origin", host: "api.example.com", origin: "https://api.example.com:443", withTLS: true, want: true},
+		{name: "matching TLS host with explicit default https port in Host", host: "api.example.com:443", origin: "https://api.example.com", withTLS: true, want: true},
+		{name: "matching http host with explicit default http port", host: "api.example.com", origin: "http://api.example.com:80", want: true},
+		{name: "matching IPv6 TLS host with explicit default port", host: "[::1]", origin: "https://[::1]:443", withTLS: true, want: true},
+		{name: "reject non-default port 80 on https", host: "api.example.com", origin: "https://api.example.com:80", withTLS: true, want: false},
+		{name: "reject non-default port 443 on http", host: "api.example.com", origin: "http://api.example.com:443", want: false},
 		{name: "matching CORSAllowedOrigins", host: "api.example.com", origin: "https://console.example.org:8443", want: true},
+		{name: "reject Origin with trailing slash path", host: "api.example.com", origin: "https://app.example.com/", want: false},
+		{name: "reject Origin with non-empty path", host: "api.example.com", origin: "https://app.example.com/ws", want: false},
+		{name: "reject Origin with query", host: "api.example.com", origin: "https://app.example.com?foo=bar", want: false},
+		{name: "reject Origin with fragment", host: "api.example.com", origin: "https://app.example.com#frag", want: false},
 		{name: "reject http scheme downgrade against PublicWebURL", host: "api.example.com", origin: "http://app.example.com", want: false},
 		{name: "reject http scheme downgrade against TLS request", host: "api.example.com", origin: "http://api.example.com", withTLS: true, want: false},
 		{name: "reject http scheme downgrade against CORSAllowedOrigins", host: "api.example.com", origin: "http://console.example.org:8443", want: false},
@@ -458,7 +478,7 @@ func TestAllowHerdrCoreWSOriginRequiresExactSchemeAndHost(t *testing.T) {
 		{name: "reject foreign host", host: "api.example.com", origin: "https://evil.example.net", want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req := makeReq(tc.host, tc.origin, tc.forwardedProto, tc.withTLS)
+			req := makeReq(tc.host, tc.origin, tc.forwardedProto, tc.remoteAddr, tc.withTLS)
 			if got := application.allowHerdrCoreWSOrigin(req); got != tc.want {
 				t.Fatalf("allowHerdrCoreWSOrigin(%q)=%v, want %v", tc.origin, got, tc.want)
 			}

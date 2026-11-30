@@ -80,40 +80,54 @@ func herdrCoreReadOnly(args []string) bool {
 const HerdrCoreUnreadMissing = "The command runs herdr-core (hc) with shell syntax the host does not read, so the delegated command, terminal input, or file edit is not shown separately."
 
 // herdrCoreMutatingPattern matches an hc or herdr-core invocation (bare,
-// full-path, or quoted) followed by optional flags (including spaced flag
-// values such as --session work or -s work) and a mutating/delegating
-// subcommand across spaces, tabs, or backslash-newline continuations. Read-only
+// full-path, or quoted) followed by optional global flags (including spaced,
+// =-joined, attached short, and quoted flag values) and a mutating/delegating
+// subcommand across spaces, tabs, or backslash-newline continuations, including
+// global flags placed between a subcommand group and its action verb. Read-only
 // invocations with unreadable redirect targets (such as `hc read t1 > ~/out`)
 // do not match.
-var herdrCoreMutatingPattern = regexp.MustCompile(
-	`(^|[^A-Za-z0-9_.-])(?:` +
-		herdrShellWord("hc") + `|` + herdrShellWord("herdr-core") +
-		`)(?:[ \t]|\\\n)+` +
-		`(?:(?:` +
-		`(?:--session|--socket|-s)(?:[ \t]|\\\n)+(?:[^\s;|&]+)` + `|` +
-		`(?:--[A-Za-z0-9_=-]+|'--[A-Za-z0-9_=-]+'|"--[A-Za-z0-9_=-]+"|-j)` +
-		`)(?:[ \t]|\\\n)+)*` +
-		`(?:` +
-		herdrShellWord("run") + `|` +
-		herdrShellWord("send") + `|` +
-		herdrShellWord("keys") + `|` +
-		herdrShellWord("interrupt") + `|` +
-		herdrShellWord("put") + `|` +
-		herdrShellWord("kill") + `|` +
-		herdrShellWord("rm") + `|` +
-		herdrShellWord("keep") + `|` +
-		herdrShellWord("label") + `|` +
-		herdrShellWord("exec") + `|` +
-		herdrShellWord("update") + `|` +
-		herdrShellWord("attach") + `|` +
-		herdrShellWord("connect") + `|` +
-		herdrShellWord("doc") + `(?:[ \t]|\\\n)+` + herdrShellWord("set") + `|` +
-		herdrShellWord("file") + `(?:[ \t]|\\\n)+(?:` + herdrShellWord("write") + `|` + herdrShellWord("edit") + `)|` +
-		herdrShellWord("machine") + `(?:[ \t]|\\\n)+(?:` +
-		herdrShellWord("add") + `|` + herdrShellWord("rm") + `|` + herdrShellWord("rename") + `|` + herdrShellWord("login") + `|` + herdrShellWord("update") + `)|` +
-		herdrShellWord("server") + `(?:[ \t]|\\\n)+(?:` + herdrShellWord("start") + `|` + herdrShellWord("stop") + `|` + herdrShellWord("restart") + `)` +
-		`)([^A-Za-z0-9_.-]|$)`,
-)
+var herdrCoreMutatingPattern = func() *regexp.Regexp {
+	ws := `(?:[ \t]|\\\n)+`
+	shellArg := `(?:(?:'[^']*'|"[^"]*"|[^\s;|&<>'"])+)`
+	shortValueFlag := `(?:-j*s|'-j*s'|"-j*s")`
+	flagToken := `(?:` +
+		`(?:` + herdrShellWord("--session") + `|` + herdrShellWord("--socket") + `|` + shortValueFlag + `)` + ws + shellArg + `|` +
+		`--[A-Za-z0-9_-]+(?:=(?:` + shellArg + `)?)?|` +
+		`'--[A-Za-z0-9_-]+(?:=[^']*)?'|` +
+		`"--[A-Za-z0-9_-]+(?:=[^"]*)?"|` +
+		`-j+|` +
+		`-j*s` + shellArg + `|` +
+		`'-j*(?:j|s[^']+)'|` +
+		`"-j*(?:j|s[^"]+)"` +
+		`)`
+	optFlags := `(?:` + flagToken + ws + `)*`
+
+	return regexp.MustCompile(
+		`(^|[^A-Za-z0-9_.-])(?:` +
+			herdrShellWord("hc") + `|` + herdrShellWord("herdr-core") +
+			`)` + ws + optFlags +
+			`(?:` +
+			herdrShellWord("run") + `|` +
+			herdrShellWord("send") + `|` +
+			herdrShellWord("keys") + `|` +
+			herdrShellWord("interrupt") + `|` +
+			herdrShellWord("put") + `|` +
+			herdrShellWord("kill") + `|` +
+			herdrShellWord("rm") + `|` +
+			herdrShellWord("keep") + `|` +
+			herdrShellWord("label") + `|` +
+			herdrShellWord("exec") + `|` +
+			herdrShellWord("update") + `|` +
+			herdrShellWord("attach") + `|` +
+			herdrShellWord("connect") + `|` +
+			herdrShellWord("doc") + ws + optFlags + herdrShellWord("set") + `|` +
+			herdrShellWord("file") + ws + optFlags + `(?:` + herdrShellWord("write") + `|` + herdrShellWord("edit") + `)|` +
+			herdrShellWord("machine") + ws + optFlags + `(?:` +
+			herdrShellWord("add") + `|` + herdrShellWord("rm") + `|` + herdrShellWord("rename") + `|` + herdrShellWord("login") + `|` + herdrShellWord("update") + `)|` +
+			herdrShellWord("server") + ws + optFlags + `(?:` + herdrShellWord("start") + `|` + herdrShellWord("stop") + `|` + herdrShellWord("restart") + `)` +
+			`)([^A-Za-z0-9_.-]|$)`,
+	)
+}()
 
 // HerdrCoreDelegations returns structured Delegation entries for each mutating
 // or delegating hc / herdr-core step in a shell command. unread is true when
@@ -140,23 +154,40 @@ func isHerdrCoreBinary(word string) bool {
 	return base == "hc" || base == "herdr-core"
 }
 
-func herdrCoreDelegation(args []string) (Delegation, bool) {
-	// Skip leading global flags (such as --json, --session, --socket) so
-	// delegating subcommands cannot bypass delegation extraction or
-	// SystemPrivacyUI checks by prefixing global options.
+// stripHerdrCoreGlobalFlags skips leading hc/herdr-core global options so
+// flags placed before the top-level subcommand or between a subcommand group
+// and its action verb cannot bypass delegation extraction or SystemPrivacyUI.
+func stripHerdrCoreGlobalFlags(args []string) []string {
 	for len(args) > 0 {
+		arg := args[0]
 		switch {
-		case args[0] == "--json" || args[0] == "-j":
+		case arg == "--json":
 			args = args[1:]
-		case (args[0] == "--session" || args[0] == "-s" || args[0] == "--socket") && len(args) >= 2:
+		case (arg == "--session" || arg == "--socket") && len(args) >= 2:
 			args = args[2:]
-		case strings.HasPrefix(args[0], "--session=") || strings.HasPrefix(args[0], "--socket="):
+		case strings.HasPrefix(arg, "--session=") || strings.HasPrefix(arg, "--socket="):
 			args = args[1:]
+		case strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 1:
+			rest := strings.TrimLeft(arg[1:], "j")
+			switch {
+			case rest == "":
+				args = args[1:]
+			case rest == "s" && len(args) >= 2:
+				args = args[2:]
+			case strings.HasPrefix(rest, "s") && len(rest) > 1:
+				args = args[1:]
+			default:
+				return args
+			}
 		default:
-			goto parsedGlobalFlags
+			return args
 		}
 	}
-parsedGlobalFlags:
+	return args
+}
+
+func herdrCoreDelegation(args []string) (Delegation, bool) {
+	args = stripHerdrCoreGlobalFlags(args)
 	if len(args) == 0 {
 		return Delegation{}, false
 	}
@@ -197,34 +228,39 @@ parsedGlobalFlags:
 		return Delegation{Kind: DelegationTerminalInput, Target: all[0], Text: strings.Join(all[1:], " ")}, true
 
 	case "interrupt":
-		operands, _, _ := hcParseArgs(rest, []string{"--timeout"}, false)
-		return Delegation{Kind: DelegationTerminalInput, Target: hcTerminalTarget(operands), Text: "interrupt"}, true
+		operands, _, trailing := hcParseArgs(rest, []string{"--timeout"}, false)
+		all := slices.Concat(operands, trailing)
+		return Delegation{Kind: DelegationTerminalInput, Target: hcTerminalTarget(all), Text: "interrupt"}, true
 
 	case "put":
-		operands, _, _ := hcParseArgs(rest, nil, false)
-		if len(operands) == 0 {
+		operands, _, trailing := hcParseArgs(rest, nil, false)
+		all := slices.Concat(operands, trailing)
+		if len(all) == 0 {
 			return Delegation{}, false
 		}
-		return Delegation{Kind: DelegationTerminalInput, Target: operands[0], Text: strings.TrimSpace("put " + strings.Join(operands[1:], " "))}, true
+		return Delegation{Kind: DelegationTerminalInput, Target: all[0], Text: strings.TrimSpace("put " + strings.Join(all[1:], " "))}, true
 
 	case "kill", "rm":
-		operands, _, _ := hcParseArgs(rest, nil, false)
-		return Delegation{Kind: DelegationTerminalInput, Target: hcTerminalTarget(operands), Text: sub}, true
+		operands, _, trailing := hcParseArgs(rest, nil, false)
+		all := slices.Concat(operands, trailing)
+		return Delegation{Kind: DelegationTerminalInput, Target: hcTerminalTarget(all), Text: sub}, true
 
 	case "keep":
-		operands, options, _ := hcParseArgs(rest, nil, false)
+		operands, options, trailing := hcParseArgs(rest, nil, false)
+		all := slices.Concat(operands, trailing)
 		text := "keep"
 		if _, off := options["--off"]; off {
 			text = "keep --off"
 		}
-		return Delegation{Kind: DelegationTerminalInput, Target: hcTerminalTarget(operands), Text: text}, true
+		return Delegation{Kind: DelegationTerminalInput, Target: hcTerminalTarget(all), Text: text}, true
 
 	case "label":
-		operands, _, _ := hcParseArgs(rest, nil, false)
-		if len(operands) == 0 {
+		operands, _, trailing := hcParseArgs(rest, nil, false)
+		all := slices.Concat(operands, trailing)
+		if len(all) == 0 {
 			return Delegation{}, false
 		}
-		return Delegation{Kind: DelegationTerminalInput, Target: operands[0], Text: strings.TrimSpace("label " + strings.Join(operands[1:], " "))}, true
+		return Delegation{Kind: DelegationTerminalInput, Target: all[0], Text: strings.TrimSpace("label " + strings.Join(all[1:], " "))}, true
 
 	case "file":
 		return herdrCoreFileDelegation(rest)
@@ -253,8 +289,9 @@ parsedGlobalFlags:
 		return Delegation{Kind: DelegationShellCommand, Target: "local", Text: strings.Join(parts, " ")}, true
 
 	case "attach":
-		operands, _, _ := hcParseArgs(rest, []string{"--history"}, false)
-		return Delegation{Kind: DelegationTerminalInput, Target: hcTerminalTarget(operands), Text: "attach"}, true
+		operands, _, trailing := hcParseArgs(rest, []string{"--history"}, false)
+		all := slices.Concat(operands, trailing)
+		return Delegation{Kind: DelegationTerminalInput, Target: hcTerminalTarget(all), Text: "attach"}, true
 
 	case "connect":
 		_, options, _ := hcParseArgs(rest, []string{"--session"}, false)
@@ -268,6 +305,7 @@ parsedGlobalFlags:
 }
 
 func herdrCoreFileDelegation(args []string) (Delegation, bool) {
+	args = stripHerdrCoreGlobalFlags(args)
 	if len(args) == 0 {
 		return Delegation{}, false
 	}
@@ -275,10 +313,11 @@ func herdrCoreFileDelegation(args []string) (Delegation, bool) {
 	rest := args[1:]
 	switch sub {
 	case "write":
-		operands, options, _ := hcParseArgs(rest, []string{"--on", "--cwd"}, false)
+		operands, options, trailing := hcParseArgs(rest, []string{"--on", "--cwd"}, false)
+		all := slices.Concat(operands, trailing)
 		filePath := ""
-		if len(operands) > 0 {
-			filePath = operands[0]
+		if len(all) > 0 {
+			filePath = all[0]
 		}
 		target := hcFileTarget(options["--on"], filePath)
 		text := strings.TrimSpace("file write " + filePath)
@@ -309,23 +348,26 @@ func herdrCoreFileDelegation(args []string) (Delegation, bool) {
 }
 
 func herdrCoreDocDelegation(args []string) (Delegation, bool) {
+	args = stripHerdrCoreGlobalFlags(args)
 	if len(args) == 0 || args[0] != "set" {
 		return Delegation{}, false
 	}
-	operands, options, _ := hcParseArgs(args[1:], []string{"--on", "--version"}, false)
+	operands, options, trailing := hcParseArgs(args[1:], []string{"--on", "--version"}, false)
+	all := slices.Concat(operands, trailing)
 	name := ""
-	if len(operands) > 0 {
-		name = operands[0]
+	if len(all) > 0 {
+		name = all[0]
 	}
 	target := hcFileTarget(options["--on"], name)
 	parts := []string{"doc set"}
-	if len(operands) > 0 {
-		parts = append(parts, operands...)
+	if len(all) > 0 {
+		parts = append(parts, all...)
 	}
 	return Delegation{Kind: DelegationShellCommand, Target: target, Text: strings.Join(parts, " ")}, true
 }
 
 func herdrCoreMachineDelegation(args []string) (Delegation, bool) {
+	args = stripHerdrCoreGlobalFlags(args)
 	if len(args) == 0 {
 		return Delegation{}, false
 	}
@@ -333,17 +375,18 @@ func herdrCoreMachineDelegation(args []string) (Delegation, bool) {
 	rest := args[1:]
 	switch sub {
 	case "add":
-		operands, options, _ := hcParseArgs(rest, []string{"--via", "--name", "--session"}, false)
+		operands, options, trailing := hcParseArgs(rest, []string{"--via", "--name", "--session"}, false)
+		all := slices.Concat(operands, trailing)
 		target := options["--name"]
-		if target == "" && len(operands) > 0 {
-			target = operands[0]
+		if target == "" && len(all) > 0 {
+			target = all[0]
 		}
 		if target == "" {
 			target = "local"
 		}
 		parts := []string{"machine add"}
-		if len(operands) > 0 {
-			parts = append(parts, operands...)
+		if len(all) > 0 {
+			parts = append(parts, all...)
 		}
 		if via := options["--via"]; via != "" {
 			parts = append(parts, "--via", via)
@@ -351,18 +394,20 @@ func herdrCoreMachineDelegation(args []string) (Delegation, bool) {
 		return Delegation{Kind: DelegationShellCommand, Target: target, Text: strings.Join(parts, " ")}, true
 
 	case "rm", "rename", "login", "update":
-		operands, _, _ := hcParseArgs(rest, nil, false)
+		operands, _, trailing := hcParseArgs(rest, nil, false)
+		all := slices.Concat(operands, trailing)
 		target := "local"
-		if len(operands) > 0 {
-			target = operands[0]
+		if len(all) > 0 {
+			target = all[0]
 		}
-		parts := append([]string{"machine", sub}, operands...)
+		parts := append([]string{"machine", sub}, all...)
 		return Delegation{Kind: DelegationShellCommand, Target: target, Text: strings.Join(parts, " ")}, true
 	}
 	return Delegation{}, false
 }
 
 func herdrCoreServerDelegation(args []string) (Delegation, bool) {
+	args = stripHerdrCoreGlobalFlags(args)
 	if len(args) == 0 {
 		return Delegation{}, false
 	}
@@ -439,6 +484,8 @@ func hcParseFileEditArgs(args []string) (operands []string, options map[string]s
 			} else {
 				options[arg] = ""
 			}
+		case strings.HasPrefix(arg, "-") && len(arg) > 1:
+			options[arg] = ""
 		default:
 			operands = append(operands, arg)
 		}

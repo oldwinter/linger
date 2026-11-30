@@ -653,7 +653,13 @@ export class HerdrCoreFramedSession {
     ) {
       return;
     }
-    this.#transport.writable.write(encodeFrame(channel, kind, payload));
+    try {
+      this.#transport.writable.write(encodeFrame(channel, kind, payload));
+    } catch (error) {
+      const err = error instanceof Error ? error : new Error(String(error));
+      this.#failAll(err);
+      this.close();
+    }
   }
 
   sendData(channel: number, data: Uint8Array): void {

@@ -8,7 +8,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -865,33 +867,111 @@ func (a *App) allowHerdrCoreWSOrigin(r *http.Request) bool {
 	}
 	parsedOrigin, err := url.Parse(origin)
 	if err != nil || parsedOrigin.Host == "" || parsedOrigin.User != nil ||
-		(parsedOrigin.Scheme != "http" && parsedOrigin.Scheme != "https") {
+		(parsedOrigin.Scheme != "http" && parsedOrigin.Scheme != "https") ||
+		parsedOrigin.Path != "" || parsedOrigin.RawQuery != "" || parsedOrigin.Fragment != "" {
+		return false
+	}
+	originHost, ok := canonicalOriginHost(parsedOrigin.Scheme, parsedOrigin.Host)
+	if !ok {
 		return false
 	}
 	reqScheme := "http"
-	if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+	if r.TLS != nil || (isTrustedProxyRequest(r, a.cfg.TrustedProxies) && strings.EqualFold(forwardedProtoFirstHop(r), "https")) {
 		reqScheme = "https"
 	}
-	if strings.EqualFold(parsedOrigin.Host, r.Host) && strings.EqualFold(parsedOrigin.Scheme, reqScheme) {
+	if reqHost, ok := canonicalOriginHost(reqScheme, r.Host); ok &&
+		strings.EqualFold(parsedOrigin.Scheme, reqScheme) &&
+		originHost == reqHost {
 		return true
 	}
 	if a.cfg.PublicWebURL != "" {
-		if parsedPublic, err := url.Parse(a.cfg.PublicWebURL); err == nil &&
-			parsedPublic.Host != "" &&
-			strings.EqualFold(parsedOrigin.Scheme, parsedPublic.Scheme) &&
-			strings.EqualFold(parsedOrigin.Host, parsedPublic.Host) {
-			return true
+		if parsedPublic, err := url.Parse(a.cfg.PublicWebURL); err == nil && parsedPublic.Host != "" {
+			if publicHost, ok := canonicalOriginHost(parsedPublic.Scheme, parsedPublic.Host); ok &&
+				strings.EqualFold(parsedOrigin.Scheme, parsedPublic.Scheme) &&
+				originHost == publicHost {
+				return true
+			}
 		}
 	}
 	for _, allowed := range a.cfg.CORSAllowedOrigins {
 		parsedAllowed, err := url.Parse(strings.TrimSpace(allowed))
-		if err == nil && parsedAllowed.Host != "" &&
-			strings.EqualFold(parsedOrigin.Scheme, parsedAllowed.Scheme) &&
-			strings.EqualFold(parsedOrigin.Host, parsedAllowed.Host) {
+		if err == nil && parsedAllowed.Host != "" {
+			if allowedHost, ok := canonicalOriginHost(parsedAllowed.Scheme, parsedAllowed.Host); ok &&
+				strings.EqualFold(parsedOrigin.Scheme, parsedAllowed.Scheme) &&
+				originHost == allowedHost {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isTrustedProxyRequest reports whether the request's direct TCP peer falls
+// within one of the configured TrustedProxies CIDRs.
+func isTrustedProxyRequest(r *http.Request, trustedCIDRs []string) bool {
+	if len(trustedCIDRs) == 0 {
+		return false
+	}
+	peer, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		peer = r.RemoteAddr
+	}
+	peerIP, err := netip.ParseAddr(strings.Trim(strings.TrimSpace(peer), "[]"))
+	if err != nil {
+		return false
+	}
+	unmapped := peerIP.Unmap()
+	for _, value := range trustedCIDRs {
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(value))
+		if err == nil && (prefix.Contains(peerIP) || prefix.Contains(unmapped)) {
 			return true
 		}
 	}
 	return false
+}
+
+// forwardedProtoFirstHop returns the first non-empty comma-delimited hop from
+// X-Forwarded-Proto so multi-hop TLS proxies (e.g. "https, http") preserve the
+// client-facing protocol.
+func forwardedProtoFirstHop(r *http.Request) string {
+	for _, raw := range r.Header.Values("X-Forwarded-Proto") {
+		for _, part := range strings.Split(raw, ",") {
+			if hop := strings.TrimSpace(part); hop != "" {
+				return hop
+			}
+		}
+	}
+	return ""
+}
+
+// canonicalOriginHost lowercases host and strips the default port for scheme
+// (:80 for http, :443 for https) so explicit default ports compare equal.
+func canonicalOriginHost(scheme, host string) (string, bool) {
+	trimmed := strings.TrimSpace(host)
+	if trimmed == "" {
+		return "", false
+	}
+	schemeLower := strings.ToLower(scheme)
+	parsed, err := url.Parse(schemeLower + "://" + trimmed)
+	if err != nil || parsed.Host == "" || parsed.User != nil ||
+		parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", false
+	}
+	hostname := strings.ToLower(parsed.Hostname())
+	if hostname == "" {
+		return "", false
+	}
+	port := parsed.Port()
+	if (schemeLower == "http" && port == "80") || (schemeLower == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		return net.JoinHostPort(hostname, port), true
+	}
+	if strings.Contains(hostname, ":") {
+		return "[" + hostname + "]", true
+	}
+	return hostname, true
 }
 
 func validHerdrCorePutFilename(name string) bool {

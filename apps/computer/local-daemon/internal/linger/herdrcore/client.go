@@ -534,6 +534,7 @@ type EventStream struct {
 	framed     *FramedConn
 	channel    uint32
 	framedCh   *framedChannel
+	closedChan chan struct{}
 	pendingBuf []byte
 
 	closeOnce sync.Once
@@ -679,6 +680,11 @@ func (es *EventStream) nextFramed(ctx context.Context) (StreamMessage, error) {
 }
 
 func (es *EventStream) nextFramedRaw(ctx context.Context) (Frame, bool, error) {
+	select {
+	case <-es.closedChan:
+		return Frame{}, false, nil
+	default:
+	}
 	if es.framedCh == nil {
 		return Frame{}, false, nil
 	}
@@ -690,17 +696,28 @@ func (es *EventStream) nextFramedRaw(ctx context.Context) (Frame, bool, error) {
 	select {
 	case <-ctx.Done():
 		return Frame{}, false, ctx.Err()
+	case <-es.closedChan:
+		return Frame{}, false, nil
 	case frame := <-es.framedCh.frames:
 		return frame, true, nil
 	case <-es.framedCh.done:
-		return Frame{}, false, nil
+		return es.drainFramedRaw()
 	case <-es.framed.closed:
-		select {
-		case frame := <-es.framedCh.frames:
-			return frame, true, nil
-		default:
-			return Frame{}, false, nil
-		}
+		return es.drainFramedRaw()
+	}
+}
+
+func (es *EventStream) drainFramedRaw() (Frame, bool, error) {
+	select {
+	case <-es.closedChan:
+		return Frame{}, false, nil
+	default:
+	}
+	select {
+	case frame := <-es.framedCh.frames:
+		return frame, true, nil
+	default:
+		return Frame{}, false, nil
 	}
 }
 
@@ -749,6 +766,9 @@ func decodeStreamLine(line []byte) (StreamMessage, bool, error) {
 // Close ends the subscription stream.
 func (es *EventStream) Close() error {
 	es.closeOnce.Do(func() {
+		if es.closedChan != nil {
+			close(es.closedChan)
+		}
 		if es.framed != nil {
 			_ = es.framed.SendClose(es.channel)
 			es.framed.unregisterChannel(es.channel)
@@ -765,9 +785,10 @@ func (es *EventStream) Close() error {
 // closing its buffered channel, eliminating send-on-closed-channel panics
 // between readLoop and concurrent unregisterChannel/shutdown calls.
 type framedChannel struct {
-	frames    chan Frame
-	done      chan struct{}
-	closeOnce sync.Once
+	frames       chan Frame
+	done         chan struct{}
+	closeOnce    sync.Once
+	remoteClosed bool
 }
 
 func (c *framedChannel) close() {
@@ -969,10 +990,11 @@ func (f *FramedConn) EventsSubscribe(ctx context.Context, params EventsSubscribe
 	channelID := *snapshot.Channel
 	framedCh := f.registerChannel(channelID)
 	return &EventStream{
-		Snapshot: snapshot,
-		framed:   f,
-		channel:  channelID,
-		framedCh: framedCh,
+		Snapshot:   snapshot,
+		framed:     f,
+		channel:    channelID,
+		framedCh:   framedCh,
+		closedChan: make(chan struct{}),
 	}, nil
 }
 
@@ -989,6 +1011,7 @@ func (f *FramedConn) Close() error {
 func (f *FramedConn) registerChannel(channelID uint32) *framedChannel {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	delete(f.closedChannels, channelID)
 	early := f.earlyFrames[channelID]
 	delete(f.earlyFrames, channelID)
 	size := framedChannelQueueSize
@@ -1000,6 +1023,9 @@ func (f *FramedConn) registerChannel(channelID uint32) *framedChannel {
 		done:   make(chan struct{}),
 	}
 	for _, frame := range early {
+		if frame.Kind == FrameClose {
+			entry.remoteClosed = true
+		}
 		entry.frames <- frame
 	}
 	select {
@@ -1014,12 +1040,19 @@ func (f *FramedConn) registerChannel(channelID uint32) *framedChannel {
 func (f *FramedConn) unregisterChannel(channelID uint32) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if entry, ok := f.channels[channelID]; ok {
+	entry, ok := f.channels[channelID]
+	if ok {
 		delete(f.channels, channelID)
 		entry.close()
 	}
 	delete(f.earlyFrames, channelID)
-	f.closedChannels[channelID] = true
+	select {
+	case <-f.closed:
+	default:
+		if ok && !entry.remoteClosed {
+			f.closedChannels[channelID] = true
+		}
+	}
 }
 
 func (f *FramedConn) readError() error {
@@ -1051,6 +1084,7 @@ func (f *FramedConn) shutdown(err error) {
 			delete(f.channels, channelID)
 		}
 		clear(f.earlyFrames)
+		clear(f.closedChannels)
 	}
 	f.mu.Unlock()
 }
@@ -1122,14 +1156,22 @@ func (f *FramedConn) dispatchChannel(frame Frame) {
 	f.mu.Lock()
 	entry, ok := f.channels[frame.Channel]
 	if !ok {
-		if !f.closedChannels[frame.Channel] {
-			existing, hasChan := f.earlyFrames[frame.Channel]
-			if (hasChan || len(f.earlyFrames) < maxEarlyChannels) && len(existing) < maxEarlyFramesPerChan {
-				f.earlyFrames[frame.Channel] = append(existing, frame)
+		if f.closedChannels[frame.Channel] {
+			if frame.Kind == FrameClose {
+				delete(f.closedChannels, frame.Channel)
 			}
+			f.mu.Unlock()
+			return
+		}
+		existing, hasChan := f.earlyFrames[frame.Channel]
+		if (hasChan || len(f.earlyFrames) < maxEarlyChannels) && len(existing) < maxEarlyFramesPerChan {
+			f.earlyFrames[frame.Channel] = append(existing, frame)
 		}
 		f.mu.Unlock()
 		return
+	}
+	if frame.Kind == FrameClose {
+		entry.remoteClosed = true
 	}
 	f.mu.Unlock()
 

@@ -114,6 +114,7 @@ export function acceptWebSocket(
   let buffer: Buffer = head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
   let fragmentedOpcode: number | null = null;
   let fragmentChunks: Buffer[] = [];
+  let fragmentCount = 0;
   let fragmentBytes = 0;
   let destroyTimer: NodeJS.Timeout | undefined;
 
@@ -121,6 +122,7 @@ export function acceptWebSocket(
     buffer = Buffer.alloc(0);
     fragmentedOpcode = null;
     fragmentChunks = [];
+    fragmentCount = 0;
     fragmentBytes = 0;
   };
 
@@ -253,7 +255,8 @@ export function acceptWebSocket(
           failProtocol(1002, "Unexpected continuation frame");
           return;
         }
-        if (fragmentChunks.length >= MAX_CONTINUATION_FRAGMENTS) {
+        fragmentCount += 1;
+        if (fragmentCount > MAX_CONTINUATION_FRAGMENTS) {
           failProtocol(1009, "Too many continuation fragments");
           return;
         }
@@ -270,6 +273,7 @@ export function acceptWebSocket(
           const finalOpcode = fragmentedOpcode;
           fragmentedOpcode = null;
           fragmentChunks = [];
+          fragmentCount = 0;
           fragmentBytes = 0;
           if (finalOpcode === WsOpcode.TEXT) {
             handlers.onText?.(full.toString("utf8"));
@@ -291,6 +295,7 @@ export function acceptWebSocket(
         } else {
           fragmentedOpcode = opcode;
           fragmentChunks = payload.length > 0 ? [payload] : [];
+          fragmentCount = 1;
           fragmentBytes = payload.length;
         }
       } else {
