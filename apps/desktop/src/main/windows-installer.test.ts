@@ -66,7 +66,7 @@ it("stops an earlier release before an install replaces its files", () => {
 });
 
 it("stores pre-compressed archives uncompressed while keeping regular files compressed", () => {
-  const section = block('Section "Linger"', "SectionEnd");
+  const section = block('Section "LingerX"', "SectionEnd");
   expect(section).not.toContain('\n  File /r "${STAGE}\\*"');
   expect(section).toContain(
     'File /r /x *.tar.gz /x *.tar.zst /x *.tgz /x *.zip "${STAGE}\\*"',

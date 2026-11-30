@@ -2958,7 +2958,6 @@ export class LocalServerModule implements Module {
       return undefined;
     const outcome = await new Promise<LegacyMigrationRun>((resolve) => {
       const launch = this.#installerInvocation(process.execPath, [
-        ...linuxNodeFdHygieneArgs(this.#options.platform),
         this.#installerScript(),
         "--home",
         home,
@@ -4014,7 +4013,6 @@ export class LocalServerModule implements Module {
   ): Promise<void> {
     const output = await new Promise<string>((resolve, reject) => {
       const launch = this.#installerInvocation(node, [
-        ...linuxNodeFdHygieneArgs(this.#options.platform),
         this.#installerScript(),
         "--home",
         home,

@@ -625,7 +625,7 @@ export class UpdaterModule implements Module {
         }),
         { mode: 0o600 },
       );
-      const spawnFn = this.#options.spawn ?? spawnProcess;
+      const spawnFn: SpawnSetup = this.#options.spawn ?? spawnProcess;
       const retryDelayMs =
         this.#options.spawnRetryDelayMs ?? SPAWN_RETRY_DELAY_MS;
       let child: SetupProcess | undefined;
