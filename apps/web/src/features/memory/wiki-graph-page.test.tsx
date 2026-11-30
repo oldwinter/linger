@@ -15,6 +15,7 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from "vitest";
 import { defineGlobalProperty } from "@/test/global-properties";
@@ -34,7 +35,8 @@ import {
   teamHubErrorResponse,
   type TestRouteHandler,
 } from "@/test/teamhub-test-server";
-import { translate } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { WikiGraphPage } from "./wiki-graph-page";
 import { wikiTimelineMessages as m } from "./wiki-timeline.messages";
@@ -618,6 +620,59 @@ describe("WikiGraphPage report search", () => {
       screen.getByRole("button", { name: "Open Daily for 2026-09-02" }),
     ).toBeVisible();
     expect(screen.queryByText(translate(m.noReportsMatch))).toBeNull();
+  });
+
+  it("keeps the report search in Chinese for a Chinese reader", async () => {
+    await setLanguage("zh-CN");
+    onTestFinished(() => resetLanguageForTest());
+    const runtime = await loggedInRuntime();
+    serveWikiStatus(runtime).mockResolvedValue(wikiStatus());
+    vi.spyOn(
+      runtime.client,
+      "getPersonalKnowledgeGraphVisualization",
+    ).mockResolvedValue(embeddedGraph());
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/memory", () => ({
+      items: [
+        dailyEntry(
+          "2026-09-01",
+          "# Daily 2026-09-01\n\n## Work\n\nShipped the timeline.\n",
+        ),
+        dailyEntry(
+          "2026-09-02",
+          "# Daily 2026-09-02\n\n## Work\n\nReviewed the flashback.\n",
+        ),
+      ],
+    }));
+
+    renderPage(runtime);
+
+    const words = zhCN.wikiTimeline;
+    const openDaily = (day: string) =>
+      zhCN.wiki.openDaily.replace("{day}", day);
+    const search = await screen.findByRole("searchbox", {
+      name: words.searchReports,
+    });
+    expect(search).toHaveAttribute(
+      "placeholder",
+      words.searchReportsPlaceholder,
+    );
+    expect(
+      await screen.findByRole("button", { name: openDaily("2026-09-01") }),
+    ).toBeVisible();
+
+    fireEvent.change(search, { target: { value: "nothing like this" } });
+    expect(await screen.findByText(words.noReportsMatch)).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: openDaily("2026-09-02") }),
+    ).toBeNull();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: words.clearReportSearch }),
+    );
+    expect(
+      await screen.findByRole("button", { name: openDaily("2026-09-01") }),
+    ).toBeVisible();
+    expect(screen.queryByText(words.noReportsMatch)).toBeNull();
   });
 });
 

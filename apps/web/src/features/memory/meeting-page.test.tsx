@@ -41,7 +41,8 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import { commonMessages } from "@/i18n/common.messages";
-import { translate } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { meetingPath } from "./meeting-routes";
 import { MeetingPage } from "./meeting-page";
@@ -1030,6 +1031,51 @@ describe("MeetingPage", () => {
     expect(
       within(reader).getByRole("button", { name: translate(m.previousMatch) }),
     ).toBeDisabled();
+  });
+
+  it("searches the transcript and names the meeting actions in Chinese", async () => {
+    await setLanguage("zh-CN");
+    const runtime = await loggedInRuntime();
+    const entry = meetingEntry();
+    serveMeetings(runtime, [entry]);
+    renderPage(runtime, `?entry=${entry.id}&file=transcript`);
+    onTestFinished(() => resetLanguageForTest());
+
+    const words = zhCN.meetings;
+    const reader = await screen.findByRole("article", { name: words.meeting });
+    expect(
+      within(reader).getByRole("button", { name: words.meetingActions }),
+    ).toBeVisible();
+    const search = within(reader).getByRole("searchbox", {
+      name: words.searchTranscript,
+    });
+    expect(search).toHaveAttribute("placeholder", words.searchTranscript);
+    await waitFor(() => expect(search).toBeEnabled());
+
+    const statuses = () =>
+      within(reader)
+        .getAllByRole("status")
+        .map((status) => status.textContent);
+    fireEvent.change(search, { target: { value: "blinks" } });
+    expect(statuses()).toContain(
+      words.matchCount.other.replace("{count}", "1"),
+    );
+    expect(
+      within(reader).getByRole("button", { name: words.previousMatch }),
+    ).toBeEnabled();
+    expect(
+      within(reader).getByRole("button", { name: words.nextMatch }),
+    ).toBeEnabled();
+
+    fireEvent.change(search, { target: { value: "no such words" } });
+    expect(statuses()).toContain(words.noMatches);
+
+    fireEvent.click(
+      within(reader).getByRole("button", {
+        name: words.clearTranscriptSearch,
+      }),
+    );
+    expect(search).toHaveValue("");
   });
 
   it("moves between matches with Previous and Next, wrapping at both ends", async () => {

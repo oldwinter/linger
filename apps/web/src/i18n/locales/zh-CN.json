@@ -3024,6 +3024,7 @@
     "signInRequired": "需要在 {computer} 上登录 {app}。"
   },
   "meetings": {
+    "askAnotherMe": "向 Another Me 提问",
     "askRecording": "向录音提问",
     "calendar": "会议日历",
     "cannotPlay": "此浏览器无法播放，请下载后收听。",
@@ -3075,6 +3076,7 @@
     },
     "matchPosition": "{current} / {count}",
     "meeting": "会议",
+    "meetingActions": "会议操作",
     "meetingCouldNotBeSent": "未能将会议发送到该 Room。",
     "meetingHeading": "会议 · {when}",
     "meetingNamed": "会议 {when}",

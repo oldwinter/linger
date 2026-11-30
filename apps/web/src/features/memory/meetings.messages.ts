@@ -98,6 +98,8 @@ export const meetingsMessages = defineMessages("meetings", {
   playbackPosition: "{current} of {total}",
 
   // Meeting reader actions.
+  meetingActions: "Meeting actions",
+  askAnotherMe: "Ask Another Me",
   askRecording: "Ask the recording",
   leaveRecording: "Leave the recording",
   keepAsPage: "Keep as a page",
