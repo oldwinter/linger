@@ -594,9 +594,14 @@ func TestFramedConnClosedChannelsClearedOnReuseAndShutdown(t *testing.T) {
 		if !replyAttach([]byte("reused-after-remote-close")) {
 			return
 		}
-		// Consume credit and client close.
-		_, _ = ReadFrame(reader)
-		_, _ = ReadFrame(reader)
+		// Drain remaining frames (credit and client close) and keep the peer
+		// connection open until fc.Close() delivers EOF so readLoop does not
+		// shut down FramedConn before the channel-99 assertions run.
+		for {
+			if _, err := ReadFrame(reader); err != nil {
+				return
+			}
+		}
 	}()
 
 	client := &Client{
