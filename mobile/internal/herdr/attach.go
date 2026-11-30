@@ -75,6 +75,7 @@ type AttachClient struct {
 	done           chan struct{}
 	pollWake       chan struct{}
 	lastPolled     string
+	modeExplicit   bool
 	terminalClosed bool
 	closed         bool
 }
@@ -326,6 +327,7 @@ func (a *AttachClient) Resize(_ context.Context, cols, rows int) error {
 func (a *AttachClient) SetMode(_ context.Context, observe bool) error {
 	a.mu.Lock()
 	a.opts.Observe = observe
+	a.modeExplicit = true
 	cols := a.opts.Cols
 	rows := a.opts.Rows
 	mode := a.mode
@@ -500,7 +502,7 @@ func (a *AttachClient) handleTextFrame(payload []byte) {
 		if env.Rows > 0 {
 			a.opts.Rows = env.Rows
 		}
-		if env.Observe != nil {
+		if env.Observe != nil && !a.modeExplicit {
 			a.opts.Observe = *env.Observe
 		}
 		a.mu.Unlock()
