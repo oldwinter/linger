@@ -38,6 +38,10 @@ import {
 import { registerOpenDocumentSession } from "@/features/rooms/documents/room-document-local-copies";
 import { defineGlobalProperty } from "@/test/global-properties";
 import { LogoutConfirmationDialog } from "./account-menu";
+import {
+  isDesktopLocalAccountSignedOut,
+  resetDesktopLocalSignInStateForTest,
+} from "./desktop-local-account";
 import { LOGOUT_UNSAVED_DOCUMENT_MESSAGE, useLogout } from "./use-logout";
 
 // Document editors open in this tab, one per actor; logout must close exactly
@@ -86,6 +90,7 @@ beforeEach(() => {
 afterEach(() => {
   releaseCarriedMeeting();
   vi.restoreAllMocks();
+  resetDesktopLocalSignInStateForTest();
 });
 
 function carryRecording() {
@@ -109,6 +114,23 @@ function carryRecording() {
 }
 
 describe("useLogout", () => {
+  it("marks the desktop local account signed out before revoking the Session", async () => {
+    const runtime = await testRuntime();
+    const broadcast = vi.spyOn(teamHubAuthenticationSignals, "broadcast");
+    let markedBeforeLogout = false;
+    runtime.server.on("POST", "/v0/auth/logout", () => {
+      markedBeforeLogout = isDesktopLocalAccountSignedOut();
+      return new Response(null, { status: 204 });
+    });
+
+    renderLogout(runtime);
+    fireEvent.click(await screen.findByRole("button", { name: "Log out" }));
+
+    expect(await screen.findByText("Signed out")).toBeInTheDocument();
+    await waitFor(() => expect(broadcast).toHaveBeenCalledOnce());
+    expect(markedBeforeLogout).toBe(true);
+    expect(isDesktopLocalAccountSignedOut()).toBe(true);
+  });
   it("keeps the authenticated state when TeamHub cannot revoke the Session", async () => {
     const disposeRecording = carryRecording();
     const runtime = await testRuntime();
@@ -153,6 +175,7 @@ describe("useLogout", () => {
     expect(screen.getByRole("button", { name: "Log out" })).toBeEnabled();
     expect(carriedMeetingSnapshot()?.title).toBe("Private meeting");
     expect(disposeRecording).not.toHaveBeenCalled();
+    expect(isDesktopLocalAccountSignedOut()).toBe(false);
   });
 
   it("orders outbox, revocation, navigation, local cleanup and broadcast; ignores duplicate requests", async () => {

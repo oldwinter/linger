@@ -19,6 +19,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Interface appearance preference (`linger.theme`), owned by Settings -> Profile and the account menu.",
   "components/ui/use-sidebar-width.ts":
     "Resized sidebar widths, per-Tenant layout state.",
+  "features/auth/desktop-local-account.ts":
+    "Persists the desktop explicit-logout marker across app restarts so automatic local sign-in stays paused after manual logout.",
   "features/local-models/last-models-computer.ts":
     "Per-Tenant last selected Computer on Settings -> Models, cleared on logout.",
   "features/memory/meeting-told-part.ts":

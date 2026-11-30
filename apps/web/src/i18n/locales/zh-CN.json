@@ -36,7 +36,6 @@
     "addNotionItems": {
       "other": "添加 {count} 项 Notion 内容"
     },
-    "addProfileSources": "添加个人资料来源",
     "addProviderKey": "添加 {provider} 密钥",
     "addSlackChannels": {
       "other": "添加 {count} 个 Slack 频道"
@@ -104,7 +103,6 @@
     "loadingAccounts": "正在加载账号…",
     "needsAttentionAccount": "需要在连接器中处理：{account}",
     "newPassword": "新密码",
-    "notConnected": "未连接",
     "notificationsDefault": "桌面通知已关闭。启用后，窗口在后台时也能收到未读提及提醒。",
     "notificationsDenied": "通知已被阻止。请在浏览器或系统设置中允许此站点发送通知，然后刷新页面。",
     "notificationsGranted": "桌面通知已开启。",
@@ -138,9 +136,6 @@
     "prefSnoozedRooms": "稍后提醒的 Room",
     "preferencesClearFailed": "无法清除偏好设置",
     "preferencesCleared": "已清除偏好设置",
-    "privacyAI": "只会更新你的个人资料。",
-    "privacyAccounts": "只会使用你选择的内容。",
-    "privacyFiles": "文件会保留在你的资料库中。",
     "private": "私密",
     "profileAppearance": "个人资料外观",
     "profileAppsUnavailable": "可用于个人资料的应用暂时不可用。",
@@ -1782,7 +1777,6 @@
     "noRuntimeModels": "这个 Runtime 上没有可用的模型，请检查它的状态和工作区访问权限。",
     "noRuntimes": "没有可用的 Runtime",
     "notCreatedTitle": "未能创建 Agent",
-    "offlineComputerHint": "这台电脑处于离线状态，连接后 Agent 就会开始工作。",
     "openingDescription": "正在打开对话，打个招呼吧！",
     "openingTitle": "你的 Agent 已就绪",
     "preparingDescription": "正在查找一台已连接的电脑。",
@@ -3930,8 +3924,7 @@
     "skipForNow": "暂时跳过",
     "skipPrompt": "<strong>跳过添加成员？</strong>之后可以通过这个 Room 右上角的成员头像列表 <avatars>Room 成员头像列表</avatars> 添加成员和 Agent。",
     "snapshotsLoadFailed": "无法加载已分享的快照。",
-    "youOwner": "（你，所有者）",
-    "yours": "你的"
+    "youOwner": "（你，所有者）"
   },
   "routePages": {
     "backToRooms": "返回我的 Room",
@@ -4390,9 +4383,6 @@
     "greetingWithName": "下午好，{name}",
     "kindAgent": "Agent",
     "kindHuman": "成员",
-    "launcherBody": "共享文档和消息话题，都在对话旁边。",
-    "launcherBodyWithAgent": "Agent 设置、Routine、活动和共享文档，都在对话旁边。",
-    "launcherFooter": "打开消息话题、文档或 Routine，就会显示在这里，对话保持原位。",
     "launcherTitle": "对话详情",
     "loadEarlierActivity": "加载更早的活动",
     "loadingActivity": "正在加载活动",
@@ -4985,9 +4975,6 @@
     "collectionUnavailable": "这组 Wiki 页面不可用。",
     "communicationStyle": "沟通风格",
     "companies": "公司",
-    "companyCount": {
-      "other": "{count} 家公司"
-    },
     "companyFiles": "公司文件",
     "connectSource": "连接 {app}",
     "connectedAccount": "已连接的账号",
@@ -5007,7 +4994,6 @@
     "editProfile": "编辑个人资料",
     "editProfileForm": "编辑个人资料",
     "editYourProfile": "编辑你的个人资料",
-    "edited": "编辑于 {date}",
     "email": "邮箱",
     "expandMeetings": "展开会议",
     "filterCollection": "筛选 {label}",
@@ -5017,7 +5003,6 @@
     "hiddenPage": "已隐藏 {title}",
     "hide": "隐藏",
     "hidePage": "隐藏 {title}",
-    "highlights": "要点",
     "introduceInRoom": "在 Room 中介绍你",
     "introducedInRoom": "已在 {room} 中介绍。",
     "keep": "保留",
@@ -5083,9 +5068,6 @@
       "other": "已写好 {count} 个页面"
     },
     "people": "人物",
-    "peopleCount": {
-      "other": "{count} 位人物"
-    },
     "peopleFiles": "人物文件",
     "playTheYear": "播放这一年",
     "pointedBackPage": "回指的页面",
@@ -5098,9 +5080,6 @@
     "profileSection": "个人资料章节",
     "profileSources": "个人资料来源",
     "profileTab": "个人资料",
-    "projectCount": {
-      "other": "{count} 个项目"
-    },
     "projectFiles": "项目文件",
     "projects": "项目",
     "readPagesWrittenSoFar": {
@@ -5143,9 +5122,6 @@
     "surpriseMeHint": "随机打开你的一个 Wiki 页面",
     "timeline": "时间线",
     "title": "Wiki",
-    "topicCount": {
-      "other": "{count} 个主题"
-    },
     "topicFiles": "主题文件",
     "topics": "主题",
     "undo": "撤销",
@@ -5221,8 +5197,6 @@
   "wikiTimeline": {
     "alsoOnThisDay": "同一天还有",
     "clearReportSearch": "清除报告搜索",
-    "closeDaily": "关闭日报",
-    "closeWeekly": "关闭周报",
     "contents": "目录",
     "copyFailedSelectReport": "复制失败。请选中报告正文并自行复制。",
     "copyReport": "复制报告",
@@ -5230,7 +5204,6 @@
     "dailyContent": "{day} 日报内容",
     "dailyContents": "日报目录",
     "dailyReport": "日报",
-    "dailySummary": "日报摘要",
     "dailyTimeline": "日报时间线",
     "dateWithYear": "{year}年{date}",
     "day": "天",
@@ -5262,26 +5235,7 @@
     "previousWeekCard": "上一周的卡片",
     "repeatedCursor": "加载报告时分页返回了重复的游标。",
     "reportCouldNotBeSent": "未能将报告发送到该 Room。",
-    "reportCount": {
-      "other": "{count} 份报告 · 按天浏览"
-    },
     "reportUnavailable": "报告不可用。",
-    "resizeDailyBottom": "拖动下边缘调整日报窗口大小",
-    "resizeDailyBottomLeft": "拖动左下角调整日报窗口大小",
-    "resizeDailyBottomRight": "拖动右下角调整日报窗口大小",
-    "resizeDailyLeft": "拖动左边缘调整日报窗口大小",
-    "resizeDailyRight": "拖动右边缘调整日报窗口大小",
-    "resizeDailyTop": "拖动上边缘调整日报窗口大小",
-    "resizeDailyTopLeft": "拖动左上角调整日报窗口大小",
-    "resizeDailyTopRight": "拖动右上角调整日报窗口大小",
-    "resizeWeeklyBottom": "拖动下边缘调整周报窗口大小",
-    "resizeWeeklyBottomLeft": "拖动左下角调整周报窗口大小",
-    "resizeWeeklyBottomRight": "拖动右下角调整周报窗口大小",
-    "resizeWeeklyLeft": "拖动左边缘调整周报窗口大小",
-    "resizeWeeklyRight": "拖动右边缘调整周报窗口大小",
-    "resizeWeeklyTop": "拖动上边缘调整周报窗口大小",
-    "resizeWeeklyTopLeft": "拖动左上角调整周报窗口大小",
-    "resizeWeeklyTopRight": "拖动右上角调整周报窗口大小",
     "retryDaily": "重试加载日报",
     "retryGraph": "重试加载图谱",
     "retryReports": "重试加载报告",
@@ -5300,7 +5254,6 @@
     "weeklyContent": "{day} 周报内容",
     "weeklyContents": "周报目录",
     "weeklyReport": "周报",
-    "weeklySummary": "周报摘要",
     "weeklyTimeline": "周报时间线"
   },
   "workItems": {

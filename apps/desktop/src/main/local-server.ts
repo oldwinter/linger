@@ -24,7 +24,7 @@ import {
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { createInterface } from "node:readline";
-import type { Readable } from "node:stream";
+import { Transform, type Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { createZstdDecompress } from "node:zlib";
@@ -32,6 +32,7 @@ import { createZstdDecompress } from "node:zlib";
 import { asError } from "@linger/service-kit";
 import {
   LocalIdentityError,
+  localSessionProof,
   proveLocalIdentity,
   readLocalIdentity,
   readLocalLogin,
@@ -90,7 +91,10 @@ import {
   windowsPrivateRefusal,
   type WindowsPrivateRefusal,
 } from "@linger/local-installation/windows-private";
-import { adoptUserEnvironment } from "@linger/local-installation/user-environment";
+import {
+  adoptUserEnvironment,
+  userEnvironmentPending,
+} from "@linger/local-installation/user-environment";
 
 import {
   NODE_RUNTIME_RELEASES,
@@ -429,6 +433,9 @@ export interface LocalServerOptions {
     email: string,
     password: string,
   ) => Promise<void>;
+  // Signs the app's web session in to the local server using the installation
+  // identity key without a password (signInWithLocalIdentity).
+  readonly signInLocal?: (server: LocalServerIdentity) => Promise<void>;
   // The installed server's identity; read from its private files by default.
   readonly serverIdentity?: (
     home: string,
@@ -621,6 +628,7 @@ export class LocalServerModule implements Module {
   #localModelsDegraded: LocalModelsDegradedStatus | undefined;
   #node: Promise<string> | undefined;
   #abort = new AbortController();
+  #reconcileAbort: AbortController | undefined;
   #inspectAbort: AbortController | undefined;
   #pruning: Promise<void> = Promise.resolve();
   #preStagedSources = new Map<string, PreStagedSourceState>();
@@ -740,6 +748,7 @@ export class LocalServerModule implements Module {
     });
     this.#offServerChanged = ctx.bus.on("server.changed", (serverUrl) => {
       if (this.#origin && sameOrigin(this.#origin, serverUrl)) return;
+      this.#cancelBackgroundReconcile();
       this.#origin = undefined;
       if (ctx.config.get().localServer !== false)
         ctx.config.update({ localServer: false });
@@ -768,6 +777,7 @@ export class LocalServerModule implements Module {
     // by itself once idle.
     this.#cancelPrestage("stopped");
     this.#cancelBifrostPrefetch("stopped");
+    this.#cancelBackgroundReconcile();
     this.#abort.abort();
     if (this.#busyCount > 0) {
       this.#busyCount = 0;
@@ -829,8 +839,11 @@ export class LocalServerModule implements Module {
         detached: launch.detached,
         // A detached Windows process otherwise opens its own console window.
         windowsHide: true,
+        // It runs after the app quits, maybe during an update's swap, and
+        // Windows refuses to rename a directory that is a process's cwd.
+        cwd: directory,
         stdio: ["ignore", output, output],
-        env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+        env: { ...this.#daemonEnv(), ELECTRON_RUN_AS_NODE: "1" },
       });
       child.once("error", (error) =>
         this.#ctx?.log.warn("local_server.local_models_stop_failed", {
@@ -883,14 +896,17 @@ export class LocalServerModule implements Module {
       !config.computerId
     )
       return;
-    const installerDirectory = path.join(
-      stagedBundle,
-      "Contents",
-      "Resources",
-      "app",
-      "dist",
-      "installer",
-    );
+    const isWindows = (this.#options.platform ?? process.platform) === "win32";
+    const installerDirectory = isWindows
+      ? path.join(stagedBundle, "resources", "app", "dist", "installer")
+      : path.join(
+          stagedBundle,
+          "Contents",
+          "Resources",
+          "app",
+          "dist",
+          "installer",
+        );
     const prepareTool = async (): Promise<void> => {
       const distributionFile = path.join(
         installerDirectory,
@@ -935,12 +951,13 @@ export class LocalServerModule implements Module {
     signal.throwIfAborted();
     const bundle = await this.#bundledRuntime(installerDirectory);
     signal.throwIfAborted();
-    const spec = this.#sharedNodeSpec(bundle, false);
+    const isWindows = (this.#options.platform ?? process.platform) === "win32";
+    const spec = this.#sharedNodeSpec(bundle, isWindows);
     if (!spec) return;
-    const source = this.#sharedBundledNodePath(false, installerDirectory);
+    const source = this.#sharedBundledNodePath(isWindows, installerDirectory);
     if (!source) return;
     const directory = this.#desktopDirectory("node", `v${spec.version}`);
-    const relativeBinary = path.join("bin", "node");
+    const relativeBinary = isWindows ? "node.exe" : path.join("bin", "node");
     if (existsSync(path.join(directory, relativeBinary))) return;
     const startedAt = Date.now();
     const copied = await this.#copySharedNode(
@@ -948,7 +965,7 @@ export class LocalServerModule implements Module {
       directory,
       relativeBinary,
       spec.sha256,
-      false,
+      isWindows,
       signal,
     );
     if (copied) {
@@ -1181,9 +1198,7 @@ export class LocalServerModule implements Module {
         (this.#options.platform ?? process.platform) === "win32"
       ) {
         try {
-          await (this.#options.checkPrivateLocation ?? windowsPrivateLocation)(
-            home,
-          );
+          await this.#checkPrivateLocation(home);
         } catch (error) {
           locationError =
             error instanceof Error ? error.message : String(error);
@@ -1410,6 +1425,14 @@ export class LocalServerModule implements Module {
       node,
       args,
       ...options,
+    });
+  }
+
+  #checkPrivateLocation(directory: string): Promise<void> {
+    if (this.#options.checkPrivateLocation)
+      return this.#options.checkPrivateLocation(directory);
+    return windowsPrivateLocation(directory, undefined, {
+      daemonExecutable: this.#options.daemonExecutable,
     });
   }
 
@@ -1815,9 +1838,7 @@ export class LocalServerModule implements Module {
     const run = async (): Promise<string> => {
       await this.#awaitSettling(previous, signal);
       if ((this.#options.platform ?? process.platform) === "win32") {
-        const checkPrivate =
-          this.#options.checkPrivateLocation ?? windowsPrivateLocation;
-        await checkPrivate(home);
+        await this.#checkPrivateLocation(home);
         signal.throwIfAborted();
       }
       return this.#ensureSource(home, signal, { silent: true });
@@ -2150,6 +2171,7 @@ export class LocalServerModule implements Module {
     const status = this.status();
     if (!status.available)
       throw new Error("Running LingerX on this computer is not supported here");
+    this.#cancelBackgroundReconcile();
     const signal = this.#abort.signal;
     const home = this.#location ?? this.#home;
     const resolvedHome = path.resolve(home);
@@ -2215,17 +2237,15 @@ export class LocalServerModule implements Module {
       // target ownership) fail immediately instead of after installation and
       // enrollment.
       if (platform === "win32") {
-        const checkPrivate =
-          this.#options.checkPrivateLocation ?? windowsPrivateLocation;
         await this.#timed("private_paths", async () => {
-          await checkPrivate(home);
+          await this.#checkPrivateLocation(home);
           const daemonDirectory = this.#options.daemonDirectory;
           if (
             daemonDirectory &&
             path.resolve(daemonDirectory) !== path.resolve(home)
           ) {
             try {
-              await checkPrivate(daemonDirectory);
+              await this.#checkPrivateLocation(daemonDirectory);
             } catch (error) {
               // Do not tag a daemon-directory refusal as an install-location
               // refusal; moving the install folder does not move <userData>.
@@ -2383,6 +2403,29 @@ export class LocalServerModule implements Module {
         }
       };
       const signInOwner = async (): Promise<void> => {
+        if (this.#options.signInLocal) {
+          try {
+            await this.#timed("sign_in_as", async () => {
+              await this.#options.signInLocal!(
+                await this.#serverIdentity(home, job.origin),
+              );
+            });
+            return;
+          } catch (error) {
+            if (error instanceof LocalServerUnverifiedError) {
+              this.#ctx?.log.warn("local_server.identity_unverified", {
+                reason: error.reason,
+              });
+              this.#serverCheck = undefined;
+              throw error;
+            }
+            if (
+              !(error instanceof SignInRejectedError && error.status === 404)
+            ) {
+              throw error;
+            }
+          }
+        }
         const login = await installer.login();
         await this.#timed("sign_in_as", () =>
           this.#signInAs(home, job.origin, login.email, login.password),
@@ -2626,14 +2669,38 @@ export class LocalServerModule implements Module {
     );
   }
 
-  // Signs the window in to the installed Linger with its owner account; the
-  // password goes from the file to the server and nowhere else.
+  // Signs the window in to the installed Linger with its owner account.
+  // Prefers passwordless local identity sign-in (POST /v0/local/session) and
+  // falls back to local-account.json on 404 for older TeamHub builds.
   async signInWithAccount(): Promise<void> {
     const record = await this.#windowRecord();
     if (!record)
       throw new Error(
         "This window is not showing the LingerX on this computer.",
       );
+    if (this.#options.signInLocal) {
+      try {
+        await this.#options.signInLocal(
+          await this.#serverIdentity(record.home, record.origin),
+        );
+        return;
+      } catch (error) {
+        if (error instanceof LocalServerUnverifiedError) {
+          this.#ctx?.log.warn("local_server.identity_unverified", {
+            reason: error.reason,
+          });
+          this.#serverCheck = undefined;
+          throw new Error(signInFailure(error, "local-identity"), {
+            cause: error,
+          });
+        }
+        if (!(error instanceof SignInRejectedError && error.status === 404)) {
+          throw new Error(signInFailure(error, "local-identity"), {
+            cause: error,
+          });
+        }
+      }
+    }
     const account = await this.account();
     try {
       await this.#signInAs(
@@ -2891,6 +2958,7 @@ export class LocalServerModule implements Module {
       return undefined;
     const outcome = await new Promise<LegacyMigrationRun>((resolve) => {
       const launch = this.#installerInvocation(process.execPath, [
+        ...linuxNodeFdHygieneArgs(this.#options.platform),
         this.#installerScript(),
         "--home",
         home,
@@ -2900,7 +2968,7 @@ export class LocalServerModule implements Module {
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
         env: {
-          ...process.env,
+          ...this.#daemonEnv(),
           ELECTRON_RUN_AS_NODE: "1",
           LINGER_HOME: home,
         },
@@ -3432,11 +3500,22 @@ export class LocalServerModule implements Module {
           bundle.archive!.file,
           installerDirectory,
         );
-        await this.#checkArchive(file, bundle.archive!.sha256, signal);
-        signal.throwIfAborted();
-        // Unpacked in place: renaming a folder of fresh files waited up to
-        // 30 s for Windows' scanners.
-        await this.#unpackInto(file, directory, signal);
+        if (file.endsWith(".zst")) {
+          // Unpack in place: renaming a folder of fresh files on Windows
+          // waits up to ~30 s for scanners, and a stage adds no safety since
+          // a failure removes the directory and the verified mark is written
+          // last, so a partial tree is never treated as verified.
+          await this.#unpackInto(file, directory, signal, {
+            verifySha256: bundle.archive!.sha256,
+            ...(bundle.archive!.bytes !== undefined
+              ? { verifyBytes: bundle.archive!.bytes }
+              : {}),
+          });
+        } else {
+          await this.#checkArchive(file, bundle.archive!.sha256, signal);
+          signal.throwIfAborted();
+          await this.#unpackInto(file, directory, signal);
+        }
       }
       signal.throwIfAborted();
       // The record written last marks it complete, and the installer then
@@ -3695,19 +3774,23 @@ export class LocalServerModule implements Module {
   // update deleted. They move once into the instance's user.env, which the
   // installer reads and every update keeps; a developer's checkout is left
   // alone.
-  async #adoptSourceKeys(home: string): Promise<void> {
-    if (this.#options.checkout) return;
+  async #adoptSourceKeys(home: string): Promise<boolean> {
+    if (this.#options.checkout) return false;
     const parent = path.join(home, "desktop", "source");
     const root = path.join(home, "instances", LOCAL_INSTANCE);
+    let movedAny = false;
     for (const entry of await readdir(parent).catch(() => [] as string[])) {
       const moved = await adoptUserEnvironment(
         root,
         path.join(parent, entry, ".env"),
         (keys) => this.#ctx?.log.warn("local_server.keys_not_moved", { keys }),
       );
-      if (moved.length)
+      if (moved.length) {
+        movedAny = true;
         this.#ctx?.log.info("local_server.keys_moved", { keys: moved });
+      }
     }
+    return movedAny;
   }
 
   #schedulePruneSources(
@@ -3871,8 +3954,10 @@ export class LocalServerModule implements Module {
     file: string,
     unpacked: string,
     signal: AbortSignal,
+    verify?: { readonly verifySha256?: string; readonly verifyBytes?: number },
   ): Promise<void> {
     await unpackArchive(file, unpacked, signal, {
+      ...verify,
       onFallback: (command) =>
         this.#ctx?.log.warn("local_server.tar_fallback", {
           command,
@@ -3929,6 +4014,7 @@ export class LocalServerModule implements Module {
   ): Promise<void> {
     const output = await new Promise<string>((resolve, reject) => {
       const launch = this.#installerInvocation(node, [
+        ...linuxNodeFdHygieneArgs(this.#options.platform),
         this.#installerScript(),
         "--home",
         home,
@@ -3939,7 +4025,7 @@ export class LocalServerModule implements Module {
       const child = spawn(launch.command, launch.args, {
         stdio: ["pipe", "pipe", "ignore"],
         windowsHide: true,
-        env: { ...process.env, LINGER_HOME: home },
+        env: { ...this.#daemonEnv(), LINGER_HOME: home },
         signal,
       });
       let text = "";
@@ -4264,12 +4350,72 @@ export class LocalServerModule implements Module {
     }
   }
 
+  #cancelBackgroundReconcile(): void {
+    this.#reconcileAbort?.abort();
+    this.#reconcileAbort = undefined;
+  }
+
+  async #reconcileAfterFastReady(
+    record: LocalRecord,
+    controller: AbortController,
+    signal: AbortSignal,
+    startedAt: number,
+  ): Promise<void> {
+    let stage = "ensure_node";
+    try {
+      const serving = await this.#runResume(
+        record,
+        record.repo,
+        signal,
+        (next) => {
+          stage = next;
+        },
+        { skipAdoptKeys: true },
+      );
+      if (signal.aborted) return;
+      const origin =
+        serving.origin ??
+        (await this.#readInstanceOrigin(record.home)) ??
+        record.origin;
+      if (signal.aborted) return;
+      if (!this.#origin || !sameOrigin(this.#origin, record.origin)) return;
+      if (origin !== record.origin) {
+        await this.#writeRecord({ ...record, origin });
+        if (signal.aborted) return;
+        if (!this.#origin || !sameOrigin(this.#origin, record.origin)) return;
+        this.#ctx?.log.info("local_server.origin_moved", {
+          from: record.origin,
+          to: origin,
+        });
+        this.#ready(origin, record.origin, "port_moved");
+        await this.#syncLocalGateway(record.home, origin, record.origin);
+        if (signal.aborted) return;
+      }
+      this.#ctx?.bus.emit("local-server.changed");
+      this.#ctx?.log.info("local_server.resume_succeeded", {
+        total_ms: Date.now() - startedAt,
+        background: true,
+      });
+    } catch (error) {
+      if (signal.aborted) return;
+      const message = error instanceof Error ? error.message : String(error);
+      this.#ctx?.log.warn("local_server.resume_background_failed", {
+        stage,
+        total_ms: Date.now() - startedAt,
+        error: this.#formatResumeError(message),
+      });
+    } finally {
+      if (this.#reconcileAbort === controller) this.#reconcileAbort = undefined;
+    }
+  }
+
   // Runs the installer headless against the saved instance; it starts only
   // the services that are not running and asks for nothing. When this app
   // brings a newer source package (it was installed over an older one), the
   // services move to it first: the window and the Computer already are this
   // version, and the older services would serve the older interface.
   async #resume(record: LocalRecord, signal: AbortSignal): Promise<void> {
+    this.#cancelBackgroundReconcile();
     let currentRecord = record;
     this.#origin = record.origin;
     this.#resuming = true;
@@ -4283,6 +4429,8 @@ export class LocalServerModule implements Module {
       const versionChanged =
         !currentRecord.version ||
         compareVersions(this.#options.version, currentRecord.version) > 0;
+      let repoValid: boolean | undefined;
+      let keysAlreadyAdopted = false;
       if (update) {
         // The services restart even if they still answer. A same-version
         // bundle refresh shows Starting instead of claiming a new version.
@@ -4301,6 +4449,7 @@ export class LocalServerModule implements Module {
         // The window would show the server as unreachable until it is back.
         const checkStartedAt = Date.now();
         let reachable = await this.#reachable(currentRecord.origin);
+        let serverVerified = false;
         if (!reachable) {
           // If an earlier restart moved the instance onto a new port before
           // desktop state caught up, follow the live origin right away instead
@@ -4322,13 +4471,71 @@ export class LocalServerModule implements Module {
             this.#ready(moved, previous, "port_moved");
             await this.#syncLocalGateway(currentRecord.home, moved, previous);
             reachable = true;
+            serverVerified = true;
           }
         }
         this.#ctx?.log.info("local_server.resume_stage", {
           stage: "fast_ready_check",
           ms: Date.now() - checkStartedAt,
         });
-        if (!reachable) windows?.showStarting();
+        if (!reachable) {
+          windows?.showStarting();
+        } else {
+          repoValid = await validateSourceRepository(currentRecord.repo).then(
+            () => true,
+            () => false,
+          );
+          const existingRuntimeEnv = this.#ctx?.config.get().runtimeEnvironment;
+          const hasRuntimeEnv = Boolean(
+            existingRuntimeEnv && Object.keys(existingRuntimeEnv).length > 0,
+          );
+          if (repoValid && hasRuntimeEnv) {
+            const verified =
+              serverVerified || (await this.#checkServer(currentRecord));
+            if (verified) {
+              const keysMoved = await this.#adoptSourceKeys(currentRecord.home);
+              keysAlreadyAdopted = true;
+              signal.throwIfAborted();
+              // Keys waiting in user.env make the background resume restart
+              // the services, so that resume runs in the foreground instead.
+              if (
+                !keysMoved &&
+                !(await this.#userEnvironmentPending(currentRecord.home))
+              ) {
+                if (!serverVerified) {
+                  this.#ready(
+                    currentRecord.origin,
+                    currentRecord.origin,
+                    "resume_ready",
+                  );
+                  await this.#syncLocalGateway(
+                    currentRecord.home,
+                    currentRecord.origin,
+                    currentRecord.origin,
+                  );
+                  signal.throwIfAborted();
+                }
+                this.#set("ready", "Linger is running on this computer.");
+                this.#ctx?.log.info("local_server.resume_fast_ready", {
+                  ms: Date.now() - startedAt,
+                });
+                const reconcileAbort = new AbortController();
+                this.#reconcileAbort = reconcileAbort;
+                const reconcileSignal = AbortSignal.any([
+                  signal,
+                  reconcileAbort.signal,
+                ]);
+                void this.#reconcileAfterFastReady(
+                  currentRecord,
+                  reconcileAbort,
+                  reconcileSignal,
+                  startedAt,
+                );
+                return;
+              }
+            }
+          }
+        }
       }
       // A source folder the installer no longer runs is unpacked again from
       // this app's package: one removed since (by hand, or a cleanup that an
@@ -4337,10 +4544,13 @@ export class LocalServerModule implements Module {
         this.#options.sourceArchive &&
         !this.#options.checkout &&
         (update ||
-          !(await validateSourceRepository(currentRecord.repo).then(
-            () => true,
-            () => false,
-          )))
+          !(
+            repoValid ??
+            (await validateSourceRepository(currentRecord.repo).then(
+              () => true,
+              () => false,
+            ))
+          ))
           ? await this.#ensureSource(currentRecord.home, signal)
           : currentRecord.repo;
       const serving = await this.#runResume(
@@ -4350,6 +4560,7 @@ export class LocalServerModule implements Module {
         (next) => {
           stage = next;
         },
+        { skipAdoptKeys: keysAlreadyAdopted },
       );
       // The installer moves the web port off one another program took. The
       // record and the window follow the origin together (a launch resumes
@@ -4462,6 +4673,7 @@ export class LocalServerModule implements Module {
   // Install sets this computer up again in the same location, keeping what
   // is left of that instance.
   async #reset(): Promise<void> {
+    this.#cancelBackgroundReconcile();
     const ctx = this.#ctx!;
     try {
       await rm(this.#recordFile(), { force: true });
@@ -4479,6 +4691,16 @@ export class LocalServerModule implements Module {
     ctx.bus.emit("setup.open");
   }
 
+  // An unreadable instance counts as pending so the resume runs in front.
+  async #userEnvironmentPending(home: string): Promise<boolean> {
+    try {
+      const instance = await loadInstance({ name: LOCAL_INSTANCE, home });
+      return !instance || (await userEnvironmentPending(instance));
+    } catch {
+      return true;
+    }
+  }
+
   // The services can stop while the window shows them. Their supervisors
   // restart them, so one that does not answer first gets `graceMs` to come
   // back, checked again during it; one still silent after that (its
@@ -4489,7 +4711,15 @@ export class LocalServerModule implements Module {
     graceMs: number,
     throttled: boolean,
   ): Promise<void> {
-    if (this.#recovering || this.#resuming || this.#phase !== "ready") return;
+    // A background reconcile may restart the services itself; resuming now
+    // would abort it mid-restart.
+    if (
+      this.#recovering ||
+      this.#resuming ||
+      this.#reconcileAbort ||
+      this.#phase !== "ready"
+    )
+      return;
     if (
       throttled &&
       this.#recoveredAt !== undefined &&
@@ -4505,7 +4735,7 @@ export class LocalServerModule implements Module {
         await delay(graceMs / checks, undefined, {
           signal: this.#abort.signal,
         });
-        if (this.#resuming) return;
+        if (this.#resuming || this.#reconcileAbort) return;
         record = await this.#windowRecord();
         if (!record || (await this.#stillAnswers(record.origin))) return;
       }
@@ -4575,8 +4805,9 @@ export class LocalServerModule implements Module {
     repo: string,
     signal: AbortSignal,
     onStage?: (stage: string) => void,
+    options?: { readonly skipAdoptKeys?: boolean },
   ): Promise<{ source?: string; origin?: string; revived: boolean }> {
-    await this.#adoptSourceKeys(record.home);
+    if (!options?.skipAdoptKeys) await this.#adoptSourceKeys(record.home);
     // Resolved while the Node runtime is checked, so a slow PAC script does
     // not add to the start.
     const proxyEnv = this.#systemProxyEnv();
@@ -4669,6 +4900,7 @@ export class LocalServerModule implements Module {
         drainTimer.unref?.();
       });
     });
+    signal.throwIfAborted();
     this.#ctx?.log.info("local_server.resume_stage", {
       stage: "installer_resume",
       ms: Date.now() - resumeStartedAt,
@@ -4929,7 +5161,7 @@ interface BundledRuntime {
   target: string;
   sourceArchiveSha256: string;
   layout?: "archive" | "directory";
-  archive?: { file: string; sha256: string };
+  archive?: { file: string; sha256: string; bytes?: number };
   // runtime/files.json, when the services are a folder.
   directory?: { file: string; sha256: string };
   // The shared Computer tools binary, or a legacy release archive / folder copy.
@@ -6187,9 +6419,14 @@ export class SignInRejectedError extends Error {
 }
 
 // What a person can do about a failed sign-in with this computer's account.
-export const signInFailure = (error: unknown): string => {
+export const signInFailure = (
+  error: unknown,
+  mode: "password" | "local-identity" = "password",
+): string => {
   if (error instanceof SignInRejectedError && error.status === 401)
-    return "The saved password no longer works. Log in with your email and password.";
+    return mode === "local-identity"
+      ? "Could not verify this computer's session with Linger. Log in with your email and password."
+      : "The saved password no longer works. Log in with your email and password.";
   // fetch rejects with a TypeError when nothing answers, and with a
   // TimeoutError or AbortError when the answer takes too long. What answers
   // without proving it is this installation's server is not Linger either.
@@ -6258,6 +6495,43 @@ export const proveLocalServer = async (
     throw error;
   }
 };
+
+// Signs in to the local server using the installation's shared identity key
+// (POST /v0/local/session) without reading or transmitting the owner password.
+export async function signInWithLocalIdentity(
+  server: LocalServerIdentity,
+  setCookie: (cookie: SetCookie) => Promise<void>,
+  fetcher: typeof fetch = fetch,
+): Promise<void> {
+  await proveLocalServer(server, fetcher);
+  const nonce = randomBytes(32).toString("base64url");
+  const timestamp = Math.floor(Date.now() / 1000);
+  const proof = localSessionProof(
+    server.key,
+    nonce,
+    timestamp,
+    server.origin,
+  ).toString("base64url");
+  const response = await fetcher(new URL("/v0/local/session", server.teamhub), {
+    method: "POST",
+    headers: {
+      accept: "application/json",
+      "content-type": "application/json",
+      origin: server.origin,
+    },
+    body: JSON.stringify({ nonce, timestamp, proof }),
+    redirect: "error",
+    signal: AbortSignal.timeout(30_000),
+  });
+  await response.body?.cancel();
+  if (!response.ok) throw new SignInRejectedError(response.status);
+  const cookies = response.headers
+    .getSetCookie()
+    .map(parseSetCookie)
+    .filter((cookie) => cookie !== undefined);
+  if (!cookies.length) throw new Error("Signing in to Linger failed");
+  for (const cookie of cookies) await setCookie(cookie);
+}
 
 // Signs in to the local server with its owner and hands the session cookies
 // to the app's web session; the password is never stored, and is sent only
@@ -6399,6 +6673,41 @@ export interface UnpackArchiveOptions {
   readonly runCommand?: typeof run;
   readonly fallback?: typeof extractArchiveFallback;
   readonly onFallback?: (command: string) => void;
+  readonly verifySha256?: string;
+  readonly verifyBytes?: number;
+}
+
+async function digestArchiveFile(
+  file: string,
+  signal: AbortSignal,
+): Promise<{ sha256: string; bytes: number }> {
+  const hash = createHash("sha256");
+  let bytes = 0;
+  for await (const chunk of createReadStream(file, { signal })) {
+    const buffer = chunk as Buffer;
+    bytes += buffer.length;
+    hash.update(buffer);
+  }
+  return { sha256: hash.digest("hex"), bytes };
+}
+
+function assertArchiveIntegrity(
+  file: string,
+  actual: { sha256: string; bytes: number },
+  expected: { verifySha256?: string; verifyBytes?: number },
+  cause?: unknown,
+): void {
+  if (
+    (expected.verifyBytes !== undefined &&
+      actual.bytes !== expected.verifyBytes) ||
+    (expected.verifySha256 !== undefined &&
+      actual.sha256 !== expected.verifySha256)
+  ) {
+    throw new Error(
+      `The bundled ${path.basename(file)} is damaged`,
+      cause !== undefined ? { cause } : undefined,
+    );
+  }
 }
 
 // Unpacks `file` (stripping its single top-level directory) into an empty
@@ -6415,40 +6724,23 @@ export async function unpackArchive(
   const command = options.command ?? tarCommand(platform);
   const runCommand = options.runCommand ?? run;
   const fallback = options.fallback ?? extractArchiveFallback;
-  await removeRetrying(unpacked);
-  await mkdir(unpacked, { recursive: true, mode: 0o700 });
-  try {
-    // Windows' tar may not read zstd; Node's zlib does, and tar reads stdin.
-    if (file.endsWith(".zst")) {
-      await runCommand(
-        command,
-        ["-xf", "-", "--strip-components=1"],
-        unpacked,
-        signal,
-        createReadStream(file, { signal }).pipe(createZstdDecompress()),
+  const shouldVerify =
+    options.verifySha256 !== undefined || options.verifyBytes !== undefined;
+  // `reason` says why tar was not used; `cause` is tar's own failure.
+  // `verified` skips hashing the archive again when that already happened.
+  const extractWithFallback = async (
+    reason: string,
+    cause?: unknown,
+    verified = false,
+  ): Promise<void> => {
+    if (shouldVerify && !verified) {
+      assertArchiveIntegrity(
+        file,
+        await digestArchiveFile(file, signal),
+        options,
+        cause,
       );
-      return;
     }
-    // Windows' tar.exe reads argv in the ANSI code page, so pass a relative path
-    // from the resolved destination when both share a drive; POSIX tar is UTF-8
-    // native and takes the archive path directly without symlink depth drift.
-    let archiveArg = file;
-    let cwd = unpacked;
-    if (platform === "win32") {
-      const realUnpacked = await realpath(unpacked).catch(() => unpacked);
-      const realFile = await realpath(file).catch(() => file);
-      archiveArg = path.relative(realUnpacked, realFile);
-      cwd = realUnpacked;
-    }
-    await runCommand(
-      command,
-      ["-xf", archiveArg, "--strip-components=1"],
-      cwd,
-      signal,
-    );
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
-    options.onFallback?.(command);
     await removeRetrying(unpacked);
     await mkdir(unpacked, { recursive: true, mode: 0o700 });
     try {
@@ -6463,10 +6755,137 @@ export async function unpackArchive(
           ? "Restore Windows tar.exe or reinstall LingerX."
           : "Install tar or reinstall LingerX.";
       throw new Error(
-        `Failed to unpack ${path.basename(file)}: ${command} was not found (ENOENT) and the built-in extractor failed (${detail}). ${hint}`,
+        `Failed to unpack ${path.basename(file)}: ${reason} and the built-in extractor failed (${detail}). ${hint}`,
         { cause: fallbackError },
       );
     }
+  };
+  await removeRetrying(unpacked);
+  await mkdir(unpacked, { recursive: true, mode: 0o700 });
+  try {
+    // Windows' tar may not read zstd; Node's zlib does, and tar reads stdin.
+    if (file.endsWith(".zst")) {
+      if (!shouldVerify) {
+        const source = createReadStream(file, { signal });
+        const decompressor = createZstdDecompress();
+        source.on("error", (err) => {
+          if (!decompressor.destroyed) decompressor.destroy(err);
+        });
+        decompressor.on("error", () => {
+          // Handled through runCommand's pipeline/termination path.
+        });
+        try {
+          await runCommand(
+            command,
+            ["-xf", "-", "--strip-components=1"],
+            unpacked,
+            signal,
+            source.pipe(decompressor),
+          );
+        } finally {
+          if (!source.destroyed) source.destroy();
+          if (!decompressor.destroyed) decompressor.destroy();
+        }
+        return;
+      }
+      const hash = createHash("sha256");
+      let bytes = 0;
+      let meterFlushed = false;
+      const source = createReadStream(file, { signal });
+      const meter = new Transform({
+        transform(chunk: Buffer, _encoding, callback) {
+          bytes += chunk.length;
+          hash.update(chunk);
+          callback(null, chunk);
+        },
+        flush(callback) {
+          meterFlushed = true;
+          callback();
+        },
+      });
+      const decompressor = createZstdDecompress();
+      source.on("error", (err) => {
+        if (!meter.destroyed) meter.destroy(err);
+        if (!decompressor.destroyed) decompressor.destroy(err);
+      });
+      meter.on("error", (err) => {
+        if (!decompressor.destroyed) decompressor.destroy(err);
+      });
+      decompressor.on("error", () => {
+        // Handled through runCommand's pipeline/termination path.
+      });
+      const input = source.pipe(meter).pipe(decompressor);
+      try {
+        await runCommand(
+          command,
+          ["-xf", "-", "--strip-components=1"],
+          unpacked,
+          signal,
+          input,
+        );
+      } catch (error) {
+        if (
+          signal.aborted ||
+          (error as NodeJS.ErrnoException)?.code === "ENOENT"
+        )
+          throw error;
+        const actual = meterFlushed
+          ? { sha256: hash.digest("hex"), bytes }
+          : await digestArchiveFile(file, signal);
+        assertArchiveIntegrity(file, actual, options, error);
+        throw error;
+      } finally {
+        if (!source.destroyed) source.destroy();
+        if (!meter.destroyed) meter.destroy();
+        if (!decompressor.destroyed) decompressor.destroy();
+      }
+      const actual = meterFlushed
+        ? { sha256: hash.digest("hex"), bytes }
+        : await digestArchiveFile(file, signal);
+      assertArchiveIntegrity(file, actual, options);
+      return;
+    }
+    if (shouldVerify) {
+      assertArchiveIntegrity(
+        file,
+        await digestArchiveFile(file, signal),
+        options,
+      );
+    }
+    // Windows' tar.exe reads argv in the ANSI code page, so pass a relative path
+    // from the resolved destination when both share a drive; POSIX tar is UTF-8
+    // native and takes the archive path directly without symlink depth drift.
+    let archiveArg = file;
+    let cwd = unpacked;
+    if (platform === "win32") {
+      const realUnpacked = await realpath(unpacked).catch(() => unpacked);
+      const realFile = await realpath(file).catch(() => file);
+      archiveArg = path.relative(realUnpacked, realFile);
+      cwd = realUnpacked;
+      // A non-ASCII path would reach tar.exe mangled, so the slower built-in
+      // extractor takes it; an ASCII path, even absolute across drives, is
+      // fine for tar.exe.
+      if (/\P{ASCII}/u.test(archiveArg)) {
+        options.onFallback?.(command);
+        // The archive was verified just above.
+        await extractWithFallback(
+          `${command} cannot read a non-ASCII archive path`,
+          undefined,
+          true,
+        );
+        return;
+      }
+    }
+    await runCommand(
+      command,
+      ["-xf", archiveArg, "--strip-components=1"],
+      cwd,
+      signal,
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+    options.onFallback?.(command);
+    await extractWithFallback(`${command} was not found (ENOENT)`, error);
   }
 }
 

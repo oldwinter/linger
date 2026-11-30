@@ -22,11 +22,10 @@ import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import type {
   TeamHubActor,
-  TeamHubTenantAgent,
   TeamHubTenantAgentAvailabilitySnapshot,
 } from "@/features/teamhub/teamhub-types";
 
-import { roomQueryOptions, tenantAgentsQueryOptions } from "../room-queries";
+import { roomQueryOptions } from "../room-queries";
 import { ActorAvatar } from "./actor-avatar";
 import { AvatarEditButton } from "./avatar-edit-button";
 import { agentInfoMessages } from "./agent-info.messages";
@@ -57,9 +56,7 @@ export function AgentInfoContent({
   details,
   detailsActions,
   dialogs,
-  description,
   onEditIdentity,
-  registration,
   roomId,
   runtimeDetails,
   tenantId,
@@ -77,17 +74,11 @@ export function AgentInfoContent({
   detailsActions?: ReactNode;
   dialogs?: ReactNode;
   runtimeDetails?: ReactNode;
-  description?: string;
   onEditIdentity?: () => void;
-  registration?: TeamHubTenantAgent;
   /** Routines are listed per Room, so the Routines tab needs the open Room. */
   roomId?: string;
 }) {
   const t = useT();
-  const { client } = useTeamHubRuntime();
-  const { data: agents } = useQuery(tenantAgentsQueryOptions(client, tenantId));
-  const liveRegistration =
-    agents?.items.find((item) => item.actor.id === actor.id) ?? registration;
   const [tab, setTab] = useState<AgentInfoTab>("basic");
   const [showRuntimeDetails, setShowRuntimeDetails] = useState(false);
   const tabId = useId();
@@ -101,9 +92,6 @@ export function AgentInfoContent({
         nameBusy={nameBusy}
         nameError={nameError}
         onSaveName={onSaveName}
-        description={
-          liveRegistration?.agent_type === "anotherme" ? undefined : description
-        }
         onEdit={onEditIdentity}
       />
       <div className="shrink-0 px-4 pb-4">
@@ -258,10 +246,8 @@ function AgentInfoIdentity({
   nameBusy,
   nameError,
   onSaveName,
-  description,
   onEdit,
 }: {
-  description?: string;
   actor: TeamHubActor;
   availability?: TeamHubTenantAgentAvailabilitySnapshot["availability"];
   canEdit: boolean;
@@ -389,11 +375,6 @@ function AgentInfoIdentity({
       {editing && nameError ? (
         <p className="mt-1 text-xs text-app-danger" role="alert">
           {nameError}
-        </p>
-      ) : null}
-      {description ? (
-        <p className="mt-1 line-clamp-2 max-w-[22rem] text-xs leading-[18px] text-muted-foreground">
-          {description}
         </p>
       ) : null}
       {availability ? (

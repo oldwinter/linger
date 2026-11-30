@@ -62,10 +62,6 @@ export function findWritableGrant(computer: LocalComputer) {
   );
 }
 
-/** Shown when an Agent is placed on a Computer that is not connected. */
-export const OFFLINE_COMPUTER_HINT =
-  "This computer is offline. The Agent starts working once it connects.";
-
 /** An offline Computer is a valid target: the Agent runs there once it
  * connects, with the Runtimes it last reported. */
 export function isMoveTargetComputer(computer: LocalComputer) {

@@ -77,9 +77,19 @@
   on the Desktop bundled Node (or `Linger.exe` with `ELECTRON_RUN_AS_NODE=1`,
   falling back to `LINGER_NODE` or `node` on `PATH` from source) inside a
   kill-on-close Job Object without routing arguments through `cmd.exe`. The
-  Daemon's Windows-only `platform` subcommand serves the Windows installer
-  helper (owner-only files, process identity, owned-process cleanup); nothing
-  else calls it.
+  Daemon's Windows-only `platform` subcommand (including persistent NDJSON
+  `platform --worker` mode) serves the Windows installer helper (owner-only
+  files, `validate-private-path`, `process-snapshot`, process identity, and
+  owned-process cleanup); its Windows-only `apply-windows-update <config-json>`
+  subcommand (`internal/platform/winupdate`) serves Desktop background
+  self-updates by moving its cwd to the config file's folder (Windows
+  refuses to rename a directory that is any process's cwd), waiting for the
+  exiting Desktop PID, preserving
+  `Uninstall Linger.exe` and `resources\stops-services`, swapping `installDir`
+  atomically with bounded retries and rollback, updating HKCU `DisplayVersion`
+  when `InstallLocation` matches, removing the empty `.Linger-update-*`
+  wrapper, and relaunching `Linger.exe` detached with that same folder as
+  its cwd; nothing else calls either.
 - Chrome invokes `linger-computer-daemon native-messaging` (or the sibling
   `linger-computer native-messaging` launcher) as the Native Messaging host
   `com.heylinger.computer`. Each running Daemon registers its control socket

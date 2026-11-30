@@ -19,6 +19,10 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 
 import { authMessages } from "./auth.messages";
 import { safeAuthenticationReturnTo } from "./authentication-return-to";
+import {
+  clearDesktopLocalAccountSignedOut,
+  markDesktopLocalAccountSignedOut,
+} from "./desktop-local-account";
 import { clearInterruptedPage } from "./interrupted-page";
 
 /** The English source; the confirmation itself follows the language on screen. */
@@ -72,7 +76,13 @@ export function useLogout({ returnTo }: { returnTo?: string } = {}) {
       await browserRoomMessageOutbox.clearAccount(identity.account.id);
       const endSignOut = beginTeamHubSignOut();
       try {
-        await teamHubDone(client.api.POST("/v0/auth/logout"));
+        markDesktopLocalAccountSignedOut();
+        try {
+          await teamHubDone(client.api.POST("/v0/auth/logout"));
+        } catch (error) {
+          clearDesktopLocalAccountSignedOut();
+          throw error;
+        }
         clearInterruptedPage();
         const safeReturnTo = safeAuthenticationReturnTo(returnTo ?? null);
         await navigate(

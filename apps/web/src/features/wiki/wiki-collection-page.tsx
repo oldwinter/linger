@@ -144,15 +144,15 @@ function WikiCollectionContent({ collection }: { collection: WikiCollection }) {
   return (
     <div className="workspace-content mx-auto w-full px-4 py-6 md:px-8">
       <WikiBack />
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+      <div className="mb-6 flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-2xl text-foreground">{label}</h1>
         <WikiCollectionCopyList label={label} pages={copyPages} />
       </div>
-      <p className="mb-6 text-sm text-muted-foreground">
-        {needle
-          ? formatCollectionCount(collection, pages.length, all.length, true)
-          : t(words.count, { count: all.length })}
-      </p>
+      {needle ? (
+        <p className="mb-4 text-sm text-muted-foreground">
+          {formatCollectionCount(collection, pages.length, all.length, true)}
+        </p>
+      ) : null}
       {/* Same search field as the Connectors catalog. */}
       <label className="mb-6 flex h-9 w-full items-center gap-2 rounded-lg border border-border bg-card px-3 text-muted-foreground transition-colors duration-150 hover:border-border-hover focus-within:border-foreground focus-within:ring-2 focus-within:ring-ring/40">
         <Icon icon={Search01Icon} size={14} />
@@ -191,23 +191,32 @@ function WikiCollectionContent({ collection }: { collection: WikiCollection }) {
           {t(m.documentsUnavailable)}
         </p>
       ) : pages.length ? (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        // One full-width row per page: the name and its description on the
+        // left, the date on the right.
+        <div className="flex flex-col gap-0.5">
           {pages.map(({ entry, snippet }) => (
             <WikiEntryLink
-              className="wiki-entity-card"
+              className="wiki-entity-card wiki-entity-row"
               documentPath={documentPath}
               entry={entry}
               key={entry.key}
               tenantId={tenantId}
             >
-              <span className="block text-sm font-medium text-foreground">
-                {entryName(entry)}
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-sm font-medium text-foreground">
+                  {entryName(entry)}
+                </span>
+                {(snippet ?? description(entry)) ? (
+                  <span className="mt-0.5 block truncate text-sm text-muted-foreground">
+                    {snippet ?? description(entry)}
+                  </span>
+                ) : null}
               </span>
-              <span className="mt-1 block text-sm text-muted-foreground">
-                {snippet ??
-                  (description(entry) ||
-                    (entry.published ? editedLabel(entry.published, t) : ""))}
-              </span>
+              {entry.published ? (
+                <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                  {editedLabel(entry.published)}
+                </span>
+              ) : null}
             </WikiEntryLink>
           ))}
         </div>
