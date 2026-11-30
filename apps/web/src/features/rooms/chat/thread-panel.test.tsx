@@ -246,6 +246,81 @@ describe("ThreadPanel", () => {
     expect(screen.getByText("Thread root")).toBeVisible();
   });
 
+  it("renders a reply mention targeting the current user even when mentionOptions excludes them", async () => {
+    const runtime = createTestTeamHubRuntime();
+    acceptRoomMessages(runtime);
+
+    const jenny = runtime.seed.actors.find(
+      (actor) => actor.id === "actor-jenny",
+    )!;
+    const page = await listRoomMessages(runtime, "room-all");
+    const root = page.items.find((item) => item.id === "message-2");
+    if (!root) throw new Error("Fixture Message message-2 is missing.");
+
+    const threadRoomId = "room-thread-self-mention";
+    runtime.server.on(
+      "POST",
+      "/v0/rooms/{roomId}/messages/{messageId}/thread",
+      () => ({
+        created: true,
+        room: {
+          created_at: "2026-07-23T10:00:00Z",
+          id: threadRoomId,
+          kind: "thread",
+          name: "Thread",
+          parent_message_id: root.id,
+          parent_room_id: root.room_id,
+          tenant_id: "tenant-northstar",
+        },
+      }),
+    );
+    const replyMentioningSelf: TeamHubMessage = {
+      attachments: [],
+      author: codex,
+      created_at: "2026-07-23T10:05:00Z",
+      id: "reply-mentions-jenny",
+      message_kind: "conversation",
+      raw_message: "@Jenny_Bin ready for review",
+      room_id: threadRoomId,
+      segments: [
+        {
+          content: "@Jenny_Bin",
+          target: jenny.id,
+          target_type: "user",
+          type: "reference",
+        },
+        { content: " ready for review", type: "text" },
+      ],
+      tenant_id: "tenant-northstar",
+    };
+    runtime.server.on("GET", "/v0/rooms/{roomId}/messages", ({ params }) =>
+      params.roomId === threadRoomId
+        ? {
+            items: [replyMentioningSelf],
+            page: { has_more: false },
+            snapshot_room_seq: 1,
+          }
+        : { items: [], page: { has_more: false }, snapshot_room_seq: 0 },
+    );
+
+    render(
+      wrap(
+        runtime,
+        <ThreadPanel
+          accountId="account-jenny"
+          mentionOptions={[codex]}
+          rootMessage={root}
+          tenantId="tenant-northstar"
+        />,
+      ),
+    );
+
+    const mentionButton = await screen.findByRole("button", {
+      name: "@Jenny_Bin",
+    });
+    expect(mentionButton).toBeVisible();
+  });
+
   it("focuses the ready Thread composer with the caret after the draft for Reply to thread", async () => {
     writeRoomComposerDraft(
       {
@@ -608,28 +683,20 @@ describe("ThreadPanel", () => {
       ),
     );
 
-    const dock = await screen.findByTestId("agent-streaming-status-dock");
-    // The status line picks the shown entry in an effect after the dock mounts.
-    await waitFor(() =>
-      expect(
-        within(dock).getByRole("button", {
-          name: "Open Agent status activity",
-        }),
-      ).toHaveAttribute("title", "Codex: Run stopped"),
-    );
+    const timeline = screen.getByLabelText("Thread timeline");
+    const notice = await within(timeline).findByRole("button", {
+      name: "Codex: Run stopped",
+    });
+    expect(notice).toBeVisible();
     expect(
-      dock.compareDocumentPosition(screen.getByLabelText("Reply in Thread")) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-    expect(screen.getByLabelText("Thread timeline")).not.toContainElement(dock);
+      screen.queryByTestId("agent-streaming-status-dock"),
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByRole("article", { name: "Agent status from Codex" }),
     ).not.toBeInTheDocument();
-    expect(within(dock).queryByRole("button", { name: /Stop/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Stop/ })).toBeNull();
     expect(screen.queryByText(/private token|private local error/)).toBeNull();
-    fireEvent.click(
-      within(dock).getByRole("button", { name: "Open Agent status activity" }),
-    );
+    fireEvent.click(notice);
     const threadRoomId = (
       await teamHubData(
         runtime.client.api.POST(
@@ -990,7 +1057,7 @@ describe("ThreadPanel", () => {
     await sendReply("Retry me later");
 
     expect(await screen.findByText("Not sent")).toBeVisible();
-    expect(screen.getByRole("alert")).toHaveTextContent("TeamHub is offline.");
+    expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
     first.unmount();
 
     render(wrap(runtime, panel, queryClient));
@@ -1049,7 +1116,7 @@ describe("ThreadPanel", () => {
     expect(composer).toHaveValue("@Codex ");
   });
 
-  it("discards a failed reply without sending it again", async () => {
+  it("shows a single-line Not sent row with Retry and Cancel icons and discards on Cancel", async () => {
     const runtime = createTestTeamHubRuntime();
     acceptRoomMessages(runtime);
     const root = await fixtureRoot(runtime);
@@ -1070,8 +1137,8 @@ describe("ThreadPanel", () => {
     await sendReply("Never mind");
 
     expect(await screen.findByText("Not sent")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-
     await waitFor(() => expect(screen.queryByText("Never mind")).toBeNull());
     expect(createMessage).toHaveBeenCalledOnce();
   });
@@ -1153,16 +1220,13 @@ describe("ThreadPanel", () => {
       ),
     );
 
-    const dock = await screen.findByTestId("agent-streaming-status-dock");
-    // The status line picks the shown entry in an effect after the dock mounts.
-    await waitFor(() =>
-      expect(
-        within(dock).getByRole("button", {
-          name: "Open Agent status activity",
-        }),
-      ).toHaveAttribute("title", "Codex: Run stopped"),
-    );
-    expect(dock).not.toHaveTextContent("Lev8 GTM");
+    const timeline = screen.getByLabelText("Thread timeline");
+    expect(
+      await within(timeline).findByRole("button", {
+        name: "Codex: Run stopped",
+      }),
+    ).toBeVisible();
+    expect(timeline).not.toHaveTextContent("Lev8 GTM");
   });
 
   it("renders a reply's card and decides it in the Thread Room", async () => {

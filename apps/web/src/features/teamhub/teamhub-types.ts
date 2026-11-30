@@ -229,6 +229,8 @@ export type TeamHubMessageSearchHit = components["schemas"]["MessageSearchHit"];
 export type TeamHubMessageThreadSummary =
   components["schemas"]["MessageThreadSummary"];
 export type TeamHubRoomRunStatus = components["schemas"]["RoomRunStatus"];
+export type TeamHubRunVisibilityKind =
+  components["schemas"]["RoomRunVisibilityKind"];
 /**
  * A Run status as the Room UI keys it: id is the Run ID, and revision is the
  * Run's last event ordinal, which only grows.
@@ -242,7 +244,11 @@ export interface TeamHubRunStatus {
   /** TeamHub's judgment that an active Run's Agent has replied and is no longer working. */
   replied: boolean;
   revision: number;
+  queued?: boolean;
   stop_reason?: string;
+  visibility_kind?: TeamHubRunVisibilityKind;
+  queue_ahead?: number;
+  visibility_title?: string;
   created_at: string;
   updated_at: string;
 }
@@ -389,6 +395,7 @@ export type TeamHubTenant = components["schemas"]["Tenant"];
 // are not referenced by a path response, so the generator emits no type.
 export type TeamHubInvalidationResource =
   | "room"
+  | "room-run-status"
   | "directory"
   | "agents"
   | "another-me"

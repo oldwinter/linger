@@ -24,10 +24,7 @@ export const localModelsMessages = defineMessages("localModels", {
   computerEmptyOnline: "No online computers.",
   computerEmptyOffline: "No offline computers.",
   computerClearFilters: "Clear filters",
-  memoryInUse: "{used} of {total} memory in use",
-  gpuMemoryInUse: "{used} of {total} GPU memory in use",
   memoryFree: "{free} free",
-  memoryFreeChecked: "{free} free · Checked {time}",
   recheckMemory: "Recheck memory",
   details: "Details",
   storageSummaryRegion: "Disk storage",
@@ -68,7 +65,6 @@ export const localModelsMessages = defineMessages("localModels", {
     "Couldn't switch {agents} to {model} while working. Switch once the current turn finishes.",
   assignFailedNamed: "Couldn't switch {agents} to {model}. Try again.",
   willSwitch: "Will switch {agents} to {model} once it finishes loading.",
-  memoryGuidance: "Memory guidance",
   noModelsTitle: "No local models available",
   noModelsBody: "{name} didn't list any models for this hardware yet.",
   /** Joins two full sentences shown as one notice. */
@@ -132,6 +128,8 @@ export const localModelsMessages = defineMessages("localModels", {
   loadedMemoryHybrid: "{vram} VRAM + {ram} RAM",
   sectionOnComputer: "Installed",
   sectionAvailable: "Available",
+  sectionMainModel: "Main model",
+  sectionVoiceModel: "Voice model",
   chooseVersion: "Choose version for {name}",
   variantLabelWithEngine: "{quant} · {engine}",
   variantOptionDetail: "{label} · {detail}",
@@ -205,7 +203,6 @@ export const localModelsMessages = defineMessages("localModels", {
   factFreeDisk: "Free disk",
   factModelStorage: "Model storage",
   factFileLocation: "File location",
-  storageDiskFree: "{free} disk free",
   storageCreatedOnFirstDownload: "Created on first download",
   storageCopyPath: "Copy path",
   storageCopiedPath: "Copied path",
@@ -327,6 +324,7 @@ export const localModelsMessages = defineMessages("localModels", {
   terminateConfirm: "Terminate tasks & Switch",
   modelSource: "Model source",
   inUse: "In use",
+  voiceFailedToLoad: "Speech model failed to load",
   byokUrl: "API URL",
   byokUrlInvalid: "Enter a full http(s) URL without query parameters.",
   byokEdit: "Edit",
@@ -667,22 +665,4 @@ export const localModelsMessages = defineMessages("localModels", {
     "Couldn't read how Agents on this computer get their model.",
 
   // What freeing memory other apps hold would unlock.
-  guidanceBlockedLoadTitle: "Free memory before loading",
-  guidanceBlockedLoadTitleGpu: "Free GPU memory before loading",
-  guidanceBlockedLoadBody:
-    "Other apps hold {other} of memory ({free} of {total} free). Close some, then recheck.",
-  guidanceBlockedLoadBodyGpu:
-    "Other apps hold {other} of GPU memory ({free} of {total} free). Close some, then recheck.",
-  guidanceBlockedDownloadTitle: "Free memory to install a larger model",
-  guidanceBlockedDownloadTitleGpu: "Free GPU memory to install a larger model",
-  guidanceBlockedDownloadBody:
-    "Other apps hold {other} of memory ({free} of {total} free). Close some, then recheck.",
-  guidanceBlockedDownloadBodyGpu:
-    "Other apps hold {other} of GPU memory ({free} of {total} free). Close some, then recheck.",
-  guidanceConstrainedTitle: "Other apps are using memory",
-  guidanceConstrainedTitleGpu: "Other apps are using GPU memory",
-  guidanceConstrainedBody:
-    "Other apps hold {other} of memory ({free} of {total} free). Close some, then recheck.",
-  guidanceConstrainedBodyGpu:
-    "Other apps hold {other} of GPU memory ({free} of {total} free). Close some, then recheck.",
 });

@@ -30,19 +30,28 @@ const state = vi.hoisted(() => {
   class MockBrowserWindow extends EventEmitter {
     readonly webContents = new MockWebContents();
     destroyed = false;
-    readonly show = vi.fn();
+    visible = false;
+    readonly show = vi.fn(() => {
+      this.visible = true;
+      this.emit("show");
+    });
     readonly focus = vi.fn();
     readonly setBackgroundColor = vi.fn();
     readonly close = vi.fn(() => {
       this.destroyed = true;
+      this.visible = false;
       this.emit("closed");
     });
     readonly destroy = vi.fn(() => {
       this.destroyed = true;
+      this.visible = false;
     });
     readonly loadURL = vi.fn(async () => {});
     isDestroyed(): boolean {
       return this.destroyed;
+    }
+    isVisible(): boolean {
+      return this.visible;
     }
     constructor() {
       super();
@@ -108,6 +117,9 @@ vi.mock("../../resources/icon.png", () => ({
   default: new Uint8Array([1, 2]),
 }));
 vi.mock("../../resources/logo-horizontal.png", () => ({
+  default: new Uint8Array([1, 2]),
+}));
+vi.mock("../../resources/brand/codex.png", () => ({
   default: new Uint8Array([1, 2]),
 }));
 vi.mock(
@@ -292,6 +304,36 @@ describe("SetupWindowModule", () => {
     await background.host.stop("quit");
   });
 
+  it("serves the Local models page's logos to the setup page", async () => {
+    const shown = setupHost({ show: true });
+    await shown.host.start();
+    try {
+      const serve = state.partitionSession.protocol.handle.mock.calls.at(
+        -1,
+      )![1] as (request: Request) => Response;
+      const svg = serve(new Request("app://setup/model-logo/qwen.svg"));
+      expect(svg.status).toBe(200);
+      expect(svg.headers.get("content-type")).toBe("image/svg+xml");
+      const png = serve(
+        new Request("app://setup/model-logo/thinkingmachines.png"),
+      );
+      expect(png.headers.get("content-type")).toBe("image/png");
+      // Nothing else under the folder, and no prototype keys.
+      expect(
+        serve(new Request("app://setup/model-logo/other.svg")).headers.get(
+          "content-type",
+        ),
+      ).not.toMatch(/^image\//);
+      expect(
+        serve(new Request("app://setup/constructor")).headers.get(
+          "content-type",
+        ),
+      ).not.toMatch(/^image\//);
+    } finally {
+      await shown.host.stop("quit");
+    }
+  });
+
   it("still accepts a boolean show option", async () => {
     const shown = setupHost({ show: true });
     await shown.host.start();
@@ -394,7 +436,7 @@ describe("SetupWindowModule", () => {
           path: "/tmp/linger",
           custom: false,
           ...(freeBytes !== undefined
-            ? { freeBytes, minFreeBytes: 20 * GiB }
+            ? { freeBytes, minFreeBytes: 6 * GiB }
             : {}),
         },
         keys: { composio: false },
@@ -423,7 +465,7 @@ describe("SetupWindowModule", () => {
         path: "/tmp/linger",
         custom: false,
         freeBytes: 12 * GiB,
-        minFreeBytes: 20 * GiB,
+        minFreeBytes: 6 * GiB,
       });
     } finally {
       await host.stop("quit");
@@ -651,6 +693,44 @@ describe("SetupWindowModule", () => {
 
       expect(recheck).toHaveBeenCalledTimes(1);
       expect(inspect).toHaveBeenCalledTimes(1);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("tracks windowShown from false before ready-to-show to true on show and resets on close", async () => {
+    const { host, setup } = setupHost({ show: true });
+    await host.start();
+    try {
+      const first = state.windows[0]!;
+      const handler = state.ipcHandlers.get(SETUP_IPC.state)!;
+      const beforeShow = (await handler({
+        sender: first.webContents,
+        senderFrame: { url: "app://setup/" },
+      })) as SetupState;
+      expect(beforeShow.windowShown).toBe(false);
+
+      first.emit("ready-to-show");
+      expect(first.show).toHaveBeenCalledOnce();
+      expect(first.webContents.send).toHaveBeenCalledWith(
+        SETUP_IPC.stateEvent,
+        expect.objectContaining({ windowShown: true }),
+      );
+      const afterShow = (await handler({
+        sender: first.webContents,
+        senderFrame: { url: "app://setup/" },
+      })) as SetupState;
+      expect(afterShow.windowShown).toBe(true);
+
+      // Closing and recreating resets windowShown until the new window shows.
+      first.close();
+      setup.show();
+      const second = state.windows[1]!;
+      const reopened = (await handler({
+        sender: second.webContents,
+        senderFrame: { url: "app://setup/" },
+      })) as SetupState;
+      expect(reopened.windowShown).toBe(false);
     } finally {
       await host.stop("quit");
     }

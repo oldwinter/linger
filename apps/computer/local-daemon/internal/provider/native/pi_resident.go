@@ -94,17 +94,18 @@ func piMismatch(want *piShape, spec RunSpec) func(*piProcess) []string {
 
 // piShapeFor computes the reuse shape of a launch. args is the launch argv
 // without the session flags, with the instruction path as a placeholder.
-func piShapeFor(program string, args []string, profile Profile, spec RunSpec, mcpShape string) (*piShape, error) {
+func piShapeFor(program string, args []string, profile Profile, spec RunSpec, effectiveSystemPrompt, mcpShape string) (*piShape, error) {
 	project, err := piFileFingerprint(filepath.Join(spec.Dir, ".pi", "settings.json"))
 	if err != nil {
 		return nil, err
 	}
-	prompt := sha256.Sum256([]byte(spec.SystemPrompt))
+	prompt := sha256.Sum256([]byte(effectiveSystemPrompt))
+	env := childEnvironment(profile.Env)
 	return &piShape{
 		execPath:        program,
 		cwd:             spec.Dir,
 		args:            strings.Join(args, "\x00"),
-		env:             strings.Join(piShapeEnv(childEnvironment(profile.Env)), "\x00"),
+		env:             strings.Join(piShapeEnv(env), "\x00"),
 		systemPrompt:    hex.EncodeToString(prompt[:]),
 		skills:          profile.ResidentSkillDigest,
 		settings:        profile.PiConfigDigest,

@@ -1,24 +1,18 @@
-import { lazy, Suspense, useMemo, type ComponentProps } from "react";
+import { lazy, Suspense, useMemo, useState, type ComponentProps } from "react";
 
-import { Button } from "@/components/ui/button";
 import { isRunWorking } from "@/features/teamhub/run-status";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
-import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
-import { RoomRejoinBanner } from "../room-participation";
 import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
 import { roomDocumentsQueryKey } from "../room-queries";
+import { ChatComposerNotice, ChatNoticeRetryButton } from "./chat-notice-bar";
 import { MessageComposer } from "./message-composer";
 import type { MessageDocumentOption } from "./message-composer-references";
 import { RoomChatComposerNotices } from "./room-chat-composer-notices";
 import { BackgroundTasksIndicator } from "./background-tasks-indicator";
-import {
-  AgentStreamingStatusDock,
-  hasAgentStreamingDockEntries,
-} from "./message-timeline";
-import { useRoomBackgroundTasks } from "./use-room-background-tasks";
+import { AgentStreamingStatusDock } from "./message-timeline";
 import { roomOffersVoiceMaterials } from "./voice-mode/voice-materials-context";
 import { RoomComposerDock } from "./room-composer-dock";
 import { composerMessages } from "./composer.messages";
@@ -62,9 +56,11 @@ export function RoomChatComposerSection({
     agentAvailability,
     agentDirectory,
     agentStreaming,
+    backgroundTasks,
     currentActorId,
     delivery,
     dock,
+    dockVisible,
     documentOptions,
     draftScope,
     initialDraft,
@@ -85,35 +81,54 @@ export function RoomChatComposerSection({
     () => new Set(members.items.map((member) => member.actor.id)),
     [members.items],
   );
-  const backgroundTasks = useRoomBackgroundTasks({ client, roomId, tenantId });
-  const hasChatDock = useMemo(() => hasAgentStreamingDockEntries(dock), [dock]);
-  const peekSuppressed = hasChatDock || backgroundTasks.length > 0;
-  return room.participation === "left" ? (
-    <RoomRejoinBanner room={room} />
-  ) : (
+  const peekSuppressed = dockVisible || backgroundTasks.length > 0;
+  const [dismissedDocsErrorKey, setDismissedDocsErrorKey] = useState<
+    number | undefined
+  >();
+  if (!shareableDocuments.isError && dismissedDocsErrorKey !== undefined) {
+    setDismissedDocsErrorKey(undefined);
+  }
+  const showShareableDocumentsError =
+    shareableDocuments.isError &&
+    dismissedDocsErrorKey !== shareableDocuments.errorUpdatedAt;
+
+  return room.participation === "left" ? null : (
     <RoomComposerDock
       onRetry={() => void agentDirectory.refetch()}
       outboxError={delivery.outboxError}
       state={directPeerState}
     >
-      {shareableDocuments.isError ? (
-        <div
-          className="flex items-center justify-between gap-3 px-4 py-2 text-sm text-app-danger"
+      {showShareableDocumentsError ? (
+        <ChatComposerNotice
+          action={
+            <ChatNoticeRetryButton
+              onClick={() => void shareableDocuments.refetch()}
+            />
+          }
+          onDismiss={() =>
+            setDismissedDocsErrorKey(shareableDocuments.errorUpdatedAt)
+          }
           role="alert"
+          tone="danger"
         >
-          <span>{t(composerMessages.documentsOutsideRoomFailed)}</span>
-          <Button
-            onClick={() => void shareableDocuments.refetch()}
-            size="compact"
-            tone="secondary"
-          >
-            {t(commonMessages.retry)}
-          </Button>
-        </div>
+          {t(composerMessages.documentsOutsideRoomFailed)}
+        </ChatComposerNotice>
       ) : null}
+      <RoomChatComposerNotices
+        agentDirectoryError={agentDirectory.isError}
+        errorKey={agentDirectory.errorUpdatedAt}
+        onRetryAgents={() =>
+          void Promise.all([
+            agentDirectory.refetch(),
+            agentAvailability.refetch(),
+          ])
+        }
+      />
       <BackgroundTasksIndicator
         client={client}
+        dockVisible={dockVisible}
         roomId={roomId}
+        tasks={backgroundTasks}
         tenantId={tenantId}
       />
       <AgentStreamingStatusDock
@@ -126,7 +141,7 @@ export function RoomChatComposerSection({
           tenantId,
         }}
       />
-      <RoomMessageComposer
+      <MessageComposer
         agentPeek={{
           busyAgentIds: agentStreaming.runStatuses.flatMap((runStatus) =>
             isRunWorking(runStatus) ? [runStatus.agent.id] : [],
@@ -138,17 +153,20 @@ export function RoomChatComposerSection({
           suppressed: peekSuppressed,
         }}
         agentOptionsReady={agentDirectory.isSuccess}
-        agentDirectoryError={agentDirectory.isError}
         attachmentDraftKey={`${draftScope.accountId}:${tenantId}:${roomId}`}
         attachmentEnabled
         // eslint-disable-next-line jsx-a11y/no-autofocus -- the field is focused on purpose because the user just opened this dialog or inline editor
         autoFocus={focusComposerOnEntry}
-        documentOptions={documentOptions.map((option) => ({
-          ...option,
-          requiresRoomBinding: !roomDocuments.data?.items.some(
-            (document) => document.id === option.documentId,
-          ),
-        }))}
+        documentOptions={
+          documentOptions.length > 0
+            ? documentOptions.map((option) => ({
+                ...option,
+                requiresRoomBinding: !roomDocuments.data?.items.some(
+                  (document) => document.id === option.documentId,
+                ),
+              }))
+            : EMPTY_DOCUMENT_OPTIONS
+        }
         documentOptionsReady={roomDocuments.isSuccess && !documentsPending}
         historyScope={draftScope}
         initialDocumentContexts={initialDraft.documentContexts}
@@ -173,12 +191,6 @@ export function RoomChatComposerSection({
         onOpenDocumentContext={navigation.openDocumentContext}
         onOpenDocument={navigation.openDocument}
         onOpenProfile={openActorProfile}
-        onRetryAgents={() =>
-          void Promise.all([
-            agentDirectory.refetch(),
-            agentAvailability.refetch(),
-          ])
-        }
         onRemoveContextMessage={interactions.removeContext}
         modelSwitch={
           directAgentRegistration ? (
@@ -302,31 +314,4 @@ async function resolveRoomDocumentLink(
       cause: error,
     });
   }
-}
-
-type RoomMessageComposerProps = ComponentProps<typeof MessageComposer> & {
-  agentDirectoryError: boolean;
-  onRetryAgents: () => void;
-};
-
-function RoomMessageComposer({
-  agentDirectoryError,
-  documentOptions = EMPTY_DOCUMENT_OPTIONS,
-  documentOptionsReady,
-  onRetryAgents,
-  ...composerProps
-}: RoomMessageComposerProps) {
-  return (
-    <>
-      <MessageComposer
-        {...composerProps}
-        documentOptions={documentOptions}
-        documentOptionsReady={documentOptionsReady}
-      />
-      <RoomChatComposerNotices
-        agentDirectoryError={agentDirectoryError}
-        onRetryAgents={onRetryAgents}
-      />
-    </>
-  );
 }

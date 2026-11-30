@@ -303,7 +303,7 @@ WHERE run_id=$4::text
   AND context_key=$5::text
   AND status='queued'
   AND agent_document_run_claimable(agent_local_runs.run_id,agent_local_runs.context_key)
-RETURNING run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids
+RETURNING run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids, visibility_kind, queue_ahead, visibility_title
 `
 
 type ClaimAgentLocalRunParams struct {
@@ -341,6 +341,9 @@ func (q *Queries) ClaimAgentLocalRun(ctx context.Context, arg ClaimAgentLocalRun
 		&i.StatusRoomID,
 		&i.ClaimProfileRevision,
 		&i.TurnIds,
+		&i.VisibilityKind,
+		&i.QueueAhead,
+		&i.VisibilityTitle,
 	)
 	return i, err
 }
@@ -432,7 +435,7 @@ func (q *Queries) CountAgentRunStatusSegments(ctx context.Context, localRunID st
 const createAgentLocalRun = `-- name: CreateAgentLocalRun :one
 INSERT INTO agent_local_runs(run_id,context_key,status)
 VALUES($1::text,$2::text,'queued')
-RETURNING run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids
+RETURNING run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids, visibility_kind, queue_ahead, visibility_title
 `
 
 type CreateAgentLocalRunParams struct {
@@ -461,6 +464,9 @@ func (q *Queries) CreateAgentLocalRun(ctx context.Context, arg CreateAgentLocalR
 		&i.StatusRoomID,
 		&i.ClaimProfileRevision,
 		&i.TurnIds,
+		&i.VisibilityKind,
+		&i.QueueAhead,
+		&i.VisibilityTitle,
 	)
 	return i, err
 }
@@ -693,7 +699,7 @@ func (q *Queries) GetAgentExecutionContextRuntimeEventCount(ctx context.Context,
 }
 
 const getAgentLocalRun = `-- name: GetAgentLocalRun :one
-SELECT run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids
+SELECT run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids, visibility_kind, queue_ahead, visibility_title
 FROM agent_local_runs
 WHERE context_key=$1::text
   AND run_id=$2::text
@@ -725,6 +731,9 @@ func (q *Queries) GetAgentLocalRun(ctx context.Context, arg GetAgentLocalRunPara
 		&i.StatusRoomID,
 		&i.ClaimProfileRevision,
 		&i.TurnIds,
+		&i.VisibilityKind,
+		&i.QueueAhead,
+		&i.VisibilityTitle,
 	)
 	return i, err
 }
@@ -851,7 +860,10 @@ SELECT run.run_id,run.context_key,run.status,run.status_room_id::text AS status_
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
                  WHERE event.local_run_id=run.run_id),0)::bigint AS event_ordinal,
        COALESCE(CASE WHEN run.status='canceled' THEN left(run.terminal->>'reason',1000) END,'')::text AS stop_reason,
-       agent_local_run_replied(run.run_id)::boolean AS replied
+       agent_local_run_replied(run.run_id)::boolean AS replied,
+       coalesce(agent_local_run_effective_visibility_kind(run.run_id,run.visibility_kind),'')::text AS visibility_kind,
+       coalesce(agent_local_run_queue_ahead(run.run_id),-1)::integer AS queue_ahead,
+       coalesce(run.visibility_title,'')::text AS visibility_title
 FROM agent_local_runs run
 JOIN agent_execution_contexts context ON context.context_key=run.context_key
 JOIN actors actor ON actor.id=context.agent_actor_id AND actor.tenant_id=context.tenant_id
@@ -873,6 +885,9 @@ type GetAgentRunStatusRow struct {
 	EventOrdinal     int64              `json:"event_ordinal"`
 	StopReason       string             `json:"stop_reason"`
 	Replied          bool               `json:"replied"`
+	VisibilityKind   string             `json:"visibility_kind"`
+	QueueAhead       int32              `json:"queue_ahead"`
+	VisibilityTitle  string             `json:"visibility_title"`
 }
 
 // A Run with a status Room, with the Context facts its events and its
@@ -895,6 +910,9 @@ func (q *Queries) GetAgentRunStatus(ctx context.Context, runID string) (GetAgent
 		&i.EventOrdinal,
 		&i.StopReason,
 		&i.Replied,
+		&i.VisibilityKind,
+		&i.QueueAhead,
+		&i.VisibilityTitle,
 	)
 	return i, err
 }
@@ -1428,7 +1446,10 @@ SELECT run.run_id,run.context_key,run.status,run.created_at,run.updated_at,
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
                  WHERE event.local_run_id=run.run_id),0)::bigint AS event_ordinal,
        COALESCE(CASE WHEN run.status='canceled' THEN left(run.terminal->>'reason',1000) END,'')::text AS stop_reason,
-       agent_local_run_replied(run.run_id)::boolean AS replied
+       agent_local_run_replied(run.run_id)::boolean AS replied,
+       coalesce(agent_local_run_effective_visibility_kind(run.run_id,run.visibility_kind),'')::text AS visibility_kind,
+       coalesce(agent_local_run_queue_ahead(run.run_id),-1)::integer AS queue_ahead,
+       coalesce(run.visibility_title,'')::text AS visibility_title
 FROM rooms room
 JOIN actors caller ON caller.tenant_id=room.tenant_id
  AND caller.account_id=$1::text AND caller.kind='human'
@@ -1461,6 +1482,9 @@ type GetRoomRunStatusForAccountRow struct {
 	EventOrdinal     int64              `json:"event_ordinal"`
 	StopReason       string             `json:"stop_reason"`
 	Replied          bool               `json:"replied"`
+	VisibilityKind   string             `json:"visibility_kind"`
+	QueueAhead       int32              `json:"queue_ahead"`
+	VisibilityTitle  string             `json:"visibility_title"`
 }
 
 func (q *Queries) GetRoomRunStatusForAccount(ctx context.Context, arg GetRoomRunStatusForAccountParams) (GetRoomRunStatusForAccountRow, error) {
@@ -1480,12 +1504,15 @@ func (q *Queries) GetRoomRunStatusForAccount(ctx context.Context, arg GetRoomRun
 		&i.EventOrdinal,
 		&i.StopReason,
 		&i.Replied,
+		&i.VisibilityKind,
+		&i.QueueAhead,
+		&i.VisibilityTitle,
 	)
 	return i, err
 }
 
 const getRunningAgentLocalRun = `-- name: GetRunningAgentLocalRun :one
-SELECT run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids FROM agent_local_runs
+SELECT run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids, visibility_kind, queue_ahead, visibility_title FROM agent_local_runs
 WHERE context_key=$1::text AND status='running'
 LIMIT 1
 `
@@ -1511,6 +1538,9 @@ func (q *Queries) GetRunningAgentLocalRun(ctx context.Context, contextKey string
 		&i.StatusRoomID,
 		&i.ClaimProfileRevision,
 		&i.TurnIds,
+		&i.VisibilityKind,
+		&i.QueueAhead,
+		&i.VisibilityTitle,
 	)
 	return i, err
 }
@@ -3095,7 +3125,10 @@ const listRuntimePresentationRunsForAccountByRoom = `-- name: ListRuntimePresent
 WITH latest AS (
   SELECT run.run_id,run.status,run.created_at,run.updated_at,
          context.tenant_id,context.agent_actor_id,
-         COALESCE(CASE WHEN run.status='canceled' THEN left(run.terminal->>'reason',1000) END,'')::text AS stop_reason
+         COALESCE(CASE WHEN run.status='canceled' THEN left(run.terminal->>'reason',1000) END,'')::text AS stop_reason,
+         coalesce(agent_local_run_effective_visibility_kind(run.run_id,run.visibility_kind),'')::text AS visibility_kind,
+         coalesce(agent_local_run_queue_ahead(run.run_id),-1)::integer AS queue_ahead,
+         coalesce(run.visibility_title,'')::text AS visibility_title
   FROM rooms room
   JOIN actors caller ON caller.tenant_id=room.tenant_id
    AND caller.account_id=$1::text AND caller.kind='human'
@@ -3138,7 +3171,8 @@ SELECT latest.run_id,latest.status,latest.created_at,latest.updated_at,latest.ag
        actor.kind AS agent_kind,actor.display_name AS agent_display_name,
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
                  WHERE event.local_run_id=latest.run_id),0)::bigint AS event_ordinal,
-       agent_local_run_replied(latest.run_id)::boolean AS replied
+       agent_local_run_replied(latest.run_id)::boolean AS replied,
+       latest.visibility_kind,latest.queue_ahead,latest.visibility_title
 FROM latest
 JOIN actors actor ON actor.id=latest.agent_actor_id AND actor.tenant_id=latest.tenant_id
 ORDER BY latest.created_at,latest.run_id
@@ -3162,6 +3196,9 @@ type ListRuntimePresentationRunsForAccountByRoomRow struct {
 	AgentDisplayName string             `json:"agent_display_name"`
 	EventOrdinal     int64              `json:"event_ordinal"`
 	Replied          bool               `json:"replied"`
+	VisibilityKind   string             `json:"visibility_kind"`
+	QueueAhead       int32              `json:"queue_ahead"`
+	VisibilityTitle  string             `json:"visibility_title"`
 }
 
 // At most 100 Runs shown in the Room: unfinished ones first, then finished
@@ -3192,6 +3229,9 @@ func (q *Queries) ListRuntimePresentationRunsForAccountByRoom(ctx context.Contex
 			&i.AgentDisplayName,
 			&i.EventOrdinal,
 			&i.Replied,
+			&i.VisibilityKind,
+			&i.QueueAhead,
+			&i.VisibilityTitle,
 		); err != nil {
 			return nil, err
 		}
@@ -3300,7 +3340,10 @@ SELECT run.run_id,run.status,run.created_at,run.updated_at,
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
                  WHERE event.local_run_id=run.run_id),0)::bigint AS event_ordinal,
        COALESCE(CASE WHEN run.status='canceled' THEN left(run.terminal->>'reason',1000) END,'')::text AS stop_reason,
-       agent_local_run_replied(run.run_id)::boolean AS replied
+       agent_local_run_replied(run.run_id)::boolean AS replied,
+       coalesce(agent_local_run_effective_visibility_kind(run.run_id,run.visibility_kind),'')::text AS visibility_kind,
+       coalesce(agent_local_run_queue_ahead(run.run_id),-1)::integer AS queue_ahead,
+       coalesce(run.visibility_title,'')::text AS visibility_title
 FROM rooms room
 JOIN actors caller ON caller.tenant_id=room.tenant_id
  AND caller.account_id=$1::text AND caller.kind='human'
@@ -3311,6 +3354,14 @@ JOIN agent_local_runs run ON run.status_room_id=room.id
 JOIN agent_execution_contexts context ON context.context_key=run.context_key AND context.tenant_id=room.tenant_id
 JOIN actors actor ON actor.id=context.agent_actor_id AND actor.tenant_id=context.tenant_id
 WHERE room.id=$2::text
+  AND room.deleted_at IS NULL
+  AND room.deletion_started_at IS NULL
+  AND (context.context_kind <> 'meta' OR EXISTS (
+    SELECT 1 FROM active_room_members agent_member
+    WHERE agent_member.room_id=context.room_id
+      AND agent_member.actor_id=context.agent_actor_id
+      AND agent_member.membership_epoch_id=context.membership_epoch_id
+  ))
   AND (run.status IN ('queued','running')
     OR (run.status IN ('failed','canceled')
       AND run.finished_at>clock_timestamp()-interval '24 hours'
@@ -3339,6 +3390,9 @@ type ListVisibleRoomRunStatusesForAccountRow struct {
 	EventOrdinal     int64              `json:"event_ordinal"`
 	StopReason       string             `json:"stop_reason"`
 	Replied          bool               `json:"replied"`
+	VisibilityKind   string             `json:"visibility_kind"`
+	QueueAhead       int32              `json:"queue_ahead"`
+	VisibilityTitle  string             `json:"visibility_title"`
 }
 
 // Unfinished Runs shown in the Room, and failed or canceled ones for a day
@@ -3363,6 +3417,9 @@ func (q *Queries) ListVisibleRoomRunStatusesForAccount(ctx context.Context, arg 
 			&i.EventOrdinal,
 			&i.StopReason,
 			&i.Replied,
+			&i.VisibilityKind,
+			&i.QueueAhead,
+			&i.VisibilityTitle,
 		); err != nil {
 			return nil, err
 		}
@@ -3480,6 +3537,20 @@ func (q *Queries) LockAgentLocalRunConfiguration(ctx context.Context, contextKey
 	var status string
 	err := row.Scan(&status)
 	return status, err
+}
+
+const lockAgentLocalRunForVisibility = `-- name: LockAgentLocalRunForVisibility :exec
+SELECT 1
+FROM agent_local_runs
+WHERE run_id=$1::text
+FOR NO KEY UPDATE
+`
+
+// Writers that may update a Run's visibility take its Row lock before locking
+// its status Room so Run-before-Room order never inverts.
+func (q *Queries) LockAgentLocalRunForVisibility(ctx context.Context, runID string) error {
+	_, err := q.db.Exec(ctx, lockAgentLocalRunForVisibility, runID)
+	return err
 }
 
 const lockAgentRunStatusRoom = `-- name: LockAgentRunStatusRoom :one
@@ -3683,7 +3754,7 @@ func (q *Queries) LockMetaContextsForRoomMemberships(ctx context.Context, arg Lo
 }
 
 const lockNextQueuedAgentLocalRun = `-- name: LockNextQueuedAgentLocalRun :one
-SELECT run.run_id, run.context_key, run.status, run.terminal, run.created_at, run.updated_at, run.started_at, run.finished_at, run.attempt_count, run.cancellation_requested, run.epoch, run.claim_id, run.claim_configuration_revision, run.usage, run.status_room_id, run.claim_profile_revision, run.turn_ids
+SELECT run.run_id, run.context_key, run.status, run.terminal, run.created_at, run.updated_at, run.started_at, run.finished_at, run.attempt_count, run.cancellation_requested, run.epoch, run.claim_id, run.claim_configuration_revision, run.usage, run.status_room_id, run.claim_profile_revision, run.turn_ids, run.visibility_kind, run.queue_ahead, run.visibility_title
 FROM agent_local_runs run
 WHERE run.context_key=$1::text AND run.status='queued'
   AND agent_document_run_claimable(run.run_id,run.context_key)
@@ -3714,6 +3785,9 @@ func (q *Queries) LockNextQueuedAgentLocalRun(ctx context.Context, contextKey st
 		&i.StatusRoomID,
 		&i.ClaimProfileRevision,
 		&i.TurnIds,
+		&i.VisibilityKind,
+		&i.QueueAhead,
+		&i.VisibilityTitle,
 	)
 	return i, err
 }
@@ -3890,6 +3964,24 @@ func (q *Queries) ObserveAgentRuntimeLocalComputer(ctx context.Context, arg Obse
 	return i, err
 }
 
+const promoteStartingRunToForeground = `-- name: PromoteStartingRunToForeground :execrows
+UPDATE agent_local_runs
+SET visibility_kind='foreground',
+    queue_ahead=NULL,
+    updated_at=clock_timestamp()
+WHERE run_id=$1::text
+  AND status IN ('queued','running')
+  AND visibility_kind='starting'
+`
+
+func (q *Queries) PromoteStartingRunToForeground(ctx context.Context, runID string) (int64, error) {
+	result, err := q.db.Exec(ctx, promoteStartingRunToForeground, runID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const purgeAgentRuntimeLocalComputerEnrollmentsByComputer = `-- name: PurgeAgentRuntimeLocalComputerEnrollmentsByComputer :exec
 DELETE FROM local_computer_enrollments
 WHERE requested_computer_id=$1::text
@@ -4040,7 +4132,10 @@ func (q *Queries) RequestAgentLocalRunCancellation(ctx context.Context, arg Requ
 const requeueAgentLocalRun = `-- name: RequeueAgentLocalRun :execrows
 UPDATE agent_local_runs
 SET status='queued',epoch=NULL,claim_id=NULL,claim_configuration_revision=NULL,
-    started_at=NULL,updated_at=clock_timestamp()
+    started_at=NULL,
+    visibility_kind=CASE WHEN visibility_kind='foreground' THEN 'starting' ELSE visibility_kind END,
+    queue_ahead=NULL,
+    updated_at=clock_timestamp()
 WHERE run_id=$1::text
   AND context_key=$2::text
   AND status='running'
@@ -4059,6 +4154,64 @@ func (q *Queries) RequeueAgentLocalRun(ctx context.Context, arg RequeueAgentLoca
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const resolveAgentRuntimeInputsVisibility = `-- name: ResolveAgentRuntimeInputsVisibility :one
+WITH classified AS (
+    SELECT agent_runtime_input_visibility_kind(input.payload, coalesce(input.source_inbox_id, ''), input.source_kind)::text AS kind,
+           CASE
+               WHEN agent_runtime_input_visibility_kind(input.payload, coalesce(input.source_inbox_id, ''), input.source_kind) = 'background_callback'
+               THEN agent_runtime_input_visibility_title(
+                   input.context_key,
+                   agent_runtime_input_effective_inbox(input.payload, coalesce(input.source_inbox_id, ''))
+               )::text
+               ELSE NULL::text
+           END AS title
+    FROM agent_runtime_inputs input
+    WHERE input.context_key=$1::text
+      AND input.input_id=ANY($2::text[])
+),
+best AS (
+    SELECT kind, title
+    FROM classified
+    ORDER BY agent_local_run_visibility_rank(kind) DESC, (title IS NOT NULL) DESC
+    LIMIT 1
+)
+SELECT coalesce((SELECT kind FROM best), 'starting')::text AS visibility_kind,
+       coalesce((SELECT title FROM best), '')::text AS visibility_title
+`
+
+type ResolveAgentRuntimeInputsVisibilityParams struct {
+	ContextKey string   `json:"context_key"`
+	InputIds   []string `json:"input_ids"`
+}
+
+type ResolveAgentRuntimeInputsVisibilityRow struct {
+	VisibilityKind  string `json:"visibility_kind"`
+	VisibilityTitle string `json:"visibility_title"`
+}
+
+func (q *Queries) ResolveAgentRuntimeInputsVisibility(ctx context.Context, arg ResolveAgentRuntimeInputsVisibilityParams) (ResolveAgentRuntimeInputsVisibilityRow, error) {
+	row := q.db.QueryRow(ctx, resolveAgentRuntimeInputsVisibility, arg.ContextKey, arg.InputIds)
+	var i ResolveAgentRuntimeInputsVisibilityRow
+	err := row.Scan(&i.VisibilityKind, &i.VisibilityTitle)
+	return i, err
+}
+
+const resolveAgentRuntimeMetaStatusRoom = `-- name: ResolveAgentRuntimeMetaStatusRoom :one
+SELECT coalesce(agent_runtime_meta_status_room_id($1::text, $2::text), '')::text AS room_id
+`
+
+type ResolveAgentRuntimeMetaStatusRoomParams struct {
+	ContextKey string `json:"context_key"`
+	InboxID    string `json:"inbox_id"`
+}
+
+func (q *Queries) ResolveAgentRuntimeMetaStatusRoom(ctx context.Context, arg ResolveAgentRuntimeMetaStatusRoomParams) (string, error) {
+	row := q.db.QueryRow(ctx, resolveAgentRuntimeMetaStatusRoom, arg.ContextKey, arg.InboxID)
+	var room_id string
+	err := row.Scan(&room_id)
+	return room_id, err
 }
 
 const restoreAlterEgoContextsAfterTaskArchive = `-- name: RestoreAlterEgoContextsAfterTaskArchive :many
@@ -4223,6 +4376,29 @@ func (q *Queries) SetAgentExecutionContextResidency(ctx context.Context, arg Set
 	return result.RowsAffected(), nil
 }
 
+const setAgentRunQueueAhead = `-- name: SetAgentRunQueueAhead :execrows
+UPDATE agent_local_runs
+SET queue_ahead=$1::integer,
+    updated_at=clock_timestamp()
+WHERE run_id=$2::text
+  AND status IN ('queued','running')
+  AND visibility_kind='starting'
+  AND queue_ahead IS DISTINCT FROM $1::integer
+`
+
+type SetAgentRunQueueAheadParams struct {
+	QueueAhead pgtype.Int4 `json:"queue_ahead"`
+	RunID      string      `json:"run_id"`
+}
+
+func (q *Queries) SetAgentRunQueueAhead(ctx context.Context, arg SetAgentRunQueueAheadParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setAgentRunQueueAhead, arg.QueueAhead, arg.RunID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const setAgentRunStatusRoom = `-- name: SetAgentRunStatusRoom :execrows
 UPDATE agent_local_runs
 SET status_room_id=$1::text
@@ -4236,6 +4412,56 @@ type SetAgentRunStatusRoomParams struct {
 
 func (q *Queries) SetAgentRunStatusRoom(ctx context.Context, arg SetAgentRunStatusRoomParams) (int64, error) {
 	result, err := q.db.Exec(ctx, setAgentRunStatusRoom, arg.RoomID, arg.RunID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const setAgentRunVisibility = `-- name: SetAgentRunVisibility :execrows
+UPDATE agent_local_runs
+SET status_room_id=coalesce(status_room_id,$1::text),
+    visibility_kind=CASE
+        WHEN $2::text IS NOT NULL
+         AND agent_local_run_visibility_rank($2::text) > agent_local_run_visibility_rank(visibility_kind)
+        THEN $2::text
+        ELSE visibility_kind
+    END,
+    queue_ahead=CASE
+        WHEN $2::text = 'foreground' AND agent_local_run_visibility_rank('foreground') > agent_local_run_visibility_rank(visibility_kind)
+        THEN NULL
+        ELSE queue_ahead
+    END,
+    visibility_title=CASE
+        WHEN $3::text IS NOT NULL
+         AND (visibility_title IS NULL OR ($2::text IS NOT NULL AND agent_local_run_visibility_rank($2::text) > agent_local_run_visibility_rank(visibility_kind)))
+        THEN $3::text
+        ELSE visibility_title
+    END,
+    updated_at=clock_timestamp()
+WHERE run_id=$4::text
+  AND status IN ('queued','running')
+  AND (
+      (status_room_id IS NULL AND $1::text IS NOT NULL)
+      OR ($2::text IS NOT NULL AND agent_local_run_visibility_rank($2::text) > agent_local_run_visibility_rank(visibility_kind))
+      OR ($3::text IS NOT NULL AND visibility_title IS NULL)
+  )
+`
+
+type SetAgentRunVisibilityParams struct {
+	RoomID          pgtype.Text `json:"room_id"`
+	VisibilityKind  pgtype.Text `json:"visibility_kind"`
+	VisibilityTitle pgtype.Text `json:"visibility_title"`
+	RunID           string      `json:"run_id"`
+}
+
+func (q *Queries) SetAgentRunVisibility(ctx context.Context, arg SetAgentRunVisibilityParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setAgentRunVisibility,
+		arg.RoomID,
+		arg.VisibilityKind,
+		arg.VisibilityTitle,
+		arg.RunID,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -4442,6 +4668,7 @@ func (q *Queries) TerminateAgentExecutionContextForDeletion(ctx context.Context,
 const terminateAgentLocalRuns = `-- name: TerminateAgentLocalRuns :many
 UPDATE agent_local_runs
 SET status=$1::text,terminal=$2::jsonb,
+    queue_ahead=NULL,
     finished_at=clock_timestamp(),updated_at=clock_timestamp()
 WHERE run_id=ANY($3::text[])
   AND status IN ('queued','running')

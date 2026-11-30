@@ -37,13 +37,14 @@ func (p *piRuntime) prestart(ctx context.Context, root string, plan piLaunchPlan
 	}
 	var err error
 	plan.canSyncMCP = p.canSyncMCP()
-	plan.shape, err = piShapeFor(plan.program, p.args(plan, piInstructionsName, plan.canSyncMCP), p.profile, spec, mcpShape)
+	plan.shape, err = piShapeFor(plan.program, p.args(plan, piInstructionsName, plan.canSyncMCP), p.profile, spec, plan.effectiveSystemPrompt, mcpShape)
 	if err != nil {
 		return nil, err
 	}
 
 	live, fields := piResidents.peek(plan.sessionDir, piMismatch(plan.shape, spec))
 	if live && len(fields) == 0 {
+		piResidents.touch(plan.sessionDir)
 		return piSettledRun(Outcome{Status: statusCompleted, SessionID: plan.sessionID}), nil
 	}
 	reason := "spawn"

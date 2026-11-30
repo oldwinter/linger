@@ -124,17 +124,18 @@ fi
 				Initial: published, Discovery: options, RefreshInterval: time.Millisecond, FullRefreshEveryTicks: 1,
 				Discover: func(ctx context.Context, options provider.DiscoveryOptions) (provider.DiscoveryResult, error) {
 					calls++
-					if calls > 6 {
+					if calls > 7 {
 						t.Fatalf("replacement failure was not published: %+v", published)
 					}
-					// Failure, success, failure, failure proves success resets the
-					// counter. Recovery then executable replacement must fail at once.
-					assertPublished([]string{"ready", "ready", "ready", "ready", failure.status, "ready"}[calls-1])
+					// Failure, success, failure, failure, failure proves success resets
+					// the counter and threshold requires three consecutive failures.
+					// Recovery then executable replacement must fail at once.
+					assertPublished([]string{"ready", "ready", "ready", "ready", "ready", failure.status, "ready"}[calls-1])
 					state := failure.probe
-					if calls == 2 || calls == 5 {
+					if calls == 2 || calls == 6 {
 						state = "ready"
 					}
-					if calls == 6 {
+					if calls == 7 {
 						if err := os.Remove(entry); err != nil {
 							t.Fatal(err)
 						}
@@ -148,24 +149,30 @@ fi
 					return provider.Discover(ctx, options)
 				},
 				OnChanged: func(next provider.DiscoveryResult) error {
-					if calls < 4 {
-						t.Fatalf("single failure revoked online registration at refresh %d: %+v", calls, next)
+					if calls < 5 {
+						t.Fatalf("transient failure revoked online registration at refresh %d: %+v", calls, next)
 					}
 					published = next
 					revision++
 					observations = runtimeObservations(computer, next.Diagnostics, revision)
-					if calls == 6 {
+					if calls == 5 && failure.status == "error" && len(published.Diagnostics[0].Models) == 0 {
+						t.Fatalf("cached models were wiped on transient auth failure: %+v", published.Diagnostics[0])
+					}
+					if calls == 7 {
 						assertPublished(failure.status)
 						expected, err := filepath.EvalSymlinks(replacement)
 						if err != nil || published.Diagnostics[0].ExecutablePath != expected {
 							t.Fatalf("replacement borrowed old ready: %+v, %v", published, err)
+						}
+						if len(published.Diagnostics[0].Models) != 0 {
+							t.Fatalf("replacement executable borrowed old cached models: %+v", published.Diagnostics[0])
 						}
 						return completed
 					}
 					return nil
 				},
 			})
-			if !errors.Is(err, completed) || calls != 6 || revision != 4 {
+			if !errors.Is(err, completed) || calls != 7 || revision != 4 {
 				t.Fatalf("monitor sequence incomplete: calls=%d revision=%d err=%v", calls, revision, err)
 			}
 		})
@@ -321,6 +328,45 @@ func TestByokRuntimeCatalogsShowTheEnteredModel(t *testing.T) {
 	}
 }
 
+func TestByokRuntimeCatalogsStartTheEnteredModelWithoutReasoning(t *testing.T) {
+	byok := &localmodels.OverlayState{Mode: "byok", RuntimeModel: "localmodels/localmodels-byok", ModelLabel: "xai/grok-4.20-0309-reasoning"}
+	piEfforts := []string{"none", "minimal", "low", "medium", "high"}
+	diagnostics := []provider.RuntimeDiagnostic{{Type: "pi", Models: []provider.RuntimeModel{
+		{ID: "localmodels/localmodels-byok", AllowedReasoningEffort: piEfforts, DefaultReasoningEffort: "medium", IsDefault: true},
+	}}}
+
+	model := byokRuntimeCatalogs(diagnostics, byok)[0].Models[0]
+	if model.DefaultReasoningEffort != "none" || !reflect.DeepEqual(model.AllowedReasoningEffort, piEfforts) {
+		t.Fatalf("BYOK efforts = %v default %q, want %v default none", model.AllowedReasoningEffort, model.DefaultReasoningEffort, piEfforts)
+	}
+	if diagnostics[0].Models[0].DefaultReasoningEffort != "medium" {
+		t.Fatalf("input diagnostics were modified: %+v", diagnostics[0].Models[0])
+	}
+	// The catalog a model-source switch reads starts the model at none and
+	// still offers the levels a person can pick.
+	catalog := runtimeModelCatalogs(byokRuntimeCatalogs(diagnostics, byok))["pi"]
+	if catalog[0].DefaultReasoningEffort != "none" || !slices.Contains(catalog[0].AllowedReasoningEffort, "medium") {
+		t.Fatalf("switch catalog = %+v", catalog[0])
+	}
+
+	// A catalog without "none" gains it; one that offers no efforts stays so.
+	withoutNone := []provider.RuntimeDiagnostic{{Type: "claude", Models: []provider.RuntimeModel{
+		{ID: "localmodels/localmodels-byok", AllowedReasoningEffort: []string{"low", "high"}, DefaultReasoningEffort: "high"},
+	}}}
+	if got := byokRuntimeCatalogs(withoutNone, byok)[0].Models[0]; got.DefaultReasoningEffort != "none" || !reflect.DeepEqual(got.AllowedReasoningEffort, []string{"none", "low", "high"}) {
+		t.Fatalf("efforts without none = %v default %q", got.AllowedReasoningEffort, got.DefaultReasoningEffort)
+	}
+	if len(withoutNone[0].Models[0].AllowedReasoningEffort) != 2 {
+		t.Fatalf("input efforts were modified: %v", withoutNone[0].Models[0].AllowedReasoningEffort)
+	}
+	noEfforts := []provider.RuntimeDiagnostic{{Type: "pi", Models: []provider.RuntimeModel{
+		{ID: "localmodels/localmodels-byok", AllowedReasoningEffort: []string{}},
+	}}}
+	if got := byokRuntimeCatalogs(noEfforts, byok)[0].Models[0]; got.DefaultReasoningEffort != "" || len(got.AllowedReasoningEffort) != 0 {
+		t.Fatalf("a model without efforts gained one: %+v", got)
+	}
+}
+
 func TestWithManagedPiPathRespectsConfiguredPiAndClonesSafely(t *testing.T) {
 	if got := withManagedPiPath(nil, ""); got != nil {
 		t.Fatalf("empty managed path returned %v", got)
@@ -397,8 +443,8 @@ func TestByokRuntimeCatalogsRepeatedShapingPreservesRouteAndDoesNotMutate(t *tes
 	wantPiModels := []provider.RuntimeModel{{
 		ID:                     "localmodels/localmodels-byok",
 		Label:                  "vendor/custom-gateway-model",
-		AllowedReasoningEffort: []string{"low", "high"},
-		DefaultReasoningEffort: "high",
+		AllowedReasoningEffort: []string{"none", "low", "high"},
+		DefaultReasoningEffort: "none",
 		ContextWindow:          1_048_576,
 		Link:                   "api",
 		IsDefault:              true,
@@ -2200,5 +2246,47 @@ func TestWithBundledPowerShellPath(t *testing.T) {
 	}
 	if got := withBundledPowerShellPath(env, "", "windows"); !reflect.DeepEqual(got, env) {
 		t.Fatalf("empty pwsh path modified env: %+v", got)
+	}
+}
+
+func TestSyncManagedPiCompactionThresholdsUsesWithPiSettingsSync(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "localmodels", "state")
+	agentDir := filepath.Join(stateDir, "gateway-home", ".pi", "agent")
+	settingsPath := filepath.Join(agentDir, "settings.json")
+	env := map[string]string{"PI_CODING_AGENT_DIR": agentDir}
+	windows := map[string]int{"local-llama/qwen3.5": 16384}
+
+	blockedCalls := 0
+	syncManagedPiCompactionThresholds(env, windows, []string{stateDir}, func(fn func()) {
+		blockedCalls++
+	})
+	if blockedCalls != 1 {
+		t.Fatalf("blockedCalls = %d, want 1", blockedCalls)
+	}
+	if _, err := os.Stat(settingsPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("settings.json created while sync gate dropped callback: err=%v", err)
+	}
+
+	syncManagedPiCompactionThresholds(env, windows, []string{stateDir}, func(fn func()) {
+		fn()
+	})
+	raw, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatalf("read synced settings.json: %v", err)
+	}
+	var parsed struct {
+		Compaction struct {
+			ModelOverrides map[string]struct {
+				ReserveTokens    int `json:"reserveTokens"`
+				KeepRecentTokens int `json:"keepRecentTokens"`
+			} `json:"modelOverrides"`
+		} `json:"compaction"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("decode settings.json: %v", err)
+	}
+	got, ok := parsed.Compaction.ModelOverrides["local-llama/qwen3.5"]
+	if !ok || got.ReserveTokens != 6144 || got.KeepRecentTokens != 2048 {
+		t.Fatalf("override = (%+v, %v), want reserve=6144 keep=2048", got, ok)
 	}
 }

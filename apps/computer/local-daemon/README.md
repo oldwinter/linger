@@ -291,16 +291,20 @@ downloaded model that Run's Agent names.
   (the installer's `localModelsLockFile` names the same file),
   and the installer's resume reloads the saved `runtime_model` under the
   same lock. A relaunch inside either window would read the models as still
-  loaded, or start a second load. So once per Daemon, before the first Run
-  decision for a library model, the Daemon takes and at once releases that
-  lock (`BEGIN EXCLUSIVE` with no busy wait, then `ROLLBACK`), retrying
-  every second while it is busy, for at most 3 minutes, and then reads the
-  status afresh. A Run that arrives during a restore therefore waits for it,
-  and the restore's load then shows as `loading`, which the Run waits on
-  instead of starting another. A missing lock file, or one that is not a
-  regular file of the current user, is not waited for. A restore that takes
-  the lock only after the probe is not ordered; its load still shows as
-  `loading` once it starts.
+  loaded, or start a second load. So once per Daemon, started asynchronously
+  at Daemon startup (`StartSettling`, or before the first Run decision for a
+  library model if not yet finished), the Daemon takes and at once releases
+  that lock (`BEGIN EXCLUSIVE` with no busy wait, then `ROLLBACK`), retrying
+  every second while it is busy, for at most 3 minutes. `EnsureLoaded`
+  forces a fresh status read after settling only when the probe found the
+  lock busy and no status read started after settling has committed yet; when the lock was
+  already idle and the cached loaded model passes health checks, it takes
+  the fast path without invoking `library status`. A Run that arrives during
+  a restore therefore waits for it, and the restore's load then shows as
+  `loading`, which the Run waits on instead of starting another. A missing
+  lock file, or one that is not a regular file of the current user, is not
+  waited for. A restore that takes the lock only after the probe is not
+  ordered; its load still shows as `loading` once it starts.
 - Pi catalog. localmodels registers a model with Pi only while it is
   loaded, so after a quit Pi lists none of them, and with no model at all
   Pi asks for a sign-in. When Pi runs on the managed local models source
@@ -375,8 +379,8 @@ downloaded model that Run's Agent names.
   `concurrency > 1`, the Daemon runs a one-time loopback concurrency probe
   (persisting only measured results atomically in `concurrency-probes.json`
   under the local models cache directory, keyed by model ID, engine, engine
-  label, pool, context tokens, configured concurrency, and tool version;
-  looking up deploy auth bearer tokens and endpoint model names in
+  label, pool, context tokens, configured concurrency, tool version, and probe
+  version; looking up deploy auth bearer tokens and endpoint model names in
   `<LOCALMODELS_STATE>/library/models/*.json` + `<deploy_dir>/api-key`). While
   probing runs, the row is overlaid as `state: "loading"` with
   `concurrency_probing: true` (sent only when `runner.welcome`'s
@@ -392,8 +396,8 @@ downloaded model that Run's Agent names.
   temporary schema-only `computer` MCP server when computer UI tools are
   enabled, and runs one-shot `--no-session` Pi turns with `LINGER_PI_STRATA_PIN`
   to prefill and pin RAM-resident KV prefixes (`linger-meta` and
-  `linger-alter-ego`, selecting compact or full instructions from the model's
-  context window; roughly 0.5 GiB of host RAM per pinned prefix on typical
+  `linger-alter-ego`, selecting minimal, compact, or full instructions from the
+  model's context window; roughly 0.5 GiB of host RAM per pinned prefix on typical
   4B-9B models). Warm-up leaves the model's snapshot `state` as `loaded`, skips
   non-PolyStrata engines, defers cleanly when runtime prerequisites
   (`contentURL` or Pi installation) are not ready yet, and marks completed, HTTP
@@ -417,18 +421,19 @@ downloaded model that Run's Agent names.
   rereads the status first so pool use, placement, and unloaded models appear
   atomically before publishing. Later lines of the phase update that snapshot
   without another read.
-- Idle auto-unload and standby guards. `Library` automatically unloads idle
-  loaded models after 15 minutes (`defaultIdleUnloadTTL`). It tracks active
+- Idle auto-unload and standby guards. `Library` disables automatic idle
+  unload by default (`defaultIdleUnloadTTL = 0`) and starts the 30-second
+  idle sweeper only when configured with a positive `Options.IdleUnloadTTL`.
+  When enabled, it tracks active
   Run, `model_invoke`, and Pi session-compaction use leases (`AcquireUse`; a
   Pi call that names no model leases every loaded library model, since Pi
   answers it with whichever one is loaded) and
   `lastUsedAt` (updated on lease release, load completion, and startup `Refresh`
-  of already loaded models). A tracked sweeper goroutine ticks every 30 seconds
-  and unloads any idle loaded model (`ActionUnload`, never `stack down`;
-  localmodels stops Bifrost only once it serves nothing, and the next load
-  starts it again) after
-  acquiring its per-model `ensure.turn` non-blockingly so it never races an
-  incoming JIT `EnsureLoaded`. `provider.prepare` returns `not_eligible`
+  of already loaded models), and unloads any idle loaded model (`ActionUnload`,
+  never `stack down`; localmodels stops Bifrost only once it serves nothing, and
+  the next load starts it again) after acquiring its per-model `ensure.turn`
+  non-blockingly so it never races an incoming JIT `EnsureLoaded`. Regardless of
+  idle auto-unload, `provider.prepare` returns `not_eligible`
   immediately for standby Pi local models instead of spawning Pi, and
   `model_invoke` with `wake_local_model: false` checks `IsLoadedHealthy` and
   answers `unavailable` without waking a standby model.
@@ -502,6 +507,9 @@ without falling back to another loaded model (logging redacted
 `model_source.target_mismatch` and refusing with `MODEL_SOURCE_FAILED` on
 mismatch, and logging redacted `model_source.command_succeeded` on successful
 `apply`), and under BYOK lists only the BYOK model in each Runtime's catalog.
+When that model offers reasoning efforts, its catalog offers `none`, adding it
+when missing, and defaults to it, so no reasoning effort reaches the endpoint
+until the owner picks a level.
 
 Before a Run or model call on a Runtime whose profile is the BYOK source's,
 the Daemon checks the saved loopback gateway's `/health` (`EnsureGateway` in
@@ -1577,6 +1585,15 @@ when its fence still admits it; transport errors, unhealthy probes, and
 cancellation (which sends a bounded `abort` RPC) retire the process before
 returning; and a pre-RPC gateway or local model failure parks the untouched
 process back when its fence still admits it.
+
+Before Runs start and on model library updates, the Daemon writes computed
+`compaction.modelOverrides` (`reserveTokens` and `keepRecentTokens`) into
+Linger-managed `gateway-home`/`byok-home` `<agentDir>/settings.json` under
+Pi's `<settingsPath>.lock` directory lock, coordinated with `ModelSource.Apply`
+via a shared `RWMutex` and without modifying personal `~/.pi/agent`. During
+idle compaction, `compactPi` compares the active model's snapshotted launch
+thresholds against `<agentDir>/settings.json` before pre-flight checks and
+after preparation, retiring any stale parked Pi process with `no_process`.
 
 The compatibility probe of the pinned Playwright catalog is
 `TestPinnedPlaywrightCatalog`; it needs `LINGER_PLAYWRIGHT_COMPAT_ENTRY` and

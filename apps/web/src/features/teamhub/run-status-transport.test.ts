@@ -219,6 +219,75 @@ describe("Run status transport", () => {
     });
     expect(onError).toHaveBeenCalledOnce();
   });
+
+  it("reloads only on matching room-run-status hints and preserves optional visibility metadata", async () => {
+    const harness = createHarness([run("run-1", 1)]);
+    const collections = harness.subscribe();
+    await vi.waitFor(() => expect(collections).toHaveLength(1));
+
+    harness.signal({
+      hint: { id: "tenant-1", resource: "agents", tenant_id: "tenant-1" },
+      type: "resource.invalidated",
+    });
+    harness.signal({
+      hint: {
+        id: "room-other",
+        resource: "room-run-status",
+        tenant_id: "tenant-1",
+      },
+      type: "resource.invalidated",
+    });
+    expect(harness.list).toHaveBeenCalledOnce();
+
+    const updated = {
+      ...run("run-1", 1),
+      queued: true,
+      visibility_kind: "starting" as const,
+      queue_ahead: 2,
+    };
+    harness.items = [updated];
+    harness.signal({
+      hint: {
+        id: "room-1",
+        resource: "room-run-status",
+        tenant_id: "tenant-1",
+      },
+      type: "resource.invalidated",
+    });
+    await vi.waitFor(() => expect(collections).toHaveLength(2));
+    expect(harness.list).toHaveBeenCalledTimes(2);
+    expect(collections[1]).toEqual([updated]);
+
+    await harness.announce({
+      kind: "agent_run.status_changed",
+      run: {
+        ...published("run-1", 2, "active").run,
+        queued: true,
+        visibility_kind: "background_callback",
+        visibility_title: "Voxel pelican",
+      },
+    });
+    expect(collections.at(-1)?.[0]).toMatchObject({
+      revision: 2,
+      queued: true,
+      visibility_kind: "background_callback",
+      visibility_title: "Voxel pelican",
+    });
+  });
+
+  it("rejects announcements with non-boolean queued flag", async () => {
+    const onError = vi.fn();
+    const harness = createHarness([]);
+    harness.subscribe({ onError });
+    await harness.announce({
+      kind: "agent_run.status_changed",
+      run: {
+        ...published("run-1", 1, "active").run,
+        queued: "true",
+      },
+    });
+    expect(onError).toHaveBeenCalledOnce();
+  });
 });
 
 function run(id: string, revision: number): TeamHubRunStatus {

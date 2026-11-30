@@ -1,29 +1,42 @@
+import { isRecord } from "@linger/service-kit";
 import { encodeExecutionContextRef } from "./context-ref.js";
 import type { ExecutionContextRef } from "./context-ref.js";
 import type { AgentLogger } from "../observability/agent-log.js";
 import { randomUUID } from "node:crypto";
 import type { TeamHubRuntimeStateClient } from "./teamhub-runtime-state-client.js";
-import type { RunActivityContentBlock, RunEvent } from "./provider.js";
+import type {
+  RunActivityContentBlock,
+  RunActivityStage,
+  RunEvent,
+} from "./provider.js";
 import type { RuntimeStateAwaitable } from "./context-runtime-state.js";
 
 /** The Run events TeamHub persists as the status line and Activity log. */
 export type RuntimeStatusUpdate = Readonly<
-  Extract<
-    RunEvent,
-    {
-      readonly type:
-        | "status.changed"
-        | "plan.updated"
-        | "activity.started"
-        | "activity.updated"
-        | "activity.finished";
+  | Extract<
+      RunEvent,
+      {
+        readonly type:
+          | "status.changed"
+          | "plan.updated"
+          | "activity.started"
+          | "activity.updated"
+          | "activity.finished";
+      }
+    >
+  | {
+      readonly type: "status.changed";
+      readonly status: "queued";
+      readonly stage?: RunActivityStage;
+      readonly queueAhead?: number;
+      readonly title?: string;
     }
-  >
 >;
 
 /** Publishes a Run's status updates; each call sends one ordered batch. */
 export interface RuntimeStatusSession {
   publish(updates: readonly RuntimeStatusUpdate[]): RuntimeStateAwaitable<void>;
+  markReady?(): RuntimeStateAwaitable<void>;
 }
 
 export interface RuntimeStatusOpenInput {
@@ -63,7 +76,7 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
 
   async open(input: RuntimeStatusOpenInput): Promise<RuntimeStatusSession> {
     if (this.#closed) return NOOP_SESSION;
-    if (!input.executionId.trim() || input.sourceInboxIds.length === 0) {
+    if (!input.executionId.trim()) {
       this.#log("warn", "runtime_status.invalid_open", {
         executionId: input.executionId,
       });
@@ -71,20 +84,42 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
     }
 
     // TeamHub checks the epoch against the current one and the Run's.
-    const result = await this.#options.client.openStatus({
+    const baseRequest: OpenStatusRequest = {
       context_key: encodeExecutionContextRef(input.ref),
       epoch: input.epoch,
       local_run_id: input.executionId,
       initial_source_ids: [...new Set(input.sourceInboxIds)],
-    });
-    if (!result.opened) return NOOP_SESSION;
+    };
+    let result: OpenStatusResult;
+    try {
+      result = await this.#options.client.openStatus(baseRequest);
+    } catch (error) {
+      if (
+        baseRequest.initial_source_ids.length === 0 &&
+        isHttpBadRequest(error)
+      ) {
+        return NOOP_SESSION;
+      }
+      throw error;
+    }
+    if (!result?.opened) return NOOP_SESSION;
 
     const session = new TeamHubRuntimeStatusSession({
       publish: (updates) => this.#publish(input.executionId, updates),
     });
-    await session.publish([
-      input.initialStatus ?? { type: "status.changed", status: "working" },
-    ]);
+    const { initialStatus } = input;
+    const isBareQueued =
+      initialStatus?.status === "queued" &&
+      initialStatus.stage === undefined &&
+      initialStatus.title === undefined &&
+      !(
+        "queueAhead" in initialStatus && initialStatus.queueAhead !== undefined
+      );
+    if (!isBareQueued) {
+      await session.publish([
+        initialStatus ?? { type: "status.changed", status: "working" },
+      ]);
+    }
     return session;
   }
 
@@ -97,12 +132,62 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
     updates: readonly RuntimeStatusUpdate[],
   ): Promise<void> {
     if (this.#closed) return;
+    const { events, hasQueueAhead } = this.#buildOfferedEvents(
+      executionId,
+      updates,
+      true,
+    );
+    if (events.length === 0) return;
+    try {
+      await this.#options.client.offerPresentationEvents({
+        local_run_id: executionId,
+        events,
+      });
+    } catch (error) {
+      if (!hasQueueAhead || !isHttpBadRequest(error)) {
+        throw error;
+      }
+      this.#log("warn", "runtime_status.legacy_teamhub_fallback", {
+        executionId,
+        operation: "offerPresentationEvents",
+      });
+      const legacy = this.#buildOfferedEvents(executionId, updates, false);
+      if (legacy.events.length === 0) return;
+      await this.#options.client.offerPresentationEvents({
+        local_run_id: executionId,
+        events: legacy.events,
+      });
+    }
+  }
+
+  #buildOfferedEvents(
+    executionId: string,
+    updates: readonly RuntimeStatusUpdate[],
+    includeQueueAhead: boolean,
+  ): {
+    readonly events: OfferedEvent[];
+    readonly hasQueueAhead: boolean;
+  } {
     const events: OfferedEvent[] = [];
+    let hasQueueAhead = false;
     for (const update of updates) {
+      const normalized = normalizeUpdateForCapabilities(
+        update,
+        includeQueueAhead,
+      );
+      if (!normalized) continue;
       try {
+        const event = toContractEvent(normalized);
+        if (
+          event.type === "status.changed" &&
+          "queue_ahead" in event &&
+          event.queue_ahead !== undefined
+        ) {
+          hasQueueAhead = true;
+        }
         events.push({
           command_id: `offer-presentation-event-${randomUUID().replaceAll("-", "")}`,
-          event: toContractEvent(update),
+          event,
         });
       } catch (error) {
         // One malformed update must not drop the rest of its batch.
@@ -113,11 +198,7 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
         });
       }
     }
-    if (events.length === 0) return;
-    await this.#options.client.offerPresentationEvents({
-      local_run_id: executionId,
-      events,
-    });
+    return { events, hasQueueAhead };
   }
 
   #log(
@@ -133,9 +214,38 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
   }
 }
 
+type OpenStatusRequest = Parameters<
+  RuntimeStatusPublisherOptions["client"]["openStatus"]
+>[0];
+type OpenStatusResult = Awaited<
+  ReturnType<RuntimeStatusPublisherOptions["client"]["openStatus"]>
+>;
 type OfferedEvent = Parameters<
   RuntimeStatusPublisherOptions["client"]["offerPresentationEvents"]
 >[0]["events"][number];
+
+const isHttpBadRequest = (error: unknown): boolean =>
+  isRecord(error) && error.status === 400;
+
+const normalizeUpdateForCapabilities = (
+  update: RuntimeStatusUpdate,
+  includeQueueAhead: boolean,
+): RuntimeStatusUpdate | null => {
+  if (
+    includeQueueAhead ||
+    update.type !== "status.changed" ||
+    update.status !== "queued" ||
+    !("queueAhead" in update) ||
+    update.queueAhead === undefined
+  ) {
+    return update;
+  }
+  if (update.stage === undefined && update.title === undefined) {
+    return null;
+  }
+  const { queueAhead: _, ...legacyUpdate } = update;
+  return legacyUpdate;
+};
 
 class TeamHubRuntimeStatusSession implements RuntimeStatusSession {
   readonly #publishUpdates: (
@@ -159,10 +269,15 @@ class TeamHubRuntimeStatusSession implements RuntimeStatusSession {
     this.#tail = operation.catch(() => undefined);
     return operation;
   }
+
+  markReady(): Promise<void> {
+    return this.publish([{ type: "status.changed", status: "working" }]);
+  }
 }
 
 const NOOP_SESSION: RuntimeStatusSession = Object.freeze({
   publish: () => undefined,
+  markReady: () => undefined,
 });
 
 const toContractEvent = (
@@ -198,10 +313,23 @@ const toContractEvent = (
         );
       }
     }
+    const queueAhead = "queueAhead" in update ? update.queueAhead : undefined;
+    if (queueAhead !== undefined) {
+      if (
+        update.status !== "queued" ||
+        !Number.isSafeInteger(queueAhead) ||
+        queueAhead < 0
+      ) {
+        throw new TypeError(
+          "Runtime status queue_ahead must be a non-negative integer on queued status",
+        );
+      }
+    }
     return {
       type: "status.changed",
       status: update.status,
       ...(update.stage === undefined ? {} : { stage: update.stage }),
+      ...(queueAhead === undefined ? {} : { queue_ahead: queueAhead }),
       ...(update.title === undefined ? {} : { title: update.title }),
     };
   }

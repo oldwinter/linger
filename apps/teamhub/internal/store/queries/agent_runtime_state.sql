@@ -869,7 +869,10 @@ RETURNING *;
 -- name: RequeueAgentLocalRun :execrows
 UPDATE agent_local_runs
 SET status='queued',epoch=NULL,claim_id=NULL,claim_configuration_revision=NULL,
-    started_at=NULL,updated_at=clock_timestamp()
+    started_at=NULL,
+    visibility_kind=CASE WHEN visibility_kind='foreground' THEN 'starting' ELSE visibility_kind END,
+    queue_ahead=NULL,
+    updated_at=clock_timestamp()
 WHERE run_id=sqlc.arg(run_id)::text
   AND context_key=sqlc.arg(context_key)::text
   AND status='running'
@@ -878,6 +881,7 @@ WHERE run_id=sqlc.arg(run_id)::text
 -- name: TerminateAgentLocalRuns :many
 UPDATE agent_local_runs
 SET status=sqlc.arg(status)::text,terminal=sqlc.arg(terminal)::jsonb,
+    queue_ahead=NULL,
     finished_at=clock_timestamp(),updated_at=clock_timestamp()
 WHERE run_id=ANY(sqlc.arg(run_ids)::text[])
   AND status IN ('queued','running')
@@ -1035,6 +1039,9 @@ WHERE thread.id=sqlc.arg(thread_id)::text
             AND listed.tenant_id=thread.tenant_id
       )
   );
+
+-- name: ResolveAgentRuntimeMetaStatusRoom :one
+SELECT coalesce(agent_runtime_meta_status_room_id(sqlc.arg(context_key)::text, sqlc.arg(inbox_id)::text), '')::text AS room_id;
 
 -- name: InsertAgentRuntimePresentationEvent :one
 INSERT INTO agent_runtime_status_events(
@@ -1412,6 +1419,14 @@ WHERE request->'runtime'->>'execution_run_ref'=sqlc.arg(run_id)::text
   AND request->'runtime'->>'kind'='native_question'
 RETURNING message_id;
 
+-- name: LockAgentLocalRunForVisibility :exec
+-- Writers that may update a Run's visibility take its Row lock before locking
+-- its status Room so Run-before-Room order never inverts.
+SELECT 1
+FROM agent_local_runs
+WHERE run_id=sqlc.arg(run_id)::text
+FOR NO KEY UPDATE;
+
 -- name: GetAgentRunStatus :one
 -- A Run with a status Room, with the Context facts its events and its
 -- agent_run.status_changed Room Event need.
@@ -1422,7 +1437,10 @@ SELECT run.run_id,run.context_key,run.status,run.status_room_id::text AS status_
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
                  WHERE event.local_run_id=run.run_id),0)::bigint AS event_ordinal,
        COALESCE(CASE WHEN run.status='canceled' THEN left(run.terminal->>'reason',1000) END,'')::text AS stop_reason,
-       agent_local_run_replied(run.run_id)::boolean AS replied
+       agent_local_run_replied(run.run_id)::boolean AS replied,
+       coalesce(agent_local_run_effective_visibility_kind(run.run_id,run.visibility_kind),'')::text AS visibility_kind,
+       coalesce(agent_local_run_queue_ahead(run.run_id),-1)::integer AS queue_ahead,
+       coalesce(run.visibility_title,'')::text AS visibility_title
 FROM agent_local_runs run
 JOIN agent_execution_contexts context ON context.context_key=run.context_key
 JOIN actors actor ON actor.id=context.agent_actor_id AND actor.tenant_id=context.tenant_id
@@ -1432,6 +1450,77 @@ WHERE run.run_id=sqlc.arg(run_id)::text AND run.status_room_id IS NOT NULL;
 UPDATE agent_local_runs
 SET status_room_id=sqlc.arg(room_id)::text
 WHERE run_id=sqlc.arg(run_id)::text AND status_room_id IS NULL;
+
+-- name: SetAgentRunVisibility :execrows
+UPDATE agent_local_runs
+SET status_room_id=coalesce(status_room_id,sqlc.narg(room_id)::text),
+    visibility_kind=CASE
+        WHEN sqlc.narg(visibility_kind)::text IS NOT NULL
+         AND agent_local_run_visibility_rank(sqlc.narg(visibility_kind)::text) > agent_local_run_visibility_rank(visibility_kind)
+        THEN sqlc.narg(visibility_kind)::text
+        ELSE visibility_kind
+    END,
+    queue_ahead=CASE
+        WHEN sqlc.narg(visibility_kind)::text = 'foreground' AND agent_local_run_visibility_rank('foreground') > agent_local_run_visibility_rank(visibility_kind)
+        THEN NULL
+        ELSE queue_ahead
+    END,
+    visibility_title=CASE
+        WHEN sqlc.narg(visibility_title)::text IS NOT NULL
+         AND (visibility_title IS NULL OR (sqlc.narg(visibility_kind)::text IS NOT NULL AND agent_local_run_visibility_rank(sqlc.narg(visibility_kind)::text) > agent_local_run_visibility_rank(visibility_kind)))
+        THEN sqlc.narg(visibility_title)::text
+        ELSE visibility_title
+    END,
+    updated_at=clock_timestamp()
+WHERE run_id=sqlc.arg(run_id)::text
+  AND status IN ('queued','running')
+  AND (
+      (status_room_id IS NULL AND sqlc.narg(room_id)::text IS NOT NULL)
+      OR (sqlc.narg(visibility_kind)::text IS NOT NULL AND agent_local_run_visibility_rank(sqlc.narg(visibility_kind)::text) > agent_local_run_visibility_rank(visibility_kind))
+      OR (sqlc.narg(visibility_title)::text IS NOT NULL AND visibility_title IS NULL)
+  );
+
+-- name: SetAgentRunQueueAhead :execrows
+UPDATE agent_local_runs
+SET queue_ahead=sqlc.narg(queue_ahead)::integer,
+    updated_at=clock_timestamp()
+WHERE run_id=sqlc.arg(run_id)::text
+  AND status IN ('queued','running')
+  AND visibility_kind='starting'
+  AND queue_ahead IS DISTINCT FROM sqlc.narg(queue_ahead)::integer;
+
+-- name: PromoteStartingRunToForeground :execrows
+UPDATE agent_local_runs
+SET visibility_kind='foreground',
+    queue_ahead=NULL,
+    updated_at=clock_timestamp()
+WHERE run_id=sqlc.arg(run_id)::text
+  AND status IN ('queued','running')
+  AND visibility_kind='starting';
+
+-- name: ResolveAgentRuntimeInputsVisibility :one
+WITH classified AS (
+    SELECT agent_runtime_input_visibility_kind(input.payload, coalesce(input.source_inbox_id, ''), input.source_kind)::text AS kind,
+           CASE
+               WHEN agent_runtime_input_visibility_kind(input.payload, coalesce(input.source_inbox_id, ''), input.source_kind) = 'background_callback'
+               THEN agent_runtime_input_visibility_title(
+                   input.context_key,
+                   agent_runtime_input_effective_inbox(input.payload, coalesce(input.source_inbox_id, ''))
+               )::text
+               ELSE NULL::text
+           END AS title
+    FROM agent_runtime_inputs input
+    WHERE input.context_key=sqlc.arg(context_key)::text
+      AND input.input_id=ANY(sqlc.arg(input_ids)::text[])
+),
+best AS (
+    SELECT kind, title
+    FROM classified
+    ORDER BY agent_local_run_visibility_rank(kind) DESC, (title IS NOT NULL) DESC
+    LIMIT 1
+)
+SELECT coalesce((SELECT kind FROM best), 'starting')::text AS visibility_kind,
+       coalesce((SELECT title FROM best), '')::text AS visibility_title;
 
 -- name: LockAgentRunStatusRoom :one
 -- Every writer of a Run's events holds its status Room row, so event ordinals
@@ -1465,7 +1554,10 @@ SELECT run.run_id,run.status,run.created_at,run.updated_at,
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
                  WHERE event.local_run_id=run.run_id),0)::bigint AS event_ordinal,
        COALESCE(CASE WHEN run.status='canceled' THEN left(run.terminal->>'reason',1000) END,'')::text AS stop_reason,
-       agent_local_run_replied(run.run_id)::boolean AS replied
+       agent_local_run_replied(run.run_id)::boolean AS replied,
+       coalesce(agent_local_run_effective_visibility_kind(run.run_id,run.visibility_kind),'')::text AS visibility_kind,
+       coalesce(agent_local_run_queue_ahead(run.run_id),-1)::integer AS queue_ahead,
+       coalesce(run.visibility_title,'')::text AS visibility_title
 FROM rooms room
 JOIN actors caller ON caller.tenant_id=room.tenant_id
  AND caller.account_id=sqlc.arg(account_id)::text AND caller.kind='human'
@@ -1476,6 +1568,14 @@ JOIN agent_local_runs run ON run.status_room_id=room.id
 JOIN agent_execution_contexts context ON context.context_key=run.context_key AND context.tenant_id=room.tenant_id
 JOIN actors actor ON actor.id=context.agent_actor_id AND actor.tenant_id=context.tenant_id
 WHERE room.id=sqlc.arg(room_id)::text
+  AND room.deleted_at IS NULL
+  AND room.deletion_started_at IS NULL
+  AND (context.context_kind <> 'meta' OR EXISTS (
+    SELECT 1 FROM active_room_members agent_member
+    WHERE agent_member.room_id=context.room_id
+      AND agent_member.actor_id=context.agent_actor_id
+      AND agent_member.membership_epoch_id=context.membership_epoch_id
+  ))
   AND (run.status IN ('queued','running')
     OR (run.status IN ('failed','canceled')
       AND run.finished_at>clock_timestamp()-interval '24 hours'
@@ -1494,7 +1594,10 @@ SELECT run.run_id,run.context_key,run.status,run.created_at,run.updated_at,
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
                  WHERE event.local_run_id=run.run_id),0)::bigint AS event_ordinal,
        COALESCE(CASE WHEN run.status='canceled' THEN left(run.terminal->>'reason',1000) END,'')::text AS stop_reason,
-       agent_local_run_replied(run.run_id)::boolean AS replied
+       agent_local_run_replied(run.run_id)::boolean AS replied,
+       coalesce(agent_local_run_effective_visibility_kind(run.run_id,run.visibility_kind),'')::text AS visibility_kind,
+       coalesce(agent_local_run_queue_ahead(run.run_id),-1)::integer AS queue_ahead,
+       coalesce(run.visibility_title,'')::text AS visibility_title
 FROM rooms room
 JOIN actors caller ON caller.tenant_id=room.tenant_id
  AND caller.account_id=sqlc.arg(account_id)::text AND caller.kind='human'
@@ -1513,7 +1616,10 @@ WHERE room.id=sqlc.arg(room_id)::text AND run.run_id=sqlc.arg(run_id)::text;
 WITH latest AS (
   SELECT run.run_id,run.status,run.created_at,run.updated_at,
          context.tenant_id,context.agent_actor_id,
-         COALESCE(CASE WHEN run.status='canceled' THEN left(run.terminal->>'reason',1000) END,'')::text AS stop_reason
+         COALESCE(CASE WHEN run.status='canceled' THEN left(run.terminal->>'reason',1000) END,'')::text AS stop_reason,
+         coalesce(agent_local_run_effective_visibility_kind(run.run_id,run.visibility_kind),'')::text AS visibility_kind,
+         coalesce(agent_local_run_queue_ahead(run.run_id),-1)::integer AS queue_ahead,
+         coalesce(run.visibility_title,'')::text AS visibility_title
   FROM rooms room
   JOIN actors caller ON caller.tenant_id=room.tenant_id
    AND caller.account_id=sqlc.arg(account_id)::text AND caller.kind='human'
@@ -1556,7 +1662,8 @@ SELECT latest.run_id,latest.status,latest.created_at,latest.updated_at,latest.ag
        actor.kind AS agent_kind,actor.display_name AS agent_display_name,
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
                  WHERE event.local_run_id=latest.run_id),0)::bigint AS event_ordinal,
-       agent_local_run_replied(latest.run_id)::boolean AS replied
+       agent_local_run_replied(latest.run_id)::boolean AS replied,
+       latest.visibility_kind,latest.queue_ahead,latest.visibility_title
 FROM latest
 JOIN actors actor ON actor.id=latest.agent_actor_id AND actor.tenant_id=latest.tenant_id
 ORDER BY latest.created_at,latest.run_id;

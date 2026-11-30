@@ -1065,21 +1065,21 @@ describe("RunLoop", () => {
     harness.execution.start();
 
     await vi.waitFor(() => expect(harness.provider.starts).toHaveLength(1));
-    // Pre-start status arrives while the standby local model is loading.
-    expect(openCalls).toHaveLength(0);
+    // RunLoop opens queued status eagerly so cold starts surface immediately;
+    // pre-start loading_local_model publishes onto that single session without reopening.
+    await vi.waitFor(() => expect(openCalls).toHaveLength(1));
+    expect(openCalls[0]?.initialStatus).toEqual({
+      type: "status.changed",
+      status: "queued",
+    });
     harness.provider.starts[0]!.spec.onPreStartStatus?.({
       type: "status.changed",
       status: "queued",
       stage: "loading_local_model",
     });
-    await vi.waitFor(() => expect(openCalls).toHaveLength(1));
-    expect(openCalls[0]?.initialStatus).toEqual({
-      type: "status.changed",
-      status: "queued",
-      stage: "loading_local_model",
-    });
+    expect(openCalls).toHaveLength(1);
 
-    // Provider resolves run.started while the pre-start open is still in flight;
+    // Provider resolves run.started while the initial open is still in flight;
     // RunLoop must await that open instead of opening a second session, then publish working.
     harness.provider.startGate.resolve(run);
     await Promise.resolve();
@@ -1089,10 +1089,17 @@ describe("RunLoop", () => {
         published.push([...events]);
       },
     });
-    await vi.waitFor(() => expect(published.length).toBeGreaterThanOrEqual(1));
+    await vi.waitFor(() => expect(published.length).toBeGreaterThanOrEqual(2));
     expect(openCalls).toHaveLength(1);
-    expect(published[0]).toEqual([
-      { type: "status.changed", status: "working" },
+    expect(published).toEqual([
+      [
+        {
+          type: "status.changed",
+          status: "queued",
+          stage: "loading_local_model",
+        },
+      ],
+      [{ type: "status.changed", status: "working" }],
     ]);
 
     run.complete("done");
@@ -1124,16 +1131,60 @@ describe("RunLoop", () => {
     harness.execution.start();
 
     await vi.waitFor(() => expect(harness.provider.starts).toHaveLength(1));
+    await vi.waitFor(() => expect(openCalls).toHaveLength(1));
+    expect(openCalls[0]?.initialStatus).toEqual({
+      type: "status.changed",
+      status: "queued",
+    });
     harness.provider.starts[0]!.spec.onPreStartStatus?.({
       type: "status.changed",
       status: "queued",
       stage: "loading_local_model",
     });
+
+    harness.provider.startGate.resolve(run);
+    await vi.waitFor(() => expect(openCalls).toHaveLength(2));
+    expect(openCalls[1]?.initialStatus).toBeUndefined();
+    await vi.waitFor(() =>
+      expect(published.flat()).toContainEqual({
+        type: "status.changed",
+        status: "thinking",
+      }),
+    );
+
+    run.complete("done");
+    await harness.execution.drain({ cancelActive: false });
+    harness.state.close();
+  });
+
+  it("retries failed early status open upon provider_ready even without pre-start status updates", async () => {
+    const openCalls: Parameters<RuntimeStatusPublisher["open"]>[0][] = [];
+    const published: RuntimeStatusUpdate[][] = [];
+    const publisher: RuntimeStatusPublisher = {
+      open: vi.fn(async (input) => {
+        openCalls.push(input);
+        if (openCalls.length === 1) {
+          throw new Error("transient early open failure");
+        }
+        return {
+          publish: async (events: readonly RuntimeStatusUpdate[]) => {
+            published.push([...events]);
+          },
+        };
+      }),
+      close: async () => undefined,
+    };
+    const harness = createHarness(undefined, undefined, publisher);
+    const run = new FakeRun([{ type: "status.changed", status: "thinking" }]);
+    harness.provider.startGate = deferred<AgentRun>();
+    enqueue(harness.state, message("wake without pre-start callback"));
+    harness.execution.start();
+
+    await vi.waitFor(() => expect(harness.provider.starts).toHaveLength(1));
     await vi.waitFor(() => expect(openCalls).toHaveLength(1));
     expect(openCalls[0]?.initialStatus).toEqual({
       type: "status.changed",
       status: "queued",
-      stage: "loading_local_model",
     });
 
     harness.provider.startGate.resolve(run);
@@ -2674,8 +2725,10 @@ describe("RunLoop", () => {
         ref: { kind: "meta", agentId: "agent-1", roomId: "room-1" },
         epoch: "agent-epoch-1",
         sourceInboxIds: ["room:room-1"],
+        initialStatus: { type: "status.changed", status: "queued" },
       },
     ]);
+    expect(statusPublisher.sessions[0]?.readyCount).toBe(1);
     expect(statusPublisher.sessions[0]?.updates).toEqual([
       {
         type: "status.changed",
@@ -2752,6 +2805,70 @@ describe("RunLoop", () => {
     await harness.execution.drain({ cancelActive: false });
 
     expect(statusPublisher.opened[0]?.sourceInboxIds).toEqual(["room:room-1"]);
+    harness.state.close();
+  });
+
+  it("opens runtime status for empty-source background_check follow-ups and propagates queue_ahead before markReady", async () => {
+    const statusPublisher = new RecordingRuntimeStatusPublisher();
+    const harness = createHarness(undefined, undefined, statusPublisher);
+
+    const checkRun = new FakeRun();
+    harness.provider.runs.push(checkRun);
+    const checkMessage: Message = {
+      ...message("task-check"),
+      visibilityKind: "background_check",
+    };
+    const checkRunId = enqueue(harness.state, checkMessage);
+
+    harness.execution.start();
+    await vi.waitFor(() => expect(harness.provider.starts).toHaveLength(1));
+    checkRun.complete("still running");
+    await vi.waitFor(() =>
+      expect(harness.state.getLocalRun(checkRunId)?.status).toBe("succeeded"),
+    );
+    expect(statusPublisher.opened[0]).toEqual({
+      executionId: checkRunId,
+      ref: { kind: "meta", agentId: "agent-1", roomId: "room-1" },
+      epoch: "agent-epoch-1",
+      sourceInboxIds: [],
+      initialStatus: { type: "status.changed", status: "queued" },
+    });
+
+    const startGate = deferred<AgentRun>();
+    harness.provider.startGate = startGate;
+    const queuedRun = new FakeRun();
+    const queuedRunId = enqueue(
+      harness.state,
+      message("queued", "room:room-1"),
+    );
+    harness.execution.start();
+    await vi.waitFor(() => expect(harness.provider.starts).toHaveLength(2));
+    harness.provider.starts[1]!.spec.onQueueWait?.(2);
+    await vi.waitFor(() =>
+      expect(statusPublisher.sessions[1]?.updates).toEqual([
+        { type: "status.changed", status: "queued", queueAhead: 2 },
+      ]),
+    );
+    harness.provider.starts[1]!.spec.onQueueWait?.(0);
+    await vi.waitFor(() =>
+      expect(statusPublisher.sessions[1]?.updates).toEqual([
+        { type: "status.changed", status: "queued", queueAhead: 2 },
+        { type: "status.changed", status: "queued", queueAhead: 0 },
+      ]),
+    );
+    expect(statusPublisher.sessions[1]?.readyCount).toBe(0);
+
+    harness.provider.startGate = undefined;
+    startGate.resolve(queuedRun);
+    await vi.waitFor(() =>
+      expect(statusPublisher.sessions[1]?.readyCount).toBe(1),
+    );
+    queuedRun.complete("done");
+    await vi.waitFor(() =>
+      expect(harness.state.getLocalRun(queuedRunId)?.status).toBe("succeeded"),
+    );
+
+    await harness.execution.drain({ cancelActive: false });
     harness.state.close();
   });
 
@@ -4180,7 +4297,7 @@ describe("RunLoop injected feature ports", () => {
     await vi.waitFor(() => expect(run.waitCalls).toBe(1));
     run.complete("done");
     await harness.execution.drain({ cancelActive: false });
-    expect(publisher.opened).toBe(1);
+    expect(publisher.opened).toBe(2);
     expect(onRunEvent.mock.calls.map((call) => call[0])).toEqual(events);
     expect(harness.state.getLocalRun(runId)?.status).toBe("succeeded");
     expect(
@@ -4648,9 +4765,14 @@ const createHarness = (
 
 class RecordingRuntimeStatusSession implements RuntimeStatusSession {
   readonly updates: RuntimeStatusUpdate[] = [];
+  readyCount = 0;
 
   publish(updates: readonly RuntimeStatusUpdate[]): void {
     this.updates.push(...updates);
+  }
+
+  markReady(): void {
+    this.readyCount += 1;
   }
 }
 

@@ -11,6 +11,7 @@ import { Icon } from "@/components/ui/icon";
 import { runtimeStatusMessages as m } from "../runtime-status/runtime-status.messages";
 import { AgentAvatarStatusContext } from "../members/agent-avatar-status-context";
 import { Fragment, type RefObject, useMemo, useRef } from "react";
+import { cn } from "@/lib/cn";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT, useTranslation } from "@/i18n/use-translation";
 
@@ -24,12 +25,14 @@ import type {
   TeamHubActorRef,
   TeamHubMessage,
   TeamHubMessageDocumentSegment,
+  TeamHubRoomRunRedeliverResult,
   TeamHubRunStatus,
   TeamHubMessageFileSegment,
   TeamHubMessageReactionId,
   TeamHubRuntimePresentationEventRecord,
 } from "@/features/teamhub/teamhub-types";
 
+import { ChatTimelineNotice } from "./chat-notice-bar";
 import {
   VoiceLiveDraftRow,
   type VoiceLiveDraft,
@@ -52,7 +55,11 @@ import { useTimelineMessageGroups } from "./use-timeline-message-groups";
 import {
   avatarStatus,
   buildRuntimeTimelineViews,
+  EMPTY_AGENT_RUNTIME_UPDATED_AT,
+  EMPTY_SCOPE_KEY,
   isLiveAgentRunStatus,
+  TerminalRunNoticeRows,
+  timelineTerminalRunStatuses,
   type RuntimeTimelineViewCache,
 } from "./agent-streaming-status-dock";
 
@@ -72,8 +79,15 @@ type LinkedSourceMessage =
   | { kind: "loading" }
   | { kind: "ready"; message: TeamHubMessage };
 
+export type MessageTimelineBottomClearance =
+  | "default"
+  | "pill"
+  | "dock_with_pill";
+
 interface MessageTimelineProps {
   actorDisplayNames?: Readonly<Record<string, string>>;
+  agentRuntimeUpdatedAtByActorId?: Readonly<Record<string, string>>;
+  bottomClearance?: MessageTimelineBottomClearance;
   canLoadOlder: boolean;
   currentActorId?: string;
   documentTitles?: Readonly<Record<string, string>>;
@@ -84,10 +98,14 @@ interface MessageTimelineProps {
   messages: TeamHubMessage[];
   /** Messages are about to appear, so an empty Room is not a fresh start. */
   messagesArriving?: boolean;
+  redeliverRoomRun?: (runId: string) => Promise<TeamHubRoomRunRedeliverResult>;
   runStatuses?: readonly TeamHubRunStatus[];
+  scopeKey?: readonly string[];
+  terminalNotice?: string;
   voiceLiveDraft?: VoiceLiveDraft;
   /** Steps the timeline back to the previous conversation stretch when scrolled up. */
   onEarlierConversation?: () => void;
+  waitingDecisionSince?: ReadonlyMap<string, string>;
   memberActorIds?: ReadonlySet<string>;
   mentionableActorIds?: ReadonlySet<string>;
   onCancel: (clientId: string) => Promise<void> | void;
@@ -140,6 +158,8 @@ interface MessageTimelineProps {
 
 export function MessageTimeline({
   actorDisplayNames = EMPTY_LABELS,
+  agentRuntimeUpdatedAtByActorId = EMPTY_AGENT_RUNTIME_UPDATED_AT,
+  bottomClearance = "default",
   canLoadOlder,
   currentActorId,
   documentTitles = EMPTY_LABELS,
@@ -149,9 +169,13 @@ export function MessageTimeline({
   messageFilePreview = "enabled",
   messages,
   messagesArriving = false,
+  redeliverRoomRun,
   runStatuses = EMPTY_RUN_STATUSES,
+  scopeKey = EMPTY_SCOPE_KEY,
+  terminalNotice,
   voiceLiveDraft,
   onEarlierConversation,
+  waitingDecisionSince,
   memberActorIds = EMPTY_STATIC_AGENT_ACTOR_IDS,
   mentionableActorIds = EMPTY_STATIC_AGENT_ACTOR_IDS,
   onCancel,
@@ -242,8 +266,36 @@ export function MessageTimeline({
       }),
     [runStatuses, runtimePresentationEventsByRunStatusId, t],
   );
+  const bottomPaddingClass =
+    bottomClearance === "dock_with_pill"
+      ? "pb-20"
+      : bottomClearance === "pill"
+        ? "pb-12"
+        : "pb-8";
+  const terminalRunNotices = useMemo(
+    () =>
+      timelineTerminalRunStatuses(
+        runStatuses,
+        runtimePresentationEventsByRunStatusId,
+        runtimeViewCache.current,
+        t,
+        agentRuntimeUpdatedAtByActorId,
+        waitingDecisionSince,
+      ),
+    [
+      agentRuntimeUpdatedAtByActorId,
+      runStatuses,
+      runtimePresentationEventsByRunStatusId,
+      t,
+      waitingDecisionSince,
+    ],
+  );
   const hasTimelineContent = Boolean(
-    candidateMessages.length || pendingMessages.length || voiceLiveDraft,
+    candidateMessages.length ||
+    pendingMessages.length ||
+    voiceLiveDraft ||
+    terminalRunNotices.length ||
+    terminalNotice,
   );
   const avatarContext = useMemo(
     () => ({
@@ -381,7 +433,12 @@ export function MessageTimeline({
         />
       ) : null}
       <div
-        className={`room-readable px-0 ${hasTimelineContent || canLoadOlder ? "pt-3 pb-8" : "my-auto py-5"}`}
+        className={cn(
+          "room-readable px-0",
+          hasTimelineContent || canLoadOlder
+            ? `pt-3 ${bottomPaddingClass}`
+            : "my-auto py-5",
+        )}
       >
         {/* Earlier Messages load as the reader scrolls near the top. */}
         {loadingOlder ? <LoadingOlderMessages /> : null}
@@ -480,6 +537,18 @@ export function MessageTimeline({
                 startsGroup={pendingMessages.length === 0 && startsOwnGroup}
               />
             ) : null}
+            <TerminalRunNoticeRows
+              onOpenAgentActivity={onOpenAgentActivity}
+              redeliverRoomRun={redeliverRoomRun}
+              rows={terminalRunNotices}
+              scopeKey={scopeKey}
+              t={t}
+            />
+            {terminalNotice ? (
+              <ChatTimelineNotice role="status">
+                {terminalNotice}
+              </ChatTimelineNotice>
+            ) : null}
           </div>
         ) : messagesArriving ? null : (
           <MessageTimelineEmptyState />
@@ -496,8 +565,9 @@ export function MessageTimeline({
 
 export {
   AgentStreamingStatusDock,
+  AgentTerminalRunNotices,
   buildRuntimeTimelineViews,
-  hasAgentStreamingDockEntries,
+  hasAgentStreamingStatusDockEntries,
   type AgentStreamingTypingAgent,
 } from "./agent-streaming-status-dock";
 

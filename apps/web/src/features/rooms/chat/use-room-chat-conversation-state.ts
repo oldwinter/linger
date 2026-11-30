@@ -8,14 +8,20 @@ import type {
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
 
+import { useT } from "@/i18n/use-translation";
 import { readRoomComposerDraft } from "../room-drafts";
 import { roomDocumentsQueryKey } from "../room-queries";
 import { useDocumentCardMetadata } from "../files/use-document-card-metadata";
+import {
+  hasAgentStreamingStatusDockEntries,
+  type MessageTimelineBottomClearance,
+} from "./message-timeline";
 import type { MessageSkillOption } from "./message-composer-references";
 import type { VoiceModePresentation } from "./voice-mode/voice-mode-controls";
 import type { VoiceLiveDraft } from "./voice-mode/voice-live-draft";
 import { voiceModeStatusLabel } from "./voice-mode/voice-mode-presentation";
 import { createDirectRoomMessagePresenter } from "./direct-room-message";
+import { useRoomBackgroundTasks } from "./use-room-background-tasks";
 import { useRoomMentionOptions } from "./use-room-mention-options";
 import {
   orderRoomMessages,
@@ -76,6 +82,7 @@ export function useRoomChatConversationState({
   const { agentAvailability, agentDirectory, mentionOptions } =
     useRoomMentionOptions({
       client,
+      currentActorId,
       members,
       tenantId,
     });
@@ -129,12 +136,29 @@ export function useRoomChatConversationState({
     roomId,
     tenantId,
   });
+  const t = useT();
   const { agentStreaming, delivery } = conversation;
   // Paced setup is local to this Direct Room's one Agent; the Dock shows it
   // only while that Agent has no Run status.
   const dock = onboarding.typingAgent
     ? { ...conversation.dock, typingAgent: onboarding.typingAgent }
     : conversation.dock;
+  const dockVisible = hasAgentStreamingStatusDockEntries({
+    ...dock,
+    t,
+  });
+  const backgroundTasks = useRoomBackgroundTasks({
+    client,
+    enabled: room.participation !== "left",
+    roomId,
+    tenantId,
+  });
+  const timelineBottomClearance: MessageTimelineBottomClearance =
+    dockVisible && backgroundTasks.length > 0
+      ? "dock_with_pill"
+      : backgroundTasks.length > 0
+        ? "pill"
+        : "default";
   const currentActor = identity.actors.find(
     (actor) => actor.tenant_id === tenantId && actor.id === currentActorId,
   );
@@ -173,18 +197,20 @@ export function useRoomChatConversationState({
       linkedInTimeline || linkedMessage.data?.id === linkedMessageId,
     messageCount: orderedMessages.length,
     pendingMessageCount: delivery.outgoing.length + (voiceLiveDraft ? 1 : 0),
-    progressVersion: `${agentStreaming.progressVersion}:${voiceLiveDraft?.statusLabel ?? ""}:${voiceLiveDraft?.text ?? ""}`,
+    progressVersion: `${agentStreaming.progressVersion}:${voiceLiveDraft?.statusLabel ?? ""}:${voiceLiveDraft?.text ?? ""}:${timelineBottomClearance}`,
   });
   const readBoundary = useRoomReadBoundary(tenantId, roomId);
   return {
     agentAvailability,
     agentDirectory,
     agentStreaming,
+    backgroundTasks,
     conversation,
     currentActor,
     currentActorId,
     delivery,
     dock,
+    dockVisible,
     documentMetadata,
     documentOptions,
     documentTitles,
@@ -200,6 +226,7 @@ export function useRoomChatConversationState({
     skillOptions,
     readBoundary,
     timeline,
+    timelineBottomClearance,
     updateVoiceLiveDraft,
     voiceLiveDraft,
   };

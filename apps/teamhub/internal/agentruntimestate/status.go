@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -58,7 +59,11 @@ func (s *Service) OpenRuntimeStatus(ctx context.Context, input OpenStatusInput) 
 		if run.Status != "running" || run.Epoch.String != input.Epoch {
 			return OpenStatusResult{}, ErrConflict
 		}
-		log, err := openRunStatus(ctx, queries, contextRow, input.LocalRunID, authority.memberRooms)
+		visibility, err := resolveInputsVisibility(ctx, queries, contextRow, runInputIDsFromLocalRows(inputs))
+		if err != nil {
+			return OpenStatusResult{}, err
+		}
+		log, err := openRunStatus(ctx, queries, contextRow, input.LocalRunID, authority.memberRooms, provenance.SourceInboxIDs, visibility)
 		if err != nil || log == nil {
 			return OpenStatusResult{}, err
 		}
@@ -71,16 +76,16 @@ func (s *Service) OpenRuntimeStatus(ctx context.Context, input OpenStatusInput) 
 
 // openRunStatus resolves the Room that shows a Run's status from its initial
 // sources and records it on the Run. Nil means no Room may show it.
-func openRunStatus(ctx context.Context, queries *store.Queries, contextRow contextRecord, runID string, memberRooms map[string]bool) (*runStatusLog, error) {
-	inputs, err := queries.ListAgentLocalRunInputs(ctx, runID)
-	if err != nil {
-		return nil, err
-	}
-	provenance, err := runtimeStatusProvenance(inputs)
-	if err != nil {
-		return nil, err
-	}
-	roomID, memberRoomID, publishable, err := resolveRuntimeStatusRoom(ctx, queries, contextRow, provenance.SourceInboxIDs)
+func openRunStatus(
+	ctx context.Context,
+	queries *store.Queries,
+	contextRow contextRecord,
+	runID string,
+	memberRooms map[string]bool,
+	sourceInboxIDs []string,
+	visibility runVisibilitySpec,
+) (*runStatusLog, error) {
+	roomID, memberRoomID, publishable, err := resolveRuntimeStatusRoom(ctx, queries, contextRow, sourceInboxIDs)
 	if err != nil || !publishable {
 		return nil, err
 	}
@@ -105,7 +110,7 @@ func openRunStatus(ctx context.Context, queries *store.Queries, contextRow conte
 	if authority.TenantID != contextRow.TenantID || authority.AgentID != contextRow.AgentActorID {
 		return nil, ErrConflict
 	}
-	return showRunStatus(ctx, queries, runID, roomID)
+	return showRunStatus(ctx, queries, runID, roomID, visibility)
 }
 
 func projectQueuedRun(ctx context.Context, queries *store.Queries, contextKey, runID string, memberRooms map[string]bool) error {
@@ -113,7 +118,19 @@ func projectQueuedRun(ctx context.Context, queries *store.Queries, contextKey, r
 	if err != nil {
 		return err
 	}
-	log, err := openRunStatus(ctx, queries, contextRow, runID, memberRooms)
+	inputs, err := queries.ListAgentLocalRunInputs(ctx, runID)
+	if err != nil {
+		return err
+	}
+	provenance, err := runtimeStatusProvenance(inputs)
+	if err != nil {
+		return err
+	}
+	visibility, err := resolveInputsVisibility(ctx, queries, contextRow, runInputIDsFromLocalRows(inputs))
+	if err != nil {
+		return err
+	}
+	log, err := openRunStatus(ctx, queries, contextRow, runID, memberRooms, provenance.SourceInboxIDs, visibility)
 	if errors.Is(err, ErrFenced) || errors.Is(err, ErrConflict) || errors.Is(err, ErrInvalid) {
 		// The queued status is a best-effort public indicator. A Run whose
 		// sources do not resolve to a publishable Room for this Context (for
@@ -124,11 +141,13 @@ func projectQueuedRun(ctx context.Context, queries *store.Queries, contextKey, r
 	if err != nil || log == nil || log.stopped() {
 		return err
 	}
-	if _, err := log.append(ctx, queries, store.InsertAgentRuntimePresentationEventParams{
-		CommandID: "queued-status:" + runID, EventType: "status.changed",
-		Payload: json.RawMessage(`{"type":"status.changed","status":"queued"}`),
-	}); err != nil {
-		return err
+	if log.last == 0 {
+		if _, err := log.append(ctx, queries, store.InsertAgentRuntimePresentationEventParams{
+			CommandID: "queued-status:" + runID, EventType: "status.changed",
+			Payload: json.RawMessage(`{"type":"status.changed","status":"queued"}`),
+		}); err != nil {
+			return err
+		}
 	}
 	return log.publish(ctx, queries)
 }
@@ -158,6 +177,11 @@ func (s *Service) OfferRuntimePresentationEvents(ctx context.Context, input Offe
 	}
 	defer tx.Rollback(ctx)
 	queries := store.New(tx)
+	if containsStatusChangedEvent(events) {
+		if err := queries.LockAgentLocalRunForVisibility(ctx, input.LocalRunID); err != nil {
+			return OfferPresentationEventResult{}, err
+		}
+	}
 	log, err := openRunStatusLog(ctx, queries, input.LocalRunID)
 	if err != nil {
 		return OfferPresentationEventResult{}, err
@@ -198,6 +222,11 @@ func (s *Service) OfferRuntimePresentationEvents(ctx context.Context, input Offe
 		})
 		if err != nil {
 			return OfferPresentationEventResult{}, err
+		}
+		if event.EventType == "status.changed" {
+			if err := applyOfferedStatusVisibility(ctx, queries, input.LocalRunID, event.Payload); err != nil {
+				return OfferPresentationEventResult{}, err
+			}
 		}
 		last, appended = inserted.EventOrdinal, true
 	}
@@ -254,6 +283,9 @@ func resolveRuntimeStatusRoom(
 	sourceInboxIDs []string,
 ) (string, string, bool, error) {
 	if len(sourceInboxIDs) == 0 {
+		if contextRow.ContextKind == "meta" && contextRow.RoomID.Valid {
+			return contextRow.RoomID.String, contextRow.RoomID.String, true, nil
+		}
 		return "", "", false, nil
 	}
 	if contextRow.ContextKind == "alter_ego" && len(sourceInboxIDs) == 1 && metaInboxPattern.MatchString(sourceInboxIDs[0]) {
@@ -290,7 +322,19 @@ func resolveRuntimeStatusRoom(
 		} else if metaInboxPattern.MatchString(inboxID) {
 			return "", "", false, nil
 		} else if taskMetaInboxPattern.MatchString(inboxID) {
-			return "", "", false, nil
+			if contextRow.ContextKind != "meta" || !contextRow.RoomID.Valid {
+				return "", "", false, nil
+			}
+			room, err := queries.ResolveAgentRuntimeMetaStatusRoom(ctx, store.ResolveAgentRuntimeMetaStatusRoomParams{
+				ContextKey: contextRow.ContextKey, InboxID: inboxID,
+			})
+			if err != nil {
+				return "", "", false, err
+			}
+			if room == "" {
+				return "", "", false, nil
+			}
+			shown, member = room, contextRow.RoomID.String
 		} else {
 			return "", "", false, ErrInvalid
 		}
@@ -306,6 +350,73 @@ func resolveRuntimeStatusRoom(
 	return roomID, memberRoomID, true, nil
 }
 
+type runVisibilitySpec struct {
+	Kind  string
+	Title string
+}
+
+func runInputIDsFromLocalRows(rows []store.ListAgentLocalRunInputsRow) []string {
+	inputIDs := make([]string, 0, len(rows))
+	for _, row := range rows {
+		inputIDs = append(inputIDs, row.InputID)
+	}
+	return inputIDs
+}
+
+func resolveInputsVisibility(
+	ctx context.Context,
+	queries *store.Queries,
+	contextRow contextRecord,
+	inputIDs []string,
+) (runVisibilitySpec, error) {
+	if contextRow.ContextKind != "meta" {
+		return runVisibilitySpec{}, nil
+	}
+	if len(inputIDs) == 0 {
+		return runVisibilitySpec{Kind: "starting"}, nil
+	}
+	resolved, err := queries.ResolveAgentRuntimeInputsVisibility(ctx, store.ResolveAgentRuntimeInputsVisibilityParams{
+		ContextKey: contextRow.ContextKey, InputIds: inputIDs,
+	})
+	if err != nil {
+		return runVisibilitySpec{}, err
+	}
+	return runVisibilitySpec{Kind: resolved.VisibilityKind, Title: resolved.VisibilityTitle}, nil
+}
+
+func containsStatusChangedEvent(events []normalizedPresentationEvent) bool {
+	for _, event := range events {
+		if event.EventType == "status.changed" {
+			return true
+		}
+	}
+	return false
+}
+
+func applyOfferedStatusVisibility(ctx context.Context, queries *store.Queries, runID string, raw json.RawMessage) error {
+	var event workingStatusEvent
+	_ = json.Unmarshal(raw, &event)
+	if event.Type != "status.changed" {
+		return nil
+	}
+	switch event.Status {
+	case "queued":
+		if event.QueueAhead == nil {
+			return nil
+		}
+		_, err := queries.SetAgentRunQueueAhead(ctx, store.SetAgentRunQueueAheadParams{
+			RunID:      runID,
+			QueueAhead: pgtype.Int4{Int32: *event.QueueAhead, Valid: true},
+		})
+		return err
+	case "working", "thinking":
+		_, err := queries.PromoteStartingRunToForeground(ctx, runID)
+		return err
+	default:
+		return nil
+	}
+}
+
 type normalizedPresentationEvent struct {
 	EventType  string
 	Payload    json.RawMessage
@@ -314,10 +425,11 @@ type normalizedPresentationEvent struct {
 }
 
 type workingStatusEvent struct {
-	Type   string  `json:"type"`
-	Status string  `json:"status"`
-	Stage  *string `json:"stage,omitempty"`
-	Title  *string `json:"title,omitempty"`
+	Type       string  `json:"type"`
+	Status     string  `json:"status"`
+	Stage      *string `json:"stage,omitempty"`
+	QueueAhead *int32  `json:"queue_ahead,omitempty"`
+	Title      *string `json:"title,omitempty"`
 }
 
 type stoppedStatusEvent struct {
@@ -382,6 +494,7 @@ func normalizeOfferedPresentationEvent(raw json.RawMessage) (normalizedPresentat
 		if strictJSON(raw, &event) != nil || event.Type != "status.changed" ||
 			event.Status != "queued" && event.Status != "working" && event.Status != "thinking" && event.Status != "waiting_background" ||
 			event.Stage != nil && (event.Status != "queued" || *event.Stage != "loading_local_model") ||
+			event.QueueAhead != nil && (event.Status != "queued" || *event.QueueAhead < 0) ||
 			event.Title != nil && ((event.Status != "thinking" && event.Status != "queued") || strings.TrimSpace(*event.Title) == "" || len([]rune(*event.Title)) > 50000) {
 			return normalizedPresentationEvent{}, ErrInvalid
 		}

@@ -6,9 +6,10 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { Suspense } from "react";
-import { MemoryRouter, Route, Routes } from "react-router";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { TeamHubEventSync } from "@/features/rooms/event-sync";
@@ -160,7 +161,7 @@ function renderModelsPage(
                 path="/t/:tenantId/settings/models"
               />
               <Route
-                element={<div>Voice settings page</div>}
+                element={<VoiceSettingsStub />}
                 path="/t/:tenantId/settings/voice"
               />
             </Routes>
@@ -171,6 +172,10 @@ function renderModelsPage(
   );
 
   return { policyReads: () => policyReads, runtime };
+}
+
+function VoiceSettingsStub() {
+  return <div>Voice settings page {useLocation().search}</div>;
 }
 
 describe("ModelsPage Voice tab", () => {
@@ -195,9 +200,7 @@ describe("ModelsPage Voice tab", () => {
 
     // Click Voice tab -> renders shared VoiceLocalModelsSection + Voice settings link
     fireEvent.click(voiceTab);
-    expect(
-      await screen.findByText("SenseVoice Small (INT8)"),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("SenseVoice Small")).toBeInTheDocument();
     expect(
       screen.getByRole("link", { name: /Voice settings/u }),
     ).toHaveAttribute("href", `/t/${tenantId}/settings/voice`);
@@ -226,9 +229,68 @@ describe("ModelsPage Voice tab", () => {
 
     expect(
       await screen.findByRole("progressbar", {
-        name: /SenseVoice Small \(INT8\) download progress/u,
+        name: /SenseVoice Small download progress/u,
       }),
     ).toHaveAttribute("aria-valuenow", "80");
+  });
+
+  it("marks the Voice tab as failed, not In use, while the speech model cannot load", async () => {
+    const healthy = speechSnapshot();
+    renderModelsPage({ local_speech_enabled: true }, () =>
+      speechSnapshot({
+        models: [
+          {
+            ...healthy.models[0]!,
+            error: {
+              code: "RUNTIME_ERROR",
+              message: "Protobuf parsing failed",
+            },
+            state: "idle",
+          },
+        ],
+        runtime: {
+          ...healthy.runtime!,
+          effective_device: undefined,
+          state: "error",
+        },
+      }),
+    );
+
+    const voiceTab = await screen.findByRole("tab", { name: /Voice/u });
+    expect(
+      await within(voiceTab).findByRole("img", {
+        name: "Speech model failed to load",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(voiceTab).queryByRole("img", { name: "In use" }),
+    ).not.toBeInTheDocument();
+    // The failure card offers cloud speech, which Settings › Voice sets up.
+    fireEvent.click(voiceTab);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Switch to Cloud" }),
+    );
+    expect(
+      await screen.findByText("Voice settings page ?tab=cloud"),
+    ).toBeInTheDocument();
+  });
+
+  it("splits Available into Main model and Voice model under the Local model tab", async () => {
+    renderModelsPage({ local_speech_enabled: true });
+
+    const localTab = await screen.findByRole("tab", { name: /Local model/u });
+    fireEvent.click(localTab);
+
+    expect(
+      await screen.findByRole("heading", { level: 2, name: "Available" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { level: 3, name: "Main model" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { level: 3, name: "Voice model" }),
+    ).toBeInTheDocument();
+    expect(await screen.findByText("SenseVoice Small")).toBeInTheDocument();
   });
 
   it("offers no Voice tab when the deployment does not offer local speech", async () => {

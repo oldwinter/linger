@@ -44,7 +44,10 @@ import { matchWikiPage, wikiSearchText } from "./wiki-page-search";
 import { WikiProfileEditButton } from "./wiki-profile-edit-button";
 import { WikiRefreshButton } from "./wiki-refresh-button";
 import { usePersonalWikiRefresh, type WikiRefreshStatus } from "./wiki-refresh";
-import { WikiRefreshBanner } from "./wiki-refresh-status";
+import {
+  WikiRefreshBanner,
+  WikiRefreshFailureNotice,
+} from "./wiki-refresh-status";
 import { useAnotherMeActorId } from "./wiki-working-card";
 import { wikiDocumentPath, wikiPreviewPath } from "./wiki-routes";
 import {
@@ -198,6 +201,11 @@ export function WikiHomePage() {
           </div>
           {tab === "wiki" ? (
             <>
+              <WikiRefreshFailureNotice
+                className="ml-auto"
+                {...refresh}
+                tenantId={tenantId}
+              />
               <WikiRefreshButton
                 refreshing={refresh.refreshing}
                 tenantId={tenantId}

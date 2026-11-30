@@ -22,9 +22,15 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { inflateRawSync } from "node:zlib";
+
+import {
+  isDirectRun,
+  listProcesses,
+  listWindowsNetstatListeners,
+} from "./host-helpers.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, "../../../..");
@@ -55,21 +61,25 @@ const FORBIDDEN_DIAGNOSTIC_NAMES = new Set([
 
 export function isLoopbackAddress(addr) {
   if (typeof addr !== "string") return false;
-  const trimmed = addr.trim().toLowerCase();
-  if (!trimmed) return false;
-  const unwrapped =
-    trimmed.startsWith("[") && trimmed.endsWith("]")
-      ? trimmed.slice(1, -1)
-      : trimmed;
-  if (
-    unwrapped === "localhost" ||
-    unwrapped === "::1" ||
-    unwrapped === "::ffff:127.0.0.1"
-  ) {
+  let normalized = addr.trim().toLowerCase();
+  if (!normalized) return false;
+  if (normalized === "localhost") return true;
+  if (normalized.startsWith("[")) {
+    const closeIndex = normalized.indexOf("]");
+    if (closeIndex === -1) return false;
+    const trailing = normalized.slice(closeIndex + 1);
+    if (trailing && !trailing.startsWith("%")) return false;
+    normalized = normalized.slice(1, closeIndex);
+  }
+  const zoneIndex = normalized.indexOf("%");
+  if (zoneIndex !== -1) {
+    normalized = normalized.slice(0, zoneIndex);
+  }
+  if (normalized === "::1" || normalized === "::ffff:127.0.0.1") {
     return true;
   }
   return /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(
-    unwrapped,
+    normalized,
   );
 }
 
@@ -353,34 +363,9 @@ export function inspectDiagnosticsZip(zipPath, canaries = []) {
 // --- Process & listener collection (for --audit-host) ---------------------
 
 function listHostProcesses() {
-  if (isWindows) {
-    const script =
-      "Get-CimInstance Win32_Process | ForEach-Object { '{0}`t{1}' -f $_.ProcessId,$_.CommandLine }";
-    const out =
-      spawnSync(
-        "powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-Command", script],
-        { encoding: "utf8", windowsHide: true, maxBuffer: 64 << 20 },
-      ).stdout ?? "";
-    const byPid = new Map();
-    for (const line of out.split(/\r?\n/)) {
-      const [pidText, ...cmdParts] = line.split("\t");
-      const pid = Number(pidText);
-      const cmd = cmdParts.join("\t").trim();
-      if (pid && cmd) byPid.set(pid, cmd);
-    }
-    return byPid;
-  }
-  const out =
-    spawnSync("ps", ["-axo", "pid=,args="], {
-      encoding: "utf8",
-      env: { ...process.env, LC_ALL: "C" },
-      maxBuffer: 64 << 20,
-    }).stdout ?? "";
   const byPid = new Map();
-  for (const line of out.split("\n")) {
-    const match = /^\s*(\d+)\s+(.*)$/.exec(line);
-    if (match) byPid.set(Number(match[1]), match[2]);
+  for (const proc of listProcesses()) {
+    if (proc.pid && proc.cmd) byPid.set(proc.pid, proc.cmd);
   }
   return byPid;
 }
@@ -402,55 +387,11 @@ function listHostListeners() {
   const listeners = [];
 
   if (isWindows) {
-    const tcpOut =
-      spawnSync(
-        "powershell.exe",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          "Get-NetTCPConnection -State Listen | ForEach-Object { '{0}`t{1}`t{2}' -f $_.OwningProcess,$_.LocalAddress,$_.LocalPort }",
-        ],
-        { encoding: "utf8", windowsHide: true },
-      ).stdout ?? "";
-    for (const line of tcpOut.split(/\r?\n/)) {
-      const [pidText, address, portText] = line.trim().split("\t");
-      const pid = Number(pidText);
-      const port = Number(portText);
-      if (pid && address && port) {
-        listeners.push({
-          pid,
-          address,
-          port,
-          protocol: "tcp",
-          cmd: processCmdByPid.get(pid) ?? "",
-        });
-      }
-    }
-    const udpOut =
-      spawnSync(
-        "powershell.exe",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          "Get-NetUDPEndpoint | ForEach-Object { '{0}`t{1}`t{2}' -f $_.OwningProcess,$_.LocalAddress,$_.LocalPort }",
-        ],
-        { encoding: "utf8", windowsHide: true },
-      ).stdout ?? "";
-    for (const line of udpOut.split(/\r?\n/)) {
-      const [pidText, address, portText] = line.trim().split("\t");
-      const pid = Number(pidText);
-      const port = Number(portText);
-      if (pid && address && port) {
-        listeners.push({
-          pid,
-          address,
-          port,
-          protocol: "udp",
-          cmd: processCmdByPid.get(pid) ?? "",
-        });
-      }
+    for (const entry of listWindowsNetstatListeners({ includeUdp: true })) {
+      listeners.push({
+        ...entry,
+        cmd: processCmdByPid.get(entry.pid) ?? "",
+      });
     }
     return listeners;
   }
@@ -1325,6 +1266,6 @@ async function main() {
   process.exit(exitCode);
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+if (isDirectRun(import.meta.url)) {
   await main();
 }

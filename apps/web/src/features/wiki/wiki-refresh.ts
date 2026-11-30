@@ -10,6 +10,7 @@ import { useEffect, useRef } from "react";
 import { personalWikiDocumentsQueryKey } from "@/features/teamhub/document-queries";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { clearDismissedWikiRefreshFailure } from "./wiki-refresh-dismissal";
 
 export type WikiRefreshFailureReason =
   components["schemas"]["PersonalWikiFailureReason"];
@@ -20,6 +21,7 @@ export interface WikiRefreshStatus {
   failureReason?: WikiRefreshFailureReason;
   hasPublishedWiki: boolean;
   initializing: boolean;
+  latestRefreshId?: string;
   refetchStatus: () => Promise<unknown>;
   refreshing: boolean;
   statusError: Error | null;
@@ -129,6 +131,13 @@ export function usePersonalWikiRefresh(tenantId: string): WikiRefreshStatus {
     invalidateWikiAfterRefresh(queryClient, tenantId);
   }, [queryClient, refreshing, tenantId, wiki.data?.published_generation]);
 
+  const state = wiki.data?.state;
+  useEffect(() => {
+    if (state && state !== "failed") {
+      clearDismissedWikiRefreshFailure(tenantId);
+    }
+  }, [state, tenantId]);
+
   return {
     preview: refreshing && revision ? preview.data : undefined,
     failed: wiki.data?.state === "failed",
@@ -136,6 +145,7 @@ export function usePersonalWikiRefresh(tenantId: string): WikiRefreshStatus {
       wiki.data?.state === "failed" ? wiki.data.failure_reason : undefined,
     hasPublishedWiki: (wiki.data?.published_generation ?? 0) > 0,
     initializing: refreshing && wiki.data?.published_generation === 0,
+    latestRefreshId: refreshId,
     refetchStatus: () => wiki.refetch(),
     refreshing,
     statusError: wiki.error,

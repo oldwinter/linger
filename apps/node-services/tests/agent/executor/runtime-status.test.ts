@@ -4,7 +4,9 @@ import type {
   RuntimeStateSchemas,
   TeamHubRuntimeStateClient,
 } from "../../../src/agent/executor/teamhub-runtime-state-client.js";
+import type { AgentLogger } from "../../../src/agent/observability/agent-log.js";
 import { createRuntimeStatusPublisher } from "../../../src/agent/executor/runtime-status.js";
+import { TeamHubRuntimeStateError } from "../../../src/agent/executor/teamhub-runtime-state-client.js";
 
 const contextKey = '["meta","agent_1","room","room-1"]';
 
@@ -258,13 +260,41 @@ describe("TeamHub Runtime status publisher", () => {
     });
   });
 
+  it("opens runtime status for empty-source background checks with queued transitions", async () => {
+    const fixture = createClientFixture();
+    const publisher = createRuntimeStatusPublisher({ client: fixture.client });
+
+    const session = await publisher.open({
+      executionId: "run_bg",
+      ref: { kind: "meta", agentId: "agent_1", roomId: "room-1" },
+      epoch: "agent-epoch-test",
+      sourceInboxIds: [],
+      initialStatus: { type: "status.changed", status: "queued" },
+    });
+    await session.publish([
+      { type: "status.changed", status: "queued", queueAhead: 1 },
+    ]);
+    await session.markReady?.();
+
+    expect(fixture.openStatus).toHaveBeenCalledWith({
+      context_key: contextKey,
+      epoch: "agent-epoch-test",
+      local_run_id: "run_bg",
+      initial_source_ids: [],
+    });
+    expect(fixture.offers.map(({ event }) => event)).toEqual([
+      { type: "status.changed", status: "queued", queue_ahead: 1 },
+      { type: "status.changed", status: "working" },
+    ]);
+  });
+
   it("returns a no-op session for invalid or closed publishers", async () => {
     const fixture = createClientFixture();
     const publisher = createRuntimeStatusPublisher({ client: fixture.client });
 
     const invalid = await publisher.open({
       ...validOpenInput(),
-      sourceInboxIds: [],
+      executionId: "   ",
     });
     await invalid.publish([{ type: "status.changed", status: "thinking" }]);
     await publisher.close();
@@ -274,18 +304,137 @@ describe("TeamHub Runtime status publisher", () => {
     expect(fixture.openStatus).not.toHaveBeenCalled();
     expect(fixture.offers).toEqual([]);
   });
+
+  it("skips empty-source openStatus HTTP 400 cleanly while propagating non-empty 400 errors", async () => {
+    const fixture = createClientFixture();
+    fixture.openStatus.mockImplementation(async (body) => {
+      if (body.initial_source_ids.length === 0) {
+        throw new TeamHubRuntimeStateError(400, "initial_source_ids required");
+      }
+      throw new TeamHubRuntimeStateError(400, "invalid inbox");
+    });
+    const publisher = createRuntimeStatusPublisher({ client: fixture.client });
+
+    const emptySession = await publisher.open({
+      executionId: "run_bg",
+      ref: { kind: "meta", agentId: "agent_1", roomId: "room-1" },
+      epoch: "agent-epoch-test",
+      sourceInboxIds: [],
+      initialStatus: { type: "status.changed", status: "queued" },
+    });
+    await emptySession.publish([{ type: "status.changed", status: "working" }]);
+
+    await expect(publisher.open(validOpenInput())).rejects.toThrow(
+      "invalid inbox",
+    );
+    expect(fixture.offers).toEqual([]);
+  });
+
+  it("falls back per request when offerPresentationEvents rejects queue_ahead with HTTP 400 without disabling later requests", async () => {
+    const fixture = createClientFixture();
+    const { log, logger } = createTestLogger();
+    const defaultOffer =
+      fixture.offerPresentationEvents.getMockImplementation()!;
+    let rejectQueueAhead = true;
+    fixture.offerPresentationEvents.mockImplementation(async (body) => {
+      if (
+        rejectQueueAhead &&
+        body.events.some(
+          (entry) =>
+            entry.event.type === "status.changed" &&
+            "queue_ahead" in entry.event &&
+            entry.event.queue_ahead !== undefined,
+        )
+      ) {
+        throw new TeamHubRuntimeStateError(400, "unknown field queue_ahead");
+      }
+      return defaultOffer(body);
+    });
+    const publisher = createRuntimeStatusPublisher({
+      client: fixture.client,
+      logger,
+    });
+
+    const session = await publisher.open({
+      ...validOpenInput(),
+      initialStatus: { type: "status.changed", status: "queued" },
+    });
+    await session.publish([
+      { type: "status.changed", status: "queued", queueAhead: 3 },
+    ]);
+    await session.publish([
+      {
+        type: "status.changed",
+        status: "queued",
+        title: "Waiting for model",
+        queueAhead: 2,
+      },
+      { type: "status.changed", status: "working" },
+    ]);
+    rejectQueueAhead = false;
+    await session.publish([
+      { type: "status.changed", status: "queued", queueAhead: 1 },
+    ]);
+
+    expect(fixture.offerPresentationEvents).toHaveBeenCalledTimes(4);
+    expect(fixture.offers.map(({ event }) => event)).toEqual([
+      { type: "status.changed", status: "queued", title: "Waiting for model" },
+      { type: "status.changed", status: "working" },
+      { type: "status.changed", status: "queued", queue_ahead: 1 },
+    ]);
+    expect(log).toHaveBeenCalledWith(
+      "warn",
+      "runtime_status.legacy_teamhub_fallback",
+      { executionId: "run_1", operation: "offerPresentationEvents" },
+    );
+  });
+
+  it("does not swallow non-400 errors during openStatus or offerPresentationEvents", async () => {
+    const fixture = createClientFixture();
+    fixture.openStatus.mockRejectedValueOnce(
+      new TeamHubRuntimeStateError(500, "internal server error"),
+    );
+    const publisher = createRuntimeStatusPublisher({ client: fixture.client });
+
+    await expect(publisher.open(validOpenInput())).rejects.toThrow(
+      "internal server error",
+    );
+
+    const session = await publisher.open(validOpenInput());
+    fixture.offerPresentationEvents.mockRejectedValueOnce(
+      new TeamHubRuntimeStateError(500, "temporary failure"),
+    );
+    await expect(
+      session.publish([
+        { type: "status.changed", status: "queued", queueAhead: 1 },
+      ]),
+    ).rejects.toThrow("temporary failure");
+  });
 });
 
+type OpenStatusRequest = RuntimeStateSchemas["OpenAgentRuntimeStatusRequest"];
 type OfferedBatch =
   RuntimeStateSchemas["OfferAgentRuntimePresentationEventsRequest"];
 type OfferedEvent = OfferedBatch["events"][number] & { local_run_id: string };
+
+const createTestLogger = () => {
+  const log = vi.fn();
+  const logger: AgentLogger = {
+    log,
+    child: () => logger,
+  };
+  return { log, logger };
+};
 
 const createClientFixture = (
   beforeOffer: (body: OfferedEvent) => void | Promise<void> = () => undefined,
 ) => {
   const offers: OfferedEvent[] = [];
   const batches: OfferedBatch[] = [];
-  const openStatus = vi.fn(async () => ({ opened: true, room_id: "room_1" }));
+  const openStatus = vi.fn(async (_body: OpenStatusRequest) => ({
+    opened: true,
+    room_id: "room_1",
+  }));
   const offerPresentationEvents = vi.fn(async (body: OfferedBatch) => {
     batches.push(body);
     for (const event of body.events) {
@@ -299,7 +448,7 @@ const createClientFixture = (
     openStatus,
     offerPresentationEvents,
   } as unknown as TeamHubRuntimeStateClient;
-  return { client, offers, batches, openStatus };
+  return { client, offers, batches, openStatus, offerPresentationEvents };
 };
 
 const validOpenInput = () => ({

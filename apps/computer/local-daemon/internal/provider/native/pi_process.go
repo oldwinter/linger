@@ -55,6 +55,7 @@ type piProcess struct {
 	stdout *os.File
 
 	sessionID, sessionDir, contextDir string
+	agentDir                          string
 	compactionSettings                piCompactionSettings
 	shape                             *piShape
 	lock                              *os.File
@@ -82,10 +83,12 @@ type piProcess struct {
 	terminated  atomic.Bool
 	releaseOnce sync.Once
 
-	mu        sync.Mutex
-	pending   map[string]chan piReply
-	turn      *piTurn
-	lastModel string
+	mu                sync.Mutex
+	pending           map[string]chan piReply
+	turn              *piTurn
+	lastModel         string
+	lastContextWindow int
+	lastMaxTokens     int
 }
 
 type piReplyFrame struct {
@@ -203,6 +206,10 @@ func (p *piProcess) setModel(model string) {
 		return
 	}
 	p.mu.Lock()
+	if p.lastModel != model {
+		p.lastContextWindow = 0
+		p.lastMaxTokens = 0
+	}
 	p.lastModel = model
 	p.mu.Unlock()
 }
@@ -214,6 +221,8 @@ func (p *piProcess) observeStateModel(model piCatalogModel) {
 	if id == "" {
 		return
 	}
+	window := piModelPositiveInt(model.ContextWindow)
+	maxTokens := piModelPositiveInt(model.MaxTokens)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if provider != "" {
@@ -221,12 +230,26 @@ func (p *piProcess) observeStateModel(model piCatalogModel) {
 	} else if p.lastModel == "" {
 		p.lastModel = id
 	}
+	p.lastContextWindow = window
+	p.lastMaxTokens = maxTokens
 }
 
 func (p *piProcess) modelID() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.lastModel
+}
+
+func (p *piProcess) modelContextWindow() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lastContextWindow
+}
+
+func (p *piProcess) modelMaxTokens() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lastMaxTokens
 }
 
 // read consumes stdout until end of stream. Responses go to their pending

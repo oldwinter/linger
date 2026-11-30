@@ -2453,6 +2453,11 @@ export interface components {
        * @enum {string}
        */
       stage?: "loading_local_model";
+      /**
+       * Format: int32
+       * @description Optional count of active or queued runs ahead when status is queued.
+       */
+      queue_ahead?: number;
       /** @description Optional public queue label for queued, or the full provider-visible reasoning summary title for thinking. Omit for working and waiting_background; raw reasoning is never allowed. */
       title?: string;
     };

@@ -73,7 +73,7 @@ import { useAnotherMeNotifications } from "./another-me-notifications";
 import { useRoomMentionNotifications } from "./room-mention-notifications";
 import { useRoomWindowTitle } from "./room-unread-title";
 import { useReturnToArrivedRoom } from "./use-return-to-arrived-room";
-import { clearDismissedBackgroundFailure } from "./chat/another-me-background-failure-dismissal";
+import { clearDismissedBackgroundFailure } from "./chat/chat-notice-dismissal";
 import { requireRoomRouteParam } from "./room-route-params";
 import { useScrollPaneActivity } from "./use-scroll-pane-activity";
 import {

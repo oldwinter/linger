@@ -3,29 +3,235 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, realpathSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+
+function resolveCanonicalPath(filePath) {
+  const resolved = path.resolve(filePath);
+  if (typeof realpathSync.native === "function") {
+    try {
+      return realpathSync.native(resolved);
+    } catch {
+      // Fall back to realpathSync below.
+    }
+  }
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+export function isDirectRun(
+  metaUrl,
+  entryArg = process.argv[1],
+  platform = process.platform,
+) {
+  if (typeof entryArg !== "string" || entryArg.trim().length === 0) {
+    return false;
+  }
+  const modulePath = resolveCanonicalPath(fileURLToPath(metaUrl));
+  const entryPath = resolveCanonicalPath(entryArg);
+  if (platform === "win32") {
+    return modulePath.toLowerCase() === entryPath.toLowerCase();
+  }
+  return modulePath === entryPath;
+}
+
+function resolveWindowsSystemRoot(systemRoot = process.env.SystemRoot) {
+  return (
+    (typeof systemRoot === "string" ? systemRoot.trim() : "") || "C:\\Windows"
+  );
+}
+
+export function parseWindowsCimProcesses(stdout) {
+  const text = String(stdout ?? "")
+    .replace(/^\uFEFF/, "")
+    .trim();
+  if (!text) return [];
+  const parsed = JSON.parse(text);
+  let rawRows;
+  if (Array.isArray(parsed)) {
+    rawRows = parsed;
+  } else if (parsed && typeof parsed === "object") {
+    if (Array.isArray(parsed.p)) {
+      rawRows = parsed.p;
+    } else if (parsed.p && typeof parsed.p === "object") {
+      rawRows = [parsed.p];
+    } else if (parsed.p == null) {
+      rawRows = [];
+    } else {
+      rawRows = [parsed];
+    }
+  } else {
+    return [];
+  }
+
+  const processes = [];
+  for (const row of rawRows) {
+    if (!row || typeof row !== "object") continue;
+    const pid = Number(row.p);
+    const rawPpid = Number(row.q ?? 0);
+    const ppid = Number.isInteger(rawPpid) && rawPpid >= 0 ? rawPpid : 0;
+    const cmd = typeof row.l === "string" ? row.l : "";
+    if (!Number.isInteger(pid) || pid <= 0 || cmd.trim().length === 0) {
+      continue;
+    }
+    processes.push({ pid, ppid, cmd });
+  }
+  return processes;
+}
+
+export function buildWindowsProcessListScript() {
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    "$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')",
+    "$p = $null",
+    "try {",
+    "  $p = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CommandLine -ErrorAction Stop | ForEach-Object {",
+    "    [pscustomobject]@{ p = $_.ProcessId; q = $_.ParentProcessId; l = [string]$_.CommandLine }",
+    "  })",
+    "} catch {",
+    // Standard non-admin accounts over OpenSSH can get 0x80041003 Access denied
+    // from Win32_Process CIM queries; fall back to native Win32 APIs that only
+    // need PROCESS_QUERY_LIMITED_INFORMATION (0x1000).
+    "  if (-not ('LingerWinProcFallback' -as [type])) {",
+    "    $src = @'",
+    "using System;",
+    "using System.Runtime.InteropServices;",
+    "#pragma warning disable 0649",
+    "public sealed class LingerWinProcInfo {",
+    "  public int ParentPid;",
+    "  public string CommandLine;",
+    "}",
+    "public static class LingerWinProcFallback {",
+    "  [StructLayout(LayoutKind.Sequential)]",
+    "  private struct PROCESS_BASIC_INFORMATION {",
+    "    public IntPtr Reserved1;",
+    "    public IntPtr PebBaseAddress;",
+    "    public IntPtr AffinityMask;",
+    "    public IntPtr BasePriority;",
+    "    public UIntPtr UniqueProcessId;",
+    "    public UIntPtr InheritedFromUniqueProcessId;",
+    "  }",
+    "  [StructLayout(LayoutKind.Sequential)]",
+    "  private struct UNICODE_STRING {",
+    "    public ushort Length;",
+    "    public ushort MaximumLength;",
+    "    public IntPtr Buffer;",
+    "  }",
+    '  [DllImport("kernel32.dll", SetLastError = true)]',
+    "  private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);",
+    '  [DllImport("kernel32.dll", SetLastError = true)]',
+    "  [return: MarshalAs(UnmanagedType.Bool)]",
+    "  private static extern bool CloseHandle(IntPtr handle);",
+    '  [DllImport("ntdll.dll")]',
+    "  private static extern int NtQueryInformationProcess(IntPtr handle, int infoClass, IntPtr info, int infoLength, out int returnLength);",
+    "  public static LingerWinProcInfo Query(int pid) {",
+    "    LingerWinProcInfo res = new LingerWinProcInfo();",
+    "    res.ParentPid = 0;",
+    '    res.CommandLine = "";',
+    "    if (pid <= 0) return res;",
+    "    IntPtr h = OpenProcess(0x1000u, false, pid);",
+    "    if (h == IntPtr.Zero) return res;",
+    "    try {",
+    "      int pbiSize = Marshal.SizeOf(typeof(PROCESS_BASIC_INFORMATION));",
+    "      IntPtr pbiBuf = Marshal.AllocHGlobal(pbiSize);",
+    "      try {",
+    "        int pbiRet = 0;",
+    "        if (NtQueryInformationProcess(h, 0, pbiBuf, pbiSize, out pbiRet) == 0) {",
+    "          PROCESS_BASIC_INFORMATION pbi = (PROCESS_BASIC_INFORMATION)Marshal.PtrToStructure(pbiBuf, typeof(PROCESS_BASIC_INFORMATION));",
+    "          ulong rawParent = pbi.InheritedFromUniqueProcessId.ToUInt64();",
+    "          if (rawParent <= (ulong)int.MaxValue) res.ParentPid = (int)rawParent;",
+    "        }",
+    "      } finally {",
+    "        Marshal.FreeHGlobal(pbiBuf);",
+    "      }",
+    "      int rl = 0;",
+    "      NtQueryInformationProcess(h, 60, IntPtr.Zero, 0, out rl);",
+    "      int hdrSize = Marshal.SizeOf(typeof(UNICODE_STRING));",
+    "      if (rl >= hdrSize && rl <= 131072) {",
+    "        IntPtr cmdBuf = Marshal.AllocHGlobal(rl);",
+    "        try {",
+    "          int rl2 = 0;",
+    "          if (NtQueryInformationProcess(h, 60, cmdBuf, rl, out rl2) == 0) {",
+    "            UNICODE_STRING us = (UNICODE_STRING)Marshal.PtrToStructure(cmdBuf, typeof(UNICODE_STRING));",
+    "            if (us.Buffer != IntPtr.Zero && us.Length > 0) {",
+    "              long bufStart = cmdBuf.ToInt64();",
+    "              long strStart = us.Buffer.ToInt64();",
+    "              if (strStart >= bufStart + hdrSize && strStart < bufStart + rl) {",
+    "                int availBytes = (int)(bufStart + rl - strStart);",
+    "                int chars = Math.Min((int)us.Length, availBytes) / 2;",
+    '                if (chars > 0) res.CommandLine = Marshal.PtrToStringUni(us.Buffer, chars) ?? "";',
+    "              }",
+    "            }",
+    "          }",
+    "        } finally {",
+    "          Marshal.FreeHGlobal(cmdBuf);",
+    "        }",
+    "      }",
+    "    } finally {",
+    "      CloseHandle(h);",
+    "    }",
+    "    return res;",
+    "  }",
+    "}",
+    "'@",
+    "    Add-Type -TypeDefinition $src -Language CSharp",
+    "  }",
+    "  $p = @(Get-Process | ForEach-Object {",
+    "    $info = [LingerWinProcFallback]::Query($_.Id)",
+    "    $cmd = $info.CommandLine",
+    "    if ([string]::IsNullOrWhiteSpace($cmd)) {",
+    "      $cmd = try { [string]$_.Path } catch { '' }",
+    "    }",
+    "    [pscustomobject]@{ p = $_.Id; q = $info.ParentPid; l = $cmd }",
+    "  })",
+    "}",
+    "$json = [pscustomobject]@{ p = $p } | ConvertTo-Json -Compress -Depth 3",
+    "$bytes = [Text.Encoding]::UTF8.GetBytes($json)",
+    "$out = [Console]::OpenStandardOutput()",
+    "$out.Write($bytes, 0, $bytes.Length)",
+    "$out.Flush()",
+  ].join("\n");
+}
 
 export function listProcesses() {
   if (process.platform === "win32") {
-    const script =
-      "Get-CimInstance Win32_Process | ForEach-Object { '{0}`t{1}`t{2}' -f $_.ProcessId,$_.ParentProcessId,$_.CommandLine }";
-    const out =
-      spawnSync(
-        "powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-Command", script],
-        { encoding: "utf8", windowsHide: true, maxBuffer: 64 << 20 },
-      ).stdout ?? "";
-    return out
-      .split(/\r?\n/)
-      .map((line) => line.split("\t"))
-      .filter((parts) => parts.length >= 3 && parts[2])
-      .map(([pid, ppid, ...cmd]) => ({
-        pid: Number(pid),
-        ppid: Number(ppid),
-        cmd: cmd.join("\t"),
-      }));
+    const powershellExe = path.win32.join(
+      resolveWindowsSystemRoot(),
+      "System32",
+      "WindowsPowerShell",
+      "v1.0",
+      "powershell.exe",
+    );
+    const encodedCommand = Buffer.from(
+      buildWindowsProcessListScript(),
+      "utf16le",
+    ).toString("base64");
+    const result = spawnSync(
+      powershellExe,
+      ["-NoProfile", "-NonInteractive", "-EncodedCommand", encodedCommand],
+      {
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 30_000,
+        maxBuffer: 64 << 20,
+      },
+    );
+    if (result.error) {
+      throw new Error(
+        `Failed to inspect Windows processes with powershell.exe: ${result.error.message}`,
+      );
+    }
+    if (result.status !== 0) {
+      throw new Error(
+        `Windows process listing (powershell.exe) exited ${result.status}: ${(result.stderr ?? "").trim()}`,
+      );
+    }
+    return parseWindowsCimProcesses(result.stdout ?? "");
   }
   const out =
     spawnSync("ps", ["-axo", "pid=,ppid=,stat=,args="], {
@@ -41,6 +247,99 @@ export function listProcesses() {
     .map((m) => ({ pid: Number(m[1]), ppid: Number(m[2]), cmd: m[4] }));
 }
 
+function parseNetstatEndpoint(endpoint) {
+  const localPart = String(endpoint ?? "").trim();
+  const colonIndex = localPart.lastIndexOf(":");
+  if (colonIndex <= 0) return null;
+  const address = localPart.slice(0, colonIndex).trim();
+  const portText = localPart.slice(colonIndex + 1).trim();
+  if (!/^\d+$/.test(portText)) return null;
+  const port = Number(portText);
+  if (!address || !Number.isInteger(port) || port < 1 || port > 65535) {
+    return null;
+  }
+  return { address, port };
+}
+
+export function parseWindowsNetstatListeners(
+  output,
+  { includeUdp = false } = {},
+) {
+  const text = String(output ?? "");
+  if (!text.trim()) return [];
+  const listeners = [];
+  const seen = new Set();
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const cols = line.split(/\s+/);
+    const proto = cols[0].toUpperCase();
+
+    let protocol;
+    if (proto === "TCP") {
+      // Match listening TCP rows by their wildcard peer (0.0.0.0:0 or [::]:0)
+      // instead of localized State wording, which may span multiple words.
+      if (cols.length < 5) continue;
+      if (cols[2] !== "0.0.0.0:0" && cols[2] !== "[::]:0") continue;
+      protocol = "tcp";
+    } else if (includeUdp && proto === "UDP") {
+      if (cols.length < 4 || cols[2] !== "*:*") continue;
+      protocol = "udp";
+    } else {
+      continue;
+    }
+
+    const pidText = cols[cols.length - 1];
+    if (!/^\d+$/.test(pidText)) continue;
+    const pid = Number(pidText);
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+
+    const parsed = parseNetstatEndpoint(cols[1]);
+    if (!parsed) continue;
+
+    const key = `${protocol}\0${pid}\0${parsed.address}\0${parsed.port}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    listeners.push({
+      pid,
+      address: parsed.address,
+      port: parsed.port,
+      protocol,
+    });
+  }
+
+  return listeners;
+}
+
+export function listWindowsNetstatListeners({
+  includeUdp = false,
+  systemRoot = process.env.SystemRoot,
+} = {}) {
+  const netstatExe = path.win32.join(
+    resolveWindowsSystemRoot(systemRoot),
+    "System32",
+    "netstat.exe",
+  );
+  const result = spawnSync(netstatExe, ["-ano"], {
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 15_000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (result.error) {
+    throw new Error(
+      `Failed to inspect Windows listeners with netstat.exe: ${result.error.message}`,
+    );
+  }
+  if (result.status !== 0) {
+    throw new Error(
+      `Windows listener check (netstat.exe) exited ${result.status}: ${(result.stderr ?? "").trim()}`,
+    );
+  }
+  return parseWindowsNetstatListeners(result.stdout ?? "", { includeUdp });
+}
+
 export function listeningPorts() {
   const ports = new Map();
   const add = (pid, port) => {
@@ -49,20 +348,8 @@ export function listeningPorts() {
     ports.get(pid).add(port);
   };
   if (process.platform === "win32") {
-    const out =
-      spawnSync(
-        "powershell.exe",
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          "Get-NetTCPConnection -State Listen | ForEach-Object { '{0} {1}' -f $_.OwningProcess,$_.LocalPort }",
-        ],
-        { encoding: "utf8", windowsHide: true },
-      ).stdout ?? "";
-    for (const line of out.split(/\r?\n/)) {
-      const [pid, port] = line.trim().split(" ").map(Number);
-      add(pid, port);
+    for (const entry of listWindowsNetstatListeners({ includeUdp: false })) {
+      add(entry.pid, entry.port);
     }
   } else if (process.platform === "linux") {
     const out = spawnSync("ss", ["-ltnpH"], { encoding: "utf8" }).stdout ?? "";

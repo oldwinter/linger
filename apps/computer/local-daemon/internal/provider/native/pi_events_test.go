@@ -157,3 +157,795 @@ func TestPiEventsThinkingOrdersAndBoundaries(t *testing.T) {
 		}
 	})
 }
+
+func piAssistantEndFrame(t *testing.T, stopReason, errorMessage string, content []any, outputTokens int) piEventFrame {
+	t.Helper()
+	return piAssistantEndFrameWithUsage(t, stopReason, errorMessage, content, 100, outputTokens, 0, 0)
+}
+
+func piAssistantEndFrameWithUsage(t *testing.T, stopReason, errorMessage string, content []any, inputTokens, outputTokens, cacheRead, cacheWrite int) piEventFrame {
+	t.Helper()
+	if content == nil {
+		content = []any{}
+	}
+	raw, err := json.Marshal(map[string]any{
+		"type": "message_end",
+		"message": map[string]any{
+			"role":         "assistant",
+			"model":        "fixture/model",
+			"stopReason":   stopReason,
+			"errorMessage": errorMessage,
+			"content":      content,
+			"usage": map[string]any{
+				"input":      inputTokens,
+				"output":     outputTokens,
+				"cacheRead":  cacheRead,
+				"cacheWrite": cacheWrite,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frame piEventFrame
+	if err := json.Unmarshal(raw, &frame); err != nil {
+		t.Fatal(err)
+	}
+	return frame
+}
+
+func piCompactionEndFrame(t *testing.T, eventType string, result any, aborted, willRetry bool, reason, errorMessage string) piEventFrame {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"type":         eventType,
+		"result":       result,
+		"aborted":      aborted,
+		"reason":       reason,
+		"willRetry":    willRetry,
+		"errorMessage": errorMessage,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frame piEventFrame
+	if err := json.Unmarshal(raw, &frame); err != nil {
+		t.Fatal(err)
+	}
+	return frame
+}
+
+func TestPiEventsCompactionAndFailureClassification(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+
+	t.Run("compaction_end_and_auto_compaction_end_increment_count", func(t *testing.T) {
+		turn := newTestPiTurn(t)
+		turn.apply(piCompactionEndFrame(t, "compaction_end", map[string]any{"summary": "s1"}, false, false, "threshold", ""), now)
+		turn.apply(piCompactionEndFrame(t, "auto_compaction_end", map[string]any{"summary": "s2"}, false, true, "overflow", ""), now)
+		turn.apply(piCompactionEndFrame(t, "compaction_end", map[string]any{"summary": "ignored"}, true, false, "threshold", ""), now)
+		turn.apply(piCompactionEndFrame(t, "compaction_end", nil, false, false, "threshold", ""), now)
+		if turn.compactions != 2 || turn.failure != "" || turn.failureCode != "" {
+			t.Fatalf("compactions=%d failure=%q failureCode=%q", turn.compactions, turn.failure, turn.failureCode)
+		}
+	})
+
+	t.Run("compaction_end_overflow_upgrades_generic_error_and_preserves_detail", func(t *testing.T) {
+		turn := newTestPiTurn(t)
+		anthropicErr := `400 {"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}`
+		turn.apply(piAssistantEndFrame(t, "error", anthropicErr, nil, 0), now)
+		if turn.failure != anthropicErr || turn.failureCode != "" {
+			t.Fatalf("after message_end: failure=%q code=%q", turn.failure, turn.failureCode)
+		}
+		turn.apply(piCompactionEndFrame(t, "compaction_end", nil, false, false, "overflow", "compaction summary failed"), now)
+		if turn.failure != anthropicErr || turn.failureCode != "context_too_long" || turn.diagnostics.Code != "contextWindowExceeded" {
+			t.Fatalf("after compaction_end: failure=%q code=%q diag=%+v", turn.failure, turn.failureCode, turn.diagnostics)
+		}
+	})
+
+	t.Run("compaction_end_overflow_without_prior_failure_uses_event_error_or_fallback", func(t *testing.T) {
+		turn := newTestPiTurn(t)
+		turn.apply(piCompactionEndFrame(t, "auto_compaction_end", nil, false, false, "overflow", "  compaction model failed  "), now)
+		if turn.failure != "compaction model failed" || turn.failureCode != "context_too_long" || turn.diagnostics.Code != "contextWindowExceeded" {
+			t.Fatalf("with errorMessage: failure=%q code=%q diag=%+v", turn.failure, turn.failureCode, turn.diagnostics)
+		}
+
+		turnFallback := newTestPiTurn(t)
+		turnFallback.apply(piCompactionEndFrame(t, "compaction_end", nil, false, false, "overflow", ""), now)
+		if turnFallback.failure != "Pi context overflow compaction failed" || turnFallback.failureCode != "context_too_long" {
+			t.Fatalf("fallback: failure=%q code=%q", turnFallback.failure, turnFallback.failureCode)
+		}
+
+		turnWillRetry := newTestPiTurn(t)
+		turnWillRetry.apply(piCompactionEndFrame(t, "compaction_end", nil, false, true, "overflow", "ignored while retrying"), now)
+		if turnWillRetry.failure != "" || turnWillRetry.failureCode != "" {
+			t.Fatalf("willRetry=true unexpectedly failed: failure=%q code=%q", turnWillRetry.failure, turnWillRetry.failureCode)
+		}
+	})
+
+	t.Run("compaction_end_overflow_preserves_clean_assistant_reply", func(t *testing.T) {
+		turn := newTestPiTurn(t)
+		turn.apply(piAssistantEndFrame(t, "stop", "", []any{map[string]any{"type": "text", "text": "completed answer"}}, 12), now)
+		turn.apply(piCompactionEndFrame(t, "compaction_end", nil, false, false, "overflow", "compaction summary failed"), now)
+		if turn.failure != "" || turn.failureCode != "" || !turn.diagnostics.empty() || turn.output != "completed answer" {
+			t.Fatalf("clean reply overwritten by compaction_end: output=%q failure=%q code=%q diag=%+v", turn.output, turn.failure, turn.failureCode, turn.diagnostics)
+		}
+
+		// Even when post-turn compaction reports a structured overflow error, a
+		// clean completed reply stays completed.
+		turnStructured := newTestPiTurn(t)
+		turnStructured.apply(piAssistantEndFrame(t, "stop", "", []any{map[string]any{"type": "text", "text": "completed answer"}}, 12), now)
+		turnStructured.apply(piCompactionEndFrame(t, "compaction_end", nil, false, false, "overflow", `{"error":{"code":"context_length_exceeded","message":"too long"}}`), now)
+		if turnStructured.failure != "" || turnStructured.failureCode != "" || !turnStructured.diagnostics.empty() || turnStructured.output != "completed answer" {
+			t.Fatalf("clean reply overwritten by structured compaction_end: output=%q failure=%q code=%q diag=%+v", turnStructured.output, turnStructured.failure, turnStructured.failureCode, turnStructured.diagnostics)
+		}
+	})
+
+	t.Run("compaction_end_overflow_does_not_override_aborted_turn", func(t *testing.T) {
+		turn := newTestPiTurn(t)
+		turn.apply(piAssistantEndFrame(t, "aborted", "Request was aborted", nil, 0), now)
+		turn.apply(piCompactionEndFrame(t, "compaction_end", nil, false, false, "overflow", "compaction failed"), now)
+		if !turn.aborted || turn.failure != "Request was aborted" || turn.failureCode != "" || !turn.diagnostics.empty() {
+			t.Fatalf("aborted turn overwritten by compaction_end: aborted=%v failure=%q code=%q diag=%+v", turn.aborted, turn.failure, turn.failureCode, turn.diagnostics)
+		}
+	})
+
+	t.Run("compaction_end_overflow_keeps_non_overflow_length_truncation_unless_structured", func(t *testing.T) {
+		turn := newTestPiTurn(t)
+		turn.contextWindow = 200000
+		turn.apply(piAssistantEndFrameWithUsage(t, "length", "", nil, 1000, 4096, 0, 0), now)
+		if !turn.lengthTruncated || turn.failureCode != "" {
+			t.Fatalf("before compaction_end: lengthTruncated=%v code=%q", turn.lengthTruncated, turn.failureCode)
+		}
+		// Unstructured compaction_end after output-cap length keeps statusFailed with empty failureCode.
+		turn.apply(piCompactionEndFrame(t, "compaction_end", nil, false, false, "overflow", "request exceeds context prose only"), now)
+		if turn.failureCode != "" || !turn.diagnostics.empty() ||
+			turn.failure != "Pi assistant response truncated by token limit (stopReason=length)" {
+			t.Fatalf("after unstructured compaction_end: failure=%q code=%q diag=%+v", turn.failure, turn.failureCode, turn.diagnostics)
+		}
+
+		// Structured context_too_long inside compaction_end.errorMessage still promotes.
+		turnStructured := newTestPiTurn(t)
+		turnStructured.contextWindow = 200000
+		turnStructured.apply(piAssistantEndFrameWithUsage(t, "length", "", nil, 1000, 4096, 0, 0), now)
+		turnStructured.apply(piCompactionEndFrame(t, "compaction_end", nil, false, false, "overflow", `400 {"type":"exceed_context_size_error"}`), now)
+		if turnStructured.failureCode != "context_too_long" || turnStructured.diagnostics.Code != "contextWindowExceeded" ||
+			turnStructured.failure != "Pi assistant response truncated by token limit (stopReason=length)" {
+			t.Fatalf("after structured compaction_end: failure=%q code=%q diag=%+v", turnStructured.failure, turnStructured.failureCode, turnStructured.diagnostics)
+		}
+	})
+
+	t.Run("message_end_stop_reason_error_classifies_structured_api_errors", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			errMsg   string
+			wantCode string
+			wantDiag string
+		}{
+			{
+				name:     "llama string code",
+				errMsg:   `400: {"type":"exceed_context_size_error","code":"400","message":"exceeds context"}`,
+				wantCode: "context_too_long",
+				wantDiag: "contextWindowExceeded",
+			},
+			{
+				name:     "llama numeric code",
+				errMsg:   `400: {"type":"exceed_context_size_error","code":400,"message":"exceeds context"}`,
+				wantCode: "context_too_long",
+				wantDiag: "contextWindowExceeded",
+			},
+			{
+				name:     "llama type only",
+				errMsg:   `{"type":"exceed_context_size_error"}`,
+				wantCode: "context_too_long",
+				wantDiag: "contextWindowExceeded",
+			},
+			{
+				name:     "openai nested context_length_exceeded",
+				errMsg:   `{"error":{"code":"context_length_exceeded","message":"too long"}}`,
+				wantCode: "context_too_long",
+				wantDiag: "contextWindowExceeded",
+			},
+			{
+				name:     "authentication_required",
+				errMsg:   `{"error":{"code":"invalid_api_key","message":"bad key"}}`,
+				wantCode: "authentication_required",
+			},
+			{
+				name:     "rate_limited",
+				errMsg:   `{"error":{"code":"rate_limit_exceeded","message":"slow down"}}`,
+				wantCode: "rate_limited",
+			},
+			{
+				name:     "model_unavailable",
+				errMsg:   `{"error":{"code":"model_not_found","message":"missing"}}`,
+				wantCode: "model_unavailable",
+			},
+			{
+				name:     "model_service_error",
+				errMsg:   `{"error":{"type":"overloaded_error","message":"busy"}}`,
+				wantCode: "model_service_error",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				turn := newTestPiTurn(t)
+				turn.apply(piAssistantEndFrame(t, "error", tc.errMsg, nil, 0), now)
+				if turn.failure != tc.errMsg || turn.failureCode != tc.wantCode || turn.diagnostics.Code != tc.wantDiag {
+					t.Fatalf("got failure=%q code=%q diag=%+v, want code=%q diag=%q", turn.failure, turn.failureCode, turn.diagnostics, tc.wantCode, tc.wantDiag)
+				}
+			})
+		}
+	})
+
+	t.Run("stop_reason_length_distinguishes_output_cap_from_context_overflow", func(t *testing.T) {
+		// Unknown context window without structured overflow evidence fails without context_too_long.
+		turn := newTestPiTurn(t)
+		turn.apply(piAssistantEndFrame(t, "length", "", []any{map[string]any{"type": "thinking", "thinking": "partial"}}, 16), now)
+		if !turn.lengthTruncated || turn.failureCode != "" || !turn.diagnostics.empty() ||
+			turn.failure != "Pi assistant response truncated by token limit (stopReason=length)" {
+			t.Fatalf("unknown window length turn = truncated=%v failure=%q code=%q diag=%+v", turn.lengthTruncated, turn.failure, turn.failureCode, turn.diagnostics)
+		}
+
+		// Clearing on next clean assistant message_end also resets lengthTruncated.
+		turn.apply(piMessageEndFrame(t, "assistant"), now)
+		if turn.lengthTruncated || turn.failure != "" || turn.failureCode != "" || !turn.diagnostics.empty() {
+			t.Fatalf("did not clear failure state on clean assistant message_end: truncated=%v failure=%q code=%q diag=%+v", turn.lengthTruncated, turn.failure, turn.failureCode, turn.diagnostics)
+		}
+
+		// Large context window with low usage (max_tokens output cap) keeps failureCode empty.
+		turnOutputCap := newTestPiTurn(t)
+		turnOutputCap.contextWindow = 200000
+		turnOutputCap.apply(piAssistantEndFrameWithUsage(t, "length", "max_tokens", nil, 1000, 4096, 0, 0), now)
+		if !turnOutputCap.lengthTruncated || turnOutputCap.failureCode != "" || !turnOutputCap.diagnostics.empty() ||
+			turnOutputCap.failure != "Pi assistant response truncated by token limit (stopReason=length): max_tokens" {
+			t.Fatalf("output cap length turn = truncated=%v failure=%q code=%q diag=%+v", turnOutputCap.lengthTruncated, turnOutputCap.failure, turnOutputCap.failureCode, turnOutputCap.diagnostics)
+		}
+
+		// Context ceiling vs output-cap checks (using contextWindow and maxTokens).
+		for _, tc := range []struct {
+			name                          string
+			contextWindow, maxTokens      int
+			input, output, cacheR, cacheW int
+			errMsg                        string
+			wantCode, wantDiag            string
+		}{
+			{
+				name:          "usage_exceeds_window",
+				contextWindow: 16384,
+				input:         16000,
+				output:        400,
+				wantCode:      "context_too_long",
+				wantDiag:      "contextWindowExceeded",
+			},
+			{
+				name:          "near_window_with_output_cap_max_tokens_4096",
+				contextWindow: 16384,
+				maxTokens:     4096,
+				input:         12200,
+				output:        4096,
+				wantCode:      "",
+				wantDiag:      "",
+			},
+			{
+				name:          "near_window_with_unknown_max_tokens",
+				contextWindow: 16384,
+				maxTokens:     0,
+				input:         12200,
+				output:        4096,
+				wantCode:      "",
+				wantDiag:      "",
+			},
+			{
+				name:          "exact_window_hitting_max_tokens_output_cap",
+				contextWindow: 16384,
+				maxTokens:     4096,
+				input:         12288,
+				output:        4096,
+				wantCode:      "",
+				wantDiag:      "",
+			},
+			{
+				name:          "exact_window_below_max_tokens_output_cap",
+				contextWindow: 16384,
+				maxTokens:     8192,
+				input:         12000,
+				output:        4384,
+				wantCode:      "context_too_long",
+				wantDiag:      "contextWindowExceeded",
+			},
+			{
+				name:          "exact_window_with_cache_tokens",
+				contextWindow: 16384,
+				maxTokens:     8192,
+				input:         10000,
+				output:        384,
+				cacheR:        5000,
+				cacheW:        1000,
+				wantCode:      "context_too_long",
+				wantDiag:      "contextWindowExceeded",
+			},
+			{
+				name:          "zero_output_near_full_window_is_overflow",
+				contextWindow: 16384,
+				input:         16300,
+				output:        0,
+				wantCode:      "context_too_long",
+				wantDiag:      "contextWindowExceeded",
+			},
+			{
+				name:          "zero_output_below_99_percent_window_is_not_overflow",
+				contextWindow: 16384,
+				input:         16000,
+				output:        0,
+				wantCode:      "",
+				wantDiag:      "",
+			},
+			{
+				name:          "structured_overflow_error_with_unknown_window",
+				contextWindow: 0,
+				input:         10,
+				output:        10,
+				errMsg:        `{"error":{"code":"context_length_exceeded","message":"too long"}}`,
+				wantCode:      "context_too_long",
+				wantDiag:      "contextWindowExceeded",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				caseTurn := newTestPiTurn(t)
+				caseTurn.contextWindow = tc.contextWindow
+				caseTurn.maxTokens = tc.maxTokens
+				caseTurn.apply(piAssistantEndFrameWithUsage(t, "length", tc.errMsg, nil, tc.input, tc.output, tc.cacheR, tc.cacheW), now)
+				if !caseTurn.lengthTruncated || caseTurn.failureCode != tc.wantCode || caseTurn.diagnostics.Code != tc.wantDiag {
+					t.Fatalf("truncated=%v code=%q diag=%+v, want code=%q diag=%q", caseTurn.lengthTruncated, caseTurn.failureCode, caseTurn.diagnostics, tc.wantCode, tc.wantDiag)
+				}
+			})
+		}
+
+		// Provider request telemetry detects context-clamped caps below modelMaxTokens
+		// and resets per assistant message without leaking.
+		turnClamped := newTestPiTurn(t)
+		turnClamped.observeProviderRequest(`{"requestMaxTokens":1,"modelMaxTokens":8192,"contextWindow":16384}`)
+		turnClamped.apply(piAssistantEndFrameWithUsage(t, "length", "", nil, 13000, 1, 0, 0), now)
+		if !turnClamped.lengthTruncated || turnClamped.failureCode != "context_too_long" || turnClamped.diagnostics.Code != "contextWindowExceeded" {
+			t.Fatalf("clamped length turn = truncated=%v code=%q diag=%+v", turnClamped.lengthTruncated, turnClamped.failureCode, turnClamped.diagnostics)
+		}
+
+		// After message_end consumed requestMaxTokens=1, a subsequent assistant length
+		// stop without a new telemetry update must not inherit the stale clamped cap.
+		turnClamped.apply(piAssistantEndFrameWithUsage(t, "length", "", nil, 1000, 4096, 0, 0), now)
+		if !turnClamped.lengthTruncated || turnClamped.failureCode != "" || !turnClamped.diagnostics.empty() {
+			t.Fatalf("stale requestMaxTokens leaked to next assistant message: code=%q diag=%+v", turnClamped.failureCode, turnClamped.diagnostics)
+		}
+
+		turnUnclamped := newTestPiTurn(t)
+		turnUnclamped.observeProviderRequest(`{"requestMaxTokens":4096,"modelMaxTokens":4096,"contextWindow":16384}`)
+		turnUnclamped.apply(piAssistantEndFrameWithUsage(t, "length", "", nil, 1000, 4096, 0, 0), now)
+		if !turnUnclamped.lengthTruncated || turnUnclamped.failureCode != "" || !turnUnclamped.diagnostics.empty() {
+			t.Fatalf("unclamped length turn = truncated=%v code=%q diag=%+v", turnUnclamped.lengthTruncated, turnUnclamped.failureCode, turnUnclamped.diagnostics)
+		}
+
+		warmupTurn := newTestPiTurn(t)
+		warmupTurn.oneShot = true
+		warmupTurn.prefillOnly = true
+		warmupTurn.apply(piAssistantEndFrame(t, "length", "", nil, 0), now)
+		if warmupTurn.lengthTruncated || warmupTurn.failure != "" || warmupTurn.failureCode != "" {
+			t.Fatalf("prefillOnly warmup failed on stopReason=length: truncated=%v failure=%q code=%q", warmupTurn.lengthTruncated, warmupTurn.failure, warmupTurn.failureCode)
+		}
+	})
+
+	t.Run("reset_for_continuation_clears_failure_state", func(t *testing.T) {
+		turn := newTestPiTurn(t)
+		turn.contextWindow = 16384
+		turn.observeProviderRequest(`{"requestMaxTokens":1,"modelMaxTokens":8192,"contextWindow":16384}`)
+		turn.apply(piAssistantEndFrameWithUsage(t, "length", "max tokens", nil, 16000, 400, 0, 0), now)
+		turn.observeProviderRequest(`{"requestMaxTokens":2}`)
+		turn.resetForContinuation()
+		if turn.lengthTruncated || turn.requestMaxTokens != 0 || turn.failure != "" || turn.failureCode != "" || !turn.diagnostics.empty() || turn.sawAssistant {
+			t.Fatalf("resetForContinuation left stale state: %+v", turn.piTurnState)
+		}
+	})
+
+	t.Run("unstructured_note_failure_clears_stale_context_too_long_state", func(t *testing.T) {
+		turn := newTestPiTurn(t)
+		turn.contextWindow = 16384
+		turn.apply(piAssistantEndFrameWithUsage(t, "length", "max tokens", nil, 16000, 400, 0, 0), now)
+		if !turn.lengthTruncated || turn.failureCode != "context_too_long" || turn.diagnostics.Code != "contextWindowExceeded" {
+			t.Fatalf("precondition before noteFailure: truncated=%v code=%q diag=%+v", turn.lengthTruncated, turn.failureCode, turn.diagnostics)
+		}
+
+		var retryEnd piEventFrame
+		if err := json.Unmarshal([]byte(`{"type":"auto_retry_end","success":false,"finalError":"stream broken"}`), &retryEnd); err != nil {
+			t.Fatal(err)
+		}
+		turn.apply(retryEnd, now)
+		outcome := turn.outcomeFor(now, statusFailed, turn.failure)
+		if turn.lengthTruncated || turn.failure != "stream broken" || turn.failureCode != "" || !turn.diagnostics.empty() ||
+			outcome.FailureCode != "" || !outcome.Diagnostics.empty() {
+			t.Fatalf("stale context_too_long leaked after auto_retry_end: state=%+v outcome=%+v", turn.piTurnState, outcome)
+		}
+
+		turnStream := newTestPiTurn(t)
+		turnStream.contextWindow = 16384
+		turnStream.apply(piAssistantEndFrameWithUsage(t, "length", "max tokens", nil, 16000, 400, 0, 0), now)
+		turnStream.noteFailure("Pi event stream could not be read: EOF")
+		streamOutcome := turnStream.outcomeFor(now, statusFailed, turnStream.failure)
+		if turnStream.lengthTruncated || turnStream.failure != "Pi event stream could not be read: EOF" || turnStream.failureCode != "" ||
+			!turnStream.diagnostics.empty() || streamOutcome.FailureCode != "" || !streamOutcome.Diagnostics.empty() {
+			t.Fatalf("stale context_too_long leaked after noteFailure: state=%+v outcome=%+v", turnStream.piTurnState, streamOutcome)
+		}
+	})
+}
+
+func TestPiMessageDiagnosticsExtractionAndTurnPropagation(t *testing.T) {
+	status := func(code int) *int { return &code }
+	parseMessage := func(t *testing.T, payload map[string]any) piWireMessage {
+		t.Helper()
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var message piWireMessage
+		if err := json.Unmarshal(raw, &message); err != nil {
+			t.Fatal(err)
+		}
+		return message
+	}
+	assertDiag := func(t *testing.T, got, want RuntimeFailureDiagnostics) {
+		t.Helper()
+		if got.Code != want.Code || got.Signal != want.Signal {
+			t.Fatalf("diagnostics = %+v, want %+v", got, want)
+		}
+		if (got.StatusCode == nil) != (want.StatusCode == nil) || (got.StatusCode != nil && *got.StatusCode != *want.StatusCode) {
+			t.Fatalf("diagnostics statusCode = %v, want %v (full=%+v)", got.StatusCode, want.StatusCode, got)
+		}
+		if (got.ExitCode == nil) != (want.ExitCode == nil) || (got.ExitCode != nil && *got.ExitCode != *want.ExitCode) {
+			t.Fatalf("diagnostics exitCode = %v, want %v (full=%+v)", got.ExitCode, want.ExitCode, got)
+		}
+	}
+
+	t.Run("extracts_structured_status_and_codes_ignoring_prose", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			payload map[string]any
+			want    StructuredAPIError
+			wantOK  bool
+		}{
+			{
+				name: "http_429_from_details_status",
+				payload: map[string]any{
+					"diagnostics": []any{
+						map[string]any{
+							"type":    "provider_error",
+							"error":   map[string]any{"code": "RESOURCE_EXHAUSTED", "message": "HTTP 401 unauthorized"},
+							"details": map[string]any{"status": 429},
+						},
+					},
+				},
+				want:   StructuredAPIError{Code: "RESOURCE_EXHAUSTED", StatusCode: status(429)},
+				wantOK: true,
+			},
+			{
+				name: "http_503_from_httpStatusCode_and_details_code",
+				payload: map[string]any{
+					"diagnostics": []any{
+						map[string]any{
+							"type":    "provider_error",
+							"details": map[string]any{"httpStatusCode": 503, "code": "UNAVAILABLE"},
+						},
+					},
+				},
+				want:   StructuredAPIError{Code: "UNAVAILABLE", StatusCode: status(503)},
+				wantOK: true,
+			},
+			{
+				name: "http_401_from_numeric_error_code_without_leaking_entry_type",
+				payload: map[string]any{
+					"diagnostics": []any{
+						map[string]any{
+							"type":  "unauthorized",
+							"error": map[string]any{"code": 401},
+						},
+					},
+				},
+				want:   StructuredAPIError{StatusCode: status(401)},
+				wantOK: true,
+			},
+			{
+				name: "http_401_from_snake_http_status_code_without_leaking_entry_type",
+				payload: map[string]any{
+					"diagnostics": []any{
+						map[string]any{
+							"type":    "provider_error",
+							"details": map[string]any{"http_status_code": 401},
+						},
+					},
+				},
+				want:   StructuredAPIError{StatusCode: status(401)},
+				wantOK: true,
+			},
+			{
+				name: "bedrock_response_failure_extracts_details_errorCode",
+				payload: map[string]any{
+					"diagnostics": []any{
+						map[string]any{
+							"type":    "bedrock_response_failure",
+							"details": map[string]any{"status": 429, "errorCode": "ThrottlingException"},
+						},
+					},
+				},
+				want:   StructuredAPIError{Code: "ThrottlingException", StatusCode: status(429)},
+				wantOK: true,
+			},
+			{
+				name: "recovered_transport_fallback_is_ignored",
+				payload: map[string]any{
+					"diagnostics": []any{
+						map[string]any{
+							"type":    "provider_transport_failure",
+							"error":   map[string]any{"code": "ECONNRESET"},
+							"details": map[string]any{"fallbackTransport": "sse"},
+						},
+					},
+				},
+				wantOK: false,
+			},
+			{
+				name: "transport_error_code_without_status",
+				payload: map[string]any{
+					"diagnostics": []any{
+						map[string]any{
+							"type":  "provider_transport_failure",
+							"error": map[string]any{"code": "ECONNRESET"},
+						},
+					},
+				},
+				want:   StructuredAPIError{Code: "ECONNRESET"},
+				wantOK: true,
+			},
+			{
+				name: "transport_type_fallback_when_error_code_missing",
+				payload: map[string]any{
+					"diagnostics": []any{
+						map[string]any{"type": "provider_transport_failure"},
+					},
+				},
+				want:   StructuredAPIError{Code: "provider_transport_failure"},
+				wantOK: true,
+			},
+			{
+				name: "non_error_diagnostics_are_ignored_and_do_not_leak_or_overwrite",
+				payload: map[string]any{
+					"diagnostics": []any{
+						map[string]any{"type": "pi_messages_rewrite", "details": map[string]any{"rewritten": true}},
+						map[string]any{
+							"type":    "provider_error",
+							"error":   map[string]any{"code": "RESOURCE_EXHAUSTED"},
+							"details": map[string]any{"status": 429},
+						},
+						map[string]any{"type": "anthropic_thread_fallback"},
+						map[string]any{"type": "anthropic_strict_tools_fallback"},
+						map[string]any{"type": "bedrock_strict_tools_fallback"},
+					},
+				},
+				want:   StructuredAPIError{Code: "RESOURCE_EXHAUSTED", StatusCode: status(429)},
+				wantOK: true,
+			},
+			{
+				name: "only_non_error_diagnostics_produce_empty_diagnostics",
+				payload: map[string]any{
+					"diagnostics": []any{
+						map[string]any{"type": "pi_messages_rewrite"},
+						map[string]any{"type": "anthropic_thread_fallback"},
+						map[string]any{"type": "bedrock_strict_tools_fallback"},
+					},
+				},
+				wantOK: false,
+			},
+			{
+				name: "two_failure_entries_keep_last_coherent_entry_without_mixing",
+				payload: map[string]any{
+					"diagnostics": []any{
+						map[string]any{
+							"type":    "provider_error",
+							"error":   map[string]any{"code": "UNAVAILABLE"},
+							"details": map[string]any{"statusCode": 503},
+						},
+						map[string]any{
+							"type":  "provider_transport_failure",
+							"error": map[string]any{"code": "ECONNRESET"},
+						},
+					},
+				},
+				want:   StructuredAPIError{Code: "ECONNRESET"},
+				wantOK: true,
+			},
+			{
+				name: "ignores_malformed_and_prose_fields",
+				payload: map[string]any{
+					"errorMessage": "HTTP 429 RESOURCE_EXHAUSTED",
+					"diagnostics": []any{
+						map[string]any{
+							"type":  "not a valid code",
+							"error": map[string]any{"code": "too many requests", "message": "HTTP 503 UNAVAILABLE"},
+							"details": map[string]any{
+								"status":           "429",
+								"statusCode":       429.5,
+								"httpStatusCode":   200,
+								"http_status_code": 600,
+								"code":             "bad code with spaces",
+							},
+						},
+					},
+				},
+				wantOK: false,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				msg := parseMessage(t, tc.payload)
+				got, ok := piStructuredErrorFromDiagnostics(msg.Diagnostics)
+				if ok != tc.wantOK || got.Code != tc.want.Code ||
+					(got.StatusCode == nil) != (tc.want.StatusCode == nil) ||
+					(got.StatusCode != nil && *got.StatusCode != *tc.want.StatusCode) {
+					t.Fatalf("piStructuredErrorFromDiagnostics = (%+v, %v), want (%+v, %v)", got, ok, tc.want, tc.wantOK)
+				}
+			})
+		}
+	})
+
+	t.Run("combines_error_message_and_diagnostics_through_unified_classifier", func(t *testing.T) {
+		now := time.Unix(1_700_000_000, 0)
+		cases := []struct {
+			name            string
+			errorMessage    string
+			diagnostics     []any
+			wantFailureCode string
+			wantDiag        RuntimeFailureDiagnostics
+		}{
+			{
+				name:            "structured_error_message_with_empty_diagnostics",
+				errorMessage:    `400 {"error":{"code":"context_length_exceeded"}}`,
+				wantFailureCode: "context_too_long",
+				wantDiag:        RuntimeFailureDiagnostics{Code: "contextWindowExceeded", StatusCode: status(400)},
+			},
+			{
+				name:         "prose_error_message_with_fatal_transport_diagnostic",
+				errorMessage: "Connection error.",
+				diagnostics: []any{
+					map[string]any{
+						"type":  "provider_transport_failure",
+						"error": map[string]any{"code": "ECONNRESET"},
+					},
+				},
+				wantFailureCode: "network_error",
+				wantDiag:        RuntimeFailureDiagnostics{Code: "ECONNRESET"},
+			},
+			{
+				name:         "error_message_wins_over_recovered_transport_fallback",
+				errorMessage: `401 {"error":{"code":"invalid_api_key"}}`,
+				diagnostics: []any{
+					map[string]any{
+						"type":    "provider_transport_failure",
+						"error":   map[string]any{"code": "ECONNRESET"},
+						"details": map[string]any{"fallbackTransport": "sse"},
+					},
+				},
+				wantFailureCode: "authentication_required",
+				wantDiag:        RuntimeFailureDiagnostics{StatusCode: status(401)},
+			},
+			{
+				name:         "bedrock_throttling_preserves_http_429",
+				errorMessage: "ThrottlingException",
+				diagnostics: []any{
+					map[string]any{
+						"type":    "bedrock_response_failure",
+						"details": map[string]any{"status": 429, "errorCode": "ThrottlingException"},
+					},
+				},
+				wantFailureCode: "",
+				wantDiag:        RuntimeFailureDiagnostics{StatusCode: status(429)},
+			},
+			{
+				name:         "error_message_classification_fills_missing_status_from_diagnostics",
+				errorMessage: `{"error":{"code":"invalid_api_key"}}`,
+				diagnostics: []any{
+					map[string]any{
+						"type":    "provider_error",
+						"details": map[string]any{"status": 401},
+					},
+				},
+				wantFailureCode: "authentication_required",
+				wantDiag:        RuntimeFailureDiagnostics{StatusCode: status(401)},
+			},
+			{
+				name:         "http_status_from_error_message_prevents_network_error_on_transport_diagnostic",
+				errorMessage: "503: upstream busy",
+				diagnostics: []any{
+					map[string]any{
+						"type":  "provider_transport_failure",
+						"error": map[string]any{"code": "ECONNRESET"},
+					},
+				},
+				wantFailureCode: "",
+				wantDiag:        RuntimeFailureDiagnostics{StatusCode: status(503)},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				turn := newTestPiTurn(t)
+				msg := parseMessage(t, map[string]any{
+					"role":         "assistant",
+					"model":        "fixture/model",
+					"stopReason":   "error",
+					"errorMessage": tc.errorMessage,
+					"diagnostics":  tc.diagnostics,
+				})
+				turn.applyMessageEnd(msg, now)
+				if turn.failureCode != tc.wantFailureCode {
+					t.Fatalf("failureCode = %q, want %q (diag=%+v)", turn.failureCode, tc.wantFailureCode, turn.diagnostics)
+				}
+				assertDiag(t, turn.diagnostics, tc.wantDiag)
+			})
+		}
+	})
+
+	t.Run("turn_stores_resets_and_copies_only_on_failure", func(t *testing.T) {
+		now := time.Unix(1_700_000_000, 0)
+		turn := newTestPiTurn(t)
+
+		errMsg := parseMessage(t, map[string]any{
+			"role":         "assistant",
+			"model":        "fixture/model",
+			"stopReason":   "error",
+			"errorMessage": "rate limit hit",
+			"diagnostics": []any{
+				map[string]any{
+					"type":    "provider_error",
+					"error":   map[string]any{"code": "RESOURCE_EXHAUSTED"},
+					"details": map[string]any{"status": 429},
+				},
+			},
+		})
+		turn.applyMessageEnd(errMsg, now)
+
+		failedOutcome := turn.outcomeFor(now, statusFailed, "rate limit hit")
+		if failedOutcome.FailureCode != "rate_limited" {
+			t.Fatalf("failureCode = %q, want rate_limited", failedOutcome.FailureCode)
+		}
+		assertDiag(t, failedOutcome.Diagnostics, RuntimeFailureDiagnostics{StatusCode: status(429)})
+
+		// Non-failed outcomes must never carry failure code or diagnostics.
+		completed := turn.outcomeFor(now, statusCompleted, "")
+		if completed.FailureCode != "" {
+			t.Fatalf("completed failureCode = %q, want empty", completed.FailureCode)
+		}
+		assertDiag(t, completed.Diagnostics, RuntimeFailureDiagnostics{})
+
+		aborted := turn.outcomeFor(now, statusAborted, "aborted")
+		if aborted.FailureCode != "" {
+			t.Fatalf("aborted failureCode = %q, want empty", aborted.FailureCode)
+		}
+		assertDiag(t, aborted.Diagnostics, RuntimeFailureDiagnostics{})
+
+		// Continuation reset clears stored failure state.
+		turn.resetForContinuation()
+		afterReset := turn.outcomeFor(now, statusFailed, "later")
+		if afterReset.FailureCode != "" {
+			t.Fatalf("after reset failureCode = %q, want empty", afterReset.FailureCode)
+		}
+		assertDiag(t, afterReset.Diagnostics, RuntimeFailureDiagnostics{})
+
+		// A later successful assistant message resets prior error diagnostics.
+		turn.applyMessageEnd(errMsg, now)
+		okMsg := parseMessage(t, map[string]any{
+			"role":       "assistant",
+			"model":      "fixture/model",
+			"stopReason": "stop",
+		})
+		turn.applyMessageEnd(okMsg, now)
+		afterOK := turn.outcomeFor(now, statusFailed, "later")
+		if afterOK.FailureCode != "" {
+			t.Fatalf("after ok failureCode = %q, want empty", afterOK.FailureCode)
+		}
+		assertDiag(t, afterOK.Diagnostics, RuntimeFailureDiagnostics{})
+	})
+}
