@@ -110,9 +110,11 @@ jobs:
     name: Mobile iOS Simulator Build
     needs: changes
     if: needs.changes.outputs.mobile == 'true'
-    # Pin to macos-15 (matching release.yml and desktop-release.yml) rather than
-    # floating macos-latest to avoid contended macOS image rollouts.
-    runs-on: macos-15
+    # Use the standard Intel macOS 26 pool (4 CPU, 14 GB RAM) rather than the
+    # contended macOS arm64 pool (macos-latest / macos-15), which has suffered
+    # 15-minute runner acquisition timeouts; mygo cross-compiles the arm64 iOS
+    # Simulator bundle via xcrun on any macOS host with Xcode.
+    runs-on: macos-26-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
