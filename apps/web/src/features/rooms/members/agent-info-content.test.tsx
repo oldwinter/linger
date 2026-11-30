@@ -56,7 +56,6 @@ async function setup(
             onSaveName={onSaveName}
             tenantId="tenant-northstar"
             actor={registration.actor}
-            registration={registration}
             availability={{
               status: "online",
               label: "Online",

@@ -48,9 +48,6 @@ export function PanelEmptyState({
           <h2 className="text-base font-semibold text-app-ink">
             {t(m.launcherTitle)}
           </h2>
-          <p className="mt-1 text-sm text-app-muted">
-            {agent ? t(m.launcherBodyWithAgent) : t(m.launcherBody)}
-          </p>
         </div>
         <div className="space-y-2">
           {agent ? (
@@ -188,9 +185,6 @@ export function PanelEmptyState({
             />
           </button>
         </div>
-        <p className="mt-6 pt-4 text-xs text-app-muted">
-          {t(m.launcherFooter)}
-        </p>
       </div>
     </div>
   );

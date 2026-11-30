@@ -44,9 +44,11 @@ Gateway and runs Agents. The daemon exits with the app.
   `out/Linger-<version>-x64.zip` on Linux after `node build.mjs` with the
   `win32-x64` daemon target. Needs the
   `wintool` image from `packaging/win/Dockerfile`. Neither is
-  Authenticode-signed. The updater runs the setup program with
-  `/update /relaunch` (a progress page only; Retry/Cancel prompts stay
-  visible); the portable folder only links to the release page.
+  Authenticode-signed. Installed Windows builds prefer the signed
+  `win32-x64-archive` portable zip for background pre-staged self-updates (via
+  `apply-windows-update`) and fall back to running the `win32-x64` setup
+  program with `/update /relaunch` (a progress page only; Retry/Cancel prompts
+  stay visible); a standalone portable folder only links to the release page.
 - `python3 packaging/linux/package.py`: build
   `out/Linger-<version>-linux-x64.tar.gz` (one folder with the `linger`
   executable) after `node build.mjs` with the `linux-x64` daemon target.
@@ -110,8 +112,9 @@ Gateway and runs Agents. The daemon exits with the app.
   enforces write access and free space on all platforms before unpacking.
   Windows also validates private access when a folder is picked. Tar runs inside the target with relative paths, falling back to
   the pure-Node extractor when `tar.exe` is missing with `ENOENT` on stripped
-  Windows images. The
-  The finished folder is moved into place with `renameRetrying`, which waits out
+  Windows images or when the archive path is non-ASCII (which `tar.exe`
+  reads in the ANSI code page). The
+  finished folder is moved into place with `renameRetrying`, which waits out
   Windows' short-lived locks on new files, and starts the bundled
   `dist/installer/installer.js` headless (`--no-open`), which runs every
   service natively. On Windows, `isolated-spawn.ts` routes `installer.js`
@@ -198,11 +201,19 @@ Gateway and runs Agents. The daemon exits with the app.
   another service's environment, so no other local service can answer. A
   new key restarts TeamHub. It asks TeamHub's port rather than the web
   port, which a program could take and relay through. "Sign in with this
-  computer's account": `localAccount.signIn()` reads the file in the main
-  process and signs the window's session in with `signInWithPassword`,
-  which proves the server first and only then posts the password to the
-  same TeamHub port, setting the cookies for the origin; the install-time
-  sign-in does the same. A failed proof logs `local_server.identity_unverified`
+  computer's account": `localAccount.signIn()` (and install-time owner
+  sign-in) first tries passwordless `signInWithLocalIdentity`, which proves
+  the server and then posts a fresh nonce, Unix timestamp and domain-separated
+  HMAC-SHA256 proof to `POST /v0/local/session` on TeamHub's port to mint a
+  long-lived local owner session without reading `local-account.json`
+  (surviving password changes); if an older TeamHub answers 404, it falls back
+  to reading `local-account.json` in the main process and signing in with
+  `signInWithPassword`. On a 401 from TeamHub, the SPA silently calls
+  `localAccount.signIn()` (with a 30 s failure cooldown and concurrent
+  deduplication) unless the person explicitly logged out (persisted in
+  `localStorage` across app restarts and new windows until the user signs back
+  in), in which case it stays on `/login`. A failed
+  proof logs `local_server.identity_unverified`
   with a reason (never the key, nonce or proof) and says "Linger on this
   computer is not responding."; the page gets only `{ ok }` or the reason it
   failed (mapped by status and error kind by `signInFailure`), never the
@@ -284,7 +295,19 @@ Gateway and runs Agents. The daemon exits with the app.
   file and renamed, so a power loss leaves the old record or none) and, while
   the window still uses that origin and the computer is enrolled, restarts the
   services on launch with `installer.js --resume`, which also restarts them
-  when the instance's `user.env` changed. Before it starts the installer
+  when the instance's `user.env` changed. On a non-update warm launch when the
+  saved origin already answers, `validateSourceRepository` passes, the HMAC
+  `#checkServer` identity proof succeeds, `runtimeEnvironment` is non-empty,
+  and no legacy source keys were moved, `LocalServer` enters `ready`
+  immediately (`local_server.resume_fast_ready`) and runs `--resume`
+  reconciliation asynchronously in the background (abortable on stop, reset, or
+  a new resume, preserving the ready window on transient background failures
+  while still adopting runtime updates and emitting `computer.runtime` on
+  `localModelsRestored`). Bundled `.tar.zst` offline runtimes hash the
+  compressed stream while decompressing into a staging directory and promote it
+  only after digest and byte-count verification; Windows NSIS packaging stores
+  pre-compressed archives (`.tar.gz`, `.tar.zst`, `.tgz`, `.zip`) with
+  `SetCompress off`. Before it starts the installer
   (`--resume`, or the installer that sets up) it asks
   `session.resolveProxy` for the Soniox websocket URL (`system-proxy.ts`,
   at most 1.5 s, alongside the Node runtime check) and passes an HTTP
@@ -336,13 +359,16 @@ Gateway and runs Agents. The daemon exits with the app.
   starts, opens Setup cleanly without disturbing external loopback dev servers.
   On macOS, bundled runtime copies clone via APFS when available and probe for
   `com.apple.quarantine` before running recursive `xattr -dr`. Before
-  `UpdaterModule` announces an unpacked macOS bundle `ready`,
-  `prepareUpdateTool` best-effort pre-fetches that bundle's pinned `localmodels`
-  tool into the enrolled local installation's tool cache, pre-stages the
-  staged bundle's packed source checkout, TeamHub binaries, and offline runtime
-  directory (when present) into the enrolled home's versioned source directory,
-  and pre-stages its shared bundled Node.js binary (`runtime/bin/node`)
-  into `<defaultHome>/desktop/node/v<version>/` (logged as
+  `UpdaterModule` announces an unpacked macOS bundle or Windows archive `ready`,
+  `prepareUpdateTool` (resolving `resources/app/dist/installer` on Windows and
+  `Contents/Resources/app/dist/installer` on macOS) best-effort pre-fetches
+  that bundle's pinned `localmodels` tool into the enrolled local
+  installation's tool cache, pre-stages the staged bundle's packed source
+  checkout, TeamHub binaries, and offline runtime directory or `.tar.zst`
+  archive (when present) into the enrolled home's versioned source directory,
+  and pre-stages its shared bundled Node.js binary (`runtime/bin/node.exe` to
+  `<defaultHome>/desktop/node/v<version>/node.exe` on Windows, or
+  `runtime/bin/node` to `.../bin/node` on macOS, logged as
   `local_server.update_node_prepared`) without mutating setup/resume progress or
   getting deleted by background pruning (failures warn as
   `update.prepare_failed` without blocking the app update). A prune never removes a folder a running process
@@ -464,11 +490,36 @@ Gateway and runs Agents. The daemon exits with the app.
   runtime lookup) before recording state, calling `enroll()`, preloading the
   hidden window (`preloadAuthenticated`), and awaiting agents.
 - `src/main/updater.ts`: `UpdaterModule` defers startup leftover cleanup
-  (`.Linger-old-*`, stale `.Linger-update-*`, and previous downloads) until 5 s
-  after `local-server.busy` clears (pausing while busy, with a 60 s fallback
-  when no busy event arrives), runs it at most once via a memoized promise, and
-  flushes or coalesces onto any in-flight cleanup before downloading in
-  `check()`.
+  (`.Linger-old-*`, stale `.Linger-update-*` beside the macOS app bundle or
+  Windows `installDir`, and previous downloads including update helper copies)
+  until 5 s after `local-server.busy` clears (pausing while busy, with a 60 s
+  fallback when no busy event arrives), runs it at most once via a memoized
+  promise, and flushes or coalesces onto any in-flight cleanup before
+  downloading in `check()`. On installed Windows builds (`windows-setup` with
+  `installDir`), when the signed manifest includes `win32-x64-archive`
+  (`archivePackageFor`, pointing to `Linger-<ver>-windows-x64-portable.zip`
+  while keeping `win32-x64` at `setup.exe` for older clients), it downloads and
+  verifies the zip, extracts it in the background with `unpackArchive`
+  (stripping the zip's top-level `Linger` folder) into
+  `<parent>\.Linger-update-<ver>\Linger`, removes the
+  zip, and runs `prepareUpdate` before announcing `ready`; on install it copies
+  `resources\computer\linger-computer-daemon.exe` and a 0600 JSON apply config
+  into `downloadDirectory` (outside both `installDir` and `stagedDir`, writing
+  helper logs to `logDirectory` / `<userData>/logs` so diagnostics retain them
+  across restarts), spawns `apply-windows-update` detached with
+  `downloadDirectory` as its cwd (retrying transient
+  `EBUSY`/`EPERM`/`EACCES` Defender locks), and calls `quit()` while leaving
+  warm local services running. When `win32-x64-archive` or `installDir` is
+  absent, it falls back cleanly to downloading and running `setup.exe`
+  (`/update /relaunch`).
+  Windows refuses to rename a directory that is any process's cwd, so on
+  Windows `main()` also moves the main process's cwd from `installDir` to
+  `<userData>` (`working-directory.ts`) before any module starts, so the
+  children modules spawn (some outlive the app) inherit it. Chromium's helper
+  processes (GPU, network service) start before `app.whenReady()` and keep
+  `installDir`, but exit with the main process within the swap helper's
+  rename retry window. A failure logs `app.chdir_failed` and startup
+  continues.
 - `src/main/diagnostics.ts`: Diagnostics, "Show Logs" (opens
   `<userData>/logs`) and "Save Diagnostics" (a redacted
   `linger-diagnostics-<time>.zip` in Downloads) for the setup page's failed
@@ -504,7 +555,8 @@ Gateway and runs Agents. The daemon exits with the app.
   start failure page use native dialogs (`diagnostics-dialogs.ts`).
 - `src/main/window-manager.ts`: one `BaseWindow` with two views, the title bar
   (`app://shell/titlebar`) and the SPA. macOS keeps native traffic lights,
-  Windows uses `titleBarOverlay`, Linux draws its own controls. All shell
+  Windows uses `titleBarOverlay`, Linux draws its own controls. The title bar
+  shows only the name LingerX: no navigation buttons and no server address. All shell
   windows (`window-manager.ts`, `setup-window.ts`, `quick-note.ts`) follow OS
   dark mode via `nativeTheme` (`shell-theme.ts`) and `@media (prefers-color-scheme: dark)`
   so dark mode opens without a white flash, and the main SPA `WebContentsView`
@@ -547,8 +599,7 @@ Gateway and runs Agents. The daemon exits with the app.
   `localServer.isStarting(serverUrl)` sees an active resume (or a valid
   matching `local-server.json` before `LocalServer.start()` runs), it shows the
   Starting page instead of `offline.html`; stale failures from an older port
-  are ignored, and `setServer` pushes the updated origin to the title bar right
-  away. `window.did_finish_load` logs
+  are ignored. `window.did_finish_load` logs
   `{ reason, duration_ms, target }` with origin + pathname only (never query or
   hash), and `LocalServer` resume emits `local_server.resume_started`,
   `local_server.resume_stage` (`stage`, `ms`),

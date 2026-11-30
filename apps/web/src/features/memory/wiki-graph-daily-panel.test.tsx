@@ -72,7 +72,7 @@ describe("WikiGraphDailyPanel report sharing", () => {
     renderPanel(runtime, onClose);
 
     const dialog = screen.getByRole("dialog", {
-      name: `Daily report for ${day}`,
+      name: new RegExp(`Daily report\\s*${day}`),
     });
     expect(showModal).toHaveBeenCalledOnce();
     expect(dialog).toHaveAttribute("open");

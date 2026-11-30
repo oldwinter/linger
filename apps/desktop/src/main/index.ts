@@ -43,6 +43,7 @@ import { LanguageModule } from "./language.js";
 import { LocalModelsStorage } from "./local-models-storage.js";
 import {
   LocalServerModule,
+  signInWithLocalIdentity,
   signInWithPassword,
   type SourceArchive,
   type SourceDependencies,
@@ -67,6 +68,7 @@ import { updateNotice } from "./tray-menu.js";
 import { UpdaterModule, updateInstallFor } from "./updater.js";
 import { WindowManagerModule, registerAppScheme } from "./window-manager.js";
 import { WorkspaceGrantsModule } from "./workspace-grants.js";
+import { leaveInstallDir } from "./working-directory.js";
 
 declare const __DESKTOP_VERSION__: string;
 declare const __SOURCE_ARCHIVE__: SourceArchive | null;
@@ -101,6 +103,22 @@ async function main(): Promise<void> {
   const log = fileLogger(path.join(userData, "logs"), {
     stderr: !app.isPackaged,
   });
+  // Before any module spawns a child that would inherit installDir as cwd;
+  // Chromium's helpers already started there but exit with this process.
+  const chdirError = leaveInstallDir({
+    platform: process.platform,
+    directory: userData,
+  });
+  if (chdirError !== undefined)
+    log.warn("app.chdir_failed", {
+      directory: userData,
+      error:
+        chdirError instanceof Error
+          ? chdirError.message
+          : typeof chdirError === "string"
+            ? chdirError
+            : (JSON.stringify(chdirError) ?? "unknown error"),
+    });
   if (process.platform === "win32" && app.isPackaged)
     markStartMenuShortcut({
       appData: app.getPath("appData"),
@@ -183,6 +201,10 @@ async function main(): Promise<void> {
     // The window's session is the default one, which enrollment reads too.
     signIn: (server, email, password) =>
       signInWithPassword(server, email, password, (cookie) =>
+        session.defaultSession.cookies.set({ url: server.origin, ...cookie }),
+      ),
+    signInLocal: (server) =>
+      signInWithLocalIdentity(server, (cookie) =>
         session.defaultSession.cookies.set({ url: server.origin, ...cookie }),
       ),
     sessionCookie: webSessionCookie,
@@ -273,6 +295,7 @@ async function main(): Promise<void> {
       ? updateInstallFor(process.platform, process.execPath, existsSync)
       : undefined,
     downloadDirectory: path.join(userData, "updates"),
+    logDirectory: path.join(userData, "logs"),
     prepareUpdate: (stagedPath, signal) =>
       localServer.prepareUpdateTool(stagedPath, signal),
     announce: (state) => {

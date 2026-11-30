@@ -134,12 +134,7 @@ export function WikiGraphPage() {
     <main className="wiki-graph-page flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-app-surface">
       <header className="wiki-graph-page-header px-4 pt-4 pb-6">
         <WikiBack />
-        <h1 className="mb-2 text-2xl text-foreground">{t(m.dailyReport)}</h1>
-        <p className="text-sm text-muted-foreground">
-          {reports.isPending
-            ? t(wikiMessages.loadingReports)
-            : t(m.reportCount, { count: reports.data?.length ?? 0 })}
-        </p>
+        <h1 className="text-2xl text-foreground">{t(m.dailyReport)}</h1>
         {arriving ? (
           <p className="mt-2 text-sm text-foreground" role="status">
             {arriving.day
@@ -249,17 +244,9 @@ export function WikiGraphPage() {
             )}
             dailyPanel={
               selectedReport ? (
-                <Suspense
-                  fallback={
-                    <div role="status" className="wiki-graph-daily-panel p-4">
-                      {t(
-                        selectedReport.kind === "daily"
-                          ? m.loadingDaily
-                          : m.loadingWeekly,
-                      )}
-                    </div>
-                  }
-                >
+                // Nothing shows while the report's code loads, so the
+                // timeline keeps its layout until the dialog opens over it.
+                <Suspense fallback={null}>
                   <DailyPanel
                     key={tenantId}
                     day={selectedReport.day}

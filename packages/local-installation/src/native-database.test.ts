@@ -453,6 +453,31 @@ describe("prepareNativeDatabase initdb", () => {
       }
     });
 
+    it("checks process liveness only after the fallback pg_isready reports not ready", async () => {
+      let isReadyCalls = 0;
+      run.mockImplementationOnce(async () => ({
+        code: 2,
+        stdout: "",
+        stderr: "starting up",
+      }));
+      run.mockImplementation(async (command, args) => {
+        if (path.basename(command) === "pg_isready") {
+          isReadyCalls += 1;
+          return isReadyCalls === 1
+            ? { code: 2, stdout: "", stderr: "" }
+            : ok();
+        }
+        if (args.some((arg) => arg.includes("pg_database"))) return ok("1\n");
+        if (args.some((arg) => arg.includes("to_regclass"))) return ok("t|t\n");
+        if (args.some((arg) => arg.includes("goose_db_version")))
+          return ok("t\n");
+        return ok();
+      });
+      expect(await prepare()).toEqual({});
+      expect(isReadyCalls).toBe(2);
+      expect(vi.mocked(inspectNativeProcess)).toHaveBeenCalledTimes(1);
+    });
+
     it("propagates abort instead of falling back when cancelled during the warm probe", async () => {
       const controller = new AbortController();
       run.mockImplementationOnce(async () => {

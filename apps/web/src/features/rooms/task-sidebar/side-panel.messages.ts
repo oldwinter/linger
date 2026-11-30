@@ -27,9 +27,6 @@ export const sidePanelMessages = defineMessages("sidePanel", {
   documents: "Documents",
   agentInfo: "Agent info",
   launcherTitle: "Conversation details",
-  launcherBodyWithAgent:
-    "Agent settings, routines, activity, and shared documents — alongside your chat.",
-  launcherBody: "Shared documents and message threads — alongside your chat.",
   agentInfoHint: "{name} · Settings & activity",
   sharedDocumentCount: {
     one: "{count} shared document",
@@ -39,8 +36,6 @@ export const sidePanelMessages = defineMessages("sidePanel", {
   collaborationHint: "Agent responsibilities and relationships",
   routinesHint: "Scheduled reminders and recurring tasks in this room",
   terminalsHint: "Live herdr-core terminals and coding agents",
-  launcherFooter:
-    "Open a message thread, document, or routine to view it here. Your chat stays in place.",
   // Loading and error states around a panel.
   loadingTask: "Loading task",
   loadingCollaboration: "Loading collaboration",

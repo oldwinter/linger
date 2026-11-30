@@ -18,7 +18,6 @@ export const wikiMessages = defineMessages("wiki", {
   noTopics: "No topics yet.",
   noPeople: "No people yet.",
   noCompanies: "No companies yet.",
-  edited: "Edited {date}",
 
   // Collections and the directory beside an opened page.
   timeline: "Timeline",
@@ -28,10 +27,6 @@ export const wikiMessages = defineMessages("wiki", {
   companies: "Companies",
   loadingTimeline: "Loading timeline…",
   collectionUnavailable: "Wiki collection unavailable.",
-  projectCount: { one: "{count} project", other: "{count} projects" },
-  topicCount: { one: "{count} topic", other: "{count} topics" },
-  peopleCount: { one: "{count} person", other: "{count} people" },
-  companyCount: { one: "{count} company", other: "{count} companies" },
   searchProjects: "Search projects",
   searchTopics: "Search topics",
   searchPeople: "Search people",
@@ -82,7 +77,6 @@ export const wikiMessages = defineMessages("wiki", {
   openWeekly: "Open Weekly for {day}",
   noDailyReport: "No daily report for this day.",
   noWeeklyReport: "No weekly report for this week.",
-  highlights: "Highlights",
   next: "Next",
 
   // The Profile tab.

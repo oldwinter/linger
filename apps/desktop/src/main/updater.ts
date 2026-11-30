@@ -1,7 +1,16 @@
 import { execFile, spawn as spawnProcess } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import { mkdir, readdir, rename, rm, stat } from "node:fs/promises";
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  readdir,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -9,11 +18,13 @@ import { promisify } from "node:util";
 
 import type { ComputerDaemonModule } from "./computer-daemon.js";
 import { resolveIsolatedExecutableSpawn } from "./isolated-spawn.js";
+import { unpackArchive } from "./local-server.js";
 import type { Module, ModuleContext } from "./modules.js";
 import {
   DEFAULT_FEED_URL,
   ManifestError,
   UPDATE_PUBLIC_KEY,
+  archivePackageFor,
   compareVersions,
   feedUrls,
   packageFor,
@@ -49,9 +60,10 @@ export type AnnouncedUpdate = Extract<
 export type UpdateInstall =
   // macOS: the installed Linger.app, swapped for the release's app archive.
   | { readonly kind: "app-bundle"; readonly appBundle: string }
-  // Windows, installed by the setup program: the release's setup program
-  // runs silently over the installation and starts Linger again.
-  | { readonly kind: "windows-setup" }
+  // Windows, installed by the setup program: background-extracts the portable
+  // archive into a sibling directory when available, falling back to running
+  // the setup program silently over the installation.
+  | { readonly kind: "windows-setup"; readonly installDir?: string }
   // Linux and the portable Windows folder: the person downloads the release.
   | { readonly kind: "download" };
 
@@ -63,6 +75,9 @@ export interface UpdaterOptions {
   readonly install: UpdateInstall | undefined;
   // Downloads live here until they are installed.
   readonly downloadDirectory: string;
+  // Directory where Windows apply helper logs are preserved across restarts
+  // (e.g. <userData>/logs for DiagnosticsModule).
+  readonly logDirectory: string;
   // Stops modules, including the daemon, and relaunches the app from
   // the app bundle, which by then holds the new version and its daemon.
   readonly restart: () => Promise<void>;
@@ -79,6 +94,8 @@ export interface UpdaterOptions {
     signal: AbortSignal,
   ) => Promise<void>;
   readonly fetch?: typeof fetch;
+  // Unpacks the archive into `directory`: on macOS the folder holding the
+  // app bundle, on Windows the staged app folder itself.
   readonly extract?: (archive: string, directory: string) => Promise<void>;
   readonly spawn?: SpawnSetup;
   // Bundled Go daemon executable; on Windows, launches the setup installer via
@@ -90,6 +107,7 @@ export interface UpdaterOptions {
   readonly checkIntervalMs?: number;
   readonly retryDelayMs?: number;
   readonly cleanupDelayMs?: number;
+  readonly spawnRetryDelayMs?: number;
 }
 
 export interface SetupProcess {
@@ -100,12 +118,38 @@ export interface SetupProcess {
 export type SpawnSetup = (
   file: string,
   args: readonly string[],
-  options: { detached: true; stdio: "ignore"; windowsHide?: boolean },
+  options: {
+    detached: true;
+    stdio: "ignore";
+    windowsHide?: boolean;
+    cwd?: string;
+  },
 ) => SetupProcess;
 
 // installer.nsi: /update shows only its progress page and the questions about
 // a locked file, then closes; /relaunch starts Linger after.
 export const SETUP_ARGS = ["/update", "/relaunch"] as const;
+
+type StagedUpdate =
+  | {
+      readonly mode: "app-bundle";
+      readonly path: string;
+      readonly version: string;
+      readonly pkg: UpdatePackage;
+    }
+  | {
+      readonly mode: "windows-archive";
+      readonly path: string;
+      readonly installDir: string;
+      readonly version: string;
+      readonly pkg: UpdatePackage;
+    }
+  | {
+      readonly mode: "windows-setup";
+      readonly path: string;
+      readonly version: string;
+      readonly pkg: UpdatePackage;
+    };
 
 const CHECK_DELAY_MS = 60_000;
 const CHECK_INTERVAL_MS = 60 * 60_000;
@@ -115,12 +159,50 @@ const CLEANUP_DELAY_MS = 60_000;
 const POST_BUSY_CLEANUP_DELAY_MS = 5_000;
 const STAGED_PREFIX = ".LingerX-update-";
 const OLD_PREFIX = ".LingerX-old-";
+const WINDOWS_APPLY_COMMAND = "apply-windows-update";
+const WINDOWS_RM_RETRY = { maxRetries: 10, retryDelay: 200 } as const;
+const SPAWN_RETRY_CODES = new Set(["EBUSY", "EPERM", "EACCES"]);
+const SPAWN_MAX_ATTEMPTS = 10;
+const SPAWN_RETRY_DELAY_MS = 200;
 
 const run = promisify(execFile);
 
 // /usr/bin/tar keeps the symlinks and code signatures inside the bundle.
 const untar = async (archive: string, directory: string): Promise<void> => {
   await run("/usr/bin/tar", ["-xzf", archive, "-C", directory]);
+};
+
+// The portable zip holds one top-level Linger folder; unpackArchive strips
+// it and falls back to the built-in extractor where tar.exe cannot read it.
+const unpackWindowsApp = (
+  archive: string,
+  directory: string,
+  platform: string,
+): Promise<void> =>
+  unpackArchive(archive, directory, new AbortController().signal, {
+    platform: platform as NodeJS.Platform,
+  });
+
+const verifyStagedWindowsApp = async (appDir: string): Promise<void> => {
+  const resourcesDir = path.join(appDir, "resources");
+  const computerDir = path.join(resourcesDir, "computer");
+  const exePath = path.join(appDir, "LingerX.exe");
+  const helperPath = path.join(computerDir, "linger-computer-daemon.exe");
+  const [appStat, resStat, compStat, exeStat, helperStat] = await Promise.all([
+    lstat(appDir).catch(() => undefined),
+    lstat(resourcesDir).catch(() => undefined),
+    lstat(computerDir).catch(() => undefined),
+    lstat(exePath).catch(() => undefined),
+    lstat(helperPath).catch(() => undefined),
+  ]);
+  if (!appStat?.isDirectory())
+    throw new UpdateError("Update package has no LingerX folder");
+  if (!resStat?.isDirectory() || !compStat?.isDirectory())
+    throw new UpdateError("Update package has an invalid helper directory");
+  if (!exeStat?.isFile())
+    throw new UpdateError("Update package has no LingerX.exe");
+  if (!helperStat?.isFile())
+    throw new UpdateError("Update package has no update helper");
 };
 
 export class UpdateError extends Error {}
@@ -135,9 +217,9 @@ export class UpdaterModule implements Module {
   readonly #options: UpdaterOptions;
   #ctx: ModuleContext | undefined;
   #state: UpdateState = { kind: "idle" };
-  // The unpacked app bundle (macOS) or the downloaded setup program
-  // (Windows), with the package it came from.
-  #staged: { path: string; pkg: UpdatePackage } | undefined;
+  // The unpacked app bundle (macOS), unpacked portable folder (Windows
+  // archive), or downloaded setup program (Windows fallback).
+  #staged: StagedUpdate | undefined;
   #timer: NodeJS.Timeout | undefined;
   #cleanupTimer: NodeJS.Timeout | undefined;
   #cleanupOnce: Promise<void> | undefined;
@@ -253,7 +335,10 @@ export class UpdaterModule implements Module {
     this.#setState({ kind: "installing", version: state.version });
     this.#ctx!.log.info("update.installing", { version: state.version });
     try {
-      if (this.#options.install?.kind === "windows-setup") {
+      if (this.#staged?.mode === "windows-archive") {
+        await this.#runWindowsArchiveApply();
+        await this.#options.quit();
+      } else if (this.#options.install?.kind === "windows-setup") {
         await this.#runSetup();
         await this.#options.quit();
       } else {
@@ -297,9 +382,18 @@ export class UpdaterModule implements Module {
         this.#options.platform,
         this.#options.arch,
       );
+      const archivePkg =
+        install.kind === "windows-setup" && install.installDir
+          ? archivePackageFor(
+              manifest,
+              this.#options.platform,
+              this.#options.arch,
+            )
+          : undefined;
+      const selectedPkg = archivePkg ?? pkg;
       if (
         compareVersions(manifest.version, this.#options.version) <= 0 ||
-        !pkg
+        !selectedPkg
       ) {
         this.#clearCheckFailures();
         this.#setState({ kind: "idle" });
@@ -320,18 +414,59 @@ export class UpdaterModule implements Module {
       this.#setState({ kind: "downloading", version });
       await this.#runCleanupOnce();
       if (this.#generation !== generation) return;
-      const file = path.join(this.#options.downloadDirectory, pkg.file);
-      await this.#download(packageUrl(feed, version, pkg.file), file, pkg);
+      const file = path.join(this.#options.downloadDirectory, selectedPkg.file);
+      await this.#download(
+        packageUrl(feed, version, selectedPkg.file),
+        file,
+        selectedPkg,
+      );
       if (this.#generation !== generation) return;
-      const stagedPath =
-        install.kind === "app-bundle"
-          ? await this.#extract(file, version)
-          : file;
-      if (install.kind === "app-bundle") await rm(file, { force: true });
+      let staged: StagedUpdate;
+      if (install.kind === "app-bundle") {
+        let stagedPath: string;
+        try {
+          stagedPath = await this.#extract(file, version);
+        } finally {
+          await rm(file, { force: true });
+        }
+        staged = {
+          mode: "app-bundle",
+          path: stagedPath,
+          version,
+          pkg: selectedPkg,
+        };
+      } else if (archivePkg && install.installDir) {
+        let stagedPath: string;
+        try {
+          stagedPath = await this.#extractWindowsArchive(
+            file,
+            version,
+            install.installDir,
+          );
+        } finally {
+          await rm(file, this.#rmOptions()).catch((error) => {
+            ctx.log.warn("update.cleanup_failed", { error: String(error) });
+          });
+        }
+        staged = {
+          mode: "windows-archive",
+          path: stagedPath,
+          installDir: install.installDir,
+          version,
+          pkg: selectedPkg,
+        };
+      } else {
+        staged = {
+          mode: "windows-setup",
+          path: file,
+          version,
+          pkg: selectedPkg,
+        };
+      }
       if (this.#generation !== generation) return;
-      this.#staged = { path: stagedPath, pkg };
+      this.#staged = staged;
       if (
-        install.kind === "app-bundle" &&
+        (staged.mode === "app-bundle" || staged.mode === "windows-archive") &&
         this.#options.prepareUpdate &&
         this.#staged
       ) {
@@ -388,7 +523,7 @@ export class UpdaterModule implements Module {
         createWriteStream(file, { mode: 0o600 }),
       );
     } catch (error) {
-      await rm(file, { force: true });
+      await rm(file, this.#rmOptions()).catch(() => undefined);
       throw error;
     }
   }
@@ -443,6 +578,126 @@ export class UpdaterModule implements Module {
     });
     child.unref();
     this.#staged = undefined;
+  }
+
+  // Copies the staged daemon binary outside both installDir and stagedDir so
+  // the helper holds no handle inside either directory while swapping them.
+  async #runWindowsArchiveApply(): Promise<void> {
+    const staged = this.#staged;
+    if (staged?.mode !== "windows-archive")
+      throw new UpdateError("No update is ready");
+    const sourceHelper = path.join(
+      staged.path,
+      "resources",
+      "computer",
+      "linger-computer-daemon.exe",
+    );
+    const nonce = randomUUID();
+    const helperPath = path.join(
+      this.#options.downloadDirectory,
+      `update-helper-${nonce}.exe`,
+    );
+    const configPath = path.join(
+      this.#options.downloadDirectory,
+      `update-apply-${nonce}.json`,
+    );
+    const logDirectory = this.#options.logDirectory;
+    const logPath = path.join(
+      logDirectory,
+      `update-apply-${staged.version}.log`,
+    );
+    await mkdir(this.#options.downloadDirectory, {
+      recursive: true,
+      mode: 0o700,
+    });
+    await mkdir(logDirectory, { recursive: true, mode: 0o700 });
+    try {
+      await verifyStagedWindowsApp(staged.path);
+      await copyFile(sourceHelper, helperPath);
+      await writeFile(
+        configPath,
+        JSON.stringify({
+          parentPid: process.pid,
+          installDir: staged.installDir,
+          stagedDir: staged.path,
+          version: staged.version,
+          logPath,
+        }),
+        { mode: 0o600 },
+      );
+      const spawnFn: SpawnSetup = this.#options.spawn ?? spawnProcess;
+      const retryDelayMs =
+        this.#options.spawnRetryDelayMs ?? SPAWN_RETRY_DELAY_MS;
+      let child: SetupProcess | undefined;
+      for (let attempt = 1; attempt <= SPAWN_MAX_ATTEMPTS; attempt++) {
+        try {
+          const candidate = spawnFn(
+            helperPath,
+            [WINDOWS_APPLY_COMMAND, configPath],
+            // Windows refuses to rename a directory that is a process's
+            // cwd, and Linger.exe usually runs with installDir as its cwd.
+            {
+              detached: true,
+              stdio: "ignore",
+              windowsHide: true,
+              cwd: this.#options.downloadDirectory,
+            },
+          );
+          await new Promise<void>((resolve, reject) => {
+            candidate.once("spawn", resolve);
+            candidate.once("error", reject);
+          });
+          child = candidate;
+          break;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException | undefined)?.code;
+          if (
+            !code ||
+            !SPAWN_RETRY_CODES.has(code) ||
+            attempt === SPAWN_MAX_ATTEMPTS
+          )
+            throw error;
+          await new Promise<void>((resolve) =>
+            setTimeout(resolve, retryDelayMs),
+          );
+        }
+      }
+      child!.unref();
+    } catch (error) {
+      await rm(helperPath, this.#rmOptions()).catch(() => undefined);
+      await rm(configPath, this.#rmOptions()).catch(() => undefined);
+      throw error;
+    }
+    this.#staged = undefined;
+  }
+
+  // Unpacks the Windows portable zip next to the installed folder so the swap
+  // helper replaces installDir with two renames on the same volume.
+  async #extractWindowsArchive(
+    archive: string,
+    version: string,
+    installDir: string,
+  ): Promise<string> {
+    const parent = path.dirname(installDir);
+    const stagedParent = path.join(parent, `${STAGED_PREFIX}${version}`);
+    await rm(stagedParent, this.#rmOptions(true));
+    await mkdir(stagedParent, { recursive: true });
+    try {
+      const app = path.join(stagedParent, "Linger");
+      if (this.#options.extract) await this.#options.extract(archive, app);
+      else await unpackWindowsApp(archive, app, this.#options.platform);
+      await verifyStagedWindowsApp(app);
+      return app;
+    } catch (error) {
+      await rm(stagedParent, this.#rmOptions(true)).catch((cleanupError) => {
+        this.#ctx?.log.warn("update.cleanup_failed", {
+          error: String(cleanupError),
+        });
+      });
+      throw error instanceof UpdateError
+        ? error
+        : new UpdateError(`Couldn't unpack the update: ${String(error)}`);
+    }
   }
 
   // Unpacks next to the installed bundle so the swap is two renames on one
@@ -510,28 +765,63 @@ export class UpdaterModule implements Module {
     return (this.#cleanupOnce ??= this.#cleanup());
   }
 
+  #rmOptions(recursive = false): {
+    readonly force: true;
+    readonly recursive?: true;
+    readonly maxRetries?: number;
+    readonly retryDelay?: number;
+  } {
+    return {
+      force: true,
+      ...(recursive ? { recursive: true } : {}),
+      ...(this.#options.platform === "win32" ? WINDOWS_RM_RETRY : {}),
+    };
+  }
+
   // Leftovers from an earlier update: downloads, the replaced bundle and
   // unused stages.
   async #cleanup(): Promise<void> {
     const leftovers: string[] = [];
     try {
-      for (const name of await readdir(this.#options.downloadDirectory))
+      for (const name of await readdir(this.#options.downloadDirectory)) {
         leftovers.push(path.join(this.#options.downloadDirectory, name));
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT")
         this.#ctx?.log.warn("update.cleanup_failed", { error: String(error) });
     }
     try {
       const install = this.#options.install;
-      if (install?.kind === "app-bundle") {
-        const parent = path.dirname(install.appBundle);
-        for (const name of await readdir(parent)) {
-          if (name.startsWith(OLD_PREFIX) || name.startsWith(STAGED_PREFIX))
-            leftovers.push(path.join(parent, name));
+      const swapParent =
+        install?.kind === "app-bundle"
+          ? path.dirname(install.appBundle)
+          : install?.kind === "windows-setup" && install.installDir
+            ? path.dirname(install.installDir)
+            : undefined;
+      if (swapParent) {
+        const isWindows = this.#options.platform === "win32";
+        const oldPrefix = isWindows ? OLD_PREFIX.toLowerCase() : OLD_PREFIX;
+        const stagedPrefix = isWindows
+          ? STAGED_PREFIX.toLowerCase()
+          : STAGED_PREFIX;
+        for (const name of await readdir(swapParent)) {
+          const normalized = isWindows ? name.toLowerCase() : name;
+          if (
+            normalized.startsWith(oldPrefix) ||
+            normalized.startsWith(stagedPrefix)
+          )
+            leftovers.push(path.join(swapParent, name));
         }
       }
-      for (const leftover of leftovers)
-        await rm(leftover, { recursive: true, force: true });
+      for (const leftover of leftovers) {
+        try {
+          await rm(leftover, this.#rmOptions(true));
+        } catch (error) {
+          this.#ctx?.log.warn("update.cleanup_failed", {
+            error: String(error),
+          });
+        }
+      }
     } catch (error) {
       this.#ctx?.log.warn("update.cleanup_failed", { error: String(error) });
     }
@@ -624,12 +914,10 @@ export function updateInstallFor(
     const appBundle = appBundleOf(execPath);
     if (appBundle) return { kind: "app-bundle", appBundle };
   }
-  if (
-    platform === "win32" &&
-    exists(
-      path.win32.join(path.win32.dirname(execPath), "Uninstall LingerX.exe"),
-    )
-  )
-    return { kind: "windows-setup" };
+  if (platform === "win32") {
+    const installDir = path.win32.dirname(execPath);
+    if (exists(path.win32.join(installDir, "Uninstall LingerX.exe")))
+      return { kind: "windows-setup", installDir };
+  }
   return { kind: "download" };
 }

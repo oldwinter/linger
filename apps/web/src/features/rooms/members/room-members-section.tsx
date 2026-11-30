@@ -44,7 +44,8 @@ import { roomSettingsMessages as m } from "../room-settings.messages";
 import { roomSurfaceMessages } from "../room-surface.messages";
 import { ActorAvatar } from "./actor-avatar";
 import { agentInfoMessages } from "./agent-info.messages";
-import { AgentStatus } from "./agent-status";
+import { availabilityLabel } from "./agent-availability-text";
+import { AgentStatus, AgentStatusDot } from "./agent-status";
 import { searchRoomMembers } from "./room-member-search";
 import { roomMembersMarkdown } from "./room-members-markdown";
 
@@ -143,15 +144,6 @@ export function RoomMembersSection({
       ),
     [agentAvailability.data?.items],
   );
-  const sponsoredAgentIds = useMemo(() => {
-    const actorIds = new Set<string>();
-    for (const agent of agentDirectory.data?.items ?? []) {
-      if (agent.created_by.id === currentActorId) {
-        actorIds.add(agent.actor.id);
-      }
-    }
-    return actorIds;
-  }, [agentDirectory.data?.items, currentActorId]);
   const availableActors = useMemo(() => {
     const memberIds = new Set(
       (membersResult.data?.items ?? []).map((member) => member.actor.id),
@@ -275,12 +267,18 @@ export function RoomMembersSection({
               (candidate) => candidate.actor.id === member.actor.id,
             );
             const role = ROLE_LABELS[member.role];
+            const status =
+              member.actor.kind === "agent" && agent
+                ? availabilityByActorId.get(member.actor.id)
+                : undefined;
+            const statusId = `room-member-status-${member.actor.id}`;
             return (
               <div
                 className="group flex w-full items-center transition-colors duration-150 hover:bg-accent/60"
                 key={member.actor.id}
               >
                 <button
+                  aria-describedby={status ? statusId : undefined}
                   aria-label={t(agentInfoMessages.openProfile, {
                     name: member.actor.display_name,
                   })}
@@ -288,14 +286,29 @@ export function RoomMembersSection({
                   onClick={() => onOpenProfile?.(member.actor.id)}
                   type="button"
                 >
-                  <ActorAvatar
-                    actorId={member.actor.id}
-                    kind={member.actor.kind}
-                    name={member.actor.display_name}
-                    size="sm"
-                  />
-                  {/* One line per member: the name and its tags, then an
-                      Agent's status at the end; only a non-member role is named. */}
+                  {/* An Agent's status is a dot on its avatar, as in the Room
+                      header; its words stay available to screen readers. */}
+                  <span className="relative shrink-0">
+                    <ActorAvatar
+                      actorId={member.actor.id}
+                      kind={member.actor.kind}
+                      name={member.actor.display_name}
+                      size="sm"
+                    />
+                    {status ? (
+                      <AgentStatusDot
+                        availability={status}
+                        className="absolute -right-0.5 -bottom-0.5"
+                      />
+                    ) : null}
+                  </span>
+                  {status ? (
+                    <span className="sr-only" id={statusId}>
+                      {availabilityLabel(status, t)}
+                    </span>
+                  ) : null}
+                  {/* One line per member: the name and its tags; only a
+                      non-member role is named. */}
                   <span className="flex min-w-0 flex-1 items-center gap-1.5">
                     <span className="truncate text-[14px] font-medium leading-[18px]">
                       <HighlightedText
@@ -311,22 +324,6 @@ export function RoomMembersSection({
                     {member.actor.kind === "agent" ? (
                       <span className="shrink-0 rounded-sm bg-muted px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
                         {t(agentInfoMessages.agent)}
-                      </span>
-                    ) : null}
-                    {sponsoredAgentIds.has(member.actor.id) ? (
-                      <span className="shrink-0 rounded-sm bg-muted px-1.5 py-0.5 text-2xs font-medium text-foreground">
-                        {t(m.yours)}
-                      </span>
-                    ) : null}
-                    {member.actor.kind === "agent" &&
-                    agent &&
-                    availabilityByActorId.has(member.actor.id) ? (
-                      <span className="ml-auto shrink-0 pl-2 text-xs text-muted-foreground">
-                        <AgentStatus
-                          availability={
-                            availabilityByActorId.get(member.actor.id)!
-                          }
-                        />
                       </span>
                     ) : null}
                   </span>
@@ -390,7 +387,6 @@ export function RoomMembersSection({
           agentDirectoryLoading={agentDirectory.isPending}
           actors={availableActors}
           availabilityByActorId={availabilityByActorId}
-          sponsoredAgentIds={sponsoredAgentIds}
           error={putMember.error?.message}
           isPending={putMember.isPending}
           onAdd={(actor) =>
@@ -475,7 +471,6 @@ function AddMemberDialog({
   onAdd,
   onClose,
   onRetryAgentDirectory,
-  sponsoredAgentIds,
 }: {
   agentDirectoryError: boolean;
   agentDirectoryLoading: boolean;
@@ -486,7 +481,6 @@ function AddMemberDialog({
   onAdd: (actor: TeamHubActor) => void;
   onClose: () => void;
   onRetryAgentDirectory: () => void;
-  sponsoredAgentIds: Set<string>;
 }) {
   const t = useT();
   return (
@@ -546,9 +540,7 @@ function AddMemberDialog({
                     {t(
                       actor.kind === "human"
                         ? agentInfoMessages.human
-                        : sponsoredAgentIds.has(actor.id)
-                          ? m.yours
-                          : agentInfoMessages.agent,
+                        : agentInfoMessages.agent,
                     )}
                   </span>
                   {availabilityByActorId.has(actor.id) ? (
