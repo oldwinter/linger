@@ -369,7 +369,7 @@ function setWorkerRef(child: WorkerProcess, active: boolean): void {
 
 function powershellPath(): string {
   return path.win32.join(
-    process.env.SystemRoot ?? "C:\\Windows",
+    process.env.SystemRoot || "C:\\Windows",
     "System32",
     "WindowsPowerShell",
     "v1.0",
@@ -529,7 +529,19 @@ export function createWindowsPrivateClient(
     const runTask = tail.then(
       () =>
         new Promise<WorkerResponse>((resolve) => {
-          const instance = ensureWorker();
+          let instance: NonNullable<typeof active>;
+          try {
+            instance = ensureWorker();
+          } catch (error) {
+            inFlight -= 1;
+            scheduleIdle();
+            resolve({
+              code: 1,
+              stdout: "",
+              workerDiagnostic: `worker=spawn:${sanitizeErrnoCode(error)}`,
+            });
+            return;
+          }
           let settled = false;
           const finish = (response: WorkerResponse) => {
             if (settled) return;

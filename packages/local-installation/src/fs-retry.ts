@@ -28,7 +28,9 @@ export async function renameRetrying(
 ): Promise<void> {
   const platform = options.platform ?? process.platform;
   const move = options.rename ?? rename;
-  const sleep = options.sleep ?? ((ms: number) => delay(ms));
+  const sleep =
+    options.sleep ??
+    ((ms: number) => delay(ms, undefined, { signal: options.signal }));
   const now = options.now ?? Date.now;
   const timeoutMs = options.timeoutMs ?? 30_000;
   const started = now();
@@ -54,7 +56,12 @@ export async function renameRetrying(
       }
       options.signal?.throwIfAborted();
       options.onRetry?.(failure, attempt);
-      await sleep(wait);
+      try {
+        await sleep(wait);
+      } catch (sleepError) {
+        options.signal?.throwIfAborted();
+        throw sleepError;
+      }
       wait = Math.min(wait * 2, 1_000);
     }
   }

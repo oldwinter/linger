@@ -9,7 +9,7 @@ export function windowsTreeTermination(
     exitCode: number | null;
     signalCode: NodeJS.Signals | null;
   },
-  systemRoot = process.env.SystemRoot ?? "C:\\Windows",
+  systemRoot = process.env.SystemRoot || "C:\\Windows",
 ): { command: string; args: string[] } | undefined {
   if (
     child.pid === undefined ||
@@ -20,7 +20,11 @@ export function windowsTreeTermination(
   if (!Number.isSafeInteger(child.pid) || child.pid <= 0)
     throw new Error("Invalid owned process identifier");
   return {
-    command: path.win32.join(systemRoot, "System32", "taskkill.exe"),
+    command: path.win32.join(
+      systemRoot || "C:\\Windows",
+      "System32",
+      "taskkill.exe",
+    ),
     args: ["/PID", String(child.pid), "/T", "/F"],
   };
 }
@@ -73,7 +77,10 @@ export async function runProcess(
     let stdout = "",
       stderr = "",
       failure: Error | undefined,
-      killTimer: ReturnType<typeof setTimeout> | undefined;
+      killTimer: ReturnType<typeof setTimeout> | undefined,
+      idleTimeout: ReturnType<typeof setTimeout> | undefined,
+      exited = false,
+      settled = false;
     const kill = (signal: NodeJS.Signals) => {
       try {
         if (process.platform === "win32") {
@@ -101,9 +108,31 @@ export async function runProcess(
         /* The owned process tree has already exited. */
       }
     };
+    const cleanup = () => {
+      if (timeout) clearTimeout(timeout);
+      if (idleTimeout) clearTimeout(idleTimeout);
+      if (killTimer) clearTimeout(killTimer);
+      options.signal?.removeEventListener("abort", abort);
+    };
+    // Settle immediately once the direct child has exited under a failure so
+    // detached grandchildren holding inherited stdio pipes cannot hang forever.
+    const finishFailure = () => {
+      if (settled || !failure) return;
+      settled = true;
+      kill("SIGKILL");
+      child.stdin?.destroy();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      cleanup();
+      reject(failure);
+    };
     const stop = (error: Error) => {
       if (failure) return;
       failure = error;
+      if (exited) {
+        finishFailure();
+        return;
+      }
       kill("SIGTERM");
       killTimer = setTimeout(() => kill("SIGKILL"), 500);
       killTimer.unref();
@@ -121,7 +150,6 @@ export async function runProcess(
           options.timeoutMs,
         )
       : undefined;
-    let idleTimeout: ReturnType<typeof setTimeout> | undefined;
     const armIdleTimeout = () => {
       if (!options.idleTimeoutMs || failure) return;
       if (idleTimeout) clearTimeout(idleTimeout);
@@ -166,9 +194,10 @@ export async function runProcess(
       .stderr!.setEncoding("utf8")
       .on("data", (value: string) => output(value, "stderr"));
     child.once("error", () => {
-      failure = Object.assign(new Error("Command executable unavailable"), {
+      failure ??= Object.assign(new Error("Command executable unavailable"), {
         code: "COMMAND_EXECUTABLE_UNAVAILABLE",
       });
+      finishFailure();
     });
     if (options.inputStream) {
       void pipeline(options.inputStream, child.stdin!).catch(() =>
@@ -185,12 +214,15 @@ export async function runProcess(
       );
       child.stdin!.end(options.input);
     }
+    child.once("exit", () => {
+      exited = true;
+      if (failure) finishFailure();
+    });
     child.once("close", (code) => {
+      if (settled) return;
+      settled = true;
       if (failure) kill("SIGKILL");
-      if (timeout) clearTimeout(timeout);
-      if (idleTimeout) clearTimeout(idleTimeout);
-      if (killTimer) clearTimeout(killTimer);
-      options.signal?.removeEventListener("abort", abort);
+      cleanup();
       if (failure) reject(failure);
       else resolve({ stdout, stderr, code: code ?? 5 });
     });

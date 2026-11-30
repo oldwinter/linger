@@ -1,7 +1,8 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { renameRetrying } from "./fs-retry.js";
 
 // The services Native runs, built by a desktop release from the source package
 // it ships (apps/desktop/scripts/build-native-runtime.mjs): Web's production
@@ -116,9 +117,16 @@ export async function markNativeRuntimeVerified(
     .update(await readFile(path.join(directory, NATIVE_RUNTIME_FILES)))
     .digest("hex");
   const file = path.join(directory, NATIVE_RUNTIME_VERIFIED);
-  const staged = `${file}.${process.pid}.tmp`;
-  await writeFile(staged, JSON.stringify({ files: sha256 }));
-  await rename(staged, file);
+  const staged = `${file}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(staged, JSON.stringify({ files: sha256 }), {
+      mode: 0o600,
+      flag: "wx",
+    });
+    await renameRetrying(staged, file);
+  } finally {
+    await rm(staged, { force: true });
+  }
 }
 
 // Whether the runtime in `directory` was completely unpacked or checked for

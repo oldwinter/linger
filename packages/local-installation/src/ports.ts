@@ -113,7 +113,7 @@ function bindConflict(
     });
   }
   return new Promise((resolve) => {
-    const server = net.createServer();
+    const server = net.createServer((socket) => socket.destroy());
     server.once("error", (error: NodeJS.ErrnoException) =>
       resolve(formatBindError(host, error, ignoreUnavailable)),
     );
@@ -194,7 +194,7 @@ export async function portFree(
 
 function ephemeralTcp(): Promise<number> {
   return new Promise((resolve, reject) => {
-    const server = net.createServer();
+    const server = net.createServer((socket) => socket.destroy());
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => {
       const { port } = server.address() as net.AddressInfo;

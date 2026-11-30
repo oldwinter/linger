@@ -43,7 +43,7 @@ export async function windowsElevated(
   run: typeof runProcess = runProcess,
 ): Promise<boolean> {
   const whoami = path.win32.join(
-    process.env.SystemRoot ?? "C:\\Windows",
+    process.env.SystemRoot || "C:\\Windows",
     "System32",
     "whoami.exe",
   );

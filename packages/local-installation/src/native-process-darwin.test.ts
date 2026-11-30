@@ -351,13 +351,22 @@ describe("stopLease on macOS", () => {
             .join("\n"),
         };
       }
-      if (args[0] === "-axo" && args[1] === "pid=,pgid=,stat=") {
+      if (args[0] === "-axo" && args[1] === "pid=,uid=,pgid=,stat=") {
         return {
           code: 0,
           stdout: table
-            .map((entry) => `${entry.pid} ${entry.pgid} ${entry.state}`)
+            .map(
+              (entry) =>
+                `${entry.pid} ${entry.uid} ${entry.pgid} ${entry.state}`,
+            )
             .join("\n"),
         };
+      }
+      if (args[0] === "-p" && args[3] === "uid=") {
+        const pid = Number(args[1]);
+        const entry = table.find((candidate) => candidate.pid === pid);
+        if (!entry) return { code: 1, stdout: "" };
+        return { code: 0, stdout: `${entry.uid}\n` };
       }
       if (args[0] === "eww" && args[1] === "-p") {
         const requested = new Set(args[2]!.split(",").map(Number));
@@ -483,7 +492,8 @@ describe("stopLease on macOS", () => {
       (call) => call.args[0] === "ewwx",
     );
     const groupScans = calls.filter(
-      (call) => call.args[0] === "-axo" && call.args[1] === "pid=,pgid=,stat=",
+      (call) =>
+        call.args[0] === "-axo" && call.args[1] === "pid=,uid=,pgid=,stat=",
     );
     // 1 initial scan + 1 confirmation after child drains + 1 post-supervisor check (no redundant post-break scan).
     expect(targetedChecks).toBe(3);
@@ -574,6 +584,34 @@ describe("stopLease on macOS", () => {
     await expect(stopNativeProcess(root, "web", 500)).rejects.toMatchObject({
       code: NATIVE_PROCESS_REPLACED,
     });
+    expect(signalled).toEqual([]);
+  });
+
+  it("ignores a foreign-UID reused PID (EPERM) and foreign-UID group members on macOS", async () => {
+    const start = "Wed Nov 18 06:04:14 2026";
+    await writeLeaseRecord(410, start);
+    table = [
+      {
+        pid: 410,
+        pgid: 410,
+        uid: 0,
+        state: "Ss",
+        start: "Thu Nov 19 09:00:00 2026",
+      },
+    ];
+    installDarwinTable();
+    vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+      if (signal === 0 && pid === 410) {
+        throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+      }
+      if (signal === 0) {
+        throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" });
+      }
+      signalled.push({ pid, signal });
+      return true;
+    });
+
+    await stopNativeProcess(root, "web", 500);
     expect(signalled).toEqual([]);
   });
 });

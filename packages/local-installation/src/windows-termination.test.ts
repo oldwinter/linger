@@ -1,11 +1,29 @@
-import { expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { windowsTreeTermination } from "./process.js";
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
 it("uses the fixed native taskkill tool for an owned live child tree", () => {
   expect(
     windowsTreeTermination(
       { pid: 4321, exitCode: null, signalCode: null },
       "C:\\Windows",
     ),
+  ).toEqual({
+    command: "C:\\Windows\\System32\\taskkill.exe",
+    args: ["/PID", "4321", "/T", "/F"],
+  });
+  expect(
+    windowsTreeTermination({ pid: 4321, exitCode: null, signalCode: null }, ""),
+  ).toEqual({
+    command: "C:\\Windows\\System32\\taskkill.exe",
+    args: ["/PID", "4321", "/T", "/F"],
+  });
+  vi.stubEnv("SystemRoot", "");
+  expect(
+    windowsTreeTermination({ pid: 4321, exitCode: null, signalCode: null }),
   ).toEqual({
     command: "C:\\Windows\\System32\\taskkill.exe",
     args: ["/PID", "4321", "/T", "/F"],

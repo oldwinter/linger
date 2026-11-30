@@ -255,3 +255,56 @@ it("lets an abort win over the idle timeout and clears its timer", async () => {
     vi.useRealTimers();
   }
 });
+
+(process.platform === "win32" ? it.skip : it)(
+  "settles on timeout or abort even when a detached grandchild keeps stdout open",
+  async () => {
+    const grandchildren: number[] = [];
+    const spawnGrandchild = `const { spawn } = require("node:child_process");
+const gc = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { detached: true, stdio: ["ignore", 1, 2] });
+process.stdout.write(String(gc.pid) + "\\n");
+gc.unref();`;
+    try {
+      // Case 1: direct child stays alive until aborted; detached grandchild holds stdout open.
+      const controller = new AbortController();
+      const abortRun = runProcess(
+        process.execPath,
+        ["-e", `${spawnGrandchild}\nsetInterval(()=>{},1000);`],
+        {
+          signal: controller.signal,
+          onOutput: (chunk) => {
+            const pid = Number(chunk.trim());
+            if (Number.isSafeInteger(pid) && pid > 0) {
+              grandchildren.push(pid);
+              controller.abort();
+            }
+          },
+        },
+      );
+      const abortStart = Date.now();
+      await expect(abortRun).rejects.toMatchObject({ name: "AbortError" });
+      expect(Date.now() - abortStart).toBeLessThan(3_000);
+
+      // Case 2: direct child exits immediately while detached grandchild holds stdout open until timeout.
+      const timeoutStart = Date.now();
+      await expect(
+        runProcess(process.execPath, ["-e", spawnGrandchild], {
+          timeoutMs: 120,
+          onOutput: (chunk) => {
+            const pid = Number(chunk.trim());
+            if (Number.isSafeInteger(pid) && pid > 0) grandchildren.push(pid);
+          },
+        }),
+      ).rejects.toMatchObject({ code: "COMMAND_TIMEOUT" });
+      expect(Date.now() - timeoutStart).toBeLessThan(3_000);
+    } finally {
+      for (const pid of grandchildren) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }
+    }
+  },
+);

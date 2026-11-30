@@ -459,3 +459,39 @@ it("closes an idle persistent worker after the idle period", async () => {
     vi.useRealTimers();
   }
 });
+
+it("recovers cleanly when spawnWorker throws synchronously and still closes idle workers later", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  let attempts = 0;
+  const workers: Array<ReturnType<typeof fakeWorker>> = [];
+  const client = createWindowsPrivateClient({
+    idleMs: 30,
+    spawnWorker: () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" });
+      }
+      const w = fakeWorker((_line, stdout) => {
+        stdout.write("__LINGER_ACL_OK__\n");
+      });
+      workers.push(w);
+      return w.child;
+    },
+  });
+  try {
+    expect(await client.execute(JSON.stringify({ path: "first" }))).toEqual({
+      code: 1,
+      stdout: "",
+      workerDiagnostic: "worker=spawn:ENOENT",
+    });
+    expect(await client.execute(JSON.stringify({ path: "second" }))).toEqual({
+      code: 0,
+      stdout: "",
+    });
+    await vi.advanceTimersByTimeAsync(30);
+    expect(workers[0]!.wasEnded()).toBe(true);
+  } finally {
+    client.close();
+    vi.useRealTimers();
+  }
+});

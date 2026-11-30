@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, test } from "vitest";
@@ -73,6 +73,13 @@ test("knows a runtime as complete only with a record for its files.json", async 
   expect(await nativeRuntimeVerified(f.directory)).toBe(false);
   await markNativeRuntimeVerified(f.directory);
   expect(await nativeRuntimeVerified(f.directory)).toBe(true);
+  await Promise.all(
+    Array.from({ length: 8 }, () => markNativeRuntimeVerified(f.directory)),
+  );
+  expect(await nativeRuntimeVerified(f.directory)).toBe(true);
+  expect(
+    (await readdir(f.directory)).filter((name) => name.endsWith(".tmp")),
+  ).toEqual([]);
   await writeFile(
     path.join(f.directory, NATIVE_RUNTIME_FILES),
     JSON.stringify({ ...f.manifest, sourceCommit: "c".repeat(40) }),

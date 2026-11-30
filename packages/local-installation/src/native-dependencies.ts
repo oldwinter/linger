@@ -7,7 +7,7 @@ import {
   lstat,
   readFile,
   readdir,
-  rename,
+  rm,
   stat,
   writeFile,
 } from "node:fs/promises";
@@ -1097,15 +1097,19 @@ export async function prepareNativeDependencies(options: {
   for (const [name, args] of Object.entries(launchers)) {
     const file = path.join(bin, windows ? `${name}.cmd` : name),
       temporary = `${file}.${randomUUID()}.tmp`;
-    await writeFile(
-      temporary,
-      windows
-        ? `@echo off\r\n${args.map((arg) => `"${arg}"`).join(" ")} %*\r\n`
-        : `#!/bin/sh\nexec ${args.map(shellQuote).join(" ")} "$@"\n`,
-      { mode: 0o700, flag: "wx" },
-    );
-    await rename(temporary, file);
-    await chmod(file, 0o700);
+    try {
+      await writeFile(
+        temporary,
+        windows
+          ? `@echo off\r\n${args.map((arg) => `"${arg}"`).join(" ")} %*\r\n`
+          : `#!/bin/sh\nexec ${args.map(shellQuote).join(" ")} "$@"\n`,
+        { mode: 0o700, flag: "wx" },
+      );
+      await renameRetrying(temporary, file, { signal: options.signal });
+      await chmod(file, 0o700);
+    } finally {
+      await rm(temporary, { force: true });
+    }
   }
   for (const executable of postgresPrograms) {
     const info = await lstat(path.join(pg, "bin", `${executable}${exe}`));

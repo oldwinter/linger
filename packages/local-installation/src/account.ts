@@ -1,9 +1,11 @@
-import { windowsPrivatePath } from "./windows-private.js";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { lstat, readFile } from "node:fs/promises";
 import path from "node:path";
 import { readLocalIdentityKey, type Instance } from "./instance.js";
-import { atomicPrivate, readPrivate } from "./private-files.js";
+import {
+  atomicPrivate,
+  readPrivate,
+  readPrivateFile,
+} from "./private-files.js";
 
 export function validateLocalCredentials(options: {
   email?: string;
@@ -28,20 +30,13 @@ export async function readLocalLogin(
   instance: Pick<Instance, "root">,
 ): Promise<{ email: string; password: string; file: string }> {
   const file = path.join(instance.root, "local-account.json");
-  const info = await lstat(file);
-  if (
-    !info.isFile() ||
-    info.isSymbolicLink() ||
-    (process.platform !== "win32" &&
-      (info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0)) ||
-    info.size > 16384
-  )
-    throw new Error(
+  const raw = await readPrivateFile(file, {
+    maxBytes: 16_384,
+    invalidMessage:
       "The local account file must be private and owned by the current user (chmod 600).",
-    );
-  if (process.platform === "win32") await windowsPrivatePath(file, "file");
+  });
   try {
-    const account = JSON.parse(await readFile(file, "utf8")) as LocalAccount;
+    const account = JSON.parse(raw) as LocalAccount;
     validateLocalCredentials(account);
     if (
       account.provisioned !== true ||
@@ -262,18 +257,11 @@ async function loadOrInitLocalAccount(
   const file = path.join(instance.root, "local-account.json");
   let account: LocalAccount;
   try {
-    const info = await lstat(file);
-    if (
-      !info.isFile() ||
-      info.isSymbolicLink() ||
-      (process.platform !== "win32" &&
-        (info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0))
-    )
-      throw new Error(
+    const raw = await readPrivateFile(file, {
+      invalidMessage:
         "The local account file must be private and owned by the current user (chmod 600).",
-      );
-    if (process.platform === "win32") await windowsPrivatePath(file, "file");
-    account = JSON.parse(await readFile(file, "utf8")) as LocalAccount;
+    });
+    account = JSON.parse(raw) as LocalAccount;
     if (
       typeof account.email !== "string" ||
       !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(account.email) ||

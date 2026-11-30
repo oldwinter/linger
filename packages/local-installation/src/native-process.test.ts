@@ -1003,7 +1003,37 @@ posix("names the folders a running process starts from", async (context) => {
   expect(await foldersInUse([used, unused, `${used}-other`])).toEqual(
     new Set([used]),
   );
+  const usedWithTrailingSep = `${used}${path.sep}`;
+  expect(await foldersInUse([usedWithTrailingSep, unused])).toEqual(
+    new Set([usedWithTrailingSep]),
+  );
 });
+
+posix(
+  "aborts startup wait promptly and cleans up the supervisor",
+  async (context) => {
+    const { expect } = context;
+    const root = await fixture(context);
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new Error("cancelled startup")), 50);
+    const startedAt = Date.now();
+    await expect(
+      startNativeProcess({
+        root,
+        name: "web",
+        executable: process.execPath,
+        args: ["-e", "setInterval(()=>{},1000)"],
+        cwd: root,
+        env: process.env,
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow(/cancelled startup/i);
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
+    expect(await inspectNativeProcess(root, "web")).toMatchObject({
+      running: false,
+    });
+  },
+);
 
 async function bundleSupervisorFolder(folder: string, workerSuffix = "") {
   await mkdir(folder, { recursive: true });

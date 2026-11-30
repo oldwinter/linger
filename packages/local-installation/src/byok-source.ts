@@ -68,6 +68,21 @@ interface StoredModelSource {
 
 const PRIVATE_HOST_IPV4 =
   /^(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})$/;
+const IPV6_LINK_LOCAL = /^fe[89ab][0-9a-f]:/;
+const IPV6_UNIQUE_LOCAL = /^f[cd][0-9a-f]{2}:/;
+
+function ipv4FromMappedIpv6(host: string): string | undefined {
+  const hexMatch = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (hexMatch) {
+    const hi = Number.parseInt(hexMatch[1]!, 16);
+    const lo = Number.parseInt(hexMatch[2]!, 16);
+    return `${hi >>> 8}.${hi & 0xff}.${lo >>> 8}.${lo & 0xff}`;
+  }
+  const dottedMatch = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(
+    host,
+  );
+  return dottedMatch?.[1];
+}
 
 export function isAllowedByokUrl(raw: string): boolean {
   try {
@@ -82,18 +97,26 @@ export function isAllowedByokUrl(raw: string): boolean {
     )
       return false;
     const host = url.hostname.toLowerCase().replace(/^\[\s*|\s*\]$/g, "");
+    const mappedIpv4 = host.includes(":")
+      ? ipv4FromMappedIpv6(host)
+      : undefined;
+    const effectiveHost = mappedIpv4 ?? host;
+    const normalizedHost = effectiveHost.replace(/\.$/, "");
     if (
-      host === "0.0.0.0" ||
-      host === "::" ||
-      host === "metadata.google.internal" ||
-      host.startsWith("169.254.") ||
-      host.startsWith("fe80:")
+      normalizedHost === "0.0.0.0" ||
+      normalizedHost === "::" ||
+      normalizedHost === "metadata.google.internal" ||
+      normalizedHost.startsWith("169.254.") ||
+      IPV6_LINK_LOCAL.test(normalizedHost)
     )
       return false;
     if (url.protocol === "https:") return true;
+    if (host.includes(":")) {
+      if (mappedIpv4) return PRIVATE_HOST_IPV4.test(mappedIpv4);
+      return host === "::1" || IPV6_UNIQUE_LOCAL.test(host);
+    }
     return (
       host === "localhost" ||
-      host === "::1" ||
       host.endsWith(".local") ||
       !host.includes(".") ||
       PRIVATE_HOST_IPV4.test(host)

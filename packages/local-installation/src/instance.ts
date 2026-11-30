@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
-import { chmod, lstat, readdir } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open, readdir } from "node:fs/promises";
 import { windowsPrivatePath } from "./windows-private.js";
 import {
   atomicPrivate,
@@ -296,29 +297,69 @@ export const INSTANCE_BUSY = "INSTANCE_BUSY";
 export function instanceLockFile(root: string): string {
   return path.join(root, "operation.sqlite");
 }
+export async function preparePrivateLockFile(
+  lockFile: string,
+  unsafeMessage: string,
+): Promise<void> {
+  if (process.platform === "win32") {
+    const info = await lstat(lockFile).catch((error) => {
+      if (missing(error)) return undefined;
+      throw error;
+    });
+    if (info && (!info.isFile() || info.isSymbolicLink()))
+      throw new Error(unsafeMessage);
+    if (info) await windowsPrivatePath(lockFile, "file");
+    return;
+  }
+  // Create a missing lock file atomically as 0600 so SQLite never opens a
+  // world-readable window; otherwise validate and fchmod the existing inode.
+  let created = false;
+  try {
+    const handle = await open(
+      lockFile,
+      constants.O_CREAT |
+        constants.O_EXCL |
+        constants.O_WRONLY |
+        constants.O_NOFOLLOW,
+      0o600,
+    );
+    await handle.close();
+    created = true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+  }
+  if (created) return;
+  let handle;
+  try {
+    handle = await open(
+      lockFile,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ELOOP" || code === "EISDIR")
+      throw new Error(unsafeMessage, { cause: error });
+    throw error;
+  }
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.uid !== process.getuid?.())
+      throw new Error(unsafeMessage);
+    await handle.chmod(0o600);
+  } finally {
+    await handle.close();
+  }
+}
 export async function withInstanceLock<T>(
   instance: Instance,
   callback: () => Promise<T>,
 ): Promise<T> {
   const lockFile = instanceLockFile(instance.root);
-  const info = await lstat(lockFile).catch((error) => {
-    if (missing(error)) return undefined;
-    throw error;
-  });
-  if (
-    info &&
-    (!info.isFile() ||
-      info.isSymbolicLink() ||
-      (process.platform !== "win32" && info.uid !== process.getuid?.()))
-  )
-    throw new Error("Unsafe instance lock file");
-  if (info && process.platform === "win32")
-    await windowsPrivatePath(lockFile, "file");
+  await preparePrivateLockFile(lockFile, "Unsafe instance lock file");
   const database = new DatabaseSync(lockFile);
   try {
     if (process.platform === "win32")
       await windowsPrivatePath(lockFile, "file", true);
-    else await chmod(lockFile, 0o600);
     database.exec("PRAGMA busy_timeout=0; BEGIN EXCLUSIVE");
   } catch (error) {
     database.close();

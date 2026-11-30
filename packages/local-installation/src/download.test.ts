@@ -1,6 +1,14 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, access, readdir } from "node:fs/promises";
+import {
+  access,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { downloadVerified, type DownloadDiagnosticEvent } from "./download.js";
@@ -1053,5 +1061,50 @@ it("emits hostname-only diagnostic events on slow and failure mirror switches", 
     expect(JSON.stringify(diagnostics)).not.toContain("/private/");
   } finally {
     vi.useRealTimers();
+  }
+});
+
+it("ignores negative or non-integer Content-Length headers and never follows symlinked partial files", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "linger-download-"));
+  roots.push(root);
+  const bytes = Buffer.from("trusted content");
+  const output = path.join(root, "kit.tgz");
+  const totals: Array<number | undefined> = [];
+  await downloadVerified(
+    {
+      url: "https://example.com/kit.tgz",
+      output,
+      digest: createHash("sha256").update(bytes).digest("hex"),
+      algorithm: "sha256",
+      maxBytes: 100,
+      signal: new AbortController().signal,
+      onProgress: (_completed, total) => totals.push(total),
+    },
+    async () => new Response(bytes, { headers: { "content-length": "-50" } }),
+    fast,
+  );
+  expect(await readFile(output)).toEqual(bytes);
+  expect(totals.every((total) => total === undefined)).toBe(true);
+
+  if (process.platform !== "win32") {
+    const target = path.join(root, "outside.txt");
+    await writeFile(target, "untouched");
+    const resumableOut = path.join(root, "resumable.tgz");
+    await symlink(target, `${resumableOut}.part`);
+    await downloadVerified(
+      {
+        url: "https://example.com/resumable.tgz",
+        output: resumableOut,
+        digest: createHash("sha256").update(bytes).digest("hex"),
+        algorithm: "sha256",
+        maxBytes: 100,
+        resumable: true,
+        signal: new AbortController().signal,
+      },
+      async () => new Response(bytes),
+      fast,
+    );
+    expect(await readFile(target, "utf8")).toBe("untouched");
+    expect(await readFile(resumableOut)).toEqual(bytes);
   }
 });

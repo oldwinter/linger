@@ -1,5 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  access,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,6 +14,7 @@ import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { extractArchiveFallback, tarCommand } from "./archive.js";
+import { extractZip } from "./zip.js";
 
 const roots: string[] = [];
 
@@ -24,7 +32,12 @@ async function scratch(): Promise<string> {
 
 /** Builds a minimal stored (method 0) zip archive without external tools. */
 function buildStoredZip(
-  entries: Array<{ name: string; content: string }>,
+  entries: Array<{
+    name: string;
+    content: string;
+    versionMadeBy?: number;
+    externalAttr?: number;
+  }>,
 ): Buffer {
   const locals: Buffer[] = [];
   const centrals: Buffer[] = [];
@@ -43,11 +56,12 @@ function buildStoredZip(
 
     const central = Buffer.alloc(46 + name.length);
     central.writeUInt32LE(0x02014b50, 0);
-    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(entry.versionMadeBy ?? 20, 4);
     central.writeUInt16LE(20, 6);
     central.writeUInt32LE(data.length, 20);
     central.writeUInt32LE(data.length, 24);
     central.writeUInt16LE(name.length, 28);
+    central.writeUInt32LE(entry.externalAttr ?? 0, 38);
     central.writeUInt32LE(offset, 42);
     name.copy(central, 46);
     centrals.push(central);
@@ -152,6 +166,79 @@ describe("extractArchiveFallback", () => {
     expect(
       await readFile(path.join(zstOut, "nested", "marker.txt"), "utf8"),
     ).toBe("ok\n");
+  });
+
+  it("rejects unsafe zip paths, symlinks, and malformed bounds regardless of strip", async () => {
+    const root = await scratch();
+    for (const fixtureName of [
+      "parent-path.zip",
+      "absolute-path.zip",
+      "backslash-parent-path.zip",
+    ]) {
+      const fixture = fileURLToPath(
+        new URL(`../test/fixtures/${fixtureName}`, import.meta.url),
+      );
+      const out = path.join(root, fixtureName.replace(".zip", "-out"));
+      await mkdir(out, { recursive: true });
+      await expect(extractArchiveFallback(fixture, out)).rejects.toThrow(
+        "Unsafe zip entry.",
+      );
+    }
+    await expect(access(path.join(root, "escape"))).rejects.toThrow();
+
+    const unsafeEntries = [
+      { name: "top/a\\..\\..\\escape.txt", strip: 1 },
+      { name: "top/C:/evil.txt", strip: 1 },
+      { name: "/etc/passwd", strip: 0 },
+      { name: "dir/bad\x00name.txt", strip: 0 },
+    ];
+    for (const [index, entry] of unsafeEntries.entries()) {
+      const zipPath = path.join(root, `unsafe-${index}.zip`);
+      const out = path.join(root, `unsafe-out-${index}`);
+      await mkdir(out, { recursive: true });
+      await writeFile(
+        zipPath,
+        buildStoredZip([{ name: entry.name, content: "nope" }]),
+      );
+      await expect(
+        extractArchiveFallback(zipPath, out, { strip: entry.strip }),
+      ).rejects.toThrow("Unsafe zip entry.");
+    }
+
+    const symlinkZip = path.join(root, "symlink.zip");
+    await writeFile(
+      symlinkZip,
+      buildStoredZip([
+        {
+          name: "top/link",
+          content: "/etc/passwd",
+          versionMadeBy: (3 << 8) | 20,
+          externalAttr: (0o120777 << 16) >>> 0,
+        },
+      ]),
+    );
+    const symlinkOut = path.join(root, "symlink-out");
+    await mkdir(symlinkOut, { recursive: true });
+    await expect(
+      extractArchiveFallback(symlinkZip, symlinkOut, { strip: 1 }),
+    ).rejects.toThrow("Unsafe zip entry.");
+
+    const validZip = buildStoredZip([{ name: "a.txt", content: "hello" }]);
+    const badBounds = Buffer.from(validZip);
+    // Point the central directory entry's local header offset past EOF.
+    const centralOffset = badBounds.readUInt32LE(badBounds.length - 6);
+    badBounds.writeUInt32LE(badBounds.length + 100, centralOffset + 42);
+    const malformedZip = path.join(root, "malformed.zip");
+    await writeFile(malformedZip, badBounds);
+    const malformedOut = path.join(root, "malformed-out");
+    await mkdir(malformedOut, { recursive: true });
+    await expect(
+      extractZip(malformedZip, malformedOut, () => true),
+    ).rejects.toThrow("Invalid zip archive.");
+
+    await expect(
+      extractZip(symlinkZip, symlinkOut, () => true, { strip: -1 }),
+    ).rejects.toThrow("Invalid zip strip count.");
   });
 
   it("rejects unsupported archive extensions", async () => {

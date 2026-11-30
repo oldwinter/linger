@@ -71,13 +71,35 @@ describe("isAllowedByokUrl", () => {
       expect(() => validateByokConfiguration({ ...base, ...bad })).toThrow();
   });
 
-  it("blocks link-local metadata, public HTTP, and URL credentials", () => {
+  it("blocks link-local metadata, public HTTP, IPv6/IPv4-mapped bypasses, and URL credentials", () => {
     expect(isAllowedByokUrl("http://169.254.169.254/latest/meta-data")).toBe(
       false,
     );
     expect(isAllowedByokUrl("https://metadata.google.internal/v1")).toBe(false);
+    expect(isAllowedByokUrl("https://metadata.google.internal./v1")).toBe(
+      false,
+    );
     expect(isAllowedByokUrl("http://api.example.com/v1")).toBe(false);
     expect(isAllowedByokUrl("https://user@api.example.com/v1")).toBe(false);
+    expect(isAllowedByokUrl("http://[::ffff:169.254.169.254]/latest")).toBe(
+      false,
+    );
+    expect(isAllowedByokUrl("https://[::ffff:169.254.169.254]/latest")).toBe(
+      false,
+    );
+    expect(isAllowedByokUrl("http://[::ffff:0.0.0.0]/v1")).toBe(false);
+    expect(isAllowedByokUrl("https://[::ffff:0.0.0.0]/v1")).toBe(false);
+    expect(isAllowedByokUrl("http://[::ffff:8.8.8.8]/v1")).toBe(false);
+    expect(isAllowedByokUrl("http://[2606:4700:4700::1111]/v1")).toBe(false);
+    expect(isAllowedByokUrl("http://[fe90::1]/v1")).toBe(false);
+    expect(isAllowedByokUrl("https://[febf::1]/v1")).toBe(false);
+
+    expect(isAllowedByokUrl("http://[::1]:11434/v1")).toBe(true);
+    expect(isAllowedByokUrl("http://[fd12:3456::1]:8000/v1")).toBe(true);
+    expect(isAllowedByokUrl("http://[::ffff:127.0.0.1]:8000/v1")).toBe(true);
+    expect(isAllowedByokUrl("http://[::ffff:192.168.1.5]:8000/v1")).toBe(true);
+    expect(isAllowedByokUrl("http://ollama:11434/v1")).toBe(true);
+    expect(isAllowedByokUrl("https://[2606:4700:4700::1111]/v1")).toBe(true);
   });
 });
 

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { prepareDependencies } from "./dependencies.js";
@@ -110,5 +110,48 @@ it.each([
       state: "failed",
       details: { code, stage: "runtime" },
     });
+  },
+);
+
+(process.platform === "win32" ? it.skip : it)(
+  "rejects symlinked or corrupt dependency lock files instead of reporting busy, and creates the lock with 0600 permissions",
+  async () => {
+    const symlinkOptions = await fixture();
+    const setupDir = path.join(symlinkOptions.home, "setup");
+    await mkdir(setupDir, { mode: 0o700 });
+    const target = path.join(symlinkOptions.home, "outside.sqlite");
+    await writeFile(target, "", { mode: 0o600 });
+    await symlink(target, path.join(setupDir, "dependencies.sqlite"));
+    await expect(
+      prepareDependencies(symlinkOptions, {
+        localmodels: vi.fn(),
+        probeRuntimes: noDaemon,
+      }),
+    ).rejects.toThrow("Unsafe dependency lock file");
+
+    const corruptOptions = await fixture();
+    const corruptSetup = path.join(corruptOptions.home, "setup");
+    await mkdir(corruptSetup, { mode: 0o700 });
+    await writeFile(
+      path.join(corruptSetup, "dependencies.sqlite"),
+      "not a valid sqlite database header",
+      { mode: 0o600 },
+    );
+    await expect(
+      prepareDependencies(corruptOptions, {
+        localmodels: vi.fn(),
+        probeRuntimes: noDaemon,
+      }),
+    ).rejects.toThrow();
+
+    const freshOptions = { ...(await fixture()), dependency: "pi" as const };
+    await prepareDependencies(freshOptions, {
+      localmodels: vi.fn(async () => ({ code: 1, stdout: "", stderr: "" })),
+      probeRuntimes: noDaemon,
+    });
+    const info = await stat(
+      path.join(freshOptions.home, "setup", "dependencies.sqlite"),
+    );
+    expect(info.mode & 0o777).toBe(0o600);
   },
 );

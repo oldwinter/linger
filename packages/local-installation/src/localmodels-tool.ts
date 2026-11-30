@@ -680,7 +680,13 @@ export interface LocalmodelsToolLocation {
   sourceCommit: string;
 }
 type ToolLocation = LocalmodelsToolLocation;
-const preparing = new Map<string, Promise<ToolLocation>>();
+interface InFlightToolPreparation {
+  promise: Promise<ToolLocation>;
+  controller: AbortController | undefined;
+  waiters: number;
+  listeners: Set<(event: InstallerEvent) => void>;
+}
+const preparing = new Map<string, InFlightToolPreparation>();
 const verifiedToolSession = new AsyncLocalStorage<Map<string, ToolLocation>>();
 
 /**
@@ -733,21 +739,64 @@ export async function ensureLocalmodelsTool(
   const sessionCache = verifiedToolSession.getStore();
   const cached = sessionCache?.get(key);
   if (cached && existsSync(cached.python)) return cached;
-  const running = preparing.get(key);
-  if (running) {
-    const result = await running;
-    options.signal?.throwIfAborted();
-    sessionCache?.set(key, result);
-    return result;
+  let pending = preparing.get(key);
+  if (!pending) {
+    const controller = new AbortController();
+    const listeners = new Set<(event: InstallerEvent) => void>();
+    const entry: InFlightToolPreparation = {
+      promise: prepareLocalmodelsTool(
+        home,
+        {
+          ...options,
+          signal: controller.signal,
+          onEvent: (event) => {
+            for (const listener of listeners) listener(event);
+          },
+        },
+        dependencies,
+      ),
+      controller,
+      waiters: 0,
+      listeners,
+    };
+    preparing.set(key, entry);
+    const cleanup = () => {
+      entry.controller = undefined;
+      if (preparing.get(key) === entry) preparing.delete(key);
+    };
+    entry.promise.then(cleanup, cleanup);
+    pending = entry;
   }
-  const task = prepareLocalmodelsTool(home, options, dependencies);
-  preparing.set(key, task);
+  pending.waiters += 1;
+  if (options.onEvent) pending.listeners.add(options.onEvent);
+  const signal = options.signal;
+  let onAbort: (() => void) | undefined;
   try {
-    const result = await task;
+    const result = signal
+      ? await Promise.race([
+          pending.promise,
+          new Promise<never>((_resolve, reject) => {
+            onAbort = () =>
+              reject(
+                signal.reason ?? new DOMException("Interrupted", "AbortError"),
+              );
+            if (signal.aborted) onAbort();
+            else signal.addEventListener("abort", onAbort, { once: true });
+          }),
+        ])
+      : await pending.promise;
+    signal?.throwIfAborted();
     sessionCache?.set(key, result);
     return result;
   } finally {
-    preparing.delete(key);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+    if (options.onEvent) pending.listeners.delete(options.onEvent);
+    pending.waiters -= 1;
+    // Cancel the shared preparation only after every concurrent waiter leaves.
+    if (pending.waiters === 0 && pending.controller) {
+      if (preparing.get(key) === pending) preparing.delete(key);
+      pending.controller.abort(signal?.reason);
+    }
   }
 }
 const DEFAULT_BIFROST_HOST = "127.0.0.1";

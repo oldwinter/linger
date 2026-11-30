@@ -1,13 +1,6 @@
 import { randomUUID } from "node:crypto";
-import {
-  chmod,
-  lstat,
-  mkdir,
-  open,
-  readFile,
-  rename,
-  rm,
-} from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { windowsPrivatePath } from "./windows-private.js";
 
 // Owner-only files and directories, kept apart from instance.ts so callers
@@ -15,20 +8,39 @@ import { windowsPrivatePath } from "./windows-private.js";
 const missing = (error: unknown) =>
   (error as NodeJS.ErrnoException)?.code === "ENOENT";
 
+export interface ReadPrivateFileOptions {
+  maxBytes?: number;
+  invalidMessage: string;
+}
+
 export async function privateDirectory(directory: string): Promise<void> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   if (process.platform === "win32") {
     await windowsPrivatePath(directory, "directory", true);
     return;
   }
-  const info = await lstat(directory);
-  if (
-    !info.isDirectory() ||
-    info.isSymbolicLink() ||
-    info.uid !== process.getuid?.()
-  )
-    throw new Error("Instance directory must be an owned directory");
-  await chmod(directory, 0o700);
+  let handle;
+  try {
+    handle = await open(
+      directory,
+      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+    );
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ELOOP" || code === "ENOTDIR")
+      throw new Error("Instance directory must be an owned directory", {
+        cause: error,
+      });
+    throw error;
+  }
+  try {
+    const info = await handle.stat();
+    if (!info.isDirectory() || info.uid !== process.getuid?.())
+      throw new Error("Instance directory must be an owned directory");
+    await handle.chmod(0o700);
+  } finally {
+    await handle.close();
+  }
 }
 export async function atomicPrivate(
   file: string,
@@ -50,18 +62,53 @@ export async function atomicPrivate(
     await rm(temporary, { force: true });
   }
 }
+export async function readPrivateFile(
+  file: string,
+  options: ReadPrivateFileOptions,
+): Promise<string> {
+  try {
+    if (process.platform === "win32") {
+      const info = await lstat(file);
+      if (
+        !info.isFile() ||
+        info.isSymbolicLink() ||
+        (options.maxBytes !== undefined && info.size > options.maxBytes)
+      )
+        throw new Error(options.invalidMessage);
+      await windowsPrivatePath(file, "file");
+      return await readFile(file, "utf8");
+    }
+    // Open with O_NOFOLLOW | O_NONBLOCK so symlink swaps fail atomically and
+    // unexpected FIFOs cannot block the caller before fstat rejects them.
+    const handle = await open(
+      file,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const info = await handle.stat();
+      if (
+        !info.isFile() ||
+        info.uid !== process.getuid?.() ||
+        (info.mode & 0o077) !== 0 ||
+        (options.maxBytes !== undefined && info.size > options.maxBytes)
+      )
+        throw new Error(options.invalidMessage);
+      return await handle.readFile("utf8");
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ELOOP" || code === "EISDIR")
+      throw new Error(options.invalidMessage, { cause: error });
+    throw error;
+  }
+}
 export async function readPrivate(file: string): Promise<string | undefined> {
   try {
-    const info = await lstat(file);
-    if (
-      !info.isFile() ||
-      info.isSymbolicLink() ||
-      (process.platform !== "win32" &&
-        (info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0))
-    )
-      throw new Error("Instance settings must be private owned files");
-    if (process.platform === "win32") await windowsPrivatePath(file, "file");
-    return await readFile(file, "utf8");
+    return await readPrivateFile(file, {
+      invalidMessage: "Instance settings must be private owned files",
+    });
   } catch (error) {
     if (missing(error)) return undefined;
     throw error;
