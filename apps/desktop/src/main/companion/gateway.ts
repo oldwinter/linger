@@ -80,6 +80,7 @@ const STRIPPED_UPSTREAM_HEADERS = new Set([
 
 const FORBIDDEN_V0_EXACT_OR_PREFIX = [
   "/v0/local/identity",
+  "/v0/local/session",
   "/v0/auth/login",
   "/v0/auth/logout",
   "/v0/account/password",

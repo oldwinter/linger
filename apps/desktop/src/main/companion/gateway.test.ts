@@ -358,6 +358,7 @@ describe("CompanionGateway end-to-end", () => {
     // Forbidden /v0/* paths return 403.
     for (const forbidden of [
       "/v0/local/identity",
+      "/v0/local/session",
       "/v0/auth/login",
       "/v0/auth/logout",
       "/v0/account/password",
@@ -748,6 +749,7 @@ describe("CompanionGateway end-to-end", () => {
     // Encoded query/fragment delimiters must be rejected with 400 and never reach upstream.
     for (const bypassPath of [
       "/v0/local/identity%3f",
+      "/v0/local/session%3f",
       "/v0/auth/login%3f",
       "/v0/auth/logout%3f",
       "/v0/account/password%3f",
@@ -768,6 +770,7 @@ describe("CompanionGateway end-to-end", () => {
     // Upper/mixed-case forbidden paths must return 403 and never reach upstream.
     for (const casedPath of [
       "/v0/LOCAL/IDENTITY",
+      "/v0/LOCAL/SESSION",
       "/v0/Auth/Login",
       "/v0/Tenants/t1/LOCAL-COMPUTER-ENROLLMENTS",
     ]) {
