@@ -1336,3 +1336,91 @@ test("persists and inspects releaseVersion on native process leases", async (con
     running: false,
   });
 });
+
+posix(
+  "keeps supervisor alive on SIGTERM during normal operation, but shuts down cleanly on SIGTERM when .stop exists or job directory is gone",
+  async (context) => {
+    const { expect } = context;
+    const root = await fixture(context);
+    const childPidFile = path.join(root, "child.pid");
+    const started = await startNativeProcess({
+      root,
+      name: "web",
+      executable: process.execPath,
+      args: [
+        "-e",
+        `require('node:fs').writeFileSync(${JSON.stringify(childPidFile)}, String(process.pid)); setInterval(()=>{}, 1000);`,
+      ],
+      cwd: root,
+      env: process.env,
+    });
+    const supervisorPid = started.pid!;
+    await expect
+      .poll(async () => {
+        try {
+          return Number((await readFile(childPidFile, "utf8")).trim());
+        } catch {
+          return 0;
+        }
+      })
+      .toBeGreaterThan(0);
+    const childPid = Number((await readFile(childPidFile, "utf8")).trim());
+
+    // 1. Without `.stop` and while job/log dirs exist, SIGTERM to the supervisor
+    //    preserves detached resilience (both supervisor and child stay alive).
+    process.kill(supervisorPid, "SIGTERM");
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(exited(supervisorPid)).toBe(false);
+    expect(exited(childPid)).toBe(false);
+
+    // 2. Once `.stop` exists, SIGTERM forwards shutdown to the child and exits.
+    const record = JSON.parse(
+      await readFile(path.join(root, "native/processes/web.json"), "utf8"),
+    ) as { lease: string };
+    await writeFile(
+      path.join(root, "native/processes", `web.${record.lease}.stop`),
+      "",
+      { mode: 0o600 },
+    );
+    process.kill(supervisorPid, "SIGTERM");
+    await expect.poll(() => exited(childPid)).toBe(true);
+    await expect.poll(() => exited(supervisorPid)).toBe(true);
+
+    // 3. When the job/log directory has been removed (orphaned worker), SIGTERM
+    //    also terminates the child and exits cleanly instead of leaking forever.
+    const orphanRoot = await fixture(context);
+    const orphanChildPidFile = path.join(orphanRoot, "orphan-child.pid");
+    const orphan = await startNativeProcess({
+      root: orphanRoot,
+      name: "web",
+      executable: process.execPath,
+      args: [
+        "-e",
+        `require('node:fs').writeFileSync(${JSON.stringify(orphanChildPidFile)}, String(process.pid)); setInterval(()=>{}, 1000);`,
+      ],
+      cwd: orphanRoot,
+      env: process.env,
+    });
+    const orphanSupervisorPid = orphan.pid!;
+    await expect
+      .poll(async () => {
+        try {
+          return Number((await readFile(orphanChildPidFile, "utf8")).trim());
+        } catch {
+          return 0;
+        }
+      })
+      .toBeGreaterThan(0);
+    const orphanChildPid = Number(
+      (await readFile(orphanChildPidFile, "utf8")).trim(),
+    );
+
+    await rm(path.join(orphanRoot, "native", "processes"), {
+      recursive: true,
+      force: true,
+    });
+    process.kill(orphanSupervisorPid, "SIGTERM");
+    await expect.poll(() => exited(orphanChildPid)).toBe(true);
+    await expect.poll(() => exited(orphanSupervisorPid)).toBe(true);
+  },
+);

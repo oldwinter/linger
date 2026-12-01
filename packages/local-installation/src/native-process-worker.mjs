@@ -125,9 +125,70 @@ try {
   );
   // One grep-friendly line per supervisor decision, beside the service's own.
   const note = (text) => append(`[linger-supervisor] ${job.name} ${text}\n`);
-  // Stay group leader after the service exits: descendants may still be alive.
+  const lease = process.env.LINGER_NATIVE_PROCESS_LEASE;
+  // The installer writes this file before it signals an intended stop
+  // (stopNativeProcess), so an exit it caused is never restarted.
+  const stopRequest = file.replace(/\.job$/, ".stop");
+  const jobDir = path.dirname(file);
+  const logDir = path.dirname(job.log);
+  const stopRequested = () => existsSync(stopRequest);
+  const shouldShutdownOnTerm = () =>
+    stopRequested() || !existsSync(jobDir) || !existsSync(logDir);
+  let activeRun;
+  let cancelBackoff;
+  let termRequested = false;
+  let termCleanupStarted = false;
+  let forceCleanupTimer;
+  const isChildAlive = () =>
+    Boolean(
+      activeRun?.child &&
+      activeRun.child.exitCode === null &&
+      activeRun.child.signalCode === null,
+    );
+  const terminateTreeAndExit = async () => {
+    if (termCleanupStarted) return;
+    termCleanupStarted = true;
+    clearTimeout(forceCleanupTimer);
+    if (isChildAlive()) {
+      try {
+        activeRun.child.kill("SIGTERM");
+      } catch {
+        // Already exited.
+      }
+    }
+    await endLeftovers(lease);
+    for (const stream of streams) stream.flush();
+    try {
+      closeSync(output.fd);
+    } catch {
+      // Already closed.
+    }
+    process.exit(0);
+  };
+  // Stay group leader during normal detached operation, but cleanly terminate
+  // the child group and exit on SIGTERM when .stop exists or the job/log
+  // directory has been removed so orphaned workers never leak indefinitely.
   process.on("SIGINT", () => {});
-  process.on("SIGTERM", () => {});
+  process.on("SIGTERM", () => {
+    if (!shouldShutdownOnTerm()) return;
+    termRequested = true;
+    cancelBackoff?.();
+    if (isChildAlive()) {
+      try {
+        activeRun.child.kill("SIGTERM");
+      } catch {
+        // Already exited.
+      }
+      if (!forceCleanupTimer) {
+        forceCleanupTimer = setTimeout(() => {
+          void terminateTreeAndExit();
+        }, 2_000);
+        forceCleanupTimer.unref?.();
+      }
+    } else {
+      void terminateTreeAndExit();
+    }
+  });
   const restricted = job.withoutAdministrators && process.platform === "win32";
   const launch = () => {
     const child = restricted
@@ -183,15 +244,11 @@ try {
     return run;
   };
   let run = launch();
+  activeRun = run;
   await run.spawned;
   process.send?.("ready");
   process.on("disconnect", () => {});
   note(`started pid=${run.child.pid}`);
-  const lease = process.env.LINGER_NATIVE_PROCESS_LEASE;
-  // The installer writes this file before it signals an intended stop
-  // (stopNativeProcess), so an exit it caused is never restarted.
-  const stopRequest = file.replace(/\.job$/, ".stop");
-  const stopRequested = () => existsSync(stopRequest);
   const policy = job.restart;
   const exits = [];
   let armed = false;
@@ -205,7 +262,8 @@ try {
     // reports; restarts begin once it has run for a while.
     armed ||= !!policy && now - run.startedAt >= policy.armAfterMs;
     let reason;
-    if (!policy) reason = "not_supervised";
+    if (termRequested) reason = "stop_requested";
+    else if (!policy) reason = "not_supervised";
     else if (stopRequested()) reason = "stop_requested";
     else if (!armed) reason = "startup";
     else {
@@ -225,21 +283,35 @@ try {
     const wait =
       policy.delaysMs[Math.min(exits.length, policy.delaysMs.length) - 1];
     note(`${exit} restarting_in_ms=${wait}`);
-    await new Promise((resolve) => setTimeout(resolve, wait));
+    await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        cancelBackoff = undefined;
+        resolve();
+      }, wait);
+      cancelBackoff = () => {
+        clearTimeout(timer);
+        cancelBackoff = undefined;
+        resolve();
+      };
+    });
     // What the exited service started would hold its port and files.
     await endLeftovers(lease);
-    if (stopRequested()) {
+    if (termRequested || stopRequested()) {
       stopReason = "stop_requested";
       note("restart cancelled reason=stop_requested");
       break;
     }
     run = launch();
+    activeRun = run;
     try {
       await run.spawned;
       note(`restarted pid=${run.child.pid} attempt=${exits.length}`);
     } catch (error) {
       note(`restart failed error=${error?.code ?? "unknown"}`);
     }
+  }
+  if (termRequested) {
+    await terminateTreeAndExit();
   }
   if (
     process.platform === "win32" &&
