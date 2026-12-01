@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -20,9 +21,38 @@ import (
 )
 
 type pocketOutboxPayload struct {
-	TenantID string `json:"tenant_id"`
-	Text     string `json:"text"`
-	Date     string `json:"date"`
+	TenantID          string  `json:"tenant_id"`
+	Text              string  `json:"text"`
+	Date              string  `json:"date"`
+	ExpectedUpdatedAt *string `json:"expected_updated_at,omitempty"`
+}
+
+var errPocketNoteConflict = errors.New("pocket note conflict")
+
+func cloneStringPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func (s *Screen) isPocketProtectedLocked(syncErr error) bool {
+	return syncErr != nil ||
+		s.pocketState == PocketStateConflict ||
+		s.pocketState == PocketStateSavedOffline ||
+		s.pocketState == PocketStateSaving ||
+		s.pocketState == PocketStateError ||
+		s.pocketPending != nil ||
+		s.outboxPending > 0 ||
+		len(s.memOutbox) > 0 ||
+		s.pocketDirtyFlag
+}
+
+func (s *Screen) isPocketProtected() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.isPocketProtectedLocked(nil)
 }
 
 type pocketOutboxJob struct {
@@ -31,9 +61,10 @@ type pocketOutboxJob struct {
 }
 
 type pocketSaveReq struct {
-	seq      uint64
-	tenantID string
-	text     string
+	seq            uint64
+	tenantID       string
+	text           string
+	forceOverwrite bool
 }
 
 func newOutboxKey() string {
@@ -76,7 +107,18 @@ func (s *Screen) viewPocketSegment(c *ui.Context) {
 					components.SectionCard(c, i18n.T("work.pocket.today_title"), todayDate, func() {
 						s.viewPocketStatusPill(c, state)
 					}, func() {
-						if state == PocketStateError && lastErr != "" {
+						if state == PocketStateConflict {
+							components.StatusBanner(c, components.ToneWarning,
+								i18n.T("work.pocket.conflict_banner"),
+								i18n.T("work.pocket.reload_latest"), func() {
+									s.reloadLatestPocketNote()
+								})
+							keepBtn := components.SecondaryTouchButton(c, i18n.T("work.pocket.keep_mine"), false)
+							keepBtn.FillWidth()
+							if keepBtn.Clicked() {
+								s.forceSavePocketNote(s.pocketDraft)
+							}
+						} else if state == PocketStateError && lastErr != "" {
 							components.StatusBanner(c, components.ToneDanger,
 								i18n.Tf("work.pocket.couldnt_save", map[string]any{"err": lastErr}),
 								i18n.T("work.pocket.retry_sync"), func() {
@@ -110,7 +152,7 @@ func (s *Screen) viewPocketSegment(c *ui.Context) {
 								s.queuePocketSave(s.pocketDraft)
 							}
 
-							if state != PocketStateSaved || outboxCount > 0 {
+							if state != PocketStateConflict && (state != PocketStateSaved || outboxCount > 0) {
 								retryBtn := components.SecondaryTouchButton(c, i18n.T("work.pocket.retry_sync"), state == PocketStateSaving)
 								if retryBtn.Clicked() {
 									go func() { _ = s.SyncPocketOutbox(context.Background()) }()
@@ -195,6 +237,8 @@ func (s *Screen) viewPocketStatusPill(c *ui.Context, st PocketSaveState) {
 		components.StatusDotPill(c, i18n.T("work.pocket.status.saving"), components.ToneBrand)
 	case PocketStateSavedOffline:
 		components.StatusDotPill(c, i18n.T("work.pocket.status.saved_offline"), components.ToneWarning)
+	case PocketStateConflict:
+		components.StatusDotPill(c, i18n.T("work.pocket.status.conflict"), components.ToneWarning)
 	case PocketStateError:
 		components.StatusDotPill(c, i18n.T("work.pocket.status.error"), components.ToneDanger)
 	default:
@@ -220,6 +264,14 @@ func (s *Screen) CurrentPocketState() (PocketSaveState, int) {
 }
 
 func (s *Screen) queuePocketSave(text string) {
+	s.queuePocketSaveInternal(text, false)
+}
+
+func (s *Screen) forceSavePocketNote(text string) {
+	s.queuePocketSaveInternal(text, true)
+}
+
+func (s *Screen) queuePocketSaveInternal(text string, forceOverwrite bool) {
 	tenantID := s.tenantID()
 	s.mu.Lock()
 	if s.closed {
@@ -228,8 +280,9 @@ func (s *Screen) queuePocketSave(text string) {
 	}
 	s.pocketSaveSeq++
 	seq := s.pocketSaveSeq
-	s.pocketPending = &pocketSaveReq{seq: seq, tenantID: tenantID, text: text}
+	s.pocketPending = &pocketSaveReq{seq: seq, tenantID: tenantID, text: text, forceOverwrite: forceOverwrite}
 	s.pocketState = PocketStateSaving
+	s.pocketDirtyFlag = true
 	s.pocketLastErr = ""
 	wake := s.pocketWake
 	s.mu.Unlock()
@@ -238,6 +291,81 @@ func (s *Screen) queuePocketSave(text string) {
 	case wake <- struct{}{}:
 	default:
 	}
+}
+
+func (s *Screen) reloadLatestPocketNote() {
+	client := s.client()
+	tenantID := s.tenantID()
+	if client == nil || tenantID == "" {
+		return
+	}
+	go func() {
+		ctx := context.Background()
+		s.pocketMu.Lock()
+		defer s.pocketMu.Unlock()
+		np, err := client.ListPocketNotesC2(ctx, tenantID, 30, "")
+		if err != nil {
+			s.mu.Lock()
+			s.pocketState = PocketStateError
+			s.pocketLastErr = api.PresentError(err)
+			s.mu.Unlock()
+			s.notify()
+			return
+		}
+		s.clearPocketOutbox(ctx)
+		today := np.Today
+		var todayText string
+		var updatedAt *string
+		foundToday := false
+		for _, it := range np.Items {
+			if it.Date == today || (today == "" && it.Date != "") {
+				foundToday = true
+				todayText = it.Text
+				if !it.UpdatedAt.IsZero() {
+					ts := it.UpdatedAt.UTC().Format(time.RFC3339Nano)
+					updatedAt = &ts
+				}
+				break
+			}
+		}
+		if !foundToday {
+			empty := ""
+			updatedAt = &empty
+		}
+		if cs := s.cacheStore(); cs != nil {
+			conv := make([]api.PocketNote, 0, len(np.Items)+1)
+			for _, it := range np.Items {
+				conv = append(conv, it.ToPocketNote())
+			}
+			if !foundToday && today != "" {
+				conv = append(conv, api.PocketNote{NoteDate: today, Body: ""})
+			}
+			_ = cs.UpsertPocketNotes(ctx, tenantID, conv)
+		}
+		s.mu.Lock()
+		s.pocketSaveSeq++
+		s.pocketPending = nil
+		s.pocketNotes = np.Items
+		if today != "" {
+			s.pocketToday = today
+		}
+		s.pocketServerTxt = todayText
+		s.pocketServerUpdatedAt = updatedAt
+		s.pocketState = PocketStateSaved
+		s.pocketDirtyFlag = false
+		s.pocketLastErr = ""
+		s.mu.Unlock()
+		s.enqueueUI(func() {
+			s.pocketDraft = todayText
+			s.pocketDirty = false
+		})
+		s.notify()
+	}()
+}
+
+func isPocketNoteConflict(err error) bool {
+	var apiErr *api.APIError
+	return errors.As(err, &apiErr) && apiErr.IsCode("POCKET_NOTE_CONFLICT")
 }
 
 func (s *Screen) runPocketWorker(ctx context.Context) {
@@ -267,17 +395,32 @@ func (s *Screen) runPocketWorker(ctx context.Context) {
 
 func (s *Screen) persistPocketSave(ctx context.Context, req pocketSaveReq) {
 	today := s.todayDate()
-	// Always persist immediately into local pocket_notes cache so drafts survive tab/app switch.
+
+	s.mu.Lock()
+	var expected *string
+	if !req.forceOverwrite {
+		expected = cloneStringPtr(s.pocketServerUpdatedAt)
+	}
+	s.mu.Unlock()
+
+	// Always persist immediately into local pocket_notes cache so drafts survive tab/app switch,
+	// preserving the last known server timestamp until TeamHub acknowledges the write.
+	localUpdatedAt := time.Now().UTC()
+	if expected != nil && *expected != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, *expected); err == nil {
+			localUpdatedAt = parsed
+		}
+	}
 	note := api.PocketNoteRecord{
 		Date:      today,
 		Text:      req.text,
-		UpdatedAt: time.Now().UTC(),
+		UpdatedAt: localUpdatedAt,
 	}
 	s.upsertLocalPocketNote(req.tenantID, note)
 
 	client := s.client()
 	if !s.isOnline() || client == nil || req.tenantID == "" {
-		s.enqueuePocketOutbox(ctx, req.tenantID, today, req.text)
+		s.enqueuePocketOutbox(ctx, req.tenantID, today, req.text, expected)
 		s.mu.Lock()
 		if s.pocketSaveSeq == req.seq {
 			s.pocketState = PocketStateSavedOffline
@@ -288,9 +431,23 @@ func (s *Screen) persistPocketSave(ctx context.Context, req pocketSaveReq) {
 		return
 	}
 
-	saved, err := client.PutTodayPocketNoteC2(ctx, req.tenantID, req.text)
+	saved, err := client.PutTodayPocketNoteWithExpected(ctx, req.tenantID, req.text, expected)
 	if err != nil {
-		s.enqueuePocketOutbox(ctx, req.tenantID, today, req.text)
+		if isPocketNoteConflict(err) {
+			// Retain the conflicted draft in the outbox with its original precondition so
+			// restarts or Refresh() never lose local edits or silently overwrite Desktop.
+			s.enqueuePocketOutbox(ctx, req.tenantID, today, req.text, expected)
+			s.mu.Lock()
+			if s.pocketSaveSeq == req.seq {
+				s.pocketState = PocketStateConflict
+				s.pocketDirtyFlag = true
+				s.pocketLastErr = api.PresentError(err)
+			}
+			s.mu.Unlock()
+			s.notify()
+			return
+		}
+		s.enqueuePocketOutbox(ctx, req.tenantID, today, req.text, expected)
 		s.mu.Lock()
 		if s.pocketSaveSeq == req.seq {
 			if !s.isOnline() {
@@ -310,9 +467,17 @@ func (s *Screen) persistPocketSave(ctx context.Context, req pocketSaveReq) {
 	s.clearPocketOutbox(ctx)
 	s.mu.Lock()
 	s.pocketSavedSeq = req.seq
+	if req.text == "" {
+		empty := ""
+		s.pocketServerUpdatedAt = &empty
+	} else if !saved.UpdatedAt.IsZero() {
+		ts := saved.UpdatedAt.UTC().Format(time.RFC3339Nano)
+		s.pocketServerUpdatedAt = &ts
+	}
 	isLatest := s.pocketSaveSeq == req.seq && s.pocketPending == nil
 	if isLatest {
 		s.pocketState = PocketStateSaved
+		s.pocketDirtyFlag = false
 		s.pocketLastErr = ""
 		s.pocketServerTxt = saved.Text
 	}
@@ -336,8 +501,30 @@ func (s *Screen) SyncPocketOutbox(ctx context.Context) error {
 	s.pocketMu.Lock()
 	defer s.pocketMu.Unlock()
 
+	s.mu.Lock()
+	if s.pocketState == PocketStateConflict {
+		s.mu.Unlock()
+		return errPocketNoteConflict
+	}
+	startSeq := s.pocketSaveSeq
+	hasMem := len(s.memOutbox) > 0
+	s.mu.Unlock()
+
 	client := s.client()
 	if client == nil || !s.isOnline() {
+		return nil
+	}
+
+	hasDisk := false
+	if cs := s.cacheStore(); cs != nil {
+		if items, err := cs.ListOutboxByKind(ctx, "pocket_note.put"); err == nil {
+			s.mu.Lock()
+			s.outboxPending = len(items)
+			s.mu.Unlock()
+			hasDisk = len(items) > 0
+		}
+	}
+	if !hasDisk && !hasMem {
 		return nil
 	}
 
@@ -356,17 +543,32 @@ func (s *Screen) SyncPocketOutbox(ctx context.Context) error {
 			if tid == "" {
 				tid = s.tenantID()
 			}
-			saved, putErr := client.PutTodayPocketNoteC2(dCtx, tid, pl.Text)
+			saved, putErr := client.PutTodayPocketNoteWithExpected(dCtx, tid, pl.Text, pl.ExpectedUpdatedAt)
 			if putErr != nil {
 				return putErr
 			}
+			s.mu.Lock()
+			if pl.Text == "" {
+				empty := ""
+				s.pocketServerUpdatedAt = &empty
+			} else if !saved.UpdatedAt.IsZero() {
+				ts := saved.UpdatedAt.UTC().Format(time.RFC3339Nano)
+				s.pocketServerUpdatedAt = &ts
+			}
+			s.pocketServerTxt = saved.Text
+			s.mu.Unlock()
 			s.upsertLocalPocketNote(tid, saved)
 			return nil
 		})
 		s.refreshOutboxCount(ctx)
 		if err != nil {
 			s.mu.Lock()
-			s.pocketState = PocketStateError
+			if isPocketNoteConflict(err) {
+				s.pocketState = PocketStateConflict
+				s.pocketDirtyFlag = true
+			} else {
+				s.pocketState = PocketStateError
+			}
 			s.pocketLastErr = api.PresentError(err)
 			s.mu.Unlock()
 			s.notify()
@@ -383,15 +585,30 @@ func (s *Screen) SyncPocketOutbox(ctx context.Context) error {
 		if tid == "" {
 			tid = s.tenantID()
 		}
-		saved, err := client.PutTodayPocketNoteC2(ctx, tid, job.Payload.Text)
+		saved, err := client.PutTodayPocketNoteWithExpected(ctx, tid, job.Payload.Text, job.Payload.ExpectedUpdatedAt)
 		if err != nil {
 			s.mu.Lock()
-			s.pocketState = PocketStateError
+			if isPocketNoteConflict(err) {
+				s.pocketState = PocketStateConflict
+				s.pocketDirtyFlag = true
+			} else {
+				s.pocketState = PocketStateError
+			}
 			s.pocketLastErr = api.PresentError(err)
 			s.mu.Unlock()
 			s.notify()
 			return err
 		}
+		s.mu.Lock()
+		if job.Payload.Text == "" {
+			empty := ""
+			s.pocketServerUpdatedAt = &empty
+		} else if !saved.UpdatedAt.IsZero() {
+			ts := saved.UpdatedAt.UTC().Format(time.RFC3339Nano)
+			s.pocketServerUpdatedAt = &ts
+		}
+		s.pocketServerTxt = saved.Text
+		s.mu.Unlock()
 		s.upsertLocalPocketNote(tid, saved)
 		s.mu.Lock()
 		filtered := s.memOutbox[:0]
@@ -405,16 +622,25 @@ func (s *Screen) SyncPocketOutbox(ctx context.Context) error {
 	}
 
 	s.mu.Lock()
-	noMorePending := s.pocketPending == nil && s.outboxPending == 0 && len(s.memOutbox) == 0
+	noMorePending := s.pocketSaveSeq == startSeq &&
+		s.pocketPending == nil &&
+		s.outboxPending == 0 &&
+		len(s.memOutbox) == 0 &&
+		s.pocketState != PocketStateConflict
 	if noMorePending {
 		s.pocketState = PocketStateSaved
+		s.pocketDirtyFlag = false
 		s.pocketLastErr = ""
 	}
 	s.mu.Unlock()
 	if noMorePending {
 		s.enqueueUI(func() {
 			s.mu.Lock()
-			stillClean := s.pocketPending == nil && s.outboxPending == 0 && len(s.memOutbox) == 0
+			stillClean := s.pocketSaveSeq == startSeq &&
+				s.pocketPending == nil &&
+				s.outboxPending == 0 &&
+				len(s.memOutbox) == 0 &&
+				s.pocketState != PocketStateConflict
 			s.mu.Unlock()
 			if stillClean {
 				s.pocketDirty = false
@@ -425,8 +651,8 @@ func (s *Screen) SyncPocketOutbox(ctx context.Context) error {
 	return nil
 }
 
-func (s *Screen) enqueuePocketOutbox(ctx context.Context, tenantID, noteDate, text string) {
-	pl := pocketOutboxPayload{TenantID: tenantID, Date: noteDate, Text: text}
+func (s *Screen) enqueuePocketOutbox(ctx context.Context, tenantID, noteDate, text string, expectedUpdatedAt *string) {
+	pl := pocketOutboxPayload{TenantID: tenantID, Date: noteDate, Text: text, ExpectedUpdatedAt: cloneStringPtr(expectedUpdatedAt)}
 	if cs := s.cacheStore(); cs != nil {
 		// Replace older queued pocket_note.put entries for this tenant so only latest note text drains.
 		if existing, err := cs.ListOutboxByKind(ctx, "pocket_note.put"); err == nil {
@@ -591,15 +817,6 @@ func (s *Screen) todayDate() string {
 		return td
 	}
 	return time.Now().Format("2006-01-02")
-}
-
-func (s *Screen) todayPocketTextFromList(items []api.PocketNoteRecord, today string) string {
-	for _, it := range items {
-		if it.Date == today {
-			return it.Text
-		}
-	}
-	return ""
 }
 
 func maxInt(a, b int) int {

@@ -161,3 +161,281 @@ func TestMailCanvasCardRenderAndActions(t *testing.T) {
 		t.Fatal("expected Don't send click to invoke OnDecline")
 	}
 }
+
+func TestDecisionCardRemoteControlUpgrades(t *testing.T) {
+	rawJSON := func(v any) json.RawMessage {
+		b, _ := json.Marshal(v)
+		return b
+	}
+
+	// 1. runtime_permission with ComputerApp + CanRemember -> Allow for Task & Always Allow App
+	var gotReqs []api.DecisionRequest
+	permCard := api.DecisionRequestedMessageCard{
+		DecisionID: "d_app", Kind: "runtime_permission", Status: "pending", Title: "Click Finder window", Version: 1,
+		RuntimePermission: rawJSON(api.RuntimePermissionDecisionView{
+			Kind:        "gui",
+			Tool:        "computer.click",
+			Rationale:   "Open Finder Downloads folder",
+			ComputerApp: &api.RuntimePermissionComputerApp{BundleID: "com.apple.finder", AppName: "Finder", ComputerID: "comp_1", CanRemember: true},
+		}),
+	}
+	permSt := &components.DecisionCardState{}
+	ttPerm := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ui.Column(c).Fill().Background(c.Theme().Background).Padding(12, 12).Children(func() {
+			components.DecisionCardView(c, "room_1", "Room", permCard, permSt, components.DecisionCardCallbacks{
+				OnDecide: func(_, _ string, req api.DecisionRequest) { gotReqs = append(gotReqs, req) },
+			})
+		})
+	}, testutil.StandardMobileViewports[1])
+	ttPerm.Frame()
+	if !ttPerm.HasText("App: Finder") || !ttPerm.HasText("Allow for Task") || !ttPerm.HasText("Always Allow App") {
+		t.Fatalf("expected ComputerApp pill and scoped approval buttons, texts=%v", ttPerm.Texts())
+	}
+	if err := ttPerm.Click("Allow for Task"); err != nil {
+		t.Fatalf("click Allow for Task: %v", err)
+	}
+	ttPerm.Frame()
+	permSt.SetBusy("")
+	ttPerm.Frame()
+	if err := ttPerm.Click("Always Allow App"); err != nil {
+		t.Fatalf("click Always Allow App: %v", err)
+	}
+	ttPerm.Frame()
+	if len(gotReqs) != 2 || gotReqs[0].ApprovalScope != "task" || gotReqs[1].ApprovalScope != "always" {
+		t.Fatalf("unexpected scoped approval requests: %+v", gotReqs)
+	}
+
+	// 2. connector_write with CanRemember -> Approve & Always Allow sends remember: true
+	var cwReq api.DecisionRequest
+	cwCard := api.DecisionRequestedMessageCard{
+		DecisionID: "d_cw_rem", Kind: "connector_write", Status: "pending", Title: "Post Slack update", Version: 2,
+		ConnectorWrite: rawJSON(api.ConnectorWriteDecisionView{
+			Kind: "message", App: "slack", Account: "alex", CanRemember: true,
+			Message: &api.ConnectorConfirmationMessage{Body: "Release shipped"},
+		}),
+	}
+	ttCW := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ui.Column(c).Fill().Background(c.Theme().Background).Padding(12, 12).Children(func() {
+			components.DecisionCardView(c, "room_1", "Room", cwCard, &components.DecisionCardState{}, components.DecisionCardCallbacks{
+				OnDecide: func(_, _ string, req api.DecisionRequest) { cwReq = req },
+			})
+		})
+	}, testutil.StandardMobileViewports[1])
+	ttCW.Frame()
+	if err := ttCW.Click("Approve & Always Allow"); err != nil {
+		t.Fatalf("click Approve & Always Allow: %v", err)
+	}
+	ttCW.Frame()
+	if cwReq.Decision != "approve" || !cwReq.Remember || cwReq.ExpectedVersion != 2 {
+		t.Fatalf("unexpected connector_write remember request: %+v", cwReq)
+	}
+
+	// 3. browser_connection -> Use Built-in Browser sends decision: "skipped"
+	var bcReq api.DecisionRequest
+	bcCard := api.DecisionRequestedMessageCard{
+		DecisionID: "d_bc_skip", Kind: "browser_connection", Status: "pending", Title: "Connect Chrome", Version: 1,
+		BrowserConnection: rawJSON(api.BrowserConnectionDecisionView{ComputerID: "comp_1"}),
+	}
+	ttBC := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ui.Column(c).Fill().Background(c.Theme().Background).Padding(12, 12).Children(func() {
+			components.DecisionCardView(c, "room_1", "Room", bcCard, &components.DecisionCardState{}, components.DecisionCardCallbacks{
+				OnDecide: func(_, _ string, req api.DecisionRequest) { bcReq = req },
+			})
+		})
+	}, testutil.StandardMobileViewports[1])
+	ttBC.Frame()
+	if err := ttBC.Click("Use Built-in Browser"); err != nil {
+		t.Fatalf("click Use Built-in Browser: %v", err)
+	}
+	ttBC.Frame()
+	if bcReq.Decision != "skipped" {
+		t.Fatalf("expected skipped decision for Use Built-in Browser, got %+v", bcReq)
+	}
+
+	// 4. question card -> radio string + checkbox string array wire JSON, disabled until all answered
+	var qReq api.DecisionRequest
+	qSubmitted := false
+	qCard := api.DecisionRequestedMessageCard{
+		DecisionID: "d_q_wire", Kind: "question", Status: "pending", Title: "Release options", Version: 3,
+		Question: rawJSON(api.QuestionDecisionView{
+			Questions: []api.DecisionQuestion{
+				{ID: "q_env", Prompt: "Target environment?", Input: "radio", Options: []api.DecisionQuestionOption{{ID: "beta", Label: "Beta"}, {ID: "prod", Label: "Prod"}}},
+				{ID: "q_plat", Prompt: "Platforms?", Input: "checkbox", Options: []api.DecisionQuestionOption{{ID: "ios", Label: "iOS"}, {ID: "android", Label: "Android"}}},
+			},
+		}),
+	}
+	qSt := &components.DecisionCardState{}
+	ttQ := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ui.Scroll(c).Fill().Background(c.Theme().Background).Children(func() {
+			ui.Column(c).FillWidth().Padding(12, 12).Children(func() {
+				components.DecisionCardView(c, "room_1", "Room", qCard, qSt, components.DecisionCardCallbacks{
+					OnDecide: func(_, _ string, req api.DecisionRequest) {
+						qReq = req
+						qSubmitted = true
+					},
+				})
+			})
+		})
+	}, testutil.StandardMobileViewports[1])
+	ttQ.Frame()
+	// Submit should be disabled before answering both questions.
+	_ = ttQ.Click("Submit Answer")
+	ttQ.Frame()
+	if qSubmitted {
+		t.Fatal("Submit Answer should stay disabled until every question is answered")
+	}
+	if err := ttQ.Click("Beta"); err != nil {
+		t.Fatalf("click Beta: %v", err)
+	}
+	ttQ.Frame()
+	if err := ttQ.Click("iOS"); err != nil {
+		t.Fatalf("click iOS: %v", err)
+	}
+	ttQ.Frame()
+	if err := ttQ.Click("Android"); err != nil {
+		t.Fatalf("click Android: %v", err)
+	}
+	ttQ.Frame()
+	if err := ttQ.Click("Submit Answer"); err != nil {
+		t.Fatalf("click Submit Answer: %v", err)
+	}
+	ttQ.Frame()
+	if !qSubmitted || qReq.Decision != "submit" {
+		t.Fatalf("expected question submission, submitted=%v req=%+v", qSubmitted, qReq)
+	}
+	wireJSON, err := json.Marshal(qReq.Answers)
+	if err != nil {
+		t.Fatalf("marshal answers: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(wireJSON, &decoded); err != nil {
+		t.Fatalf("unmarshal answers: %v", err)
+	}
+	if decoded["q_env"] != "beta" {
+		t.Fatalf("expected q_env=\"beta\", got %#v (wire=%s)", decoded["q_env"], wireJSON)
+	}
+	plats, ok := decoded["q_plat"].([]any)
+	if !ok || len(plats) != 2 || plats[0] != "android" || plats[1] != "ios" {
+		t.Fatalf("expected q_plat=[\"android\",\"ios\"], got %#v (wire=%s)", decoded["q_plat"], wireJSON)
+	}
+}
+
+func TestQuestionCardPreservesRadioSelectionWhenTypingOptionalNote(t *testing.T) {
+	rawJSON := func(v any) json.RawMessage {
+		b, _ := json.Marshal(v)
+		return b
+	}
+
+	// 1. Selecting a radio option AND entering an optional note must preserve the radio option ID
+	//    in Answers[q.ID] and forward the note in DecisionRequest.Comment.
+	var gotReq api.DecisionRequest
+	submitted := false
+	card := api.DecisionRequestedMessageCard{
+		DecisionID: "d_q_radio_note", Kind: "question", Status: "pending", Title: "Deploy window", Version: 4,
+		Question: rawJSON(api.QuestionDecisionView{
+			Questions: []api.DecisionQuestion{
+				{
+					ID:     "q_env",
+					Prompt: "Target environment?",
+					Input:  "radio",
+					Options: []api.DecisionQuestionOption{
+						{ID: "beta", Label: "Beta"},
+						{ID: "prod", Label: "Prod"},
+					},
+				},
+			},
+		}),
+	}
+	st := &components.DecisionCardState{}
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ui.Scroll(c).Fill().Background(c.Theme().Background).Children(func() {
+			ui.Column(c).FillWidth().Padding(12, 12).Children(func() {
+				components.DecisionCardView(c, "room_1", "Room", card, st, components.DecisionCardCallbacks{
+					OnDecide: func(_, _ string, req api.DecisionRequest) {
+						gotReq = req
+						submitted = true
+					},
+				})
+			})
+		})
+	}, testutil.StandardMobileViewports[1])
+	tt.Frame()
+
+	if err := tt.Click("Beta"); err != nil {
+		t.Fatalf("click Beta: %v", err)
+	}
+	tt.Frame()
+	info, ok := tt.AccessByRole(ui.RoleTextField, "Answer for Target environment?")
+	if !ok {
+		t.Fatalf("missing question note input field, texts=%v", tt.Texts())
+	}
+	tt.ClickAt(info.Bounds.X+info.Bounds.W/2, info.Bounds.Y+info.Bounds.H/2)
+	tt.Type("deploy after 5pm")
+	tt.Frame()
+
+	if err := tt.Click("Submit Answer"); err != nil {
+		t.Fatalf("click Submit Answer: %v", err)
+	}
+	tt.Frame()
+	if !submitted || gotReq.Decision != "submit" {
+		t.Fatalf("expected submit callback, submitted=%v req=%+v", submitted, gotReq)
+	}
+	wireJSON, err := json.Marshal(gotReq.Answers)
+	if err != nil {
+		t.Fatalf("marshal answers: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(wireJSON, &decoded); err != nil {
+		t.Fatalf("unmarshal answers: %v", err)
+	}
+	if decoded["q_env"] != "beta" {
+		t.Fatalf("radio selection was discarded by optional note: q_env=%#v (wire=%s)", decoded["q_env"], wireJSON)
+	}
+	if gotReq.Comment == nil || *gotReq.Comment != "deploy after 5pm" {
+		t.Fatalf("optional note was not forwarded in Comment: got %v", gotReq.Comment)
+	}
+
+	// 2. Typing a custom answer WITHOUT selecting any radio option still submits the written answer.
+	var customReq api.DecisionRequest
+	customSubmitted := false
+	stCustom := &components.DecisionCardState{}
+	ttCustom := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ui.Scroll(c).Fill().Background(c.Theme().Background).Children(func() {
+			ui.Column(c).FillWidth().Padding(12, 12).Children(func() {
+				components.DecisionCardView(c, "room_1", "Room", card, stCustom, components.DecisionCardCallbacks{
+					OnDecide: func(_, _ string, req api.DecisionRequest) {
+						customReq = req
+						customSubmitted = true
+					},
+				})
+			})
+		})
+	}, testutil.StandardMobileViewports[1])
+	ttCustom.Frame()
+	cInfo, ok := ttCustom.AccessByRole(ui.RoleTextField, "Answer for Target environment?")
+	if !ok {
+		t.Fatal("missing question custom answer input field")
+	}
+	ttCustom.ClickAt(cInfo.Bounds.X+cInfo.Bounds.W/2, cInfo.Bounds.Y+cInfo.Bounds.H/2)
+	ttCustom.Type("staging-eu")
+	ttCustom.Frame()
+	if err := ttCustom.Click("Submit Answer"); err != nil {
+		t.Fatalf("click Submit Answer (custom): %v", err)
+	}
+	ttCustom.Frame()
+	if !customSubmitted {
+		t.Fatal("expected custom answer submission")
+	}
+	cWire, _ := json.Marshal(customReq.Answers)
+	var cDecoded map[string]any
+	_ = json.Unmarshal(cWire, &cDecoded)
+	if cDecoded["q_env"] != "staging-eu" || customReq.Comment != nil {
+		t.Fatalf("unexpected custom answer payload: answers=%s comment=%v", cWire, customReq.Comment)
+	}
+}

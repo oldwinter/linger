@@ -22,6 +22,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/cache"
 	"github.com/oldwinter/linger/mobile/internal/discovery"
+	"github.com/oldwinter/linger/mobile/internal/herdr"
 	"github.com/oldwinter/linger/mobile/internal/realtime"
 	"github.com/oldwinter/linger/mobile/internal/screens/work"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
@@ -627,10 +628,10 @@ func TestCrossStackGoMobileWithRealNodeCompanionGateway(t *testing.T) {
 		t.Fatalf("expected 403 INVALID_HOST for bogus Host header, got %d", respHost.StatusCode)
 	}
 
-	// 9c. Forbidden /v0/local/identity and /v0/auth/login rejected with 403
-	for _, blockedPath := range []string{"/v0/local/identity", "/v0/auth/login"} {
+	// 9c. Forbidden /v0/local/identity, /v0/local/session, and /v0/auth/login rejected with 403
+	for _, blockedPath := range []string{"/v0/local/identity", "/v0/local/session", "/v0/auth/login"} {
 		method := http.MethodGet
-		if blockedPath == "/v0/auth/login" {
+		if blockedPath == "/v0/auth/login" || blockedPath == "/v0/local/session" {
 			method = http.MethodPost
 		}
 		err := secClient.DoJSON(ctx, method, blockedPath, nil, nil)
@@ -638,5 +639,284 @@ func TestCrossStackGoMobileWithRealNodeCompanionGateway(t *testing.T) {
 		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusForbidden {
 			t.Fatalf("expected 403 FORBIDDEN_PATH for %s, got %v", blockedPath, err)
 		}
+	}
+}
+
+// TestCrossStackGoMobileHerdrWSAttachViaRealCompanionGatewayTLS13 boots the real Node
+// CompanionGateway (apps/desktop/src/main/companion/gateway.ts) over TLS 1.3 with SPKI
+// pinning and a delegated HerdrCoreLocalBridge WS endpoint (ws-server.ts acceptWebSocket),
+// then verifies Go's herdr.Client + AttachClient routes directly to /companion/v1/herdr-core/attach,
+// exchanges live binary PTY frames + mode switches, clears status on status:null, and
+// transitions cleanly to AttachModeDisconnected on terminal_closed.
+func TestCrossStackGoMobileHerdrWSAttachViaRealCompanionGatewayTLS13(t *testing.T) {
+	root := repoRoot(t)
+	tsxBin := filepath.Join(root, "node_modules", ".bin", "tsx")
+	if _, err := os.Stat(tsxBin); err != nil {
+		t.Skipf("tsx binary not installed at %s; skipping real Node CompanionGateway WS E2E", tsxBin)
+	}
+
+	dataDir := t.TempDir()
+	harnessJS := `
+import { CompanionGateway } from "./apps/desktop/src/main/companion/gateway.ts";
+import { PairingManager, ensureHostId } from "./apps/desktop/src/main/companion/pairing.ts";
+import { ensureTlsMaterial } from "./apps/desktop/src/main/companion/tls.ts";
+import { acceptWebSocket } from "./apps/desktop/src/main/herdr-core/ws-server.ts";
+
+async function main() {
+  const dir = process.env.E2E_DATA_DIR;
+  const hostId = ensureHostId(dir);
+  const tlsMaterial = ensureTlsMaterial(dir, { hostname: "Studio Mac WS E2E", customHost: "127.0.0.1" });
+  const pairing = new PairingManager({
+    directory: dir,
+    hostId,
+    getHostName: () => "Studio Mac WS E2E",
+    getTlsFingerprint: () => tlsMaterial.fingerprint,
+    getTenantId: () => "ten_1",
+    mintDeviceSession: async () => ({ sessionCookie: "e2e_sess", sessionMode: "dedicated", tenantId: "ten_1" }),
+  });
+
+  let observe = true;
+  const stubBridge = {
+    running: () => true,
+    handleDelegatedHttpRequest: async (_req, res, subPath) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      if (subPath === "/status") {
+        res.end(JSON.stringify({ available: true, version: "0.1.22", live_count: 1 }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true }));
+    },
+    handleDelegatedUpgrade: (req, socket, head, _subPath, search) => {
+      const params = new URLSearchParams(search);
+      observe = params.get("observe") === "true";
+      const ws = acceptWebSocket(req, socket, head, {
+        onBinary: (data) => {
+          if (observe) {
+            ws.sendText(JSON.stringify({ type: "error", code: "OBSERVE_ONLY", message: "observe only" }));
+            return;
+          }
+          ws.sendBinary(Buffer.concat([Buffer.from("echo:"), data]));
+          if (data.toString("utf8").includes("close-now")) {
+            ws.sendText(JSON.stringify({ type: "status", status: null }));
+            ws.sendText(JSON.stringify({ type: "closed", reason: "terminal_closed" }));
+            ws.close(1000, "terminal_closed");
+          }
+        },
+        onText: (text) => {
+          const msg = JSON.parse(text);
+          if (msg.type === "mode" && typeof msg.observe === "boolean") {
+            observe = msg.observe;
+            ws.sendText(JSON.stringify({ type: "attached", cols: msg.cols || 80, rows: msg.rows || 24, observe }));
+          }
+        },
+      });
+      ws.sendText(JSON.stringify({ type: "attached", cols: 80, rows: 24, observe }));
+      ws.sendText(JSON.stringify({ type: "status", state: "blocked", kind: "permission", msg: "Approve?" }));
+      ws.sendBinary(Buffer.from("tls13-ready\n"));
+    },
+  };
+
+  const gateway = new CompanionGateway({
+    bindHost: "127.0.0.1",
+    port: 0,
+    tls: true,
+    tlsMaterial,
+    pairing,
+    hostId,
+    getHostName: () => "Studio Mac WS E2E",
+    desktopVersion: "e2e",
+    customHost: "127.0.0.1",
+    getTeamHubBaseUrl: () => undefined,
+    getDocumentRuntimeUrl: () => undefined,
+    getHerdrCoreBridge: () => stubBridge,
+    getStatusSnapshot: () => ({
+      computer_id: "comp_mac_1",
+      daemon_connection: "online",
+      runtime_state: "ready",
+      active_operations: 0,
+      prevent_sleep: false,
+      local_server_phase: "ready",
+      local_models_degraded: false,
+      server_url_mode: "local",
+    }),
+  });
+
+  const port = await gateway.start();
+  const win = pairing.openPairingWindow();
+  process.stdout.write(JSON.stringify({
+    port,
+    tls_fingerprint: tlsMaterial.fingerprint,
+    code: win.pair_secret,
+  }) + "\n");
+  process.on("SIGTERM", () => { void gateway.stop().finally(() => process.exit(0)); });
+}
+
+void main().catch((err) => {
+  process.stderr.write(String(err) + "\n");
+  process.exit(1);
+});
+`
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, tsxBin, "-e", harnessJS)
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "E2E_DATA_DIR="+dataDir)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	var stderrBuf strings.Builder
+	var stderrMu sync.Mutex
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatalf("StderrPipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start tsx CompanionGateway harness: %v", err)
+	}
+	go func() {
+		sc := bufio.NewScanner(stderr)
+		for sc.Scan() {
+			stderrMu.Lock()
+			stderrBuf.WriteString(sc.Text())
+			stderrBuf.WriteByte('\n')
+			stderrMu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+
+	lineCh := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(stdout)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if strings.HasPrefix(line, "{") {
+				lineCh <- line
+				return
+			}
+		}
+	}()
+
+	var boot struct {
+		Port           int    `json:"port"`
+		TLSFingerprint string `json:"tls_fingerprint"`
+		Code           string `json:"code"`
+	}
+	select {
+	case line := <-lineCh:
+		if err := json.Unmarshal([]byte(line), &boot); err != nil {
+			t.Fatalf("unmarshal boot JSON (%q): %v", line, err)
+		}
+	case <-time.After(15 * time.Second):
+		stderrMu.Lock()
+		logs := stderrBuf.String()
+		stderrMu.Unlock()
+		t.Fatalf("timed out waiting for CompanionGateway WS harness\nstderr:\n%s", logs)
+	}
+
+	gwURL := fmt.Sprintf("https://127.0.0.1:%d", boot.Port)
+	unauth, err := api.NewClient(api.ClientConfig{
+		BaseURL:        gwURL,
+		Mode:           api.AuthModeCompanion,
+		TLSFingerprint: boot.TLSFingerprint,
+	})
+	if err != nil {
+		t.Fatalf("NewClient unauth: %v", err)
+	}
+	pairResp, err := unauth.Pair(ctx, api.PairRequest{
+		Code:       boot.Code,
+		DeviceName: "Go WS E2E Phone",
+		Platform:   "ios",
+		AppVersion: "0.1.0",
+	})
+	if err != nil {
+		t.Fatalf("Pair: %v", err)
+	}
+	authed, err := api.NewClient(api.ClientConfig{
+		BaseURL:        gwURL,
+		Mode:           api.AuthModeCompanion,
+		Token:          pairResp.Token,
+		TLSFingerprint: boot.TLSFingerprint,
+	})
+	if err != nil {
+		t.Fatalf("NewClient authed: %v", err)
+	}
+
+	// Brand-new herdr.Client with ComputerID set — connects directly to TLS 1.3 /companion/v1/herdr-core/attach.
+	hcl := herdr.NewClientFromAPI(authed, "comp_mac_1")
+	outCh := make(chan string, 8)
+	statusCleared := make(chan struct{}, 1)
+	disconnected := make(chan struct{}, 1)
+	att := hcl.NewAttachClient("t1", herdr.AttachOptions{Cols: 80, Rows: 24, Observe: true}, herdr.AttachCallbacks{
+		OnOutput: func(out herdr.AttachOutput) {
+			outCh <- out.Text
+		},
+		OnStatus: func(st herdr.OSCStatus) {
+			if st.State == "" && st.Msg == "" {
+				select {
+				case statusCleared <- struct{}{}:
+				default:
+				}
+			}
+		},
+		OnModeChanged: func(mode herdr.AttachMode) {
+			if mode == herdr.AttachModeDisconnected {
+				select {
+				case disconnected <- struct{}{}:
+				default:
+				}
+			}
+		},
+	})
+	if err := att.Connect(ctx); err != nil {
+		t.Fatalf("AttachClient.Connect over TLS 1.3 CompanionGateway: %v", err)
+	}
+	defer func() { _ = att.Close() }()
+
+	if att.Mode() != herdr.AttachModeWebSocket {
+		t.Fatalf("expected AttachModeWebSocket over TLS 1.3 CompanionGateway, got %q", att.Mode())
+	}
+	select {
+	case msg := <-outCh:
+		if msg != "tls13-ready\n" {
+			t.Fatalf("first WS binary frame = %q, want tls13-ready\\n", msg)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for initial TLS 1.3 WS binary frame")
+	}
+
+	// Switch Observe -> Interactive, send binary PTY payload, verify echo + status:null + terminal_closed!
+	if err := att.SetMode(ctx, false); err != nil {
+		t.Fatalf("SetMode(false) over TLS 1.3 CompanionGateway: %v", err)
+	}
+	if err := att.Send(ctx, "close-now"); err != nil {
+		t.Fatalf("Send over TLS 1.3 WS: %v", err)
+	}
+	select {
+	case echo := <-outCh:
+		if echo != "echo:close-now\r" {
+			t.Fatalf("unexpected binary echo = %q, want echo:close-now\\r", echo)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for echoed binary PTY frame")
+	}
+	select {
+	case <-statusCleared:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for status:null clear callback over TLS 1.3 WS")
+	}
+	select {
+	case <-disconnected:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for AttachModeDisconnected on terminal_closed; Mode=%q", att.Mode())
+	}
+	if att.Mode() != herdr.AttachModeDisconnected {
+		t.Fatalf("final Mode = %q, want disconnected", att.Mode())
 	}
 }

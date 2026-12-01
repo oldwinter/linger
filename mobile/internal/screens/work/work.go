@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/oldwinter/linger/mobile/internal/api"
@@ -45,6 +46,7 @@ const (
 	PocketStateSaved        PocketSaveState = "saved"
 	PocketStateSaving       PocketSaveState = "saving"
 	PocketStateSavedOffline PocketSaveState = "saved_offline"
+	PocketStateConflict     PocketSaveState = "conflict"
 	PocketStateError        PocketSaveState = "error"
 )
 
@@ -52,28 +54,30 @@ const (
 type Screen struct {
 	deps Deps
 
-	mu              sync.Mutex
-	closed          bool
-	pending         []func()
-	workItems       []api.WorkItem
-	routines        []api.Routine
-	pocketNotes     []api.PocketNoteRecord
-	pocketToday     string
-	rooms           []api.RoomListItem
-	actors          []api.Actor
-	loading         bool
-	syncError       string
-	outboxPending   int
-	memOutbox       []pocketOutboxJob
-	pocketMu        sync.Mutex // serializes all Pocket Note disk/network saves and outbox drains
-	pocketPending   *pocketSaveReq
-	pocketWake      chan struct{}
-	workerCancel    context.CancelFunc
-	pocketSaveSeq   uint64
-	pocketSavedSeq  uint64
-	pocketState     PocketSaveState
-	pocketLastErr   string
-	pocketServerTxt string
+	mu                    sync.Mutex
+	closed                bool
+	pending               []func()
+	workItems             []api.WorkItem
+	routines              []api.Routine
+	pocketNotes           []api.PocketNoteRecord
+	pocketToday           string
+	rooms                 []api.RoomListItem
+	actors                []api.Actor
+	loading               bool
+	syncError             string
+	outboxPending         int
+	memOutbox             []pocketOutboxJob
+	pocketMu              sync.Mutex // serializes all Pocket Note disk/network saves and outbox drains
+	pocketPending         *pocketSaveReq
+	pocketWake            chan struct{}
+	workerCancel          context.CancelFunc
+	pocketSaveSeq         uint64
+	pocketSavedSeq        uint64
+	pocketState           PocketSaveState
+	pocketLastErr         string
+	pocketServerTxt       string
+	pocketServerUpdatedAt *string // nil: unknown, "": empty day on server, RFC3339Nano: stored updated_at
+	pocketDirtyFlag       bool    // mutex-protected mirror of unsynced local edits / pending conflict
 
 	// UI-thread-only state (never mutated directly from background goroutines).
 	segment int
@@ -227,8 +231,9 @@ func (s *Screen) Refresh(ctx context.Context) {
 	s.notify()
 
 	// Sync offline Pocket Note outbox first so server catches up before reading.
+	var pocketSyncErr error
 	if s.isOnline() {
-		_ = s.SyncPocketOutbox(ctx)
+		pocketSyncErr = s.SyncPocketOutbox(ctx)
 	}
 
 	var firstErr error
@@ -282,18 +287,93 @@ func (s *Screen) Refresh(ctx context.Context) {
 		_ = cs.UpsertRoutines(ctx, allRoutines)
 	}
 
-	var pocketPage api.PocketNoteRecordPage
 	var pocketOK bool
+	var pocketApplyToday bool
+	var pocketTodayText string
+	var pocketNextUpdatedAt *string
+	s.mu.Lock()
+	pocketStartSeq := s.pocketSaveSeq
+	s.mu.Unlock()
 	if np, err := client.ListPocketNotesC2(ctx, tenantID, 30, ""); err == nil {
-		pocketPage = np
 		pocketOK = true
-		if cs := s.cacheStore(); cs != nil {
-			conv := make([]api.PocketNote, 0, len(np.Items))
-			for _, it := range np.Items {
-				conv = append(conv, it.ToPocketNote())
-			}
-			_ = cs.UpsertPocketNotes(ctx, tenantID, conv)
+		s.pocketMu.Lock()
+		s.mu.Lock()
+		protected := s.isPocketProtectedLocked(pocketSyncErr) || s.pocketSaveSeq != pocketStartSeq
+		today := np.Today
+		if today == "" {
+			today = s.pocketToday
 		}
+		if s.pocketToday == "" && np.Today != "" {
+			s.pocketToday = np.Today
+		}
+		if protected {
+			// Preserve today's unsynced/conflicted local draft and its expected_updated_at
+			// precondition, while still refreshing past days cleanly.
+			var localToday *api.PocketNoteRecord
+			for i := range s.pocketNotes {
+				if s.pocketNotes[i].Date == today && today != "" {
+					cp := s.pocketNotes[i]
+					localToday = &cp
+					break
+				}
+			}
+			merged := make([]api.PocketNoteRecord, 0, len(np.Items)+1)
+			if localToday != nil {
+				merged = append(merged, *localToday)
+			}
+			pastCache := make([]api.PocketNote, 0, len(np.Items))
+			for _, it := range np.Items {
+				if it.Date == today && today != "" {
+					continue
+				}
+				merged = append(merged, it)
+				pastCache = append(pastCache, it.ToPocketNote())
+			}
+			s.pocketNotes = merged
+			s.mu.Unlock()
+			if cs := s.cacheStore(); cs != nil && len(pastCache) > 0 {
+				_ = cs.UpsertPocketNotes(ctx, tenantID, pastCache)
+			}
+		} else {
+			pocketApplyToday = true
+			s.pocketNotes = np.Items
+			if np.Today != "" {
+				s.pocketToday = np.Today
+			}
+			effectiveToday := s.pocketToday
+			foundToday := false
+			for _, it := range np.Items {
+				if it.Date == effectiveToday || (effectiveToday == "" && it.Date != "") {
+					foundToday = true
+					pocketTodayText = it.Text
+					if it.Text == "" {
+						empty := ""
+						pocketNextUpdatedAt = &empty
+					} else if !it.UpdatedAt.IsZero() {
+						ts := it.UpdatedAt.UTC().Format(time.RFC3339Nano)
+						pocketNextUpdatedAt = &ts
+					}
+					break
+				}
+			}
+			if !foundToday {
+				pocketTodayText = ""
+				empty := ""
+				pocketNextUpdatedAt = &empty
+			}
+			s.mu.Unlock()
+			if cs := s.cacheStore(); cs != nil {
+				conv := make([]api.PocketNote, 0, len(np.Items)+1)
+				for _, it := range np.Items {
+					conv = append(conv, it.ToPocketNote())
+				}
+				if !foundToday && effectiveToday != "" {
+					conv = append(conv, api.PocketNote{NoteDate: effectiveToday, Body: ""})
+				}
+				_ = cs.UpsertPocketNotes(ctx, tenantID, conv)
+			}
+		}
+		s.pocketMu.Unlock()
 	}
 
 	s.mu.Lock()
@@ -307,18 +387,6 @@ func (s *Screen) Refresh(ctx context.Context) {
 	if len(allRoutines) > 0 || len(roomPool) > 0 {
 		s.routines = allRoutines
 	}
-	if pocketOK {
-		s.pocketNotes = pocketPage.Items
-		if pocketPage.Today != "" {
-			s.pocketToday = pocketPage.Today
-		}
-		for _, it := range pocketPage.Items {
-			if it.Date == s.pocketToday || (s.pocketToday == "" && it.Date != "") {
-				s.pocketServerTxt = it.Text
-				break
-			}
-		}
-	}
 	if firstErr != nil {
 		s.syncError = api.PresentError(firstErr)
 	} else {
@@ -327,9 +395,14 @@ func (s *Screen) Refresh(ctx context.Context) {
 	s.mu.Unlock()
 
 	s.enqueueUI(func() {
-		if !s.pocketDirty && pocketOK {
-			todayText := s.todayPocketTextFromList(pocketPage.Items, pocketPage.Today)
-			s.pocketDraft = todayText
+		if !s.pocketDirty && pocketOK && pocketApplyToday {
+			s.mu.Lock()
+			if !s.isPocketProtectedLocked(nil) && s.pocketSaveSeq == pocketStartSeq {
+				s.pocketDraft = pocketTodayText
+				s.pocketServerTxt = pocketTodayText
+				s.pocketServerUpdatedAt = cloneStringPtr(pocketNextUpdatedAt)
+			}
+			s.mu.Unlock()
 		}
 		if s.detailOpen && s.detailItemID != "" {
 			s.syncDetailItemFromSlice()
@@ -466,13 +539,15 @@ func (s *Screen) hydrateOfflineCache(ctx context.Context) {
 	outbox, _ := cs.ListOutbox(ctx)
 
 	var pocketPending int
-	var latestOutboxText string
+	var hasOutboxDraft bool
+	var latestOutboxPayload pocketOutboxPayload
 	for _, item := range outbox {
 		if item.Kind == "pocket_note.put" {
 			pocketPending++
 			var pl pocketOutboxPayload
 			if json.Unmarshal([]byte(item.PayloadJSON), &pl) == nil {
-				latestOutboxText = pl.Text
+				hasOutboxDraft = true
+				latestOutboxPayload = pl
 			}
 		}
 	}
@@ -486,24 +561,59 @@ func (s *Screen) hydrateOfflineCache(ctx context.Context) {
 	}
 	if len(notes) > 0 && len(s.pocketNotes) == 0 {
 		for _, n := range notes {
+			if n.Body == "" {
+				continue
+			}
 			s.pocketNotes = append(s.pocketNotes, api.PocketNoteRecord{
 				Date: n.NoteDate, Text: n.Body, UpdatedAt: n.UpdatedAt,
 			})
 		}
 	}
+	if hasOutboxDraft && latestOutboxPayload.Date != "" && s.pocketToday == "" {
+		s.pocketToday = latestOutboxPayload.Date
+	}
+	today := s.pocketToday
+	if today == "" {
+		today = time.Now().Format("2006-01-02")
+	}
+	var todayNote *api.PocketNote
+	for i := range notes {
+		if notes[i].NoteDate == today {
+			cp := notes[i]
+			todayNote = &cp
+			break
+		}
+	}
+	if todayNote != nil && s.pocketToday == "" {
+		s.pocketToday = today
+	}
 	s.outboxPending = pocketPending
 	if pocketPending > 0 {
 		s.pocketState = PocketStateSavedOffline
+		s.pocketDirtyFlag = true
+		if hasOutboxDraft && s.pocketServerUpdatedAt == nil && latestOutboxPayload.ExpectedUpdatedAt != nil {
+			s.pocketServerUpdatedAt = cloneStringPtr(latestOutboxPayload.ExpectedUpdatedAt)
+		}
+	} else if s.pocketServerUpdatedAt == nil && todayNote != nil {
+		s.pocketServerTxt = todayNote.Body
+		if todayNote.Body == "" {
+			empty := ""
+			s.pocketServerUpdatedAt = &empty
+		} else if !todayNote.UpdatedAt.IsZero() {
+			ts := todayNote.UpdatedAt.UTC().Format(time.RFC3339Nano)
+			s.pocketServerUpdatedAt = &ts
+		}
 	}
 	s.mu.Unlock()
 
-	if latestOutboxText != "" || len(notes) > 0 {
+	if hasOutboxDraft || todayNote != nil {
 		s.enqueueUI(func() {
 			if !s.pocketDirty {
-				if latestOutboxText != "" {
-					s.pocketDraft = latestOutboxText
-				} else if len(notes) > 0 {
-					s.pocketDraft = notes[0].Body
+				if hasOutboxDraft {
+					s.pocketDraft = latestOutboxPayload.Text
+					s.pocketDirty = true
+				} else if todayNote != nil {
+					s.pocketDraft = todayNote.Body
 				}
 			}
 		})

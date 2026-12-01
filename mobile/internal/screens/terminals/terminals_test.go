@@ -2,12 +2,17 @@ package terminals_test
 
 import (
 	"context"
+	"crypto/sha1" //nolint:gosec // RFC 6455 test server handshake
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +22,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/herdr"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/screens/terminals"
+	"github.com/oldwinter/linger/mobile/internal/state"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
 	"github.com/oldwinter/linger/mobile/internal/theme"
 )
@@ -925,5 +931,421 @@ func TestTerminalsContrastTouchTargetsAndFoldables(t *testing.T) {
 				t.Fatalf("expected blocked and working cards on foldable %s, texts=%v", vp.Name, tt.Texts())
 			}
 		})
+	}
+}
+
+func TestTerminalsBlockedKindPillRendering(t *testing.T) {
+	i18n.SetPreference(config.LanguageEN)
+	fb := newFakeHerdrBackend(t)
+	fb.mu.Lock()
+	fb.terminals[0].Status.Kind = "permission"
+	fb.mu.Unlock()
+
+	scr, _ := newTestTerminalsScreen(t, fb)
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		scr.View(c)
+	}, testutil.StandardMobileViewports[1])
+	tt.Frame()
+	if !tt.HasText("Permission") {
+		t.Fatalf("expected Permission block-kind pill on blocked terminal card, texts=%v", tt.Texts())
+	}
+}
+
+func TestTerminalsScreenCompanionWiringLiveWSStatusNullAndTerminalClosed(t *testing.T) {
+	t.Cleanup(func() {
+		i18n.SetPreference(config.LanguageEN)
+	})
+	i18n.SetPreference(config.LanguageEN)
+
+	var (
+		mu              sync.Mutex
+		wastedAPIv1Hits []string
+		wsPaths         []string
+		termFinished    bool
+	)
+	sendClearStatus := make(chan struct{}, 1)
+	sendTermClosed := make(chan struct{}, 1)
+
+	writeFrame := func(w io.Writer, opcode byte, payload []byte) {
+		var hdr [4]byte
+		hdr[0] = 0x80 | opcode
+		n := len(payload)
+		if n < 126 {
+			hdr[1] = byte(n)
+			_, _ = w.Write(hdr[:2])
+		} else {
+			hdr[1] = 126
+			binary.BigEndian.PutUint16(hdr[2:4], uint16(n))
+			_, _ = w.Write(hdr[:4])
+		}
+		_, _ = w.Write(payload)
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/v1/") {
+			mu.Lock()
+			wastedAPIv1Hits = append(wastedAPIv1Hits, r.Method+" "+r.URL.Path)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		switch {
+		case r.URL.Path == "/v0/me":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"account":{"id":"acc_1","email":"alex@linger.dev","display_name":"Alex","created_at":"` + now + `"},"actors":[{"id":"act_1","tenant_id":"ten_1","kind":"human","display_name":"Alex","created_at":"` + now + `"}]}`))
+		case r.URL.Path == "/companion/v1/status":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"host_id":"host_1","host_name":"Studio Mac","computer_id":"comp_local_1","daemon_connection":"online","runtime_state":"ready","paired_devices_count":1}`))
+		case r.URL.Path == "/v0/tenants/ten_1/local-computers":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"items":[{"computer_id":"comp_local_1","display_name":"Studio Mac","status":"online"}]}`))
+		case r.URL.Path == "/v0/tenants/ten_1/rooms" || r.URL.Path == "/v0/tenants/ten_1/work-items" || r.URL.Path == "/v0/tenants/ten_1/me/pocket-notes":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"items":[],"page":{"has_more":false}}`))
+		case r.URL.Path == "/v0/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(": keepalive\n\n"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-r.Context().Done()
+		case r.URL.Path == "/companion/v1/herdr-core/status":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(herdr.CoreStatus{Available: true, Version: "0.1.22", LiveCount: 1, BlockedCount: 1})
+		case r.URL.Path == "/companion/v1/herdr-core/terminals":
+			w.Header().Set("Content-Type", "application/json")
+			mu.Lock()
+			fin := termFinished
+			mu.Unlock()
+			term := herdr.Terminal{
+				Address: "t1",
+				Name:    "companion-agent",
+				State:   "live",
+				Status:  &herdr.OSCStatus{State: "blocked", Kind: "permission", Msg: "Run deploy script?"},
+			}
+			if fin {
+				exitZero := 0
+				term.State = "finished"
+				term.Status = nil
+				term.ExitCode = &exitZero
+			}
+			_ = json.NewEncoder(w).Encode(herdr.ListTerminalsResult{Terminals: []herdr.Terminal{term}})
+		case r.URL.Path == "/companion/v1/herdr-core/terminal":
+			w.Header().Set("Content-Type", "application/json")
+			mu.Lock()
+			fin := termFinished
+			mu.Unlock()
+			term := herdr.Terminal{
+				Address: "t1",
+				Name:    "companion-agent",
+				State:   "live",
+				Status:  &herdr.OSCStatus{State: "blocked", Kind: "permission", Msg: "Run deploy script?"},
+			}
+			if fin {
+				exitZero := 0
+				term.State = "finished"
+				term.Status = nil
+				term.ExitCode = &exitZero
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"terminal": term})
+		case r.URL.Path == "/companion/v1/herdr-core/terminal/read":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(herdr.ReadResult{Text: "$ ./deploy.sh\nProceed?", Complete: true, How: "screen"})
+		case r.URL.Path == "/companion/v1/herdr-core/machines":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"machines":[]}`))
+		case r.URL.Path == "/companion/v1/herdr-core/templates":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"templates":[]}`))
+		case r.URL.Path == "/companion/v1/herdr-core/attach":
+			mu.Lock()
+			wsPaths = append(wsPaths, r.URL.Path)
+			mu.Unlock()
+			key := r.Header.Get("Sec-WebSocket-Key")
+			h := sha1.New() //nolint:gosec // RFC 6455 test server handshake
+			_, _ = io.WriteString(h, key+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+			accept := base64.StdEncoding.EncodeToString(h.Sum(nil))
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n" +
+				"Upgrade: websocket\r\n" +
+				"Connection: Upgrade\r\n" +
+				"Sec-WebSocket-Accept: " + accept + "\r\n\r\n")
+			_ = rw.Flush()
+			writeFrame(rw, 0x1, []byte(`{"type":"attached","cols":80,"rows":28,"observe":false}`))
+			writeFrame(rw, 0x2, []byte("live stream line\n"))
+			_ = rw.Flush()
+
+			select {
+			case <-sendClearStatus:
+			case <-time.After(5 * time.Second):
+				return
+			}
+			writeFrame(rw, 0x1, []byte(`{"type":"status","status":null}`))
+			_ = rw.Flush()
+
+			select {
+			case <-sendTermClosed:
+			case <-time.After(5 * time.Second):
+				return
+			}
+			mu.Lock()
+			termFinished = true
+			mu.Unlock()
+			writeFrame(rw, 0x1, []byte(`{"type":"closed","reason":"terminal_closed"}`))
+			_ = rw.Flush()
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	store := state.NewAppStore(state.Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+	})
+	defer store.Disconnect()
+	if err := store.ConfigurePreviewHost(context.Background(), srv.URL, "lmc_screen_ws", "", true); err != nil {
+		t.Fatalf("ConfigurePreviewHost: %v", err)
+	}
+
+	// Exact production shell.go wiring: Store != nil, Client == nil.
+	scr := terminals.New(terminals.Deps{Store: store})
+	defer scr.Close()
+	scr.Refresh(context.Background())
+
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownDark())
+		scr.View(c)
+	}, testutil.StandardMobileViewports[1])
+	tt.Frame()
+
+	// Open detail view & start Live WS attach.
+	if err := tt.Click("Inspect"); err != nil {
+		t.Fatalf("click Inspect: %v", err)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		tt.Frame()
+		return tt.HasText("Run deploy script?")
+	})
+	if err := tt.Click("Live"); err != nil {
+		t.Fatalf("click Live: %v", err)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		tt.Frame()
+		return tt.HasText("Live WS") && tt.HasText("Control")
+	})
+
+	// Trigger status:null -> blocked approval banner must clear automatically.
+	sendClearStatus <- struct{}{}
+	waitUntil(t, 2*time.Second, func() bool {
+		tt.Frame()
+		return !tt.HasText("Run deploy script?")
+	})
+
+	// Trigger terminal_closed -> Live WS must transition to Snapshot (disconnected), Control toggle hidden, Remove shown.
+	sendTermClosed <- struct{}{}
+	waitUntil(t, 2*time.Second, func() bool {
+		tt.Frame()
+		return tt.HasText("Snapshot") && !tt.HasText("Live WS") && !tt.HasText("Control") && !tt.HasText("Pause") && tt.HasText("Remove")
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(wastedAPIv1Hits) != 0 {
+		t.Fatalf("Companion mode wasted /api/v1 HTTP/WS calls: %v", wastedAPIv1Hits)
+	}
+	if len(wsPaths) != 1 || wsPaths[0] != "/companion/v1/herdr-core/attach" {
+		t.Fatalf("expected single WS attach on /companion/v1/herdr-core/attach, got %v", wsPaths)
+	}
+}
+
+func TestTerminalsScreenCoreDisconnectedDoesNotMarkFinishedOrLeakAfterClose(t *testing.T) {
+	t.Cleanup(func() {
+		i18n.SetPreference(config.LanguageEN)
+	})
+	i18n.SetPreference(config.LanguageEN)
+
+	var (
+		readCount atomic.Int64
+		wsDials   atomic.Int64
+	)
+	sendCoreDisconnected := make(chan struct{}, 1)
+
+	writeFrame := func(w io.Writer, opcode byte, payload []byte) {
+		var hdr [4]byte
+		hdr[0] = 0x80 | opcode
+		n := len(payload)
+		if n < 126 {
+			hdr[1] = byte(n)
+			_, _ = w.Write(hdr[:2])
+		} else {
+			hdr[1] = 126
+			binary.BigEndian.PutUint16(hdr[2:4], uint16(n))
+			_, _ = w.Write(hdr[:4])
+		}
+		_, _ = w.Write(payload)
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v0/me":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"account":{"id":"acc_1","email":"alex@linger.dev","display_name":"Alex","created_at":"` + now + `"},"actors":[{"id":"act_1","tenant_id":"ten_1","kind":"human","display_name":"Alex","created_at":"` + now + `"}]}`))
+		case r.URL.Path == "/companion/v1/status":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"host_id":"host_1","host_name":"Studio Mac","computer_id":"comp_local_1","daemon_connection":"online","runtime_state":"ready","paired_devices_count":1}`))
+		case r.URL.Path == "/v0/tenants/ten_1/local-computers":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"items":[{"computer_id":"comp_local_1","display_name":"Studio Mac","status":"online"}]}`))
+		case r.URL.Path == "/v0/tenants/ten_1/rooms" || r.URL.Path == "/v0/tenants/ten_1/work-items" || r.URL.Path == "/v0/tenants/ten_1/me/pocket-notes":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"items":[],"page":{"has_more":false}}`))
+		case r.URL.Path == "/v0/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(": keepalive\n\n"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-r.Context().Done()
+		case r.URL.Path == "/companion/v1/herdr-core/status":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(herdr.CoreStatus{Available: true, Version: "0.1.22", LiveCount: 1})
+		case r.URL.Path == "/companion/v1/herdr-core/terminals":
+			w.Header().Set("Content-Type", "application/json")
+			term := herdr.Terminal{
+				Address: "t1",
+				Name:    "live-agent",
+				State:   "live",
+				Status:  &herdr.OSCStatus{State: "working", Msg: "Running tests"},
+			}
+			_ = json.NewEncoder(w).Encode(herdr.ListTerminalsResult{Terminals: []herdr.Terminal{term}})
+		case r.URL.Path == "/companion/v1/herdr-core/terminal":
+			w.Header().Set("Content-Type", "application/json")
+			term := herdr.Terminal{
+				Address: "t1",
+				Name:    "live-agent",
+				State:   "live",
+				Status:  &herdr.OSCStatus{State: "working", Msg: "Running tests"},
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"terminal": term})
+		case r.URL.Path == "/companion/v1/herdr-core/terminal/read":
+			readCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(herdr.ReadResult{Text: "polled live output\n", Complete: true, How: "screen"})
+		case r.URL.Path == "/companion/v1/herdr-core/machines":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"machines":[]}`))
+		case r.URL.Path == "/companion/v1/herdr-core/templates":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"templates":[]}`))
+		case r.URL.Path == "/companion/v1/herdr-core/attach":
+			dialNum := wsDials.Add(1)
+			if dialNum > 1 {
+				// Keep the client in polling mode while herdr-core is still restarting.
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			key := r.Header.Get("Sec-WebSocket-Key")
+			h := sha1.New() //nolint:gosec // RFC 6455 test server handshake
+			_, _ = io.WriteString(h, key+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+			accept := base64.StdEncoding.EncodeToString(h.Sum(nil))
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n" +
+				"Upgrade: websocket\r\n" +
+				"Connection: Upgrade\r\n" +
+				"Sec-WebSocket-Accept: " + accept + "\r\n\r\n")
+			_ = rw.Flush()
+			writeFrame(rw, 0x1, []byte(`{"type":"attached","cols":80,"rows":28,"observe":false}`))
+			writeFrame(rw, 0x2, []byte("initial live stream\n"))
+			_ = rw.Flush()
+
+			select {
+			case <-sendCoreDisconnected:
+			case <-time.After(5 * time.Second):
+				return
+			}
+			writeFrame(rw, 0x1, []byte(`{"type":"closed","reason":"core_disconnected"}`))
+			_ = rw.Flush()
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	store := state.NewAppStore(state.Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+	})
+	defer store.Disconnect()
+	if err := store.ConfigurePreviewHost(context.Background(), srv.URL, "lmc_core_disc", "", true); err != nil {
+		t.Fatalf("ConfigurePreviewHost: %v", err)
+	}
+
+	scr := terminals.New(terminals.Deps{Store: store})
+	scr.Refresh(context.Background())
+
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownDark())
+		scr.View(c)
+	}, testutil.StandardMobileViewports[1])
+	tt.Frame()
+
+	scr.OpenTerminal("t1")
+	waitUntil(t, 2*time.Second, func() bool {
+		tt.Frame()
+		return tt.HasText("Live")
+	})
+	if err := tt.Click("Live"); err != nil {
+		t.Fatalf("click Live: %v", err)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		tt.Frame()
+		return tt.HasText("Live WS") && tt.HasText("Pause")
+	})
+
+	// Simulate herdr-core disconnect/restart while the terminal itself stays live.
+	sendCoreDisconnected <- struct{}{}
+	waitUntil(t, 2*time.Second, func() bool {
+		tt.Frame()
+		return tt.HasText("Auto Poll") && tt.HasText("polled live output")
+	})
+	if tt.HasText("Done") || tt.HasText("Remove") {
+		t.Fatalf("core_disconnected falsely marked live terminal finished: texts=%v", tt.Texts())
+	}
+	if !tt.HasText("Pause") || !tt.HasText("Interrupt") || !tt.HasText("Kill") {
+		t.Fatalf("expected active polling attach and live controls after core_disconnected: texts=%v", tt.Texts())
+	}
+
+	// Screen.Close must shut down the polling AttachClient so zero polls or reconnects leak.
+	scr.Close()
+	readsAtClose := readCount.Load()
+	dialsAtClose := wsDials.Load()
+	time.Sleep(1800 * time.Millisecond)
+	if leakedReads := readCount.Load() - readsAtClose; leakedReads != 0 {
+		t.Fatalf("orphaned AttachClient leaked %d polling requests after Screen.Close()", leakedReads)
+	}
+	if leakedDials := wsDials.Load() - dialsAtClose; leakedDials != 0 {
+		t.Fatalf("orphaned AttachClient leaked %d WS reconnect attempts after Screen.Close()", leakedDials)
 	}
 }
