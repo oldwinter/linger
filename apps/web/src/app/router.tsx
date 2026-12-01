@@ -170,6 +170,7 @@ export function createAppRoutes(
     },
     {
       ErrorBoundary: FullPageRouteErrorSurface,
+      HydrateFallback: InitialAppLoading,
       path: "/shared-room-history",
       lazy: async () => {
         const { SharedRoomHistoryPage } =
@@ -188,6 +189,7 @@ export function createAppRoutes(
     },
     {
       ErrorBoundary: FullPageRouteErrorSurface,
+      HydrateFallback: InitialAppLoading,
       lazy: () =>
         authenticationOperation(
           new AbortController().signal,
