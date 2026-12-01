@@ -88,6 +88,51 @@ const fixture = async (
     openFolder: vi.fn(async () => ({ ok: true as const })),
     revealPath: vi.fn(async () => ({ ok: true as const })),
   };
+  const herdrCoreBridge = {
+    bridge: vi.fn(),
+    getConnectionInfo: vi.fn(async () => ({
+      running: true,
+      baseUrl: "http://127.0.0.1:43210/herdr-core",
+      wsBaseUrl: "ws://127.0.0.1:43210/herdr-core",
+      token: "bridge-secret-token",
+      detection: {
+        installed: true,
+        running: true,
+        binaryPath: "/usr/local/bin/hc",
+        socketPath: "/tmp/hc.sock",
+        session: "default",
+        platform: "darwin",
+        sharedCore: true,
+        version: "0.1.21",
+        installHint: "",
+      },
+    })),
+    detect: vi.fn(async () => ({
+      installed: true,
+      running: true,
+      binaryPath: "/usr/local/bin/hc",
+      socketPath: "/tmp/hc.sock",
+      session: "default",
+      platform: "darwin",
+      sharedCore: true,
+      version: "0.1.21",
+      installHint: "",
+    })),
+    startServer: vi.fn(async () => ({
+      ok: true,
+      detection: {
+        installed: true,
+        running: true,
+        binaryPath: "/usr/local/bin/hc",
+        socketPath: "/tmp/hc.sock",
+        session: "default",
+        platform: "darwin",
+        sharedCore: true,
+        version: "0.1.21",
+        installHint: "",
+      },
+    })),
+  };
   const send = vi.fn();
   const mainFrame = { origin: SERVER };
   const webContents = { send, mainFrame };
@@ -114,6 +159,7 @@ const fixture = async (
       new DesktopIpcModule({
         defaultDisplayName: "Desk",
         driverUpdater,
+        herdrCoreBridge: herdrCoreBridge as never,
         localModelsStorage,
         ...(badge ? { badge } : {}),
         ...(tray ? { tray } : {}),
@@ -152,6 +198,7 @@ const fixture = async (
     bus,
     diagnostics,
     driverUpdater,
+    herdrCoreBridge,
     localModelsStorage,
     language,
     local,
@@ -548,6 +595,41 @@ describe("DesktopIpcModule localModelsStorage", () => {
     }
     expect(f.localModelsStorage.openFolder).not.toHaveBeenCalled();
     expect(f.localModelsStorage.revealPath).not.toHaveBeenCalled();
+    await f.host.stop("quit");
+  });
+});
+
+describe("DesktopIpcModule herdrCore", () => {
+  it("exposes bridge info, detection, and server start only to the trusted main frame", async () => {
+    const f = await fixture();
+    expect(await f.invoke(IPC.herdrCoreGetBridge)).toMatchObject({
+      running: true,
+      token: "bridge-secret-token",
+    });
+    expect(await f.invoke(IPC.herdrCoreDetect)).toMatchObject({
+      installed: true,
+      running: true,
+    });
+    expect(await f.invoke(IPC.herdrCoreStartServer)).toMatchObject({
+      ok: true,
+    });
+    expect(f.herdrCoreBridge.getConnectionInfo).toHaveBeenCalledOnce();
+    expect(f.herdrCoreBridge.detect).toHaveBeenCalledOnce();
+    expect(f.herdrCoreBridge.startServer).toHaveBeenCalledOnce();
+
+    for (const channel of [
+      IPC.herdrCoreGetBridge,
+      IPC.herdrCoreDetect,
+      IPC.herdrCoreStartServer,
+    ]) {
+      expect(() => f.invoke(channel, "https://evil.example.com")).toThrow(
+        "Not allowed",
+      );
+      expect(() => f.invokeSubframe(channel, SERVER)).toThrow("Not allowed");
+    }
+    expect(f.herdrCoreBridge.getConnectionInfo).toHaveBeenCalledOnce();
+    expect(f.herdrCoreBridge.detect).toHaveBeenCalledOnce();
+    expect(f.herdrCoreBridge.startServer).toHaveBeenCalledOnce();
     await f.host.stop("quit");
   });
 });

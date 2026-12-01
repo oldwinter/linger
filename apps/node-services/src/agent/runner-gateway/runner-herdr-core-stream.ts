@@ -264,10 +264,21 @@ export function attachHerdrCoreStreamRelay(
       rejectHttpUpgrade(socket, 404, "Not Found");
       return;
     }
+    const currentEpoch = options.gateway.servingOwnerConnectionEpoch(
+      session.claims.computer_id,
+      session.claims.tenant_id,
+      session.claims.owner_actor_id,
+    );
+    if (currentEpoch !== session.connectionEpoch) {
+      rejectHttpUpgrade(socket, 409, "Conflict");
+      return;
+    }
     const epochParam = parsedUrl.searchParams.get("connection_epoch");
     if (epochParam !== null) {
-      const epoch = Number(epochParam);
-      if (!Number.isSafeInteger(epoch) || epoch !== session.connectionEpoch) {
+      if (
+        !/^[1-9]\d*$/u.test(epochParam) ||
+        Number(epochParam) !== session.connectionEpoch
+      ) {
         rejectHttpUpgrade(socket, 409, "Conflict");
         return;
       }
@@ -333,6 +344,10 @@ export function attachHerdrCoreStreamRelay(
     consumedSessionExpiries.set(claims.session_id, claims.exp);
 
     clientWss.handleUpgrade(request, socket, head, (clientWs) => {
+      if (closed) {
+        clientWs.close(1001, "Server shutting down");
+        return;
+      }
       const session = new AttachRelaySession({
         claims,
         connectionEpoch,
@@ -364,6 +379,7 @@ export function attachHerdrCoreStreamRelay(
           session.closeWithReason("server_shutdown");
         }
         sessions.clear();
+        consumedSessionExpiries.clear();
         await Promise.all([
           new Promise<void>((resolve) => daemonWss.close(() => resolve())),
           new Promise<void>((resolve) => clientWss.close(() => resolve())),
@@ -549,7 +565,9 @@ class AttachRelaySession {
         });
         return;
       }
-      this.#daemonWs.send(rawDataToBuffer(data), { binary: true });
+      this.#daemonWs.send(rawDataToBuffer(data), { binary: true }, (err) => {
+        if (err) this.closeWithReason("daemon_write_error");
+      });
       return;
     }
 
@@ -609,6 +627,16 @@ class AttachRelaySession {
             });
             return;
           }
+        }
+        if (!this.#daemonWs || this.#daemonWs.readyState !== WebSocket.OPEN) {
+          this.#sendClientControl({
+            type: "error",
+            code: "SESSION_NOT_READY",
+            message: "Terminal stream is not yet connected",
+          });
+          return;
+        }
+        if (hasCols && hasRows) {
           this.#cols = nextCols;
           this.#rows = nextRows;
         }
@@ -662,6 +690,14 @@ class AttachRelaySession {
           });
           return;
         }
+        if (!this.#daemonWs || this.#daemonWs.readyState !== WebSocket.OPEN) {
+          this.#sendClientControl({
+            type: "error",
+            code: "SESSION_NOT_READY",
+            message: "Terminal stream is not yet connected",
+          });
+          return;
+        }
         this.#cols = cols;
         this.#rows = rows;
         this.#sendDaemonControl({ type: "resize", cols, rows });
@@ -677,22 +713,28 @@ class AttachRelaySession {
           return;
         }
         if (
-          typeof parsed.name !== "string" ||
-          parsed.name.length < 1 ||
-          parsed.name.length > 256 ||
+          !isSafePutFilename(parsed.name) ||
           typeof parsed.data_base64 !== "string" ||
           parsed.data_base64.length > MAX_PUT_BASE64_LENGTH
         ) {
           this.#sendClientControl({
             type: "error",
             code: "INVALID_CONTROL_FRAME",
-            message: "put requires valid name and bounded data_base64",
+            message: "put requires a safe filename and bounded data_base64",
+          });
+          return;
+        }
+        if (!this.#daemonWs || this.#daemonWs.readyState !== WebSocket.OPEN) {
+          this.#sendClientControl({
+            type: "error",
+            code: "SESSION_NOT_READY",
+            message: "Terminal stream is not yet connected",
           });
           return;
         }
         this.#sendDaemonControl({
           type: "put",
-          name: parsed.name,
+          name: parsed.name.trim(),
           data_base64: parsed.data_base64,
         });
         return;
@@ -730,10 +772,22 @@ class AttachRelaySession {
         this.closeWithReason("slow_consumer");
         return;
       }
-      this.#clientWs.send(rawDataToBuffer(data), { binary: true });
+      this.#clientWs.send(rawDataToBuffer(data), { binary: true }, (err) => {
+        if (err) this.#teardown("client_write_error");
+      });
       if (this.#clientWs.bufferedAmount >= this.#clientHighWaterBytes) {
         this.#pauseDaemonForBackpressure();
       }
+      return;
+    }
+
+    if (this.#clientWs.bufferedAmount >= this.#clientHardLimitBytes) {
+      logAgentEvent("warn", "runner.herdr_core_stream.slow_consumer", {
+        computerId: this.claims.computer_id,
+        sessionId: this.claims.session_id,
+        bufferedAmount: this.#clientWs.bufferedAmount,
+      });
+      this.closeWithReason("slow_consumer");
       return;
     }
 
@@ -753,6 +807,25 @@ class AttachRelaySession {
     }
     if (parsed.type === "attached") {
       this.#attachedSent = true;
+      if (typeof parsed.observe === "boolean") {
+        this.#observe = parsed.observe;
+      }
+      if (
+        typeof parsed.cols === "number" &&
+        Number.isInteger(parsed.cols) &&
+        parsed.cols >= 1 &&
+        parsed.cols <= 500
+      ) {
+        this.#cols = parsed.cols;
+      }
+      if (
+        typeof parsed.rows === "number" &&
+        Number.isInteger(parsed.rows) &&
+        parsed.rows >= 1 &&
+        parsed.rows <= 200
+      ) {
+        this.#rows = parsed.rows;
+      }
     }
     this.#sendClientControl(parsed);
     if (parsed.type === "closed") {
@@ -788,12 +861,16 @@ class AttachRelaySession {
 
   #sendClientControl(payload: Record<string, unknown>): void {
     if (this.#clientWs.readyState !== WebSocket.OPEN) return;
-    this.#clientWs.send(JSON.stringify(payload));
+    this.#clientWs.send(JSON.stringify(payload), (err) => {
+      if (err) this.#teardown("client_write_error");
+    });
   }
 
   #sendDaemonControl(payload: Record<string, unknown>): void {
     if (!this.#daemonWs || this.#daemonWs.readyState !== WebSocket.OPEN) return;
-    this.#daemonWs.send(JSON.stringify(payload));
+    this.#daemonWs.send(JSON.stringify(payload), (err) => {
+      if (err) this.closeWithReason("daemon_write_error");
+    });
   }
 
   #clearJoinTimer(): void {
@@ -816,6 +893,10 @@ class AttachRelaySession {
     this.#abort.abort();
     this.#clearJoinTimer();
     this.#clearDrainTimer();
+    if (this.#daemonPaused && this.#daemonWs) {
+      this.#daemonPaused = false;
+      socketOf(this.#daemonWs)?.resume();
+    }
     if (
       this.#clientWs.readyState === WebSocket.OPEN ||
       this.#clientWs.readyState === WebSocket.CONNECTING
@@ -834,6 +915,23 @@ class AttachRelaySession {
     }
     this.#onClosed();
   }
+}
+
+function isSafePutFilename(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > 255 ||
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    /\p{Cc}/u.test(trimmed)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function isValidAttachClaims(

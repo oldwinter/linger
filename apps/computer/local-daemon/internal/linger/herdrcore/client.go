@@ -24,6 +24,7 @@ const maxResponseBytes = 20 << 20
 const (
 	framedChannelQueueSize = 64
 	maxEarlyFramesPerChan  = 256
+	maxEarlyChannels       = 64
 )
 
 // Client calls a herdr-core server over its Unix socket or `hc connect` stdio
@@ -89,6 +90,9 @@ func (c *Client) dial(ctx context.Context) (io.ReadWriteCloser, error) {
 		return c.Dial(ctx)
 	}
 	if !c.UseConnectStdio && c.Socket != "" {
+		if err := validateUnixSocket(c.Socket); err != nil {
+			return nil, err
+		}
 		var dialer net.Dialer
 		conn, err := dialer.DialContext(ctx, "unix", c.Socket)
 		if err != nil {
@@ -132,6 +136,13 @@ func startConnectStdio(ctx context.Context, executable, session string, extraEnv
 	}
 	args := []string{"connect"}
 	if session != "" && session != DefaultSession {
+		if !isValidSessionName(session) {
+			_ = inRead.Close()
+			_ = inWrite.Close()
+			_ = outRead.Close()
+			_ = outWrite.Close()
+			return nil, fmt.Errorf("invalid herdr-core session name %q", session)
+		}
 		args = append(args, "--session", session)
 	}
 	cmd := exec.Command(executable, args...)
@@ -522,7 +533,8 @@ type EventStream struct {
 	reader     *bufio.Reader
 	framed     *FramedConn
 	channel    uint32
-	frames     <-chan Frame
+	framedCh   *framedChannel
+	closedChan chan struct{}
 	pendingBuf []byte
 
 	closeOnce sync.Once
@@ -582,7 +594,15 @@ func (c *Client) EventsSubscribe(ctx context.Context, params EventsSubscribePara
 			return nil, err
 		}
 		// Keep the stream open after handshake; Next manages per-read cancellation.
-		stopHandshake()
+		// If ctx fired before stopHandshake could unregister the callback, the
+		// connection may already be closing asynchronously.
+		if !stopHandshake() {
+			_ = conn.Close()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, context.Canceled
+		}
 		return &EventStream{
 			Snapshot: snapshot,
 			conn:     conn,
@@ -620,7 +640,11 @@ func (es *EventStream) nextFramed(ctx context.Context) (StreamMessage, error) {
 	for {
 		if idx := bytes.IndexByte(es.pendingBuf, '\n'); idx >= 0 {
 			line := es.pendingBuf[:idx]
-			es.pendingBuf = es.pendingBuf[idx+1:]
+			if idx+1 >= len(es.pendingBuf) {
+				es.pendingBuf = nil
+			} else {
+				es.pendingBuf = es.pendingBuf[idx+1:]
+			}
 			msg, ok, err := decodeStreamLine(line)
 			if err != nil {
 				return StreamMessage{}, err
@@ -630,26 +654,70 @@ func (es *EventStream) nextFramed(ctx context.Context) (StreamMessage, error) {
 			}
 			continue
 		}
-		select {
-		case <-ctx.Done():
-			return StreamMessage{}, ctx.Err()
-		case frame, ok := <-es.frames:
-			if !ok {
-				if err := es.framed.readError(); err != nil {
-					return StreamMessage{}, err
-				}
-				return StreamMessage{}, io.EOF
-			}
-			switch frame.Kind {
-			case FrameData:
-				if len(frame.Payload) > 0 {
-					es.pendingBuf = append(es.pendingBuf, frame.Payload...)
-					_ = es.framed.SendCredit(es.channel, uint32(len(frame.Payload)))
-				}
-			case FrameClose:
-				return StreamMessage{}, io.EOF
-			}
+		frame, ok, err := es.nextFramedRaw(ctx)
+		if err != nil {
+			return StreamMessage{}, err
 		}
+		if !ok {
+			if readErr := es.framed.readError(); readErr != nil {
+				return StreamMessage{}, readErr
+			}
+			return StreamMessage{}, io.EOF
+		}
+		switch frame.Kind {
+		case FrameData:
+			if len(frame.Payload) > 0 {
+				if len(es.pendingBuf)+len(frame.Payload) > maxResponseBytes {
+					return StreamMessage{}, errors.New("herdr-core framed event exceeds maximum size")
+				}
+				es.pendingBuf = append(es.pendingBuf, frame.Payload...)
+				_ = es.framed.SendCredit(es.channel, uint32(len(frame.Payload)))
+			}
+		case FrameClose:
+			return StreamMessage{}, io.EOF
+		}
+	}
+}
+
+func (es *EventStream) nextFramedRaw(ctx context.Context) (Frame, bool, error) {
+	select {
+	case <-es.closedChan:
+		return Frame{}, false, nil
+	default:
+	}
+	if es.framedCh == nil {
+		return Frame{}, false, nil
+	}
+	select {
+	case frame := <-es.framedCh.frames:
+		return frame, true, nil
+	default:
+	}
+	select {
+	case <-ctx.Done():
+		return Frame{}, false, ctx.Err()
+	case <-es.closedChan:
+		return Frame{}, false, nil
+	case frame := <-es.framedCh.frames:
+		return frame, true, nil
+	case <-es.framedCh.done:
+		return es.drainFramedRaw()
+	case <-es.framed.closed:
+		return es.drainFramedRaw()
+	}
+}
+
+func (es *EventStream) drainFramedRaw() (Frame, bool, error) {
+	select {
+	case <-es.closedChan:
+		return Frame{}, false, nil
+	default:
+	}
+	select {
+	case frame := <-es.framedCh.frames:
+		return frame, true, nil
+	default:
+		return Frame{}, false, nil
 	}
 }
 
@@ -698,6 +766,9 @@ func decodeStreamLine(line []byte) (StreamMessage, bool, error) {
 // Close ends the subscription stream.
 func (es *EventStream) Close() error {
 	es.closeOnce.Do(func() {
+		if es.closedChan != nil {
+			close(es.closedChan)
+		}
 		if es.framed != nil {
 			_ = es.framed.SendClose(es.channel)
 			es.framed.unregisterChannel(es.channel)
@@ -708,6 +779,22 @@ func (es *EventStream) Close() error {
 		}
 	})
 	return es.closeErr
+}
+
+// framedChannel delivers multiplexed frames to one consumer without ever
+// closing its buffered channel, eliminating send-on-closed-channel panics
+// between readLoop and concurrent unregisterChannel/shutdown calls.
+type framedChannel struct {
+	frames       chan Frame
+	done         chan struct{}
+	closeOnce    sync.Once
+	remoteClosed bool
+}
+
+func (c *framedChannel) close() {
+	c.closeOnce.Do(func() {
+		close(c.done)
+	})
 }
 
 // FramedConn is a multiplexed herdr-core connection switched to framed binary
@@ -722,7 +809,7 @@ type FramedConn struct {
 
 	mu             sync.Mutex
 	pending        map[uint64]chan rpcResult
-	channels       map[uint32]chan Frame
+	channels       map[uint32]*framedChannel
 	earlyFrames    map[uint32][]Frame
 	closedChannels map[uint32]bool
 	readErr        error
@@ -768,7 +855,13 @@ func (c *Client) DialFramed(ctx context.Context, params HelloParams) (*FramedCon
 	}
 	reader := bufio.NewReaderSize(conn, 64<<10)
 	line, err := readJSONLine(reader)
-	stop()
+	if !stop() {
+		_ = conn.Close()
+		if ctx.Err() != nil {
+			return nil, HelloResult{}, ctx.Err()
+		}
+		return nil, HelloResult{}, context.Canceled
+	}
 	if err != nil {
 		_ = conn.Close()
 		if ctx.Err() != nil {
@@ -800,7 +893,7 @@ func (c *Client) DialFramed(ctx context.Context, params HelloParams) (*FramedCon
 		reader:         reader,
 		hello:          hello,
 		pending:        make(map[uint64]chan rpcResult),
-		channels:       make(map[uint32]chan Frame),
+		channels:       make(map[uint32]*framedChannel),
 		earlyFrames:    make(map[uint32][]Frame),
 		closedChannels: make(map[uint32]bool),
 		closed:         make(chan struct{}),
@@ -895,12 +988,13 @@ func (f *FramedConn) EventsSubscribe(ctx context.Context, params EventsSubscribe
 		return nil, errors.New("framed events.subscribe returned no channel")
 	}
 	channelID := *snapshot.Channel
-	frames := f.registerChannel(channelID)
+	framedCh := f.registerChannel(channelID)
 	return &EventStream{
-		Snapshot: snapshot,
-		framed:   f,
-		channel:  channelID,
-		frames:   frames,
+		Snapshot:   snapshot,
+		framed:     f,
+		channel:    channelID,
+		framedCh:   framedCh,
+		closedChan: make(chan struct{}),
 	}, nil
 }
 
@@ -914,37 +1008,51 @@ func (f *FramedConn) Close() error {
 	return err
 }
 
-func (f *FramedConn) registerChannel(channelID uint32) <-chan Frame {
+func (f *FramedConn) registerChannel(channelID uint32) *framedChannel {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	delete(f.closedChannels, channelID)
 	early := f.earlyFrames[channelID]
 	delete(f.earlyFrames, channelID)
 	size := framedChannelQueueSize
 	if len(early) > size {
 		size = len(early)
 	}
-	ch := make(chan Frame, size)
+	entry := &framedChannel{
+		frames: make(chan Frame, size),
+		done:   make(chan struct{}),
+	}
 	for _, frame := range early {
-		ch <- frame
+		if frame.Kind == FrameClose {
+			entry.remoteClosed = true
+		}
+		entry.frames <- frame
 	}
 	select {
 	case <-f.closed:
-		close(ch)
+		entry.close()
 	default:
-		f.channels[channelID] = ch
+		f.channels[channelID] = entry
 	}
-	return ch
+	return entry
 }
 
 func (f *FramedConn) unregisterChannel(channelID uint32) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if ch, ok := f.channels[channelID]; ok {
+	entry, ok := f.channels[channelID]
+	if ok {
 		delete(f.channels, channelID)
-		close(ch)
+		entry.close()
 	}
 	delete(f.earlyFrames, channelID)
-	f.closedChannels[channelID] = true
+	select {
+	case <-f.closed:
+	default:
+		if ok && !entry.remoteClosed {
+			f.closedChannels[channelID] = true
+		}
+	}
 }
 
 func (f *FramedConn) readError() error {
@@ -965,14 +1073,18 @@ func (f *FramedConn) shutdown(err error) {
 		}
 		close(f.closed)
 		for id, waiter := range f.pending {
-			waiter <- rpcResult{err: err}
+			select {
+			case waiter <- rpcResult{err: err}:
+			default:
+			}
 			delete(f.pending, id)
 		}
-		for channelID, ch := range f.channels {
-			close(ch)
+		for channelID, entry := range f.channels {
+			entry.close()
 			delete(f.channels, channelID)
 		}
 		clear(f.earlyFrames)
+		clear(f.closedChannels)
 	}
 	f.mu.Unlock()
 }
@@ -1023,31 +1135,49 @@ func (f *FramedConn) dispatchControl(payload []byte) {
 	}
 	f.mu.Lock()
 	waiter := f.pending[id]
+	delete(f.pending, id)
 	f.mu.Unlock()
 	if waiter == nil {
 		return
 	}
+	var res rpcResult
 	if env.Error != nil {
-		waiter <- rpcResult{err: env.Error.toError()}
-		return
+		res = rpcResult{err: env.Error.toError()}
+	} else {
+		res = rpcResult{result: env.Result}
 	}
-	waiter <- rpcResult{result: env.Result}
+	select {
+	case waiter <- res:
+	default:
+	}
 }
 
 func (f *FramedConn) dispatchChannel(frame Frame) {
 	f.mu.Lock()
-	ch, ok := f.channels[frame.Channel]
+	entry, ok := f.channels[frame.Channel]
 	if !ok {
-		if !f.closedChannels[frame.Channel] && len(f.earlyFrames[frame.Channel]) < maxEarlyFramesPerChan {
-			f.earlyFrames[frame.Channel] = append(f.earlyFrames[frame.Channel], frame)
+		if f.closedChannels[frame.Channel] {
+			if frame.Kind == FrameClose {
+				delete(f.closedChannels, frame.Channel)
+			}
+			f.mu.Unlock()
+			return
+		}
+		existing, hasChan := f.earlyFrames[frame.Channel]
+		if (hasChan || len(f.earlyFrames) < maxEarlyChannels) && len(existing) < maxEarlyFramesPerChan {
+			f.earlyFrames[frame.Channel] = append(existing, frame)
 		}
 		f.mu.Unlock()
 		return
 	}
+	if frame.Kind == FrameClose {
+		entry.remoteClosed = true
+	}
 	f.mu.Unlock()
 
 	select {
-	case ch <- frame:
+	case entry.frames <- frame:
+	case <-entry.done:
 	case <-f.closed:
 	}
 }

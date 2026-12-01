@@ -1,10 +1,16 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn } from "node:child_process";
+import { lstatSync } from "node:fs";
 import net from "node:net";
 import type { Duplex, Readable, Writable } from "node:stream";
+
+import { isValidHerdrCoreSession } from "./detector.js";
 
 export const FRAME_HEADER_BYTES = 9;
 export const MAX_FRAME_PAYLOAD_BYTES = 32 * 1024 * 1024;
 export const RPC_CHANNEL = 0;
+const MAX_HANDSHAKE_LINE_BYTES = 1 * 1024 * 1024;
+const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
+const CHILD_KILL_GRACE_MS = 200;
 
 export const FrameKind = {
   DATA: 0,
@@ -48,6 +54,11 @@ export function encodeFrame(
   kind: number,
   payload: Uint8Array = Buffer.alloc(0),
 ): Buffer {
+  if (payload.byteLength > MAX_FRAME_PAYLOAD_BYTES) {
+    throw new Error(
+      `herdr-core frame payload exceeds limit (${payload.byteLength} > ${MAX_FRAME_PAYLOAD_BYTES})`,
+    );
+  }
   const buf = Buffer.allocUnsafe(FRAME_HEADER_BYTES + payload.byteLength);
   buf.writeUInt32LE(channel >>> 0, 0);
   buf.writeUInt8(kind & 0xff, 4);
@@ -149,6 +160,28 @@ export interface HerdrCoreDialTarget {
   readonly connectTransport?: () => Promise<HerdrCoreTransport>;
 }
 
+function assertSafeUnixSocket(socketPath: string): void {
+  const info = lstatSync(socketPath);
+  if (info.isSymbolicLink()) {
+    throw new Error(`herdr-core socket must not be a symlink: ${socketPath}`);
+  }
+  if (!info.isSocket()) {
+    throw new Error(
+      `herdr-core socket path is not a Unix socket: ${socketPath}`,
+    );
+  }
+  if ((info.mode & 0o002) !== 0) {
+    throw new Error(
+      `herdr-core socket must not be world-writable: ${socketPath}`,
+    );
+  }
+  if (typeof process.getuid === "function" && info.uid !== process.getuid()) {
+    throw new Error(
+      `herdr-core socket is not owned by the current user: ${socketPath}`,
+    );
+  }
+}
+
 export async function openHerdrCoreTransport(
   target: HerdrCoreDialTarget,
 ): Promise<HerdrCoreTransport> {
@@ -158,14 +191,29 @@ export async function openHerdrCoreTransport(
 
   const platform = target.platform ?? process.platform;
   if (platform !== "win32" && target.socketPath) {
+    assertSafeUnixSocket(target.socketPath);
     return await new Promise<HerdrCoreTransport>((resolve, reject) => {
       const socket: Duplex = net.createConnection({ path: target.socketPath! });
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        socket.destroy();
+        reject(new Error("Timed out connecting to herdr-core Unix socket"));
+      }, DEFAULT_CONNECT_TIMEOUT_MS);
+      timer.unref();
       const onError = (err: Error): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         socket.destroy();
         reject(err);
       };
       socket.once("error", onError);
       socket.once("connect", () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         socket.off("error", onError);
         resolve({
           readable: socket,
@@ -181,17 +229,17 @@ export async function openHerdrCoreTransport(
   if (target.binaryPath) {
     const args = ["connect"];
     if (target.session && target.session !== "default") {
+      if (!isValidHerdrCoreSession(target.session)) {
+        throw new Error(`Invalid herdr-core session name: ${target.session}`);
+      }
       args.push("--session", target.session);
     }
-    const child: ChildProcessWithoutNullStreams = spawn(
-      target.binaryPath,
-      args,
-      {
-        env: target.env ?? process.env,
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-      },
-    );
+    const child = spawn(target.binaryPath, args, {
+      env: target.env ?? process.env,
+      // Ignore stderr so an unread stderr pipe can never deadlock hc connect.
+      stdio: ["pipe", "pipe", "ignore"],
+      windowsHide: true,
+    });
     return await new Promise<HerdrCoreTransport>((resolve, reject) => {
       const onError = (err: Error): void => {
         reject(err);
@@ -199,14 +247,35 @@ export async function openHerdrCoreTransport(
       child.once("error", onError);
       child.once("spawn", () => {
         child.off("error", onError);
+        let closed = false;
         resolve({
           readable: child.stdout,
           writable: child.stdin,
           close: () => {
-            if (!child.killed) {
+            if (closed) return;
+            closed = true;
+            try {
               child.stdin.end();
-              child.kill();
+            } catch {
+              // Ignore already-closed stdin.
             }
+            if (child.exitCode !== null || child.signalCode !== null) return;
+            try {
+              child.kill();
+            } catch {
+              return;
+            }
+            const killTimer = setTimeout(() => {
+              if (child.exitCode === null && child.signalCode === null) {
+                try {
+                  child.kill("SIGKILL");
+                } catch {
+                  // Ignore already-exited process.
+                }
+              }
+            }, CHILD_KILL_GRACE_MS);
+            killTimer.unref();
+            child.once("exit", () => clearTimeout(killTimer));
           },
         });
       });
@@ -264,7 +333,7 @@ export async function callHerdrCoreRpc<T = unknown>(
 
   return await new Promise<T>((resolve, reject) => {
     let settled = false;
-    let buffer = "";
+    let buffer: Buffer = Buffer.alloc(0);
     const timer = setTimeout(() => {
       finish(new Error(`herdr-core RPC "${method}" timed out`));
     }, timeoutMs);
@@ -273,6 +342,7 @@ export async function callHerdrCoreRpc<T = unknown>(
     const finish = (err: Error | null, value?: T): void => {
       if (settled) return;
       settled = true;
+      buffer = Buffer.alloc(0);
       clearTimeout(timer);
       transport.close();
       if (err) reject(err);
@@ -280,12 +350,20 @@ export async function callHerdrCoreRpc<T = unknown>(
     };
 
     transport.readable.on("data", (chunk: Buffer) => {
-      buffer += chunk.toString("utf8");
-      let newlineIndex = buffer.indexOf("\n");
+      if (settled) return;
+      if (buffer.length + chunk.length > MAX_FRAME_PAYLOAD_BYTES) {
+        finish(new Error(`herdr-core RPC "${method}" response exceeded limit`));
+        return;
+      }
+      buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
+      let newlineIndex = buffer.indexOf(0x0a);
       while (newlineIndex !== -1) {
-        const line = buffer.slice(0, newlineIndex).trim();
-        buffer = buffer.slice(newlineIndex + 1);
-        newlineIndex = buffer.indexOf("\n");
+        const line = buffer.subarray(0, newlineIndex).toString("utf8").trim();
+        buffer =
+          newlineIndex + 1 === buffer.length
+            ? Buffer.alloc(0)
+            : buffer.subarray(newlineIndex + 1);
+        newlineIndex = buffer.indexOf(0x0a);
         if (!line) continue;
         let parsed: JsonRpcReply;
         try {
@@ -304,6 +382,11 @@ export async function callHerdrCoreRpc<T = unknown>(
     });
 
     transport.readable.once("error", (err) => finish(err));
+    transport.readable.once("end", () => {
+      if (!settled) {
+        finish(new Error(`herdr-core connection ended during "${method}"`));
+      }
+    });
     transport.readable.once("close", () => {
       if (!settled) {
         finish(new Error(`herdr-core connection closed during "${method}"`));
@@ -373,7 +456,19 @@ export class HerdrCoreFramedSession {
       timer.unref();
 
       const onData = (chunk: Buffer): void => {
+        if (this.#closed) return;
         if (!this.#framed) {
+          if (
+            this.#handshakeBuffer.length + chunk.length >
+            MAX_HANDSHAKE_LINE_BYTES
+          ) {
+            settled = true;
+            clearTimeout(timer);
+            this.#handshakeBuffer = Buffer.alloc(0);
+            this.close();
+            reject(new Error("herdr-core framed hello reply exceeded limit"));
+            return;
+          }
           this.#handshakeBuffer =
             this.#handshakeBuffer.length === 0
               ? chunk
@@ -426,15 +521,18 @@ export class HerdrCoreFramedSession {
 
       const onEnd = (err?: Error): void => {
         clearTimeout(timer);
+        this.#handshakeBuffer = Buffer.alloc(0);
         if (!settled) {
           settled = true;
           reject(err ?? new Error("herdr-core closed before hello completed"));
         }
         this.#failAll(err);
+        this.#transport.close();
       };
 
       this.#transport.readable.on("data", onData);
       this.#transport.readable.once("error", (err) => onEnd(err));
+      this.#transport.readable.once("end", () => onEnd());
       this.#transport.readable.once("close", () => onEnd());
       this.#transport.writable.once("error", (err) => onEnd(err));
 
@@ -504,7 +602,12 @@ export class HerdrCoreFramedSession {
     params: Record<string, unknown> = {},
     timeoutMs = 15_000,
   ): Promise<T> {
-    if (this.#closed || !this.#framed) {
+    if (
+      this.#closed ||
+      !this.#framed ||
+      this.#transport.writable.destroyed ||
+      this.#transport.writable.writableEnded
+    ) {
       return Promise.reject(new Error("herdr-core framed session is not open"));
     }
     const id = this.#nextId++;
@@ -512,6 +615,14 @@ export class HerdrCoreFramedSession {
       JSON.stringify({ jsonrpc: "2.0", id, method, params }),
       "utf8",
     );
+    let encoded: Buffer;
+    try {
+      encoded = encodeFrame(RPC_CHANNEL, FrameKind.DATA, body);
+    } catch (err) {
+      return Promise.reject(
+        err instanceof Error ? err : new Error(String(err)),
+      );
+    }
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.#pending.delete(id);
@@ -523,15 +634,32 @@ export class HerdrCoreFramedSession {
         reject,
         timer,
       });
-      this.#transport.writable.write(
-        encodeFrame(RPC_CHANNEL, FrameKind.DATA, body),
-      );
+      try {
+        this.#transport.writable.write(encoded);
+      } catch (err) {
+        clearTimeout(timer);
+        this.#pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
   sendFrame(channel: number, kind: number, payload?: Uint8Array): void {
-    if (this.#closed || !this.#framed) return;
-    this.#transport.writable.write(encodeFrame(channel, kind, payload));
+    if (
+      this.#closed ||
+      !this.#framed ||
+      this.#transport.writable.destroyed ||
+      this.#transport.writable.writableEnded
+    ) {
+      return;
+    }
+    try {
+      this.#transport.writable.write(encodeFrame(channel, kind, payload));
+    } catch (error) {
+      const err = error instanceof Error ? error : new Error(String(error));
+      this.#failAll(err);
+      this.close();
+    }
   }
 
   sendData(channel: number, data: Uint8Array): void {

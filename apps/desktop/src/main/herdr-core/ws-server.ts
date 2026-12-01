@@ -4,6 +4,9 @@ import type { Duplex } from "node:stream";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const DEFAULT_MAX_MESSAGE_BYTES = 24 * 1024 * 1024;
+const MAX_CONTINUATION_FRAGMENTS = 4096;
+const CLOSE_DESTROY_TIMEOUT_MS = 2_000;
+const WS_KEY_PATTERN = /^[A-Za-z0-9+/]{16,64}={0,2}$/u;
 
 export const WsOpcode = {
   CONTINUATION: 0x0,
@@ -22,10 +25,12 @@ export interface WebSocketHandlers {
 }
 
 export interface WebSocketServerConnection {
-  sendText(text: string): void;
-  sendBinary(data: Uint8Array): void;
-  sendPong(payload?: Uint8Array): void;
+  sendText(text: string): boolean;
+  sendBinary(data: Uint8Array): boolean;
+  sendPong(payload?: Uint8Array): boolean;
+  onDrain(listener: () => void): () => void;
   close(code?: number, reason?: string): void;
+  readonly bufferedAmount: number;
   readonly closed: boolean;
 }
 
@@ -76,7 +81,12 @@ export function acceptWebSocket(
   const upgrade = String(req.headers.upgrade ?? "").toLowerCase();
   const key = req.headers["sec-websocket-key"];
   const version = req.headers["sec-websocket-version"];
-  if (upgrade !== "websocket" || typeof key !== "string" || version !== "13") {
+  const trimmedKey = typeof key === "string" ? key.trim() : "";
+  if (
+    upgrade !== "websocket" ||
+    !WS_KEY_PATTERN.test(trimmedKey) ||
+    version !== "13"
+  ) {
     if (!socket.destroyed) {
       socket.end(
         "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
@@ -86,7 +96,7 @@ export function acceptWebSocket(
   }
 
   const accept = createHash("sha1")
-    .update(`${key.trim()}${WS_GUID}`)
+    .update(`${trimmedKey}${WS_GUID}`)
     .digest("base64");
   socket.write(
     [
@@ -104,17 +114,37 @@ export function acceptWebSocket(
   let buffer: Buffer = head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
   let fragmentedOpcode: number | null = null;
   let fragmentChunks: Buffer[] = [];
+  let fragmentCount = 0;
   let fragmentBytes = 0;
+  let destroyTimer: NodeJS.Timeout | undefined;
+
+  const clearBuffers = (): void => {
+    buffer = Buffer.alloc(0);
+    fragmentedOpcode = null;
+    fragmentChunks = [];
+    fragmentCount = 0;
+    fragmentBytes = 0;
+  };
+
+  const clearDestroyTimer = (): void => {
+    if (destroyTimer) {
+      clearTimeout(destroyTimer);
+      destroyTimer = undefined;
+    }
+  };
 
   const notifyClose = (code: number, reason: string): void => {
     if (closed) return;
     closed = true;
+    clearBuffers();
+    clearDestroyTimer();
     handlers.onClose?.(code, reason);
   };
 
   const closeConnection = (code = 1000, reason = ""): void => {
     if (closed) return;
     closed = true;
+    clearBuffers();
     if (!socket.destroyed) {
       const reasonBuf = Buffer.from(reason, "utf8").subarray(0, 123);
       const payload = Buffer.allocUnsafe(2 + reasonBuf.length);
@@ -124,6 +154,12 @@ export function acceptWebSocket(
         socket.end(encodeServerWsFrame(WsOpcode.CLOSE, payload));
       } catch {
         socket.destroy();
+      }
+      if (!socket.destroyed) {
+        destroyTimer = setTimeout(() => {
+          if (!socket.destroyed) socket.destroy();
+        }, CLOSE_DESTROY_TIMEOUT_MS);
+        destroyTimer.unref();
       }
     }
     handlers.onClose?.(code, reason);
@@ -138,10 +174,16 @@ export function acceptWebSocket(
       const first = buffer[0]!;
       const second = buffer[1]!;
       const fin = (first & 0x80) !== 0;
+      const rsv = first & 0x70;
       const opcode = first & 0x0f;
       const masked = (second & 0x80) !== 0;
       let payloadLen = second & 0x7f;
       let offset = 2;
+
+      if (rsv !== 0) {
+        failProtocol(1002, "Unsupported RSV bits");
+        return;
+      }
 
       if (!masked) {
         // RFC 6455 §5.1: client-to-server frames MUST be masked.
@@ -179,7 +221,10 @@ export function acceptWebSocket(
       for (let i = 0; i < payloadLen; i += 1) {
         payload[i] = buffer[dataOffset + i]! ^ mask[i & 3]!;
       }
-      buffer = buffer.subarray(frameTotal);
+      buffer =
+        frameTotal === buffer.length
+          ? Buffer.alloc(0)
+          : buffer.subarray(frameTotal);
 
       if (opcode >= 0x8) {
         if (!fin || payloadLen > 125) {
@@ -187,8 +232,13 @@ export function acceptWebSocket(
           return;
         }
         if (opcode === WsOpcode.PING) {
-          if (!socket.destroyed) {
-            socket.write(encodeServerWsFrame(WsOpcode.PONG, payload));
+          if (!socket.destroyed && !socket.writableEnded) {
+            try {
+              socket.write(encodeServerWsFrame(WsOpcode.PONG, payload));
+            } catch {
+              closeConnection(1006, "Write failed");
+              return;
+            }
           }
         } else if (opcode === WsOpcode.CLOSE) {
           const code = payload.length >= 2 ? payload.readUInt16BE(0) : 1000;
@@ -205,17 +255,25 @@ export function acceptWebSocket(
           failProtocol(1002, "Unexpected continuation frame");
           return;
         }
+        fragmentCount += 1;
+        if (fragmentCount > MAX_CONTINUATION_FRAGMENTS) {
+          failProtocol(1009, "Too many continuation fragments");
+          return;
+        }
         fragmentBytes += payload.length;
         if (fragmentBytes > maxMessageBytes) {
           failProtocol(1009, "Message too large");
           return;
         }
-        fragmentChunks.push(payload);
+        if (payload.length > 0) {
+          fragmentChunks.push(payload);
+        }
         if (fin) {
           const full = Buffer.concat(fragmentChunks);
           const finalOpcode = fragmentedOpcode;
           fragmentedOpcode = null;
           fragmentChunks = [];
+          fragmentCount = 0;
           fragmentBytes = 0;
           if (finalOpcode === WsOpcode.TEXT) {
             handlers.onText?.(full.toString("utf8"));
@@ -236,7 +294,8 @@ export function acceptWebSocket(
           }
         } else {
           fragmentedOpcode = opcode;
-          fragmentChunks = [payload];
+          fragmentChunks = payload.length > 0 ? [payload] : [];
+          fragmentCount = 1;
           fragmentBytes = payload.length;
         }
       } else {
@@ -247,10 +306,14 @@ export function acceptWebSocket(
   };
 
   socket.on("data", (chunk: Buffer) => {
+    if (closed) return;
     buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
     processBuffer();
   });
-  socket.on("close", () => notifyClose(1006, "Connection closed"));
+  socket.on("close", () => {
+    clearDestroyTimer();
+    notifyClose(1006, "Connection closed");
+  });
   socket.on("error", (err) => {
     handlers.onError?.(err);
     notifyClose(1006, err.message);
@@ -260,23 +323,39 @@ export function acceptWebSocket(
     queueMicrotask(processBuffer);
   }
 
+  const writeFrame = (frame: Buffer): boolean => {
+    if (closed || socket.destroyed || socket.writableEnded) return false;
+    try {
+      return socket.write(frame);
+    } catch {
+      closeConnection(1006, "Write failed");
+      return false;
+    }
+  };
+
   return {
     get closed() {
       return closed;
     },
-    sendText(text: string): void {
-      if (closed || socket.destroyed) return;
-      socket.write(
+    get bufferedAmount() {
+      return socket.writableLength;
+    },
+    sendText(text: string): boolean {
+      return writeFrame(
         encodeServerWsFrame(WsOpcode.TEXT, Buffer.from(text, "utf8")),
       );
     },
-    sendBinary(data: Uint8Array): void {
-      if (closed || socket.destroyed) return;
-      socket.write(encodeServerWsFrame(WsOpcode.BINARY, data));
+    sendBinary(data: Uint8Array): boolean {
+      return writeFrame(encodeServerWsFrame(WsOpcode.BINARY, data));
     },
-    sendPong(payload?: Uint8Array): void {
-      if (closed || socket.destroyed) return;
-      socket.write(encodeServerWsFrame(WsOpcode.PONG, payload));
+    sendPong(payload?: Uint8Array): boolean {
+      return writeFrame(encodeServerWsFrame(WsOpcode.PONG, payload));
+    },
+    onDrain(listener: () => void): () => void {
+      socket.on("drain", listener);
+      return () => {
+        socket.off("drain", listener);
+      };
     },
     close: closeConnection,
   };

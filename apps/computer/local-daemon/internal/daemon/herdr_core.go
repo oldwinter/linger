@@ -42,12 +42,13 @@ const serviceFeatureHerdrCoreStatusKind = "herdr_core_status_kind"
 const ownerHerdrCoreAgentID = "herdr-core"
 
 const (
-	herdrCoreMaxPutBytes  = 8 << 20
-	herdrCoreMaxReadLines = 5000
-	herdrCoreMaxKeys      = 128
-	herdrCoreMaxLabels    = 32
-	herdrCoreMaxCols      = 500
-	herdrCoreMaxRows      = 200
+	herdrCoreMaxPutBytes       = 8 << 20
+	herdrCoreMaxPutBase64Bytes = ((herdrCoreMaxPutBytes + 2) / 3) * 4
+	herdrCoreMaxReadLines      = 5000
+	herdrCoreMaxKeys           = 128
+	herdrCoreMaxLabels         = 32
+	herdrCoreMaxCols           = 500
+	herdrCoreMaxRows           = 200
 )
 
 // HerdrCoreClient is the subset of *herdrcore.Client the Local Computer Daemon
@@ -867,8 +868,11 @@ func (d *Daemon) herdrCorePut(ctx context.Context, arguments json.RawMessage) ma
 	if encoded == "" {
 		encoded = req.Data
 	}
-	if address == "" || name == "" {
-		return map[string]any{"status": "invalid_arguments", "detail": "address and name are required"}
+	if address == "" || !validHerdrCorePutFilename(name) {
+		return map[string]any{"status": "invalid_arguments", "detail": "address and a safe filename are required"}
+	}
+	if len(encoded) > herdrCoreMaxPutBase64Bytes {
+		return map[string]any{"status": "invalid_arguments", "detail": "upload exceeds 8 MiB limit"}
 	}
 	raw, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
@@ -1038,6 +1042,9 @@ func (d *Daemon) herdrCoreFileWrite(ctx context.Context, arguments json.RawMessa
 	var encoded string
 	switch {
 	case req.DataBase64 != nil:
+		if len(*req.DataBase64) > herdrCoreMaxPutBase64Bytes {
+			return map[string]any{"status": "invalid_arguments", "detail": "file exceeds 8 MiB limit"}
+		}
 		raw, err := base64.StdEncoding.DecodeString(*req.DataBase64)
 		if err != nil {
 			return map[string]any{"status": "invalid_arguments", "detail": "data_base64 must be valid base64"}
@@ -1047,6 +1054,9 @@ func (d *Daemon) herdrCoreFileWrite(ctx context.Context, arguments json.RawMessa
 		}
 		encoded = *req.DataBase64
 	case req.Data != nil:
+		if len(*req.Data) > herdrCoreMaxPutBase64Bytes {
+			return map[string]any{"status": "invalid_arguments", "detail": "file exceeds 8 MiB limit"}
+		}
 		raw, err := base64.StdEncoding.DecodeString(*req.Data)
 		if err != nil {
 			return map[string]any{"status": "invalid_arguments", "detail": "data must be valid base64"}
@@ -1115,6 +1125,9 @@ func (d *Daemon) herdrCoreFileEdit(ctx context.Context, arguments json.RawMessag
 		})
 		if err != nil {
 			return herdrCoreErrorResult(err, false)
+		}
+		if readRes.Lines > 0 && (readRes.First > 1 || readRes.Last < readRes.Lines) {
+			return map[string]any{"status": "conflict", "detail": "file exceeds single read window for replace_all; apply explicit edits instead"}
 		}
 		if !strings.Contains(readRes.Text, *req.Old) {
 			return map[string]any{"status": "conflict", "detail": "old text was not found in file"}
@@ -1483,6 +1496,16 @@ func decodeBase64OrRaw(encoded string) string {
 		return encoded
 	}
 	return string(raw)
+}
+
+func validHerdrCorePutFilename(name string) bool {
+	if name == "" || len(name) > 255 || name == "." || name == ".." {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) || strings.ContainsFunc(name, unicode.IsControl) {
+		return false
+	}
+	return true
 }
 
 func firstAddress(primary, fallback string) string {

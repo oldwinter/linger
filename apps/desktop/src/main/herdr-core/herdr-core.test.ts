@@ -1,6 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
+import { symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -9,8 +11,10 @@ import { PairingManager, ensureHostId } from "../companion/pairing.js";
 import { silentLog, tempDirectory } from "../test-support.js";
 import {
   detectHerdrCore,
+  isValidHerdrCoreSession,
   locateHerdrCoreBinary,
   parseHcVersionOutput,
+  resolveHerdrCoreSession,
   resolveHerdrCoreSocketPath,
   startHerdrCoreServer,
 } from "./detector.js";
@@ -20,6 +24,7 @@ import {
   validatePutFilename,
 } from "./local-bridge.js";
 import {
+  callHerdrCoreRpc,
   decodeCreditPayload,
   decodeFocusPayload,
   decodeResizePayload,
@@ -34,6 +39,7 @@ import {
   type HerdrCoreFrame,
   type HerdrCoreTransport,
 } from "./protocol.js";
+import { acceptWebSocket } from "./ws-server.js";
 
 function createInMemoryHerdrCore(options: {
   readonly onRpc?: (method: string, params: Record<string, unknown>) => unknown;
@@ -1402,5 +1408,473 @@ describe("HerdrCoreLocalBridge HTTP, put limits, observe enforcement, and Compan
         size: { cols: 120, rows: 36 },
       },
     });
+  });
+
+  it("blocks WS put in observe mode, rejects concurrent mode switches, enforces maxSessions, and handles malformed URLs", async () => {
+    let nextChannel = 1;
+    let releaseSecondAttach: (() => void) | undefined;
+    const secondAttachHold = new Promise<void>((resolve) => {
+      releaseSecondAttach = resolve;
+    });
+
+    const connectSlowAttachTransport =
+      async (): Promise<HerdrCoreTransport> => {
+        const clientToServer = new PassThrough();
+        const serverToClient = new PassThrough();
+        let framed = false;
+        let lineBuf = "";
+        const decoder = new FrameDecoder();
+
+        clientToServer.on("data", (chunk: Buffer) => {
+          if (!framed) {
+            lineBuf += chunk.toString("utf8");
+            const nl = lineBuf.indexOf("\n");
+            if (nl === -1) return;
+            const req = JSON.parse(lineBuf.slice(0, nl)) as { id: number };
+            lineBuf = "";
+            serverToClient.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: req.id,
+                result: { generation: 1, framed: true, version: "0.1.21" },
+              })}\n`,
+            );
+            framed = true;
+            return;
+          }
+          for (const frame of decoder.push(chunk)) {
+            if (
+              frame.channel !== RPC_CHANNEL ||
+              frame.kind !== FrameKind.DATA
+            ) {
+              continue;
+            }
+            const req = JSON.parse(frame.payload.toString("utf8")) as {
+              id: number;
+              method: string;
+              params?: Record<string, unknown>;
+            };
+            if (req.method === "terminal.attach") {
+              const ch = nextChannel++;
+              const sendReply = () => {
+                serverToClient.write(
+                  encodeFrame(
+                    RPC_CHANNEL,
+                    FrameKind.DATA,
+                    Buffer.from(
+                      JSON.stringify({
+                        jsonrpc: "2.0",
+                        id: req.id,
+                        result: {
+                          channel: ch,
+                          terminal: {
+                            address:
+                              typeof req.params?.terminal === "string"
+                                ? req.params.terminal
+                                : "t1",
+                            cols: 100,
+                            rows: 30,
+                            state: "live",
+                            cwd: "/",
+                            argv: ["sh"],
+                            labels: {},
+                            created_ms: 1000,
+                          },
+                        },
+                      }),
+                      "utf8",
+                    ),
+                  ),
+                );
+              };
+              if (ch === 2) {
+                void secondAttachHold.then(sendReply);
+              } else {
+                sendReply();
+              }
+            }
+          }
+        });
+
+        return {
+          readable: serverToClient,
+          writable: clientToServer,
+          close: () => {
+            clientToServer.end();
+            serverToClient.end();
+          },
+        };
+      };
+
+    const bridge = new HerdrCoreLocalBridge({
+      maxSessions: 1,
+      dialTargetOverride: () => ({
+        connectTransport: connectSlowAttachTransport,
+      }),
+      log: silentLog,
+    });
+    const port = await bridge.start();
+    cleanups.push(() => bridge.stop());
+    const token = bridge.token();
+
+    // Validate control characters are rejected by validatePutFilename.
+    expect(validatePutFilename("bad\nname.txt")).toBeNull();
+    expect(validatePutFilename("bad\x00name.txt")).toBeNull();
+
+    const ws = await openRawWsClient({
+      port,
+      path: `/herdr-core/attach?address=t1&observe=true&token=${encodeURIComponent(token)}`,
+    });
+    cleanups.push(async () => ws.close());
+    await ws.waitForMessage(
+      (m) =>
+        m.kind === "text" && m.data.toString("utf8").includes('"attached"'),
+    );
+
+    // 1. WS put while observe=true MUST be rejected with OBSERVE_ONLY.
+    ws.sendText(
+      JSON.stringify({
+        type: "put",
+        name: "safe.txt",
+        data_base64: Buffer.from("secret").toString("base64"),
+      }),
+    );
+    const observePutErr = await ws.waitForMessage(
+      (m) =>
+        m.kind === "text" && m.data.toString("utf8").includes("OBSERVE_ONLY"),
+    );
+    expect(JSON.parse(observePutErr.data.toString("utf8"))).toMatchObject({
+      type: "error",
+      code: "OBSERVE_ONLY",
+    });
+
+    // 2. Second concurrent WS upgrade exceeds maxSessions=1 -> 503 Service Unavailable.
+    await expect(
+      openRawWsClient({
+        port,
+        path: `/herdr-core/attach?address=t1&observe=true&token=${encodeURIComponent(token)}`,
+      }),
+    ).rejects.toThrow("503 Service Unavailable");
+
+    // 3. Concurrent mode switch while first mode switch is still attaching -> MODE_SWITCH_IN_PROGRESS.
+    ws.sendText(JSON.stringify({ type: "mode", observe: false }));
+    ws.sendText(JSON.stringify({ type: "mode", observe: true }));
+    const modeBusyErr = await ws.waitForMessage(
+      (m) =>
+        m.kind === "text" &&
+        m.data.toString("utf8").includes("MODE_SWITCH_IN_PROGRESS"),
+    );
+    expect(JSON.parse(modeBusyErr.data.toString("utf8"))).toMatchObject({
+      type: "error",
+      code: "MODE_SWITCH_IN_PROGRESS",
+    });
+    releaseSecondAttach?.();
+    await ws.waitForMessage(
+      (m) =>
+        m.kind === "text" &&
+        m.data.toString("utf8").includes('"observe":false'),
+    );
+
+    // 4. Malformed upgrade URL returns 400 Bad Request without crashing bridge.
+    const rawResp = await new Promise<string>((resolve, reject) => {
+      const sock = net.createConnection({ host: "127.0.0.1", port });
+      let data = "";
+      sock.once("connect", () => {
+        sock.write(
+          [
+            "GET http://[::1 HTTP/1.1",
+            `Host: 127.0.0.1:${port}`,
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`,
+            "Sec-WebSocket-Version: 13",
+            "",
+            "",
+          ].join("\r\n"),
+        );
+      });
+      sock.on("data", (chunk) => {
+        data += chunk.toString("utf8");
+      });
+      sock.once("end", () => resolve(data));
+      sock.once("error", reject);
+    });
+    expect(rawResp).toContain("400 Bad Request");
+  });
+
+  it("hardens detector session/socket validation, UTF-8 chunked RPC decoding, and WebSocket framing", async () => {
+    // Session sanitization and relative HC_SOCKET rejection.
+    expect(isValidHerdrCoreSession("work_1")).toBe(true);
+    expect(isValidHerdrCoreSession("../evil")).toBe(false);
+    expect(isValidHerdrCoreSession("--flag")).toBe(false);
+    expect(resolveHerdrCoreSession({ HC_SESSION: "../evil" })).toBe("default");
+    expect(
+      resolveHerdrCoreSocketPath({
+        platform: "darwin",
+        env: { HC_SOCKET: "relative/core.sock", HC_SESSION: "--flag" },
+        homeDir: "/Users/alice",
+      }),
+    ).toBe("/Users/alice/.local/state/herdr-core/default/default.sock");
+
+    // Multi-byte UTF-8 RPC response split mid-character across chunks decodes cleanly.
+    const utf8Text = "hello \u2603 \u00e9 world";
+    const chunkedTransport = async (): Promise<HerdrCoreTransport> => {
+      const clientToServer = new PassThrough();
+      const serverToClient = new PassThrough();
+      clientToServer.once("data", () => {
+        const raw = Buffer.from(
+          `${JSON.stringify({ jsonrpc: "2.0", id: 1, result: { text: utf8Text } })}\n`,
+          "utf8",
+        );
+        // Feed one byte at a time so multi-byte sequences split across chunks.
+        for (let i = 0; i < raw.length; i += 1) {
+          serverToClient.write(raw.subarray(i, i + 1));
+        }
+      });
+      return {
+        readable: serverToClient,
+        writable: clientToServer,
+        close: () => {
+          clientToServer.end();
+          serverToClient.end();
+        },
+      };
+    };
+    const decoded = await callHerdrCoreRpc<{ readonly text: string }>(
+      { connectTransport: chunkedTransport },
+      "terminal.read",
+      {},
+    );
+    expect(decoded.text).toBe(utf8Text);
+
+    // WebSocket server rejects CRLF/invalid Sec-WebSocket-Key and non-zero RSV bits.
+    const badKeySock = new PassThrough();
+    const badKeyOut: Buffer[] = [];
+    badKeySock.on("data", (c: Buffer) => badKeyOut.push(c));
+    const rejected = acceptWebSocket(
+      {
+        headers: {
+          upgrade: "websocket",
+          "sec-websocket-key": "bad\r\nX-Injected: yes",
+          "sec-websocket-version": "13",
+        },
+      } as unknown as http.IncomingMessage,
+      badKeySock,
+      Buffer.alloc(0),
+      {},
+    );
+    expect(rejected).toBeNull();
+    expect(Buffer.concat(badKeyOut).toString("utf8")).toContain(
+      "400 Bad Request",
+    );
+
+    const rsvSock = new PassThrough();
+    let closedCode = 0;
+    const accepted = acceptWebSocket(
+      {
+        headers: {
+          upgrade: "websocket",
+          "sec-websocket-key": randomBytes(16).toString("base64"),
+          "sec-websocket-version": "13",
+        },
+      } as unknown as http.IncomingMessage,
+      rsvSock,
+      Buffer.alloc(0),
+      {
+        onClose: (code) => {
+          closedCode = code;
+        },
+      },
+    );
+    expect(accepted).not.toBeNull();
+    // Masked frame with RSV1=1 (0x40) must fail protocol with 1002.
+    const rsvFrame = Buffer.from([0xc1, 0x80, 0x01, 0x02, 0x03, 0x04]);
+    rsvSock.emit("data", rsvFrame);
+    expect(closedCode).toBe(1002);
+    expect(accepted?.closed).toBe(true);
+
+    // On Unix, symlink socket must be rejected by both detector and RPC dialer.
+    if (process.platform !== "win32") {
+      const dir = tempDirectory();
+      const realSocket = path.join(dir, "real.sock");
+      const symlinkSocket = path.join(dir, "link.sock");
+      const fakeServer = net.createServer();
+      await new Promise<void>((resolve) =>
+        fakeServer.listen(realSocket, resolve),
+      );
+      cleanups.push(
+        () => new Promise<void>((resolve) => fakeServer.close(() => resolve())),
+      );
+      symlinkSync(realSocket, symlinkSocket);
+
+      const detected = await detectHerdrCore({
+        platform: process.platform,
+        env: { HC_SOCKET: symlinkSocket },
+        homeDir: dir,
+        isExecutable: () => false,
+      });
+      expect(detected.running).toBe(false);
+      await expect(
+        callHerdrCoreRpc({ socketPath: symlinkSocket }, "server.status", {}),
+      ).rejects.toThrow("symlink");
+
+      const regularFile = path.join(dir, "reg.sock");
+      writeFileSync(regularFile, "not a socket");
+      await expect(
+        callHerdrCoreRpc({ socketPath: regularFile }, "server.status", {}),
+      ).rejects.toThrow("Unix socket");
+    }
+  });
+
+  it("enforces MAX_CONTINUATION_FRAGMENTS on zero-byte continuation frames", () => {
+    const sock = new PassThrough();
+    let closedCode = 0;
+    let closedReason = "";
+    const conn = acceptWebSocket(
+      {
+        headers: {
+          upgrade: "websocket",
+          "sec-websocket-key": randomBytes(16).toString("base64"),
+          "sec-websocket-version": "13",
+        },
+      } as unknown as http.IncomingMessage,
+      sock,
+      Buffer.alloc(0),
+      {
+        onClose: (code, reason) => {
+          closedCode = code;
+          closedReason = reason;
+        },
+      },
+    );
+    expect(conn).not.toBeNull();
+
+    // Start fragmented TEXT message with fin=0, opcode=1, 0-byte masked payload.
+    const startFrame = Buffer.from([0x01, 0x80, 0x01, 0x02, 0x03, 0x04]);
+    // Zero-byte masked continuation frame (fin=0, opcode=0, len=0).
+    const emptyContinuation = Buffer.from([0x00, 0x80, 0x05, 0x06, 0x07, 0x08]);
+
+    // 1 initial frame + 4095 zero-byte continuations = 4096 (at limit, still open).
+    sock.emit(
+      "data",
+      Buffer.concat([startFrame, ...Array(4095).fill(emptyContinuation)]),
+    );
+    expect(conn?.closed).toBe(false);
+
+    // 4096th zero-byte continuation (4097th fragment) MUST trip 1009 close.
+    sock.emit("data", emptyContinuation);
+    expect(conn?.closed).toBe(true);
+    expect(closedCode).toBe(1009);
+    expect(closedReason).toContain("Too many continuation fragments");
+  });
+
+  it("handles synchronous encodeFrame and writable.write errors in HerdrCoreFramedSession.sendFrame without uncaught throw", async () => {
+    // 1. Synchronous writable.write throw fails pending RPCs, triggers onClose, and closes transport.
+    let closedTransport = false;
+    let onCloseError: Error | undefined;
+    const writeErr = new Error("EPIPE synchronous write failure");
+    const serverToClient = new PassThrough();
+    const clientToServer = new PassThrough();
+    let throwOnWrite = false;
+    const originalWrite = clientToServer.write.bind(clientToServer);
+    clientToServer.write = ((
+      chunk: unknown,
+      encodingOrCb?:
+        | BufferEncoding
+        | ((error: Error | null | undefined) => void),
+      cb?: (error: Error | null | undefined) => void,
+    ): boolean => {
+      if (throwOnWrite) {
+        throw writeErr;
+      }
+      if (typeof encodingOrCb === "function") {
+        return originalWrite(chunk, encodingOrCb);
+      }
+      if (encodingOrCb !== undefined) {
+        return originalWrite(chunk, encodingOrCb, cb);
+      }
+      return originalWrite(chunk);
+    }) as typeof clientToServer.write;
+
+    clientToServer.once("data", (chunk: Buffer) => {
+      const req = JSON.parse(chunk.toString("utf8").trim()) as {
+        readonly id: number;
+      };
+      serverToClient.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { generation: 1, framed: true, version: "0.1.21" },
+        })}\n`,
+      );
+    });
+
+    const { session } = await HerdrCoreFramedSession.connect(
+      {
+        connectTransport: async () => ({
+          readable: serverToClient,
+          writable: clientToServer,
+          close: () => {
+            closedTransport = true;
+            clientToServer.end();
+            serverToClient.end();
+          },
+        }),
+      },
+      {
+        onClose: (err) => {
+          onCloseError = err;
+        },
+      },
+    );
+
+    const pendingRpc = session.call("server.status", {}, 5_000);
+    throwOnWrite = true;
+    expect(() =>
+      session.sendData(1, Buffer.from("hello", "utf8")),
+    ).not.toThrow();
+    await expect(pendingRpc).rejects.toThrow("EPIPE synchronous write failure");
+    expect(onCloseError?.message).toBe("EPIPE synchronous write failure");
+    expect(closedTransport).toBe(true);
+
+    // 2. Oversized payload triggering encodeFrame throw also closes cleanly without escaping.
+    let oversizeClosedTransport = false;
+    let oversizeOnCloseError: Error | undefined;
+    const serverToClient2 = new PassThrough();
+    const clientToServer2 = new PassThrough();
+    clientToServer2.once("data", (chunk: Buffer) => {
+      const req = JSON.parse(chunk.toString("utf8").trim()) as {
+        readonly id: number;
+      };
+      serverToClient2.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: { generation: 1, framed: true, version: "0.1.21" },
+        })}\n`,
+      );
+    });
+    const { session: session2 } = await HerdrCoreFramedSession.connect(
+      {
+        connectTransport: async () => ({
+          readable: serverToClient2,
+          writable: clientToServer2,
+          close: () => {
+            oversizeClosedTransport = true;
+            clientToServer2.end();
+            serverToClient2.end();
+          },
+        }),
+      },
+      {
+        onClose: (err) => {
+          oversizeOnCloseError = err;
+        },
+      },
+    );
+    const oversizedPayload = new Uint8Array(32 * 1024 * 1024 + 1);
+    expect(() => session2.sendData(1, oversizedPayload)).not.toThrow();
+    expect(oversizeOnCloseError?.message).toContain("exceeds limit");
+    expect(oversizeClosedTransport).toBe(true);
   });
 });

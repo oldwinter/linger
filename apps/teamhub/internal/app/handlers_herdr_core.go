@@ -8,7 +8,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -36,6 +38,8 @@ const (
 	herdrCoreAttachTokenTTL    = 60 * time.Second
 	herdrCoreAttachWSPath      = "/v1/herdr-core/attach"
 	herdrCoreMaxPutBodyBytes   = 16 << 20
+	herdrCoreMaxWSFrameBytes   = 2 << 20
+	herdrCoreWSWriteTimeout    = 15 * time.Second
 	herdrCoreOpCacheTTL        = 15 * time.Minute
 	herdrCoreOpCacheMaxEntries = 1024
 )
@@ -91,6 +95,9 @@ func newHerdrCoreOpCache() *herdrCoreOpCache {
 func (c *herdrCoreOpCache) lookup(key string, hash [32]byte, now time.Time) (agentapi.AgentHerdrCoreCallResponse, bool, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.entries == nil {
+		return agentapi.AgentHerdrCoreCallResponse{}, false, false
+	}
 	entry, ok := c.entries[key]
 	if !ok {
 		return agentapi.AgentHerdrCoreCallResponse{}, false, false
@@ -108,6 +115,9 @@ func (c *herdrCoreOpCache) lookup(key string, hash [32]byte, now time.Time) (age
 func (c *herdrCoreOpCache) store(key string, hash [32]byte, response agentapi.AgentHerdrCoreCallResponse, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = map[string]herdrCoreOpEntry{}
+	}
 	if len(c.entries) >= herdrCoreOpCacheMaxEntries {
 		for existingKey, existing := range c.entries {
 			if !now.Before(existing.expiresAt) {
@@ -129,10 +139,7 @@ func (c *herdrCoreOpCache) store(key string, hash [32]byte, response agentapi.Ag
 }
 
 func (a *App) herdrCoreOpCache() *herdrCoreOpCache {
-	if a.herdrCoreOps == nil {
-		a.herdrCoreOps = newHerdrCoreOpCache()
-	}
-	return a.herdrCoreOps
+	return &a.herdrCoreOps
 }
 
 // reportLocalComputerHerdrCoreEvent accepts a runner.herdr_core_event forwarded
@@ -652,13 +659,14 @@ func (a *App) putHerdrCoreTerminalFile(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "address, name, and data_base64 are required")
 		return
 	}
-	if strings.TrimSpace(request.Address) == "" || strings.TrimSpace(request.Name) == "" {
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "address and name are required")
+	name := strings.TrimSpace(request.Name)
+	if strings.TrimSpace(request.Address) == "" || !validHerdrCorePutFilename(name) {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "address and a safe filename are required")
 		return
 	}
 	result, ok := a.callOwnerHerdrCore(c, "put", map[string]any{
 		"address":     strings.TrimSpace(request.Address),
-		"name":        strings.TrimSpace(request.Name),
+		"name":        name,
 		"data_base64": request.DataBase64,
 	}, 0)
 	if !ok {
@@ -782,6 +790,12 @@ func (a *App) attachHerdrCoreTerminal(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "WebSocket upgrade is required")
 		return
 	}
+	// Verify Origin before minting attach tokens or dialing Node Services so
+	// cross-origin pages cannot trigger upstream attaches or PTY resizes.
+	if !a.allowHerdrCoreWSOrigin(c.Request) {
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "WebSocket origin is not permitted")
+		return
+	}
 	if a.cfg.NodeServicesURL == "" || a.cfg.NodeServicesInternalToken == "" {
 		a.writeError(c, http.StatusServiceUnavailable, "HERDR_CORE_UNAVAILABLE", "Node Services PTY relay is unavailable")
 		return
@@ -805,13 +819,16 @@ func (a *App) attachHerdrCoreTerminal(c *gin.Context) {
 		a.internalError(c, "sign herdr-core attach token", err)
 		return
 	}
-	upstreamURL, err := herdrCoreAttachUpstreamURL(a.cfg.NodeServicesURL, token)
+	upstreamURL, err := herdrCoreAttachUpstreamURL(a.cfg.NodeServicesURL)
 	if err != nil {
 		a.internalError(c, "build herdr-core attach URL", err)
 		return
 	}
 	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
-	upstreamConn, upstreamResp, err := dialer.DialContext(c.Request.Context(), upstreamURL, nil)
+	upstreamHeaders := http.Header{
+		"Authorization": []string{"Bearer " + token},
+	}
+	upstreamConn, upstreamResp, err := dialer.DialContext(c.Request.Context(), upstreamURL, upstreamHeaders)
 	if err != nil {
 		if upstreamResp != nil {
 			_ = upstreamResp.Body.Close()
@@ -849,26 +866,125 @@ func (a *App) allowHerdrCoreWSOrigin(r *http.Request) bool {
 		return true
 	}
 	parsedOrigin, err := url.Parse(origin)
-	if err != nil || parsedOrigin.Host == "" {
+	if err != nil || parsedOrigin.Host == "" || parsedOrigin.User != nil ||
+		(parsedOrigin.Scheme != "http" && parsedOrigin.Scheme != "https") ||
+		parsedOrigin.Path != "" || parsedOrigin.RawQuery != "" || parsedOrigin.Fragment != "" {
 		return false
 	}
-	if strings.EqualFold(parsedOrigin.Host, r.Host) {
+	originHost, ok := canonicalOriginHost(parsedOrigin.Scheme, parsedOrigin.Host)
+	if !ok {
+		return false
+	}
+	reqScheme := "http"
+	if r.TLS != nil || (isTrustedProxyRequest(r, a.cfg.TrustedProxies) && strings.EqualFold(forwardedProtoFirstHop(r), "https")) {
+		reqScheme = "https"
+	}
+	if reqHost, ok := canonicalOriginHost(reqScheme, r.Host); ok &&
+		strings.EqualFold(parsedOrigin.Scheme, reqScheme) &&
+		originHost == reqHost {
 		return true
 	}
 	if a.cfg.PublicWebURL != "" {
-		if parsedPublic, err := url.Parse(a.cfg.PublicWebURL); err == nil && strings.EqualFold(parsedOrigin.Host, parsedPublic.Host) {
-			return true
+		if parsedPublic, err := url.Parse(a.cfg.PublicWebURL); err == nil && parsedPublic.Host != "" {
+			if publicHost, ok := canonicalOriginHost(parsedPublic.Scheme, parsedPublic.Host); ok &&
+				strings.EqualFold(parsedOrigin.Scheme, parsedPublic.Scheme) &&
+				originHost == publicHost {
+				return true
+			}
 		}
 	}
 	for _, allowed := range a.cfg.CORSAllowedOrigins {
-		if strings.EqualFold(strings.TrimRight(allowed, "/"), strings.TrimRight(origin, "/")) {
+		parsedAllowed, err := url.Parse(strings.TrimSpace(allowed))
+		if err == nil && parsedAllowed.Host != "" {
+			if allowedHost, ok := canonicalOriginHost(parsedAllowed.Scheme, parsedAllowed.Host); ok &&
+				strings.EqualFold(parsedOrigin.Scheme, parsedAllowed.Scheme) &&
+				originHost == allowedHost {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isTrustedProxyRequest reports whether the request's direct TCP peer falls
+// within one of the configured TrustedProxies CIDRs.
+func isTrustedProxyRequest(r *http.Request, trustedCIDRs []string) bool {
+	if len(trustedCIDRs) == 0 {
+		return false
+	}
+	peer, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		peer = r.RemoteAddr
+	}
+	peerIP, err := netip.ParseAddr(strings.Trim(strings.TrimSpace(peer), "[]"))
+	if err != nil {
+		return false
+	}
+	unmapped := peerIP.Unmap()
+	for _, value := range trustedCIDRs {
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(value))
+		if err == nil && (prefix.Contains(peerIP) || prefix.Contains(unmapped)) {
 			return true
 		}
 	}
 	return false
 }
 
-func herdrCoreAttachUpstreamURL(nodeServicesBaseURL, token string) (string, error) {
+// forwardedProtoFirstHop returns the first non-empty comma-delimited hop from
+// X-Forwarded-Proto so multi-hop TLS proxies (e.g. "https, http") preserve the
+// client-facing protocol.
+func forwardedProtoFirstHop(r *http.Request) string {
+	for _, raw := range r.Header.Values("X-Forwarded-Proto") {
+		for _, part := range strings.Split(raw, ",") {
+			if hop := strings.TrimSpace(part); hop != "" {
+				return hop
+			}
+		}
+	}
+	return ""
+}
+
+// canonicalOriginHost lowercases host and strips the default port for scheme
+// (:80 for http, :443 for https) so explicit default ports compare equal.
+func canonicalOriginHost(scheme, host string) (string, bool) {
+	trimmed := strings.TrimSpace(host)
+	if trimmed == "" {
+		return "", false
+	}
+	schemeLower := strings.ToLower(scheme)
+	parsed, err := url.Parse(schemeLower + "://" + trimmed)
+	if err != nil || parsed.Host == "" || parsed.User != nil ||
+		parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", false
+	}
+	hostname := strings.ToLower(parsed.Hostname())
+	if hostname == "" {
+		return "", false
+	}
+	port := parsed.Port()
+	if (schemeLower == "http" && port == "80") || (schemeLower == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		return net.JoinHostPort(hostname, port), true
+	}
+	if strings.Contains(hostname, ":") {
+		return "[" + hostname + "]", true
+	}
+	return hostname, true
+}
+
+func validHerdrCorePutFilename(name string) bool {
+	if name == "" || len(name) > 255 || name == "." || name == ".." {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) || strings.ContainsFunc(name, unicode.IsControl) {
+		return false
+	}
+	return true
+}
+
+func herdrCoreAttachUpstreamURL(nodeServicesBaseURL string) (string, error) {
 	parsed, err := url.Parse(strings.TrimRight(nodeServicesBaseURL, "/"))
 	if err != nil || parsed.Host == "" {
 		return "", errors.New("invalid NodeServicesURL")
@@ -882,17 +998,28 @@ func herdrCoreAttachUpstreamURL(nodeServicesBaseURL, token string) (string, erro
 		return "", errors.New("unsupported NodeServicesURL scheme")
 	}
 	parsed.Path = herdrCoreAttachWSPath
-	query := url.Values{}
-	query.Set("token", token)
-	parsed.RawQuery = query.Encode()
+	parsed.RawQuery = ""
 	return parsed.String(), nil
 }
 
 // proxyWebSockets pumps binary and text frames bidirectionally between client
 // and upstream Node Services relay until either side closes or ctx ends.
 func proxyWebSockets(ctx context.Context, clientConn, upstreamConn *websocket.Conn) {
+	clientConn.SetReadLimit(herdrCoreMaxWSFrameBytes)
+	upstreamConn.SetReadLimit(herdrCoreMaxWSFrameBytes)
+
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	closerDone := make(chan struct{})
+	go func() {
+		defer close(closerDone)
+		<-ctx.Done()
+		_ = clientConn.Close()
+		_ = upstreamConn.Close()
+	}()
+	defer func() {
+		cancel()
+		<-closerDone
+	}()
 
 	var wg sync.WaitGroup
 	pump := func(dst, src *websocket.Conn) {
@@ -918,6 +1045,9 @@ func proxyWebSockets(ctx context.Context, clientConn, upstreamConn *websocket.Co
 			if msgType != websocket.BinaryMessage && msgType != websocket.TextMessage {
 				continue
 			}
+			if err := dst.SetWriteDeadline(time.Now().Add(herdrCoreWSWriteTimeout)); err != nil {
+				return
+			}
 			if err := dst.WriteMessage(msgType, payload); err != nil {
 				return
 			}
@@ -927,12 +1057,6 @@ func proxyWebSockets(ctx context.Context, clientConn, upstreamConn *websocket.Co
 	wg.Add(2)
 	go pump(upstreamConn, clientConn)
 	go pump(clientConn, upstreamConn)
-
-	go func() {
-		<-ctx.Done()
-		_ = clientConn.Close()
-		_ = upstreamConn.Close()
-	}()
 	wg.Wait()
 }
 
@@ -1137,7 +1261,7 @@ func (a *App) callAgentHerdrCore(c *gin.Context) {
 		opID = strings.TrimSpace(c.GetHeader("X-TeamHub-Operation-Id"))
 	}
 	if opID != "" {
-		opCacheKey = auth.AgentID + ":" + opID
+		opCacheKey = auth.TenantID + ":" + auth.AgentID + ":" + opID
 		canonical, err := json.Marshal(struct {
 			ComputerID string         `json:"computer_id"`
 			ToolName   string         `json:"tool_name"`

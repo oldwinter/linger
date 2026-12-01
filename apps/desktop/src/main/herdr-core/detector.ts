@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, lstatSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -34,7 +34,18 @@ const START_TIMEOUT_MS = 10_000;
 
 function defaultIsSocket(candidate: string): boolean {
   try {
-    return statSync(candidate).isSocket();
+    const info = lstatSync(candidate);
+    if (info.isSymbolicLink() || !info.isSocket()) return false;
+    if (process.platform !== "win32") {
+      if ((info.mode & 0o002) !== 0) return false;
+      if (
+        typeof process.getuid === "function" &&
+        info.uid !== process.getuid()
+      ) {
+        return false;
+      }
+    }
+    return true;
   } catch {
     return false;
   }
@@ -78,11 +89,27 @@ export function herdrCoreInstallHint(platform: NodeJS.Platform): string {
   return "Install herdr-core (`hc`) into `~/.local/bin/hc`, then run `hc server start`.";
 }
 
+export function isValidHerdrCoreSession(session: string): boolean {
+  if (
+    session.length === 0 ||
+    session.length > 128 ||
+    session === "." ||
+    session === ".." ||
+    session.startsWith("-") ||
+    session.includes("/") ||
+    session.includes("\\") ||
+    /\p{Cc}/u.test(session)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function resolveHerdrCoreSession(
   env: Readonly<Record<string, string | undefined>>,
 ): string {
   const raw = env.HC_SESSION?.trim();
-  return raw && raw.length > 0 ? raw : DEFAULT_SESSION;
+  return raw && isValidHerdrCoreSession(raw) ? raw : DEFAULT_SESSION;
 }
 
 /**
@@ -98,9 +125,10 @@ export function resolveHerdrCoreSocketPath(options: {
 }): string | null {
   const { platform, env, homeDir } = options;
   const session = resolveHerdrCoreSession(env);
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
 
   const override = env.HC_SOCKET?.trim();
-  if (override) {
+  if (override && pathApi.isAbsolute(override)) {
     return override;
   }
 

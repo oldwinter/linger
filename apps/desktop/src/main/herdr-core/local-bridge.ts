@@ -41,11 +41,14 @@ import {
 
 const DEFAULT_MAX_JSON_BODY_BYTES = 24 * 1024 * 1024;
 const DEFAULT_SMALL_JSON_BODY_BYTES = 2 * 1024 * 1024;
+const DEFAULT_MAX_SESSIONS = 64;
+const WS_HARD_LIMIT_BYTES = 16 * 1024 * 1024;
 
 export interface HerdrCoreLocalBridgeOptions {
   readonly port?: number;
   readonly token?: string;
   readonly maxPutBytes?: number;
+  readonly maxSessions?: number;
   readonly getAllowedOrigin?: () => string | undefined;
   readonly detectorDeps?: HerdrCoreDetectorDeps;
   readonly dialTargetOverride?: () => HerdrCoreDialTarget;
@@ -106,10 +109,15 @@ export function validatePutFilename(name: unknown): string | null {
     trimmed === "." ||
     trimmed === ".." ||
     trimmed.includes("/") ||
-    trimmed.includes("\\") ||
-    trimmed.includes("\0")
+    trimmed.includes("\\")
   ) {
     return null;
+  }
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return null;
+    }
   }
   return trimmed;
 }
@@ -239,10 +247,17 @@ function readJsonBody(
     ): void => {
       if (settled) return;
       settled = true;
+      chunks.length = 0;
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+      req.off("aborted", onAborted);
+      req.off("close", onClose);
       resolve(result);
     };
 
-    req.on("data", (chunk: Buffer) => {
+    const onData = (chunk: Buffer): void => {
+      if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
         req.resume();
@@ -255,9 +270,9 @@ function readJsonBody(
         return;
       }
       chunks.push(chunk);
-    });
+    };
 
-    req.on("end", () => {
+    const onEnd = (): void => {
       const raw = Buffer.concat(chunks).toString("utf8").trim();
       if (!raw) {
         finish({ ok: true, data: {} });
@@ -283,16 +298,42 @@ function readJsonBody(
           message: "Request body must be valid JSON.",
         });
       }
-    });
+    };
 
-    req.on("error", () => {
+    const onError = (): void => {
       finish({
         ok: false,
         status: 400,
         code: "INVALID_REQUEST",
         message: "Failed to read request body.",
       });
-    });
+    };
+
+    const onAborted = (): void => {
+      finish({
+        ok: false,
+        status: 400,
+        code: "INVALID_REQUEST",
+        message: "Request body stream aborted.",
+      });
+    };
+
+    const onClose = (): void => {
+      if (!settled) {
+        finish({
+          ok: false,
+          status: 400,
+          code: "INVALID_REQUEST",
+          message: "Request connection closed before body completed.",
+        });
+      }
+    };
+
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+    req.on("aborted", onAborted);
+    req.on("close", onClose);
   });
 }
 
@@ -410,6 +451,7 @@ export class HerdrCoreLocalBridge {
   readonly #options: HerdrCoreLocalBridgeOptions;
   readonly #token: string;
   readonly #maxPutBytes: number;
+  readonly #maxSessions: number;
   readonly #sockets = new Set<Duplex>();
   readonly #activeSessions = new Set<{ close: () => void }>();
   #server: http.Server | undefined;
@@ -420,6 +462,10 @@ export class HerdrCoreLocalBridge {
     this.#options = options;
     this.#token = options.token ?? randomBytes(32).toString("base64url");
     this.#maxPutBytes = options.maxPutBytes ?? MAX_HERDR_CORE_PUT_BYTES;
+    this.#maxSessions = Math.max(
+      1,
+      options.maxSessions ?? DEFAULT_MAX_SESSIONS,
+    );
   }
 
   running(): boolean {
@@ -611,7 +657,13 @@ export class HerdrCoreLocalBridge {
       return;
     }
 
-    const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    } catch {
+      writeError(res, 400, "INVALID_REQUEST", "Malformed request URL.", cors);
+      return;
+    }
     if (!this.#authenticateToken(req, parsedUrl.searchParams)) {
       writeError(
         res,
@@ -644,7 +696,13 @@ export class HerdrCoreLocalBridge {
       return;
     }
 
-    const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    } catch {
+      rejectUpgrade(socket, 400, "Bad Request");
+      return;
+    }
     if (!this.#authenticateToken(req, parsedUrl.searchParams)) {
       rejectUpgrade(socket, 401, "Unauthorized");
       return;
@@ -1384,6 +1442,11 @@ export class HerdrCoreLocalBridge {
       return;
     }
 
+    if (this.#activeSessions.size >= this.#maxSessions) {
+      rejectUpgrade(socket, 503, "Service Unavailable");
+      return;
+    }
+
     const query = new URLSearchParams(search);
     const address = query.get("address")?.trim();
     if (!address) {
@@ -1403,6 +1466,8 @@ export class HerdrCoreLocalBridge {
     let rows = initialRows;
     let switchingMode = false;
     let attaching = false;
+    let pendingCredit = 0;
+    let unsubscribeDrain: (() => void) | undefined;
     const pendingFrames: HerdrCoreFrame[] = [];
     let framedSession: HerdrCoreFramedSession | null = null;
     let ws: WebSocketServerConnection | null = null;
@@ -1416,6 +1481,9 @@ export class HerdrCoreLocalBridge {
       if (tornDown) return;
       tornDown = true;
       pendingFrames.length = 0;
+      pendingCredit = 0;
+      unsubscribeDrain?.();
+      unsubscribeDrain = undefined;
       this.#activeSessions.delete(sessionHandle);
       if (framedSession) {
         if (activeChannel !== null) {
@@ -1439,9 +1507,19 @@ export class HerdrCoreLocalBridge {
     ): void => {
       if (tornDown || frame.channel !== activeChannel) return;
       if (frame.kind === FrameKind.DATA) {
-        if (frame.payload.length > 0) {
-          ws?.sendBinary(frame.payload);
-          session.sendCredit(frame.channel, frame.payload.length);
+        if (frame.payload.length > 0 && ws) {
+          if (ws.bufferedAmount + frame.payload.length > WS_HARD_LIMIT_BYTES) {
+            sendWsJson({ type: "closed", reason: "slow_consumer" });
+            teardown();
+            return;
+          }
+          const written = ws.sendBinary(frame.payload);
+          if (written) {
+            session.sendCredit(frame.channel, frame.payload.length);
+          } else {
+            // Defer credit until the TCP write buffer drains to backpressure herdr-core.
+            pendingCredit += frame.payload.length;
+          }
         }
       } else if (frame.kind === FrameKind.RESIZE) {
         const size = decodeResizePayload(frame.payload);
@@ -1483,6 +1561,7 @@ export class HerdrCoreLocalBridge {
       },
     ): Promise<void> => {
       attaching = true;
+      pendingCredit = 0;
       pendingFrames.length = 0;
       try {
         const result = await session.call<AttachRpcResult>("terminal.attach", {
@@ -1569,6 +1648,21 @@ export class HerdrCoreLocalBridge {
             return;
           }
 
+          if (type === "focus") {
+            if (typeof message.focused !== "boolean") {
+              sendWsJson({
+                type: "error",
+                code: "INVALID_MESSAGE",
+                message: "focus message requires boolean focused field.",
+              });
+              return;
+            }
+            if (!observe && framedSession && activeChannel !== null) {
+              framedSession.sendFocus(activeChannel, message.focused);
+            }
+            return;
+          }
+
           if (type === "resize") {
             if (observe) {
               sendWsJson({
@@ -1612,7 +1706,23 @@ export class HerdrCoreLocalBridge {
               typeof message.rows === "number"
                 ? Math.max(4, Math.min(200, Math.trunc(message.rows)))
                 : rows;
-            if (!framedSession) return;
+            if (!framedSession) {
+              sendWsJson({
+                type: "error",
+                code: "SESSION_NOT_READY",
+                message: "Terminal session is not connected yet.",
+              });
+              return;
+            }
+            if (attaching || switchingMode) {
+              sendWsJson({
+                type: "error",
+                code: "MODE_SWITCH_IN_PROGRESS",
+                message:
+                  "A terminal attach or mode switch is already in progress.",
+              });
+              return;
+            }
             if (nextObserve === observe) {
               sendWsJson({ type: "attached", cols, rows, observe });
               return;
@@ -1621,6 +1731,7 @@ export class HerdrCoreLocalBridge {
             const previousChannel = activeChannel;
             switchingMode = true;
             activeChannel = null;
+            pendingCredit = 0;
             if (previousChannel !== null) {
               session.sendCloseChannel(previousChannel);
             }
@@ -1631,12 +1742,15 @@ export class HerdrCoreLocalBridge {
               isResumed: true,
             })
               .catch((error: unknown) => {
+                if (tornDown) return;
                 const mapped = mapRpcError(error);
                 sendWsJson({
                   type: "error",
                   code: mapped.code,
                   message: mapped.message,
                 });
+                sendWsJson({ type: "closed", reason: "mode_switch_failed" });
+                teardown();
               })
               .finally(() => {
                 switchingMode = false;
@@ -1645,7 +1759,22 @@ export class HerdrCoreLocalBridge {
           }
 
           if (type === "put") {
-            if (!framedSession) return;
+            if (!framedSession || activeChannel === null) {
+              sendWsJson({
+                type: "error",
+                code: "SESSION_NOT_READY",
+                message: "Terminal session is not attached yet.",
+              });
+              return;
+            }
+            if (observe) {
+              sendWsJson({
+                type: "error",
+                code: "OBSERVE_ONLY",
+                message: "Cannot upload files while in observe mode.",
+              });
+              return;
+            }
             const safeName = validatePutFilename(message.name);
             if (!safeName) {
               sendWsJson({
@@ -1697,8 +1826,19 @@ export class HerdrCoreLocalBridge {
       { maxMessageBytes: maxWsBytes },
     );
 
-    if (!ws) return;
+    if (!ws || tornDown) return;
     this.#activeSessions.add(sessionHandle);
+    unsubscribeDrain = ws.onDrain(() => {
+      if (tornDown || !framedSession || activeChannel === null) {
+        pendingCredit = 0;
+        return;
+      }
+      if (pendingCredit > 0) {
+        const credit = pendingCredit;
+        pendingCredit = 0;
+        framedSession.sendCredit(activeChannel, credit);
+      }
+    });
 
     void (async () => {
       try {

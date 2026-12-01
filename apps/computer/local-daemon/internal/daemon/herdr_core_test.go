@@ -82,18 +82,19 @@ func (p *fakeFramedPeer) snapshotFrames() []herdrcore.Frame {
 type fakeHerdrCoreServer struct {
 	t *testing.T
 
-	mu              sync.Mutex
-	terminals       map[string]herdrcore.Terminal
-	reads           map[string]herdrcore.ReadResult
-	files           map[string]string
-	docs            map[string]herdrcore.DocGetResult
-	machines        []herdrcore.MachineView
-	templates       []herdrcore.TemplateInfo
-	requests        []fakeHerdrCoreRPCRequest
-	attaches        []*fakeHerdrCoreAttachRecord
-	closeConnOnSend bool
-	nextChannel     uint32
-	conns           []net.Conn
+	mu               sync.Mutex
+	terminals        map[string]herdrcore.Terminal
+	reads            map[string]herdrcore.ReadResult
+	files            map[string]string
+	fileReadOverride map[string]herdrcore.FileReadResult
+	docs             map[string]herdrcore.DocGetResult
+	machines         []herdrcore.MachineView
+	templates        []herdrcore.TemplateInfo
+	requests         []fakeHerdrCoreRPCRequest
+	attaches         []*fakeHerdrCoreAttachRecord
+	closeConnOnSend  bool
+	nextChannel      uint32
+	conns            []net.Conn
 }
 
 func newFakeHerdrCoreServer(t *testing.T) *fakeHerdrCoreServer {
@@ -542,8 +543,12 @@ func (s *fakeHerdrCoreServer) handleRPC(conn net.Conn, id json.RawMessage, metho
 		var params herdrcore.FileReadParams
 		_ = json.Unmarshal(rawParams, &params)
 		s.mu.Lock()
+		override, hasOverride := s.fileReadOverride[params.Path]
 		content, ok := s.files[params.Path]
 		s.mu.Unlock()
+		if hasOverride {
+			return rpcOK(id, override)
+		}
 		if !ok {
 			return rpcErr(id, -32000, herdrcore.ErrKindNotFound, "file not found")
 		}
@@ -1929,5 +1934,198 @@ func TestSerializeHerdrCoreStatusIncludesBlockedKind(t *testing.T) {
 	}
 	if m["state"] != "blocked" || m["app"] != "claude" || m["msg"] != "Allow bash command?" {
 		t.Fatalf("unexpected serialized status: %#v", m)
+	}
+}
+
+func TestHerdrCorePutValidationAndPartialFileEditGuard(t *testing.T) {
+	srv := newFakeHerdrCoreServer(t)
+	srv.terminals["t1"] = herdrcore.Terminal{Address: "t1", State: herdrcore.TerminalStateLive}
+	srv.files["/repo/large.txt"] = "foo\nbar\n"
+	srv.fileReadOverride = map[string]herdrcore.FileReadResult{
+		"/repo/large.txt": {Text: "foo\n", First: 1, Last: 1, Lines: 500},
+	}
+
+	d := &Daemon{
+		computerID:     "computer-hc",
+		owners:         []ComputerOwner{{TenantID: "tenant-1", OwnerActorID: "owner-1"}},
+		locallyStopped: map[string]bool{},
+		herdrCore:      srv.client(),
+	}
+	d.herdrCoreV1.Store(true)
+
+	// Traversal and control-character filenames must be rejected before RPC.
+	for _, badName := range []string{"../escape.txt", "sub/file.txt", `sub\file.txt`, ".", "..", "bad\x00name", "bad\nname"} {
+		res := executeComputerTool(t, d, t.Context(), ownerHerdrCoreAgentID, "herdr_core", "put", map[string]any{
+			"address":     "t1",
+			"name":        badName,
+			"data_base64": base64.StdEncoding.EncodeToString([]byte("hi")),
+		})
+		if res["status"] != "invalid_arguments" {
+			t.Fatalf("put(%q)=%+v, want invalid_arguments", badName, res)
+		}
+	}
+	if len(srv.recordedRequests()) != 0 {
+		t.Fatalf("rejected put filenames should not invoke herdr-core RPCs: %+v", srv.recordedRequests())
+	}
+
+	// Oversized base64 string must be rejected before full decode.
+	oversized := strings.Repeat("A", herdrCoreMaxPutBase64Bytes+16)
+	if res := executeComputerTool(t, d, t.Context(), ownerHerdrCoreAgentID, "herdr_core", "put", map[string]any{
+		"address":     "t1",
+		"name":        "huge.bin",
+		"data_base64": oversized,
+	}); res["status"] != "invalid_arguments" {
+		t.Fatalf("oversized put=%+v, want invalid_arguments", res)
+	}
+	if res := executeComputerTool(t, d, t.Context(), ownerHerdrCoreAgentID, "herdr_core", "file_write", map[string]any{
+		"path":        "/repo/huge.bin",
+		"data_base64": oversized,
+	}); res["status"] != "invalid_arguments" {
+		t.Fatalf("oversized file_write=%+v, want invalid_arguments", res)
+	}
+
+	// file_edit with replace_all=true must refuse partial FileRead windows so
+	// trailing lines are never silently truncated.
+	editRes := executeComputerTool(t, d, t.Context(), ownerHerdrCoreAgentID, "herdr_core", "file_edit", map[string]any{
+		"path":        "/repo/large.txt",
+		"old":         "foo",
+		"new":         "baz",
+		"replace_all": true,
+	})
+	if editRes["status"] != "conflict" {
+		t.Fatalf("partial file_edit replace_all=%+v, want conflict", editRes)
+	}
+	srv.mu.Lock()
+	unchanged := srv.files["/repo/large.txt"]
+	srv.mu.Unlock()
+	if unchanged != "foo\nbar\n" {
+		t.Fatalf("file was overwritten despite partial read: %q", unchanged)
+	}
+}
+
+func TestHerdrCoreAttachStreamDuplicateSessionBadPutAndDrainRace(t *testing.T) {
+	srv := newFakeHerdrCoreServer(t)
+	srv.terminals["t1"] = herdrcore.Terminal{
+		Address: "t1",
+		State:   herdrcore.TerminalStateLive,
+		Cols:    100,
+		Rows:    30,
+	}
+
+	arrivals := make(chan *websocket.Conn, 16)
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		arrivals <- conn
+	}))
+	defer relay.Close()
+
+	wsOrigin := "ws" + strings.TrimPrefix(relay.URL, "http") + "/v1/runner-gateway/ws"
+	d := &Daemon{
+		computerID:     "computer-hc",
+		owners:         []ComputerOwner{{TenantID: "tenant-1", OwnerActorID: "owner-1"}},
+		locallyStopped: map[string]bool{},
+		herdrCore:      srv.client(),
+		herdrCoreStreamTarget: HerdrCoreStreamTarget{
+			URL:         wsOrigin,
+			BearerToken: "runner-secret-token",
+		},
+		herdrCoreStreams: make(map[string]*herdrCoreAttachBridge),
+	}
+	d.herdrCoreV1.Store(true)
+	d.herdrCoreStream.Store(true)
+
+	res1 := executeComputerTool(t, d, t.Context(), ownerHerdrCoreAgentID, "herdr_core", "attach", map[string]any{
+		"session_id":  "dup-sess",
+		"stream_path": "/v1/runner-gateway/herdr-core-stream",
+		"address":     "t1",
+		"cols":        100,
+		"rows":        30,
+		"observe":     false,
+	})
+	if res1["status"] != "accepted" {
+		t.Fatalf("first attach=%+v", res1)
+	}
+	conn1 := <-arrivals
+	defer func() { _ = conn1.Close() }()
+
+	// Duplicate session_id must be rejected without dialing a second stream.
+	resDup := executeComputerTool(t, d, t.Context(), ownerHerdrCoreAgentID, "herdr_core", "attach", map[string]any{
+		"session_id":  "dup-sess",
+		"stream_path": "/v1/runner-gateway/herdr-core-stream",
+		"address":     "t1",
+		"cols":        100,
+		"rows":        30,
+		"observe":     false,
+	})
+	if resDup["status"] != "conflict" {
+		t.Fatalf("duplicate attach=%+v, want conflict", resDup)
+	}
+
+	// Drain initial attached frame, then verify WS put rejects traversal filename.
+	_ = conn1.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, _, err := conn1.ReadMessage(); err != nil {
+		t.Fatalf("read initial attached frame: %v", err)
+	}
+	if err := conn1.WriteJSON(map[string]any{
+		"type":        "put",
+		"name":        "../evil.txt",
+		"data_base64": base64.StdEncoding.EncodeToString([]byte("x")),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn1.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_, rawErr, err := conn1.ReadMessage()
+	if err != nil {
+		t.Fatalf("read put error frame: %v", err)
+	}
+	var errFrame map[string]any
+	if err := json.Unmarshal(rawErr, &errFrame); err != nil || errFrame["type"] != "put_result" || errFrame["ok"] != false {
+		t.Fatalf("bad put filename response=%q err=%v", rawErr, err)
+	}
+
+	// Race concurrent attach calls against Drain() and WaitForOperations() under -race.
+	var attachWG sync.WaitGroup
+	for i := range 6 {
+		attachWG.Add(1)
+		go func(idx int) {
+			defer attachWG.Done()
+			_ = executeComputerTool(t, d, t.Context(), ownerHerdrCoreAgentID, "herdr_core", "attach", map[string]any{
+				"session_id":  fmt.Sprintf("race-sess-%d", idx),
+				"stream_path": "/v1/runner-gateway/herdr-core-stream",
+				"address":     "t1",
+				"cols":        80,
+				"rows":        24,
+				"observe":     true,
+			})
+		}(i)
+	}
+	time.Sleep(5 * time.Millisecond)
+	d.Drain()
+	attachWG.Wait()
+
+	waitDone := make(chan struct{})
+	go func() {
+		d.WaitForOperations()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("WaitForOperations deadlocked after concurrent attach + Drain")
+	}
+	if d.ActiveHerdrCoreStreamCount() != 0 {
+		t.Fatalf("ActiveHerdrCoreStreamCount=%d after Drain", d.ActiveHerdrCoreStreamCount())
+	}
+	for {
+		select {
+		case c := <-arrivals:
+			_ = c.Close()
+		default:
+			return
+		}
 	}
 }

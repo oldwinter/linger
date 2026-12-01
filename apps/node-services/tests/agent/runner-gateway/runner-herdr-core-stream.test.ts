@@ -433,4 +433,137 @@ describe("Independent binary PTY attach WS relay", () => {
     await closedPromise;
     await vi.waitFor(() => expect(relay.activeSessionCount()).toBe(0));
   });
+
+  it("accepts Authorization bearer attach token, guards pre-daemon mode/resize/put, validates put filenames, and enforces connection_epoch", async () => {
+    const { connection, wsBase, waitForAttachToolCall } = await startHarness();
+    const claims = nextClaims({ observe: true });
+    const token = signHerdrCoreAttachToken(claims, SIGNING_KEY);
+
+    // Connect client using Authorization: Bearer header (no ?token= query param).
+    const clientWs = new WebSocket(
+      `${wsBase}${HERDR_CORE_CLIENT_ATTACH_PATH}`,
+      {
+        headers: { authorization: `Bearer ${token}` },
+      },
+    );
+    cleanups.push(async () => clientWs.close());
+    const clientQueue = makeQueue(clientWs);
+    await new Promise<void>((resolve, reject) => {
+      clientWs.once("open", () => resolve());
+      clientWs.once("error", reject);
+    });
+
+    const attachCall = await waitForAttachToolCall();
+
+    // Before daemon joins: mode must return SESSION_NOT_READY and MUST NOT
+    // mutate observe=true (so subsequent resize and put still see OBSERVE_ONLY).
+    clientWs.send(JSON.stringify({ type: "mode", observe: false }));
+    expect(
+      JSON.parse((await clientQueue.next()).data.toString("utf8")),
+    ).toMatchObject({
+      type: "error",
+      code: "SESSION_NOT_READY",
+    });
+    clientWs.send(JSON.stringify({ type: "resize", cols: 100, rows: 30 }));
+    expect(
+      JSON.parse((await clientQueue.next()).data.toString("utf8")),
+    ).toMatchObject({
+      type: "error",
+      code: "OBSERVE_ONLY",
+    });
+    clientWs.send(
+      JSON.stringify({
+        type: "put",
+        name: "note.txt",
+        data_base64: Buffer.from("hi").toString("base64"),
+      }),
+    );
+    expect(
+      JSON.parse((await clientQueue.next()).data.toString("utf8")),
+    ).toMatchObject({
+      type: "error",
+      code: "OBSERVE_ONLY",
+    });
+
+    // Daemon join with stale or malformed connection_epoch must be rejected with 409.
+    for (const badEpoch of [
+      "",
+      "abc",
+      String(attachCall.connection_epoch + 1),
+    ]) {
+      const status = await new Promise<number>((resolve, reject) => {
+        const badWs = new WebSocket(
+          `${wsBase}${HERDR_CORE_DAEMON_STREAM_PATH}?session_id=${encodeURIComponent(claims.session_id)}&connection_epoch=${encodeURIComponent(badEpoch)}`,
+          { headers: { authorization: `Bearer ${RUNNER_TOKEN}` } },
+        );
+        badWs.once("unexpected-response", (_req, res) =>
+          resolve(res.statusCode ?? 0),
+        );
+        badWs.once("open", () => {
+          badWs.close();
+          reject(
+            new Error(`Unexpected upgrade for connection_epoch=${badEpoch}`),
+          );
+        });
+      });
+      expect(status).toBe(409);
+    }
+
+    // Now join daemon with matching connection_epoch.
+    const daemonWs = new WebSocket(
+      `${wsBase}${HERDR_CORE_DAEMON_STREAM_PATH}?session_id=${encodeURIComponent(claims.session_id)}&connection_epoch=${attachCall.connection_epoch}`,
+      { headers: { authorization: `Bearer ${RUNNER_TOKEN}` } },
+    );
+    cleanups.push(async () => daemonWs.close());
+    const daemonQueue = makeQueue(daemonWs);
+    await new Promise<void>((resolve, reject) => {
+      daemonWs.once("open", () => resolve());
+      daemonWs.once("error", reject);
+    });
+
+    // Observe must STILL be true after pre-daemon mode attempt failed.
+    clientWs.send(Buffer.from("whoami\r", "utf8"), { binary: true });
+    expect(
+      JSON.parse((await clientQueue.next()).data.toString("utf8")),
+    ).toMatchObject({
+      type: "error",
+      code: "OBSERVE_ONLY",
+    });
+    expect(daemonQueue.pendingCount()).toBe(0);
+
+    // Switch to interactive mode, then verify unsafe put filename is rejected.
+    clientWs.send(JSON.stringify({ type: "mode", observe: false }));
+    expect(
+      JSON.parse((await daemonQueue.next()).data.toString("utf8")),
+    ).toMatchObject({
+      type: "mode",
+      observe: false,
+    });
+    clientWs.send(
+      JSON.stringify({
+        type: "put",
+        name: "../escape.txt",
+        data_base64: Buffer.from("bad").toString("base64"),
+      }),
+    );
+    expect(
+      JSON.parse((await clientQueue.next()).data.toString("utf8")),
+    ).toMatchObject({
+      type: "error",
+      code: "INVALID_CONTROL_FRAME",
+    });
+    expect(daemonQueue.pendingCount()).toBe(0);
+    await connection.receive({
+      type: "executed",
+      kind: "computer_tool",
+      protocol_version: "2",
+      command_id: attachCall.command_id,
+      runner_id: attachCall.runner_id,
+      connection_epoch: attachCall.connection_epoch,
+      tenant_id: attachCall.tenant_id,
+      owner_actor_id: attachCall.owner_actor_id,
+      agent_id: attachCall.agent_id,
+      result: { status: "accepted", session_id: claims.session_id },
+    });
+  });
 });
