@@ -3,6 +3,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
   useEffect,
+  useEffectEvent,
   useId,
   useRef,
   useState,
@@ -16,6 +17,14 @@ const defaultHintWidthPx = 240;
 const defaultHintHeightPx = 36;
 const defaultCardWidthPx = 320;
 const defaultCardHeightPx = 96;
+const focusableTriggerSelector = [
+  "button:not([disabled])",
+  "[href]",
+  'input:not([disabled]):not([type="hidden"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
 
 interface FloatingBox {
   readonly left: number;
@@ -33,6 +42,18 @@ function viewportBounds(): { height: number; width: number } {
       ? Math.min(docHeight, window.innerHeight)
       : window.innerHeight;
   return { height, width };
+}
+
+function hasFocusVisibleWithin(root: HTMLElement | null): boolean {
+  if (!root) return false;
+  try {
+    return (
+      root.matches(":focus-visible") ||
+      root.querySelector(":focus-visible") !== null
+    );
+  } catch {
+    return false;
+  }
 }
 
 function clampFloatingBox({
@@ -128,11 +149,17 @@ export function Hint({
   const tooltipId = useId();
   const triggerRef = useRef<HTMLSpanElement>(null);
   const tooltipRef = useRef<HTMLSpanElement>(null);
+  const pointerFocusRef = useRef(false);
+  const [hovered, setHovered] = useState(false);
+  const [focusVisible, setFocusVisible] = useState(false);
+  const [dismissed, setDismissed] = useState(false);
   const [box, setBox] = useState<FloatingBox | null>(null);
-  if (!text) return <>{children}</>;
+
+  const hasText = Boolean(text);
+  const open = hasText && !dismissed && (hovered || focusVisible);
 
   function measure() {
-    if (!floating) return;
+    if (!floating || !hasText) return;
     const rect = triggerRef.current?.getBoundingClientRect();
     if (!rect || (rect.width === 0 && rect.height === 0)) return;
     setBox(
@@ -149,6 +176,46 @@ export function Hint({
     );
   }
 
+  const remeasure = useEffectEvent(() => {
+    measure();
+  });
+
+  useEffect(() => {
+    if (!open) return;
+    function onKeyDown(event: globalThis.KeyboardEvent) {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.preventDefault();
+      setDismissed(true);
+    }
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!floating || !open) return;
+    function onReposition() {
+      remeasure();
+    }
+    window.addEventListener("resize", onReposition);
+    window.addEventListener("scroll", onReposition, true);
+    return () => {
+      window.removeEventListener("resize", onReposition);
+      window.removeEventListener("scroll", onReposition, true);
+    };
+  }, [floating, open]);
+
+  if (!hasText) return <>{children}</>;
+
+  function handleKeyDown(event: KeyboardEvent<HTMLSpanElement>) {
+    pointerFocusRef.current = false;
+    if (event.key !== "Escape" || event.defaultPrevented || !open) return;
+    event.preventDefault();
+    event.stopPropagation();
+    setDismissed(true);
+  }
+
   const floatingStyle: CSSProperties | undefined =
     floating && box
       ? {
@@ -159,6 +226,7 @@ export function Hint({
       : undefined;
 
   return (
+    // eslint-disable-next-line jsx-a11y/no-static-element-interactions -- Escape dismisses an active tooltip without moving keyboard focus
     <span
       aria-describedby={focusable ? tooltipId : undefined}
       className={cn(
@@ -166,8 +234,37 @@ export function Hint({
         fullWidth ? "flex w-full min-w-0" : "inline-flex",
         className,
       )}
-      onFocus={measure}
-      onPointerEnter={measure}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) {
+          pointerFocusRef.current = false;
+          setFocusVisible(false);
+          setDismissed(false);
+        }
+      }}
+      onFocus={(event) => {
+        const externalFocus = !event.currentTarget.contains(
+          event.relatedTarget,
+        );
+        if (externalFocus) setDismissed(false);
+        const kbFocus =
+          hasFocusVisibleWithin(event.currentTarget) ||
+          !pointerFocusRef.current;
+        setFocusVisible(kbFocus);
+        measure();
+      }}
+      onKeyDown={handleKeyDown}
+      onPointerDown={() => {
+        pointerFocusRef.current = true;
+      }}
+      onPointerEnter={() => {
+        setDismissed(false);
+        setHovered(true);
+        measure();
+      }}
+      onPointerLeave={() => {
+        setHovered(false);
+        setDismissed(false);
+      }}
       ref={triggerRef}
       // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- the focusable wrapper reveals its hint for keyboard users
       tabIndex={focusable ? 0 : undefined}
@@ -175,7 +272,10 @@ export function Hint({
       {children}
       <span
         className={cn(
-          "pointer-events-none invisible z-30 w-max max-w-[min(15rem,calc(100vw-1.5rem))] rounded-md bg-primary px-2.5 py-1.5 text-left text-[11px] leading-snug font-normal text-primary-foreground shadow-sm opacity-0 transition-opacity delay-200 duration-150 group-focus-visible/hint:visible group-focus-visible/hint:opacity-100 group-has-[:focus-visible]/hint:visible group-has-[:focus-visible]/hint:opacity-100 group-hover/hint:visible group-hover/hint:opacity-100 motion-reduce:transition-none",
+          "pointer-events-none invisible z-30 w-max max-w-[min(15rem,calc(100vw-1.5rem))] rounded-md bg-primary px-2.5 py-1.5 text-left text-[11px] leading-snug font-normal text-primary-foreground shadow-sm opacity-0 transition-opacity motion-reduce:transition-none",
+          dismissed ? "delay-0 duration-0" : "delay-200 duration-150",
+          !dismissed &&
+            "group-focus-visible/hint:visible group-focus-visible/hint:opacity-100 group-has-[:focus-visible]/hint:visible group-has-[:focus-visible]/hint:opacity-100 group-hover/hint:visible group-hover/hint:opacity-100",
           floating
             ? "fixed"
             : cn(
@@ -222,7 +322,12 @@ export function HintCard({
   const triggerRef = useRef<HTMLSpanElement>(null);
   const cardRef = useRef<HTMLSpanElement>(null);
   const [pinned, setPinned] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [dismissed, setDismissed] = useState(false);
   const [box, setBox] = useState<FloatingBox | null>(null);
+
+  const open = !dismissed && (pinned || hovered || focused);
 
   function measure() {
     if (!floating) return;
@@ -242,6 +347,40 @@ export function HintCard({
     );
   }
 
+  function restoreTriggerFocus() {
+    const root = triggerRef.current;
+    const card = cardRef.current;
+    if (!root || !card) return;
+    const active = document.activeElement;
+    if (!active || !card.contains(active)) return;
+    if (focusable) {
+      root.focus();
+      return;
+    }
+    for (const control of root.querySelectorAll<HTMLElement>(
+      focusableTriggerSelector,
+    )) {
+      if (!card.contains(control)) {
+        control.focus();
+        return;
+      }
+    }
+  }
+
+  function dismissCard() {
+    setPinned(false);
+    setDismissed(true);
+    restoreTriggerFocus();
+  }
+
+  const remeasure = useEffectEvent(() => {
+    measure();
+  });
+
+  const dismissFromDocument = useEffectEvent(() => {
+    dismissCard();
+  });
+
   useEffect(() => {
     if (!pinned) return;
     function onPointerDown(event: PointerEvent) {
@@ -253,25 +392,43 @@ export function HintCard({
         setPinned(false);
       }
     }
-    function onKeyDown(event: globalThis.KeyboardEvent) {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
-      event.preventDefault();
-      setPinned(false);
-    }
     document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
     };
   }, [pinned]);
 
+  useEffect(() => {
+    if (!open) return;
+    function onKeyDown(event: globalThis.KeyboardEvent) {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.preventDefault();
+      dismissFromDocument();
+    }
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!floating || !open) return;
+    function onReposition() {
+      remeasure();
+    }
+    window.addEventListener("resize", onReposition);
+    window.addEventListener("scroll", onReposition, true);
+    return () => {
+      window.removeEventListener("resize", onReposition);
+      window.removeEventListener("scroll", onReposition, true);
+    };
+  }, [floating, open]);
+
   function handleKeyDown(event: KeyboardEvent<HTMLSpanElement>) {
-    if (event.key !== "Escape" || !pinned) return;
+    if (event.key !== "Escape" || event.defaultPrevented || !open) return;
     event.preventDefault();
     event.stopPropagation();
-    setPinned(false);
-    triggerRef.current?.focus();
+    dismissCard();
   }
 
   const floatingStyle: CSSProperties | undefined =
@@ -284,21 +441,43 @@ export function HintCard({
       : undefined;
 
   return (
-    // eslint-disable-next-line jsx-a11y/no-static-element-interactions -- Escape closes a pinned hint card and returns focus to its trigger
+    // eslint-disable-next-line jsx-a11y/no-static-element-interactions -- Escape dismisses an open hint card and keeps focus on its trigger
     <span
       className="group/card relative inline-flex"
       onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget))
+        if (!event.currentTarget.contains(event.relatedTarget)) {
+          setFocused(false);
           setPinned(false);
+          setDismissed(false);
+        }
       }}
-      onFocus={measure}
+      onFocus={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) {
+          setDismissed(false);
+        }
+        setFocused(true);
+        measure();
+      }}
       onKeyDown={handleKeyDown}
-      onPointerEnter={measure}
+      onPointerEnter={() => {
+        setDismissed(false);
+        setHovered(true);
+        measure();
+      }}
+      onPointerLeave={() => {
+        setHovered(false);
+        setDismissed(false);
+      }}
       onPointerUp={(event) => {
         // Taps inside the card, such as Copy, leave it open.
         if (!(event.target as Element).closest("[data-hint-card]")) {
           measure();
-          setPinned((value) => !value);
+          if (dismissed) {
+            setDismissed(false);
+            setPinned(true);
+          } else {
+            setPinned((value) => !value);
+          }
         }
       }}
       ref={triggerRef}
@@ -309,11 +488,14 @@ export function HintCard({
       {/* The transparent top padding bridges the gap so the card stays open while the pointer moves onto it. */}
       <span
         className={cn(
-          "invisible z-30 w-[min(20rem,calc(100vw-1.5rem))] pt-1.5 opacity-0 transition-opacity delay-150 duration-150 group-focus-within/card:visible group-focus-within/card:opacity-100 group-hover/card:visible group-hover/card:opacity-100 motion-reduce:transition-none",
+          "pointer-events-none invisible z-30 w-[min(20rem,calc(100vw-1.5rem))] pt-1.5 opacity-0 transition-opacity motion-reduce:transition-none",
+          dismissed ? "delay-0 duration-0" : "delay-150 duration-150",
+          !dismissed &&
+            "group-focus-within/card:pointer-events-auto group-focus-within/card:visible group-focus-within/card:opacity-100 group-hover/card:pointer-events-auto group-hover/card:visible group-hover/card:opacity-100",
           floating
             ? "fixed"
             : cn("absolute top-full", align === "end" ? "right-0" : "left-0"),
-          pinned && "visible opacity-100",
+          !dismissed && pinned && "pointer-events-auto visible opacity-100",
         )}
         data-hint-card
         ref={cardRef}
