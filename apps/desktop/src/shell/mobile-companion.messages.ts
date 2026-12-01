@@ -79,6 +79,8 @@ export const mobileCompanionMessages = defineMessages("mobileCompanion", {
   portError: "Port must be an integer between 1024 and 65535.",
   errEnableBeforePairing: "Enable Mobile Companion before opening pairing.",
   errPairingNotOpen: "Pairing is not currently open.",
+  errPortInUse:
+    "Port {port} is already in use by another app. Change Listen Port in Gateway Settings below and click Save Settings.",
   sessionDedicated: "Dedicated device session",
   sessionDelegated: "Shared desktop session",
 });

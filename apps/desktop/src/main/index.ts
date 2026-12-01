@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  Menu,
   Notification,
   app,
   desktopCapturer,
@@ -19,6 +20,7 @@ import {
 import { lingerHome } from "@linger/local-installation/home";
 
 import { matchLanguage, translator } from "../i18n/language.js";
+import { AppMenuModule } from "./app-menu.js";
 import { quitRequested } from "./app-window.js";
 import { BundleStoreModule } from "./bundle-store.js";
 import { BundleUpdaterModule } from "./bundle-updater.js";
@@ -39,6 +41,8 @@ import { DesktopIpcModule } from "./desktop-ipc.js";
 import { readDevLocalmodelsOverride } from "./dev-localmodels.js";
 import { dialogMessages } from "./dialogs.messages.js";
 import { DiagnosticsModule } from "./diagnostics.js";
+import { diagnosticsDialogs } from "./diagnostics-dialogs.js";
+import { sendWithPrompts } from "./diagnostics-upload.js";
 import { DriverUpdater } from "./driver-updater.js";
 import {
   detectWindowsNvidiaGpuName,
@@ -49,6 +53,7 @@ import { EmbeddedComputerUse } from "./embedded-computer-use.js";
 import { EnrollmentModule } from "./enrollment.js";
 import { GlobalShortcutModule } from "./global-shortcut.js";
 import { HealthWatchdogModule } from "./health-watchdog.js";
+import { headlessDisplay } from "./headless.js";
 import { HerdrCoreBridgeModule } from "./herdr-core/module.js";
 import { LanguageModule } from "./language.js";
 import { offlineMessages } from "../shell/offline.messages.js";
@@ -758,6 +763,16 @@ async function main(): Promise<void> {
       );
     }
   });
+  const diagnostics = new DiagnosticsModule({
+    userData,
+    logs: path.join(userData, "logs"),
+    home,
+    version: VERSION,
+    output: () => app.getPath("downloads"),
+    openFolder: (folder) => shell.openPath(folder),
+    showFile: (file) => shell.showItemInFolder(file),
+    outbox: path.join(userData, "diagnostics-outbox"),
+  });
   const modules: Module[] = [
     {
       name: "Config",
@@ -807,16 +822,7 @@ async function main(): Promise<void> {
     }),
     bundleUpdater,
     releaseOrchestrator,
-    new DiagnosticsModule({
-      userData,
-      logs: path.join(userData, "logs"),
-      home,
-      version: VERSION,
-      output: () => app.getPath("downloads"),
-      openFolder: (folder) => shell.openPath(folder),
-      showFile: (file) => shell.showItemInFolder(file),
-      outbox: path.join(userData, "diagnostics-outbox"),
-    }),
+    diagnostics,
     setup,
     new QuickNoteModule({
       preload: path.join(here, "../preload/quick-note.cjs"),
@@ -825,6 +831,17 @@ async function main(): Promise<void> {
     new GlobalShortcutModule(),
     updater,
     tray,
+    new AppMenuModule({
+      headless: headlessDisplay,
+      setMenu: (template) =>
+        Menu.setApplicationMenu(Menu.buildFromTemplate(template)),
+      quit: () => void requestQuit(),
+      sendDiagnostics: () =>
+        void sendWithPrompts(
+          diagnostics.sender,
+          diagnosticsDialogs(() => windows.window(), language.t),
+        ),
+    }),
     new DesktopIpcModule({
       defaultDisplayName,
       // Electron's count badge exists on macOS and Linux only.

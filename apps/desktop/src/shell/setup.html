@@ -17,15 +17,72 @@
       }
       /* The installer's look: a scene on top, the step centered below. */
       :root {
+        --canvas: #ffffff;
+        --wizard-canvas: #fbfbf9;
+        --surface: #ffffff;
+        --surface-subtle: #fafaf8;
+        --surface-muted: #f8f8f5;
+        --surface-disabled: #f7f7f3;
+        --surface-hover: #f4f4f5;
+        --surface-active: #f1f1ee;
+        --surface-translucent: rgba(255, 255, 255, 0.72);
+        --eyebrow-bg: rgba(255, 255, 255, 0.8);
+        --scene-bg: #f4f4f0;
         --ink: #262626;
+        --ink-hover: #41413b;
+        --ink-inv: #ffffff;
+        --ink-inv-muted: rgba(255, 255, 255, 0.28);
+        --ink-inv-spinner: rgba(255, 255, 255, 0.35);
         --body: #1a1a16;
-        --muted: #737266;
-        --faint: #a3a39b;
+        --muted: #68675c;
+        --faint: #737266;
+        --placeholder: #737266;
+        --chip-ink: #52524b;
+        --topbar-ink: #52524b;
+        --link-ink: #414038;
+        --agent-sub: #626158;
         --line: #ecece9;
+        --border-strong: #dbdcd5;
+        --border-subtle: #e2e2dc;
+        --border-hover: #c4c4bc;
+        --border-button: #e6e6e1;
+        --border-underline: #d4d4cd;
         --field: #f4f4f0;
+        --track-bg: #f0f0ec;
+        --membar-bg: #efefea;
+        --membar-sys: #cfcfc8;
+        --meter-bg: #edede7;
+        --grab-bg: #deded8;
         --ok: #2f9e44;
+        --ok-soft: rgba(63, 138, 76, 0.11);
         --error: #b5320a;
-        --filled: #9b9a90;
+        --error-bg: #fdf6f3;
+        --error-border: #f3dfd6;
+        --warn-bg: #fdf9ef;
+        --warn-border: #f1e3c4;
+        --warn-ink: #6b5413;
+        --best-ink: #1d5f86;
+        --needs-ink: #a35a3a;
+        --disabled-ink: #8a8981;
+        --filled: #6e6d63;
+        --filled-focus: #57564d;
+        --mark-fill: #141414;
+        --mark-track: #b9b8b0;
+        --mark-ring-idle: #c9c7bf;
+        --mark-scene-track: #e2e1da;
+        --mark-off-trace: #c9c8c1;
+        --mark-off-track: #ebeae4;
+        --shimmer-a: #f1f1ec;
+        --shimmer-b: #f9f9f6;
+        --shimmer-text-hi: #d2d2cb;
+        --tile-bg: linear-gradient(180deg, #ffffff, #f6f6f2);
+        --fill-grad: linear-gradient(90deg, #4a4a45, #1b1b19);
+        --scrim: rgba(26, 26, 22, 0.18);
+        --modal-scrim: rgb(38 38 38 / 28%);
+        --sc-bar-bg: rgba(26, 26, 22, 0.08);
+        --sh-agent:
+          0 0 0 1px rgba(26, 25, 26, 0.05),
+          0 18px 40px -20px rgba(26, 26, 22, 0.2);
         --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
         --ease: cubic-bezier(0.22, 1, 0.36, 1);
         color-scheme: light dark;
@@ -43,7 +100,7 @@
         display: flex;
         flex-direction: column;
         color: var(--body);
-        background: #fff;
+        background: var(--canvas);
         font:
           14px/1.5 "Geist Variable",
           -apple-system,
@@ -60,7 +117,7 @@
       }
 
       body:not([data-ready]) {
-        background: #fbfbf9;
+        background: var(--wizard-canvas);
       }
       body:not([data-ready]) .scene,
       body:not([data-ready]) .topbar {
@@ -71,7 +128,8 @@
       .scene {
         flex: none;
         height: 190px;
-        background: #f4f4f0 url("/welcome-scene.png") center / cover no-repeat;
+        background: var(--scene-bg) url("/welcome-scene.png") center / cover
+          no-repeat;
         -webkit-app-region: drag;
       }
       .topbar {
@@ -83,7 +141,7 @@
         align-items: center;
         justify-content: space-between;
         gap: 24px;
-        color: #52524b;
+        color: var(--topbar-ink);
         font-size: 12px;
         -webkit-app-region: drag;
       }
@@ -93,8 +151,28 @@
       }
 
       .topbar .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
         height: 24px;
-        width: auto;
+        color: var(--ink);
+        font-size: 16px;
+        font-weight: 650;
+        letter-spacing: -0.02em;
+        line-height: 1;
+      }
+      .topbar .brand-mark {
+        width: 22px;
+        height: 22px;
+        flex: none;
+        display: block;
+        stroke: none;
+      }
+      .topbar .brand-wedge {
+        fill: currentColor;
+      }
+      .topbar .brand-dot {
+        fill: #fda946;
       }
 
       /* The current step. */
@@ -181,7 +259,7 @@
         border: 1px solid var(--line);
         border-radius: 8px;
         outline: none;
-        background: #fff;
+        background: var(--surface);
         color: var(--ink);
         font: inherit;
         font-size: 14px;
@@ -320,7 +398,7 @@
         overflow: hidden;
         border-radius: 4px;
         background: var(--field);
-        color: #52524b;
+        color: var(--chip-ink);
         font-size: 11px;
         text-overflow: ellipsis;
         white-space: nowrap;
@@ -343,7 +421,7 @@
         padding: 0 8px;
         border: 1px solid var(--line);
         border-radius: 6px;
-        background: #fff;
+        background: var(--surface);
         color: var(--ink);
         font: inherit;
         font-size: 12px;
@@ -356,7 +434,7 @@
         padding: 0;
         border: 0;
         border-radius: 999px;
-        background: #dbdcd5;
+        background: var(--border-strong);
         transition: background 0.2s;
       }
       .switch::after {
@@ -367,7 +445,7 @@
         width: 16px;
         height: 16px;
         border-radius: 50%;
-        background: #fff;
+        background: var(--surface);
         box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
         transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
       }
@@ -378,10 +456,10 @@
         transform: translateX(14px);
       }
       .switch:hover:not(:disabled) {
-        background: #c4c4bc;
+        background: var(--border-hover);
       }
       .switch[aria-checked="true"]:hover:not(:disabled) {
-        background: #41413b;
+        background: var(--ink-hover);
       }
       .switch:disabled {
         opacity: 0.5;
@@ -419,9 +497,9 @@
         align-items: center;
         justify-content: center;
         gap: 8px;
-        border: 1px solid #dbdcd5;
+        border: 1px solid var(--border-strong);
         border-radius: 8px;
-        background: #fff;
+        background: var(--surface);
         color: var(--ink);
         font-size: 13px;
         font-weight: 470;
@@ -439,14 +517,14 @@
         min-width: 112px;
         border-color: var(--ink);
         background: var(--ink);
-        color: #fff;
+        color: var(--ink-inv);
       }
       .primary:hover:not(:disabled) {
-        background: #41413b;
+        background: var(--ink-hover);
       }
       .ghost:hover:not(:disabled),
       .secondary:hover:not(:disabled) {
-        background: #f4f4f5;
+        background: var(--surface-hover);
       }
       .primary:active:not(:disabled),
       .ghost:active:not(:disabled),
@@ -467,13 +545,13 @@
         border: 0;
         border-radius: 4px;
         background: none;
-        color: #414038;
+        color: var(--link-ink);
         font-size: 12px;
         text-decoration: underline;
         text-underline-offset: 3px;
       }
       .link:hover:not(:disabled) {
-        background: #f4f4f5;
+        background: var(--surface-hover);
       }
 
       section[data-step="welcome"] [hidden] {
@@ -501,8 +579,8 @@
         padding: 3px 10px 3px 8px;
         border: 1px solid var(--line);
         border-radius: 999px;
-        background: rgba(255, 255, 255, 0.8);
-        color: #5f5e55;
+        background: var(--eyebrow-bg);
+        color: var(--muted);
         font-size: 11.5px;
         font-weight: 500;
         letter-spacing: 0.01em;
@@ -514,9 +592,9 @@
       }
       .link.quiet {
         padding: 2px 4px;
-        color: #52524b;
+        color: var(--chip-ink);
         font-weight: 500;
-        text-decoration-color: #d4d4cd;
+        text-decoration-color: var(--border-underline);
         transition:
           color 140ms ease,
           text-decoration-color 140ms ease;
@@ -552,16 +630,16 @@
         display: flex;
         align-items: center;
         height: 32px;
-        border: 1px solid #e2e2dc;
+        border: 1px solid var(--border-subtle);
         border-radius: 8px;
-        background: #fafaf8;
+        background: var(--surface-subtle);
         transition:
           border-color 140ms ease,
           background-color 140ms ease;
       }
       .byok-provider-wrap:focus-within {
         border-color: var(--ink);
-        background: #fff;
+        background: var(--surface);
       }
       .byok-provider {
         appearance: none;
@@ -609,9 +687,9 @@
         min-width: 0;
         height: 32px;
         padding: 0 4px 0 10px;
-        border: 1px solid #e2e2dc;
+        border: 1px solid var(--border-subtle);
         border-radius: 8px;
-        background: #fafaf8;
+        background: var(--surface-subtle);
         transition:
           border-color 140ms ease,
           background-color 140ms ease;
@@ -668,14 +746,14 @@
         gap: 8px;
         margin-top: 6px;
         padding: 9px 10px;
-        border: 1px solid #ecece7;
+        border: 1px solid var(--line);
         border-radius: 10px;
-        background: #f8f8f5;
+        background: var(--surface-muted);
       }
       .byok-adv-body .ep-base-wrap,
       .byok-adv-body .ep > .cb {
         height: 29px;
-        background: #fff;
+        background: var(--surface);
       }
       .byok-adv-url {
         color: var(--muted);
@@ -700,7 +778,7 @@
       .byok-fields .byok-key:focus {
         outline: none;
         border-color: var(--ink);
-        background: #fff;
+        background: var(--surface);
       }
       .ep-base,
       .cb-input {
@@ -737,7 +815,7 @@
         color: var(--filled);
       }
       .cb[data-default="true"] .cb-input:focus {
-        color: #77766c;
+        color: var(--filled-focus);
       }
 
       /* Combobox: type anything, or pick from the list. */
@@ -774,9 +852,9 @@
         max-height: 252px;
         overflow-y: auto;
         padding: 4px;
-        border: 1px solid rgba(20, 20, 16, 0.08);
+        border: 1px solid var(--line);
         border-radius: 11px;
-        background: #fff;
+        background: var(--surface);
         box-shadow: 0 16px 36px -14px rgba(20, 20, 16, 0.35);
         font-size: 12px;
         line-height: 1.4;
@@ -809,7 +887,7 @@
       }
       .cb-menu [role="option"]:hover,
       .cb-menu [role="option"]:focus-visible {
-        background: #f4f4f0;
+        background: var(--field);
         outline: none;
       }
       .opt-main {
@@ -1004,9 +1082,9 @@
         flex: none;
         height: 28px;
         padding: 0 12px;
-        border: 1px solid #e6e6e1;
+        border: 1px solid var(--border-button);
         border-radius: 8px;
-        background: #fff;
+        background: var(--surface);
         color: var(--ink);
         font-size: 12px;
         font-weight: 500;
@@ -1015,11 +1093,11 @@
           background-color 140ms ease;
       }
       .change:hover:not(:disabled) {
-        border-color: #c4c4bc;
-        background: #fafaf8;
+        border-color: var(--border-hover);
+        background: var(--surface-subtle);
       }
       .change:active:not(:disabled) {
-        background: #f1f1ee;
+        background: var(--surface-active);
       }
 
       #leave-error:empty {
@@ -1031,7 +1109,7 @@
         margin-top: 12px;
         overflow: hidden;
         border-radius: 999px;
-        background: #f0f0ec;
+        background: var(--track-bg);
       }
       .fill {
         position: relative;
@@ -1039,7 +1117,7 @@
         height: 100%;
         overflow: hidden;
         border-radius: inherit;
-        background: linear-gradient(90deg, #4a4a45, #1b1b19);
+        background: var(--fill-grad);
         transition: width 900ms var(--ease);
       }
       /* A soft sheen shows the work goes on between updates. */
@@ -1065,9 +1143,9 @@
         width: 380px;
         margin: 14px auto 0;
         padding: 10px 14px;
-        border: 1px solid #f3dfd6;
+        border: 1px solid var(--error-border);
         border-radius: 12px;
-        background: #fdf6f3;
+        background: var(--error-bg);
         color: var(--error);
         font-size: 12px;
         text-align: left;
@@ -1087,7 +1165,7 @@
         padding: 16px;
         overflow-x: hidden;
         overflow-y: auto;
-        background: rgb(38 38 38 / 28%);
+        background: var(--modal-scrim);
         animation: enter 0.18s ease-out;
       }
       .signin-modal[hidden],
@@ -1098,8 +1176,9 @@
         width: min(340px, 100%);
         margin: auto;
         padding: 22px 22px 18px;
+        border: 1px solid var(--line);
         border-radius: 14px;
-        background: #fff;
+        background: var(--surface);
         box-shadow: 0 18px 48px rgb(0 0 0 / 18%);
         font-size: 12px;
         text-align: left;
@@ -1143,10 +1222,10 @@
       /* No browser opened: the link below is the way on. */
       .signin-modal .no-browser {
         padding: 8px 10px;
-        border: 1px solid #f1e3c4;
+        border: 1px solid var(--warn-border);
         border-radius: 10px;
-        background: #fdf9ef;
-        color: #6b5413;
+        background: var(--warn-bg);
+        color: var(--warn-ink);
       }
       .signin-modal .device-code {
         margin-bottom: 12px;
@@ -1237,8 +1316,10 @@
         flex: 1;
         min-width: 0;
         padding: 5px 10px;
-        border: 1px solid #dbdcd5;
+        border: 1px solid var(--border-strong);
         border-radius: 8px;
+        background: var(--surface);
+        color: var(--ink);
         font: inherit;
       }
       .signin-byok {
@@ -1310,7 +1391,7 @@
           0 0 0 1px rgba(26, 25, 26, 0.055), 0 1px 2px rgba(0, 0, 0, 0.04),
           0 8px 24px -12px rgba(26, 26, 22, 0.12);
         --ease-io: cubic-bezier(0.65, 0.05, 0.25, 1);
-        background: #fbfbf9;
+        background: var(--wizard-canvas);
         isolation: isolate;
       }
       body[data-look="wizard"] .scene {
@@ -1360,6 +1441,11 @@
       }
       body[data-look="wizard"] .topbar .brand {
         height: 21px;
+        font-size: 15px;
+      }
+      body[data-look="wizard"] .topbar .brand-mark {
+        width: 19px;
+        height: 19px;
       }
       body[data-look="wizard"] #step-label {
         position: absolute;
@@ -1444,12 +1530,12 @@
       }
       .mk-track {
         fill: none;
-        stroke: #b9b8b0;
+        stroke: var(--mark-track);
         stroke-linejoin: round;
       }
       .mk-trace {
         fill: none;
-        stroke: #141414;
+        stroke: var(--mark-fill);
         stroke-linejoin: round;
         stroke-linecap: round;
         stroke-dasharray: 100;
@@ -1457,7 +1543,7 @@
         transition: stroke-dashoffset 0.7s var(--ease);
       }
       .mk-fill {
-        fill: #141414;
+        fill: var(--mark-fill);
         transition: opacity 0.4s var(--ease);
       }
       .mk-ring {
@@ -1482,11 +1568,11 @@
         opacity: 0;
       }
       .source-card:not([aria-checked="true"]) .mk-ring {
-        stroke: #c9c7bf;
+        stroke: var(--mark-ring-idle);
       }
       /* The install: a pale outline, the trace and the dot's ring. */
       .mark.mark-scene .mk-track {
-        stroke: #e2e1da;
+        stroke: var(--mark-scene-track);
       }
       .mark.mark-scene :is(.mk-fill, .mk-d) {
         opacity: 0;
@@ -1509,10 +1595,10 @@
       }
       /* Failed: grey, the trace stopped where it was. */
       .mark.off :is(.mk-trace, .mk-ring) {
-        stroke: #c9c8c1;
+        stroke: var(--mark-off-trace);
       }
       .mark.off .mk-track {
-        stroke: #ebeae4;
+        stroke: var(--mark-off-track);
       }
       /* Ready: filled, with the check drawn on the dot. */
       body[data-scene="ready"] #sc-mark :is(.mk-fill, .mk-d) {
@@ -1759,7 +1845,7 @@
         flex: 1;
         padding: 0 20px;
         background: var(--ink);
-        color: #fff;
+        color: var(--ink-inv);
         box-shadow:
           0 1px 0 rgba(255, 255, 255, 0.1) inset,
           0 1px 2px rgba(0, 0, 0, 0.16),
@@ -1770,7 +1856,7 @@
           500 11px/1 "Geist Variable",
           system-ui;
         opacity: 0.5;
-        border: 1px solid rgba(255, 255, 255, 0.28);
+        border: 1px solid var(--ink-inv-muted);
         border-radius: 5px;
         padding: 3px 5px 2px;
       }
@@ -1780,19 +1866,19 @@
         cursor: default;
       }
       .btn-primary .spinner {
-        border-color: rgba(255, 255, 255, 0.35);
-        border-top-color: #fff;
+        border-color: var(--ink-inv-spinner);
+        border-top-color: var(--ink-inv);
       }
       .btn-ghost {
         width: 96px;
         flex: none;
-        background: #fff;
+        background: var(--surface);
         color: var(--ink);
         box-shadow: var(--sh-card);
       }
       .btn-sec {
         padding: 0 20px;
-        background: #fff;
+        background: var(--surface);
         color: var(--ink);
         box-shadow: var(--sh-card);
       }
@@ -1827,7 +1913,7 @@
         padding: 0 22px 0 24px;
         border: 0;
         border-radius: var(--r-lg);
-        background: #fff;
+        background: var(--surface);
         box-shadow: var(--sh-card);
         text-align: left;
         font: inherit;
@@ -1875,7 +1961,8 @@
         height: 20px;
         flex: none;
         border-radius: 50%;
-        box-shadow: inset 0 0 0 1.5px #d9d9d2;
+        box-shadow: inset 0 0 0 1.5px var(--border-strong);
+        color: var(--ink-inv);
         display: grid;
         place-items: center;
         transition:
@@ -1921,7 +2008,7 @@
         background: linear-gradient(
             90deg,
             var(--muted) 40%,
-            #d2d2cb 50%,
+            var(--shimmer-text-hi) 50%,
             var(--muted) 60%
           )
           0 0 / 250% 100%;
@@ -1935,9 +2022,9 @@
       .mcard[data-pending="true"] .membar {
         background: linear-gradient(
             90deg,
-            #f1f1ec 40%,
-            #f9f9f6 50%,
-            #f1f1ec 60%
+            var(--shimmer-a) 40%,
+            var(--shimmer-b) 50%,
+            var(--shimmer-a) 60%
           )
           0 0 / 250% 100%;
         animation: shimmer 2.4s ease-in-out infinite;
@@ -1975,7 +2062,7 @@
         justify-content: space-between;
         gap: 10px;
         border-radius: var(--r-lg);
-        background: #fff;
+        background: var(--surface);
         box-shadow: var(--sh-card);
       }
       .mcard > * {
@@ -2034,9 +2121,9 @@
         color: transparent;
         background: linear-gradient(
             90deg,
-            #f1f1ec 40%,
-            #f9f9f6 50%,
-            #f1f1ec 60%
+            var(--shimmer-a) 40%,
+            var(--shimmer-b) 50%,
+            var(--shimmer-a) 60%
           )
           0 0 / 250% 100%;
         box-shadow: none;
@@ -2081,7 +2168,7 @@
         cursor: pointer;
       }
       .m-chip:hover:not(:disabled) {
-        background: #f1f1ec;
+        background: var(--surface-hover);
       }
       body[data-look="wizard"] .m-chip svg {
         width: 12px;
@@ -2147,7 +2234,7 @@
         gap: 2px;
         height: 6px;
         border-radius: 6px;
-        background: #efefea;
+        background: var(--membar-bg);
         overflow: hidden;
       }
       .membar i {
@@ -2161,15 +2248,15 @@
       }
       .membar .sys,
       .memkey .sys {
-        background: #cfcfc8;
+        background: var(--membar-sys);
       }
       .membar .mdl,
       .memkey .mdl {
         background: #fda946;
       }
       .memkey .free {
-        background: #efefea;
-        box-shadow: inset 0 0 0 1px #e2e2dc;
+        background: var(--membar-bg);
+        box-shadow: inset 0 0 0 1px var(--border-subtle);
       }
       .memkey {
         display: flex;
@@ -2215,7 +2302,7 @@
       .msheet .scrim {
         position: absolute;
         inset: 0;
-        background: rgba(26, 26, 22, 0.18);
+        background: var(--scrim);
       }
       .msheet .panel {
         position: absolute;
@@ -2226,7 +2313,7 @@
         display: flex;
         flex-direction: column;
         border-radius: 20px 20px 0 0;
-        background: #fbfbf9;
+        background: var(--wizard-canvas);
         box-shadow:
           0 -1px 0 rgba(26, 25, 26, 0.06),
           0 -18px 40px -20px rgba(26, 26, 22, 0.28);
@@ -2236,7 +2323,7 @@
         height: 4px;
         margin: 8px auto 0;
         border-radius: 4px;
-        background: #deded8;
+        background: var(--grab-bg);
       }
       .msheet .head {
         width: min(480px, calc(100% - 48px));
@@ -2310,7 +2397,7 @@
         padding: 16px 18px 15px 16px;
         border: 0;
         border-radius: 14px;
-        background: #fff;
+        background: var(--surface);
         box-shadow: var(--sh-card);
         text-align: left;
         font: inherit;
@@ -2338,7 +2425,7 @@
       }
       .mrow:disabled {
         cursor: default;
-        background: #f7f7f3;
+        background: var(--surface-disabled);
         box-shadow: inset 0 0 0 1px var(--line);
       }
       .mrow .radio {
@@ -2391,7 +2478,7 @@
         overflow-wrap: anywhere;
       }
       .mrow:disabled :is(.nm, .tg) {
-        color: #b3b3ab;
+        color: var(--disabled-ink);
       }
       .mrow .chips {
         display: flex;
@@ -2413,7 +2500,7 @@
         white-space: nowrap;
       }
       .mrow .mc[data-kind="best"] {
-        color: #1d5f86;
+        color: var(--best-ink);
         background: linear-gradient(
           90deg,
           rgba(67, 198, 232, 0.14),
@@ -2422,7 +2509,7 @@
         box-shadow: inset 0 0 0 1px rgba(92, 170, 232, 0.25);
       }
       .mrow:disabled .mc {
-        color: #b3b3ab;
+        color: var(--disabled-ink);
         background: transparent;
       }
       .mrow .meters {
@@ -2445,7 +2532,7 @@
         width: 56px;
         height: 4px;
         border-radius: 4px;
-        background: #edede7;
+        background: var(--meter-bg);
         overflow: hidden;
         text-decoration: none;
       }
@@ -2465,12 +2552,12 @@
         grid-column: 3 / 5;
         margin-top: 8px;
         font-size: 12px;
-        color: #a35a3a;
+        color: var(--needs-ink);
       }
 
       /* Grouped fields (BYOK, the sign-in details) */
       .grp {
-        background: #fff;
+        background: var(--surface);
         border-radius: var(--r-lg);
         box-shadow: var(--sh-card);
         overflow: hidden;
@@ -2522,7 +2609,7 @@
         -webkit-user-select: text;
       }
       .fld input::placeholder {
-        color: #bdbdb5;
+        color: var(--placeholder);
       }
       .fld input[type="password"] {
         letter-spacing: 0.08em;
@@ -2627,7 +2714,7 @@
         display: grid;
         place-items: center;
         flex: none;
-        background: linear-gradient(180deg, #fff, #f6f6f2);
+        background: var(--tile-bg);
         box-shadow:
           inset 0 0 0 1px rgba(26, 25, 26, 0.08),
           0 1px 2px rgba(0, 0, 0, 0.04);
@@ -2697,7 +2784,7 @@
         margin-top: auto;
         padding: 8px 10px 8px 14px;
         border-radius: 12px;
-        background: rgba(255, 255, 255, 0.72);
+        background: var(--surface-translucent);
         box-shadow: inset 0 0 0 1px var(--line);
         transition:
           background-color 0.16s ease,
@@ -2741,20 +2828,20 @@
         padding: 0 10px;
         border: 0;
         border-radius: 7px;
-        background: #fff;
-        box-shadow: inset 0 0 0 1px #e4e4de;
+        background: var(--surface);
+        box-shadow: inset 0 0 0 1px var(--border-button);
         color: var(--body);
         font-size: 12px;
         font-weight: 550;
         white-space: nowrap;
       }
       .loc-btn:hover:not(:disabled) {
-        box-shadow: inset 0 0 0 1px #c4c4bc;
+        box-shadow: inset 0 0 0 1px var(--border-hover);
         color: var(--ink);
       }
       .loc[data-warn="true"] {
-        background: #fdf6f3;
-        box-shadow: inset 0 0 0 1px #f3dfd6;
+        background: var(--error-bg);
+        box-shadow: inset 0 0 0 1px var(--error-border);
       }
       .loc[data-warn="true"] .loc-icon {
         color: var(--error);
@@ -2785,15 +2872,15 @@
         border-radius: 9px;
         font-size: 12.5px;
         font-weight: 550;
-        background: #fff;
+        background: var(--surface);
         color: var(--ink);
         box-shadow:
-          0 0 0 1px rgba(26, 25, 26, 0.1),
+          0 0 0 1px var(--border-button),
           0 1px 2px rgba(0, 0, 0, 0.05);
       }
       body[data-look="wizard"] .runtime-act [data-runtime-signin] {
         background: var(--ink);
-        color: #fff;
+        color: var(--ink-inv);
         box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
       }
       .runtime-progress {
@@ -2808,7 +2895,7 @@
         width: 96px;
         height: 3px;
         border-radius: 3px;
-        background: rgba(26, 26, 22, 0.08);
+        background: var(--sc-bar-bg);
       }
       .runtime-progress .fill {
         background: var(--ink);
@@ -2928,10 +3015,8 @@
         width: 156px;
         padding: 20px 14px 18px;
         border-radius: 20px;
-        background: #fff;
-        box-shadow:
-          0 0 0 1px rgba(26, 25, 26, 0.05),
-          0 18px 40px -20px rgba(26, 26, 22, 0.2);
+        background: var(--surface);
+        box-shadow: var(--sh-agent);
         text-align: center;
       }
       .agent .mark {
@@ -2952,7 +3037,7 @@
         white-space: nowrap;
         font-size: 11px;
         line-height: 15px;
-        color: #6b6a62;
+        color: var(--agent-sub);
         margin-top: 3px;
       }
       /* The agent cards hang almost level and drift a few pixels, out of
@@ -2998,7 +3083,7 @@
         width: 260px;
         height: 3px;
         border-radius: 3px;
-        background: rgba(26, 26, 22, 0.08);
+        background: var(--sc-bar-bg);
         overflow: hidden;
       }
       .sc-bar i {
@@ -3039,7 +3124,7 @@
         background: none;
         font: inherit;
         color: var(--muted);
-        border-bottom: 1px solid #d9d9d2;
+        border-bottom: 1px solid var(--border-underline);
         cursor: pointer;
       }
       body[data-look="wizard"] .sc-part h1,
@@ -3147,7 +3232,7 @@
         font-size: 12.5px;
         color: var(--muted);
         text-decoration: none;
-        border-bottom: 1px solid #d9d9d2;
+        border-bottom: 1px solid var(--border-underline);
         border-radius: 0;
         padding: 0;
       }
@@ -3165,7 +3250,8 @@
         padding: 0 12px;
         border: 0;
         border-radius: 10px;
-        background: #fff;
+        background: var(--surface);
+        color: var(--ink);
         box-shadow: var(--sh-card);
         font: inherit;
         font-size: 13px;
@@ -3200,59 +3286,112 @@
       }
 
       @media (prefers-color-scheme: dark) {
-        :root {
+        :root,
+        body[data-look="wizard"] {
+          --canvas: #161614;
+          --wizard-canvas: #161614;
+          --surface: #1f1f1c;
+          --surface-subtle: #242420;
+          --surface-muted: #22221e;
+          --surface-disabled: #1b1b18;
+          --surface-hover: #2a2a25;
+          --surface-active: #32322c;
+          --surface-translucent: rgba(31, 31, 28, 0.86);
+          --eyebrow-bg: rgba(31, 31, 28, 0.88);
+          --scene-bg: #161614;
           --ink: #f2f1ed;
+          --ink-hover: #ffffff;
+          --ink-inv: #161614;
+          --ink-inv-muted: rgba(22, 22, 20, 0.28);
+          --ink-inv-spinner: rgba(22, 22, 20, 0.32);
           --body: #d4d3cd;
-          --muted: #9c9a90;
-          --faint: #7c7a71;
+          --muted: #a6a49a;
+          --faint: #96948a;
+          --placeholder: #8a887e;
+          --chip-ink: #d4d3cd;
+          --topbar-ink: #d4d3cd;
+          --link-ink: #d4d3cd;
+          --agent-sub: #a6a49a;
           --line: #2e2e29;
+          --border-strong: #3e3e37;
+          --border-subtle: #35352f;
+          --border-hover: #4e4e46;
+          --border-button: #35352f;
+          --border-underline: #4e4e46;
           --field: #242420;
+          --track-bg: #2a2a25;
+          --membar-bg: #2a2a25;
+          --membar-sys: #56564d;
+          --meter-bg: #2d2d27;
+          --grab-bg: #45453d;
           --ok: #6ee787;
+          --ok-soft: rgba(110, 231, 135, 0.14);
           --error: #ff855f;
-          --filled: #8b897f;
+          --error-bg: #291c18;
+          --error-border: #523026;
+          --warn-bg: #2a2417;
+          --warn-border: #564522;
+          --warn-ink: #f3c86f;
+          --best-ink: #7cd4f5;
+          --needs-ink: #f29d79;
+          --disabled-ink: #8a887e;
+          --filled: #a6a49a;
+          --filled-focus: #c2c0b6;
+          --mark-fill: #f2f1ed;
+          --mark-track: #52514a;
+          --mark-ring-idle: #52514a;
+          --mark-scene-track: #3a3a34;
+          --mark-off-trace: #6c6a61;
+          --mark-off-track: #35352f;
+          --shimmer-a: #262622;
+          --shimmer-b: #32322c;
+          --shimmer-text-hi: #f2f1ed;
+          --tile-bg: linear-gradient(180deg, #282824, #1f1f1c);
+          --fill-grad: linear-gradient(90deg, #b8b6ad, #f2f1ed);
+          --scrim: rgba(0, 0, 0, 0.52);
+          --modal-scrim: rgb(0 0 0 / 56%);
+          --sc-bar-bg: rgba(242, 241, 237, 0.12);
+          --sh-card:
+            0 0 0 1px rgba(242, 241, 237, 0.08), 0 2px 6px rgba(0, 0, 0, 0.28),
+            0 10px 24px -12px rgba(0, 0, 0, 0.55);
+          --sh-agent:
+            0 0 0 1px rgba(242, 241, 237, 0.09),
+            0 18px 40px -20px rgba(0, 0, 0, 0.65);
         }
-        body {
+        .scene {
+          background:
+            linear-gradient(
+              180deg,
+              rgba(22, 22, 20, 0.78) 0%,
+              rgba(22, 22, 20, 0.92) 82%,
+              #161614 100%
+            ),
+            #161614 url("/welcome-scene.png") center / cover no-repeat;
+        }
+        body[data-look="wizard"] .wash {
+          background:
+            radial-gradient(
+              40% 32% at 50% 36%,
+              rgba(253, 169, 70, 0.08),
+              transparent 70%
+            ),
+            radial-gradient(
+              34% 28% at 47% 40%,
+              rgba(242, 241, 237, 0.04),
+              transparent 70%
+            );
+        }
+        .switch::after {
           background: #161614;
         }
-        .topbar {
-          color: #b4b3aa;
-        }
-        .topbar .brand {
-          filter: invert(1) hue-rotate(180deg);
-        }
-        input[type="text"],
-        .row select,
-        .keys input,
-        .signin-modal details input {
-          border-color: #35352f;
-          background: #1f1f1c;
-          color: var(--ink);
-        }
-        .ghost,
-        .secondary,
-        .change {
-          border-color: #35352f;
-          background: #1f1f1c;
-          color: var(--ink);
-        }
-        .primary {
-          border-color: #f2f1ed;
+        .switch:not([aria-checked="true"])::after {
           background: #f2f1ed;
-          color: #161614;
         }
-        .choices,
-        .panel,
-        .connected,
-        .account {
-          border-color: #2e2e29;
-          background: #1f1f1c;
-        }
-        .signin-modal {
-          background: rgb(0 0 0 / 56%);
-        }
-        .signin-modal .sheet {
-          border: 1px solid #32322c;
-          background: #1f1f1c;
+        .glider,
+        .mrow[aria-checked="true"] {
+          box-shadow:
+            0 0 0 1.5px var(--ink),
+            0 14px 30px -16px rgba(0, 0, 0, 0.55);
         }
       }
     </style>
@@ -3262,7 +3401,13 @@
     <div class="wash" aria-hidden="true"></div>
     <div class="drag" aria-hidden="true"></div>
     <header class="topbar">
-      <img class="brand" src="logo.png" alt="LingerX" />
+      <span class="brand" role="img" aria-label="LingerX">
+        <svg class="brand-mark" viewBox="234 235 556 556" aria-hidden="true">
+          <use class="brand-wedge" href="#logo-wedge" />
+          <use class="brand-dot" href="#logo-dot" />
+        </svg>
+        <span class="brand-name" aria-hidden="true">LingerX</span>
+      </span>
       <span id="step-label"></span>
     </header>
     <!-- Linger's mark: the wedge and the dot from apps/web/public/favicon.svg,
@@ -4387,9 +4532,9 @@
       const check = '<svg viewBox="0 0 24 24"><path d="m5 12 5 5 9-10"/></svg>';
       // A signed-in tick in a soft green disc.
       const CHECK =
-        '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="11" fill="rgba(63,138,76,.11)" stroke="none"/><path d="M7.8 12.3 10.6 15 16.3 9.2" fill="none" stroke="#3f8a4c" stroke-width="1.7"/></svg>';
+        '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="11" fill="var(--ok-soft)" stroke="none"/><path d="M7.8 12.3 10.6 15 16.3 9.2" fill="none" stroke="var(--ok)" stroke-width="1.7"/></svg>';
       const RADIO =
-        '<svg viewBox="0 0 12 12"><path d="M2.5 6.2 5 8.6 9.6 3.6" fill="none" stroke="#fff" stroke-width="1.8"/></svg>';
+        '<svg viewBox="0 0 12 12"><path d="M2.5 6.2 5 8.6 9.6 3.6" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>';
       // Each model's mark, as on the app's Local models page
       // (apps/web/src/features/local-models/local-model-brand-icon.tsx,
       // resolveModelBrand): the maker's logo for its family, else the

@@ -181,10 +181,29 @@ describe("offline.html", () => {
     );
   });
 
-  it("includes OS dark mode and reduced-motion rules", () => {
+  it("includes OS dark mode, accessible code ink contrast, and reduced-motion rules", () => {
     expect(rawPage).toContain("@media (prefers-color-scheme: dark)");
     expect(rawPage).toContain("@media (prefers-reduced-motion: reduce)");
     expect(rawPage).toContain("<title>LingerX</title>");
+    expect(rawPage).toContain("--code-ink: #595959;");
+    expect(rawPage).toContain("color: var(--code-ink);");
+  });
+
+  it("cancels server URL editing when Escape is pressed", () => {
+    openOfflinePage(
+      "?server=http%3A%2F%2F127.0.0.1%3A3000&error=ERR_CONNECTION_REFUSED",
+      "en",
+    );
+
+    const editBtn = document.getElementById("edit") as HTMLButtonElement;
+    editBtn.click();
+    expect(document.body.classList.contains("editing")).toBe(true);
+
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    expect(document.body.classList.contains("editing")).toBe(false);
+    expect(document.activeElement).toBe(editBtn);
   });
 
   it("renders failed mode with calming hero copy, 2 top-level actions, and folded error details", () => {

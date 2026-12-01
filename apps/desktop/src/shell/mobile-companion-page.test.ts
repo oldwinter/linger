@@ -731,4 +731,38 @@ describe("mobile-companion.html UX, accessibility, security, and dark mode", () 
       "Address already in use on port 48444",
     );
   });
+
+  it("formats platform labels as iOS/Android, maps EADDRINUSE errors cleanly in en and zh-CN, and keeps WCAG AA contrast colors", async () => {
+    await mountPage({
+      language: "en",
+      initialState: makeState({
+        running: false,
+        error: "listen EADDRINUSE: address already in use 0.0.0.0:48210",
+      }),
+    });
+
+    const listText = document.getElementById("device-list")?.textContent ?? "";
+    expect(listText).toContain("iOS · v1.2.0");
+    expect(listText).toContain("Android · v1.2.0");
+    expect(listText).not.toContain("ios · v1.2.0");
+    expect(listText).not.toContain("android · v1.2.0");
+
+    expect(document.getElementById("error-banner")?.textContent).toBe(
+      "Port 48210 is already in use by another app. Change Listen Port in Gateway Settings below and click Save Settings.",
+    );
+
+    await mountPage({
+      language: "zh-CN",
+      initialState: makeState({
+        running: false,
+        error: "listen EADDRINUSE: address already in use 0.0.0.0:48210",
+      }),
+    });
+    expect(document.getElementById("error-banner")?.textContent).toBe(
+      zhCN.mobileCompanion.errPortInUse.replace("{port}", "48210"),
+    );
+
+    expect(rawPage).toContain("--ok: #166528;");
+    expect(rawPage).toContain("--danger-solid: #c83717;");
+  });
 });

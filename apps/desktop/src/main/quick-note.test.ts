@@ -401,4 +401,16 @@ describe("QuickNoteModule", () => {
     ]);
     await f.host.stop("quit");
   });
+
+  it("hides shortcut hint in quick-note.html while status text is active so errors use full footer width", async () => {
+    const { readFileSync } = await import("node:fs");
+    const rawHtml = readFileSync(
+      new URL("../shell/quick-note.html", import.meta.url),
+      "utf8",
+    );
+    expect(rawHtml).toContain(
+      "#status:not(:empty) + .hint {\n        display: none;",
+    );
+    expect(rawHtml).toContain("overflow-wrap: anywhere;");
+  });
 });

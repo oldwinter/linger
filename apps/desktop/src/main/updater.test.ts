@@ -2162,6 +2162,172 @@ describe("appBundleOf", () => {
   });
 });
 
+describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
+  it("cleans legacy .Linger-update-* and .Linger-old-* directories alongside .LingerX-* leftovers", async () => {
+    const feed = release("0.17.0");
+    const root = tempDirectory();
+    const applications = path.join(root, "Applications");
+    const bundle = path.join(applications, "LingerX.app");
+    mkdirSync(bundle, { recursive: true });
+    mkdirSync(path.join(applications, "Other.app"), { recursive: true });
+    mkdirSync(path.join(applications, ".Linger-update-0.1.13", "Linger.app"), {
+      recursive: true,
+    });
+    mkdirSync(path.join(applications, ".Linger-old-12345"), {
+      recursive: true,
+    });
+    mkdirSync(path.join(applications, ".LingerX-old-67890"), {
+      recursive: true,
+    });
+    const downloads = path.join(root, "updates");
+    const updater = new UpdaterModule({
+      version: "0.16.7",
+      platform: "darwin",
+      arch: "arm64",
+      install: { kind: "app-bundle", appBundle: bundle },
+      downloadDirectory: downloads,
+      logDirectory: path.join(root, "logs"),
+      fetch: feed.fetch,
+      restart: async () => {},
+      quit: async () => {},
+      openExternal: async () => {},
+      checkDelayMs: 60 * 60_000,
+      cleanupDelayMs: 0,
+    });
+    const host = testHost([
+      stubModule("Config"),
+      stubModule("ComputerDaemon"),
+      updater,
+    ]);
+    await host.start();
+    try {
+      await waitFor(() => readdirSync(applications).length === 2);
+      expect(readdirSync(applications).sort()).toEqual([
+        "LingerX.app",
+        "Other.app",
+      ]);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("reuses a verified staged macOS app bundle after a plain quit without re-downloading, and replaces it when a newer release arrives", async () => {
+    const feed17 = release("0.17.0");
+    const first = await setup(feed17);
+    await first.updater.check();
+    expect(first.updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+    expect(
+      feed17.requested.filter((url) => url.endsWith(".tar.gz")),
+    ).toHaveLength(1);
+    // Simulate plain Cmd+Q without clicking Restart to Update.
+    await first.host.stop("quit");
+
+    // Seed an unrelated legacy staged dir to ensure cleanup still sweeps it while preserving the verified 0.17.0 stage.
+    mkdirSync(path.join(first.applications, ".Linger-update-0.1.13"), {
+      recursive: true,
+    });
+
+    const extractSpy = vi.fn(async () => {
+      throw new Error("should not re-extract reused bundle");
+    });
+    const secondDownloadsBefore = feed17.requested.filter((url) =>
+      url.endsWith(".tar.gz"),
+    ).length;
+    let restarts = 0;
+    const second = new UpdaterModule({
+      version: "0.16.7",
+      platform: "darwin",
+      arch: "arm64",
+      install: { kind: "app-bundle", appBundle: first.bundle },
+      downloadDirectory: first.downloads,
+      logDirectory: first.logs,
+      fetch: feed17.fetch,
+      extract: extractSpy,
+      publicKey: feed17.publicKey,
+      restart: async () => {
+        restarts += 1;
+      },
+      quit: async () => {},
+      openExternal: async () => {},
+      checkDelayMs: 60 * 60_000,
+      cleanupDelayMs: 0,
+    });
+    const secondHost = testHost([
+      stubModule("Config"),
+      { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+      second,
+    ]);
+    await secondHost.start();
+    try {
+      // Startup cleanup sweeps legacy .Linger-update-* while preserving verified .LingerX-update-0.17.0.
+      await waitFor(
+        () =>
+          !readdirSync(first.applications).includes(".Linger-update-0.1.13"),
+      );
+      expect(readdirSync(first.applications).sort()).toEqual([
+        ".LingerX-update-0.17.0",
+        "LingerX.app",
+      ]);
+
+      await second.check();
+      expect(second.state()).toEqual({ kind: "ready", version: "0.17.0" });
+      expect(
+        feed17.requested.filter((url) => url.endsWith(".tar.gz")),
+      ).toHaveLength(secondDownloadsBefore);
+      expect(extractSpy).not.toHaveBeenCalled();
+
+      // Now simulate a third launch where 0.18.0 is published: old 0.17.0 stage is discarded and 0.18.0 is downloaded.
+    } finally {
+      await secondHost.stop("quit");
+    }
+
+    const feed18 = release("0.18.0");
+    const third = new UpdaterModule({
+      version: "0.16.7",
+      platform: "darwin",
+      arch: "arm64",
+      install: { kind: "app-bundle", appBundle: first.bundle },
+      downloadDirectory: first.downloads,
+      logDirectory: first.logs,
+      fetch: feed18.fetch,
+      extract: async (_archive, directory) => {
+        const app = path.join(directory, "LingerX.app");
+        mkdirSync(app, { recursive: true });
+        writeFileSync(path.join(app, "version"), "0.18.0");
+      },
+      publicKey: feed18.publicKey,
+      restart: async () => {
+        restarts += 1;
+      },
+      quit: async () => {},
+      openExternal: async () => {},
+      checkDelayMs: 60 * 60_000,
+      cleanupDelayMs: 0,
+    });
+    const thirdHost = testHost([
+      stubModule("Config"),
+      { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+      third,
+    ]);
+    await thirdHost.start();
+    try {
+      await third.check();
+      expect(third.state()).toEqual({ kind: "ready", version: "0.18.0" });
+      expect(readdirSync(first.applications).sort()).toEqual([
+        ".LingerX-update-0.18.0",
+        "LingerX.app",
+      ]);
+      await third.install();
+      expect(restarts).toBe(1);
+      expect(readFileSync(path.join(first.bundle, "version"), "utf8")).toBe(
+        "0.18.0",
+      );
+    } finally {
+      await thirdHost.stop("quit");
+    }
+  });
+});
+
 const waitFor = async (condition: () => boolean): Promise<void> => {
   for (let i = 0; i < 100; i++) {
     if (condition()) return;

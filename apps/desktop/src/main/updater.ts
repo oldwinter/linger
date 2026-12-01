@@ -6,6 +6,7 @@ import {
   copyFile,
   lstat,
   mkdir,
+  readFile,
   readdir,
   rename,
   rm,
@@ -165,7 +166,46 @@ const CLEANUP_DELAY_MS = 60_000;
 const POST_BUSY_CLEANUP_DELAY_MS = 5_000;
 const STAGED_PREFIX = ".LingerX-update-";
 const OLD_PREFIX = ".LingerX-old-";
+const LEGACY_STAGED_PREFIX = ".Linger-update-";
+const LEGACY_OLD_PREFIX = ".Linger-old-";
+const STAGED_METADATA_FILE = ".lingerx-staged.json";
 const WINDOWS_APPLY_COMMAND = "apply-windows-update";
+
+interface StagedBundleMetadata {
+  readonly version: string;
+  readonly sha256: string;
+  readonly size: number;
+  readonly file: string;
+}
+
+async function readStagedBundleMetadata(
+  stagedDir: string,
+): Promise<StagedBundleMetadata | undefined> {
+  const file = path.join(stagedDir, STAGED_METADATA_FILE);
+  const info = await lstat(file).catch(() => undefined);
+  if (!info?.isFile()) return undefined;
+  try {
+    const parsed = JSON.parse(
+      await readFile(file, "utf8"),
+    ) as Partial<StagedBundleMetadata>;
+    if (
+      typeof parsed.version !== "string" ||
+      typeof parsed.sha256 !== "string" ||
+      typeof parsed.size !== "number" ||
+      typeof parsed.file !== "string"
+    ) {
+      return undefined;
+    }
+    return {
+      version: parsed.version,
+      sha256: parsed.sha256,
+      size: parsed.size,
+      file: parsed.file,
+    };
+  } catch {
+    return undefined;
+  }
+}
 const WINDOWS_RM_RETRY = { maxRetries: 10, retryDelay: 200 } as const;
 const SPAWN_RETRY_CODES = new Set(["EBUSY", "EPERM", "EACCES"]);
 const SPAWN_MAX_ATTEMPTS = 10;
@@ -235,6 +275,8 @@ export class UpdaterModule implements Module {
   #consecutiveCheckFailures = 0;
   #lastCheckFailure: string | undefined;
   #suppressedCheckFailures = 0;
+  #allowPreserveStaged = true;
+  #preservedStaged = false;
   readonly #announced = new Set<string>();
   readonly #unsubscribe: (() => void)[] = [];
 
@@ -249,6 +291,8 @@ export class UpdaterModule implements Module {
     this.#timer = undefined;
     clearTimeout(this.#cleanupTimer);
     this.#cleanupTimer = undefined;
+    this.#allowPreserveStaged = true;
+    this.#preservedStaged = false;
     for (const off of this.#unsubscribe.splice(0)) off();
     if (!this.#options.install) return;
     const fallbackDelay = Math.max(
@@ -411,8 +455,13 @@ export class UpdaterModule implements Module {
         compareVersions(manifest.version, this.#options.version) <= 0 ||
         !selectedPkg
       ) {
+        this.#allowPreserveStaged = false;
         this.#clearCheckFailures();
         this.#setState({ kind: "idle" });
+        if (this.#preservedStaged) {
+          this.#preservedStaged = false;
+          void this.#cleanupWithOptions({ preserveVerifiedNewer: false });
+        }
         return;
       }
       const version = manifest.version;
@@ -427,57 +476,84 @@ export class UpdaterModule implements Module {
         return;
       }
       if (this.#generation !== generation) return;
-      this.#setState({ kind: "downloading", version });
-      await this.#runCleanupOnce();
-      if (this.#generation !== generation) return;
-      const file = path.join(this.#options.downloadDirectory, selectedPkg.file);
-      await this.#download(
-        packageUrl(feed, version, selectedPkg.file),
-        file,
-        selectedPkg,
-      );
-      if (this.#generation !== generation) return;
-      let staged: StagedUpdate;
+      let staged: StagedUpdate | undefined;
       if (install.kind === "app-bundle") {
-        let stagedPath: string;
-        try {
-          stagedPath = await this.#extract(file, version);
-        } finally {
-          await rm(file, { force: true });
-        }
-        staged = {
-          mode: "app-bundle",
-          path: stagedPath,
+        const reusedPath = await this.#findReusableStagedAppBundle(
+          install.appBundle,
           version,
-          pkg: selectedPkg,
-        };
-      } else if (archivePkg && install.installDir) {
-        let stagedPath: string;
-        try {
-          stagedPath = await this.#extractWindowsArchive(
-            file,
-            version,
-            install.installDir,
-          );
-        } finally {
-          await rm(file, this.#rmOptions()).catch((error) => {
-            ctx.log.warn("update.cleanup_failed", { error: String(error) });
+          selectedPkg,
+        );
+        if (this.#generation !== generation) return;
+        if (reusedPath) {
+          await this.#cleanupWithOptions({
+            keepStagedName: `${STAGED_PREFIX}${version}`,
+            preserveVerifiedNewer: false,
           });
+          if (this.#generation !== generation) return;
+          ctx.log.info("update.reused_staged", { version });
+          staged = {
+            mode: "app-bundle",
+            path: reusedPath,
+            version,
+            pkg: selectedPkg,
+          };
         }
-        staged = {
-          mode: "windows-archive",
-          path: stagedPath,
-          installDir: install.installDir,
-          version,
-          pkg: selectedPkg,
-        };
-      } else {
-        staged = {
-          mode: "windows-setup",
-          path: file,
-          version,
-          pkg: selectedPkg,
-        };
+      }
+      if (!staged) {
+        this.#setState({ kind: "downloading", version });
+        await this.#cleanupWithOptions({ preserveVerifiedNewer: false });
+        if (this.#generation !== generation) return;
+        const file = path.join(
+          this.#options.downloadDirectory,
+          selectedPkg.file,
+        );
+        await this.#download(
+          packageUrl(feed, version, selectedPkg.file),
+          file,
+          selectedPkg,
+        );
+        if (this.#generation !== generation) return;
+        if (install.kind === "app-bundle") {
+          let stagedPath: string;
+          try {
+            stagedPath = await this.#extract(file, version, selectedPkg);
+          } finally {
+            await rm(file, { force: true });
+          }
+          staged = {
+            mode: "app-bundle",
+            path: stagedPath,
+            version,
+            pkg: selectedPkg,
+          };
+        } else if (archivePkg && install.installDir) {
+          let stagedPath: string;
+          try {
+            stagedPath = await this.#extractWindowsArchive(
+              file,
+              version,
+              install.installDir,
+            );
+          } finally {
+            await rm(file, this.#rmOptions()).catch((error) => {
+              ctx.log.warn("update.cleanup_failed", { error: String(error) });
+            });
+          }
+          staged = {
+            mode: "windows-archive",
+            path: stagedPath,
+            installDir: install.installDir,
+            version,
+            pkg: selectedPkg,
+          };
+        } else {
+          staged = {
+            mode: "windows-setup",
+            path: file,
+            version,
+            pkg: selectedPkg,
+          };
+        }
       }
       if (this.#generation !== generation) return;
       this.#staged = staged;
@@ -719,7 +795,11 @@ export class UpdaterModule implements Module {
 
   // Unpacks next to the installed bundle so the swap is two renames on one
   // volume.
-  async #extract(archive: string, version: string): Promise<string> {
+  async #extract(
+    archive: string,
+    version: string,
+    pkg: UpdatePackage,
+  ): Promise<string> {
     const appBundle = this.#appBundle();
     const parent = path.dirname(appBundle);
     const staged = path.join(parent, `${STAGED_PREFIX}${version}`);
@@ -730,6 +810,17 @@ export class UpdaterModule implements Module {
       const app = path.join(staged, path.basename(appBundle));
       if (!(await stat(app)).isDirectory())
         throw new UpdateError("Update package has no app");
+      const metadata: StagedBundleMetadata = {
+        version,
+        sha256: pkg.sha256,
+        size: pkg.size,
+        file: pkg.file,
+      };
+      await writeFile(
+        path.join(staged, STAGED_METADATA_FILE),
+        JSON.stringify(metadata),
+        { mode: 0o600 },
+      );
       return app;
     } catch (error) {
       await rm(staged, { recursive: true, force: true });
@@ -737,6 +828,49 @@ export class UpdaterModule implements Module {
         ? error
         : new UpdateError(`Couldn't unpack the update: ${String(error)}`);
     }
+  }
+
+  async #findReusableStagedAppBundle(
+    appBundle: string,
+    version: string,
+    pkg: UpdatePackage,
+  ): Promise<string | undefined> {
+    const stagedDir = path.join(
+      path.dirname(appBundle),
+      `${STAGED_PREFIX}${version}`,
+    );
+    const meta = await readStagedBundleMetadata(stagedDir);
+    if (
+      !meta ||
+      meta.version !== version ||
+      meta.sha256 !== pkg.sha256 ||
+      meta.size !== pkg.size ||
+      meta.file !== pkg.file
+    ) {
+      return undefined;
+    }
+    const app = path.join(stagedDir, path.basename(appBundle));
+    const appInfo = await lstat(app).catch(() => undefined);
+    if (!appInfo?.isDirectory()) return undefined;
+    return app;
+  }
+
+  async #isPreservableStartupStage(
+    swapParent: string,
+    entryName: string,
+    install: UpdateInstall,
+  ): Promise<boolean> {
+    if (install.kind !== "app-bundle") return false;
+    if (!entryName.startsWith(STAGED_PREFIX)) return false;
+    const version = entryName.slice(STAGED_PREFIX.length);
+    if (!version || compareVersions(version, this.#options.version) <= 0)
+      return false;
+    const stagedDir = path.join(swapParent, entryName);
+    const meta = await readStagedBundleMetadata(stagedDir);
+    if (!meta || meta.version !== version) return false;
+    const app = path.join(stagedDir, path.basename(install.appBundle));
+    const appInfo = await lstat(app).catch(() => undefined);
+    return Boolean(appInfo?.isDirectory());
   }
 
   // The running process keeps its open files, so the bundle can be renamed
@@ -779,7 +913,25 @@ export class UpdaterModule implements Module {
   #runCleanupOnce(): Promise<void> {
     clearTimeout(this.#cleanupTimer);
     this.#cleanupTimer = undefined;
-    return (this.#cleanupOnce ??= this.#cleanup());
+    return (this.#cleanupOnce ??= this.#cleanup({
+      preserveVerifiedNewer: true,
+    }));
+  }
+
+  async #cleanupWithOptions(options: {
+    readonly keepStagedName?: string;
+    readonly preserveVerifiedNewer: boolean;
+  }): Promise<void> {
+    clearTimeout(this.#cleanupTimer);
+    this.#cleanupTimer = undefined;
+    if (!this.#cleanupOnce) {
+      const pending = this.#cleanup(options);
+      this.#cleanupOnce = pending;
+      await pending;
+      return;
+    }
+    await this.#cleanupOnce;
+    await this.#cleanup(options);
   }
 
   #rmOptions(recursive = false): {
@@ -796,8 +948,13 @@ export class UpdaterModule implements Module {
   }
 
   // Leftovers from an earlier update: downloads, the replaced bundle and
-  // unused stages.
-  async #cleanup(): Promise<void> {
+  // unused stages (including legacy .Linger-* prefixes).
+  async #cleanup(options?: {
+    readonly keepStagedName?: string;
+    readonly preserveVerifiedNewer?: boolean;
+  }): Promise<void> {
+    const preserveVerifiedNewer =
+      options?.preserveVerifiedNewer ?? this.#allowPreserveStaged;
     const leftovers: string[] = [];
     try {
       for (const name of await readdir(this.#options.downloadDirectory)) {
@@ -817,17 +974,33 @@ export class UpdaterModule implements Module {
             : undefined;
       if (swapParent) {
         const isWindows = this.#options.platform === "win32";
-        const oldPrefix = isWindows ? OLD_PREFIX.toLowerCase() : OLD_PREFIX;
-        const stagedPrefix = isWindows
-          ? STAGED_PREFIX.toLowerCase()
-          : STAGED_PREFIX;
+        const normalize = (value: string): string =>
+          isWindows ? value.toLowerCase() : value;
+        const keepNormalized = options?.keepStagedName
+          ? normalize(options.keepStagedName)
+          : undefined;
+        const oldPrefixes = [OLD_PREFIX, LEGACY_OLD_PREFIX].map(normalize);
+        const stagedPrefixes = [STAGED_PREFIX, LEGACY_STAGED_PREFIX].map(
+          normalize,
+        );
         for (const name of await readdir(swapParent)) {
-          const normalized = isWindows ? name.toLowerCase() : name;
-          if (
-            normalized.startsWith(oldPrefix) ||
-            normalized.startsWith(stagedPrefix)
-          )
+          const normalized = normalize(name);
+          if (keepNormalized && normalized === keepNormalized) continue;
+          if (oldPrefixes.some((prefix) => normalized.startsWith(prefix))) {
             leftovers.push(path.join(swapParent, name));
+          } else if (
+            stagedPrefixes.some((prefix) => normalized.startsWith(prefix))
+          ) {
+            if (
+              preserveVerifiedNewer &&
+              install &&
+              (await this.#isPreservableStartupStage(swapParent, name, install))
+            ) {
+              this.#preservedStaged = true;
+              continue;
+            }
+            leftovers.push(path.join(swapParent, name));
+          }
         }
       }
       for (const leftover of leftovers) {

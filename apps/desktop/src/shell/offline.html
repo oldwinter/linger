@@ -49,6 +49,7 @@
         --app-ink: hsl(var(--town-foreground));
         --app-secondary-ink: hsl(var(--town-secondary-foreground));
         --app-muted: hsl(var(--town-muted-foreground));
+        --code-ink: #595959;
         --app-line: hsl(var(--town-border));
         --app-line-hover: hsl(var(--town-border-hover));
         --app-danger: hsl(var(--town-destructive));
@@ -76,6 +77,7 @@
           --town-secondary-foreground: 48 8% 82%;
           --town-muted: 60 5% 16%;
           --town-muted-foreground: 48 6% 62%;
+          --code-ink: #b4b2a8;
           --town-destructive: 14 90% 66%;
           --town-border: 60 5% 20%;
           --town-border-hover: 60 5% 28%;
@@ -392,7 +394,7 @@
         padding: 3px 10px;
         border-radius: 999px;
         background: var(--app-surface-soft);
-        color: var(--app-muted);
+        color: var(--code-ink);
         font: 12px/1.5 var(--mono);
         letter-spacing: 0;
         user-select: text;
@@ -1812,7 +1814,6 @@
           location.href = "app://offline/setup";
         else document.body.classList.remove("editing");
       });
-
       const isInteractiveTarget = (target) => {
         if (!(target instanceof HTMLElement)) return false;
         if (target.isContentEditable) return true;
@@ -1859,6 +1860,16 @@
           return;
         }
         if (
+          event.key === "Escape" &&
+          document.body.classList.contains("editing") &&
+          document.body.dataset.mode !== "setup"
+        ) {
+          event.preventDefault();
+          document.body.classList.remove("editing");
+          $("edit").focus();
+          return;
+        }
+        if (
           event.key === "Enter" &&
           !event.metaKey &&
           !event.ctrlKey &&
@@ -1872,7 +1883,6 @@
           triggerRetry();
         }
       });
-
       // Retry on its own while the user is not editing.
       if (server && !local) {
         let left = 15;

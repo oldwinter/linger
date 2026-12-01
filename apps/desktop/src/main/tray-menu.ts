@@ -148,6 +148,21 @@ const updateItems = (
   const isServiceUpdate =
     update?.scope === "web" || update?.scope === "backend";
   switch (update?.kind) {
+    case "idle":
+      return [
+        {
+          kind: "action",
+          action: "check-update",
+          label: t(m.checkForUpdates),
+        },
+      ];
+    case "checking":
+      return [
+        {
+          kind: "label",
+          label: t(m.checkingForUpdates),
+        },
+      ];
     case "downloading":
       return [
         {

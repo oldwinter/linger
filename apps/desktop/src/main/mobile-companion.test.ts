@@ -11,6 +11,10 @@ import {
   MOBILE_COMPANION_IPC,
   type MobileCompanionState,
 } from "../shared/mobile-companion.js";
+import type {
+  CompanionGateway,
+  CompanionGatewayOptions,
+} from "./companion/gateway.js";
 import { MdnsResponder } from "./companion/mdns.js";
 import { parseStandaloneArgs } from "./companion/standalone.js";
 
@@ -161,6 +165,9 @@ async function createFixture(
     readonly serverUrl?: string;
     readonly sessionCookie?: (serverUrl: string) => Promise<string | undefined>;
     readonly fetcher?: typeof fetch;
+    readonly gatewayFactory?: (
+      options: CompanionGatewayOptions,
+    ) => CompanionGateway;
   } = {},
 ) {
   const userData = tempDirectory();
@@ -179,6 +186,9 @@ async function createFixture(
     sessionCookie:
       options.sessionCookie ?? (async () => "teamhub_session=web_cookie_123"),
     ...(options.fetcher ? { fetcher: options.fetcher } : {}),
+    ...(options.gatewayFactory
+      ? { gatewayFactory: options.gatewayFactory }
+      : {}),
     mdnsFactory: () => mdns,
   });
 
@@ -558,6 +568,43 @@ describe("MobileCompanionModule", () => {
           zhCN.mobileCompanion.sessionDelegated,
         );
       }
+    }
+  });
+
+  it("maps gateway EADDRINUSE startup errors to localized guidance that follows language switches", async () => {
+    const f = await createFixture({
+      gatewayFactory: () =>
+        ({
+          start: vi.fn(async () => {
+            const err = Object.assign(
+              new Error(
+                "listen EADDRINUSE: address already in use 0.0.0.0:48210",
+              ),
+              { code: "EADDRINUSE" },
+            );
+            throw err;
+          }),
+          stop: vi.fn(async () => {}),
+          running: () => false,
+          port: () => undefined,
+          activeConnectionsForDevice: () => ({ sse: 0, total: 0 }),
+          revokeDeviceConnections: () => {},
+        }) as unknown as CompanionGateway,
+    });
+    try {
+      await f.invokeRun({
+        op: "config.update",
+        patch: { enabled: true, port: 48210, tls: false, advertiseMdns: false },
+      });
+      expect(f.module.state().error).toBe(
+        "Port 48210 is already in use by another app. Change Listen Port in Gateway Settings below and click Save Settings.",
+      );
+      f.language.choose("zh-CN");
+      expect(f.module.state().error).toBe(
+        zhCN.mobileCompanion.errPortInUse.replace("{port}", "48210"),
+      );
+    } finally {
+      await f.host.stop("quit");
     }
   });
 });

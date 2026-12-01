@@ -353,7 +353,7 @@ describe("setup page two-step welcome", () => {
   it("keeps body unready until the first render so scene and topbar never flash first", async () => {
     stopPage();
     expect(rawPage).toMatch(
-      /body:not\(\[data-ready\]\)\s*\{\s*background:\s*#fbfbf9;/,
+      /body:not\(\[data-ready\]\)\s*\{\s*background:\s*var\(--wizard-canvas\);/,
     );
     expect(rawPage).toMatch(
       /body:not\(\[data-ready\]\)\s*\.scene,\s*body:not\(\[data-ready\]\)\s*\.topbar\s*\{\s*display:\s*none;/,
@@ -3390,6 +3390,34 @@ describe("setup page layout guards", () => {
     );
     expect(styleBlock).toMatch(
       /\.acct\s*\{[^}]*width:\s*min\(360px,\s*calc\(100vw - 48px\)\);[^}]*margin:\s*12px auto 0;/s,
+    );
+  });
+});
+
+describe("setup page dark mode, branding, and accessibility tokens", () => {
+  it("renders crisp LingerX SVG brand mark without invert filter and defines Town Dark overrides for wizard and permissions", async () => {
+    await openPage(state("idle"), "welcome");
+
+    const brand = document.querySelector<HTMLElement>(".topbar .brand");
+    expect(brand).not.toBeNull();
+    expect(brand?.getAttribute("aria-label")).toBe("LingerX");
+    expect(brand?.textContent?.trim()).toBe("LingerX");
+    expect(brand?.querySelector("svg.brand-mark")).not.toBeNull();
+
+    // Dark mode covers both :root and wizard look, avoids pre-ready white flash,
+    // darkens .scene, and keeps folder chips and muted copy readable.
+    expect(rawPage).not.toContain("filter: invert(1)");
+    expect(rawPage).toContain(
+      "body:not([data-ready]) {\n        background: var(--wizard-canvas);",
+    );
+    expect(rawPage).toContain(':root,\n        body[data-look="wizard"] {');
+    expect(rawPage).toContain("--wizard-canvas: #161614;");
+    expect(rawPage).toContain("--surface: #1f1f1c;");
+    expect(rawPage).toContain("--field: #242420;");
+    expect(rawPage).toContain("--chip-ink: #d4d3cd;");
+    expect(rawPage).toContain("color: var(--chip-ink);");
+    expect(rawPage).toContain(
+      "background: var(--surface);\n        box-shadow: var(--sh-agent);",
     );
   });
 });

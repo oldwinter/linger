@@ -209,6 +209,15 @@ export class SetupWindowModule implements Module {
       ctx.bus.on("server.changed", onCookie),
       ctx.bus.on("server.moved", onCookie),
       ctx.bus.on("setup.open", () => this.show()),
+      ctx.bus.on("language.changed", () => {
+        const win = this.#window;
+        if (!win || win.isDestroyed()) return;
+        win.setTitle(this.#t(dialogMessages.setupTitle));
+        // Reset the reload flag so re-localizing the page preserves live
+        // installer/local-model state without triggering an extra recheck.
+        this.#stateLoadedForWindow = false;
+        void win.loadURL(SETUP_URL).catch(() => undefined);
+      }),
     );
     const show =
       typeof this.#options.show === "function"
