@@ -12,7 +12,8 @@ import { announceTeamHubAuthenticated } from "@/features/teamhub/teamhub-authent
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubSession } from "@/features/teamhub/teamhub-types";
-import { translate } from "@/i18n/language";
+import { translate, type Translate } from "@/i18n/language";
+import type { Message } from "@/i18n/messages";
 
 import { authMessages as m } from "./auth.messages";
 import { authenticationOperation } from "./authentication-operation";
@@ -29,14 +30,26 @@ export interface AuthenticationResult {
 
 export type AuthenticationSubmittingMethod = "credentials" | "desktop" | null;
 
+export type AuthenticationErrorText =
+  | { kind: "message"; message: Message<string> }
+  | { kind: "raw"; text: string };
+
+export function formatAuthenticationError(
+  error: AuthenticationErrorText | null | undefined,
+  t: Translate,
+): string | undefined {
+  if (!error) return undefined;
+  return error.kind === "message" ? t(error.message) : error.text;
+}
+
 export interface AuthenticationFieldErrors {
-  email?: string;
-  password?: string;
+  email?: AuthenticationErrorText;
+  password?: AuthenticationErrorText;
 }
 
 interface AuthenticationState {
   email: string;
-  error: string | null;
+  error: AuthenticationErrorText | null;
   fieldErrors: AuthenticationFieldErrors;
   isSubmitting: boolean;
   password: string;
@@ -46,11 +59,11 @@ interface AuthenticationState {
 type AuthenticationAction =
   | { field: "email" | "password"; type: "change-field"; value: string }
   | {
-      error: string;
+      error: AuthenticationErrorText;
       fieldErrors: AuthenticationFieldErrors;
       type: "validation-error";
     }
-  | { error: string; type: "operation-error" }
+  | { error: AuthenticationErrorText; type: "operation-error" }
   | { type: "submit-finished" }
   | {
       method: Exclude<AuthenticationSubmittingMethod, null>;
@@ -166,10 +179,13 @@ export function useTeamHubAuthentication(input: {
     if (activeSubmit.current) return;
     const email = state.email.trim().toLowerCase();
     if (!email) {
-      const message = translate(m.invalidEmail);
+      const error: AuthenticationErrorText = {
+        kind: "message",
+        message: m.invalidEmail,
+      };
       dispatch({
-        error: message,
-        fieldErrors: { email: message },
+        error,
+        fieldErrors: { email: error },
         type: "validation-error",
       });
       return;
@@ -192,13 +208,26 @@ export function useTeamHubAuthentication(input: {
   async function signInWithDesktopAccount(account: DesktopLocalAccount) {
     await runAttempt("desktop", async (signal) => {
       const result = await authenticationOperation(signal, () =>
-        account.signIn().catch(() => ({
-          message: translate(m.desktopAccountUnavailable),
-          ok: false as const,
-        })),
+        account
+          .signIn()
+          .then((outcome) =>
+            outcome.ok
+              ? outcome
+              : {
+                  error: { kind: "raw" as const, text: outcome.message },
+                  ok: false as const,
+                },
+          )
+          .catch(() => ({
+            error: {
+              kind: "message" as const,
+              message: m.desktopAccountUnavailable,
+            },
+            ok: false as const,
+          })),
       );
       if (result.ok) return true;
-      dispatch({ error: result.message, type: "operation-error" });
+      dispatch({ error: result.error, type: "operation-error" });
       return false;
     });
   }
@@ -238,12 +267,15 @@ export function useTeamHubAuthentication(input: {
   };
 }
 
-function readAuthenticationError(error: unknown) {
+function readAuthenticationError(error: unknown): AuthenticationErrorText {
   if (error instanceof TeamHubError) {
     if (error.code === "INVALID_CREDENTIALS") {
-      return translate(m.invalidCredentials);
+      return { kind: "message", message: m.invalidCredentials };
     }
-    return error.message;
+    if (error.code === "SESSION_NOT_ESTABLISHED") {
+      return { kind: "message", message: m.sessionNotEstablished };
+    }
+    return { kind: "raw", text: error.message };
   }
-  return translate(m.teamHubUnreachable);
+  return { kind: "message", message: m.teamHubUnreachable };
 }

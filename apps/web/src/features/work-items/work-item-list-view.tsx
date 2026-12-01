@@ -57,15 +57,15 @@ export function WorkItemListView({
   const roomsById = new Map(rooms.map((room) => [room.id, room] as const));
 
   return (
-    <div className="workspace-scrollbar min-h-0 flex-1 overflow-auto p-4 sm:p-5">
+    <div className="workspace-scrollbar min-h-0 flex-1 overflow-auto p-3 sm:p-5">
       <div className="overflow-x-auto rounded-xl border border-app-border bg-card shadow-xs">
         <table
           aria-label={t(vm.workItemsList)}
-          className="w-full min-w-[960px] border-collapse text-left text-sm"
+          className="w-full border-collapse text-left text-sm lg:min-w-[960px]"
         >
           <thead>
             <tr className="border-b border-app-border bg-muted/40 text-xs font-medium text-muted-foreground">
-              <th className="w-10 px-3 py-2.5">
+              <th className="w-9 px-2 py-2.5 sm:w-10 sm:px-3">
                 <input
                   aria-label={t(vm.selectAllItems)}
                   checked={items.length > 0 && selection.allSelected}
@@ -79,29 +79,31 @@ export function WorkItemListView({
                   type="checkbox"
                 />
               </th>
-              <th className="w-16 whitespace-nowrap px-3 py-2.5">
+              <th className="hidden w-16 whitespace-nowrap px-3 py-2.5 md:table-cell">
                 {t(vm.columnId)}
               </th>
-              <th className="min-w-[14rem] px-3 py-2.5">{t(vm.columnTitle)}</th>
-              <th className="whitespace-nowrap px-3 py-2.5">
+              <th className="min-w-0 px-2 py-2.5 sm:px-3 md:min-w-[14rem]">
+                {t(vm.columnTitle)}
+              </th>
+              <th className="whitespace-nowrap px-2 py-2.5 sm:px-3">
                 {t(vm.columnStatus)}
               </th>
-              <th className="whitespace-nowrap px-3 py-2.5">
+              <th className="hidden whitespace-nowrap px-2 py-2.5 min-[380px]:table-cell sm:px-3">
                 {t(vm.columnPriority)}
               </th>
-              <th className="whitespace-nowrap px-3 py-2.5">
+              <th className="hidden whitespace-nowrap px-3 py-2.5 md:table-cell">
                 {t(vm.columnAssignees)}
               </th>
-              <th className="whitespace-nowrap px-3 py-2.5">
+              <th className="hidden whitespace-nowrap px-3 py-2.5 lg:table-cell">
                 {t(vm.columnOriginRoom)}
               </th>
-              <th className="whitespace-nowrap px-3 py-2.5">
+              <th className="hidden whitespace-nowrap px-3 py-2.5 lg:table-cell">
                 {t(vm.columnExecution)}
               </th>
-              <th className="whitespace-nowrap px-3 py-2.5">
+              <th className="hidden whitespace-nowrap px-3 py-2.5 lg:table-cell">
                 {t(vm.columnUpdated)}
               </th>
-              <th className="whitespace-nowrap px-3 py-2.5 text-right">
+              <th className="whitespace-nowrap px-2 py-2.5 text-right sm:px-3">
                 {t(vm.columnActions)}
               </th>
             </tr>
@@ -123,7 +125,7 @@ export function WorkItemListView({
                   )}
                   key={item.id}
                 >
-                  <td className="px-3 py-2.5 align-middle">
+                  <td className="px-2 py-2.5 align-middle sm:px-3">
                     <input
                       aria-label={t(vm.selectItem, { title: item.title })}
                       checked={selected}
@@ -132,13 +134,13 @@ export function WorkItemListView({
                       type="checkbox"
                     />
                   </td>
-                  <td className="whitespace-nowrap px-3 py-2.5 align-middle text-xs font-medium tabular-nums text-muted-foreground">
+                  <td className="hidden whitespace-nowrap px-3 py-2.5 align-middle text-xs font-medium tabular-nums text-muted-foreground md:table-cell">
                     #{item.number}
                   </td>
-                  <td className="min-w-[14rem] max-w-sm px-3 py-2.5 align-middle">
+                  <td className="min-w-0 max-w-sm px-2 py-2.5 align-middle sm:px-3 md:min-w-[14rem]">
                     <Link
                       aria-current={isFocused ? "location" : undefined}
-                      className="block font-medium text-foreground [overflow-wrap:break-word] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                      className="block font-medium text-foreground [overflow-wrap:anywhere] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
                       data-work-item-id={item.id}
                       onClick={(event) => {
                         if (
@@ -162,10 +164,10 @@ export function WorkItemListView({
                       {item.title}
                     </Link>
                   </td>
-                  <td className="whitespace-nowrap px-3 py-2.5 align-middle">
+                  <td className="whitespace-nowrap px-2 py-2.5 align-middle sm:px-3">
                     <ListStatusBadge status={status} />
                   </td>
-                  <td className="whitespace-nowrap px-3 py-2.5 align-middle">
+                  <td className="hidden whitespace-nowrap px-2 py-2.5 align-middle min-[380px]:table-cell sm:px-3">
                     <span
                       className={cn(
                         "inline-flex border px-1.5 py-0.5 text-xs font-medium leading-4 [border-radius:var(--app-pill-radius)]",
@@ -176,7 +178,7 @@ export function WorkItemListView({
                       {workItemPriorityLabel(item.priority, t)}
                     </span>
                   </td>
-                  <td className="px-3 py-2.5 align-middle">
+                  <td className="hidden px-3 py-2.5 align-middle md:table-cell">
                     {item.assignees.length ? (
                       <span
                         aria-label={t(m.assignedTo, {
@@ -208,7 +210,7 @@ export function WorkItemListView({
                       </span>
                     )}
                   </td>
-                  <td className="max-w-36 truncate px-3 py-2.5 align-middle text-xs">
+                  <td className="hidden max-w-36 truncate px-3 py-2.5 align-middle text-xs lg:table-cell">
                     {originRoom ? (
                       <Link
                         className="font-medium text-app-link hover:underline"
@@ -222,7 +224,7 @@ export function WorkItemListView({
                       </span>
                     )}
                   </td>
-                  <td className="whitespace-nowrap px-3 py-2.5 align-middle">
+                  <td className="hidden whitespace-nowrap px-3 py-2.5 align-middle lg:table-cell">
                     {item.task_execution ? (
                       <ExecutionBadge
                         status={item.task_execution.status}
@@ -232,15 +234,15 @@ export function WorkItemListView({
                       <span className="text-xs text-muted-foreground">—</span>
                     )}
                   </td>
-                  <td className="whitespace-nowrap px-3 py-2.5 align-middle text-xs tabular-nums text-muted-foreground">
+                  <td className="hidden whitespace-nowrap px-3 py-2.5 align-middle text-xs tabular-nums text-muted-foreground lg:table-cell">
                     <time dateTime={item.updated_at}>
                       {formatWorkItemDate(item.updated_at, locale)}
                     </time>
                   </td>
-                  <td className="whitespace-nowrap px-3 py-2.5 align-middle text-right">
+                  <td className="whitespace-nowrap px-2 py-2.5 align-middle text-right sm:px-3">
                     <div className="inline-flex items-center justify-end gap-2">
                       <Link
-                        className="text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        className="hidden text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:inline"
                         to={workItemStoryPath(tenantId, item.id)}
                       >
                         {t(m.whatHappened)}

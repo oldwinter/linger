@@ -4,6 +4,12 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 
+import {
+  closePocketNote,
+  openPocketNote,
+  readPocketNoteHold,
+  registerPocketNoteClose,
+} from "../pocket-notes/pocket-note-hold";
 import { ActionCenterDrawer } from "./action-center-drawer";
 
 function makeRoom(
@@ -146,5 +152,32 @@ describe("ActionCenterDrawer", () => {
     fireEvent.click(openCodex);
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(onNavigate).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes an open Pocket note when Action Center opens", () => {
+    const closeSpy = vi.fn(() => closePocketNote());
+    openPocketNote({ tenantId: "tenant-northstar" });
+    registerPocketNoteClose(closeSpy);
+    try {
+      expect(readPocketNoteHold()).toEqual({ tenantId: "tenant-northstar" });
+      render(
+        <MemoryRouter>
+          <ActionCenterDrawer
+            failedRoomIds={[]}
+            onClose={vi.fn()}
+            rooms={[]}
+            runningRoomIds={[]}
+            tenantId="tenant-northstar"
+          />
+        </MemoryRouter>,
+      );
+
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+      expect(readPocketNoteHold()).toBeUndefined();
+      expect(screen.getByTestId("action-center-backdrop")).toHaveClass("z-50");
+    } finally {
+      registerPocketNoteClose(undefined);
+      closePocketNote();
+    }
   });
 });

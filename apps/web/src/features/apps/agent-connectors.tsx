@@ -211,7 +211,12 @@ function AgentConnectionAccess({
   return (
     <SettingsRow
       icon={
-        <AppLogo name={app.display_name} size="profile" url={app.logo_url} />
+        <AppLogo
+          appKey={app.key}
+          name={app.display_name}
+          size="profile"
+          url={app.logo_url}
+        />
       }
     >
       <SettingsRowText

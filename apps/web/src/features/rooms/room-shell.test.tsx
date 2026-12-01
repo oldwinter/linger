@@ -334,6 +334,40 @@ describe("Room shell Account menu", () => {
     );
   });
 
+  it("ignores Cmd/Ctrl+J while typing inside a textarea or contenteditable editor", async () => {
+    const { router } = await renderAccountShell({
+      initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
+    });
+
+    const textarea = document.createElement("textarea");
+    const richEditor = document.createElement("div");
+    richEditor.setAttribute("contenteditable", "true");
+    document.body.append(textarea, richEditor);
+    try {
+      textarea.focus();
+      fireEvent.keyDown(textarea, { key: "j", metaKey: true });
+      fireEvent.keyDown(textarea, { key: "j", ctrlKey: true });
+      expect(router.state.location.pathname).toBe(
+        "/t/tenant-northstar/rooms/room-all/chat",
+      );
+
+      richEditor.focus();
+      fireEvent.keyDown(richEditor, { key: "j", metaKey: true });
+      expect(router.state.location.pathname).toBe(
+        "/t/tenant-northstar/rooms/room-all/chat",
+      );
+
+      richEditor.blur();
+      fireEvent.keyDown(window, { key: "j", metaKey: true });
+      await waitFor(() =>
+        expect(router.state.location.pathname).toBe("/t/tenant-northstar/jump"),
+      );
+    } finally {
+      textarea.remove();
+      richEditor.remove();
+    }
+  });
+
   it("opens global search from a shortcut pressed as the shell first appears", async () => {
     await act(async () => {
       await import("@/features/search/global-search-dialog");

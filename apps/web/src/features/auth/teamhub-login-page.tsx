@@ -22,6 +22,7 @@ import {
 } from "./desktop-local-account";
 import {
   type AuthenticationResult,
+  formatAuthenticationError,
   useTeamHubAuthentication,
 } from "./teamhub-authentication";
 
@@ -135,8 +136,13 @@ function AuthenticationForm({
   } = authentication.state;
   const { changeField, handleSubmit } = authentication;
   const credentialsSubmitting = submittingMethod === "credentials";
-  const formError = !fieldErrors.email && !fieldErrors.password ? error : null;
   const t = useT();
+  const emailError = formatAuthenticationError(fieldErrors.email, t);
+  const passwordError = formatAuthenticationError(fieldErrors.password, t);
+  const formError =
+    !emailError && !passwordError
+      ? formatAuthenticationError(error, t)
+      : undefined;
 
   return (
     <form
@@ -150,7 +156,7 @@ function AuthenticationForm({
       <Field
         autoComplete="email"
         disabled={isSubmitting}
-        error={fieldErrors.email}
+        error={emailError}
         label={t(m.email)}
         onChange={(event) => changeField("email", event.target.value)}
         placeholder={t(m.emailPlaceholder)}
@@ -160,7 +166,7 @@ function AuthenticationForm({
       <PasswordField
         autoComplete="current-password"
         disabled={isSubmitting}
-        error={fieldErrors.password}
+        error={passwordError}
         label={t(m.password)}
         onChange={(value) => changeField("password", value)}
         value={password}

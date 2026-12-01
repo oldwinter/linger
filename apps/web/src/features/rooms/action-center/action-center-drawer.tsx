@@ -18,6 +18,7 @@ import { useT } from "@/i18n/use-translation";
 import { ActorAvatar } from "../members/actor-avatar";
 import { RoomAvatar } from "../members/room-avatar";
 import { spokenRoomFace } from "../members/room-spoken-face";
+import { requestPocketNoteClose } from "../pocket-notes/pocket-note-hold";
 import { useWorkingClock, workingDuration } from "../working-duration";
 import { actionCenterMessages as m } from "./action-center.messages";
 
@@ -48,6 +49,7 @@ export function ActionCenterDrawer({
   const workingClock = useWorkingClock(runningRoomIds);
 
   useEffect(() => {
+    requestPocketNoteClose();
     closeButtonRef.current?.focus();
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;

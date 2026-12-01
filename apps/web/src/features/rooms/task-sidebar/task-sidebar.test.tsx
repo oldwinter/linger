@@ -906,16 +906,9 @@ describe("TaskSidebar", () => {
     expect(onCreate).toHaveBeenCalledWith("collaboration");
     fireEvent.click(screen.getByRole("button", { name: "Terminals" }));
     expect(onCreate).toHaveBeenCalledWith("terminals");
-
-    fireEvent.click(screen.getByRole("button", { name: "Add panel view" }));
-    expect(screen.getByRole("menu", { name: "Add panel view" })).toBeVisible();
-    expect(screen.getByRole("menuitem", { name: "Files" })).toBeVisible();
-    expect(screen.getByRole("menuitem", { name: "Routines" })).toBeVisible();
     expect(
-      screen.getByRole("menuitem", { name: "Collaboration" }),
-    ).toBeVisible();
-    expect(screen.getByRole("menuitem", { name: "Terminals" })).toBeVisible();
-    expect(screen.queryByRole("menuitem", { name: "Room info" })).toBeNull();
+      screen.queryByRole("button", { name: "Add panel view" }),
+    ).not.toBeInTheDocument();
   });
 
   it("renders the room Routines tab and opens it from Room settings", async () => {

@@ -13,6 +13,38 @@ const SIZES = {
   sm: { icon: 12, image: "size-3", text: "text-[9px]" },
 } as const;
 
+const MONOCHROME_DARK_BRAND_KEYS = new Set([
+  "apple",
+  "github",
+  "openai",
+  "vercel",
+  "x",
+]);
+
+function logoSlugFromUrl(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  try {
+    const pathname = new URL(url, "https://app.invalid").pathname;
+    const segment = pathname.split("/").filter(Boolean).pop();
+    if (!segment) return undefined;
+    return segment.replace(/\.[a-z0-9]+$/iu, "").toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
+function isMonochromeDarkBrandLogo(
+  appKey: string | undefined,
+  url: string | undefined,
+): boolean {
+  const normalizedKey = appKey?.trim().toLowerCase();
+  if (normalizedKey && MONOCHROME_DARK_BRAND_KEYS.has(normalizedKey)) {
+    return true;
+  }
+  const slug = logoSlugFromUrl(url);
+  return Boolean(slug && MONOCHROME_DARK_BRAND_KEYS.has(slug));
+}
+
 function appMonogram(name: string) {
   const trimmed = name.trim();
   if (!trimmed) return "";
@@ -20,10 +52,12 @@ function appMonogram(name: string) {
 }
 
 export function AppLogo({
+  appKey,
   name,
   size = "md",
   url,
 }: {
+  appKey?: string;
   name: string;
   size?: keyof typeof SIZES;
   url?: string;
@@ -33,6 +67,7 @@ export function AppLogo({
   const t = useT();
   const isLoaded = Boolean(url && loadedUrl === url);
   const showImage = Boolean(url && failedUrl !== url);
+  const monochrome = isMonochromeDarkBrandLogo(appKey, url);
   const monogram = size === "sm" ? "" : appMonogram(name);
 
   // A cached image may already be complete before React attaches onLoad.
@@ -81,6 +116,7 @@ export function AppLogo({
               ? "opacity-100"
               : "pointer-events-none absolute inset-0 opacity-0",
           )}
+          data-brand-monochrome={monochrome ? "true" : undefined}
           decoding="async"
           onError={() => setFailedUrl(url)}
           onLoad={(event) => {
@@ -104,10 +140,12 @@ export function AppLogo({
  * dialog title. The name always sits beside it, so the logo is decorative.
  */
 export function AppLogoTile({
+  appKey,
   name,
   small = false,
   url,
 }: {
+  appKey?: string;
   name: string;
   small?: boolean;
   url?: string;
@@ -117,7 +155,12 @@ export function AppLogoTile({
       aria-hidden="true"
       className={`flex shrink-0 items-center justify-center text-foreground ${small ? "size-7" : "size-10"}`}
     >
-      <AppLogo name={name} size={small ? "profile" : "md"} url={url} />
+      <AppLogo
+        appKey={appKey}
+        name={name}
+        size={small ? "profile" : "md"}
+        url={url}
+      />
     </span>
   );
 }

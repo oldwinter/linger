@@ -182,17 +182,12 @@ describe("PanelTabStrip", () => {
     );
 
     const toolbar = screen.getByTestId("panel-launcher-toolbar");
-    expect(toolbar).toHaveClass("h-11");
+    expect(toolbar).toHaveClass("h-11", "justify-end");
     expect(toolbar).not.toHaveClass("border-b");
     expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
-    const add = screen.getByRole("button", { name: "Add panel view" });
-    expect(add).toHaveClass("size-8", "text-muted-foreground");
-    expect(add).not.toHaveClass("bg-card");
-    expect(add).toBeEnabled();
-    fireEvent.click(add);
-    expect(screen.getByRole("menu", { name: "Add panel view" })).toBeVisible();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Files" }));
-    expect(onCreate).toHaveBeenCalledWith("file");
+    expect(
+      screen.queryByRole("button", { name: "Add panel view" }),
+    ).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Maximize sidebar" }));
     expect(onToggleMaximize).toHaveBeenCalledOnce();
@@ -201,6 +196,37 @@ describe("PanelTabStrip", () => {
       "rounded-lg",
       "bg-card",
     );
+  });
+
+  it("aligns the Add panel view popover to the start of the trigger so it stays inside the right panel", () => {
+    render(
+      <PanelTabStrip
+        activeTabId={tabs[0]!.id}
+        launcherOpen={false}
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onCollapse={vi.fn()}
+        onCreate={vi.fn()}
+        onToggleMaximize={vi.fn()}
+        tabs={[tabs[0]!]}
+      />,
+    );
+
+    const add = screen.getByRole("button", { name: "Add panel view" });
+    vi.spyOn(add, "getBoundingClientRect").mockReturnValue({
+      bottom: 44,
+      height: 32,
+      left: 720,
+      right: 752,
+      top: 12,
+      width: 32,
+      x: 720,
+      y: 12,
+      toJSON: () => ({}),
+    });
+    fireEvent.click(add);
+    const menu = screen.getByRole("menu", { name: "Add panel view" });
+    expect(Number.parseFloat(menu.style.left)).toBeGreaterThanOrEqual(720);
   });
 });
 
