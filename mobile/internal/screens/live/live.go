@@ -29,13 +29,14 @@ const (
 	SegmentCompute   = 3
 )
 
-// NavigationHooks connects Tab 2 Live actions cleanly to Rooms, Terminals, and Settings.
+// NavigationHooks connects Tab 2 Live actions cleanly to Rooms, Terminals, Workspaces, and Settings.
 type NavigationHooks struct {
 	OnOpenConnect     func()
 	OnOpenRoom        func(roomID string)
 	OnWatchRun        func(roomID, runID string)
 	OnOpenSettingsKey func(kind, key string)
 	OnOpenTerminals   func(computerID string)
+	OnOpenWorkspaces  func(preferredCwd string)
 }
 
 // Controller manages Tab 2 Live Ops state, sheets, busy locks, and sub-segments.
@@ -122,6 +123,36 @@ type Controller struct {
 	byokBusy      bool
 	byokTestMsg   string
 	byokModels    []api.ByokModel
+
+	// Active Runs filter & search state (UI thread)
+	runFilter int // 0: All, 1: Active, 2: Completed, 3: Aborted
+	runSearch string
+
+	// Live System Telemetry SSE sheet state
+	telemetrySheetOpen bool
+	telemetryLive      bool
+	telemetryLoading   bool
+	telemetryErr       string
+	telemetryView      *api.SystemTelemetryView
+	telemetryHealth    *api.CompanionHealth
+	telemetryGen       uint64
+	telemetryCancel    context.CancelFunc
+
+	// Local Speech Control sheet state
+	speechSheetOpen     bool
+	speechLoading       bool
+	speechBusyKey       string
+	speechErr           string
+	speechNotice        string
+	speechView          *api.LocalSpeechView
+	speechRemoveConfirm bool
+	speechRemoveID      string
+	speechRemoveName    string
+}
+
+// Close releases any active background telemetry SSE stream owned by the Live controller.
+func (ctl *Controller) Close() {
+	ctl.stopTelemetryStream()
 }
 
 // NewController constructs a Tab 2 Live Ops controller.
@@ -162,6 +193,10 @@ func (ctl *Controller) OpenComputeSection(computerID, section string) {
 		ctl.openPermissionsSheet(computerID)
 	case "browser":
 		ctl.openBrowserSheet(computerID)
+	case "telemetry":
+		ctl.openTelemetrySheet(computerID)
+	case "speech":
+		ctl.openSpeechSheet(computerID)
 	}
 }
 
@@ -271,6 +306,8 @@ func (ctl *Controller) View(c *ui.Context, snap state.Snapshot) {
 	ctl.viewPermissionsSheet(c, snap)
 	ctl.viewBrowserSheet(c, snap)
 	ctl.viewBYOKSheet(c, snap)
+	ctl.viewTelemetrySheet(c, snap)
+	ctl.viewSpeechSheet(c, snap)
 }
 
 func (ctl *Controller) viewActiveRuns(c *ui.Context, snap state.Snapshot) {
@@ -289,12 +326,63 @@ func (ctl *Controller) viewActiveRuns(c *ui.Context, snap state.Snapshot) {
 		roomNames[rm.ID] = rm.Name
 	}
 
+	// Filter & search bar across active/completed/aborted runs.
+	ui.Column(c).FillWidth().Gap(8).Children(func() {
+		ui.TextInput(c.Key("live_runs_search"), &ctl.runSearch).FillWidth().MinHeight(42).
+			Placeholder(i18n.T("live.runs.search_placeholder")).
+			Label(i18n.T("live.runs.search_a11y"))
+		if components.SegmentedControl(c, &ctl.runFilter,
+			i18n.T("live.runs.filter_all"),
+			i18n.T("live.runs.filter_active"),
+			i18n.T("live.runs.filter_completed"),
+			i18n.T("live.runs.filter_aborted")) {
+			components.HapticLight()
+		}
+	})
+
+	needle := strings.ToLower(strings.TrimSpace(ctl.runSearch))
+	filtered := make([]api.RoomRunStatus, 0, len(snap.ActiveRuns))
+	for _, run := range snap.ActiveRuns {
+		switch ctl.runFilter {
+		case 1:
+			if run.Status != "active" {
+				continue
+			}
+		case 2:
+			if run.Status != "completed" {
+				continue
+			}
+		case 3:
+			if run.Status != "aborted" {
+				continue
+			}
+		}
+		if needle != "" {
+			rName := roomNames[run.RoomID]
+			hay := strings.ToLower(run.Agent.DisplayName + " " + rName + " " + run.RunID + " " + run.Status)
+			if !strings.Contains(hay, needle) {
+				continue
+			}
+		}
+		filtered = append(filtered, run)
+	}
+
+	if len(filtered) == 0 {
+		components.EmptyState(c, theme.IconSearch, i18n.T("live.runs.filter_empty_title"),
+			i18n.T("live.runs.filter_empty_body"),
+			i18n.T("live.runs.filter_reset"), func() {
+				ctl.runFilter = 0
+				ctl.runSearch = ""
+			})
+		return
+	}
+
 	cols := 1
 	if layout.Of(c).Class == layout.ClassExpanded {
 		cols = 2
 	}
-	layout.TwoColumnCards(c, cols, 10, len(snap.ActiveRuns), func(i int) {
-		run := snap.ActiveRuns[i]
+	layout.TwoColumnCards(c, cols, 10, len(filtered), func(i int) {
+		run := filtered[i]
 		rName := roomNames[run.RoomID]
 		if rName == "" {
 			rName = run.RoomID

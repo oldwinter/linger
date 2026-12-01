@@ -81,6 +81,23 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 					"count": cs.PairedDevicesCount,
 				})).FontSize(11.5).TextColor(ex.TextSubtle)
 			}
+			if len(snap.Computers) == 0 {
+				ui.Row(c).FillWidth().Gap(6).Children(func() {
+					monBtn := components.CompactSecondaryButton(c, i18n.T("live.compute.monitor_btn"), theme.IconCpu, false)
+					monBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget)
+					if monBtn.Clicked() {
+						components.HapticLight()
+						ctl.openTelemetrySheet("")
+					}
+					if ctl.nav.OnOpenWorkspaces != nil {
+						wsBtn := components.CompactSecondaryButton(c, i18n.T("ws.live_entry_btn"), theme.IconFolder, false)
+						wsBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget)
+						if wsBtn.Clicked() {
+							ctl.nav.OnOpenWorkspaces("")
+						}
+					}
+				})
+			}
 		})
 	}
 
@@ -130,12 +147,52 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 							ctl.scanSkillsAsync(snap.TenantID, comp.ComputerID)
 						}
 					})
-					if ctl.nav.OnOpenTerminals != nil {
-						termBtn := components.CompactSecondaryButton(c, i18n.T("terminals.live_entry_btn"), theme.IconTerminal, false)
-						termBtn.FillWidth().MinHeight(theme.TouchTarget)
-						if termBtn.Clicked() {
-							ctl.nav.OnOpenTerminals(comp.ComputerID)
-						}
+					if ctl.nav.OnOpenTerminals != nil || ctl.nav.OnOpenWorkspaces != nil {
+						ui.Row(c).FillWidth().Gap(6).Children(func() {
+							monBtn := components.CompactSecondaryButton(c, i18n.T("live.compute.monitor_btn"), theme.IconCpu, false)
+							monBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget).Padding(6, 6)
+							if monBtn.Clicked() {
+								components.HapticLight()
+								ctl.openTelemetrySheet(comp.ComputerID)
+							}
+							spBtn := components.CompactSecondaryButton(c, i18n.T("live.compute.speech_btn"), theme.IconMic, false)
+							spBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget).Padding(6, 6)
+							if spBtn.Clicked() {
+								components.HapticLight()
+								ctl.openSpeechSheet(comp.ComputerID)
+							}
+						})
+						ui.Row(c).FillWidth().Gap(6).Children(func() {
+							if ctl.nav.OnOpenTerminals != nil {
+								termBtn := components.CompactSecondaryButton(c, i18n.T("terminals.live_entry_btn"), theme.IconTerminal, false)
+								termBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget)
+								if termBtn.Clicked() {
+									ctl.nav.OnOpenTerminals(comp.ComputerID)
+								}
+							}
+							if ctl.nav.OnOpenWorkspaces != nil {
+								wsBtn := components.CompactSecondaryButton(c, i18n.T("ws.live_entry_btn"), theme.IconFolder, false)
+								wsBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget)
+								if wsBtn.Clicked() {
+									ctl.nav.OnOpenWorkspaces("")
+								}
+							}
+						})
+					} else {
+						ui.Row(c).FillWidth().Gap(6).Children(func() {
+							monBtn := components.CompactSecondaryButton(c, i18n.T("live.compute.monitor_btn"), theme.IconCpu, false)
+							monBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget).Padding(6, 6)
+							if monBtn.Clicked() {
+								components.HapticLight()
+								ctl.openTelemetrySheet(comp.ComputerID)
+							}
+							spBtn := components.CompactSecondaryButton(c, i18n.T("live.compute.speech_btn"), theme.IconMic, false)
+							spBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget).Padding(6, 6)
+							if spBtn.Clicked() {
+								components.HapticLight()
+								ctl.openSpeechSheet(comp.ComputerID)
+							}
+						})
 					}
 				})
 			}

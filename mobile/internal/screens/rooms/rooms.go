@@ -100,7 +100,7 @@ type Controller struct {
 	inspEditDesc    string
 	inspBusy        bool
 
-	// Live Run Watch & Background Tasks state
+	// Live Run Watch, Run History & Background Tasks state
 	watchRoomID         string
 	watchRunID          string
 	cancelConfirmOpen   bool
@@ -110,6 +110,11 @@ type Controller struct {
 	bgCancelTask        api.RoomBackgroundTask
 	bgCancelRoomID      string
 	expandedActivities  map[string]bool
+	runActivityFilter   int // 0: All, 1: Running, 2: Failed, 3: Commands
+	runActivityQuery    string
+	runHistoryOpen      bool
+	runHistoryLoading   bool
+	runHistory          []api.RuntimePresentationRun
 
 	// Per-room message timeline scroll state (UI-thread-only map entries).
 	chatScrolls    map[string]*ui.ScrollState

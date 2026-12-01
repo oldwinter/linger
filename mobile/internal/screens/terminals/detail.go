@@ -8,8 +8,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/mobile"
+	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/components"
 	"github.com/oldwinter/linger/mobile/internal/herdr"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
@@ -23,6 +25,9 @@ func (s *Screen) enterDetail(address string) {
 	s.stopAttach()
 	s.detailAddress = address
 	s.detailPrompt = ""
+	s.detailSearchOpen = false
+	s.detailSearchQuery = ""
+	s.detailMoreKeysOpen = false
 	s.interruptConfirmOpen = false
 	s.killConfirmOpen = false
 	s.rmConfirmOpen = false
@@ -30,6 +35,7 @@ func (s *Screen) enterDetail(address string) {
 	s.detailScroll.Y = 0
 
 	s.mu.Lock()
+	s.detailReadLines = herdr.DefaultReadLines
 	s.detailOutput = ""
 	s.detailRead = nil
 	s.detailError = ""
@@ -47,6 +53,9 @@ func (s *Screen) exitDetail() {
 	s.stopAttach()
 	s.detailAddress = ""
 	s.detailPrompt = ""
+	s.detailSearchOpen = false
+	s.detailSearchQuery = ""
+	s.detailMoreKeysOpen = false
 	s.interruptConfirmOpen = false
 	s.killConfirmOpen = false
 	s.rmConfirmOpen = false
@@ -218,16 +227,32 @@ func (s *Screen) startLiveAttach(address string) {
 }
 
 func (s *Screen) refreshDetailSnapshot(ctx context.Context, address string) {
+	s.refreshDetailSnapshotLines(ctx, address, s.currentReadLines())
+}
+
+func (s *Screen) currentReadLines() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.detailReadLines > 0 {
+		return s.detailReadLines
+	}
+	return herdr.DefaultReadLines
+}
+
+func (s *Screen) refreshDetailSnapshotLines(ctx context.Context, address string, lines int) {
 	cl, _, _ := s.activeClient()
 	if cl == nil || address == "" {
 		return
+	}
+	if lines <= 0 {
+		lines = herdr.DefaultReadLines
 	}
 	s.mu.Lock()
 	s.detailBusy = true
 	s.mu.Unlock()
 	s.notify()
 
-	readRes, readErr := cl.Read(ctx, address, herdr.DefaultReadLines)
+	readRes, readErr := cl.Read(ctx, address, lines)
 	termRes, termErr := cl.GetTerminal(ctx, address)
 
 	s.mu.Lock()
@@ -319,6 +344,28 @@ func (s *Screen) viewDetail(c *ui.Context) {
 						return
 					}
 					ui.Spacer(c)
+
+					// Jump to confined Workspace Inspector when terminal is local and Companion mode is active.
+					if s.deps.OnOpenWorkspace != nil && strings.TrimSpace(term.EffectiveCwd()) != "" &&
+						(term.EffectiveMachine() == "" || term.EffectiveMachine() == "local") {
+						clNow, _, _ := s.activeClient()
+						if clNow != nil && clNow.API() != nil && clNow.API().Mode() == api.AuthModeCompanion {
+							wsBtn := ui.Row(c.Key("detail_open_ws")).Size(theme.TouchTarget, theme.TouchTarget).Radius(theme.TouchTarget / 2).
+								Background(ex.ElevatedBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+								Role(ui.RoleButton).Label(i18n.T("ws.open_from_term"))
+							components.ApplyCardElevation(wsBtn, t)
+							if wsBtn.Pressed() {
+								wsBtn.Scale(0.96, 0.96)
+							}
+							wsBtn.Children(func() {
+								theme.IconBox(c, 16, t.Text, theme.IconFolder)
+							})
+							if wsBtn.Clicked() {
+								components.HapticLight()
+								s.deps.OnOpenWorkspace(term.EffectiveCwd())
+							}
+						}
+					}
 
 					// Live Attach toggle button (shows luminous dot when actively streaming/polling).
 					streamLbl := i18n.T("terminals.detail.attach_btn")
@@ -443,106 +490,199 @@ func (s *Screen) viewDetail(c *ui.Context) {
 				frame.MaxWidth(m.ReadableMaxWidth).AlignSelf(ui.Center)
 			}
 			frame.Children(func() {
-				// Slim dark plate toolbar.
-				ui.Row(c).FillWidth().Background(plateCol.HeaderBg).Padding(6, 10).Gap(6).
-					AlignItems(ui.Center).BorderWidth(0, 0, 0.75, 0).BorderColor(plateCol.Border).Shrink(0).Children(func() {
-					dotCol := plateCol.Muted
-					switch attMode {
-					case herdr.AttachModeWebSocket:
-						dotCol = theme.TerminalStatusOnline
-					case herdr.AttachModePolling:
-						dotCol = theme.TerminalStatusPolling
-					}
-					ui.Box(c).Size(7, 7).Radius(3.5).Background(dotCol).Shrink(0)
-					ui.Text(c, streamModeLabel(attMode)).FontSize(11.5).FontWeight(600).TextColor(plateCol.Ink).NoWrap()
-					if lineCount > 0 {
-						ui.Text(c, "· "+i18n.Tf("terminals.detail.lines_count", map[string]any{"count": lineCount})).
-							FontSize(11).TextColor(plateCol.Muted).NoWrap()
-					}
-					ui.Spacer(c)
+				// Slim dark plate toolbar (horizontally scrollable for narrow 320px viewports).
+				ui.ScrollHorizontal(c).FillWidth().Background(plateCol.HeaderBg).
+					BorderWidth(0, 0, 0.75, 0).BorderColor(plateCol.Border).Shrink(0).Children(func() {
+					ui.Row(c).Padding(6, 10).Gap(6).AlignItems(ui.Center).Children(func() {
+						dotCol := plateCol.Muted
+						switch attMode {
+						case herdr.AttachModeWebSocket:
+							dotCol = theme.TerminalStatusOnline
+						case herdr.AttachModePolling:
+							dotCol = theme.TerminalStatusPolling
+						}
+						ui.Box(c).Size(7, 7).Radius(3.5).Background(dotCol).Shrink(0)
+						ui.Text(c, streamModeLabel(attMode)).FontSize(11.5).FontWeight(600).TextColor(plateCol.Ink).NoWrap()
+						if lineCount > 0 {
+							ui.Text(c, "· "+i18n.Tf("terminals.detail.lines_count", map[string]any{"count": lineCount})).
+								FontSize(11).TextColor(plateCol.Muted).NoWrap()
+						}
 
-					if attActive && attMode == herdr.AttachModeWebSocket {
-						modeLbl := i18n.T("terminals.detail.mode_interactive")
-						if attObserve {
-							modeLbl = i18n.T("terminals.detail.mode_observe")
-						}
-						modeBtn := ui.Row(c.Key("plate_mode_toggle")).MinHeight(28).Padding(4, 9).Radius(999).
-							Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
-							Role(ui.RoleButton).Label(modeLbl).Checked(attObserve)
-						if modeBtn.Pressed() {
-							modeBtn.Scale(0.96, 0.96)
-						}
-						modeBtn.Children(func() {
-							ui.Text(c, modeLbl).FontSize(11).FontWeight(600).TextColor(plateCol.Ink).NoWrap()
-						})
-						if modeBtn.Clicked() {
-							components.HapticLight()
-							nextObserve := !attObserve
-							go func() {
-								s.mu.Lock()
-								att := s.attach
-								s.mu.Unlock()
-								if att != nil {
-									if err := att.SetMode(context.Background(), nextObserve); err != nil {
-										s.mu.Lock()
-										if s.attachAddr == addr {
-											s.detailError = presentHerdrError(err)
+						if attActive && attMode == herdr.AttachModeWebSocket {
+							modeLbl := i18n.T("terminals.detail.mode_interactive")
+							if attObserve {
+								modeLbl = i18n.T("terminals.detail.mode_observe")
+							}
+							modeBtn := ui.Row(c.Key("plate_mode_toggle")).MinHeight(28).Padding(4, 9).Radius(999).
+								Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+								Role(ui.RoleButton).Label(modeLbl).Checked(attObserve)
+							if modeBtn.Pressed() {
+								modeBtn.Scale(0.96, 0.96)
+							}
+							modeBtn.Children(func() {
+								ui.Text(c, modeLbl).FontSize(11).FontWeight(600).TextColor(plateCol.Ink).NoWrap()
+							})
+							if modeBtn.Clicked() {
+								components.HapticLight()
+								nextObserve := !attObserve
+								go func() {
+									s.mu.Lock()
+									att := s.attach
+									s.mu.Unlock()
+									if att != nil {
+										if err := att.SetMode(context.Background(), nextObserve); err != nil {
+											s.mu.Lock()
+											if s.attachAddr == addr {
+												s.detailError = presentHerdrError(err)
+											}
+											s.mu.Unlock()
 										}
-										s.mu.Unlock()
+										s.notify()
 									}
-									s.notify()
-								}
-							}()
+								}()
+							}
 						}
-					}
 
-					// Wrap vs horizontal-pan toggle.
-					wrapLbl := i18n.T("terminals.detail.wrap_off")
-					if s.detailWrap {
-						wrapLbl = i18n.T("terminals.detail.wrap_on")
-					}
-					wrapBtn := ui.Row(c.Key("plate_wrap_toggle")).MinHeight(28).Padding(4, 9).Radius(999).
-						Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
-						Role(ui.RoleButton).Label(wrapLbl).Checked(s.detailWrap)
-					if wrapBtn.Pressed() {
-						wrapBtn.Scale(0.96, 0.96)
-					}
-					wrapBtn.Children(func() {
-						ui.Text(c, wrapLbl).FontSize(11).FontWeight(600).TextColor(plateCol.Ink).NoWrap()
-					})
-					if wrapBtn.Clicked() {
-						components.HapticLight()
-						s.detailWrap = !s.detailWrap
-						s.detailScroll.X = 0
-					}
+						// Scrollback depth cycler (120L -> 500L -> 2000L).
+						curDepth := s.currentReadLines()
+						depthLbl := i18n.Tf("terminals.detail.depth_lines", map[string]any{"count": curDepth})
+						depthBtn := ui.Row(c.Key("plate_depth_cycle")).MinHeight(28).Padding(4, 9).Radius(999).
+							Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+							Role(ui.RoleButton).Label(depthLbl)
+						if depthBtn.Pressed() {
+							depthBtn.Scale(0.96, 0.96)
+						}
+						depthBtn.Children(func() {
+							ui.Text(c, depthLbl).FontSize(11).FontWeight(600).TextColor(plateCol.Ink).NoWrap()
+						})
+						if depthBtn.Clicked() {
+							components.HapticLight()
+							nextDepth := nextScrollbackDepth(curDepth)
+							s.mu.Lock()
+							s.detailReadLines = nextDepth
+							s.mu.Unlock()
+							go s.refreshDetailSnapshotLines(context.Background(), addr, nextDepth)
+						}
 
-					// Quick jump-to-bottom pill.
-					bottomLbl := i18n.T("terminals.detail.jump_bottom")
-					botBtn := ui.Row(c.Key("plate_jump_bottom")).MinHeight(28).Padding(4, 9).Radius(999).
-						Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
-						Role(ui.RoleButton).Label(bottomLbl)
-					if botBtn.Pressed() {
-						botBtn.Scale(0.96, 0.96)
-					}
-					botBtn.Children(func() {
-						ui.Text(c, "\u2193 "+bottomLbl).FontSize(11).FontWeight(600).TextColor(plateCol.Ink).NoWrap()
+						// Output search toggle pill.
+						searchLbl := i18n.T("terminals.detail.search_btn")
+						searchBtn := ui.Row(c.Key("plate_search_toggle")).MinHeight(28).Padding(4, 9).Radius(999).
+							Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+							Role(ui.RoleButton).Label(searchLbl).Checked(s.detailSearchOpen)
+						if searchBtn.Pressed() {
+							searchBtn.Scale(0.96, 0.96)
+						}
+						searchBtn.Children(func() {
+							ui.Text(c, searchLbl).FontSize(11).FontWeight(600).TextColor(plateCol.Ink).NoWrap()
+						})
+						if searchBtn.Clicked() {
+							components.HapticLight()
+							s.detailSearchOpen = !s.detailSearchOpen
+							if !s.detailSearchOpen {
+								s.detailSearchQuery = ""
+							}
+						}
+
+						// Wrap vs horizontal-pan toggle.
+						wrapLbl := i18n.T("terminals.detail.wrap_off")
+						if s.detailWrap {
+							wrapLbl = i18n.T("terminals.detail.wrap_on")
+						}
+						wrapBtn := ui.Row(c.Key("plate_wrap_toggle")).MinHeight(28).Padding(4, 9).Radius(999).
+							Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+							Role(ui.RoleButton).Label(wrapLbl).Checked(s.detailWrap)
+						if wrapBtn.Pressed() {
+							wrapBtn.Scale(0.96, 0.96)
+						}
+						wrapBtn.Children(func() {
+							ui.Text(c, wrapLbl).FontSize(11).FontWeight(600).TextColor(plateCol.Ink).NoWrap()
+						})
+						if wrapBtn.Clicked() {
+							components.HapticLight()
+							s.detailWrap = !s.detailWrap
+							s.detailScroll.X = 0
+						}
+
+						// Quick jump-to-bottom pill.
+						bottomLbl := i18n.T("terminals.detail.jump_bottom")
+						botBtn := ui.Row(c.Key("plate_jump_bottom")).MinHeight(28).Padding(4, 9).Radius(999).
+							Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+							Role(ui.RoleButton).Label(bottomLbl)
+						if botBtn.Pressed() {
+							botBtn.Scale(0.96, 0.96)
+						}
+						botBtn.Children(func() {
+							ui.Text(c, "\u2193 "+bottomLbl).FontSize(11).FontWeight(600).TextColor(plateCol.Ink).NoWrap()
+						})
+						if botBtn.Clicked() {
+							components.HapticLight()
+							s.detailScroll.Y = math.MaxFloat32
+							s.detailScroll.X = 0
+						}
+
+						// Share sanitized terminal output pill.
+						if strings.TrimSpace(output) != "" {
+							shareLbl := i18n.T("ws.share_btn")
+							shareBtn := ui.Row(c.Key("plate_share_output")).MinHeight(28).Padding(4, 9).Radius(999).
+								Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+								Role(ui.RoleButton).Label(shareLbl)
+							if shareBtn.Pressed() {
+								shareBtn.Scale(0.96, 0.96)
+							}
+							shareBtn.Children(func() {
+								ui.Text(c, shareLbl).FontSize(11).FontWeight(600).TextColor(plateCol.Ink).NoWrap()
+							})
+							if shareBtn.Clicked() {
+								components.HapticLight()
+								snapOut := output
+								go func() {
+									if err := mygo.Share(mygo.ShareOptions{Text: snapOut}); err != nil {
+										if errors.Is(err, errors.ErrUnsupported) {
+											s.toast(i18n.T("connect.share_unavailable"))
+										} else {
+											s.toast(i18n.Tf("connect.share_failed", map[string]any{"err": err.Error()}))
+										}
+									} else {
+										s.toast(i18n.T("terminals.detail.output_shared"))
+									}
+								}()
+							}
+						}
 					})
-					if botBtn.Clicked() {
-						components.HapticLight()
-						s.detailScroll.Y = math.MaxFloat32
-						s.detailScroll.X = 0
-					}
 				})
 
+				// Optional inline terminal output search filter strip.
+				displayedOutput := output
+				if s.detailSearchOpen {
+					filteredOut, matchCount := filterTerminalOutputLines(output, s.detailSearchQuery)
+					if strings.TrimSpace(s.detailSearchQuery) != "" {
+						displayedOutput = filteredOut
+					}
+					ui.Row(c).FillWidth().Background(plateCol.HeaderBg).Padding(5, 10).Gap(6).
+						AlignItems(ui.Center).BorderWidth(0, 0, 0.75, 0).BorderColor(plateCol.Border).Shrink(0).Children(func() {
+						ui.TextInput(c.Key("plate_search_input_"+addr), &s.detailSearchQuery).Grow(1).Basis(0).MinHeight(36).
+							Placeholder(i18n.T("terminals.detail.search_placeholder")).
+							Label(i18n.T("terminals.detail.search_btn"))
+						if strings.TrimSpace(s.detailSearchQuery) != "" {
+							ui.Text(c, i18n.Tf("ws.file.filter_matches", map[string]any{"count": matchCount})).
+								FontSize(11).FontWeight(600).TextColor(plateCol.Muted).NoWrap()
+						}
+					})
+				}
+
 				// Terminal scrollback content: ScrollBoth + NoWrap by default for zero mangled lines on 390px.
-				if strings.TrimSpace(output) == "" {
+				if strings.TrimSpace(displayedOutput) == "" {
+					emptyMsg := i18n.T("terminals.detail.screen_empty")
+					if s.detailSearchOpen && strings.TrimSpace(s.detailSearchQuery) != "" {
+						emptyMsg = i18n.T("ws.file.filter_no_matches")
+					}
 					ui.Column(c).FillWidth().Grow(1).Basis(0).Padding(12, 12).Children(func() {
-						ui.Text(c, i18n.T("terminals.detail.screen_empty")).Font("monospace").FontSize(11.5).TextColor(plateCol.Muted)
+						ui.Text(c, emptyMsg).Font("monospace").FontSize(11.5).TextColor(plateCol.Muted)
 					})
 				} else if s.detailWrap {
 					ui.Scroll(c.Key("term_screen_wrap_" + addr)).FillWidth().Grow(1).Basis(0).TrackScroll(&s.detailScroll).Children(func() {
 						ui.Column(c).FillWidth().Padding(10, 12, 14, 12).Children(func() {
-							ui.Text(c, output).Font("monospace").FontSize(11.5).LineHeight(1.48).TextColor(plateCol.Ink)
+							ui.Text(c, displayedOutput).Font("monospace").FontSize(11.5).LineHeight(1.48).TextColor(plateCol.Ink)
 						})
 					})
 				} else {
@@ -557,7 +697,7 @@ func (s *Screen) viewDetail(c *ui.Context) {
 					}
 					scrollBox.Children(func() {
 						ui.Column(c).Padding(10, 16, 14, 12).Children(func() {
-							ui.Text(c, output).Font("monospace").FontSize(11.5).LineHeight(1.48).TextColor(plateCol.Ink).NoWrap()
+							ui.Text(c, displayedOutput).Font("monospace").FontSize(11.5).LineHeight(1.48).TextColor(plateCol.Ink).NoWrap()
 						})
 					})
 				}
@@ -596,8 +736,41 @@ func (s *Screen) viewDetail(c *ui.Context) {
 									s.detailSendKeysAsync(addr, term.DisplayName(), dk.key, dk.label)
 								}
 							}
+							moreBtn := quickKeyButton(c, "dk_more_toggle", i18n.T("terminals.detail.more_keys_btn"), s.detailMoreKeysOpen, actionBusy || term.IsFinished())
+							if moreBtn.Clicked() {
+								components.HapticLight()
+								s.detailMoreKeysOpen = !s.detailMoreKeysOpen
+							}
 						})
 					})
+
+					if s.detailMoreKeysOpen {
+						extraKeys := []struct {
+							label string
+							key   string
+						}{
+							{"Ctrl+D", "ctrl+d"},
+							{"Ctrl+Z", "ctrl+z"},
+							{"Ctrl+L", "ctrl+l"},
+							{"Shift+Tab", "shift+tab"},
+							{"\u2190", "left"},
+							{"\u2192", "right"},
+							{"PgUp", "pageup"},
+							{"PgDn", "pagedown"},
+							{"Space", "space"},
+						}
+						ui.ScrollHorizontal(c).FillWidth().Children(func() {
+							ui.Row(c).Gap(5).Padding(1, 1).Children(func() {
+								for _, ek := range extraKeys {
+									ek := ek
+									btn := quickKeyButton(c, "dek_"+ek.key, ek.label, false, actionBusy || term.IsFinished())
+									if btn.Clicked() {
+										s.detailSendKeysAsync(addr, term.DisplayName(), ek.key, ek.label)
+									}
+								}
+							})
+						})
+					}
 
 					// >=44pt Prompt composer row.
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
@@ -671,6 +844,32 @@ func countTerminalLines(text string) int {
 		return 0
 	}
 	return strings.Count(trimmed, "\n") + 1
+}
+
+func nextScrollbackDepth(cur int) int {
+	switch {
+	case cur < 400:
+		return 500
+	case cur < 1500:
+		return 2000
+	default:
+		return herdr.DefaultReadLines
+	}
+}
+
+func filterTerminalOutputLines(output, query string) (string, int) {
+	needle := strings.ToLower(strings.TrimSpace(query))
+	if needle == "" {
+		return output, countTerminalLines(output)
+	}
+	lines := strings.Split(strings.TrimRight(output, "\n"), "\n")
+	var matched []string
+	for _, line := range lines {
+		if strings.Contains(strings.ToLower(line), needle) {
+			matched = append(matched, line)
+		}
+	}
+	return strings.Join(matched, "\n"), len(matched)
 }
 
 func (s *Screen) detailSendPromptAsync(term herdr.Terminal, text string) {

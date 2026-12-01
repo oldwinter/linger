@@ -93,6 +93,7 @@ type FakeServer struct {
 	voiceSSESubs map[chan SSEFrame]struct{}
 	voiceState   *VoiceServerState
 	c2           *C2FakeServer
+	vnext        *VNextFakeState
 }
 
 // SetFailMessageSend toggles simulated 503 failures on POST /v0/rooms/:id/messages.
@@ -541,6 +542,8 @@ func (f *FakeServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch {
+	case f.serveVNextRoute(w, r):
+		return
 	case f.serveWaveC1Route(w, r):
 		return
 	case path == "/companion/v1/status" && r.Method == http.MethodGet:

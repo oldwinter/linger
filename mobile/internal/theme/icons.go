@@ -438,6 +438,92 @@ func IconSpeakerOff(p *ui.Painter, r ui.Rect, color ui.Color) {
 	p.Line(r.X+r.W*0.18, r.Y+r.H*0.18, r.X+r.W*0.82, r.Y+r.H*0.82, sw*1.1, color)
 }
 
+// IconFolder draws a crisp rounded workspace directory icon.
+func IconFolder(p *ui.Painter, r ui.Rect, color ui.Color) {
+	sw := iconStrokeWidth(r)
+	var path ui.Path
+	path.Cap(ui.RoundCap).Join(ui.RoundJoin)
+	path.MoveTo(r.X+r.W*0.14, r.Y+r.H*0.26).
+		LineTo(r.X+r.W*0.42, r.Y+r.H*0.26).
+		LineTo(r.X+r.W*0.50, r.Y+r.H*0.36).
+		LineTo(r.X+r.W*0.86, r.Y+r.H*0.36).
+		LineTo(r.X+r.W*0.86, r.Y+r.H*0.80).
+		LineTo(r.X+r.W*0.14, r.Y+r.H*0.80).
+		Close()
+	p.StrokePath(&path, sw, color)
+}
+
+// IconGitBranch draws a minimalist git branch fork icon.
+func IconGitBranch(p *ui.Painter, r ui.Rect, color ui.Color) {
+	sw := iconStrokeWidth(r)
+	rad := r.W * 0.10
+	var c1, c2, c3 ui.Path
+	c1.Circle(r.X+r.W*0.30, r.Y+r.H*0.24, rad)
+	c2.Circle(r.X+r.W*0.30, r.Y+r.H*0.76, rad)
+	c3.Circle(r.X+r.W*0.72, r.Y+r.H*0.36, rad)
+	p.StrokePath(&c1, sw, color)
+	p.StrokePath(&c2, sw, color)
+	p.StrokePath(&c3, sw, color)
+	p.Line(r.X+r.W*0.30, r.Y+r.H*0.34, r.X+r.W*0.30, r.Y+r.H*0.66, sw, color)
+	var fork ui.Path
+	fork.Cap(ui.RoundCap).Join(ui.RoundJoin)
+	fork.MoveTo(r.X+r.W*0.72, r.Y+r.H*0.46).
+		QuadTo(r.X+r.W*0.72, r.Y+r.H*0.64, r.X+r.W*0.30, r.Y+r.H*0.64)
+	p.StrokePath(&fork, sw, color)
+}
+
+// IconCpu draws a microprocessor die icon for live system hardware telemetry.
+func IconCpu(p *ui.Painter, r ui.Rect, color ui.Color) {
+	sw := iconStrokeWidth(r)
+	outer := ui.Rect{X: r.X + r.W*0.24, Y: r.Y + r.H*0.24, W: r.W * 0.52, H: r.H * 0.52}
+	inner := ui.Rect{X: r.X + r.W*0.38, Y: r.Y + r.H*0.38, W: r.W * 0.24, H: r.H * 0.24}
+	p.Stroke(outer, color, r.W*0.10, sw)
+	p.Fill(inner, color.Alpha(0.28), r.W*0.05)
+	p.Stroke(inner, color, r.W*0.05, sw*0.85)
+	for _, f := range []float32{0.38, 0.62} {
+		p.Line(r.X+r.W*f, r.Y+r.H*0.12, r.X+r.W*f, r.Y+r.H*0.24, sw, color)
+		p.Line(r.X+r.W*f, r.Y+r.H*0.76, r.X+r.W*f, r.Y+r.H*0.88, sw, color)
+		p.Line(r.X+r.W*0.12, r.Y+r.H*f, r.X+r.W*0.24, r.Y+r.H*f, sw, color)
+		p.Line(r.X+r.W*0.76, r.Y+r.H*f, r.X+r.W*0.88, r.Y+r.H*f, sw, color)
+	}
+}
+
+// IconSearch draws a clean magnifying glass icon for filtering and search controls.
+func IconSearch(p *ui.Painter, r ui.Rect, color ui.Color) {
+	sw := iconStrokeWidth(r)
+	var lens ui.Path
+	lens.Circle(r.X+r.W*0.44, r.Y+r.H*0.44, r.W*0.26)
+	p.StrokePath(&lens, sw, color)
+	p.Line(r.X+r.W*0.63, r.Y+r.H*0.63, r.X+r.W*0.84, r.Y+r.H*0.84, sw*1.1, color)
+}
+
+// IconDevices draws paired desktop + phone silhouettes for host & device controls.
+func IconDevices(p *ui.Painter, r ui.Rect, color ui.Color) {
+	sw := iconStrokeWidth(r)
+	p.Stroke(ui.Rect{X: r.X + r.W*0.12, Y: r.Y + r.H*0.20, W: r.W * 0.56, H: r.H * 0.44}, color, r.W*0.08, sw)
+	p.Line(r.X+r.W*0.28, r.Y+r.H*0.74, r.X+r.W*0.50, r.Y+r.H*0.74, sw, color)
+	p.Stroke(ui.Rect{X: r.X + r.W*0.58, Y: r.Y + r.H*0.40, W: r.W * 0.30, H: r.H * 0.46}, color, r.W*0.08, sw)
+}
+
+// IconShare draws an upward share-out tray icon.
+func IconShare(p *ui.Painter, r ui.Rect, color ui.Color) {
+	sw := iconStrokeWidth(r)
+	var arrow ui.Path
+	arrow.Cap(ui.RoundCap).Join(ui.RoundJoin)
+	arrow.MoveTo(r.X+r.W*0.34, r.Y+r.H*0.32).
+		LineTo(r.X+r.W*0.50, r.Y+r.H*0.16).
+		LineTo(r.X+r.W*0.66, r.Y+r.H*0.32)
+	p.StrokePath(&arrow, sw, color)
+	p.Line(r.X+r.W*0.50, r.Y+r.H*0.18, r.X+r.W*0.50, r.Y+r.H*0.60, sw, color)
+	var tray ui.Path
+	tray.Cap(ui.RoundCap).Join(ui.RoundJoin)
+	tray.MoveTo(r.X+r.W*0.22, r.Y+r.H*0.52).
+		LineTo(r.X+r.W*0.22, r.Y+r.H*0.82).
+		LineTo(r.X+r.W*0.78, r.Y+r.H*0.82).
+		LineTo(r.X+r.W*0.78, r.Y+r.H*0.52)
+	p.StrokePath(&tray, sw, color)
+}
+
 // IconBox renders a sized icon inside a layout box.
 func IconBox(c *ui.Context, size float32, color ui.Color, draw IconFunc) ui.Element {
 	return ui.Box(c).Size(size, size).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {

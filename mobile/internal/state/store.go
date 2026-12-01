@@ -88,6 +88,9 @@ type Snapshot struct {
 	ModelSource         *api.ModelSourceView
 	PendingDecisions    []PendingDecisionItem
 	WorkingRoomIDs      map[string]bool
+	HostProbes          map[string]HostProbeResult
+	CompanionHealth     *api.CompanionHealth
+	CompanionDevices    []api.CompanionDevice
 }
 
 // Options configures AppStore construction.
@@ -167,6 +170,9 @@ type AppStore struct {
 	runPresEvents       map[string][]api.RuntimePresentationEvent
 	pendingDecisions    []PendingDecisionItem
 	workingRoomIDs      map[string]bool
+	hostProbes          map[string]HostProbeResult
+	companionHealth     *api.CompanionHealth
+	companionDevices    []api.CompanionDevice
 }
 
 // NewAppStore initializes an AppStore with 5 independent per-tab routers.
@@ -210,6 +216,7 @@ func NewAppStore(opts Options) *AppStore {
 		roomDraftSeq:      map[string]uint64{},
 		runPresEvents:     map[string][]api.RuntimePresentationEvent{},
 		workingRoomIDs:    map[string]bool{},
+		hostProbes:        map[string]HostProbeResult{},
 		Routers: [5]*ui.Router{
 			ui.NewRouter("/rooms"),
 			ui.NewRouter("/live"),
@@ -331,6 +338,15 @@ func (s *AppStore) Snapshot() Snapshot {
 	for k, v := range s.workingRoomIDs {
 		workingCopy[k] = v
 	}
+	probesCopy := make(map[string]HostProbeResult, len(s.hostProbes))
+	for k, v := range s.hostProbes {
+		probesCopy[k] = v
+	}
+	var healthCopy *api.CompanionHealth
+	if s.companionHealth != nil {
+		hc := *s.companionHealth
+		healthCopy = &hc
+	}
 
 	return Snapshot{
 		ActiveTab:           s.activeTab,
@@ -372,6 +388,9 @@ func (s *AppStore) Snapshot() Snapshot {
 		ModelSource:         msCopy,
 		PendingDecisions:    append([]PendingDecisionItem(nil), s.pendingDecisions...),
 		WorkingRoomIDs:      workingCopy,
+		HostProbes:          probesCopy,
+		CompanionHealth:     healthCopy,
+		CompanionDevices:    append([]api.CompanionDevice(nil), s.companionDevices...),
 	}
 }
 
@@ -920,6 +939,8 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 	s.phase = PhaseConnecting
 	s.sseState = realtime.StateDisconnected
 	s.transientError = ""
+	s.companionHealth = nil
+	s.companionDevices = nil
 	s.mu.Unlock()
 
 	if prevConnectCancel != nil {
@@ -1092,6 +1113,8 @@ func (s *AppStore) Disconnect() {
 	s.cacheStore = nil
 	s.phase = PhaseDisconnected
 	s.sseState = realtime.StateDisconnected
+	s.companionHealth = nil
+	s.companionDevices = nil
 	s.mu.Unlock()
 
 	if connectCancel != nil {
@@ -1376,6 +1399,15 @@ func (s *AppStore) DiagnosticsText() string {
 			"daemon":  snap.CompanionStatus.DaemonConnection,
 			"ops":     snap.CompanionStatus.ActiveOperations,
 			"devices": snap.CompanionStatus.PairedDevicesCount,
+		}) + "\n")
+	}
+	if snap.CompanionHealth != nil {
+		b.WriteString(i18n.Tf("state.diag.gateway_health", map[string]any{
+			"total":      snap.CompanionHealth.ActiveConnections.Total,
+			"sse":        snap.CompanionHealth.ActiveConnections.SSE,
+			"ws":         snap.CompanionHealth.ActiveConnections.WS,
+			"workspaces": snap.CompanionHealth.WorkspacesAvailable,
+			"uptime":     i18n.FormatElapsed(snap.CompanionHealth.UptimeSec),
 		}) + "\n")
 	}
 	b.WriteString(i18n.Tf("state.diag.sse_cursors", map[string]any{"count": len(snap.StreamCursors)}) + "\n")

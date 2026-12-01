@@ -35,12 +35,13 @@ const (
 
 // Deps supplies host services and callbacks for the Terminals Pocket Command Center.
 type Deps struct {
-	Store         *state.AppStore
-	Client        *herdr.Client
-	Computers     []api.LocalComputer
-	OnOpenConnect func()
-	ShowToast     func(msg string)
-	OnNotify      func()
+	Store           *state.AppStore
+	Client          *herdr.Client
+	Computers       []api.LocalComputer
+	OnOpenConnect   func()
+	OnOpenWorkspace func(cwd string)
+	ShowToast       func(msg string)
+	OnNotify        func()
 }
 
 // DisabledButtonColors returns WCAG AA compliant background, foreground, and border colors
@@ -86,17 +87,23 @@ type Screen struct {
 	detailScrollBottom bool
 
 	// UI-thread-only state.
-	machineFilter string
-	statusFilter  int
-	listScroll    ui.ScrollState
-	detailScroll  ui.ScrollState
-	refreshState  ui.RefreshState
-	blockedDrafts map[string]*string
+	machineFilter      string
+	statusFilter       int
+	overviewSearchOpen bool
+	overviewQuery      string
+	listScroll         ui.ScrollState
+	detailScroll       ui.ScrollState
+	refreshState       ui.RefreshState
+	blockedDrafts      map[string]*string
 
 	// Detail view state (UI thread).
 	detailAddress        string
 	detailPrompt         string
 	detailWrap           bool
+	detailReadLines      int
+	detailSearchOpen     bool
+	detailSearchQuery    string
+	detailMoreKeysOpen   bool
 	interruptConfirmOpen bool
 	killConfirmOpen      bool
 	rmConfirmOpen        bool
@@ -398,6 +405,20 @@ func (s *Screen) View(c *ui.Context) {
 						i18n.T("terminals.filter.done")) {
 						components.HapticLight()
 					}
+					if s.overviewSearchOpen {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+							ui.TextInput(c.Key("terminals_overview_search"), &s.overviewQuery).Grow(1).Basis(0).MinHeight(42).
+								Placeholder(i18n.T("terminals.search_placeholder")).
+								Label(i18n.T("terminals.search_a11y"))
+							if strings.TrimSpace(s.overviewQuery) != "" {
+								clr := components.CompactSecondaryButton(c, i18n.T("ws.files.clear_search"), nil, false)
+								clr.MinHeight(42)
+								if clr.Clicked() {
+									s.overviewQuery = ""
+								}
+							}
+						})
+					}
 				}
 			})
 		})
@@ -439,7 +460,8 @@ func (s *Screen) View(c *ui.Context) {
 						s.viewCoreSummaryStrip(c, *coreStatus, allTerms)
 					}
 
-					blockedTerms := filterBlockedByMachine(allTerms, s.machineFilter)
+					visibleTerms := filterTerminalsByQuery(allTerms, s.overviewQuery)
+					blockedTerms := filterBlockedByMachine(visibleTerms, s.machineFilter)
 					if len(allTerms) == 0 {
 						components.EmptyState(c, theme.IconTerminal,
 							i18n.T("terminals.empty.none_title"),
@@ -474,7 +496,7 @@ func (s *Screen) View(c *ui.Context) {
 						return
 					}
 
-					filtered := filterTerminals(allTerms, s.machineFilter, s.statusFilter)
+					filtered := filterTerminals(visibleTerms, s.machineFilter, s.statusFilter)
 					if showBlockedInbox {
 						filtered = excludeBlockedTerminals(filtered)
 					}
@@ -513,7 +535,24 @@ func (s *Screen) viewFilteredEmpty(c *ui.Context) {
 			components.HapticLight()
 			s.machineFilter = machineFilterAll
 			s.statusFilter = FilterAll
+			s.overviewQuery = ""
 		})
+}
+
+func filterTerminalsByQuery(terms []herdr.Terminal, query string) []herdr.Terminal {
+	needle := strings.ToLower(strings.TrimSpace(query))
+	if needle == "" {
+		return terms
+	}
+	out := make([]herdr.Terminal, 0, len(terms))
+	for _, term := range terms {
+		st := term.EffectiveStatus()
+		hay := strings.ToLower(term.DisplayName() + " " + term.Address + " " + term.EffectiveApp() + " " + term.EffectiveCwd() + " " + term.EffectiveMachine() + " " + st.Msg + " " + st.Title)
+		if strings.Contains(hay, needle) {
+			out = append(out, term)
+		}
+	}
+	return out
 }
 
 func (s *Screen) viewTopActionRow(c *ui.Context, computers []api.LocalComputer, activeCompID string, loading, unavailable bool) {
@@ -568,6 +607,29 @@ func (s *Screen) viewTopActionRow(c *ui.Context, computers []api.LocalComputer, 
 			if launchBtn.Clicked() {
 				components.HapticLight()
 				s.openLaunchSheet()
+			}
+
+			searchBg := ex.ElevatedBg
+			searchFg := t.Text
+			if s.overviewSearchOpen || strings.TrimSpace(s.overviewQuery) != "" {
+				searchBg = t.Accent
+				searchFg = t.AccentText
+			}
+			searchBtn := ui.Row(c.Key("terminals_search_toggle")).Size(theme.TouchTarget, theme.TouchTarget).Radius(theme.TouchTarget / 2).Background(searchBg).
+				AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+				Role(ui.RoleButton).Label(i18n.T("terminals.search_a11y")).Checked(s.overviewSearchOpen)
+			if !s.overviewSearchOpen {
+				components.ApplyCardElevation(searchBtn, t)
+			}
+			searchBtn.Children(func() {
+				theme.IconBox(c, 16, searchFg, theme.IconSearch)
+			})
+			if searchBtn.Clicked() {
+				components.HapticLight()
+				s.overviewSearchOpen = !s.overviewSearchOpen
+				if !s.overviewSearchOpen {
+					s.overviewQuery = ""
+				}
 			}
 		}
 
