@@ -18,15 +18,18 @@ describe("WorkItemListView responsive layout", () => {
       created_at: "2026-12-01T16:30:00Z",
       created_by: human,
       description: "Verify narrow mobile layout",
+      explicit_access_grants: [],
       id: "wi-mobile-1",
       kind: "issue",
       number: 12,
       origin_room_id: "room-all",
       priority: "high",
+      referenced_actors: [],
       state: "open",
       tenant_id: "tenant-northstar",
       title: "Mobile list view pill alignment",
       updated_at: "2026-12-01T16:30:00Z",
+      updated_by: human,
       version: 1,
     };
 
@@ -44,13 +47,14 @@ describe("WorkItemListView responsive layout", () => {
               search=""
               selection={{
                 allSelected: false,
+                archive: vi.fn().mockResolvedValue(undefined),
                 clear: vi.fn(),
                 count: 0,
                 deselectAll: vi.fn(),
                 isSelected: () => false,
+                outcome: null,
                 pending: false,
                 selectAll: vi.fn(),
-                selectedIds: [],
                 toggle: vi.fn(),
               }}
               tenantId="tenant-northstar"

@@ -762,7 +762,7 @@ describe("TeamHubLoginPage in the desktop app", () => {
       expect(alert).toHaveTextContent(zhCN.auth.invalidCredentials);
 
       const switcher = screen.getByRole("group", {
-        name: zhCN.auth.interfaceLanguage,
+        name: zhCN.settings.language,
       });
       const englishButton = switcher.querySelectorAll("button")[0]!;
       fireEvent.click(englishButton);

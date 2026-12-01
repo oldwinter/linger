@@ -1354,8 +1354,8 @@ describe("RoomSurface command availability", () => {
       within(sidebar).queryByRole("button", { name: "Room info" }),
     ).not.toBeInTheDocument();
     expect(
-      within(sidebar).getByRole("button", { name: "Add panel view" }),
-    ).toBeVisible();
+      within(sidebar).queryByRole("button", { name: "Add panel view" }),
+    ).not.toBeInTheDocument();
     expect(
       within(chat).queryByRole("button", { name: "Show sidebar" }),
     ).not.toBeInTheDocument();

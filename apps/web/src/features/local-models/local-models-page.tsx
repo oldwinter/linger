@@ -507,6 +507,7 @@ function ComputerModels({
     byok: { configured: false, key_saved: false },
     mode: "local",
     runtime: "pi",
+    runtime_model: "",
   };
   const voicePolicy = useVoiceMediaPolicy(tenantId, hasOwnedSource);
   const localSpeechEnabled = voicePolicy?.local_speech_enabled === true;

@@ -605,15 +605,14 @@ describe("Room Chat", () => {
     fixture.server.on(
       "POST",
       "/v0/rooms/{roomId}/messages",
-      ({ body, params }) =>
-        message(
+      ({ body, params }) => ({
+        ...message(
           "message-own-sent",
           (body as { raw_message: string }).raw_message,
-          {
-            author: fixture.seed.identity.actors[0]!,
-            room_id: params.roomId!,
-          },
         ),
+        author: fixture.seed.identity.actors[0]!,
+        room_id: params.roomId!,
+      }),
     );
     const runtime = withoutRealtime(fixture);
     const queryClient = testQueryClient();
