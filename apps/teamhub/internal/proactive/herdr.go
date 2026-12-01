@@ -96,8 +96,8 @@ const (
 	// HerdrAskUnreported means the Computer did not report this pane state as a
 	// herdr event judged today or yesterday.
 	HerdrAskUnreported HerdrAsk = iota
-	// HerdrAskGated means quiet hours or the daily limit gated the event to
-	// tracking, and that gate still holds; it is followed up later.
+	// HerdrAskGated means quiet hours gated the event to tracking, and that
+	// gate still holds; it is followed up later.
 	HerdrAskGated
 	// HerdrAskAllowed means the event could remind, or its gate has lifted.
 	HerdrAskAllowed
@@ -125,13 +125,7 @@ func (s *Service) HerdrAskable(ctx context.Context, owner Owner, computerID, pan
 		if reminded {
 			return HerdrAskAllowed, nil
 		}
-		woken, err := queries.CountProactiveRemindedEvents(ctx, store.CountProactiveRemindedEventsParams{
-			TenantID: owner.TenantID, OwnerActorID: owner.ActorID,
-		})
-		if err != nil {
-			return HerdrAskUnreported, err
-		}
-		if gated(now, woken) {
+		if quietHour(now) {
 			return HerdrAskGated, nil
 		}
 		return HerdrAskAllowed, nil

@@ -14,7 +14,10 @@ import { openVoicePip, resetVoicePipForTest } from "./voice-pip";
 import { voiceWindowAction } from "./voice-ui-bridge";
 
 const startedAt = "2026-10-02T03:00:00.000Z";
-const message = (
+const roomItems = vi.hoisted(() => ({
+  current: [] as Array<ReturnType<typeof createRoomMessage>>,
+}));
+const createRoomMessage = (
   id: string,
   createdAt: string,
   author: object,
@@ -31,6 +34,7 @@ const message = (
   segments: [],
   tenant_id: "tenant-northstar",
 });
+const message = createRoomMessage;
 const me = { display_name: "Jenny", id: "actor-me", kind: "human" };
 const codex = { display_name: "Codex", id: "agent-codex", kind: "agent" };
 
@@ -40,11 +44,7 @@ vi.mock("../../room-queries", async (importOriginal) => ({
     getNextPageParam: () => undefined,
     initialPageParam: undefined,
     queryFn: async () => ({
-      items: [
-        message("old", "2026-10-02T02:00:00.000Z", me, "Before voice"),
-        message("q1", "2026-10-02T03:01:00.000Z", me, "What is next?"),
-        message("a1", "2026-10-02T03:01:05.000Z", codex, "Ship the fix."),
-      ],
+      items: roomItems.current,
     }),
     queryKey: ["mini-window-test", "messages"],
   }),
@@ -68,6 +68,11 @@ vi.mock("./voice-mode-session", () => ({
 }));
 
 beforeEach(() => {
+  roomItems.current = [
+    message("old", "2026-10-02T02:00:00.000Z", me, "Before voice"),
+    message("q1", "2026-10-02T03:01:00.000Z", me, "What is next?"),
+    message("a1", "2026-10-02T03:01:05.000Z", codex, "Ship the fix."),
+  ];
   voice.exit.mockReset();
   voice.level = 0;
   voice.session = {
@@ -167,6 +172,73 @@ describe("Voice Mode mini window", () => {
     expect(within(log).getByText("Working…")).toBeInTheDocument();
     expect(within(log).getByText("and the tests")).toBeInTheDocument();
     expect(within(log).queryByText("Before voice")).toBeNull();
+  });
+
+  it("keeps an in-flight dictation turn visible while its server commit is pending", async () => {
+    voice.session!.state = {
+      ...voice.session!.state,
+      text: "",
+      heardText: "",
+      sendingText: "Just finished saying this",
+      speakingText: "",
+      sending: true,
+    };
+    renderWindow();
+    const log = await screen.findByRole("log", {
+      name: "Voice Mode conversation",
+    });
+    expect(
+      within(log).getByText("Just finished saying this"),
+    ).toBeInTheDocument();
+  });
+
+  it("reconciles in-flight dictation turns by committed message ID across repeated text, prefixes, and interleaved replies", async () => {
+    // Same utterance spoken twice in a row: q1 is already in history while the
+    // second "What is next?" is still sending (no committed ID yet) -> 2 bubbles.
+    roomItems.current = [
+      message("q1", "2026-10-02T03:01:00.000Z", me, "What is next?"),
+    ];
+    voice.session!.state = {
+      ...voice.session!.state,
+      text: "",
+      heardText: "",
+      sendingText: "What is next?",
+      sendingMessageId: undefined,
+      speakingText: "",
+      sending: true,
+    };
+    const firstView = renderWindow();
+    const firstLog = await screen.findByRole("log", {
+      name: "Voice Mode conversation",
+    });
+    await within(firstLog).findAllByText("What is next?");
+    expect(within(firstLog).getAllByText("What is next?")).toHaveLength(2);
+    firstView.unmount();
+
+    // Once q2 lands with a composer prefix and an interleaved Agent reply
+    // arrives after it, matching by sendingMessageId clears the placeholder.
+    roomItems.current = [
+      message("q1", "2026-10-02T03:01:00.000Z", me, "What is next?"),
+      message("q2", "2026-10-02T03:01:04.000Z", me, "@Codex\nWhat is next?"),
+      message("a2", "2026-10-02T03:01:05.000Z", codex, "On it."),
+    ];
+    voice.session!.state = {
+      ...voice.session!.state,
+      text: "",
+      heardText: "",
+      sendingText: "What is next?",
+      sendingMessageId: "q2",
+      speakingText: "",
+      sending: true,
+    };
+    renderWindow();
+    const secondLog = await screen.findByRole("log", {
+      name: "Voice Mode conversation",
+    });
+    expect(await within(secondLog).findByText("On it.")).toBeInTheDocument();
+    // Only q1 has the bare "What is next?" text; the duplicate placeholder is gone.
+    expect(within(secondLog).getAllByText("What is next?")).toHaveLength(1);
+    expect(within(secondLog).getByText(/@Codex/)).toBeInTheDocument();
   });
 
   it("shows the live reply and turns its sound off apart from the microphone", async () => {
@@ -839,5 +911,208 @@ describe("Voice Mode mini window", () => {
     expect(
       clampPosition({ left: 200, top: 300 }, { ...size, height: 5000 }),
     ).toEqual({ left: 200, top: 16 });
+  });
+
+  it("warns when microphone capture remains all-zero and exposes macOS actions", () => {
+    const actDesktop = vi.fn(async () => undefined);
+    const previousDesktop = (window as { lingerDesktop?: unknown })
+      .lingerDesktop;
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      platform: "darwin",
+      permissions: { act: actDesktop },
+    };
+    try {
+      voice.session!.microphoneSilent = true;
+      renderWindow({ conversation: false });
+
+      expect(screen.getByText("No mic audio")).toBeVisible();
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "No microphone audio detected. Check macOS Microphone permission or restart Linger.",
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Microphone Settings" }),
+      );
+      expect(actDesktop).toHaveBeenCalledWith({
+        action: "open_settings",
+        subject: "linger",
+        permission: "microphone",
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Restart Linger" }));
+      fireEvent.click(screen.getByRole("button", { name: "Restart Linger" }));
+      expect(actDesktop).toHaveBeenCalledTimes(2);
+      expect(actDesktop).toHaveBeenLastCalledWith({
+        action: "relaunch",
+        subject: "linger",
+      });
+    } finally {
+      (window as { lingerDesktop?: unknown }).lingerDesktop = previousDesktop;
+    }
+  });
+
+  it("grows a collapsed floated window for the macOS silent-mic banner and restores it when cleared", async () => {
+    const fake = installFakeVoicePip();
+    const actDesktop = vi.fn(async () => undefined);
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      platform: "darwin",
+      permissions: { act: actDesktop },
+      voiceWindow: { floats: true },
+    };
+    try {
+      const view = renderWindow({ conversation: false });
+      await act(() => openVoicePip("voice-mode"));
+      const floating = within(fake.document.body);
+      await floating.findByRole("region", { name: "Voice Mode window" });
+
+      const size = { innerHeight: 96, outerHeight: 124 };
+      const resizeTo = vi.fn((_width: number, height: number) => {
+        size.outerHeight = height;
+        size.innerHeight = height - 28;
+      });
+      Object.defineProperties(fake.pipWindow, {
+        innerHeight: { configurable: true, get: () => size.innerHeight },
+        outerHeight: { configurable: true, get: () => size.outerHeight },
+      });
+      Object.assign(fake.pipWindow, {
+        innerWidth: 360,
+        outerWidth: 360,
+        resizeTo,
+        screen: { availHeight: 900, availWidth: 1400 },
+      });
+
+      // Activating silent-mic while collapsed grows the floating window to fit
+      // the island bar, warning copy, and macOS recovery actions.
+      voice.session!.microphoneSilent = true;
+      view.refresh();
+      expect(resizeTo).toHaveBeenLastCalledWith(360, 48 + 76 + 28);
+      expect(
+        floating.getByRole("button", { name: "Microphone Settings" }),
+      ).toBeInTheDocument();
+      expect(
+        floating.getByRole("button", { name: "Restart Linger" }),
+      ).toBeInTheDocument();
+
+      // Opening and closing the conversation keeps the banner height instead of
+      // clipping back down to the island bar alone.
+      fireEvent.click(
+        floating.getByRole("button", { name: "Show Voice Mode conversation" }),
+      );
+      expect(resizeTo).toHaveBeenLastCalledWith(360, 480 + 28);
+      fireEvent.click(
+        floating.getByRole("button", { name: "Hide Voice Mode conversation" }),
+      );
+      expect(resizeTo).toHaveBeenLastCalledWith(360, 48 + 76 + 28);
+
+      // Clearing the warning restores the collapsed island height.
+      voice.session!.microphoneSilent = false;
+      view.refresh();
+      expect(resizeTo).toHaveBeenLastCalledWith(360, 48 + 28);
+      act(() => fake.pipWindow.close());
+    } finally {
+      fake.remove();
+    }
+  });
+
+  it("renders a rounded frameless capsule on modern desktop, keeps width fixed at 360, and preserves UI state on bridge failure", async () => {
+    const fake = installFakeVoicePip();
+    const setBounds = vi.fn(async () => undefined);
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      platform: "darwin",
+      voiceWindow: {
+        floats: true,
+        framelessIsland: true,
+        setBounds,
+      },
+    };
+    try {
+      const size = { innerHeight: 48, innerWidth: 360 };
+      Object.defineProperties(fake.pipWindow, {
+        innerHeight: { configurable: true, get: () => size.innerHeight },
+        innerWidth: { configurable: true, get: () => size.innerWidth },
+      });
+      renderWindow({ conversation: false });
+      await act(() => openVoicePip("voice-mode"));
+      const floating = within(fake.document.body);
+      const region = await floating.findByRole("region", {
+        name: "Voice Mode window",
+      });
+      expect(region.className).toContain("rounded-3xl");
+      expect(setBounds).not.toHaveBeenCalled();
+
+      // Failed bridge call keeps the collapsed UI state intact.
+      setBounds.mockRejectedValueOnce(new Error("bounds rejected"));
+      await act(async () => {
+        fireEvent.click(
+          floating.getByRole("button", {
+            name: "Show Voice Mode conversation",
+          }),
+        );
+      });
+      expect(
+        floating.getByRole("button", { name: "Show Voice Mode conversation" }),
+      ).toBeInTheDocument();
+
+      // Successful expand always requests the fixed 360px capsule width.
+      await act(async () => {
+        fireEvent.click(
+          floating.getByRole("button", {
+            name: "Show Voice Mode conversation",
+          }),
+        );
+      });
+      expect(setBounds).toHaveBeenLastCalledWith(
+        expect.stringMatching(/^linger-voice-window-island-\d+$/),
+        { expanded: true, width: 360, height: 480 },
+      );
+      expect(
+        floating.getByRole("button", { name: "Hide Voice Mode conversation" }),
+      ).toBeInTheDocument();
+
+      // Even if innerWidth drifts (including beyond the 4096 IPC cap),
+      // collapsing still requests 360x48 and preserves open state on failure.
+      size.innerWidth = 4200;
+      size.innerHeight = 480;
+      setBounds.mockRejectedValueOnce(new Error("bridge failure"));
+      await act(async () => {
+        fireEvent.click(
+          floating.getByRole("button", {
+            name: "Hide Voice Mode conversation",
+          }),
+        );
+      });
+      expect(setBounds).toHaveBeenLastCalledWith(
+        expect.stringMatching(/^linger-voice-window-island-\d+$/),
+        { expanded: false, width: 360, height: 48 },
+      );
+      expect(
+        floating.getByRole("button", { name: "Hide Voice Mode conversation" }),
+      ).toBeInTheDocument();
+
+      await act(async () => {
+        fireEvent.click(
+          floating.getByRole("button", {
+            name: "Hide Voice Mode conversation",
+          }),
+        );
+      });
+      expect(setBounds).toHaveBeenLastCalledWith(
+        expect.stringMatching(/^linger-voice-window-island-\d+$/),
+        { expanded: false, width: 360, height: 48 },
+      );
+      expect(
+        floating.getByRole("button", { name: "Show Voice Mode conversation" }),
+      ).toBeInTheDocument();
+      act(() => fake.pipWindow.close());
+    } finally {
+      fake.remove();
+    }
+  });
+
+  it("suppresses the silent-mic warning while muted", () => {
+    voice.session!.microphoneSilent = true;
+    voice.session!.muted = true;
+    renderWindow({ conversation: false });
+
+    expect(screen.getByText("Mic off")).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

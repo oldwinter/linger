@@ -2,8 +2,12 @@ import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  VOICE_ISLAND_EXPANDED_MIN,
+  VOICE_ISLAND_MIN,
   acceptVoiceWindow,
   adoptVoiceWindow,
+  voiceIslandBounds,
+  voiceIslandSupported,
   voiceWindowLevel,
   voiceWindowOptions,
   voiceWindowPosition,
@@ -252,7 +256,57 @@ describe("adoptVoiceWindow", () => {
     f.child.emit("page-title-updated", event, "  ");
     expect(f.child.setTitle).toHaveBeenCalledOnce();
   });
-  it("notifies onUserClose and closes lingering popup WebContents on direct close, never on teardown", () => {
+
+  it("intercepts WM/user close on Linux to destroy the window and notify opener once", () => {
+    const wmClosed = fakes();
+    const onUserClose = vi.fn();
+    adoptVoiceWindow(
+      wmClosed.child as never,
+      wmClosed.opener as never,
+      "linux",
+      [],
+      onUserClose,
+    );
+    const closeEvent = { preventDefault: vi.fn() };
+    wmClosed.child.emit("close", closeEvent);
+
+    expect(closeEvent.preventDefault).toHaveBeenCalledOnce();
+    expect(wmClosed.child.destroy).toHaveBeenCalledOnce();
+    expect(onUserClose).toHaveBeenCalledOnce();
+    expect(wmClosed.childContents.close).not.toHaveBeenCalled();
+    expect(wmClosed.opener.setBackgroundThrottling).toHaveBeenLastCalledWith(
+      true,
+    );
+  });
+
+  it.each(["darwin", "win32"] as const)(
+    "keeps default close and pagehide flow on %s while still notifying onUserClose on closed",
+    (platform) => {
+      const f = fakes();
+      const onUserClose = vi.fn();
+      adoptVoiceWindow(
+        f.child as never,
+        f.opener as never,
+        platform,
+        [],
+        onUserClose,
+      );
+      expect(f.child.listenerCount("close")).toBe(0);
+
+      const closeEvent = { preventDefault: vi.fn() };
+      f.child.emit("close", closeEvent);
+      expect(closeEvent.preventDefault).not.toHaveBeenCalled();
+      expect(f.child.destroy).not.toHaveBeenCalled();
+      expect(onUserClose).not.toHaveBeenCalled();
+
+      f.child.emit("closed");
+      expect(onUserClose).toHaveBeenCalledOnce();
+      expect(f.childContents.close).not.toHaveBeenCalled();
+      expect(f.opener.setBackgroundThrottling).toHaveBeenLastCalledWith(true);
+    },
+  );
+
+  it("notifies onUserClose on direct closed, never on teardown", () => {
     const userClosed = fakes();
     const onUserClose = vi.fn();
     adoptVoiceWindow(
@@ -264,7 +318,7 @@ describe("adoptVoiceWindow", () => {
     );
     userClosed.child.emit("closed");
     expect(onUserClose).toHaveBeenCalledOnce();
-    expect(userClosed.childContents.close).toHaveBeenCalledOnce();
+    expect(userClosed.childContents.close).not.toHaveBeenCalled();
 
     // Direct close after opener is already destroyed does not notify opener.
     const openerGone = fakes();
@@ -401,5 +455,96 @@ describe("voiceWindowPosition", () => {
         { x: -2560, y: -400, width: 2560, height: 1415 },
       ),
     ).toEqual({ x: -344, y: 751 });
+  });
+});
+
+describe("voiceWindowOptions island and voiceIslandBounds", () => {
+  const workArea = { x: 0, y: 25, width: 1470, height: 931 };
+
+  it("opens the Voice Mode island frameless only on macOS and keeps framed options elsewhere", () => {
+    expect(voiceIslandSupported("darwin")).toBe(true);
+    expect(voiceIslandSupported("win32")).toBe(false);
+    expect(voiceIslandSupported("linux")).toBe(false);
+
+    const macOptions = voiceWindowOptions("darwin", "island");
+    expect(macOptions).toMatchObject({
+      frame: false,
+      transparent: true,
+      backgroundColor: "#00000000",
+      hasShadow: true,
+      resizable: false,
+      minWidth: VOICE_ISLAND_MIN.width,
+      minHeight: VOICE_ISLAND_MIN.height,
+      movable: true,
+      minimizable: false,
+      skipTaskbar: false,
+    });
+
+    for (const platform of ["win32", "linux"] as const) {
+      const options = voiceWindowOptions(platform, "island");
+      expect(options).not.toHaveProperty("frame", false);
+      expect(options).not.toHaveProperty("transparent", true);
+      expect(options).toMatchObject({
+        movable: true,
+        minimizable: false,
+        skipTaskbar: platform === "win32",
+      });
+    }
+  });
+
+  it("shifts an expanding bottom-right capsule upward so it stays inside the display work area", () => {
+    const collapsed = { x: 1086, y: 884, width: 360, height: 48 };
+    expect(
+      voiceIslandBounds(
+        collapsed,
+        { expanded: true, width: 360, height: 480 },
+        workArea,
+      ),
+    ).toEqual({
+      x: 1086,
+      y: 25 + 931 - 480,
+      width: 360,
+      height: 480,
+    });
+  });
+
+  it("enforces collapsed 360px pill width and expanded minimum dimensions", () => {
+    const current = { x: 100, y: 100, width: 640, height: 480 };
+    expect(
+      voiceIslandBounds(
+        current,
+        { expanded: false, width: 200, height: 20 },
+        workArea,
+      ),
+    ).toEqual({
+      x: 100,
+      y: 100,
+      width: VOICE_ISLAND_MIN.width,
+      height: VOICE_ISLAND_MIN.height,
+    });
+    expect(
+      voiceIslandBounds(
+        current,
+        { expanded: false, width: 640, height: 48 },
+        workArea,
+      ),
+    ).toEqual({
+      x: 100,
+      y: 100,
+      width: VOICE_ISLAND_MIN.width,
+      height: VOICE_ISLAND_MIN.height,
+    });
+    expect(
+      voiceIslandBounds(
+        current,
+        { expanded: true, width: 300, height: 100 },
+        workArea,
+      ),
+    ).toEqual({
+      x: 100,
+      y: 100,
+      width: VOICE_ISLAND_EXPANDED_MIN.width,
+      height: VOICE_ISLAND_EXPANDED_MIN.height,
+    });
   });
 });

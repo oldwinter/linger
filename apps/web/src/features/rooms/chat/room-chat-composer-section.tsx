@@ -66,6 +66,7 @@ export function RoomChatComposerSection({
     initialDraft,
     interactions,
     mentionOptions,
+    reserveDockSlot,
     skillOptions,
     updateVoiceLiveDraft,
   } = state;
@@ -91,6 +92,19 @@ export function RoomChatComposerSection({
   const showShareableDocumentsError =
     shareableDocuments.isError &&
     dismissedDocsErrorKey !== shareableDocuments.errorUpdatedAt;
+
+  const statusDock = (
+    <AgentStreamingStatusDock
+      {...dock}
+      liveRunControls={{
+        client,
+        onSendSteer: sendMessage,
+        roomId,
+        roomKind: room.kind,
+        tenantId,
+      }}
+    />
+  );
 
   return room.participation === "left" ? null : (
     <RoomComposerDock
@@ -126,21 +140,18 @@ export function RoomChatComposerSection({
       />
       <BackgroundTasksIndicator
         client={client}
-        dockVisible={dockVisible}
+        dockVisible={dockVisible || reserveDockSlot}
         roomId={roomId}
         tasks={backgroundTasks}
         tenantId={tenantId}
       />
-      <AgentStreamingStatusDock
-        {...dock}
-        liveRunControls={{
-          client,
-          onSendSteer: sendMessage,
-          roomId,
-          roomKind: room.kind,
-          tenantId,
-        }}
-      />
+      {reserveDockSlot ? (
+        // Keep the status-dock slot steady while dictation runs so starting and
+        // finishing Agent Runs do not shift the timeline/composer boundary.
+        <div className="min-h-8">{statusDock}</div>
+      ) : (
+        statusDock
+      )}
       <MessageComposer
         agentPeek={{
           busyAgentIds: agentStreaming.runStatuses.flatMap((runStatus) =>

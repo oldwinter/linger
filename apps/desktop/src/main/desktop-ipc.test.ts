@@ -35,6 +35,25 @@ const fixture = async (
   badge?: { setBadgeCount: (count: number) => boolean },
   tray?: { setUnreadCount: (count: number) => void },
 ) => {
+  const permissionCalls: string[] = [];
+  const permissions = {
+    permissions: {
+      prompt: vi.fn(async (id: string) => {
+        permissionCalls.push(`prompt:${id}`);
+        return [];
+      }),
+      openSettings: vi.fn(async (id: string) => {
+        permissionCalls.push(`open_settings:${id}`);
+        return [];
+      }),
+    },
+    openExternal: vi.fn(async (url: string) => {
+      permissionCalls.push(`external:${url}`);
+    }),
+    relaunch: vi.fn(() => {
+      permissionCalls.push("relaunch");
+    }),
+  };
   const local = {
     ...stubModule("LocalServer"),
     ownsWindow: vi.fn(localServer.ownsWindow ?? (async () => true)),
@@ -158,6 +177,7 @@ const fixture = async (
       local,
       new DesktopIpcModule({
         defaultDisplayName: "Desk",
+        permissions,
         driverUpdater,
         herdrCoreBridge: herdrCoreBridge as never,
         localModelsStorage,
@@ -200,6 +220,8 @@ const fixture = async (
     driverUpdater,
     herdrCoreBridge,
     localModelsStorage,
+    permissionCalls,
+    permissions,
     language,
     local,
     power,
@@ -630,6 +652,34 @@ describe("DesktopIpcModule herdrCore", () => {
     expect(f.herdrCoreBridge.getConnectionInfo).toHaveBeenCalledOnce();
     expect(f.herdrCoreBridge.detect).toHaveBeenCalledOnce();
     expect(f.herdrCoreBridge.startServer).toHaveBeenCalledOnce();
+    await f.host.stop("quit");
+  });
+});
+
+describe("DesktopIpcModule permissions", () => {
+  it("accepts microphone permission steps and rejects unknown permissions", async () => {
+    const f = await fixture();
+    await f.invoke(IPC.permissionAct, SERVER, {
+      action: "prompt",
+      subject: "linger",
+      permission: "microphone",
+    });
+    await f.invoke(IPC.permissionAct, SERVER, {
+      action: "open_settings",
+      subject: "linger",
+      permission: "microphone",
+    });
+    expect(f.permissionCalls).toEqual([
+      "prompt:microphone",
+      "open_settings:microphone",
+    ]);
+    expect(() =>
+      f.invoke(IPC.permissionAct, SERVER, {
+        action: "open_settings",
+        subject: "linger",
+        permission: "camera",
+      }),
+    ).toThrow();
     await f.host.stop("quit");
   });
 });

@@ -161,23 +161,24 @@ export function useRoomChatConversationState({
     roomId,
     tenantId,
   });
-  const timelineBottomClearance: MessageTimelineBottomClearance =
-    dockVisible && backgroundTasks.length > 0
-      ? "dock_with_pill"
-      : backgroundTasks.length > 0
-        ? "pill"
-        : "default";
   const currentActor = identity.actors.find(
     (actor) => actor.tenant_id === tenantId && actor.id === currentActorId,
   );
   const voiceSession = useOptionalVoiceModeSession()?.session;
-  const roomLiveSession =
+  const roomVoiceSession =
     voiceSession?.entered &&
     !voiceSession.closing &&
-    voiceSession.live &&
     voiceSession.target.roomId === roomId
       ? voiceSession
       : undefined;
+  const roomLiveSession = roomVoiceSession?.live ? roomVoiceSession : undefined;
+  const reserveDockSlot = Boolean(roomVoiceSession && !roomVoiceSession.live);
+  const timelineBottomClearance: MessageTimelineBottomClearance =
+    (dockVisible || reserveDockSlot) && backgroundTasks.length > 0
+      ? "dock_with_pill"
+      : backgroundTasks.length > 0
+        ? "pill"
+        : "default";
   const groupAnotherMeQuery = useQuery({
     ...anotherMeQueryOptions(client, tenantId),
     enabled: Boolean(roomLiveSession && room.kind !== "direct"),
@@ -270,12 +271,14 @@ export function useRoomChatConversationState({
       setVoiceLiveDraft(null);
       return;
     }
-    setVoiceLiveDraft({
+    const statusLabel = voiceModeStatusLabel(presentation);
+    setVoiceLiveDraft((previous) => ({
       actor: currentActor,
       error: presentation.error,
-      statusLabel: voiceModeStatusLabel(presentation),
+      startedAt: previous?.startedAt ?? Date.now(),
+      statusLabel,
       text: presentation.text,
-    });
+    }));
   }
   const liveRepliesVersion = voiceLiveReplies
     .map((reply) => `${reply.id}:${reply.pending ? 1 : 0}:${reply.text}`)
@@ -300,7 +303,7 @@ export function useRoomChatConversationState({
       (voiceLiveDraft ? 1 : 0) +
       voiceLiveReplies.length,
     progressVersion: `${agentStreaming.progressVersion}:${voiceLiveDraft?.statusLabel ?? ""}:${voiceLiveDraft?.text ?? ""}:${liveRepliesVersion}:${timelineBottomClearance}`,
-    smoothAutoFollow: Boolean(roomLiveSession),
+    smoothAutoFollow: Boolean(roomVoiceSession),
   });
   const readBoundary = useRoomReadBoundary(tenantId, roomId);
   return {
@@ -326,6 +329,7 @@ export function useRoomChatConversationState({
     onboarding,
     orderedMessages,
     presentedMessages,
+    reserveDockSlot,
     settledLiveReplyMessageIds,
     skillOptions,
     readBoundary,

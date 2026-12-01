@@ -65,7 +65,10 @@ export type LocalModelsStorageActionResult =
       readonly message?: string;
     };
 
-export type DesktopPermissionId = "screen_recording" | "accessibility";
+export type DesktopPermissionId =
+  | "screen_recording"
+  | "accessibility"
+  | "microphone";
 
 // A permission step this app takes on its own Mac. Linger is this app, so
 // every step for it runs here; CuaDriver's own prompt and restart belong to
@@ -194,13 +197,28 @@ export interface LingerDesktopApi {
   };
   // The page floats its Voice Mode and Recording windows in a window of their
   // own opened with `window.open("")`; present only when this app allows that,
-  // so an older app keeps them in the page. The window is moved by its title
-  // bar and has no way back into the page or to the main window.
+  // so an older app keeps them in the page. On platforms where native
+  // transparent capsules are verified (macOS), `framelessIsland` is true and
+  // Voice Mode opens a non-resizable frameless capsule sized through
+  // `setBounds`; other platforms and Recording keep a titled window. Neither
+  // has a way back into the page or to the main window.
   readonly voiceWindow: {
     readonly floats: true;
+    readonly framelessIsland: boolean;
     // Fired when the floating voice window closes directly (user or WM close,
     // not main-process teardown), with the frame name passed to `window.open`.
     onClosed(callback: (frameName: string) => void): () => void;
+    // Programmatically resizes the frameless Voice Mode capsule (keeping the
+    // transparent window non-resizable throughout to stay within Electron's
+    // supported transparent-window contract).
+    setBounds(
+      frameName: string,
+      bounds: {
+        readonly expanded: boolean;
+        readonly height: number;
+        readonly width: number;
+      },
+    ): Promise<void>;
   };
   // The page reports the language the person chose in Settings › Language,
   // and again on every change, so the app's menus, tray, notifications and
@@ -277,6 +295,13 @@ export interface DesktopHerdrCoreApi {
   startServer(): Promise<DesktopHerdrCoreStartResult>;
 }
 
+// Frameless transparent Voice Mode capsules are enabled only on platforms
+// where Electron's transparent non-resizable window + programmatic setBounds
+// path is natively verified. Other platforms stay on the framed window path.
+export function supportsFramelessVoiceIsland(platform: string): boolean {
+  return platform === "darwin";
+}
+
 export const IPC = {
   computerStatus: "computer.status",
   computerStatusEvent: "computer.status.event",
@@ -320,6 +345,7 @@ export const IPC = {
   previewClose: "preview.close",
   previewState: "preview.state",
   voiceWindowClosed: "voice-window.closed",
+  voiceWindowSetBounds: "voice-window.set-bounds",
   languageSet: "language.set",
   diagnosticsSave: "diagnostics.save",
 } as const;

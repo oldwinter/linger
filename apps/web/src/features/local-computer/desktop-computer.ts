@@ -163,6 +163,11 @@ export function useDesktopComputer(): DesktopComputer | undefined {
     : undefined;
 }
 
+export type DesktopPermissionId =
+  | "screen_recording"
+  | "accessibility"
+  | "microphone";
+
 // A permission step the desktop app takes on its own Mac without TeamHub.
 // It runs Linger's own steps and opens any System Settings pane; CuaDriver's
 // prompt and restart need the daemon.
@@ -170,12 +175,12 @@ export type DesktopPermissionStep =
   | {
       readonly action: "prompt";
       readonly subject: "linger";
-      readonly permission: "screen_recording" | "accessibility";
+      readonly permission: DesktopPermissionId;
     }
   | {
       readonly action: "open_settings";
       readonly subject: "linger" | "computer_use";
-      readonly permission: "screen_recording" | "accessibility";
+      readonly permission: DesktopPermissionId;
     }
   | { readonly action: "relaunch"; readonly subject: "linger" };
 

@@ -50,6 +50,12 @@ whitelist function that uses the resulting schema.
 | 00900            | 00906        | local_computer_app_grants                 |
 | 00901            | 00907        | run_status_visibility                     |
 | 00902            | 00908        | migrate_agent_avatars_to_animal_icons     |
+| 00903            | 00909        | paired_phones                             |
+| 00904            | 00910        | voice_session_client                      |
+| 00905            | 00911        | mobile_relay_nodes                        |
+| 00906            | 00912        | paired_phone_push_preferences             |
+| 00907            | 00913        | mobile_preview_handoff_repair             |
+| 00908            | 00914        | mobile_relay_nodes_public_only            |
 
 This sequence supports an empty database and an existing fork database,
 including one at version `00869`. Goose records numeric versions without a

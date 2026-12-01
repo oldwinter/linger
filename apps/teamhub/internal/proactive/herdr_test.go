@@ -65,7 +65,7 @@ func TestHerdrPaneStatesAreDedupedAndGatedLikeAppEvents(t *testing.T) {
 		t.Fatal("the same pane ID on another Computer is another matter")
 	}
 	// Not urgent: at 01:00 it is only recorded, at 08:00 it may be told.
-	if first.Urgent || !gated(time.Date(2026, 11, 13, 1, 0, 0, 0, time.Local), 0) || gated(time.Date(2026, 11, 13, 8, 0, 0, 0, time.Local), 0) {
+	if first.Urgent || !quietHour(time.Date(2026, 11, 13, 1, 0, 0, 0, time.Local)) || quietHour(time.Date(2026, 11, 13, 8, 0, 0, 0, time.Local)) {
 		t.Fatal("herdr events must follow quiet hours")
 	}
 }

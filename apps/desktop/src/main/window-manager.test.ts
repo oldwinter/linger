@@ -270,7 +270,11 @@ import { LanguageModule } from "./language.js";
 import { EventBus, ModuleHost, type Module } from "./modules.js";
 import { PreviewViews } from "./preview-views.js";
 import { tempDirectory } from "./test-support.js";
-import { WindowManagerModule, clampWindowBounds } from "./window-manager.js";
+import {
+  WindowManagerModule,
+  clampWindowBounds,
+  type MicrophoneAccessApi,
+} from "./window-manager.js";
 
 const flush = (): Promise<void> =>
   new Promise((resolve) => setImmediate(resolve));
@@ -280,6 +284,7 @@ function setup(
   options: {
     background?: boolean;
     localServerResumable?: (serverUrl: string) => Promise<boolean>;
+    microphoneAccess?: MicrophoneAccessApi;
   } = {},
 ) {
   const logs: Array<{
@@ -306,6 +311,9 @@ function setup(
     background: options.background ?? false,
     ...(options.localServerResumable
       ? { localServerResumable: options.localServerResumable }
+      : {}),
+    ...(options.microphoneAccess
+      ? { microphoneAccess: options.microphoneAccess }
       : {}),
   });
   const host = new ModuleHost(
@@ -1417,18 +1425,157 @@ describe("WindowManagerModule", () => {
 
   it("forwards IPC.voiceWindowClosed with frameName on direct voice-window close and suppresses it on replacement or teardown", async () => {
     const { EventEmitter } = await import("node:events");
-    const { host } = setup({ serverUrl: "http://localhost:3000" });
-    await host.start();
-    const content = contentView().webContents;
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "linux" });
+    try {
+      const { host } = setup({ serverUrl: "http://localhost:3000" });
+      await host.start();
+      const content = contentView().webContents;
 
-    const makeVoiceChild = () => {
+      const makeVoiceChild = () => {
+        const childContents = Object.assign(new EventEmitter(), {
+          opener: content.mainFrame,
+          setWindowOpenHandler: vi.fn(),
+          isDestroyed: vi.fn(() => false),
+          close: vi.fn(() => {
+            childContents.isDestroyed.mockReturnValue(true);
+          }),
+        });
+        const child = Object.assign(new EventEmitter(), {
+          webContents: childContents,
+          setAlwaysOnTop: vi.fn(),
+          setVisibleOnAllWorkspaces: vi.fn(),
+          setMenuBarVisibility: vi.fn(),
+          setTitle: vi.fn(),
+          setPosition: vi.fn(),
+          getBounds: vi.fn(() => ({ x: 0, y: 0, width: 360, height: 96 })),
+          isDestroyed: vi.fn(() => false),
+          destroy: vi.fn(() => {
+            child.isDestroyed.mockReturnValue(true);
+            child.emit("closed");
+          }),
+        });
+        return { child, childContents };
+      };
+
+      // On Linux, direct user/WM `close` prevents Electron's default unload
+      // wait, destroys the child window, and emits IPC.voiceWindowClosed once
+      // with the exact frameName.
+      const first = makeVoiceChild();
+      content.emit("did-create-window", first.child, {
+        frameName: "linger-voice-window-1",
+      });
+      const wmCloseEvent = { preventDefault: vi.fn() };
+      first.child.emit("close", wmCloseEvent);
+      expect(wmCloseEvent.preventDefault).toHaveBeenCalledOnce();
+      expect(first.child.destroy).toHaveBeenCalledOnce();
+      expect(content.send).toHaveBeenCalledTimes(1);
+      expect(content.send).toHaveBeenCalledWith(
+        IPC.voiceWindowClosed,
+        "linger-voice-window-1",
+      );
+
+      // On macOS/Windows, `close` is not intercepted so older Web releases keep
+      // normal DOM `pagehide`, while `closed` still emits IPC.voiceWindowClosed.
+      content.send.mockClear();
+      Object.defineProperty(process, "platform", { value: "darwin" });
+      const macVoice = makeVoiceChild();
+      content.emit("did-create-window", macVoice.child, {
+        frameName: "linger-voice-window-mac",
+      });
+      const macCloseEvent = { preventDefault: vi.fn() };
+      macVoice.child.emit("close", macCloseEvent);
+      expect(macCloseEvent.preventDefault).not.toHaveBeenCalled();
+      expect(macVoice.child.destroy).not.toHaveBeenCalled();
+      expect(content.send).not.toHaveBeenCalledWith(
+        IPC.voiceWindowClosed,
+        expect.anything(),
+      );
+      macVoice.child.emit("closed");
+      expect(content.send).toHaveBeenCalledTimes(1);
+      expect(content.send).toHaveBeenCalledWith(
+        IPC.voiceWindowClosed,
+        "linger-voice-window-mac",
+      );
+
+      // Replacing a floating window destroys the old one without sending IPC.
+      content.send.mockClear();
+      Object.defineProperty(process, "platform", { value: "linux" });
+      const second = makeVoiceChild();
+      const third = makeVoiceChild();
+      content.emit("did-create-window", second.child, {
+        frameName: "linger-voice-window-2",
+      });
+      content.emit("did-create-window", third.child, {
+        frameName: "linger-voice-window-3",
+      });
+      expect(second.child.destroy).toHaveBeenCalledOnce();
+      expect(content.send).not.toHaveBeenCalledWith(
+        IPC.voiceWindowClosed,
+        expect.anything(),
+      );
+
+      // Main-window teardown destroys the active voice window without sending IPC.
+      state.windows.at(-1)!.emit("closed");
+      expect(third.child.destroy).toHaveBeenCalledOnce();
+      expect(content.send).not.toHaveBeenCalledWith(
+        IPC.voiceWindowClosed,
+        expect.anything(),
+      );
+      await host.stop("quit");
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+  });
+
+  it("opens Voice Mode islands frameless on macOS and resizes programmatically without toggling setResizable", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    try {
+      const { EventEmitter } = await import("node:events");
+      const { host, manager: windows } = setup({
+        serverUrl: "http://localhost:3000",
+      });
+      await host.start();
+      const content = contentView().webContents;
+      content.url = "http://localhost:3000/t/1/rooms/2/chat";
+
+      const openHandler = content.setWindowOpenHandler.mock.calls.at(
+        -1,
+      )![0] as (details: { url: string; frameName: string }) => {
+        action: string;
+        overrideBrowserWindowOptions?: Record<string, unknown>;
+      };
+
+      const islandDecision = openHandler({
+        url: "about:blank",
+        frameName: "linger-voice-window-island-1",
+      });
+      expect(islandDecision.action).toBe("allow");
+      expect(islandDecision.overrideBrowserWindowOptions).toMatchObject({
+        frame: false,
+        transparent: true,
+        backgroundColor: "#00000000",
+        resizable: false,
+        minWidth: 360,
+        minHeight: 48,
+      });
+
+      const recordingDecision = openHandler({
+        url: "about:blank",
+        frameName: "linger-voice-window-2",
+      });
+      expect(recordingDecision.action).toBe("allow");
+      expect(recordingDecision.overrideBrowserWindowOptions).not.toHaveProperty(
+        "frame",
+        false,
+      );
+
       const childContents = Object.assign(new EventEmitter(), {
         opener: content.mainFrame,
         setWindowOpenHandler: vi.fn(),
         isDestroyed: vi.fn(() => false),
-        close: vi.fn(() => {
-          childContents.isDestroyed.mockReturnValue(true);
-        }),
+        close: vi.fn(),
       });
       const child = Object.assign(new EventEmitter(), {
         webContents: childContents,
@@ -1437,52 +1584,132 @@ describe("WindowManagerModule", () => {
         setMenuBarVisibility: vi.fn(),
         setTitle: vi.fn(),
         setPosition: vi.fn(),
-        getBounds: vi.fn(() => ({ x: 0, y: 0, width: 360, height: 96 })),
+        setBounds: vi.fn(),
+        setMinimumSize: vi.fn(),
+        setResizable: vi.fn(),
+        getBounds: vi.fn(() => ({ x: 1000, y: 800, width: 360, height: 48 })),
         isDestroyed: vi.fn(() => false),
         destroy: vi.fn(() => {
           child.isDestroyed.mockReturnValue(true);
           child.emit("closed");
         }),
       });
-      return { child, childContents };
-    };
+      content.emit("did-create-window", child, {
+        frameName: "linger-voice-window-island-1",
+      });
 
-    // Direct user/WM close emits IPC.voiceWindowClosed with the exact frameName.
-    const first = makeVoiceChild();
-    content.emit("did-create-window", first.child, {
-      frameName: "linger-voice-window-1",
-    });
-    first.child.emit("closed");
-    expect(content.send).toHaveBeenCalledWith(
-      IPC.voiceWindowClosed,
-      "linger-voice-window-1",
-    );
-    expect(first.childContents.close).toHaveBeenCalledOnce();
+      // Stale frame name is ignored.
+      windows.setVoiceWindowBounds("linger-voice-window-island-stale", {
+        expanded: true,
+        width: 360,
+        height: 480,
+      });
+      expect(child.setBounds).not.toHaveBeenCalled();
 
-    // Replacing a floating window destroys the old one without sending IPC.
-    content.send.mockClear();
-    const second = makeVoiceChild();
-    const third = makeVoiceChild();
-    content.emit("did-create-window", second.child, {
-      frameName: "linger-voice-window-2",
-    });
-    content.emit("did-create-window", third.child, {
-      frameName: "linger-voice-window-3",
-    });
-    expect(second.child.destroy).toHaveBeenCalledOnce();
-    expect(content.send).not.toHaveBeenCalledWith(
-      IPC.voiceWindowClosed,
-      expect.anything(),
-    );
+      // Expanding updates minimum size and bounds while keeping resizable untouched.
+      windows.setVoiceWindowBounds("linger-voice-window-island-1", {
+        expanded: true,
+        width: 360,
+        height: 480,
+      });
+      expect(child.setMinimumSize).toHaveBeenLastCalledWith(360, 200);
+      expect(child.setBounds).toHaveBeenCalledWith(
+        expect.objectContaining({ width: 360, height: 480 }),
+      );
+      expect(child.setResizable).not.toHaveBeenCalled();
 
-    // Main-window teardown destroys the active voice window without sending IPC.
-    state.windows.at(-1)!.emit("closed");
-    expect(third.child.destroy).toHaveBeenCalledOnce();
-    expect(content.send).not.toHaveBeenCalledWith(
-      IPC.voiceWindowClosed,
-      expect.anything(),
-    );
-    await host.stop("quit");
+      // Collapsing snaps back to 360x48 even if a wider width is requested,
+      // and never toggles native resizability on the transparent window.
+      windows.setVoiceWindowBounds("linger-voice-window-island-1", {
+        expanded: false,
+        width: 640,
+        height: 48,
+      });
+      expect(child.setMinimumSize).toHaveBeenLastCalledWith(360, 48);
+      expect(child.setBounds).toHaveBeenLastCalledWith(
+        expect.objectContaining({ width: 360, height: 48 }),
+      );
+      expect(child.setResizable).not.toHaveBeenCalled();
+
+      await host.stop("quit");
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+  });
+
+  it("keeps Voice Mode islands on the framed path on non-macOS platforms", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    for (const os of ["win32", "linux"] as const) {
+      Object.defineProperty(process, "platform", { value: os });
+      try {
+        state.windows.length = 0;
+        state.views.length = 0;
+        const { EventEmitter } = await import("node:events");
+        const { host, manager: windows } = setup({
+          serverUrl: "http://localhost:3000",
+        });
+        await host.start();
+        const content = contentView().webContents;
+        content.url = "http://localhost:3000/t/1/rooms/2/chat";
+
+        const openHandler = content.setWindowOpenHandler.mock.calls.at(
+          -1,
+        )![0] as (details: { url: string; frameName: string }) => {
+          action: string;
+          overrideBrowserWindowOptions?: Record<string, unknown>;
+        };
+        const decision = openHandler({
+          url: "about:blank",
+          frameName: "linger-voice-window-island-1",
+        });
+        expect(decision.action).toBe("allow");
+        expect(decision.overrideBrowserWindowOptions).not.toHaveProperty(
+          "frame",
+          false,
+        );
+        expect(decision.overrideBrowserWindowOptions).not.toHaveProperty(
+          "transparent",
+          true,
+        );
+
+        const childContents = Object.assign(new EventEmitter(), {
+          opener: content.mainFrame,
+          setWindowOpenHandler: vi.fn(),
+          isDestroyed: vi.fn(() => false),
+          close: vi.fn(),
+        });
+        const child = Object.assign(new EventEmitter(), {
+          webContents: childContents,
+          setAlwaysOnTop: vi.fn(),
+          setVisibleOnAllWorkspaces: vi.fn(),
+          setMenuBarVisibility: vi.fn(),
+          setTitle: vi.fn(),
+          setPosition: vi.fn(),
+          setBounds: vi.fn(),
+          setMinimumSize: vi.fn(),
+          setResizable: vi.fn(),
+          getBounds: vi.fn(() => ({ x: 1000, y: 800, width: 360, height: 96 })),
+          isDestroyed: vi.fn(() => false),
+          destroy: vi.fn(() => {
+            child.isDestroyed.mockReturnValue(true);
+            child.emit("closed");
+          }),
+        });
+        content.emit("did-create-window", child, {
+          frameName: "linger-voice-window-island-1",
+        });
+        windows.setVoiceWindowBounds("linger-voice-window-island-1", {
+          expanded: true,
+          width: 360,
+          height: 480,
+        });
+        expect(child.setBounds).not.toHaveBeenCalled();
+        expect(child.setResizable).not.toHaveBeenCalled();
+        await host.stop("quit");
+      } finally {
+        Object.defineProperty(process, "platform", platform);
+      }
+    }
   });
 });
 
@@ -1681,5 +1908,161 @@ describe("clampWindowBounds", () => {
   it("returns bounds unchanged when the display list is empty", () => {
     const bounds = { x: 2400, y: 120, width: 1280, height: 820 };
     expect(clampWindowBounds(bounds, [])).toEqual(bounds);
+  });
+});
+
+describe("WindowManagerModule macOS microphone permissions", () => {
+  beforeEach(() => {
+    state.windows.length = 0;
+    state.views.length = 0;
+    state.netFetch.mockReset();
+    state.screen.reset();
+    vi.mocked(session.defaultSession.setPermissionRequestHandler).mockClear();
+    vi.mocked(session.defaultSession.setPermissionCheckHandler).mockClear();
+  });
+
+  function handlers() {
+    const request = vi
+      .mocked(session.defaultSession.setPermissionRequestHandler)
+      .mock.calls.at(-1)?.[0] as (
+      contents: unknown,
+      permission: string,
+      done: (granted: boolean) => void,
+      details: { requestingUrl: string; mediaTypes?: string[] },
+    ) => void;
+    const check = vi
+      .mocked(session.defaultSession.setPermissionCheckHandler)
+      .mock.calls.at(-1)?.[0] as (
+      contents: unknown,
+      permission: string,
+      origin: string,
+      details: { mediaType?: string },
+    ) => boolean;
+    return { request, check };
+  }
+
+  it("allows audio when macOS microphone access is granted and denies when denied or restricted", async () => {
+    let status = "granted";
+    const ask = vi.fn(async () => true);
+    const { host, logs } = setup(
+      { serverUrl: "http://127.0.0.1:3000" },
+      { microphoneAccess: { getStatus: () => status, ask } },
+    );
+    await host.start();
+    const { request, check } = handlers();
+
+    expect(
+      check(null, "media", "http://127.0.0.1:3000", { mediaType: "audio" }),
+    ).toBe(true);
+    const grantedDone = vi.fn();
+    request(null, "media", grantedDone, {
+      requestingUrl: "http://127.0.0.1:3000/rooms/1",
+      mediaTypes: ["audio"],
+    });
+    await flush();
+    expect(grantedDone).toHaveBeenCalledWith(true);
+    expect(ask).not.toHaveBeenCalled();
+
+    for (const blocked of ["denied", "restricted"]) {
+      status = blocked;
+      expect(
+        check(null, "media", "http://127.0.0.1:3000", { mediaType: "audio" }),
+      ).toBe(false);
+      const done = vi.fn();
+      request(null, "media", done, {
+        requestingUrl: "http://127.0.0.1:3000/rooms/1",
+        mediaTypes: ["audio"],
+      });
+      await flush();
+      expect(done).toHaveBeenCalledWith(false);
+    }
+    expect(ask).not.toHaveBeenCalled();
+    expect(
+      logs.filter((l) => l.event === "window.microphone_permission_denied"),
+    ).toHaveLength(2);
+    await host.stop("quit");
+  });
+
+  it("prompts macOS once for concurrent audio requests when status is not-determined", async () => {
+    let resolvePrompt!: (granted: boolean) => void;
+    const ask = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolvePrompt = resolve;
+        }),
+    );
+    const { host } = setup(
+      { serverUrl: "http://127.0.0.1:3000" },
+      { microphoneAccess: { getStatus: () => "not-determined", ask } },
+    );
+    await host.start();
+    const { request, check } = handlers();
+
+    expect(
+      check(null, "media", "http://127.0.0.1:3000", { mediaType: "audio" }),
+    ).toBe(false);
+
+    const first = vi.fn();
+    const second = vi.fn();
+    request(null, "media", first, {
+      requestingUrl: "http://127.0.0.1:3000/rooms/1",
+      mediaTypes: ["audio"],
+    });
+    request(null, "media", second, {
+      requestingUrl: "http://127.0.0.1:3000/rooms/1",
+      mediaTypes: ["audio"],
+    });
+    await flush();
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(first).not.toHaveBeenCalled();
+    expect(second).not.toHaveBeenCalled();
+
+    resolvePrompt(true);
+    await flush();
+    expect(first).toHaveBeenCalledWith(true);
+    expect(second).toHaveBeenCalledWith(true);
+    await host.stop("quit");
+  });
+
+  it("denies audio when askForMediaAccess rejects and keeps non-audio and untrusted checks untouched", async () => {
+    const ask = vi.fn(async () => {
+      throw new Error("prompt failed");
+    });
+    const getStatus = vi.fn(() => "not-determined");
+    const { host } = setup(
+      { serverUrl: "http://127.0.0.1:3000" },
+      { microphoneAccess: { getStatus, ask } },
+    );
+    await host.start();
+    const { request, check } = handlers();
+
+    // Untrusted origin and video never touch systemPreferences.
+    const evilDone = vi.fn();
+    request(null, "media", evilDone, {
+      requestingUrl: "https://evil.example.com/",
+      mediaTypes: ["audio"],
+    });
+    const videoDone = vi.fn();
+    request(null, "media", videoDone, {
+      requestingUrl: "http://127.0.0.1:3000/",
+      mediaTypes: ["audio", "video"],
+    });
+    expect(evilDone).toHaveBeenCalledWith(false);
+    expect(videoDone).toHaveBeenCalledWith(false);
+    expect(getStatus).not.toHaveBeenCalled();
+
+    // Notifications stay unaffected by microphone status.
+    expect(check(null, "notifications", "http://127.0.0.1:3000", {})).toBe(
+      true,
+    );
+
+    const failedDone = vi.fn();
+    request(null, "media", failedDone, {
+      requestingUrl: "http://127.0.0.1:3000/",
+      mediaTypes: ["audio"],
+    });
+    await flush();
+    expect(failedDone).toHaveBeenCalledWith(false);
+    await host.stop("quit");
   });
 });

@@ -2459,6 +2459,24 @@ func (e TrackingItemUpdateStatus) Valid() bool {
 	}
 }
 
+// Defines values for VoiceLiveContextClient.
+const (
+	VoiceLiveContextClientMobile VoiceLiveContextClient = "mobile"
+	VoiceLiveContextClientWeb    VoiceLiveContextClient = "web"
+)
+
+// Valid indicates whether the value is a known member of the VoiceLiveContextClient enum.
+func (e VoiceLiveContextClient) Valid() bool {
+	switch e {
+	case VoiceLiveContextClientMobile:
+		return true
+	case VoiceLiveContextClientWeb:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for VoiceLiveContextMessageRole.
 const (
 	VoiceLiveContextMessageRoleAssistant VoiceLiveContextMessageRole = "assistant"
@@ -2548,22 +2566,22 @@ func (e VoiceLiveTaskState) Valid() bool {
 
 // Defines values for VoiceLiveTaskSurface.
 const (
-	VoiceLiveTaskSurfaceApps      VoiceLiveTaskSurface = "apps"
-	VoiceLiveTaskSurfaceDesktop   VoiceLiveTaskSurface = "desktop"
-	VoiceLiveTaskSurfaceWeb       VoiceLiveTaskSurface = "web"
-	VoiceLiveTaskSurfaceWorkspace VoiceLiveTaskSurface = "workspace"
+	Apps      VoiceLiveTaskSurface = "apps"
+	Desktop   VoiceLiveTaskSurface = "desktop"
+	Web       VoiceLiveTaskSurface = "web"
+	Workspace VoiceLiveTaskSurface = "workspace"
 )
 
 // Valid indicates whether the value is a known member of the VoiceLiveTaskSurface enum.
 func (e VoiceLiveTaskSurface) Valid() bool {
 	switch e {
-	case VoiceLiveTaskSurfaceApps:
+	case Apps:
 		return true
-	case VoiceLiveTaskSurfaceDesktop:
+	case Desktop:
 		return true
-	case VoiceLiveTaskSurfaceWeb:
+	case Web:
 		return true
-	case VoiceLiveTaskSurfaceWorkspace:
+	case Workspace:
 		return true
 	default:
 		return false
@@ -3196,6 +3214,12 @@ type AgentRuntimePlanUpdatedEvent struct {
 // AgentRuntimePositiveInt64 defines model for AgentRuntimePositiveInt64.
 type AgentRuntimePositiveInt64 = string
 
+// AgentRuntimeQueuedRunPreview defines model for AgentRuntimeQueuedRunPreview.
+type AgentRuntimeQueuedRunPreview struct {
+	InitialSourceIds []string `json:"initial_source_ids"`
+	RunId            string   `json:"run_id"`
+}
+
 // AgentRuntimeResourceSnapshot defines model for AgentRuntimeResourceSnapshot.
 type AgentRuntimeResourceSnapshot struct {
 	McpServers []struct {
@@ -3332,7 +3356,8 @@ type AgentRuntimeWorkState struct {
 	HasQueuedRuns  bool `json:"has_queued_runs"`
 
 	// MessageSteers Present on the work-state read. Steers a Message transaction queued for this Context that the Agent Service has not settled, in input order: a targeted Message for the running Run that reads its Inbox, or a native question's answer assigned to the Run that asked it.
-	MessageSteers *[]StoredAgentRuntimeInput `json:"message_steers,omitempty"`
+	MessageSteers *[]StoredAgentRuntimeInput    `json:"message_steers,omitempty"`
+	NextQueuedRun *AgentRuntimeQueuedRunPreview `json:"next_queued_run,omitempty"`
 }
 
 // AgentRuntimeWorkingStatusChangedEvent defines model for AgentRuntimeWorkingStatusChangedEvent.
@@ -5360,12 +5385,18 @@ type VoiceLiveAlert struct {
 
 // VoiceLiveContext defines model for VoiceLiveContext.
 type VoiceLiveContext struct {
-	AgentName    string                    `json:"agent_name"`
+	AgentName string `json:"agent_name"`
+
+	// Client The client the Human speaks through. The Runtime offers page tools (read_page, page_action) only to web; absent means web.
+	Client       *VoiceLiveContextClient   `json:"client,omitempty"`
 	History      []VoiceLiveContextMessage `json:"history"`
 	Instructions string                    `json:"instructions"`
 	RoomId       VoiceId                   `json:"room_id"`
 	Tools        []VoiceLiveTool           `json:"tools"`
 }
+
+// VoiceLiveContextClient The client the Human speaks through. The Runtime offers page tools (read_page, page_action) only to web; absent means web.
+type VoiceLiveContextClient string
 
 // VoiceLiveContextMessage defines model for VoiceLiveContextMessage.
 type VoiceLiveContextMessage struct {

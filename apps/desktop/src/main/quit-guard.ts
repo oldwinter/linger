@@ -10,7 +10,7 @@ export interface QuitGuardOptions {
   readonly prepareQuit: () => void;
   readonly stopHost: (reason: "quit" | "update") => Promise<void>;
   readonly requestAppQuit: () => void;
-  readonly relaunchIfNeeded: () => void;
+  readonly relaunchIfNeeded: () => void | Promise<void>;
   readonly exitApp: () => void;
 }
 
@@ -79,9 +79,12 @@ export function createQuitGuard(options: QuitGuardOptions): QuitGuard {
             .catch(() => {})
             .then(() => options.stopHost("quit"))
         : options.stopHost(automatic ? "update" : "quit");
-    void shutdown.finally(() => {
-      options.relaunchIfNeeded();
-      options.exitApp();
+    void shutdown.finally(async () => {
+      try {
+        await options.relaunchIfNeeded();
+      } finally {
+        options.exitApp();
+      }
     });
   };
 

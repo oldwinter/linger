@@ -106,6 +106,7 @@ import { quoteReplyFromMessage, type StagedQuoteReply } from "./quote-reply";
 import { RoomNoticeRow } from "./room-notice-row";
 import { ThreadReplyPreview } from "./thread-reply-preview";
 import { ownSendStartedAt } from "./recent-own-sends";
+import { isVoiceTurnIdempotencyKey } from "./voice-mode/voice-turn-key";
 
 // Matches --chat-pop-duration.
 const OWN_ENTRANCE_MS = 450;
@@ -1237,7 +1238,11 @@ export function PendingMessageRow({
       className="room-message-card"
       data-author-kind="human"
       data-current-actor="true"
-      data-entering={message.voiceLiveTurn ? undefined : "true"}
+      data-entering={
+        message.voiceLiveTurn || isVoiceTurnIdempotencyKey(message.clientId)
+          ? undefined
+          : "true"
+      }
       data-group-start={startsGroup}
     >
       <div className="room-message-avatar">

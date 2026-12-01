@@ -22,11 +22,20 @@ vi.mock("../../src/memory/collector.js", async (original) => ({
 vi.mock("../../src/memory/pocket-note-source.js", () => ({
   stagePocketNote: stagedPocketNote,
 }));
+vi.mock("../../src/memory/day-read.js", () => ({
+  runDayRead: vi.fn(async () => ({
+    dailyPath: "agent_alice/timeline/daily/2026-10-17.md",
+  })),
+}));
+vi.mock("../../src/memory/proactive-dreaming.js", () => ({
+  dreamProactiveForSubject: vi.fn(async () => ({ updated: false })),
+}));
 vi.mock("../../src/memory/teamhub-wiki.js", async (original) => ({
   ...(await original<typeof import("../../src/memory/teamhub-wiki.js")>()),
   readPublishedWiki: readWiki,
 }));
 import { dailySourceCatalog, runDailyCli } from "../../src/memory/daily-cli.js";
+import { recordSessionTrackingCompleted } from "../../src/memory/tracking-checkpoint.js";
 let root: string;
 const date = "2026-10-17";
 // stagePocketNote writes this frontmatter for every Pocket Note.
@@ -147,6 +156,128 @@ it("keeps Raw Pocket Note tracking on a day without a conversation or Daily", as
     {
       path: `agent_alice/evidence/${date}/sessions/pocket-note.md`,
       content: pocketNoteFile,
+    },
+  ]);
+});
+
+it("skips unchanged already-tracked meetings in nightly tracking while still triggering prune", async () => {
+  await fs.rm(
+    path.join(
+      root,
+      "agent_alice/memory-state/evidence",
+      date,
+      "sessions/room_a.md",
+    ),
+  );
+  await fs.rm(
+    path.join(
+      root,
+      "agent_alice/memory-state/evidence",
+      date,
+      "sessions/pocket-note.md",
+    ),
+  );
+  const meetingPath = `agent_alice/evidence/${date}/sessions/recordings/capture_b.md`;
+  await recordSessionTrackingCompleted(root, date, {
+    memorySubjectKey: "agent_alice",
+    path: meetingPath,
+    content: recordingFile,
+  });
+
+  await expect(
+    runDailyCli(["run", "--date", date, "--memory-root", root]),
+  ).resolves.toEqual({ processedSubjectCount: 1 });
+  expect(tracking).toHaveBeenCalledWith("agent_alice", date, []);
+
+  // Re-runs the meeting if its content changed after daytime tracking.
+  tracking.mockClear();
+  const revisedRecording = `${recordingFile}\nSpeaker 2: Follow up Tuesday.\n`;
+  await fs.writeFile(
+    path.join(
+      root,
+      "agent_alice/memory-state/evidence",
+      date,
+      "sessions/recordings/capture_b.md",
+    ),
+    revisedRecording,
+  );
+  await expect(
+    runDailyCli(["run", "--date", date, "--memory-root", root]),
+  ).resolves.toEqual({ processedSubjectCount: 1 });
+  expect(tracking).toHaveBeenCalledWith("agent_alice", date, [
+    {
+      path: meetingPath,
+      content: revisedRecording,
+    },
+  ]);
+});
+
+it("keeps full-day reconciliation when a receipted meeting shares the day with another source", async () => {
+  await fs.rm(
+    path.join(
+      root,
+      "agent_alice/memory-state/evidence",
+      date,
+      "sessions/pocket-note.md",
+    ),
+  );
+  const meetingPath = `agent_alice/evidence/${date}/sessions/recordings/capture_b.md`;
+  await recordSessionTrackingCompleted(root, date, {
+    memorySubjectKey: "agent_alice",
+    path: meetingPath,
+    content: recordingFile,
+  });
+
+  await expect(
+    runDailyCli(["run", "--date", date, "--memory-root", root]),
+  ).resolves.toEqual({ processedSubjectCount: 1 });
+  expect(tracking).toHaveBeenCalledWith("agent_alice", date, [
+    {
+      path: meetingPath,
+      content: recordingFile,
+    },
+    {
+      path: `agent_alice/evidence/${date}/sessions/room_a.md`,
+      content: roomFile,
+    },
+  ]);
+});
+
+it("falls back to nightly reconciliation when a tracking receipt is unreadable", async () => {
+  await fs.rm(
+    path.join(
+      root,
+      "agent_alice/memory-state/evidence",
+      date,
+      "sessions/room_a.md",
+    ),
+  );
+  await fs.rm(
+    path.join(
+      root,
+      "agent_alice/memory-state/evidence",
+      date,
+      "sessions/pocket-note.md",
+    ),
+  );
+  // Replace the receipt file with a directory to trigger EISDIR.
+  await fs.mkdir(
+    path.join(
+      root,
+      "agent_alice/memory-state/evidence",
+      date,
+      "sessions/.tracking/recordings/capture_b.json",
+    ),
+    { recursive: true },
+  );
+
+  await expect(
+    runDailyCli(["run", "--date", date, "--memory-root", root]),
+  ).resolves.toEqual({ processedSubjectCount: 1 });
+  expect(tracking).toHaveBeenCalledWith("agent_alice", date, [
+    {
+      path: `agent_alice/evidence/${date}/sessions/recordings/capture_b.md`,
+      content: recordingFile,
     },
   ]);
 });

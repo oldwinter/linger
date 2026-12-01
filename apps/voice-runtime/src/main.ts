@@ -2,19 +2,73 @@ import { fileURLToPath } from "node:url";
 
 import { cli, ServerOptions, WorkerPermissions } from "@livekit/agents";
 
-import { calculateWorkerLoad, loadConfig, maxSessions } from "./config.js";
+import { createJsonLogger } from "@linger/service-kit/node";
 
-const config = loadConfig();
-// Node Services supervises separate ASR, recorder and Live worker processes.
+import { connectLiveKitMedia } from "./bridge-livekit.js";
+import { startBridgeServer } from "./bridge-server.js";
+import {
+  calculateWorkerLoad,
+  loadBridgeConfig,
+  loadConfig,
+  maxSessions,
+} from "./config.js";
+
+// Node Services supervises separate ASR, recorder, Live and Bridge worker
+// processes.
 const recorder = process.argv.includes("--recorder");
 const live = process.argv.includes("--live");
-if (live && recorder) throw new Error("Worker roles are exclusive");
+const bridge = process.argv.includes("--bridge");
+if ([recorder, live, bridge].filter(Boolean).length > 1)
+  throw new Error("Worker roles are exclusive");
 const production = process.env.NODE_ENV === "production";
+const entry = process.argv[1] === fileURLToPath(import.meta.url);
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  // A supervisor crash closes IPC; flush recording before the replacement starts.
-  if (process.connected)
-    process.once("disconnect", () => process.kill(process.pid, "SIGTERM"));
+if (entry) {
+  let shuttingDown = false;
+  const requestGracefulShutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (process.platform === "win32") {
+      // Windows lacks POSIX SIGTERM delivery to JS listeners; emit in-process
+      // so the Bridge server and @livekit/agents drain before exiting.
+      if (!process.emit("SIGTERM", "SIGTERM")) process.exit(143);
+      return;
+    }
+    process.kill(process.pid, "SIGTERM");
+  };
+  // A supervisor crash closes IPC; flush active sessions before replacement starts.
+  if (process.connected) {
+    process.once("disconnect", requestGracefulShutdown);
+    process.on("message", (message) => {
+      if (
+        typeof message === "object" &&
+        message !== null &&
+        (message as { type?: unknown }).type === "linger.drain"
+      ) {
+        requestGracefulShutdown();
+      }
+    });
+  }
+}
+
+if (entry && bridge) {
+  // The Bridge is no LiveKit agent: it joins Rooms with phones' grants.
+  const bridgeConfig = loadBridgeConfig();
+  const logger = createJsonLogger({ service: "voice-bridge" });
+  const server = await startBridgeServer({
+    ...bridgeConfig,
+    port: bridgeConfig.healthPort,
+    connect: connectLiveKitMedia,
+    logger,
+  });
+  logger.log("info", "voice_bridge.listening", { port: server.port });
+  const stop = () => {
+    void server.close().finally(() => process.exit(0));
+  };
+  process.once("SIGTERM", stop);
+  process.once("SIGINT", stop);
+} else if (entry) {
+  const config = loadConfig();
   // The LiveKit CLI rejects options it does not define.
   process.argv = process.argv.filter(
     (argument) => argument !== "--recorder" && argument !== "--live",

@@ -61,6 +61,7 @@ export function runVoiceModeSession({
   modes,
   onLevel,
   onLive,
+  onSilenceChange,
   onState,
   prefix,
   present,
@@ -80,6 +81,8 @@ export function runVoiceModeSession({
   onLevel: (level: number) => void;
   /** The live connection and its transcript, or undefined for dictation. */
   onLive: (live: LiveView | undefined) => void;
+  /** Whether active microphone capture has remained strictly all-zero. */
+  onSilenceChange?: (silent: boolean) => void;
   onState: (state: VoiceModeState) => void;
   prefix: VoiceTurnPrefix;
   present: (state: VoiceModeState) => VoiceModePresentation;
@@ -106,13 +109,14 @@ export function runVoiceModeSession({
     if (prepared) return prepared;
     // Like the composer's, the first send fixes the turn's one key.
     let first: { voiceLiveTurn?: Parameters<VoiceModeTurnSend>[0] } | undefined;
-    return (voiceLiveTurn, onQueued) => {
+    return (voiceLiveTurn, onQueued, onCommitted) => {
       first ??= { voiceLiveTurn };
       // Without a composer here no live words are shown in this Room.
       onQueued?.();
       return sendVoiceTurnToRoom({
         composition: roomMessageSender(runtime.client),
         eventId,
+        onCommitted,
         prefix,
         queryClient,
         target,
@@ -127,7 +131,16 @@ export function runVoiceModeSession({
   const prepare = (text: string, eventId: string) => {
     if (arbiter) return arbiter.prepareTurn(eventId, text);
     const send = prepareMessage(text, eventId);
-    return () => send();
+    // Keep the live draft visible until the outbox shows this turn synchronously,
+    // avoiding an empty-frame collapse before PendingMessageRow mounts.
+    return Object.assign(
+      (onQueued?: () => void, onCommitted?: (messageId: string) => void) =>
+        send(undefined, onQueued, onCommitted),
+      {
+        keepsText: true,
+        sendingImmediately: true,
+      },
+    );
   };
   /** Turns already heard keep their arbiter; new turns are dictation. */
   const fallBack = () => {
@@ -135,6 +148,7 @@ export function runVoiceModeSession({
     arbiter?.dispose();
     arbiter = undefined;
     connection = undefined;
+    onSilenceChange?.(false);
     onLive(undefined);
   };
   const acquireMicrophone = async () => {
@@ -190,6 +204,9 @@ export function runVoiceModeSession({
         );
       },
       level: onLevel,
+      onSilenceChange: (silent) => {
+        if (arbiter === live) onSilenceChange?.(silent);
+      },
       microphone,
       channel: (opened) => {
         if (arbiter !== live) return;
@@ -231,6 +248,7 @@ export function runVoiceModeSession({
         fail,
         signal: abort.signal,
         level: onLevel,
+        onSilenceChange,
         microphone,
         deviceId: hardware()?.boundDevice?.deviceId,
         acquireMicrophone,
@@ -341,6 +359,7 @@ export function createVoiceModeSessionEngine({
   let run: Run | undefined;
   let state = idleState;
   let muted = false;
+  let microphoneSilent = false;
   let soundOff = false;
   let live: LiveView | undefined;
   let entered = false;
@@ -357,6 +376,7 @@ export function createVoiceModeSessionEngine({
         closing,
         entered,
         live: live && liveView(),
+        microphoneSilent,
         muted,
         prefix: run.prefix,
         sourceId: run.sourceId,
@@ -407,6 +427,7 @@ export function createVoiceModeSessionEngine({
       run = current;
       entered = true;
       muted = false;
+      microphoneSilent = false;
       soundOff = false;
       live = undefined;
       state = { ...idleState, status: "connecting" };
@@ -426,8 +447,16 @@ export function createVoiceModeSessionEngine({
           live = next;
           snapshot();
         },
+        onSilenceChange: (silent) => {
+          const next = silent && !muted;
+          if (next === microphoneSilent) return;
+          microphoneSilent = next;
+          snapshot();
+        },
         onState: (next) => {
           state = next;
+          if (!next.microphoneActive && microphoneSilent)
+            microphoneSilent = false;
           snapshot();
         },
         prefix,
@@ -485,6 +514,7 @@ export function createVoiceModeSessionEngine({
           stop = undefined;
           run = undefined;
           closing = false;
+          microphoneSilent = false;
           state = idleState;
           live = undefined;
           publishLevel(0);
@@ -507,6 +537,7 @@ export function createVoiceModeSessionEngine({
     },
     async setMuted(next: boolean) {
       muted = next;
+      if (next) microphoneSilent = false;
       snapshot();
       try {
         await controller?.setMuted(next);

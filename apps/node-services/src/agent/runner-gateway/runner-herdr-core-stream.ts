@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, Server } from "node:http";
 import type { Duplex } from "node:stream";
+import type { HttpHost } from "../../http-host.js";
 
 import WebSocket, { WebSocketServer, type RawData } from "ws";
 import { isRecord } from "@linger/service-kit";
@@ -78,6 +79,7 @@ export interface HerdrCoreStreamGatewayPort {
 
 export interface AttachHerdrCoreStreamRelayOptions {
   readonly server: Server;
+  readonly upgrades?: Pick<HttpHost, "mountUpgrade">;
   readonly gateway: HerdrCoreStreamGatewayPort;
   readonly credentialAuthenticators: readonly RunnerCredentialAuthenticator[];
   /** Shared HMAC key used by TeamHub to sign attach tokens. */
@@ -366,14 +368,25 @@ export function attachHerdrCoreStreamRelay(
     });
   };
 
-  options.server.on("upgrade", onUpgrade);
+  let unmountUpgrades: () => void;
+  if (options.upgrades) {
+    const unmountDaemon = options.upgrades.mountUpgrade(daemonPath, onUpgrade);
+    const unmountClient = options.upgrades.mountUpgrade(clientPath, onUpgrade);
+    unmountUpgrades = () => {
+      unmountDaemon();
+      unmountClient();
+    };
+  } else {
+    options.server.on("upgrade", onUpgrade);
+    unmountUpgrades = () => options.server.off("upgrade", onUpgrade);
+  }
 
   return {
     activeSessionCount: () => sessions.size,
     close: () => {
       closePromise ??= (async () => {
         closed = true;
-        options.server.off("upgrade", onUpgrade);
+        unmountUpgrades();
         unsubscribeDisconnect();
         for (const session of [...sessions.values()]) {
           session.closeWithReason("server_shutdown");

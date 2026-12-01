@@ -39,6 +39,13 @@ export const sonioxRealtimeModel = "stt-rt-v6";
 // greeting vs. "Hallo") without excluding other languages.
 export const sonioxLanguageHints = ["zh", "en"];
 
+const readHealthPort = (env: NodeJS.ProcessEnv): number => {
+  const healthPort = Number(env.VOICE_WORKER_PORT ?? defaultHealthPort);
+  if (!Number.isInteger(healthPort) || healthPort < 1024 || healthPort > 65535)
+    throw new Error("VOICE_WORKER_PORT is invalid");
+  return healthPort;
+};
+
 export const loadConfig = (
   env: NodeJS.ProcessEnv = process.env,
 ): VoiceRuntimeConfig => {
@@ -59,9 +66,7 @@ export const loadConfig = (
     throw new Error(
       "VOICE_RUNTIME_XAI_LIVE_AUDIO_TRANSPORT must be binary or json",
     );
-  const healthPort = Number(env.VOICE_WORKER_PORT ?? defaultHealthPort);
-  if (!Number.isInteger(healthPort) || healthPort < 1024 || healthPort > 65535)
-    throw new Error("VOICE_WORKER_PORT is invalid");
+  const healthPort = readHealthPort(env);
   const localAsrUrl = env.VOICE_LOCAL_ASR_URL?.trim() || undefined;
   const localAsrTurnEndMs = optionalInteger(
     env.VOICE_LOCAL_ASR_TURN_END_MS,
@@ -122,6 +127,37 @@ export const loadConfig = (
   );
   return config;
 };
+
+export interface VoiceBridgeConfig {
+  healthPort: number;
+  livekitUrl: string;
+  livekitApiKey: string;
+  livekitApiSecret: string;
+  /** The per-process token node-services presents on every Bridge socket. */
+  token: string;
+}
+
+/**
+ * The Voice Bridge needs no TeamHub or provider credential: it joins Rooms
+ * with the phone's own grant on this computer's LiveKit, and verifies that
+ * grant with the LiveKit secret before it attaches a socket to a session.
+ */
+export function loadBridgeConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): VoiceBridgeConfig {
+  const token = env.VOICE_BRIDGE_TOKEN?.trim();
+  if (!token) throw new Error("VOICE_BRIDGE_TOKEN is required");
+  const config: VoiceBridgeConfig = {
+    healthPort: readHealthPort(env),
+    livekitUrl: env.LIVEKIT_URL || livekitDefaults.LIVEKIT_URL,
+    livekitApiKey: env.LIVEKIT_API_KEY || livekitDefaults.LIVEKIT_API_KEY,
+    livekitApiSecret:
+      env.LIVEKIT_API_SECRET || livekitDefaults.LIVEKIT_API_SECRET,
+    token,
+  };
+  validateUrl(config.livekitUrl, ["ws:", "wss:"], "LIVEKIT_URL");
+  return config;
+}
 
 export const calculateWorkerLoad = (activeJobs: number, maxSessions: number) =>
   activeJobs / maxSessions;

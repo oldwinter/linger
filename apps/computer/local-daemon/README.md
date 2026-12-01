@@ -295,16 +295,17 @@ downloaded model that Run's Agent names.
   at Daemon startup (`StartSettling`, or before the first Run decision for a
   library model if not yet finished), the Daemon takes and at once releases
   that lock (`BEGIN EXCLUSIVE` with no busy wait, then `ROLLBACK`), retrying
-  every second while it is busy, for at most 3 minutes. `EnsureLoaded`
-  forces a fresh status read after settling only when the probe found the
-  lock busy and no status read started after settling has committed yet; when the lock was
-  already idle and the cached loaded model passes health checks, it takes
-  the fast path without invoking `library status`. A Run that arrives during
-  a restore therefore waits for it, and the restore's load then shows as
-  `loading`, which the Run waits on instead of starting another. A missing
-  lock file, or one that is not a regular file of the current user, is not
-  waited for. A restore that takes the lock only after the probe is not
-  ordered; its load still shows as `loading` once it starts.
+  every second while it is busy, for at most 3 minutes. Both `EnsureLoaded`
+  and `Act` for `ActionLoad` wait for settling, force a fresh status read after
+  settling when the probe found the lock busy and no post-settle status read has
+  committed yet, and join an already-loaded or in-progress `loading` model
+  started under the lock instead of launching a duplicate load (while
+  `EnsureLoaded` takes the fast path without invoking `library status` when the
+  lock was already idle and the cached loaded model passes health checks). A Run
+  or preflight load that arrives during a restore therefore waits for it and
+  joins its load. A missing lock file, or one that is not a regular file of the
+  current user, is not waited for. A restore that takes the lock only after the
+  probe is not ordered; its load still shows as `loading` once it starts.
 - Pi catalog. localmodels registers a model with Pi only while it is
   loaded, so after a quit Pi lists none of them, and with no model at all
   Pi asks for a sign-in. When Pi runs on the managed local models source
@@ -379,7 +380,8 @@ downloaded model that Run's Agent names.
   `concurrency > 1`, the Daemon runs a one-time loopback concurrency probe
   (persisting only measured results atomically in `concurrency-probes.json`
   under the local models cache directory, keyed by model ID, engine, engine
-  label, pool, context tokens, configured concurrency, tool version, and probe
+  label, pool, effective context tokens, effective slots and KV-cache
+  quantization when loaded, configured concurrency, tool version, and probe
   version; looking up deploy auth bearer tokens and endpoint model names in
   `<LOCALMODELS_STATE>/library/models/*.json` + `<deploy_dir>/api-key`). While
   probing runs, the row is overlaid as `state: "loading"` with
@@ -389,7 +391,9 @@ downloaded model that Run's Agent names.
   sets `concurrency` (`1` or `2`); transient probe errors or timeouts are not
   cached, omit `concurrency` for that load so scheduling falls back to
   adaptive limits, and retry on the next load. Models with omitted or `<= 1`
-  configured concurrency skip probing.
+  configured concurrency skip probing. Models placed on discrete GPUs with total
+  VRAM `<= 8 GiB` are capped to `concurrency: 1` in the Daemon snapshot
+  (overriding configured or cached values) and skip probing.
   After a PolyStrata model (`engine` `"polystrata"` or `"strata"`) reaches
   `loaded` and any concurrency probe completes, the Daemon runs an asynchronous
   prefix warm-up: it fetches `GET <contentURL>/static-prefixes/v1`, opens a
@@ -397,7 +401,7 @@ downloaded model that Run's Agent names.
   enabled, and runs one-shot `--no-session` Pi turns with `LINGER_PI_STRATA_PIN`
   to prefill and pin RAM-resident KV prefixes (`linger-meta` and
   `linger-alter-ego`, selecting minimal, compact, or full instructions from the
-  model's context window; roughly 0.5 GiB of host RAM per pinned prefix on typical
+  model's effective `effective_posture.context_tokens` when loaded; roughly 0.5 GiB of host RAM per pinned prefix on typical
   4B-9B models). Warm-up leaves the model's snapshot `state` as `loaded`, skips
   non-PolyStrata engines, defers cleanly when runtime prerequisites
   (`contentURL` or Pi installation) are not ready yet, and marks completed, HTTP
@@ -409,7 +413,12 @@ downloaded model that Run's Agent names.
   `pool`, `need_bytes`, `free_bytes`, `shortfall_bytes`, `can_force` on
   `LocalModelError` and `shortfall_bytes`, `can_force` on
   `LocalModelActionRefusal`) is sanitized forward-compatibly and sent only when
-  `runner.welcome`'s `service_features` names `local_models_admission_v2`; it
+  `runner.welcome`'s `service_features` names `local_models_admission_v2`. When
+  `state` is `"loaded"` with a positive `effective_posture.context_tokens`,
+  `PiCatalog.Merge()`, `loadedKey` change detection, PolyStrata prefix warm-up,
+  concurrency probe fingerprinting, and resident Pi `piShape` recycling (`context_window`)
+  track that effective posture window and restore nominal `context_tokens` once
+  the model leaves `"loaded"`. It
   is stripped otherwise. `load` commands may carry `force: true` (passed to
   `localmodels library load --force`).
   The snapshot is sent after
@@ -636,6 +645,31 @@ heredoc (`internal/permission/shell_text.go`). Named variables such as `"$id"`,
   `MCP_UI_TOTAL_BLOCK_THRESHOLD = 6`), and blocks after 2 consecutive guard
   failures (`UI_NO_ACTION` / `UI_LOOP_GUARD`,
   `MCP_UI_GUARD_BLOCK_THRESHOLD = 2`) so repeated failing retries stop early.
+  `pi-mcp.mjs` also guards automatic `session_before_compact` runs (leaving
+  `reason: "manual"` on Pi's native path) with a 3-tier token admission check
+  (`estimateCompactionTokens`), bounded 2-attempt compaction retries using soft
+  and binary-search prefix clipping or bounded abortable backoff on transient
+  transport/HTTP failures, carry-forward of `readFiles`/`modifiedFiles` across
+  consecutive managed (`fromHook: true`) compactions, configured session
+  timeout preservation with `maxRetries: 0`, transport-boundary `fetch`
+  wrapping (skipped on SDKs that reject custom `fetch`) plus
+  `onProviderStreamEvent` capture for real HTTP error status, `Retry-After`,
+  pre-yield SSE error payloads, and socket/transport errors before SDKs flatten
+  them, and Run-phase tracking across `session_start`, `before_agent_start`,
+  `agent_start`, `agent_end`, and `agent_settled`. Unexecutable pre-run
+  (`threshold` or `overflow`) compactions arm a one-shot `before_agent_start`
+  abort and mid-run unexecutable compactions call `ctx.abort()` immediately,
+  both emitting structured JSON on
+  `ctx.ui.setStatus("linger.compaction_failure", ...)`
+  (`{code: "context_too_long", status, reason, abortRequested: true, detail}`).
+  Pre-run and mid-run transient compaction failures and post-run `threshold` or
+  clean-reply `overflow` checks cancel cleanly without emitting a failure status
+  or aborting, whereas post-run `overflow` failures after an error/`length`
+  reply emit `linger.compaction_failure` with `abortRequested: false`. Daemon
+  preserves abort-grace handling on `stopReason: "aborted"` and only maps an
+  aborted turn to `context_too_long` / `contextWindowExceeded` when
+  `abortRequested: true` (while caller cancellation still takes precedence and
+  clean replies or transient non-overflow `length` truncations are preserved).
 - Antigravity runs the same `permission.ShellTextRewritten` check inside its
   managed `PreToolUse` hook for `run_command` (except on Windows, where shells
   are PowerShell), returning `{"decision":"deny","reason":...}` so the model
@@ -756,11 +790,14 @@ for a browser sign-in when signed out.
   persisted session and restart cleanly in a fresh native session with recent
   messages. A resumed Run still reports its turn-started event before session
   restore, and a Run yields to the scheduler only after native work.
-- On a fresh `run.start` that names `previous_session` (Computer 0.63.0 or
-  later), the provider executor reads the superseded native session through
-  `runtimehistory`, writes a bounded, redacted Markdown tail to
-  `./playground/.previous-context.md`, and appends that path to the turn's
-  `<system-reminder>` only when the file was written.
+- On a fresh `run.start` that names `previous_session` (wire field gated on
+  Computer `0.63.0` or later; pre-numbered Daemon builds wrote
+  `./playground/.previous-context.md`), the provider executor reads the
+  superseded native session through `runtimehistory`, writes a bounded, redacted
+  Markdown tail to `./playground/.previous-context/<idx>.md` (1-based numbered
+  snapshots `1.md`, `2.md`, ... preserving prior snapshots across restarts and
+  when no transcript is available), and appends the actual exported path to the
+  turn's `<system-reminder>` only when the file was written.
 - A tool call is named by Antigravity's own tool name, such as
   `run_command`; its title is the whole command line, which the call's
   redacted input already shows.
@@ -803,12 +840,12 @@ for a browser sign-in when signed out.
   `<RuntimeHome>/gemini/antigravity-cli/brain/<sessionID>/.system_generated/logs/`
   first and fall back to `~/.gemini/antigravity-cli` for pre-upgrade sessions
   (never falling back on symlink or invalid-session errors) for both
-  `debug_history` and `.previous-context.md` export, with `thinking` redacted as
+  `debug_history` and `.previous-context/<idx>.md` export, with `thinking` redacted as
   `reasoning_content`, and are served over `debug_history` only when
   `runner.welcome`'s `service_features` names `antigravity_history`.
   Because `agy`'s `transcript.jsonl` currently omits ACP `toolCallId` and
   `turn_id`, Antigravity native history serves Debug History, Agent Memory, and
-  `.previous-context.md` export (TeamHub per-Message/Run activity linking
+  `.previous-context/<idx>.md` export (TeamHub per-Message/Run activity linking
   requires persisted turn or tool call IDs).
 - Background stateless model calls (`execute` `model_invoke`, Computer 0.67.0
   or later) run a single tool-disabled `agy acp` turn
@@ -915,21 +952,29 @@ its image until `ui_reset`, so a completed action never reports an error.
 
 Use `await ui.page(url)` for a managed browser, `await ui.app(nameOrBundle, opts?)`
 for a high-level desktop app handle (reusing a running window matched by
-`app_name`, launching by name or bundle ID when absent, and following open modal
-dialogs via structured `_meta.modal_window_ids` metadata), or
-`ui.window(pid, window_id)` for a specific macOS or Windows window. Use
-`ui.computer.list_windows({app: appName})` to discover a named window and check
-its title. `await ui.page(url)` navigates and returns the observation itself
-(supporting `text`, `observe()`, `click`, `type`, `select`, `fill`, and
-`screenshot()`); `await ui.window(pid, window_id).observe(opts?)` and
-`await view.observe(opts?)` return the visible text and actions (`text`,
-`observe(opts?)`, `click`, `type`, `press`, `hotkey`, and `screenshot()`),
-while `ui.window(pid, window_id).screenshot()` also captures a display-only
-screenshot directly without requiring a prior `observe()`. `observe({screenshot: true})`
-attaches both the accessibility tree and screenshot; after an unfiltered read
-within the same `ui_exec` turn, subsequent unfiltered `observe()` calls
-automatically pass `since: "latest"` (pass `{full: true}` to force a full tree).
-Call `view.click(role, name)` on that observation and use its returned view for
+`app_name`, caching the resolved `{pid, windowId}` across `ui_exec` turns with
+automatic rediscovery on failure, launching by name or bundle ID when absent,
+and following open modal dialogs via structured `_meta.modal_window_ids`
+metadata), or `ui.window(pid, window_id)` for a specific macOS or Windows
+window. Use `ui.computer.list_windows({app: appName})` to discover a named
+window and check its title (on macOS, tiny `<=40px` helper overlays are stripped
+alongside driver/ScreenCaptureKit helpers). `await ui.page(url)` navigates and
+returns the observation itself (supporting `text`, `observe()`, `click`, `type`,
+`select`, `fill`, and `screenshot()`); `await ui.window(pid, window_id).observe(opts?)`
+and `await view.observe(opts?)` return the visible text and actions (`text`,
+`observe(opts?)`, `click`, `clickMany`, `type`, `setValue`, `paste`, `press`,
+`hotkey`, and `screenshot()`), while `ui.window(pid, window_id).screenshot()`
+also captures a display-only screenshot directly without requiring a prior
+`observe()`. `view.click(...)` accepts `(role, name)`, numeric index `n`, or
+logical window coordinates `{x, y}` / `[x, y]`; `view.clickMany(targets, opts?)`
+batches up to 20 clicks per `run_actions` call with one final readback (pass
+`{screenshot: true}` for a final image). `observe({screenshot: true})` attaches
+both the accessibility tree and screenshot; after an unfiltered read within the
+same `ui_exec` turn, subsequent unfiltered `observe()` calls automatically pass
+`since: "latest"` (pass `{full: true}` to force a full tree). Returning an
+observation object (`return v;`) emits `v.text` verbatim ahead of the summary
+JSON and strips duplicate text copies from `value.content`. Call
+`view.click(role, name)` on that observation and use its returned view for
 the next step. A newer driver call in the same namespace expires the previous
 observation. In a browser, `view.fill(fields)` resolves
 all named fields against one observation before sending the driver call. If an

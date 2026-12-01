@@ -402,13 +402,7 @@ func (s *Service) HerdrCoreAskable(ctx context.Context, owner Owner, computerID,
 		if reminded {
 			return HerdrAskAllowed, nil
 		}
-		woken, err := queries.CountProactiveRemindedEvents(ctx, store.CountProactiveRemindedEventsParams{
-			TenantID: owner.TenantID, OwnerActorID: owner.ActorID,
-		})
-		if err != nil {
-			return HerdrAskUnreported, err
-		}
-		if gated(now, woken) {
+		if quietHour(now) {
 			return HerdrAskGated, nil
 		}
 		return HerdrAskAllowed, nil
