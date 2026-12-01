@@ -67,10 +67,10 @@ export function OAuthCompletePage() {
           <>
             <h1 className="flex items-center justify-center gap-2 text-lg">
               <Spinner size={16} />
-              Finishing authorization…
+              {t(m.finishingAuthorization)}
             </h1>
             <p className="mt-2 text-sm text-muted-foreground" role="status">
-              Confirming your connection with Linger.
+              {t(m.confirmingConnection)}
             </p>
           </>
         ) : phase === "complete" ? (
@@ -82,20 +82,18 @@ export function OAuthCompletePage() {
           </>
         ) : phase === "timeout" ? (
           <>
-            <h1 className="text-lg">Still verifying authorization</h1>
+            <h1 className="text-lg">{t(m.stillVerifyingAuthorization)}</h1>
             <p className="mt-2 text-sm text-muted-foreground" role="status">
-              Return to Linger to check your connection. You can close this
-              window.
+              {t(m.returnToCheckConnection)}
             </p>
           </>
         ) : (
           <div role="alert">
             <h1 className="text-lg text-app-danger">
-              Authorization could not be confirmed
+              {t(m.authorizationCouldNotBeConfirmed)}
             </h1>
             <p className="mt-2 text-sm text-muted-foreground">
-              Return to Linger and try connecting again. You can close this
-              window.
+              {t(m.returnAndTryConnectingAgain)}
             </p>
           </div>
         )}

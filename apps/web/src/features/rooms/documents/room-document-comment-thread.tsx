@@ -11,7 +11,8 @@ import { Button } from "@/components/ui/button";
 import { formatDateTime } from "@/lib/date-format";
 
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
-import { useT } from "@/i18n/use-translation";
+import { formatLocale } from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
 
 import { documentCommentsMessages as m } from "./document-comments.messages";
 
@@ -44,7 +45,7 @@ export function RoomDocumentCommentThread({
   thread: ThreadData;
   threadStore: TeamHubDocumentThreadStore;
 }) {
-  const t = useT();
+  const { language, t } = useTranslation();
   const actors = useMemo(
     () => new Map(actorDirectory.map((actor) => [actor.id, actor])),
     [actorDirectory],
@@ -78,9 +79,7 @@ export function RoomDocumentCommentThread({
       else await threadStore.unresolveThread({ threadId: thread.id });
     } catch (cause) {
       setResolutionError(
-        cause instanceof Error
-          ? cause.message
-          : "The comment thread could not be updated.",
+        cause instanceof Error ? cause.message : t(m.threadUpdateFailed),
       );
     } finally {
       setResolutionPending(false);
@@ -175,15 +174,17 @@ export function RoomDocumentCommentThread({
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <p className="text-xs text-app-subtle">
             {metadata?.resolvedByName
-              ? `Resolved by ${metadata.resolvedByName}`
-              : "Resolved"}
+              ? t(m.resolvedBy, { name: metadata.resolvedByName })
+              : t(m.resolved)}
             {thread.resolvedUpdatedAt ? (
               <>
                 {" · "}
                 <time dateTime={thread.resolvedUpdatedAt.toISOString()}>
-                  {formatDateTime(thread.resolvedUpdatedAt, {
-                    dateStyle: "medium",
-                  })}
+                  {formatDateTime(
+                    thread.resolvedUpdatedAt,
+                    { dateStyle: "medium" },
+                    formatLocale(language),
+                  )}
                 </time>
               </>
             ) : null}
@@ -196,7 +197,7 @@ export function RoomDocumentCommentThread({
               tone="ghost"
             >
               <Icon icon={RotateLeft01Icon} size={14} />
-              Reopen
+              {t(m.reopen)}
             </Button>
           ) : null}
         </div>
@@ -209,7 +210,7 @@ export function RoomDocumentCommentThread({
             tone="ghost"
           >
             <Icon icon={Tick02Icon} size={14} />
-            Resolve
+            {t(m.resolve)}
           </Button>
         </div>
       ) : null}

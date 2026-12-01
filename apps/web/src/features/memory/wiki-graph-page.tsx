@@ -166,7 +166,11 @@ export function WikiGraphPage() {
             aria-busy="true"
             className="flex h-full min-h-[480px] items-center justify-center gap-2 text-sm text-app-muted"
           >
-            <Icon icon={Loading03Icon} className="animate-spin" size={16} />
+            <Icon
+              icon={Loading03Icon}
+              className="motion-safe:animate-spin"
+              size={16}
+            />
             <span
               className={refresh.initializing ? "town-shimmer-text" : undefined}
             >

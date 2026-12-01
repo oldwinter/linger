@@ -120,7 +120,7 @@ function classifyRoute(
     return { kind: "document", label: t(roomSurfaceMessages.routeDocument) };
   }
   if (roomsIndex >= 0 && segments[roomsIndex + 1] === "catch-up") {
-    return { kind: "page", label: "Catch up" };
+    return { kind: "page", label: t(roomSurfaceMessages.routeCatchUp) };
   }
   if (roomsIndex >= 0 && segments[roomsIndex + 1]) {
     const roomId = decodeURIComponent(segments[roomsIndex + 1]!);
@@ -137,7 +137,7 @@ function classifyRoute(
     return { kind: "page", label: t(roomSurfaceMessages.routeLocalComputers) };
   }
   if (segments.includes("settings")) {
-    return { kind: "page", label: "Settings" };
+    return { kind: "page", label: t(roomSurfaceMessages.routeSettings) };
   }
   if (segments.includes("apps")) {
     return { kind: "page", label: t(navigationMessages.connectors) };
@@ -146,25 +146,25 @@ function classifyRoute(
     return { kind: "dashboard", label: t(roomSurfaceMessages.routeDashboard) };
   }
   if (segments.includes("work-items")) {
-    return { kind: "page", label: "Work Item" };
+    return { kind: "page", label: t(roomSurfaceMessages.routeWorkItem) };
   }
   if (segments.includes("jump")) {
-    return { kind: "page", label: "Jump" };
+    return { kind: "page", label: t(roomSurfaceMessages.routeJump) };
   }
   if (segments.includes("awake")) {
-    return { kind: "page", label: "Who is awake" };
+    return { kind: "page", label: t(roomSurfaceMessages.routeWhoIsAwake) };
   }
   if (segments.includes("surprise")) {
-    return { kind: "page", label: "Surprise me" };
+    return { kind: "page", label: t(roomSurfaceMessages.routeSurpriseMe) };
   }
   if (segments.includes("voices")) {
-    return { kind: "page", label: "Who is speaking" };
+    return { kind: "page", label: t(roomSurfaceMessages.routeWhoIsSpeaking) };
   }
   if (segments.includes("hearing")) {
-    return { kind: "page", label: "Right now" };
+    return { kind: "page", label: t(roomSurfaceMessages.routeRightNow) };
   }
   if (segments.includes("wiki-preview")) {
-    return { kind: "library", label: "Wiki" };
+    return { kind: "library", label: t(navigationMessages.wiki) };
   }
   if (segments.includes("library")) {
     return {
@@ -174,7 +174,7 @@ function classifyRoute(
         : t(navigationMessages.library),
     };
   }
-  return { kind: "page", label: "page" };
+  return { kind: "page", label: t(roomSurfaceMessages.routePage) };
 }
 
 /**

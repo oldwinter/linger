@@ -124,8 +124,13 @@ export function LaunchTerminalDialog({
     submitLaunch();
   }
 
+  function requestClose() {
+    if (!pending) onClose();
+  }
+
   return (
     <ModalDialog
+      closeOnBackdrop={!pending}
       description={t(m.launchDialogDescription)}
       footer={
         <div className="flex w-full flex-wrap items-center justify-between gap-2">
@@ -133,7 +138,12 @@ export function LaunchTerminalDialog({
             {t(m.launchShortcutHint)}
           </span>
           <div className="ml-auto flex items-center gap-2">
-            <Button data-voice-close onClick={onClose} tone="secondary">
+            <Button
+              data-voice-close
+              disabled={pending}
+              onClick={requestClose}
+              tone="secondary"
+            >
               {t(m.launchCancel)}
             </Button>
             <Button
@@ -147,7 +157,7 @@ export function LaunchTerminalDialog({
           </div>
         </div>
       }
-      onClose={onClose}
+      onClose={requestClose}
       size="md"
       title={t(m.launchDialogTitle)}
     >

@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Add01Icon,
   ArrowLeft01Icon,
+  Cancel01Icon,
   ClipboardCopyIcon,
   ComputerTerminal01Icon,
   FlashIcon,
@@ -16,6 +17,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 
@@ -156,10 +158,40 @@ export function HerdrCoreWorkbench({
   const [launchOpen, setLaunchOpen] = useState(false);
   const [launching, setLaunching] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [syncingAddress, setSyncingAddress] = useState<string | null>(null);
   const [quickKeyBusyAddress, setQuickKeyBusyAddress] = useState<string | null>(
     null,
   );
+  const activeTargetRef = useRef({ computerId, mounted: true });
+
+  useEffect(() => {
+    activeTargetRef.current = { computerId, mounted: true };
+    return () => {
+      activeTargetRef.current.mounted = false;
+    };
+  }, [computerId]);
+
+  const isTargetCurrent = useCallback(
+    (targetComputerId: string) =>
+      activeTargetRef.current.mounted &&
+      activeTargetRef.current.computerId === targetComputerId,
+    [],
+  );
+
+  // Drop stale selection, dialogs, and errors if the caller switches computers
+  // without remounting this workbench.
+  useEffect(() => {
+    setSelectedAddress(initialAddress ?? null);
+    setNarrowPane(initialAddress ? "detail" : "list");
+    setLaunchOpen(false);
+    setLaunching(false);
+    setLaunchError(null);
+    setStartError(null);
+    setActionError(null);
+    setSyncingAddress(null);
+    setQuickKeyBusyAddress(null);
+  }, [computerId, initialAddress]);
 
   const statusQuery = useQuery({
     queryKey: ["herdr-core", "status", computerId, client.transportMode],
@@ -255,28 +287,37 @@ export function HerdrCoreWorkbench({
 
   async function handleStartLocalCore() {
     if (!desktopApi) return;
+    const targetComputerId = computerId;
     setStartingLocalCore(true);
     setStartError(null);
     try {
       const result = await desktopApi.startServer();
+      if (!isTargetCurrent(targetComputerId)) return;
       if (!result.ok && result.error) {
         setStartError(result.error);
       }
       const nextBridge = await desktopApi.getBridge();
+      if (!isTargetCurrent(targetComputerId)) return;
       setDesktopBridge(nextBridge);
       refreshAll();
     } catch (error) {
-      setStartError(error instanceof Error ? error.message : String(error));
+      if (isTargetCurrent(targetComputerId)) {
+        setStartError(error instanceof Error ? error.message : String(error));
+      }
     } finally {
-      setStartingLocalCore(false);
+      if (isTargetCurrent(targetComputerId)) {
+        setStartingLocalCore(false);
+      }
     }
   }
 
   async function handleLaunch(request: HerdrCoreLaunchRequest) {
+    const targetComputerId = computerId;
     setLaunching(true);
     setLaunchError(null);
     try {
       const created = await client.launchTerminal(request);
+      if (!isTargetCurrent(targetComputerId)) return;
       setLaunchOpen(false);
       // If user launched outside current Room filter, broaden filter so the new terminal is visible immediately.
       if (roomId && filters.roomOnly && !request.labels?.["linger.room"]) {
@@ -288,9 +329,13 @@ export function HerdrCoreWorkbench({
       }
       refreshAll();
     } catch (error) {
-      setLaunchError(error instanceof Error ? error.message : String(error));
+      if (isTargetCurrent(targetComputerId)) {
+        setLaunchError(error instanceof Error ? error.message : String(error));
+      }
     } finally {
-      setLaunching(false);
+      if (isTargetCurrent(targetComputerId)) {
+        setLaunching(false);
+      }
     }
   }
 
@@ -299,12 +344,21 @@ export function HerdrCoreWorkbench({
     keys: readonly string[],
   ) {
     if (quickKeyBusyAddress !== null) return;
+    const targetComputerId = computerId;
     setQuickKeyBusyAddress(terminal.address);
+    setActionError(null);
     try {
       await client.sendKeys({ address: terminal.address, keys });
+      if (!isTargetCurrent(targetComputerId)) return;
       refreshAll();
+    } catch (error) {
+      if (isTargetCurrent(targetComputerId)) {
+        setActionError(error instanceof Error ? error.message : String(error));
+      }
     } finally {
-      setQuickKeyBusyAddress(null);
+      if (isTargetCurrent(targetComputerId)) {
+        setQuickKeyBusyAddress(null);
+      }
     }
   }
 
@@ -312,7 +366,9 @@ export function HerdrCoreWorkbench({
     terminal: HerdrCoreTerminal,
     spaceName: string,
   ) {
+    const targetComputerId = computerId;
     setSyncingAddress(terminal.address);
+    setActionError(null);
     try {
       const adoption = buildHerdrAppAdoption({
         doc: herdrAppDoc,
@@ -322,15 +378,24 @@ export function HerdrCoreWorkbench({
       await client.putDoc("herdr-app", adoption.nextDocValue, {
         version: herdrAppDocQuery.data?.version ?? 0,
       });
+      if (!isTargetCurrent(targetComputerId)) return;
       if (client.transportMode === "desktop_direct") {
         await client
           .labelTerminal(terminal.address, adoption.labels)
           .catch(() => undefined);
+        if (!isTargetCurrent(targetComputerId)) return;
       }
       await herdrAppDocQuery.refetch();
+      if (!isTargetCurrent(targetComputerId)) return;
       refreshAll();
+    } catch (error) {
+      if (isTargetCurrent(targetComputerId)) {
+        setActionError(error instanceof Error ? error.message : String(error));
+      }
     } finally {
-      setSyncingAddress(null);
+      if (isTargetCurrent(targetComputerId)) {
+        setSyncingAddress(null);
+      }
     }
   }
 
@@ -458,6 +523,24 @@ export function HerdrCoreWorkbench({
           ) : null}
         </div>
       </header>
+
+      {actionError ? (
+        <div
+          className="flex items-center justify-between gap-2 border-b border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-1.5 text-xs text-[var(--app-status-danger-text)]"
+          role="alert"
+        >
+          <span className="min-w-0 flex-1 break-words">{actionError}</span>
+          <Button
+            aria-label={t(m.dismissNotice)}
+            data-voice-close
+            onClick={() => setActionError(null)}
+            size="compactIcon"
+            tone="ghost"
+          >
+            <Icon icon={Cancel01Icon} size={12} />
+          </Button>
+        </div>
+      ) : null}
 
       {/* Initial loading skeleton (zero layout jump) */}
       {statusQuery.isLoading ? (
@@ -642,6 +725,7 @@ export function HerdrCoreWorkbench({
 
                     {selectedTerminal.state === "live" ? (
                       <div
+                        aria-label={t(m.viewModeLabel)}
                         className="inline-flex shrink-0 rounded-lg border border-border bg-muted/50 p-0.5"
                         role="group"
                       >

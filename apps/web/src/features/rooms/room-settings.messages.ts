@@ -79,4 +79,6 @@ export const roomSettingsMessages = defineMessages("roomSettings", {
   openSharedLinkFrom: "Open shared link from {date}",
   revoke: "Revoke",
   revoked: "Revoked",
+  revokeWarning: "Revoking permanently disables this shared link.",
+  confirmRevoke: "Confirm revoke",
 });

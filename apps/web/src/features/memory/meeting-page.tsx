@@ -254,10 +254,10 @@ export function MeetingPage() {
           ) : (
             <div className="mx-auto flex max-w-md flex-col items-start gap-3 px-6 py-12">
               <h2 className="text-base font-medium text-app-ink">
-                Meeting not found
+                {t(m.meetingNotFound)}
               </h2>
               <p className="text-sm text-app-muted">
-                This meeting may have been deleted or is no longer available.
+                {t(m.meetingNotFoundDescription)}
               </p>
               <Link
                 className={buttonClassName({
@@ -266,7 +266,7 @@ export function MeetingPage() {
                 })}
                 to={meetingsTabPath(tenantId, "week")}
               >
-                Back to Meetings
+                {t(m.backToMeetings)}
               </Link>
             </div>
           )}

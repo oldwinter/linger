@@ -15,6 +15,7 @@ export const navigationMessages = defineMessages("navigation", {
   connectors: "Connectors",
   openNavigation: "Open Room navigation",
   closeNavigation: "Close Room navigation",
+  roomNavigation: "Room navigation",
   resizeChatList: "Resize Chat navigation",
   loadingRooms: "Loading Rooms…",
   roomsUnavailable: "Rooms could not be loaded.",

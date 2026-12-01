@@ -28,6 +28,7 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubDocument } from "@/features/teamhub/teamhub-types";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { documentQueryKey } from "../room-queries";
 
@@ -114,7 +115,7 @@ export function UnifiedDocumentBody({
           <div className="flex flex-wrap items-center justify-center gap-2">
             {canRetryLoad ? (
               <Button onClick={retryLoad} size="compact" tone="secondary">
-                Retry
+                {t(commonMessages.retry)}
               </Button>
             ) : null}
             <Link
@@ -124,7 +125,7 @@ export function UnifiedDocumentBody({
               })}
               to={`/t/${tenantId}/library`}
             >
-              Back to Library
+              {t(m.backToLibrary)}
             </Link>
           </div>
         </div>
@@ -417,10 +418,10 @@ export function RoomDocumentSessionBanner({
   }
   const message =
     save.protocolError === "durable_save_failed"
-      ? "Recent edits could not be saved durably. Editing is paused to protect your work."
+      ? t(m.durableSaveFailed)
       : save.protocolError === "durable_ack_conflict"
-        ? "This document diverged from the server state. Reload to continue editing."
-        : "The server returned an unexpected save acknowledgement. Reload to continue editing.";
+        ? t(m.durableAckConflict)
+        : t(m.unexpectedSaveAck);
   return (
     <div
       className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-app-border bg-app-sidebar px-4 py-2 text-sm text-app-danger"
@@ -446,7 +447,7 @@ export function RoomDocumentSessionBanner({
           </Button>
         ) : null}
         <Button onClick={onRetry} size="compact" tone="secondary">
-          Reload document
+          {t(m.reloadDocument)}
         </Button>
       </div>
     </div>

@@ -280,7 +280,7 @@ export function LibraryDocumentResults({
             {upload.status === "uploading" ? (
               <Icon
                 icon={Loading03Icon}
-                className="shrink-0 animate-spin"
+                className="shrink-0 motion-safe:animate-spin"
                 size={16}
               />
             ) : (

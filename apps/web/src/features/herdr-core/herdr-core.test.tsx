@@ -1298,4 +1298,146 @@ describe("herdr-core clipboard and reduced-motion hardening", () => {
     expect(reconnectingDot).toHaveClass("motion-safe:animate-pulse");
     expect(reconnectingDot).not.toHaveClass("animate-pulse");
   });
+
+  it("catches rejected quick-key actions into a dismissible alert and drops stale launch responses across computer switches", async () => {
+    const blockedTerm = sampleTerminal({
+      address: "t-blocked",
+      name: "builder",
+      status: {
+        kind: "permission",
+        msg: "Allow git push?",
+        state: "blocked",
+      },
+    });
+    const comp2Term = sampleTerminal({
+      address: "t-comp2",
+      name: "comp2-shell",
+    });
+
+    let resolveComp1Launch:
+      | ((value: { terminal: HerdrCoreTerminal }) => void)
+      | undefined;
+
+    const comp1Client: HerdrCoreClient = {
+      computerId: "comp-1",
+      transportMode: "teamhub_relay",
+      directBridge: null,
+      getStatus: vi.fn(async () => ({
+        available: true,
+        version: "0.1.21",
+        core_id: "core-1",
+        core_name: "mac-1",
+        pid: 1,
+        uptime_ms: 1000,
+        live_count: 1,
+        finished_count: 0,
+        blocked_count: 1,
+        working_count: 0,
+        machines: [],
+      })),
+      listTerminals: vi.fn(async () => ({
+        terminals: [blockedTerm],
+        machines: [],
+      })),
+      getTerminal: vi.fn(async () => ({ terminal: blockedTerm })),
+      readTerminal: vi.fn(async () => ({
+        text: "comp1 output",
+        complete: true,
+        how: "screen",
+      })),
+      launchTerminal: vi.fn(
+        () =>
+          new Promise<{ terminal: HerdrCoreTerminal }>((resolve) => {
+            resolveComp1Launch = resolve;
+          }),
+      ),
+      sendPrompt: vi.fn(async () => ({ started: true, turn: 1 })),
+      sendKeys: vi.fn(async () => {
+        throw new Error("Terminal disconnected");
+      }),
+      interruptTerminal: vi.fn(async () => ({ outcome: "stopped" })),
+      killTerminal: vi.fn(async () => ({ killed: true })),
+      removeTerminal: vi.fn(async () => undefined),
+      labelTerminal: vi.fn(async () => ({ ok: true })),
+      putFile: vi.fn(async () => ({ path: "/tmp/x", name: "x" })),
+      listTemplates: vi.fn(async () => ({ templates: [] })),
+      listMachines: vi.fn(async () => ({ machines: [] })),
+      getDoc: vi.fn(async () => ({ value: { spaces: [] }, version: 1 })),
+      putDoc: vi.fn(async () => ({ version: 2 })),
+      buildAttachWsUrl: vi.fn(() => "ws://127.0.0.1:49999/attach"),
+    };
+
+    const comp2Client: HerdrCoreClient = {
+      ...comp1Client,
+      computerId: "comp-2",
+      getStatus: vi.fn(async () => ({
+        available: true,
+        version: "0.1.21",
+        core_id: "core-2",
+        core_name: "mac-2",
+        pid: 2,
+        uptime_ms: 1000,
+        live_count: 1,
+        finished_count: 0,
+        blocked_count: 0,
+        working_count: 0,
+        machines: [],
+      })),
+      listTerminals: vi.fn(async () => ({
+        terminals: [comp2Term],
+        machines: [],
+      })),
+      readTerminal: vi.fn(async () => ({
+        text: "comp2 output",
+        complete: true,
+        how: "screen",
+      })),
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <HerdrCoreWorkbench client={comp1Client} computerId="comp-1" />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("comp1 output")).toBeVisible();
+
+    // Quick-key rejection is caught and surfaced in a dismissible alert banner.
+    fireEvent.click(screen.getByRole("button", { name: "Yes — builder" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Terminal disconnected");
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // Open Launch dialog and start a pending launch on comp-1.
+    fireEvent.click(screen.getByRole("button", { name: "New terminal" }));
+    const cancelBtn = await screen.findByRole("button", { name: "Cancel" });
+    fireEvent.click(screen.getByRole("button", { name: "Launch" }));
+
+    // While pending, Cancel is disabled so the launch dialog cannot be dismissed mid-flight.
+    await waitFor(() => expect(cancelBtn).toBeDisabled());
+
+    // Switching computerId resets the launch dialog and ignores comp-1's late resolution.
+    view.rerender(
+      <QueryClientProvider client={queryClient}>
+        <HerdrCoreWorkbench client={comp2Client} computerId="comp-2" />
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText("comp2 output")).toBeVisible();
+
+    await act(async () => {
+      resolveComp1Launch?.({
+        terminal: sampleTerminal({
+          address: "t-stale-comp1",
+          name: "stale-term",
+        }),
+      });
+    });
+
+    expect(screen.getByText("comp2 output")).toBeVisible();
+    expect(screen.queryByText("stale-term")).toBeNull();
+  });
 });

@@ -107,4 +107,16 @@ export const documentPageMessages = defineMessages("documentPage", {
   copyFailed: "Copy failed",
   copyLinkStatus: "Copy link status",
   documentCouldNotBeSent: "The Document could not be sent to the Room.",
+  backToLibrary: "Back to Library",
+  reloadDocument: "Reload document",
+  durableSaveFailed:
+    "Recent edits could not be saved durably. Editing is paused to protect your work.",
+  durableAckConflict:
+    "This document diverged from the server state. Reload to continue editing.",
+  unexpectedSaveAck:
+    "The server returned an unexpected save acknowledgement. Reload to continue editing.",
+  restoreCheckpointDescription:
+    "Restoring replaces the current document content with this checkpoint. Your current version remains in page history.",
+  restoreAction: "Restore",
+  alreadyLatestCheckpoint: "Already the latest checkpoint",
 });

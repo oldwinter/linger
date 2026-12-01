@@ -141,7 +141,7 @@ export function RoomNavigation({
   const liveOpsCount = countLiveOpsRooms(rooms, runningRoomIds, failedRoomIds);
   return (
     <NavigationDrawer
-      ariaLabel="Room navigation"
+      ariaLabel={t(navigationMessages.roomNavigation)}
       closeLabel={t(navigationMessages.closeNavigation)}
       onClose={onCloseMobile}
       open={mobileOpen}

@@ -24,6 +24,7 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { writeClipboardText } from "@/lib/clipboard";
 import { resolveMemoryDocumentLink } from "./memory-document-links";
 import {
   reportShare,
@@ -87,6 +88,7 @@ export function WikiGraphDailyPanel({
   const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
+  const mountedRef = useRef(true);
   const send = useMutation({
     mutationFn: async (input: {
       room: TeamHubRoomListItem;
@@ -112,7 +114,13 @@ export function WikiGraphDailyPanel({
         version: input.share.version,
       }),
   });
-  useEffect(() => () => clearTimeout(copyTimer.current), []);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearTimeout(copyTimer.current);
+    };
+  }, []);
 
   const pending =
     reports.isPending || (Boolean(listedEntry) && daily.isPending);
@@ -188,14 +196,16 @@ export function WikiGraphDailyPanel({
   async function copyReport(target: ReportShare) {
     let state: CopyNotice["state"];
     try {
-      await navigator.clipboard.writeText(target.text);
+      await writeClipboardText(target.text);
       state = "copied";
     } catch {
       state = "failed";
     }
+    if (!mountedRef.current) return;
     setCopy({ state, version: target.version });
     clearTimeout(copyTimer.current);
     copyTimer.current = setTimeout(() => {
+      if (!mountedRef.current) return;
       setCopy((current) =>
         current?.version === target.version ? undefined : current,
       );

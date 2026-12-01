@@ -17,6 +17,7 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { documentQueryKey } from "@/features/rooms/room-queries";
 import type { TeamHubDocumentHistoryEntry } from "@/features/teamhub/teamhub-types";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
+import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale, translate, type Translate } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
 
@@ -199,7 +200,7 @@ export function UnifiedDocumentTimelineDialog({
       {confirmRestoreOpen && selectedHistory ? (
         <ModalDialog
           closeOnBackdrop={!restore.isPending}
-          description="Restoring replaces the current document content with this checkpoint. Your current version remains in page history."
+          description={t(m.restoreCheckpointDescription)}
           footer={
             <>
               <Button
@@ -207,14 +208,14 @@ export function UnifiedDocumentTimelineDialog({
                 onClick={() => setConfirmRestoreOpen(false)}
                 tone="secondary"
               >
-                Cancel
+                {t(commonMessages.cancel)}
               </Button>
               <Button
                 loading={restore.isPending}
                 onClick={() => restore.mutate()}
                 tone="primary"
               >
-                Restore
+                {t(m.restoreAction)}
               </Button>
             </>
           }
@@ -382,7 +383,7 @@ function HistoryPreview({
             data-voice-risk="confirm"
             disabled={restorePending || isLatest}
             onClick={onRestore}
-            title={isLatest ? "Already the latest checkpoint" : undefined}
+            title={isLatest ? t(m.alreadyLatestCheckpoint) : undefined}
             tone="primary"
           >
             {restorePending ? (

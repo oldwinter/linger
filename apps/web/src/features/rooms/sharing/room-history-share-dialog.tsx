@@ -302,7 +302,7 @@ export function RoomHistoryShareDialog({
                   {!item.revoked && isConfirming ? (
                     <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-app-danger/30 bg-app-danger/5 px-2.5 py-2">
                       <p className="text-xs text-app-danger">
-                        Revoking permanently disables this shared link.
+                        {t(m.revokeWarning)}
                       </p>
                       <div className="flex items-center gap-1.5">
                         <Button
@@ -321,7 +321,7 @@ export function RoomHistoryShareDialog({
                           size="compact"
                           tone="danger"
                         >
-                          Confirm revoke
+                          {t(m.confirmRevoke)}
                         </Button>
                       </div>
                     </div>

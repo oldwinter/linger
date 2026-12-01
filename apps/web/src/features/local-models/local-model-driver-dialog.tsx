@@ -21,6 +21,7 @@ import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 import { formatBytes } from "@/lib/format-bytes";
 
@@ -188,7 +189,7 @@ export function UpdateDriverDialog({
   async function copyText(text: string, target: "command" | "gpu") {
     setCopyError(false);
     try {
-      await navigator.clipboard.writeText(text);
+      await writeClipboardText(text);
       setCopiedTarget(target);
     } catch {
       setCopyError(true);
@@ -199,12 +200,16 @@ export function UpdateDriverDialog({
     if (!desktopBridge) return;
     setLaunchError(null);
     setLaunchedApp(null);
-    const result = await desktopBridge.api.startInstall({
-      ...(gpuName ? { gpuName } : {}),
-      ...(reason.required_cuda ? { requiredCuda: reason.required_cuda } : {}),
-      ...(model ? { resumeModelId: model.id } : {}),
-    });
-    if (!result.ok && result.reason === "failed") {
+    try {
+      const result = await desktopBridge.api.startInstall({
+        ...(gpuName ? { gpuName } : {}),
+        ...(reason.required_cuda ? { requiredCuda: reason.required_cuda } : {}),
+        ...(model ? { resumeModelId: model.id } : {}),
+      });
+      if (!result.ok && result.reason === "failed") {
+        setLaunchError(t(m.driverDialogErrorInstallFailed));
+      }
+    } catch {
       setLaunchError(t(m.driverDialogErrorInstallFailed));
     }
   }
@@ -213,10 +218,14 @@ export function UpdateDriverDialog({
     if (!desktopBridge) return;
     setLaunchError(null);
     didOpenExternalRef.current = true;
-    const result = await desktopBridge.api.openNvidiaApp();
-    if (result.ok) {
-      setLaunchedApp(nvidiaAppLabel);
-    } else {
+    try {
+      const result = await desktopBridge.api.openNvidiaApp();
+      if (result.ok) {
+        setLaunchedApp(nvidiaAppLabel);
+      } else {
+        setLaunchError(t(m.driverDialogLaunchFailed, { app: nvidiaAppLabel }));
+      }
+    } catch {
       setLaunchError(t(m.driverDialogLaunchFailed, { app: nvidiaAppLabel }));
     }
   }
@@ -225,8 +234,12 @@ export function UpdateDriverDialog({
     setLaunchError(null);
     didOpenExternalRef.current = true;
     if (desktopBridge) {
-      const result = await desktopBridge.api.openOfficialDownload();
-      if (result.ok) return;
+      try {
+        const result = await desktopBridge.api.openOfficialDownload();
+        if (result.ok) return;
+      } catch {
+        // Fall back to opening the official download page in a browser tab.
+      }
     }
     window.open(NVIDIA_DRIVER_DOWNLOAD_URL, "_blank", "noopener,noreferrer");
   }
@@ -234,8 +247,12 @@ export function UpdateDriverDialog({
   async function handleOpenGuide() {
     didOpenExternalRef.current = true;
     if (desktopBridge) {
-      const result = await desktopBridge.api.openGuide();
-      if (result.ok) return;
+      try {
+        const result = await desktopBridge.api.openGuide();
+        if (result.ok) return;
+      } catch {
+        // Fall back to opening the driver guide in a browser tab.
+      }
     }
     window.open(NVIDIA_DRIVER_GUIDE_URL, "_blank", "noopener,noreferrer");
   }

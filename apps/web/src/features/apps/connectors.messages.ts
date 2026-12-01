@@ -148,8 +148,16 @@ export const connectorMessages = defineMessages("connectors", {
   saveKey: "Save key",
 
   // Window the authorization returns to
+  finishingAuthorization: "Finishing authorization…",
+  confirmingConnection: "Confirming your connection with Linger.",
   authorizationComplete: "Authorization complete",
   canCloseWindow: "You can close this window.",
+  stillVerifyingAuthorization: "Still verifying authorization",
+  returnToCheckConnection:
+    "Return to Linger to check your connection. You can close this window.",
+  authorizationCouldNotBeConfirmed: "Authorization could not be confirmed",
+  returnAndTryConnectingAgain:
+    "Return to Linger and try connecting again. You can close this window.",
 
   // Steps when the Feishu app behind lark-cli lacks the mail permissions
   feishuScopesTitle:

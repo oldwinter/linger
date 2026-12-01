@@ -586,8 +586,10 @@ export function MeetingAudioPlayer({
         {resumeFrom !== undefined ? (
           <p className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] leading-4 text-app-muted">
             <span>
-              Resumed at {formatPlaybackTime(resumeFrom)} /{" "}
-              {formatPlaybackTime(duration)}
+              {t(m.resumedAt, {
+                duration: formatPlaybackTime(duration),
+                position: formatPlaybackTime(resumeFrom),
+              })}
             </span>
             <button
               className="rounded-sm text-app-link underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"

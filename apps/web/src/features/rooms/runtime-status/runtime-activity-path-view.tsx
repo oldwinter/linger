@@ -669,6 +669,7 @@ function PlanMark({
     { kind: "plan" }
   >["steps"][number]["status"];
 }) {
+  const t = useT();
   if (status === "in_progress") {
     return (
       <Icon
@@ -681,7 +682,7 @@ function PlanMark({
   if (status === "completed") {
     return (
       <span
-        aria-label="Completed"
+        aria-label={t(m.stateCompleted)}
         className="mt-1 inline-flex shrink-0 text-app-success"
         role="img"
       >

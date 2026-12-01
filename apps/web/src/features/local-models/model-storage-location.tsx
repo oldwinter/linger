@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 import { formatBytes } from "@/lib/format-bytes";
 
@@ -107,15 +108,10 @@ function CopyPathButton({
   }
 
   function copy() {
-    const clipboard = navigator.clipboard;
-    if (clipboard?.writeText) {
-      void clipboard.writeText(path).then(
-        () => markCopied(),
-        () => selectCodeText(codeRef?.current ?? null),
-      );
-      return;
-    }
-    selectCodeText(codeRef?.current ?? null);
+    void writeClipboardText(path).then(
+      () => markCopied(),
+      () => selectCodeText(codeRef?.current ?? null),
+    );
   }
 
   return (

@@ -336,4 +336,105 @@ describe("UpdateDriverDialog", () => {
       screen.getByRole("button", { name: "Open NVIDIA App" }),
     ).toBeEnabled();
   });
+
+  it("handles rejected desktop IPC driver actions gracefully and routes GPU copy through writeClipboardText fallback", async () => {
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    const originalClipboard = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    const originalExecCommand = Object.getOwnPropertyDescriptor(
+      document,
+      "execCommand",
+    );
+
+    try {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: undefined,
+      });
+      const execCopy = vi.fn(() => true);
+      Object.defineProperty(document, "execCommand", {
+        configurable: true,
+        value: execCopy,
+      });
+
+      (window as { lingerDesktop?: unknown }).lingerDesktop = {
+        driverUpdate: {
+          clearInstallState: vi.fn(async () => {}),
+          getCapabilities: vi.fn(async () => ({
+            directInstallSupported: true,
+            nvidiaApp: "nvidia_app",
+            platform: "win32",
+          })),
+          getInstallState: vi.fn(async () => ({ phase: "idle" })),
+          onInstallState: vi.fn(() => () => {}),
+          openGuide: vi.fn(async () => {
+            throw new Error("IPC unavailable");
+          }),
+          openNvidiaApp: vi.fn(async () => {
+            throw new Error("IPC unavailable");
+          }),
+          openOfficialDownload: vi.fn(async () => {
+            throw new Error("IPC unavailable");
+          }),
+          startInstall: vi.fn(async () => {
+            throw new Error("IPC unavailable");
+          }),
+        },
+      };
+
+      const view = makeView();
+      render(
+        <UpdateDriverDialog
+          isLocalDesktop
+          model={view.models[0]!.model}
+          onClose={vi.fn()}
+          reason={{
+            detected_cuda: "12.8",
+            driver_version: "572.83",
+            required_cuda: "13.0",
+          }}
+          view={view}
+        />,
+      );
+
+      // Copy GPU name succeeds through execCommand fallback even without navigator.clipboard.
+      fireEvent.click(screen.getByRole("button", { name: "Copy GPU name" }));
+      await waitFor(() => expect(execCopy).toHaveBeenCalledWith("copy"));
+
+      // Rejected startInstall sets an accessible error instead of throwing unhandled rejection.
+      const installBtn = await screen.findByRole("button", {
+        name: "Install driver update",
+      });
+      fireEvent.click(installBtn);
+      expect(await screen.findByRole("status")).toHaveTextContent(
+        "The NVIDIA installer didn't finish.",
+      );
+
+      // Rejected openNvidiaApp sets launch failure feedback.
+      fireEvent.click(screen.getByRole("button", { name: "Open NVIDIA App" }));
+      expect(await screen.findByRole("status")).toHaveTextContent(
+        "Couldn't launch NVIDIA App automatically.",
+      );
+
+      // Rejected openGuide falls back to window.open.
+      fireEvent.click(
+        screen.getByRole("button", { name: "Read step-by-step guide" }),
+      );
+      await waitFor(() => expect(openSpy).toHaveBeenCalledTimes(1));
+    } finally {
+      openSpy.mockRestore();
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        delete (navigator as { clipboard?: unknown }).clipboard;
+      }
+      if (originalExecCommand) {
+        Object.defineProperty(document, "execCommand", originalExecCommand);
+      } else {
+        delete (document as { execCommand?: unknown }).execCommand;
+      }
+    }
+  });
 });

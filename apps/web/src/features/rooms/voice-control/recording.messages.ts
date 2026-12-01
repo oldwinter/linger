@@ -174,4 +174,6 @@ export const recordingMessages = defineMessages("recording", {
   whoIsSpeakingNamePlaceholder: "Name",
   whoIsSpeakingSubmit: "Use these names",
   whoIsSpeakingSaved: "This recording will use those names.",
+  nameTheVoices: "Name the voices",
+  seeItLarge: "See it large",
 });

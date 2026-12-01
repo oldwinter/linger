@@ -587,7 +587,7 @@ export function VoiceFocusSurface({
                 <div className="flex gap-2 rounded-lg px-2.5 py-1.5 text-sm leading-5 text-app-muted">
                   <Icon
                     icon={Loading03Icon}
-                    className="mt-[3px] shrink-0 animate-spin text-app-muted"
+                    className="mt-[3px] shrink-0 motion-safe:animate-spin text-app-muted"
                     size={14}
                   />
                   <span className="min-w-0 italic">{spoken.saying}</span>
@@ -798,7 +798,7 @@ function VoiceFocusNotices({
         <p className="flex items-start gap-1.5" role="status">
           <Icon
             icon={Loading03Icon}
-            className={`mt-[3px] shrink-0 text-app-warning ${finalizing ? "animate-spin" : ""}`}
+            className={`mt-[3px] shrink-0 text-app-warning ${finalizing ? "motion-safe:animate-spin" : ""}`}
             size={12}
           />
           {statusMessage}
@@ -881,6 +881,7 @@ function NameTheVoicesLink({ show }: { show: boolean }) {
 }
 
 function NameTheVoicesRouteLink() {
+  const t = useT();
   const tenantId = useParams().tenantId;
   if (!tenantId) return null;
   return (
@@ -888,7 +889,7 @@ function NameTheVoicesRouteLink() {
       className="self-start text-xs text-app-muted underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
       to={`/t/${encodeURIComponent(tenantId)}/voices`}
     >
-      Name the voices
+      {t(m.nameTheVoices)}
     </Link>
   );
 }
@@ -900,6 +901,7 @@ function SeeItLargeLink({ show }: { show: boolean }) {
 }
 
 function SeeItLargeRouteLink() {
+  const t = useT();
   const tenantId = useParams().tenantId;
   if (!tenantId) return null;
   return (
@@ -907,7 +909,7 @@ function SeeItLargeRouteLink() {
       className="self-start text-xs text-app-muted underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
       to={hearingPath(tenantId)}
     >
-      See it large
+      {t(m.seeItLarge)}
     </Link>
   );
 }

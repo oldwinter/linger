@@ -59,4 +59,9 @@ export const documentCommentsMessages = defineMessages("documentComments", {
     "Wait for the current comment request to finish before closing comments.",
   closingCommentsDiscardsDrafts:
     "Closing comments will discard unsent comments and unsaved edits.",
+  threadUpdateFailed: "The comment thread could not be updated.",
+  resolvedBy: "Resolved by {name}",
+  resolved: "Resolved",
+  reopen: "Reopen",
+  resolve: "Resolve",
 });

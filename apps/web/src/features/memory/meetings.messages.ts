@@ -153,4 +153,11 @@ export const meetingsMessages = defineMessages("meetings", {
 
   // List-load fallback on the meeting page (singular unavailable already exists).
   meetingsUnavailable: "Meetings are unavailable.",
+  meetingNotFound: "Meeting not found",
+  meetingNotFoundDescription:
+    "This meeting may have been deleted or is no longer available.",
+  backToMeetings: "Back to Meetings",
+  copyActions: "Copy actions",
+  outcomesProgress: "{done} of {total} done",
+  resumedAt: "Resumed at {position} / {duration}",
 });

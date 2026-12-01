@@ -170,4 +170,5 @@ export const herdrCoreMessages = defineMessages("herdrCore", {
   toggleSidebar: "Terminals",
   backToList: "All terminals",
   closePanel: "Close",
+  viewModeLabel: "Terminal view mode",
 });

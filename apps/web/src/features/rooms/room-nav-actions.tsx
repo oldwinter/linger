@@ -28,6 +28,7 @@ import type {
   TeamHubRoomListItem,
   TeamHubRoomPage,
 } from "@/features/teamhub/teamhub-types";
+import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import { canDeleteTenantAgent } from "./members/agent-permissions";
@@ -225,13 +226,14 @@ function roomMarkReadItems(
   markRead: ReturnType<typeof useRoomMarkRead>,
   roomId: string,
   throughRoomSeq: number | undefined,
+  t: Translate,
 ): ActionMenuItem[] {
   if (throughRoomSeq === undefined) return [];
   return [
     {
       disabled: markRead.isPending,
       icon: <Icon icon={Tick02Icon} size={14} />,
-      label: "Mark as read",
+      label: t(roomListMessages.markAsRead),
       onSelect: () => {
         if (markRead.isPending) return;
         markRead.reset();
@@ -242,10 +244,11 @@ function roomMarkReadItems(
 }
 
 function RoomMarkReadStatus({ failed }: { failed: boolean }) {
+  const t = useT();
   if (!failed) return null;
   return (
     <span className="text-xs leading-4 text-app-danger" role="alert">
-      Could not mark as read.
+      {t(roomListMessages.markAsReadFailed)}
     </span>
   );
 }
@@ -375,7 +378,7 @@ export function RoomMentionMenu({
         },
       ];
   const items: ActionMenuItem[] = [
-    ...roomMarkReadItems(markRead, roomId, markReadThrough),
+    ...roomMarkReadItems(markRead, roomId, markReadThrough, t),
     ...mentionItems,
     ...roomItems,
     ...(muted
@@ -458,7 +461,7 @@ export function AgentRowMenu({
             label: t(roomSurfaceMessages.copyRoomLink),
             onSelect: link.copy,
           },
-          ...roomMarkReadItems(markRead, roomId, markReadThrough),
+          ...roomMarkReadItems(markRead, roomId, markReadThrough, t),
           {
             danger: true,
             disabled: !canDelete,
