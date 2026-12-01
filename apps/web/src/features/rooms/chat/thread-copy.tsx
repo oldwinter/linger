@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { showToast } from "@/components/ui/toast-store";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
+import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
@@ -30,6 +31,7 @@ export function ThreadCopyAction({
   actorDisplayNames: Record<string, string>;
   messages: readonly TeamHubMessage[];
 }) {
+  const t = useT();
   const feedback = useCopyFeedback();
 
   function copy() {
@@ -54,7 +56,7 @@ export function ThreadCopyAction({
         size="compact"
         tone="ghost"
       >
-        Copy thread
+        {t(chatMessages.copyThread)}
       </Button>
     </div>
   );
@@ -138,16 +140,17 @@ function useCopyFeedback() {
 }
 
 function CopyFeedback({ state }: { state: CopyState }) {
+  const t = useT();
   return (
     <>
       {state === "copied" ? (
         <span className="text-xs leading-4 text-app-muted" role="status">
-          Copied
+          {t(commonMessages.copied)}
         </span>
       ) : null}
       {state === "failed" ? (
         <span className="text-xs leading-4 text-app-danger" role="alert">
-          Copy failed
+          {t(commonMessages.copyFailed)}
         </span>
       ) : null}
     </>

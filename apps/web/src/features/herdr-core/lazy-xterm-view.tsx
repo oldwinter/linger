@@ -19,6 +19,7 @@ import {
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -28,6 +29,7 @@ import type {
   HerdrCoreAttachClientMessage,
   HerdrCoreAttachServerMessage,
 } from "./types";
+import { useHerdrClipboard } from "./use-herdr-clipboard";
 import { resolveXtermTheme, XTERM_FONT_FAMILY } from "./xterm-theme";
 
 interface XtermLike {
@@ -104,7 +106,7 @@ export function LazyXtermView({
   const [uploading, setUploading] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [landedFile, setLandedFile] = useState<LandedFileNotice | null>(null);
-  const [copiedPath, setCopiedPath] = useState(false);
+  const pathCopy = useHerdrClipboard();
   const [reconnectToken, setReconnectToken] = useState(0);
   const [observeNudge, setObserveNudge] = useState(false);
 
@@ -191,11 +193,19 @@ export function LazyXtermView({
 
   const copyLandedPath = useCallback(() => {
     if (!landedFile) return;
-    void navigator.clipboard?.writeText(landedFile.path).then(() => {
-      setCopiedPath(true);
-      window.setTimeout(() => setCopiedPath(false), 1_500);
-    });
-  }, [landedFile]);
+    pathCopy.copy(landedFile.path);
+  }, [landedFile, pathCopy]);
+
+  const copiedPath = Boolean(
+    landedFile &&
+    pathCopy.state.status === "copied" &&
+    pathCopy.state.target === landedFile.path,
+  );
+  const copyPathFailed = Boolean(
+    landedFile &&
+    pathCopy.state.status === "failed" &&
+    pathCopy.state.target === landedFile.path,
+  );
 
   // Effect depends ONLY on resource identity (client, address, history, reconnectToken).
   // Terminal dimension updates from polling never recreate the WS or xterm canvas.
@@ -265,13 +275,14 @@ export function LazyXtermView({
       case "connecting":
         return {
           label: t(m.connectingPty),
-          dotClass: "bg-muted-foreground animate-pulse",
+          dotClass: "bg-muted-foreground motion-safe:animate-pulse",
           textClass: "text-muted-foreground",
         };
       case "reconnecting":
         return {
           label: t(m.reconnectingPty),
-          dotClass: "bg-[var(--app-status-warning-text)] animate-pulse",
+          dotClass:
+            "bg-[var(--app-status-warning-text)] motion-safe:animate-pulse",
           textClass: "text-[var(--app-status-warning-text)]",
         };
       case "error":
@@ -447,13 +458,22 @@ export function LazyXtermView({
               aria-label={t(m.dismissNotice)}
               className="rounded p-1 opacity-70 hover:opacity-100"
               data-voice-close
-              onClick={() => setLandedFile(null)}
+              onClick={() => {
+                setLandedFile(null);
+                pathCopy.reset();
+              }}
               type="button"
             >
               <Icon icon={Cancel01Icon} size={12} />
             </button>
           </div>
         </div>
+      ) : null}
+
+      {copyPathFailed ? (
+        <p className="text-xs text-app-danger" role="alert">
+          {t(commonMessages.copyFailed)}
+        </p>
       ) : null}
 
       {/* xterm.js canvas host */}

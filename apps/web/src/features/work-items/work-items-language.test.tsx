@@ -2,12 +2,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { Suspense } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
+import { defineGlobalProperty } from "@/test/global-properties";
 import {
   createTestTeamHubRuntime,
   type TestTeamHubRuntime,
@@ -212,6 +213,61 @@ describe("the Dashboard in the language on screen", () => {
     expect(
       within(detail).getByRole("button", { name: words.postComment }),
     ).toHaveAttribute("data-voice-risk", "never");
+  });
+
+  it("translates mandate attribution and bulk Copy links in Chinese", async () => {
+    await setLanguage("zh-CN");
+    const runtime = createTestTeamHubRuntime();
+    const human = runtime.seed.identity.actors[0]!;
+    runtime.seed.workItems = [
+      workItem(human, {
+        id: "workitem-mandate-zh",
+        mandate: {
+          event_external_id: "evt-1",
+          event_source: "manual",
+          guideline_version: 1,
+          owner_actor_id: human.id,
+          recorded_at: "2026-07-30T00:00:00Z",
+          revoked: true,
+          rule_id: "rule-1",
+          rule_text: "Triage nightly alerts",
+          strength: "create_and_delegate",
+        },
+        number: 12,
+        title: "Investigate nightly alert",
+      }),
+    ];
+
+    renderPage(runtime, "/t/tenant-northstar/dashboard");
+
+    expect(
+      await screen.findByText(
+        words.mandateCreatedAndDelegatedRevoked.replace(
+          "{rule}",
+          "Triage nightly alerts",
+        ),
+      ),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: words.selectAll }));
+    expect(
+      await screen.findByRole("button", { name: words.copyLinks }),
+    ).toBeVisible();
+
+    const writeText = vi.fn(async () => undefined);
+    defineGlobalProperty(navigator, "clipboard", {
+      value: { writeText },
+    });
+    fireEvent.click(screen.getByRole("button", { name: words.exportAndShare }));
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: words.copyBoardMarkdown }),
+    );
+    expect(writeText).toHaveBeenCalledWith(
+      expect.stringContaining(words.sortUpdated),
+    );
+    expect(writeText).not.toHaveBeenCalledWith(
+      expect.stringContaining("Recently updated"),
+    );
   });
 });
 

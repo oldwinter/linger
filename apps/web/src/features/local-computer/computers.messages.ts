@@ -288,7 +288,7 @@ export const computersMessages = defineMessages("computers", {
   computerNoLongerConnected:
     "This Computer is no longer connected to your account.",
   noLocalComputerYet:
-    "You don't have a Local Computer yet. Connect one in Settings > Computers first. Cloud Computers can't use your browser.",
+    "You don't have a Local Computer yet. Connect one in <link>Settings › Computers</link> first. Cloud Computers can't use your browser.",
   computer: "Computer",
   computerOfflineOption: "{computer} (offline)",
   replaceToken: "Replace token",

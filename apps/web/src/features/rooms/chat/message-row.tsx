@@ -1157,8 +1157,8 @@ function ConversationMessageActions({
           role="status"
         >
           {pocketSave === "saved"
-            ? "Saved to Pocket Note"
-            : "Couldn’t save to Pocket Note"}
+            ? t(chatMessages.savedToPocketNote)
+            : t(chatMessages.saveToPocketNoteFailed)}
         </span>
       ) : null}
     </div>

@@ -24,6 +24,8 @@ interface ModelBrandAsset {
   /** Whether the logo is a full-bleed square badge/avatar vs a transparent mark. */
   readonly fullBleed?: boolean;
   readonly id: string;
+  /** Pure-black SVG loaded via `<img>`; inverted in Town Dark mode for contrast. */
+  readonly monochrome?: boolean;
   readonly src: string;
 }
 
@@ -34,11 +36,11 @@ const familyBrands: Partial<
   deepseek: { id: "deepseek", src: deepseekLogo },
   gemma: { id: "gemma", src: gemmaLogo },
   glm: { id: "glm", src: glmLogo },
-  grok: { id: "grok", src: grokLogo },
+  grok: { id: "grok", monochrome: true, src: grokLogo },
   kimi: { fullBleed: true, id: "kimi", src: kimiLogo },
   llama: { id: "meta", src: metaLogo },
   mistral: { id: "mistral", src: mistralLogo },
-  openai: { id: "openai", src: openaiLogo },
+  openai: { id: "openai", monochrome: true, src: openaiLogo },
   phi: { id: "phi", src: phiLogo },
   qwen: { id: "qwen", src: qwenLogo },
 };
@@ -179,6 +181,7 @@ function BrandIconTile({
               : "size-[19px] object-contain",
             muted && "opacity-75 grayscale",
           )}
+          data-brand-monochrome={brand.monochrome ? "true" : undefined}
           src={brand.src}
         />
       ) : (

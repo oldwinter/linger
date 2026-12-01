@@ -17,7 +17,8 @@ import {
   type TestRouteRequest,
 } from "@/test/teamhub-test-server";
 
-import { translate } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { formatTimeOfDay } from "./routine-cadence";
 import { routinesMessages } from "./routines.messages";
 import { RemindersPanel } from "./reminders-panel";
@@ -134,8 +135,12 @@ function sentBody(
   return handler.mock.calls[call]?.[0].body;
 }
 
-async function chooseWhen(dialog: HTMLElement, label: string) {
-  fireEvent.click(within(dialog).getByRole("combobox", { name: "When" }));
+async function chooseWhen(
+  dialog: HTMLElement,
+  label: string,
+  comboboxName = "When",
+) {
+  fireEvent.click(within(dialog).getByRole("combobox", { name: comboboxName }));
   fireEvent.click(await within(dialog).findByRole("option", { name: label }));
 }
 
@@ -1168,5 +1173,50 @@ describe("minute-interval routines", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("Daily brief")).toBeVisible();
+  });
+
+  it("localizes past-time validation messages in RoutineDialog when zh-CN is active", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 10, 14, 14, 30, 0));
+    await setLanguage("zh-CN");
+    try {
+      const createRoomRoutine = vi.fn<TestRouteHandler>(() => reminder);
+      renderPanel({ listRoomRoutines: list([]), createRoomRoutine });
+      fireEvent.click(
+        await screen.findByRole("button", { name: zhCN.routines.newRoutine }),
+      );
+      const dialog = screen.getByRole("dialog", {
+        name: zhCN.routines.newRoutine,
+      });
+      fireEvent.change(
+        within(dialog).getByLabelText(zhCN.routines.instruction),
+        {
+          target: { value: "Check evening deploy" },
+        },
+      );
+
+      await chooseWhen(dialog, zhCN.routines.today, zhCN.routines.when);
+      expect(
+        within(dialog).getByText(zhCN.routines.pastTimeToday),
+      ).toBeVisible();
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: zhCN.routines.create }),
+      );
+      expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+        zhCN.routines.pastTimeToday,
+      );
+
+      await chooseWhen(dialog, zhCN.routines.whenDate, zhCN.routines.when);
+      fireEvent.change(within(dialog).getByLabelText(zhCN.routines.date), {
+        target: { value: "2026-11-13" },
+      });
+      expect(
+        within(dialog).getByText(zhCN.routines.pastDateTime),
+      ).toBeVisible();
+      expect(createRoomRoutine).not.toHaveBeenCalled();
+    } finally {
+      resetLanguageForTest();
+      vi.useRealTimers();
+    }
   });
 });

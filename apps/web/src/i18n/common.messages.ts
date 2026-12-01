@@ -16,6 +16,7 @@ export const commonMessages = defineMessages("common", {
   open: "Open",
   copy: "Copy",
   copied: "Copied",
+  copyFailed: "Copy failed",
   search: "Search",
   save: "Save",
   delete: "Delete",

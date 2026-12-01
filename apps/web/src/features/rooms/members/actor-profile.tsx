@@ -428,7 +428,7 @@ function HumanProfileContent({
         <div className="mt-4 flex flex-wrap items-center gap-2">
           <h3 className="text-lg">{actor.display_name}</h3>
           <span className="rounded-sm bg-muted px-1.5 py-0.5 text-2xs font-medium text-muted-foreground">
-            Member
+            {t(agentInfoMessages.member)}
           </span>
         </div>
         <p className="mt-1 text-sm text-app-subtle">

@@ -34,6 +34,8 @@ export const roomSettingsMessages = defineMessages("roomSettings", {
   agentsUnavailable: "Your agents are unavailable",
   loadingAgents: "Loading your agents...",
   everyoneAdded: "Every Tenant Actor is already in this Room.",
+  everyoneInSpaceAdded: "Everyone in this space is already in this Room.",
+  copyMembers: "Copy members",
 
   addRoomMembers: "Add Room members",
   goBack: "Go back",

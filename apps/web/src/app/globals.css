@@ -36,6 +36,9 @@
   --color-app-voice-island-control-hover: var(--app-voice-island-control-hover);
   --color-app-voice-end: var(--app-voice-end);
   --color-app-voice-end-hover: var(--app-voice-end-hover);
+  --color-app-field-focus: var(--app-field-focus);
+  --color-app-status-success-surface: var(--app-status-success-surface);
+  --color-app-status-success-text: var(--app-status-success-text);
   --color-app-success: var(--app-status-success-text);
   --color-app-warning: var(--app-status-warning-text);
   --color-app-work-surface: var(--app-work-surface);
@@ -475,6 +478,11 @@ a[href][aria-disabled="true"],
   display: block;
   width: 8rem;
   height: auto;
+  color: #141414;
+}
+
+.auth-brand-wordmark-dot {
+  fill: #fda946;
 }
 
 .linger-brand-mark {
@@ -5680,6 +5688,18 @@ button.question-choice:focus-visible {
 :root[data-theme="dark"] .bn-container [data-content-type="codeBlock"] pre {
   background: hsl(var(--town-muted));
   border-color: hsl(var(--town-border));
+}
+
+/* Keep the Linger wordmark letterforms light in Town Dark without inverting the
+   warm amber brand dot (#fda946). */
+:root[data-theme="dark"] .auth-brand-wordmark {
+  color: var(--app-ink);
+}
+
+/* Monochrome black SVGs rendered via <img> ignore CSS currentColor and vanish
+   on Town Dark surfaces unless inverted. */
+:root[data-theme="dark"] img[data-brand-monochrome="true"] {
+  filter: invert(1);
 }
 
 .toast-item-enter {

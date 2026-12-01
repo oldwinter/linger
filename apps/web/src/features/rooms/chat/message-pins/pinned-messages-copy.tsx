@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { commonMessages } from "@/i18n/common.messages";
+import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 
+import { roomSurfaceMessages } from "../../room-surface.messages";
 import {
   pinnedMessagesMarkdown,
   type PinnedMessagesMarkdownPin,
@@ -29,6 +32,7 @@ export function PinnedMessagesCopyAction({
   roomName: string;
   tenantId: string;
 }) {
+  const t = useT();
   const [state, setState] = useState<CopyState>("idle");
   const resetTimer = useRef<number | undefined>(undefined);
 
@@ -54,12 +58,12 @@ export function PinnedMessagesCopyAction({
     <span className="flex items-center gap-1">
       {state === "copied" ? (
         <span className="text-2xs leading-4 text-app-muted" role="status">
-          Copied
+          {t(commonMessages.copied)}
         </span>
       ) : null}
       {state === "failed" ? (
         <span className="text-2xs leading-4 text-app-danger" role="alert">
-          Copy failed
+          {t(commonMessages.copyFailed)}
         </span>
       ) : null}
       <Button
@@ -68,7 +72,7 @@ export function PinnedMessagesCopyAction({
         size="compact"
         tone="ghost"
       >
-        Copy pins
+        {t(roomSurfaceMessages.copyPins)}
       </Button>
     </span>
   );

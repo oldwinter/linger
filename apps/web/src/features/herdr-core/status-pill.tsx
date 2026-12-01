@@ -93,14 +93,15 @@ function resolvePresentation(
         label: t(m.statusBlocked),
         badgeClass:
           "border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] text-[var(--app-status-warning-text)]",
-        dotClass: "bg-[var(--app-status-warning-text)] animate-pulse",
+        dotClass:
+          "bg-[var(--app-status-warning-text)] motion-safe:animate-pulse",
       };
     case "working":
       return {
         label: t(m.statusWorking),
         badgeClass:
           "border-[var(--app-card-info-border)] bg-[var(--app-card-info-surface)] text-[var(--app-card-info-text)]",
-        dotClass: "bg-[var(--app-card-info-text)] animate-pulse",
+        dotClass: "bg-[var(--app-card-info-text)] motion-safe:animate-pulse",
       };
     case "done":
       return {

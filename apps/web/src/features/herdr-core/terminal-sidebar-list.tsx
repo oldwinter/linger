@@ -14,6 +14,7 @@ import { useMemo, useState, type FormEvent } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -37,6 +38,7 @@ import type {
   HerdrCoreMachine,
   HerdrCoreTerminal,
 } from "./types";
+import { useHerdrClipboard } from "./use-herdr-clipboard";
 
 interface TerminalSidebarListProps {
   readonly terminals: readonly HerdrCoreTerminal[];
@@ -102,7 +104,7 @@ export function TerminalSidebarList({
   const [showExtraFilters, setShowExtraFilters] = useState(
     Boolean(filters.workItemId.trim()),
   );
-  const [copiedAddress, setCopiedAddress] = useState<string | null>(null);
+  const addressCopy = useHerdrClipboard();
 
   const sourceList = allTerminals ?? terminals;
   const statusCounts = useMemo(() => {
@@ -160,12 +162,7 @@ export function TerminalSidebarList({
   }
 
   function handleCopyAddress(address: string) {
-    void navigator.clipboard?.writeText(address).then(() => {
-      setCopiedAddress(address);
-      window.setTimeout(() => {
-        setCopiedAddress((prev) => (prev === address ? null : prev));
-      }, 1_500);
-    });
+    addressCopy.copy(address);
   }
 
   const hasRoomHiddenLive =
@@ -474,7 +471,14 @@ export function TerminalSidebarList({
                   {flattenTerminalTree(group.nodes).map((node) => (
                     <TerminalRowItem
                       adopting={adoptingAddress === node.terminal.address}
-                      copied={copiedAddress === node.terminal.address}
+                      copied={
+                        addressCopy.state.status === "copied" &&
+                        addressCopy.state.target === node.terminal.address
+                      }
+                      copyFailed={
+                        addressCopy.state.status === "failed" &&
+                        addressCopy.state.target === node.terminal.address
+                      }
                       herdrAppDoc={herdrAppDoc}
                       key={node.terminal.address}
                       node={node}
@@ -503,7 +507,14 @@ export function TerminalSidebarList({
             {flatNodes.map((node) => (
               <TerminalRowItem
                 adopting={adoptingAddress === node.terminal.address}
-                copied={copiedAddress === node.terminal.address}
+                copied={
+                  addressCopy.state.status === "copied" &&
+                  addressCopy.state.target === node.terminal.address
+                }
+                copyFailed={
+                  addressCopy.state.status === "failed" &&
+                  addressCopy.state.target === node.terminal.address
+                }
                 herdrAppDoc={herdrAppDoc}
                 key={node.terminal.address}
                 node={node}
@@ -614,6 +625,7 @@ function TerminalRowItem({
   roomId,
   selected,
   copied,
+  copyFailed,
   adopting,
   spaceInput,
   syncing,
@@ -629,6 +641,7 @@ function TerminalRowItem({
   readonly roomId?: string;
   readonly selected: boolean;
   readonly copied: boolean;
+  readonly copyFailed: boolean;
   readonly adopting: boolean;
   readonly spaceInput: string;
   readonly syncing: boolean;
@@ -691,20 +704,30 @@ function TerminalRowItem({
             <HerdrCoreStatusPill terminal={terminal} />
           </button>
 
-          <button
-            aria-label={
-              copied
-                ? t(m.addressCopied, { address: terminal.address })
-                : t(m.copyAddress, { address: terminal.address })
-            }
-            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-transparent px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground transition-colors hover:border-border hover:bg-card hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            onClick={onCopyAddress}
-            title={t(m.copyAddress, { address: terminal.address })}
-            type="button"
-          >
-            <span>{terminal.address}</span>
-            <Icon icon={copied ? Tick02Icon : ClipboardCopyIcon} size={10} />
-          </button>
+          <div className="flex shrink-0 flex-col items-end gap-0.5">
+            <button
+              aria-label={
+                copied
+                  ? t(m.addressCopied, { address: terminal.address })
+                  : t(m.copyAddress, { address: terminal.address })
+              }
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-transparent px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground transition-colors hover:border-border hover:bg-card hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={onCopyAddress}
+              title={t(m.copyAddress, { address: terminal.address })}
+              type="button"
+            >
+              <span>{terminal.address}</span>
+              <Icon icon={copied ? Tick02Icon : ClipboardCopyIcon} size={10} />
+            </button>
+            {copyFailed ? (
+              <span
+                className="text-[10px] font-medium text-app-danger"
+                role="alert"
+              >
+                {t(commonMessages.copyFailed)}
+              </span>
+            ) : null}
+          </div>
         </div>
 
         {/* Metadata row: template, work item, room badge, cwd, sub-agents */}

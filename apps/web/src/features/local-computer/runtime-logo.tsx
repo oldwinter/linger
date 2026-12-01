@@ -35,6 +35,7 @@ export function RuntimeLogo({
         !active && "opacity-45 grayscale",
         className,
       )}
+      data-brand-monochrome={type === "pi" ? "true" : undefined}
       height={size}
       src={logos[type]}
       width={size}

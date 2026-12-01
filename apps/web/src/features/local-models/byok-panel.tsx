@@ -521,8 +521,7 @@ export function ByokPanel({
               className="mt-1.5 text-xs text-muted-foreground"
               id={`${ids}-key-hint`}
             >
-              For security, saved keys are only reused for the original endpoint
-              host. Enter a key for the new host.
+              {t(m.byokOriginKeyHint)}
             </p>
           ) : null}
         </div>

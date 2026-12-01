@@ -23,6 +23,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { TeamHubApi } from "@/features/teamhub/teamhub-api";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -53,6 +54,7 @@ import type {
   HerdrCoreLaunchRequest,
   HerdrCoreTerminal,
 } from "./types";
+import { useHerdrClipboard } from "./use-herdr-clipboard";
 
 // Strictly lazy-loaded so Light Mode and initial Room renders never download xterm.
 const LazyXtermView = lazy(() =>
@@ -94,8 +96,8 @@ export function HerdrCoreWorkbench({
     useState<DesktopHerdrCoreBridgeInfo | null>(null);
   const [startingLocalCore, setStartingLocalCore] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
-  const [copiedStartCmd, setCopiedStartCmd] = useState(false);
-  const [copiedAddress, setCopiedAddress] = useState(false);
+  const startCmdCopy = useHerdrClipboard();
+  const addressCopy = useHerdrClipboard();
 
   useEffect(() => {
     if (!isDesktopLocalComputer || !desktopApi || providedClient) {
@@ -333,19 +335,26 @@ export function HerdrCoreWorkbench({
   }
 
   function copyStartCommand() {
-    void navigator.clipboard?.writeText(START_COMMAND).then(() => {
-      setCopiedStartCmd(true);
-      window.setTimeout(() => setCopiedStartCmd(false), 1_500);
-    });
+    startCmdCopy.copy(START_COMMAND);
   }
 
   function copySelectedAddress() {
     if (!selectedTerminal) return;
-    void navigator.clipboard?.writeText(selectedTerminal.address).then(() => {
-      setCopiedAddress(true);
-      window.setTimeout(() => setCopiedAddress(false), 1_500);
-    });
+    addressCopy.copy(selectedTerminal.address);
   }
+
+  const copiedStartCmd = startCmdCopy.state.status === "copied";
+  const startCmdCopyFailed = startCmdCopy.state.status === "failed";
+  const copiedAddress = Boolean(
+    selectedTerminal &&
+    addressCopy.state.status === "copied" &&
+    addressCopy.state.target === selectedTerminal.address,
+  );
+  const addressCopyFailed = Boolean(
+    selectedTerminal &&
+    addressCopy.state.status === "failed" &&
+    addressCopy.state.target === selectedTerminal.address,
+  );
 
   const statusError =
     statusQuery.error instanceof HerdrCoreApiError ? statusQuery.error : null;
@@ -532,6 +541,11 @@ export function HerdrCoreWorkbench({
                   <span>{copiedStartCmd ? t(m.copied) : t(m.copyCommand)}</span>
                 </Button>
               </div>
+              {startCmdCopyFailed ? (
+                <p className="text-xs text-app-danger" role="alert">
+                  {t(commonMessages.copyFailed)}
+                </p>
+              ) : null}
             </div>
           ) : null}
           {startError ? (
@@ -616,6 +630,14 @@ export function HerdrCoreWorkbench({
                           size={11}
                         />
                       </button>
+                      {addressCopyFailed ? (
+                        <span
+                          className="shrink-0 text-[11px] font-medium text-app-danger"
+                          role="alert"
+                        >
+                          {t(commonMessages.copyFailed)}
+                        </span>
+                      ) : null}
                     </div>
 
                     {selectedTerminal.state === "live" ? (

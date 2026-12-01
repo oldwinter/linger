@@ -780,10 +780,7 @@ function ComputerModels({
           ) : null}
           {shownTab === "byok" && status.mode === "subscription" ? (
             <div className="mt-6">
-              <FormFeedback tone="info">
-                This computer currently uses Subscription. Switching away from
-                Subscription cannot be reversed from this page.
-              </FormFeedback>
+              <FormFeedback tone="info">{t(m.subscriptionNotice)}</FormFeedback>
             </div>
           ) : null}
           <ByokPanel
@@ -802,10 +799,7 @@ function ComputerModels({
           <ModelStorageSummaryRow isLocalDesktop={isLocalDesktop} view={view} />
           {status?.mode === "subscription" ? (
             <div className="mt-5">
-              <FormFeedback tone="info">
-                This computer currently uses Subscription. Switching away from
-                Subscription cannot be reversed from this page.
-              </FormFeedback>
+              <FormFeedback tone="info">{t(m.subscriptionNotice)}</FormFeedback>
             </div>
           ) : null}
           <Library

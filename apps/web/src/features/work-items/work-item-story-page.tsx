@@ -168,10 +168,12 @@ export function WorkItemStoryPage() {
               ) : null}
               {item.mandate ? (
                 <p className="mt-3 text-sm text-muted-foreground">
-                  {item.mandate.strength === "create_and_delegate"
-                    ? "Created and handed off"
-                    : "Created"}{" "}
-                  by Another Me under “{item.mandate.rule_text}”.
+                  {t(
+                    item.mandate.strength === "create_and_delegate"
+                      ? m.mandateStoryCreatedAndHandedOff
+                      : m.mandateStoryCreated,
+                    { rule: item.mandate.rule_text },
+                  )}
                 </p>
               ) : null}
             </header>

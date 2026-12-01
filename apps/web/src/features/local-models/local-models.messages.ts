@@ -300,6 +300,9 @@ export const localModelsMessages = defineMessages("localModels", {
   modeByok: "BYOK",
   modeLocal: "Local model",
   modeSubscription: "Subscription",
+  modeVoice: "Voice",
+  subscriptionNotice:
+    "This computer currently uses Subscription. Switching away from Subscription cannot be reversed from this page.",
   sourceByok: "BYOK · {model}",
   sourceSubscription: "Subscription · {runtime}",
   byokExplanation: "Use your own OpenAI- or Anthropic-compatible endpoint.",
@@ -327,6 +330,8 @@ export const localModelsMessages = defineMessages("localModels", {
   voiceFailedToLoad: "Speech model failed to load",
   byokUrl: "API URL",
   byokUrlInvalid: "Enter a full http(s) URL without query parameters.",
+  byokOriginKeyHint:
+    "For security, saved keys are only reused for the original endpoint host. Enter a key for the new host.",
   byokEdit: "Edit",
   byokChangeKey: "Change",
   byokKeepSavedKey: "Keep saved",

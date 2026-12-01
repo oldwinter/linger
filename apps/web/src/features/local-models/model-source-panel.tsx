@@ -277,7 +277,7 @@ export function ModelSourceTabs({
                   />
                 ) : null}
                 {mode === "voice"
-                  ? (voiceLabel ?? "Voice")
+                  ? (voiceLabel ?? t(m.modeVoice))
                   : t(modelSourceModeLabels[mode])}
               </>
             ),

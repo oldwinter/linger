@@ -42,6 +42,9 @@ export const sidePanelMessages = defineMessages("sidePanel", {
   loadingTerminals: "Loading terminals",
   loadingFile: "Loading file",
   loadingActivity: "Loading activity",
+  noThreadSelected: "No thread selected",
+  noThreadSelectedBody:
+    "Choose Reply in Thread on any message in this Room to follow and continue the discussion here.",
   taskLoadFailedTitle: "Task could not be loaded",
   taskLoadFailedBody: "The complete Room history could not be loaded.",
   taskLoadingTitle: "Loading Task",

@@ -161,7 +161,7 @@ function CopyEndpoint({ endpoint, name }: { endpoint: string; name: string }) {
         </span>
       ) : copyState === "failed" ? (
         <span className="shrink-0 text-xs text-app-danger" role="alert">
-          Copy failed
+          {t(commonMessages.copyFailed)}
         </span>
       ) : null}
     </span>
