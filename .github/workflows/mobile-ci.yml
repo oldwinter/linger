@@ -2,6 +2,7 @@ name: Mobile Companion CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     paths:
       - "mobile/**"
       - "apps/desktop/src/main/companion/**"
@@ -20,19 +21,68 @@ permissions:
 
 concurrency:
   group: mobile-ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded PR runs so stale commits never hold macOS runner slots,
+  # while letting main pushes finish cleanly to keep caches warm.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   GOTOOLCHAIN: auto
   MYGO_VERSION: v0.10.1-0.20261123162213-5fe46f2dd0be
 
 jobs:
+  changes:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      mobile: ${{ steps.filter.outputs.mobile }}
+      desktop: ${{ steps.filter.outputs.desktop }}
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != pull_request ]; then
+            printf 'mobile=true\ndesktop=true\n' >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git -c core.quotePath=false diff --name-only "origin/${BASE_REF}...HEAD")"
+          mobile=false
+          desktop=false
+          while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            case "$path" in
+              .github/workflows/mobile-ci.yml)
+                mobile=true
+                desktop=true
+                ;;
+              mobile/*)
+                mobile=true
+                ;;
+              apps/desktop/src/main/companion/* | apps/desktop/src/main/mobile-companion*)
+                desktop=true
+                ;;
+            esac
+          done <<<"$changed"
+          printf 'mobile=%s\ndesktop=%s\n' "$mobile" "$desktop" >>"$GITHUB_OUTPUT"
+
   mobile-go-test:
     name: Mobile Go Vet, Race Tests & Builds
+    needs: changes
+    if: needs.changes.outputs.mobile == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: mobile/go.mod
           cache-dependency-path: mobile/go.sum
@@ -60,10 +110,17 @@ jobs:
 
   mobile-ios-sim-build:
     name: Mobile iOS Simulator Build
-    runs-on: macos-latest
+    needs: changes
+    if: needs.changes.outputs.mobile == 'true'
+    # Use the standard Intel macOS 26 pool (4 CPU, 14 GB RAM) rather than the
+    # contended macOS arm64 pool (macos-latest / macos-15), which has suffered
+    # 15-minute runner acquisition timeouts; mygo cross-compiles the arm64 iOS
+    # Simulator bundle via xcrun on any macOS host with Xcode.
+    runs-on: macos-26-intel
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: mobile/go.mod
           cache-dependency-path: mobile/go.sum
@@ -78,17 +135,29 @@ jobs:
 
   mobile-android-apk-build:
     name: Mobile Android ARM64 APK Build
+    needs: changes
+    if: needs.changes.outputs.mobile == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: mobile/go.mod
           cache-dependency-path: mobile/go.sum
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: mobile-gradle-${{ runner.os }}-${{ env.MYGO_VERSION }}-${{ hashFiles('mobile/go.sum', 'mobile/mygo.json') }}
+          restore-keys: |
+            mobile-gradle-${{ runner.os }}-${{ env.MYGO_VERSION }}-
+            mobile-gradle-${{ runner.os }}-
       - name: Install Android SDK platform, build-tools, NDK & CMake
         run: |
           set -euo pipefail
@@ -119,9 +188,12 @@ jobs:
 
   desktop-companion-check:
     name: Desktop Companion Gateway Tests & Typecheck
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
         with:
           go: false
