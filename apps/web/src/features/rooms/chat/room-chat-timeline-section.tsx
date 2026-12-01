@@ -63,8 +63,10 @@ export function RoomChatTimelineSection({
     onboarding,
     presentedMessages,
     readBoundary,
+    settledLiveReplyMessageIds,
     timeline,
     voiceLiveDraft,
+    voiceLiveReplies,
   } = state;
   const [asOf, setAsOf] = useState<string>();
   const earlierEnd = earlierConversationEnd(presentedMessages, asOf);
@@ -158,7 +160,9 @@ export function RoomChatTimelineSection({
         }
         messages={visibleMessages}
         messagesArriving={onboarding.messagesHeld}
+        settledLiveReplyMessageIds={settledLiveReplyMessageIds}
         voiceLiveDraft={voiceLiveDraft ?? undefined}
+        voiceLiveReplies={voiceLiveReplies}
         redeliverRoomRun={dock.redeliverRoomRun}
         runStatuses={conversation.streamingRunStatuses}
         runtimePresentationEventsByRunStatusId={

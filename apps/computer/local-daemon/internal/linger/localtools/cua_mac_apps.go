@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -16,40 +17,147 @@ import (
 // detail to a result and must never hold a call.
 const macLookupTimeout = 3 * time.Second
 
+// floatingPanelLayer is NSFloatingWindowLevel. A floating utility panel stays
+// above ordinary windows without holding modal focus over the app's main window.
+const floatingPanelLayer = 3
+
 // modalPanelLayer is NSModalPanelWindowLevel. A window at this level is a
 // modal dialog: it stays above the app's ordinary windows and takes the
 // app's input until it closes.
 const modalPanelLayer = 8
 
-// modalPanel is one open modal dialog of an app.
+// minVisiblePanelSide excludes tiny tooltips, badges, and degenerate helper
+// windows at elevated window levels, matching includeAppWindow.
+const minVisiblePanelSide = 40.0
+
+// minVisibleWindowAlpha excludes transparent helper/overlay windows that still
+// appear in CGWindowListCopyWindowInfo with kCGWindowListOptionOnScreenOnly.
+const minVisibleWindowAlpha = 0.01
+
+// modalPanel is one visible floating or modal panel of an app.
 type modalPanel struct {
-	WindowID float64 `json:"window_id"`
-	Title    string  `json:"title"`
+	WindowID float64  `json:"window_id"`
+	Title    string   `json:"title"`
+	Layer    int      `json:"layer,omitempty"`
+	Width    float64  `json:"width,omitempty"`
+	Height   float64  `json:"height,omitempty"`
+	Alpha    *float64 `json:"alpha,omitempty"`
 }
 
 const modalPanelScript = `ObjC.import('CoreGraphics');
 function run(argv) {
-	const pid = Number(argv[0]), layer = Number(argv[1]);
-	const list = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0)));
+	const pid = Number(argv[0]);
+	const layers = new Set(argv.slice(1).map(Number));
+	const raw = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0);
+	const list = raw ? (ObjC.deepUnwrap(ObjC.castRefToObject(raw)) || []) : [];
 	const out = [];
 	for (const w of list) {
-		if (w.kCGWindowOwnerPID === pid && w.kCGWindowLayer === layer) out.push({window_id: w.kCGWindowNumber, title: w.kCGWindowName || ''});
+		if (w.kCGWindowOwnerPID !== pid || !layers.has(w.kCGWindowLayer)) continue;
+		if (w.kCGWindowIsOnscreen === false) continue;
+		const alpha = typeof w.kCGWindowAlpha === 'number' ? w.kCGWindowAlpha : 1;
+		if (alpha <= 0.01) continue;
+		const b = w.kCGWindowBounds || {};
+		const width = Number(b.Width || 0), height = Number(b.Height || 0);
+		if (width <= 40 || height <= 40) continue;
+		out.push({window_id: w.kCGWindowNumber, title: w.kCGWindowName || '', layer: w.kCGWindowLayer, width: width, height: height, alpha: alpha});
 	}
 	return JSON.stringify(out);
 }`
 
-// modalPanels lists an app's open modal dialogs. Cua list_windows lists only
-// layer-0 windows and a window's screenshot shows only that window, so a
-// dialog an input opened is in neither: Bambu Studio's Send print job dialog
-// was open while the Agent, seeing the main window unchanged, clicked the
-// button that opens it again. A failed lookup lists none.
+const windowDisplayScript = `ObjC.import('CoreGraphics');
+function run(argv) {
+	const pid = Number(argv[0]), wid = Number(argv[1]);
+	const raw = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionIncludingWindow, wid);
+	const list = raw ? (ObjC.deepUnwrap(ObjC.castRefToObject(raw)) || []) : [];
+	if (!list.length) return JSON.stringify({found: false});
+	const w = list[0];
+	if (w.kCGWindowOwnerPID !== pid) return JSON.stringify({found: false});
+	const b = w.kCGWindowBounds || {};
+	const alpha = typeof w.kCGWindowAlpha === 'number' ? w.kCGWindowAlpha : 1;
+	return JSON.stringify({
+		found: true,
+		on_screen: w.kCGWindowIsOnscreen === true,
+		layer: Number(w.kCGWindowLayer || 0),
+		alpha: alpha,
+		width: Number(b.Width || 0),
+		height: Number(b.Height || 0)
+	});
+}`
+
+type windowDisplayInfo struct {
+	Found    bool    `json:"found"`
+	OnScreen bool    `json:"on_screen"`
+	Layer    int     `json:"layer"`
+	Alpha    float64 `json:"alpha"`
+	Width    float64 `json:"width"`
+	Height   float64 `json:"height"`
+}
+
+// lookupWindowDisplayInfo queries CoreGraphics metadata for a single window of
+// pid to distinguish invisible, tiny, or floating overlays from blocking windows.
+var lookupWindowDisplayInfo = func(ctx context.Context, pid int, windowID float64) (windowDisplayInfo, bool) {
+	if runtime.GOOS != "darwin" || pid <= 0 || windowID <= 0 {
+		return windowDisplayInfo{}, false
+	}
+	ctx, cancel := context.WithTimeout(ctx, macLookupTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/usr/bin/osascript", "-l", "JavaScript", "-e", windowDisplayScript, strconv.Itoa(pid), strconv.FormatInt(int64(windowID), 10)).Output()
+	if err != nil {
+		return windowDisplayInfo{}, false
+	}
+	var info windowDisplayInfo
+	if json.Unmarshal(out, &info) != nil || !info.Found {
+		return windowDisplayInfo{}, false
+	}
+	return info, true
+}
+
+// nonBlockingOverlayWindow reports whether CoreGraphics proves windowID cannot
+// be a visible blocking window (off-screen, transparent, tiny, or floating).
+func nonBlockingOverlayWindow(ctx context.Context, pid int, windowID float64) bool {
+	info, ok := lookupWindowDisplayInfo(ctx, pid, windowID)
+	if !ok {
+		return false
+	}
+	if !info.OnScreen || info.Alpha <= minVisibleWindowAlpha {
+		return true
+	}
+	if info.Width <= minVisiblePanelSide || info.Height <= minVisiblePanelSide {
+		return true
+	}
+	return info.Layer == floatingPanelLayer
+}
+
+func panelVisible(panel modalPanel) bool {
+	if panel.Alpha != nil && *panel.Alpha <= minVisibleWindowAlpha {
+		return false
+	}
+	if (panel.Width > 0 || panel.Height > 0) && (panel.Width <= minVisiblePanelSide || panel.Height <= minVisiblePanelSide) {
+		return false
+	}
+	return true
+}
+
+func panelIsModal(panel modalPanel) bool {
+	return panel.Layer == 0 || panel.Layer == modalPanelLayer
+}
+
+func panelIsOverlay(panel modalPanel) bool {
+	return panel.Layer == 0 || panel.Layer == modalPanelLayer || panel.Layer == floatingPanelLayer
+}
+
+// modalPanels lists an app's visible floating and modal panels. Cua
+// list_windows lists only layer-0 windows and a window's screenshot shows only
+// that window, so a dialog an input opened is in neither: Bambu Studio's Send
+// print job dialog was open while the Agent, seeing the main window unchanged,
+// clicked the button that opens it again. A failed lookup lists none.
 var modalPanels = func(ctx context.Context, pid int) []modalPanel {
 	if runtime.GOOS != "darwin" || pid <= 0 {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, macLookupTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "/usr/bin/osascript", "-l", "JavaScript", "-e", modalPanelScript, strconv.Itoa(pid), strconv.Itoa(modalPanelLayer)).Output()
+	out, err := exec.CommandContext(ctx, "/usr/bin/osascript", "-l", "JavaScript", "-e", modalPanelScript, strconv.Itoa(pid), strconv.Itoa(modalPanelLayer), strconv.Itoa(floatingPanelLayer)).Output()
 	if err != nil {
 		return nil
 	}
@@ -60,7 +168,9 @@ var modalPanels = func(ctx context.Context, pid int) []modalPanel {
 	return panels
 }
 
-// isModalPanel reports whether window is an open modal dialog of the app.
+// isModalPanel reports whether window is a visible floating or modal panel of
+// the app (layer 3 or layer 8). Cua's front-window checks and bring_to_front
+// only know ordinary layer-0 windows, so both levels take app-level fronting.
 func isModalPanel(ctx context.Context, pid, window any) bool {
 	number, ok := pid.(float64)
 	id, named := window.(float64)
@@ -68,7 +178,7 @@ func isModalPanel(ctx context.Context, pid, window any) bool {
 		return false
 	}
 	for _, panel := range modalPanels(ctx, int(number)) {
-		if panel.WindowID == id {
+		if panel.WindowID == id && panelVisible(panel) && panelIsOverlay(panel) {
 			return true
 		}
 	}
@@ -76,23 +186,55 @@ func isModalPanel(ctx context.Context, pid, window any) bool {
 }
 
 // modalPanelNote names the app's open modal dialogs other than the window a
-// call addressed, or is empty when there is none.
+// call addressed, or is empty when there is none. Floating utility panels
+// (layer 3), transparent or tiny helper windows, and untitled sibling overlays
+// beside an already-addressed modal dialog are omitted so they do not mislead
+// the Agent into thinking a non-blocking overlay is holding input.
 func modalPanelNote(ctx context.Context, pid, window any) string {
+	note, _ := modalPanelInfo(ctx, pid, window)
+	return note
+}
+
+// modalPanelInfo returns both the human-readable open-dialog note and the
+// structured list of open modal window IDs so callers such as ui.app() never
+// parse English prose from untrusted AX output.
+func modalPanelInfo(ctx context.Context, pid, window any) (string, []uint32) {
 	number, ok := pid.(float64)
 	if !ok {
-		return ""
+		return "", nil
 	}
-	var open []string
-	for _, panel := range modalPanels(ctx, int(number)) {
-		if panel.WindowID != window {
-			open = append(open, fmt.Sprintf("window_id %v %q", panel.WindowID, panel.Title))
+	panels := modalPanels(ctx, int(number))
+	addressingModal := false
+	for _, panel := range panels {
+		if panel.WindowID == window && panelVisible(panel) && panelIsModal(panel) {
+			addressingModal = true
+			break
 		}
 	}
-	if len(open) == 0 {
-		return ""
+	var open []string
+	var ids []uint32
+	for _, panel := range panels {
+		if panel.WindowID == window || !panelVisible(panel) || !panelIsModal(panel) {
+			continue
+		}
+		if addressingModal && strings.TrimSpace(panel.Title) == "" {
+			continue
+		}
+		if panel.WindowID > 0 {
+			ids = append(ids, uint32(panel.WindowID))
+		}
+		entry := fmt.Sprintf("window_id %v %q", panel.WindowID, panel.Title)
+		if panel.Width > 0 && panel.Height > 0 {
+			entry += fmt.Sprintf(" (%.0fx%.0f)", panel.Width, panel.Height)
+		}
+		open = append(open, entry)
 	}
-	return "This app has an open dialog that holds its input: " + strings.Join(open, ", ") +
-		". list_windows and a screenshot of another window do not show it. Read it with get_window_state and that window_id, and act on it or close it before using the app's other windows."
+	if len(open) == 0 {
+		return "", nil
+	}
+	note := "This app has an open dialog: " + strings.Join(open, ", ") +
+		". list_windows and a screenshot of another window do not show it. If your target did not respond or you expect a dialog, read it with get_window_state and that window_id; if it is an empty or non-interactive overlay, ignore it and continue with the target window."
+	return note, ids
 }
 
 // lsappListPID finds a running app in `lsappinfo list` output by its bundle
@@ -153,4 +295,142 @@ var appPathByName = func(ctx context.Context, name string) string {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
+}
+
+const activatePIDScript = `ObjC.import('AppKit');
+function run(argv) {
+	const pid = Number(argv[0]);
+	if (!Number.isFinite(pid) || pid <= 0) return '';
+	const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
+	if (app.isNil()) return '';
+	app.activateWithOptions($.NSApplicationActivateIgnoringOtherApps);
+	return 'ok';
+}`
+
+// activateAppPID silently restores focus to a previously frontmost macOS app
+// when a background launch or background click caused the target app to
+// self-activate (as wxWidgets/AppKit dialogs often do).
+var activateAppPID = func(ctx context.Context, pid int) {
+	if runtime.GOOS != "darwin" || pid <= 0 {
+		return
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, macLookupTimeout)
+	defer cancel()
+	_ = exec.CommandContext(lookupCtx, "/usr/bin/osascript", "-l", "JavaScript", "-e", activatePIDScript, strconv.Itoa(pid)).Run()
+}
+
+// isHelperMacWindow identifies internal driver, window-share, and macOS
+// ScreenCaptureKit/WindowServer helper windows that should never be exposed to
+// the model as controllable app windows.
+func isHelperMacWindow(item listedWindow) bool {
+	app := strings.ToLower(strings.TrimSpace(item.AppName))
+	switch app {
+	case "cua-driver", "linger-window-share", "window server", "windowserver", "screencapturekit":
+		return true
+	}
+	if strings.TrimSpace(item.Title) == "Window" && (item.Layer != 0 || app == "" || app == "control center" || app == "systemuiserver") {
+		return true
+	}
+	return false
+}
+
+// filterMacListWindows strips internal driver/ScreenCaptureKit helper windows,
+// sorts visible on-screen windows ahead of off-screen ones by z_index, and
+// hides off-screen ghost windows by default unless on_screen_only is explicitly
+// false or every matching window for an explicit app/pid filter is off-screen.
+func filterMacListWindows(result json.RawMessage, arguments map[string]any) (json.RawMessage, map[uint32]bool) {
+	var reply map[string]json.RawMessage
+	if json.Unmarshal(result, &reply) != nil {
+		return result, nil
+	}
+	var isErr bool
+	if json.Unmarshal(reply["isError"], &isErr) == nil && isErr {
+		return result, nil
+	}
+	var sc map[string]json.RawMessage
+	if json.Unmarshal(reply["structuredContent"], &sc) != nil {
+		return result, nil
+	}
+	var rawWindows []json.RawMessage
+	if json.Unmarshal(sc["windows"], &rawWindows) != nil {
+		return result, nil
+	}
+	type windowEntry struct {
+		meta listedWindow
+		raw  json.RawMessage
+	}
+	offscreen := make(map[uint32]bool)
+	entries := make([]windowEntry, 0, len(rawWindows))
+	visibleCount := 0
+	for _, raw := range rawWindows {
+		var meta listedWindow
+		if json.Unmarshal(raw, &meta) != nil {
+			continue
+		}
+		if isHelperMacWindow(meta) {
+			continue
+		}
+		if meta.WindowID > 0 {
+			offscreen[uint32(meta.WindowID)] = !meta.IsOnScreen
+		}
+		if meta.IsOnScreen {
+			visibleCount++
+		}
+		entries = append(entries, windowEntry{meta: meta, raw: raw})
+	}
+	slices.SortStableFunc(entries, func(a, b windowEntry) int {
+		if a.meta.IsOnScreen != b.meta.IsOnScreen {
+			if a.meta.IsOnScreen {
+				return -1
+			}
+			return 1
+		}
+		return b.meta.ZIndex - a.meta.ZIndex
+	})
+	explicitIncludeOffscreen := false
+	if v, ok := arguments["on_screen_only"].(bool); ok && !v {
+		explicitIncludeOffscreen = true
+	}
+	hasFilter := arguments["pid"] != nil
+	if app, _ := arguments["app"].(string); strings.TrimSpace(app) != "" {
+		hasFilter = true
+	}
+	kept := entries
+	droppedOffscreen := 0
+	if !explicitIncludeOffscreen && (visibleCount > 0 || !hasFilter) {
+		filtered := make([]windowEntry, 0, visibleCount)
+		for _, entry := range entries {
+			if entry.meta.IsOnScreen {
+				filtered = append(filtered, entry)
+			} else {
+				droppedOffscreen++
+			}
+		}
+		kept = filtered
+	}
+	outWindows := make([]json.RawMessage, len(kept))
+	for i, entry := range kept {
+		outWindows[i] = entry.raw
+	}
+	sc["windows"], _ = json.Marshal(outWindows)
+	reply["structuredContent"], _ = json.Marshal(sc)
+	var content []json.RawMessage
+	if json.Unmarshal(reply["content"], &content) == nil && len(content) > 0 {
+		summary := fmt.Sprintf("Listed %d visible window(s).", len(kept))
+		if len(kept) == 0 && droppedOffscreen > 0 {
+			summary = fmt.Sprintf("Listed 0 visible windows (%d off-screen window(s) omitted; pass on_screen_only: false to inspect hidden windows).", droppedOffscreen)
+		} else if droppedOffscreen > 0 {
+			summary = fmt.Sprintf("Listed %d visible window(s) (%d off-screen ghost/hidden window(s) omitted).", len(kept), droppedOffscreen)
+		} else if len(kept) > 0 && visibleCount == 0 {
+			summary = fmt.Sprintf("Listed %d window(s), all currently off-screen (hidden or minimized).", len(kept))
+		}
+		if textPart, err := json.Marshal(map[string]string{"type": "text", "text": summary}); err == nil {
+			content[0] = textPart
+			reply["content"], _ = json.Marshal(content)
+		}
+	}
+	if encoded, err := json.Marshal(reply); err == nil {
+		return encoded, offscreen
+	}
+	return result, offscreen
 }

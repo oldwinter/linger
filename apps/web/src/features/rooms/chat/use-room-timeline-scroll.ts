@@ -49,6 +49,8 @@ interface RoomTimelineScrollOptions {
   pendingMessageCount: number;
   progressVersion?: string;
   scope?: RoomDraftScope;
+  /** Glide smoothly on auto-follow updates (enabled only during Live voice). */
+  smoothAutoFollow?: boolean;
 }
 
 export function useRoomTimelineScroll({
@@ -60,6 +62,7 @@ export function useRoomTimelineScroll({
   pendingMessageCount,
   progressVersion = "",
   scope,
+  smoothAutoFollow = false,
 }: RoomTimelineScrollOptions) {
   const scopeKey = scope
     ? JSON.stringify([
@@ -74,10 +77,14 @@ export function useRoomTimelineScroll({
   );
   const previousTimelineRef = useRef<HTMLDivElement | null>(null);
   const [initialScrollReady, setInitialScrollReady] = useState(false);
+  const initialScrollReadyRef = useRef(false);
   const unreadDividerRef = useRef<HTMLDivElement | null>(null);
   const [unreadDividerVisible, setUnreadDividerVisible] = useState(true);
   const [awayFromLatest, setAwayFromLatest] = useState(false);
   const shouldAutoFollowRef = useRef(true);
+  const smoothAutoFollowRef = useRef(smoothAutoFollow);
+  const glidingRef = useRef(false);
+  const lastScrollTopRef = useRef(0);
   const pendingPrependRef = useRef<PendingPrepend | null>(null);
   const readingAnchorRef = useRef<ReadingAnchor | null>(null);
   // The scroll event of a resize correction arrives a frame late, after the
@@ -90,6 +97,11 @@ export function useRoomTimelineScroll({
   const anchoredRef = useRef(false);
 
   useLayoutEffect(() => {
+    smoothAutoFollowRef.current = smoothAutoFollow;
+    if (!smoothAutoFollow) glidingRef.current = false;
+  }, [smoothAutoFollow]);
+
+  useLayoutEffect(() => {
     const timeline = timelineElement;
 
     if (!timeline) {
@@ -97,6 +109,8 @@ export function useRoomTimelineScroll({
     }
     if (previousTimelineRef.current !== timeline) {
       previousTimelineRef.current = timeline;
+      initialScrollReadyRef.current = false;
+      glidingRef.current = false;
       shouldAutoFollowRef.current = true;
       pendingPrependRef.current = null;
       linkedPositionRef.current = null;
@@ -112,6 +126,7 @@ export function useRoomTimelineScroll({
         timeline.scrollTop = position.scrollTop;
         shouldAutoFollowRef.current = false;
       }
+      lastScrollTopRef.current = timeline.scrollTop;
     }
     const anchorId = linkedMessageId || leadingMessageId || null;
     const linkKey = JSON.stringify([
@@ -125,11 +140,14 @@ export function useRoomTimelineScroll({
 
     const pendingPrepend = pendingPrependRef.current;
     if (pendingPrepend && pendingPrepend.firstMessageId !== firstMessageId) {
+      glidingRef.current = false;
       timeline.scrollTop =
         pendingPrepend.scrollTop +
         (timeline.scrollHeight - pendingPrepend.scrollHeight);
+      lastScrollTopRef.current = timeline.scrollTop;
       pendingPrependRef.current = null;
       shouldAutoFollowRef.current = isNearTimelineBottom(timeline);
+      initialScrollReadyRef.current = true;
       setInitialScrollReady(true);
       setAwayFromLatest(!isNearTimelineBottom(timeline));
       setUnreadDividerVisible(
@@ -138,6 +156,7 @@ export function useRoomTimelineScroll({
       return;
     }
     if (anchorId && !linkedPositionRef.current.positioned) {
+      glidingRef.current = false;
       const target = timeline.querySelector(
         `[data-message-id="${CSS.escape(anchorId)}"]`,
       );
@@ -148,7 +167,9 @@ export function useRoomTimelineScroll({
         timeline.scrollTop = 0;
       }
       anchoredRef.current = true;
+      lastScrollTopRef.current = timeline.scrollTop;
       shouldAutoFollowRef.current = false;
+      initialScrollReadyRef.current = true;
       setInitialScrollReady(true);
       setAwayFromLatest(!isNearTimelineBottom(timeline));
       setUnreadDividerVisible(
@@ -162,10 +183,29 @@ export function useRoomTimelineScroll({
     }
 
     if (!pendingPrepend && shouldAutoFollowRef.current) {
-      timeline.scrollTop = timeline.scrollHeight;
+      const target = Math.max(0, timeline.scrollHeight - timeline.clientHeight);
+      if (
+        smoothAutoFollow &&
+        initialScrollReadyRef.current &&
+        target - timeline.scrollTop >= 1 &&
+        canSmoothGlide(timeline)
+      ) {
+        glidingRef.current = true;
+        timeline.scrollTo({ top: target, behavior: "smooth" });
+      } else {
+        glidingRef.current = false;
+        timeline.scrollTop = timeline.scrollHeight;
+        lastScrollTopRef.current = Math.min(
+          timeline.scrollTop,
+          Math.max(0, timeline.scrollHeight - timeline.clientHeight),
+        );
+      }
     }
 
-    shouldAutoFollowRef.current = isNearTimelineBottom(timeline);
+    if (!glidingRef.current) {
+      shouldAutoFollowRef.current = isNearTimelineBottom(timeline);
+    }
+    initialScrollReadyRef.current = true;
     setInitialScrollReady(true);
     setAwayFromLatest(!isNearTimelineBottom(timeline));
     setUnreadDividerVisible(
@@ -181,6 +221,7 @@ export function useRoomTimelineScroll({
     pendingMessageCount,
     progressVersion,
     scopeKey,
+    smoothAutoFollow,
   ]);
 
   useLayoutEffect(() => {
@@ -202,6 +243,7 @@ export function useRoomTimelineScroll({
     const correct = (scrollTop: number) => {
       const before = timeline.scrollTop;
       timeline.scrollTop = scrollTop;
+      lastScrollTopRef.current = timeline.scrollTop;
       setAwayFromLatest(!isNearTimelineBottom(timeline));
       if (timeline.scrollTop !== before) {
         correctedScrollTopRef.current = timeline.scrollTop;
@@ -237,6 +279,23 @@ export function useRoomTimelineScroll({
       if (contentOnly && performance.now() - lastInputAt < INPUT_SETTLE_MS) {
         return;
       }
+      if (
+        contentOnly &&
+        smoothAutoFollowRef.current &&
+        initialScrollReadyRef.current &&
+        canSmoothGlide(timeline)
+      ) {
+        const target = Math.max(
+          0,
+          timeline.scrollHeight - timeline.clientHeight,
+        );
+        if (target - timeline.scrollTop >= 1) {
+          glidingRef.current = true;
+          timeline.scrollTo({ top: target, behavior: "smooth" });
+        }
+        return;
+      }
+      glidingRef.current = false;
       correct(timeline.scrollHeight);
       setUnreadDividerVisible(
         unreadDividerIsInView(timeline, unreadDividerRef.current),
@@ -297,9 +356,17 @@ export function useRoomTimelineScroll({
   function recordTimelineScroll(timeline: HTMLDivElement) {
     const corrected = correctedScrollTopRef.current === timeline.scrollTop;
     correctedScrollTopRef.current = null;
-    setAwayFromLatest(!isNearTimelineBottom(timeline));
-    if (!corrected) {
-      shouldAutoFollowRef.current = isNearTimelineBottom(timeline);
+    const nearBottom = isNearTimelineBottom(timeline);
+    const movingUp = timeline.scrollTop < lastScrollTopRef.current;
+    lastScrollTopRef.current = timeline.scrollTop;
+    if (nearBottom) {
+      glidingRef.current = false;
+    } else if (glidingRef.current && movingUp) {
+      glidingRef.current = false;
+    }
+    setAwayFromLatest(!nearBottom && !glidingRef.current);
+    if (!corrected && !glidingRef.current) {
+      shouldAutoFollowRef.current = nearBottom;
       readingAnchorRef.current = shouldAutoFollowRef.current
         ? null
         : readingAnchor(timeline);
@@ -331,6 +398,7 @@ export function useRoomTimelineScroll({
     // Going back to the divider is the reader's own move, so Messages that
     // arrive afterwards must not pull the lane to the bottom again.
     shouldAutoFollowRef.current = false;
+    glidingRef.current = false;
     divider.scrollIntoView({ block: "center", inline: "nearest" });
   }
 
@@ -342,7 +410,9 @@ export function useRoomTimelineScroll({
     // An instant jump: a smooth scroll's intermediate scroll events would
     // switch following off and aim at a bottom that streaming has moved.
     shouldAutoFollowRef.current = true;
+    glidingRef.current = false;
     timeline.scrollTop = timeline.scrollHeight;
+    lastScrollTopRef.current = timeline.scrollTop;
     setAwayFromLatest(false);
   }
 
@@ -392,6 +462,14 @@ function readingAnchor(timeline: HTMLDivElement): ReadingAnchor | null {
         width: timeline.clientWidth,
       }
     : null;
+}
+
+function canSmoothGlide(timeline: HTMLDivElement) {
+  const view = timeline.ownerDocument.defaultView;
+  return (
+    typeof timeline.scrollTo === "function" &&
+    !view?.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+  );
 }
 
 function isNearTimelineBottom(timeline: HTMLDivElement) {

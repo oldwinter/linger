@@ -41,6 +41,7 @@ import type {
   TeamHubMessageDocumentSegment,
   TeamHubMessageFileSegment,
   TeamHubMessageReactionId,
+  TeamHubVoiceLiveTurnMarker,
 } from "@/features/teamhub/teamhub-types";
 
 import { commonMessages } from "@/i18n/common.messages";
@@ -134,6 +135,7 @@ export interface PendingRoomMessage {
   failure?: PendingMessageFailure;
   mentions: TeamHubActorRef[];
   status: "failed" | "sending" | "unknown";
+  voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
 }
 
 interface MessageRowProps {
@@ -1235,7 +1237,7 @@ export function PendingMessageRow({
       className="room-message-card"
       data-author-kind="human"
       data-current-actor="true"
-      data-entering="true"
+      data-entering={message.voiceLiveTurn ? undefined : "true"}
       data-group-start={startsGroup}
     >
       <div className="room-message-avatar">
