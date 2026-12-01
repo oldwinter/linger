@@ -113,7 +113,6 @@ describe("the Dashboard in the language on screen", () => {
         new Intl.DateTimeFormat("zh-CN", {
           day: "numeric",
           month: "short",
-          timeZone: "UTC",
           year: "numeric",
         }).format(new Date("2026-07-30T00:00:00Z")),
       ),

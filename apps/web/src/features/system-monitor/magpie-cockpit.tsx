@@ -125,14 +125,14 @@ export function MagpieCockpit({
           aria-label={t(m.ribbonRegion)}
           className="rounded-xl border border-border bg-card px-4 py-3 shadow-2xs"
         >
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="grid flex-1 grid-cols-2 gap-4 sm:grid-cols-5">
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between lg:gap-4">
+            <div className="grid w-full min-w-0 grid-cols-2 gap-3 sm:grid-cols-3 lg:flex-1 lg:grid-cols-5 lg:gap-4">
               {/* Decode Speed */}
               <div className="min-w-0">
-                <div className="text-[11px] font-medium text-muted-foreground">
+                <div className="truncate text-[11px] font-medium text-muted-foreground">
                   {t(m.decodeSpeed)}
                 </div>
-                <div className="mt-0.5 flex items-baseline gap-1 tabular-nums">
+                <div className="mt-0.5 flex flex-wrap items-baseline gap-x-1 tabular-nums">
                   {reducedMotion ? (
                     <span className="text-xl font-semibold tracking-tight text-foreground">
                       {formatRate(inference.decode_tok_s, language)}
@@ -159,10 +159,10 @@ export function MagpieCockpit({
 
               {/* TTFT */}
               <div className="min-w-0">
-                <div className="text-[11px] font-medium text-muted-foreground">
+                <div className="truncate text-[11px] font-medium text-muted-foreground">
                   {t(m.ttftTitle)}
                 </div>
-                <div className="mt-0.5 flex items-baseline gap-1 tabular-nums">
+                <div className="mt-0.5 flex flex-wrap items-baseline gap-x-1 tabular-nums">
                   <span className="text-xl font-semibold tracking-tight text-foreground">
                     {formatMs(inference.ttft_live_ms, language)}
                   </span>
@@ -177,10 +177,10 @@ export function MagpieCockpit({
 
               {/* In-Flight Batch */}
               <div className="min-w-0">
-                <div className="text-[11px] font-medium text-muted-foreground">
+                <div className="truncate text-[11px] font-medium text-muted-foreground">
                   {t(m.inFlightBatch)}
                 </div>
-                <div className="mt-0.5 flex items-baseline gap-1.5 tabular-nums">
+                <div className="mt-0.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 tabular-nums">
                   <span className="text-xl font-semibold tracking-tight text-foreground">
                     {inference.active_slots}/{inference.total_slots}
                   </span>
@@ -205,10 +205,10 @@ export function MagpieCockpit({
 
               {/* Session Odometer */}
               <div className="min-w-0">
-                <div className="text-[11px] font-medium text-muted-foreground">
+                <div className="truncate text-[11px] font-medium text-muted-foreground">
                   {t(m.sessionOdometer)}
                 </div>
-                <div className="mt-0.5 flex items-baseline gap-1 font-mono tabular-nums">
+                <div className="mt-0.5 flex flex-wrap items-baseline gap-x-1 font-mono tabular-nums">
                   <span className="text-xl font-semibold tracking-tight text-foreground">
                     {formatInteger(inference.total_tokens_session, language)}
                   </span>
@@ -317,8 +317,8 @@ function BandwidthMetricTile({
 
   return (
     <div className="min-w-0">
-      <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-        <span>{t(m.memoryBandwidth)}</span>
+      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] font-medium text-muted-foreground">
+        <span className="truncate">{t(m.memoryBandwidth)}</span>
         {hasEffectiveBandwidth ? (
           <span
             className="rounded bg-muted px-1 py-0.2 font-mono text-[10px] text-muted-foreground"
@@ -335,7 +335,7 @@ function BandwidthMetricTile({
           </span>
         ) : null}
       </div>
-      <div className="mt-0.5 flex items-baseline gap-1 tabular-nums">
+      <div className="mt-0.5 flex flex-wrap items-baseline gap-x-1 tabular-nums">
         <span className="text-xl font-semibold tracking-tight text-foreground">
           {hasEffectiveBandwidth
             ? formatInteger(bandwidth.effective_decode_gb_s, language)

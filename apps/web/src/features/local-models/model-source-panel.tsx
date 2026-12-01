@@ -240,7 +240,7 @@ export function ModelSourceTabs({
   voiceLabel,
   voiceStatus,
 }: {
-  active: ModelSourceMode;
+  active?: ModelSourceMode;
   onChange: (mode: ModelsPageTab) => void;
   showVoiceTab?: boolean;
   value: ModelsPageTab;
@@ -258,7 +258,9 @@ export function ModelSourceTabs({
         items={visibleTabs.map((mode) => {
           const voiceFailed = mode === "voice" && voiceStatus === "failed";
           const hasActiveDot =
-            mode === "voice" ? voiceStatus === "in-use" : mode === active;
+            mode === "voice"
+              ? voiceStatus === "in-use"
+              : active !== undefined && mode === active;
           return {
             id: mode,
             label: (

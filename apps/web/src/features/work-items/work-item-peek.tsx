@@ -12,6 +12,7 @@ import {
   useRef,
   useState,
   type FormEvent,
+  type KeyboardEvent,
 } from "react";
 import { Link, useNavigate } from "react-router";
 
@@ -29,10 +30,9 @@ import type {
   TeamHubWorkItemTimelineEntry,
 } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
-import { type Translate } from "@/i18n/language";
-import { useT } from "@/i18n/use-translation";
+import { formatLocale, type Translate } from "@/i18n/language";
+import { useT, useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
-import { dateTimeFormat } from "@/lib/date-format";
 
 import { WorkItemAssigneePicker } from "./work-item-assignee-picker";
 import {
@@ -47,6 +47,7 @@ import {
   currentDashboardActorId,
 } from "./work-item-dashboard-filters";
 import { updateFailureMessage } from "./work-item-failure";
+import { formatWorkItemDate } from "./work-item-format";
 import {
   workItemPriorities,
   workItemPriorityBadgeClassName,
@@ -72,13 +73,6 @@ import {
   useWorkItemCopy,
   type WorkItemCopyState,
 } from "./use-work-item-copy";
-
-const peekDateFormatter = dateTimeFormat({
-  day: "numeric",
-  month: "short",
-  timeZone: "UTC",
-  year: "numeric",
-});
 
 const commentLimit = 3;
 const timelineLimit = 8;
@@ -111,7 +105,8 @@ export function WorkItemPeek({
   workItem: TeamHubWorkItem;
 }) {
   const { client } = useTeamHubRuntime();
-  const t = useT();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const navigate = useNavigate();
   const target = useQuery(
     tenantWorkItemTargetQueryOptions(client, tenantId, workItem.id),
@@ -345,6 +340,7 @@ export function WorkItemPeek({
           <WorkItemShareAction item={item} tenantId={tenantId} />
         </>
       }
+      onCancel={() => requestDismissal(editing ? "cancel-edit" : "close")}
       onClose={() => requestDismissal("close")}
       title={item.title}
     >
@@ -364,7 +360,7 @@ export function WorkItemPeek({
           </span>
           <span className="text-app-muted">
             {t(m.updatedAt, {
-              date: peekDateFormatter.format(new Date(item.updated_at)),
+              date: formatWorkItemDate(item.updated_at, locale),
             })}
           </span>
           {item.work_room_id ? (
@@ -560,7 +556,7 @@ export function WorkItemPeek({
                   className="shrink-0 tabular-nums"
                   dateTime={timelineEntryTime(entry)}
                 >
-                  {peekDateFormatter.format(new Date(timelineEntryTime(entry)))}
+                  {formatWorkItemDate(timelineEntryTime(entry), locale)}
                 </time>
                 <span className="text-app-body">
                   {timelineEntryLabel(entry, t)}
@@ -729,6 +725,8 @@ function PeekCopyButton({
 }
 
 function CommentEntry({ comment }: { comment: TeamHubWorkItemComment }) {
+  const { language } = useTranslation();
+  const locale = formatLocale(language);
   return (
     <li>
       <div className="flex items-center gap-2 text-xs text-app-muted">
@@ -741,7 +739,7 @@ function CommentEntry({ comment }: { comment: TeamHubWorkItemComment }) {
         <span className="font-medium text-app-ink">
           {comment.author.display_name}
         </span>
-        <span>{peekDateFormatter.format(new Date(comment.created_at))}</span>
+        <span>{formatWorkItemDate(comment.created_at, locale)}</span>
       </div>
       <p className="mt-1 whitespace-pre-wrap text-sm leading-5 text-app-body">
         {comment.body}
@@ -885,6 +883,15 @@ function WorkItemEditForm({
     );
   }
 
+  function handleFieldKeyDown(
+    event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>,
+  ) {
+    if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onCancel();
+  }
+
   return (
     <form className="space-y-3" onSubmit={handleSubmit}>
       <label className="block">
@@ -898,6 +905,7 @@ function WorkItemEditForm({
           }`}
           disabled={update.isPending}
           onChange={(event) => setTitle(event.target.value)}
+          onKeyDown={handleFieldKeyDown}
           placeholder={t(m.titlePlaceholder)}
           ref={titleInputRef}
           value={title}
@@ -917,6 +925,7 @@ function WorkItemEditForm({
           className="ui-field-control min-h-20 w-full"
           disabled={update.isPending}
           onChange={(event) => setDescription(event.target.value)}
+          onKeyDown={handleFieldKeyDown}
           placeholder={t(m.descriptionPlaceholder)}
           value={description}
         />

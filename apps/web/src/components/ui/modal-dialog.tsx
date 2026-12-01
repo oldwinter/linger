@@ -82,6 +82,7 @@ export function ModalDialog({
   description,
   footer,
   headerActions,
+  onCancel,
   onClose,
   returnFocusTo,
   size,
@@ -98,6 +99,8 @@ export function ModalDialog({
   footer?: ReactNode;
   /** Icon buttons that sit before Close in the header, such as a toggle. */
   headerActions?: ReactNode;
+  /** Overrides Escape handling when a dialog has an inner editing stage to exit first. */
+  onCancel?: () => void;
   onClose: () => void;
   /** Fallback focus target when the element that opened this dialog unmounted. */
   returnFocusTo?: RefObject<HTMLElement | null> | (() => HTMLElement | null);
@@ -239,7 +242,7 @@ export function ModalDialog({
       onCancel={(event) => {
         if (event.target !== event.currentTarget) return;
         event.preventDefault();
-        onClose();
+        (onCancel ?? onClose)();
       }}
       ref={dialogRef}
     >

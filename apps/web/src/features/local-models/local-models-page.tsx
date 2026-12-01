@@ -496,6 +496,18 @@ function ComputerModels({
     tenantId,
   ]);
   const status = source.data?.status;
+  const canManageModelSource = Boolean(
+    status ||
+    (hasOwnedSource &&
+      !offline &&
+      source.data?.online &&
+      source.data.viewer_is_owner),
+  );
+  const byokStatus: ModelSourceStatus = status ?? {
+    byok: { configured: false, key_saved: false },
+    mode: "local",
+    runtime: "pi",
+  };
   const voicePolicy = useVoiceMediaPolicy(tenantId, hasOwnedSource);
   const localSpeechEnabled = voicePolicy?.local_speech_enabled === true;
   const localSpeech = useQuery({
@@ -684,9 +696,9 @@ function ComputerModels({
         ) : null}
       </header>
 
-      {status ? (
+      {canManageModelSource ? (
         <ModelSourceTabs
-          active={status.mode}
+          active={status?.mode}
           onChange={changeTab}
           showVoiceTab={localSpeechEnabled}
           value={shownTab}
@@ -751,7 +763,7 @@ function ComputerModels({
         </p>
       ) : null}
       {feedback}
-      {status && shownTab === "voice" ? (
+      {canManageModelSource && shownTab === "voice" ? (
         <div className="mt-5">
           <VoiceLocalModelsSection
             compact
@@ -766,7 +778,7 @@ function ComputerModels({
           />
         </div>
       ) : null}
-      {status && (shownTab === "byok" || byokVisited) ? (
+      {canManageModelSource && (shownTab === "byok" || byokVisited) ? (
         <div hidden={shownTab !== "byok"}>
           {shownTab === "byok" && offline && view ? (
             <Notice>
@@ -778,7 +790,7 @@ function ComputerModels({
               />
             </Notice>
           ) : null}
-          {shownTab === "byok" && status.mode === "subscription" ? (
+          {shownTab === "byok" && status?.mode === "subscription" ? (
             <div className="mt-6">
               <FormFeedback tone="info">{t(m.subscriptionNotice)}</FormFeedback>
             </div>
@@ -786,15 +798,16 @@ function ComputerModels({
           <ByokPanel
             computerId={computerId}
             disabled={switching || offline}
-            key={`${status.mode}:${switcher.saveRevision}`}
-            status={status}
+            key={`${status?.mode ?? "unreported"}:${switcher.saveRevision}`}
+            status={byokStatus}
             switcher={switcher}
             tenantId={tenantId}
             visible={shownTab === "byok"}
           />
         </div>
       ) : null}
-      {status && (shownTab === "byok" || shownTab === "voice") ? null : view ? (
+      {canManageModelSource &&
+      (shownTab === "byok" || shownTab === "voice") ? null : view ? (
         <>
           <ModelStorageSummaryRow isLocalDesktop={isLocalDesktop} view={view} />
           {status?.mode === "subscription" ? (
@@ -809,7 +822,9 @@ function ComputerModels({
             isLocalDesktop={isLocalDesktop}
             offline={offline}
             onRefresh={recheckMemory}
-            onSwitchToByok={status ? () => changeTab("byok") : undefined}
+            onSwitchToByok={
+              canManageModelSource ? () => changeTab("byok") : undefined
+            }
             onSwitchToCloud={() =>
               void navigate(`/t/${tenantId}/settings/voice?tab=cloud`)
             }
@@ -834,7 +849,7 @@ function ComputerModels({
         <EmptyState
           action={
             <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
-              {status ? (
+              {canManageModelSource ? (
                 <Button
                   onClick={() => changeTab("byok")}
                   size="compact"
@@ -847,7 +862,7 @@ function ComputerModels({
                 <Button
                   onClick={onOpenDefaultComputer}
                   size="compact"
-                  tone={status ? "secondary" : "primary"}
+                  tone={canManageModelSource ? "secondary" : "primary"}
                 >
                   {defaultComputerName
                     ? t(m.openComputer, { name: defaultComputerName })

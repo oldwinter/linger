@@ -1220,4 +1220,53 @@ describe("SystemMonitorPage (Magpie Cockpit)", () => {
       }),
     );
   });
+
+  it("shows Connecting instead of Offline while initial telemetry is pending and stacks KPI ribbon on narrow widths", async () => {
+    const sse = createFakeEventSourceHarness();
+    const runtime = setupRuntime({
+      "comp-mac": makeView("comp-mac", "Studio Mac"),
+    });
+    let resolveTelemetry!: (response: Response) => void;
+    runtime.server.on(
+      "GET",
+      systemTelemetryPath,
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveTelemetry = resolve;
+        }),
+    );
+
+    renderSystemMonitor({ eventSourceFactory: sse.factory, runtime });
+
+    const badge = await waitFor(() => {
+      const node = document.querySelector<HTMLElement>("[data-stream-status]");
+      expect(node).not.toBeNull();
+      return node!;
+    });
+    expect(badge).toHaveAttribute("data-stream-status", "connecting");
+    expect(badge).toHaveTextContent("Connecting");
+    expect(badge).not.toHaveTextContent("Offline");
+
+    await reactAct(async () => {
+      resolveTelemetry(Response.json(makeView("comp-mac", "Studio Mac")));
+    });
+
+    await waitFor(() =>
+      expect(badge).toHaveAttribute("data-stream-status", "live"),
+    );
+
+    const ribbon = await screen.findByRole("region", {
+      name: "Real-time inference command ribbon",
+    });
+    const layoutRow = ribbon.firstElementChild as HTMLElement;
+    const kpiGrid = layoutRow.firstElementChild as HTMLElement;
+    expect(layoutRow).toHaveClass("flex-col", "lg:flex-row");
+    expect(kpiGrid).toHaveClass(
+      "grid",
+      "w-full",
+      "min-w-0",
+      "grid-cols-2",
+      "lg:grid-cols-5",
+    );
+  });
 });
