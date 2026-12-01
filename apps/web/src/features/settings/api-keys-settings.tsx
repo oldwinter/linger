@@ -17,6 +17,7 @@ import type {
   TeamHubVoiceProviderKeyStatus,
 } from "@/features/teamhub/teamhub-types";
 import { voiceSettingsMessages } from "@/features/voice-settings/voice-settings.messages";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { Link, useParams } from "react-router";
 
@@ -259,7 +260,7 @@ function ComposioKeyRow({ onOpen }: { onOpen: () => void }) {
             size="compact"
             tone="secondary"
           >
-            Retry
+            {t(commonMessages.retry)}
           </Button>
         ) : key?.can_save ? (
           <Button onClick={onOpen}>
@@ -273,7 +274,7 @@ function ComposioKeyRow({ onOpen }: { onOpen: () => void }) {
       error={
         catalog.isError ? (
           <p className="mt-1 text-xs text-destructive" role="alert">
-            Could not load Composio key status. Try again.
+            {t(accountSettingsMessages.composioStatusLoadFailed)}
           </p>
         ) : null
       }

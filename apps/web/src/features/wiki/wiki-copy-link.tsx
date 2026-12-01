@@ -1,7 +1,9 @@
 import { Button } from "@/components/ui/button";
+import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 
 import { useWikiCopyFeedback, WikiCopyFeedback } from "./wiki-copy-feedback";
+import { wikiMessages as m } from "./wiki.messages";
 import { wikiDocumentPath } from "./wiki-routes";
 
 /**
@@ -15,6 +17,7 @@ export function WikiCopyLink({
   documentId: string;
   tenantId: string;
 }) {
+  const t = useT();
   const feedback = useWikiCopyFeedback();
 
   function copyLink() {
@@ -31,7 +34,7 @@ export function WikiCopyLink({
     <>
       <WikiCopyFeedback state={feedback.state} />
       <Button onClick={copyLink} size="compact" tone="ghost">
-        Copy link
+        {t(m.copyLink)}
       </Button>
     </>
   );

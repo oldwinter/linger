@@ -41,6 +41,7 @@ export function JumpPage() {
       anotherMeRoomId: anotherMe.data?.room_id,
       meetings: meetings.data ?? [],
       rooms: rooms.data?.items ?? [],
+      t,
       tenantId,
     }),
     query,

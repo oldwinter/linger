@@ -516,7 +516,11 @@ function AccountMoreAccountsPane({
           className="mt-3 flex items-center gap-2 text-xs text-muted-foreground"
           role="status"
         >
-          <Icon icon={Loading03Icon} className="animate-spin" size={14} />
+          <Icon
+            icon={Loading03Icon}
+            className="motion-safe:animate-spin"
+            size={14}
+          />
           <span className="town-shimmer-text">
             {t(accountSettingsMessages.waitingForAuthorization)}
           </span>
@@ -656,7 +660,7 @@ function AccountMoreFilesPane({
         <Icon
           className={
             uploadingFiles
-              ? "animate-spin text-muted-foreground"
+              ? "motion-safe:animate-spin text-muted-foreground"
               : "text-muted-foreground"
           }
           icon={uploadingFiles ? Loading03Icon : Attachment01Icon}

@@ -264,7 +264,9 @@ function ConnectionRow({
             <Icon
               icon={RefreshIcon}
               className={
-                statusCheck.isPending || checking ? "animate-spin" : ""
+                statusCheck.isPending || checking
+                  ? "motion-safe:animate-spin"
+                  : ""
               }
               size={14}
             />

@@ -14,6 +14,24 @@ const ARBITRARY_HEX_CLASS = /\b(?:bg|text|border)-\[#[0-9a-fA-F]{3,8}\b/u;
 const POSITION_UTILITY = /(?:^|\s)(?:[a-z0-9-]+:)*(?:absolute|fixed)(?=\s|$)/u;
 const APP_COLOR_UTILITY =
   /\b(?:bg|text|border(?:-[trblxyse])?|ring(?:-offset)?|shadow|outline|fill|stroke|from|to|via|divide|decoration|accent|caret)-(app-[a-z0-9-]+)\b/gu;
+const UNGATED_INFINITE_ANIMATION =
+  /(?<![:\w-])animate-(?:pulse|spin|bounce|ping)\b/u;
+const REDUCED_MOTION_DISABLE = /\bmotion-reduce:animate-none\b/u;
+const LOW_CONTRAST_SUCCESS_WHITE =
+  /\bbg-app-success\b[^\n]*\btext-white\b|\btext-white\b[^\n]*\bbg-app-success\b/u;
+const NATURE_FAMILIES = [
+  "sun",
+  "lichen",
+  "rain",
+  "butter",
+  "lake",
+  "bubblegum",
+  "grass",
+  "lavender",
+  "acorn",
+  "bluebell",
+  "fawn",
+] as const;
 
 describe("design-system guardrails", () => {
   it("uses placeholder:text-app-placeholder instead of muted text tokens", async () => {
@@ -110,6 +128,84 @@ describe("design-system guardrails", () => {
     expect(wordmarkDotBlock).not.toBeNull();
     expect(wordmarkDotBlock).toMatch(/\bfill:\s*#fda946\b/iu);
   });
+
+  it("calibrates all 11 Town nature 700 ink tokens for WCAG AA contrast in both Light and Town Dark", async () => {
+    const [globals, visualTheme] = await Promise.all([
+      readFile(join(srcRoot, "app/globals.css"), "utf8"),
+      readFile(join(srcRoot, "app/visual-theme.css"), "utf8"),
+    ]);
+    const themeBlock = /@theme inline \{([\s\S]*?)\n\}/u.exec(globals)?.[1];
+    expect(themeBlock).toBeTruthy();
+
+    const darkSplit = visualTheme.indexOf(':root[data-theme="dark"]');
+    expect(darkSplit).toBeGreaterThan(0);
+    const lightCss = visualTheme.slice(0, darkSplit);
+    const darkCss = visualTheme.slice(darkSplit);
+
+    const lightVars = parseHexCssVariables(lightCss);
+    const darkVars = parseHexCssVariables(darkCss);
+    const themeHexes = parseHexCssVariables(themeBlock!);
+
+    const lightCard = parseHexColor("#ffffff");
+    const darkCard = parseHexColor("#1e1e1b");
+
+    for (const family of NATURE_FAMILIES) {
+      expect(themeBlock).toMatch(
+        new RegExp(`--color-${family}-700:\\s*var\\(--town-${family}-700\\);`),
+      );
+      const lightHex = lightVars.get(`--town-${family}-700`);
+      const darkHex = darkVars.get(`--town-${family}-700`);
+      const base500Hex = themeHexes.get(`--color-${family}-500`);
+      expect(lightHex, `missing light --town-${family}-700`).toBeTruthy();
+      expect(darkHex, `missing dark --town-${family}-700`).toBeTruthy();
+      expect(base500Hex, `missing --color-${family}-500`).toBeTruthy();
+
+      const lightRatio = contrastRatio(parseHexColor(lightHex!), lightCard);
+      const darkCardRatio = contrastRatio(parseHexColor(darkHex!), darkCard);
+      const darkPillBg = blendRgb(parseHexColor(base500Hex!), darkCard, 0.15);
+      const darkPillRatio = contrastRatio(parseHexColor(darkHex!), darkPillBg);
+
+      expect(lightRatio, `${family}-700 light contrast`).toBeGreaterThanOrEqual(
+        4.5,
+      );
+      expect(
+        darkCardRatio,
+        `${family}-700 dark card contrast`,
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(
+        darkPillRatio,
+        `${family}-700 dark pill contrast`,
+      ).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it("gates every infinite Tailwind animation behind motion-safe or motion-reduce:animate-none", async () => {
+    const violations = await scanFiles(srcRoot, /\.tsx?$/u, (file, text) =>
+      findUngatedInfiniteAnimations(text).map((line) => `${file}:${line}`),
+    );
+    expect(
+      violations,
+      "Gate `animate-spin`, `animate-pulse`, `animate-bounce`, and `animate-ping` with `motion-safe:` or `motion-reduce:animate-none`.",
+    ).toEqual([]);
+  });
+
+  it("never pairs bg-app-success with hardcoded text-white that loses contrast in Town Dark", async () => {
+    const violations = await scanFiles(srcRoot, /\.tsx?$/u, (file, text) =>
+      matchingLines(file, text, LOW_CONTRAST_SUCCESS_WHITE),
+    );
+    expect(
+      violations,
+      "Use `text-primary-foreground` instead of `text-white` on `bg-app-success` badges so Town Dark keeps WCAG contrast.",
+    ).toEqual([]);
+  });
+
+  it("never selects translated aria-label text in globals.css", async () => {
+    const globals = await readFile(join(srcRoot, "app/globals.css"), "utf8");
+    expect(matchingLines("app/globals.css", globals, /\[aria-label=/u)).toEqual(
+      [],
+    );
+    expect(globals).toContain('.agent-create-menu[role="menu"]');
+  });
 });
 
 describe("design-system guardrail detectors", () => {
@@ -169,6 +265,17 @@ describe("design-system guardrail detectors", () => {
       "}",
     ].join("\n");
     expect(findButtonPositionViolations(sample)).toEqual([]);
+  });
+
+  it("detects ungated infinite animations while allowing motion-safe and motion-reduce:animate-none", () => {
+    const sample = [
+      '<Icon className="motion-safe:animate-spin" />',
+      '<Icon className="animate-spin motion-reduce:animate-none" />',
+      '<Icon className="shrink-0 animate-spin" />',
+      '<div className="h-full animate-pulse rounded-full" />',
+      '<div className="motion-safe:animate-spin animate-pulse" />',
+    ].join("\n");
+    expect(findUngatedInfiniteAnimations(sample)).toEqual([3, 4, 5]);
   });
 });
 
@@ -408,4 +515,69 @@ function findUndeclaredAppColorUtilities(
     }
   }
   return violations;
+}
+
+function findUngatedInfiniteAnimations(source: string): number[] {
+  const violations: number[] = [];
+  const lines = source.split("\n");
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!;
+    if (!UNGATED_INFINITE_ANIMATION.test(line)) continue;
+    if (!REDUCED_MOTION_DISABLE.test(line)) {
+      violations.push(index + 1);
+    }
+  }
+  return violations;
+}
+
+function parseHexCssVariables(css: string): Map<string, string> {
+  const vars = new Map<string, string>();
+  for (const match of css.matchAll(
+    /(--[a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{6})\b/gu,
+  )) {
+    vars.set(match[1]!, match[2]!);
+  }
+  return vars;
+}
+
+function parseHexColor(hex: string): readonly [number, number, number] {
+  const clean = hex.slice(1);
+  return [
+    Number.parseInt(clean.slice(0, 2), 16),
+    Number.parseInt(clean.slice(2, 4), 16),
+    Number.parseInt(clean.slice(4, 6), 16),
+  ];
+}
+
+function blendRgb(
+  fg: readonly [number, number, number],
+  bg: readonly [number, number, number],
+  alpha: number,
+): readonly [number, number, number] {
+  return [
+    Math.round(fg[0] * alpha + bg[0] * (1 - alpha)),
+    Math.round(fg[1] * alpha + bg[1] * (1 - alpha)),
+    Math.round(fg[2] * alpha + bg[2] * (1 - alpha)),
+  ];
+}
+
+function relativeLuminance([r, g, b]: readonly [
+  number,
+  number,
+  number,
+]): number {
+  const linear = (channel: number) => {
+    const srgb = channel / 255;
+    return srgb <= 0.03928 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+}
+
+function contrastRatio(
+  first: readonly [number, number, number],
+  second: readonly [number, number, number],
+): number {
+  const l1 = relativeLuminance(first);
+  const l2 = relativeLuminance(second);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }

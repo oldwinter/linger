@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Add01Icon,
   ArrowLeft01Icon,
+  Cancel01Icon,
   ClipboardCopyIcon,
   ComputerTerminal01Icon,
   FlashIcon,
@@ -16,6 +17,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 
@@ -156,10 +158,63 @@ export function HerdrCoreWorkbench({
   const [launchOpen, setLaunchOpen] = useState(false);
   const [launching, setLaunching] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [syncingAddress, setSyncingAddress] = useState<string | null>(null);
   const [quickKeyBusyAddress, setQuickKeyBusyAddress] = useState<string | null>(
     null,
   );
+  const mountedRef = useRef(true);
+  const targetEpochRef = useRef(0);
+  const prevComputerIdRef = useRef(computerId);
+  const prevSelectionKeyRef = useRef({ computerId, initialAddress });
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const isEpochCurrent = useCallback(
+    (epoch: number) => mountedRef.current && targetEpochRef.current === epoch,
+    [],
+  );
+
+  // Invalidate in-flight actions and reset per-computer state whenever the
+  // target computer changes without remounting this workbench.
+  useEffect(() => {
+    const switched = prevComputerIdRef.current !== computerId;
+    prevComputerIdRef.current = computerId;
+    targetEpochRef.current += 1;
+    if (switched) {
+      setStartingLocalCore(false);
+      setLaunchOpen(false);
+      setLaunching(false);
+      setLaunchError(null);
+      setStartError(null);
+      setActionError(null);
+      setSyncingAddress(null);
+      setQuickKeyBusyAddress(null);
+    }
+    return () => {
+      targetEpochRef.current += 1;
+    };
+  }, [computerId]);
+
+  // Keep selected terminal synced to computer switches or explicit deep links
+  // without cancelling an open Launch dialog on the same computer.
+  useEffect(() => {
+    const prev = prevSelectionKeyRef.current;
+    if (
+      prev.computerId === computerId &&
+      prev.initialAddress === initialAddress
+    ) {
+      return;
+    }
+    prevSelectionKeyRef.current = { computerId, initialAddress };
+    setSelectedAddress(initialAddress ?? null);
+    setNarrowPane(initialAddress ? "detail" : "list");
+  }, [computerId, initialAddress]);
 
   const statusQuery = useQuery({
     queryKey: ["herdr-core", "status", computerId, client.transportMode],
@@ -255,28 +310,37 @@ export function HerdrCoreWorkbench({
 
   async function handleStartLocalCore() {
     if (!desktopApi) return;
+    const epoch = targetEpochRef.current;
     setStartingLocalCore(true);
     setStartError(null);
     try {
       const result = await desktopApi.startServer();
+      if (!isEpochCurrent(epoch)) return;
       if (!result.ok && result.error) {
         setStartError(result.error);
       }
       const nextBridge = await desktopApi.getBridge();
+      if (!isEpochCurrent(epoch)) return;
       setDesktopBridge(nextBridge);
       refreshAll();
     } catch (error) {
-      setStartError(error instanceof Error ? error.message : String(error));
+      if (isEpochCurrent(epoch)) {
+        setStartError(error instanceof Error ? error.message : String(error));
+      }
     } finally {
-      setStartingLocalCore(false);
+      if (isEpochCurrent(epoch)) {
+        setStartingLocalCore(false);
+      }
     }
   }
 
   async function handleLaunch(request: HerdrCoreLaunchRequest) {
+    const epoch = targetEpochRef.current;
     setLaunching(true);
     setLaunchError(null);
     try {
       const created = await client.launchTerminal(request);
+      if (!isEpochCurrent(epoch)) return;
       setLaunchOpen(false);
       // If user launched outside current Room filter, broaden filter so the new terminal is visible immediately.
       if (roomId && filters.roomOnly && !request.labels?.["linger.room"]) {
@@ -288,9 +352,13 @@ export function HerdrCoreWorkbench({
       }
       refreshAll();
     } catch (error) {
-      setLaunchError(error instanceof Error ? error.message : String(error));
+      if (isEpochCurrent(epoch)) {
+        setLaunchError(error instanceof Error ? error.message : String(error));
+      }
     } finally {
-      setLaunching(false);
+      if (isEpochCurrent(epoch)) {
+        setLaunching(false);
+      }
     }
   }
 
@@ -299,12 +367,21 @@ export function HerdrCoreWorkbench({
     keys: readonly string[],
   ) {
     if (quickKeyBusyAddress !== null) return;
+    const epoch = targetEpochRef.current;
     setQuickKeyBusyAddress(terminal.address);
+    setActionError(null);
     try {
       await client.sendKeys({ address: terminal.address, keys });
+      if (!isEpochCurrent(epoch)) return;
       refreshAll();
+    } catch (error) {
+      if (isEpochCurrent(epoch)) {
+        setActionError(error instanceof Error ? error.message : String(error));
+      }
     } finally {
-      setQuickKeyBusyAddress(null);
+      if (isEpochCurrent(epoch)) {
+        setQuickKeyBusyAddress(null);
+      }
     }
   }
 
@@ -312,7 +389,9 @@ export function HerdrCoreWorkbench({
     terminal: HerdrCoreTerminal,
     spaceName: string,
   ) {
+    const epoch = targetEpochRef.current;
     setSyncingAddress(terminal.address);
+    setActionError(null);
     try {
       const adoption = buildHerdrAppAdoption({
         doc: herdrAppDoc,
@@ -322,15 +401,24 @@ export function HerdrCoreWorkbench({
       await client.putDoc("herdr-app", adoption.nextDocValue, {
         version: herdrAppDocQuery.data?.version ?? 0,
       });
+      if (!isEpochCurrent(epoch)) return;
       if (client.transportMode === "desktop_direct") {
         await client
           .labelTerminal(terminal.address, adoption.labels)
           .catch(() => undefined);
+        if (!isEpochCurrent(epoch)) return;
       }
       await herdrAppDocQuery.refetch();
+      if (!isEpochCurrent(epoch)) return;
       refreshAll();
+    } catch (error) {
+      if (isEpochCurrent(epoch)) {
+        setActionError(error instanceof Error ? error.message : String(error));
+      }
     } finally {
-      setSyncingAddress(null);
+      if (isEpochCurrent(epoch)) {
+        setSyncingAddress(null);
+      }
     }
   }
 
@@ -458,6 +546,24 @@ export function HerdrCoreWorkbench({
           ) : null}
         </div>
       </header>
+
+      {actionError ? (
+        <div
+          className="flex items-center justify-between gap-2 border-b border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-1.5 text-xs text-[var(--app-status-danger-text)]"
+          role="alert"
+        >
+          <span className="min-w-0 flex-1 break-words">{actionError}</span>
+          <Button
+            aria-label={t(m.dismissNotice)}
+            data-voice-close
+            onClick={() => setActionError(null)}
+            size="compactIcon"
+            tone="ghost"
+          >
+            <Icon icon={Cancel01Icon} size={12} />
+          </Button>
+        </div>
+      ) : null}
 
       {/* Initial loading skeleton (zero layout jump) */}
       {statusQuery.isLoading ? (
@@ -642,6 +748,7 @@ export function HerdrCoreWorkbench({
 
                     {selectedTerminal.state === "live" ? (
                       <div
+                        aria-label={t(m.viewModeLabel)}
                         className="inline-flex shrink-0 rounded-lg border border-border bg-muted/50 p-0.5"
                         role="group"
                       >

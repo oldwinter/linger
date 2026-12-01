@@ -219,4 +219,19 @@ export const wikiMessages = defineMessages("wiki", {
   oneYearAgo: "One year ago",
   openDailyFromOneMonthAgo: "Open the Daily report from one month ago ({day})",
   openDailyFromOneYearAgo: "Open the Daily report from one year ago ({day})",
+  discardProfileChangesDescription:
+    "Your unsaved changes to this Profile will be lost.",
+  keepEditing: "Keep editing",
+  discardChanges: "Discard changes",
+  whatAnotherMeRemembers: "What Another Me remembers",
+  howAnotherMeIntroducesYou: "How Another Me would introduce you",
+  howAnotherMeTellsYourLife: "How Another Me would tell your life",
+  writingProfileSection: "Another Me is writing {section}",
+  copyLink: "Copy link",
+  copyList: "Copy list",
+  reachesPageThrough:
+    "<earlier>earlier</earlier> reaches this page through <through>pages</through>.",
+  listSeparator: ", ",
+  listConjunction: " and ",
+  listOxfordConjunction: ", and ",
 });

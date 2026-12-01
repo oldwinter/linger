@@ -118,10 +118,14 @@ export function MessageMeetingNotes({
       ) : (
         <div className="px-4 pt-3 pb-2" role="status">
           <div className="h-[3px] overflow-hidden rounded-full bg-app-surface-soft">
-            <div className="h-full w-2/5 animate-pulse rounded-full bg-app-ink" />
+            <div className="h-full w-2/5 motion-safe:animate-pulse rounded-full bg-app-ink" />
           </div>
           <p className="mt-2 flex items-center gap-2 text-[13px] text-app-muted">
-            <Icon className="animate-spin" icon={Loading03Icon} size={14} />
+            <Icon
+              className="motion-safe:animate-spin"
+              icon={Loading03Icon}
+              size={14}
+            />
             {t(chatMessages.pullingKeyPoints)}
           </p>
         </div>
@@ -151,7 +155,7 @@ function FullNotesStatus({
     <div className="flex items-center gap-2.5 px-4 py-2.5 text-[13px] leading-[18px] text-app-muted">
       {ready && meeting ? (
         <>
-          <span className="grid size-4 shrink-0 place-items-center rounded-full bg-app-success text-white">
+          <span className="grid size-4 shrink-0 place-items-center rounded-full bg-app-success text-primary-foreground">
             <Icon icon={Tick02Icon} size={10} />
           </span>
           <span className="min-w-0 flex-1">
@@ -170,7 +174,7 @@ function FullNotesStatus({
       ) : (
         <>
           <Icon
-            className="shrink-0 animate-spin"
+            className="shrink-0 motion-safe:animate-spin"
             icon={Loading03Icon}
             size={14}
           />

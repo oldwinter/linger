@@ -644,7 +644,7 @@ export function RoomDocumentBlockNoteEditor({
           className="mt-2 text-right text-xs text-muted-foreground"
           data-testid="document-text-count"
         >
-          {roomDocumentTextCountLabel(textCount)}
+          {roomDocumentTextCountLabel(textCount, t)}
         </p>
       ) : null}
       {isMailCanvasTarget(canvasTarget) ? (

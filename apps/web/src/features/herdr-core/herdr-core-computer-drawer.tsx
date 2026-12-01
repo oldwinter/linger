@@ -51,6 +51,7 @@ export function HerdrCoreComputerDialog({
           embedded
           initialAddress={initialAddress}
           isDesktopLocalComputer={isDesktopLocalComputer}
+          key={computerId}
           teamHubApi={teamHubApi}
         />
       </div>

@@ -87,23 +87,24 @@ export function WikiProfileEditor({
       {discardConfirmOpen && dirty ? (
         <ModalDialog
           closeOnBackdrop
-          description="Your unsaved changes to this Profile will be lost."
+          description={t(m.discardProfileChangesDescription)}
           footer={
             <>
               <Button
                 onClick={() => setDiscardConfirmOpen(false)}
                 tone="secondary"
               >
-                Keep editing
+                {t(m.keepEditing)}
               </Button>
               <Button
+                data-voice-risk="never"
                 onClick={() => {
                   setDiscardConfirmOpen(false);
                   onCancel();
                 }}
                 tone="danger"
               >
-                Discard changes
+                {t(m.discardChanges)}
               </Button>
             </>
           }

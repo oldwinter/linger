@@ -25,6 +25,7 @@ export function AgentCreateMenu({
   return (
     <ActionMenu
       label={t(roomListMessages.createChat)}
+      menuClassName="app-popover-card agent-create-menu fixed z-[100] w-[232px] p-1"
       placement="right-start"
       buttonClassName={navPlusButtonClass}
       trigger={<Icon icon={PlusSignIcon} size={16} />}

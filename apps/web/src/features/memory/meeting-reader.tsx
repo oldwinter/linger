@@ -353,13 +353,17 @@ export function MeetingReader({
       wordsInTopic(timedTranscriptTurns(text), range),
     );
   }
-  useEffect(
-    () => () => {
+  const actionsCopyTimer = useRef<number | undefined>(undefined);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
       window.clearTimeout(linkCopyTimer.current);
       window.clearTimeout(summaryCopyTimer.current);
-    },
-    [],
-  );
+      window.clearTimeout(actionsCopyTimer.current);
+    };
+  }, []);
   function copyLink() {
     window.clearTimeout(linkCopyTimer.current);
     setLinkCopy(undefined);
@@ -396,11 +400,27 @@ export function MeetingReader({
     state: "copied" | "failed";
   }>();
   async function copyActions(index: number, checklist: string) {
+    const entryId = entry.id;
+    window.clearTimeout(actionsCopyTimer.current);
+    setActionsCopy(undefined);
     try {
-      await navigator.clipboard.writeText(checklist);
-      setActionsCopy({ entryId: entry.id, index, state: "copied" });
+      const { writeClipboardText } = await import("@/lib/clipboard");
+      await writeClipboardText(checklist);
+      if (!mountedRef.current) return;
+      setActionsCopy({ entryId, index, state: "copied" });
+      actionsCopyTimer.current = window.setTimeout(() => {
+        if (mountedRef.current) {
+          setActionsCopy((current) =>
+            current?.entryId === entryId && current.index === index
+              ? undefined
+              : current,
+          );
+        }
+      }, LINK_COPIED_MS);
     } catch {
-      setActionsCopy({ entryId: entry.id, index, state: "failed" });
+      if (mountedRef.current) {
+        setActionsCopy({ entryId, index, state: "failed" });
+      }
     }
   }
   const summaryMarkdown = useMemo(

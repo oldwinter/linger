@@ -48,7 +48,7 @@ export function WikiCollectionCopyList({
         tone="ghost"
       >
         <Icon icon={Copy01Icon} className="shrink-0" size={14} />
-        Copy list
+        {t(m.copyList)}
       </Button>
     </div>
   );

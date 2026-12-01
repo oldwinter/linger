@@ -12,6 +12,7 @@ import {
   buildMeetingJumpPlaces,
   type JumpPlace,
 } from "@/features/jump/jump-places";
+import { jumpMessages } from "@/features/jump/jump.messages";
 import {
   documentFileName,
   documentRepresentationFormat,
@@ -89,10 +90,10 @@ export const SCOPES = {
     placeholder: m.roomsPlaceholder,
   },
   places: {
-    hint: "Pages and settings",
+    hint: m.placesHint,
     icon: Compass01Icon,
-    label: "Places",
-    placeholder: "Search places",
+    label: m.placesLabel,
+    placeholder: m.placesPlaceholder,
   },
 } satisfies Record<
   GroupTab,
@@ -156,31 +157,32 @@ export function buildSearchPlaces(
   const encodedTenant = encodeURIComponent(tenantId);
   const settingsSections: JumpPlace[] = [
     {
-      detail: "Settings",
+      detail: t(jumpMessages.placeSettingsTitle),
       id: "profile",
-      keywords: ["account"],
+      keywords: ["account", "profile"],
       path: `/t/${encodedTenant}/settings/account`,
-      title: "Profile",
+      title: t(m.placeProfileTitle),
     },
     {
-      detail: "Settings",
+      detail: t(jumpMessages.placeSettingsTitle),
       id: "security",
-      keywords: ["password", "sessions"],
+      keywords: ["password", "sessions", "security"],
       path: `/t/${encodedTenant}/settings/security`,
-      title: "Security",
+      title: t(m.placeSecurityTitle),
     },
     {
-      detail: "Settings",
+      detail: t(jumpMessages.placeSettingsTitle),
       id: "my-rules",
+      keywords: ["my rules", "rules"],
       path: `/t/${encodedTenant}/settings/my-rules`,
-      title: "My Rules",
+      title: t(m.placeMyRulesTitle),
     },
     {
-      detail: "Settings",
+      detail: t(jumpMessages.placeSettingsTitle),
       id: "shortcuts",
-      keywords: ["keyboard", "keys"],
+      keywords: ["keyboard", "keys", "shortcuts"],
       path: `/t/${encodedTenant}/settings/shortcuts`,
-      title: "Shortcuts",
+      title: t(m.placeShortcutsTitle),
     },
   ];
   const quickNavigationExtras: JumpPlace[] = [
@@ -206,7 +208,7 @@ export function buildSearchPlaces(
       title: t(m.actionJumpCatchUp),
     },
   ];
-  const corePlaces = buildCoreProductPlaces(tenantId).map((place) => {
+  const corePlaces = buildCoreProductPlaces(tenantId, t).map((place) => {
     if (place.id === "models") {
       return {
         ...place,
@@ -289,37 +291,37 @@ export function buildStartViewQuickCommands(
     ],
     navigation: [
       {
-        detail: "Files & documents",
+        detail: t(jumpMessages.placeLibraryDetail),
         id: "library",
         path: `/t/${encodedTenant}/library`,
         title: t(m.quickNavLibrary),
       },
       {
-        detail: "Personal knowledge",
+        detail: t(jumpMessages.placeWikiDetail),
         id: "wiki",
         path: `/t/${encodedTenant}/library/wiki`,
         title: t(m.quickNavWiki),
       },
       {
-        detail: "Tasks & work items",
+        detail: t(jumpMessages.placeDashboardDetail),
         id: "dashboard",
         path: `/t/${encodedTenant}/dashboard`,
         title: t(m.quickNavDashboard),
       },
       {
-        detail: "External integrations",
+        detail: t(jumpMessages.placeConnectorsDetail),
         id: "connectors",
         path: `/t/${encodedTenant}/apps`,
         title: t(m.quickNavConnectors),
       },
       {
-        detail: "Settings",
+        detail: t(jumpMessages.placeSettingsTitle),
         id: "models",
         path: `/t/${encodedTenant}/settings/models`,
         title: t(m.quickNavSettingsModels),
       },
       {
-        detail: "Settings",
+        detail: t(jumpMessages.placeSettingsTitle),
         id: "computers",
         path: `/t/${encodedTenant}/settings/computers`,
         title: t(m.quickNavSettingsComputers),

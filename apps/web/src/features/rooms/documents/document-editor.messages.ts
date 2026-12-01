@@ -40,4 +40,7 @@ export const documentEditorMessages = defineMessages("documentEditor", {
   embeddedMediaOmitted: "Embedded media omitted.",
   showLess: "Show less",
   viewMore: "View more",
+  wordCount: { one: "{count} word", other: "{count} words" },
+  characterCount: { one: "{count} character", other: "{count} characters" },
+  textCountSummary: "{words} · {characters}",
 });

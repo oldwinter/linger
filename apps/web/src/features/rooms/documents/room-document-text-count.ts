@@ -1,4 +1,7 @@
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
+import { type Translate, translate } from "@/i18n/language";
+
+import { documentEditorMessages as m } from "./document-editor.messages";
 
 export interface RoomDocumentTextCount {
   /** Non-whitespace code points, so an emoji counts once. */
@@ -26,10 +29,10 @@ export function countRoomDocumentText(markdown: string): RoomDocumentTextCount {
 /** The compact line the editor shows under an editable Document. */
 export function roomDocumentTextCountLabel(
   count: RoomDocumentTextCount,
+  t: Translate = translate,
 ): string {
-  return `${quantity(count.words, "word")} · ${quantity(count.characters, "character")}`;
-}
-
-function quantity(count: number, noun: string): string {
-  return `${count.toLocaleString()} ${noun}${count === 1 ? "" : "s"}`;
+  return t(m.textCountSummary, {
+    characters: t(m.characterCount, { count: count.characters }),
+    words: t(m.wordCount, { count: count.words }),
+  });
 }

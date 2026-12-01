@@ -353,20 +353,20 @@ export function WikiProfilePage() {
                 className="text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 to={rememberedPath(tenantId)}
               >
-                What Another Me remembers
+                {t(m.whatAnotherMeRemembers)}
               </Link>
               <Link
                 className="text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 to={introductionPath(tenantId)}
               >
-                How Another Me would introduce you
+                {t(m.howAnotherMeIntroducesYou)}
               </Link>
               {current.profile.background.timeline.length ? (
                 <Link
                   className="text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   to={lifePath(tenantId)}
                 >
-                  How Another Me would tell your life
+                  {t(m.howAnotherMeTellsYourLife)}
                 </Link>
               ) : null}
             </p>
@@ -377,7 +377,7 @@ export function WikiProfilePage() {
               className="mb-6"
               text={
                 writingSection
-                  ? `Another Me is writing ${writingSection}`
+                  ? t(m.writingProfileSection, { section: writingSection })
                   : t(m.updatingProfile)
               }
             />

@@ -8,7 +8,9 @@ import type {
   TeamHubRoomListItem,
 } from "@/features/teamhub/teamhub-types";
 import { wikiCollections } from "@/features/wiki/wiki-display-state";
-import { translate } from "@/i18n/language";
+import { type Translate, translate } from "@/i18n/language";
+
+import { jumpMessages as m } from "./jump.messages";
 
 export interface JumpPlace {
   detail: string;
@@ -53,70 +55,80 @@ export function buildMeetingJumpPlaces(
 }
 
 /** Core product surfaces shared by Jump and Global Search. */
-export function buildCoreProductPlaces(tenantId: string): JumpPlace[] {
+export function buildCoreProductPlaces(
+  tenantId: string,
+  t: Translate = translate,
+): JumpPlace[] {
   return [
     {
-      detail: "Tasks & work items",
+      detail: t(m.placeDashboardDetail),
       id: "dashboard",
+      keywords: ["dashboard", "tasks", "work items"],
       path: tenantPath(tenantId, "/dashboard"),
-      title: "Dashboard",
+      title: t(m.placeDashboardTitle),
     },
     {
-      detail: "Files & documents",
+      detail: t(m.placeLibraryDetail),
       id: "library",
+      keywords: ["library", "files", "documents"],
       path: tenantPath(tenantId, "/library"),
-      title: "Library",
+      title: t(m.placeLibraryTitle),
     },
     {
-      detail: "Recordings & transcripts",
+      detail: t(m.placeMeetingsDetail),
       id: "meetings",
+      keywords: ["meetings", "recordings", "transcripts"],
       path: tenantPath(tenantId, "/library?tab=meetings"),
-      title: "Meetings",
+      title: t(m.placeMeetingsTitle),
     },
     {
-      detail: "Personal knowledge",
+      detail: t(m.placeWikiDetail),
       id: "wiki",
+      keywords: ["wiki", "personal knowledge"],
       path: tenantPath(tenantId, "/library/wiki"),
       title: "Wiki",
     },
     ...Object.entries(wikiCollections).map(([id, words]) => ({
       detail: "Wiki",
       id: `wiki-${id}`,
+      keywords: [id],
       path: tenantPath(tenantId, `/library/wiki/${id}`),
-      title: translate(words.label),
+      title: t(words.label),
     })),
     {
-      detail: "External integrations",
+      detail: t(m.placeConnectorsDetail),
       id: "connectors",
-      keywords: ["apps"],
+      keywords: ["apps", "connectors", "integrations"],
       path: tenantPath(tenantId, "/apps"),
-      title: "Connectors",
+      title: t(m.placeConnectorsTitle),
     },
     {
-      detail: "Chats",
+      detail: t(m.placeMessagesDetail),
       id: "messages",
+      keywords: ["messages", "chats"],
       path: tenantPath(tenantId, "/rooms"),
-      title: "Messages",
+      title: t(m.placeMessagesTitle),
     },
     {
-      detail: "Account & preferences",
+      detail: t(m.placeSettingsDetail),
       id: "settings",
+      keywords: ["settings", "account", "preferences"],
       path: tenantPath(tenantId, "/settings/account"),
-      title: "Settings",
+      title: t(m.placeSettingsTitle),
     },
     {
-      detail: "Settings",
+      detail: t(m.placeSettingsTitle),
       id: "computers",
-      keywords: ["local", "devices"],
+      keywords: ["local", "devices", "computers"],
       path: tenantPath(tenantId, "/settings/computers"),
-      title: "Computers",
+      title: t(m.placeComputersTitle),
     },
     {
-      detail: "Settings",
+      detail: t(m.placeSettingsTitle),
       id: "models",
-      keywords: ["local", "byok"],
+      keywords: ["local", "byok", "models"],
       path: tenantPath(tenantId, "/settings/models"),
-      title: "Models",
+      title: t(m.placeModelsTitle),
     },
   ];
 }
@@ -129,17 +141,22 @@ export function buildJumpPlaces({
   anotherMeRoomId,
   meetings,
   rooms,
+  t = translate,
   tenantId,
 }: {
   anotherMeRoomId?: string;
   meetings: readonly TeamHubMemoryEntry[];
   rooms: readonly TeamHubRoomListItem[];
+  t?: Translate;
   tenantId: string;
 }): JumpPlace[] {
   const roomPlaces = rooms
     .filter((room) => room.kind !== "thread")
     .map((room) => ({
-      detail: room.id === anotherMeRoomId ? "Your other self" : "Room",
+      detail:
+        room.id === anotherMeRoomId
+          ? t(m.placeAnotherMeDetail)
+          : t(m.placeRoomDetail),
       id: `room-${room.id}`,
       path: tenantPath(tenantId, `/rooms/${encodeURIComponent(room.id)}/chat`),
       title: roomTitle(room, anotherMeRoomId),
@@ -152,7 +169,7 @@ export function buildJumpPlaces({
   return [
     ...roomPlaces,
     ...buildMeetingJumpPlaces(meetings, tenantId),
-    ...buildCoreProductPlaces(tenantId),
+    ...buildCoreProductPlaces(tenantId, t),
   ];
 }
 

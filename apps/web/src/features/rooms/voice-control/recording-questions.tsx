@@ -291,7 +291,11 @@ export function RecordingAnswers({
             </p>
           ) : (
             <p className="flex items-center gap-2 text-[12px] leading-[18px] text-app-muted">
-              <Icon icon={Loading03Icon} className="animate-spin" size={14} />
+              <Icon
+                icon={Loading03Icon}
+                className="motion-safe:animate-spin"
+                size={14}
+              />
               {t(m.answering)}
             </p>
           )}
@@ -361,7 +365,7 @@ function TaskNode({ state }: { state: AskTaskState }) {
     case "sent":
       return (
         <span
-          className={`${base} ${styles.taskSent} inline-flex size-[14px] items-center justify-center bg-app-success text-white`}
+          className={`${base} ${styles.taskSent} inline-flex size-[14px] items-center justify-center bg-app-success text-primary-foreground`}
           data-node="sent"
         >
           <span className={`inline-flex ${styles.taskSentCheck}`}>

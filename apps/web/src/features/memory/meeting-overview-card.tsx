@@ -325,7 +325,7 @@ export function MeetingOutcomes({
             size="compact"
             tone="ghost"
           >
-            Copy actions
+            {t(m.copyActions)}
           </Button>
         ) : null}
       </div>
@@ -341,7 +341,10 @@ export function MeetingOutcomes({
       ) : null}
       {progress && progress.total > 0 ? (
         <p className="mb-2 text-sm text-app-muted">
-          {progress.done} of {progress.total} done
+          {t(m.outcomesProgress, {
+            done: progress.done,
+            total: progress.total,
+          })}
         </p>
       ) : null}
       {outcomes.length === 0 ? (

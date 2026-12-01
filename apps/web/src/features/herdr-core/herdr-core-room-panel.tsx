@@ -112,6 +112,7 @@ export function HerdrCoreRoomPanel({
           Boolean(desktopComputerId) &&
           preferredComputer.computer_id === desktopComputerId
         }
+        key={preferredComputer.computer_id}
         roomId={roomId}
         teamHubApi={client.api}
       />

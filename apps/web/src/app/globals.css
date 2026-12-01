@@ -67,27 +67,27 @@
   --color-sidebar: hsl(var(--town-sidebar));
   --color-sidebar-muted: hsl(var(--town-sidebar-muted));
   --color-sun-500: #d95b31;
-  --color-sun-700: #912b00;
+  --color-sun-700: var(--town-sun-700);
   --color-lichen-500: #839127;
-  --color-lichen-700: #515a16;
+  --color-lichen-700: var(--town-lichen-700);
   --color-rain-500: #4e9ba2;
-  --color-rain-700: #2c5b60;
+  --color-rain-700: var(--town-rain-700);
   --color-butter-500: #a08e00;
-  --color-butter-700: #5f5302;
+  --color-butter-700: var(--town-butter-700);
   --color-lake-500: #509578;
-  --color-lake-700: #305d4a;
+  --color-lake-700: var(--town-lake-700);
   --color-bubblegum-500: #df5583;
-  --color-bubblegum-700: #95154b;
+  --color-bubblegum-700: var(--town-bubblegum-700);
   --color-grass-500: #5e9662;
-  --color-grass-700: #39603c;
+  --color-grass-700: var(--town-grass-700);
   --color-lavender-500: #a17cb9;
-  --color-lavender-700: #65417b;
+  --color-lavender-700: var(--town-lavender-700);
   --color-acorn-500: #b88022;
-  --color-acorn-700: #6e4b0f;
+  --color-acorn-700: var(--town-acorn-700);
   --color-bluebell-500: #698cc7;
-  --color-bluebell-700: #2e518d;
+  --color-bluebell-700: var(--town-bluebell-700);
   --color-fawn-500: #b07f77;
-  --color-fawn-700: #6b4944;
+  --color-fawn-700: var(--town-fawn-700);
   --color-telemetry-weights: var(--telemetry-weights);
   --color-telemetry-kv: var(--telemetry-kv);
   --color-telemetry-compute: var(--telemetry-compute);
@@ -5371,14 +5371,14 @@ button.question-choice:focus-visible {
   }
 }
 
-/* The Create Agent menu focuses its first action on open; only hover fills a row. */
-[role="menu"][aria-label="Create Agent"] [role="menuitem"]:focus {
+/* The Create menu focuses its first action on open; only hover fills a row. */
+.agent-create-menu[role="menu"] [role="menuitem"]:focus {
   background-color: transparent;
 }
-[role="menu"][aria-label="Create Agent"] [role="menuitem"]:hover {
+.agent-create-menu[role="menu"] [role="menuitem"]:hover {
   background-color: hsl(var(--town-accent));
 }
-[role="menu"][aria-label="Create Agent"] [role="menuitem"]:focus-visible {
+.agent-create-menu[role="menu"] [role="menuitem"]:focus-visible {
   background-color: hsl(var(--town-accent));
   outline: none;
 }

@@ -718,4 +718,70 @@ describe("Message Markdown", () => {
       "line_30",
     );
   });
+
+  it("handles code block copy rejection cleanly with Copy failed alert and falls back to execCommand when clipboard API is absent", async () => {
+    const originalClipboard = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    const originalExecCommand = Object.getOwnPropertyDescriptor(
+      document,
+      "execCommand",
+    );
+    try {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: vi.fn(async () => {
+            throw new DOMException("Denied", "NotAllowedError");
+          }),
+        },
+      });
+      Object.defineProperty(document, "execCommand", {
+        configurable: true,
+        value: vi.fn(() => false),
+      });
+
+      render(
+        <MessageMarkdown
+          authorKind="agent"
+          body={"```ts\nconst answer = 42;\n```"}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Copy code" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Copy failed");
+
+      // Without navigator.clipboard, writeClipboardText falls back to execCommand("copy").
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: undefined,
+      });
+      const execCopy = vi.fn(() => true);
+      Object.defineProperty(document, "execCommand", {
+        configurable: true,
+        value: execCopy,
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: "Copy failed" }));
+      await vi.waitFor(() => {
+        expect(
+          screen.getByRole("button", { name: "Copied" }),
+        ).toBeInTheDocument();
+      });
+      expect(execCopy).toHaveBeenCalledWith("copy");
+      expect(screen.queryByRole("alert")).toBeNull();
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        delete (navigator as { clipboard?: unknown }).clipboard;
+      }
+      if (originalExecCommand) {
+        Object.defineProperty(document, "execCommand", originalExecCommand);
+      } else {
+        delete (document as { execCommand?: unknown }).execCommand;
+      }
+    }
+  });
 });

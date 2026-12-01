@@ -314,7 +314,7 @@ function UnifiedDocumentHeader({
         className="shrink-0 text-xs text-app-muted underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
         to={markMomentPath(tenantId, document.id)}
       >
-        Mark this moment
+        {t(m.markMomentTitle)}
       </Link>
     ) : null;
   const treeButton = !sidebar ? (

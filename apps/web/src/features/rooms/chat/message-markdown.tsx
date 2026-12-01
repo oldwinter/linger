@@ -714,13 +714,20 @@ function inspectCodeBlockChildren(children: ReactNode): {
  */
 function MarkdownCodeBlock({ children }: { children: ReactNode }) {
   const preRef = useRef<HTMLPreElement>(null);
-  const [copied, setCopied] = useState(false);
+  const mountedRef = useRef(true);
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">(
+    "idle",
+  );
   const [expanded, setExpanded] = useState(false);
   const [tokens, setTokens] = useState<readonly CodeToken[] | null>(null);
   const t = useT();
+  const copied = copyState === "copied";
+  const copyFailed = copyState === "failed";
   const copyLabel = copied
     ? t(commonMessages.copied)
-    : t(chatMessages.copyCode);
+    : copyFailed
+      ? t(commonMessages.copyFailed)
+      : t(chatMessages.copyCode);
 
   const { codeClassName, language, rawCode } =
     inspectCodeBlockChildren(children);
@@ -747,10 +754,20 @@ function MarkdownCodeBlock({ children }: { children: ReactNode }) {
   );
 
   useEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 1500);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (copyState === "idle") return;
+    const timer = setTimeout(
+      () => setCopyState("idle"),
+      copyState === "failed" ? 3000 : 1500,
+    );
     return () => clearTimeout(timer);
-  }, [copied]);
+  }, [copyState]);
 
   useEffect(() => {
     if (!canHighlight || !language) {
@@ -769,9 +786,17 @@ function MarkdownCodeBlock({ children }: { children: ReactNode }) {
   }, [canHighlight, displayedCode, language]);
 
   const copyCode = () => {
-    void navigator.clipboard
-      ?.writeText(normalizedCode || (preRef.current?.textContent ?? ""))
-      .then(() => setCopied(true));
+    const text = normalizedCode || (preRef.current?.textContent ?? "");
+    void import("@/lib/clipboard")
+      .then(({ writeClipboardText }) => writeClipboardText(text))
+      .then(
+        () => {
+          if (mountedRef.current) setCopyState("copied");
+        },
+        () => {
+          if (mountedRef.current) setCopyState("failed");
+        },
+      );
   };
 
   const codeBlockElement = (
@@ -808,6 +833,11 @@ function MarkdownCodeBlock({ children }: { children: ReactNode }) {
                 )}
               </span>
             </button>
+          ) : null}
+          {copyFailed ? (
+            <span className="text-2xs text-app-danger" role="alert">
+              {t(commonMessages.copyFailed)}
+            </span>
           ) : null}
           <button
             aria-label={copyLabel}

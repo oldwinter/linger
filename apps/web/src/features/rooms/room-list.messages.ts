@@ -69,6 +69,8 @@ export const roomListMessages = defineMessages("roomList", {
   surpriseMe: "Surprise me",
   markAllAsRead: "Mark all as read",
   markAllRoomsAsRead: "Mark all Rooms as read",
+  markAsRead: "Mark as read",
+  markAsReadFailed: "Could not mark as read.",
   roomFilter: "Room filter",
   filterAll: "All",
   filterUnread: "Unread",

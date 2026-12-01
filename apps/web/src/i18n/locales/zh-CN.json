@@ -163,7 +163,8 @@
     "uploadedFileHasNoVersion": "上传的个人资料文档没有当前版本。",
     "voiceKeyCannotSave": "{detail} 请在服务器上设置 {variable}。",
     "voiceKeyFromEnvironment": "{detail}已在服务器上通过 {variable} 设置。",
-    "waitingForAuthorization": "等待授权"
+    "waitingForAuthorization": "等待授权",
+    "composioStatusLoadFailed": "无法加载 Composio 密钥状态，请重试。"
   },
   "actionCenter": {
     "title": "实时中心",
@@ -1013,7 +1014,16 @@
     "viewProfile": "查看个人资料",
     "watchWork": "查看实时进度",
     "whoCanManage": "管理权限",
-    "widgetActions": "小组件操作"
+    "widgetActions": "小组件操作",
+    "routeCatchUp": "快速浏览",
+    "routeSettings": "设置",
+    "routeWorkItem": "工作项",
+    "routeJump": "跳转",
+    "routeWhoIsAwake": "查看谁在线",
+    "routeSurpriseMe": "随机看看",
+    "routeWhoIsSpeaking": "谁在发言",
+    "routeRightNow": "此刻听见",
+    "routePage": "页面"
   },
   "collaboration": {
     "accessLost": "你已失去这项协作的访问权限。",
@@ -1744,7 +1754,13 @@
     "writePolicyAlwaysAsk": "始终询问",
     "writePolicyAuto": "自动",
     "writePolicyFor": "{account} 的写入策略",
-    "writePolicyForAgent": "{agent} 的写入策略"
+    "writePolicyForAgent": "{agent} 的写入策略",
+    "finishingAuthorization": "正在完成授权…",
+    "confirmingConnection": "正在与 Linger 确认连接。",
+    "stillVerifyingAuthorization": "仍在验证授权",
+    "returnToCheckConnection": "返回 Linger 查看连接状态。你可以关闭此窗口。",
+    "authorizationCouldNotBeConfirmed": "无法确认授权",
+    "returnAndTryConnectingAgain": "返回 Linger 重新尝试连接。你可以关闭此窗口。"
   },
   "createAgent": {
     "accountUnconfirmed": "无法确认你的账号，请重试。",
@@ -1835,7 +1851,12 @@
     "sendReply": "发送回复",
     "showAllComments": "显示全部文档评论（{count}）",
     "unknownAuthor": "未知作者",
-    "waitForCommentRequest": "请等待当前评论请求完成后再关闭评论。"
+    "waitForCommentRequest": "请等待当前评论请求完成后再关闭评论。",
+    "threadUpdateFailed": "无法更新此评论话题。",
+    "resolvedBy": "由 {name} 解决",
+    "resolved": "已解决",
+    "reopen": "重新打开",
+    "resolve": "解决"
   },
   "documentEditor": {
     "addMermaidSource": "添加 Mermaid 源码后即可查看图表。",
@@ -1865,7 +1886,14 @@
     "upload": "上传",
     "uploadFailed": "文档资源上传失败。",
     "uploadingFile": "正在上传 {filename}",
-    "viewMore": "查看更多"
+    "viewMore": "查看更多",
+    "wordCount": {
+      "other": "{count} 词"
+    },
+    "characterCount": {
+      "other": "{count} 字符"
+    },
+    "textCountSummary": "{words} · {characters}"
   },
   "documentPage": {
     "accessMode": "文档访问模式",
@@ -1955,7 +1983,15 @@
     "saving": "正在保存…",
     "selectCheckpoint": "选择一个版本进行预览。",
     "titleUpdateFailed": "无法更新标题。",
-    "trashFailed": "无法把文档移到回收站。"
+    "trashFailed": "无法把文档移到回收站。",
+    "backToLibrary": "返回资料库",
+    "reloadDocument": "重新加载文档",
+    "durableSaveFailed": "最近的编辑未能持久保存。为保护你的内容，编辑已暂停。",
+    "durableAckConflict": "此文档与服务器状态不一致。请重新加载以继续编辑。",
+    "unexpectedSaveAck": "服务器返回了异常的保存确认。请重新加载以继续编辑。",
+    "restoreCheckpointDescription": "恢复后将用此版本替换当前文档内容。你当前的版本仍会保留在页面历史中。",
+    "restoreAction": "恢复",
+    "alreadyLatestCheckpoint": "已是最新版本"
   },
   "documentSources": {
     "personalWiki": "个人 Wiki"
@@ -2263,7 +2299,8 @@
     "cockpitChecking": "正在检查 herdr-core…",
     "toggleSidebar": "终端列表",
     "backToList": "全部终端",
-    "closePanel": "关闭"
+    "closePanel": "关闭",
+    "viewModeLabel": "终端视图模式"
   },
   "jump": {
     "title": "快速跳转",
@@ -2276,7 +2313,24 @@
     "loadFailedMeetings": "无法加载会议列表。",
     "loading": "正在加载位置。",
     "noMatch": "没有匹配的结果。",
-    "placesLabel": "位置"
+    "placesLabel": "位置",
+    "placeDashboardTitle": "仪表盘",
+    "placeDashboardDetail": "任务与工作项",
+    "placeLibraryTitle": "资料库",
+    "placeLibraryDetail": "文件与文档",
+    "placeMeetingsTitle": "会议",
+    "placeMeetingsDetail": "录音与转写内容",
+    "placeWikiDetail": "个人知识",
+    "placeConnectorsTitle": "连接器",
+    "placeConnectorsDetail": "外部应用集成",
+    "placeMessagesTitle": "消息",
+    "placeMessagesDetail": "对话",
+    "placeSettingsTitle": "设置",
+    "placeSettingsDetail": "账号与偏好设置",
+    "placeComputersTitle": "电脑",
+    "placeModelsTitle": "模型",
+    "placeAnotherMeDetail": "你的另一个自己",
+    "placeRoomDetail": "Room"
   },
   "library": {
     "accessSource": "{source}（{role}）",
@@ -3125,7 +3179,13 @@
     "weekInMemory": "本周记忆",
     "whatWasSaid": "当时说了什么",
     "whenFormat": "{day} {time}",
-    "whosePart": "谁的部分"
+    "whosePart": "谁的部分",
+    "meetingNotFound": "未找到该会议",
+    "meetingNotFoundDescription": "此会议可能已被删除或不再可用。",
+    "backToMeetings": "返回会议",
+    "copyActions": "复制行动项",
+    "outcomesProgress": "已完成 {done} / {total}",
+    "resumedAt": "已从 {position} / {duration} 继续播放"
   },
   "meetingsExtras": {
     "meetingSummary": "会议摘要",
@@ -3354,7 +3414,8 @@
     "showChatList": "显示对话列表",
     "sidebar": "协作侧边栏",
     "space": "{name} 的空间",
-    "wiki": "Wiki"
+    "wiki": "Wiki",
+    "roomNavigation": "Room 导航"
   },
   "pocketNotes": {
     "allNotes": "全部笔记",
@@ -3549,7 +3610,9 @@
     "whoIsSpeakingSubmit": "使用这些名字",
     "whoIsSpeakingSubtitle": "为每个声音命名。此后这段录音在这台电脑上都会使用这些名字。",
     "whoIsSpeakingTitle": "谁在发言",
-    "window": "录音窗口"
+    "window": "录音窗口",
+    "nameTheVoices": "为发言人命名",
+    "seeItLarge": "大屏查看"
   },
   "roomActions": {
     "backToChats": "返回对话",
@@ -3844,7 +3907,9 @@
     "workingPhaseOnYourMessage": "正在处理你的消息",
     "workingPhaseReplying": "正在回复",
     "workingPhaseWorking": "正在工作",
-    "workingReplies": "已完成的回复"
+    "workingReplies": "已完成的回复",
+    "markAsRead": "标为已读",
+    "markAsReadFailed": "无法标为已读。"
   },
   "roomSettings": {
     "addFailed": "无法添加 {names}。请重试这些成员；已成功添加的成员已保存。",
@@ -3907,7 +3972,9 @@
     "skipForNow": "暂时跳过",
     "skipPrompt": "<strong>跳过添加成员？</strong>之后可以通过这个 Room 右上角的成员头像列表 <avatars>Room 成员头像列表</avatars> 添加成员和 Agent。",
     "snapshotsLoadFailed": "无法加载已分享的快照。",
-    "youOwner": "（你，所有者）"
+    "youOwner": "（你，所有者）",
+    "revokeWarning": "撤销后，此分享链接将永久失效。",
+    "confirmRevoke": "确认撤销"
   },
   "routePages": {
     "backToRooms": "返回我的 Room",
@@ -4261,7 +4328,14 @@
     "seeAllIn": "在“{scope}”中查看全部",
     "thisRoom": "当前 Room",
     "threadIn": "#{name} · 话题",
-    "unavailable": "搜索暂不可用。"
+    "unavailable": "搜索暂不可用。",
+    "placesLabel": "页面",
+    "placesHint": "页面与设置",
+    "placesPlaceholder": "搜索页面",
+    "placeProfileTitle": "个人资料",
+    "placeSecurityTitle": "安全",
+    "placeMyRulesTitle": "我的规则",
+    "placeShortcutsTitle": "快捷键"
   },
   "settings": {
     "account": "账号",
@@ -5161,7 +5235,20 @@
     "wikiBeingWritten": "正在写入 Wiki",
     "workingStyle": "工作风格",
     "writingStyle": "写作风格",
-    "writingWiki": "Another Me 正在撰写你的 Wiki"
+    "writingWiki": "Another Me 正在撰写你的 Wiki",
+    "discardProfileChangesDescription": "你对此个人资料的未保存修改将会丢失。",
+    "keepEditing": "继续编辑",
+    "discardChanges": "放弃修改",
+    "whatAnotherMeRemembers": "Another Me 记住的内容",
+    "howAnotherMeIntroducesYou": "Another Me 会如何介绍你",
+    "howAnotherMeTellsYourLife": "Another Me 会如何讲述你的经历",
+    "writingProfileSection": "Another Me 正在撰写“{section}”",
+    "copyLink": "复制链接",
+    "copyList": "复制列表",
+    "reachesPageThrough": "<earlier>页面</earlier>通过<through>中间页面</through>连接到此页面。",
+    "listSeparator": "、",
+    "listConjunction": "和",
+    "listOxfordConjunction": "和"
   },
   "wikiSubpages": {
     "backToProfile": "返回个人资料",

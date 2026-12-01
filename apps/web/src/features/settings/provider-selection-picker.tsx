@@ -288,7 +288,11 @@ export function ProviderSelectionPicker({
           size="compact"
         >
           {fetchingNextPage ? (
-            <Icon icon={Loading03Icon} className="animate-spin" size={14} />
+            <Icon
+              icon={Loading03Icon}
+              className="motion-safe:animate-spin"
+              size={14}
+            />
           ) : (
             <Icon icon={RefreshIcon} size={14} />
           )}
