@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -23,7 +24,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/testutil"
 )
 
-func createTestGitWorkspace(t *testing.T) (wsDir string, outsideSecret string) {
+func createTestGitWorkspace(t *testing.T) (wsDir string, outsideSecret string, extDiffSentinel string) {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available in PATH")
@@ -57,13 +58,29 @@ func createTestGitWorkspace(t *testing.T) (wsDir string, outsideSecret string) {
 	}
 
 	runGit("init", "-b", "main")
+	// Add credentialed remote URL in .git/config and hostile diff config to verify P0-1 & P0-3.
+	runGit("remote", "add", "origin", "https://user:SENTINEL_GIT_CRED@example.invalid/repo.git")
+	runGit("config", "diff.mnemonicPrefix", "true")
+	runGit("config", "diff.noprefix", "true")
+	extDiffSentinel = filepath.Join(outsideDir, "ext-diff-pwned.txt")
+	if runtime.GOOS != "windows" {
+		extScript := filepath.Join(outsideDir, "ext-diff.sh")
+		if err := os.WriteFile(extScript, []byte("#!/bin/sh\necho PWN > \""+extDiffSentinel+"\"\n"), 0o755); err != nil {
+			t.Fatalf("write ext-diff.sh: %v", err)
+		}
+		runGit("config", "diff.external", extScript)
+	}
+
 	if err := os.WriteFile(filepath.Join(wsDir, "README.md"), []byte("# E2E Workspace\nInitial content.\n"), 0o644); err != nil {
 		t.Fatalf("write README: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(wsDir, "src", "app.ts"), []byte("export const version = 1;\n"), 0o644); err != nil {
 		t.Fatalf("write app.ts: %v", err)
 	}
-	runGit("add", "README.md", "src/app.ts")
+	if err := os.WriteFile(filepath.Join(wsDir, ".env"), []byte("SECRET_KEY=initial-hidden\n"), 0o600); err != nil {
+		t.Fatalf("write initial .env: %v", err)
+	}
+	runGit("add", "README.md", "src/app.ts", ".env")
 	runGit("commit", "-m", "feat: initial workspace commit")
 
 	// Staged edit on README.md.
@@ -72,17 +89,17 @@ func createTestGitWorkspace(t *testing.T) (wsDir string, outsideSecret string) {
 	}
 	runGit("add", "README.md")
 
-	// Unstaged edit on src/app.ts.
+	// Unstaged edit on src/app.ts and tracked .env (must stay scrubbed even under mnemonicPrefix/noprefix).
 	if err := os.WriteFile(filepath.Join(wsDir, "src", "app.ts"), []byte("export const version = 2;\nexport const vnext = true;\n"), 0o644); err != nil {
 		t.Fatalf("write unstaged app.ts: %v", err)
 	}
+	if err := os.WriteFile(filepath.Join(wsDir, ".env"), []byte("SECRET_KEY=do-not-expose\n"), 0o600); err != nil {
+		t.Fatalf("write modified .env: %v", err)
+	}
 
-	// Untracked normal file + sensitive files + symlink escape + oversized 350 KiB log file.
+	// Untracked normal file + sensitive file + external escape symlink + .git symlinks + self-loop symlink + oversized file.
 	if err := os.WriteFile(filepath.Join(wsDir, "notes.txt"), []byte("hello untracked\n"), 0o644); err != nil {
 		t.Fatalf("write notes.txt: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(wsDir, ".env"), []byte("SECRET_KEY=do-not-expose\n"), 0o600); err != nil {
-		t.Fatalf("write .env: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(wsDir, "id_rsa"), []byte("-----BEGIN PRIVATE KEY-----\n"), 0o600); err != nil {
 		t.Fatalf("write id_rsa: %v", err)
@@ -90,12 +107,21 @@ func createTestGitWorkspace(t *testing.T) (wsDir string, outsideSecret string) {
 	if err := os.Symlink(outsideSecret, filepath.Join(wsDir, "escape-link.txt")); err != nil {
 		t.Fatalf("symlink escape: %v", err)
 	}
+	if err := os.Symlink(".git", filepath.Join(wsDir, "git-dir-link")); err != nil {
+		t.Fatalf("symlink git-dir-link: %v", err)
+	}
+	if err := os.Symlink(".git/config", filepath.Join(wsDir, "git-cfg-link")); err != nil {
+		t.Fatalf("symlink git-cfg-link: %v", err)
+	}
+	if err := os.Symlink(".", filepath.Join(wsDir, "self-loop")); err != nil {
+		t.Fatalf("symlink self-loop: %v", err)
+	}
 	bigBuf := bytes.Repeat([]byte("0123456789abcdef\n"), 22000) // ~374 KiB > 256 KiB cap
 	if err := os.WriteFile(filepath.Join(wsDir, "big.log"), bigBuf, 0o644); err != nil {
 		t.Fatalf("write big.log: %v", err)
 	}
 
-	return wsDir, outsideSecret
+	return wsDir, outsideSecret, extDiffSentinel
 }
 
 func startRealStandaloneGatewayWithWorkspace(t *testing.T, upstreamURL, dataDir, workspaceDir string) (standaloneBootstrap, string) {
@@ -205,7 +231,7 @@ func startRealStandaloneGatewayWithWorkspace(t *testing.T, upstreamURL, dataDir,
 }
 
 func TestCrossStackGoMobileVNextWorkspacesTelemetrySpeechAndSecurityTLS13(t *testing.T) {
-	wsDir, _ := createTestGitWorkspace(t)
+	wsDir, _, extDiffSentinel := createTestGitWorkspace(t)
 
 	upstream, err := testutil.NewFakeServer(false)
 	if err != nil {
@@ -308,15 +334,18 @@ func TestCrossStackGoMobileVNextWorkspacesTelemetrySpeechAndSecurityTLS13(t *tes
 		if e.Name == ".env" && e.Restricted {
 			sawRestrictedEnv = true
 		}
+		if e.Name == "git-dir-link" || e.Name == "git-cfg-link" {
+			t.Fatalf("P0-1 VIOLATION: symlink targeting .git was exposed in workspace tree: %+v", e)
+		}
 	}
 	if !sawRestrictedEnv {
 		t.Fatalf("expected .env flagged restricted in workspace tree, got %+v", tree.Entries)
 	}
 
-	// Query search inside workspace tree.
+	// Query search inside workspace tree (P2-6: self-loop symlink must NOT cause duplicates).
 	searchTree, err := client.GetCompanionWorkspaceTree(ctx, wsID, "", "app")
-	if err != nil || len(searchTree.Entries) == 0 || searchTree.Entries[0].Path != "src/app.ts" {
-		t.Fatalf("GetCompanionWorkspaceTree search(app): %+v (%v)", searchTree, err)
+	if err != nil || len(searchTree.Entries) != 1 || searchTree.Entries[0].Path != "src/app.ts" {
+		t.Fatalf("GetCompanionWorkspaceTree search(app) expected single deduplicated src/app.ts: %+v (%v)", searchTree, err)
 	}
 
 	// Read normal file.
@@ -332,12 +361,16 @@ func TestCrossStackGoMobileVNextWorkspacesTelemetrySpeechAndSecurityTLS13(t *tes
 	}
 
 	// Git working diff, staged diff, single-file diff, and commits.
+	// P0-3: diff.external MUST NOT execute, and .env MUST stay scrubbed even with mnemonicPrefix & noprefix enabled.
 	gitWorking, err := client.GetCompanionWorkspaceGit(ctx, wsID, "", false)
 	if err != nil || !gitWorking.IsGit || len(gitWorking.Commits) == 0 || !strings.Contains(gitWorking.Diff, "export const vnext = true;") {
 		t.Fatalf("GetCompanionWorkspaceGit working: %+v (%v)", gitWorking, err)
 	}
-	if strings.Contains(gitWorking.Diff, "do-not-expose") {
-		t.Fatal("SECURITY VIOLATION: .env secret leaked into aggregate git diff")
+	if strings.Contains(gitWorking.Diff, "do-not-expose") || strings.Contains(gitWorking.Diff, "initial-hidden") {
+		t.Fatal("P0-3 VIOLATION: .env secret leaked into aggregate git diff")
+	}
+	if _, statErr := os.Stat(extDiffSentinel); !os.IsNotExist(statErr) {
+		t.Fatalf("P0-3 VIOLATION: repo diff.external executed and created %s", extDiffSentinel)
 	}
 	gitStaged, err := client.GetCompanionWorkspaceGit(ctx, wsID, "README.md", true)
 	if err != nil || !strings.Contains(gitStaged.Diff, "Staged vNext line.") {
@@ -360,6 +393,17 @@ func TestCrossStackGoMobileVNextWorkspacesTelemetrySpeechAndSecurityTLS13(t *tes
 	}
 	if gotTelemetryFrame.Telemetry == nil || gotTelemetryFrame.Telemetry.Inference.DecodeTokS <= 0 {
 		t.Fatalf("unexpected streamed telemetry frame: %+v", gotTelemetryFrame)
+	}
+	// Verify closing the telemetry SSE stream promptly releases its gateway slot.
+	slotDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(slotDeadline) {
+		if h, hErr := client.GetCompanionHealth(ctx); hErr == nil && h.ActiveConnections.SSE == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if h, hErr := client.GetCompanionHealth(ctx); hErr != nil || h.ActiveConnections.SSE != 0 {
+		t.Fatalf("expected telemetry SSE slot released after close, health=%+v err=%v", h, hErr)
 	}
 
 	// 4. Local Speech REST + Remote Action through real TLS 1.3 CompanionGateway.
@@ -398,9 +442,53 @@ func TestCrossStackGoMobileVNextWorkspacesTelemetrySpeechAndSecurityTLS13(t *tes
 		}
 	}
 
-	// 5d. .git internals blocked with 403 FORBIDDEN_PATH.
-	if _, err := client.GetCompanionWorkspaceFile(ctx, wsID, ".git/config", 0); !isHTTPStatus(err, http.StatusForbidden) {
-		t.Fatalf("expected 403 FORBIDDEN_PATH for .git/config, got %v", err)
+	// 5d. .git internals AND symlinks targeting .git blocked with 403 FORBIDDEN_PATH (P0-1).
+	for _, gitBad := range []string{".git/config", "git-cfg-link", "git-dir-link/config"} {
+		if _, err := client.GetCompanionWorkspaceFile(ctx, wsID, gitBad, 0); !isHTTPStatus(err, http.StatusForbidden) {
+			t.Fatalf("expected 403 FORBIDDEN_PATH for %q, got %v", gitBad, err)
+		}
+	}
+	if _, err := client.GetCompanionWorkspaceTree(ctx, wsID, "git-dir-link", ""); !isHTTPStatus(err, http.StatusForbidden) {
+		t.Fatalf("expected 403 FORBIDDEN_PATH for tree git-dir-link, got %v", err)
+	}
+	if _, err := client.GetCompanionWorkspaceGit(ctx, wsID, "git-cfg-link", false); !isHTTPStatus(err, http.StatusForbidden) {
+		t.Fatalf("expected 403 FORBIDDEN_PATH for git diff git-cfg-link, got %v", err)
+	}
+
+	// 5d2. Git pathspec magic blocked with 400 INVALID_PATH (P0-2).
+	for _, magic := range []string{":(top)outside-secrets/secret.txt", ":(icase).ENV"} {
+		if _, err := client.GetCompanionWorkspaceGit(ctx, wsID, magic, false); !isHTTPStatus(err, http.StatusBadRequest) {
+			t.Fatalf("expected 400 INVALID_PATH for git pathspec magic %q, got %v", magic, err)
+		}
+	}
+
+	// 5d3. Concurrent SSE per-device cap enforced over real TLS 1.3 gateway (P1-2: default 4 per device -> 5th returns 429).
+	sseResps := make([]*http.Response, 0, 4)
+	for i := range 4 {
+		resp, sErr := client.OpenSSE(ctx, "/v0/events")
+		if sErr != nil {
+			t.Fatalf("expected SSE stream #%d within per-device cap to open, got %v", i+1, sErr)
+		}
+		sseResps = append(sseResps, resp)
+	}
+	if extraResp, sErr := client.OpenSSE(ctx, "/v0/events"); !isHTTPStatus(sErr, http.StatusTooManyRequests) {
+		if extraResp != nil {
+			_ = extraResp.Body.Close()
+		}
+		t.Fatalf("P1-2 VIOLATION: expected 429 RATE_LIMITED for 5th concurrent SSE stream, got %v", sErr)
+	}
+	for _, resp := range sseResps {
+		_ = resp.Body.Close()
+	}
+	releaseDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(releaseDeadline) {
+		if h, hErr := client.GetCompanionHealth(ctx); hErr == nil && h.ActiveConnections.SSE == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if h, hErr := client.GetCompanionHealth(ctx); hErr != nil || h.ActiveConnections.SSE != 0 {
+		t.Fatalf("expected all 4 SSE slots released after close, health=%+v err=%v", h, hErr)
 	}
 
 	// 5e. /v0/local/session MUST remain strictly blocked with 403.

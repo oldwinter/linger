@@ -1518,6 +1518,7 @@
   "live.telemetry.sheet_a11y": "实时系统遥测监控",
   "live.telemetry.title": "系统监控",
   "live.telemetry.streaming": "实时流",
+  "live.telemetry.stream_disconnected": "实时系统遥测流已断开。",
   "live.telemetry.paused": "已暂停",
   "live.telemetry.pause_btn": "暂停推送",
   "live.telemetry.resume_btn": "恢复实时",

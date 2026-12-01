@@ -17,6 +17,7 @@ import (
 func (ctl *Controller) openTelemetrySheet(computerID string) {
 	ctl.stopTelemetryStream()
 	ctl.mu.Lock()
+	ctl.lastClient = ctl.store.Client()
 	if computerID != "" {
 		ctl.selectedComputerID = computerID
 	}
@@ -37,6 +38,7 @@ func (ctl *Controller) stopTelemetryStream() {
 	cancel := ctl.telemetryCancel
 	ctl.telemetryCancel = nil
 	ctl.telemetryGen++
+	ctl.telemetryLive = false
 	ctl.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -44,7 +46,15 @@ func (ctl *Controller) stopTelemetryStream() {
 }
 
 func (ctl *Controller) startTelemetryStream() {
-	ctl.stopTelemetryStream()
+	ctl.mu.Lock()
+	prevCancel := ctl.telemetryCancel
+	ctl.telemetryCancel = nil
+	ctl.telemetryGen++
+	live := ctl.telemetryLive
+	ctl.mu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
 
 	snap := ctl.store.Snapshot()
 	cl := ctl.store.Client()
@@ -53,75 +63,94 @@ func (ctl *Controller) startTelemetryStream() {
 	if cl == nil {
 		ctl.mu.Lock()
 		ctl.telemetryLoading = false
+		ctl.telemetryLive = false
 		ctl.mu.Unlock()
 		ctl.store.Notify()
 		return
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	parentCtx := ctl.store.ConnectionContext()
+	ctx, cancel := context.WithCancel(parentCtx)
 	ctl.mu.Lock()
+	ctl.lastClient = cl
 	ctl.telemetryCancel = cancel
 	ctl.telemetryGen++
 	gen := ctl.telemetryGen
-	live := ctl.telemetryLive
 	ctl.telemetryLoading = true
 	ctl.telemetryErr = ""
 	ctl.mu.Unlock()
 
 	go func() {
+		defer cancel()
+
 		// Fetch Companion host health in parallel when in companion mode as fallback & host telemetry.
 		if cl.Mode() == api.AuthModeCompanion {
 			if h, err := cl.GetCompanionHealth(ctx); err == nil {
 				ctl.mu.Lock()
-				if ctl.telemetryGen == gen {
+				same := ctl.telemetryGen == gen && ctl.store.Client() == cl
+				if same {
 					cp := h
 					ctl.telemetryHealth = &cp
 				}
 				ctl.mu.Unlock()
-				ctl.store.Notify()
+				if same {
+					ctl.store.Notify()
+				}
 			}
 		}
 
 		if tid == "" || cid == "" {
 			ctl.mu.Lock()
-			if ctl.telemetryGen == gen {
+			same := ctl.telemetryGen == gen && ctl.store.Client() == cl
+			if same {
 				ctl.telemetryLoading = false
 			}
 			ctl.mu.Unlock()
-			ctl.store.Notify()
+			if same {
+				ctl.store.Notify()
+			}
 			return
 		}
 
 		// Initial REST snapshot for immediate paint before first SSE frame arrives.
 		if v, err := cl.GetLocalComputerSystemTelemetry(ctx, tid, cid); err == nil {
 			ctl.mu.Lock()
-			if ctl.telemetryGen == gen {
+			same := ctl.telemetryGen == gen && ctl.store.Client() == cl
+			if same {
 				cp := v
 				ctl.telemetryView = &cp
 				ctl.telemetryLoading = false
 				ctl.telemetryErr = ""
 			}
 			ctl.mu.Unlock()
-			ctl.store.Notify()
+			if same {
+				ctl.store.Notify()
+			}
 		} else {
 			ctl.mu.Lock()
-			if ctl.telemetryGen == gen {
+			same := ctl.telemetryGen == gen && ctl.store.Client() == cl
+			if same {
 				ctl.telemetryLoading = false
 				if ctl.telemetryHealth == nil {
 					ctl.telemetryErr = api.PresentError(err)
 				}
 			}
 			ctl.mu.Unlock()
-			ctl.store.Notify()
+			if same {
+				ctl.store.Notify()
+			}
 		}
 
-		if !live {
+		if !live || ctx.Err() != nil {
 			return
 		}
 
 		err := cl.StreamLocalComputerSystemTelemetry(ctx, tid, cid, func(view api.SystemTelemetryView) bool {
+			if ctl.store.Client() != cl {
+				return false
+			}
 			ctl.mu.Lock()
-			stillActive := ctl.telemetryGen == gen && ctl.telemetryLive
+			stillActive := ctl.telemetryGen == gen && ctl.telemetryLive && ctl.store.Client() == cl
 			if stillActive {
 				cp := view
 				ctl.telemetryView = &cp
@@ -134,13 +163,22 @@ func (ctl *Controller) startTelemetryStream() {
 			}
 			return stillActive
 		})
-		if err != nil && ctx.Err() == nil {
+		if ctx.Err() == nil {
 			ctl.mu.Lock()
-			if ctl.telemetryGen == gen && ctl.telemetryView == nil && ctl.telemetryHealth == nil {
-				ctl.telemetryErr = api.PresentError(err)
+			same := ctl.telemetryGen == gen && ctl.store.Client() == cl
+			if same {
+				ctl.telemetryLive = false
+				ctl.telemetryLoading = false
+				if err != nil {
+					ctl.telemetryErr = api.PresentError(err)
+				} else {
+					ctl.telemetryErr = i18n.T("live.telemetry.stream_disconnected")
+				}
 			}
 			ctl.mu.Unlock()
-			ctl.store.Notify()
+			if same {
+				ctl.store.Notify()
+			}
 		}
 	}()
 }
@@ -210,6 +248,9 @@ func (ctl *Controller) viewTelemetrySheet(c *ui.Context, snap state.Snapshot) {
 
 				if errMsg != "" {
 					components.ErrorInline(c, errMsg, func() {
+						ctl.mu.Lock()
+						ctl.telemetryLive = true
+						ctl.mu.Unlock()
 						ctl.startTelemetryStream()
 					})
 				}

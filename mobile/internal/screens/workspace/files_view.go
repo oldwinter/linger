@@ -15,7 +15,7 @@ import (
 
 func (s *Screen) loadTree(ctx context.Context, wsID, relPath, query string) {
 	cl := s.activeClient()
-	if cl == nil || wsID == "" {
+	if cl == nil || cl.Mode() != api.AuthModeCompanion || wsID == "" {
 		return
 	}
 	s.mu.Lock()
@@ -30,7 +30,7 @@ func (s *Screen) loadTree(ctx context.Context, wsID, relPath, query string) {
 
 	res, err := cl.GetCompanionWorkspaceTree(ctx, wsID, relPath, query)
 	s.mu.Lock()
-	if s.selectedWSID != wsID || s.treeGen != gen {
+	if s.activeClient() != cl || s.selectedWSID != wsID || s.treeGen != gen {
 		s.mu.Unlock()
 		return
 	}
@@ -63,7 +63,7 @@ func (s *Screen) openFile(wsID, relPath string) {
 
 func (s *Screen) loadFile(ctx context.Context, wsID, relPath string) {
 	cl := s.activeClient()
-	if cl == nil || wsID == "" || relPath == "" {
+	if cl == nil || cl.Mode() != api.AuthModeCompanion || wsID == "" || relPath == "" {
 		return
 	}
 	s.mu.Lock()
@@ -76,7 +76,7 @@ func (s *Screen) loadFile(ctx context.Context, wsID, relPath string) {
 
 	res, err := cl.GetCompanionWorkspaceFile(ctx, wsID, relPath, 0)
 	s.mu.Lock()
-	if s.selectedWSID != wsID || s.fileGen != gen {
+	if s.activeClient() != cl || s.selectedWSID != wsID || s.fileGen != gen {
 		s.mu.Unlock()
 		return
 	}

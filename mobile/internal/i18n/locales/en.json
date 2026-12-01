@@ -1518,6 +1518,7 @@
   "live.telemetry.sheet_a11y": "Live System Telemetry Monitor",
   "live.telemetry.title": "System Monitor",
   "live.telemetry.streaming": "Live Stream",
+  "live.telemetry.stream_disconnected": "Live telemetry stream disconnected.",
   "live.telemetry.paused": "Paused",
   "live.telemetry.pause_btn": "Pause Stream",
   "live.telemetry.resume_btn": "Resume Live",

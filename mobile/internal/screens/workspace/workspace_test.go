@@ -2,7 +2,9 @@ package workspace_test
 
 import (
 	"context"
+	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -199,5 +201,89 @@ func TestWorkspaceUnpairedEmptyState(t *testing.T) {
 	}
 	if !openCalled {
 		t.Fatalf("expected OnOpenConnect callback to fire")
+	}
+}
+
+func TestAdversarialWorkspaceStagedPorcelainV2AndDisconnectIsolation(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageSystem) })
+	i18n.SetPreference(config.LanguageEN)
+
+	store, fs := setupConnectedStore(t)
+
+	var reqMu sync.Mutex
+	var gitQueries []string
+	fs.SetBeforeServe(func(_ http.ResponseWriter, r *http.Request) bool {
+		if strings.HasSuffix(r.URL.Path, "/git") {
+			reqMu.Lock()
+			gitQueries = append(gitQueries, r.URL.RawQuery)
+			reqMu.Unlock()
+		}
+		return false
+	})
+
+	scr := workspace.New(workspace.Deps{
+		Store:    store,
+		OnNotify: store.Notify,
+	})
+	defer scr.Close()
+
+	scr.Refresh(context.Background())
+
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownDark())
+		scr.View(c)
+	}, testutil.StandardMobileViewports[1])
+	tt.Frame()
+
+	// P2-2: Porcelain v2 "." slot MUST NOT render raw "M." or ".M" badges!
+	for _, txt := range tt.Texts() {
+		if txt == "M." || txt == ".M" {
+			t.Fatalf("raw porcelain v2 dot status badge rendered: %q in texts=%v", txt, tt.Texts())
+		}
+	}
+
+	// Clicking purely staged README.md (IndexStatus="M", WorktreeStatus=".", Staged=true)
+	// from Working mode MUST open staged diff (?path=README.md&staged=true)!
+	if err := tt.Click("README.md"); err != nil {
+		t.Fatalf("click staged README.md: %v", err)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		reqMu.Lock()
+		defer reqMu.Unlock()
+		for _, q := range gitQueries {
+			if strings.Contains(q, "path=README.md") && strings.Contains(q, "staged=true") {
+				return true
+			}
+		}
+		return false
+	})
+
+	// Return to Changes, switch to Files, open README.md.
+	tt.Frame()
+	if err := tt.Click(i18n.T("ws.back_to_changes")); err != nil {
+		t.Fatalf("click back to changes: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click(i18n.T("ws.tab.files")); err != nil {
+		t.Fatalf("click Files tab: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("README.md"); err != nil {
+		t.Fatalf("click README.md file: %v", err)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		tt.Frame()
+		return tt.HasText("Human and agent collaboration.")
+	})
+
+	// P2-3: Disconnect MUST immediately clear Host A file reader content even without Reset()!
+	store.Disconnect()
+	scr.Refresh(context.Background())
+	tt.Frame()
+	if tt.HasText("Human and agent collaboration.") {
+		t.Fatalf("Host A workspace file content leaked after Disconnect(), texts=%v", tt.Texts())
+	}
+	if !tt.HasText(i18n.T("ws.empty.connect_title")) {
+		t.Fatalf("expected unpaired empty state after Disconnect(), texts=%v", tt.Texts())
 	}
 }

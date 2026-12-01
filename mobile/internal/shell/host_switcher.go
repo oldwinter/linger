@@ -1,7 +1,6 @@
 package shell
 
 import (
-	"context"
 	"fmt"
 
 	"github.com/egoist/mygo/ui"
@@ -24,18 +23,17 @@ func (s *Shell) OpenHostSwitcher() {
 	}
 	s.mu.Lock()
 	s.hostSwitcherOpen = true
-	s.hostSwitcherBusy = false
+	ctx := s.shellCtx
 	s.mu.Unlock()
 	s.store.Notify()
 
-	go func() {
-		ctx := context.Background()
-		if snap.ActiveHost != nil && snap.ActiveHost.Mode == config.HostModeCompanion && snap.Phase == state.PhaseConnected {
+	if snap.ActiveHost != nil && snap.ActiveHost.Mode == config.HostModeCompanion && snap.Phase == state.PhaseConnected {
+		go func() {
 			_, _ = s.store.FetchCompanionHealth(ctx)
 			_, _ = s.store.FetchCompanionDevices(ctx)
-		}
-		s.store.ProbeAllSavedHosts(ctx)
-	}()
+		}()
+	}
+	s.probeAllHostsAsync()
 }
 
 func (s *Shell) viewHostSwitcherSheet(c *ui.Context, snap state.Snapshot) {
@@ -260,21 +258,29 @@ func (s *Shell) viewRevokeDeviceConfirm(c *ui.Context) {
 
 func (s *Shell) switchHostAsync(hostID, name string) {
 	s.mu.Lock()
+	if s.hostSwitcherBusy {
+		s.mu.Unlock()
+		return
+	}
 	s.hostSwitcherBusy = true
+	ctx := s.shellCtx
 	s.mu.Unlock()
+	s.resetScreensForHostChange()
 	s.store.Notify()
 
 	go func() {
-		err := s.store.ConnectHost(context.Background(), hostID)
+		err := s.store.ConnectHost(ctx, hostID)
 		if err == nil {
-			_, _ = s.store.FetchCompanionHealth(context.Background())
-			_, _ = s.store.FetchCompanionDevices(context.Background())
+			_, _ = s.store.FetchCompanionHealth(ctx)
+			_, _ = s.store.FetchCompanionDevices(ctx)
 		}
 		s.mu.Lock()
 		s.hostSwitcherBusy = false
 		s.mu.Unlock()
 		if err != nil {
-			s.ShowToastWithTone(components.ToneDanger, api.PresentError(err))
+			if ctx.Err() == nil {
+				s.ShowToastWithTone(components.ToneDanger, api.PresentError(err))
+			}
 		} else {
 			components.HapticSuccess()
 			s.store.EnqueueUI(func() {
@@ -288,17 +294,24 @@ func (s *Shell) switchHostAsync(hostID, name string) {
 
 func (s *Shell) reconnectHostAsync() {
 	s.mu.Lock()
+	if s.hostSwitcherBusy {
+		s.mu.Unlock()
+		return
+	}
 	s.hostSwitcherBusy = true
+	ctx := s.shellCtx
 	s.mu.Unlock()
 	s.store.Notify()
 
 	go func() {
-		err := s.store.ReconnectActiveHost(context.Background())
+		err := s.store.ReconnectActiveHost(ctx)
 		s.mu.Lock()
 		s.hostSwitcherBusy = false
 		s.mu.Unlock()
 		if err != nil {
-			s.ShowToastWithTone(components.ToneDanger, api.PresentError(err))
+			if ctx.Err() == nil {
+				s.ShowToastWithTone(components.ToneDanger, api.PresentError(err))
+			}
 		} else {
 			components.HapticSuccess()
 			s.ShowToast(i18n.T("switcher.toast.reconnected"))
@@ -314,11 +327,12 @@ func (s *Shell) probeAllHostsAsync() {
 		return
 	}
 	s.hostProbing = true
+	ctx := s.shellCtx
 	s.mu.Unlock()
 	s.store.Notify()
 
 	go func() {
-		s.store.ProbeAllSavedHosts(context.Background())
+		s.store.ProbeAllSavedHosts(ctx)
 		s.mu.Lock()
 		s.hostProbing = false
 		s.mu.Unlock()
@@ -328,17 +342,24 @@ func (s *Shell) probeAllHostsAsync() {
 
 func (s *Shell) revokeDeviceAsync(dev api.CompanionDevice) {
 	s.mu.Lock()
+	if s.hostSwitcherBusy {
+		s.mu.Unlock()
+		return
+	}
 	s.hostSwitcherBusy = true
+	ctx := s.shellCtx
 	s.mu.Unlock()
 	s.store.Notify()
 
 	go func() {
-		err := s.store.RevokeCompanionDevice(context.Background(), dev.DeviceID)
+		err := s.store.RevokeCompanionDevice(ctx, dev.DeviceID)
 		s.mu.Lock()
 		s.hostSwitcherBusy = false
 		s.mu.Unlock()
 		if err != nil {
-			s.ShowToastWithTone(components.ToneDanger, api.PresentError(err))
+			if ctx.Err() == nil {
+				s.ShowToastWithTone(components.ToneDanger, api.PresentError(err))
+			}
 		} else {
 			components.HapticSuccess()
 			s.ShowToast(i18n.Tf("switcher.toast.revoked", map[string]any{"name": dev.DeviceName}))

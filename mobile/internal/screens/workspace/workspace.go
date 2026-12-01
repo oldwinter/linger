@@ -40,6 +40,7 @@ type Screen struct {
 
 	mu           sync.Mutex
 	closed       bool
+	lastClient   *api.Client
 	pending      []func()
 	loading      bool
 	loadedOnce   bool
@@ -103,6 +104,57 @@ func (s *Screen) Close() {
 	s.mu.Lock()
 	s.closed = true
 	s.mu.Unlock()
+}
+
+func (s *Screen) clearStateLocked(nextClient *api.Client, unavailable bool) {
+	s.lastClient = nextClient
+	s.loading = false
+	s.loadedOnce = false
+	s.unavailable = unavailable
+	s.syncErr = ""
+	s.inlineNotice = ""
+	s.workspaces = nil
+	s.selectedWSID = ""
+	s.preferredCwd = ""
+	s.gitData = nil
+	s.gitLoading = false
+	s.gitErr = ""
+	s.gitStaged = false
+	s.diffData = nil
+	s.diffLoading = false
+	s.diffErr = ""
+	s.diffTarget = ""
+	s.diffGen++
+	s.selectedDiff = false
+	s.treePath = ""
+	s.treeQuery = ""
+	s.treeData = nil
+	s.treeLoading = false
+	s.treeErr = ""
+	s.treeGen++
+	s.selectedFile = ""
+	s.fileData = nil
+	s.fileLoading = false
+	s.fileErr = ""
+	s.fileGen++
+}
+
+// Reset clears workspace, tree, file, and git diff state when switching hosts or signing out.
+func (s *Screen) Reset() {
+	cl := s.activeClient()
+	s.mu.Lock()
+	s.clearStateLocked(cl, cl != nil && cl.Mode() != api.AuthModeCompanion)
+	s.mu.Unlock()
+	s.enqueueUI(func() {
+		s.treeSearchEdit = ""
+		s.lastTreeQuery = ""
+		s.fileFilter = ""
+		s.listScroll.Y = 0
+		s.diffScroll.X = 0
+		s.diffScroll.Y = 0
+		s.fileScroll.X = 0
+		s.fileScroll.Y = 0
+	})
 }
 
 // FocusByPath prefers the workspace matching cwd (e.g., when jumping from a terminal)
@@ -175,24 +227,24 @@ func (s *Screen) Refresh(ctx context.Context) {
 	cl := s.activeClient()
 	if cl == nil {
 		s.mu.Lock()
-		s.loading = false
+		s.clearStateLocked(nil, false)
 		s.mu.Unlock()
 		s.notify()
 		return
 	}
 	if cl.Mode() != api.AuthModeCompanion {
 		s.mu.Lock()
-		s.loading = false
+		s.clearStateLocked(cl, true)
 		s.loadedOnce = true
-		s.unavailable = true
-		s.workspaces = nil
-		s.syncErr = ""
 		s.mu.Unlock()
 		s.notify()
 		return
 	}
 
 	s.mu.Lock()
+	if s.lastClient != cl {
+		s.clearStateLocked(cl, false)
+	}
 	s.loading = true
 	s.syncErr = ""
 	s.mu.Unlock()
@@ -202,13 +254,17 @@ func (s *Screen) Refresh(ctx context.Context) {
 	if err != nil {
 		unavail := isWorkspaceUnavailable(err)
 		s.mu.Lock()
-		s.loading = false
-		s.loadedOnce = true
-		s.unavailable = unavail
+		if s.activeClient() != cl {
+			s.mu.Unlock()
+			return
+		}
 		if unavail {
-			s.syncErr = ""
-			s.workspaces = nil
+			s.clearStateLocked(cl, true)
+			s.loadedOnce = true
 		} else {
+			s.loading = false
+			s.loadedOnce = true
+			s.unavailable = false
 			s.syncErr = api.PresentError(err)
 		}
 		s.mu.Unlock()
@@ -217,6 +273,11 @@ func (s *Screen) Refresh(ctx context.Context) {
 	}
 
 	s.mu.Lock()
+	if s.activeClient() != cl {
+		s.mu.Unlock()
+		return
+	}
+	s.lastClient = cl
 	s.loading = false
 	s.loadedOnce = true
 	s.unavailable = false
@@ -328,6 +389,18 @@ func (s *Screen) View(c *ui.Context) {
 	cl := s.activeClient()
 
 	s.mu.Lock()
+	if cl == nil {
+		if s.lastClient != nil || len(s.workspaces) > 0 || s.selectedFile != "" || s.selectedDiff {
+			s.clearStateLocked(nil, false)
+		}
+	} else if cl.Mode() != api.AuthModeCompanion {
+		if s.lastClient != cl || !s.unavailable || s.selectedFile != "" || s.selectedDiff {
+			s.clearStateLocked(cl, true)
+			s.loadedOnce = true
+		}
+	} else if s.lastClient != nil && s.lastClient != cl {
+		s.clearStateLocked(cl, false)
+	}
 	loading := s.loading
 	loadedOnce := s.loadedOnce
 	unavailable := s.unavailable
@@ -339,13 +412,15 @@ func (s *Screen) View(c *ui.Context) {
 	selectedDiff := s.selectedDiff
 	s.mu.Unlock()
 
-	if selectedFile != "" {
-		s.viewFileReader(c, selectedWSID, selectedFile)
-		return
-	}
-	if selectedDiff {
-		s.viewDiffReader(c, selectedWSID)
-		return
+	if cl != nil && !unavailable && cl.Mode() == api.AuthModeCompanion {
+		if selectedFile != "" {
+			s.viewFileReader(c, selectedWSID, selectedFile)
+			return
+		}
+		if selectedDiff {
+			s.viewDiffReader(c, selectedWSID)
+			return
+		}
 	}
 
 	ui.Column(c).Fill().Background(t.Background).Children(func() {

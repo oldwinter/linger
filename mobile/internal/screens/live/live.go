@@ -45,6 +45,7 @@ type Controller struct {
 	nav   NavigationHooks
 
 	mu             sync.Mutex
+	lastClient     *api.Client
 	segment        int
 	refresh        ui.RefreshState
 	decisionStates map[string]*components.DecisionCardState
@@ -145,6 +146,7 @@ type Controller struct {
 	speechErr           string
 	speechNotice        string
 	speechView          *api.LocalSpeechView
+	speechGen           uint64
 	speechRemoveConfirm bool
 	speechRemoveID      string
 	speechRemoveName    string
@@ -153,6 +155,87 @@ type Controller struct {
 // Close releases any active background telemetry SSE stream owned by the Live controller.
 func (ctl *Controller) Close() {
 	ctl.stopTelemetryStream()
+}
+
+// StopTelemetry cancels any active live system telemetry SSE stream and clears live state.
+func (ctl *Controller) StopTelemetry() {
+	ctl.stopTelemetryStream()
+}
+
+// ResetForHostChange stops active telemetry streams and clears host-bound sheet
+// state so data from a previous host never leaks into the next host's UI.
+func (ctl *Controller) ResetForHostChange() {
+	ctl.stopTelemetryStream()
+	ctl.mu.Lock()
+	ctl.lastClient = ctl.store.Client()
+	ctl.selectedComputerID = ""
+	ctl.telemetryLive = false
+	ctl.telemetryLoading = false
+	ctl.telemetryErr = ""
+	ctl.telemetryView = nil
+	ctl.telemetryHealth = nil
+	ctl.speechGen++
+	ctl.speechLoading = false
+	ctl.speechBusyKey = ""
+	ctl.speechErr = ""
+	ctl.speechNotice = ""
+	ctl.speechView = nil
+	ctl.speechRemoveID = ""
+	ctl.speechRemoveName = ""
+	ctl.permStatus = nil
+	ctl.permAppGrants = nil
+	ctl.browserStatus = nil
+	ctl.browserErr = ""
+	ctl.browserNotice = ""
+	ctl.mu.Unlock()
+	ctl.store.EnqueueUI(func() {
+		ctl.telemetrySheetOpen = false
+		ctl.speechSheetOpen = false
+		ctl.speechRemoveConfirm = false
+		ctl.permSheetOpen = false
+		ctl.browserSheetOpen = false
+	})
+}
+
+func (ctl *Controller) syncClientChanged(cl *api.Client) bool {
+	ctl.mu.Lock()
+	if ctl.lastClient == cl {
+		ctl.mu.Unlock()
+		return false
+	}
+	hadPrev := ctl.lastClient != nil
+	ctl.lastClient = cl
+	if !hadPrev {
+		ctl.mu.Unlock()
+		return false
+	}
+	cancel := ctl.telemetryCancel
+	ctl.telemetryCancel = nil
+	ctl.telemetryGen++
+	ctl.telemetryLive = false
+	ctl.telemetryLoading = false
+	ctl.telemetryErr = ""
+	ctl.telemetryView = nil
+	ctl.telemetryHealth = nil
+	ctl.selectedComputerID = ""
+	ctl.speechGen++
+	ctl.speechLoading = false
+	ctl.speechBusyKey = ""
+	ctl.speechErr = ""
+	ctl.speechNotice = ""
+	ctl.speechView = nil
+	ctl.speechRemoveID = ""
+	ctl.speechRemoveName = ""
+	ctl.permStatus = nil
+	ctl.permAppGrants = nil
+	ctl.browserStatus = nil
+	ctl.browserErr = ""
+	ctl.browserNotice = ""
+	ctl.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return true
 }
 
 // NewController constructs a Tab 2 Live Ops controller.
@@ -209,6 +292,13 @@ func (ctl *Controller) Route(c *ui.Context, r *ui.Route, snap state.Snapshot) {
 // View renders the segmented Tab 2 Live Control view.
 func (ctl *Controller) View(c *ui.Context, snap state.Snapshot) {
 	ctl.store.DrainUI()
+	if ctl.syncClientChanged(ctl.store.Client()) {
+		ctl.telemetrySheetOpen = false
+		ctl.speechSheetOpen = false
+		ctl.speechRemoveConfirm = false
+		ctl.permSheetOpen = false
+		ctl.browserSheetOpen = false
+	}
 	ctl.mu.Lock()
 	seg := ctl.segment
 	notice := ctl.inlineNotice

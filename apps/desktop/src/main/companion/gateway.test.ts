@@ -132,6 +132,9 @@ describe("CompanionGateway end-to-end", () => {
       readonly customHost?: string;
       readonly pairRateLimitMax?: number;
       readonly pairRateLimitWindowMs?: number;
+      readonly maxSsePerDevice?: number;
+      readonly maxSseTotal?: number;
+      readonly upstreamHeaderTimeoutMs?: number;
       readonly workspaceRoots?: readonly {
         readonly path: string;
         readonly name?: string;
@@ -213,6 +216,15 @@ describe("CompanionGateway end-to-end", () => {
         : {}),
       ...(options.pairRateLimitWindowMs !== undefined
         ? { pairRateLimitWindowMs: options.pairRateLimitWindowMs }
+        : {}),
+      ...(options.maxSsePerDevice !== undefined
+        ? { maxSsePerDevice: options.maxSsePerDevice }
+        : {}),
+      ...(options.maxSseTotal !== undefined
+        ? { maxSseTotal: options.maxSseTotal }
+        : {}),
+      ...(options.upstreamHeaderTimeoutMs !== undefined
+        ? { upstreamHeaderTimeoutMs: options.upstreamHeaderTimeoutMs }
         : {}),
       ...(options.workspaceRoots
         ? { getWorkspaceRoots: () => options.workspaceRoots! }
@@ -1203,5 +1215,122 @@ describe("CompanionGateway end-to-end", () => {
     expect(JSON.parse(gitInternal.body)).toMatchObject({
       error: { code: "FORBIDDEN_PATH" },
     });
+  });
+
+  it("caps concurrent SSE streams per device/total and times out hung upstream headers (P1-2)", async () => {
+    let hungUpstreamClosed = false;
+    const h = await createHarness({
+      tls: true,
+      maxSsePerDevice: 2,
+      maxSseTotal: 3,
+      upstreamHeaderTimeoutMs: 120,
+      teamhubHandler: (req, res) => {
+        if (req.url === "/v0/hang") {
+          req.on("close", () => {
+            hungUpstreamClosed = true;
+          });
+          // Intentionally never write response headers.
+          return;
+        }
+        if (
+          req.url ===
+          "/v0/tenants/tenant_1/local-computers/comp_1/system-telemetry/stream"
+        ) {
+          res.writeHead(200, {
+            "content-type": "text/event-stream",
+            "cache-control": "no-cache",
+          });
+          res.flushHeaders();
+          res.write('event: telemetry\ndata: {"online":true}\n\n');
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      },
+    });
+
+    const devA = await pairOne(h);
+    const devB = await pairOne(h);
+
+    const openSse = (token: string): Promise<http.ClientRequest> =>
+      new Promise((resolve, reject) => {
+        const req = https.request(
+          {
+            hostname: "127.0.0.1",
+            port: h.port,
+            path: "/v0/tenants/tenant_1/local-computers/comp_1/system-telemetry/stream",
+            headers: {
+              authorization: `Bearer ${token}`,
+              accept: "text/event-stream",
+            },
+            rejectUnauthorized: false,
+            agent: false,
+          },
+          (res) => {
+            if (res.statusCode !== 200) {
+              reject(new Error(`unexpected SSE status ${res.statusCode}`));
+              return;
+            }
+            res.once("data", () => resolve(req));
+          },
+        );
+        req.on("error", () => {
+          // Ignore client-side destroy errors during teardown.
+        });
+        req.end();
+      });
+
+    // Open 2 concurrent SSE streams for devA (hits maxSsePerDevice=2).
+    const sA1 = await openSse(devA.token);
+    const sA2 = await openSse(devA.token);
+
+    // 3rd SSE stream for devA rejected with 429 RATE_LIMITED.
+    const overDeviceCap = await requestRaw({
+      tls: true,
+      port: h.port,
+      path: "/v0/tenants/tenant_1/local-computers/comp_1/system-telemetry/stream",
+      headers: {
+        authorization: `Bearer ${devA.token}`,
+        accept: "text/event-stream",
+      },
+    });
+    expect(overDeviceCap.status).toBe(429);
+    expect(JSON.parse(overDeviceCap.body)).toMatchObject({
+      error: { code: "RATE_LIMITED" },
+    });
+
+    // 1 stream for devB succeeds (total SSE = 3 == maxSseTotal), 2nd for devB hits global cap 429.
+    const sB1 = await openSse(devB.token);
+    const overTotalCap = await requestRaw({
+      tls: true,
+      port: h.port,
+      path: "/v0/tenants/tenant_1/local-computers/comp_1/system-telemetry/stream",
+      headers: {
+        authorization: `Bearer ${devB.token}`,
+        accept: "text/event-stream",
+      },
+    });
+    expect(overTotalCap.status).toBe(429);
+
+    sA1.destroy();
+    sA2.destroy();
+    sB1.destroy();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(h.gateway.activeConnectionsForDevice(devA.device_id).sse).toBe(0);
+    expect(h.gateway.activeConnectionsForDevice(devB.device_id).sse).toBe(0);
+
+    // Hung upstream headers time out cleanly with 504 UPSTREAM_TIMEOUT and tear down upstream socket.
+    const timedOut = await requestRaw({
+      tls: true,
+      port: h.port,
+      path: "/v0/hang",
+      headers: { authorization: `Bearer ${devA.token}` },
+    });
+    expect(timedOut.status).toBe(504);
+    expect(JSON.parse(timedOut.body)).toMatchObject({
+      error: { code: "UPSTREAM_TIMEOUT" },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(hungUpstreamClosed).toBe(true);
   });
 });

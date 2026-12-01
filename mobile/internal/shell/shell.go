@@ -53,8 +53,11 @@ type Shell struct {
 	systemDark   func() bool
 
 	mu                   sync.Mutex
+	shellCtx             context.Context
+	shellCancel          context.CancelFunc
 	hooks                TabHooks
 	syncedKey            string
+	syncedClient         *api.Client
 	toastMessage         string
 	toastTone            components.Tone
 	toastUntil           time.Time
@@ -80,15 +83,19 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 	if systemDark == nil {
 		systemDark = func() bool { return false }
 	}
+	shellCtx, shellCancel := context.WithCancel(context.Background())
 	s := &Shell{
-		store:      store,
-		connectHub: connect.NewHub(store),
-		systemDark: systemDark,
+		store:       store,
+		connectHub:  connect.NewHub(store),
+		systemDark:  systemDark,
+		shellCtx:    shellCtx,
+		shellCancel: shellCancel,
 	}
 	s.connectHub.SetOnOpenPreferences(func() {
 		s.OpenMoreRoute("/more/settings?focus=prefs")
 	})
 	s.connectHub.SetOnConnected(func(toastMsg string) {
+		s.resetScreensForHostChange()
 		if s.store.Routers[state.TabMore].Path() != "/more" {
 			s.store.Routers[state.TabMore].Replace("/more")
 		}
@@ -156,6 +163,7 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 			return store.ClearCache(ctx)
 		},
 		OnSignOut: func() {
+			s.resetScreensForHostChange()
 			store.Disconnect()
 			s.OpenConnect()
 		},
@@ -176,12 +184,16 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 // Close releases background workers, pending toast timers, and native WebViews owned by child tab screens.
 func (s *Shell) Close() {
 	s.mu.Lock()
+	cancel := s.shellCancel
 	if s.toastTimer != nil {
 		s.toastTimer.Stop()
 		s.toastTimer = nil
 	}
 	s.toastGen++
 	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	if s.roomsCtl != nil {
 		s.roomsCtl.Close()
 	}
@@ -329,18 +341,36 @@ func (s *Shell) RefreshAllTabs(ctx context.Context) {
 	}
 }
 
+func (s *Shell) stopLiveTelemetry() {
+	if s.liveCtl != nil {
+		s.liveCtl.StopTelemetry()
+	}
+}
+
+func (s *Shell) resetScreensForHostChange() {
+	if s.liveCtl != nil {
+		s.liveCtl.ResetForHostChange()
+	}
+	if s.workspaceScr != nil {
+		s.workspaceScr.Reset()
+	}
+}
+
 // OpenRoom switches to Tab 1 and opens roomID.
 func (s *Shell) OpenRoom(roomID string) {
+	s.stopLiveTelemetry()
 	s.roomsCtl.OpenRoom(roomID)
 }
 
 // OpenRunWatch switches to Tab 1 and opens the Live Run Watch view for (roomID, runID).
 func (s *Shell) OpenRunWatch(roomID, runID string) {
+	s.stopLiveTelemetry()
 	s.roomsCtl.OpenRunWatch(roomID, runID)
 }
 
 // OpenConnect switches to Tab 5 More and pushes the Connection Hub.
 func (s *Shell) OpenConnect() {
+	s.stopLiveTelemetry()
 	s.store.SetActiveTab(state.TabMore)
 	if s.store.Routers[state.TabMore].Path() != "/more/connect" {
 		s.store.Routers[state.TabMore].Push("/more/connect")
@@ -349,6 +379,7 @@ func (s *Shell) OpenConnect() {
 
 // OpenMoreRoute switches to Tab 5 More and navigates to a target section or sub-route.
 func (s *Shell) OpenMoreRoute(target string) {
+	s.stopLiveTelemetry()
 	s.store.SetActiveTab(state.TabMore)
 	if strings.HasPrefix(target, "/more/connect") {
 		if s.store.Routers[state.TabMore].Path() != "/more/connect" {
@@ -373,6 +404,7 @@ func (s *Shell) OpenLiveCompute(computerID, section string) {
 
 // OpenTerminals switches to Tab 2 and opens the herdr-core Pocket Command Center.
 func (s *Shell) OpenTerminals(computerID string) {
+	s.stopLiveTelemetry()
 	if s.terminalsScr != nil && strings.TrimSpace(computerID) != "" {
 		s.terminalsScr.SelectComputer(computerID)
 	}
@@ -381,12 +413,13 @@ func (s *Shell) OpenTerminals(computerID string) {
 		s.store.Routers[state.TabLive].Push("/live/terminals")
 	}
 	if s.terminalsScr != nil {
-		go s.terminalsScr.Refresh(context.Background())
+		go s.terminalsScr.Refresh(s.shellCtx)
 	}
 }
 
 // OpenWorkspaces switches to Tab 2 and opens the confined Desktop Workspace & Git Diff Inspector.
 func (s *Shell) OpenWorkspaces(preferredCwd string) {
+	s.stopLiveTelemetry()
 	s.store.SetActiveTab(state.TabLive)
 	if s.store.Routers[state.TabLive].Path() != "/live/workspaces" {
 		s.store.Routers[state.TabLive].Push("/live/workspaces")
@@ -395,7 +428,7 @@ func (s *Shell) OpenWorkspaces(preferredCwd string) {
 		if strings.TrimSpace(preferredCwd) != "" {
 			s.workspaceScr.FocusByPath(preferredCwd)
 		} else {
-			go s.workspaceScr.Refresh(context.Background())
+			go s.workspaceScr.Refresh(s.shellCtx)
 		}
 	}
 }
@@ -419,6 +452,18 @@ func (s *Shell) applySettingsDeepLink(target string) {
 }
 
 func (s *Shell) maybeSyncTabsForConnection(snap state.Snapshot) {
+	cl := s.store.Client()
+	s.mu.Lock()
+	prevClient := s.syncedClient
+	clientChanged := prevClient != nil && prevClient != cl
+	if cl == nil {
+		s.syncedClient = nil
+		s.syncedKey = ""
+	}
+	s.mu.Unlock()
+	if clientChanged {
+		s.resetScreensForHostChange()
+	}
 	if snap.Phase != state.PhaseConnected || snap.TenantID == "" {
 		return
 	}
@@ -428,13 +473,18 @@ func (s *Shell) maybeSyncTabsForConnection(snap state.Snapshot) {
 	}
 	key := hostID + "|" + snap.TenantID
 	s.mu.Lock()
-	if s.syncedKey == key {
+	if s.syncedKey == key && s.syncedClient == cl {
 		s.mu.Unlock()
 		return
 	}
+	hadPrev := s.syncedKey != "" && s.syncedKey != key
 	s.syncedKey = key
+	s.syncedClient = cl
 	s.mu.Unlock()
-	s.RefreshAllTabs(context.Background())
+	if hadPrev {
+		s.resetScreensForHostChange()
+	}
+	s.RefreshAllTabs(s.shellCtx)
 }
 
 // View renders the entire Linger Mobile application inside a MyGo window or ui.Tester.
@@ -442,6 +492,9 @@ func (s *Shell) View(c *ui.Context) {
 	s.store.DrainUI()
 	snap := s.store.Snapshot()
 	s.maybeSyncTabsForConnection(snap)
+	if snap.ActiveTab != state.TabLive || s.store.Routers[state.TabLive].Path() != "/live" {
+		s.stopLiveTelemetry()
+	}
 	resolvedTheme := theme.ResolveWithDensity(snap.Prefs.Theme, s.systemDark(), snap.Prefs.CompactMode)
 	c.SetTheme(resolvedTheme)
 	t := c.Theme()
@@ -630,6 +683,9 @@ func (s *Shell) navTabSpecs(c *ui.Context, snap state.Snapshot) []navTabSpec {
 func (s *Shell) activateNavTab(snap state.Snapshot, idx int, active bool) {
 	if !active {
 		components.HapticLight()
+		if idx != state.TabLive {
+			s.stopLiveTelemetry()
+		}
 		s.store.SetActiveTab(idx)
 	} else if idx == state.TabMore && snap.Phase == state.PhaseConnected &&
 		strings.HasPrefix(s.store.Routers[state.TabMore].Path(), "/more/connect") {

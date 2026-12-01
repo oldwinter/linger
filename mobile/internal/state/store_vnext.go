@@ -96,8 +96,12 @@ func (s *AppStore) ProbeSavedHost(ctx context.Context, hostID string) HostProbeR
 	}
 
 	if res.Reachable {
-		prof.LastRTTMs = res.RTTMs
-		_ = s.cfg.UpsertHost(prof)
+		updated, _ := s.cfg.UpdateHostRTT(hostID, res.RTTMs)
+		if !updated {
+			return res
+		}
+	} else if _, stillExists := s.cfg.Host(hostID); !stillExists {
+		return res
 	}
 	s.storeHostProbe(res)
 	return res
@@ -120,8 +124,15 @@ func (s *AppStore) ProbeAllSavedHosts(ctx context.Context) map[string]HostProbeR
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
 			defer func() { <-sem }()
+			if ctx.Err() != nil {
+				return
+			}
 			r := s.ProbeSavedHost(ctx, h.ID)
 			mu.Lock()
 			results[h.ID] = r
@@ -133,12 +144,26 @@ func (s *AppStore) ProbeAllSavedHosts(ctx context.Context) map[string]HostProbeR
 }
 
 func (s *AppStore) storeHostProbe(res HostProbeResult) {
+	if _, ok := s.cfg.Host(res.HostID); !ok {
+		return
+	}
 	s.mu.Lock()
 	if s.hostProbes == nil {
 		s.hostProbes = map[string]HostProbeResult{}
 	}
+	if prev, ok := s.hostProbes[res.HostID]; ok && res.CheckedAt.Before(prev.CheckedAt) {
+		s.mu.Unlock()
+		return
+	}
 	s.hostProbes[res.HostID] = res
 	s.mu.Unlock()
+	// Guard against a concurrent UnpairHost removing the host right between the check and store.
+	if _, ok := s.cfg.Host(res.HostID); !ok {
+		s.mu.Lock()
+		delete(s.hostProbes, res.HostID)
+		s.mu.Unlock()
+		return
+	}
 	s.notify()
 }
 
@@ -164,10 +189,12 @@ func (s *AppStore) UpdateSavedHostMeta(hostID, name, tailscaleURL string) error 
 		tailscaleURL = strings.TrimRight(tailscaleURL, "/")
 	}
 
-	prof.Name = name
-	prof.TailscaleURL = tailscaleURL
-	if err := s.cfg.UpsertHost(prof); err != nil {
+	updated, err := s.cfg.UpdateHostMeta(hostID, name, tailscaleURL)
+	if err != nil {
 		return err
+	}
+	if !updated {
+		return errors.New(i18n.T("state.err.host_not_found"))
 	}
 	s.notify()
 	return nil
@@ -188,9 +215,15 @@ func (s *AppStore) ReconnectActiveHost(ctx context.Context) error {
 	return nil
 }
 
+func (s *AppStore) activeClientAndGen() (*api.Client, uint64) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.client, s.connGen
+}
+
 // FetchCompanionHealth queries GET /companion/v1/health on the active Companion host.
 func (s *AppStore) FetchCompanionHealth(ctx context.Context) (api.CompanionHealth, error) {
-	cl := s.Client()
+	cl, gen := s.activeClientAndGen()
 	if cl == nil || cl.Mode() != api.AuthModeCompanion {
 		return api.CompanionHealth{}, errors.New(i18n.T("state.err.companion_only"))
 	}
@@ -199,6 +232,10 @@ func (s *AppStore) FetchCompanionHealth(ctx context.Context) (api.CompanionHealt
 		return api.CompanionHealth{}, err
 	}
 	s.mu.Lock()
+	if s.connGen != gen || s.client != cl {
+		s.mu.Unlock()
+		return h, nil
+	}
 	cp := h
 	s.companionHealth = &cp
 	if !s.rttPinned {
@@ -211,7 +248,7 @@ func (s *AppStore) FetchCompanionHealth(ctx context.Context) (api.CompanionHealt
 
 // FetchCompanionDevices queries GET /companion/v1/devices on the active Companion host.
 func (s *AppStore) FetchCompanionDevices(ctx context.Context) ([]api.CompanionDevice, error) {
-	cl := s.Client()
+	cl, gen := s.activeClientAndGen()
 	if cl == nil || cl.Mode() != api.AuthModeCompanion {
 		return nil, errors.New(i18n.T("state.err.companion_only"))
 	}
@@ -220,6 +257,10 @@ func (s *AppStore) FetchCompanionDevices(ctx context.Context) ([]api.CompanionDe
 		return nil, err
 	}
 	s.mu.Lock()
+	if s.connGen != gen || s.client != cl {
+		s.mu.Unlock()
+		return list.Devices, nil
+	}
 	s.companionDevices = append([]api.CompanionDevice(nil), list.Devices...)
 	s.mu.Unlock()
 	s.notify()
@@ -229,15 +270,25 @@ func (s *AppStore) FetchCompanionDevices(ctx context.Context) ([]api.CompanionDe
 // RevokeCompanionDevice revokes a paired peer device via POST /companion/v1/devices/:id/revoke
 // and refreshes the paired devices list.
 func (s *AppStore) RevokeCompanionDevice(ctx context.Context, deviceID string) error {
-	cl := s.Client()
+	cl, gen := s.activeClientAndGen()
 	if cl == nil || cl.Mode() != api.AuthModeCompanion {
 		return errors.New(i18n.T("state.err.companion_only"))
 	}
 	if _, err := cl.RevokeCompanionDevice(ctx, deviceID); err != nil {
-		s.SetTransientError(api.PresentError(err))
+		s.mu.RLock()
+		same := s.connGen == gen && s.client == cl
+		s.mu.RUnlock()
+		if same {
+			s.SetTransientError(api.PresentError(err))
+		}
 		return err
 	}
-	_, _ = s.FetchCompanionDevices(ctx)
-	s.ClearTransientError()
+	s.mu.RLock()
+	same := s.connGen == gen && s.client == cl
+	s.mu.RUnlock()
+	if same {
+		_, _ = s.FetchCompanionDevices(ctx)
+		s.ClearTransientError()
+	}
 	return nil
 }

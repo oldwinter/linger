@@ -58,6 +58,9 @@ export interface CompanionGatewayOptions {
   readonly log?: Logger;
   readonly pairRateLimitMax?: number;
   readonly pairRateLimitWindowMs?: number;
+  readonly maxSsePerDevice?: number;
+  readonly maxSseTotal?: number;
+  readonly upstreamHeaderTimeoutMs?: number;
 }
 
 interface ActiveConnection {
@@ -71,6 +74,9 @@ const MAX_JSON_BODY_BYTES = 16 * 1024;
 const ADDRESS_CACHE_TTL_MS = 10_000;
 const DEFAULT_PAIR_RATE_LIMIT_MAX = 15;
 const DEFAULT_PAIR_RATE_LIMIT_WINDOW_MS = 60_000;
+const DEFAULT_MAX_SSE_PER_DEVICE = 4;
+const DEFAULT_MAX_SSE_TOTAL = 16;
+const DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS = 15_000;
 
 const STRIPPED_UPSTREAM_HEADERS = new Set([
   "authorization",
@@ -1089,6 +1095,19 @@ export class CompanionGateway {
     writeError(res, 404, "NOT_FOUND", "Not found.");
   }
 
+  #canAcceptSse(deviceId: string): boolean {
+    const maxPerDevice =
+      this.#options.maxSsePerDevice ?? DEFAULT_MAX_SSE_PER_DEVICE;
+    const maxTotal = this.#options.maxSseTotal ?? DEFAULT_MAX_SSE_TOTAL;
+    if (this.activeConnectionsForDevice(deviceId).sse >= maxPerDevice) {
+      return false;
+    }
+    if (this.#totalActiveConnections().sse >= maxTotal) {
+      return false;
+    }
+    return true;
+  }
+
   #proxyTeamHubRequest(
     req: IncomingMessage,
     res: ServerResponse,
@@ -1107,6 +1126,17 @@ export class CompanionGateway {
       pathname === "/v0/session";
     const initialSse = isSsePath(pathname);
 
+    if (initialSse && !this.#canAcceptSse(deviceId)) {
+      writeError(
+        res,
+        429,
+        "RATE_LIMITED",
+        "Too many concurrent event streams for this companion gateway.",
+        { "retry-after": "2" },
+      );
+      return;
+    }
+
     const upstreamHeaders = buildUpstreamHeaders(req, target.host, {
       cookie: `teamhub_session=${sessionCookie}`,
       "x-forwarded-for": req.socket.remoteAddress ?? "",
@@ -1114,6 +1144,7 @@ export class CompanionGateway {
 
     let upstreamRes: IncomingMessage | undefined;
     let cleanedUp = false;
+    let headerTimer: NodeJS.Timeout | undefined;
 
     const upstreamReq = requester({
       protocol: target.protocol,
@@ -1128,6 +1159,10 @@ export class CompanionGateway {
       deviceId,
       kind: initialSse ? "sse" : "http",
       destroy: () => {
+        if (headerTimer) {
+          clearTimeout(headerTimer);
+          headerTimer = undefined;
+        }
         upstreamReq.destroy();
         upstreamRes?.destroy();
         if (!res.destroyed) res.destroy();
@@ -1137,10 +1172,40 @@ export class CompanionGateway {
     const cleanup = (): void => {
       if (cleanedUp) return;
       cleanedUp = true;
+      if (headerTimer) {
+        clearTimeout(headerTimer);
+        headerTimer = undefined;
+      }
       this.#untrackConnection(connId);
     };
 
+    const headerTimeoutMs =
+      this.#options.upstreamHeaderTimeoutMs ??
+      DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS;
+    if (headerTimeoutMs > 0) {
+      headerTimer = setTimeout(() => {
+        if (cleanedUp || res.headersSent) return;
+        cleanup();
+        upstreamReq.destroy();
+        upstreamRes?.destroy();
+        writeError(
+          res,
+          504,
+          "UPSTREAM_TIMEOUT",
+          "Upstream TeamHub response timed out.",
+        );
+      }, headerTimeoutMs);
+    }
+
     upstreamReq.on("response", (reply) => {
+      if (headerTimer) {
+        clearTimeout(headerTimer);
+        headerTimer = undefined;
+      }
+      if (cleanedUp || res.destroyed) {
+        reply.destroy();
+        return;
+      }
       upstreamRes = reply;
       const contentType = String(reply.headers["content-type"] ?? "");
       const isSse =
@@ -1148,6 +1213,18 @@ export class CompanionGateway {
       if (isSse) {
         const tracked = this.#connections.get(connId);
         if (tracked && tracked.kind !== "sse") {
+          if (!this.#canAcceptSse(deviceId)) {
+            reply.destroy();
+            cleanup();
+            writeError(
+              res,
+              429,
+              "RATE_LIMITED",
+              "Too many concurrent event streams for this companion gateway.",
+              { "retry-after": "2" },
+            );
+            return;
+          }
           tracked.kind = "sse";
           this.#options.onConnectionsChanged?.();
         }
@@ -1198,6 +1275,7 @@ export class CompanionGateway {
     });
 
     upstreamReq.on("error", (error) => {
+      if (cleanedUp) return;
       cleanup();
       if (!res.headersSent) {
         writeError(

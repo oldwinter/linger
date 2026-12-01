@@ -15,7 +15,7 @@ import (
 
 func (s *Screen) loadGit(ctx context.Context, wsID, diffPath string, staged bool) {
 	cl := s.activeClient()
-	if cl == nil || wsID == "" {
+	if cl == nil || cl.Mode() != api.AuthModeCompanion || wsID == "" {
 		return
 	}
 	isDiffView := diffPath != ""
@@ -34,7 +34,7 @@ func (s *Screen) loadGit(ctx context.Context, wsID, diffPath string, staged bool
 
 	res, err := cl.GetCompanionWorkspaceGit(ctx, wsID, diffPath, staged)
 	s.mu.Lock()
-	if s.selectedWSID != wsID {
+	if s.activeClient() != cl || s.selectedWSID != wsID {
 		s.mu.Unlock()
 		return
 	}
@@ -88,7 +88,7 @@ func (s *Screen) openDiff(wsID, targetPath string, staged bool) {
 
 func (s *Screen) loadDiffForView(ctx context.Context, wsID, targetPath string, staged bool) {
 	cl := s.activeClient()
-	if cl == nil || wsID == "" {
+	if cl == nil || cl.Mode() != api.AuthModeCompanion || wsID == "" {
 		return
 	}
 	s.mu.Lock()
@@ -101,7 +101,7 @@ func (s *Screen) loadDiffForView(ctx context.Context, wsID, targetPath string, s
 
 	res, err := cl.GetCompanionWorkspaceGit(ctx, wsID, targetPath, staged)
 	s.mu.Lock()
-	if s.selectedWSID != wsID || s.diffGen != gen {
+	if s.activeClient() != cl || s.selectedWSID != wsID || s.diffGen != gen {
 		s.mu.Unlock()
 		return
 	}
@@ -273,7 +273,7 @@ func (s *Screen) viewChangesSegment(c *ui.Context, ws api.WorkspaceSummary) {
 				if row.Clicked() {
 					components.HapticLight()
 					openStaged := staged
-					if !staged && f.Staged && f.WorktreeStatus == " " {
+					if !staged && f.Staged && (f.WorktreeStatus == "." || f.WorktreeStatus == " " || f.WorktreeStatus == "") {
 						openStaged = true
 					}
 					s.openDiff(ws.ID, f.Path, openStaged)
@@ -492,7 +492,7 @@ func classifyGitFile(f api.WorkspaceGitFileChange) (string, components.Tone) {
 	if f.Untracked {
 		return "?", components.ToneInfo
 	}
-	code := strings.TrimSpace(f.IndexStatus + f.WorktreeStatus)
+	code := strings.TrimSpace(strings.ReplaceAll(f.IndexStatus+f.WorktreeStatus, ".", ""))
 	if code == "" {
 		code = "M"
 	}

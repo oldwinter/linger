@@ -94,6 +94,15 @@ type FakeServer struct {
 	voiceState   *VoiceServerState
 	c2           *C2FakeServer
 	vnext        *VNextFakeState
+	beforeServe  func(w http.ResponseWriter, r *http.Request) bool
+}
+
+// SetBeforeServe installs an optional request interceptor invoked at the start
+// of serveHTTP. Returning true short-circuits normal FakeServer handling.
+func (f *FakeServer) SetBeforeServe(fn func(w http.ResponseWriter, r *http.Request) bool) {
+	f.mu.Lock()
+	f.beforeServe = fn
+	f.mu.Unlock()
 }
 
 // SetFailMessageSend toggles simulated 503 failures on POST /v0/rooms/:id/messages.
@@ -504,6 +513,7 @@ func (f *FakeServer) AppendPresentationEvent(runID string, raw json.RawMessage) 
 
 func (f *FakeServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
+	before := f.beforeServe
 	f.RequestedEndpoints = append(f.RequestedEndpoints, r.Method+" "+r.URL.Path)
 	if r.Header.Get("Origin") != "" {
 		f.ObservedOrigin++
@@ -522,6 +532,10 @@ func (f *FakeServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	f.mu.Unlock()
+
+	if before != nil && before(w, r) {
+		return
+	}
 
 	path := r.URL.Path
 	switch {

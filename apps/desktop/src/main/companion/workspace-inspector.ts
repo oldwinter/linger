@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   closeSync,
@@ -24,6 +24,7 @@ export const MAX_TREE_ENTRIES = 300;
 export const MAX_FILE_READ_BYTES = 256 * 1024;
 export const MIN_FILE_READ_BYTES = 1024;
 export const MAX_GIT_DIFF_BYTES = 256 * 1024;
+const MAX_GIT_DIFF_CAPTURE_BYTES = MAX_GIT_DIFF_BYTES * 2;
 export const MAX_GIT_COMMITS = 15;
 const GIT_TIMEOUT_MS = 5_000;
 const GIT_MAX_BUFFER = 1024 * 1024;
@@ -143,10 +144,13 @@ const SENSITIVE_EXACT_NAMES = new Set([
   ".npmrc",
   ".pypirc",
   ".netrc",
+  ".gitconfig",
+  ".git-credentials",
   "id_rsa",
   "id_ed25519",
   "id_ecdsa",
   "id_dsa",
+  "credentials",
   "credentials.json",
   "devices.json",
   "device-sessions.json",
@@ -156,6 +160,16 @@ const SENSITIVE_EXACT_NAMES = new Set([
   "secret.json",
   "master.key",
   "service-account.json",
+  "kubeconfig",
+]);
+
+const SENSITIVE_DIR_SEGMENTS = new Set([
+  ".ssh",
+  ".aws",
+  ".kube",
+  ".gnupg",
+  ".docker",
+  ".azure",
 ]);
 
 const SENSITIVE_ALLOWED_ENV_EXAMPLES = new Set([
@@ -211,10 +225,28 @@ export function workspaceIdForRealPath(realPath: string): string {
   return `ws_${digest}`;
 }
 
+export function hasGitInternalSegment(relPath: string): boolean {
+  return relPath.split(/[\\/]/u).some((seg) => seg.toLowerCase() === ".git");
+}
+
 export function isSensitiveFilePath(relPath: string): boolean {
-  const segments = relPath.split("/").filter(Boolean);
+  const segments = relPath.split(/[\\/]/u).filter(Boolean);
   if (segments.length === 0) return false;
-  const base = segments[segments.length - 1]!.toLowerCase();
+  const lowerSegs = segments.map((s) => s.toLowerCase());
+  for (let i = 0; i < lowerSegs.length; i += 1) {
+    const seg = lowerSegs[i]!;
+    if (SENSITIVE_DIR_SEGMENTS.has(seg)) {
+      return true;
+    }
+    if (
+      seg === ".config" &&
+      i + 1 < lowerSegs.length &&
+      (lowerSegs[i + 1] === "gcloud" || lowerSegs[i + 1] === "gh")
+    ) {
+      return true;
+    }
+  }
+  const base = lowerSegs[lowerSegs.length - 1]!;
   if (SENSITIVE_ALLOWED_ENV_EXAMPLES.has(base)) {
     return false;
   }
@@ -222,6 +254,9 @@ export function isSensitiveFilePath(relPath: string): boolean {
     return true;
   }
   if (base.startsWith(".env.")) {
+    return true;
+  }
+  if (base.startsWith(".") && base.endsWith("_history")) {
     return true;
   }
   if (
@@ -342,6 +377,18 @@ export function resolveConfinedTarget(
       message: "Symlink resolves outside the workspace root.",
     };
   }
+  const relFromRoot = path
+    .relative(rootReal, realPath)
+    .split(path.sep)
+    .join("/");
+  if (hasGitInternalSegment(relFromRoot)) {
+    return {
+      ok: false,
+      status: 403,
+      code: "FORBIDDEN_PATH",
+      message: "Git internal metadata cannot be accessed directly.",
+    };
+  }
   return { ok: true, relPath: norm.relPath, absPath, realPath };
 }
 
@@ -369,6 +416,31 @@ function truncateUtf8(
   return { text: buf.subarray(0, end).toString("utf8"), truncated: true };
 }
 
+const HARDENED_GIT_PREFIX_ARGS = [
+  "--no-pager",
+  "--literal-pathspecs",
+  "-c",
+  "core.quotepath=false",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "status.relativePaths=true",
+  "-c",
+  "diff.external=",
+  "-c",
+  "diff.mnemonicPrefix=false",
+  "-c",
+  "diff.noprefix=false",
+] as const;
+
+function hardenedGitEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_LITERAL_PATHSPECS: "1",
+  };
+}
+
 async function runGit(
   cwd: string,
   args: readonly string[],
@@ -378,19 +450,108 @@ async function runGit(
   try {
     const { stdout } = await execFileAsync(
       "git",
-      ["--no-pager", "-c", "core.quotepath=false", ...args],
+      [...HARDENED_GIT_PREFIX_ARGS, ...args],
       {
         cwd,
         timeout: GIT_TIMEOUT_MS,
         maxBuffer: GIT_MAX_BUFFER,
         encoding: "utf8",
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+        env: hardenedGitEnv(),
       },
     );
     return { ok: true, stdout };
   } catch {
     return { ok: false };
   }
+}
+
+async function runGitDiffBounded(
+  cwd: string,
+  args: readonly string[],
+  maxCaptureBytes: number,
+): Promise<
+  | { readonly ok: true; readonly stdout: string; readonly capped: boolean }
+  | { readonly ok: false }
+> {
+  return new Promise((resolve) => {
+    const child = spawn("git", [...HARDENED_GIT_PREFIX_ARGS, ...args], {
+      cwd,
+      env: hardenedGitEnv(),
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+
+    const chunks: Buffer[] = [];
+    let collected = 0;
+    let capped = false;
+    let settled = false;
+    let killTimer: NodeJS.Timeout | undefined;
+
+    const finish = (
+      result:
+        | {
+            readonly ok: true;
+            readonly stdout: string;
+            readonly capped: boolean;
+          }
+        | { readonly ok: false },
+    ): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      if (killTimer) clearTimeout(killTimer);
+      resolve(result);
+    };
+
+    const terminateChild = (): void => {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Ignore already-exited child.
+      }
+      killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Ignore already-exited child.
+        }
+      }, 250);
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      terminateChild();
+      finish({ ok: false });
+    }, GIT_TIMEOUT_MS);
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (capped || settled) return;
+      const remaining = maxCaptureBytes - collected;
+      if (chunk.byteLength <= remaining) {
+        chunks.push(chunk);
+        collected += chunk.byteLength;
+      } else {
+        if (remaining > 0) {
+          chunks.push(chunk.subarray(0, remaining));
+          collected += remaining;
+        }
+        capped = true;
+        child.stdout.destroy();
+        terminateChild();
+      }
+    });
+
+    child.on("error", () => finish({ ok: false }));
+    child.on("close", (code) => {
+      if (capped || code === 0) {
+        finish({
+          ok: true,
+          stdout: Buffer.concat(chunks, collected).toString("utf8"),
+          capped,
+        });
+      } else {
+        finish({ ok: false });
+      }
+    });
+  });
 }
 
 async function resolveGitTopLevel(
@@ -487,6 +648,64 @@ async function queryHerdrTerminalCwds(
   });
 }
 
+function tryRealpath(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+export function isDisallowedAutoWorkspaceRoot(dirReal: string): boolean {
+  const normalized = tryRealpath(dirReal);
+  const parsedRoot = path.parse(normalized).root;
+  if (normalized === parsedRoot) return true;
+
+  const homeReal = tryRealpath(os.homedir());
+  if (normalized === homeReal) return true;
+
+  const tmpReal = tryRealpath(os.tmpdir());
+  if (normalized === tmpReal) return true;
+
+  const lower = normalized.toLowerCase();
+  const disallowedUnix = new Set([
+    "/etc",
+    "/var",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/opt",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/root",
+    "/home",
+    "/users",
+    "/tmp",
+    "/system",
+    "/library",
+    "/applications",
+    "/private",
+    "/private/etc",
+    "/private/var",
+    "/private/tmp",
+    "/volumes",
+  ]);
+  if (disallowedUnix.has(lower)) return true;
+
+  if (
+    lower.endsWith(":\\windows") ||
+    lower.endsWith(":\\program files") ||
+    lower.endsWith(":\\program files (x86)") ||
+    lower.endsWith(":\\users")
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 export async function discoverWorkspaceRoots(options: {
   readonly getConfiguredRoots?: () => readonly WorkspaceRootSpec[];
   readonly getHerdrCoreBridge?: () => HerdrCoreLocalBridge | undefined;
@@ -521,11 +740,16 @@ export async function discoverWorkspaceRoots(options: {
       continue;
     }
 
-    // For herdr terminal subdirectories, elevate to git toplevel when inside a git repo.
+    // For herdr terminal subdirectories, elevate to git toplevel when inside a git repo,
+    // and never auto-expose $HOME, filesystem root /, tmpdir, or OS directories.
     const rootReal =
       spec.source === "herdr"
         ? ((await resolveGitTopLevel(candidateReal)) ?? candidateReal)
         : candidateReal;
+
+    if (spec.source === "herdr" && isDisallowedAutoWorkspaceRoot(rootReal)) {
+      continue;
+    }
 
     if (seen.has(rootReal)) continue;
     const base = path.basename(rootReal) || rootReal;
@@ -549,6 +773,28 @@ interface GitHeaderSummary {
   readonly ahead: number;
   readonly behind: number;
   readonly files: readonly WorkspaceGitFileChange[];
+}
+
+function normalizeScopedGitStatusPath(rawPath: string): string | undefined {
+  let decoded = rawPath;
+  if (decoded.startsWith('"') && decoded.endsWith('"')) {
+    const parsed = parseCQuotedToken(decoded, 0);
+    if (!parsed || parsed.nextIdx !== decoded.length) return undefined;
+    decoded = parsed.value;
+  }
+  const clean = decoded.replace(/^\/+/u, "");
+  if (
+    !clean ||
+    clean === "." ||
+    clean === ".." ||
+    clean.startsWith("../") ||
+    clean.includes("/../") ||
+    clean.endsWith("/..")
+  ) {
+    return undefined;
+  }
+  if (hasGitInternalSegment(clean)) return undefined;
+  return clean;
 }
 
 function parsePorcelainV2Status(stdout: string): {
@@ -585,7 +831,8 @@ function parsePorcelainV2Status(stdout: string): {
         const xy = parts[1]!;
         const idx = xy[0] ?? ".";
         const wt = xy[1] ?? ".";
-        const filePath = parts.slice(8).join(" ");
+        const filePath = normalizeScopedGitStatusPath(parts.slice(8).join(" "));
+        if (!filePath) continue;
         files.push({
           path: filePath,
           index_status: idx,
@@ -598,13 +845,17 @@ function parsePorcelainV2Status(stdout: string): {
       // 2 XY sub mH mI mW hH hI Xscore path\torigPath
       const tabIdx = line.indexOf("\t");
       const left = tabIdx === -1 ? line : line.slice(0, tabIdx);
-      const origPath = tabIdx === -1 ? undefined : line.slice(tabIdx + 1);
+      const rawOrigPath = tabIdx === -1 ? undefined : line.slice(tabIdx + 1);
       const parts = left.split(" ");
       if (parts.length >= 10) {
         const xy = parts[1]!;
         const idx = xy[0] ?? ".";
         const wt = xy[1] ?? ".";
-        const filePath = parts.slice(9).join(" ");
+        const filePath = normalizeScopedGitStatusPath(parts.slice(9).join(" "));
+        if (!filePath) continue;
+        const origPath = rawOrigPath
+          ? normalizeScopedGitStatusPath(rawOrigPath)
+          : undefined;
         files.push({
           path: filePath,
           ...(origPath ? { orig_path: origPath } : {}),
@@ -618,7 +869,10 @@ function parsePorcelainV2Status(stdout: string): {
       const parts = line.split(" ");
       if (parts.length >= 11) {
         const xy = parts[1]!;
-        const filePath = parts.slice(10).join(" ");
+        const filePath = normalizeScopedGitStatusPath(
+          parts.slice(10).join(" "),
+        );
+        if (!filePath) continue;
         files.push({
           path: filePath,
           index_status: xy[0] ?? "U",
@@ -628,7 +882,7 @@ function parsePorcelainV2Status(stdout: string): {
         });
       }
     } else if (line.startsWith("? ")) {
-      const filePath = line.slice(2);
+      const filePath = normalizeScopedGitStatusPath(line.slice(2));
       if (filePath) {
         files.push({
           path: filePath,
@@ -675,6 +929,8 @@ async function readGitHeaderSummary(
     "status",
     "--porcelain=v2",
     "--branch",
+    "--",
+    ".",
   ]);
   if (!statusRes.ok) {
     return {
@@ -690,7 +946,13 @@ async function readGitHeaderSummary(
   const parsed = parsePorcelainV2Status(statusRes.stdout);
   let headSubject = "";
   if (parsed.headSha) {
-    const logRes = await runGit(rootReal, ["log", "-1", "--format=%s"]);
+    const logRes = await runGit(rootReal, [
+      "log",
+      "-1",
+      "--format=%s",
+      "--",
+      ".",
+    ]);
     if (logRes.ok) {
       headSubject = logRes.stdout.trim();
     }
@@ -768,7 +1030,8 @@ export function listWorkspaceTree(
   let truncated = false;
 
   if (filterNeedle) {
-    // Bounded recursive search under resolved.realPath so mobile file search finds nested files cleanly.
+    // Bounded recursive search under resolved.realPath with visited canonical directory tracking
+    // so symlink loops cannot explode or duplicate search results.
     const SKIP_DIRS = new Set([
       ".git",
       "node_modules",
@@ -781,6 +1044,7 @@ export function listWorkspaceTree(
       "__pycache__",
     ]);
     const MAX_SEARCH_VISITED_DIRS = 120;
+    const visitedRealDirs = new Set<string>([resolved.realPath]);
     const queue: Array<{ absDir: string; relDir: string }> = [
       { absDir: resolved.realPath, relDir: resolved.relPath },
     ];
@@ -797,20 +1061,28 @@ export function listWorkspaceTree(
       }
       for (const dirent of dirents) {
         const name = String(dirent.name);
-        if (name === ".git") continue;
+        if (name.toLowerCase() === ".git") continue;
         const entryRel = cur.relDir ? `${cur.relDir}/${name}` : name;
         const entryAbs = path.join(cur.absDir, name);
         let kind: "dir" | "file";
         let sizeBytes = 0;
         let modifiedAt: string;
+        let targetRel = entryRel;
+        let dirReal = "";
         try {
           const lst = lstatSync(entryAbs);
           if (lst.isSymbolicLink()) {
             const targetReal = realpathSync(entryAbs);
             if (!isInsideRoot(ws.rootReal, targetReal)) continue;
+            targetRel = path
+              .relative(ws.rootReal, targetReal)
+              .split(path.sep)
+              .join("/");
+            if (hasGitInternalSegment(targetRel)) continue;
             const tst = statSync(targetReal);
             if (tst.isDirectory()) {
               kind = "dir";
+              dirReal = targetReal;
             } else if (tst.isFile()) {
               kind = "file";
               sizeBytes = tst.size;
@@ -820,6 +1092,7 @@ export function listWorkspaceTree(
             modifiedAt = tst.mtime.toISOString();
           } else if (lst.isDirectory()) {
             kind = "dir";
+            dirReal = realpathSync(entryAbs);
             modifiedAt = lst.mtime.toISOString();
           } else if (lst.isFile()) {
             kind = "file";
@@ -832,7 +1105,13 @@ export function listWorkspaceTree(
           continue;
         }
 
-        if (kind === "dir" && !SKIP_DIRS.has(name)) {
+        if (
+          kind === "dir" &&
+          !SKIP_DIRS.has(name.toLowerCase()) &&
+          dirReal &&
+          !visitedRealDirs.has(dirReal)
+        ) {
+          visitedRealDirs.add(dirReal);
           queue.push({ absDir: entryAbs, relDir: entryRel });
         }
         if (
@@ -845,7 +1124,9 @@ export function listWorkspaceTree(
             kind,
             size_bytes: sizeBytes,
             modified_at: modifiedAt,
-            restricted: kind === "file" && isSensitiveFilePath(entryRel),
+            restricted:
+              kind === "file" &&
+              (isSensitiveFilePath(entryRel) || isSensitiveFilePath(targetRel)),
           });
           if (entries.length > MAX_TREE_ENTRIES) {
             truncated = true;
@@ -873,20 +1154,26 @@ export function listWorkspaceTree(
 
     for (const dirent of dirents) {
       const name = String(dirent.name);
-      if (name === ".git") continue;
+      if (name.toLowerCase() === ".git") continue;
 
       const entryRel = resolved.relPath ? `${resolved.relPath}/${name}` : name;
       const entryAbs = path.join(resolved.realPath, name);
       let kind: "dir" | "file";
       let sizeBytes = 0;
       let modifiedAt: string;
+      let targetRel = entryRel;
 
       try {
         const lst = lstatSync(entryAbs);
         if (lst.isSymbolicLink()) {
-          // Hide symlinks that escape the workspace root.
+          // Hide symlinks that escape the workspace root or point into .git metadata.
           const targetReal = realpathSync(entryAbs);
           if (!isInsideRoot(ws.rootReal, targetReal)) continue;
+          targetRel = path
+            .relative(ws.rootReal, targetReal)
+            .split(path.sep)
+            .join("/");
+          if (hasGitInternalSegment(targetRel)) continue;
           const tst = statSync(targetReal);
           if (tst.isDirectory()) {
             kind = "dir";
@@ -917,7 +1204,9 @@ export function listWorkspaceTree(
         kind,
         size_bytes: sizeBytes,
         modified_at: modifiedAt,
-        restricted: kind === "file" && isSensitiveFilePath(entryRel),
+        restricted:
+          kind === "file" &&
+          (isSensitiveFilePath(entryRel) || isSensitiveFilePath(targetRel)),
       });
     }
   }
@@ -1100,19 +1389,155 @@ export function readWorkspaceFile(
   };
 }
 
-function filterSensitiveDiffSections(rawDiff: string): string {
+function parseCQuotedToken(
+  input: string,
+  startIdx: number,
+): { readonly value: string; readonly nextIdx: number } | undefined {
+  if (input[startIdx] !== '"') return undefined;
+  const bytes: number[] = [];
+  let i = startIdx + 1;
+  while (i < input.length) {
+    const ch = input[i]!;
+    if (ch === '"') {
+      return { value: Buffer.from(bytes).toString("utf8"), nextIdx: i + 1 };
+    }
+    if (ch === "\\") {
+      i += 1;
+      if (i >= input.length) return undefined;
+      const esc = input[i]!;
+      if (esc >= "0" && esc <= "7") {
+        const oct = input.slice(i, i + 3);
+        if (!/^[0-7]{3}$/u.test(oct)) return undefined;
+        bytes.push(Number.parseInt(oct, 8));
+        i += 3;
+        continue;
+      }
+      const simple: Record<string, number> = {
+        a: 0x07,
+        b: 0x08,
+        f: 0x0c,
+        n: 0x0a,
+        r: 0x0d,
+        t: 0x09,
+        v: 0x0b,
+        '"': 0x22,
+        "\\": 0x5c,
+      };
+      const mapped = simple[esc];
+      if (mapped === undefined) return undefined;
+      bytes.push(mapped);
+      i += 1;
+      continue;
+    }
+    const encoded = Buffer.from(ch, "utf8");
+    for (const b of encoded) bytes.push(b);
+    i += 1;
+  }
+  return undefined;
+}
+
+function stripDiffSidePrefix(
+  token: string,
+  prefix: "a/" | "b/",
+): string | undefined {
+  if (!token.startsWith(prefix)) return undefined;
+  const rest = token.slice(prefix.length);
+  return rest.length > 0 ? rest : undefined;
+}
+
+export function parseGitDiffHeaderPaths(
+  line: string,
+): readonly [string, string] | undefined {
+  if (!line.startsWith("diff --git ")) return undefined;
+  const rest = line.slice("diff --git ".length);
+  if (!rest) return undefined;
+
+  // Case 1: Left side is C-quoted ("a/...").
+  if (rest.startsWith('"')) {
+    const left = parseCQuotedToken(rest, 0);
+    if (!left || rest[left.nextIdx] !== " ") return undefined;
+    const rightStart = left.nextIdx + 1;
+    let rightVal: string;
+    if (rest[rightStart] === '"') {
+      const right = parseCQuotedToken(rest, rightStart);
+      if (!right || right.nextIdx !== rest.length) return undefined;
+      rightVal = right.value;
+    } else {
+      rightVal = rest.slice(rightStart);
+    }
+    const aPath = stripDiffSidePrefix(left.value, "a/");
+    const bPath = stripDiffSidePrefix(rightVal, "b/");
+    if (!aPath || !bPath) return undefined;
+    return [aPath, bPath];
+  }
+
+  // Case 2: Left side unquoted, right side C-quoted (a/... "b/...").
+  if (rest.endsWith('"')) {
+    const splitIdx = rest.lastIndexOf(' "b/');
+    if (splitIdx <= 0) return undefined;
+    const leftVal = rest.slice(0, splitIdx);
+    const right = parseCQuotedToken(rest, splitIdx + 1);
+    if (!right || right.nextIdx !== rest.length) return undefined;
+    const aPath = stripDiffSidePrefix(leftVal, "a/");
+    const bPath = stripDiffSidePrefix(right.value, "b/");
+    if (!aPath || !bPath) return undefined;
+    return [aPath, bPath];
+  }
+
+  // Case 3: Both sides unquoted (a/<left> b/<right>).
+  if (!rest.startsWith("a/")) return undefined;
+  const candidates: Array<readonly [string, string]> = [];
+  let searchFrom = 2;
+  while (searchFrom < rest.length) {
+    const sepIdx = rest.indexOf(" b/", searchFrom);
+    if (sepIdx === -1) break;
+    const aPath = rest.slice(2, sepIdx);
+    const bPath = rest.slice(sepIdx + 3);
+    if (aPath && bPath) {
+      candidates.push([aPath, bPath]);
+    }
+    searchFrom = sepIdx + 1;
+  }
+  if (candidates.length === 1) {
+    return candidates[0];
+  }
+  if (candidates.length > 1) {
+    // Disambiguate identical-path edits unambiguously (a/foo b/bar b/foo b/bar).
+    const exact = candidates.filter(([a, b]) => a === b);
+    if (exact.length === 1) {
+      return exact[0];
+    }
+  }
+  return undefined;
+}
+
+function isBlockedDiffPath(relPath: string): boolean {
+  if (
+    !relPath ||
+    relPath === ".." ||
+    relPath.startsWith("../") ||
+    relPath.includes("/../") ||
+    relPath.startsWith("/")
+  ) {
+    return true;
+  }
+  return hasGitInternalSegment(relPath) || isSensitiveFilePath(relPath);
+}
+
+export function filterSensitiveDiffSections(rawDiff: string): string {
   if (!rawDiff) return "";
   const lines = rawDiff.split("\n");
   const out: string[] = [];
   let skipSection = false;
   for (const line of lines) {
     if (line.startsWith("diff --git ")) {
-      // Format: diff --git a/<path> b/<path>
-      const m = /^diff --git a\/(.+) b\/(.+)$/u.exec(line);
-      if (m) {
-        skipSection = isSensitiveFilePath(m[1]!) || isSensitiveFilePath(m[2]!);
+      const parsed = parseGitDiffHeaderPaths(line);
+      // Fail closed: if a diff header cannot be parsed unambiguously, drop the section.
+      if (!parsed) {
+        skipSection = true;
       } else {
-        skipSection = false;
+        skipSection =
+          isBlockedDiffPath(parsed[0]) || isBlockedDiffPath(parsed[1]);
       }
     }
     if (!skipSection) {
@@ -1134,12 +1559,12 @@ export async function inspectWorkspaceGit(
   if (options.diffPath && options.diffPath.trim() !== "") {
     const norm = normalizeWorkspaceRelPath(options.diffPath);
     if (!norm.ok) return norm;
-    if (norm.relPath.startsWith("-")) {
+    if (norm.relPath.startsWith("-") || norm.relPath.startsWith(":")) {
       return {
         ok: false,
         status: 400,
         code: "INVALID_PATH",
-        message: "Diff path cannot begin with '-'.",
+        message: "Diff path cannot begin with '-' or Git pathspec magic ':'.",
       };
     }
     if (isSensitiveFilePath(norm.relPath)) {
@@ -1203,15 +1628,34 @@ export async function inspectWorkspaceGit(
     };
   }
 
-  // Merge unstaged + staged numstat counts for changed files.
+  // Merge unstaged + staged numstat counts scoped strictly to ws.rootReal.
   const [wtStat, cachedStat, logRes] = await Promise.all([
-    runGit(ws.rootReal, ["diff", "--numstat"]),
-    runGit(ws.rootReal, ["diff", "--cached", "--numstat"]),
+    runGit(ws.rootReal, [
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--relative",
+      "--numstat",
+      "--",
+      ".",
+    ]),
+    runGit(ws.rootReal, [
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--relative",
+      "--cached",
+      "--numstat",
+      "--",
+      ".",
+    ]),
     runGit(ws.rootReal, [
       "log",
       `-n`,
       String(MAX_GIT_COMMITS),
       "--format=%H%x1f%h%x1f%s%x1f%an%x1f%aI",
+      "--",
+      ".",
     ]),
   ]);
 
@@ -1281,17 +1725,27 @@ export async function inspectWorkspaceGit(
       diffTruncated = fileRes.data.truncated || bounded.truncated;
     }
   } else {
-    const diffArgs = ["diff", "--no-color"];
+    const diffArgs = [
+      "diff",
+      "--no-color",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--src-prefix=a/",
+      "--dst-prefix=b/",
+      "--relative",
+    ];
     if (staged) diffArgs.push("--cached");
-    if (diffRelPath) {
-      diffArgs.push("--", diffRelPath);
-    }
-    const diffRes = await runGit(ws.rootReal, diffArgs);
+    diffArgs.push("--", diffRelPath || ".");
+    const diffRes = await runGitDiffBounded(
+      ws.rootReal,
+      diffArgs,
+      MAX_GIT_DIFF_CAPTURE_BYTES,
+    );
     if (diffRes.ok) {
       const sanitized = filterSensitiveDiffSections(diffRes.stdout);
       const bounded = truncateUtf8(sanitized, MAX_GIT_DIFF_BYTES);
       diffText = bounded.text;
-      diffTruncated = bounded.truncated;
+      diffTruncated = diffRes.capped || bounded.truncated;
     }
   }
 

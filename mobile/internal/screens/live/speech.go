@@ -1,7 +1,6 @@
 package live
 
 import (
-	"context"
 	"strconv"
 	"strings"
 
@@ -16,11 +15,18 @@ import (
 
 func (ctl *Controller) openSpeechSheet(computerID string) {
 	ctl.mu.Lock()
+	ctl.lastClient = ctl.store.Client()
+	prevCID := ctl.selectedComputerID
 	if computerID != "" {
 		ctl.selectedComputerID = computerID
 	}
+	if computerID != "" && computerID != prevCID {
+		ctl.speechView = nil
+	}
+	ctl.speechGen++
 	ctl.speechSheetOpen = true
 	ctl.speechLoading = true
+	ctl.speechBusyKey = ""
 	ctl.speechErr = ""
 	ctl.speechNotice = ""
 	ctl.mu.Unlock()
@@ -30,23 +36,34 @@ func (ctl *Controller) openSpeechSheet(computerID string) {
 }
 
 func (ctl *Controller) reloadSpeechAsync(triggerRefresh bool) {
+	cl := ctl.store.Client()
+	snap := ctl.store.Snapshot()
+	tid := snap.TenantID
+	cid := ctl.activeComputerID(snap)
+
+	ctl.mu.Lock()
+	ctl.speechGen++
+	gen := ctl.speechGen
+	if cl == nil || tid == "" || cid == "" {
+		ctl.speechLoading = false
+		ctl.mu.Unlock()
+		ctl.store.Notify()
+		return
+	}
+	ctl.speechLoading = true
+	ctl.mu.Unlock()
+
+	connCtx := ctl.store.ConnectionContext()
 	go func() {
-		cl := ctl.store.Client()
-		snap := ctl.store.Snapshot()
-		tid := snap.TenantID
-		cid := ctl.activeComputerID(snap)
-		if cl == nil || tid == "" || cid == "" {
-			ctl.mu.Lock()
-			ctl.speechLoading = false
+		if triggerRefresh {
+			_ = cl.RefreshLocalComputerSpeech(connCtx, tid, cid)
+		}
+		view, err := cl.GetLocalComputerSpeech(connCtx, tid, cid)
+		ctl.mu.Lock()
+		if ctl.speechGen != gen || ctl.store.Client() != cl {
 			ctl.mu.Unlock()
-			ctl.store.Notify()
 			return
 		}
-		if triggerRefresh {
-			_ = cl.RefreshLocalComputerSpeech(context.Background(), tid, cid)
-		}
-		view, err := cl.GetLocalComputerSpeech(context.Background(), tid, cid)
-		ctl.mu.Lock()
 		ctl.speechLoading = false
 		if err != nil {
 			ctl.speechErr = api.PresentError(err)
@@ -62,34 +79,37 @@ func (ctl *Controller) reloadSpeechAsync(triggerRefresh bool) {
 
 func (ctl *Controller) actOnSpeechAsync(computerID, modelID, modelName string, req api.LocalSpeechActionRequest) {
 	busyKey := req.Action + ":" + modelID
+	cl := ctl.store.Client()
+	tid := ctl.store.Snapshot().TenantID
 	ctl.mu.Lock()
 	if ctl.speechBusyKey != "" {
 		ctl.mu.Unlock()
 		return
 	}
+	if cl == nil || tid == "" || computerID == "" {
+		ctl.mu.Unlock()
+		return
+	}
+	gen := ctl.speechGen
 	ctl.speechBusyKey = busyKey
 	ctl.speechErr = ""
 	ctl.mu.Unlock()
 	ctl.store.Notify()
 
+	connCtx := ctl.store.ConnectionContext()
 	go func() {
-		cl := ctl.store.Client()
-		tid := ctl.store.Snapshot().TenantID
-		if cl == nil || tid == "" || computerID == "" {
-			ctl.mu.Lock()
-			ctl.speechBusyKey = ""
-			ctl.mu.Unlock()
-			ctl.store.Notify()
-			return
-		}
-		err := cl.ActOnLocalComputerSpeech(context.Background(), tid, computerID, req)
+		err := cl.ActOnLocalComputerSpeech(connCtx, tid, computerID, req)
 		var refreshed *api.LocalSpeechView
 		if err == nil {
-			if v, rErr := cl.GetLocalComputerSpeech(context.Background(), tid, computerID); rErr == nil {
+			if v, rErr := cl.GetLocalComputerSpeech(connCtx, tid, computerID); rErr == nil {
 				refreshed = &v
 			}
 		}
 		ctl.mu.Lock()
+		if ctl.speechGen != gen || ctl.store.Client() != cl {
+			ctl.mu.Unlock()
+			return
+		}
 		ctl.speechBusyKey = ""
 		if err != nil {
 			ctl.speechErr = api.PresentError(err)

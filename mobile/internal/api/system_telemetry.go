@@ -213,15 +213,18 @@ func (c *Client) GetLocalComputerSystemTelemetry(ctx context.Context, tenantID, 
 // and invokes onView for every decoded telemetry frame until ctx is canceled,
 // onView returns false, or the server closes the stream.
 func (c *Client) StreamLocalComputerSystemTelemetry(ctx context.Context, tenantID, computerID string, onView func(SystemTelemetryView) bool) error {
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	path := fmt.Sprintf("/v0/tenants/%s/local-computers/%s/system-telemetry/stream", url.PathEscape(tenantID), url.PathEscape(computerID))
-	resp, err := c.OpenSSE(ctx, path)
+	resp, err := c.OpenSSE(streamCtx, path)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 
 	// Ensure context cancellation unblocks an idle scanner immediately.
-	stopClose := context.AfterFunc(ctx, func() {
+	stopClose := context.AfterFunc(streamCtx, func() {
 		_ = resp.Body.Close()
 	})
 	defer stopClose()

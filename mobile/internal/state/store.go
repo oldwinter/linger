@@ -113,27 +113,29 @@ type AppStore struct {
 	// UI routers (one independent navigation stack per tab, read/mutated on UI thread).
 	Routers [5]*ui.Router
 
-	mu              sync.RWMutex
-	sessionTheme    *config.ThemePreference
-	sessionLang     *config.LanguagePreference
-	connGen         uint64
-	connectCancel   context.CancelFunc
-	refreshRunning  bool
-	refreshPending  bool
-	uiPending       []func()
-	activeTab       int
-	phase           ConnectionPhase
-	sseState        realtime.StreamState
-	online          bool
-	suspended       bool
-	biometricLocked bool
-	rttMs           int
-	rttPinned       bool
-	activeVia       string
-	lastHB          time.Time
-	statusMessage   string
-	transientError  string
-	pendingPairURI  string
+	mu                sync.RWMutex
+	sessionTheme      *config.ThemePreference
+	sessionLang       *config.LanguagePreference
+	connGen           uint64
+	connectCancel     context.CancelFunc
+	connSessionCtx    context.Context
+	connSessionCancel context.CancelFunc
+	refreshRunning    bool
+	refreshPending    bool
+	uiPending         []func()
+	activeTab         int
+	phase             ConnectionPhase
+	sseState          realtime.StreamState
+	online            bool
+	suspended         bool
+	biometricLocked   bool
+	rttMs             int
+	rttPinned         bool
+	activeVia         string
+	lastHB            time.Time
+	statusMessage     string
+	transientError    string
+	pendingPairURI    string
 
 	client              *api.Client
 	stream              *realtime.StreamManager
@@ -399,6 +401,20 @@ func (s *AppStore) Client() *api.Client {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.client
+}
+
+// ConnectionContext returns a context tied to the active host connection
+// lifetime. It is canceled immediately when Disconnect or another ConnectHost runs.
+func (s *AppStore) ConnectionContext() context.Context {
+	s.mu.RLock()
+	ctx := s.connSessionCtx
+	s.mu.RUnlock()
+	if ctx != nil {
+		return ctx
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	return canceled
 }
 
 // Cache returns the active host's SQLite *cache.Store (nil when disconnected or not opened).
@@ -923,11 +939,15 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 	}
 
 	connCtx, connCancel := context.WithCancel(ctx)
+	sessCtx, sessCancel := context.WithCancel(context.Background())
 	s.mu.Lock()
 	s.connGen++
 	myGen := s.connGen
 	prevConnectCancel := s.connectCancel
 	s.connectCancel = connCancel
+	prevSessionCancel := s.connSessionCancel
+	s.connSessionCtx = sessCtx
+	s.connSessionCancel = sessCancel
 	prevStreamCancel := s.streamCancel
 	s.streamCancel = nil
 	s.stream = nil
@@ -945,6 +965,9 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 
 	if prevConnectCancel != nil {
 		prevConnectCancel()
+	}
+	if prevSessionCancel != nil {
+		prevSessionCancel()
 	}
 	if prevStreamCancel != nil {
 		prevStreamCancel()
@@ -997,9 +1020,12 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 	})
 	if err != nil {
 		connCancel()
+		sessCancel()
 		if !isSuperseded() {
 			s.mu.Lock()
 			if s.connGen == myGen {
+				s.connSessionCtx = nil
+				s.connSessionCancel = nil
 				s.phase = PhaseDisconnected
 				s.transientError = api.PresentError(err)
 			}
@@ -1103,6 +1129,9 @@ func (s *AppStore) Disconnect() {
 	s.connGen++
 	connectCancel := s.connectCancel
 	s.connectCancel = nil
+	sessionCancel := s.connSessionCancel
+	s.connSessionCancel = nil
+	s.connSessionCtx = nil
 	cancel := s.streamCancel
 	s.streamCancel = nil
 	s.stream = nil
@@ -1119,6 +1148,9 @@ func (s *AppStore) Disconnect() {
 
 	if connectCancel != nil {
 		connectCancel()
+	}
+	if sessionCancel != nil {
+		sessionCancel()
 	}
 	if cancel != nil {
 		cancel()
@@ -1357,6 +1389,9 @@ func (s *AppStore) UnpairHost(ctx context.Context, hostID string) error {
 		s.SetTransientError(api.PresentError(err))
 		return err
 	}
+	s.mu.Lock()
+	delete(s.hostProbes, hostID)
+	s.mu.Unlock()
 	s.ClearTransientError()
 	s.SetStatusMessage(i18n.Tf("state.toast.removed_host", map[string]any{"name": host.Name}))
 	return nil
