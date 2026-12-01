@@ -150,6 +150,8 @@ export function Hint({
   const triggerRef = useRef<HTMLSpanElement>(null);
   const tooltipRef = useRef<HTMLSpanElement>(null);
   const pointerFocusRef = useRef(false);
+  const hoveredRef = useRef(false);
+  const focusVisibleRef = useRef(false);
   const [hovered, setHovered] = useState(false);
   const [focusVisible, setFocusVisible] = useState(false);
   const [dismissed, setDismissed] = useState(false);
@@ -237,8 +239,10 @@ export function Hint({
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) {
           pointerFocusRef.current = false;
+          focusVisibleRef.current = false;
           setFocusVisible(false);
-          setDismissed(false);
+          // A dismissed tooltip stays dismissed while the pointer still hovers.
+          if (!hoveredRef.current) setDismissed(false);
         }
       }}
       onFocus={(event) => {
@@ -249,6 +253,7 @@ export function Hint({
         const kbFocus =
           hasFocusVisibleWithin(event.currentTarget) ||
           !pointerFocusRef.current;
+        focusVisibleRef.current = kbFocus;
         setFocusVisible(kbFocus);
         measure();
       }}
@@ -257,13 +262,16 @@ export function Hint({
         pointerFocusRef.current = true;
       }}
       onPointerEnter={() => {
+        hoveredRef.current = true;
         setDismissed(false);
         setHovered(true);
         measure();
       }}
       onPointerLeave={() => {
+        hoveredRef.current = false;
         setHovered(false);
-        setDismissed(false);
+        // A dismissed tooltip stays dismissed while keyboard focus remains.
+        if (!focusVisibleRef.current) setDismissed(false);
       }}
       ref={triggerRef}
       // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- the focusable wrapper reveals its hint for keyboard users
@@ -321,6 +329,8 @@ export function HintCard({
 }) {
   const triggerRef = useRef<HTMLSpanElement>(null);
   const cardRef = useRef<HTMLSpanElement>(null);
+  const hoveredRef = useRef(false);
+  const focusedRef = useRef(false);
   const [pinned, setPinned] = useState(false);
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
@@ -446,27 +456,33 @@ export function HintCard({
       className="group/card relative inline-flex"
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) {
+          focusedRef.current = false;
           setFocused(false);
           setPinned(false);
-          setDismissed(false);
+          // A dismissed card stays dismissed while the pointer still hovers.
+          if (!hoveredRef.current) setDismissed(false);
         }
       }}
       onFocus={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) {
           setDismissed(false);
         }
+        focusedRef.current = true;
         setFocused(true);
         measure();
       }}
       onKeyDown={handleKeyDown}
       onPointerEnter={() => {
+        hoveredRef.current = true;
         setDismissed(false);
         setHovered(true);
         measure();
       }}
       onPointerLeave={() => {
+        hoveredRef.current = false;
         setHovered(false);
-        setDismissed(false);
+        // A dismissed card stays dismissed while keyboard focus remains.
+        if (!focusedRef.current) setDismissed(false);
       }}
       onPointerUp={(event) => {
         // Taps inside the card, such as Copy, leave it open.

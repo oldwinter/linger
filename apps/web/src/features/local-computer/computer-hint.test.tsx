@@ -245,6 +245,111 @@ describe("computer-hint viewport clamping, resize/scroll tracking, and Escape di
     expect(wrappedCard).toHaveClass("pointer-events-none");
   });
 
+  it("keeps a dismissed HintCard hidden until both hover and focus have left, then reopens cleanly", () => {
+    render(
+      <HintCard content={<span>Sticky card body</span>} focusable>
+        <span>Sticky card trigger</span>
+      </HintCard>,
+    );
+    const card = screen
+      .getByText("Sticky card body")
+      .closest("[data-hint-card]") as HTMLElement;
+    const trigger = card.parentElement!;
+
+    // A mouse click leaves both hover and focus on the trigger.
+    fireEvent.pointerEnter(trigger);
+    fireEvent.focus(trigger);
+    fireEvent.pointerUp(trigger);
+    expect(card).toHaveClass("visible");
+
+    // Escape hides the card even though hover and focus are still active.
+    fireEvent.keyDown(trigger, { key: "Escape" });
+    expect(card).not.toHaveClass("visible");
+    expect(card).not.toHaveClass("group-focus-within/card:visible");
+    expect(card).not.toHaveClass("group-hover/card:visible");
+
+    // Moving the pointer away first must not resurrect it while focus remains.
+    fireEvent.pointerLeave(trigger);
+    expect(card).not.toHaveClass("group-focus-within/card:visible");
+    expect(card).not.toHaveClass("group-hover/card:visible");
+    expect(card).toHaveClass("pointer-events-none");
+
+    // Only when focus leaves too does the dismissal clear.
+    fireEvent.blur(trigger, { relatedTarget: document.body });
+    expect(card).toHaveClass("group-focus-within/card:visible");
+    expect(card).toHaveClass("group-hover/card:visible");
+
+    // Re-focusing reopens the card, so Escape dismisses it again.
+    trigger.focus();
+    fireEvent.focus(trigger);
+    fireEvent.keyDown(trigger, { key: "Escape" });
+    expect(card).not.toHaveClass("group-focus-within/card:visible");
+
+    // The symmetric order: tabbing away first must not resurrect it while the pointer still hovers.
+    fireEvent.pointerEnter(trigger);
+    fireEvent.focus(trigger);
+    fireEvent.keyDown(trigger, { key: "Escape" });
+    expect(card).not.toHaveClass("group-hover/card:visible");
+    fireEvent.blur(trigger, { relatedTarget: document.body });
+    expect(card).not.toHaveClass("group-hover/card:visible");
+    expect(card).not.toHaveClass("group-focus-within/card:visible");
+
+    // Leaving hover too clears the dismissal, and re-entering reopens.
+    fireEvent.pointerLeave(trigger);
+    expect(card).toHaveClass("group-hover/card:visible");
+    fireEvent.pointerEnter(trigger);
+    expect(card).toHaveClass("group-hover/card:visible");
+  });
+
+  it("keeps a dismissed Hint hidden until both hover and focus have left, then reopens cleanly", () => {
+    render(
+      <Hint floating text="Sticky tooltip">
+        <button type="button">Sticky hover</button>
+      </Hint>,
+    );
+    const tooltip = screen.getByRole("tooltip");
+    const trigger = tooltip.parentElement!;
+
+    // Hover and keyboard focus are both active.
+    fireEvent.pointerEnter(trigger);
+    fireEvent.focus(trigger);
+    expect(tooltip).toHaveClass("group-hover/hint:visible");
+    expect(tooltip).toHaveClass("group-focus-visible/hint:visible");
+
+    // Escape hides the tooltip.
+    fireEvent.keyDown(trigger, { key: "Escape" });
+    expect(tooltip).not.toHaveClass("group-hover/hint:visible");
+    expect(tooltip).not.toHaveClass("group-focus-visible/hint:visible");
+
+    // Moving the pointer away first must not resurrect it while focus remains.
+    fireEvent.pointerLeave(trigger);
+    expect(tooltip).not.toHaveClass("group-hover/hint:visible");
+    expect(tooltip).not.toHaveClass("group-focus-visible/hint:visible");
+
+    // Only when focus leaves too does the dismissal clear.
+    fireEvent.blur(trigger, { relatedTarget: document.body });
+    expect(tooltip).toHaveClass("group-hover/hint:visible");
+    expect(tooltip).toHaveClass("group-focus-visible/hint:visible");
+
+    // Re-entering reopens the tooltip, so Escape dismisses it again.
+    fireEvent.pointerEnter(trigger);
+    fireEvent.keyDown(trigger, { key: "Escape" });
+    expect(tooltip).not.toHaveClass("group-hover/hint:visible");
+
+    // The symmetric order: blurring first must not resurrect it while the pointer still hovers.
+    fireEvent.pointerEnter(trigger);
+    fireEvent.focus(trigger);
+    fireEvent.keyDown(trigger, { key: "Escape" });
+    expect(tooltip).not.toHaveClass("group-hover/hint:visible");
+    fireEvent.blur(trigger, { relatedTarget: document.body });
+    expect(tooltip).not.toHaveClass("group-hover/hint:visible");
+    expect(tooltip).not.toHaveClass("group-focus-visible/hint:visible");
+
+    // Leaving hover too clears the dismissal, and re-entering reopens.
+    fireEvent.pointerLeave(trigger);
+    expect(tooltip).toHaveClass("group-hover/hint:visible");
+  });
+
   it("consumes only the first Escape inside ModalDialog so the card dismisses first and the second Escape closes the dialog", () => {
     const onClose = vi.fn();
     render(
