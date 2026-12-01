@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
@@ -130,6 +132,10 @@ describe("CompanionGateway end-to-end", () => {
       readonly customHost?: string;
       readonly pairRateLimitMax?: number;
       readonly pairRateLimitWindowMs?: number;
+      readonly workspaceRoots?: readonly {
+        readonly path: string;
+        readonly name?: string;
+      }[];
     } = {},
   ) {
     const useTls = options.tls ?? true;
@@ -207,6 +213,9 @@ describe("CompanionGateway end-to-end", () => {
         : {}),
       ...(options.pairRateLimitWindowMs !== undefined
         ? { pairRateLimitWindowMs: options.pairRateLimitWindowMs }
+        : {}),
+      ...(options.workspaceRoots
+        ? { getWorkspaceRoots: () => options.workspaceRoots! }
         : {}),
       log: silentLog,
     });
@@ -879,5 +888,320 @@ describe("CompanionGateway end-to-end", () => {
     });
     expect(fresh.status).toBe(401);
     expect(h.gateway.pairRateBucketCount()).toBe(1);
+  });
+
+  it("serves authenticated /companion/v1/health, /devices, and remote peer device revocation", async () => {
+    let peerStreamClosed = false;
+    let resolvePeerClosed!: () => void;
+    const peerClosedPromise = new Promise<void>((resolve) => {
+      resolvePeerClosed = resolve;
+    });
+
+    const h = await createHarness({
+      tls: true,
+      teamhubHandler: (req, res) => {
+        if (
+          req.url ===
+          "/v0/tenants/tenant_1/local-computers/comp_1/system-telemetry/stream"
+        ) {
+          res.writeHead(200, {
+            "content-type": "text/event-stream",
+            "cache-control": "no-cache",
+          });
+          res.flushHeaders();
+          res.write('event: telemetry\ndata: {"online":true}\n\n');
+          req.on("close", () => {
+            peerStreamClosed = true;
+            resolvePeerClosed();
+          });
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      },
+    });
+
+    const phoneA = await pairOne(h);
+    const phoneB = await pairOne(h);
+
+    // Unauthenticated probes rejected with 401.
+    for (const p of ["/companion/v1/health", "/companion/v1/devices"]) {
+      const res = await requestRaw({ tls: true, port: h.port, path: p });
+      expect(res.status, p).toBe(401);
+    }
+
+    // Wrong method rejected with 405.
+    const healthPost = await requestRaw({
+      tls: true,
+      port: h.port,
+      method: "POST",
+      path: "/companion/v1/health",
+      headers: { authorization: `Bearer ${phoneA.token}` },
+    });
+    expect(healthPost.status).toBe(405);
+
+    // Authenticated health returns host telemetry and uptime over TLS 1.3.
+    const health = await requestRaw({
+      tls: true,
+      port: h.port,
+      path: "/companion/v1/health",
+      headers: { authorization: `Bearer ${phoneA.token}` },
+    });
+    expect(health.status).toBe(200);
+    expect(health.tlsProtocol).toBe("TLSv1.3");
+    const healthBody = JSON.parse(health.body) as {
+      ok: boolean;
+      host_id: string;
+      device_id: string;
+      host_telemetry: { cpu_count: number; memory_total_bytes: number };
+    };
+    expect(healthBody.ok).toBe(true);
+    expect(healthBody.host_id).toBe(h.hostId);
+    expect(healthBody.device_id).toBe(phoneA.device_id);
+    expect(healthBody.host_telemetry.cpu_count).toBeGreaterThan(0);
+    expect(healthBody.host_telemetry.memory_total_bytes).toBeGreaterThan(0);
+
+    // Device list omits sensitive token_hash & session_cookie and flags is_current accurately.
+    const devRes = await requestRaw({
+      tls: true,
+      port: h.port,
+      path: "/companion/v1/devices",
+      headers: { authorization: `Bearer ${phoneA.token}` },
+    });
+    expect(devRes.status).toBe(200);
+    expect(devRes.body).not.toContain("token_hash");
+    expect(devRes.body).not.toContain("session_cookie");
+    const devBody = JSON.parse(devRes.body) as {
+      current_device_id: string;
+      devices: { device_id: string; is_current: boolean }[];
+    };
+    expect(devBody.current_device_id).toBe(phoneA.device_id);
+    expect(devBody.devices).toHaveLength(2);
+    expect(
+      devBody.devices.find((d) => d.device_id === phoneA.device_id)?.is_current,
+    ).toBe(true);
+    expect(
+      devBody.devices.find((d) => d.device_id === phoneB.device_id)?.is_current,
+    ).toBe(false);
+
+    // Open a live system-telemetry SSE stream as phoneB, then have phoneA revoke phoneB remotely.
+    const sseClosed = new Promise<string>((resolve) => {
+      const req = https.request(
+        {
+          hostname: "127.0.0.1",
+          port: h.port,
+          path: "/v0/tenants/tenant_1/local-computers/comp_1/system-telemetry/stream",
+          rejectUnauthorized: false,
+          headers: { authorization: `Bearer ${phoneB.token}` },
+        },
+        (res) => {
+          let received = "";
+          res.on("data", (chunk: Buffer) => {
+            received += chunk.toString("utf8");
+            if (received.includes('"online":true')) {
+              void requestRaw({
+                tls: true,
+                port: h.port,
+                method: "POST",
+                path: `/companion/v1/devices/${phoneB.device_id}/revoke`,
+                headers: { authorization: `Bearer ${phoneA.token}` },
+              });
+            }
+          });
+          res.on("close", () => resolve(received));
+          res.on("error", () => resolve(received));
+        },
+      );
+      req.on("error", () => {});
+      req.end();
+    });
+
+    const received = await sseClosed;
+    await peerClosedPromise;
+    expect(received).toContain('"online":true');
+    expect(peerStreamClosed).toBe(true);
+
+    // Revoked phoneB is rejected (401); phoneA stays valid (200); unknown revoke returns 404.
+    const phoneBAfter = await requestRaw({
+      tls: true,
+      port: h.port,
+      path: "/companion/v1/health",
+      headers: { authorization: `Bearer ${phoneB.token}` },
+    });
+    expect(phoneBAfter.status).toBe(401);
+
+    const phoneAAfter = await requestRaw({
+      tls: true,
+      port: h.port,
+      path: "/companion/v1/health",
+      headers: { authorization: `Bearer ${phoneA.token}` },
+    });
+    expect(phoneAAfter.status).toBe(200);
+
+    const unknownRevoke = await requestRaw({
+      tls: true,
+      port: h.port,
+      method: "POST",
+      path: "/companion/v1/devices/dev_missing/revoke",
+      headers: { authorization: `Bearer ${phoneA.token}` },
+    });
+    expect(unknownRevoke.status).toBe(404);
+  });
+
+  it("serves confined read-only /companion/v1/workspaces endpoints over TLS 1.3 and blocks escapes", async () => {
+    const repo = path.join(tempDirectory(), "gw-ws");
+    const outside = path.join(tempDirectory(), "gw-outside");
+    mkdirSync(path.join(repo, "src"), { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(path.join(repo, "src", "app.ts"), "export const v = 1;\n");
+    writeFileSync(path.join(repo, ".env"), "SECRET=super_secret_token\n");
+    writeFileSync(path.join(outside, "leak.txt"), "OUTSIDE_SECRET\n");
+    symlinkSync(path.join(outside, "leak.txt"), path.join(repo, "escape.txt"));
+
+    const git = (args: readonly string[]): void => {
+      execFileSync("git", [...args], {
+        cwd: repo,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "GW Test",
+          GIT_AUTHOR_EMAIL: "gw@linger.dev",
+          GIT_COMMITTER_NAME: "GW Test",
+          GIT_COMMITTER_EMAIL: "gw@linger.dev",
+        },
+        stdio: "ignore",
+      });
+    };
+    git(["init", "-b", "main"]);
+    git(["add", "src/app.ts"]);
+    git(["commit", "-m", "chore: seed workspace"]);
+    writeFileSync(path.join(repo, "src", "app.ts"), "export const v = 2;\n");
+
+    const h = await createHarness({
+      tls: true,
+      workspaceRoots: [{ path: repo, name: "Gateway Repo" }],
+    });
+    const paired = await pairOne(h);
+
+    // Unauthenticated workspace access rejected with 401.
+    const unauth = await requestRaw({
+      tls: true,
+      port: h.port,
+      path: "/companion/v1/workspaces",
+    });
+    expect(unauth.status).toBe(401);
+
+    // Non-GET rejected with 405.
+    const postWs = await requestRaw({
+      tls: true,
+      port: h.port,
+      method: "POST",
+      path: "/companion/v1/workspaces",
+      headers: { authorization: `Bearer ${paired.token}` },
+    });
+    expect(postWs.status).toBe(405);
+
+    // List workspaces returns configured repo with git metadata.
+    const listRes = await requestRaw({
+      tls: true,
+      port: h.port,
+      path: "/companion/v1/workspaces",
+      headers: { authorization: `Bearer ${paired.token}` },
+    });
+    expect(listRes.status).toBe(200);
+    const { workspaces } = JSON.parse(listRes.body) as {
+      workspaces: {
+        id: string;
+        name: string;
+        branch: string;
+        dirty_count: number;
+      }[];
+    };
+    expect(workspaces).toHaveLength(1);
+    const wsId = workspaces[0]!.id;
+    expect(workspaces[0]!.name).toBe("Gateway Repo");
+    expect(workspaces[0]!.branch).toBe("main");
+    expect(workspaces[0]!.dirty_count).toBeGreaterThanOrEqual(1);
+
+    // Read tree & file cleanly.
+    const treeRes = await requestRaw({
+      tls: true,
+      port: h.port,
+      path: `/companion/v1/workspaces/${wsId}/tree?path=src`,
+      headers: { authorization: `Bearer ${paired.token}` },
+    });
+    expect(treeRes.status).toBe(200);
+    expect(treeRes.body).toContain("app.ts");
+
+    const fileRes = await requestRaw({
+      tls: true,
+      port: h.port,
+      path: `/companion/v1/workspaces/${wsId}/file?path=src/app.ts`,
+      headers: { authorization: `Bearer ${paired.token}` },
+    });
+    expect(fileRes.status).toBe(200);
+    expect(JSON.parse(fileRes.body)).toMatchObject({
+      path: "src/app.ts",
+      language: "typescript",
+      is_binary: false,
+      content: "export const v = 2;\n",
+    });
+
+    // Git inspection returns diff without leaking .env.
+    const gitRes = await requestRaw({
+      tls: true,
+      port: h.port,
+      path: `/companion/v1/workspaces/${wsId}/git`,
+      headers: { authorization: `Bearer ${paired.token}` },
+    });
+    expect(gitRes.status).toBe(200);
+    const gitBody = JSON.parse(gitRes.body) as {
+      diff: string;
+      commits: { subject: string }[];
+    };
+    expect(gitBody.diff).toContain("export const v = 2;");
+    expect(gitBody.diff).not.toContain("super_secret_token");
+    expect(gitBody.commits[0]?.subject).toBe("chore: seed workspace");
+
+    // Negative security probes: traversal, symlink escape, .env, .git/config.
+    const traversal = await requestRaw({
+      tls: true,
+      port: h.port,
+      path: `/companion/v1/workspaces/${wsId}/file?path=../gw-outside/leak.txt`,
+      headers: { authorization: `Bearer ${paired.token}` },
+    });
+    expect(traversal.status).toBe(400);
+
+    const symlinkEscape = await requestRaw({
+      tls: true,
+      port: h.port,
+      path: `/companion/v1/workspaces/${wsId}/file?path=escape.txt`,
+      headers: { authorization: `Bearer ${paired.token}` },
+    });
+    expect(symlinkEscape.status).toBe(403);
+    expect(JSON.parse(symlinkEscape.body)).toMatchObject({
+      error: { code: "PATH_OUTSIDE_WORKSPACE" },
+    });
+
+    const envBlocked = await requestRaw({
+      tls: true,
+      port: h.port,
+      path: `/companion/v1/workspaces/${wsId}/file?path=.env`,
+      headers: { authorization: `Bearer ${paired.token}` },
+    });
+    expect(envBlocked.status).toBe(403);
+    expect(JSON.parse(envBlocked.body)).toMatchObject({
+      error: { code: "SENSITIVE_FILE_BLOCKED" },
+    });
+
+    const gitInternal = await requestRaw({
+      tls: true,
+      port: h.port,
+      path: `/companion/v1/workspaces/${wsId}/file?path=.git/config`,
+      headers: { authorization: `Bearer ${paired.token}` },
+    });
+    expect(gitInternal.status).toBe(403);
+    expect(JSON.parse(gitInternal.body)).toMatchObject({
+      error: { code: "FORBIDDEN_PATH" },
+    });
   });
 });

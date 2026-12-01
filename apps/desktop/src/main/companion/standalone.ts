@@ -35,6 +35,7 @@ export interface StandaloneConfig {
   readonly sessionCookie?: string;
   readonly openPairing: boolean;
   readonly jsonOutput: boolean;
+  readonly workspaces: readonly string[];
 }
 
 export interface StandaloneHandle {
@@ -79,6 +80,7 @@ export function parseStandaloneArgs(
       "session-cookie": { type: "string" },
       "open-pairing": { type: "boolean" },
       json: { type: "boolean" },
+      workspace: { type: "string", multiple: true },
     },
     strict: true,
     allowPositionals: false,
@@ -122,6 +124,7 @@ export function parseStandaloneArgs(
       : {}),
     openPairing: values["open-pairing"] ?? false,
     jsonOutput: values.json ?? false,
+    workspaces: (values.workspace ?? []).filter((w) => w.trim().length > 0),
   };
 }
 
@@ -293,6 +296,15 @@ export async function startStandaloneGateway(
     ...(config.customHost ? { customHost: config.customHost } : {}),
     getTeamHubBaseUrl: () => config.teamhubUrl,
     getDocumentRuntimeUrl: () => config.documentRuntimeUrl,
+    ...(config.workspaces.length > 0
+      ? {
+          getWorkspaceRoots: () =>
+            config.workspaces.map((wsPath) => ({
+              path: wsPath,
+              source: "configured" as const,
+            })),
+        }
+      : {}),
     getStatusSnapshot: () => ({
       computer_id: config.computerId ?? null,
       daemon_connection: "online",
