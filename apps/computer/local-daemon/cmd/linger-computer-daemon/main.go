@@ -896,9 +896,9 @@ func applyRuntimeDiscovery(
 	if controller != nil {
 		controller.UpdateDiagnostics(next.Diagnostics)
 	}
-	published, pubErr := inventory.publishIfChanged(publishCtx, nextRuntimes, next.Diagnostics)
+	previousDiagnostics, published, pubErr := inventory.publishIfChangedWithPrevious(publishCtx, nextRuntimes, next.Diagnostics)
 	if published && pubErr == nil {
-		logRuntimeDiagnostics(next.Diagnostics)
+		logChangedRuntimeDiagnostics(previousDiagnostics, next.Diagnostics)
 	}
 	return pubErr
 }
@@ -906,17 +906,18 @@ func applyRuntimeDiscovery(
 // runtimeInventory publishes the discovered Runtimes to the Gateway without
 // the models their current login refused.
 type runtimeInventory struct {
-	mu                sync.Mutex
-	daemon            *daemon.Daemon
-	ctx               context.Context
-	computer          computerconfig.Config
-	rejected          *provider.RejectedModels
-	runtimes          []string
-	diagnostics       []provider.RuntimeDiagnostic
-	revision          uint64
-	hasPublished      bool
-	publishedRuntimes []string
-	publishedGateway  []byte
+	mu                   sync.Mutex
+	daemon               *daemon.Daemon
+	ctx                  context.Context
+	computer             computerconfig.Config
+	rejected             *provider.RejectedModels
+	runtimes             []string
+	diagnostics          []provider.RuntimeDiagnostic
+	revision             uint64
+	hasPublished         bool
+	publishedRuntimes    []string
+	publishedGateway     []byte
+	publishedDiagnostics []provider.RuntimeDiagnostic
 }
 
 func newRuntimeInventory(computer computerconfig.Config, rejected *provider.RejectedModels, runtimes []string, diagnostics []provider.RuntimeDiagnostic, revision uint64) (*runtimeInventory, error) {
@@ -934,6 +935,7 @@ func newRuntimeInventory(computer computerconfig.Config, rejected *provider.Reje
 	inventory.hasPublished = true
 	inventory.publishedRuntimes = slices.Clone(runtimes)
 	inventory.publishedGateway = payload
+	inventory.publishedDiagnostics = slices.Clone(diagnostics)
 	return inventory, nil
 }
 
@@ -960,23 +962,29 @@ func (i *runtimeInventory) start(ctx context.Context, localDaemon *daemon.Daemon
 }
 
 func (i *runtimeInventory) publishIfChanged(ctx context.Context, runtimes []string, diagnostics []provider.RuntimeDiagnostic) (bool, error) {
+	_, published, err := i.publishIfChangedWithPrevious(ctx, runtimes, diagnostics)
+	return published, err
+}
+
+func (i *runtimeInventory) publishIfChangedWithPrevious(ctx context.Context, runtimes []string, diagnostics []provider.RuntimeDiagnostic) ([]provider.RuntimeDiagnostic, bool, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	nextGateway, err := i.gatewayPayloadLocked(diagnostics)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	clonedRuntimes := slices.Clone(runtimes)
 	clonedDiagnostics := slices.Clone(diagnostics)
 	if i.hasPublished && slices.Equal(i.publishedRuntimes, clonedRuntimes) && bytes.Equal(i.publishedGateway, nextGateway) {
 		i.runtimes, i.diagnostics = clonedRuntimes, clonedDiagnostics
-		return false, nil
+		return nil, false, nil
 	}
+	previousDiagnostics := slices.Clone(i.publishedDiagnostics)
 	i.runtimes, i.diagnostics = clonedRuntimes, clonedDiagnostics
 	if err := i.publishLocked(ctx); err != nil {
-		return false, err
+		return nil, false, err
 	}
-	return true, nil
+	return previousDiagnostics, true, nil
 }
 
 func (i *runtimeInventory) visibleDiagnosticsLocked(diagnostics []provider.RuntimeDiagnostic) []provider.RuntimeDiagnostic {
@@ -1019,6 +1027,7 @@ func (i *runtimeInventory) publishLocked(ctx context.Context) error {
 	i.hasPublished = true
 	i.publishedRuntimes = slices.Clone(i.runtimes)
 	i.publishedGateway = gatewayPayload
+	i.publishedDiagnostics = slices.Clone(i.diagnostics)
 	return nil
 }
 
@@ -1305,16 +1314,50 @@ func regularFile(path string) bool {
 	return err == nil && info.Mode().IsRegular()
 }
 
+func runtimeDiagnosticLogAttrs(diagnostic provider.RuntimeDiagnostic) []any {
+	attributes := []any{"type", diagnostic.Type, "status", diagnostic.Status, "version", diagnostic.Version,
+		"executable", diagnostic.ExecutablePath, "models", len(diagnostic.Models)}
+	if diagnostic.Error != nil {
+		attributes = append(attributes, "code", diagnostic.Error.Code, "error", redact.Text(diagnostic.Error.Message))
+	}
+	return attributes
+}
+
+func runtimeDiagnosticSignature(diagnostic provider.RuntimeDiagnostic) string {
+	normalized := diagnostic
+	normalized.CheckedAt = time.Time{}
+	normalized.ExecutionPath = ""
+	normalized.EntryPath = ""
+	payload, err := provider.DiagnosticsJSON([]provider.RuntimeDiagnostic{normalized})
+	if err != nil {
+		return ""
+	}
+	return string(payload)
+}
+
 // logRuntimeDiagnostics records which Runtime executables were found, so a
 // Computer whose Agents cannot run shows the reason in its daemon log.
 func logRuntimeDiagnostics(diagnostics []provider.RuntimeDiagnostic) {
 	for _, diagnostic := range diagnostics {
-		attributes := []any{"type", diagnostic.Type, "status", diagnostic.Status, "version", diagnostic.Version,
-			"executable", diagnostic.ExecutablePath, "models", len(diagnostic.Models)}
-		if diagnostic.Error != nil {
-			attributes = append(attributes, "code", diagnostic.Error.Code, "error", redact.Text(diagnostic.Error.Message))
+		slog.Info("runtime.diagnostic", runtimeDiagnosticLogAttrs(diagnostic)...)
+	}
+}
+
+// logChangedRuntimeDiagnostics logs changed Runtimes at INFO and unchanged
+// sibling Runtimes at DEBUG so one flapping Runtime does not spam unchanged ones.
+func logChangedRuntimeDiagnostics(previous, current []provider.RuntimeDiagnostic) {
+	prevByType := make(map[string]string, len(previous))
+	for _, diagnostic := range previous {
+		prevByType[diagnostic.Type] = runtimeDiagnosticSignature(diagnostic)
+	}
+	for _, diagnostic := range current {
+		sig := runtimeDiagnosticSignature(diagnostic)
+		attrs := runtimeDiagnosticLogAttrs(diagnostic)
+		if prevSig, ok := prevByType[diagnostic.Type]; ok && prevSig != "" && prevSig == sig {
+			slog.Debug("runtime.diagnostic", attrs...)
+			continue
 		}
-		slog.Info("runtime.diagnostic", attributes...)
+		slog.Info("runtime.diagnostic", attrs...)
 	}
 }
 
