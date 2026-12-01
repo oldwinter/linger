@@ -11,6 +11,10 @@ import (
 
 var teamhubEnvironment = []string{
 	"TEAMHUB_PERMISSION_REVIEW",
+	"TEAMHUB_MOBILE_ENABLED",
+	"TEAMHUB_MOBILE_LAN_ADDRESS",
+	"TEAMHUB_MOBILE_RELAY_URL",
+	"TEAMHUB_MOBILE_PUSH_SERVICE_URL",
 	"TEAMHUB_TRUSTED_PROXIES",
 	"TEAMHUB_HTTP_ADDRESS",
 	"TEAMHUB_DATABASE_URL",
@@ -201,14 +205,14 @@ func TestLoadVoiceMediaSetting(t *testing.T) {
 	}
 }
 
-// Local speech stays off unless the deployment opts in, so a release build
-// that sets nothing never shows or runs it.
+// Local speech is on by default unless the deployment opts out with
+// LINGER_LOCAL_SPEECH=off.
 func TestLoadLocalSpeechSetting(t *testing.T) {
 	for _, tc := range []struct {
 		value string
 		set   bool
 		want  bool
-	}{{"", false, false}, {"on", true, true}, {"off", true, false}, {" on ", true, true}} {
+	}{{"", false, true}, {"on", true, true}, {"off", true, false}, {" on ", true, true}, {" off ", true, false}} {
 		clearTeamHubEnvironment(t)
 		t.Setenv("TEAMHUB_DATABASE_URL", "postgres://environment.example/teamhub")
 		if tc.set {
@@ -480,6 +484,60 @@ func TestPermissionReviewConfiguration(t *testing.T) {
 	t.Setenv("TEAMHUB_PERMISSION_REVIEW", "false")
 	if cfg, err = Load(); err != nil || cfg.PermissionReview.Enabled {
 		t.Fatalf("false must keep the review off: enabled=%v err=%v", cfg.PermissionReview.Enabled, err)
+	}
+}
+
+func TestMobileEnabledFlag(t *testing.T) {
+	clearTeamHubEnvironment(t)
+	t.Setenv("TEAMHUB_DATABASE_URL", "postgres://environment.example/teamhub")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Mobile.Enabled {
+		t.Fatal("mobile support must be off by default")
+	}
+	t.Setenv("TEAMHUB_MOBILE_ENABLED", "yes")
+	if _, err = Load(); err == nil || !strings.Contains(err.Error(), "true or false") {
+		t.Fatalf("a non-boolean switch must fail: %v", err)
+	}
+	for _, value := range []string{"1", "true", "TRUE"} {
+		t.Setenv("TEAMHUB_MOBILE_ENABLED", value)
+		cfg, err = Load()
+		if err != nil || !cfg.Mobile.Enabled {
+			t.Fatalf("TEAMHUB_MOBILE_ENABLED=%q must enable mobile: enabled=%v err=%v", value, cfg.Mobile.Enabled, err)
+		}
+	}
+	for _, value := range []string{"0", "false"} {
+		t.Setenv("TEAMHUB_MOBILE_ENABLED", value)
+		cfg, err = Load()
+		if err != nil || cfg.Mobile.Enabled {
+			t.Fatalf("TEAMHUB_MOBILE_ENABLED=%q must keep mobile off: enabled=%v err=%v", value, cfg.Mobile.Enabled, err)
+		}
+	}
+}
+
+func TestMobileRelayURLOffAndEmpty(t *testing.T) {
+	clearTeamHubEnvironment(t)
+	t.Setenv("TEAMHUB_DATABASE_URL", "postgres://fixture.example/teamhub")
+	t.Setenv("LINGER_SECRET_SEED", testSecretSeed)
+	for _, value := range []string{"", "off", "OFF", " off "} {
+		t.Setenv("TEAMHUB_MOBILE_RELAY_URL", value)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("value=%q err=%v", value, err)
+		}
+		if !cfg.Mobile.RelayLinksOff || cfg.Mobile.RelayURL != "" {
+			t.Fatalf("value=%q got RelayLinksOff=%v RelayURL=%q, want true and empty", value, cfg.Mobile.RelayLinksOff, cfg.Mobile.RelayURL)
+		}
+	}
+	t.Setenv("TEAMHUB_MOBILE_RELAY_URL", "wss://relay.example.com")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Mobile.RelayLinksOff || cfg.Mobile.RelayURL != "wss://relay.example.com" {
+		t.Fatalf("explicit URL got RelayLinksOff=%v RelayURL=%q", cfg.Mobile.RelayLinksOff, cfg.Mobile.RelayURL)
 	}
 }
 

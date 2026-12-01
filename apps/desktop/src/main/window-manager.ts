@@ -9,6 +9,7 @@ import {
   session,
   shell,
   type BaseWindowConstructorOptions,
+  type BrowserWindow,
   type IpcMainEvent,
   type WebContents,
 } from "electron";
@@ -52,9 +53,15 @@ import {
   sameOrigin,
   serverSwitch,
   windowLoadDecision,
+  isVoiceIslandFrameName,
   voiceWindowRequest,
 } from "./navigation.js";
 import {
+  VOICE_ISLAND_EXPANDED_MIN,
+  VOICE_ISLAND_MIN,
+  type VoiceWindowKind,
+  voiceIslandBounds,
+  voiceIslandSupported,
   voiceWindowOptions,
   acceptVoiceWindow,
   voiceWindowPosition,
@@ -67,11 +74,19 @@ export const registerAppScheme = (): void => {
   ]);
 };
 
+export interface MicrophoneAccessApi {
+  readonly getStatus: () => string;
+  readonly ask: () => Promise<boolean>;
+}
+
 export interface WindowManagerOptions {
   readonly preload: string;
   readonly shellPreload: string;
   readonly background: boolean;
   readonly localServerResumable?: (serverUrl: string) => Promise<boolean>;
+  // macOS system microphone permission gate so getUserMedia asks or denies
+  // instead of silently receiving zero-filled PCM buffers from CoreAudio.
+  readonly microphoneAccess?: MicrophoneAccessApi;
 }
 
 export interface WindowBounds {
@@ -276,8 +291,16 @@ export class WindowManagerModule implements Module {
   #lastLoadReason: WindowLoadReason | undefined;
   #pendingShow = false;
   #revealTimer: NodeJS.Timeout | undefined;
-  // Closes the floating voice window, when there is one.
-  #closeVoiceWindow: (() => void) | undefined;
+  // Tracks the active floating voice window, when there is one.
+  #voiceWindow:
+    | {
+        readonly child: BrowserWindow;
+        readonly close: () => void;
+        readonly frameName: string;
+        readonly kind: VoiceWindowKind;
+      }
+    | undefined;
+  #microphonePrompt: Promise<boolean> | undefined;
   readonly #previews = new PreviewViews({
     window: () => this.#window,
     content: () => this.#content,
@@ -342,6 +365,32 @@ export class WindowManagerModule implements Module {
 
   webContents(): WebContents | undefined {
     return this.#content?.webContents;
+  }
+
+  // Programmatically resizes the frameless Voice Mode capsule without toggling
+  // native user resizability (transparent Electron windows stay resizable: false).
+  setVoiceWindowBounds(
+    frameName: string,
+    bounds: {
+      readonly expanded: boolean;
+      readonly height: number;
+      readonly width: number;
+    },
+  ): void {
+    const active = this.#voiceWindow;
+    if (
+      !active ||
+      active.frameName !== frameName ||
+      active.kind !== "island" ||
+      active.child.isDestroyed()
+    )
+      return;
+    const current = active.child.getBounds();
+    const { workArea } = screen.getDisplayMatching(current);
+    const next = voiceIslandBounds(current, bounds, workArea);
+    const min = bounds.expanded ? VOICE_ISLAND_EXPANDED_MIN : VOICE_ISLAND_MIN;
+    active.child.setMinimumSize(min.width, min.height);
+    active.child.setBounds(next);
   }
 
   markOpenFromSetup(): void {
@@ -639,7 +688,7 @@ export class WindowManagerModule implements Module {
     });
     window.on("closed", () => {
       clearLayoutTimers();
-      this.#closeVoiceWindow?.();
+      this.#voiceWindow?.close();
       this.#previews.closeAll();
       titlebar?.webContents.close();
       content.webContents.close();
@@ -902,14 +951,22 @@ export class WindowManagerModule implements Module {
     // The one window the page may open: the floating voice window, which it
     // fills itself so the call stays in this page.
     contents.setWindowOpenHandler((details) => {
-      if (voiceWindowRequest(details, this.#serverUrl(), contents.getURL()))
+      if (voiceWindowRequest(details, this.#serverUrl(), contents.getURL())) {
+        const kind: VoiceWindowKind =
+          isVoiceIslandFrameName(details.frameName) &&
+          voiceIslandSupported(process.platform)
+            ? "island"
+            : "recording";
         return {
           action: "allow",
           overrideBrowserWindowOptions: {
-            ...voiceWindowOptions(process.platform),
-            backgroundColor: currentShellColors().canvas,
+            ...(kind === "recording"
+              ? { backgroundColor: currentShellColors().canvas }
+              : {}),
+            ...voiceWindowOptions(process.platform, kind),
           },
         };
+      }
       if (navigationDecision(details.url, this.#serverUrl()) !== "deny")
         this.#openExternal(details.url);
       return { action: "deny" };
@@ -917,10 +974,15 @@ export class WindowManagerModule implements Module {
     contents.on("did-create-window", (child, details) => {
       const main = this.#window;
       const frameName = details?.frameName ?? "";
+      const kind: VoiceWindowKind =
+        isVoiceIslandFrameName(frameName) &&
+        voiceIslandSupported(process.platform)
+          ? "island"
+          : "recording";
       const close = acceptVoiceWindow(
         child,
         contents,
-        this.#closeVoiceWindow,
+        this.#voiceWindow?.close,
         process.platform,
         [
           ...(main && !main.isDestroyed()
@@ -937,15 +999,15 @@ export class WindowManagerModule implements Module {
         },
       );
       if (!close) return;
-      this.#closeVoiceWindow = close;
+      const tracked = { child, close, frameName, kind };
+      this.#voiceWindow = tracked;
       if (main && !main.isDestroyed()) {
         const { workArea } = screen.getDisplayMatching(main.getBounds());
         const { x, y } = voiceWindowPosition(child.getBounds(), workArea);
         child.setPosition(x, y);
       }
       child.on("closed", () => {
-        if (this.#closeVoiceWindow === close)
-          this.#closeVoiceWindow = undefined;
+        if (this.#voiceWindow === tracked) this.#voiceWindow = undefined;
       });
     });
     contents.on("will-attach-webview", (event) => event.preventDefault());
@@ -1045,11 +1107,65 @@ export class WindowManagerModule implements Module {
     });
   }
 
+  #checkMicrophoneAccess(access: MicrophoneAccessApi): boolean {
+    try {
+      return access.getStatus() === "granted";
+    } catch (error) {
+      this.#ctx?.log.warn("window.microphone_permission_check_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return false;
+    }
+  }
+
+  async #authorizeMicrophone(access: MicrophoneAccessApi): Promise<boolean> {
+    let status: string;
+    try {
+      status = access.getStatus();
+    } catch (error) {
+      this.#ctx?.log.warn("window.microphone_permission_check_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return false;
+    }
+    if (status === "granted") return true;
+    if (status === "denied" || status === "restricted") {
+      this.#ctx?.log.warn("window.microphone_permission_denied", { status });
+      return false;
+    }
+    if (status === "not-determined") {
+      // Share one in-flight OS prompt so concurrent getUserMedia calls wait on
+      // the same dialog instead of queuing duplicate TCC requests.
+      if (!this.#microphonePrompt) {
+        const request = Promise.resolve()
+          .then(() => access.ask())
+          .catch((error: unknown) => {
+            this.#ctx?.log.warn("window.microphone_permission_prompt_failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+            return false;
+          })
+          .finally(() => {
+            if (this.#microphonePrompt === request)
+              this.#microphonePrompt = undefined;
+          });
+        this.#microphonePrompt = request;
+      }
+      const granted = await this.#microphonePrompt;
+      if (!granted)
+        this.#ctx?.log.warn("window.microphone_permission_denied", {
+          status: "not-determined",
+        });
+      return granted;
+    }
+    return true;
+  }
+
   #secureSession(): void {
     const target = session.defaultSession;
-    target.setPermissionRequestHandler((_contents, permission, done, details) =>
-      done(
-        permissionAllowed(
+    target.setPermissionRequestHandler(
+      (_contents, permission, done, details) => {
+        const allowed = permissionAllowed(
           permission,
           {
             requestingUrl: details.requestingUrl,
@@ -1058,18 +1174,35 @@ export class WindowManagerModule implements Module {
               : {}),
           },
           this.#serverUrl(),
-        ),
-      ),
+        );
+        if (!allowed) {
+          done(false);
+          return;
+        }
+        if (permission === "media" && this.#options.microphoneAccess) {
+          void this.#authorizeMicrophone(this.#options.microphoneAccess).then(
+            done,
+          );
+          return;
+        }
+        done(true);
+      },
     );
-    target.setPermissionCheckHandler((_contents, permission, origin, details) =>
-      permissionAllowed(
-        permission,
-        {
-          requestingUrl: origin,
-          ...(details.mediaType ? { mediaTypes: [details.mediaType] } : {}),
-        },
-        this.#serverUrl(),
-      ),
+    target.setPermissionCheckHandler(
+      (_contents, permission, origin, details) => {
+        const allowed = permissionAllowed(
+          permission,
+          {
+            requestingUrl: origin,
+            ...(details.mediaType ? { mediaTypes: [details.mediaType] } : {}),
+          },
+          this.#serverUrl(),
+        );
+        if (!allowed) return false;
+        if (permission === "media" && this.#options.microphoneAccess)
+          return this.#checkMicrophoneAccess(this.#options.microphoneAccess);
+        return true;
+      },
     );
     // Frames in the app's own page, such as the link preview panel.
     target.webRequest.onHeadersReceived((details, done) => {

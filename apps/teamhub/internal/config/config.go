@@ -80,6 +80,7 @@ type Config struct {
 	ExternalApps     ExternalAppsConfig
 	PermissionReview PermissionReviewConfig
 	Voice            VoiceConfig
+	Mobile           MobileConfig
 	RoomDocument     RoomDocumentConfig
 	// Jobs paces background work. No environment variable sets it; tests
 	// shorten it.
@@ -148,6 +149,29 @@ type PermissionReviewConfig struct {
 }
 
 // VoiceConfig configures voice media.
+// MobileConfig configures the Mobile Gateway that Paired Phones reach.
+type MobileConfig struct {
+	// Enabled is TEAMHUB_MOBILE_ENABLED; unset or empty keeps mobile support off.
+	Enabled bool
+	// StaticKeySecret is the computer's X25519 private key, derived from
+	// LINGER_SECRET_SEED; the Gateway is off without it.
+	StaticKeySecret []byte
+	// RelayURL is TEAMHUB_MOBILE_RELAY_URL: a Relay node TeamHub adds to its
+	// stored node list at start, beside the official nodes.
+	RelayURL string
+	// RelayLinksOff is TEAMHUB_MOBILE_RELAY_URL set empty, or the public
+	// development seed: the Gateway keeps no Relay link, so phones reach it
+	// on the local network only.
+	RelayLinksOff bool
+	// PushServiceURL is the only Push Service a phone's grant may name;
+	// TeamHub posts the grant and alert handles there.
+	PushServiceURL string
+	// LANAddress is where the Gateway listens for phones on the local
+	// network; empty turns the listener off. A taken port falls back to a
+	// free one, because pairing codes carry the port in use.
+	LANAddress string
+}
+
 type VoiceConfig struct {
 	// MediaEnabled is TEAMHUB_VOICE_MEDIA: whether this deployment can run
 	// voice at all (LiveKit and the voice tools). Off keeps voice entirely
@@ -155,9 +179,9 @@ type VoiceConfig struct {
 	// runs with voice off too.
 	MediaEnabled bool
 	// LocalSpeechEnabled is LINGER_LOCAL_SPEECH: whether transcription may run
-	// on an owner's Computer (or VOICE_LOCAL_ASR_URL). Off, the default for
-	// release builds, transcription is cloud Soniox alone whatever a saved
-	// voice setting asks for, and the local speech routes answer unavailable.
+	// on an owner's Computer (or VOICE_LOCAL_ASR_URL). On by default; when off,
+	// transcription is cloud Soniox alone whatever a saved voice setting asks
+	// for, and the local speech routes answer unavailable.
 	LocalSpeechEnabled bool
 	// MediaToolsBin is TEAMHUB_VOICE_TOOLS_BIN: an optional pre-reserved
 	// absolute directory where ffmpeg and ffprobe appear asynchronously
@@ -197,6 +221,9 @@ func Load() (Config, error) {
 	cfg := Default()
 	applyEnvironment(&cfg)
 	if err := applyPermissionReview(&cfg); err != nil {
+		return Config{}, err
+	}
+	if err := applyMobileEnabled(&cfg); err != nil {
 		return Config{}, err
 	}
 	if err := applyVoiceMedia(&cfg); err != nil {
@@ -327,11 +354,13 @@ func Default() Config {
 			AppImportProviderCallBudget: 100,
 		},
 		Voice: VoiceConfig{
-			MediaEnabled:     true,
-			LiveKitURL:       "ws://127.0.0.1:17880",
-			LiveKitAPIKey:    "devkey",
-			LiveKitAPISecret: "devsecret-livekit-voice-local-only-32-bytes",
+			MediaEnabled:       true,
+			LocalSpeechEnabled: true,
+			LiveKitURL:         "ws://127.0.0.1:17880",
+			LiveKitAPIKey:      "devkey",
+			LiveKitAPISecret:   "devsecret-livekit-voice-local-only-32-bytes",
 		},
+		Mobile:       MobileConfig{LANAddress: "0.0.0.0:7787", PushServiceURL: "https://relay.heylinger.com"},
 		RoomDocument: defaultRoomDocumentConfig(),
 		Jobs: JobsConfig{
 			// Every job that becomes due is notified, so the fetch poll
@@ -364,6 +393,19 @@ func applyEnvironment(cfg *Config) {
 	setNonemptyEnvironment(&cfg.Voice.XaiAPIKey, "XAI_API_KEY")
 	setNonemptyEnvironment(&cfg.Voice.LocalASRURL, "VOICE_LOCAL_ASR_URL")
 	setNonemptyEnvironment(&cfg.Voice.LiveKitURL, "LIVEKIT_URL")
+	if value, ok := os.LookupEnv("TEAMHUB_MOBILE_RELAY_URL"); ok {
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" || strings.EqualFold(trimmed, "off") {
+			cfg.Mobile.RelayURL = ""
+			cfg.Mobile.RelayLinksOff = true
+		} else {
+			cfg.Mobile.RelayURL = trimmed
+		}
+	}
+	setNonemptyEnvironment(&cfg.Mobile.PushServiceURL, "TEAMHUB_MOBILE_PUSH_SERVICE_URL")
+	if value, ok := os.LookupEnv("TEAMHUB_MOBILE_LAN_ADDRESS"); ok {
+		cfg.Mobile.LANAddress = strings.TrimSpace(value)
+	}
 	setNonemptyEnvironment(&cfg.Voice.LiveKitAPIURL, "LIVEKIT_API_URL")
 	setNonemptyEnvironment(&cfg.Voice.LiveKitAPIKey, "LIVEKIT_API_KEY")
 	setNonemptyEnvironment(&cfg.Voice.LiveKitAPISecret, "LIVEKIT_API_SECRET")
@@ -516,6 +558,21 @@ func applyPermissionReview(cfg *Config) error {
 	return nil
 }
 
+// applyMobileEnabled reads TEAMHUB_MOBILE_ENABLED; unset or empty keeps mobile
+// support off.
+func applyMobileEnabled(cfg *Config) error {
+	value := strings.TrimSpace(os.Getenv("TEAMHUB_MOBILE_ENABLED"))
+	if value == "" {
+		return nil
+	}
+	enabled, err := strconv.ParseBool(value)
+	if err != nil {
+		return errors.New("TEAMHUB_MOBILE_ENABLED must be true or false")
+	}
+	cfg.Mobile.Enabled = enabled
+	return nil
+}
+
 // applyVoiceMedia reads TEAMHUB_VOICE_MEDIA and TEAMHUB_VOICE_TOOLS_BIN;
 // unset TEAMHUB_VOICE_MEDIA keeps the default, on.
 func applyVoiceMedia(cfg *Config) error {
@@ -537,13 +594,14 @@ func applyVoiceMedia(cfg *Config) error {
 	return nil
 }
 
-// applyLocalSpeech reads LINGER_LOCAL_SPEECH; unset keeps local speech off.
+// applyLocalSpeech reads LINGER_LOCAL_SPEECH; unset keeps the default, on.
 func applyLocalSpeech(cfg *Config) error {
 	switch strings.TrimSpace(os.Getenv("LINGER_LOCAL_SPEECH")) {
-	case "", "off":
-		cfg.Voice.LocalSpeechEnabled = false
+	case "":
 	case "on":
 		cfg.Voice.LocalSpeechEnabled = true
+	case "off":
+		cfg.Voice.LocalSpeechEnabled = false
 	default:
 		return errors.New("LINGER_LOCAL_SPEECH must be on or off")
 	}

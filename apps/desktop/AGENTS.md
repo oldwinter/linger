@@ -655,6 +655,13 @@ Gateway and runs Agents. The daemon exits with the app.
   `installDir`, but exit with the main process within the swap helper's
   rename retry window. A failure logs `app.chdir_failed` and startup
   continues.
+  On packaged macOS builds (`app-bundle`), update and permission restarts use a
+  detached LaunchServices helper (`src/main/macos-relaunch.ts`) instead of
+  `app.relaunch()`: after `host.stop("update")`, the helper waits for the
+  outgoing PID to exit, runs `lsregister -f` on the `.app` bundle, and launches
+  it via `/usr/bin/open -n` (falling back to `app.relaunch()` only if spawning
+  the helper fails), so macOS assigns a fresh LaunchServices/TCC identity to the
+  replaced bundle.
 - `src/main/diagnostics.ts`: Diagnostics, "Show Logs" (opens
   `<userData>/logs`) and "Save Diagnostics" (a redacted
   `linger-diagnostics-<time>.zip` in Downloads) for the setup page's failed
@@ -768,21 +775,36 @@ Gateway and runs Agents. The daemon exits with the app.
   or Recording window into it, so the call and its state stay in the main
   page. The window is always on top (on every macOS Space), has no
   parent so it stays up when the main window is minimized or closed to the
-  tray, and closes with the page (reload, crash, main window closed). On a
-  direct user/WM close (never main-process teardown), it closes any lingering
-  popup WebContents and notifies the opener over `voice-window.closed` with the
-  window's frame name so Voice Mode exits even when Linux skips DOM `pagehide`.
+  tray, and closes with the page (reload, crash, main window closed). On Linux,
+  a direct user/WM `close` (never main-process teardown) cancels Electron's
+  default `beforeunload`/graceful-close wait on the `about:blank` popup and
+  calls `child.destroy()`, which emits `closed` and destroys the guest
+  `WebContents` so X11 never leaves a lingering CDP target or traps Voice Mode
+  open; macOS and Windows keep normal `close` / `pagehide` dispatch for older
+  Web releases, and `closed` notifies the opener over `voice-window.closed`
+  with the window's frame name on all platforms.
   While it is open the page is not background-throttled, and closing it restores
   the opener's prior background-throttling state rather than re-enabling
   throttling on a main view that disables it. Only a window the main page
   itself opened is kept; one from a frame in it is destroyed. It opens at the
-  bottom right of the main window's screen and resizes down to 240x96. Its
-  title is the one the page gives it in the interface language (in English,
-  "Meeting"); a blank title keeps "Linger". It is moved by its native title bar,
-  cannot be minimized, and its close button ends the call or the recording;
-  it has no way back into the page or to the main window, and the app has no
-  in-page voice windows. `lingerDesktop.voiceWindow.floats` tells the SPA the
-  app supports this; an app without `voiceWindow` keeps the in-page windows.
+  bottom right of the main window's screen. Recording (`linger-voice-window-<n>`)
+  keeps its native title bar and resizes down to 240x96. On macOS (`darwin`),
+  Voice Mode (`linger-voice-window-island-<n>`, advertised via
+  `lingerDesktop.voiceWindow.framelessIsland`) opens as a frameless transparent
+  capsule (`360x48`, `resizable: false` throughout to avoid Electron's
+  unsupported resizable-transparent window combination) matching the in-page
+  pill and moved via `-webkit-app-region: drag`; expanding or collapsing the
+  conversation drawer resizes it programmatically through
+  `lingerDesktop.voiceWindow.setBounds` (`IPC.voiceWindowSetBounds`, clamped to
+  the display work area, returning to `360x48` plus any active banner/footer
+  when collapsed and at least `360x200` when expanded). Windows and Linux stay
+  on the framed window path until natively verified. Its title is the one
+  the page gives it in the interface language (in English, "Meeting"); a blank
+  title keeps "Linger". It cannot be minimized, and closing it ends the call or
+  the recording; it has no way back into the page or to the main window, and
+  the app has no in-page voice windows. `lingerDesktop.voiceWindow.floats`
+  tells the SPA the app supports this; an app without `voiceWindow` keeps the
+  in-page windows.
   Stacking (`voiceWindowLevel`, `voiceWindowOptions`): macOS floats it at
   `floating` on every Space and over full-screen apps; Windows and Linux use
   `pop-up-menu`, because Electron moves a Windows window at the levels up to
@@ -886,9 +908,16 @@ Gateway and runs Agents. The daemon exits with the app.
   On macOS it writes `{"type":"hello","features":["permissions.v1"]}` to
   the daemon's stdin after spawn and answers `permission.request` lines with
   `permission.response` from `src/main/system-permissions.ts` (the app's
-  own Screen Recording and Accessibility, which shell commands of Agents
-  are attributed to); a `relaunch` request is answered, then quits and
-  relaunches the app. The permission card in the SPA running this
+  own Screen Recording, Accessibility, and Microphone permissions; Screen
+  Recording and Accessibility are what shell commands of Agents are attributed
+  to, and Microphone is exposed over `lingerDesktop.permissions.act` so Web
+  voice surfaces can open `Privacy_Microphone` or relaunch the app); a
+  `relaunch` request is answered, then quits and relaunches the app. On macOS,
+  `WindowManagerModule` also gates `session.defaultSession` audio `media`
+  checks and requests against `systemPreferences.getMediaAccessStatus("microphone")`
+  and `askForMediaAccess("microphone")`, prompting once on `not-determined` and
+  denying `denied`/`restricted` rather than allowing Chromium to receive
+  silent zero-filled PCM buffers from CoreAudio. The permission card in the SPA running this
   computer's own Computer takes Linger's steps (prompt, System Settings,
   relaunch) through `lingerDesktop.permissions.act`. The permission subject
   selects the settings action. Linger registers its own screen capture before
@@ -1103,11 +1132,10 @@ building a package.
   the source package; the setup page does not show it. Keys come from the
   instance's `user.env` there too: the checkout's `.env` is not read.
 - `LINGER_DESKTOP_USER_DATA`: separate user data directory.
-- `LINGER_LOCAL_SPEECH`: `on` shows and runs local speech, which release
-  packages keep off; the installer passes it to the services. Set it in the
-  app's environment to try local speech in a release build (for example
-  `LINGER_LOCAL_SPEECH=on /Applications/Linger.app/Contents/MacOS/Linger`).
-  `pnpm --filter @linger/desktop dev` sets it to `on` unless it is set.
+- `LINGER_LOCAL_SPEECH`: `on` (default) shows and runs local speech; the
+  installer passes it to the services. Set `LINGER_LOCAL_SPEECH=off` in the
+  app's environment to hide and disable local speech (for example
+  `LINGER_LOCAL_SPEECH=off /Applications/Linger.app/Contents/MacOS/Linger`).
 - `LINGER_COMPUTER_DAEMON`: daemon executable to run instead of the bundled
   one (`resources/computer/` when packaged, `dist/computer/` from source).
 - `LINGER_BRIDGE_STATE_DIR`: where an older version's bridge kept its state,

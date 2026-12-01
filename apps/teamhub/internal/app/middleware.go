@@ -19,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -200,6 +201,9 @@ func (a *App) streamSessionInvalidationCode(ctx context.Context, digest []byte) 
 }
 
 func (a *App) optionalPrincipal(c *gin.Context) (principal, bool, error) {
+	if digest, ok := mobilegateway.PhoneSession(c.Request.Context()); ok {
+		return a.principalForDigest(c, digest)
+	}
 	value, err := c.Cookie(a.cfg.CookieName)
 	if err != nil {
 		return principal{}, false, nil //nolint:nilerr // an unreadable or malformed session cookie means an anonymous request
@@ -208,7 +212,13 @@ func (a *App) optionalPrincipal(c *gin.Context) (principal, bool, error) {
 	if err != nil || len(token) != 32 {
 		return principal{}, false, nil //nolint:nilerr // an unreadable or malformed session cookie means an anonymous request
 	}
-	digest := tokenDigest(token)
+	return a.principalForDigest(c, tokenDigest(token))
+}
+
+// principalForDigest loads the live Session a token digest names: a browser
+// cookie's digest, or a Paired Phone's device Session the Mobile Gateway
+// attached in process.
+func (a *App) principalForDigest(c *gin.Context, digest []byte) (principal, bool, error) {
 	session, err := a.sessions.Active(c.Request.Context(), digest)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return principal{}, false, nil

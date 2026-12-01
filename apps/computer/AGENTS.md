@@ -31,7 +31,11 @@
   relaying `execute:local_asr_transcribe` to the local loopback speech sidecar.
   A download or load is answered once the kit prints its first line; one that
   misses the answer deadline keeps running and is still supervised, so its
-  progress snapshots are published.
+  progress snapshots are published. `SpeechLibrary` serializes `load`, `unload`,
+  `configure`, and sidecar startup (`ensureSidecar`), terminates any superseded
+  in-flight `load` subprocess, and unloads a previously loaded distinct model
+  before loading the next one so switching speech models does not spawn
+  duplicate sidecars.
   A runtime in state `error` has its detail (the kit's `runtime.error`, else a
   generic `RUNTIME_ERROR`) copied onto the active or configured model's
   `error` without changing that model's state, and the first sidecar
@@ -39,7 +43,12 @@
   success each publish a fresh snapshot, so Settings shows the failure within
   seconds. If the installed `localmodels` build does not yet support `speech`, it
   reports `available: false` (`SPEECH_UNSUPPORTED`) without affecting LLM
-  `local_models`.
+  `local_models`. On Windows it runs `localmodels speech` commands with
+  temporary-file output and a private `speech-preload/sitecustomize.py` (plus a
+  venv `.pth` when `frontends/speech-sv` exists) so Electron's inherited
+  `PreferSystem32Images` policy does not load the older inbox
+  `System32\onnxruntime.dll` ahead of `sherpa-onnx`, and sends loopback
+  sidecar HTTP requests directly without any ambient proxy.
 
 ## Structure
 
@@ -144,7 +153,12 @@
   stops for that cancellation and cleanup is confirmed. If Pi reports an abort
   while the cancellation RPC is pending, the Daemon gives Pi a bounded grace
   period to report whether the cancellation stopped that turn. An independent Pi
-  abort ends the Run as interrupted, including when a yield arrives late.
+  abort ends the Run as interrupted, including when a yield arrives late, unless
+  the managed extension previously reported an unexecutable pre-run or mid-run
+  compaction with `abortRequested: true` via `linger.compaction_failure` (then
+  the Daemon classifies the abort as `failed` with `context_too_long` /
+  `contextWindowExceeded`, while caller/scheduler cancellation still takes
+  precedence).
 
 - Default tests use deterministic providers and real fixture child processes;
   they never call a live model.

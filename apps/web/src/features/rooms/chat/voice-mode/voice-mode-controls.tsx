@@ -247,6 +247,14 @@ export function VoiceModeControls(props: {
   // A finished turn is still settling into a message: the bar dims and
   // three dots wait beside it, while the microphone keeps listening.
   const settling = state.sending || state.flushing;
+  const statusLabel = voiceModeStatusLabel(
+    {
+      ...state,
+      entered,
+      microphoneSilent: active && Boolean(here!.microphoneSilent),
+    },
+    t,
+  );
   return (
     <div
       className={styles.panel}
@@ -270,13 +278,13 @@ export function VoiceModeControls(props: {
         <span
           className="min-w-0 truncate text-xs text-app-danger"
           role="alert"
-          title={voiceModeStatusLabel({ ...state, entered }, t)}
+          title={statusLabel}
         >
-          {voiceModeStatusLabel({ ...state, entered }, t)}
+          {statusLabel}
         </span>
       ) : (
         <span className="sr-only" role="status">
-          {voiceModeStatusLabel({ ...state, entered }, t)}
+          {statusLabel}
         </span>
       )}
       {state.canRetry ? (

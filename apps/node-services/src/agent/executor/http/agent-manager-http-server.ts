@@ -24,11 +24,7 @@ import {
   HerdrCoreUnsupportedError,
   isHerdrCoreToolName,
 } from "../../runner-gateway/runner-herdr-core.js";
-import {
-  attachHerdrCoreStreamRelay,
-  HERDR_CORE_CLIENT_ATTACH_PATH,
-  HERDR_CORE_DAEMON_STREAM_PATH,
-} from "../../runner-gateway/runner-herdr-core-stream.js";
+import { attachHerdrCoreStreamRelay } from "../../runner-gateway/runner-herdr-core-stream.js";
 import type { RunnerCredentialAuthenticator } from "../../runner-gateway/runner-credential-authority.js";
 import type { RunnerGateway } from "../../runner-gateway/runner-gateway.js";
 import type { ContextViewContent } from "../../runner-gateway/context-view-content.js";
@@ -251,13 +247,9 @@ export const createAgentManagerHttpServer = <TRuntimeSettings>(
         : [];
       runnerGatewayWebSocket = attachRunnerGatewayWebSocket({
         server: httpHost.server,
+        upgrades: httpHost,
         gateway: options.runnerGateway,
         credentialAuthenticators,
-        ignoredPaths: [
-          HERDR_CORE_DAEMON_STREAM_PATH,
-          HERDR_CORE_CLIENT_ATTACH_PATH,
-        ],
-        rejectUnmatchedUpgrades: true,
         onSessionError: (error, context) => {
           logAgentEvent("error", "runner.session.failed", {
             ...context,
@@ -267,6 +259,7 @@ export const createAgentManagerHttpServer = <TRuntimeSettings>(
       });
       herdrCoreStreamRelay = attachHerdrCoreStreamRelay({
         server: httpHost.server,
+        upgrades: httpHost,
         gateway: options.runnerGateway,
         credentialAuthenticators,
         attachTokenSigningKey: serviceToken,

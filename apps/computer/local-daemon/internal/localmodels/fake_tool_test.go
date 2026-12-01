@@ -273,6 +273,14 @@ func runFakeSpeechTool(state string, args []string) int {
 		_, _ = fmt.Sscan(string(rawDelay), &delay)
 		time.Sleep(time.Duration(delay) * time.Millisecond)
 	}
+	if rawExit, err := os.ReadFile(filepath.Join(state, "speech-"+verb+"-exit")); err == nil {
+		var exit int
+		_, _ = fmt.Sscan(string(rawExit), &exit)
+		if exit != 0 {
+			fmt.Fprintf(os.Stderr, "simulated %s failure\n", verb)
+			return exit
+		}
+	}
 	if verb == "download" && len(args) >= 2 && args[1] == "bad-model" {
 		fmt.Println(`{"schema":"localmodels.speech-event/v1","event":"error","ok":false,"code":"MODEL_UNKNOWN","message":"unknown","model":"bad-model"}`)
 		return 2
@@ -289,6 +297,11 @@ func runFakeSpeechTool(state string, args []string) int {
 	switch verb {
 	case "download", "load":
 		fmt.Println(`{"schema":"localmodels.speech-event/v1","event":"progress","done_bytes":10,"total_bytes":100}`)
+		if verb == "load" {
+			if hold, err := os.ReadFile(filepath.Join(state, "speech-load-hold-model")); err == nil && len(args) >= 2 && strings.TrimSpace(string(hold)) == args[1] {
+				time.Sleep(10 * time.Second)
+			}
+		}
 		return 0
 	case "configure":
 		fmt.Println(`{"schema":"localmodels.speech-config/v1","config":{"language":"zh"}}`)

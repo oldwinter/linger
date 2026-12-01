@@ -1,0 +1,150 @@
+//go:build integration_migration_history
+
+package integration_test
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/pressly/goose/v3"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/platform/migrations"
+)
+
+// Databases that recorded the mobile migrations under other versions upgrade
+// cleanly: the mobile preview desktop build put them at 00894 to 00896, and
+// earlier builds of the mobile branch at 00895 to 00899, 00897 to 00901,
+// 00898 to 00902, 00899 to 00903 or 00901 to 00905.
+// Goose then skips the main-line migrations that took those numbers, so the
+// repair must do what they do, and the renumbered mobile migrations must run
+// again harmlessly.
+func TestMobileMigrationsUpgradeEarlierVersionHistories(t *testing.T) {
+	for _, history := range []struct {
+		name string
+		// The last fork main-line version the build ran before its own migrations.
+		base int64
+		// The corresponding upstream main-line version for trimming repair sections.
+		repairCutoff int64
+		// Its mobile migrations, by current file version, in the order and
+		// under the versions it recorded them.
+		recorded map[int64]int64
+	}{
+		{"preview build", 897, 893, map[int64]int64{898: 909, 899: 910, 900: 911}},
+		{"earlier branch", 898, 894, map[int64]int64{899: 909, 900: 910, 901: 911, 902: 913, 903: 912}},
+		{"branch before templates were dropped", 900, 896, map[int64]int64{901: 909, 902: 910, 903: 911, 904: 913, 905: 912}},
+		{"branch before voice settings", 902, 897, map[int64]int64{903: 909, 904: 910, 905: 911, 906: 912, 907: 913}},
+		{"branch before app grants", 904, 898, map[int64]int64{905: 909, 906: 910, 907: 911, 908: 912, 909: 913}},
+		{"branch before run status visibility", 906, 900, map[int64]int64{907: 909, 908: 910, 909: 911, 910: 912, 911: 913}},
+	} {
+		t.Run(history.name, func(t *testing.T) {
+			ctx := context.Background()
+			databaseURL := newEmptyDatabase(t, "mobile_history")
+			db := openMigrationTestDatabase(t, databaseURL)
+			directory := teamHubMigrationDirectory(t)
+			provider, err := goose.NewProvider(goose.DialectPostgres, db, os.DirFS(directory))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := provider.UpTo(ctx, history.base); err != nil {
+				t.Fatal(err)
+			}
+			for version := history.base + 1; version <= history.base+int64(len(history.recorded)); version++ {
+				source := history.recorded[version]
+				up := upSection(t, directory, source)
+				if source == mobileRepairVersion {
+					up = repairAsRecorded(up, history.repairCutoff)
+				}
+				if _, err := db.ExecContext(ctx, up); err != nil {
+					t.Fatalf("apply %d as %d: %v", source, version, err)
+				}
+				if _, err := db.ExecContext(ctx,
+					`INSERT INTO goose_db_version (version_id, is_applied) VALUES ($1, true)`, version); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if _, err := db.ExecContext(ctx,
+				`INSERT INTO mobile_relay_nodes (id, url, label, kind, enabled, position) VALUES
+				 ('relay_legacy_domain', 'wss://legacy-phone-relay.example.com', 'Legacy Domain', 'custom', true, 10),
+				 ('relay_legacy_lan', 'ws://192.168.1.44:7787', 'Legacy LAN', 'custom', true, 11)
+				 ON CONFLICT (id) DO NOTHING`); err != nil {
+				t.Fatalf("seed pre-00908 custom relay nodes: %v", err)
+			}
+
+			if err := migrations.UpFrom(ctx, databaseURL, directory); err != nil {
+				t.Fatal(err)
+			}
+			var domainPublicOnly, lanPublicOnly bool
+			if err := db.QueryRowContext(ctx, `SELECT public_only FROM mobile_relay_nodes WHERE id = 'relay_legacy_domain'`).Scan(&domainPublicOnly); err != nil || !domainPublicOnly {
+				t.Errorf("legacy domain relay public_only = %v, err = %v; want true", domainPublicOnly, err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT public_only FROM mobile_relay_nodes WHERE id = 'relay_legacy_lan'`).Scan(&lanPublicOnly); err != nil || lanPublicOnly {
+				t.Errorf("legacy LAN relay public_only = %v, err = %v; want false", lanPublicOnly, err)
+			}
+			for _, check := range []string{
+				`SELECT count(*) FROM runtime_local_computers`,
+				`SELECT count(*) FROM messages WHERE continues`,
+				`SELECT count(*) FROM room_handoff_reports`,
+				`SELECT count(*) FROM paired_phones WHERE push_replies`,
+				`SELECT count(*) FROM voice_sessions WHERE client = 'mobile'`,
+				`SELECT count(*) FROM mobile_relay_nodes WHERE public_only`,
+				`SELECT count(*) FROM voice_settings`,
+				`SELECT count(*) FROM local_computer_speech_snapshots`,
+				`SELECT count(*) FROM voice_sessions WHERE speech_config IS NOT NULL`,
+				`SELECT count(*) FROM external_connection_agent_grants WHERE write_policy = 'auto'`,
+				`SELECT count(*) FROM local_computer_app_grants`,
+				`SELECT count(*) FROM agent_local_runs WHERE visibility_kind = 'starting' AND queue_ahead >= 0`,
+				`SELECT agent_local_run_visibility_rank('foreground')`,
+			} {
+				var count int
+				if err := db.QueryRowContext(ctx, check).Scan(&count); err != nil {
+					t.Errorf("%s: %v", check, err)
+				}
+			}
+			var templates bool
+			if err := db.QueryRowContext(ctx,
+				`SELECT to_regclass('agent_templates') IS NOT NULL`).Scan(&templates); err != nil || templates {
+				t.Errorf("agent_templates left behind: %v %v", templates, err)
+			}
+		})
+	}
+}
+
+// mobileRepairVersion is the migration that redoes the main-line migrations a
+// database with an earlier mobile version history skipped.
+const mobileRepairVersion = 913
+
+var repairSection = regexp.MustCompile(`(?m)^-- (\d{5})_[a-z_]+\.$`)
+
+// repairAsRecorded is the repair as a build whose last main-line migration
+// was base ran it: without the sections for main-line migrations above base,
+// which did not exist yet.
+func repairAsRecorded(up string, base int64) string {
+	for _, match := range repairSection.FindAllStringSubmatchIndex(up, -1) {
+		section, err := strconv.ParseInt(up[match[2]:match[3]], 10, 64)
+		if err == nil && section > base {
+			return up[:match[0]]
+		}
+	}
+	return up
+}
+
+// upSection is the SQL a migration file runs on the way up.
+func upSection(t *testing.T, directory string, version int64) string {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(directory, fmt.Sprintf("%05d_*.sql", version)))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("migration %d: %v %v", version, matches, err)
+	}
+	body, err := os.ReadFile(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	up, _, _ := strings.Cut(string(body), "-- +goose Down")
+	return up
+}

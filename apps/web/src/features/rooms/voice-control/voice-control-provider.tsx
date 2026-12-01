@@ -1,6 +1,7 @@
 /* oxlint-disable react-doctor/only-export-components -- Provider and lifecycle hook share one boundary. */
 import {
   type ReactNode,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -9,6 +10,7 @@ import {
 import { useNavigate } from "react-router";
 
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubVoiceCapture } from "@/features/teamhub/teamhub-types";
 
 import {
   VoiceControlContext,
@@ -72,8 +74,10 @@ function useVoiceControlProviderValue(
     listenerError,
     listenerStatus,
     microphoneMuted,
+    microphoneSilent,
     partialTranscript,
     selectedDeviceId,
+    setCapture,
     stopFailure,
     targetAgentName,
     targetRoomId,
@@ -86,8 +90,13 @@ function useVoiceControlProviderValue(
     tenantId,
     activeRoomId,
   );
-  const { cleanupMedia, failMedia, restoreActiveCapture, adoptMicrophone } =
-    useVoiceMedia(state, runtime, tenantId);
+  const {
+    cleanupMedia,
+    failMedia,
+    observeTrackSilence,
+    restoreActiveCapture,
+    adoptMicrophone,
+  } = useVoiceMedia(state, runtime, tenantId);
   const enable = useVoiceListener({
     state,
     runtime,
@@ -96,6 +105,7 @@ function useVoiceControlProviderValue(
     cleanupMedia,
     ensureTarget,
     failMedia,
+    observeTrackSilence,
     resolveVoiceSession,
     restoreActiveCapture,
   });
@@ -106,7 +116,13 @@ function useVoiceControlProviderValue(
     connectDevice,
     setMicrophoneMuted,
     disable,
-  } = useVoiceDevices(state, tenantId, enable, cleanupMedia);
+  } = useVoiceDevices(
+    state,
+    tenantId,
+    enable,
+    cleanupMedia,
+    observeTrackSilence,
+  );
   const { startCapture, startNewCapture, stopCapture } =
     useVoiceCaptureCommands({
       state,
@@ -264,10 +280,20 @@ function useVoiceControlProviderValue(
     );
   }, [captureState.status, currentCapture, transcriptItems]);
 
+  const applyCapture = useCallback(
+    (next: TeamHubVoiceCapture) => {
+      const current = state.refs.captureRef.current;
+      if (isActiveCapture(current) && current?.id !== next.id) return;
+      setCapture(next);
+    },
+    [setCapture, state.refs],
+  );
+
   return useMemo(
     () => ({
       acquireComposerMicrophone,
       adoptMicrophone,
+      applyCapture,
       boundDevice,
       captureSyncStatus,
       captureState,
@@ -282,6 +308,7 @@ function useVoiceControlProviderValue(
       listenerError,
       listenerStatus,
       microphoneMuted,
+      microphoneSilent,
       partialTranscript:
         captureState.status === "completed" ? undefined : partialTranscript,
       retryStop,
@@ -300,6 +327,7 @@ function useVoiceControlProviderValue(
     [
       acquireComposerMicrophone,
       adoptMicrophone,
+      applyCapture,
       boundDevice,
       captureSyncStatus,
       captureState,
@@ -314,6 +342,7 @@ function useVoiceControlProviderValue(
       listenerError,
       listenerStatus,
       microphoneMuted,
+      microphoneSilent,
       partialTranscript,
       retryStop,
       selectedDeviceId,

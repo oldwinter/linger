@@ -136,15 +136,28 @@ export type RuntimeStopHookDecision =
   | { readonly action: "allow" }
   | { readonly action: "block"; readonly reason: string };
 
+export type LocalRuntimeType = "claude" | "codex" | "pi" | "antigravity";
+
+export function isSupportedLocalRuntimeType(
+  value: unknown,
+): value is LocalRuntimeType {
+  return (
+    value === "codex" ||
+    value === "claude" ||
+    value === "pi" ||
+    value === "antigravity"
+  );
+}
+
 export interface PreviousRuntimeSession {
-  readonly providerType: "codex" | "claude" | "pi" | "antigravity";
+  readonly providerType: LocalRuntimeType;
   readonly sessionId: string;
 }
 
 export interface ExecutionSpec {
   /** Process-local monotonic acceptance time; never persisted or sent over the wire. */
   acceptedAtMonotonicMs?: number;
-  /** Superseded native session whose local transcript a fresh start may export to ./playground/.previous-context.md. */
+  /** Superseded native session whose local transcript a fresh start may export (current Daemon builds write ./playground/.previous-context/<idx>.md and inject its path in <system-reminder>). */
   previousSession?: PreviousRuntimeSession;
   /** What queued the Run, for model scheduling; never sent over the wire. */
   runKind?: RunKind;

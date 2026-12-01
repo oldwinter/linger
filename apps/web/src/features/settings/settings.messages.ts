@@ -9,6 +9,7 @@ export const settingsMessages = defineMessages("settings", {
   shortcuts: "Shortcuts",
   computers: "Computers",
   models: "Models",
+  phones: "Phones",
   voice: "Voice",
   system: "System",
   language: "Language",

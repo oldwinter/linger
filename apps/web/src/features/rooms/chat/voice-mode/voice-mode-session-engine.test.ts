@@ -9,6 +9,7 @@ import { createVoiceModeSessionEngine } from "./voice-mode-session-engine";
 interface Opened {
   receive: (event: VoiceModeEvent) => void;
   fail: (error: unknown) => void;
+  onSilenceChange?: (silent: boolean) => void;
   microphone?: (microphone: {
     setMuted: (muted: boolean) => Promise<void>;
   }) => void;
@@ -190,6 +191,102 @@ describe("Voice Mode session engine live mode", () => {
     expect(live.connection.setMuted).toHaveBeenCalledWith(true);
     expect(session()?.live?.soundOff).toBe(true);
     expect(live.connection.setSoundOff).toHaveBeenCalledOnce();
+    engine.dispose();
+  });
+
+  it("tracks sustained microphone silence and clears it when muted or falling back", async () => {
+    const { engine, session } = start();
+    await vi.waitFor(() => expect(session()?.state.status).toBe("listening"));
+    expect(session()?.microphoneSilent).toBe(false);
+
+    live.opened!.onSilenceChange?.(true);
+    expect(session()?.microphoneSilent).toBe(true);
+
+    // Muting clears the warning immediately and ignores silent updates while muted.
+    await engine.setMuted(true);
+    expect(session()?.microphoneSilent).toBe(false);
+    live.opened!.onSilenceChange?.(true);
+    expect(session()?.microphoneSilent).toBe(false);
+
+    await engine.setMuted(false);
+    live.opened!.onSilenceChange?.(true);
+    expect(session()?.microphoneSilent).toBe(true);
+
+    // Falling back to dictation clears the live silence flag.
+    live.opened!.fail(new Error("session_failure"));
+    await vi.waitFor(() => expect(dictation.open).toHaveBeenCalledOnce());
+    expect(session()?.microphoneSilent).toBe(false);
+
+    // Dictation also forwards silence updates.
+    dictation.opened!.onSilenceChange?.(true);
+    expect(session()?.microphoneSilent).toBe(true);
+    dictation.opened!.onSilenceChange?.(false);
+    expect(session()?.microphoneSilent).toBe(false);
+    engine.dispose();
+  });
+
+  it("keeps a dictation turn visible until queued and tracks its committed message ID", async () => {
+    let session: VoiceModeSession | undefined;
+    let queueTurn!: () => void;
+    let commitTurn!: (messageId: string) => void;
+    let finishTurn!: () => void;
+    const bindings = new Map();
+    bindings.set(target.roomId, {
+      onChange: vi.fn(),
+      prepareSend:
+        () =>
+        (
+          _voiceLiveTurn?: unknown,
+          onQueued?: () => void,
+          onCommitted?: (messageId: string) => void,
+        ) =>
+          new Promise<void>((resolve) => {
+            queueTurn = () => onQueued?.();
+            commitTurn = (messageId) => onCommitted?.(messageId);
+            finishTurn = resolve;
+          }),
+    });
+    const engine = createVoiceModeSessionEngine({
+      bindings,
+      deps: () => ({
+        hardware: null,
+        queryClient: undefined,
+        runtime: {
+          client: {},
+          composition: { kind: "plain" },
+        } as unknown as TeamHubRuntime,
+      }),
+      publish: (next) => {
+        session = next;
+      },
+      publishLevel: vi.fn(),
+    });
+    engine.start(target, prefix, { dictation: true, live: false });
+    await vi.waitFor(() => expect(session?.state.status).toBe("listening"));
+
+    dictation.opened!.receive({
+      kind: "turn",
+      id: "dt_1",
+      text: "Check the schedule",
+      endOffsetMs: 1_000,
+    });
+    await vi.waitFor(() => expect(queueTurn).toBeDefined());
+    expect(session?.state.text).toBe("Check the schedule");
+    expect(session?.state.sendingText).toBeUndefined();
+    expect(session?.state.sendingMessageId).toBeUndefined();
+
+    queueTurn();
+    expect(session?.state.text).toBe("");
+    expect(session?.state.sendingText).toBe("Check the schedule");
+    expect(session?.state.sendingMessageId).toBeUndefined();
+
+    commitTurn("msg-42");
+    expect(session?.state.sendingText).toBe("Check the schedule");
+    expect(session?.state.sendingMessageId).toBe("msg-42");
+
+    finishTurn();
+    await vi.waitFor(() => expect(session?.state.sendingText).toBeUndefined());
+    expect(session?.state.sendingMessageId).toBeUndefined();
     engine.dispose();
   });
 });

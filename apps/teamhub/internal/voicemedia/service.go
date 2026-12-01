@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -21,13 +22,15 @@ import (
 var ErrNoActiveCapture = fmt.Errorf("no active Voice Capture: %w", pgx.ErrNoRows)
 
 type Service struct {
-	pool                *pgxpool.Pool
-	queries             *store.Queries
-	provider            provider
-	materializer        materializer
-	documents           *document.Service
-	archiveASR          voicetranscription.ArchiveTranscriber
-	normalizeTranscript func(string) string
+	pool                 *pgxpool.Pool
+	queries              *store.Queries
+	provider             provider
+	materializer         materializer
+	documents            *document.Service
+	archiveASR           voicetranscription.ArchiveTranscriber
+	localArchiveResolver func(SpeechDispatchConfig) (voicetranscription.ArchiveTranscriber, bool)
+	speechConfigReader   func(context.Context, string) ([]byte, error)
+	normalizeTranscript  func(string) string
 	// Concurrent provider calls per archive recovery; values below 1 run serially.
 	archiveRecoveryConcurrency int
 }
@@ -37,6 +40,12 @@ type Service struct {
 // transcript checks.
 func (s *Service) SetArchiveTranscriber(asr voicetranscription.ArchiveTranscriber, normalize func(string) string) {
 	s.archiveASR, s.normalizeTranscript = asr, normalize
+}
+
+// SetLocalArchiveTranscriber enables archive transcript recovery for Capture
+// sessions that were recorded with local speech.
+func (s *Service) SetLocalArchiveTranscriber(resolve func(SpeechDispatchConfig) (voicetranscription.ArchiveTranscriber, bool)) {
+	s.localArchiveResolver = resolve
 }
 
 // archiveTranscriberReady reports whether archive recovery can transcribe
@@ -53,6 +62,61 @@ func (s *Service) archiveTranscriberReady(ctx context.Context) (bool, error) {
 		return keyed.Ready(ctx)
 	}
 	return true, nil
+}
+
+func (s *Service) captureSpeechConfig(ctx context.Context, captureID string) (SpeechDispatchConfig, error) {
+	var raw []byte
+	var err error
+	switch {
+	case s.speechConfigReader != nil:
+		raw, err = s.speechConfigReader(ctx, captureID)
+	case s.pool == nil || captureID == "":
+		return SpeechDispatchConfig{}, nil
+	default:
+		err = s.pool.QueryRow(ctx, "SELECT voice.speech_config FROM capture_sessions capture JOIN voice_sessions voice ON voice.id=capture.voice_session_id WHERE capture.id=$1", captureID).Scan(&raw)
+	}
+	if err != nil {
+		return SpeechDispatchConfig{}, err
+	}
+	if len(raw) == 0 {
+		return SpeechDispatchConfig{}, nil
+	}
+	var cfg SpeechDispatchConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return SpeechDispatchConfig{}, fmt.Errorf("decode voice session speech_config: %w", err)
+	}
+	return cfg, nil
+}
+
+// resolveArchiveRecovery selects the archive transcriber, block windowing, and
+// concurrency for one Capture based on its session's persisted speech_config.
+func (s *Service) resolveArchiveRecovery(ctx context.Context, captureID string) (voicetranscription.ArchiveTranscriber, recoveryBlockOptions, int, bool, error) {
+	speechCfg, err := s.captureSpeechConfig(ctx, captureID)
+	if err != nil {
+		return nil, defaultRecoveryBlockOptions, 0, false, err
+	}
+	return s.resolveArchiveRecoveryForSpeech(ctx, speechCfg)
+}
+
+func (s *Service) resolveArchiveRecoveryForSpeech(ctx context.Context, speechCfg SpeechDispatchConfig) (voicetranscription.ArchiveTranscriber, recoveryBlockOptions, int, bool, error) {
+	if speechCfg.Provider == "local" {
+		if s.localArchiveResolver == nil {
+			return nil, localRecoveryBlockOptions, 1, false, nil
+		}
+		asr, ok := s.localArchiveResolver(speechCfg)
+		if !ok || asr == nil {
+			return nil, localRecoveryBlockOptions, 1, false, nil
+		}
+		// Local speech sidecars decode one request at a time and omit word
+		// timestamps, so archive recovery runs serially on shorter non-overlapping
+		// quiet-cut blocks.
+		return asr, localRecoveryBlockOptions, 1, true, nil
+	}
+	ready, err := s.archiveTranscriberReady(ctx)
+	if err != nil || !ready {
+		return nil, defaultRecoveryBlockOptions, s.archiveRecoveryConcurrency, false, err
+	}
+	return s.archiveASR, defaultRecoveryBlockOptions, s.archiveRecoveryConcurrency, true, nil
 }
 
 func (s *Service) SetArchiveRecoveryConcurrency(limit int) {
@@ -92,6 +156,12 @@ func (s *Service) CreateVoiceSession(ctx context.Context, input CreateVoiceSessi
 	if input.Purpose != PurposeHardwareControl && input.Purpose != PurposeChatDictation && input.Purpose != PurposeChatLive {
 		return VoiceSession{}, ErrCaptureConflict
 	}
+	if input.Client == "" {
+		input.Client = ClientWeb
+	}
+	if input.Client != ClientWeb && input.Client != ClientMobile {
+		return VoiceSession{}, ErrCaptureConflict
+	}
 	if _, authorityErr := s.queries.GetRoomForAccount(ctx, store.GetRoomForAccountParams{ID: input.RoomID, AccountID: pgtype.Text{String: input.AccountID, Valid: true}}); authorityErr != nil {
 		return VoiceSession{}, authorityErr
 	}
@@ -104,6 +174,7 @@ func (s *Service) CreateVoiceSession(ctx context.Context, input CreateVoiceSessi
 			ProviderRoomName: "voice-" + id, ParticipantIdentity: "publisher-" + id,
 			Purpose:       input.Purpose,
 			AuthSessionID: pgtype.Text{String: input.AuthSessionID, Valid: true},
+			Client:        input.Client,
 			SpeechConfig:  input.SpeechConfig,
 		})
 		if createErr != nil {
@@ -113,6 +184,9 @@ func (s *Service) CreateVoiceSession(ctx context.Context, input CreateVoiceSessi
 	})
 	if input.Purpose == PurposeChatLive && pgutil.IsCheckViolation(err, "voice_live_agent_required") {
 		return VoiceSession{}, ErrLiveUnavailable
+	}
+	if isLiveSessionActiveConflict(err) {
+		return VoiceSession{}, ErrLiveSessionActive
 	}
 	if isActiveVoiceSessionConflict(err) {
 		return VoiceSession{}, ErrCaptureConflict
@@ -636,8 +710,12 @@ func absoluteVoiceMediaEnd(firstArchivedMS, epochDurationMS int64) int64 {
 	return firstArchivedMS + epochDurationMS
 }
 
+func isLiveSessionActiveConflict(err error) bool {
+	return pgutil.IsUniqueViolation(err, "voice_sessions_live_foreground_idx")
+}
+
 func isActiveVoiceSessionConflict(err error) bool {
-	return pgutil.IsUniqueViolation(err, "voice_sessions_active_auth_session_idx", "voice_sessions_live_foreground_idx")
+	return pgutil.IsUniqueViolation(err, "voice_sessions_active_auth_session_idx")
 }
 
 func (s *Service) Materialize(ctx context.Context, input MaterializeRequest) (MaterializedAudio, error) {

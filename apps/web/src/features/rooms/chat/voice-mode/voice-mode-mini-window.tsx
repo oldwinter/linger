@@ -1,4 +1,5 @@
 import {
+  AlertCircleIcon,
   ArrowDown01Icon,
   Mic01Icon,
   MicOff01Icon,
@@ -25,6 +26,7 @@ import {
 import { createPortal } from "react-dom";
 import { useMatch, useNavigate } from "react-router";
 
+import { desktopPlatform } from "@/app/desktop-shell";
 import { cn } from "@/lib/cn";
 import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
@@ -32,6 +34,7 @@ import { useT } from "@/i18n/use-translation";
 import { isRunWorking } from "@/features/teamhub/run-status";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
+import { desktopPermissions } from "@/features/local-computer/desktop-computer";
 import {
   readRoomComposerDraft,
   subscribeRoomComposerDrafts,
@@ -45,7 +48,12 @@ import {
 } from "./voice-mode-presentation";
 import styles from "./voice-mode.module.css";
 import { registerVoiceWindow, type VoiceWindowAction } from "./voice-ui-bridge";
-import { onVoicePipClosedByHuman, useVoicePip } from "./voice-pip";
+import {
+  onVoicePipClosedByHuman,
+  setVoicePipBounds,
+  useVoicePip,
+  voicePipFramelessIsland,
+} from "./voice-pip";
 import {
   containedVoiceWindowPosition,
   useKeptInViewport,
@@ -154,7 +162,12 @@ function MiniWindow({
   const t = useT();
   const { client } = useTeamHubRuntime();
   const navigate = useNavigate();
-  const { roomId, tenantId } = session.target;
+  const { recipient, roomId, tenantId } = session.target;
+  // A direct Agent chat talks with that Agent; any other Room with Another Me.
+  const voiceActorId =
+    recipient?.kind === "agent" ? recipient.id : anotherMeActorId;
+  const voiceName =
+    recipient?.kind === "agent" ? recipient.display_name : "Another Me";
   const routeRoom = useMatch("/t/:tenantId/rooms/:roomId/*");
   const inVoiceRoom = routeRoom?.params.roomId === roomId;
   // The Room's own Chat keeps its caches live; elsewhere this window does,
@@ -177,14 +190,29 @@ function MiniWindow({
   // still working; their words arrive as Messages.
   const replying = runStatuses.items.filter(isRunWorking);
   // Words already said come before the reply to them; words being said now
-  // come after it.
+  // come after it. Keep an in-flight dictation turn visible here until the
+  // Room's message query reflects it so the window does not shrink mid-send.
+  const sending = session.entered
+    ? (session.state.sendingText ?? "").trim()
+    : "";
+  const sendingMessageId = session.entered
+    ? session.state.sendingMessageId
+    : undefined;
   const heard = session.entered
     ? (session.state.heardText ?? session.state.text).trim()
     : "";
   const saying = session.entered
     ? (session.state.speakingText ?? "").trim()
     : "";
-  const live = [heard, saying].filter(Boolean).join("\n");
+  // Reconcile the in-flight placeholder by committed message ID rather than
+  // body text so repeated identical utterances stay distinct and prefixed or
+  // interleaved messages still clear the placeholder the moment they land.
+  const pendingSent =
+    sending &&
+    !(sendingMessageId && turns.some((turn) => turn.id === sendingMessageId))
+      ? sending
+      : "";
+  const live = [pendingSent, heard, saying].filter(Boolean).join("\n");
   // Live Voice Mode shows the call as it was said, so a reply saved late or
   // an Agent answer arriving between turns never reorders it.
   const transcript = session.live?.transcript;
@@ -200,6 +228,7 @@ function MiniWindow({
   );
   const notice = useVoiceNotice();
   const pip = useVoicePip("voice-mode");
+  const framelessPip = Boolean(pip && voicePipFramelessIsland());
   // Only the desktop app floats Voice Mode, in a window with no back to tab
   // button: closing that window ends the call. Once it has floated, losing
   // the window shows nothing in the page, so no window flashes up before
@@ -216,6 +245,27 @@ function MiniWindow({
     [],
   );
 
+  const state = session.state;
+  const muted = session.muted;
+  // A live call wakes up until the live model itself is connected, even once
+  // the microphone is heard; dictation wakes up until it listens.
+  const waking =
+    state.status === "connecting" ||
+    state.status === "idle" ||
+    Boolean(state.speechLoading) ||
+    Boolean(session.live?.waking);
+  const listening = Boolean(state.microphoneActive) && !muted && !waking;
+  const silentMicWarning = listening && Boolean(session.microphoneSilent);
+  const isMacDesktop = desktopPlatform() === "darwin";
+  const desktopPerms = isMacDesktop ? desktopPermissions() : undefined;
+  const silentBannerHeight = silentMicWarning ? (desktopPerms ? 76 : 52) : 0;
+  const statusFooterHeight =
+    (notice ? statusRowHeight : 0) + (pendingMaterials ? statusRowHeight : 0);
+  const footerHeight = silentBannerHeight + statusFooterHeight;
+  const silentBannerRef = useRef<HTMLDivElement>(null);
+  const silentExpandedPipRef = useRef<Window | undefined>(undefined);
+  const [restartingDesktop, setRestartingDesktop] = useState(false);
+
   // Every session opens as the island alone. Its arrow opens the
   // conversation below; dragging an edge or corner of the open window gives
   // it any other size, which it keeps as the conversation closes (the width)
@@ -228,17 +278,71 @@ function MiniWindow({
   const floatedOpenSize = useRef<{ height: number; width: number }>(undefined);
   // A floated window's conversation is as tall as the window leaves it.
   const [floatedBody, setFloatedBody] = useState<number>();
+  const boundsRequestSeqRef = useRef(0);
+  useEffect(() => {
+    return () => {
+      boundsRequestSeqRef.current += 1;
+    };
+  }, [pip]);
   const openConversation = (next: boolean) => {
     if (!pip) return setOpen(next);
-    const target = floatedTarget(pip, next, floatedOpenSize.current);
+    if (framelessPip) {
+      const requestSeq = ++boundsRequestSeqRef.current;
+      if (next) {
+        const height = floatedConversationHeight;
+        void setVoicePipBounds("voice-mode", {
+          expanded: true,
+          height,
+          width: islandWidth,
+        }).then((applied) => {
+          if (!applied || boundsRequestSeqRef.current !== requestSeq) return;
+          silentExpandedPipRef.current = undefined;
+          setFloatedBody(height - islandHeight);
+          setOpen(true);
+        });
+      } else {
+        const bannerHeight =
+          silentBannerHeight > 0
+            ? Math.max(
+                silentBannerHeight,
+                silentBannerRef.current?.offsetHeight ?? 0,
+              )
+            : 0;
+        void setVoicePipBounds("voice-mode", {
+          expanded: false,
+          height: islandHeight + statusFooterHeight + bannerHeight,
+          width: islandWidth,
+        }).then((applied) => {
+          if (!applied || boundsRequestSeqRef.current !== requestSeq) return;
+          silentExpandedPipRef.current = bannerHeight > 0 ? pip : undefined;
+          setOpen(false);
+        });
+      }
+      return;
+    }
+    const collapsedExtra = next
+      ? 0
+      : Math.max(
+          silentBannerHeight,
+          silentBannerRef.current?.offsetHeight ?? 0,
+        );
+    const target = floatedTarget(
+      pip,
+      next,
+      floatedOpenSize.current,
+      collapsedExtra,
+    );
     floatedOpenSize.current = target.openSize;
     if (next) {
+      silentExpandedPipRef.current = undefined;
       setFloatedBody(target.body);
       setOpen(true);
       animateFloated(pip, target.height);
+    } else {
+      silentExpandedPipRef.current = collapsedExtra > 0 ? pip : undefined;
+      // The window shuts over the conversation, which goes once it is hidden.
+      animateFloated(pip, target.height, () => setOpen(false));
     }
-    // The window shuts over the conversation, which goes once it is hidden.
-    else animateFloated(pip, target.height, () => setOpen(false));
   };
   // A floated window the Human resizes gives its conversation the new height;
   // the window's own open and close animation already sets it.
@@ -255,6 +359,51 @@ function MiniWindow({
     pip.addEventListener("resize", fit);
     return () => pip.removeEventListener("resize", fit);
   }, [pip]);
+  // Keep a collapsed floating window tall enough for the silent-mic banner and
+  // footer notices, then restore it cleanly once they clear.
+  useLayoutEffect(() => {
+    if (!pip || open) return;
+    if (framelessPip) {
+      const bannerHeight =
+        silentBannerHeight > 0
+          ? Math.max(
+              silentBannerHeight,
+              silentBannerRef.current?.offsetHeight ?? 0,
+            )
+          : 0;
+      const targetHeight = islandHeight + statusFooterHeight + bannerHeight;
+      silentExpandedPipRef.current = bannerHeight > 0 ? pip : undefined;
+      if (pip.innerHeight !== targetHeight || pip.innerWidth !== islandWidth) {
+        void setVoicePipBounds("voice-mode", {
+          expanded: false,
+          height: targetHeight,
+          width: islandWidth,
+        });
+      }
+      return;
+    }
+    if (
+      typeof pip.resizeTo !== "function" ||
+      typeof pip.outerHeight !== "number" ||
+      typeof pip.innerHeight !== "number"
+    )
+      return;
+    const chromeHeight = Math.max(0, pip.outerHeight - pip.innerHeight);
+    if (silentBannerHeight > 0) {
+      const bannerHeight = Math.max(
+        silentBannerHeight,
+        silentBannerRef.current?.offsetHeight ?? 0,
+      );
+      const targetHeight = islandHeight + bannerHeight + chromeHeight;
+      silentExpandedPipRef.current = pip;
+      if (pip.outerHeight < targetHeight) animateFloated(pip, targetHeight);
+      return;
+    }
+    if (silentExpandedPipRef.current === pip) {
+      silentExpandedPipRef.current = undefined;
+      animateFloated(pip, islandHeight + chromeHeight);
+    }
+  }, [framelessPip, open, pip, silentBannerHeight, statusFooterHeight]);
   const frameRef = useRef<HTMLElement>(null);
   const { consumeDrag, dragHandlers, moveTo, place, position, remember } =
     useDraggablePosition(
@@ -312,16 +461,6 @@ function MiniWindow({
     return () => observer.disconnect();
   }, [pip, showConversation]);
 
-  const state = session.state;
-  const muted = session.muted;
-  // A live call wakes up until the live model itself is connected, even once
-  // the microphone is heard; dictation wakes up until it listens.
-  const waking =
-    state.status === "connecting" ||
-    state.status === "idle" ||
-    Boolean(state.speechLoading) ||
-    Boolean(session.live?.waking);
-  const listening = Boolean(state.microphoneActive) && !muted && !waking;
   // Another Me leans in once each time the call wakes up.
   const [cheer, setCheer] = useState(0);
   const [wasWaking, setWasWaking] = useState(waking);
@@ -332,13 +471,11 @@ function MiniWindow({
   const status = t(
     voiceWindowStatus(
       { ...state, entered: session.entered },
-      { muted, waking: session.live?.waking },
+      { muted, silent: silentMicWarning, waking: session.live?.waking },
     ),
   );
   // The conversation is as tall as its words up to a preset; a dragged or
   // floated window gives it whatever its own height leaves below the island.
-  const footerHeight =
-    (notice ? statusRowHeight : 0) + (pendingMaterials ? statusRowHeight : 0);
   const conversationSize: CSSProperties = pip
     ? {
         height:
@@ -420,6 +557,14 @@ function MiniWindow({
                 text={t(m.working)}
               />
             ))}
+            {pendingSent ? (
+              <Bubble
+                author={t(commonMessages.you)}
+                own
+                pending
+                text={pendingSent}
+              />
+            ) : null}
             {heard ? (
               <Bubble author={t(commonMessages.you)} own pending text={heard} />
             ) : null}
@@ -435,15 +580,20 @@ function MiniWindow({
     <section
       aria-label={t(m.window)}
       className={
-        pip
-          ? cn(
-              // The island stays at the top, so the window can grow and
-              // shrink under it without the island moving.
-              "flex h-dvh w-full flex-col bg-app-voice-island",
-            )
-          : // One width open or not, so nothing on the island moves; the
-            // island alone is 48px tall, so 24px corners make it a pill.
-            "voice-mode-window app-floating-enter fixed z-[90] flex max-h-[calc(100dvh-32px)] max-w-[calc(100vw-32px)] flex-col rounded-3xl bg-app-voice-island shadow-xl"
+        framelessPip
+          ? // Matches the in-page capsule pixel-for-pixel inside a transparent
+            // frameless desktop window; an inset hairline keeps the pill edge
+            // crisp without stealing height from the 48px bar.
+            "flex h-dvh w-full flex-col overflow-hidden rounded-3xl bg-app-voice-island ring-1 ring-inset ring-app-border/60"
+          : pip
+            ? cn(
+                // The island stays at the top, so the window can grow and
+                // shrink under it without the island moving.
+                "flex h-dvh w-full flex-col bg-app-voice-island",
+              )
+            : // One width open or not, so nothing on the island moves; the
+              // island alone is 48px tall, so 24px corners make it a pill.
+              "voice-mode-window app-floating-enter fixed z-[90] flex max-h-[calc(100dvh-32px)] max-w-[calc(100vw-32px)] flex-col rounded-3xl bg-app-voice-island shadow-xl"
       }
       data-pip={pip ? true : undefined}
       data-size={
@@ -470,22 +620,29 @@ function MiniWindow({
         <header
           className={cn(
             "flex shrink-0 select-none items-center gap-2 bg-app-voice-island py-1.5 pl-2 pr-1.5 text-app-voice-island-ink",
-            pip ? "" : "cursor-grab touch-none active:cursor-grabbing",
+            framelessPip
+              ? cn(styles.pipDragRegion, "cursor-grab active:cursor-grabbing")
+              : pip
+                ? ""
+                : "cursor-grab touch-none active:cursor-grabbing",
           )}
           style={{ height: islandHeight }}
           {...(pip ? {} : dragHandlers)}
         >
           <VoiceAvatarBeat listening={listening} waking={waking}>
             <ActorAvatar
-              actorId={anotherMeActorId}
+              actorId={voiceActorId}
               cheer={cheer}
               kind="agent"
-              name="Another Me"
+              name={voiceName}
               size="xs"
             />
           </VoiceAvatarBeat>
           <button
-            className="min-w-[72px] truncate rounded text-left text-[14px] font-semibold leading-5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+            className={cn(
+              "min-w-[72px] truncate rounded text-left text-[14px] font-semibold leading-5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus",
+              framelessPip && styles.pipNoDrag,
+            )}
             onClick={() => {
               if (!consumeDrag())
                 void navigate(`/t/${tenantId}/rooms/${roomId}/chat`);
@@ -496,11 +653,21 @@ function MiniWindow({
             {status}
           </button>
           <span className="sr-only" role="status">
-            {voiceModeStatusLabel({ ...state, entered: session.entered }, t)}
+            {voiceModeStatusLabel(
+              {
+                ...state,
+                entered: session.entered,
+                microphoneSilent: silentMicWarning,
+              },
+              t,
+            )}
           </span>
           <IslandWave active={listening} />
           <span
-            className="ml-auto flex shrink-0 items-center gap-1.5"
+            className={cn(
+              "ml-auto flex shrink-0 items-center gap-1.5",
+              framelessPip && styles.pipNoDrag,
+            )}
             onPointerDown={(event) => event.stopPropagation()}
           >
             <span className="flex items-center gap-1.5">
@@ -564,6 +731,58 @@ function MiniWindow({
             </button>
           </span>
         </header>
+        {silentMicWarning ? (
+          <div
+            className="flex shrink-0 flex-col gap-1 border-t border-app-border bg-app-canvas px-3 py-1.5 text-[12px] leading-4 text-app-muted"
+            data-voice-silent-mic=""
+            ref={silentBannerRef}
+            role="alert"
+          >
+            <p className="flex items-start gap-1.5">
+              <Icon
+                className="mt-[2px] shrink-0 text-app-warning"
+                icon={AlertCircleIcon}
+                size={12}
+              />
+              <span>
+                {t(isMacDesktop ? m.silentMicMac : m.silentMicGeneral)}
+              </span>
+            </p>
+            {desktopPerms ? (
+              <div className="flex flex-wrap items-center gap-2 pl-[18px]">
+                <button
+                  className="rounded text-[11px] font-medium leading-4 text-app-ink underline decoration-app-border underline-offset-2 hover:decoration-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                  onClick={() =>
+                    void desktopPerms
+                      .act({
+                        action: "open_settings",
+                        subject: "linger",
+                        permission: "microphone",
+                      })
+                      .catch(() => undefined)
+                  }
+                  type="button"
+                >
+                  {t(m.openMicrophoneSettings)}
+                </button>
+                <button
+                  className="rounded text-[11px] font-medium leading-4 text-app-ink underline decoration-app-border underline-offset-2 hover:decoration-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
+                  data-voice-risk="confirm"
+                  disabled={restartingDesktop}
+                  onClick={() => {
+                    setRestartingDesktop(true);
+                    void desktopPerms
+                      .act({ action: "relaunch", subject: "linger" })
+                      .catch(() => setRestartingDesktop(false));
+                  }}
+                  type="button"
+                >
+                  {t(m.restartLinger)}
+                </button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
         {/* In the page the conversation slides open and shut under the
             island with the chat's own resize timing; a floated window moves
             itself, with the same timing, over a conversation that holds
@@ -832,12 +1051,13 @@ function floatedTarget(
   view: Window,
   open: boolean,
   openSize: { height: number; width: number } | undefined,
+  collapsedExtraHeight = 0,
 ) {
   const chromeHeight = view.outerHeight - view.innerHeight;
   const opened = openSize?.height ?? floatedConversationHeight + chromeHeight;
   return {
     body: opened - chromeHeight - islandHeight,
-    height: open ? opened : islandHeight + chromeHeight,
+    height: open ? opened : islandHeight + collapsedExtraHeight + chromeHeight,
     openSize: open
       ? openSize
       : { height: view.outerHeight, width: view.outerWidth },
@@ -854,7 +1074,7 @@ let floatedFrame: { view: Window; id: number } | undefined;
 function animateFloated(view: Window, height: number, done?: () => void) {
   if (floatedFrame) floatedFrame.view.cancelAnimationFrame(floatedFrame.id);
   floatedFrame = undefined;
-  const to = Math.min(height, view.screen.availHeight || height);
+  const to = Math.min(height, view.screen?.availHeight || height);
   const width = view.outerWidth;
   const resize = (next: number) => {
     try {

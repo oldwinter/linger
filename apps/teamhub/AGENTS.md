@@ -14,7 +14,8 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   (default GOMAXPROCS); CI does not run this suite.
 - `make -C apps/teamhub test-integration-process` and
   `make -C apps/teamhub test-integration-migrations`: run the build-tagged
-  process and fresh-install migration suites.
+  process and fresh-install migration suites. CI runs neither suite; its
+  `check (teamhub-migrations)` job runs only `TestFreshPostgresMigration`.
 - `make -C apps/teamhub generate`: regenerate OpenAPI and sqlc outputs after source changes.
 
 ## Structure
@@ -318,6 +319,14 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
 - Before importing upstream SQL, read [the fork migration history](migrations/README.md).
   This fork's published migration numbers identify its own SQL; imports receive
   new forward versions and preserve their SQL bodies and relative order.
+- The `check (teamhub-migrations)` CI job applies every migration to an empty
+  PostgreSQL service container. It runs `TestFreshPostgresMigration` through
+  `scripts/with-test-database.sh` with a caller-managed `TEST_DATABASE_URL`.
+  It runs when `migrations/`, the migration runner, its test harness,
+  `with-test-database.sh`, or `go.mod` change; `scripts/check-plan.mjs` holds
+  the paths. Run the same test locally before pushing a migration:
+  `./scripts/with-test-database.sh go test -tags=integration_migration_history ./tests/integration -count=1 -run '^TestFreshPostgresMigration$'`
+  from `apps/teamhub`.
 - Do not add an empty-database goose UpTo/DownTo integration test for every
   migration. Prove current behavior on the template clone. Fresh-install
   tests use `//go:build integration_migration_history` and stay off the
@@ -423,12 +432,16 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   `POST /v0/agent-runtime/local-computers/local-speech` publishing
   `local-speech` invalidations). `voice_sessions.speech_config` persists the
   resolved `SpeechDispatchConfig` for a session so LiveKit dispatch metadata
-  stays identical across reconnects and reconciles. `VoiceMediaPolicy` keeps
+  stays identical across reconnects and reconciles, and archive transcript
+  recovery routes `provider: "local"` sessions back to local ASR (via Node
+  Services `/internal/v1/voice/local-asr/transcribe` or `VOICE_LOCAL_ASR_URL`,
+  serially on 25 s non-overlapping quiet-cut blocks without requiring a Soniox
+  key) while cloud sessions continue recovering through Soniox. `VoiceMediaPolicy` keeps
   `voice_media_supported` as the unified boolean while adding optional
   `active_speech_provider`, `local_speech_enabled`, `local_speech_available`,
   and `local_speech_ready`.
-  `LINGER_LOCAL_SPEECH` (`on`/`off`, off by default; `scripts/local-defaults.env`
-  turns it on for `pnpm dev`) gates local speech: off, speech resolution reads
+  `LINGER_LOCAL_SPEECH` (`on`/`off`, on by default) gates local speech: off,
+  speech resolution reads
   no Computer and ignores `VOICE_LOCAL_ASR_URL`, a saved `local` preference
   resolves like `auto` (cloud Soniox when a key exists, else no
   transcription), the provider-keys answer carries no local ASR, a settings
@@ -490,6 +503,17 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   refusals return generic `MODEL_SOURCE_FAILED` (HTTP 502), and timeouts,
   `MODEL_SOURCE_EXPIRED`, or client disconnects return `MODEL_SOURCE_UNCONFIRMED`
   (HTTP 504).
+- Mobile Gateway (`internal/mobilegateway`) is gated by `TEAMHUB_MOBILE_ENABLED`
+  (default `false`). When off, TeamHub starts no LAN listener, Relay links, or
+  mobile push worker, reports `mobile_enabled: false` on `GET /v0/session`, and
+  answers `503 MOBILE_NOT_AVAILABLE` on `/v0/me/phone*` and `/v0/mobile/relays*`.
+  When enabled, it keeps one Relay control link per
+  enabled node in `mobile_relay_nodes` (`internal/mobilerelay`): the official
+  nodes TeamHub adds at start, a node `TEAMHUB_MOBILE_RELAY_URL` adds, and
+  custom nodes from `/v0/mobile/relays`. After any list change call
+  `syncMobileRelays`, which hands the enabled nodes to `Gateway.SetRelays`;
+  unchanged links stay up. `TEAMHUB_MOBILE_RELAY_URL` set empty keeps no
+  Relay link. docs/mobile.md and docs/adr/0005 describe the protocol.
 - Permission cards store the owner selected from the Computer's status before
   creation. Embedded Computer Use cards target Linger. Cards settle on grants
   for their stored subject. The request response returns the permission groups

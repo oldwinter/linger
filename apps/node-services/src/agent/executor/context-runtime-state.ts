@@ -6,10 +6,11 @@ import {
   type ExecutionContextRef,
 } from "./context-ref.js";
 import { materializeGhostResources, type SkillDescriptor } from "./ghost.js";
-import type {
-  PreviousRuntimeSession,
-  RuntimeExecutionFailure,
-  RuntimeSession as ProviderRuntimeSession,
+import {
+  isSupportedLocalRuntimeType,
+  type PreviousRuntimeSession,
+  type RuntimeExecutionFailure,
+  type RuntimeSession as ProviderRuntimeSession,
 } from "./provider.js";
 import type {
   LocalTurnStatus,
@@ -96,6 +97,11 @@ export interface LocalRun {
   terminal?: LocalRunTerminal;
 }
 
+export interface QueuedLocalRunPreview {
+  readonly runId: string;
+  readonly sourceInboxIds: readonly string[];
+}
+
 export interface ContextRuntimeStatePort {
   /** The Agent Service epoch a Runner execution checkpoint names. */
   executionEpoch?(): string;
@@ -112,6 +118,7 @@ export interface ContextRuntimeStatePort {
     readonly runId: string;
     readonly status: RunCancellationStatus;
   }>;
+  peekQueuedRun?(): RuntimeStateAwaitable<QueuedLocalRunPreview | null>;
   claimLocalRun(): RuntimeStateAwaitable<ClaimedLocalRun | null>;
   requeueLocalRun(runId: string): RuntimeStateAwaitable<void>;
   /**
@@ -323,6 +330,11 @@ export interface TeamHubContextRuntimeStateOptions {
   readonly ref: ExecutionContextRef;
   readonly configurationRevision: string;
   readonly providerKind: string;
+  /**
+   * Native Runtime type recorded on `"local"` checkpoints that omit `provider`
+   * and used as a legacy fallback when clearing pre-fix `"local"` checkpoints.
+   */
+  readonly nativeProviderType?: PreviousRuntimeSession["providerType"];
   /** The Context state an acceptance committed, for the Context record. */
   readonly onInputCommitted?: (state: AcceptedContextState) => void;
   /**
@@ -351,6 +363,9 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   readonly #contextKey: string;
   readonly #configurationRevision: string;
   readonly #providerKind: string;
+  readonly #nativeProviderType:
+    | PreviousRuntimeSession["providerType"]
+    | undefined;
   readonly #epoch: string;
   readonly #onInputCommitted:
     | ((state: AcceptedContextState) => void)
@@ -371,6 +386,9 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   // work-state read that started before the bump may predate that commit.
   #queuedWorkMark = 0;
   readonly #acceptedAt = new Map<string, number>();
+  readonly #locallyQueuedRuns = new Map<string, readonly string[]>();
+  #nextQueuedRun: QueuedLocalRunPreview | null = null;
+  #externalQueuedPending = false;
   #closed = false;
   readonly #terminalRecoveryStop = new AbortController();
 
@@ -385,6 +403,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
       throw new TypeError("providerKind must not be empty");
     }
     this.#providerKind = options.providerKind;
+    this.#nativeProviderType = options.nativeProviderType;
     this.#epoch = options.client.epoch;
     this.#onInputCommitted = options.onInputCommitted;
     this.#trackOwnRevisionAdvance = options.trackOwnRevisionAdvance;
@@ -459,6 +478,10 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     });
     if (result.created) {
       this.#recordAcceptedRun(result.run_id);
+      this.#locallyQueuedRuns.set(
+        result.run_id,
+        collectSourceInboxIds(messages),
+      );
       // A freshly created Run is authoritative queued work. A repeated
       // submission adds no new information: the original commit or the last
       // refresh already set the truthful local pending state.
@@ -485,8 +508,10 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
       epoch: this.#epoch,
       run_id: submitted.run_id,
     });
-    if (result.status === "canceled" || result.status === "already_terminal")
+    if (result.status === "canceled" || result.status === "already_terminal") {
       this.#acceptedAt.delete(submitted.run_id);
+      this.#locallyQueuedRuns.delete(submitted.run_id);
+    }
     await this.#refreshWorkState();
     return { runId: submitted.run_id, status: result.status };
   }
@@ -495,8 +520,26 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     return this.#epoch;
   }
 
+  async peekQueuedRun(): Promise<QueuedLocalRunPreview | null> {
+    this.#assertOpen();
+    if (this.#nextQueuedRun) return this.#nextQueuedRun;
+    if (this.#locallyQueuedRuns.size === 1 && !this.#externalQueuedPending) {
+      const [entry] = this.#locallyQueuedRuns;
+      if (entry) return { runId: entry[0], sourceInboxIds: entry[1] };
+    }
+    await this.#refreshWorkState();
+    if (this.#nextQueuedRun) return this.#nextQueuedRun;
+    const [entry] = this.#locallyQueuedRuns;
+    return entry &&
+      this.#locallyQueuedRuns.size === 1 &&
+      !this.#externalQueuedPending
+      ? { runId: entry[0], sourceInboxIds: entry[1] }
+      : null;
+  }
+
   async claimLocalRun(): Promise<ClaimedLocalRun | null> {
     this.#assertOpen();
+    this.#nextQueuedRun = null;
     const revisionAdvanced = this.#trackOwnRevisionAdvance?.();
     const result = await this.#client.claimRun({
       context_key: this.#contextKey,
@@ -508,6 +551,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
       return null;
     }
     revisionAdvanced?.();
+    this.#locallyQueuedRuns.delete(result.run.run_id);
     // The claim response is the durable handoff. Finish/requeue refresh latest
     // work, and racing notifications retain their own refresh request.
     this.#hasQueuedRuns = false;
@@ -618,6 +662,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
           this.#pendingResources = undefined;
         }
         this.#acceptedAt.delete(runId);
+        this.#locallyQueuedRuns.delete(runId);
         // TeamHub keeps a cancellation it wrote for a reason and returns it.
         upstreamCanceled =
           result.run.status === "canceled" && terminal.type !== "canceled";
@@ -698,6 +743,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     if (run.status !== "canceled" || run.terminal?.type !== "canceled")
       return null;
     this.#acceptedAt.delete(runId);
+    this.#locallyQueuedRuns.delete(runId);
     if (context.terminal_reason) return { type: "canceled" };
     // TeamHub records why it canceled a Run (Task archive or completion,
     // membership revocation, Context deletion). The executor's own cancellation
@@ -714,8 +760,11 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
       epoch: this.#epoch,
       run_id: runId,
     });
-    if (result.status === "canceled" || result.status === "already_terminal")
+    if (result.status === "canceled" || result.status === "already_terminal") {
       this.#acceptedAt.delete(runId);
+      this.#locallyQueuedRuns.delete(runId);
+      if (this.#nextQueuedRun?.runId === runId) this.#nextQueuedRun = null;
+    }
     await this.#refreshWorkState();
     return result.status;
   }
@@ -733,8 +782,11 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
       result.status === "succeeded" ||
       result.status === "failed" ||
       result.status === "canceled"
-    )
+    ) {
       this.#acceptedAt.delete(runId);
+      this.#locallyQueuedRuns.delete(runId);
+      if (this.#nextQueuedRun?.runId === runId) this.#nextQueuedRun = null;
+    }
     const terminal = result.terminal as LocalRunTerminal | undefined;
     return {
       runId: result.run_id,
@@ -762,7 +814,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
 
   async enqueueSteer(
     groupId: string,
-    _messages: NonEmptyReadonlyArray<Message>,
+    messages: NonEmptyReadonlyArray<Message>,
   ): Promise<string> {
     this.#assertOpen();
     const result = await this.#client.enqueueSteer({
@@ -771,6 +823,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
       group_id: groupId,
     });
     this.#recordAcceptedRun(result.run_id);
+    this.#locallyQueuedRuns.set(result.run_id, collectSourceInboxIds(messages));
     await this.#refreshWorkState();
     return result.run_id;
   }
@@ -889,7 +942,10 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     this.#assertOpen();
     this.#pendingResources = undefined;
     if (!this.#session) return false;
-    const identity = extractPersistedSessionIdentity(this.#session);
+    const identity = extractPersistedSessionIdentity(
+      this.#session,
+      this.#nativeProviderType,
+    );
     const result = await this.#client.clearSession({
       context_key: this.#contextKey,
       epoch: this.#epoch,
@@ -912,6 +968,9 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   async close(): Promise<void> {
     this.#closed = true;
     this.#acceptedAt.clear();
+    this.#locallyQueuedRuns.clear();
+    this.#nextQueuedRun = null;
+    this.#externalQueuedPending = false;
     this.#terminalRecoveryStop.abort();
   }
 
@@ -953,13 +1012,20 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
       throw new TypeError(
         "Pending native RuntimeSession must not be checkpointed",
       );
+    const persistedSession =
+      isRecord(session) &&
+      this.#providerKind === "local" &&
+      this.#nativeProviderType &&
+      session.provider === undefined
+        ? { ...session, provider: this.#nativeProviderType }
+        : session;
     return {
       expected_revision: this.#session?.revision ?? "0",
       provider_kind: this.#providerKind,
       schema_version: resources ? "2" : "1",
       session: resources
-        ? { nativeSession: session, executionResources: resources }
-        : (session as Record<string, unknown>),
+        ? { nativeSession: persistedSession, executionResources: resources }
+        : (persistedSession as Record<string, unknown>),
       ...(threadId ? { thread_id: threadId } : {}),
       configuration_revision: this.#configurationRevision,
     };
@@ -978,6 +1044,19 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     const queuedMeanwhile = mark !== this.#queuedWorkMark;
     this.#hasQueuedRuns = state.has_queued_runs || queuedMeanwhile;
     this.#hasPendingWork = state.has_pending_work || queuedMeanwhile;
+    if (!this.#hasQueuedRuns) {
+      this.#locallyQueuedRuns.clear();
+    }
+    this.#nextQueuedRun =
+      !queuedMeanwhile && state.next_queued_run
+        ? {
+            runId: state.next_queued_run.run_id,
+            sourceInboxIds: state.next_queued_run.initial_source_ids,
+          }
+        : null;
+    if (!queuedMeanwhile) {
+      this.#externalQueuedPending = false;
+    }
     const steers = (state.message_steers ?? []).flatMap((input) =>
       input.steer_group_id
         ? [
@@ -1012,6 +1091,8 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
    * so the execution loop claims without reading work state first.
    */
   noteQueuedRun(): void {
+    this.#nextQueuedRun = null;
+    this.#externalQueuedPending = true;
     this.#recordQueuedWork();
   }
 
@@ -1025,6 +1106,12 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     if (this.#closed) throw new Error("TeamHub Runtime state is closed");
   }
 }
+
+const collectSourceInboxIds = (
+  messages: readonly Message[],
+): readonly string[] => [
+  ...new Set(messages.flatMap((message) => message.sourceInboxIds ?? [])),
+];
 
 const toRuntimeInput = (
   message: Message,
@@ -1065,27 +1152,58 @@ const stringValue = (value: unknown): string | undefined =>
 
 const extractPersistedSessionIdentity = (
   session: TeamHubRuntimeSession,
+  fallbackProviderType?: PreviousRuntimeSession["providerType"],
 ): PreviousRuntimeSession | null => {
-  const providerType = session.provider_kind;
-  if (
-    providerType !== "codex" &&
-    providerType !== "claude" &&
-    providerType !== "pi" &&
-    providerType !== "antigravity"
-  ) {
+  let native: Record<string, unknown> | null;
+  try {
+    native = readRuntimeSessionCheckpoint(session).nativeSession;
+  } catch {
+    return null;
+  }
+  if (native?.lingerMaterialized === false) {
     return null;
   }
   const directThreadId = stringValue(session.thread_id);
-  if (directThreadId) {
-    return { providerType, sessionId: directThreadId };
+  const nativeThreadId = native ? stringValue(native.threadId) : undefined;
+  const nativeSessionId = native ? stringValue(native.sessionId) : undefined;
+  const sessionId = directThreadId ?? nativeThreadId ?? nativeSessionId;
+  if (!sessionId) {
+    return null;
   }
-  const parsed = readRuntimeSessionCheckpoint(session);
-  const native = parsed.nativeSession;
-  if (!native) return null;
-  const sessionId =
-    stringValue(native.threadId) ?? stringValue(native.sessionId);
-  if (!sessionId) return null;
-  return { providerType, sessionId };
+  if (isSupportedLocalRuntimeType(session.provider_kind)) {
+    return { providerType: session.provider_kind, sessionId };
+  }
+  if (session.provider_kind !== "local") {
+    return null;
+  }
+  if (isSupportedLocalRuntimeType(native?.provider)) {
+    return { providerType: native.provider, sessionId };
+  }
+  if (!fallbackProviderType) {
+    return null;
+  }
+  // Legacy checkpoints written before `provider` was recorded on Codex and
+  // Antigravity carry only `threadId` (Claude and Pi persist `provider` +
+  // `sessionId`), so never misattribute a threadId-only checkpoint to Claude
+  // or Pi or a sessionId-only checkpoint to Codex or Antigravity.
+  const hasThreadId = Boolean(directThreadId || nativeThreadId);
+  if (
+    hasThreadId &&
+    !nativeSessionId &&
+    fallbackProviderType !== "codex" &&
+    fallbackProviderType !== "antigravity"
+  ) {
+    return null;
+  }
+  if (
+    !hasThreadId &&
+    nativeSessionId &&
+    fallbackProviderType !== "claude" &&
+    fallbackProviderType !== "pi"
+  ) {
+    return null;
+  }
+  return { providerType: fallbackProviderType, sessionId };
 };
 
 const isTransientTerminalFailure = (error: unknown): boolean =>

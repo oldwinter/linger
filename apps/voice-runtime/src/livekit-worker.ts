@@ -18,14 +18,34 @@ import {
 import type { components as PublicComponents } from "@linger/wire-contracts/teamhub-public/types";
 
 import type { ASRProvider, ASRStream } from "./asr.js";
-import { DictationASRStream } from "./dictation-asr.js";
+import {
+  defaultDictationFlushTimeoutMs,
+  DictationASRStream,
+} from "./dictation-asr.js";
 import { asError } from "@linger/service-kit";
 import { VoiceFailure } from "./voice-failure.js";
 import { isLocalModelFailure } from "./local-asr.js";
 
 const defaultAsrFlushTimeoutMs = 5_000;
 export const localAsrFlushTimeoutMs = 20_000;
+/**
+ * Local speech decodes queued segments serially on the owner's machine.
+ * Give recording stop up to 45 s to drain backlog; during shutdown the
+ * absolute 65 s deadline bounds finish + event drain while reserving budget
+ * for the final track_ended callback. Dictation keeps localAsrFlushTimeoutMs.
+ */
+export const localRecordingAsrFlushTimeoutMs = 45_000;
+const dictationOuterFlushFloorMs = 20_000;
+const dictationOuterFlushHeadroomMs = 2_000;
 const teamHubCallbackBudgetMs = 8_000;
+/**
+ * Reserves budget at the end of shutdown for reportTrackEnded (8 s), an
+ * in-flight readinessUpdate (up to 1 s), and releaseConsumer cleanup.
+ */
+export const shutdownTailReserveMs = teamHubCallbackBudgetMs + 2_000;
+export const shutdownFlushTimeoutMs = 65_000;
+const asrDrainTimeoutMs = 30_000;
+const minimumAsrDrainReserveMs = teamHubCallbackBudgetMs;
 export const teamHubCallbackRetryDelaysMs = [
   100, 250, 500, 1_000, 2_000, 4_000,
 ] as const;
@@ -57,6 +77,7 @@ interface CurrentVoiceTrack {
 export class VoiceTrackWorker {
   private readonly active = new Set<Promise<void>>();
   private readonly shutdownController = new AbortController();
+  private shutdownDeadlineMs?: number;
   private sessionCreatedAtMs = 0;
   private currentTrack?: CurrentVoiceTrack;
   private trackTail: Promise<void> = Promise.resolve();
@@ -67,6 +88,7 @@ export class VoiceTrackWorker {
   private readonly dictationCommitIds = new Set<string>();
 
   private readonly asrFlushTimeoutMs: number;
+  private readonly dictationFlushTimeoutMs?: number;
 
   constructor(
     private readonly client: TeamHubVoiceRuntimeClient,
@@ -78,6 +100,7 @@ export class VoiceTrackWorker {
   ) {
     this.asrFlushTimeoutMs =
       options?.asrFlushTimeoutMs ?? defaultAsrFlushTimeoutMs;
+    this.dictationFlushTimeoutMs = options?.asrFlushTimeoutMs;
   }
 
   async run(ctx: JobContext): Promise<void> {
@@ -253,12 +276,13 @@ export class VoiceTrackWorker {
     }, 1_000);
     ctx.addShutdownCallback(async () => {
       clearInterval(idleTimer);
+      this.shutdownDeadlineMs = Date.now() + shutdownFlushTimeoutMs;
       this.shutdownController.abort();
       this.currentTrack?.controller.abort();
       try {
         await withTimeout(
           Promise.all(this.active),
-          65_000,
+          shutdownFlushTimeoutMs,
           "Voice Runtime shutdown flush timed out",
         );
       } catch {
@@ -324,7 +348,11 @@ export class VoiceTrackWorker {
     try {
       const opened = await withTimeout<ASRStream>(
         this.dictation
-          ? DictationASRStream.open(this.asr, controller.signal)
+          ? DictationASRStream.open(
+              this.asr,
+              controller.signal,
+              this.dictationFlushTimeoutMs,
+            )
           : this.asr.open(controller.signal),
         5_000,
         "ASR connection timed out",
@@ -392,8 +420,18 @@ export class VoiceTrackWorker {
       await waitForASRFlush(
         opened,
         eventTask,
-        this.dictation ? 20_000 : this.asrFlushTimeoutMs,
-        30_000,
+        this.dictation
+          ? Math.max(
+              dictationOuterFlushFloorMs,
+              (this.dictationFlushTimeoutMs ?? defaultDictationFlushTimeoutMs) +
+                dictationOuterFlushHeadroomMs,
+            )
+          : this.asrFlushTimeoutMs,
+        asrDrainTimeoutMs,
+        () =>
+          this.shutdownDeadlineMs === undefined
+            ? undefined
+            : this.shutdownDeadlineMs - shutdownTailReserveMs,
       );
       await this.reportTrackEnded(
         voiceSessionId,
@@ -1021,17 +1059,29 @@ function waitForAbortableDelay(delayMs: number, signal: AbortSignal) {
   });
 }
 
-export function voiceTrackFailureCode(error: unknown): string {
+export function voiceTrackFailureCode(error: unknown, depth = 0): string {
+  if (depth > 4) return "unknown";
   if (error instanceof TeamHubVoiceRuntimeError)
     return `teamhub_http_${error.status}`;
   if (!(error instanceof Error)) return "unknown";
   if (error instanceof VoiceFailure) return error.code;
+  if (error instanceof AggregateError) {
+    for (const nested of error.errors) {
+      const nestedCode = voiceTrackFailureCode(nested, depth + 1);
+      if (nestedCode !== "unknown") return nestedCode;
+    }
+  }
   const code = "code" in error ? error.code : undefined;
-  if (typeof code !== "string") return "unknown";
-  return (
-    networkFailureCodes[code] ??
-    (tlsErrorCode.test(code) ? "network_tls" : "unknown")
-  );
+  if (typeof code === "string") {
+    return (
+      networkFailureCodes[code] ??
+      (tlsErrorCode.test(code) ? "network_tls" : "unknown")
+    );
+  }
+  if ("cause" in error && error.cause !== undefined) {
+    return voiceTrackFailureCode(error.cause, depth + 1);
+  }
+  return "unknown";
 }
 
 // Node's system error codes for a connection that never reached the provider.
@@ -1116,16 +1166,33 @@ export const waitForASRFlush = async (
   eventTask: Promise<void>,
   timeoutMs: number,
   drainTimeoutMs = timeoutMs,
+  getFlushDeadlineMs?: () => number | undefined,
 ) => {
+  const initialDeadlineMs = getFlushDeadlineMs?.();
+  const finishTimeoutMs =
+    initialDeadlineMs === undefined
+      ? timeoutMs
+      : Math.max(
+          1,
+          Math.min(
+            timeoutMs,
+            initialDeadlineMs - Date.now() - minimumAsrDrainReserveMs,
+          ),
+        );
   await withTimeout(
     stream.finish(),
-    timeoutMs,
+    finishTimeoutMs,
     "ASR finish timed out",
     "asr_finish_timeout",
   );
+  const drainDeadlineMs = getFlushDeadlineMs?.();
+  const effectiveDrainTimeoutMs =
+    drainDeadlineMs === undefined
+      ? drainTimeoutMs
+      : Math.max(1, Math.min(drainTimeoutMs, drainDeadlineMs - Date.now()));
   await withTimeout(
     eventTask,
-    drainTimeoutMs,
+    effectiveDrainTimeoutMs,
     "ASR final drain timed out",
     "asr_drain_timeout",
   );

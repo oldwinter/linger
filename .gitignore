@@ -56,3 +56,6 @@ __pycache__/
 .e2e/ctrf.json
 .e2e/logs/
 .e2e/videos/
+
+# The Desktop app builds TeamHub for a source checkout here.
+.simplexai-runtime/
