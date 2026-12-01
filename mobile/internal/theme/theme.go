@@ -213,33 +213,51 @@ func Extra(t *ui.Theme) ExtraTokens {
 	return townLightExtra
 }
 
-// TerminalPalette holds the monospace terminal plate colors. The plate stays dark in both
+// TerminalPalette holds the monospace terminal and unified diff plate colors. The plate stays dark in both
 // Town themes, so it ships one palette per appearance rather than reusing ui.Theme tokens.
 type TerminalPalette struct {
-	Bg       ui.Color
-	HeaderBg ui.Color
-	Border   ui.Color
-	Ink      ui.Color
-	Muted    ui.Color
-	PillBg   ui.Color
+	Bg         ui.Color
+	HeaderBg   ui.Color
+	Border     ui.Color
+	Ink        ui.Color
+	Muted      ui.Color
+	PillBg     ui.Color
+	DiffHunkFg ui.Color
+	DiffHunkBg ui.Color
+	DiffAddFg  ui.Color
+	DiffAddBg  ui.Color
+	DiffDelFg  ui.Color
+	DiffDelBg  ui.Color
 }
 
 var (
 	terminalPaletteLight = TerminalPalette{
-		Bg:       ui.Hex("#161613"),
-		HeaderBg: ui.Hex("#1F1F1B"),
-		Border:   ui.RGBA(23, 23, 20, 0.16),
-		Ink:      ui.Hex("#F3F2EB"),
-		Muted:    ui.Hex("#B5B3A7"),
-		PillBg:   ui.Hex("#2B2B25"),
+		Bg:         ui.Hex("#161613"),
+		HeaderBg:   ui.Hex("#1F1F1B"),
+		Border:     ui.RGBA(23, 23, 20, 0.16),
+		Ink:        ui.Hex("#F3F2EB"),
+		Muted:      ui.Hex("#B5B3A7"),
+		PillBg:     ui.Hex("#2B2B25"),
+		DiffHunkFg: ui.Hex("#7CC5FF"),
+		DiffHunkBg: ui.RGBA(124, 197, 255, 0.14),
+		DiffAddFg:  ui.Hex("#7CE8A5"),
+		DiffAddBg:  ui.RGBA(45, 164, 78, 0.20),
+		DiffDelFg:  ui.Hex("#FF9B9B"),
+		DiffDelBg:  ui.RGBA(248, 81, 73, 0.20),
 	}
 	terminalPaletteDark = TerminalPalette{
-		Bg:       ui.Hex("#0C0C0A"),
-		HeaderBg: ui.Hex("#161613"),
-		Border:   ui.RGBA(243, 242, 235, 0.12),
-		Ink:      ui.Hex("#F3F2EB"),
-		Muted:    ui.Hex("#AAA89C"),
-		PillBg:   ui.Hex("#242420"),
+		Bg:         ui.Hex("#0C0C0A"),
+		HeaderBg:   ui.Hex("#161613"),
+		Border:     ui.RGBA(243, 242, 235, 0.12),
+		Ink:        ui.Hex("#F3F2EB"),
+		Muted:      ui.Hex("#AAA89C"),
+		PillBg:     ui.Hex("#242420"),
+		DiffHunkFg: ui.Hex("#7CC5FF"),
+		DiffHunkBg: ui.RGBA(124, 197, 255, 0.14),
+		DiffAddFg:  ui.Hex("#7CE8A5"),
+		DiffAddBg:  ui.RGBA(45, 164, 78, 0.22),
+		DiffDelFg:  ui.Hex("#FF9B9B"),
+		DiffDelBg:  ui.RGBA(248, 81, 73, 0.22),
 	}
 )
 

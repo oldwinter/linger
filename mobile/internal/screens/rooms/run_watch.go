@@ -160,6 +160,12 @@ func (ctl *Controller) ViewRunWatch(c *ui.Context, snap state.Snapshot, roomID, 
 						ctl.openBackgroundTasks(roomID)
 					}
 				})
+				histBtn := components.SecondaryTouchButton(c, i18n.T("run.history_btn"), false)
+				histBtn.FillWidth().MinHeight(theme.TouchTarget)
+				if histBtn.Clicked() {
+					components.HapticLight()
+					ctl.openRunHistory(roomID)
+				}
 				stopBtn := components.DangerTouchButton(c, i18n.T("run.stop_run"), runMeta != nil && runMeta.Status != "active")
 				stopBtn.FillWidth().MinHeight(theme.TouchTarget)
 				if stopBtn.Clicked() {
@@ -217,14 +223,77 @@ func (ctl *Controller) ViewRunWatch(c *ui.Context, snap state.Snapshot, roomID, 
 				})
 			}
 
-			// Expandable Tool / Activity Timeline
-			components.SectionCard(c, i18n.Tf("run.activities_title", map[string]any{"count": len(activities)}), i18n.T("run.activities_subtitle"), nil, func() {
+			// Expandable, Filterable & Searchable Tool / Activity Timeline
+			allExpanded := len(activities) > 0
+			if allExpanded {
+				ctl.mu.Lock()
+				for _, act := range activities {
+					if !ctl.expandedActivities[act.ID] {
+						allExpanded = false
+						break
+					}
+				}
+				ctl.mu.Unlock()
+			}
+			var actTrailing func()
+			if len(activities) > 0 {
+				actTrailing = func() {
+					lbl := i18n.T("run.expand_all")
+					if allExpanded {
+						lbl = i18n.T("run.collapse_all")
+					}
+					btn := components.CompactSecondaryButton(c, lbl, nil, false)
+					if btn.Clicked() {
+						components.HapticLight()
+						ctl.mu.Lock()
+						for _, act := range activities {
+							ctl.expandedActivities[act.ID] = !allExpanded
+						}
+						ctl.mu.Unlock()
+					}
+				}
+			}
+			components.SectionCard(c, i18n.Tf("run.activities_title", map[string]any{"count": len(activities)}), i18n.T("run.activities_subtitle"), actTrailing, func() {
 				if len(activities) == 0 {
 					ui.Text(c, i18n.T("run.activities_empty")).FontSize(13).TextColor(t.TextMuted)
 					return
 				}
+
 				ui.Column(c).FillWidth().Gap(8).Children(func() {
-					for _, act := range activities {
+					ui.TextInput(c.Key("run_act_search_"+runID), &ctl.runActivityQuery).FillWidth().MinHeight(42).
+						Placeholder(i18n.T("run.activities_search_placeholder")).
+						Label(i18n.T("run.activities_search_a11y"))
+					if components.SegmentedControl(c, &ctl.runActivityFilter,
+						i18n.T("run.filter.all"),
+						i18n.T("run.filter.running"),
+						i18n.T("run.filter.failed"),
+						i18n.T("run.filter.commands")) {
+						components.HapticLight()
+					}
+				})
+
+				needle := strings.ToLower(strings.TrimSpace(ctl.runActivityQuery))
+				filteredActs := make([]*trackedActivity, 0, len(activities))
+				for _, act := range activities {
+					if !matchesActivityFilter(act, ctl.runActivityFilter, needle) {
+						continue
+					}
+					filteredActs = append(filteredActs, act)
+				}
+				if len(filteredActs) == 0 {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+						ui.Text(c, i18n.T("run.activities_filter_empty")).FontSize(12.5).TextColor(t.TextMuted).Grow(1).Basis(0)
+						resetBtn := components.CompactSecondaryButton(c, i18n.T("live.runs.filter_reset"), nil, false)
+						if resetBtn.Clicked() {
+							ctl.runActivityFilter = 0
+							ctl.runActivityQuery = ""
+						}
+					})
+					return
+				}
+
+				ui.Column(c).FillWidth().Gap(8).Children(func() {
+					for _, act := range filteredActs {
 						act := act
 						ctl.mu.Lock()
 						expanded := ctl.expandedActivities[act.ID]
@@ -308,9 +377,138 @@ func (ctl *Controller) ViewRunWatch(c *ui.Context, snap state.Snapshot, roomID, 
 		},
 	})
 
-	// Background Tasks Sheet & confirmation ActionSheet
+	// Background Tasks Sheet, Run History Sheet & confirmation ActionSheet
 	ctl.viewBackgroundTasksSheet(c, roomID)
 	ctl.viewCancelBackgroundTaskConfirm(c)
+	ctl.viewRunHistorySheet(c, roomID, runID)
+}
+
+func matchesActivityFilter(act *trackedActivity, filter int, needle string) bool {
+	switch filter {
+	case 1: // Running
+		if act.Outcome != "" {
+			return false
+		}
+	case 2: // Failed
+		if act.Outcome == "" || act.Outcome == "succeeded" || act.Outcome == "completed" {
+			return false
+		}
+	case 3: // Commands
+		k := strings.ToLower(act.Kind)
+		if !strings.Contains(k, "command") && !strings.Contains(k, "bash") && !strings.Contains(k, "shell") && !strings.Contains(k, "exec") && !strings.Contains(k, "tool") {
+			return false
+		}
+	}
+	if needle == "" {
+		return true
+	}
+	if strings.Contains(strings.ToLower(act.Title), needle) ||
+		strings.Contains(strings.ToLower(act.Detail), needle) ||
+		strings.Contains(strings.ToLower(act.Kind), needle) {
+		return true
+	}
+	for _, blk := range act.Blocks {
+		if strings.Contains(strings.ToLower(blk.Text), needle) ||
+			strings.Contains(strings.ToLower(blk.Code), needle) ||
+			strings.Contains(strings.ToLower(blk.Content), needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func (ctl *Controller) openRunHistory(roomID string) {
+	ctl.mu.Lock()
+	ctl.runHistoryOpen = true
+	ctl.runHistoryLoading = true
+	ctl.mu.Unlock()
+	ctl.store.Notify()
+
+	go func() {
+		if cl := ctl.store.Client(); cl != nil {
+			items, err := cl.ListRoomRuntimePresentationRuns(context.Background(), roomID)
+			ctl.mu.Lock()
+			ctl.runHistoryLoading = false
+			if err == nil {
+				ctl.runHistory = items
+			}
+			ctl.mu.Unlock()
+			ctl.store.Notify()
+			return
+		}
+		ctl.mu.Lock()
+		ctl.runHistoryLoading = false
+		ctl.mu.Unlock()
+		ctl.store.Notify()
+	}()
+}
+
+func (ctl *Controller) viewRunHistorySheet(c *ui.Context, roomID, currentRunID string) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+	mobile.Sheet(c, &ctl.runHistoryOpen, mobile.SheetOptions{
+		Detents: []float32{0.58, 0.88},
+		Label:   i18n.T("run.history_title"),
+	}, func() {
+		ctl.mu.Lock()
+		runs := append([]api.RuntimePresentationRun(nil), ctl.runHistory...)
+		loading := ctl.runHistoryLoading
+		ctl.mu.Unlock()
+
+		ui.Scroll(c).FillWidth().Grow(1).Basis(0).Children(func() {
+			ui.Column(c).FillWidth().Padding(12, 16, 24, 16).Gap(10).Children(func() {
+				ui.Text(c, i18n.T("run.history_title")).FontSize(18).Bold().TextColor(t.Text)
+				ui.Text(c, i18n.T("run.history_subtitle")).FontSize(12.5).TextColor(t.TextMuted)
+				if loading && len(runs) == 0 {
+					components.LoadingSkeleton(c, 3)
+					return
+				}
+				if len(runs) == 0 {
+					ui.Text(c, i18n.T("run.history_empty")).FontSize(13).TextColor(t.TextMuted)
+					return
+				}
+				for _, r := range runs {
+					r := r
+					isCurrent := r.RunID == currentRunID
+					name := r.RunID
+					if r.Agent != nil && r.Agent.DisplayName != "" {
+						name = r.Agent.DisplayName
+					}
+					tone := components.ToneInfo
+					switch r.Status {
+					case "completed", "succeeded":
+						tone = components.ToneSuccess
+					case "aborted", "failed":
+						tone = components.ToneDanger
+					}
+					borderCol := ex.SubtleBorder
+					if isCurrent {
+						borderCol = t.Accent
+					}
+					row := ui.Row(c.Key("hist_"+r.RunID)).FillWidth().MinHeight(54).Padding(10, 12).Gap(10).
+						Radius(12).Background(ex.MutedBg).Border(1, borderCol).AlignItems(ui.Center).
+						Role(ui.RoleButton).Label(r.RunID)
+					row.Children(func() {
+						ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+							ui.Text(c, name).FontSize(14).FontWeight(600).TextColor(t.Text).MaxLines(1)
+							ui.Text(c, i18n.Tf("live.run_ordinal", map[string]any{
+								"ordinal": r.PublishedThroughOrdinal,
+								"id":      r.RunID,
+							})).FontSize(11.5).TextColor(t.TextMuted).MaxLines(1)
+						})
+						components.StatusDotPill(c, i18n.StatusLabel(r.Status), tone)
+					})
+					if row.Clicked() {
+						components.HapticLight()
+						ctl.runHistoryOpen = false
+						if !isCurrent {
+							ctl.OpenRunWatch(roomID, r.RunID)
+						}
+					}
+				}
+			})
+		})
+	})
 }
 
 func (ctl *Controller) openBackgroundTasks(roomID string) {

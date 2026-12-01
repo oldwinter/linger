@@ -464,6 +464,37 @@ func (s *Store) UpsertHost(profile HostProfile) error {
 	return s.prefs.Set(prefsHostsKey, s.hosts)
 }
 
+// UpdateHostRTT atomically updates LastRTTMs on an existing host profile without
+// overwriting concurrent metadata edits or resurrecting a removed host.
+func (s *Store) UpdateHostRTT(id string, rttMs int) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.hosts {
+		if s.hosts[i].ID == id {
+			s.hosts[i].LastRTTMs = rttMs
+			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+		}
+	}
+	return false, nil
+}
+
+// UpdateHostMeta atomically updates a saved host's display name and Tailscale
+// failover URL without overwriting concurrent RTT updates or resurrecting a removed host.
+func (s *Store) UpdateHostMeta(id, name, tailscaleURL string) (bool, error) {
+	name = strings.TrimSpace(name)
+	tailscaleURL = strings.TrimRight(strings.TrimSpace(tailscaleURL), "/")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.hosts {
+		if s.hosts[i].ID == id {
+			s.hosts[i].Name = name
+			s.hosts[i].TailscaleURL = tailscaleURL
+			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+		}
+	}
+	return false, nil
+}
+
 // RemoveHost removes a host profile, clears active host if it matched, and deletes its secret.
 func (s *Store) RemoveHost(id string) error {
 	s.mu.Lock()

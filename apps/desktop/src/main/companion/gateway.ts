@@ -17,6 +17,14 @@ import {
 } from "./network.js";
 import { extractSessionFromSetCookie, type PairingManager } from "./pairing.js";
 import type { TlsMaterial } from "./tls.js";
+import {
+  discoverWorkspaceRoots,
+  inspectWorkspaceGit,
+  listWorkspaceTree,
+  readWorkspaceFile,
+  summarizeWorkspace,
+  type WorkspaceRootSpec,
+} from "./workspace-inspector.js";
 
 export interface CompanionRuntimeStatusSnapshot {
   readonly computer_id: string | null;
@@ -45,10 +53,14 @@ export interface CompanionGatewayOptions {
   readonly getDocumentRuntimeUrl: () => string | undefined;
   readonly getStatusSnapshot: () => CompanionRuntimeStatusSnapshot;
   readonly getHerdrCoreBridge?: () => HerdrCoreLocalBridge | undefined;
+  readonly getWorkspaceRoots?: () => readonly WorkspaceRootSpec[];
   readonly onConnectionsChanged?: () => void;
   readonly log?: Logger;
   readonly pairRateLimitMax?: number;
   readonly pairRateLimitWindowMs?: number;
+  readonly maxSsePerDevice?: number;
+  readonly maxSseTotal?: number;
+  readonly upstreamHeaderTimeoutMs?: number;
 }
 
 interface ActiveConnection {
@@ -62,6 +74,9 @@ const MAX_JSON_BODY_BYTES = 16 * 1024;
 const ADDRESS_CACHE_TTL_MS = 10_000;
 const DEFAULT_PAIR_RATE_LIMIT_MAX = 15;
 const DEFAULT_PAIR_RATE_LIMIT_WINDOW_MS = 60_000;
+const DEFAULT_MAX_SSE_PER_DEVICE = 4;
+const DEFAULT_MAX_SSE_TOTAL = 16;
+const DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS = 15_000;
 
 const STRIPPED_UPSTREAM_HEADERS = new Set([
   "authorization",
@@ -314,7 +329,10 @@ function buildUpstreamHeaders(
 function isSsePath(pathname: string): boolean {
   return (
     pathname === "/v0/events" ||
-    /^\/v0\/voice-sessions\/[^/]+\/events\/stream$/u.test(pathname)
+    /^\/v0\/voice-sessions\/[^/]+\/events\/stream$/u.test(pathname) ||
+    /^\/v0\/tenants\/[^/]+\/local-computers\/[^/]+\/system-telemetry\/stream$/u.test(
+      pathname,
+    )
   );
 }
 
@@ -330,6 +348,7 @@ export class CompanionGateway {
   #nextConnectionId = 1;
   #server: http.Server | https.Server | undefined;
   #listenPort: number | undefined;
+  #startedAt = 0;
   #cachedAddresses:
     | { readonly at: number; readonly value: DiscoveredAddresses }
     | undefined;
@@ -448,6 +467,7 @@ export class CompanionGateway {
 
     this.#server = server;
     this.#listenPort = boundPort;
+    this.#startedAt = Date.now();
     this.#options.log?.info("companion.gateway_started", {
       bind_host: bindHost,
       port: boundPort,
@@ -483,6 +503,127 @@ export class CompanionGateway {
       this.#sockets.clear();
     });
     this.#options.log?.info("companion.gateway_stopped", {});
+  }
+
+  #totalActiveConnections(): {
+    readonly total: number;
+    readonly sse: number;
+    readonly ws: number;
+  } {
+    let total = 0;
+    let sse = 0;
+    let ws = 0;
+    for (const conn of this.#connections.values()) {
+      total += 1;
+      if (conn.kind === "sse") sse += 1;
+      if (conn.kind === "ws") ws += 1;
+    }
+    return { total, sse, ws };
+  }
+
+  #authenticateCompanion(
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): ReturnType<PairingManager["authenticateToken"]> {
+    const token = parseBearerToken(req);
+    const device = token
+      ? this.#options.pairing.authenticateToken(token)
+      : undefined;
+    if (!device) {
+      writeError(
+        res,
+        401,
+        "UNAUTHORIZED",
+        "Valid companion bearer token required.",
+      );
+      return undefined;
+    }
+    this.#options.pairing.touchDevice(device.device_id);
+    return device;
+  }
+
+  async #handleWorkspaceRequest(
+    pathname: string,
+    search: string,
+    method: string,
+    res: ServerResponse,
+  ): Promise<void> {
+    if (method !== "GET") {
+      writeError(res, 405, "METHOD_NOT_ALLOWED", "Method not allowed.");
+      return;
+    }
+    const roots = await discoverWorkspaceRoots({
+      ...(this.#options.getWorkspaceRoots
+        ? { getConfiguredRoots: this.#options.getWorkspaceRoots }
+        : {}),
+      ...(this.#options.getHerdrCoreBridge
+        ? { getHerdrCoreBridge: this.#options.getHerdrCoreBridge }
+        : {}),
+    });
+
+    if (pathname === "/companion/v1/workspaces") {
+      const items = await Promise.all(
+        roots.map((ws) => summarizeWorkspace(ws)),
+      );
+      writeJson(res, 200, { workspaces: items });
+      return;
+    }
+
+    const match =
+      /^\/companion\/v1\/workspaces\/([^/]+)\/(tree|file|git)$/u.exec(pathname);
+    if (!match) {
+      writeError(res, 404, "NOT_FOUND", "Workspace endpoint not found.");
+      return;
+    }
+    const workspaceId = match[1]!;
+    const subAction = match[2]!;
+    const target = roots.find((ws) => ws.id === workspaceId);
+    if (!target) {
+      writeError(res, 404, "NOT_FOUND", "Workspace not found.");
+      return;
+    }
+
+    const query = new URLSearchParams(search);
+    if (subAction === "tree") {
+      const result = listWorkspaceTree(
+        target,
+        query.get("path"),
+        query.get("q"),
+      );
+      if (!result.ok) {
+        writeError(res, result.status, result.code, result.message);
+        return;
+      }
+      writeJson(res, 200, result.data);
+      return;
+    }
+
+    if (subAction === "file") {
+      const rawMax = query.get("max_bytes");
+      const maxBytes =
+        rawMax !== null && rawMax !== ""
+          ? Number.parseInt(rawMax, 10)
+          : undefined;
+      const result = readWorkspaceFile(target, query.get("path"), maxBytes);
+      if (!result.ok) {
+        writeError(res, result.status, result.code, result.message);
+        return;
+      }
+      writeJson(res, 200, result.data);
+      return;
+    }
+
+    const stagedParam = (query.get("staged") ?? "").trim().toLowerCase();
+    const staged = stagedParam === "true" || stagedParam === "1";
+    const result = await inspectWorkspaceGit(target, {
+      diffPath: query.get("path"),
+      staged,
+    });
+    if (!result.ok) {
+      writeError(res, result.status, result.code, result.message);
+      return;
+    }
+    writeJson(res, 200, result.data);
   }
 
   #addresses(): DiscoveredAddresses {
@@ -732,7 +873,124 @@ export class CompanionGateway {
         return;
       }
       this.#options.pairing.revokeDevice(device.device_id);
+      this.revokeDeviceConnections(device.device_id);
       writeJson(res, 200, { unpaired: true });
+      return;
+    }
+
+    if (pathname === "/companion/v1/health") {
+      const device = this.#authenticateCompanion(req, res);
+      if (!device) return;
+      if (method !== "GET") {
+        writeError(res, 405, "METHOD_NOT_ALLOWED", "Method not allowed.");
+        return;
+      }
+      const now = Date.now();
+      const totalMem = os.totalmem();
+      const freeMem = os.freemem();
+      const load = os.loadavg();
+      const bridge = this.#options.getHerdrCoreBridge?.();
+      const roots = await discoverWorkspaceRoots({
+        ...(this.#options.getWorkspaceRoots
+          ? { getConfiguredRoots: this.#options.getWorkspaceRoots }
+          : {}),
+        ...(this.#options.getHerdrCoreBridge
+          ? { getHerdrCoreBridge: this.#options.getHerdrCoreBridge }
+          : {}),
+      });
+      writeJson(res, 200, {
+        ok: true,
+        host_id: this.#options.hostId,
+        host_name: this.#options.getHostName(),
+        desktop_version: this.#options.desktopVersion,
+        device_id: device.device_id,
+        server_time_ms: now,
+        uptime_sec:
+          this.#startedAt > 0
+            ? Math.max(0, Math.floor((now - this.#startedAt) / 1000))
+            : 0,
+        active_connections: this.#totalActiveConnections(),
+        herdr_core_available: Boolean(bridge && bridge.running()),
+        workspaces_available: roots.length,
+        host_telemetry: {
+          platform: os.platform(),
+          arch: os.arch(),
+          hostname: this.#hostname,
+          cpu_count: os.cpus().length,
+          load_avg_1m: Number((load[0] ?? 0).toFixed(2)),
+          load_avg_5m: Number((load[1] ?? 0).toFixed(2)),
+          load_avg_15m: Number((load[2] ?? 0).toFixed(2)),
+          memory_total_bytes: totalMem,
+          memory_free_bytes: freeMem,
+          memory_used_bytes: Math.max(0, totalMem - freeMem),
+          uptime_sec: Math.floor(os.uptime()),
+        },
+      });
+      return;
+    }
+
+    if (pathname === "/companion/v1/devices") {
+      const device = this.#authenticateCompanion(req, res);
+      if (!device) return;
+      if (method !== "GET") {
+        writeError(res, 405, "METHOD_NOT_ALLOWED", "Method not allowed.");
+        return;
+      }
+      const devices = this.#options.pairing.listDevices().map((rec) => {
+        const live = this.activeConnectionsForDevice(rec.device_id);
+        return {
+          device_id: rec.device_id,
+          device_name: rec.device_name,
+          platform: rec.platform,
+          ...(rec.app_version ? { app_version: rec.app_version } : {}),
+          created_at: rec.created_at,
+          last_seen_at: rec.last_seen_at,
+          session_mode: rec.session_mode,
+          is_current: rec.device_id === device.device_id,
+          active_connections: live.total,
+          active_sse: live.sse,
+          active_ws: live.ws,
+        };
+      });
+      writeJson(res, 200, {
+        current_device_id: device.device_id,
+        devices,
+      });
+      return;
+    }
+
+    const revokeMatch = /^\/companion\/v1\/devices\/([^/]+)\/revoke$/u.exec(
+      pathname,
+    );
+    if (revokeMatch) {
+      const device = this.#authenticateCompanion(req, res);
+      if (!device) return;
+      if (method !== "POST") {
+        writeError(res, 405, "METHOD_NOT_ALLOWED", "Method not allowed.");
+        return;
+      }
+      const targetDeviceId = revokeMatch[1]!.trim();
+      if (!targetDeviceId || targetDeviceId.length > 128) {
+        writeError(res, 400, "INVALID_REQUEST", "Invalid device identifier.");
+        return;
+      }
+      const revoked = this.#options.pairing.revokeDevice(targetDeviceId);
+      if (!revoked) {
+        writeError(res, 404, "NOT_FOUND", "Paired device not found.");
+        return;
+      }
+      this.revokeDeviceConnections(targetDeviceId);
+      writeJson(res, 200, { revoked: true, device_id: targetDeviceId });
+      return;
+    }
+
+    if (
+      pathname === "/companion/v1/workspaces" ||
+      pathname.startsWith("/companion/v1/workspaces/")
+    ) {
+      const device = this.#authenticateCompanion(req, res);
+      if (!device) return;
+      await this.#handleWorkspaceRequest(pathname, search, method, res);
       return;
     }
 
@@ -837,6 +1095,19 @@ export class CompanionGateway {
     writeError(res, 404, "NOT_FOUND", "Not found.");
   }
 
+  #canAcceptSse(deviceId: string): boolean {
+    const maxPerDevice =
+      this.#options.maxSsePerDevice ?? DEFAULT_MAX_SSE_PER_DEVICE;
+    const maxTotal = this.#options.maxSseTotal ?? DEFAULT_MAX_SSE_TOTAL;
+    if (this.activeConnectionsForDevice(deviceId).sse >= maxPerDevice) {
+      return false;
+    }
+    if (this.#totalActiveConnections().sse >= maxTotal) {
+      return false;
+    }
+    return true;
+  }
+
   #proxyTeamHubRequest(
     req: IncomingMessage,
     res: ServerResponse,
@@ -855,6 +1126,17 @@ export class CompanionGateway {
       pathname === "/v0/session";
     const initialSse = isSsePath(pathname);
 
+    if (initialSse && !this.#canAcceptSse(deviceId)) {
+      writeError(
+        res,
+        429,
+        "RATE_LIMITED",
+        "Too many concurrent event streams for this companion gateway.",
+        { "retry-after": "2" },
+      );
+      return;
+    }
+
     const upstreamHeaders = buildUpstreamHeaders(req, target.host, {
       cookie: `teamhub_session=${sessionCookie}`,
       "x-forwarded-for": req.socket.remoteAddress ?? "",
@@ -862,6 +1144,7 @@ export class CompanionGateway {
 
     let upstreamRes: IncomingMessage | undefined;
     let cleanedUp = false;
+    let headerTimer: NodeJS.Timeout | undefined;
 
     const upstreamReq = requester({
       protocol: target.protocol,
@@ -876,6 +1159,10 @@ export class CompanionGateway {
       deviceId,
       kind: initialSse ? "sse" : "http",
       destroy: () => {
+        if (headerTimer) {
+          clearTimeout(headerTimer);
+          headerTimer = undefined;
+        }
         upstreamReq.destroy();
         upstreamRes?.destroy();
         if (!res.destroyed) res.destroy();
@@ -885,10 +1172,40 @@ export class CompanionGateway {
     const cleanup = (): void => {
       if (cleanedUp) return;
       cleanedUp = true;
+      if (headerTimer) {
+        clearTimeout(headerTimer);
+        headerTimer = undefined;
+      }
       this.#untrackConnection(connId);
     };
 
+    const headerTimeoutMs =
+      this.#options.upstreamHeaderTimeoutMs ??
+      DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS;
+    if (headerTimeoutMs > 0) {
+      headerTimer = setTimeout(() => {
+        if (cleanedUp || res.headersSent) return;
+        cleanup();
+        upstreamReq.destroy();
+        upstreamRes?.destroy();
+        writeError(
+          res,
+          504,
+          "UPSTREAM_TIMEOUT",
+          "Upstream TeamHub response timed out.",
+        );
+      }, headerTimeoutMs);
+    }
+
     upstreamReq.on("response", (reply) => {
+      if (headerTimer) {
+        clearTimeout(headerTimer);
+        headerTimer = undefined;
+      }
+      if (cleanedUp || res.destroyed) {
+        reply.destroy();
+        return;
+      }
       upstreamRes = reply;
       const contentType = String(reply.headers["content-type"] ?? "");
       const isSse =
@@ -896,6 +1213,18 @@ export class CompanionGateway {
       if (isSse) {
         const tracked = this.#connections.get(connId);
         if (tracked && tracked.kind !== "sse") {
+          if (!this.#canAcceptSse(deviceId)) {
+            reply.destroy();
+            cleanup();
+            writeError(
+              res,
+              429,
+              "RATE_LIMITED",
+              "Too many concurrent event streams for this companion gateway.",
+              { "retry-after": "2" },
+            );
+            return;
+          }
           tracked.kind = "sse";
           this.#options.onConnectionsChanged?.();
         }
@@ -946,6 +1275,7 @@ export class CompanionGateway {
     });
 
     upstreamReq.on("error", (error) => {
+      if (cleanedUp) return;
       cleanup();
       if (!res.headersSent) {
         writeError(

@@ -88,6 +88,9 @@ type Snapshot struct {
 	ModelSource         *api.ModelSourceView
 	PendingDecisions    []PendingDecisionItem
 	WorkingRoomIDs      map[string]bool
+	HostProbes          map[string]HostProbeResult
+	CompanionHealth     *api.CompanionHealth
+	CompanionDevices    []api.CompanionDevice
 }
 
 // Options configures AppStore construction.
@@ -110,27 +113,29 @@ type AppStore struct {
 	// UI routers (one independent navigation stack per tab, read/mutated on UI thread).
 	Routers [5]*ui.Router
 
-	mu              sync.RWMutex
-	sessionTheme    *config.ThemePreference
-	sessionLang     *config.LanguagePreference
-	connGen         uint64
-	connectCancel   context.CancelFunc
-	refreshRunning  bool
-	refreshPending  bool
-	uiPending       []func()
-	activeTab       int
-	phase           ConnectionPhase
-	sseState        realtime.StreamState
-	online          bool
-	suspended       bool
-	biometricLocked bool
-	rttMs           int
-	rttPinned       bool
-	activeVia       string
-	lastHB          time.Time
-	statusMessage   string
-	transientError  string
-	pendingPairURI  string
+	mu                sync.RWMutex
+	sessionTheme      *config.ThemePreference
+	sessionLang       *config.LanguagePreference
+	connGen           uint64
+	connectCancel     context.CancelFunc
+	connSessionCtx    context.Context
+	connSessionCancel context.CancelFunc
+	refreshRunning    bool
+	refreshPending    bool
+	uiPending         []func()
+	activeTab         int
+	phase             ConnectionPhase
+	sseState          realtime.StreamState
+	online            bool
+	suspended         bool
+	biometricLocked   bool
+	rttMs             int
+	rttPinned         bool
+	activeVia         string
+	lastHB            time.Time
+	statusMessage     string
+	transientError    string
+	pendingPairURI    string
 
 	client              *api.Client
 	stream              *realtime.StreamManager
@@ -167,6 +172,9 @@ type AppStore struct {
 	runPresEvents       map[string][]api.RuntimePresentationEvent
 	pendingDecisions    []PendingDecisionItem
 	workingRoomIDs      map[string]bool
+	hostProbes          map[string]HostProbeResult
+	companionHealth     *api.CompanionHealth
+	companionDevices    []api.CompanionDevice
 }
 
 // NewAppStore initializes an AppStore with 5 independent per-tab routers.
@@ -210,6 +218,7 @@ func NewAppStore(opts Options) *AppStore {
 		roomDraftSeq:      map[string]uint64{},
 		runPresEvents:     map[string][]api.RuntimePresentationEvent{},
 		workingRoomIDs:    map[string]bool{},
+		hostProbes:        map[string]HostProbeResult{},
 		Routers: [5]*ui.Router{
 			ui.NewRouter("/rooms"),
 			ui.NewRouter("/live"),
@@ -331,6 +340,15 @@ func (s *AppStore) Snapshot() Snapshot {
 	for k, v := range s.workingRoomIDs {
 		workingCopy[k] = v
 	}
+	probesCopy := make(map[string]HostProbeResult, len(s.hostProbes))
+	for k, v := range s.hostProbes {
+		probesCopy[k] = v
+	}
+	var healthCopy *api.CompanionHealth
+	if s.companionHealth != nil {
+		hc := *s.companionHealth
+		healthCopy = &hc
+	}
 
 	return Snapshot{
 		ActiveTab:           s.activeTab,
@@ -372,6 +390,9 @@ func (s *AppStore) Snapshot() Snapshot {
 		ModelSource:         msCopy,
 		PendingDecisions:    append([]PendingDecisionItem(nil), s.pendingDecisions...),
 		WorkingRoomIDs:      workingCopy,
+		HostProbes:          probesCopy,
+		CompanionHealth:     healthCopy,
+		CompanionDevices:    append([]api.CompanionDevice(nil), s.companionDevices...),
 	}
 }
 
@@ -380,6 +401,20 @@ func (s *AppStore) Client() *api.Client {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.client
+}
+
+// ConnectionContext returns a context tied to the active host connection
+// lifetime. It is canceled immediately when Disconnect or another ConnectHost runs.
+func (s *AppStore) ConnectionContext() context.Context {
+	s.mu.RLock()
+	ctx := s.connSessionCtx
+	s.mu.RUnlock()
+	if ctx != nil {
+		return ctx
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	return canceled
 }
 
 // Cache returns the active host's SQLite *cache.Store (nil when disconnected or not opened).
@@ -904,11 +939,15 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 	}
 
 	connCtx, connCancel := context.WithCancel(ctx)
+	sessCtx, sessCancel := context.WithCancel(context.Background())
 	s.mu.Lock()
 	s.connGen++
 	myGen := s.connGen
 	prevConnectCancel := s.connectCancel
 	s.connectCancel = connCancel
+	prevSessionCancel := s.connSessionCancel
+	s.connSessionCtx = sessCtx
+	s.connSessionCancel = sessCancel
 	prevStreamCancel := s.streamCancel
 	s.streamCancel = nil
 	s.stream = nil
@@ -920,10 +959,15 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 	s.phase = PhaseConnecting
 	s.sseState = realtime.StateDisconnected
 	s.transientError = ""
+	s.companionHealth = nil
+	s.companionDevices = nil
 	s.mu.Unlock()
 
 	if prevConnectCancel != nil {
 		prevConnectCancel()
+	}
+	if prevSessionCancel != nil {
+		prevSessionCancel()
 	}
 	if prevStreamCancel != nil {
 		prevStreamCancel()
@@ -976,9 +1020,12 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 	})
 	if err != nil {
 		connCancel()
+		sessCancel()
 		if !isSuperseded() {
 			s.mu.Lock()
 			if s.connGen == myGen {
+				s.connSessionCtx = nil
+				s.connSessionCancel = nil
 				s.phase = PhaseDisconnected
 				s.transientError = api.PresentError(err)
 			}
@@ -1082,6 +1129,9 @@ func (s *AppStore) Disconnect() {
 	s.connGen++
 	connectCancel := s.connectCancel
 	s.connectCancel = nil
+	sessionCancel := s.connSessionCancel
+	s.connSessionCancel = nil
+	s.connSessionCtx = nil
 	cancel := s.streamCancel
 	s.streamCancel = nil
 	s.stream = nil
@@ -1092,10 +1142,15 @@ func (s *AppStore) Disconnect() {
 	s.cacheStore = nil
 	s.phase = PhaseDisconnected
 	s.sseState = realtime.StateDisconnected
+	s.companionHealth = nil
+	s.companionDevices = nil
 	s.mu.Unlock()
 
 	if connectCancel != nil {
 		connectCancel()
+	}
+	if sessionCancel != nil {
+		sessionCancel()
 	}
 	if cancel != nil {
 		cancel()
@@ -1334,6 +1389,9 @@ func (s *AppStore) UnpairHost(ctx context.Context, hostID string) error {
 		s.SetTransientError(api.PresentError(err))
 		return err
 	}
+	s.mu.Lock()
+	delete(s.hostProbes, hostID)
+	s.mu.Unlock()
 	s.ClearTransientError()
 	s.SetStatusMessage(i18n.Tf("state.toast.removed_host", map[string]any{"name": host.Name}))
 	return nil
@@ -1376,6 +1434,15 @@ func (s *AppStore) DiagnosticsText() string {
 			"daemon":  snap.CompanionStatus.DaemonConnection,
 			"ops":     snap.CompanionStatus.ActiveOperations,
 			"devices": snap.CompanionStatus.PairedDevicesCount,
+		}) + "\n")
+	}
+	if snap.CompanionHealth != nil {
+		b.WriteString(i18n.Tf("state.diag.gateway_health", map[string]any{
+			"total":      snap.CompanionHealth.ActiveConnections.Total,
+			"sse":        snap.CompanionHealth.ActiveConnections.SSE,
+			"ws":         snap.CompanionHealth.ActiveConnections.WS,
+			"workspaces": snap.CompanionHealth.WorkspacesAvailable,
+			"uptime":     i18n.FormatElapsed(snap.CompanionHealth.UptimeSec),
 		}) + "\n")
 	}
 	b.WriteString(i18n.Tf("state.diag.sse_cursors", map[string]any{"count": len(snap.StreamCursors)}) + "\n")

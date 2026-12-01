@@ -45,11 +45,17 @@ type Hub struct {
 	inlineError    string
 	inlineNotice   string
 
-	// Host ActionSheet & destructive removal confirmation state
+	// Host ActionSheet, Edit Host Sheet & destructive removal confirmation state
 	actionSheetOpen   bool
 	actionHost        config.HostProfile
 	removeHostConfirm bool
 	removeHostTarget  config.HostProfile
+	probingAll        bool
+	editHostOpen      bool
+	editHostID        string
+	editHostName      string
+	editHostTailscale string
+	editHostErr       string
 
 	// PIN + TOFU verification Sheet state
 	pinSheetOpen bool
@@ -61,10 +67,12 @@ type Hub struct {
 	pinProbing   bool
 	pinError     string
 
-	// Diagnostics Sheet state
-	diagOpen    bool
-	diagNotice  string
-	swipeStates map[string]*mobile.SwipeState
+	// Diagnostics Sheet & paired device revocation state
+	diagOpen         bool
+	diagNotice       string
+	revokeDevConfirm bool
+	revokeDevTarget  api.CompanionDevice
+	swipeStates      map[string]*mobile.SwipeState
 
 	// Optional window reference for mobile camera QR scan trigger.
 	win         *mygo.Window
@@ -101,12 +109,20 @@ func (h *Hub) SetWindow(w *mygo.Window) {
 	h.mu.Unlock()
 }
 
-// OpenDiagnostics opens the Connection Diagnostics bottom sheet.
+// OpenDiagnostics opens the Connection Diagnostics bottom sheet and refreshes Companion health/devices.
 func (h *Hub) OpenDiagnostics() {
 	h.mu.Lock()
 	h.diagOpen = true
 	h.diagNotice = ""
 	h.mu.Unlock()
+
+	snap := h.store.Snapshot()
+	if snap.ActiveHost != nil && snap.ActiveHost.Mode == config.HostModeCompanion && snap.Phase == state.PhaseConnected {
+		go func() {
+			_, _ = h.store.FetchCompanionHealth(context.Background())
+			_, _ = h.store.FetchCompanionDevices(context.Background())
+		}()
+	}
 }
 
 // SelectSegment switches between Saved Hosts (0), Pair Desktop (1), and Direct Login (2).
@@ -250,10 +266,12 @@ func (h *Hub) View(c *ui.Context) {
 	})
 
 	// Modal sheets and action sheets rendered in overlay layer.
-	h.viewHostActionSheet(c)
+	h.viewHostActionSheet(c, snap)
+	h.viewEditHostSheet(c)
 	h.viewRemoveHostConfirm(c)
 	h.viewPINSheet(c)
 	h.viewDiagnosticsSheet(c, snap)
+	h.viewRevokeDeviceConfirm(c)
 }
 
 func (h *Hub) viewConnectionOverviewCard(c *ui.Context, snap state.Snapshot) {
@@ -353,11 +371,26 @@ func (h *Hub) viewSavedHosts(c *ui.Context, snap state.Snapshot, busy bool) {
 		return
 	}
 
-	components.SectionCard(c, i18n.T("connect.saved_title"), i18n.T("connect.saved_subtitle"), nil, func() {
+	h.mu.Lock()
+	probingAll := h.probingAll
+	h.mu.Unlock()
+
+	components.SectionCard(c, i18n.T("connect.saved_title"), i18n.T("connect.saved_subtitle"), func() {
+		lbl := i18n.T("switcher.probe_all_btn")
+		if probingAll {
+			lbl = i18n.T("switcher.probing_btn")
+		}
+		probeBtn := components.CompactSecondaryButton(c, lbl, theme.IconRadar, probingAll)
+		if probeBtn.Clicked() {
+			components.HapticLight()
+			h.probeAllHostsAsync()
+		}
+	}, func() {
 		ui.Column(c).FillWidth().Gap(8).Children(func() {
 			for _, host := range snap.Hosts {
 				host := host
 				isActive := snap.ActiveHost != nil && snap.ActiveHost.ID == host.ID
+				probe, hasProbe := snap.HostProbes[host.ID]
 				sw := h.swipeStateFor(host.ID)
 				mobile.SwipeRow(c.Key(host.ID), sw, mobile.SwipeOptions{
 					Trailing: []mobile.SwipeAction{
@@ -408,8 +441,17 @@ func (h *Hub) viewSavedHosts(c *ui.Context, snap state.Snapshot, busy bool) {
 								} else {
 									components.StatusDotPill(c, i18n.T("conn.badge.https"), components.ToneInfo)
 								}
-								if host.LastRTTMs > 0 {
+								if hasProbe {
+									if probe.Reachable {
+										components.StatusDotPill(c, i18n.Tf("switcher.reachable_ms", map[string]any{"ms": probe.RTTMs}), components.ToneSuccess)
+									} else {
+										components.StatusDotPill(c, i18n.T("switcher.unreachable"), components.ToneDanger)
+									}
+								} else if host.LastRTTMs > 0 {
 									components.StatusPill(c, i18n.Tf("connect.ms", map[string]any{"ms": fmt.Sprintf("%d", host.LastRTTMs)}), components.ToneNeutral)
+								}
+								if host.TailscaleURL != "" {
+									components.StatusPill(c, i18n.T("switcher.tailscale_ready"), components.ToneInfo)
 								}
 							})
 						})
@@ -596,10 +638,11 @@ func (h *Hub) viewDirectLogin(c *ui.Context, busy bool) {
 	})
 }
 
-func (h *Hub) viewHostActionSheet(c *ui.Context) {
+func (h *Hub) viewHostActionSheet(c *ui.Context, snap state.Snapshot) {
 	h.mu.Lock()
 	host := h.actionHost
 	h.mu.Unlock()
+	isActive := snap.ActiveHost != nil && snap.ActiveHost.ID == host.ID
 
 	actions := []mobile.Action{
 		{
@@ -609,11 +652,31 @@ func (h *Hub) viewHostActionSheet(c *ui.Context) {
 			},
 		},
 		{
+			Label: i18n.T("connect.action.edit_host"),
+			OnTap: func() {
+				h.mu.Lock()
+				h.editHostID = host.ID
+				h.editHostName = host.Name
+				h.editHostTailscale = host.TailscaleURL
+				h.editHostErr = ""
+				h.editHostOpen = true
+				h.mu.Unlock()
+			},
+		},
+		{
 			Label: i18n.T("connect.action.diagnostics"),
 			OnTap: func() {
 				h.OpenDiagnostics()
 			},
 		},
+	}
+	if isActive {
+		actions = append(actions, mobile.Action{
+			Label: i18n.T("switcher.reconnect_btn"),
+			OnTap: func() {
+				h.reconnectAsync()
+			},
+		})
 	}
 	if host.Mode == config.HostModeCompanion {
 		actions = append(actions, mobile.Action{
@@ -639,6 +702,55 @@ func (h *Hub) viewHostActionSheet(c *ui.Context) {
 		Message: host.PrimaryURL,
 		Cancel:  i18n.T("common.cancel"),
 	}, actions...)
+}
+
+func (h *Hub) viewEditHostSheet(c *ui.Context) {
+	t := c.Theme()
+	mobile.Sheet(c, &h.editHostOpen, mobile.SheetOptions{
+		Detents: []float32{0.58, 0.82},
+		Label:   i18n.T("connect.edit_host_title"),
+	}, func() {
+		h.mu.Lock()
+		hostID := h.editHostID
+		errMsg := h.editHostErr
+		h.mu.Unlock()
+
+		ui.Scroll(c).FillWidth().Grow(1).Basis(0).Children(func() {
+			ui.Column(c).FillWidth().Padding(12, 16, 24, 16).Gap(12).Children(func() {
+				ui.Text(c, i18n.T("connect.edit_host_title")).FontSize(18).Bold().TextColor(t.Text)
+				ui.Text(c, i18n.T("connect.edit_host_subtitle")).FontSize(12.5).TextColor(t.TextMuted)
+				if errMsg != "" {
+					components.ErrorInline(c, errMsg, nil)
+				}
+				components.FormField(c, i18n.T("connect.edit_host_name_label"), i18n.T("connect.edit_host_name_placeholder"), &h.editHostName, false)
+				components.FormField(c, i18n.T("connect.edit_host_tailscale_label"), i18n.T("connect.edit_host_tailscale_placeholder"), &h.editHostTailscale, false)
+
+				ui.Row(c).FillWidth().Gap(8).Children(func() {
+					saveBtn := components.PrimaryTouchButton(c, i18n.T("common.save"), strings.TrimSpace(h.editHostName) == "")
+					saveBtn.Grow(1).Basis(0)
+					if saveBtn.Clicked() {
+						if err := h.store.UpdateSavedHostMeta(hostID, h.editHostName, h.editHostTailscale); err != nil {
+							h.mu.Lock()
+							h.editHostErr = err.Error()
+							h.mu.Unlock()
+						} else {
+							components.HapticSuccess()
+							h.mu.Lock()
+							h.editHostOpen = false
+							h.editHostErr = ""
+							h.inlineNotice = i18n.T("connect.toast.host_updated")
+							h.mu.Unlock()
+						}
+					}
+					cancelBtn := components.SecondaryTouchButton(c, i18n.T("common.cancel"), false)
+					cancelBtn.Grow(1).Basis(0)
+					if cancelBtn.Clicked() {
+						h.editHostOpen = false
+					}
+				})
+			})
+		})
+	})
 }
 
 func (h *Hub) viewRemoveHostConfirm(c *ui.Context) {
@@ -774,6 +886,44 @@ func (h *Hub) viewDiagnosticsSheet(c *ui.Context, snap state.Snapshot) {
 					Border(1, t.Border).Children(func() {
 					ui.Text(c, diagText).FontSize(12).TextColor(t.Text)
 				})
+
+				if snap.ActiveHost != nil && snap.ActiveHost.Mode == config.HostModeCompanion && len(snap.CompanionDevices) > 0 {
+					ex := theme.Extra(t)
+					components.SectionCard(c, i18n.Tf("switcher.devices_title", map[string]any{"count": len(snap.CompanionDevices)}), i18n.T("switcher.devices_sub"), nil, func() {
+						ui.Column(c).FillWidth().Gap(8).Children(func() {
+							for _, dev := range snap.CompanionDevices {
+								dev := dev
+								ui.Row(c.Key("diag_dev_"+dev.DeviceID)).FillWidth().MinHeight(50).Padding(8, 10).Gap(8).
+									Radius(10).Background(ex.MutedBg).Border(0.75, ex.SubtleBorder).AlignItems(ui.Center).Children(func() {
+									theme.IconBox(c, 16, t.TextMuted, theme.IconDevices)
+									ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+										ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+											ui.Text(c, dev.DeviceName).FontSize(13).FontWeight(600).TextColor(t.Text).MaxLines(1)
+											if dev.IsCurrent {
+												components.StatusPill(c, i18n.T("switcher.this_device"), components.ToneBrand)
+											}
+										})
+										ui.Text(c, i18n.Tf("switcher.device_meta", map[string]any{
+											"platform": dev.Platform,
+											"conns":    dev.ActiveConnections,
+										})).FontSize(11).TextColor(t.TextMuted).MaxLines(1)
+									})
+									if !dev.IsCurrent {
+										revBtn := components.DangerTouchButton(c, i18n.T("switcher.revoke_btn"), false)
+										revBtn.MinHeight(theme.TouchTarget)
+										if revBtn.Clicked() {
+											components.HapticWarning()
+											h.mu.Lock()
+											h.revokeDevTarget = dev
+											h.revokeDevConfirm = true
+											h.mu.Unlock()
+										}
+									}
+								})
+							}
+						})
+					})
+				}
 
 				ui.Row(c).FillWidth().Gap(8).Children(func() {
 					shareBtn := components.PrimaryTouchButton(c, i18n.T("connect.share_diagnostics"), false)
@@ -1021,6 +1171,80 @@ func (h *Hub) rotateTokenAsync() {
 				h.inlineError = api.PresentError(err)
 			} else {
 				h.inlineNotice = i18n.T("connect.toast.token_rotated")
+			}
+			h.mu.Unlock()
+		})
+	}()
+}
+
+func (h *Hub) viewRevokeDeviceConfirm(c *ui.Context) {
+	h.mu.Lock()
+	dev := h.revokeDevTarget
+	h.mu.Unlock()
+	if dev.DeviceID == "" {
+		h.revokeDevConfirm = false
+		return
+	}
+	components.ActionSheet(c, &h.revokeDevConfirm, mobile.ActionSheetOptions{
+		Title:   i18n.Tf("switcher.revoke_confirm_title", map[string]any{"name": dev.DeviceName}),
+		Message: i18n.T("switcher.revoke_confirm_body"),
+		Cancel:  i18n.T("common.cancel"),
+	}, mobile.Action{
+		Label:       i18n.T("switcher.revoke_btn"),
+		Destructive: true,
+		OnTap: func() {
+			components.HapticWarning()
+			go func() {
+				err := h.store.RevokeCompanionDevice(context.Background(), dev.DeviceID)
+				h.enqueueUI(func() {
+					h.mu.Lock()
+					if err != nil {
+						h.diagNotice = api.PresentError(err)
+					} else {
+						h.diagNotice = i18n.Tf("switcher.toast.revoked", map[string]any{"name": dev.DeviceName})
+					}
+					h.mu.Unlock()
+				})
+			}()
+		},
+	})
+}
+
+func (h *Hub) probeAllHostsAsync() {
+	h.mu.Lock()
+	if h.probingAll {
+		h.mu.Unlock()
+		return
+	}
+	h.probingAll = true
+	h.mu.Unlock()
+	h.store.Notify()
+
+	go func() {
+		h.store.ProbeAllSavedHosts(context.Background())
+		h.enqueueUI(func() {
+			h.mu.Lock()
+			h.probingAll = false
+			h.mu.Unlock()
+		})
+	}()
+}
+
+func (h *Hub) reconnectAsync() {
+	h.mu.Lock()
+	h.busy = true
+	h.inlineError = ""
+	h.mu.Unlock()
+
+	go func() {
+		err := h.store.ReconnectActiveHost(context.Background())
+		h.enqueueUI(func() {
+			h.mu.Lock()
+			h.busy = false
+			if err != nil {
+				h.inlineError = api.PresentError(err)
+			} else {
+				h.inlineNotice = i18n.T("switcher.toast.reconnected")
 			}
 			h.mu.Unlock()
 		})

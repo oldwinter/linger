@@ -14,6 +14,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/biometrics"
 	"github.com/egoist/mygo/ui"
+	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/components"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/layout"
@@ -25,6 +26,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/screens/terminals"
 	voiceScreen "github.com/oldwinter/linger/mobile/internal/screens/voice"
 	"github.com/oldwinter/linger/mobile/internal/screens/work"
+	"github.com/oldwinter/linger/mobile/internal/screens/workspace"
 	"github.com/oldwinter/linger/mobile/internal/state"
 	"github.com/oldwinter/linger/mobile/internal/theme"
 )
@@ -43,6 +45,7 @@ type Shell struct {
 	roomsCtl     *rooms.Controller
 	liveCtl      *live.Controller
 	terminalsScr *terminals.Screen
+	workspaceScr *workspace.Screen
 	workScr      *work.Screen
 	libraryScr   *library.Screen
 	settingsScr  *settings.Screen
@@ -50,8 +53,11 @@ type Shell struct {
 	systemDark   func() bool
 
 	mu                   sync.Mutex
+	shellCtx             context.Context
+	shellCancel          context.CancelFunc
 	hooks                TabHooks
 	syncedKey            string
+	syncedClient         *api.Client
 	toastMessage         string
 	toastTone            components.Tone
 	toastUntil           time.Time
@@ -63,6 +69,13 @@ type Shell struct {
 	biometricUnsupported bool
 	biometricAvail       biometrics.Kind
 	authenticateFn       func(context.Context, string) error
+
+	// Quick Host Switcher & Paired Device Revocation sheet state.
+	hostSwitcherOpen    bool
+	hostSwitcherBusy    bool
+	hostProbing         bool
+	revokeDeviceConfirm bool
+	revokeDeviceTarget  api.CompanionDevice
 }
 
 // New constructs a Shell bound to store with all 5 tabs (Rooms, Live, Work, Library, More) wired.
@@ -70,15 +83,19 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 	if systemDark == nil {
 		systemDark = func() bool { return false }
 	}
+	shellCtx, shellCancel := context.WithCancel(context.Background())
 	s := &Shell{
-		store:      store,
-		connectHub: connect.NewHub(store),
-		systemDark: systemDark,
+		store:       store,
+		connectHub:  connect.NewHub(store),
+		systemDark:  systemDark,
+		shellCtx:    shellCtx,
+		shellCancel: shellCancel,
 	}
 	s.connectHub.SetOnOpenPreferences(func() {
 		s.OpenMoreRoute("/more/settings?focus=prefs")
 	})
 	s.connectHub.SetOnConnected(func(toastMsg string) {
+		s.resetScreensForHostChange()
 		if s.store.Routers[state.TabMore].Path() != "/more" {
 			s.store.Routers[state.TabMore].Replace("/more")
 		}
@@ -104,9 +121,17 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		OnOpenSettingsKey: func(kind, key string) {
 			s.OpenMoreRoute("/more/settings?focus=" + kind + "&key=" + key)
 		},
-		OnOpenTerminals: s.OpenTerminals,
+		OnOpenTerminals:  s.OpenTerminals,
+		OnOpenWorkspaces: s.OpenWorkspaces,
 	})
 	s.terminalsScr = terminals.New(terminals.Deps{
+		Store:           store,
+		OnOpenConnect:   s.OpenConnect,
+		OnOpenWorkspace: s.OpenWorkspaces,
+		ShowToast:       s.ShowToast,
+		OnNotify:        store.Notify,
+	})
+	s.workspaceScr = workspace.New(workspace.Deps{
 		Store:         store,
 		OnOpenConnect: s.OpenConnect,
 		ShowToast:     s.ShowToast,
@@ -138,6 +163,7 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 			return store.ClearCache(ctx)
 		},
 		OnSignOut: func() {
+			s.resetScreensForHostChange()
 			store.Disconnect()
 			s.OpenConnect()
 		},
@@ -158,17 +184,27 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 // Close releases background workers, pending toast timers, and native WebViews owned by child tab screens.
 func (s *Shell) Close() {
 	s.mu.Lock()
+	cancel := s.shellCancel
 	if s.toastTimer != nil {
 		s.toastTimer.Stop()
 		s.toastTimer = nil
 	}
 	s.toastGen++
 	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	if s.roomsCtl != nil {
 		s.roomsCtl.Close()
 	}
+	if s.liveCtl != nil {
+		s.liveCtl.Close()
+	}
 	if s.terminalsScr != nil {
 		s.terminalsScr.Close()
+	}
+	if s.workspaceScr != nil {
+		s.workspaceScr.Close()
 	}
 	if s.workScr != nil {
 		s.workScr.Close()
@@ -257,6 +293,9 @@ func (s *Shell) Live() *live.Controller { return s.liveCtl }
 // Terminals returns the herdr-core Pocket Command Center screen controller.
 func (s *Shell) Terminals() *terminals.Screen { return s.terminalsScr }
 
+// Workspaces returns the confined Desktop Workspace & Git Diff Inspector screen controller.
+func (s *Shell) Workspaces() *workspace.Screen { return s.workspaceScr }
+
 // Work returns Tab 3's Work screen controller.
 func (s *Shell) Work() *work.Screen { return s.workScr }
 
@@ -288,6 +327,9 @@ func (s *Shell) RefreshAllTabs(ctx context.Context) {
 	if s.terminalsScr != nil {
 		go s.terminalsScr.Refresh(ctx)
 	}
+	if s.workspaceScr != nil {
+		go s.workspaceScr.Refresh(ctx)
+	}
 	if s.workScr != nil {
 		go s.workScr.Refresh(ctx)
 	}
@@ -299,18 +341,36 @@ func (s *Shell) RefreshAllTabs(ctx context.Context) {
 	}
 }
 
+func (s *Shell) stopLiveTelemetry() {
+	if s.liveCtl != nil {
+		s.liveCtl.StopTelemetry()
+	}
+}
+
+func (s *Shell) resetScreensForHostChange() {
+	if s.liveCtl != nil {
+		s.liveCtl.ResetForHostChange()
+	}
+	if s.workspaceScr != nil {
+		s.workspaceScr.Reset()
+	}
+}
+
 // OpenRoom switches to Tab 1 and opens roomID.
 func (s *Shell) OpenRoom(roomID string) {
+	s.stopLiveTelemetry()
 	s.roomsCtl.OpenRoom(roomID)
 }
 
 // OpenRunWatch switches to Tab 1 and opens the Live Run Watch view for (roomID, runID).
 func (s *Shell) OpenRunWatch(roomID, runID string) {
+	s.stopLiveTelemetry()
 	s.roomsCtl.OpenRunWatch(roomID, runID)
 }
 
 // OpenConnect switches to Tab 5 More and pushes the Connection Hub.
 func (s *Shell) OpenConnect() {
+	s.stopLiveTelemetry()
 	s.store.SetActiveTab(state.TabMore)
 	if s.store.Routers[state.TabMore].Path() != "/more/connect" {
 		s.store.Routers[state.TabMore].Push("/more/connect")
@@ -319,6 +379,7 @@ func (s *Shell) OpenConnect() {
 
 // OpenMoreRoute switches to Tab 5 More and navigates to a target section or sub-route.
 func (s *Shell) OpenMoreRoute(target string) {
+	s.stopLiveTelemetry()
 	s.store.SetActiveTab(state.TabMore)
 	if strings.HasPrefix(target, "/more/connect") {
 		if s.store.Routers[state.TabMore].Path() != "/more/connect" {
@@ -343,6 +404,7 @@ func (s *Shell) OpenLiveCompute(computerID, section string) {
 
 // OpenTerminals switches to Tab 2 and opens the herdr-core Pocket Command Center.
 func (s *Shell) OpenTerminals(computerID string) {
+	s.stopLiveTelemetry()
 	if s.terminalsScr != nil && strings.TrimSpace(computerID) != "" {
 		s.terminalsScr.SelectComputer(computerID)
 	}
@@ -351,7 +413,23 @@ func (s *Shell) OpenTerminals(computerID string) {
 		s.store.Routers[state.TabLive].Push("/live/terminals")
 	}
 	if s.terminalsScr != nil {
-		go s.terminalsScr.Refresh(context.Background())
+		go s.terminalsScr.Refresh(s.shellCtx)
+	}
+}
+
+// OpenWorkspaces switches to Tab 2 and opens the confined Desktop Workspace & Git Diff Inspector.
+func (s *Shell) OpenWorkspaces(preferredCwd string) {
+	s.stopLiveTelemetry()
+	s.store.SetActiveTab(state.TabLive)
+	if s.store.Routers[state.TabLive].Path() != "/live/workspaces" {
+		s.store.Routers[state.TabLive].Push("/live/workspaces")
+	}
+	if s.workspaceScr != nil {
+		if strings.TrimSpace(preferredCwd) != "" {
+			s.workspaceScr.FocusByPath(preferredCwd)
+		} else {
+			go s.workspaceScr.Refresh(s.shellCtx)
+		}
 	}
 }
 
@@ -374,6 +452,18 @@ func (s *Shell) applySettingsDeepLink(target string) {
 }
 
 func (s *Shell) maybeSyncTabsForConnection(snap state.Snapshot) {
+	cl := s.store.Client()
+	s.mu.Lock()
+	prevClient := s.syncedClient
+	clientChanged := prevClient != nil && prevClient != cl
+	if cl == nil {
+		s.syncedClient = nil
+		s.syncedKey = ""
+	}
+	s.mu.Unlock()
+	if clientChanged {
+		s.resetScreensForHostChange()
+	}
 	if snap.Phase != state.PhaseConnected || snap.TenantID == "" {
 		return
 	}
@@ -383,13 +473,18 @@ func (s *Shell) maybeSyncTabsForConnection(snap state.Snapshot) {
 	}
 	key := hostID + "|" + snap.TenantID
 	s.mu.Lock()
-	if s.syncedKey == key {
+	if s.syncedKey == key && s.syncedClient == cl {
 		s.mu.Unlock()
 		return
 	}
+	hadPrev := s.syncedKey != "" && s.syncedKey != key
 	s.syncedKey = key
+	s.syncedClient = cl
 	s.mu.Unlock()
-	s.RefreshAllTabs(context.Background())
+	if hadPrev {
+		s.resetScreensForHostChange()
+	}
+	s.RefreshAllTabs(s.shellCtx)
 }
 
 // View renders the entire Linger Mobile application inside a MyGo window or ui.Tester.
@@ -397,6 +492,9 @@ func (s *Shell) View(c *ui.Context) {
 	s.store.DrainUI()
 	snap := s.store.Snapshot()
 	s.maybeSyncTabsForConnection(snap)
+	if snap.ActiveTab != state.TabLive || s.store.Routers[state.TabLive].Path() != "/live" {
+		s.stopLiveTelemetry()
+	}
 	resolvedTheme := theme.ResolveWithDensity(snap.Prefs.Theme, s.systemDark(), snap.Prefs.CompactMode)
 	c.SetTheme(resolvedTheme)
 	t := c.Theme()
@@ -482,6 +580,7 @@ func (s *Shell) View(c *ui.Context) {
 		if s.voiceScr != nil {
 			s.voiceScr.ViewSheet(c, snap)
 		}
+		s.viewHostSwitcherSheet(c, snap)
 		return
 	}
 
@@ -497,6 +596,7 @@ func (s *Shell) View(c *ui.Context) {
 	if s.voiceScr != nil {
 		s.voiceScr.ViewSheet(c, snap)
 	}
+	s.viewHostSwitcherSheet(c, snap)
 }
 
 type navTabSpec struct {
@@ -583,6 +683,9 @@ func (s *Shell) navTabSpecs(c *ui.Context, snap state.Snapshot) []navTabSpec {
 func (s *Shell) activateNavTab(snap state.Snapshot, idx int, active bool) {
 	if !active {
 		components.HapticLight()
+		if idx != state.TabLive {
+			s.stopLiveTelemetry()
+		}
 		s.store.SetActiveTab(idx)
 	} else if idx == state.TabMore && snap.Phase == state.PhaseConnected &&
 		strings.HasPrefix(s.store.Routers[state.TabMore].Path(), "/more/connect") {
@@ -820,7 +923,7 @@ func (s *Shell) viewTopBar(c *ui.Context, snap state.Snapshot, tab int, router *
 			}
 			ui.Text(c, title).FontSize(16.5).FontWeight(600).LetterSpacing(-0.2).TextColor(t.Text).
 				Grow(1).Basis(0).MaxLines(1)
-			components.ConnectionHealthChip(c, hostName, connected, tlsPinned, plainHTTP, snap.RTTMs, s.OpenConnect)
+			components.ConnectionHealthChip(c, hostName, connected, tlsPinned, plainHTTP, snap.RTTMs, s.OpenHostSwitcher)
 		})
 		return
 	}
@@ -844,6 +947,13 @@ func (s *Shell) viewTopBar(c *ui.Context, snap state.Snapshot, tab int, router *
 	bar.Children(func() {
 		ui.Text(c, title).FontSize(titleSize).FontWeight(700).LetterSpacing(-0.5).TextColor(t.Text).
 			Grow(1).Basis(0).MaxLines(1)
+		if tab == state.TabLive && s.workspaceScr != nil {
+			wsBtn := components.TopBarIconButton(c, i18n.T("ws.nav_a11y"), theme.IconFolder, t.Text)
+			if wsBtn.Clicked() {
+				components.HapticLight()
+				s.OpenWorkspaces("")
+			}
+		}
 		if tab == state.TabLive && s.terminalsScr != nil {
 			termBtn := components.TopBarIconButton(c, i18n.T("terminals.nav_a11y"), theme.IconTerminal, t.Text)
 			if s.terminalsScr.BlockedCount() > 0 {
@@ -861,7 +971,7 @@ func (s *Shell) viewTopBar(c *ui.Context, snap state.Snapshot, tab int, router *
 				s.OpenTerminals("")
 			}
 		}
-		components.ConnectionHealthChip(c, hostName, connected, tlsPinned, plainHTTP, snap.RTTMs, s.OpenConnect)
+		components.ConnectionHealthChip(c, hostName, connected, tlsPinned, plainHTTP, snap.RTTMs, s.OpenHostSwitcher)
 	})
 }
 
@@ -900,6 +1010,13 @@ func (s *Shell) routeLive(c *ui.Context, r *ui.Route, snap state.Snapshot) {
 		r.Title(i18n.T("terminals.title"))
 		if s.terminalsScr != nil {
 			s.terminalsScr.View(c)
+		}
+		return
+	}
+	if r.Match("/live/workspaces") {
+		r.Title(i18n.T("ws.title"))
+		if s.workspaceScr != nil {
+			s.workspaceScr.View(c)
 		}
 		return
 	}
