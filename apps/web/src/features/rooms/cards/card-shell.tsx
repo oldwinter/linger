@@ -40,7 +40,7 @@ export function CardBox({
   label: string;
 }) {
   return (
-    <section aria-label={label} className="card-box mt-1.5">
+    <section aria-label={label} className="card-box mt-1.5 max-w-full">
       {heading ? <CardHeading>{heading}</CardHeading> : null}
       {children}
     </section>

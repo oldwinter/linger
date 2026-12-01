@@ -34,6 +34,7 @@ import {
   createDocumentTestRuntime,
   seedRoomUpload,
 } from "@/test/document-scenarios";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import {
   presentTeamHubMessageAttachments,
   TeamHubRuntimeProvider,
@@ -88,6 +89,61 @@ describe("Room Message timeline cards", () => {
         .getByText(agent.raw_message)
         .closest(".room-message-bubble"),
     ).not.toBeNull();
+  });
+
+  it("constrains typed card containers so mobile setup cards do not overflow narrow viewports", async () => {
+    const setupMessage: TeamHubMessage = {
+      ...ordinaryAgentMessage(),
+      id: "msg-setup-apps",
+      raw_message: "",
+      card: {
+        card_type: "personal_notice",
+        decision_id: "decision-setup-apps",
+        decision_owner: {
+          display_name: "Jenny Bin",
+          id: "human-1",
+          kind: "human",
+        },
+        intent: "decision_requested",
+        kind: "profile_setup_apps",
+        profile_setup: {
+          apps: ["gmail", "outlook", "google_calendar"],
+          more_apps: [],
+        },
+        requester: {
+          display_name: "Linger",
+          id: "actor-agent",
+          kind: "agent",
+        },
+        status: "pending",
+        title: "Connect one account.",
+        version: 1,
+      },
+    };
+    const runtime = createTestTeamHubRuntime();
+    render(
+      <TeamHubRuntimeProvider runtime={runtime}>
+        {timelineElement([setupMessage])}
+      </TeamHubRuntimeProvider>,
+    );
+
+    const row = document.querySelector<HTMLElement>(
+      `[data-message-id="${setupMessage.id}"]`,
+    )!;
+    expect(row).not.toBeNull();
+    const bodyLine = row.querySelector<HTMLElement>(".room-message-body-line");
+    const bodyMain = row.querySelector<HTMLElement>(".room-message-body-main");
+    expect(bodyLine).not.toBeNull();
+    expect(bodyLine).toHaveClass("w-full", "min-w-0", "max-w-full");
+    expect(bodyMain).not.toBeNull();
+    expect(bodyMain).toHaveClass("w-full", "min-w-0", "max-w-full");
+
+    const cardBox = await waitFor(() => {
+      const box = row.querySelector<HTMLElement>(".card-box");
+      expect(box).not.toBeNull();
+      return box!;
+    });
+    expect(cardBox).toHaveClass("max-w-full");
   });
 
   it("invites the first Message only while no Messages are arriving", () => {

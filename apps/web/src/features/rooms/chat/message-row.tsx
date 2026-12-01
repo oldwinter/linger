@@ -710,8 +710,13 @@ function ConversationMessageRow({
             own={isOwn}
           />
         ) : null}
-        <div className="room-message-body-line flex min-w-0 items-end">
-          <div className={cn("room-message-body-main min-w-0")}>
+        <div className="room-message-body-line flex w-full min-w-0 max-w-full items-end">
+          <div
+            className={cn(
+              "room-message-body-main min-w-0 max-w-full",
+              wideCard && "w-full",
+            )}
+          >
             {message.card_title ? (
               <MessageCard
                 files={
