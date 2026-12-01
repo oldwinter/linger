@@ -240,6 +240,34 @@ export function parseHcVersionOutput(stdout: string): string | null {
   return match?.[1] ?? firstLine.replace(/^(?:hc|herdr-core)\s+/iu, "").trim();
 }
 
+// `hc server status --json` auto-starts a new daemon on an uninitialized state
+// directory in hc 0.1.21+. Only probe it when existing daemon state files
+// (socket, pid, lock, or pipe metadata) already exist in the session directory.
+export function hasExistingHerdrCoreState(options: {
+  readonly socketPath: string | null;
+  readonly session: string;
+  readonly platform: NodeJS.Platform;
+  readonly exists: (candidate: string) => boolean;
+}): boolean {
+  const { socketPath, session, platform, exists } = options;
+  if (!socketPath) return false;
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
+  const stateDir = pathApi.dirname(socketPath);
+  const candidates = [
+    socketPath,
+    pathApi.join(stateDir, `${session}.pid`),
+    pathApi.join(stateDir, "server.pid"),
+    pathApi.join(stateDir, "pid"),
+    pathApi.join(stateDir, `${session}.lock`),
+    pathApi.join(stateDir, "server.lock"),
+    pathApi.join(stateDir, "lock"),
+    ...(platform === "win32"
+      ? [pathApi.join(stateDir, `${session}.pipe`)]
+      : []),
+  ];
+  return candidates.some((candidate) => exists(candidate));
+}
+
 /**
  * Inspects the local machine for a running shared `herdr-core` socket and
  * installed `hc` binary without starting or mutating any daemon state.
@@ -280,9 +308,13 @@ export async function detectHerdrCore(
       version = null;
     }
 
-    // On Windows (or when socket check is inconclusive), `hc server status --json`
-    // is explicitly read-only and never starts a core.
-    if (!running && platform === "win32") {
+    // Never invoke `hc server status --json` on an uninitialized/empty state
+    // directory: real `hc` auto-starts a background daemon when no state exists.
+    if (
+      !running &&
+      platform === "win32" &&
+      hasExistingHerdrCoreState({ socketPath, session, platform, exists })
+    ) {
       try {
         const statusRes = await runCommand(
           binaryPath,

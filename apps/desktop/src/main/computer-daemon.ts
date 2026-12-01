@@ -1,11 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import {
-  createWriteStream,
-  mkdirSync,
-  renameSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { finished } from "node:stream";
@@ -26,6 +21,10 @@ import {
   applyDevLocalmodelsEnvironment,
   ensureDevLocalmodelsDirectories,
 } from "./dev-localmodels.js";
+import {
+  createRotatingLogStream,
+  type RotatingLogStreamOptions,
+} from "./log.js";
 import type { ComputerUseApp, Module, ModuleContext } from "./modules.js";
 export type { ComputerUseApp };
 import {
@@ -868,7 +867,11 @@ const LOG_RECORD =
 const GO_CRASH = /^(?:panic|fatal error): /;
 
 export const spawnDaemon =
-  (executable: string, logFile: string): SpawnDaemon =>
+  (
+    executable: string,
+    logFile: string,
+    logOptions?: RotatingLogStreamOptions,
+  ): SpawnDaemon =>
   (configFile, env) => {
     mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 });
     const child = spawn(executable, ["--config", configFile], {
@@ -879,7 +882,7 @@ export const spawnDaemon =
       detached: process.platform !== "win32",
       windowsHide: true,
     });
-    const log = createWriteStream(logFile, { flags: "a", mode: 0o600 });
+    const log = createRotatingLogStream(logFile, logOptions);
     // A full disk can break the log while the daemon is still serving. Keep
     // consuming its output and reporting its status until it actually exits.
     log.on("error", () => {});
