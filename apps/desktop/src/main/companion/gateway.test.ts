@@ -8,6 +8,7 @@ import tls from "node:tls";
 
 import { afterEach, describe, expect, it } from "vitest";
 
+import type { HerdrCoreLocalBridge } from "../herdr-core/local-bridge.js";
 import { silentLog, tempDirectory } from "../test-support.js";
 import { CompanionGateway } from "./gateway.js";
 import { PairingManager, ensureHostId } from "./pairing.js";
@@ -135,6 +136,7 @@ describe("CompanionGateway end-to-end", () => {
       readonly maxSsePerDevice?: number;
       readonly maxSseTotal?: number;
       readonly upstreamHeaderTimeoutMs?: number;
+      readonly getHerdrCoreBridge?: () => HerdrCoreLocalBridge | undefined;
       readonly workspaceRoots?: readonly {
         readonly path: string;
         readonly name?: string;
@@ -222,6 +224,9 @@ describe("CompanionGateway end-to-end", () => {
         : {}),
       ...(options.maxSseTotal !== undefined
         ? { maxSseTotal: options.maxSseTotal }
+        : {}),
+      ...(options.getHerdrCoreBridge
+        ? { getHerdrCoreBridge: options.getHerdrCoreBridge }
         : {}),
       ...(options.upstreamHeaderTimeoutMs !== undefined
         ? { upstreamHeaderTimeoutMs: options.upstreamHeaderTimeoutMs }
@@ -1332,5 +1337,135 @@ describe("CompanionGateway end-to-end", () => {
     });
     await new Promise((resolve) => setTimeout(resolve, 40));
     expect(hungUpstreamClosed).toBe(true);
+  });
+
+  it("blocks conflicted .env combined diffs and herdr credential/OS directories over HTTPS workspace endpoints", async () => {
+    const scratch = tempDirectory();
+    const conflictRepo = path.join(scratch, "conflict-repo");
+    const sshDir = path.join(scratch, ".ssh");
+    const kubeDir = path.join(scratch, ".kube");
+    const awsDir = path.join(scratch, ".aws");
+    const gcloudDir = path.join(scratch, ".config", "gcloud");
+    mkdirSync(conflictRepo, { recursive: true });
+    mkdirSync(sshDir, { recursive: true });
+    mkdirSync(kubeDir, { recursive: true });
+    mkdirSync(awsDir, { recursive: true });
+    mkdirSync(gcloudDir, { recursive: true });
+    writeFileSync(
+      path.join(sshDir, "prod_deploy"),
+      "-----BEGIN OPENSSH PRIVATE KEY-----\nDEMO_SSH_SECRET\n",
+    );
+    writeFileSync(
+      path.join(kubeDir, "config"),
+      "clusters:\n- name: prod\n  token: DEMO_KUBE_SECRET\n",
+    );
+
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Gateway Test",
+      GIT_AUTHOR_EMAIL: "gw@linger.dev",
+      GIT_COMMITTER_NAME: "Gateway Test",
+      GIT_COMMITTER_EMAIL: "gw@linger.dev",
+    };
+    const git = (args: readonly string[]): void => {
+      execFileSync("git", [...args], {
+        cwd: conflictRepo,
+        env: gitEnv,
+        stdio: "ignore",
+      });
+    };
+    git(["init", "-b", "main"]);
+    writeFileSync(path.join(conflictRepo, ".env"), "STRIPE_KEY=BASE_VAL\n");
+    writeFileSync(path.join(conflictRepo, "a_ok.ts"), "export const ok = 1;\n");
+    git(["add", "-f", ".env", "a_ok.ts"]);
+    git(["commit", "-m", "chore: base"]);
+    git(["checkout", "-b", "feat"]);
+    writeFileSync(
+      path.join(conflictRepo, ".env"),
+      "STRIPE_KEY=FEAT_LIVE_SECRET_999\n",
+    );
+    git(["add", "-f", ".env"]);
+    git(["commit", "-m", "chore: feat"]);
+    git(["checkout", "main"]);
+    writeFileSync(
+      path.join(conflictRepo, ".env"),
+      "STRIPE_KEY=MAIN_LIVE_SECRET_777\n",
+    );
+    git(["add", "-f", ".env"]);
+    git(["commit", "-m", "chore: main"]);
+    try {
+      git(["merge", "feat"]);
+    } catch {
+      // Expected merge conflict on .env.
+    }
+    writeFileSync(path.join(conflictRepo, "a_ok.ts"), "export const ok = 2;\n");
+
+    const herdrServer = http.createServer((req, res) => {
+      if (req.url?.startsWith("/herdr-core/terminals")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            terminals: [
+              { address: "t1", machine: "local", cwd: sshDir },
+              { address: "t2", machine: "local", cwd: kubeDir },
+              { address: "t3", machine: "local", cwd: awsDir },
+              { address: "t4", machine: "local", cwd: gcloudDir },
+              { address: "t5", machine: "local", cwd: "/etc/ssl" },
+              { address: "t6", machine: "local", cwd: conflictRepo },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) =>
+      herdrServer.listen(0, "127.0.0.1", resolve),
+    );
+    const herdrPort = (herdrServer.address() as { port: number }).port;
+    cleanups.push(
+      () => new Promise<void>((resolve) => herdrServer.close(() => resolve())),
+    );
+
+    const stubBridge = {
+      running: () => true,
+      port: () => herdrPort,
+      token: () => "herdr-test-token",
+    } as unknown as HerdrCoreLocalBridge;
+
+    const h = await createHarness({
+      tls: true,
+      getHerdrCoreBridge: () => stubBridge,
+    });
+    const paired = await pairOne(h);
+
+    const listRes = await requestRaw({
+      tls: true,
+      port: h.port,
+      path: "/companion/v1/workspaces",
+      headers: { authorization: `Bearer ${paired.token}` },
+    });
+    expect(listRes.status).toBe(200);
+    const listed = (
+      JSON.parse(listRes.body) as {
+        workspaces: { id: string; name: string }[];
+      }
+    ).workspaces;
+    expect(listed.map((w) => w.name)).toEqual(["conflict-repo"]);
+
+    const wsId = listed[0]!.id;
+    const gitRes = await requestRaw({
+      tls: true,
+      port: h.port,
+      path: `/companion/v1/workspaces/${wsId}/git`,
+      headers: { authorization: `Bearer ${paired.token}` },
+    });
+    expect(gitRes.status).toBe(200);
+    const gitBody = JSON.parse(gitRes.body) as { diff: string };
+    expect(gitBody.diff).toContain("export const ok = 2;");
+    expect(gitBody.diff).not.toContain("MAIN_LIVE_SECRET_777");
+    expect(gitBody.diff).not.toContain("FEAT_LIVE_SECRET_999");
+    expect(gitBody.diff).not.toContain("BASE_VAL");
   });
 });

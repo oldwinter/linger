@@ -170,6 +170,15 @@ const SENSITIVE_DIR_SEGMENTS = new Set([
   ".gnupg",
   ".docker",
   ".azure",
+  ".npm",
+  "keychains",
+]);
+
+const SENSITIVE_DOT_DIR_NAMES = new Set([
+  ".env",
+  ".npmrc",
+  ".pypirc",
+  ".netrc",
 ]);
 
 const SENSITIVE_ALLOWED_ENV_EXAMPLES = new Set([
@@ -229,24 +238,51 @@ export function hasGitInternalSegment(relPath: string): boolean {
   return relPath.split(/[\\/]/u).some((seg) => seg.toLowerCase() === ".git");
 }
 
-export function isSensitiveFilePath(relPath: string): boolean {
-  const segments = relPath.split(/[\\/]/u).filter(Boolean);
+export function hasSensitiveDirectorySegment(targetPath: string): boolean {
+  const segments = targetPath.split(/[\\/]/u).filter(Boolean);
   if (segments.length === 0) return false;
   const lowerSegs = segments.map((s) => s.toLowerCase());
   for (let i = 0; i < lowerSegs.length; i += 1) {
     const seg = lowerSegs[i]!;
-    if (SENSITIVE_DIR_SEGMENTS.has(seg)) {
+    if (seg === ".git" || SENSITIVE_DIR_SEGMENTS.has(seg)) {
+      return true;
+    }
+    if (
+      SENSITIVE_DOT_DIR_NAMES.has(seg) ||
+      (seg.startsWith(".env.") && !SENSITIVE_ALLOWED_ENV_EXAMPLES.has(seg))
+    ) {
       return true;
     }
     if (
       seg === ".config" &&
       i + 1 < lowerSegs.length &&
-      (lowerSegs[i + 1] === "gcloud" || lowerSegs[i + 1] === "gh")
+      (lowerSegs[i + 1] === "gcloud" ||
+        lowerSegs[i + 1] === "gh" ||
+        lowerSegs[i + 1] === "aws" ||
+        lowerSegs[i + 1] === "helm" ||
+        lowerSegs[i + 1] === "op")
+    ) {
+      return true;
+    }
+    if (
+      seg === ".local" &&
+      i + 2 < lowerSegs.length &&
+      lowerSegs[i + 1] === "share" &&
+      lowerSegs[i + 2] === "keyrings"
     ) {
       return true;
     }
   }
-  const base = lowerSegs[lowerSegs.length - 1]!;
+  return false;
+}
+
+export function isSensitiveFilePath(relPath: string): boolean {
+  const segments = relPath.split(/[\\/]/u).filter(Boolean);
+  if (segments.length === 0) return false;
+  if (hasSensitiveDirectorySegment(relPath)) {
+    return true;
+  }
+  const base = segments[segments.length - 1]!.toLowerCase();
   if (SENSITIVE_ALLOWED_ENV_EXAMPLES.has(base)) {
     return false;
   }
@@ -656,8 +692,39 @@ function tryRealpath(p: string): string {
   }
 }
 
+function isPosixEqualOrInside(prefix: string, target: string): boolean {
+  if (target === prefix) return true;
+  const withSlash = prefix.endsWith("/") ? prefix : `${prefix}/`;
+  return target.startsWith(withSlash);
+}
+
 export function isDisallowedAutoWorkspaceRoot(dirReal: string): boolean {
-  const normalized = tryRealpath(dirReal);
+  const trimmed = dirReal.trim();
+  if (!trimmed) return true;
+
+  // Handle explicit Windows drive paths consistently across platforms.
+  if (/^[A-Za-z]:[\\/]/u.test(trimmed) || /^[A-Za-z]:$/u.test(trimmed)) {
+    const winPosix = trimmed
+      .replace(/\\/gu, "/")
+      .replace(/\/+$/u, "")
+      .toLowerCase();
+    if (/^[a-z]:$/u.test(winPosix)) return true;
+    if (/^[a-z]:\/users$/u.test(winPosix)) return true;
+    if (
+      /^[a-z]:\/(windows|program files|program files \(x86\)|programdata)(\/|$)/u.test(
+        winPosix,
+      )
+    ) {
+      return true;
+    }
+    if (hasSensitiveDirectorySegment(winPosix)) return true;
+  }
+
+  // Reject sensitive credential directories and .git on both the requested path
+  // (e.g. ~/.config/gh symlinked to a dotfiles checkout) and its resolved realpath.
+  if (hasSensitiveDirectorySegment(trimmed)) return true;
+
+  const normalized = tryRealpath(trimmed);
   const parsedRoot = path.parse(normalized).root;
   if (normalized === parsedRoot) return true;
 
@@ -667,38 +734,71 @@ export function isDisallowedAutoWorkspaceRoot(dirReal: string): boolean {
   const tmpReal = tryRealpath(os.tmpdir());
   if (normalized === tmpReal) return true;
 
-  const lower = normalized.toLowerCase();
-  const disallowedUnix = new Set([
+  if (hasSensitiveDirectorySegment(normalized)) return true;
+
+  const posixLower = normalized
+    .replace(/\\/gu, "/")
+    .replace(/\/+$/u, "")
+    .toLowerCase();
+  const tmpLower = tmpReal
+    .replace(/\\/gu, "/")
+    .replace(/\/+$/u, "")
+    .toLowerCase();
+
+  // Exact-only disallowed container roots (user workspaces may live in subdirectories).
+  const disallowedExactUnix = new Set([
+    "/home",
+    "/users",
+    "/tmp",
+    "/opt",
+    "/private",
+    "/private/tmp",
+    "/volumes",
+  ]);
+  if (disallowedExactUnix.has(posixLower)) return true;
+
+  // OS/system directories disallowed both at the root and for every descendant.
+  const disallowedSubtreeUnix = [
     "/etc",
-    "/var",
+    "/private/etc",
     "/usr",
     "/bin",
     "/sbin",
     "/lib",
-    "/opt",
+    "/lib64",
     "/proc",
     "/sys",
     "/dev",
+    "/boot",
     "/root",
-    "/home",
-    "/users",
-    "/tmp",
     "/system",
     "/library",
     "/applications",
-    "/private",
-    "/private/etc",
-    "/private/var",
-    "/private/tmp",
-    "/volumes",
-  ]);
-  if (disallowedUnix.has(lower)) return true;
+  ];
+  for (const prefix of disallowedSubtreeUnix) {
+    if (isPosixEqualOrInside(prefix, posixLower)) return true;
+  }
+
+  // Block /var and /private/var and their descendants (e.g. /var/log, /private/var/db),
+  // while permitting strict subdirectories inside os.tmpdir() (e.g. macOS /private/var/folders/.../T/<repo>).
+  if (
+    isPosixEqualOrInside("/var", posixLower) ||
+    isPosixEqualOrInside("/private/var", posixLower)
+  ) {
+    const isStrictTempChild =
+      tmpLower.length > 0 &&
+      posixLower !== tmpLower &&
+      isPosixEqualOrInside(tmpLower, posixLower);
+    if (!isStrictTempChild) {
+      return true;
+    }
+  }
 
   if (
-    lower.endsWith(":\\windows") ||
-    lower.endsWith(":\\program files") ||
-    lower.endsWith(":\\program files (x86)") ||
-    lower.endsWith(":\\users")
+    /^[a-z]:\/users$/u.test(posixLower) ||
+    /^[a-z]:\/(windows|program files|program files \(x86\)|programdata)(\/|$)/u.test(
+      posixLower,
+    )
   ) {
     return true;
   }
@@ -732,16 +832,27 @@ export async function discoverWorkspaceRoots(options: {
   const seen = new Map<string, ResolvedWorkspaceRoot>();
   for (const spec of candidates) {
     if (seen.size >= MAX_WORKSPACES) break;
+    const rawPath = spec.path.trim();
+    if (spec.source === "herdr" && isDisallowedAutoWorkspaceRoot(rawPath)) {
+      continue;
+    }
     let candidateReal: string;
     try {
-      candidateReal = realpathSync(spec.path.trim());
+      candidateReal = realpathSync(rawPath);
       if (!statSync(candidateReal).isDirectory()) continue;
     } catch {
       continue;
     }
 
+    if (
+      spec.source === "herdr" &&
+      isDisallowedAutoWorkspaceRoot(candidateReal)
+    ) {
+      continue;
+    }
+
     // For herdr terminal subdirectories, elevate to git toplevel when inside a git repo,
-    // and never auto-expose $HOME, filesystem root /, tmpdir, or OS directories.
+    // and never auto-expose $HOME, filesystem root /, tmpdir, credential dirs, or OS directories.
     const rootReal =
       spec.source === "herdr"
         ? ((await resolveGitTopLevel(candidateReal)) ?? candidateReal)
@@ -1002,6 +1113,15 @@ export function listWorkspaceTree(
   relPath: string | null | undefined,
   queryFilter: string | null | undefined,
 ): WorkspaceInspectResult<WorkspaceTreeResponse> {
+  if (hasSensitiveDirectorySegment(ws.rootReal)) {
+    return {
+      ok: false,
+      status: 403,
+      code: "SENSITIVE_FILE_BLOCKED",
+      message:
+        "Sensitive credential directories cannot be listed over companion gateway.",
+    };
+  }
   const resolved = resolveConfinedTarget(ws.rootReal, relPath);
   if (!resolved.ok) return resolved;
 
@@ -1256,7 +1376,10 @@ export function readWorkspaceFile(
       message: "File path is required.",
     };
   }
-  if (isSensitiveFilePath(norm.relPath)) {
+  if (
+    hasSensitiveDirectorySegment(ws.rootReal) ||
+    isSensitiveFilePath(norm.relPath)
+  ) {
     return {
       ok: false,
       status: 403,
@@ -1524,20 +1647,64 @@ function isBlockedDiffPath(relPath: string): boolean {
   return hasGitInternalSegment(relPath) || isSensitiveFilePath(relPath);
 }
 
+function parseSingleDiffPathToken(raw: string): string | undefined {
+  if (!raw) return undefined;
+  if (raw.startsWith('"')) {
+    const parsed = parseCQuotedToken(raw, 0);
+    if (!parsed || parsed.nextIdx !== raw.length) return undefined;
+    return parsed.value || undefined;
+  }
+  return raw;
+}
+
+export function parseCombinedDiffHeaderPath(line: string): string | undefined {
+  let rest: string;
+  if (line.startsWith("diff --cc ")) {
+    rest = line.slice("diff --cc ".length);
+  } else if (line.startsWith("diff --combined ")) {
+    rest = line.slice("diff --combined ".length);
+  } else {
+    return undefined;
+  }
+  return parseSingleDiffPathToken(rest);
+}
+
 export function filterSensitiveDiffSections(rawDiff: string): string {
   if (!rawDiff) return "";
   const lines = rawDiff.split("\n");
   const out: string[] = [];
-  let skipSection = false;
+  // Fail closed until a verified safe diff section header begins.
+  let skipSection = true;
   for (const line of lines) {
-    if (line.startsWith("diff --git ")) {
-      const parsed = parseGitDiffHeaderPaths(line);
-      // Fail closed: if a diff header cannot be parsed unambiguously, drop the section.
-      if (!parsed) {
-        skipSection = true;
+    if (line.startsWith("* Unmerged path ")) {
+      skipSection = true;
+      const unmerged = parseSingleDiffPathToken(
+        line.slice("* Unmerged path ".length).trim(),
+      );
+      if (unmerged && !isBlockedDiffPath(unmerged)) {
+        out.push(line);
+      }
+      continue;
+    }
+    if (/^diff\s+/u.test(line)) {
+      if (line.startsWith("diff --git ")) {
+        const parsed = parseGitDiffHeaderPaths(line);
+        // Fail closed: if a diff header cannot be parsed unambiguously, drop the section.
+        if (!parsed) {
+          skipSection = true;
+        } else {
+          skipSection =
+            isBlockedDiffPath(parsed[0]) || isBlockedDiffPath(parsed[1]);
+        }
+      } else if (
+        line.startsWith("diff --cc ") ||
+        line.startsWith("diff --combined ")
+      ) {
+        const combinedPath = parseCombinedDiffHeaderPath(line);
+        skipSection = !combinedPath || isBlockedDiffPath(combinedPath);
       } else {
-        skipSection =
-          isBlockedDiffPath(parsed[0]) || isBlockedDiffPath(parsed[1]);
+        // Any unrecognized diff header format fails closed.
+        skipSection = true;
       }
     }
     if (!skipSection) {
@@ -1554,6 +1721,15 @@ export async function inspectWorkspaceGit(
     readonly staged?: boolean;
   } = {},
 ): Promise<WorkspaceInspectResult<WorkspaceGitResponse>> {
+  if (hasSensitiveDirectorySegment(ws.rootReal)) {
+    return {
+      ok: false,
+      status: 403,
+      code: "SENSITIVE_FILE_BLOCKED",
+      message:
+        "Sensitive credential directories cannot be inspected over companion gateway.",
+    };
+  }
   const staged = Boolean(options.staged);
   let diffRelPath = "";
   if (options.diffPath && options.diffPath.trim() !== "") {

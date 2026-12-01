@@ -26,8 +26,10 @@ import {
   isSensitiveFilePath,
   listWorkspaceTree,
   normalizeWorkspaceRelPath,
+  parseCombinedDiffHeaderPath,
   readWorkspaceFile,
   summarizeWorkspace,
+  workspaceIdForRealPath,
 } from "./workspace-inspector.js";
 
 function runTestGit(cwd: string, args: readonly string[]): void {
@@ -625,6 +627,263 @@ describe("workspace-inspector", () => {
     expect(search.ok).toBe(true);
     if (search.ok) {
       expect(search.data.entries.map((e) => e.path)).toEqual(["README.md"]);
+    }
+  });
+
+  it("filters merge-conflict combined diffs (diff --cc / diff --combined) and fails closed on unrecognized headers", async () => {
+    const repo = initTempGitRepo();
+    writeFileSync(path.join(repo, ".env"), "STRIPE_KEY=BASE_VAL\n");
+    writeFileSync(path.join(repo, "a_ok.ts"), "export const v = 1;\n");
+    runTestGit(repo, ["add", "-f", ".env", "a_ok.ts"]);
+    runTestGit(repo, ["commit", "-m", "chore: seed base env"]);
+
+    runTestGit(repo, ["checkout", "-b", "feat"]);
+    writeFileSync(path.join(repo, ".env"), "STRIPE_KEY=FEAT_LIVE_SECRET_999\n");
+    runTestGit(repo, ["add", "-f", ".env"]);
+    runTestGit(repo, ["commit", "-m", "chore: feat env"]);
+
+    runTestGit(repo, ["checkout", "main"]);
+    writeFileSync(path.join(repo, ".env"), "STRIPE_KEY=MAIN_LIVE_SECRET_777\n");
+    runTestGit(repo, ["add", "-f", ".env"]);
+    runTestGit(repo, ["commit", "-m", "chore: main env"]);
+
+    // Trigger a genuine Git merge conflict on .env (expected non-zero exit status 1).
+    let mergeFailed = false;
+    try {
+      runTestGit(repo, ["merge", "feat"]);
+    } catch {
+      mergeFailed = true;
+    }
+    expect(mergeFailed).toBe(true);
+
+    const [ws] = await discoverWorkspaceRoots({
+      getConfiguredRoots: () => [{ path: repo }],
+    });
+    expect(ws).toBeDefined();
+
+    // Case A: Conflicted .env alone must leak zero secret lines.
+    const conflictAlone = await inspectWorkspaceGit(ws!);
+    expect(conflictAlone.ok).toBe(true);
+    if (conflictAlone.ok) {
+      expect(conflictAlone.data.diff).not.toContain("MAIN_LIVE_SECRET_777");
+      expect(conflictAlone.data.diff).not.toContain("FEAT_LIVE_SECRET_999");
+      expect(conflictAlone.data.diff).not.toContain("BASE_VAL");
+      expect(conflictAlone.data.diff).not.toContain("diff --cc .env");
+    }
+
+    // Case B: Normal modified a_ok.ts preceding conflicted .env keeps a_ok.ts diff while scrubbing .env.
+    writeFileSync(path.join(repo, "a_ok.ts"), "export const v = 2;\n");
+    const conflictWithSafe = await inspectWorkspaceGit(ws!);
+    expect(conflictWithSafe.ok).toBe(true);
+    if (conflictWithSafe.ok) {
+      expect(conflictWithSafe.data.diff).toContain("export const v = 2;");
+      expect(conflictWithSafe.data.diff).not.toContain("MAIN_LIVE_SECRET_777");
+      expect(conflictWithSafe.data.diff).not.toContain("FEAT_LIVE_SECRET_999");
+      expect(conflictWithSafe.data.diff).not.toContain("BASE_VAL");
+    }
+
+    // Direct unit checks for diff --cc, diff --combined, C-quoted combined paths, pre-header text, and unknown diff headers.
+    expect(parseCombinedDiffHeaderPath("diff --cc .env")).toBe(".env");
+    expect(parseCombinedDiffHeaderPath("diff --combined .env.local")).toBe(
+      ".env.local",
+    );
+    expect(parseCombinedDiffHeaderPath('diff --cc "dir\\"q/.env"')).toBe(
+      'dir"q/.env',
+    );
+    const synthetic = [
+      "ORPHAN_PRE_HEADER_SECRET=must_be_dropped",
+      "diff --git a/src/ok.ts b/src/ok.ts",
+      "+export const kept = true;",
+      "diff --cc .env",
+      "+LEAK_CC=1",
+      "diff --combined .ssh/id_rsa",
+      "+LEAK_COMBINED=2",
+      'diff --cc "dir\\"q/.env"',
+      "+LEAK_QUOTED_CC=3",
+      "diff -u .env.old .env",
+      "+LEAK_UNKNOWN_FORMAT=4",
+      "* Unmerged path .env",
+      "diff --cc src/conflict.ts",
+      "++export const safeConflict = 1;",
+    ].join("\n");
+    const filtered = filterSensitiveDiffSections(synthetic);
+    expect(filtered).toContain("export const kept = true;");
+    expect(filtered).toContain("export const safeConflict = 1;");
+    expect(filtered).not.toContain("ORPHAN_PRE_HEADER_SECRET");
+    expect(filtered).not.toContain("LEAK_CC");
+    expect(filtered).not.toContain("LEAK_COMBINED");
+    expect(filtered).not.toContain("LEAK_QUOTED_CC");
+    expect(filtered).not.toContain("LEAK_UNKNOWN_FORMAT");
+    expect(filtered).not.toContain("* Unmerged path .env");
+  });
+
+  it("rejects credential directories and OS subdirectories in herdr auto-discovery and direct reads", async () => {
+    const validRepo = initTempGitRepo();
+    const scratch = tempDirectory();
+    const sshDir = path.join(scratch, ".ssh");
+    const sshSubDir = path.join(sshDir, "keys");
+    const kubeDir = path.join(scratch, ".kube");
+    const awsDir = path.join(scratch, ".aws");
+    const gnupgDir = path.join(scratch, ".gnupg");
+    const dockerDir = path.join(scratch, ".docker");
+    const azureDir = path.join(scratch, ".azure");
+    const npmDir = path.join(scratch, ".npm");
+    const gcloudDir = path.join(scratch, ".config", "gcloud");
+    const ghTargetDir = path.join(scratch, "dotfiles", "gh");
+    const ghDir = path.join(scratch, ".config", "gh");
+    const keychainsDir = path.join(scratch, "Library", "Keychains");
+
+    for (const dir of [
+      sshSubDir,
+      kubeDir,
+      awsDir,
+      gnupgDir,
+      dockerDir,
+      azureDir,
+      npmDir,
+      gcloudDir,
+      ghTargetDir,
+      keychainsDir,
+    ]) {
+      mkdirSync(dir, { recursive: true });
+    }
+    // Simulate a symlinked credential directory (~/.config/gh -> dotfiles/gh).
+    symlinkSync(ghTargetDir, ghDir);
+    writeFileSync(
+      path.join(sshDir, "prod_deploy"),
+      "-----BEGIN OPENSSH PRIVATE KEY-----\nDEMO_SSH_SECRET\n",
+    );
+    writeFileSync(
+      path.join(kubeDir, "config"),
+      "clusters:\n- name: prod\n  token: DEMO_KUBE_SECRET\n",
+    );
+
+    const terminalCwds = [
+      sshDir,
+      sshSubDir,
+      kubeDir,
+      awsDir,
+      gnupgDir,
+      dockerDir,
+      azureDir,
+      npmDir,
+      gcloudDir,
+      ghDir,
+      keychainsDir,
+      "/etc/ssl",
+      "/private/etc/ssh",
+      "/usr/local/bin",
+      validRepo,
+    ];
+
+    const server = http.createServer((req, res) => {
+      if (req.url?.startsWith("/herdr-core/terminals")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            terminals: terminalCwds.map((cwd, idx) => ({
+              address: `t${idx}`,
+              machine: "local",
+              cwd,
+            })),
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const port = (server.address() as AddressInfo).port;
+    try {
+      const stubBridge = {
+        running: () => true,
+        port: () => port,
+        token: () => "test-token",
+      } as unknown as HerdrCoreLocalBridge;
+
+      const discovered = await discoverWorkspaceRoots({
+        getHerdrCoreBridge: () => stubBridge,
+      });
+      expect(discovered.length).toBe(1);
+      expect(discovered[0]!.rootReal).toBe(realpathSync(validRepo));
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    for (const blockedRoot of [
+      path.join(os.homedir(), ".ssh"),
+      path.join(os.homedir(), ".ssh", "keys"),
+      path.join(os.homedir(), ".kube"),
+      path.join(os.homedir(), ".aws"),
+      path.join(os.homedir(), ".gnupg"),
+      path.join(os.homedir(), ".docker"),
+      path.join(os.homedir(), ".azure"),
+      path.join(os.homedir(), ".npm"),
+      path.join(os.homedir(), ".config", "gcloud"),
+      path.join(os.homedir(), ".config", "gcloud", "configurations"),
+      path.join(os.homedir(), ".config", "gh"),
+      path.join(os.homedir(), "Library", "Keychains"),
+      "/etc",
+      "/etc/ssl",
+      "/private/etc/ssh",
+      "/usr/local/bin",
+      "/bin",
+      "/sbin",
+      "/System/Library",
+      "/Library/Preferences",
+      "/proc/self",
+      "/sys/kernel",
+      "/dev",
+      "/boot",
+      "/root",
+      "/var",
+      "/var/log",
+      "/private/var/db",
+      "C:\\Windows",
+      "C:\\Windows\\System32",
+      "C:\\ProgramData\\ssh",
+      "C:\\Users\\alice\\.ssh",
+    ]) {
+      expect(isDisallowedAutoWorkspaceRoot(blockedRoot), blockedRoot).toBe(
+        true,
+      );
+    }
+
+    expect(isDisallowedAutoWorkspaceRoot(validRepo)).toBe(false);
+    expect(
+      isDisallowedAutoWorkspaceRoot("C:\\Users\\alice\\code\\linger"),
+    ).toBe(false);
+
+    // Defense-in-depth: even if a ResolvedWorkspaceRoot were built for ~/.ssh or ~/.kube,
+    // direct file reads, tree listings, and git inspections stay blocked.
+    const sshRootReal = realpathSync(sshDir);
+    const fakeSshWs = {
+      id: workspaceIdForRealPath(sshRootReal),
+      name: ".ssh",
+      rootReal: sshRootReal,
+      rootBasename: ".ssh",
+      source: "configured" as const,
+    };
+    const fileAttempt = readWorkspaceFile(fakeSshWs, "prod_deploy");
+    expect(fileAttempt.ok).toBe(false);
+    if (!fileAttempt.ok) {
+      expect(fileAttempt.status).toBe(403);
+      expect(fileAttempt.code).toBe("SENSITIVE_FILE_BLOCKED");
+    }
+    const treeAttempt = listWorkspaceTree(fakeSshWs, "", "");
+    expect(treeAttempt.ok).toBe(false);
+    if (!treeAttempt.ok) {
+      expect(treeAttempt.status).toBe(403);
+      expect(treeAttempt.code).toBe("SENSITIVE_FILE_BLOCKED");
+    }
+    const gitAttempt = await inspectWorkspaceGit(fakeSshWs);
+    expect(gitAttempt.ok).toBe(false);
+    if (!gitAttempt.ok) {
+      expect(gitAttempt.status).toBe(403);
+      expect(gitAttempt.code).toBe("SENSITIVE_FILE_BLOCKED");
     }
   });
 });
