@@ -30,6 +30,20 @@ import {
   summarizeWorkspace,
 } from "./workspace-inspector.js";
 
+function runTestGit(cwd: string, args: readonly string[]): void {
+  execFileSync("git", [...args], {
+    cwd,
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test Author",
+      GIT_AUTHOR_EMAIL: "test@linger.dev",
+      GIT_COMMITTER_NAME: "Test Author",
+      GIT_COMMITTER_EMAIL: "test@linger.dev",
+    },
+    stdio: "ignore",
+  });
+}
+
 function initTempGitRepo(): string {
   const dir = path.join(tempDirectory(), "repo-demo");
   mkdirSync(path.join(dir, "src"), { recursive: true });
@@ -43,22 +57,9 @@ function initTempGitRepo(): string {
     "API_URL=https://example.test\n",
   );
 
-  const git = (args: readonly string[]): void => {
-    execFileSync("git", [...args], {
-      cwd: dir,
-      env: {
-        ...process.env,
-        GIT_AUTHOR_NAME: "Test Author",
-        GIT_AUTHOR_EMAIL: "test@linger.dev",
-        GIT_COMMITTER_NAME: "Test Author",
-        GIT_COMMITTER_EMAIL: "test@linger.dev",
-      },
-      stdio: "ignore",
-    });
-  };
-  git(["init", "-b", "main"]);
-  git(["add", "src/main.go", "README.md", ".env.example"]);
-  git(["commit", "-m", "feat: initial commit"]);
+  runTestGit(dir, ["init", "-b", "main"]);
+  runTestGit(dir, ["add", "src/main.go", "README.md", ".env.example"]);
+  runTestGit(dir, ["commit", "-m", "feat: initial commit"]);
   return dir;
 }
 
@@ -428,11 +429,8 @@ describe("workspace-inspector", () => {
       path.join(repo, "private-sibling", "secret.txt"),
       "SIBLING_V1\n",
     );
-    execFileSync("git", ["add", "."], { cwd: repo, stdio: "ignore" });
-    execFileSync("git", ["commit", "-m", "feat: add subdirs"], {
-      cwd: repo,
-      stdio: "ignore",
-    });
+    runTestGit(repo, ["add", "."]);
+    runTestGit(repo, ["commit", "-m", "feat: add subdirs"]);
 
     // Modify sibling outside allowed-sub and create parent untracked file.
     writeFileSync(
@@ -499,27 +497,12 @@ describe("workspace-inspector", () => {
     mkdirSync(quotedDir, { recursive: true });
     writeFileSync(path.join(repo, ".env"), "SECRET=v1\n");
     writeFileSync(path.join(quotedDir, ".env"), "QUOTED_SECRET=v1\n");
-    execFileSync("git", ["add", "-f", ".env", 'dir"q/.env'], {
-      cwd: repo,
-      stdio: "ignore",
-    });
-    execFileSync("git", ["commit", "-m", "chore: seed tracked env"], {
-      cwd: repo,
-      stdio: "ignore",
-    });
+    runTestGit(repo, ["add", "-f", ".env", 'dir"q/.env']);
+    runTestGit(repo, ["commit", "-m", "chore: seed tracked env"]);
 
-    execFileSync("git", ["config", "diff.external", extScript], {
-      cwd: repo,
-      stdio: "ignore",
-    });
-    execFileSync("git", ["config", "diff.mnemonicPrefix", "true"], {
-      cwd: repo,
-      stdio: "ignore",
-    });
-    execFileSync("git", ["config", "diff.noprefix", "true"], {
-      cwd: repo,
-      stdio: "ignore",
-    });
+    runTestGit(repo, ["config", "diff.external", extScript]);
+    runTestGit(repo, ["config", "diff.mnemonicPrefix", "true"]);
+    runTestGit(repo, ["config", "diff.noprefix", "true"]);
 
     writeFileSync(path.join(repo, ".env"), "SECRET=LEAKED_ENV_SECRET_999\n");
     writeFileSync(
