@@ -198,6 +198,25 @@ async function stillLive(pid: number): Promise<boolean> {
           () => undefined,
         );
         if (owner === undefined || owner !== process.getuid?.()) return false;
+      } else if (process.platform !== "win32") {
+        const ownerResult = await runProcess(
+          "/bin/ps",
+          ["-p", String(pid), "-o", "uid="],
+          { timeoutMs: 5_000 },
+        );
+        if (ownerResult.code === 1) return false;
+        if (ownerResult.code !== 0)
+          throw new Error(
+            "Native process ownership could not be inspected; identity record retained.",
+            { cause: error },
+          );
+        const raw = ownerResult.stdout.trim();
+        if (!/^\d+$/.test(raw))
+          throw new Error(
+            "Native process ownership could not be inspected; identity record retained.",
+            { cause: error },
+          );
+        if (Number(raw) !== process.getuid?.()) return false;
       }
       return true;
     }
@@ -211,9 +230,13 @@ async function groupLive(group: number): Promise<boolean> {
     return (await linuxProcessStates(true)).some(
       (process) => process.group === group && process.state !== "Z",
     );
-  const result = await runProcess("/bin/ps", ["-axo", "pid=,pgid=,stat="], {
-    timeoutMs: 5_000,
-  });
+  const result = await runProcess(
+    "/bin/ps",
+    ["-axo", "pid=,uid=,pgid=,stat="],
+    {
+      timeoutMs: 5_000,
+    },
+  );
   if (result.code !== 0)
     throw new Error(
       "Native process group could not be inspected; identity record retained.",
@@ -222,8 +245,12 @@ async function groupLive(group: number): Promise<boolean> {
     .trim()
     .split("\n")
     .some((line) => {
-      const [, pgid, state] = line.trim().split(/\s+/);
-      return Number(pgid) === group && !state?.startsWith("Z");
+      const [, uid, pgid, state] = line.trim().split(/\s+/);
+      return (
+        Number(uid) === process.getuid?.() &&
+        Number(pgid) === group &&
+        !state?.startsWith("Z")
+      );
     });
 }
 /** The recorded supervisor and what it started, or nothing when it is gone. */
@@ -306,7 +333,7 @@ export async function inspectNativeListeners(
       })),
     );
   const snapshot = await windowsSnapshot(
-    process.env.SystemRoot ?? "C:\\Windows",
+    process.env.SystemRoot || "C:\\Windows",
   );
   return Promise.all(
     listeners.map(async ({ name, port }) => {
@@ -567,27 +594,43 @@ export async function startNativeProcess(
   let birth: string | undefined;
   try {
     await new Promise<void>((resolve, reject) => {
+      let done = false;
+      const finish = (error?: Error) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        child.off("error", onError);
+        child.off("exit", onExit);
+        child.off("message", onMessage);
+        options.signal?.removeEventListener("abort", onAbort);
+        if (error) reject(error);
+        else resolve();
+      };
+      const onError = (error: Error) => finish(error);
+      const onExit = () =>
+        finish(new Error(`Native ${options.name} supervisor failed to start.`));
+      const onMessage = (message: unknown) =>
+        message === "ready"
+          ? finish()
+          : finish(new Error(`Native ${options.name} failed to start.`));
+      const onAbort = () =>
+        finish(
+          options.signal?.reason instanceof Error
+            ? options.signal.reason
+            : new DOMException("Interrupted", "AbortError"),
+        );
       const timer = setTimeout(
         () =>
-          reject(
+          finish(
             new Error(`Native ${options.name} supervisor start timed out.`),
           ),
         SUPERVISOR_READY_MS,
       );
-      const finish = (error?: Error) => {
-        clearTimeout(timer);
-        if (error) reject(error);
-        else resolve();
-      };
-      child.once("error", finish);
-      child.once("exit", () =>
-        finish(new Error(`Native ${options.name} supervisor failed to start.`)),
-      );
-      child.once("message", (message) =>
-        message === "ready"
-          ? finish()
-          : finish(new Error(`Native ${options.name} failed to start.`)),
-      );
+      child.once("error", onError);
+      child.once("exit", onExit);
+      child.once("message", onMessage);
+      if (options.signal?.aborted) onAbort();
+      else options.signal?.addEventListener("abort", onAbort, { once: true });
     });
     birth = await observed(child.pid!, lease);
     if (!birth)
@@ -610,45 +653,53 @@ export async function startNativeProcess(
     }
     return { running: true, pid: child.pid };
   } catch (error) {
-    // A failed record write must not leave an unmanageable owned group behind.
-    if (process.platform === "win32") {
-      await stopWindowsTree(options.name, lease).catch((failure: unknown) => {
-        throw new Error(
-          `Native ${options.name} failed to stop after identity persistence failed.`,
-          { cause: failure },
+    // A failed record write or aborted startup must not leave an unmanageable
+    // owned group behind; request stop first so a restarting supervisor does
+    // not respawn its child while descendants are being terminated.
+    const rollbackStop = stopRequest(options.root, options.name, lease);
+    await requestStop(rollbackStop).catch(() => {});
+    try {
+      if (process.platform === "win32") {
+        await stopWindowsTree(options.name, lease).catch((failure: unknown) => {
+          throw new Error(
+            `Native ${options.name} failed to stop after identity persistence failed.`,
+            { cause: failure },
+          );
+        });
+        throw error;
+      }
+      // A listing on a heavily loaded host can itself outlast the deadline, so
+      // only a fresh one taken after a kill pass proves the rollback failed.
+      const deadline = Date.now() + ROLLBACK_STOP_MS;
+      for (let pass = 0; ; pass++) {
+        const owned = await nativeLeaseProcesses(lease);
+        if (!owned.length) break;
+        if (pass > 0 && Date.now() >= deadline)
+          throw new Error(
+            `Native ${options.name} failed to stop after identity persistence failed.`,
+            { cause: error },
+          );
+        const descendants = owned.filter(
+          (candidate) => candidate.pid !== child.pid,
         );
-      });
+        for (const candidate of descendants.length ? descendants : owned) {
+          await signalLeasedProcess(options.name, candidate, lease, "SIGKILL");
+        }
+        await delay(20);
+      }
+      throw error;
+    } finally {
+      if (process.platform !== "win32") {
+        // When the lease could not be proved, the supervisor this call spawned
+        // and has not reaped is still provably its own, and so is the group it
+        // leads: end them, or the service keeps its files (postmaster.pid) and
+        // ports against every retry.
+        await endUnreapedGroup(child).catch(() => {});
+      }
       if (child.connected) child.disconnect();
       child.unref();
-      throw error;
+      await rm(rollbackStop, { force: true }).catch(() => {});
     }
-    // A listing on a heavily loaded host can itself outlast the deadline, so
-    // only a fresh one taken after a kill pass proves the rollback failed.
-    const deadline = Date.now() + ROLLBACK_STOP_MS;
-    for (let pass = 0; ; pass++) {
-      const owned = await nativeLeaseProcesses(lease);
-      if (!owned.length) break;
-      if (pass > 0 && Date.now() >= deadline)
-        throw new Error(
-          `Native ${options.name} failed to stop after identity persistence failed.`,
-          { cause: error },
-        );
-      const descendants = owned.filter(
-        (candidate) => candidate.pid !== child.pid,
-      );
-      for (const candidate of descendants.length ? descendants : owned) {
-        await signalLeasedProcess(options.name, candidate, lease, "SIGKILL");
-      }
-      await delay(20);
-    }
-    // When the lease could not be proved, the supervisor this call spawned
-    // and has not reaped is still provably its own, and so is the group it
-    // leads: end them, or the service keeps its files (postmaster.pid) and
-    // ports against every retry.
-    await endUnreapedGroup(child);
-    if (child.connected) child.disconnect();
-    child.unref();
-    throw error;
   } finally {
     await rm(job, { force: true });
   }
@@ -1493,7 +1544,10 @@ export function windowsOrphans(
     keep.add(entry.pid);
   const children = (parent: WindowsProcess) =>
     processes.filter(
-      (entry) => entry.parent === parent.pid && entry.created >= parent.created,
+      (entry) =>
+        parent.created > 0 &&
+        entry.parent === parent.pid &&
+        entry.created >= parent.created,
     );
   const order: number[] = [];
   const end = (top: WindowsProcess) => {
@@ -1531,6 +1585,7 @@ export function windowsOrphans(
       const parent = byPid.get(top.parent);
       if (
         !parent ||
+        parent.created <= 0 ||
         parent.created > top.created ||
         owned.has(parent.pid) ||
         !ours(parent)
@@ -1565,7 +1620,7 @@ export async function reclaimNativeOrphans(
   const deadline = Date.now() + 12_000;
   for (;;) {
     const orphans = windowsOrphans(
-      await windowsSnapshot(process.env.SystemRoot ?? "C:\\Windows"),
+      await windowsSnapshot(process.env.SystemRoot || "C:\\Windows"),
       records,
       {
         root,
@@ -1612,12 +1667,19 @@ export async function foldersInUse(
   } catch {
     return new Set(folders);
   }
+  const windows = process.platform === "win32";
+  const normalizedCommands = windows ? commands.map(comparable) : commands;
   const used = await Promise.all(
     folders.map(async (folder) => {
       // A service may run from the resolved path of a linked folder.
-      const names = [folder, await realpath(folder).catch(() => folder)];
-      return commands.some((command) =>
-        names.some((name) => command.includes(name + path.sep)),
+      const names = [folder, await realpath(folder).catch(() => folder)].map(
+        (name) =>
+          windows
+            ? comparable(name).replace(/\\+$/, "") + "\\"
+            : name.replace(/\/+$/, "") + path.sep,
+      );
+      return normalizedCommands.some((command) =>
+        names.some((name) => command.includes(name)),
       );
     }),
   );

@@ -167,6 +167,30 @@ it("does not publish a file after cancellation during a Windows retry wait", asy
   expect(await readdir(root)).toEqual(["kit.partial"]);
 });
 
+it("aborts promptly during the default retry sleep", async () => {
+  const controller = new AbortController();
+  const reason = new Error("Aborted during retry wait");
+  let attempts = 0;
+  const startedAt = Date.now();
+  await expect(
+    renameRetrying("a.partial", "a", {
+      platform: "win32",
+      timeoutMs: 30_000,
+      signal: controller.signal,
+      rename: async () => {
+        attempts += 1;
+        if (attempts === 5) {
+          // On attempt 5 the backoff sleep is 800ms; abort shortly after it begins.
+          setTimeout(() => controller.abort(reason), 15);
+        }
+        throw locked();
+      },
+    }),
+  ).rejects.toBe(reason);
+  expect(attempts).toBe(5);
+  expect(Date.now() - startedAt).toBeLessThan(1_250);
+});
+
 it("renames a real folder under a non-ASCII path", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "linger-rename-"));
   roots.push(root);

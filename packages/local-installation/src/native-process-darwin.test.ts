@@ -351,13 +351,22 @@ describe("stopLease on macOS", () => {
             .join("\n"),
         };
       }
-      if (args[0] === "-axo" && args[1] === "pid=,pgid=,stat=") {
+      if (args[0] === "-axo" && args[1] === "pid=,uid=,pgid=,stat=") {
         return {
           code: 0,
           stdout: table
-            .map((entry) => `${entry.pid} ${entry.pgid} ${entry.state}`)
+            .map(
+              (entry) =>
+                `${entry.pid} ${entry.uid} ${entry.pgid} ${entry.state}`,
+            )
             .join("\n"),
         };
+      }
+      if (args[0] === "-p" && args[3] === "uid=") {
+        const pid = Number(args[1]);
+        const entry = table.find((candidate) => candidate.pid === pid);
+        if (!entry) return { code: 1, stdout: "" };
+        return { code: 0, stdout: `${entry.uid}\n` };
       }
       if (args[0] === "eww" && args[1] === "-p") {
         const requested = new Set(args[2]!.split(",").map(Number));
@@ -483,7 +492,8 @@ describe("stopLease on macOS", () => {
       (call) => call.args[0] === "ewwx",
     );
     const groupScans = calls.filter(
-      (call) => call.args[0] === "-axo" && call.args[1] === "pid=,pgid=,stat=",
+      (call) =>
+        call.args[0] === "-axo" && call.args[1] === "pid=,uid=,pgid=,stat=",
     );
     // 1 initial scan + 1 confirmation after child drains + 1 post-supervisor check (no redundant post-break scan).
     expect(targetedChecks).toBe(3);
@@ -574,6 +584,101 @@ describe("stopLease on macOS", () => {
     await expect(stopNativeProcess(root, "web", 500)).rejects.toMatchObject({
       code: NATIVE_PROCESS_REPLACED,
     });
+    expect(signalled).toEqual([]);
+  });
+
+  it("ignores a foreign-UID reused PID (EPERM) and foreign-UID group members on macOS", async () => {
+    const start = "Wed Nov 18 06:04:14 2026";
+    await writeLeaseRecord(410, start);
+    table = [
+      {
+        pid: 410,
+        pgid: 410,
+        uid: 0,
+        state: "Ss",
+        start: "Thu Nov 19 09:00:00 2026",
+      },
+    ];
+    installDarwinTable();
+    vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+      if (signal === 0 && pid === 410) {
+        throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+      }
+      if (signal === 0) {
+        throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" });
+      }
+      signalled.push({ pid, signal });
+      return true;
+    });
+
+    await stopNativeProcess(root, "web", 500);
+    expect(signalled).toEqual([]);
+  });
+
+  it("fails closed on macOS when /bin/ps times out or exits abnormally during EPERM ownership check", async () => {
+    const start = "Wed Nov 18 06:04:14 2026";
+    const recordPath = path.join(root, "native", "processes", "web.json");
+
+    // Case 1: /bin/ps times out during uid lookup -> must throw and retain record.
+    await writeLeaseRecord(411, start);
+    table = [
+      {
+        pid: 411,
+        pgid: 411,
+        uid: 0,
+        state: "Ss",
+        start: "Thu Nov 19 09:00:00 2026",
+      },
+    ];
+    installDarwinTable();
+    const baseHandler = output.psHandler!;
+    output.psHandler = (args) => {
+      if (args[0] === "-p" && args[1] === "411" && args[3] === "uid=") {
+        throw Object.assign(new Error("ps timed out"), {
+          code: "COMMAND_TIMEOUT",
+        });
+      }
+      return baseHandler(args);
+    };
+    vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+      if (signal === 0 && pid === 411) {
+        throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+      }
+      if (signal === 0) {
+        throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" });
+      }
+      signalled.push({ pid, signal });
+      return true;
+    });
+
+    await expect(stopNativeProcess(root, "web", 500)).rejects.toMatchObject({
+      code: "COMMAND_TIMEOUT",
+    });
+    expect(await readFile(recordPath, "utf8")).toContain('"pid":411');
+    expect(signalled).toEqual([]);
+
+    // Case 2: /bin/ps exits with code > 1 -> must throw and retain record.
+    output.psHandler = (args) => {
+      if (args[0] === "-p" && args[1] === "411" && args[3] === "uid=") {
+        return { code: 2, stdout: "" };
+      }
+      return baseHandler(args);
+    };
+    await expect(stopNativeProcess(root, "web", 500)).rejects.toThrow(
+      "Native process ownership could not be inspected; identity record retained.",
+    );
+    expect(await readFile(recordPath, "utf8")).toContain('"pid":411');
+    expect(signalled).toEqual([]);
+
+    // Case 3: /bin/ps exits 1 (PID genuinely vanished) -> treated as gone.
+    output.psHandler = (args) => {
+      if (args[0] === "-p" && args[1] === "411" && args[3] === "uid=") {
+        return { code: 1, stdout: "" };
+      }
+      return baseHandler(args);
+    };
+    table = [];
+    await stopNativeProcess(root, "web", 500);
     expect(signalled).toEqual([]);
   });
 });

@@ -3,6 +3,7 @@ import net from "node:net";
 import os from "node:os";
 import { afterEach, expect, it } from "vitest";
 import { PortAllocationError, freePort, portFree } from "./ports.js";
+import { reserveLoopbackPort } from "./native-source.js";
 
 const open: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -171,4 +172,26 @@ it("treats a UDP port taken on a non-loopback local interface as used when allIn
   });
   expect(moved).not.toBe(taken);
   expect(await portFree(moved, "udp", { allInterfaces: true })).toBe(true);
+});
+
+it("releases a reserved loopback port promptly even after a client connects", async () => {
+  const port = await freePort(new Set());
+  const reserved = await reserveLoopbackPort(port);
+  expect(reserved.ok).toBe(true);
+  if (!reserved.ok) return;
+  const client = net.connect({ host: "127.0.0.1", port });
+  client.on("error", () => {});
+  try {
+    await new Promise<void>((resolve) => {
+      client.once("connect", resolve);
+      client.once("close", resolve);
+    });
+    const startedAt = Date.now();
+    await reserved.release();
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    expect(await portFree(port)).toBe(true);
+  } finally {
+    client.destroy();
+    await reserved.release();
+  }
 });

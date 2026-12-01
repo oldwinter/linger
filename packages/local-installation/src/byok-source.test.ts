@@ -11,6 +11,7 @@ import {
   applyNativeSource,
   readByokEnvironment,
   validateByokConfiguration,
+  validateByokEndpoint,
 } from "./byok-source.js";
 import { atomicPrivate, privateDirectory } from "./instance.js";
 import type { prepareRuntime } from "./managed-runtimes.js";
@@ -71,13 +72,93 @@ describe("isAllowedByokUrl", () => {
       expect(() => validateByokConfiguration({ ...base, ...bad })).toThrow();
   });
 
-  it("blocks link-local metadata, public HTTP, and URL credentials", () => {
+  it("blocks link-local metadata, public HTTP, IPv6/IPv4-mapped bypasses, and URL credentials", () => {
     expect(isAllowedByokUrl("http://169.254.169.254/latest/meta-data")).toBe(
       false,
     );
     expect(isAllowedByokUrl("https://metadata.google.internal/v1")).toBe(false);
+    expect(isAllowedByokUrl("https://metadata.google.internal./v1")).toBe(
+      false,
+    );
     expect(isAllowedByokUrl("http://api.example.com/v1")).toBe(false);
     expect(isAllowedByokUrl("https://user@api.example.com/v1")).toBe(false);
+    expect(isAllowedByokUrl("http://[::ffff:169.254.169.254]/latest")).toBe(
+      false,
+    );
+    expect(isAllowedByokUrl("https://[::ffff:169.254.169.254]/latest")).toBe(
+      false,
+    );
+    expect(isAllowedByokUrl("http://[::ffff:0.0.0.0]/v1")).toBe(false);
+    expect(isAllowedByokUrl("https://[::ffff:0.0.0.0]/v1")).toBe(false);
+    expect(isAllowedByokUrl("http://[::ffff:8.8.8.8]/v1")).toBe(false);
+    expect(isAllowedByokUrl("http://[2606:4700:4700::1111]/v1")).toBe(false);
+    expect(isAllowedByokUrl("http://[fe90::1]/v1")).toBe(false);
+    expect(isAllowedByokUrl("https://[febf::1]/v1")).toBe(false);
+
+    expect(isAllowedByokUrl("http://[::1]:11434/v1")).toBe(true);
+    expect(isAllowedByokUrl("http://[fd12:3456::1]:8000/v1")).toBe(true);
+    expect(isAllowedByokUrl("http://[::ffff:127.0.0.1]:8000/v1")).toBe(true);
+    expect(isAllowedByokUrl("http://[::ffff:192.168.1.5]:8000/v1")).toBe(true);
+    expect(isAllowedByokUrl("http://ollama:11434/v1")).toBe(true);
+    expect(isAllowedByokUrl("https://[2606:4700:4700::1111]/v1")).toBe(true);
+  });
+
+  it("blocks cloud metadata endpoints, IPv6 IPv4-embedding prefixes, 0.0.0.0/8, control chars, and double dots while allowing trailing-dot local FQDNs", () => {
+    for (const blocked of [
+      "http://[fd00:ec2::254]/latest/meta-data",
+      "https://[fd00:ec2::254]/latest/meta-data",
+      "https://[fd00:0ec2::0254]/latest/meta-data",
+      "http://[64:ff9b::169.254.169.254]/latest",
+      "https://[64:ff9b::169.254.169.254]/latest",
+      "https://[64:ff9b:1::169.254.169.254]/latest",
+      "https://[64:ff9b:1:a9fe:a9fe::]/latest",
+      "https://[::ffff:0:169.254.169.254]/latest",
+      "https://[::169.254.169.254]/latest",
+      "https://[::0.0.0.2]/latest",
+      "https://[2002:a9fe:a9fe::]/latest",
+      "https://[2002:7f00:0001::]/latest",
+      "https://[2002:0a00:0001::]/latest",
+      "https://[2002:6464:64c8::]/latest",
+      "https://[2002:0000:0000::]/latest",
+      "http://metadata/computeMetadata/v1/",
+      "https://metadata/computeMetadata/v1/",
+      "http://metadata./computeMetadata/v1/",
+      "https://metadata.goog/computeMetadata/v1/",
+      "http://100.100.100.200/latest/meta-data",
+      "https://100.100.100.200/latest/meta-data",
+      "http://[::ffff:100.100.100.200]/latest/meta-data",
+      "https://[::ffff:100.100.100.200]/latest/meta-data",
+      "https://0.1.2.3/v1",
+      "https://[::ffff:0.0.0.1]/v1",
+      "https://metadata.google.internal../v1",
+      "https://api.example.com/\r\nX-Injected: 1",
+      "https://api.\texample.com/v1",
+      "http://127.0.0.1\r\n/v1",
+      "https://api.example.com/v1\x7f",
+    ]) {
+      expect(isAllowedByokUrl(blocked), blocked).toBe(false);
+    }
+
+    expect(() =>
+      validateByokEndpoint({
+        baseUrl: "https://api.example.com/\r\nX-Injected: 1",
+        path: "/v1",
+        endpoint: "/chat/completions",
+        protocol: "openai-chat",
+      }),
+    ).toThrow(/Endpoint URL must use HTTPS/);
+
+    for (const allowed of [
+      "http://localhost./v1",
+      "http://myhost.local./v1",
+      "http://ollama./v1",
+      "http://127.0.0.1./v1",
+      "https://api.openai.com./v1",
+      "http://100.88.1.5:11434/v1",
+      "https://[2002:0808:0808::1]/v1",
+    ]) {
+      expect(isAllowedByokUrl(allowed), allowed).toBe(true);
+    }
   });
 });
 

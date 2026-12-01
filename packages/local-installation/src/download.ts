@@ -1,5 +1,5 @@
 import { createHash, randomUUID, type Hash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { constants, createReadStream } from "node:fs";
 import { lstat, open, rm } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -126,23 +126,98 @@ export async function downloadVerified(
   let completed = 0;
   let completePartial = false;
   if (options.resumable) {
-    const existing = await lstat(partial).catch(() => undefined);
-    if (existing?.isFile() && existing.size <= options.maxBytes) {
+    if (process.platform === "win32") {
+      const existing = await lstat(partial).catch(() => undefined);
+      if (
+        existing?.isFile() &&
+        !existing.isSymbolicLink() &&
+        existing.size <= options.maxBytes
+      ) {
+        try {
+          for await (const chunk of createReadStream(partial, {
+            signal: options.signal,
+          })) {
+            const buffer = chunk as Buffer;
+            completed += buffer.byteLength;
+            if (completed > options.maxBytes) break;
+            hash.update(buffer);
+          }
+        } catch (error) {
+          options.signal.throwIfAborted();
+          throw error;
+        }
+        if (completed > options.maxBytes) {
+          hash = createHash(options.algorithm);
+          completed = 0;
+          await rm(partial, { recursive: true, force: true });
+        } else {
+          completePartial = hash.copy().digest("hex") === options.digest;
+        }
+      } else await rm(partial, { recursive: true, force: true });
+    } else {
+      let readHandle;
       try {
-        for await (const chunk of createReadStream(partial, {
-          signal: options.signal,
-        }))
-          hash.update(chunk as Buffer);
-      } catch (error) {
-        options.signal.throwIfAborted();
-        throw error;
+        readHandle = await open(
+          partial,
+          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+        );
+      } catch {
+        readHandle = undefined;
       }
-      completed = existing.size;
-      completePartial = hash.copy().digest("hex") === options.digest;
-    } else await rm(partial, { recursive: true, force: true });
+      let validPartial = false;
+      if (readHandle) {
+        let streamOwned = false;
+        try {
+          const existing = await readHandle.stat();
+          if (
+            existing.isFile() &&
+            existing.uid === process.getuid?.() &&
+            existing.size <= options.maxBytes
+          ) {
+            const stream = createReadStream(partial, {
+              fd: readHandle,
+              signal: options.signal,
+            });
+            streamOwned = true;
+            try {
+              for await (const chunk of stream) {
+                const buffer = chunk as Buffer;
+                completed += buffer.byteLength;
+                if (completed > options.maxBytes) break;
+                hash.update(buffer);
+              }
+            } catch (error) {
+              options.signal.throwIfAborted();
+              throw error;
+            }
+            if (completed <= options.maxBytes) {
+              validPartial = true;
+              completePartial = hash.copy().digest("hex") === options.digest;
+            }
+          }
+        } finally {
+          if (!streamOwned) await readHandle.close().catch(() => {});
+        }
+      }
+      if (!validPartial) {
+        hash = createHash(options.algorithm);
+        completed = 0;
+        await rm(partial, { recursive: true, force: true });
+      }
+    }
   }
   options.signal.throwIfAborted();
-  let handle = await open(partial, options.resumable ? "a" : "ax", 0o600);
+  const appendFlags = (exclusive: boolean) =>
+    process.platform === "win32"
+      ? exclusive
+        ? "ax"
+        : "a"
+      : constants.O_WRONLY |
+        constants.O_APPEND |
+        constants.O_CREAT |
+        constants.O_NOFOLLOW |
+        (exclusive ? constants.O_EXCL : 0);
+  let handle = await open(partial, appendFlags(!options.resumable), 0o600);
   let size: number | undefined = completePartial ? completed : undefined;
   let lastProgressAt = 0;
   let failure = "no connection";
@@ -235,7 +310,7 @@ export async function downloadVerified(
         // so start over with a newly created private partial file.
         await handle.close();
         await rm(partial, { force: true });
-        handle = await open(partial, "ax", 0o600);
+        handle = await open(partial, appendFlags(true), 0o600);
         hash = createHash(options.algorithm);
         completed = 0;
       }
@@ -254,9 +329,11 @@ export async function downloadVerified(
           bytesPerSecond: 0,
         };
       }
-      const length = Number(response.headers.get("content-length")) || 0;
-      size = length ? completed + length : undefined;
-      if (size && size > options.maxBytes) {
+      const rawLength = response.headers.get("content-length")?.trim();
+      const length =
+        rawLength && /^\d+$/.test(rawLength) ? Number(rawLength) : 0;
+      size = length > 0 ? completed + length : undefined;
+      if (size !== undefined && size > options.maxBytes) {
         await response.body.cancel();
         throw new Error("Download size exceeds limit.");
       }

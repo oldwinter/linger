@@ -17,7 +17,9 @@ const file = process.argv[2];
 // Absent for a service nothing restarts; native-process.ts sets the values.
 const validRestart = (policy) =>
   policy === undefined ||
-  (Array.isArray(policy.delaysMs) &&
+  (policy !== null &&
+    typeof policy === "object" &&
+    Array.isArray(policy.delaysMs) &&
     policy.delaysMs.length > 0 &&
     policy.delaysMs.every(
       (value) => Number.isSafeInteger(value) && value >= 0,
@@ -131,7 +133,7 @@ try {
     const child = restricted
       ? spawn(
           path.win32.join(
-            process.env.SystemRoot ?? "C:\\Windows",
+            process.env.SystemRoot || "C:\\Windows",
             "System32",
             "WindowsPowerShell",
             "v1.0",
@@ -168,10 +170,12 @@ try {
         child.once("close", (code, signal) => resolve({ code, signal }));
       }),
     };
-    if (restricted)
+    if (restricted) {
+      child.stdin.on("error", () => {});
       child.stdin.end(
         JSON.stringify(windowsCommandLine(job.executable, job.args)),
       );
+    }
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk) => streams[0].write(chunk));

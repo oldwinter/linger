@@ -161,6 +161,8 @@ async function appendLiveKitLog(root: string, message: string): Promise<void> {
   }
 }
 
+const MAX_STDIN_DECISION_CHARS = 4096;
+
 async function readStdinDecision(
   stream: AsyncIterable<Buffer | string>,
   signal?: AbortSignal,
@@ -187,6 +189,7 @@ async function readStdinDecision(
         : result.value;
       const newline = buffer.indexOf("\n");
       if (newline >= 0) return buffer.slice(0, newline).trim();
+      if (buffer.length > MAX_STDIN_DECISION_CHARS) return "";
     }
   } catch {
     return "";
@@ -433,10 +436,12 @@ type LoopbackPortReservation = ReservedLoopbackPort | OccupiedLoopbackPort;
 
 // Holds LiveKit's loopback HTTP port while voice tools extract asynchronously
 // so foundation services and BYOK gateways cannot claim it before LiveKit starts.
-async function reserveLoopbackPort(
+export async function reserveLoopbackPort(
   port: number,
 ): Promise<LoopbackPortReservation> {
-  const server = net.createServer();
+  // Destroy accepted probe connections immediately so release() never hangs
+  // waiting for idle client sockets to close.
+  const server = net.createServer((socket) => socket.destroy());
   return new Promise((resolve, reject) => {
     const onError = (error: NodeJS.ErrnoException) => {
       if (error.code === "EADDRINUSE") {
@@ -1676,6 +1681,7 @@ async function runNativeSource(
               }),
             10_000,
           );
+          heartbeat.unref?.();
           // The end of the output, to tell a missing compiler from other failures.
           let tail = "";
           let code: number;

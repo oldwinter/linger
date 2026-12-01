@@ -19,6 +19,9 @@ const mockExec = vi.hoisted(() => ({
 }));
 const mockProc = vi.hoisted(() => ({
   stats: null as Map<number, string> | null,
+  status: null as Map<number, string> | null,
+  environ: null as Map<number, string> | null,
+  uids: null as Map<number, number> | null,
 }));
 
 vi.mock("node:child_process", async (original) => {
@@ -46,14 +49,61 @@ vi.mock("node:fs/promises", async (original) => {
   const actual = await original<typeof import("node:fs/promises")>();
   return {
     ...actual,
+    readdir: (async (
+      dir: Parameters<typeof actual.readdir>[0],
+      ...rest: unknown[]
+    ) => {
+      if (mockProc.stats && dir === "/proc") {
+        return [...mockProc.stats.keys()].map(String);
+      }
+      return (actual.readdir as (...args: unknown[]) => unknown)(dir, ...rest);
+    }) as typeof actual.readdir,
+    stat: (async (
+      file: Parameters<typeof actual.stat>[0],
+      ...rest: unknown[]
+    ) => {
+      if (mockProc.uids && typeof file === "string") {
+        const match = /^\/proc\/(\d+)$/.exec(file);
+        if (match) {
+          const uid = mockProc.uids.get(Number(match[1]));
+          if (uid === undefined) {
+            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+          }
+          return { uid };
+        }
+      }
+      return (actual.stat as (...args: unknown[]) => unknown)(file, ...rest);
+    }) as typeof actual.stat,
     readFile: (async (
       file: Parameters<typeof actual.readFile>[0],
       ...rest: unknown[]
     ) => {
-      if (mockProc.stats && typeof file === "string") {
-        const match = /^\/proc\/(\d+)\/stat$/.exec(file);
-        if (match) {
-          const content = mockProc.stats.get(Number(match[1]));
+      if (typeof file === "string") {
+        const statMatch = mockProc.stats
+          ? /^\/proc\/(\d+)\/stat$/.exec(file)
+          : null;
+        if (statMatch) {
+          const content = mockProc.stats!.get(Number(statMatch[1]));
+          if (content === undefined) {
+            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+          }
+          return content;
+        }
+        const statusMatch = mockProc.status
+          ? /^\/proc\/(\d+)\/status$/.exec(file)
+          : null;
+        if (statusMatch) {
+          const content = mockProc.status!.get(Number(statusMatch[1]));
+          if (content === undefined) {
+            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+          }
+          return content;
+        }
+        const envMatch = mockProc.environ
+          ? /^\/proc\/(\d+)\/environ$/.exec(file)
+          : null;
+        if (envMatch) {
+          const content = mockProc.environ!.get(Number(envMatch[1]));
           if (content === undefined) {
             throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
           }
@@ -70,10 +120,13 @@ vi.mock("node:fs/promises", async (original) => {
 
 import {
   WINDOWS_PROCESSES,
+  linuxProcessStates,
+  nativeProcessIdentity,
   parseLinuxProcStatState,
   parseWindowsProcesses,
   posixLivePids,
   sanitizeInspectionStderr,
+  windowsLeaseTree,
   windowsPowerShellExecutable,
   windowsProcesses,
 } from "./native-process-identity.js";
@@ -272,6 +325,9 @@ describe("parseLinuxProcStatState and posixLivePids on Linux", () => {
   afterEach(() => {
     Object.defineProperty(process, "platform", platform);
     mockProc.stats = null;
+    mockProc.status = null;
+    mockProc.environ = null;
+    mockProc.uids = null;
   });
 
   it("extracts process state even when comm contains spaces and nested parentheses", () => {
@@ -301,5 +357,66 @@ describe("parseLinuxProcStatState and posixLivePids on Linux", () => {
     ]);
     expect([...live].sort((a, b) => a - b)).toEqual([101, 103]);
     expect(await posixLivePids([])).toEqual(new Set());
+  });
+
+  it("ignores malformed /proc/<pid>/stat lines in linuxProcessStates and nativeProcessIdentity", async () => {
+    const uid = process.getuid?.() ?? 1000;
+    const lease = "a".repeat(64);
+    mockProc.stats = new Map([
+      [201, "201 (node) S 1 201 201 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 987654"],
+      [202, "truncated-without-paren"],
+      [203, "203 (node) S 1 not-a-pgid 203"],
+      [204, "204 (node) S 1 204 204 0"],
+      [205, "205 (node) S 1 "],
+    ]);
+    mockProc.uids = new Map([
+      [201, uid],
+      [202, uid],
+      [203, uid],
+      [204, uid],
+      [205, uid],
+    ]);
+    mockProc.status = new Map([
+      [201, `Name:\tnode\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\n`],
+      [202, `Name:\tnode\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\n`],
+      [204, `Name:\tnode\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\n`],
+    ]);
+    mockProc.environ = new Map([
+      [201, `LINGER_NATIVE_PROCESS_LEASE=${lease}\0`],
+      [202, `LINGER_NATIVE_PROCESS_LEASE=${lease}\0`],
+      [204, `LINGER_NATIVE_PROCESS_LEASE=${lease}\0`],
+    ]);
+
+    expect(await linuxProcessStates(true)).toEqual([
+      { pid: 201, group: 201, state: "S" },
+      { pid: 204, group: 204, state: "S" },
+    ]);
+    expect(await nativeProcessIdentity(201, lease)).toBe(`linux:${uid}:987654`);
+    expect(await nativeProcessIdentity(202, lease)).toBeUndefined();
+    expect(await nativeProcessIdentity(204, lease)).toBeUndefined();
+  });
+});
+
+describe("windowsLeaseTree", () => {
+  it("does not adopt candidate children when the supervisor creation time is unknown (0)", () => {
+    const lease = "b".repeat(64);
+    const tree = windowsLeaseTree(
+      [
+        {
+          pid: 500,
+          parent: 1,
+          created: 0,
+          command: `node.exe worker.mjs C:\\root\\web.${lease}.job`,
+        },
+        {
+          pid: 501,
+          parent: 500,
+          created: 133800000000000000,
+          command: "unrelated-process.exe",
+        },
+      ],
+      lease,
+    );
+    expect(tree.map((entry) => entry.pid)).toEqual([500]);
   });
 });

@@ -1,7 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
 import { runProcess } from "./process.js";
-import { privateDirectory } from "./instance.js";
+import { preparePrivateLockFile, privateDirectory } from "./instance.js";
+import { windowsPrivatePath } from "./windows-private.js";
 import type { InstallOutcome, InstallerEvent } from "./events.js";
 import {
   installNativeRuntime,
@@ -25,17 +26,23 @@ export async function prepareDependencies(
   await privateDirectory(options.home);
   const directory = path.join(options.home, "setup");
   await privateDirectory(directory);
-  const lock = new DatabaseSync(path.join(directory, "dependencies.sqlite"));
+  const lockFile = path.join(directory, "dependencies.sqlite");
+  await preparePrivateLockFile(lockFile, "Unsafe dependency lock file");
+  const lock = new DatabaseSync(lockFile);
   try {
+    if (process.platform === "win32")
+      await windowsPrivatePath(lockFile, "file", true);
     lock.exec("PRAGMA busy_timeout=0; BEGIN EXCLUSIVE");
-  } catch {
+  } catch (error) {
     lock.close();
-    return {
-      code: 4,
-      state: "busy",
-      message:
-        "Another dependency installation is running. Retry when it finishes.",
-    };
+    if (error instanceof Error && error.message.includes("database is locked"))
+      return {
+        code: 4,
+        state: "busy",
+        message:
+          "Another dependency installation is running. Retry when it finishes.",
+      };
+    throw error;
   }
   try {
     emit("running", `Preparing the native ${options.dependency} runtime…`);
@@ -72,6 +79,12 @@ export async function prepareDependencies(
         : {}),
     };
   } finally {
-    lock.close();
+    try {
+      lock.exec("ROLLBACK");
+    } catch {
+      // Best-effort cleanup if the transaction was already closed.
+    } finally {
+      lock.close();
+    }
   }
 }

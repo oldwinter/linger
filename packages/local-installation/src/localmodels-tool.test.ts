@@ -1006,6 +1006,181 @@ test("deduplicates concurrent first-page tool preparation instead of rejecting o
   ]);
   expect(result[0]).toEqual(result[1]);
 });
+test("isolates per-caller abort signals during concurrent tool preparation", async () => {
+  const f = await fixture();
+  const bytes = await packed(f);
+  const source = { ...f.source, sha256: hash(bytes), bytes: bytes.length };
+  let releaseDownload!: () => void;
+  let sharedSignal: AbortSignal | undefined;
+  let fetchCount = 0;
+  const fetcher: typeof fetch = async (_url, init) => {
+    fetchCount += 1;
+    sharedSignal = init?.signal ?? undefined;
+    await new Promise<void>((resolve, reject) => {
+      releaseDownload = resolve;
+      init?.signal?.addEventListener("abort", () =>
+        reject(
+          init.signal?.reason ?? new DOMException("Aborted", "AbortError"),
+        ),
+      );
+    });
+    return new Response(bytes);
+  };
+
+  // Caller A aborts while Caller B is still waiting: Caller A rejects promptly,
+  // shared preparation continues, and Caller B succeeds.
+  const abortA = new AbortController();
+  const abortB = new AbortController();
+  const reasonA = new Error("caller A cancelled");
+  const promiseA = ensureLocalmodelsTool(
+    f.home,
+    { signal: abortA.signal },
+    { source, fetcher },
+  );
+  const promiseB = ensureLocalmodelsTool(
+    f.home,
+    { signal: abortB.signal },
+    { source, fetcher },
+  );
+  await expect.poll(() => fetchCount).toBe(1);
+  abortA.abort(reasonA);
+  await expect(promiseA).rejects.toBe(reasonA);
+  expect(sharedSignal?.aborted).toBe(false);
+  releaseDownload();
+  const resultB = await promiseB;
+  expect(resultB.sourceCommit).toBe(source.sourceCommit);
+  expect(fetchCount).toBe(1);
+
+  // If every concurrent caller aborts, the shared fetch is cancelled too.
+  const f2 = await fixture();
+  const bytes2 = await packed(f2);
+  const source2 = { ...f2.source, sha256: hash(bytes2), bytes: bytes2.length };
+  let sharedSignal2: AbortSignal | undefined;
+  let fetchCount2 = 0;
+  const blockedFetcher: typeof fetch = async (_url, init) => {
+    fetchCount2 += 1;
+    sharedSignal2 = init?.signal ?? undefined;
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () =>
+        reject(
+          init.signal?.reason ?? new DOMException("Aborted", "AbortError"),
+        ),
+      );
+    });
+  };
+  const abort1 = new AbortController();
+  const abort2 = new AbortController();
+  const p1 = ensureLocalmodelsTool(
+    f2.home,
+    { signal: abort1.signal },
+    { source: source2, fetcher: blockedFetcher },
+  );
+  const p2 = ensureLocalmodelsTool(
+    f2.home,
+    { signal: abort2.signal },
+    { source: source2, fetcher: blockedFetcher },
+  );
+  await expect.poll(() => fetchCount2).toBe(1);
+  abort2.abort(new Error("caller 2 cancelled"));
+  await expect(p2).rejects.toThrow("caller 2 cancelled");
+  expect(sharedSignal2?.aborted).toBe(false);
+  abort1.abort(new Error("caller 1 cancelled"));
+  await expect(p1).rejects.toThrow("caller 1 cancelled");
+  expect(sharedSignal2?.aborted).toBe(true);
+});
+test("isolates shared and throwing onEvent listeners across concurrent tool preparation callers", async () => {
+  // Case 1: Two concurrent callers share the exact same onEvent reference.
+  // Aborting Caller A must not unsubscribe surviving Caller B.
+  const f1 = await fixture();
+  const bytes1 = await packed(f1);
+  const source1 = { ...f1.source, sha256: hash(bytes1), bytes: bytes1.length };
+  let releaseDownload1!: () => void;
+  let fetchCount1 = 0;
+  const fetcher1: typeof fetch = async (_url, init) => {
+    fetchCount1 += 1;
+    await new Promise<void>((resolve, reject) => {
+      releaseDownload1 = resolve;
+      init?.signal?.addEventListener("abort", () =>
+        reject(
+          init.signal?.reason ?? new DOMException("Aborted", "AbortError"),
+        ),
+      );
+    });
+    return new Response(bytes1, {
+      headers: { "content-length": String(bytes1.length) },
+    });
+  };
+
+  const sharedEvents: string[] = [];
+  const sharedOnEvent = (event: { kind: string; message?: string }) => {
+    sharedEvents.push(`${event.kind}:${event.message ?? ""}`);
+  };
+  const abortA = new AbortController();
+  const abortB = new AbortController();
+  const pA = ensureLocalmodelsTool(
+    f1.home,
+    { signal: abortA.signal, onEvent: sharedOnEvent },
+    { source: source1, fetcher: fetcher1 },
+  );
+  const pB = ensureLocalmodelsTool(
+    f1.home,
+    { signal: abortB.signal, onEvent: sharedOnEvent },
+    { source: source1, fetcher: fetcher1 },
+  );
+  await expect.poll(() => fetchCount1).toBe(1);
+  const countBeforeAbort = sharedEvents.length;
+  expect(countBeforeAbort).toBeGreaterThan(0);
+
+  abortA.abort(new Error("caller A cancelled"));
+  await expect(pA).rejects.toThrow("caller A cancelled");
+  releaseDownload1();
+  const resultB = await pB;
+  expect(resultB.sourceCommit).toBe(source1.sourceCommit);
+  expect(sharedEvents.length).toBeGreaterThan(countBeforeAbort);
+
+  // Case 2: One caller's onEvent throws; peer caller still receives events and
+  // succeeds instead of crashing the shared preparation.
+  const f2 = await fixture();
+  const bytes2 = await packed(f2);
+  const source2 = { ...f2.source, sha256: hash(bytes2), bytes: bytes2.length };
+  let releaseDownload2!: () => void;
+  let fetchCount2 = 0;
+  const fetcher2: typeof fetch = async () => {
+    fetchCount2 += 1;
+    await new Promise<void>((resolve) => {
+      releaseDownload2 = resolve;
+    });
+    return new Response(bytes2, {
+      headers: { "content-length": String(bytes2.length) },
+    });
+  };
+  const peerEvents: string[] = [];
+  let throwingCalls = 0;
+  const throwingOnEvent = () => {
+    throwingCalls += 1;
+    throw new Error("caller A listener crashed");
+  };
+  const peerOnEvent = (event: { kind: string }) => {
+    peerEvents.push(event.kind);
+  };
+  const rA = ensureLocalmodelsTool(
+    f2.home,
+    { onEvent: throwingOnEvent },
+    { source: source2, fetcher: fetcher2 },
+  );
+  const rB = ensureLocalmodelsTool(
+    f2.home,
+    { onEvent: peerOnEvent },
+    { source: source2, fetcher: fetcher2 },
+  );
+  await expect.poll(() => fetchCount2).toBe(1);
+  releaseDownload2();
+  const [resA, resB] = await Promise.all([rA, rB]);
+  expect(throwingCalls).toBeGreaterThan(0);
+  expect(peerEvents.length).toBeGreaterThan(0);
+  expect(resA.sourceCommit).toBe(source2.sourceCommit);
+  expect(resB.sourceCommit).toBe(source2.sourceCommit);
+});
 test("verified tool reads do not contend with another process holding the publication lock", async () => {
   const f = await fixture();
   const lock = path.join(f.home, "tools", "localmodels", "lock");

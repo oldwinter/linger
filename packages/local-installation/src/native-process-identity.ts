@@ -252,7 +252,7 @@ async function windowsListeners(
   const env = { ...process.env };
   delete env[leaseKey];
   const child = spawn(
-    path.win32.join(systemRoot, "System32", "netstat.exe"),
+    path.win32.join(systemRoot || "C:\\Windows", "System32", "netstat.exe"),
     ["-ano", "-p", "TCP"],
     { env, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] },
   );
@@ -320,6 +320,7 @@ export function windowsLeaseTree(
     const parent = tree[index]!;
     for (const candidate of processes)
       if (
+        parent.created > 0 &&
         candidate.parent === parent.pid &&
         candidate.created >= parent.created &&
         !processInspection(candidate) &&
@@ -343,11 +344,18 @@ export async function linuxProcessStates(
         )
           return undefined;
         const line = await readFile(`/proc/${pid}/stat`, "utf8");
-        const fields = line.slice(line.lastIndexOf(")") + 2).split(" ");
+        const closeParen = line.lastIndexOf(")");
+        if (closeParen < 0) return undefined;
+        const fields = line.slice(closeParen + 2).split(" ");
+        const rawGroup = fields[2];
+        if (!fields[0] || !rawGroup || !/^\d+$/.test(rawGroup))
+          return undefined;
+        const group = Number(rawGroup);
+        if (!Number.isSafeInteger(group)) return undefined;
         return {
           pid: Number(pid),
-          group: Number(fields[2]),
-          state: fields[0] ?? "",
+          group,
+          state: fields[0],
         };
       } catch {
         return undefined; // Exited while listing.
@@ -411,13 +419,22 @@ export async function nativeProcessIdentity(
         readFile(`/proc/${pid}/status`, "utf8"),
         readFile(`/proc/${pid}/environ`, "utf8"),
       ]);
-      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-      if (fields[0] === "Z" || (requireLeader && Number(fields[2]) !== pid))
+      const closeParen = stat.lastIndexOf(")");
+      if (closeParen < 0) return;
+      const fields = stat.slice(closeParen + 2).split(" ");
+      const startTime = fields[19];
+      if (
+        !fields[0] ||
+        fields[0] === "Z" ||
+        !startTime ||
+        !/^\d+$/.test(startTime) ||
+        (requireLeader && Number(fields[2]) !== pid)
+      )
         return;
       const uid = /^Uid:\s+(\d+)/m.exec(status)?.[1];
-      if (Number(uid) !== process.getuid?.()) return;
+      if (!uid || Number(uid) !== process.getuid?.()) return;
       if (!environment.split("\0").includes(`${leaseKey}=${lease}`)) return;
-      return `linux:${uid}:${fields[19]}`;
+      return `linux:${uid}:${startTime}`;
     }
     if (process.platform === "darwin") {
       const [identity, environment] = await Promise.all([
