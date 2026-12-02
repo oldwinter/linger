@@ -1,7 +1,7 @@
 import { open } from "node:fs/promises";
 import path from "node:path";
 
-import { redactDiagnostics } from "./diagnostics.js";
+import { redactDiagnostics } from "./diagnostics-redaction.js";
 
 export const DEFAULT_SERVICE_LOG_TAIL_BYTES = 8 * 1024;
 export const DEFAULT_SERVICE_LOG_TAIL_LINES = 10;

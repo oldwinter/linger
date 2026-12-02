@@ -13,7 +13,6 @@ import os from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 
-import { redact } from "@linger/local-installation/redaction";
 import {
   parseDenylistState,
   parseReleasePointer,
@@ -22,6 +21,7 @@ import {
 import { ZipFile } from "yazl";
 
 import type { ComputerDaemonModule } from "./computer-daemon.js";
+import { redactDiagnostics } from "./diagnostics-redaction.js";
 import {
   DiagnosticsSender,
   diagnosticsUploadUrl,
@@ -104,13 +104,7 @@ export const diagnosticsEntry = (
     .filter(Boolean)
     .join("/");
 
-// Values of keys that look secret, in JSON ("accessToken": "…") and in
-// key=value text, on top of the installer's own redaction.
-const SECRET_KEY =
-  /("[\w.-]*(?:token|secret|password|passwd|cookie|credential|api[_-]?key|authorization|private[_-]?key)[\w.-]*"\s*:\s*)("(?:[^"\\\n]|\\.)*"|[^\s,}\]]+)/gi;
-
-export const redactDiagnostics = (text: string): string =>
-  redact(text.replace(SECRET_KEY, '$1"[REDACTED]"'));
+export { redactDiagnostics };
 
 const escapeRegExp = (text: string): string =>
   text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
