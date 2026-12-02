@@ -1,0 +1,133 @@
+import { defineMessages } from "@/i18n/messages";
+
+export const privacyRouterStrings = defineMessages("privacyRouter", {
+  pageTitle: "Privacy Airlock & Hybrid Router",
+  pageDescription:
+    "Keep sensitive context in volatile local RAM and route every Linger workload between local and cloud models.",
+  refreshAction: "Refresh",
+  tabRouting: "Hybrid routing",
+  tabPrivacy: "Privacy airlock",
+  loadErrorTitle: "Unable to load privacy router telemetry.",
+  retryAction: "Try again",
+
+  // Privacy Shield Popover
+  shieldBadgeLabel: "Privacy Shield",
+  shieldActiveCount: {
+    one: "{count} masked",
+    other: "{count} masked",
+  },
+  shieldClean: "Clean",
+  shieldPopoverTitle: "Session Privacy Shield",
+  shieldVolatileNotice:
+    "Raw secrets stay strictly in volatile local RAM and are never logged or written to disk.",
+  shieldNoEntities: "No sensitive entities masked in this session yet.",
+  shieldMaskedSummary: "{masked} masked · {rehydrated} restored",
+  shieldPurgeVault: "Purge session vault",
+  shieldPurgingVault: "Purging...",
+  shieldPolicyModeLabel: "3-tier airlock policy",
+  shieldPolicyModeAria: "Select privacy airlock policy mode",
+  policyModeStandard: "Standard (Pseudonymize PII, block private keys)",
+  policyModeStrict: "Strict (Block high-risk credentials & keys)",
+  policyModePermissive: "Permissive (Pseudonymize all findings)",
+  policyModeOff: "Off (Allow direct passthrough)",
+  shieldPendingTitle: "Decision required",
+  shieldPendingDescription:
+    "Outbound cloud request paused due to high-risk entities.",
+  decisionPseudonymizeAndSend: "Pseudonymize & send",
+  decisionFallbackLocal: "Fallback to local",
+  decisionAbort: "Abort",
+  glossaryHeading: "Custom protected glossary",
+  glossaryHint:
+    "Project codenames, internal companies, or client names to mask before cloud calls.",
+  glossaryTermLabel: "Protected term",
+  glossaryTermPlaceholder: "e.g. Project Nightingale",
+  glossaryCategoryAria: "Select glossary category",
+  glossaryAddAction: "Add term",
+  glossaryEmpty: "No custom glossary terms configured.",
+  glossaryRemoveAria: "Remove glossary term {term}",
+
+  // Entity Categories
+  categoryApiKey: "API Keys",
+  categoryPrivateKey: "Private Keys",
+  categoryJwt: "JWT Tokens",
+  categoryBearerToken: "Bearer Tokens",
+  categoryInternalIp: "Internal IPs",
+  categoryEmail: "Emails",
+  categoryPhone: "Phone Numbers",
+  categoryCreditCard: "Payment Cards",
+  categorySsn: "SSNs",
+  categorySecret: "Secrets",
+  categoryPerson: "People",
+  categoryCompany: "Companies",
+  categoryCustomTerm: "Custom Terms",
+  categorySourceCode: "Source Code",
+  categoryContract: "Contracts",
+
+  // Hybrid Routing Matrix
+  routingHeading: "Task-granularity routing matrix",
+  routingDescription:
+    "Assign each Linger workload to run strictly locally, start locally with automatic cloud escalation, or route to cloud through the Privacy Airlock.",
+  routingTierAria: "Select routing tier for {workload}",
+  tierLocalOnly: "Local only",
+  tierLocalFirstEscalate: "Local first, escalate",
+  tierCloudWithAirlock: "Cloud + Airlock",
+  tierCloudDirect: "Cloud direct",
+  badgeZeroCloud: "Zero cloud",
+  badgeAirlockProtected: "Airlock protected",
+  badgeDirectCloud: "Direct cloud",
+  thresholdsHeading: "Escalation thresholds",
+  thresholdsToggle: "Thresholds",
+  latencyBudgetLabel: "Latency budget (ms)",
+  minConfidenceLabel: "Min confidence (%)",
+  maxToolErrorsLabel: "Max consecutive tool errors",
+  saveThresholdsAction: "Save thresholds",
+
+  // Workload Names & Descriptions
+  workloadBackgroundMemory: "Background memory",
+  workloadBackgroundMemoryDesc:
+    "Daily & weekly memory extraction, profile, and insight jobs.",
+  workloadWikiRefresh: "Wiki refresh",
+  workloadWikiRefreshDesc:
+    "Background personal wiki synthesis and cross-linking passes.",
+  workloadProactiveShadow: "Proactive shadow",
+  workloadProactiveShadowDesc:
+    "Routines, follow-up checks, and shadow rule evaluations.",
+  workloadMeetingNotes: "Meeting notes",
+  workloadMeetingNotesDesc:
+    "Quick recording summaries and Ask-tab transcript answers.",
+  workloadTitleGeneration: "Title generation",
+  workloadTitleGenerationDesc: "Short room, thread, and note title synthesis.",
+  workloadToolReview: "Tool review",
+  workloadToolReviewDesc:
+    "Safety and approval checks before executing sensitive tools.",
+  workloadInteractiveChat: "Interactive chat",
+  workloadInteractiveChatDesc:
+    "Direct Room replies and Another Me conversation turns.",
+  workloadDeepCoding: "Deep coding",
+  workloadDeepCodingDesc:
+    "High-effort software engineering and complex multi-file edits.",
+  workloadTaskDelegation: "Task delegation",
+  workloadTaskDelegationDesc:
+    "Long-running autonomous Work Item and Document tasks.",
+
+  // Savings Cockpit Card
+  savingsHeading: "Local Model Savings",
+  savingsMonthLabel: "Saved in {month}",
+  savingsTokensOffloaded: "{tokens} offloaded locally",
+  savingsReferenceModelAria: "Select reference cloud pricing model",
+  savingsReferenceModelLabel: "Reference model",
+  savingsOffloadRatioLabel: "Local offload split",
+  savingsLocalShare: "Local {pct}%",
+  savingsCloudShare: "Cloud {pct}%",
+  savingsLocalCallsLabel: "Local calls",
+  savingsCloudCallsLabel: "Cloud calls",
+  savingsEscalatedCallsLabel: "Escalated",
+  savingsCloudSpendLabel: "Cloud spend",
+  savingsBreakdownHeading: "Per-workload savings breakdown",
+  savingsBreakdownEmpty:
+    "No model calls recorded yet for this month. Local executions will appear here automatically.",
+  savingsColWorkload: "Workload",
+  savingsColCalls: "Local / Cloud",
+  savingsColTokens: "Local tokens",
+  savingsColSaved: "Est. saved",
+});

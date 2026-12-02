@@ -1,0 +1,162 @@
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import { createJsonLogger } from "@linger/service-kit/node";
+
+import {
+  computeTokenCostUsd,
+  createSavingsLedger,
+  DEFAULT_CLOUD_PRICING_TABLE,
+} from "./index.js";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "linger-savings-ledger-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("SavingsLedger", () => {
+  it("computes equivalent cloud USD costs accurately including cached input rates", () => {
+    const sonnet = DEFAULT_CLOUD_PRICING_TABLE["claude-sonnet-4-5"]!;
+    // 1M uncached input ($3) + 1M cached input ($0.30) + 1M output ($15) = $18.30
+    const usd = computeTokenCostUsd(
+      {
+        inputTokens: 2_000_000,
+        cachedInputTokens: 1_000_000,
+        outputTokens: 1_000_000,
+      },
+      sonnet,
+    );
+    expect(usd).toBe(18.3);
+  });
+
+  it("persists atomically, survives reloads, and computes cockpit metrics accurately", async () => {
+    const dir = await makeTempDir();
+    const stateFilePath = path.join(dir, "nested", "savings-ledger.json");
+    const fixedNow = Date.UTC(2026, 11, 2, 10, 0, 0); // 2026-12
+
+    const ledger = createSavingsLedger({
+      stateFilePath,
+      defaultReferenceModelId: "claude-sonnet-4-5",
+      now: () => fixedNow,
+      logger: createJsonLogger({ service: "test", level: "off" }),
+    });
+
+    // Record concurrent local and cloud calls to test atomic persistence serialization.
+    await Promise.all([
+      ledger.record({
+        taskKind: "background_memory",
+        executedOn: "local",
+        inputTokens: 1_000_000,
+        outputTokens: 200_000,
+      }),
+      ledger.record({
+        taskKind: "wiki_refresh",
+        executedOn: "local",
+        inputTokens: 500_000,
+        outputTokens: 100_000,
+      }),
+      ledger.record({
+        taskKind: "deep_coding",
+        executedOn: "cloud",
+        inputTokens: 200_000,
+        outputTokens: 100_000,
+        escalatedFromLocal: true,
+      }),
+    ]);
+
+    const snapshot = ledger.getSnapshot();
+    expect(snapshot.monthKey).toBe("2026-12");
+    expect(snapshot.referenceModelId).toBe("claude-sonnet-4-5");
+    // background_memory: $3 + $3 = $6.00; wiki_refresh: $1.50 + $1.50 = $3.00 => $9.00 saved
+    expect(snapshot.month_saved_usd).toBe(9);
+    // local tokens: 1.2M + 0.6M = 1.8M; cloud tokens: 0.3M => total 2.1M => 85.7%
+    expect(snapshot.total_saved_tokens).toBe(1_800_000);
+    expect(snapshot.local_offload_ratio_pct).toBe(85.7);
+    // cloud spent: 0.2M*$3 + 0.1M*$15 = $0.60 + $1.50 = $2.10
+    expect(snapshot.month_cloud_spent_usd).toBe(2.1);
+    expect(snapshot.total_local_calls).toBe(2);
+    expect(snapshot.total_cloud_calls).toBe(1);
+    expect(snapshot.total_escalated_calls).toBe(1);
+
+    const memoryRow = snapshot.per_task.find(
+      (row) => row.taskKind === "background_memory",
+    );
+    expect(memoryRow?.savedUsd).toBe(6);
+    expect(memoryRow?.localCalls).toBe(1);
+
+    // Reload into a fresh ledger instance and verify persisted JSON integrity.
+    const rawJson = await readFile(stateFilePath, "utf8");
+    expect(() => JSON.parse(rawJson) as unknown).not.toThrow();
+
+    const reloaded = createSavingsLedger({
+      stateFilePath,
+      now: () => fixedNow,
+      logger: createJsonLogger({ service: "test", level: "off" }),
+    });
+    await reloaded.load();
+    const reloadedSnap = reloaded.getSnapshot();
+    expect(reloadedSnap.month_saved_usd).toBe(9);
+    expect(reloadedSnap.total_saved_tokens).toBe(1_800_000);
+    expect(reloadedSnap.local_offload_ratio_pct).toBe(85.7);
+  });
+
+  it("isolates monthly buckets and recovers cleanly from corrupted state files", async () => {
+    const dir = await makeTempDir();
+    const stateFilePath = path.join(dir, "corrupt.json");
+    await writeFile(stateFilePath, "{broken-json", "utf8");
+
+    const warnings: string[] = [];
+    const ledger = createSavingsLedger({
+      stateFilePath,
+      now: () => Date.UTC(2026, 10, 15), // 2026-11
+      logger: createJsonLogger({
+        service: "test",
+        level: "warn",
+        write: (line) => warnings.push(line),
+      }),
+    });
+
+    await ledger.load();
+    expect(
+      warnings.some((line) => line.includes("savings_ledger.load_failed")),
+    ).toBe(true);
+
+    await ledger.record({
+      taskKind: "title_generation",
+      executedOn: "local",
+      inputTokens: 100_000,
+      outputTokens: 50_000,
+      timestamp: Date.UTC(2026, 10, 15),
+    });
+    await ledger.record({
+      taskKind: "title_generation",
+      executedOn: "local",
+      inputTokens: 200_000,
+      outputTokens: 100_000,
+      timestamp: Date.UTC(2026, 11, 2),
+    });
+
+    expect(ledger.getSnapshot("2026-11").total_saved_tokens).toBe(150_000);
+    expect(ledger.getSnapshot("2026-12").total_saved_tokens).toBe(300_000);
+
+    await ledger.setDefaultReferenceModel("claude-opus-4-1");
+    expect(ledger.getSnapshot("2026-12").referenceModelId).toBe(
+      "claude-opus-4-1",
+    );
+  });
+});
