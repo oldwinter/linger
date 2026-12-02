@@ -84,6 +84,10 @@ import {
   type IsolatedSpawnSpec,
 } from "./isolated-spawn.js";
 import {
+  pruneStaleToolArtifacts,
+  readDistributionArtifactKeys,
+} from "./tool-prune.js";
+import {
   installTeamhubBinaries,
   readTeamhubBinaries,
   TEAMHUB_BINARY_DIRECTORY,
@@ -710,6 +714,8 @@ export class LocalServerModule implements Module {
   #inspectAbort: AbortController | undefined;
   #pruning: Promise<void> = Promise.resolve();
   #preStagedSources = new Map<string, PreStagedSourceState>();
+  #preStagedLocalmodelsKeys = new Set<string>();
+  #preStagedNativeComponentKeys = new Set<string>();
   #stagingSources = new Map<string, Promise<void>>();
   #abortedStaging = new WeakSet<Promise<void>>();
   #prestage: PrestageTask | undefined;
@@ -1143,6 +1149,15 @@ export class LocalServerModule implements Module {
         installerDirectory,
         "distribution.json",
       );
+      const stagedKeys = await readDistributionArtifactKeys(distributionFile);
+      if (stagedKeys) {
+        for (const key of stagedKeys.localmodelsKeys) {
+          this.#preStagedLocalmodelsKeys.add(key);
+        }
+        for (const key of stagedKeys.nativeComponentKeys) {
+          this.#preStagedNativeComponentKeys.add(key);
+        }
+      }
       const source = await readPublishedTool(distributionFile);
       if (!source) return;
       const startedAt = Date.now();
@@ -4445,6 +4460,19 @@ export class LocalServerModule implements Module {
           current?.repo,
           ...this.#preStagedSources.keys(),
         ]);
+        if (this.#abort.signal.aborted || this.#options.checkout) return;
+        await pruneStaleToolArtifacts({
+          home,
+          distributionFile: path.join(
+            this.#options.installerDirectory,
+            "distribution.json",
+          ),
+          stagedLocalmodelsKeys: () => this.#preStagedLocalmodelsKeys,
+          stagedNativeComponentKeys: () => this.#preStagedNativeComponentKeys,
+          environment: process.env,
+          signal: this.#abort.signal,
+          log: this.#ctx?.log,
+        });
       });
     this.#pruning = task;
     return task;

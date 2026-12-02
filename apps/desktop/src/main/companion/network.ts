@@ -30,6 +30,34 @@ export function isIpv4LinkLocal(ip: string): boolean {
   return ip.startsWith("169.254.");
 }
 
+// RFC 2544 benchmark range (198.18.0.0/15), commonly used by macOS TUN proxies
+// (FlClash, Clash/Mihomo, Surge) as local fake-IP addresses.
+export function isBenchmarkOrProxyTunIpv4(ip: string): boolean {
+  if (!net.isIPv4(ip)) return false;
+  const parts = ip.split(".");
+  if (parts.length !== 4) return false;
+  const first = Number(parts[0]);
+  const second = Number(parts[1]);
+  return first === 198 && (second === 18 || second === 19);
+}
+
+const VIRTUAL_NON_LAN_PREFIXES = [
+  "utun",
+  "awdl",
+  "llw",
+  "bridge",
+  "anpi",
+  "docker",
+  "veth",
+  "virbr",
+  "vmnet",
+] as const;
+
+export function isVirtualOrNonLanInterface(name: string): boolean {
+  const lower = name.toLowerCase();
+  return VIRTUAL_NON_LAN_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
 // Tailscale IPv4 uses RFC 6598 CGNAT space: 100.64.0.0/10 (100.64.0.0 - 100.127.255.255).
 export function isTailscaleIpv4(ip: string): boolean {
   if (net.isIPv4(ip) === false) return false;
@@ -83,8 +111,9 @@ export function discoverAddresses(
   const tailscaleSet = new Set<string>();
   const allSet = new Set<string>(["127.0.0.1", "::1"]);
 
-  for (const entries of Object.values(interfaces)) {
+  for (const [ifName, entries] of Object.entries(interfaces)) {
     if (!entries) continue;
+    const virtualNonLan = isVirtualOrNonLanInterface(ifName);
     for (const info of entries) {
       const address = info.address.split("%", 1)[0] ?? "";
       if (!address) continue;
@@ -96,7 +125,7 @@ export function discoverAddresses(
         if (isIpv4Loopback(address) || isIpv4LinkLocal(address)) continue;
         if (isTailscaleIpv4(address)) {
           tailscaleSet.add(address);
-        } else {
+        } else if (!virtualNonLan && !isBenchmarkOrProxyTunIpv4(address)) {
           lanSet.add(address);
         }
       } else if (info.family === "IPv6") {

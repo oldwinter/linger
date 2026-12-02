@@ -13,8 +13,42 @@ import { launchInstaller } from "./server/launch.js";
 import { libraryModel, setupRuntime } from "./server/setup-commands.js";
 export { startInstallerServer } from "./server/server.js";
 export { launchInstaller } from "./server/launch.js";
+export function installerUsage(): string {
+  return [
+    "Usage: linger-installer [options]",
+    "",
+    "Common options:",
+    "  -h, --help                     Show this usage reference and exit",
+    "  --home <dir>                   Installation home directory (default: ~/.lingerx)",
+    "  --source-repo <dir>            Path to the Linger source checkout",
+    "  --instance <name>              Instance name (lowercase letters, digits, hyphens)",
+    "  --port <port>                  Installer web UI port (0-65535)",
+    "  --no-open                      Do not open the launcher in a browser",
+    "  --external-computer            Run with an external desktop Computer daemon",
+    "",
+    "Headless modes:",
+    "  --resume                       Resume an existing instance headlessly",
+    "  --stop                         Stop an existing instance",
+    "  --inspect                      Inspect host setup eligibility",
+    "  --inspect-target <dir>         Target home directory to inspect (requires --inspect)",
+    "  --migrate                      Migrate legacy installations and exit",
+    "  --user-keys                    Update user API keys for an instance from stdin",
+    "  --prepare-voice-tools          Prepare native voice tools for an instance",
+    "  --check-byok                   Validate a BYOK endpoint from stdin",
+    "  --list-byok-models             List models from a BYOK endpoint from stdin",
+    "  --runtime-status               Inspect available agent runtimes",
+    "  --prepare-runtime <runtime>    Prepare a managed runtime (codex, claude, pi)",
+    "  --runtime-login <runtime>      Sign in to a managed runtime",
+    "  --device-login                 Use device-code login (requires --runtime-login codex)",
+    "  --browser-login                Use browser login (requires --runtime-login codex)",
+    "  --download-local-model <id>    Download a local library model",
+    "  --check-local-model <id>       Check local library model availability",
+  ].join("\n");
+}
+
 export function parseInstallerArguments(args: string[]) {
   const options: {
+    help?: boolean;
     home: string;
     extraHomes?: string[];
     sourceRepo?: string;
@@ -47,6 +81,10 @@ export function parseInstallerArguments(args: string[]) {
   };
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
+    if (flag === "--help" || flag === "-h") {
+      options.help = true;
+      continue;
+    }
     if (flag === "--no-open") {
       options.noOpen = true;
       continue;
@@ -115,8 +153,12 @@ export function parseInstallerArguments(args: string[]) {
         "--download-local-model",
         "--check-local-model",
       ].includes(flag ?? "")
-    )
-      throw new Error("Invalid installer option.");
+    ) {
+      const label = (flag ?? "").replace(/\p{Cc}/gu, "").slice(0, 64);
+      throw new Error(
+        `Invalid installer option "${label}". Run with --help for usage.`,
+      );
+    }
     const value = args[++i];
     if (!value || value.startsWith("--"))
       throw new Error("Installer option is missing a value.");
@@ -178,6 +220,7 @@ export function parseInstallerArguments(args: string[]) {
       options.port = port;
     }
   }
+  if (options.help) return options;
   if (
     !options.sourceRepo &&
     !options.inspect &&
@@ -848,9 +891,15 @@ if (
   let options: ReturnType<typeof parseInstallerArguments> | undefined;
   try {
     options = parseInstallerArguments(process.argv.slice(2));
-    await loadPublishedSources(
-      fileURLToPath(new URL("distribution.json", import.meta.url)),
-    );
+    if (options.help) {
+      process.stdout.write(`${installerUsage()}\n`);
+      process.exitCode = 0;
+      options = undefined;
+    } else {
+      await loadPublishedSources(
+        fileURLToPath(new URL("distribution.json", import.meta.url)),
+      );
+    }
   } catch (error) {
     failedToStart(error);
   }

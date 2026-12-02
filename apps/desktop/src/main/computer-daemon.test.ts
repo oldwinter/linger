@@ -1096,6 +1096,54 @@ describe.skipIf(process.platform === "win32")("spawnDaemon", () => {
     expect(code).toBe(2);
     expect(reason).toBe("panic: assignment to entry in nil map");
   });
+
+  it("rotates computer-daemon.log with bounded size, capped rotations, and 0600 permissions", async () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), "spawn-daemon-rot-"));
+    try {
+      const executable = path.join(directory, "daemon");
+      writeFileSync(
+        executable,
+        [
+          "#!/bin/sh",
+          "i=0",
+          "while [ $i -lt 40 ]; do",
+          '  echo "2026/12/01 12:00:00 INFO daemon.tick seq=$i payload=0123456789abcdef0123456789abcdef" >&2',
+          "  i=$((i + 1))",
+          "done",
+          "exit 0",
+          "",
+        ].join("\n"),
+      );
+      chmodSync(executable, 0o755);
+      const logsDir = path.join(directory, "logs");
+      const log = path.join(logsDir, "computer-daemon.log");
+      const child = spawnDaemon(executable, log, {
+        maxFileBytes: 300,
+        maxRotations: 2,
+      })("config.json", {});
+      const [code] = await new Promise<[number | null, string?]>((resolve) =>
+        child.onExit((...exit) => resolve(exit)),
+      );
+      expect(code).toBe(0);
+
+      const entries = fs.readdirSync(logsDir).sort();
+      expect(entries).toEqual([
+        "computer-daemon.1.log",
+        "computer-daemon.2.log",
+        "computer-daemon.log",
+      ]);
+      for (const name of entries) {
+        const filePath = path.join(logsDir, name);
+        const info = statSync(filePath);
+        expect(info.size).toBeGreaterThan(0);
+        expect(info.size).toBeLessThanOrEqual(450);
+        expect(info.mode & 0o777).toBe(0o600);
+      }
+      expect(readFileSync(log, "utf8")).toContain("seq=39");
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("ComputerDaemonModule Computer Use tracking", () => {

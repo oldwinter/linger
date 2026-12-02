@@ -22,8 +22,8 @@
         --action-ink: #ffffff;
         --focus: #1a1a16;
         --focus-ring: rgba(26, 26, 22, 0.16);
-        --ok: #1f7a34;
-        --ok-soft: rgba(31, 122, 52, 0.11);
+        --ok: #166528;
+        --ok-soft: rgba(22, 101, 40, 0.11);
         --warn: #9a5104;
         --warn-soft: rgba(181, 101, 13, 0.11);
         --warn-border: rgba(154, 81, 4, 0.28);
@@ -63,8 +63,8 @@
           --danger: #ff8566;
           --danger-soft: rgba(255, 133, 102, 0.14);
           --danger-border: rgba(255, 133, 102, 0.34);
-          --danger-solid: #d9411e;
-          --danger-solid-hover: #eb4f2b;
+          --danger-solid: #c83717;
+          --danger-solid-hover: #b83014;
           --danger-solid-ink: #ffffff;
           --shadow: 0 2px 10px rgba(0, 0, 0, 0.36);
           --qr-shadow:
@@ -996,9 +996,36 @@
         if (message) liveStatus.textContent = message;
       }
 
+      function formatPlatform(platform) {
+        const normalized = String(platform || "").toLowerCase();
+        if (normalized === "ios") return "iOS";
+        if (normalized === "android") return "Android";
+        if (normalized === "macos" || normalized === "darwin") return "macOS";
+        if (normalized === "windows" || normalized === "win32")
+          return "Windows";
+        if (normalized === "linux") return "Linux";
+        return platform || "";
+      }
+
+      function formatGatewayError(rawError) {
+        if (!rawError) return "";
+        const text = String(rawError);
+        if (/\bEADDRINUSE\b/.test(text)) {
+          const portMatch = /:(\d{2,5})\b/.exec(text);
+          const port =
+            (portMatch && portMatch[1]) ||
+            (currentState && currentState.config
+              ? String(currentState.config.port)
+              : "");
+          return t("errPortInUse", { port: port || "48210" });
+        }
+        return text;
+      }
+
       function showBanner() {
-        const message =
+        const rawMessage =
           localError || (currentState && currentState.error) || "";
+        const message = formatGatewayError(rawMessage);
         if (message) {
           errorBanner.textContent = message;
           errorBanner.classList.remove("hidden");
@@ -1430,9 +1457,10 @@
           sub.className = "device-sub";
 
           const plat = document.createElement("span");
+          const platLabel = formatPlatform(device.platform);
           plat.textContent = device.appVersion
-            ? `${device.platform} · v${device.appVersion}`
-            : device.platform;
+            ? `${platLabel} · v${device.appVersion}`
+            : platLabel;
           sub.appendChild(plat);
 
           const mode = document.createElement("span");
@@ -1896,7 +1924,7 @@
             onSuccess: (next) => {
               settingsDirty = false;
               if (next && next.error) {
-                announce(next.error);
+                announce(formatGatewayError(next.error));
               } else {
                 announce(t("settingsSaved"));
               }

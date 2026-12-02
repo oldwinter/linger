@@ -861,3 +861,70 @@ it("parses and validates --start-database without requiring --source-repo", asyn
     "Start database needs an instance.",
   );
 });
+
+it("supports --help and -h and names unrecognized options or subcommands", async () => {
+  const { installerUsage, parseInstallerArguments } = await import("./main.js");
+  expect(parseInstallerArguments(["--help"]).help).toBe(true);
+  expect(parseInstallerArguments(["-h"]).help).toBe(true);
+  expect(installerUsage()).toContain("Usage: linger-installer [options]");
+  expect(installerUsage()).toContain("(default: ~/.lingerx)");
+  expect(installerUsage()).toContain("--source-repo");
+  expect(installerUsage()).not.toContain("--stop-local-models");
+
+  // Every long flag advertised in --help must be recognized by the parser.
+  const helpFlags = [
+    ...installerUsage().matchAll(
+      /^\s+(?:-h,\s+)?(--[a-z0-9-]+)(?: <([^>]+)>)?/gm,
+    ),
+  ];
+  expect(helpFlags.length).toBeGreaterThan(10);
+  for (const [, flag, arg] of helpFlags) {
+    const argv = arg
+      ? [
+          flag!,
+          arg === "port"
+            ? "8080"
+            : arg === "runtime"
+              ? "codex"
+              : arg === "id"
+                ? "qwen3:q4"
+                : "value",
+          "--help",
+        ]
+      : [flag!, "--help"];
+    expect(() => parseInstallerArguments(argv)).not.toThrow();
+  }
+
+  expect(() => parseInstallerArguments(["--bogus"])).toThrow(
+    'Invalid installer option "--bogus". Run with --help for usage.',
+  );
+  expect(() => parseInstallerArguments(["status"])).toThrow(
+    'Invalid installer option "status". Run with --help for usage.',
+  );
+
+  const argv = process.argv;
+  const previousExitCode = process.exitCode;
+  const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+  const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+  try {
+    process.exitCode = undefined;
+    process.argv = [
+      process.execPath,
+      fileURLToPath(new URL("./main.ts", import.meta.url)),
+      "--help",
+    ];
+    vi.resetModules();
+    await import("./main.js");
+    expect(process.exitCode).toBe(0);
+    expect(stderr).not.toHaveBeenCalled();
+    expect(stdout).toHaveBeenCalledWith(
+      expect.stringContaining("Usage: linger-installer [options]"),
+    );
+  } finally {
+    process.argv = argv;
+    process.exitCode = previousExitCode;
+    stdout.mockRestore();
+    stderr.mockRestore();
+    vi.resetModules();
+  }
+});

@@ -914,6 +914,21 @@ const pinnedGoSources: Readonly<Record<string, Artifact>> = {
     format: "zip",
   },
 };
+
+/**
+ * Content-addressed directory keys under `tools/native/components/` pinned by
+ * this package (Go toolchains, pnpm, and npm). Callers pruning stale component
+ * caches must preserve these alongside distribution-pinned PostgreSQL and voice
+ * tool archives.
+ */
+export function pinnedNativeComponentKeys(): readonly string[] {
+  return [
+    ...Object.values(pinnedGoSources).map((source) => source.digest),
+    ...Object.values(npmSources).map((source) =>
+      Buffer.from(source.integrity, "base64").toString("hex"),
+    ),
+  ];
+}
 export async function prepareNativeDependencies(options: {
   repo: string;
   home: string;

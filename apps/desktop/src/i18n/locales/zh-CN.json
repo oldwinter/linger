@@ -1,4 +1,26 @@
 {
+  "appMenu": {
+    "about": "关于 LingerX",
+    "bringAllToFront": "前置全部窗口",
+    "close": "关闭窗口",
+    "copy": "拷贝",
+    "cut": "剪切",
+    "delete": "删除",
+    "edit": "编辑",
+    "help": "帮助",
+    "hide": "隐藏 LingerX",
+    "hideOthers": "隐藏其他",
+    "minimize": "最小化",
+    "paste": "粘贴",
+    "pasteAndMatchStyle": "粘贴并匹配样式",
+    "redo": "重做",
+    "selectAll": "全选",
+    "services": "服务",
+    "showAll": "全部显示",
+    "undo": "撤销",
+    "window": "窗口",
+    "zoom": "缩放"
+  },
   "dialogs": {
     "cancel": "取消",
     "choose": "选择",
@@ -110,7 +132,8 @@
     "errEnableBeforePairing": "请先启用移动端伴侣网关，再开启配对。",
     "errPairingNotOpen": "当前未开启配对窗口。",
     "sessionDedicated": "独立设备会话",
-    "sessionDelegated": "共享桌面会话"
+    "sessionDelegated": "共享桌面会话",
+    "errPortInUse": "端口 {port} 已被其他应用占用。请在下方“网关设置”中更换监听端口并点击“保存设置”。"
   },
   "offline": {
     "backToSetup": "返回设置",
@@ -504,6 +527,8 @@
   "tray": {
     "available": "LingerX {version} 已发布。点击打开下载页面。",
     "availableTitle": "有可用更新",
+    "checkForUpdates": "检查更新…",
+    "checkingForUpdates": "正在检查更新…",
     "computerUse": "桌面操作",
     "connect": "连接这台电脑…",
     "download": "下载 LingerX {version}…",

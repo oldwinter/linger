@@ -30,6 +30,8 @@ export const trayMessages = defineMessages("tray", {
   saveDiagnostics: "Save Diagnostics…",
   sendDiagnostics: "Send Diagnostics…",
   quit: "Quit LingerX",
+  checkForUpdates: "Check for Updates…",
+  checkingForUpdates: "Checking for Updates…",
   downloading: "Downloading Update {version}…",
   restartToUpdate: "Restart to Update ({version})",
   waiting: "Updating to {version} When Tasks Finish",

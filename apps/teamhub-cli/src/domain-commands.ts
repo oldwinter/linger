@@ -87,9 +87,24 @@ export function unknownCommand(args: readonly string[]): CliError {
         commands: next,
       });
   }
+  const commandText = words.join(" ").trim();
+  if (!commandText) {
+    const firstToken = args.find((arg) => arg.trim().length > 0);
+    if (firstToken?.startsWith("-")) {
+      const shown = firstToken.replace(/\p{Cc}/gu, "").slice(0, 40);
+      return new CliError(
+        "usage",
+        `Unknown option "${shown}". Run teamhub --help for the command list.`,
+      );
+    }
+    return new CliError(
+      "usage",
+      "No command given. Run teamhub --help for the command list.",
+    );
+  }
   return new CliError(
     "usage",
-    `Unknown command "${words.join(" ")}". Run teamhub --help for the command list.`,
+    `Unknown command "${commandText}". Run teamhub --help for the command list.`,
   );
 }
 export function isDomainCommand(args: readonly string[]): boolean {

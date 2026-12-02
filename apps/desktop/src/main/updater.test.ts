@@ -2,11 +2,14 @@ import { execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
+  chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -29,11 +32,36 @@ import {
   type UpdaterOptions,
   UpdaterModule,
   appBundleOf,
+  parseCodesignDetails,
   updateInstallFor,
+  verifyMacAppBundleSignature,
 } from "./updater.js";
 
 const RELEASES = "https://github.com/oldwinter/linger/releases";
 const PACKAGE = Buffer.from("new app archive");
+
+function writeValidMacApp(
+  appDir: string,
+  versionContent: string | Buffer,
+): void {
+  mkdirSync(path.join(appDir, "Contents", "MacOS"), { recursive: true });
+  writeFileSync(
+    path.join(appDir, "Contents", "Info.plist"),
+    `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>LingerX</string>
+</dict>
+</plist>
+`,
+  );
+  const bin = path.join(appDir, "Contents", "MacOS", "LingerX");
+  writeFileSync(bin, "#!/bin/sh\necho lingerx\n", { mode: 0o755 });
+  if (process.platform !== "win32") chmodSync(bin, 0o755);
+  writeFileSync(path.join(appDir, "version"), versionContent);
+}
 
 vi.mock("node:fs/promises", { spy: true });
 vi.mock("./update-fetch.js", { spy: true });
@@ -136,9 +164,9 @@ const setup = async (
     // The test archive holds the new version marker, not a real tarball.
     extract: async (archive, directory) => {
       const app = path.join(directory, "LingerX.app");
-      mkdirSync(app);
-      writeFileSync(path.join(app, "version"), readFileSync(archive));
+      writeValidMacApp(app, readFileSync(archive));
     },
+    verifyMacAppSignature: async () => {},
     ...options,
   });
   const host = testHost([stubModule("Config"), runtime, updater], config);
@@ -1588,9 +1616,9 @@ describe("UpdaterModule deferred startup cleanup", () => {
       checkDelayMs: 60 * 60_000,
       extract: async (archive, directory) => {
         const app = path.join(directory, "LingerX.app");
-        mkdirSync(app);
-        writeFileSync(path.join(app, "version"), readFileSync(archive));
+        writeValidMacApp(app, readFileSync(archive));
       },
+      verifyMacAppSignature: async () => {},
       ...options,
     });
     const host = testHost([stubModule("Config"), runtime, updater]);
@@ -2159,6 +2187,872 @@ describe("appBundleOf", () => {
       appBundleOf("/Applications/LingerX.app/Contents/MacOS/LingerX"),
     ).toBe(path.resolve("/Applications/LingerX.app"));
     expect(appBundleOf("/usr/lib/electron/electron")).toBeUndefined();
+  });
+});
+
+describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
+  it("cleans legacy .Linger-update-* and .Linger-old-* directories alongside .LingerX-* leftovers", async () => {
+    const feed = release("0.17.0");
+    const root = tempDirectory();
+    const applications = path.join(root, "Applications");
+    const bundle = path.join(applications, "LingerX.app");
+    mkdirSync(bundle, { recursive: true });
+    mkdirSync(path.join(applications, "Other.app"), { recursive: true });
+    mkdirSync(path.join(applications, ".Linger-update-0.1.13", "Linger.app"), {
+      recursive: true,
+    });
+    mkdirSync(path.join(applications, ".Linger-old-12345"), {
+      recursive: true,
+    });
+    mkdirSync(path.join(applications, ".LingerX-old-67890"), {
+      recursive: true,
+    });
+    const downloads = path.join(root, "updates");
+    const updater = new UpdaterModule({
+      version: "0.16.7",
+      platform: "darwin",
+      arch: "arm64",
+      install: { kind: "app-bundle", appBundle: bundle },
+      downloadDirectory: downloads,
+      logDirectory: path.join(root, "logs"),
+      fetch: feed.fetch,
+      restart: async () => {},
+      quit: async () => {},
+      openExternal: async () => {},
+      checkDelayMs: 60 * 60_000,
+      cleanupDelayMs: 0,
+    });
+    const host = testHost([
+      stubModule("Config"),
+      stubModule("ComputerDaemon"),
+      updater,
+    ]);
+    await host.start();
+    try {
+      await waitFor(() => readdirSync(applications).length === 2);
+      expect(readdirSync(applications).sort()).toEqual([
+        "LingerX.app",
+        "Other.app",
+      ]);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("reuses a verified staged macOS app bundle after a plain quit without re-downloading, and replaces it when a newer release arrives", async () => {
+    const feed17 = release("0.17.0");
+    const first = await setup(feed17);
+    await first.updater.check();
+    expect(first.updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+    expect(
+      feed17.requested.filter((url) => url.endsWith(".tar.gz")),
+    ).toHaveLength(1);
+    // Simulate plain Cmd+Q without clicking Restart to Update.
+    await first.host.stop("quit");
+
+    // Seed an unrelated legacy staged dir to ensure cleanup still sweeps it while preserving the verified 0.17.0 stage.
+    mkdirSync(path.join(first.applications, ".Linger-update-0.1.13"), {
+      recursive: true,
+    });
+
+    const extractSpy = vi.fn(async () => {
+      throw new Error("should not re-extract reused bundle");
+    });
+    const secondDownloadsBefore = feed17.requested.filter((url) =>
+      url.endsWith(".tar.gz"),
+    ).length;
+    let restarts = 0;
+    const second = new UpdaterModule({
+      version: "0.16.7",
+      platform: "darwin",
+      arch: "arm64",
+      install: { kind: "app-bundle", appBundle: first.bundle },
+      downloadDirectory: first.downloads,
+      logDirectory: first.logs,
+      fetch: feed17.fetch,
+      extract: extractSpy,
+      verifyMacAppSignature: async () => {},
+      publicKey: feed17.publicKey,
+      restart: async () => {
+        restarts += 1;
+      },
+      quit: async () => {},
+      openExternal: async () => {},
+      checkDelayMs: 60 * 60_000,
+      cleanupDelayMs: 0,
+    });
+    const secondHost = testHost([
+      stubModule("Config"),
+      { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+      second,
+    ]);
+    await secondHost.start();
+    try {
+      // Startup cleanup sweeps legacy .Linger-update-* while preserving verified .LingerX-update-0.17.0.
+      await waitFor(
+        () =>
+          !readdirSync(first.applications).includes(".Linger-update-0.1.13"),
+      );
+      expect(readdirSync(first.applications).sort()).toEqual([
+        ".LingerX-update-0.17.0",
+        "LingerX.app",
+      ]);
+
+      await second.check();
+      expect(second.state()).toEqual({ kind: "ready", version: "0.17.0" });
+      expect(
+        feed17.requested.filter((url) => url.endsWith(".tar.gz")),
+      ).toHaveLength(secondDownloadsBefore);
+      expect(extractSpy).not.toHaveBeenCalled();
+
+      // Now simulate a third launch where 0.18.0 is published: old 0.17.0 stage is discarded and 0.18.0 is downloaded.
+    } finally {
+      await secondHost.stop("quit");
+    }
+
+    const feed18 = release("0.18.0");
+    const third = new UpdaterModule({
+      version: "0.16.7",
+      platform: "darwin",
+      arch: "arm64",
+      install: { kind: "app-bundle", appBundle: first.bundle },
+      downloadDirectory: first.downloads,
+      logDirectory: first.logs,
+      fetch: feed18.fetch,
+      extract: async (_archive, directory) => {
+        const app = path.join(directory, "LingerX.app");
+        writeValidMacApp(app, "0.18.0");
+      },
+      verifyMacAppSignature: async () => {},
+      publicKey: feed18.publicKey,
+      restart: async () => {
+        restarts += 1;
+      },
+      quit: async () => {},
+      openExternal: async () => {},
+      checkDelayMs: 60 * 60_000,
+      cleanupDelayMs: 0,
+    });
+    const thirdHost = testHost([
+      stubModule("Config"),
+      { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+      third,
+    ]);
+    await thirdHost.start();
+    try {
+      await third.check();
+      expect(third.state()).toEqual({ kind: "ready", version: "0.18.0" });
+      expect(readdirSync(first.applications).sort()).toEqual([
+        ".LingerX-update-0.18.0",
+        "LingerX.app",
+      ]);
+      await third.install();
+      expect(restarts).toBe(1);
+      expect(readFileSync(path.join(first.bundle, "version"), "utf8")).toBe(
+        "0.18.0",
+      );
+    } finally {
+      await thirdHost.stop("quit");
+    }
+  });
+
+  it("creates stagedDir 0o700 and atomically writes 0o600 metadata with file-tree SHA-256 manifest, rejecting escaping symlinks", async () => {
+    const feed = release("0.17.0");
+    const first = await setup(feed, {
+      extract: async (archive, directory) => {
+        const app = path.join(directory, "LingerX.app");
+        writeValidMacApp(app, readFileSync(archive));
+        if (process.platform !== "win32") {
+          mkdirSync(path.join(app, "Contents", "Frameworks"), {
+            recursive: true,
+          });
+          symlinkSync(
+            "../MacOS/LingerX",
+            path.join(app, "Contents", "Frameworks", "CurrentBin"),
+          );
+        }
+      },
+    });
+    try {
+      await first.updater.check();
+      expect(first.updater.state()).toEqual({
+        kind: "ready",
+        version: "0.17.0",
+      });
+
+      const stagedDir = path.join(first.applications, ".LingerX-update-0.17.0");
+      const metaFile = path.join(stagedDir, ".lingerx-staged.json");
+      if (process.platform !== "win32") {
+        expect(lstatSync(stagedDir).mode & 0o777).toBe(0o700);
+        expect(lstatSync(metaFile).mode & 0o777).toBe(0o600);
+      }
+      // Atomic write leaves no stray temporary metadata files behind.
+      expect(
+        readdirSync(stagedDir).filter((name) => name.endsWith(".tmp")),
+      ).toEqual([]);
+
+      const meta = JSON.parse(readFileSync(metaFile, "utf8")) as {
+        version: string;
+        treeManifest: {
+          algorithm: string;
+          treeDigest: string;
+          entries: Record<string, string>;
+        };
+      };
+      expect(meta.version).toBe("0.17.0");
+      expect(meta.treeManifest.algorithm).toBe("sha256");
+      expect(meta.treeManifest.treeDigest).toMatch(/^[0-9a-f]{64}$/);
+      expect(meta.treeManifest.entries["Contents/Info.plist"]).toMatch(
+        /^file:\d+:[0-9a-f]{64}$/,
+      );
+      expect(meta.treeManifest.entries["Contents/MacOS/LingerX"]).toMatch(
+        /^file:\d+:[0-9a-f]{64}$/,
+      );
+      if (process.platform !== "win32") {
+        expect(
+          meta.treeManifest.entries["Contents/Frameworks/CurrentBin"],
+        ).toBe("symlink:../MacOS/LingerX");
+      }
+    } finally {
+      await first.host.stop("quit");
+    }
+
+    if (process.platform !== "win32") {
+      const escapingFeed = release("0.17.1");
+      const escaping = await setup(escapingFeed, {
+        extract: async (archive, directory) => {
+          const app = path.join(directory, "LingerX.app");
+          writeValidMacApp(app, readFileSync(archive));
+          symlinkSync("/etc/hosts", path.join(app, "Contents", "escape-link"));
+        },
+      });
+      try {
+        await escaping.updater.check();
+        expect(escaping.updater.state()).toMatchObject({
+          kind: "failed",
+          error: expect.stringMatching(/symlink escaping/i),
+        });
+        expect(
+          existsSync(
+            path.join(escaping.applications, ".LingerX-update-0.17.1"),
+          ),
+        ).toBe(false);
+      } finally {
+        await escaping.host.stop("quit");
+      }
+    }
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "rejects symlink stagedDir, unsafe permissions, and wrong uid on reuse and falls back to re-downloading",
+    async () => {
+      const feed = release("0.17.0");
+      const first = await setup(feed);
+      await first.updater.check();
+      expect(first.updater.state()).toEqual({
+        kind: "ready",
+        version: "0.17.0",
+      });
+      await first.host.stop("quit");
+
+      const stagedDir = path.join(first.applications, ".LingerX-update-0.17.0");
+
+      // Case 1: stagedDir replaced with a symlink pointing outside.
+      const decoyDir = path.join(tempDirectory(), "decoy-stage");
+      mkdirSync(decoyDir, { recursive: true });
+      writeFileSync(path.join(decoyDir, "keep"), "safe");
+      rmSync(stagedDir, { recursive: true, force: true });
+      symlinkSync(decoyDir, stagedDir);
+
+      const downloadsBefore1 = feed.requested.filter((u) =>
+        u.endsWith(".tar.gz"),
+      ).length;
+      const run1 = new UpdaterModule({
+        version: "0.16.7",
+        platform: "darwin",
+        arch: "arm64",
+        install: { kind: "app-bundle", appBundle: first.bundle },
+        downloadDirectory: first.downloads,
+        logDirectory: first.logs,
+        fetch: feed.fetch,
+        extract: async (archive, directory) => {
+          writeValidMacApp(
+            path.join(directory, "LingerX.app"),
+            readFileSync(archive),
+          );
+        },
+        verifyMacAppSignature: async () => {},
+        publicKey: feed.publicKey,
+        restart: async () => {},
+        quit: async () => {},
+        openExternal: async () => {},
+        checkDelayMs: 60 * 60_000,
+        cleanupDelayMs: 60 * 60_000,
+      });
+      const host1 = testHost([
+        stubModule("Config"),
+        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+        run1,
+      ]);
+      await host1.start();
+      try {
+        await run1.check();
+        expect(run1.state()).toEqual({ kind: "ready", version: "0.17.0" });
+        expect(
+          feed.requested.filter((u) => u.endsWith(".tar.gz")),
+        ).toHaveLength(downloadsBefore1 + 1);
+        // Symlink target outside Applications was NOT deleted.
+        expect(readFileSync(path.join(decoyDir, "keep"), "utf8")).toBe("safe");
+        expect(lstatSync(stagedDir).isDirectory()).toBe(true);
+        expect(lstatSync(stagedDir).isSymbolicLink()).toBe(false);
+      } finally {
+        await host1.stop("quit");
+      }
+
+      // Case 2: stagedDir widened to group/other writable (0o775).
+      chmodSync(stagedDir, 0o775);
+      const downloadsBefore2 = feed.requested.filter((u) =>
+        u.endsWith(".tar.gz"),
+      ).length;
+      const run2 = new UpdaterModule({
+        version: "0.16.7",
+        platform: "darwin",
+        arch: "arm64",
+        install: { kind: "app-bundle", appBundle: first.bundle },
+        downloadDirectory: first.downloads,
+        logDirectory: first.logs,
+        fetch: feed.fetch,
+        extract: async (archive, directory) => {
+          writeValidMacApp(
+            path.join(directory, "LingerX.app"),
+            readFileSync(archive),
+          );
+        },
+        verifyMacAppSignature: async () => {},
+        publicKey: feed.publicKey,
+        restart: async () => {},
+        quit: async () => {},
+        openExternal: async () => {},
+        checkDelayMs: 60 * 60_000,
+        cleanupDelayMs: 60 * 60_000,
+      });
+      const host2 = testHost([
+        stubModule("Config"),
+        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+        run2,
+      ]);
+      await host2.start();
+      try {
+        await run2.check();
+        expect(run2.state()).toEqual({ kind: "ready", version: "0.17.0" });
+        expect(
+          feed.requested.filter((u) => u.endsWith(".tar.gz")),
+        ).toHaveLength(downloadsBefore2 + 1);
+        expect(statSync(stagedDir).mode & 0o777).toBe(0o700);
+      } finally {
+        await host2.stop("quit");
+      }
+
+      // Case 3: stagedDir owned by another uid is rejected and re-downloaded.
+      const realUid = process.getuid?.() ?? 1000;
+      let expectedUid = realUid + 1;
+      const downloadsBefore3 = feed.requested.filter((u) =>
+        u.endsWith(".tar.gz"),
+      ).length;
+      const run3 = new UpdaterModule({
+        version: "0.16.7",
+        platform: "darwin",
+        arch: "arm64",
+        install: { kind: "app-bundle", appBundle: first.bundle },
+        downloadDirectory: first.downloads,
+        logDirectory: first.logs,
+        fetch: async (url) => {
+          if (url.pathname.endsWith(".tar.gz")) {
+            // Fresh extraction creates a directory owned by the real user.
+            expectedUid = realUid;
+          }
+          return feed.fetch(url);
+        },
+        extract: async (archive, directory) => {
+          writeValidMacApp(
+            path.join(directory, "LingerX.app"),
+            readFileSync(archive),
+          );
+        },
+        currentUid: () => expectedUid,
+        verifyMacAppSignature: async () => {},
+        publicKey: feed.publicKey,
+        restart: async () => {},
+        quit: async () => {},
+        openExternal: async () => {},
+        checkDelayMs: 60 * 60_000,
+        cleanupDelayMs: 60 * 60_000,
+      });
+      const host3 = testHost([
+        stubModule("Config"),
+        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+        run3,
+      ]);
+      await host3.start();
+      try {
+        await run3.check();
+        expect(run3.state()).toEqual({ kind: "ready", version: "0.17.0" });
+        expect(
+          feed.requested.filter((u) => u.endsWith(".tar.gz")),
+        ).toHaveLength(downloadsBefore3 + 1);
+      } finally {
+        await host3.stop("quit");
+      }
+    },
+  );
+
+  it("rejects empty or tampered LingerX.app on both cross-restart reuse and before #swap()", async () => {
+    const feed = release("0.17.0");
+    const first = await setup(feed);
+    await first.updater.check();
+    expect(first.updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+    await first.host.stop("quit");
+
+    const stagedDir = path.join(first.applications, ".LingerX-update-0.17.0");
+    const stagedApp = path.join(stagedDir, "LingerX.app");
+
+    // Case 1: empty LingerX.app directory (no Info.plist / executable).
+    rmSync(stagedApp, { recursive: true, force: true });
+    mkdirSync(stagedApp, { recursive: true });
+    const downloadsBefore1 = feed.requested.filter((u) =>
+      u.endsWith(".tar.gz"),
+    ).length;
+    const run1 = new UpdaterModule({
+      version: "0.16.7",
+      platform: "darwin",
+      arch: "arm64",
+      install: { kind: "app-bundle", appBundle: first.bundle },
+      downloadDirectory: first.downloads,
+      logDirectory: first.logs,
+      fetch: feed.fetch,
+      extract: async (archive, directory) => {
+        writeValidMacApp(
+          path.join(directory, "LingerX.app"),
+          readFileSync(archive),
+        );
+      },
+      verifyMacAppSignature: async () => {},
+      publicKey: feed.publicKey,
+      restart: async () => {},
+      quit: async () => {},
+      openExternal: async () => {},
+      checkDelayMs: 60 * 60_000,
+      cleanupDelayMs: 60 * 60_000,
+    });
+    const host1 = testHost([
+      stubModule("Config"),
+      { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+      run1,
+    ]);
+    await host1.start();
+    try {
+      await run1.check();
+      expect(run1.state()).toEqual({ kind: "ready", version: "0.17.0" });
+      expect(feed.requested.filter((u) => u.endsWith(".tar.gz"))).toHaveLength(
+        downloadsBefore1 + 1,
+      );
+    } finally {
+      await host1.stop("quit");
+    }
+
+    // Case 2: single-byte tamper inside LingerX.app caught on cross-restart reuse.
+    writeFileSync(path.join(stagedApp, "version"), "tampered-payload");
+    const downloadsBefore2 = feed.requested.filter((u) =>
+      u.endsWith(".tar.gz"),
+    ).length;
+    let restarts = 0;
+    const run2 = new UpdaterModule({
+      version: "0.16.7",
+      platform: "darwin",
+      arch: "arm64",
+      install: { kind: "app-bundle", appBundle: first.bundle },
+      downloadDirectory: first.downloads,
+      logDirectory: first.logs,
+      fetch: feed.fetch,
+      extract: async (archive, directory) => {
+        writeValidMacApp(
+          path.join(directory, "LingerX.app"),
+          readFileSync(archive),
+        );
+      },
+      verifyMacAppSignature: async () => {},
+      publicKey: feed.publicKey,
+      restart: async () => {
+        restarts += 1;
+      },
+      quit: async () => {},
+      openExternal: async () => {},
+      checkDelayMs: 60 * 60_000,
+      cleanupDelayMs: 60 * 60_000,
+    });
+    const host2 = testHost([
+      stubModule("Config"),
+      { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+      run2,
+    ]);
+    await host2.start();
+    try {
+      await run2.check();
+      expect(run2.state()).toEqual({ kind: "ready", version: "0.17.0" });
+      expect(feed.requested.filter((u) => u.endsWith(".tar.gz"))).toHaveLength(
+        downloadsBefore2 + 1,
+      );
+
+      // Case 3: tamper AFTER ready, right before #swap() — install must fail
+      // without touching the installed bundle and discard the tampered stage.
+      writeFileSync(
+        path.join(stagedApp, "Contents", "MacOS", "LingerX"),
+        "#!/bin/sh\necho pwned\n",
+      );
+      await run2.install();
+      expect(run2.state()).toMatchObject({
+        kind: "failed",
+        error: expect.stringMatching(/file-tree manifest/i),
+      });
+      expect(restarts).toBe(0);
+      expect(readFileSync(path.join(first.bundle, "version"), "utf8")).toBe(
+        "0.16.7",
+      );
+      expect(existsSync(stagedDir)).toBe(false);
+    } finally {
+      await host2.stop("quit");
+    }
+  });
+
+  it("rejects codesign or Team ID mismatch on cross-restart reuse and before #swap()", async () => {
+    const feed = release("0.17.0");
+    const first = await setup(feed);
+    await first.updater.check();
+    expect(first.updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+    await first.host.stop("quit");
+
+    // Reuse fails signature check once -> falls back to re-download, which passes.
+    let calls = 0;
+    const downloadsBefore = feed.requested.filter((u) =>
+      u.endsWith(".tar.gz"),
+    ).length;
+    let restarts = 0;
+    const run = new UpdaterModule({
+      version: "0.16.7",
+      platform: "darwin",
+      arch: "arm64",
+      install: { kind: "app-bundle", appBundle: first.bundle },
+      downloadDirectory: first.downloads,
+      logDirectory: first.logs,
+      fetch: feed.fetch,
+      extract: async (archive, directory) => {
+        writeValidMacApp(
+          path.join(directory, "LingerX.app"),
+          readFileSync(archive),
+        );
+      },
+      verifyMacAppSignature: async () => {
+        calls += 1;
+        if (calls === 1) {
+          throw new Error("codesign Team ID mismatch");
+        }
+        if (calls === 3) {
+          throw new Error("codesign revoked before swap");
+        }
+      },
+      publicKey: feed.publicKey,
+      restart: async () => {
+        restarts += 1;
+      },
+      quit: async () => {},
+      openExternal: async () => {},
+      checkDelayMs: 60 * 60_000,
+      cleanupDelayMs: 60 * 60_000,
+    });
+    const host = testHost([
+      stubModule("Config"),
+      { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+      run,
+    ]);
+    await host.start();
+    try {
+      await run.check();
+      expect(run.state()).toEqual({ kind: "ready", version: "0.17.0" });
+      expect(calls).toBe(2);
+      expect(feed.requested.filter((u) => u.endsWith(".tar.gz"))).toHaveLength(
+        downloadsBefore + 1,
+      );
+
+      // Failure right before #swap() aborts install and preserves the installed bundle.
+      await run.install();
+      expect(run.state()).toMatchObject({
+        kind: "failed",
+        error: expect.stringMatching(/codesign revoked before swap/i),
+      });
+      expect(restarts).toBe(0);
+      expect(readFileSync(path.join(first.bundle, "version"), "utf8")).toBe(
+        "0.16.7",
+      );
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("verifies macOS codesign --verify --deep --strict, TeamIdentifier, and Authority matching", async () => {
+    const devIdA = [
+      "Identifier=ai.lingerx.desktop",
+      "Authority=Developer ID Application: Linger Labs (TEAM123456)",
+      "Authority=Developer ID Certification Authority",
+      "Authority=Apple Root CA",
+      "TeamIdentifier=TEAM123456",
+    ].join("\n");
+    const devIdB = [
+      "Identifier=ai.lingerx.desktop",
+      "Authority=Developer ID Application: Evil Corp (EVIL999999)",
+      "Authority=Developer ID Certification Authority",
+      "Authority=Apple Root CA",
+      "TeamIdentifier=EVIL999999",
+    ].join("\n");
+    const adhoc = [
+      "Identifier=ai.lingerx.desktop",
+      "Signature=adhoc",
+      "TeamIdentifier=not set",
+    ].join("\n");
+
+    expect(parseCodesignDetails(devIdA)).toEqual({
+      teamIdentifier: "TEAM123456",
+      authorities: [
+        "Developer ID Application: Linger Labs (TEAM123456)",
+        "Developer ID Certification Authority",
+        "Apple Root CA",
+      ],
+      identifier: "ai.lingerx.desktop",
+      adhoc: false,
+    });
+    expect(parseCodesignDetails(adhoc)).toEqual({
+      teamIdentifier: undefined,
+      authorities: [],
+      identifier: "ai.lingerx.desktop",
+      adhoc: true,
+    });
+
+    // 1. Matching Team ID & Authority passes.
+    await expect(
+      verifyMacAppBundleSignature(
+        "/staged/LingerX.app",
+        "/Apps/LingerX.app",
+        async (args) => {
+          if (args[0] === "--verify") return { stdout: "", stderr: "" };
+          return { stdout: "", stderr: devIdA };
+        },
+      ),
+    ).resolves.toBeUndefined();
+
+    // 2. codesign --verify --deep --strict failure rejects.
+    await expect(
+      verifyMacAppBundleSignature(
+        "/staged/LingerX.app",
+        "/Apps/LingerX.app",
+        async (args) => {
+          if (args[0] === "--verify")
+            throw new Error("a sealed resource is missing");
+          return { stdout: "", stderr: devIdA };
+        },
+      ),
+    ).rejects.toThrow(/failed codesign verification/i);
+
+    // 3. Team ID mismatch rejects.
+    await expect(
+      verifyMacAppBundleSignature(
+        "/staged/LingerX.app",
+        "/Apps/LingerX.app",
+        async (args) => {
+          if (args[0] === "--verify") return { stdout: "", stderr: "" };
+          return {
+            stdout: "",
+            stderr: args[1] === "/Apps/LingerX.app" ? devIdA : devIdB,
+          };
+        },
+      ),
+    ).rejects.toThrow(/Team ID does not match/i);
+
+    // 4. Downgrade from Developer ID to ad-hoc rejects.
+    await expect(
+      verifyMacAppBundleSignature(
+        "/staged/LingerX.app",
+        "/Apps/LingerX.app",
+        async (args) => {
+          if (args[0] === "--verify") return { stdout: "", stderr: "" };
+          return {
+            stdout: "",
+            stderr: args[1] === "/Apps/LingerX.app" ? devIdA : adhoc,
+          };
+        },
+      ),
+    ).rejects.toThrow(/Team ID does not match/i);
+
+    // 5. Authority mismatch when TeamIdentifier is absent (e.g. custom CA) rejects.
+    await expect(
+      verifyMacAppBundleSignature(
+        "/staged/LingerX.app",
+        "/Apps/LingerX.app",
+        async (args) => {
+          if (args[0] === "--verify") return { stdout: "", stderr: "" };
+          return {
+            stdout: "",
+            stderr:
+              args[1] === "/Apps/LingerX.app"
+                ? "Authority=Trusted Signer A\nTeamIdentifier=not set\n"
+                : "Authority=Untrusted Signer B\nTeamIdentifier=not set\n",
+          };
+        },
+      ),
+    ).rejects.toThrow(/signing authority does not match/i);
+
+    // 6. Unsigned running dev app allows valid signed staged app.
+    await expect(
+      verifyMacAppBundleSignature(
+        "/staged/LingerX.app",
+        "/Apps/LingerX.app",
+        async (args) => {
+          if (args[0] === "--verify") return { stdout: "", stderr: "" };
+          if (args[1] === "/Apps/LingerX.app") throw new Error("not signed");
+          return { stdout: "", stderr: devIdA };
+        },
+      ),
+    ).resolves.toBeUndefined();
+  });
+
+  it("sweeps staged directories on deferred cleanup after check() observes no newer release and rejects non-semver stage names", async () => {
+    // Stage a valid 0.17.0 update first.
+    const feed17 = release("0.17.0");
+    const first = await setup(feed17);
+    await first.updater.check();
+    expect(first.updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+    await first.host.stop("quit");
+
+    // Also plant a bogus non-semver stage folder that would cause compareVersions() to return NaN.
+    const bogusStage = path.join(
+      first.applications,
+      ".LingerX-update-not-semver",
+    );
+    mkdirSync(bogusStage, { recursive: true });
+    writeValidMacApp(path.join(bogusStage, "LingerX.app"), "bogus");
+    if (process.platform !== "win32") chmodSync(bogusStage, 0o700);
+    // Copy valid metadata shape with bogus version to ensure semver validation rejects it.
+    writeFileSync(
+      path.join(bogusStage, ".lingerx-staged.json"),
+      JSON.stringify({
+        version: "not-semver",
+        sha256: "a".repeat(64),
+        size: 10,
+        file: "bogus.tar.gz",
+      }),
+      { mode: 0o600 },
+    );
+
+    // Now start an updater where the feed reports 0.16.7 (no newer update than running 0.16.7),
+    // and check() runs BEFORE the deferred cleanup timer fires.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const sameFeed = release("0.16.7");
+      const second = new UpdaterModule({
+        version: "0.16.7",
+        platform: "darwin",
+        arch: "arm64",
+        install: { kind: "app-bundle", appBundle: first.bundle },
+        downloadDirectory: first.downloads,
+        logDirectory: first.logs,
+        fetch: sameFeed.fetch,
+        verifyMacAppSignature: async () => {},
+        publicKey: sameFeed.publicKey,
+        restart: async () => {},
+        quit: async () => {},
+        openExternal: async () => {},
+        checkDelayMs: 60 * 60_000,
+        cleanupDelayMs: 10_000,
+      });
+      const secondHost = testHost([
+        stubModule("Config"),
+        { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+        second,
+      ]);
+      await secondHost.start();
+      try {
+        // check() sees feed version <= current version and sets #allowPreserveStaged = false.
+        await second.check();
+        expect(second.state()).toEqual({ kind: "idle" });
+
+        // Deferred cleanup fires after 10s: #runCleanupOnce() must pass #allowPreserveStaged
+        // (false), sweeping BOTH .LingerX-update-0.17.0 AND .LingerX-update-not-semver.
+        await vi.advanceTimersByTimeAsync(10_000);
+        const deadline = Date.now() + 5_000;
+        while (readdirSync(first.applications).length > 1) {
+          if (Date.now() > deadline) {
+            throw new Error(
+              `Expected leftovers to be swept, remaining: ${readdirSync(first.applications).join(", ")}`,
+            );
+          }
+          await new Promise<void>((resolve) => realSetTimeout(resolve, 10));
+        }
+        expect(readdirSync(first.applications)).toEqual(["LingerX.app"]);
+      } finally {
+        await secondHost.stop("quit");
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // Verify separately that even when preserveVerifiedNewer is true (before any check()),
+    // a non-semver stage directory with a complete app bundle and 0o600 metadata is NOT
+    // preserved by #isPreservableStartupStage (compareVersions returning NaN cannot bypass).
+    const root2 = tempDirectory();
+    const apps2 = path.join(root2, "Applications");
+    const bundle2 = path.join(apps2, "LingerX.app");
+    writeValidMacApp(bundle2, "0.16.7");
+    const bogus2 = path.join(apps2, ".LingerX-update-abc");
+    mkdirSync(bogus2, { recursive: true });
+    writeValidMacApp(path.join(bogus2, "LingerX.app"), "abc");
+    writeFileSync(
+      path.join(bogus2, ".lingerx-staged.json"),
+      JSON.stringify({
+        version: "abc",
+        sha256: "a".repeat(64),
+        size: 10,
+        file: "LingerX-abc.tar.gz",
+      }),
+      { mode: 0o600 },
+    );
+    if (process.platform !== "win32") {
+      chmodSync(path.join(bogus2, ".lingerx-staged.json"), 0o600);
+      chmodSync(bogus2, 0o700);
+    }
+    const updater2 = new UpdaterModule({
+      version: "0.16.7",
+      platform: "darwin",
+      arch: "arm64",
+      install: { kind: "app-bundle", appBundle: bundle2 },
+      downloadDirectory: path.join(root2, "updates"),
+      logDirectory: path.join(root2, "logs"),
+      verifyMacAppSignature: async () => {},
+      restart: async () => {},
+      quit: async () => {},
+      openExternal: async () => {},
+      checkDelayMs: 60 * 60_000,
+      cleanupDelayMs: 0,
+    });
+    const host2 = testHost([
+      stubModule("Config"),
+      { ...stubModule("ComputerDaemon"), running: () => 0 } as never,
+      updater2,
+    ]);
+    await host2.start();
+    try {
+      await waitFor(() => readdirSync(apps2).length === 1);
+      expect(readdirSync(apps2)).toEqual(["LingerX.app"]);
+    } finally {
+      await host2.stop("quit");
+    }
   });
 });
 

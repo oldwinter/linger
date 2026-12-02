@@ -11,6 +11,7 @@ import { PairingManager, ensureHostId } from "../companion/pairing.js";
 import { silentLog, tempDirectory } from "../test-support.js";
 import {
   detectHerdrCore,
+  hasExistingHerdrCoreState,
   isValidHerdrCoreSession,
   locateHerdrCoreBinary,
   parseHcVersionOutput,
@@ -455,6 +456,86 @@ describe("herdr-core detector", () => {
         ([, args]) => args[0] === "server" && args[1] === "start",
       ),
     ).toBe(true);
+  });
+
+  it("never invokes `hc server status --json` on an uninitialized state directory", async () => {
+    const winBin = "C:\\Users\\alice\\AppData\\Local\\herdr-core\\hc.exe";
+    const winStateDir = "C:\\Users\\alice\\AppData\\Local\\herdr-core\\default";
+    const winPidFile = `${winStateDir}\\default.pid`;
+
+    const emptyRun = vi.fn(async (_file: string, args: readonly string[]) => {
+      if (args[0] === "--version") return { stdout: "hc 0.1.21\n", stderr: "" };
+      return { stdout: '{"pid":9999}', stderr: "" };
+    });
+
+    expect(
+      hasExistingHerdrCoreState({
+        socketPath: `${winStateDir}\\default.sock`,
+        session: "default",
+        platform: "win32",
+        exists: () => false,
+      }),
+    ).toBe(false);
+
+    // Windows with empty state directory: only `--version` is called; never `server status`.
+    const winEmpty = await detectHerdrCore({
+      platform: "win32",
+      env: { LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local" },
+      homeDir: "C:\\Users\\alice",
+      isExecutable: (p) => p === winBin,
+      exists: () => false,
+      runCommand: emptyRun,
+    });
+    expect(winEmpty.installed).toBe(true);
+    expect(winEmpty.running).toBe(false);
+    expect(winEmpty.version).toBe("0.1.21");
+    expect(emptyRun.mock.calls.map(([, args]) => args)).toEqual([
+      ["--version"],
+    ]);
+
+    // Windows with an existing state file (e.g. default.pid): probing `server status --json` is allowed.
+    const winWithStateRun = vi.fn(
+      async (_file: string, args: readonly string[]) => {
+        if (args[0] === "--version")
+          return { stdout: "hc 0.1.21\n", stderr: "" };
+        if (args[0] === "server" && args[1] === "status") {
+          return { stdout: '{"pid":4242}\n', stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    );
+    const winRunning = await detectHerdrCore({
+      platform: "win32",
+      env: { LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local" },
+      homeDir: "C:\\Users\\alice",
+      isExecutable: (p) => p === winBin,
+      exists: (p) => p === winPidFile,
+      runCommand: winWithStateRun,
+    });
+    expect(winRunning.running).toBe(true);
+    expect(winWithStateRun.mock.calls.map(([, args]) => args)).toEqual([
+      ["--version"],
+      ["server", "status", "--json"],
+    ]);
+
+    // POSIX with missing socket: never invokes `server status --json`.
+    const posixRun = vi.fn(async (_file: string, args: readonly string[]) => {
+      if (args[0] === "--version") return { stdout: "hc 0.1.21\n", stderr: "" };
+      return { stdout: '{"pid":9999}', stderr: "" };
+    });
+    const posixEmpty = await detectHerdrCore({
+      platform: "darwin",
+      env: { PATH: "/Users/alice/.local/bin" },
+      homeDir: "/Users/alice",
+      isExecutable: (p) => p === "/Users/alice/.local/bin/hc",
+      isSocket: () => false,
+      exists: () => true,
+      runCommand: posixRun,
+    });
+    expect(posixEmpty.running).toBe(false);
+    expect(posixRun.mock.calls.map(([, args]) => args)).toEqual([
+      ["--version"],
+    ]);
   });
 });
 

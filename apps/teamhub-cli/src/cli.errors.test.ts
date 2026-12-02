@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "./cli.js";
+import { createTeamHubClient } from "./http-client.js";
 import { writeCliConfig } from "./test-support/cli-config.js";
 
 const roots: string[] = [];
@@ -332,5 +333,65 @@ describe("command errors name what to fix", () => {
         "",
       ].join("\n"),
     );
+  });
+
+  it("reports unknown top-level flags by name instead of empty quotes", async () => {
+    const version = await run(["--version"], undefined, false);
+    expect(version.code).toBe(2);
+    expect(version.stderr).toBe(
+      'teamhub: usage: Unknown option "--version". Run teamhub --help for the command list.\n',
+    );
+
+    const bogus = await run(["--bogus", "--json"], undefined, false);
+    expect(bogus.code).toBe(2);
+    expect(JSON.parse(bogus.stderr).error).toEqual({
+      code: "usage",
+      message:
+        'Unknown option "--bogus". Run teamhub --help for the command list.',
+    });
+  });
+
+  it("includes the redacted target origin and errno in connection_failed without leaking credentials or prose", async () => {
+    const cause = Object.assign(
+      new Error("connect ECONNREFUSED 127.0.0.1:46199 secret-proxy-prose"),
+      { code: "ECONNREFUSED" },
+    );
+    const networkError = new TypeError("fetch failed", { cause });
+    const dir = await mkdtemp(path.join(tmpdir(), "teamhub-cli-conn-"));
+    roots.push(dir);
+    const env = writeCliConfig(path.join(dir, "config"), {
+      url: "http://127.0.0.1:46199",
+      scope: { kind: "room", id: "room_fixture" },
+    });
+    let stderr = "";
+    const code = await runCli(["tracking-items", "list"], {
+      cwd: dir,
+      env,
+      fetch: () => Promise.reject(networkError),
+      stdout: () => undefined,
+      stderr: (text) => {
+        stderr += text;
+      },
+    });
+    expect(code).toBe(1);
+    expect(stderr).toContain(
+      "teamhub: connection_failed: Could not reach TeamHub at http://127.0.0.1:46199 (ECONNREFUSED).",
+    );
+    expect(stderr).not.toContain("secret-proxy-prose");
+
+    // Direct client check: strips any userinfo, path, and query from raw URL.
+    const client = createTeamHubClient(
+      {
+        url: "http://alice:super-secret@127.0.0.1:46199/prefix?token=leak",
+        token: "th_agent_fixture",
+        identityKey: "id_fixture",
+      },
+      { fetch: () => Promise.reject(networkError) },
+    );
+    await expect(client.request("/api/agent/v1/health")).rejects.toMatchObject({
+      code: "connection_failed",
+      message:
+        "Could not reach TeamHub at http://127.0.0.1:46199 (ECONNREFUSED).",
+    });
   });
 });

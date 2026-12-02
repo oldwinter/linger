@@ -127,16 +127,36 @@ describe("trayMenu", () => {
     });
   });
 
-  it("shows nothing while idle or checking", () => {
-    for (const kind of ["idle", "checking"] as const) {
-      const items = menu({
-        status: { tone: "online", label: "Online" },
-        preventSleep: false,
-        enrolled: true,
-        update: { kind },
-      });
-      expect(items[1]).toEqual({ kind: "separator" });
-    }
+  it("offers Check for Updates while idle, shows Checking while checking, and omits update items when updater state is absent", () => {
+    const idleItems = menu({
+      status: { tone: "online", label: "Online" },
+      preventSleep: false,
+      enrolled: true,
+      update: { kind: "idle" },
+    });
+    expect(idleItems[1]).toEqual({
+      kind: "action",
+      action: "check-update",
+      label: "Check for Updates…",
+    });
+
+    const checkingItems = menu({
+      status: { tone: "online", label: "Online" },
+      preventSleep: false,
+      enrolled: true,
+      update: { kind: "checking" },
+    });
+    expect(checkingItems[1]).toEqual({
+      kind: "label",
+      label: "Checking for Updates…",
+    });
+
+    const absentItems = menu({
+      status: { tone: "online", label: "Online" },
+      preventSleep: false,
+      enrolled: true,
+    });
+    expect(absentItems[1]).toEqual({ kind: "separator" });
   });
 
   it("links a release this installation cannot apply itself", () => {
@@ -276,6 +296,21 @@ describe("the tray in Chinese", () => {
     expect(updateNotice({ kind: "ready", version: "0.17.0" }, zh)).toEqual({
       title: zhCN.tray.readyTitle,
       body: zhCN.tray.ready.replace("{version}", "0.17.0"),
+    });
+
+    const idleZh = trayMenu(
+      {
+        status: { tone: "online", label: zhCN.status.idle },
+        preventSleep: false,
+        enrolled: true,
+        update: { kind: "idle" },
+      },
+      zh,
+    );
+    expect(idleZh).toContainEqual({
+      kind: "action",
+      action: "check-update",
+      label: zhCN.tray.checkForUpdates,
     });
   });
 

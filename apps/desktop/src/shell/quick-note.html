@@ -103,8 +103,13 @@
       }
       #status {
         flex: 1;
+        min-width: 0;
         margin: 0;
         font-size: 12px;
+        overflow-wrap: anywhere;
+      }
+      #status:not(:empty) + .hint {
+        display: none;
       }
       #status[data-tone="ok"] {
         color: var(--ok);
@@ -121,6 +126,7 @@
         white-space: nowrap;
       }
       button {
+        flex: none;
         padding: 6px 14px;
         border: 0;
         border-radius: 7px;

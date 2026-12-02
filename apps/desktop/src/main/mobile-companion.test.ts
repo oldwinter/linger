@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import net from "node:net";
 import vm from "node:vm";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,6 +12,10 @@ import {
   MOBILE_COMPANION_IPC,
   type MobileCompanionState,
 } from "../shared/mobile-companion.js";
+import type {
+  CompanionGateway,
+  CompanionGatewayOptions,
+} from "./companion/gateway.js";
 import { MdnsResponder } from "./companion/mdns.js";
 import { parseStandaloneArgs } from "./companion/standalone.js";
 
@@ -156,11 +161,57 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+async function allocateFreePort(): Promise<number> {
+  const server = net.createServer();
+  try {
+    return await new Promise<number>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "0.0.0.0", () => {
+        server.off("error", reject);
+        const address = server.address();
+        if (!address || typeof address === "string") {
+          reject(new Error("Failed to allocate free port"));
+          return;
+        }
+        resolve(address.port);
+      });
+    });
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
+
+async function enableGatewayOnFreePort(
+  invokeRun: (command: unknown) => Promise<MobileCompanionState>,
+  patch: {
+    readonly tls: boolean;
+    readonly advertiseMdns: boolean;
+    readonly customHost?: string;
+  },
+): Promise<{ readonly port: number; readonly state: MobileCompanionState }> {
+  let lastPort = 0;
+  let lastState: MobileCompanionState | undefined;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const port = await allocateFreePort();
+    const state = await invokeRun({
+      op: "config.update",
+      patch: { enabled: true, port, ...patch },
+    });
+    if (state.running) return { port, state };
+    lastPort = port;
+    lastState = state;
+  }
+  return { port: lastPort, state: lastState! };
+}
+
 async function createFixture(
   options: {
     readonly serverUrl?: string;
     readonly sessionCookie?: (serverUrl: string) => Promise<string | undefined>;
     readonly fetcher?: typeof fetch;
+    readonly gatewayFactory?: (
+      options: CompanionGatewayOptions,
+    ) => CompanionGateway;
   } = {},
 ) {
   const userData = tempDirectory();
@@ -179,6 +230,9 @@ async function createFixture(
     sessionCookie:
       options.sessionCookie ?? (async () => "teamhub_session=web_cookie_123"),
     ...(options.fetcher ? { fetcher: options.fetcher } : {}),
+    ...(options.gatewayFactory
+      ? { gatewayFactory: options.gatewayFactory }
+      : {}),
     mdnsFactory: () => mdns,
   });
 
@@ -282,20 +336,18 @@ describe("MobileCompanionModule", () => {
   it("enables gateway, opens pairing with QR SVG + PIN, copies URI, and disables cleanly", async () => {
     const f = await createFixture();
     try {
-      // Pick a high test port and enable gateway.
-      const randomPort = 49152 + Math.floor(Math.random() * 10000);
-      const enabled = await f.invokeRun({
-        op: "config.update",
-        patch: {
-          enabled: true,
-          port: randomPort,
+      // Allocate an OS-assigned free port and enable gateway.
+      const { port, state: enabled } = await enableGatewayOnFreePort(
+        f.invokeRun,
+        {
           tls: true,
           advertiseMdns: false,
           customHost: "mac.tailnet.ts.net",
         },
-      });
+      );
+      expect(enabled.error).toBeUndefined();
       expect(enabled.running).toBe(true);
-      expect(enabled.listenPort).toBe(randomPort);
+      expect(enabled.listenPort).toBe(port);
       expect(enabled.config.customHost).toBe("mac.tailnet.ts.net");
       expect(enabled.tlsFingerprint).toMatch(/^[A-Za-z0-9_-]{43}$/u);
       expect(enabled.shortFingerprint).toMatch(
@@ -307,7 +359,7 @@ describe("MobileCompanionModule", () => {
       expect(opened.pairing).toBeDefined();
       expect(opened.pairing!.pin).toMatch(/^\d{6}$/u);
       expect(opened.pairing!.pairingUri).toContain(
-        `lingerx://pair?v=1&host=mac.tailnet.ts.net&port=${randomPort}&tls=1&fp=${opened.tlsFingerprint}`,
+        `lingerx://pair?v=1&host=mac.tailnet.ts.net&port=${port}&tls=1&fp=${opened.tlsFingerprint}`,
       );
       expect(opened.pairing!.qrSvg).toMatch(/^<svg /u);
 
@@ -383,22 +435,20 @@ describe("MobileCompanionModule", () => {
       fetcher: failingFetcher,
     });
     try {
-      const randomPort = 49152 + Math.floor(Math.random() * 10000);
-      const enabled = await f.invokeRun({
-        op: "config.update",
-        patch: {
-          enabled: true,
-          port: randomPort,
+      const { port, state: enabled } = await enableGatewayOnFreePort(
+        f.invokeRun,
+        {
           tls: false,
           advertiseMdns: false,
         },
-      });
+      );
+      expect(enabled.error).toBeUndefined();
       expect(enabled.running).toBe(true);
       const opened = await f.invokeRun({ op: "pairing.open" });
       expect(opened.pairing).toBeDefined();
 
       const pairRes = await fetch(
-        `http://127.0.0.1:${randomPort}/companion/v1/pair`,
+        `http://127.0.0.1:${port}/companion/v1/pair`,
         {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -473,16 +523,15 @@ describe("MobileCompanionModule", () => {
         zhCN.mobileCompanion.errEnableBeforePairing,
       );
 
-      const randomPort = 49152 + Math.floor(Math.random() * 10000);
-      await fDark.invokeRun({
-        op: "config.update",
-        patch: {
-          enabled: true,
-          port: randomPort,
+      const { state: enabled } = await enableGatewayOnFreePort(
+        fDark.invokeRun,
+        {
           tls: false,
           advertiseMdns: false,
         },
-      });
+      );
+      expect(enabled.error).toBeUndefined();
+      expect(enabled.running).toBe(true);
       await expect(fDark.invokeRun({ op: "pairing.copyUri" })).rejects.toThrow(
         zhCN.mobileCompanion.errPairingNotOpen,
       );
@@ -558,6 +607,43 @@ describe("MobileCompanionModule", () => {
           zhCN.mobileCompanion.sessionDelegated,
         );
       }
+    }
+  });
+
+  it("maps gateway EADDRINUSE startup errors to localized guidance that follows language switches", async () => {
+    const f = await createFixture({
+      gatewayFactory: () =>
+        ({
+          start: vi.fn(async () => {
+            const err = Object.assign(
+              new Error(
+                "listen EADDRINUSE: address already in use 0.0.0.0:48210",
+              ),
+              { code: "EADDRINUSE" },
+            );
+            throw err;
+          }),
+          stop: vi.fn(async () => {}),
+          running: () => false,
+          port: () => undefined,
+          activeConnectionsForDevice: () => ({ sse: 0, total: 0 }),
+          revokeDeviceConnections: () => {},
+        }) as unknown as CompanionGateway,
+    });
+    try {
+      await f.invokeRun({
+        op: "config.update",
+        patch: { enabled: true, port: 48210, tls: false, advertiseMdns: false },
+      });
+      expect(f.module.state().error).toBe(
+        "Port 48210 is already in use by another app. Change Listen Port in Gateway Settings below and click Save Settings.",
+      );
+      f.language.choose("zh-CN");
+      expect(f.module.state().error).toBe(
+        zhCN.mobileCompanion.errPortInUse.replace("{port}", "48210"),
+      );
+    } finally {
+      await f.host.stop("quit");
     }
   });
 });

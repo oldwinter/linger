@@ -22,6 +22,10 @@ MCowBQYDK2VwAyEAWLMTyNYGKXGTauGyWI58wfECwYhrEOjtce9CHEbKh/0=
 -----END PUBLIC KEY-----`;
 
 const VERSION = /^\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$/;
+
+export function isValidVersion(version: string): boolean {
+  return VERSION.test(version);
+}
 const SHA256 = /^[0-9a-f]{64}$/;
 const SAFE_ARTIFACT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const HTTPS_URL = z

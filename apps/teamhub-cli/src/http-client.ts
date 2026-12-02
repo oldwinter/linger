@@ -124,7 +124,7 @@ export function createTeamHubClient(
           redirect: "error",
           signal: options.signal ?? AbortSignal.timeout(180_000),
         });
-      } catch {
+      } catch (error) {
         timing?.record("http", timing.now() - started, {
           request_id: requestId,
           ...operationTiming,
@@ -132,7 +132,10 @@ export function createTeamHubClient(
           outcome: "failure",
         });
         if (operationId) throw unknownWriteOutcome(operationId);
-        throw new CliError("connection_failed", "Could not reach TeamHub.");
+        throw new CliError(
+          "connection_failed",
+          connectionFailedMessage(config.url, error),
+        );
       }
       if (timing) {
         const returnedId = response.headers.get("x-request-id");
@@ -293,6 +296,70 @@ function unknownWriteOutcome(operationId: string): CliError {
     "The operation outcome is unknown. Run the same command again with --operation-id set to this Operation ID: TeamHub returns the original result instead of submitting it twice.",
     { operation_id: operationId },
   );
+}
+
+const NETWORK_ERROR_CODE_RE =
+  /^(?:E[A-Z0-9_]{2,32}|UND_ERR_[A-Z0-9_]{2,32}|ERR_TLS_[A-Z0-9_]{2,48}|CERT_[A-Z0-9_]{2,48}|DEPTH_[A-Z0-9_]{2,48}|SELF_SIGNED_[A-Z0-9_]{2,48})$/u;
+
+function redactedOrigin(rawUrl: string): string | undefined {
+  try {
+    const parsed = new URL(rawUrl);
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      !parsed.host
+    ) {
+      return undefined;
+    }
+    return `${parsed.protocol}//${parsed.host}`;
+  } catch {
+    return undefined;
+  }
+}
+
+function extractNetworkErrorCode(
+  error: unknown,
+  depth = 0,
+): string | undefined {
+  if (!error || typeof error !== "object" || depth > 4) return undefined;
+  const candidate = error as {
+    readonly code?: unknown;
+    readonly name?: unknown;
+    readonly cause?: unknown;
+    readonly errors?: unknown;
+  };
+  if (
+    typeof candidate.code === "string" &&
+    NETWORK_ERROR_CODE_RE.test(candidate.code)
+  ) {
+    return candidate.code;
+  }
+  if (candidate.cause !== undefined) {
+    const nested = extractNetworkErrorCode(candidate.cause, depth + 1);
+    if (nested) return nested;
+  }
+  if (Array.isArray(candidate.errors)) {
+    for (const item of candidate.errors) {
+      const nested = extractNetworkErrorCode(item, depth + 1);
+      if (nested) return nested;
+    }
+  }
+  if (candidate.name === "TimeoutError") return "ETIMEDOUT";
+  return undefined;
+}
+
+function connectionFailedMessage(rawUrl: string, error: unknown): string {
+  const origin = redactedOrigin(rawUrl);
+  const code = extractNetworkErrorCode(error);
+  if (origin && code) {
+    return `Could not reach TeamHub at ${origin} (${code}).`;
+  }
+  if (origin) {
+    return `Could not reach TeamHub at ${origin}.`;
+  }
+  if (code) {
+    return `Could not reach TeamHub (${code}).`;
+  }
+  return "Could not reach TeamHub.";
 }
 
 function timedResponse(

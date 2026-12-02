@@ -2231,3 +2231,57 @@ func TestSyncManagedPiCompactionThresholdsUsesWithPiSettingsSync(t *testing.T) {
 		t.Fatalf("override = (%+v, %v), want reserve=6144 keep=2048", got, ok)
 	}
 }
+
+func TestLogChangedRuntimeDiagnosticsDeduplicatesUnchangedRuntimes(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	codexPrev := provider.RuntimeDiagnostic{
+		Type:           "codex",
+		Status:         "ready",
+		Version:        "0.171.0",
+		ExecutablePath: "/usr/local/bin/codex",
+		CheckedAt:      t0,
+		Models:         []provider.RuntimeModel{{ID: "gpt-5", Label: "GPT-5"}},
+	}
+	codexSame := codexPrev
+	codexSame.CheckedAt = t0.Add(time.Minute)
+
+	antigravityPrev := provider.RuntimeDiagnostic{
+		Type:           "antigravity",
+		Status:         "ready",
+		Version:        "1.0.0",
+		ExecutablePath: "/usr/local/bin/agy",
+		CheckedAt:      t0,
+	}
+	antigravityChanged := antigravityPrev
+	antigravityChanged.Status = "error"
+	antigravityChanged.CheckedAt = t0.Add(time.Minute)
+	antigravityChanged.Error = &provider.DiagnosticError{Code: "AUTH_TIMEOUT", Message: "timed out"}
+
+	var infoBuf syncLogBuffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&infoBuf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+	logChangedRuntimeDiagnostics(
+		[]provider.RuntimeDiagnostic{codexPrev, antigravityPrev},
+		[]provider.RuntimeDiagnostic{codexSame, antigravityChanged},
+	)
+	infoOut := infoBuf.String()
+	if strings.Contains(infoOut, "type=codex") {
+		t.Fatalf("unchanged codex runtime was logged at INFO:\n%s", infoOut)
+	}
+	if !strings.Contains(infoOut, "type=antigravity") || !strings.Contains(infoOut, "AUTH_TIMEOUT") {
+		t.Fatalf("changed antigravity runtime missing from INFO logs:\n%s", infoOut)
+	}
+
+	var debugBuf syncLogBuffer
+	slog.SetDefault(slog.New(slog.NewTextHandler(&debugBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	logChangedRuntimeDiagnostics(
+		[]provider.RuntimeDiagnostic{codexPrev, antigravityPrev},
+		[]provider.RuntimeDiagnostic{codexSame, antigravityChanged},
+	)
+	debugOut := debugBuf.String()
+	if !strings.Contains(debugOut, "level=DEBUG") || !strings.Contains(debugOut, "type=codex") {
+		t.Fatalf("unchanged codex runtime missing from DEBUG logs:\n%s", debugOut)
+	}
+}

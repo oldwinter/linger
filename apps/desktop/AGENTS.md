@@ -88,10 +88,19 @@ Gateway and runs Agents. The daemon exits with the app.
 - `src/main/modules.ts`: `Module` interface, typed bus and the host that starts
   modules in dependency layers and stops them in reverse.
 - `src/main/*.ts`: one file per module (Enrollment, WorkspaceGrants,
-  ComputerDaemon, Status, PowerGuard, WindowManager, Tray, GlobalShortcut,
+  ComputerDaemon, Status, PowerGuard, WindowManager, AppMenu, Tray, GlobalShortcut,
   DesktopIpc). `status.ts`, `tray-menu.ts` and `tray-icon.ts` hold the pure
   status summary, tray menu and tray icons, drawn from the logo PNGs in
-  `resources/tray/` with a status badge.
+  `resources/tray/` with a status badge; `app-menu.ts` installs the localized
+  native macOS application menu (subscribing to `language.changed`,
+  `update.changed`, and `bundle.update_changed`, using `mergeDesktopUpdateState`
+  and V2 check/install actions, routing Quit through `quitGuard`, and hiding
+  Electron's default developer menu). `tool-prune.ts` prunes obsolete
+  `tools/localmodels/*` and `tools/native/components/*` caches (restoring
+  write permissions without following symlinks on sealed kits before deletion)
+  alongside `LocalServer`'s source pruning while keeping active, staged-update,
+  package-pinned, env-overridden, deployment/instance-process-referenced, and
+  `foldersInUse()` directories.
 - `src/main/config.ts`: the desktop settings, `<userData>/config.json`. A
   leading UTF-8 byte order mark (Windows PowerShell writes one) is skipped.
   Only a missing file means a new computer: one that exists but cannot be
@@ -628,12 +637,15 @@ Gateway and runs Agents. The daemon exits with the app.
   runtime lookup) before recording state, calling `enroll()`, preloading the
   hidden window (`preloadAuthenticated`), and awaiting agents.
 - `src/main/updater.ts`: `UpdaterModule` defers startup leftover cleanup
-  (`.Linger-old-*`, stale `.Linger-update-*` beside the macOS app bundle or
-  Windows `installDir`, and previous downloads including update helper copies)
-  until 5 s after `local-server.busy` clears (pausing while busy, with a 60 s
-  fallback when no busy event arrives), runs it at most once via a memoized
-  promise, and flushes or coalesces onto any in-flight cleanup before
-  downloading in `check()`. On installed Windows builds (`windows-setup` with
+  (both `.LingerX-old-*` / `.LingerX-update-*` and legacy `.Linger-old-*` /
+  `.Linger-update-*` beside the macOS app bundle or Windows `installDir`, and
+  previous downloads including update helper copies) while preserving an intact
+  verified macOS staged bundle newer than the running version (marked by
+  `.lingerx-staged.json` beside `LingerX.app`) so `check()` can reuse it across
+  plain restarts without re-downloading. Cleanup waits until 5 s after
+  `local-server.busy` clears (pausing while busy, with a 60 s fallback when no
+  busy event arrives), runs at most once via a memoized promise, and flushes or
+  coalesces onto any in-flight cleanup before downloading in `check()`. On installed Windows builds (`windows-setup` with
   `installDir`), when the signed manifest includes `win32-x64-archive`
   (`archivePackageFor`, pointing to `Linger-<ver>-windows-x64-portable.zip`
   while keeping `win32-x64` at `setup.exe` for older clients), it downloads and
@@ -918,8 +930,8 @@ Gateway and runs Agents. The daemon exits with the app.
   `runtime.model_activity` for `PowerGuard` only, so background model calls
   (Memory, Wiki) hold `prevent-app-suspension` while running and through a
   short release tail (`MODEL_ACTIVITY_TAIL_MS`) without marking the Computer
-  busy. Its log goes to
-  `<userData>/logs/computer-daemon.log`. Crashes and launch failures retry
+  busy. Its log goes to `<userData>/logs/computer-daemon.log` via
+  `createRotatingLogStream` (bounded 5 MiB × 3 rotations, `0o600`). Crashes and launch failures retry
   with backoff. The Desktop reports the reason after three consecutive
   attempts fail before the daemon reports a status. The exit log
   (`computer_daemon.exited`) records the last stderr line outside the

@@ -148,6 +148,8 @@ export class MobileCompanionModule implements Module {
   #mdns: MdnsResponder | undefined;
   #localEndpoints: ResolvedLocalEndpoints | undefined;
   #lastError: string | undefined;
+  #lastErrorCode: "EADDRINUSE" | undefined;
+  #lastErrorPort: number | undefined;
   #pairingExpiryTimer: NodeJS.Timeout | undefined;
   #cleanupWindowTheme: (() => void) | undefined;
   readonly #unsubscribe: (() => void)[] = [];
@@ -355,9 +357,19 @@ export class MobileCompanionModule implements Module {
       };
     });
 
+    const error =
+      this.#lastErrorCode === "EADDRINUSE"
+        ? (this.#ctx
+            ?.get<LanguageModule>("Language")
+            .t(mobileCompanionMessages.errPortInUse, {
+              port: String(this.#lastErrorPort ?? cfg.port),
+            }) ??
+          `Port ${this.#lastErrorPort ?? cfg.port} is already in use by another app. Change Listen Port in Gateway Settings below and click Save Settings.`)
+        : this.#lastError;
+
     return {
       running: this.#gateway?.running() ?? false,
-      ...(this.#lastError ? { error: this.#lastError } : {}),
+      ...(error ? { error } : {}),
       hostId: this.#hostId,
       hostName: this.#hostName(),
       desktopVersion: this.#options.version,
@@ -444,6 +456,8 @@ export class MobileCompanionModule implements Module {
       this.#pairing?.closePairingWindow();
       await this.#stopGateway();
       this.#lastError = undefined;
+      this.#lastErrorCode = undefined;
+      this.#lastErrorPort = undefined;
       return;
     }
     await this.#stopGateway();
@@ -453,6 +467,8 @@ export class MobileCompanionModule implements Module {
   async #startGateway(): Promise<void> {
     const cfg = this.#config();
     this.#lastError = undefined;
+    this.#lastErrorCode = undefined;
+    this.#lastErrorPort = undefined;
     if (cfg.tls) {
       this.#tlsMaterial = ensureTlsMaterial(this.#companionDir, {
         hostname: os.hostname(),
@@ -498,8 +514,17 @@ export class MobileCompanionModule implements Module {
       this.#gateway = gateway;
     } catch (error) {
       this.#lastError = error instanceof Error ? error.message : String(error);
+      const errno =
+        typeof error === "object" && error !== null && "code" in error
+          ? (error as { code?: unknown }).code
+          : undefined;
+      if (errno === "EADDRINUSE") {
+        this.#lastErrorCode = "EADDRINUSE";
+        this.#lastErrorPort = cfg.port;
+      }
       this.#ctx?.log.warn("companion.start_failed", {
         port: cfg.port,
+        ...(errno === "EADDRINUSE" ? { code: "EADDRINUSE" } : {}),
         error: this.#lastError,
       });
       return;

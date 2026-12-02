@@ -37,6 +37,7 @@ const state = vi.hoisted(() => {
     });
     readonly focus = vi.fn();
     readonly setBackgroundColor = vi.fn();
+    readonly setTitle = vi.fn();
     readonly close = vi.fn(() => {
       this.destroyed = true;
       this.visible = false;
@@ -230,10 +231,12 @@ function setupHost(options: {
       ? { onClosedWithoutApp: options.onClosedWithoutApp }
       : {}),
   });
+  const language = new LanguageModule({ systemLanguages: () => ["en-US"] });
+  const bus = new EventBus();
   const host = new ModuleHost(
     [
       stubModule("Config"),
-      new LanguageModule({ systemLanguages: () => ["en-US"] }),
+      language,
       {
         ...stubModule("Diagnostics"),
         ...({
@@ -268,11 +271,13 @@ function setupHost(options: {
     {
       config,
       log: silentLog,
-      bus: new EventBus(),
+      bus,
     },
   );
   return {
     host,
+    bus,
+    language,
     config,
     inspect,
     recheck,
@@ -911,6 +916,43 @@ describe("SetupWindowModule", () => {
       state.windows[0]!.close();
       expect(runtimeQuit).not.toHaveBeenCalled();
       await runtimeHost.host.stop("quit");
+    }
+  });
+
+  it("updates window title and reloads localized HTML on language.changed without firing a duplicate recheck", async () => {
+    const { host, language, recheck } = setupHost({ show: true });
+    await host.start();
+    try {
+      const window = state.windows[0]!;
+      const handler = state.ipcHandlers.get(SETUP_IPC.state)!;
+      await handler({
+        sender: window.webContents,
+        senderFrame: { url: "app://setup/" },
+      });
+      expect(window.loadURL).toHaveBeenCalledTimes(1);
+      expect(recheck).not.toHaveBeenCalled();
+
+      language.choose("zh-CN");
+
+      expect(window.setTitle).toHaveBeenCalledWith("\u8bbe\u7f6e LingerX");
+      expect(window.loadURL).toHaveBeenCalledTimes(2);
+      expect(window.loadURL).toHaveBeenLastCalledWith("app://setup/");
+
+      // Reload triggered by language.changed must not cause SETUP_IPC.state to recheck.
+      await handler({
+        sender: window.webContents,
+        senderFrame: { url: "app://setup/" },
+      });
+      expect(recheck).not.toHaveBeenCalled();
+
+      // Served HTML reflects the updated language.
+      const serve = state.partitionSession.protocol.handle.mock.calls.at(
+        -1,
+      )![1] as (request: Request) => Response;
+      const html = await serve(new Request("app://setup/")).text();
+      expect(html).toContain('<html lang="zh-CN"');
+    } finally {
+      await host.stop("quit");
     }
   });
 });
