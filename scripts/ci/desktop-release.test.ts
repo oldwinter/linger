@@ -1066,24 +1066,24 @@ describe("desktop-release.sh publish", () => {
 
   it("auto-renders release notes from docs/changelog/releases.json when --notes-file is omitted", () => {
     const { bin, log } = setupPublish([
-      "Linger-0.1.16-macos-arm64.dmg",
-      "Linger-0.1.16-linux-x64.tar.gz",
-      "Linger-0.1.16-windows-x64-setup.exe",
+      "LingerX-0.1.16-macos-arm64.dmg",
+      "LingerX-0.1.16-linux-x64.tar.gz",
+      "LingerX-0.1.16-windows-x64-setup.exe",
       "SHA256SUMS.txt",
     ]);
 
-    const result = run(["publish", "desktop-v0.1.16"], {
+    const result = run(["publish", "v0.1.16"], {
       PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`,
     });
 
     expect(result.status).toBe(0);
     const calls = readFileSync(log, "utf8");
     expect(calls).toContain(
-      "release edit desktop-v0.1.16 --repo simplexai-labs/linger --notes-file ",
+      "release edit v0.1.16 --repo oldwinter/linger --notes-file ",
     );
     expect(calls).toContain(" --draft=false --latest");
 
-    const missing = run(["publish", "desktop-v9.9.9"], {
+    const missing = run(["publish", "v9.9.9"], {
       PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`,
     });
     expect(missing.status).toBe(1);
