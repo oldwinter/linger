@@ -7,6 +7,20 @@ export {
   type PerceptualSignature,
 } from "./capture-pipeline.js";
 export {
+  computeLumaGridFromBgraBitmap,
+  createElectronScreenCapturer,
+  isPrivateWindowTitle,
+  selectBestCaptureSource,
+  type CommandExecutor,
+  type DesktopCapturerApi,
+  type DesktopCapturerResizedImage,
+  type DesktopCapturerSourceLike,
+  type DesktopCapturerSourcesOptions,
+  type DesktopCapturerThumbnail,
+  type ElectronScreenCapturerOptions,
+  type SelectedCaptureSource,
+} from "./electron-capturer.js";
+export {
   ScreenRecallModule,
   type ScreenRecallModuleOptions,
 } from "./module.js";

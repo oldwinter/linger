@@ -55,7 +55,10 @@ import { GlobalShortcutModule } from "./global-shortcut.js";
 import { HealthWatchdogModule } from "./health-watchdog.js";
 import { headlessDisplay } from "./headless.js";
 import { HerdrCoreBridgeModule } from "./herdr-core/module.js";
-import { ScreenRecallModule } from "./screen-recall/module.js";
+import {
+  createElectronScreenCapturer,
+  ScreenRecallModule,
+} from "./screen-recall/index.js";
 import { AmbientSentinelModule } from "./sentinel/module.js";
 import { LanguageModule } from "./language.js";
 import { offlineMessages } from "../shell/offline.messages.js";
@@ -479,6 +482,17 @@ async function main(): Promise<void> {
   });
   const screenRecall = new ScreenRecallModule({
     dataDir: path.join(userData, "screen-recall"),
+    capturer: createElectronScreenCapturer({
+      desktopCapturer,
+      platform: process.platform,
+      ...(process.platform === "darwin"
+        ? {
+            screenAccessStatus: () =>
+              systemPreferences.getMediaAccessStatus("screen"),
+          }
+        : {}),
+      log,
+    }),
   });
   const bundleTarget =
     (!app.isPackaged && process.env.LINGER_BUNDLE_TARGET) ||

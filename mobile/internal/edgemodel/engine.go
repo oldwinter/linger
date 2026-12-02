@@ -36,18 +36,21 @@ func (defaultTelemetryProvider) ReadTelemetry() DeviceTelemetry {
 // EdgeModel manages the on-device mini-model catalog, battery/memory/thermal
 // guardrails, pluggable local bridge engine, and all 5 mobile edge AI workflows.
 type EdgeModel struct {
-	mu              sync.RWMutex
-	prefs           config.EdgeAIPreferences
-	builtin         *BuiltinEngine
-	bridge          Engine
-	bridgeURL       string
-	bridgeReachable bool
-	bridgeBackend   BackendKind
-	bridgeModels    []string
-	lastProbeAt     time.Time
-	lastProbeErr    string
-	telemetry       TelemetryProvider
-	models          []ModelProfile
+	mu                 sync.RWMutex
+	prefs              config.EdgeAIPreferences
+	builtin            *BuiltinEngine
+	bridge             Engine
+	bridgeURL          string
+	bridgeReachable    bool
+	bridgeBackend      BackendKind
+	bridgeModels       []string
+	bridgeModelDetails []BridgeModelInfo
+	bridgeHealth       *BridgeHealth
+	bridgeHealthSynced time.Time
+	lastProbeAt        time.Time
+	lastProbeErr       string
+	telemetry          TelemetryProvider
+	models             []ModelProfile
 }
 
 // New creates an EdgeModel manager initialized with prefs and the pure-Go built-in engine.
@@ -83,6 +86,9 @@ func (m *EdgeModel) SetBridgeEngine(eng Engine) {
 		m.bridgeReachable = false
 		m.bridgeBackend = ""
 		m.bridgeModels = nil
+		m.bridgeModelDetails = nil
+		m.bridgeHealth = nil
+		m.bridgeHealthSynced = time.Time{}
 	} else {
 		m.bridgeBackend = eng.Name()
 	}
@@ -101,6 +107,9 @@ func (m *EdgeModel) Configure(prefs config.EdgeAIPreferences) {
 	if norm.BridgeURL != prevURL || norm.Backend != prevBackend {
 		m.bridgeReachable = false
 		m.bridgeModels = nil
+		m.bridgeModelDetails = nil
+		m.bridgeHealth = nil
+		m.bridgeHealthSynced = time.Time{}
 		m.lastProbeErr = ""
 		if norm.BridgeURL == "" {
 			m.bridge = nil
@@ -156,6 +165,9 @@ func (m *EdgeModel) ProbeBridge(ctx context.Context) EngineStatus {
 		m.mu.Lock()
 		m.bridgeReachable = false
 		m.bridgeModels = nil
+		m.bridgeModelDetails = nil
+		m.bridgeHealth = nil
+		m.bridgeHealthSynced = time.Time{}
 		m.lastProbeAt = time.Now().UTC()
 		m.lastProbeErr = ""
 		m.mu.Unlock()
@@ -164,38 +176,200 @@ func (m *EdgeModel) ProbeBridge(ctx context.Context) EngineStatus {
 
 	res, err := bridge.Probe(ctx)
 	m.mu.Lock()
-	m.lastProbeAt = time.Now().UTC()
+	m.applyProbeResultLocked(res, err)
+	m.mu.Unlock()
+	return m.Status()
+}
+
+// DiscoverBridge runs AutoDiscoverLocalBridge against the provided loopback
+// candidates (or DefaultPlatformBridgeCandidates when omitted), attaches the
+// winning local bridge engine to EdgeModel, and syncs its /v1/health telemetry.
+func (m *EdgeModel) DiscoverBridge(ctx context.Context, candidates ...BridgeCandidate) (EngineStatus, error) {
+	disc, err := AutoDiscoverLocalBridge(ctx, candidates...)
+	m.mu.Lock()
+	if err != nil || disc.Engine == nil {
+		m.bridgeReachable = false
+		m.bridgeModels = nil
+		m.bridgeModelDetails = nil
+		m.bridgeHealth = nil
+		m.bridgeHealthSynced = time.Time{}
+		m.lastProbeAt = time.Now().UTC()
+		if err != nil {
+			m.lastProbeErr = err.Error()
+		} else {
+			m.lastProbeErr = ErrNoLocalBridgeFound.Error()
+		}
+		m.mu.Unlock()
+		return m.Status(), err
+	}
+	m.bridge = disc.Engine
+	m.bridgeURL = disc.Candidate.URL
+	m.applyProbeResultLocked(disc.Probe, nil)
+	m.mu.Unlock()
+	return m.Status(), nil
+}
+
+func (m *EdgeModel) applyProbeResultLocked(res ProbeResult, err error) {
+	now := time.Now().UTC()
+	m.lastProbeAt = now
 	if err != nil || !res.Reachable {
 		m.bridgeReachable = false
 		m.bridgeModels = nil
+		m.bridgeModelDetails = nil
+		m.bridgeHealth = cloneBridgeHealth(res.Health)
+		if res.Health != nil {
+			m.bridgeHealthSynced = now
+		} else {
+			m.bridgeHealthSynced = time.Time{}
+		}
 		if err != nil {
 			m.lastProbeErr = err.Error()
 		} else {
 			m.lastProbeErr = "bridge unreachable"
 		}
+		return
+	}
+	m.bridgeReachable = true
+	m.bridgeBackend = res.Backend
+	m.bridgeModels = append([]string(nil), res.Models...)
+	m.bridgeModelDetails = append([]BridgeModelInfo(nil), res.ModelDetails...)
+	m.bridgeHealth = cloneBridgeHealth(res.Health)
+	if res.Health != nil {
+		m.bridgeHealthSynced = now
 	} else {
-		m.bridgeReachable = true
-		m.bridgeBackend = res.Backend
-		m.bridgeModels = append([]string(nil), res.Models...)
-		m.lastProbeErr = ""
-		for i := range m.models {
-			if slices.Contains(res.Models, string(m.models[i].ID)) {
-				m.models[i].ActiveBackend = res.Backend
-				if m.models[i].State == ModelStateAvailable {
+		m.bridgeHealthSynced = time.Time{}
+	}
+	m.lastProbeErr = ""
+
+	detailByID := make(map[string]BridgeModelInfo, len(res.ModelDetails))
+	for _, d := range res.ModelDetails {
+		detailByID[d.ID] = d
+	}
+	for i := range m.models {
+		idStr := string(m.models[i].ID)
+		if slices.Contains(res.Models, idStr) {
+			m.models[i].ActiveBackend = res.Backend
+			if detail, ok := detailByID[idStr]; ok {
+				if detail.Quantization != "" {
+					m.models[i].Quant = detail.Quantization
+				}
+				if detail.MemoryMB > 0 {
+					m.models[i].MemoryBytes = int64(detail.MemoryMB) * 1024 * 1024
+				}
+				if detail.Status == ModelStateLoaded {
+					m.models[i].State = ModelStateLoaded
+				} else if detail.Status == ModelStateReady && m.models[i].State == ModelStateAvailable {
 					m.models[i].State = ModelStateReady
 				}
 			}
+			if m.models[i].State == ModelStateAvailable {
+				m.models[i].State = ModelStateReady
+			}
 		}
 	}
-	m.mu.Unlock()
-	return m.Status()
+}
+
+func cloneBridgeHealth(h *BridgeHealth) *BridgeHealth {
+	if h == nil {
+		return nil
+	}
+	cp := *h
+	if h.BatterySafe != nil {
+		b := *h.BatterySafe
+		cp.BatterySafe = &b
+	}
+	if len(h.LoadedModels) > 0 {
+		cp.LoadedModels = append([]string(nil), h.LoadedModels...)
+	}
+	return &cp
+}
+
+func thermalSeverity(t ThermalState) int {
+	switch t {
+	case ThermalFair:
+		return 1
+	case ThermalSerious:
+		return 2
+	case ThermalCritical:
+		return 3
+	default:
+		return 0
+	}
+}
+
+func isThermalThrottled(guard string, thermal ThermalState) bool {
+	switch guard {
+	case "strict":
+		return thermal == ThermalFair || thermal == ThermalSerious || thermal == ThermalCritical
+	case "balanced":
+		return thermal == ThermalSerious || thermal == ThermalCritical
+	default:
+		return false
+	}
+}
+
+func (m *EdgeModel) evaluateGuardrailsLocked(enabled bool, requestedModelBytes int64) (DeviceTelemetry, BudgetDecision, GuardrailStatus) {
+	tel := m.telemetry.ReadTelemetry()
+	policy := BudgetPolicy{
+		MaxMemoryMB:       m.prefs.EffectiveMaxMemoryMB(),
+		MinBatteryPercent: m.prefs.EffectiveMinBatteryPercent(),
+		ThermalGuard:      m.prefs.EffectiveThermalGuard(),
+	}
+
+	effectiveTel := tel
+	effectivePolicy := policy
+	batterySafe := tel.Charging || tel.BatteryPercent <= 0 || tel.BatteryPercent >= policy.MinBatteryPercent
+	source := "device"
+	var syncedAt time.Time
+
+	if m.bridgeReachable && m.bridgeHealth != nil {
+		source = "bridge"
+		syncedAt = m.bridgeHealthSynced
+
+		bridgeThermal := m.bridgeHealth.ThermalState
+		if bridgeThermal == "" && m.bridgeHealth.Status == "throttled" {
+			bridgeThermal = ThermalSerious
+		}
+		if thermalSeverity(bridgeThermal) > thermalSeverity(effectiveTel.Thermal) {
+			effectiveTel.Thermal = bridgeThermal
+		}
+		if m.bridgeHealth.BatterySafe != nil && !*m.bridgeHealth.BatterySafe {
+			batterySafe = false
+		}
+		if m.bridgeHealth.MemoryLimitMB > 0 {
+			if effectivePolicy.MaxMemoryMB <= 0 || m.bridgeHealth.MemoryLimitMB < effectivePolicy.MaxMemoryMB {
+				effectivePolicy.MaxMemoryMB = m.bridgeHealth.MemoryLimitMB
+			}
+		}
+	}
+
+	budget := evaluateBudgetPolicyWithBattery(enabled, effectivePolicy, effectiveTel, batterySafe, requestedModelBytes)
+	guardrails := GuardrailStatus{
+		ThermalState:     effectiveTel.Thermal,
+		ThermalThrottled: isThermalThrottled(effectivePolicy.ThermalGuard, effectiveTel.Thermal),
+		BatterySafe:      batterySafe,
+		MemoryLimitMB:    effectivePolicy.MaxMemoryMB,
+		Degraded:         budget.Degraded,
+		ReasonCode:       budget.ReasonCode,
+		Source:           source,
+		SyncedAt:         syncedAt,
+	}
+	return effectiveTel, budget, guardrails
+}
+
+// GuardrailStatus returns the current effective thermal, battery, and memory
+// guardrail state including synced native bridge /v1/health telemetry.
+func (m *EdgeModel) GuardrailStatus() GuardrailStatus {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	_, _, guardrails := m.evaluateGuardrailsLocked(m.prefs.Enabled, 0)
+	return guardrails
 }
 
 // EvaluateBudget evaluates memory, battery, and thermal guardrails for modelID.
 func (m *EdgeModel) EvaluateBudget(modelID ModelID) BudgetDecision {
 	m.mu.RLock()
-	prefs := m.prefs
-	tel := m.telemetry.ReadTelemetry()
+	defer m.mu.RUnlock()
 	var modelBytes int64
 	for _, prof := range m.models {
 		if prof.ID == modelID {
@@ -203,17 +377,16 @@ func (m *EdgeModel) EvaluateBudget(modelID ModelID) BudgetDecision {
 			break
 		}
 	}
-	m.mu.RUnlock()
-
-	policy := BudgetPolicy{
-		MaxMemoryMB:       prefs.EffectiveMaxMemoryMB(),
-		MinBatteryPercent: prefs.EffectiveMinBatteryPercent(),
-		ThermalGuard:      prefs.EffectiveThermalGuard(),
-	}
-	return evaluateBudgetPolicy(prefs.Enabled, policy, tel, modelBytes)
+	_, dec, _ := m.evaluateGuardrailsLocked(m.prefs.Enabled, modelBytes)
+	return dec
 }
 
 func evaluateBudgetPolicy(enabled bool, policy BudgetPolicy, tel DeviceTelemetry, requestedModelBytes int64) BudgetDecision {
+	batterySafe := tel.Charging || tel.BatteryPercent <= 0 || tel.BatteryPercent >= policy.MinBatteryPercent
+	return evaluateBudgetPolicyWithBattery(enabled, policy, tel, batterySafe, requestedModelBytes)
+}
+
+func evaluateBudgetPolicyWithBattery(enabled bool, policy BudgetPolicy, tel DeviceTelemetry, batterySafe bool, requestedModelBytes int64) BudgetDecision {
 	maxBudgetBytes := int64(policy.MaxMemoryMB) * 1024 * 1024
 	if tel.AvailableMemoryMB > 0 {
 		availBytes := int64(tel.AvailableMemoryMB) * 1024 * 1024
@@ -232,28 +405,16 @@ func evaluateBudgetPolicy(enabled bool, policy BudgetPolicy, tel DeviceTelemetry
 		}
 	}
 	// Thermal guardrail.
-	switch policy.ThermalGuard {
-	case "strict":
-		if tel.Thermal == ThermalFair || tel.Thermal == ThermalSerious || tel.Thermal == ThermalCritical {
-			return BudgetDecision{
-				Allowed:                  false,
-				Degraded:                 true,
-				ReasonCode:               "thermal_throttle",
-				MaxRecommendedModelBytes: maxBudgetBytes,
-			}
-		}
-	case "balanced":
-		if tel.Thermal == ThermalSerious || tel.Thermal == ThermalCritical {
-			return BudgetDecision{
-				Allowed:                  false,
-				Degraded:                 true,
-				ReasonCode:               "thermal_throttle",
-				MaxRecommendedModelBytes: maxBudgetBytes,
-			}
+	if isThermalThrottled(policy.ThermalGuard, tel.Thermal) {
+		return BudgetDecision{
+			Allowed:                  false,
+			Degraded:                 true,
+			ReasonCode:               "thermal_throttle",
+			MaxRecommendedModelBytes: maxBudgetBytes,
 		}
 	}
-	// Battery floor guardrail (bypassed when device is charging).
-	if !tel.Charging && tel.BatteryPercent > 0 && tel.BatteryPercent < policy.MinBatteryPercent {
+	// Battery floor guardrail (bypassed when charging, or overridden by bridge battery_safe=false).
+	if !batterySafe {
 		return BudgetDecision{
 			Allowed:                  false,
 			Degraded:                 true,
@@ -291,19 +452,13 @@ func (m *EdgeModel) LoadModel(id ModelID) error {
 	if idx < 0 {
 		return fmt.Errorf("edgemodel: unknown model %q", id)
 	}
-	policy := BudgetPolicy{
-		MaxMemoryMB:       m.prefs.EffectiveMaxMemoryMB(),
-		MinBatteryPercent: m.prefs.EffectiveMinBatteryPercent(),
-		ThermalGuard:      m.prefs.EffectiveThermalGuard(),
-	}
-	tel := m.telemetry.ReadTelemetry()
 	// Check cumulative loaded footprint plus requested model when bridge is active.
 	reqBytes := m.models[idx].MemoryBytes
 	if !m.bridgeReachable {
 		// Pure-Go built-in fallback runs in <16 MB regardless of GGUF footprint.
 		reqBytes = 16 * 1024 * 1024
 	}
-	dec := evaluateBudgetPolicy(true, policy, tel, reqBytes)
+	_, dec, _ := m.evaluateGuardrailsLocked(true, reqBytes)
 	if !dec.Allowed {
 		m.models[idx].State = ModelStatePaused
 		return fmt.Errorf("edgemodel: guardrail blocked loading %s (%s)", id, dec.ReasonCode)
@@ -335,13 +490,7 @@ func (m *EdgeModel) Status() EngineStatus {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	tel := m.telemetry.ReadTelemetry()
-	policy := BudgetPolicy{
-		MaxMemoryMB:       m.prefs.EffectiveMaxMemoryMB(),
-		MinBatteryPercent: m.prefs.EffectiveMinBatteryPercent(),
-		ThermalGuard:      m.prefs.EffectiveThermalGuard(),
-	}
-	budget := evaluateBudgetPolicy(m.prefs.Enabled, policy, tel, 0)
+	tel, budget, guardrails := m.evaluateGuardrailsLocked(m.prefs.Enabled, 0)
 
 	activeBackend := BackendBuiltin
 	if m.prefs.EffectiveBackend() != string(BackendBuiltin) && m.bridgeReachable && budget.Allowed {
@@ -361,17 +510,20 @@ func (m *EdgeModel) Status() EngineStatus {
 	}
 
 	return EngineStatus{
-		Enabled:         m.prefs.Enabled,
-		Preferred:       BackendKind(m.prefs.EffectiveBackend()),
-		ActiveBackend:   activeBackend,
-		BridgeURL:       m.bridgeURL,
-		BridgeReachable: m.bridgeReachable,
-		BridgeModels:    append([]string(nil), m.bridgeModels...),
-		Telemetry:       tel,
-		Budget:          budget,
-		Models:          modelsCopy,
-		LastProbeAt:     m.lastProbeAt,
-		LastProbeErr:    m.lastProbeErr,
+		Enabled:            m.prefs.Enabled,
+		Preferred:          BackendKind(m.prefs.EffectiveBackend()),
+		ActiveBackend:      activeBackend,
+		BridgeURL:          m.bridgeURL,
+		BridgeReachable:    m.bridgeReachable,
+		BridgeModels:       append([]string(nil), m.bridgeModels...),
+		BridgeModelDetails: append([]BridgeModelInfo(nil), m.bridgeModelDetails...),
+		BridgeHealth:       cloneBridgeHealth(m.bridgeHealth),
+		Telemetry:          tel,
+		Budget:             budget,
+		Guardrails:         guardrails,
+		Models:             modelsCopy,
+		LastProbeAt:        m.lastProbeAt,
+		LastProbeErr:       m.lastProbeErr,
 	}
 }
 
@@ -383,7 +535,6 @@ func (m *EdgeModel) activeBridgeIfAllowed(modelID ModelID) (Engine, BackendKind)
 	bridge := m.bridge
 	reachable := m.bridgeReachable
 	backend := m.bridgeBackend
-	tel := m.telemetry.ReadTelemetry()
 	var modelBytes int64
 	for _, prof := range m.models {
 		if prof.ID == modelID {
@@ -391,19 +542,14 @@ func (m *EdgeModel) activeBridgeIfAllowed(modelID ModelID) (Engine, BackendKind)
 			break
 		}
 	}
+	// If EdgeModel is invoked explicitly, check hardware guardrails even when
+	// preferences haven't toggled Enabled (allows direct unit/tool calls).
+	_, dec, _ := m.evaluateGuardrailsLocked(true, modelBytes)
 	m.mu.RUnlock()
 
 	if bridge == nil || !reachable || prefs.EffectiveBackend() == string(BackendBuiltin) {
 		return nil, BackendBuiltin
 	}
-	policy := BudgetPolicy{
-		MaxMemoryMB:       prefs.EffectiveMaxMemoryMB(),
-		MinBatteryPercent: prefs.EffectiveMinBatteryPercent(),
-		ThermalGuard:      prefs.EffectiveThermalGuard(),
-	}
-	// If EdgeModel is invoked explicitly, check hardware guardrails even when
-	// preferences haven't toggled Enabled (allows direct unit/tool calls).
-	dec := evaluateBudgetPolicy(true, policy, tel, modelBytes)
 	if !dec.Allowed {
 		return nil, BackendBuiltin
 	}

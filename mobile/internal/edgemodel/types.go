@@ -96,27 +96,74 @@ type BudgetDecision struct {
 	MaxRecommendedModelBytes int64  `json:"max_recommended_model_bytes"`
 }
 
+// BridgeModelInfo describes one model advertised by GET /v1/models on a local bridge.
+type BridgeModelInfo struct {
+	ID           string     `json:"id"`
+	Quantization string     `json:"quantization,omitempty"`
+	MemoryMB     int        `json:"memory_mb,omitempty"`
+	Status       ModelState `json:"status,omitempty"`
+}
+
+// BridgeHealth captures telemetry and readiness reported by GET /v1/health on a
+// native loopback inference bridge (Apple Foundation Models, MLX-Swift, or LiteRT).
+type BridgeHealth struct {
+	Status        string       `json:"status"`
+	Backend       BackendKind  `json:"backend,omitempty"`
+	ThermalState  ThermalState `json:"thermal_state,omitempty"`
+	BatterySafe   *bool        `json:"battery_safe,omitempty"`
+	MemoryLimitMB int          `json:"memory_limit_mb,omitempty"`
+	LoadedModels  []string     `json:"loaded_models,omitempty"`
+}
+
+// IsBatterySafe reports whether the bridge considers battery state safe for inference.
+// When the bridge omits battery_safe, it defaults to true so local telemetry decides.
+func (h *BridgeHealth) IsBatterySafe() bool {
+	if h == nil || h.BatterySafe == nil {
+		return true
+	}
+	return *h.BatterySafe
+}
+
+// GuardrailStatus summarizes active thermal, battery, and memory guardrails,
+// combining device telemetry with live /v1/health readings from the native bridge.
+type GuardrailStatus struct {
+	ThermalState     ThermalState `json:"thermal_state"`
+	ThermalThrottled bool         `json:"thermal_throttled"`
+	BatterySafe      bool         `json:"battery_safe"`
+	MemoryLimitMB    int          `json:"memory_limit_mb,omitempty"`
+	Degraded         bool         `json:"degraded"`
+	ReasonCode       string       `json:"reason_code,omitempty"`
+	Source           string       `json:"source"` // "device" | "bridge" | "merged"
+	SyncedAt         time.Time    `json:"synced_at,omitempty"`
+}
+
 // ProbeResult describes a local inference bridge capability probe.
 type ProbeResult struct {
-	Reachable bool        `json:"reachable"`
-	Backend   BackendKind `json:"backend"`
-	Models    []string    `json:"models,omitempty"`
-	LatencyMs int64       `json:"latency_ms"`
+	Reachable    bool              `json:"reachable"`
+	URL          string            `json:"url,omitempty"`
+	Backend      BackendKind       `json:"backend"`
+	Models       []string          `json:"models,omitempty"`
+	ModelDetails []BridgeModelInfo `json:"model_details,omitempty"`
+	Health       *BridgeHealth     `json:"health,omitempty"`
+	LatencyMs    int64             `json:"latency_ms"`
 }
 
 // EngineStatus is an immutable snapshot of the mobile EdgeModel runtime for UI & diagnostics.
 type EngineStatus struct {
-	Enabled         bool            `json:"enabled"`
-	Preferred       BackendKind     `json:"preferred"`
-	ActiveBackend   BackendKind     `json:"active_backend"`
-	BridgeURL       string          `json:"bridge_url,omitempty"`
-	BridgeReachable bool            `json:"bridge_reachable"`
-	BridgeModels    []string        `json:"bridge_models,omitempty"`
-	Telemetry       DeviceTelemetry `json:"telemetry"`
-	Budget          BudgetDecision  `json:"budget"`
-	Models          []ModelProfile  `json:"models"`
-	LastProbeAt     time.Time       `json:"last_probe_at,omitempty"`
-	LastProbeErr    string          `json:"last_probe_err,omitempty"`
+	Enabled            bool              `json:"enabled"`
+	Preferred          BackendKind       `json:"preferred"`
+	ActiveBackend      BackendKind       `json:"active_backend"`
+	BridgeURL          string            `json:"bridge_url,omitempty"`
+	BridgeReachable    bool              `json:"bridge_reachable"`
+	BridgeModels       []string          `json:"bridge_models,omitempty"`
+	BridgeModelDetails []BridgeModelInfo `json:"bridge_model_details,omitempty"`
+	BridgeHealth       *BridgeHealth     `json:"bridge_health,omitempty"`
+	Telemetry          DeviceTelemetry   `json:"telemetry"`
+	Budget             BudgetDecision    `json:"budget"`
+	Guardrails         GuardrailStatus   `json:"guardrails"`
+	Models             []ModelProfile    `json:"models"`
+	LastProbeAt        time.Time         `json:"last_probe_at,omitempty"`
+	LastProbeErr       string            `json:"last_probe_err,omitempty"`
 }
 
 // TextRequest requests compact local text generation from an Engine backend.
