@@ -25,7 +25,7 @@ import type {
   VoiceProfileRole,
   VoiceRoleAssignments,
 } from "./types";
-import { voiceCompanionStrings as m } from "./voice-companion-strings";
+import { voiceCompanionStrings as m } from "./voice-companion.messages";
 import {
   bytesToBase64,
   encodeMonoPcm16Wav,

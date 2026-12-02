@@ -28,7 +28,7 @@ import { StatusPill } from "@/components/ui/status-pill";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import { ambientRecallStrings as m } from "./ambient-recall-strings";
+import { ambientRecallStrings as m } from "./ambient-recall.messages";
 import type { AmbientRecallApi } from "./api";
 import {
   useAddSentinelRule,

@@ -16,7 +16,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { useT } from "@/i18n/use-translation";
 
-import { ambientRecallStrings as m } from "./ambient-recall-strings";
+import { ambientRecallStrings as m } from "./ambient-recall.messages";
 import { AmbientSentinelPanel } from "./ambient-sentinel-panel";
 import { createDesktopAmbientRecallApi, type AmbientRecallApi } from "./api";
 import {

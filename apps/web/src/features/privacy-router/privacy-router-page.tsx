@@ -18,7 +18,7 @@ import {
   type PrivacyRouterClient,
 } from "./api";
 import { HybridRoutingMatrix } from "./hybrid-routing-matrix";
-import { privacyRouterStrings as m } from "./privacy-router-strings";
+import { privacyRouterStrings as m } from "./privacy-router.messages";
 import {
   PrivacyAirlockSettingsPanel,
   PrivacyShieldPopover,

@@ -41,7 +41,7 @@ import type {
   VoiceProfileRole,
 } from "./types";
 import { VoiceCloneStudio } from "./voice-clone-studio";
-import { voiceCompanionStrings as m } from "./voice-companion-strings";
+import { voiceCompanionStrings as m } from "./voice-companion.messages";
 
 type PrimaryWorkspaceTab = "briefing" | "studio";
 

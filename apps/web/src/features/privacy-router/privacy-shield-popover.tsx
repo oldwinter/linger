@@ -27,7 +27,7 @@ import {
   type PrivacyPolicyState,
   type SessionAuditSummary,
 } from "./api";
-import { privacyRouterStrings as m } from "./privacy-router-strings";
+import { privacyRouterStrings as m } from "./privacy-router.messages";
 
 const GLOSSARY_CATEGORIES: readonly EntityCategory[] = [
   "COMPANY",

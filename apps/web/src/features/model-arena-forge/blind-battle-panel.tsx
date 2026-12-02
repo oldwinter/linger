@@ -15,7 +15,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import type { ModelArenaForgeClient } from "./api";
-import { modelArenaForgeStrings as m } from "./model-arena-forge-strings";
+import { modelArenaForgeStrings as m } from "./model-arena-forge.messages";
 import {
   useScoreboardQuery,
   useStartBattleMutation,

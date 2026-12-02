@@ -30,7 +30,7 @@ import type {
   BriefingSessionView,
   PlaybackCommandRequest,
 } from "./types";
-import { voiceCompanionStrings as m } from "./voice-companion-strings";
+import { voiceCompanionStrings as m } from "./voice-companion.messages";
 import { formatTimeMs } from "./wav-utils";
 
 const PLAYBACK_SPEEDS = [0.75, 1, 1.25, 1.5, 2] as const;

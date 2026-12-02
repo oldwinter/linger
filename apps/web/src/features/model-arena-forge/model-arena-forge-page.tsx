@@ -18,7 +18,7 @@ import { createModelArenaForgeClient, type ModelArenaForgeClient } from "./api";
 import { BlindBattlePanel } from "./blind-battle-panel";
 import { CyberDebatePanel } from "./cyber-debate-panel";
 import { LoraForgePanel } from "./lora-forge-panel";
-import { modelArenaForgeStrings as m } from "./model-arena-forge-strings";
+import { modelArenaForgeStrings as m } from "./model-arena-forge.messages";
 import { SelfRefineQueuePanel } from "./self-refine-queue-panel";
 
 export type ModelArenaForgeTab =

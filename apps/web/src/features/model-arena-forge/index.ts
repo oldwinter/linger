@@ -21,7 +21,7 @@ export {
   type ModelArenaForgePageProps,
   type ModelArenaForgeTab,
 } from "./model-arena-forge-page";
-export { modelArenaForgeStrings } from "./model-arena-forge-strings";
+export { modelArenaForgeStrings } from "./model-arena-forge.messages";
 export {
   loraForgeOverviewQueryOptions,
   modelArenaForgeKeys,

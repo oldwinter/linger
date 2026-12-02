@@ -38,7 +38,7 @@ export {
   VoiceCompanionPage,
   type VoiceCompanionPageProps,
 } from "./voice-companion-page";
-export { voiceCompanionStrings } from "./voice-companion-strings";
+export { voiceCompanionStrings } from "./voice-companion.messages";
 export type {
   BargeInHandoffPayload,
   BriefingAwayRecapItem,

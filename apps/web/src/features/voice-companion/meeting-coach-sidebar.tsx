@@ -25,7 +25,7 @@ import type {
   CoachCardCategory,
   MeetingCoachStateSnapshot,
 } from "./types";
-import { voiceCompanionStrings as m } from "./voice-companion-strings";
+import { voiceCompanionStrings as m } from "./voice-companion.messages";
 import { formatTimeMs } from "./wav-utils";
 
 type CoachFilter = "all" | CoachCardCategory;

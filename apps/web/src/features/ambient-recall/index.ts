@@ -2,7 +2,7 @@ export {
   AmbientRecallPage,
   type AmbientRecallPageProps,
 } from "./ambient-recall-page";
-export { ambientRecallStrings } from "./ambient-recall-strings";
+export { ambientRecallStrings } from "./ambient-recall.messages";
 export {
   AmbientSentinelPanel,
   type AmbientSentinelPanelProps,

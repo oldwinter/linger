@@ -27,7 +27,7 @@ import { formatLocale, type Language, type Translate } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import { localArenaStrings as m } from "./local-arena-strings";
+import { localArenaStrings as m } from "./local-arena.messages";
 import type {
   BenchmarkAxis,
   BottleneckKind,

@@ -6,7 +6,7 @@ import { useT } from "@/i18n/use-translation";
 
 import type { ModelPricingRate, SavingsCockpitSnapshot } from "./api";
 import { workloadLabelMessage } from "./hybrid-routing-matrix";
-import { privacyRouterStrings as m } from "./privacy-router-strings";
+import { privacyRouterStrings as m } from "./privacy-router.messages";
 
 export interface SavingsCockpitCardProps {
   readonly snapshot: SavingsCockpitSnapshot;

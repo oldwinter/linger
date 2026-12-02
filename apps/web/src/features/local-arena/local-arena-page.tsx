@@ -10,7 +10,7 @@ import { useTranslation } from "@/i18n/use-translation";
 
 import { createLocalArenaApi, type LocalArenaApi } from "./api";
 import { ComputeMeshPanel } from "./compute-mesh-panel";
-import { localArenaStrings as m } from "./local-arena-strings";
+import { localArenaStrings as m } from "./local-arena.messages";
 import {
   useComputeMeshQuery,
   useLeaderboardQuery,
@@ -70,7 +70,7 @@ export function LocalArenaPage({
   initialSection = "leaderboard",
   localHardware,
   onApplyConfig,
-}: LocalArenaPageProps) {
+}: LocalArenaPageProps = {}) {
   const { t } = useTranslation();
   const [section, setSection] = useState<LocalArenaSection>(initialSection);
   const [offset, setOffset] = useState(0);

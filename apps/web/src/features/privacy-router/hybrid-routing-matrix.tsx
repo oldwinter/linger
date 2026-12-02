@@ -26,7 +26,7 @@ import {
   type TaskRoutingPolicy,
   type TaskRoutingPolicyPatch,
 } from "./api";
-import { privacyRouterStrings as m } from "./privacy-router-strings";
+import { privacyRouterStrings as m } from "./privacy-router.messages";
 
 export interface HybridRoutingMatrixProps {
   readonly policies: Readonly<Record<HybridTaskKind, TaskRoutingPolicy>>;

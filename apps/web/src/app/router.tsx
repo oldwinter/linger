@@ -1177,6 +1177,45 @@ function createSettingsRoute(): RouteObject {
       },
       {
         lazy: async () => ({
+          Component: (await import("@/features/local-arena/local-arena-page"))
+            .LocalArenaPage,
+        }),
+        path: "local-arena",
+      },
+      {
+        lazy: async () => ({
+          Component: (
+            await import("@/features/privacy-router/privacy-router-page")
+          ).PrivacyRouterPage,
+        }),
+        path: "privacy-router",
+      },
+      {
+        lazy: async () => ({
+          Component: (
+            await import("@/features/ambient-recall/ambient-recall-page")
+          ).AmbientRecallPage,
+        }),
+        path: "ambient-recall",
+      },
+      {
+        lazy: async () => ({
+          Component: (
+            await import("@/features/voice-companion/voice-companion-page")
+          ).VoiceCompanionPage,
+        }),
+        path: "voice-companion",
+      },
+      {
+        lazy: async () => ({
+          Component: (
+            await import("@/features/model-arena-forge/model-arena-forge-page")
+          ).ModelArenaForgePage,
+        }),
+        path: "model-arena",
+      },
+      {
+        lazy: async () => ({
           Component: (
             await import("@/features/settings/language-settings-page")
           ).LanguageSettingsPage,
