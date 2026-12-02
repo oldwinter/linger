@@ -1424,3 +1424,85 @@ posix(
     await expect.poll(() => exited(orphanSupervisorPid)).toBe(true);
   },
 );
+
+posix(
+  "awaits in-flight terminateTreeAndExit cleanup when child exits after forceCleanupTimer starts",
+  async (context) => {
+    const { expect } = context;
+    const root = await fixture(context);
+    const childPidFile = path.join(root, "child.pid");
+    const grandchildPidFile = path.join(root, "grandchild.pid");
+    const logFile = path.join(root, "native/logs/web.log");
+
+    // Child spawns a grandchild inheriting the lease, ignores the first SIGTERM
+    // so the supervisor's 2s forceCleanupTimer starts terminateTreeAndExit()
+    // (entering endLeftovers()), then writes a final line and exits on the
+    // second SIGTERM while the grandchild briefly stays alive.
+    const childScript = `
+      const fs = require("node:fs");
+      const { spawn } = require("node:child_process");
+      fs.writeFileSync(${JSON.stringify(childPidFile)}, String(process.pid));
+      const grandchild = spawn(
+        process.execPath,
+        [
+          "-e",
+          "require('node:fs').writeFileSync(" + ${JSON.stringify(JSON.stringify(grandchildPidFile))} + ", String(process.pid)); process.on('SIGTERM', () => { setTimeout(() => process.exit(0), 600); }); setInterval(() => {}, 1000);",
+        ],
+        { stdio: "ignore", env: process.env }
+      );
+      let terms = 0;
+      process.on("SIGTERM", () => {
+        terms += 1;
+        if (terms >= 2) {
+          process.stdout.write("child-final-line\\n", () => process.exit(0));
+        }
+      });
+      setInterval(() => {}, 1000);
+    `;
+
+    const started = await startNativeProcess({
+      root,
+      name: "web",
+      executable: process.execPath,
+      args: ["-e", childScript],
+      cwd: root,
+      env: process.env,
+    });
+    const supervisorPid = started.pid!;
+
+    const readPid = async (file: string): Promise<number> => {
+      try {
+        return Number((await readFile(file, "utf8")).trim());
+      } catch {
+        return 0;
+      }
+    };
+    await expect.poll(() => readPid(childPidFile)).toBeGreaterThan(0);
+    await expect.poll(() => readPid(grandchildPidFile)).toBeGreaterThan(0);
+    const childPid = await readPid(childPidFile);
+    const grandchildPid = await readPid(grandchildPidFile);
+
+    const record = JSON.parse(
+      await readFile(path.join(root, "native/processes/web.json"), "utf8"),
+    ) as { lease: string };
+    await writeFile(
+      path.join(root, "native/processes", `web.${record.lease}.stop`),
+      "",
+      { mode: 0o600 },
+    );
+
+    process.kill(supervisorPid, "SIGTERM");
+
+    await expect.poll(() => exited(childPid), { timeout: 10_000 }).toBe(true);
+    await expect
+      .poll(() => exited(grandchildPid), { timeout: 10_000 })
+      .toBe(true);
+    await expect
+      .poll(() => exited(supervisorPid), { timeout: 10_000 })
+      .toBe(true);
+
+    const logText = await readFile(logFile, "utf8");
+    expect(logText).toContain("child-final-line");
+    expect(logText).toContain("reason=stop_requested");
+  },
+);

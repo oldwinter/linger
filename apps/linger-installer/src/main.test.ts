@@ -869,6 +869,31 @@ it("supports --help and -h and names unrecognized options or subcommands", async
   expect(installerUsage()).toContain("Usage: linger-installer [options]");
   expect(installerUsage()).toContain("(default: ~/.lingerx)");
   expect(installerUsage()).toContain("--source-repo");
+  expect(installerUsage()).not.toContain("--stop-local-models");
+
+  // Every long flag advertised in --help must be recognized by the parser.
+  const helpFlags = [
+    ...installerUsage().matchAll(
+      /^\s+(?:-h,\s+)?(--[a-z0-9-]+)(?: <([^>]+)>)?/gm,
+    ),
+  ];
+  expect(helpFlags.length).toBeGreaterThan(10);
+  for (const [, flag, arg] of helpFlags) {
+    const argv = arg
+      ? [
+          flag!,
+          arg === "port"
+            ? "8080"
+            : arg === "runtime"
+              ? "codex"
+              : arg === "id"
+                ? "qwen3:q4"
+                : "value",
+          "--help",
+        ]
+      : [flag!, "--help"];
+    expect(() => parseInstallerArguments(argv)).not.toThrow();
+  }
 
   expect(() => parseInstallerArguments(["--bogus"])).toThrow(
     'Invalid installer option "--bogus". Run with --help for usage.',

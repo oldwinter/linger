@@ -137,7 +137,7 @@ try {
   let activeRun;
   let cancelBackoff;
   let termRequested = false;
-  let termCleanupStarted = false;
+  let termCleanupPromise;
   let forceCleanupTimer;
   const isChildAlive = () =>
     Boolean(
@@ -145,25 +145,27 @@ try {
       activeRun.child.exitCode === null &&
       activeRun.child.signalCode === null,
     );
-  const terminateTreeAndExit = async () => {
-    if (termCleanupStarted) return;
-    termCleanupStarted = true;
-    clearTimeout(forceCleanupTimer);
-    if (isChildAlive()) {
-      try {
-        activeRun.child.kill("SIGTERM");
-      } catch {
-        // Already exited.
+  const terminateTreeAndExit = () => {
+    if (termCleanupPromise) return termCleanupPromise;
+    termCleanupPromise = (async () => {
+      clearTimeout(forceCleanupTimer);
+      if (isChildAlive()) {
+        try {
+          activeRun.child.kill("SIGTERM");
+        } catch {
+          // Already exited.
+        }
       }
-    }
-    await endLeftovers(lease);
-    for (const stream of streams) stream.flush();
-    try {
-      closeSync(output.fd);
-    } catch {
-      // Already closed.
-    }
-    process.exit(0);
+      await endLeftovers(lease);
+      for (const stream of streams) stream.flush();
+      try {
+        closeSync(output.fd);
+      } catch {
+        // Already closed.
+      }
+      process.exit(0);
+    })();
+    return termCleanupPromise;
   };
   // Stay group leader during normal detached operation, but cleanly terminate
   // the child group and exit on SIGTERM when .stop exists or the job/log
