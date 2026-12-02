@@ -189,6 +189,116 @@ describe("offline.html", () => {
     expect(rawPage).toContain("color: var(--code-ink);");
   });
 
+  it("uses dark-mode-safe CSS tokens for primary/secondary buttons, keycap, halo, input focus, and updating mode", () => {
+    const styleMatch = rawPage.match(/<style>([\s\S]*?)<\/style>/);
+    expect(styleMatch).not.toBeNull();
+    const css = styleMatch![1]!;
+
+    const readRule = (selectorPattern: RegExp): string => {
+      const match = css.match(selectorPattern);
+      expect(
+        match,
+        `Missing CSS rule matching ${selectorPattern}`,
+      ).not.toBeNull();
+      return match![1]!;
+    };
+
+    const ctaPrimary = readRule(/\.cta-primary\s*\{([^}]*)\}/);
+    expect(ctaPrimary).toContain("background: var(--cta-primary-bg);");
+    expect(ctaPrimary).toContain("color: var(--cta-primary-ink);");
+    expect(ctaPrimary).not.toMatch(/color:\s*#fff/i);
+    expect(ctaPrimary).not.toContain("background: var(--app-ink);");
+
+    const ctaPrimaryHover = readRule(
+      /\.cta-primary:hover:not\(:disabled\)\s*\{([^}]*)\}/,
+    );
+    expect(ctaPrimaryHover).toContain(
+      "background: var(--cta-primary-bg-hover);",
+    );
+    expect(ctaPrimaryHover).not.toContain("#2c2b28");
+
+    const ctaPorcelainHover = readRule(
+      /\.cta-porcelain:hover:not\(:disabled\)\s*\{([^}]*)\}/,
+    );
+    expect(ctaPorcelainHover).toContain(
+      "background: var(--cta-porcelain-hover);",
+    );
+    expect(ctaPorcelainHover).not.toMatch(/#fff/i);
+
+    const keycap = readRule(/\.keycap\s*\{([^}]*)\}/);
+    expect(keycap).toContain("border: 1px solid var(--keycap-border);");
+    expect(keycap).toContain("background: var(--keycap-bg);");
+    expect(keycap).toContain("color: var(--keycap-ink);");
+    expect(keycap).not.toContain("rgba(255, 255, 255");
+
+    const halo = readRule(/\.halo\s*\{([^}]*)\}/);
+    expect(halo).toContain("background: var(--halo-bg);");
+    expect(halo).not.toContain("radial-gradient(");
+
+    const haloRetrying = readRule(
+      /\.stage\[data-state="retrying"\]\s+\.halo\s*\{([^}]*)\}/,
+    );
+    expect(haloRetrying).toContain("background: var(--halo-retrying-bg);");
+    expect(haloRetrying).not.toContain("radial-gradient(");
+
+    const inputFocus = readRule(/input:focus\s*\{([^}]*)\}/);
+    expect(inputFocus).toContain("var(--input-focus-ring)");
+
+    const updatingBody = readRule(/body\[data-mode="updating"\]\s*\{([^}]*)\}/);
+    expect(updatingBody).toContain("background: var(--updating-bg);");
+
+    const updatingHeading = readRule(
+      /body\[data-mode="updating"\]\s+h1\s*\{([^}]*)\}/,
+    );
+    expect(updatingHeading).toContain("color: var(--app-ink);");
+
+    const progressTrack = readRule(/\n\s*\.progress-track\s*\{([^}]*)\}/);
+    expect(progressTrack).toContain("background: var(--updating-track);");
+
+    const progressFill = readRule(/\n\s*\.progress-fill\s*\{([^}]*)\}/);
+    expect(progressFill).toContain("background: var(--app-ink);");
+
+    const progressStatus = readRule(/\n\s*\.progress-status\s*\{([^}]*)\}/);
+    expect(progressStatus).toContain("color: var(--app-muted);");
+
+    const darkBlockMatch = css.match(
+      /@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root\s*\{([\s\S]*?)\}\s*\}/,
+    );
+    expect(darkBlockMatch).not.toBeNull();
+    const darkTokens = darkBlockMatch![1]!;
+    for (const token of [
+      "--town-primary:",
+      "--town-primary-foreground:",
+      "--cta-primary-bg-hover:",
+      "--cta-porcelain-hover:",
+      "--keycap-border:",
+      "--keycap-bg:",
+      "--keycap-ink:",
+      "--halo-bg:",
+      "--halo-retrying-bg:",
+      "--input-focus-ring:",
+      "--updating-bg:",
+      "--updating-track:",
+      "--updating-shimmer:",
+      "--updating-rollback:",
+    ]) {
+      expect(darkTokens).toContain(token);
+    }
+
+    // Verify dark primary background and foreground lightness stay high-contrast (>= 80% delta).
+    const darkPrimaryLightness = Number(
+      darkTokens.match(/--town-primary:\s*\d+\s+\d+%?\s+([\d.]+)%/)?.[1],
+    );
+    const darkPrimaryFgLightness = Number(
+      darkTokens.match(
+        /--town-primary-foreground:\s*\d+\s+\d+%?\s+([\d.]+)%/,
+      )?.[1],
+    );
+    expect(
+      Math.abs(darkPrimaryLightness - darkPrimaryFgLightness),
+    ).toBeGreaterThanOrEqual(80);
+  });
+
   it("cancels server URL editing when Escape is pressed", () => {
     openOfflinePage(
       "?server=http%3A%2F%2F127.0.0.1%3A3000&error=ERR_CONNECTION_REFUSED",
