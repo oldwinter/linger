@@ -20,6 +20,7 @@ import {
   LocalComputerNotFoundError,
   LocalComputerOfflineError,
   LocalModelUnavailableError,
+  normalizeLocalPiModel,
 } from "./local-computer-management.js";
 import { isServingConnection } from "./runner-connections.js";
 import type {
@@ -361,8 +362,14 @@ export class RunnerLocalModels {
     if (connection.localModelsRevision === 0 || !snapshot?.available) {
       return false;
     }
+    const normalizedPiModel = normalizeLocalPiModel(options.piModel);
+    if (!normalizedPiModel) {
+      return false;
+    }
     const target = snapshot.models.find(
-      (model) => model.pi_model === options.piModel,
+      (model) =>
+        model.pi_model !== undefined &&
+        normalizeLocalPiModel(model.pi_model) === normalizedPiModel,
     );
     if (!target) {
       return false;

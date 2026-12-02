@@ -5,6 +5,7 @@ import type {
   HerdrCoreEvent,
   LocalModelsSnapshot,
   LocalSpeechSnapshot,
+  LocalTtsSnapshot,
   RunnerHello,
   RuntimeDiagnostics,
 } from "@linger/wire-contracts/runner-gateway/types";
@@ -103,6 +104,11 @@ export interface LocalComputerRegistry {
     computerId: string,
     snapshot: LocalSpeechSnapshot,
   ): Promise<void>;
+  /** Replaces the Computer's stored local TTS catalog with its latest snapshot. */
+  recordLocalTts?(
+    computerId: string,
+    snapshot: LocalTtsSnapshot,
+  ): Promise<void>;
   remove(
     input: LocalComputerOwner & { readonly computerId: string },
   ): Promise<LocalComputerRemovalResult>;
@@ -119,7 +125,10 @@ type TeamHubLocalComputerClient = Pick<
   Partial<
     Pick<
       TeamHubRuntimeStateClient,
-      "reportHerdrEvent" | "reportHerdrCoreEvent" | "recordLocalSpeech"
+      | "reportHerdrEvent"
+      | "reportHerdrCoreEvent"
+      | "recordLocalSpeech"
+      | "recordLocalTts"
     >
   >;
 
@@ -246,6 +255,12 @@ const buildTeamHubLocalComputerRegistry = (
   },
   async recordLocalSpeech(computerId, snapshot) {
     await client.recordLocalSpeech?.({
+      computer_id: computerId,
+      snapshot: structuredClone(snapshot),
+    });
+  },
+  async recordLocalTts(computerId, snapshot) {
+    await client.recordLocalTts?.({
       computer_id: computerId,
       snapshot: structuredClone(snapshot),
     });

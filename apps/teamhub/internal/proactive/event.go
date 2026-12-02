@@ -37,6 +37,7 @@ type Event struct {
 	Kind       string     `json:"kind"`
 	Summary    string     `json:"summary"`
 	OccursAt   *time.Time `json:"occurs_at,omitempty"`
+	AllDay     bool       `json:"all_day,omitempty"`
 	// Urgent events (a cancellation, a boarding call) pass quiet hours.
 	Urgent bool `json:"urgent,omitempty"`
 	// Herdr names the pane of a herdr event, so AnotherMe can answer it.
@@ -223,12 +224,17 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 		return Outcome{}, err
 	}
 	outcome := Outcome{Candidate: candidate}
-	// Quiet hours leave a non-urgent event only tracking.
-	if !event.Urgent && quietHour(now) {
+	deliverAt, urgent, gated := eventQuietGate(event, now)
+	// Quiet hours leave a non-urgent event only tracking and defer its wake
+	// until morning so overnight non-urgent events batch into one Run, while
+	// urgent events wake the Room immediately on their own.
+	if gated {
 		outcome.Skipped = "gated_to_tracking"
 		instructions += "\n" + reminder.Prompt(reminder.EventTrackOnly, nil)
 	}
-	err = s.wake(ctx, owner, candidate, eventText(instructions+"\n"+reminder.Prompt(reminder.Arranging, nil), event, accountLabel, now), outcome.Skipped == "", event)
+	wokenEvent := event
+	wokenEvent.Urgent = urgent
+	err = s.wake(ctx, owner, candidate, eventText(instructions+"\n"+reminder.Prompt(reminder.Arranging, nil), wokenEvent, accountLabel, now), !gated, wokenEvent, deliverAt, urgent)
 	if revoked(err) {
 		outcome.Skipped = "authorization_revoked"
 		return outcome, nil
@@ -247,10 +253,43 @@ func quietHour(now time.Time) bool {
 	return hour >= 22 || hour < 8
 }
 
+// quietHoursEnd returns the next 08:00 in time.Local, when quiet hours end.
+func quietHoursEnd(now time.Time) time.Time {
+	local := now.In(time.Local)
+	end := time.Date(local.Year(), local.Month(), local.Day(), 8, 0, 0, 0, time.Local)
+	if !end.After(local) {
+		end = end.AddDate(0, 0, 1)
+	}
+	return end
+}
+
+// isUrgentEvent reports whether an event should bypass quiet hours and wake the
+// Room right away: either the caller marked it urgent, or it cancels a timed
+// calendar event occurring before the end of the current quiet window (08:00 local).
+func isUrgentEvent(event Event, now time.Time) bool {
+	if event.Urgent {
+		return true
+	}
+	if !quietHour(now) || event.AllDay || event.Kind != "calendar_cancelled" || event.OccursAt == nil {
+		return false
+	}
+	end := quietHoursEnd(now)
+	return event.OccursAt.After(now) && !event.OccursAt.After(end)
+}
+
+func eventQuietGate(event Event, now time.Time) (*time.Time, bool, bool) {
+	urgent := isUrgentEvent(event, now)
+	if urgent || !quietHour(now) {
+		return nil, urgent, false
+	}
+	end := quietHoursEnd(now)
+	return &end, false, true
+}
+
 // wake queues a hidden message for the Human's AnotherMe in their direct Room,
 // spoken by the Human so it is not ignored as AnotherMe's own, and records the
 // day's judgment of the event; reminded marks whether the wake may remind.
-func (s *Service) wake(ctx context.Context, owner Owner, candidate Candidate, body string, reminded bool, event Event) error {
+func (s *Service) wake(ctx context.Context, owner Owner, candidate Candidate, body string, reminded bool, event Event, deliverAt *time.Time, urgent bool) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -282,7 +321,7 @@ func (s *Service) wake(ctx context.Context, owner Owner, candidate Candidate, bo
 	}
 	if err := reminder.EnqueueTx(ctx, tx, reminder.Wake{
 		Grant: event.Grant, ComputerID: event.ComputerID, Source: reminder.SourceEvent, TenantID: owner.TenantID, RoomID: chat.RoomID.String,
-		Author: human, Agent: agent, Body: body,
+		Author: human, Agent: agent, Body: body, DeliverAt: deliverAt, Urgent: urgent,
 	}); err != nil {
 		return err
 	}
@@ -324,7 +363,11 @@ func eventText(label string, event Event, accountLabel string, receivedAt time.T
 	if event.ExternalID != "" {
 		lines = append(lines, "Source: "+event.Source, "External ID: "+event.ExternalID)
 	}
-	lines = append(lines, "Received: "+receivedAt.In(time.Local).Format(eventTimeLayout), strings.TrimSpace(event.Summary))
+	lines = append(lines, "Received: "+receivedAt.In(time.Local).Format(eventTimeLayout))
+	if event.Urgent {
+		lines = append(lines, "Priority: urgent")
+	}
+	lines = append(lines, strings.TrimSpace(event.Summary))
 	text := label + "\n<event>\n" + strings.Join(lines, "\n") + "\n</event>\n" + reminder.Prompt(reminder.EventData, nil)
 	if event.Herdr != nil && event.Kind == HerdrAgentBlocked {
 		text += "\n" + reminder.Prompt(reminder.HerdrBlocked, map[string]string{

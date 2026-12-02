@@ -14,6 +14,8 @@ import {
   type WebContents,
 } from "electron";
 
+import geistWoff2 from "@fontsource-variable/geist/files/geist-latin-wght-normal.woff2";
+
 import iconPng from "../../resources/icon.png";
 import { localizePage } from "../i18n/page.js";
 import messagesHtml from "../shell/messages.html";
@@ -27,7 +29,7 @@ import {
   type ShellPlatform,
   type TitlebarState,
 } from "../shared/shell.js";
-import { IPC } from "../shared/api.js";
+import { IPC, type VoiceWindowBoundsResult } from "../shared/api.js";
 import type { DiagnosticsModule } from "./diagnostics.js";
 import { diagnosticsDialogs } from "./diagnostics-dialogs.js";
 import { sendWithPrompts } from "./diagnostics-upload.js";
@@ -54,13 +56,14 @@ import {
   serverSwitch,
   windowLoadDecision,
   isVoiceIslandFrameName,
+  isVoiceIslandInsetFrameName,
   voiceWindowRequest,
 } from "./navigation.js";
 import {
-  VOICE_ISLAND_EXPANDED_MIN,
-  VOICE_ISLAND_MIN,
   type VoiceWindowKind,
   voiceIslandBounds,
+  voiceIslandInset,
+  voiceIslandMinSize,
   voiceIslandSupported,
   voiceWindowOptions,
   acceptVoiceWindow,
@@ -312,6 +315,7 @@ export class WindowManagerModule implements Module {
         readonly child: BrowserWindow;
         readonly close: () => void;
         readonly frameName: string;
+        readonly inset: number;
         readonly kind: VoiceWindowKind;
       }
     | undefined;
@@ -387,6 +391,8 @@ export class WindowManagerModule implements Module {
 
   // Programmatically resizes the frameless Voice Mode capsule without toggling
   // native user resizability (transparent Electron windows stay resizable: false).
+  // Returns whether the OS applied the requested bounds together with the
+  // window's measured dimensions so the SPA never assumes a silent resize.
   setVoiceWindowBounds(
     frameName: string,
     bounds: {
@@ -394,7 +400,7 @@ export class WindowManagerModule implements Module {
       readonly height: number;
       readonly width: number;
     },
-  ): void {
+  ): VoiceWindowBoundsResult {
     const active = this.#voiceWindow;
     if (
       !active ||
@@ -402,13 +408,25 @@ export class WindowManagerModule implements Module {
       active.kind !== "island" ||
       active.child.isDestroyed()
     )
-      return;
+      return { applied: false };
     const current = active.child.getBounds();
     const { workArea } = screen.getDisplayMatching(current);
-    const next = voiceIslandBounds(current, bounds, workArea);
-    const min = bounds.expanded ? VOICE_ISLAND_EXPANDED_MIN : VOICE_ISLAND_MIN;
+    const next = voiceIslandBounds(current, bounds, workArea, active.inset);
+    const min = voiceIslandMinSize(bounds.expanded, workArea, active.inset);
     active.child.setMinimumSize(min.width, min.height);
     active.child.setBounds(next);
+    const actual =
+      typeof active.child.getContentBounds === "function"
+        ? active.child.getContentBounds()
+        : active.child.getBounds();
+    // Allow small physical-pixel DPI rounding variance (e.g. 125%/150% on Windows).
+    const applied =
+      Math.abs(actual.width - next.width) <= 4 &&
+      Math.abs(actual.height - next.height) <= 4;
+    return {
+      applied,
+      bounds: { width: actual.width, height: actual.height },
+    };
   }
 
   markOpenFromSetup(): void {
@@ -1087,13 +1105,25 @@ export class WindowManagerModule implements Module {
           voiceIslandSupported(process.platform)
             ? "island"
             : "recording";
+        // Only apply the transparent shadow inset when the page explicitly
+        // negotiated it via the `-inset` target prefix; older Web builds that
+        // open the legacy `-island` target keep tight 360x48 geometry.
+        const inset =
+          kind === "island" && isVoiceIslandInsetFrameName(details.frameName)
+            ? voiceIslandInset(process.platform)
+            : 0;
+        const main = this.#window;
+        const workArea =
+          main && !main.isDestroyed()
+            ? screen.getDisplayMatching(main.getBounds()).workArea
+            : undefined;
         return {
           action: "allow",
           overrideBrowserWindowOptions: {
             ...(kind === "recording"
               ? { backgroundColor: currentShellColors().canvas }
               : {}),
-            ...voiceWindowOptions(process.platform, kind),
+            ...voiceWindowOptions(process.platform, kind, inset, workArea),
           },
         };
       }
@@ -1109,6 +1139,10 @@ export class WindowManagerModule implements Module {
         voiceIslandSupported(process.platform)
           ? "island"
           : "recording";
+      const inset =
+        kind === "island" && isVoiceIslandInsetFrameName(frameName)
+          ? voiceIslandInset(process.platform)
+          : 0;
       const close = acceptVoiceWindow(
         child,
         contents,
@@ -1129,12 +1163,30 @@ export class WindowManagerModule implements Module {
         },
       );
       if (!close) return;
-      const tracked = { child, close, frameName, kind };
+      const tracked = { child, close, frameName, inset, kind };
       this.#voiceWindow = tracked;
       if (main && !main.isDestroyed()) {
         const { workArea } = screen.getDisplayMatching(main.getBounds());
-        const { x, y } = voiceWindowPosition(child.getBounds(), workArea);
-        child.setPosition(x, y);
+        const current = child.getBounds();
+        const clampedSize =
+          kind === "island"
+            ? {
+                width: Math.min(workArea.width, current.width),
+                height: Math.min(workArea.height, current.height),
+              }
+            : current;
+        const { x, y } = voiceWindowPosition(clampedSize, workArea, inset);
+        if (
+          kind === "island" &&
+          (clampedSize.width !== current.width ||
+            clampedSize.height !== current.height)
+        ) {
+          const min = voiceIslandMinSize(false, workArea, inset);
+          child.setMinimumSize(min.width, min.height);
+          child.setBounds({ x, y, ...clampedSize });
+        } else {
+          child.setPosition(x, y);
+        }
       }
       child.on("closed", () => {
         if (this.#voiceWindow === tracked) this.#voiceWindow = undefined;
@@ -1378,6 +1430,10 @@ export class WindowManagerModule implements Module {
     if (url.pathname === "/logo.png")
       return new Response(Buffer.from(iconPng), {
         headers: { "content-type": "image/png" },
+      });
+    if (url.pathname === "/geist.woff2")
+      return new Response(Buffer.from(geistWoff2), {
+        headers: { "content-type": "font/woff2" },
       });
     // The start failure page's Show Logs and Save Diagnostics.
     if (url.pathname === "/logs" || url.pathname === "/diagnostics") {

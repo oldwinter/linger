@@ -18,6 +18,7 @@ import { roomAgreedMessage } from "./room-agreed";
 import { RoomAgreedLine } from "./room-agreed-line";
 import { RoomUnreadJump } from "./room-unread-jump";
 import { findUnreadDividerIndex } from "./unread-divider";
+import { useRoomReadAloud } from "./use-room-read-aloud";
 import type { RoomChatData } from "./use-room-chat-data";
 import type { RoomChatConversationState } from "./use-room-chat-conversation-state";
 import type { RoomChatTimelineActions } from "./use-room-chat-timeline-actions";
@@ -101,6 +102,11 @@ export function RoomChatTimelineSection({
       : unreadDivider.kind === "beyond-page"
         ? 0
         : unreadDivider.index;
+  const readAloud = useRoomReadAloud({
+    messages: presentedMessages,
+    roomId: room.id,
+    tenantId,
+  });
   const terminalNotice =
     room.participation === "left"
       ? t(chatMessages.leftRoom)
@@ -179,6 +185,10 @@ export function RoomChatTimelineSection({
         onToggleReaction={conversation.toggleReaction}
         onTogglePin={conversation.togglePin}
         pinnedMessageIds={conversation.pinnedMessageIds}
+        onToggleReadAloud={
+          readAloud.showButton ? readAloud.toggleMessage : undefined
+        }
+        readingAloudMessageId={readAloud.playingMessageId}
         actorKinds={actions.actorKinds}
         onCreateIssueMessage={setCreateIssueMessage}
         onForwardMessage={setForwardMessage}

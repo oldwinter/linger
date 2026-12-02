@@ -102,7 +102,7 @@ func TestAntigravityRunsOneTurnOverACP(t *testing.T) {
 	if outcome.Status != statusCompleted || outcome.SessionID != "fake-session" || outcome.Output != "Found a.txt" || !outcome.ExitConfirmed {
 		t.Fatalf("outcome=%+v", outcome)
 	}
-	if usage := outcome.Usage["gemini-flash"]; usage != (TokenCount{Input: 7, Output: 6, CacheRead: 3, Reasoning: 2}) {
+	if usage := outcome.Usage["gemini-flash"]; usage != (TokenCount{Input: 10, Output: 6, CacheRead: 3, Reasoning: 2}) {
 		t.Fatalf("usage=%+v", outcome.Usage)
 	}
 	var kinds []EventKind
@@ -1707,6 +1707,36 @@ func TestAntigravityProbeEmptyCatalogRecoveryAndSkipWindows(t *testing.T) {
 	})
 }
 
+func TestAntigravityCatalogDiscoversNoneEffort(t *testing.T) {
+	h := newAgyHarness(t, "turn", map[string]string{
+		agyFakeExtraModelsEnv: "gemini-lite",
+		agyFakeExtraPairsEnv:  "gemini-lite-none,gemini-lite-low",
+	})
+	probe, err := ProbeAntigravityWithOptions(t.Context(), h.inv, AntigravityProbeOptions{
+		SkipContextWindows: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var liteModel *ModelOption
+	for i := range probe.Models.Models {
+		if probe.Models.Models[i].ID == "gemini-lite" {
+			liteModel = &probe.Models.Models[i]
+			break
+		}
+	}
+	if liteModel == nil || liteModel.Effort == nil {
+		t.Fatalf("gemini-lite = %+v, want discovered model with effort options", liteModel)
+	}
+	var options []string
+	for _, option := range liteModel.Effort.Options {
+		options = append(options, option.Value)
+	}
+	if !reflect.DeepEqual(options, []string{"none", "low"}) {
+		t.Fatalf("gemini-lite effort options = %v, want [none low]", options)
+	}
+}
+
 func TestAntigravityOutcomeCompactionCount(t *testing.T) {
 	t.Run("zero_when_no_checkpoints", func(t *testing.T) {
 		runtimeHome := t.TempDir()
@@ -2029,4 +2059,24 @@ type agyCancelOnWrite struct {
 func (w agyCancelOnWrite) Write(_ []byte) (int, error) {
 	w.cancel()
 	return 0, w.err
+}
+
+func TestAntigravityTokensCountPreservesUncachedWhenCacheDominates(t *testing.T) {
+	got := (antigravityTokens{
+		InputTokens:       500,
+		OutputTokens:      80,
+		ThoughtTokens:     20,
+		CachedReadTokens:  100000,
+		CachedWriteTokens: 2500,
+	}).count()
+	want := TokenCount{
+		Input:      500,
+		Output:     100,
+		CacheRead:  100000,
+		CacheWrite: 2500,
+		Reasoning:  20,
+	}
+	if got != want {
+		t.Fatalf("count() = %+v, want %+v", got, want)
+	}
 }

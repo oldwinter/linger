@@ -60,21 +60,29 @@ build:assets` to check the initial JS budget.
   external-app cleanup & `Recheck memory` prompts when other apps occupy pool
   memory or unified memory is constrained), keeps memory in each model row and
   `Details` rather than a page-level summary, offers a header `Recheck memory`
-  button (`POST .../local-models`), lets owners
-  pick among installed local models in `SwitchToLocalNotice` or click
-  `Use for Agents` on a loaded row, highlights Thinking Machines' Inkling 2
+  button (`POST .../local-models`), keeps the per-row `Switch` action to switch
+  the active local model (returning from BYOK on both direct-Pi and legacy
+  Bifrost Daemons) alongside `Load` / `Unload`, enables cross-mode per-agent
+  assignment when `status.direct_pi` is true, marks downloaded unloaded local
+  models with a `Standby` badge in Pi model pickers, highlights Thinking
+  Machines' Inkling 2
   Mini in a featured spotlight frame (`featured-model-spotlight.tsx`) wrapping
   its grouped `ModelRow` so status, sibling quantizations and actions stay in
   one place (matched via `@linger/service-kit/featured-models`, preferring a
   hardware-fitting `DRIVER_UPDATE_REQUIRED` variant over a
   `MEMORY_INSUFFICIENT` one, moving below `Available to download` when
-  unavailable while other models fit, and degrading to a partner highlight with
-  external links when absent from the catalog), guides owners through outdated
-  NVIDIA drivers via `UpdateDriverDialog` (`local-model-driver-dialog.tsx`)
-  with engine-scoped driver guidance, signed one-click Windows installation
-  with live progress and post-reboot resume banners
-  (`window.lingerDesktop.driverUpdate`), desktop NVIDIA App launch, copyable
-  Linux commands, and focus-triggered rechecks, groups sibling quantizations of
+  unavailable while other models fit, degrading to a partner highlight with
+  external links when absent from a non-empty catalog, hiding when the catalog
+  is empty or a host blocker is active, and supporting persistent localStorage
+  dismissal while keeping its catalog row unframed), guides owners through
+  outdated NVIDIA drivers via `UpdateDriverDialog`
+  (`local-model-driver-dialog.tsx`) with engine-scoped driver guidance, signed
+  one-click Windows installation with live progress and post-reboot resume
+  banners (`window.lingerDesktop.driverUpdate`), desktop NVIDIA App launch,
+  copyable Linux commands with WAI-ARIA keyboard-navigable distro tabs, and
+  focus-triggered rechecks, preserves unsaved BYOK edits across tab switches on
+  the same Computer (with an API key reveal toggle and a route-leave
+  confirmation dialog via `useBlocker`), groups sibling quantizations of
   the same logical model (via structured `source_url`) into a single card with
   a clean base title and right-aligned quantization pill (interactive pill
   switcher for multiple versions, matching static pill for a single version)
@@ -90,7 +98,7 @@ build:assets` to check the initial JS budget.
   capability/parameter/context badges (never matched against
   `name` or `description`), state-distinct cards (`loaded`, `recommended`,
   `failed` with short failure reasons and direct `Remove` for damaged/missing
-  files, `unavailable`), download speed/ETA, live Bifrost (`Pi`) `Gateway`
+  files, `unavailable`), download speed/ETA, live direct-Pi `Connection`
   readiness, and top diagnostic callouts with a two-column model-card facts
   grid (including `Engine`, `Concurrency`, and hybrid `System memory`) from
   structured `LocalModel` fields in `local-models-rules.ts`, resolves
@@ -191,6 +199,17 @@ build:assets` to check the initial JS budget.
   the Computer to report it (the button's hint says so) before asking for a
   cloud key, so a Room opened before the Computer reconnects after a restart
   still starts local speech.
+  Below the Voice input and Microphone sections, Settings › Voice renders a
+  unified `Read aloud` (`VoiceTtsSection`) section (`tts_show_read_button`,
+  `tts_auto_read_reply`, `tts_engine` for local/system/cloud, inline local TTS
+  model selector + metadata pills + download/cancel/remove subrow driven by
+  `local-tts` invalidations, `tts_coexist_policy` with contextual VRAM
+  admission guidance, `tts_voice` with GB 45438-2025 compliance notice on
+  cloning voices, `tts_speed`, `tts_volume`, and live Preview via local TTS
+  synthesis or `window.speechSynthesis`). Room timelines wire the assistant
+  message read-aloud action button and opt-in auto-read for newly arriving
+  completed Agent replies through `use-room-read-aloud.ts`, lazy-loading
+  `voice-tts-player.ts` on demand.
 - `src/i18n`: the interface languages (English and Simplified Chinese).
   `messages.ts` re-exports the React-free core from
   `@linger/service-kit/messages`, which the desktop shell shares,

@@ -43,6 +43,7 @@ import {
   registerLocalComputerPermissionRoutes,
   registerLocalComputerSpeechRoutes,
   registerLocalComputerSystemTelemetryRoutes,
+  registerLocalComputerTtsRoutes,
 } from "./local-computer-http.js";
 import {
   readBodyWithLimit,
@@ -802,6 +803,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
   registerLocalComputerModelRoutes(app, handlers);
   registerLocalComputerSpeechRoutes(app, handlers);
   registerLocalAsrTranscribeRoute(app, handlers);
+  registerLocalComputerTtsRoutes(app, handlers);
   registerLocalComputerModelSourceRoutes(app, handlers);
   registerLocalComputerSystemTelemetryRoutes(app, handlers);
 

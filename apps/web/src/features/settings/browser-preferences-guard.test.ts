@@ -21,6 +21,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Resized sidebar widths, per-Tenant layout state.",
   "features/auth/desktop-local-account.ts":
     "Persists the desktop explicit-logout marker across app restarts so automatic local sign-in stays paused after manual logout.",
+  "features/local-models/featured-model-spotlight.tsx":
+    "One-time dismissal marker for the Inkling 2 Mini spotlight banner; clearing it would replay a dismissed announcement.",
   "features/local-models/last-models-computer.ts":
     "Per-Tenant last selected Computer on Settings -> Models, cleared on logout.",
   "features/memory/meeting-told-part.ts":

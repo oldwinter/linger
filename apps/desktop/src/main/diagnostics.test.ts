@@ -197,6 +197,11 @@ describe("collectDiagnostics", () => {
       '{"apiKey":"sk-1"}',
     );
     write(
+      path.join(home, "installer", "resume.log"),
+      "2026-11-24T14:26:47.000Z localmodels stack up exited with code 2\n",
+    );
+    write(path.join(home, "installer", "resume.1.log"), "earlier resume\n");
+    write(
       path.join(home, "instances", "desktop", "instance.json"),
       JSON.stringify({ mode: "source-native" }),
     );
@@ -231,6 +236,8 @@ describe("collectDiagnostics", () => {
       "desktop/logs/computer-daemon.log",
       "desktop/logs/main.log",
       "linger-home/installer/jobs/job_1.json",
+      "linger-home/installer/resume.1.log",
+      "linger-home/installer/resume.log",
       "linger-home/instances/desktop/instance.json",
       "linger-home/instances/desktop/native/logs/teamhub.log",
       "summary.json",
@@ -481,6 +488,7 @@ describe("collectDiagnostics", () => {
       [
         `exec llama-server --port 8081 --api-key deployment-raw-key -m ${path.join(home, "runtime", "localmodels", "models", "m.gguf")}`,
         "Bearer server-log-secret",
+        "Upstream rejected custom key byok-secret-never-bundle",
         "CUDA out of memory",
         "",
       ].join("\n"),

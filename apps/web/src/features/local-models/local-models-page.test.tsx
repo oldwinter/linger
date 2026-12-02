@@ -9,7 +9,7 @@ import {
   within,
 } from "@testing-library/react";
 import { StrictMode, Suspense } from "react";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router";
+import { createMemoryRouter, RouterProvider, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubEventSync } from "@/features/rooms/event-sync";
@@ -144,35 +144,33 @@ async function renderPage(
   await queryClient.ensureQueryData(
     localComputersQueryOptions(fixture.runtime.client, tenantId),
   );
+  const router = createMemoryRouter(
+    [
+      {
+        element: (
+          <Suspense fallback={<p>Loading page</p>}>
+            <ModelsPage />
+            <CurrentSearch />
+          </Suspense>
+        ),
+        path: "/t/:tenantId/settings/models",
+      },
+      {
+        element: <p>Computers page</p>,
+        path: "/t/:tenantId/settings/computers",
+      },
+      {
+        element: <p>Another Me room</p>,
+        path: "/t/:tenantId/rooms/:roomId/chat",
+      },
+    ],
+    { initialEntries: [`/t/${tenantId}/settings/models${search}`] },
+  );
   const tree = (
     <QueryClientProvider client={queryClient}>
       <TeamHubRuntimeProvider runtime={fixture.runtime}>
         <TeamHubEventSync />
-        <MemoryRouter
-          initialEntries={[`/t/${tenantId}/settings/models${search}`]}
-        >
-          <Suspense fallback={<p>Loading page</p>}>
-            <Routes>
-              <Route
-                element={
-                  <>
-                    <ModelsPage />
-                    <CurrentSearch />
-                  </>
-                }
-                path="/t/:tenantId/settings/models"
-              />
-              <Route
-                element={<p>Computers page</p>}
-                path="/t/:tenantId/settings/computers"
-              />
-              <Route
-                element={<p>Another Me room</p>}
-                path="/t/:tenantId/rooms/:roomId/chat"
-              />
-            </Routes>
-          </Suspense>
-        </MemoryRouter>
+        <RouterProvider router={router} />
       </TeamHubRuntimeProvider>
     </QueryClientProvider>
   );
@@ -1591,7 +1589,7 @@ describe("LocalModelsPage", () => {
     );
   });
 
-  it("shows Bifrost gateway readiness above Endpoint on an expanded loaded model", async () => {
+  it("shows direct Pi readiness above Endpoint on an expanded loaded model", async () => {
     const view = labView();
     const computer = {
       ...inventoryComputer(view),
@@ -1617,11 +1615,11 @@ describe("LocalModelsPage", () => {
     const details = screen.getByRole("region", {
       name: "Qwen3 Coder 30B details",
     });
-    expect(details).toHaveTextContent("GatewayReady · Bifrost (Pi)");
+    expect(details).toHaveTextContent("ConnectionReady · Direct (Pi)");
     expect(details).toHaveTextContent("Endpointhttp://127.0.0.1:18100/v1");
   });
 
-  it("reflects Pi runtime setup, catalog registration, and failure states in the Gateway row", async () => {
+  it("reflects Pi runtime setup, catalog registration, and failure states in the Connection row", async () => {
     const fixture = setup([labView()]);
     await renderPage(fixture);
     await findModels();
@@ -1630,7 +1628,7 @@ describe("LocalModelsPage", () => {
     const details = screen.getByRole("region", {
       name: "Qwen3 Coder 30B details",
     });
-    expect(details).toHaveTextContent("GatewayBifrost · Pi not installed");
+    expect(details).toHaveTextContent("ConnectionDirect · Pi not installed");
     expect(
       screen.queryByRole("button", { name: /Use Qwen3 Coder 30B with/u }),
     ).toBeNull();
@@ -1653,7 +1651,7 @@ describe("LocalModelsPage", () => {
       type: "resource.invalidated",
     });
     await waitFor(() =>
-      expect(details).toHaveTextContent("GatewayBifrost · Setting up Pi…"),
+      expect(details).toHaveTextContent("ConnectionDirect · Setting up Pi…"),
     );
     expect(
       screen.queryByRole("button", { name: /Use Qwen3 Coder 30B with/u }),
@@ -1674,7 +1672,7 @@ describe("LocalModelsPage", () => {
     });
     await waitFor(() =>
       expect(details).toHaveTextContent(
-        "GatewayBifrost · Registering with Pi…",
+        "ConnectionDirect · Registering with Pi…",
       ),
     );
     expect(
@@ -1695,7 +1693,7 @@ describe("LocalModelsPage", () => {
       type: "resource.invalidated",
     });
     await waitFor(() =>
-      expect(details).toHaveTextContent("GatewayBifrost · Pi unavailable"),
+      expect(details).toHaveTextContent("ConnectionDirect · Pi unavailable"),
     );
     await waitFor(() =>
       expect(
@@ -1882,6 +1880,87 @@ describe("LocalModelsPage", () => {
       expect(
         within(card("Llama 3.3 70B")).getByText("1 Agent"),
       ).toHaveAttribute("title", "Used by Jenny's Delegate"),
+    );
+  });
+
+  it("awaits Another Me before switching other Agents during Make room handoff", async () => {
+    const mac = withModel(macView(), "llama3.3-70b:Q4_K_M", {
+      pi_model: "localmodels-library/llama3.3-70b",
+    });
+    const fixture = setup([mac]);
+    enableReadyPi(fixture);
+    fixture.runtime.seed.tenantAgents = fixture.runtime.seed.tenantAgents.map(
+      (agent) =>
+        agent.actor.id === "actor-delegate" || agent.actor.id === "actor-codex"
+          ? {
+              ...agent,
+              runtime: {
+                model: "localmodels-library/gpt-oss-20b",
+                placement: {
+                  computer_id: "computer-mac",
+                  runtime_type: "pi",
+                  type: "local",
+                  workspace_grant_id: "grant-linger-workspace",
+                },
+              },
+            }
+          : agent,
+    );
+    const patchedOrder: string[] = [];
+    let releaseDelegate!: () => void;
+    fixture.runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/agents/{agentId}",
+      ({ body, params }) => {
+        const agentId = params.agentId!;
+        patchedOrder.push(agentId);
+        const existing = fixture.runtime.seed.tenantAgents.find(
+          (item) => item.actor.id === agentId,
+        )!;
+        const updated = {
+          ...existing,
+          configuration_revision: existing.configuration_revision + 1,
+          runtime:
+            (body as { runtime?: typeof existing.runtime })?.runtime ??
+            existing.runtime,
+        };
+        if (agentId === "actor-delegate") {
+          return new Promise((resolve) => {
+            releaseDelegate = () => resolve(updated);
+          });
+        }
+        return updated;
+      },
+    );
+
+    await renderPage(fixture, "?computer=computer-mac");
+    await findModels();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Retry Llama 3.3 70B" }),
+    );
+    const dialog = screen.getByRole("dialog", { name: "Make room to load" });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Unload and load" }),
+    );
+    await waitFor(() => expect(fixture.actions).toHaveLength(1));
+
+    publishSnapshot(
+      fixture,
+      withModel(mac, "llama3.3-70b:Q4_K_M", {
+        endpoint: { base_url: "http://127.0.0.1:18100/v1" },
+        state: "loaded",
+      }),
+    );
+
+    // Only Another Me is dispatched first; other Agents wait until it settles.
+    await waitFor(() => expect(patchedOrder).toEqual(["actor-delegate"]));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(patchedOrder).toEqual(["actor-delegate"]);
+
+    releaseDelegate();
+    await waitFor(() =>
+      expect(patchedOrder).toEqual(["actor-delegate", "actor-codex"]),
     );
   });
 
@@ -2102,7 +2181,7 @@ describe("Model source", () => {
       within(tabs).getByRole("img", { name: "In use" }),
     ).toBeInTheDocument();
     expect(screen.getByRole("tooltip")).toHaveTextContent(
-      "Use your own OpenAI- or Anthropic-compatible endpoint.",
+      "Use your own OpenAI- or Anthropic-compatible endpoint with Pi.",
     );
     // Configured BYOK opens on a compact saved connection summary card.
     const byokRegion = screen.getByRole("region", { name: "BYOK" });
@@ -2204,7 +2283,12 @@ describe("Model source", () => {
 
   it("asks before ending running tasks and switches only once confirmed", async () => {
     const fixture = setup([labView()]);
-    const { switches } = withSource(fixture, byokStatus);
+    const { switches } = withSource(fixture, {
+      ...byokStatus,
+      direct_pi: true,
+      mode: "local",
+      runtime: "pi",
+    });
     fixture.runtime.server.on("POST", switchPath, ({ body }) => {
       switches.push(body);
       if (!(body as { force_terminate?: boolean }).force_terminate)
@@ -2228,7 +2312,7 @@ describe("Model source", () => {
       return Response.json({
         computer_id: "computer-lab",
         online: true,
-        status: { ...byokStatus, mode: "local", runtime: "pi" },
+        status: { ...byokStatus, direct_pi: true },
         terminated_run_count: 1,
         updated_agent_count: 2,
         viewer_is_owner: true,
@@ -2236,34 +2320,90 @@ describe("Model source", () => {
     });
     await renderPage(fixture);
 
-    fireEvent.click(await screen.findByRole("tab", { name: "Local model" }));
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Switch to Qwen3 Coder 30B" }),
-    );
+    fireEvent.click(await screen.findByRole("tab", { name: /BYOK/u }));
+    fireEvent.click(await screen.findByRole("button", { name: "Switch" }));
     const dialog = await screen.findByRole("dialog", {
       name: "End running tasks?",
     });
-    expect(dialog).toHaveTextContent("Research agent is working on tasks");
+    expect(dialog).toHaveTextContent(
+      "Research agent is working on tasks on lab-118. Switching Pi's model source ends them for good",
+    );
     fireEvent.click(
       within(dialog).getByRole("button", { name: "Terminate tasks & Switch" }),
     );
 
     expect(
       await screen.findByText(
-        "Agents now use Local model. 2 Agents were moved. 1 task was ended.",
+        "Pi Agents now use BYOK · vendor/model. 2 Agents were moved. 1 task was ended.",
       ),
     ).toBeInTheDocument();
     expect(switches).toHaveLength(2);
-    expect(switches[0]).toMatchObject({ mode: "local" });
+    expect(switches[0]).toMatchObject({ mode: "byok", runtime: "pi" });
     expect(switches[1]).toEqual({
       ...(switches[0] as object),
       force_terminate: true,
     });
   });
 
+  it("uses computer-wide confirmation and notice copy when direct_pi is omitted", async () => {
+    const fixture = setup([labView()]);
+    withSource(fixture, {
+      ...byokStatus,
+      mode: "local",
+      runtime: "pi",
+    });
+    fixture.runtime.server.on("POST", switchPath, ({ body }) => {
+      if (!(body as { force_terminate?: boolean }).force_terminate)
+        return Response.json(
+          {
+            error: {
+              code: "AGENT_HAS_ACTIVE_RUNS",
+              details: [
+                {
+                  code: "AGENT_HAS_ACTIVE_RUNS",
+                  field: "agent",
+                  reason: "Research agent",
+                },
+              ],
+              message: "busy",
+              request_id: "test-busy-legacy",
+            },
+          },
+          { status: 409 },
+        );
+      return Response.json({
+        computer_id: "computer-lab",
+        online: true,
+        status: byokStatus,
+        terminated_run_count: 1,
+        updated_agent_count: 2,
+        viewer_is_owner: true,
+      });
+    });
+    await renderPage(fixture);
+
+    fireEvent.click(await screen.findByRole("tab", { name: /BYOK/u }));
+    fireEvent.click(await screen.findByRole("button", { name: "Switch" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "End running tasks?",
+    });
+    expect(dialog).toHaveTextContent(
+      "Research agent is working on tasks on lab-118. Switching the model source ends them for good",
+    );
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Terminate tasks & Switch" }),
+    );
+
+    expect(
+      await screen.findByText(
+        "Agents now use BYOK · vendor/model. 2 Agents were moved. 1 task was ended.",
+      ),
+    ).toBeInTheDocument();
+  });
+
   it("shows what the Computer serves after a switch fails", async () => {
     const fixture = setup([labView()]);
-    withSource(fixture, byokStatus);
+    withSource(fixture, { ...byokStatus, mode: "local", runtime: "pi" });
     let reads = 0;
     fixture.runtime.server
       .on("GET", switchPath, ({ params }) => {
@@ -2273,8 +2413,8 @@ describe("Model source", () => {
           online: true,
           status:
             reads === 1
-              ? byokStatus
-              : { ...byokStatus, mode: "local", runtime: "pi" },
+              ? { ...byokStatus, mode: "local", runtime: "pi" }
+              : byokStatus,
           viewer_is_owner: true,
         });
       })
@@ -2292,17 +2432,14 @@ describe("Model source", () => {
       );
     await renderPage(fixture);
 
-    fireEvent.click(await screen.findByRole("tab", { name: "Local model" }));
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Switch to Qwen3 Coder 30B" }),
-    );
+    fireEvent.click(await screen.findByRole("tab", { name: /BYOK/u }));
+    fireEvent.click(await screen.findByRole("button", { name: "Switch" }));
 
     await waitFor(() =>
       expect(
-        within(screen.getByRole("tab", { name: /Local model/u })).getByRole(
-          "img",
-          { name: "In use" },
-        ),
+        within(screen.getByRole("tab", { name: /BYOK/u })).getByRole("img", {
+          name: "In use",
+        }),
       ).toBeInTheDocument(),
     );
     expect(reads).toBe(2);
@@ -2393,7 +2530,10 @@ describe("Model source", () => {
 
   it("parses full BYOK URLs directly and rejects malformed addresses", async () => {
     const fixture = setup([labView()]);
-    const { listings, switches, tests } = withSource(fixture, unconfigured);
+    const { listings, switches, tests } = withSource(fixture, {
+      ...unconfigured,
+      direct_pi: true,
+    });
     fixture.runtime.server.on("POST", switchPath, ({ body }) => {
       switches.push(body);
       return Response.json({
@@ -2409,8 +2549,9 @@ describe("Model source", () => {
             path: "/v1",
             protocol: "anthropic",
           },
+          direct_pi: true,
           mode: "byok",
-          runtime: "claude",
+          runtime: "pi",
         },
         viewer_is_owner: true,
       });
@@ -2477,7 +2618,7 @@ describe("Model source", () => {
         protocol: "anthropic",
       },
       mode: "byok",
-      runtime: "claude",
+      runtime: "pi",
     });
 
     // Query parameters are rejected cleanly when editing the saved endpoint.
@@ -2662,7 +2803,7 @@ describe("Model source", () => {
     expect(screen.queryByText("Connected")).not.toBeInTheDocument();
   });
 
-  it("switches back to a model already on the computer", async () => {
+  it("offers Switch on installed local models to return from BYOK mode", async () => {
     const fixture = setup([labView()]);
     const { switches } = withSource(fixture, byokStatus);
     fixture.runtime.server.on("POST", switchPath, ({ body }) => {
@@ -2670,22 +2811,35 @@ describe("Model source", () => {
       return Response.json({
         computer_id: "computer-lab",
         online: true,
-        status: { ...byokStatus, mode: "local", runtime: "pi" },
+        status: {
+          ...byokStatus,
+          mode: "local",
+          runtime: "pi",
+          runtime_model: "localmodels-library/qwen3-coder-30b",
+        },
         viewer_is_owner: true,
       });
     });
     await renderPage(fixture);
 
     fireEvent.click(await screen.findByRole("tab", { name: "Local model" }));
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Switch to Qwen3 Coder 30B" }),
-    );
+    await findModels();
 
-    await waitFor(() => expect(switches).toHaveLength(1));
-    expect(switches[0]).toMatchObject({ mode: "local" });
+    const switchButton = within(card("Qwen3 Coder 30B")).getByRole("button", {
+      name: "Switch to Qwen3 Coder 30B",
+    });
+    expect(switchButton).toBeVisible();
     expect(
-      (switches[0] as { local_model_id?: string }).local_model_id,
-    ).toBeTruthy();
+      within(card("Gemma 3 27B")).getByRole("button", {
+        name: "Switch to Gemma 3 27B",
+      }),
+    ).toBeVisible();
+    fireEvent.click(switchButton);
+    await waitFor(() =>
+      expect(switches).toEqual([
+        { local_model_id: "qwen3-coder-30b:Q4_K_M", mode: "local" },
+      ]),
+    );
   });
 
   it("rechecks memory from Make room to load on unified Macs and surfaces refresh failures", async () => {
@@ -2869,130 +3023,59 @@ describe("Model source", () => {
     );
   });
 
-  it("lets the owner switch directly on each installed model row and shows a green Selected indicator", async () => {
+  it("shows Switch on loaded and idle local models when BYOK is active and keeps Load/Unload controls", async () => {
     const small = localModel({
       id: "spark-4b:Q4_K_M",
       memory_bytes: gb(4),
       name: "Spark 4B",
-      pi_model: "localmodels-library/spark-4b",
+      pi_model: "localmodels-lib-spark-4b/Spark-4B",
       pool: "gpu:0",
       state: "loaded",
     });
-    const large = localModel({
+    const standby = localModel({
       id: "qwen3.8-27b:IQ3_S",
       memory_bytes: gb(16),
       name: "Qwen3.8 27B",
-      pi_model: "localmodels-library/qwen3.8-27b",
+      pi_model: "localmodels-lib-qwen3-8-27b/Qwen3.8-27B",
       pool: "gpu:0",
-      state: "loaded",
+      state: "idle",
     });
     const view = labView({
-      models: [modelView(small), modelView(large)],
+      models: [modelView(small), modelView(standby)],
     });
     const fixture = setup([view]);
-    const { switches } = withSource(fixture, {
+    enableReadyPi(fixture);
+    withSource(fixture, {
       ...byokStatus,
+      direct_pi: true,
       mode: "byok",
       runtime: "pi",
-      runtime_model: "localmodels-byok",
-    });
-    fixture.runtime.server.on("POST", switchPath, ({ body }) => {
-      switches.push(body);
-      const modelId = (body as { local_model_id?: string }).local_model_id;
-      const runtimeModel =
-        modelId === "qwen3.8-27b:IQ3_S"
-          ? "localmodels-library/qwen3.8-27b"
-          : "localmodels-library/spark-4b";
-      return Response.json({
-        computer_id: "computer-lab",
-        online: true,
-        status: {
-          ...byokStatus,
-          mode: "local",
-          runtime: "pi",
-          runtime_model: runtimeModel,
-        },
-        viewer_is_owner: true,
-      });
+      runtime_model: "localmodels-byok/vendor/model",
     });
     await renderPage(fixture);
 
     fireEvent.click(await screen.findByRole("tab", { name: "Local model" }));
-    expect(
-      screen.queryByRole("button", { name: "Switch to Local model" }),
-    ).not.toBeInTheDocument();
-
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Switch to Spark 4B" }),
-    );
-    await waitFor(() => expect(switches).toHaveLength(1));
-    expect(switches[0]).toEqual({
-      local_model_id: "spark-4b:Q4_K_M",
-      mode: "local",
-    });
-
-    // Once on Local model mode running Spark 4B, Spark 4B shows Selected and Qwen3.8 27B offers Switch.
-    expect(within(card("Spark 4B")).getByText("Selected")).toBeVisible();
-    expect(
-      screen.queryByRole("button", { name: "Switch to Spark 4B" }),
-    ).toBeNull();
-    const switchLarge = await screen.findByRole("button", {
-      name: "Switch to Qwen3.8 27B",
-    });
-    fireEvent.click(switchLarge);
-    await waitFor(() => expect(switches).toHaveLength(2));
-    expect(switches[1]).toEqual({
-      local_model_id: "qwen3.8-27b:IQ3_S",
-      mode: "local",
-    });
-    expect(within(card("Qwen3.8 27B")).getByText("Selected")).toBeVisible();
-  });
-
-  it("shows an error banner and keeps the original Selected model when inline Switch fails", async () => {
-    const small = localModel({
-      id: "spark-4b:Q4_K_M",
-      memory_bytes: gb(4),
-      name: "Spark 4B",
-      pi_model: "localmodels-library/spark-4b",
-      pool: "gpu:0",
-      state: "loaded",
-    });
-    const large = localModel({
-      id: "qwen3.8-27b:IQ3_S",
-      memory_bytes: gb(16),
-      name: "Qwen3.8 27B",
-      pi_model: "localmodels-library/qwen3.8-27b",
-      pool: "gpu:0",
-      state: "loaded",
-    });
-    const view = labView({
-      models: [modelView(small), modelView(large)],
-    });
-    const fixture = setup([view]);
-    withSource(fixture, {
-      ...byokStatus,
-      mode: "local",
-      runtime: "pi",
-      runtime_model: "localmodels-library/spark-4b",
-    });
-    fixture.runtime.server.on("POST", switchPath, () =>
-      teamHubErrorResponse(502, "MODEL_SOURCE_FAILED"),
-    );
-    await renderPage(fixture);
     await findModels();
 
-    expect(within(card("Spark 4B")).getByText("Selected")).toBeVisible();
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Switch to Qwen3.8 27B" }),
-    );
-
-    const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("The computer couldn't switch. Try again.");
-    expect(screen.queryByText(/Switched/u)).not.toBeInTheDocument();
-    expect(within(card("Spark 4B")).getByText("Selected")).toBeVisible();
     expect(
-      within(card("Qwen3.8 27B")).queryByText("Selected"),
-    ).not.toBeInTheDocument();
+      within(card("Spark 4B")).getByRole("button", {
+        name: "Switch to Spark 4B",
+      }),
+    ).toBeVisible();
+    expect(within(card("Spark 4B")).queryByText("Selected")).toBeNull();
+    expect(
+      within(card("Spark 4B")).getByRole("button", { name: "Unload Spark 4B" }),
+    ).toBeVisible();
+    expect(
+      within(card("Qwen3.8 27B")).getByRole("button", {
+        name: "Switch to Qwen3.8 27B",
+      }),
+    ).toBeVisible();
+    expect(
+      within(card("Qwen3.8 27B")).getByRole("button", {
+        name: "Load Qwen3.8 27B",
+      }),
+    ).toBeVisible();
   });
 
   it("hides Recheck memory and Switch when read-only or offline while keeping one status notice", async () => {
@@ -3260,12 +3343,12 @@ describe("Model source", () => {
     expect(listings).toHaveLength(1);
   });
 
-  it("refreshes Tenant Agents after Use for Agents and lets SwitchToLocalNotice prefer a newly loaded model", async () => {
+  it("assigns Another Me to a newly loaded local model on direct-Pi while BYOK is active and refreshes Tenant Agents", async () => {
     const idleSmall = localModel({
       id: "spark-4b:Q4_K_M",
       memory_bytes: gb(4),
       name: "Spark 4B",
-      pi_model: "localmodels-library/spark-4b",
+      pi_model: "localmodels-lib-spark-4b/Spark-4B",
       pool: "gpu:0",
       state: "idle",
     });
@@ -3273,19 +3356,21 @@ describe("Model source", () => {
       id: "qwen3.8-27b:IQ3_S",
       memory_bytes: gb(16),
       name: "Qwen3.8 27B",
-      pi_model: "localmodels-library/qwen3.8-27b",
+      pi_model: "localmodels-lib-qwen3-8-27b/Qwen3.8-27B",
       pool: "gpu:0",
       state: "loaded",
     });
     const fixture = setup([labView({ models: [modelView(idleSmall)] })]);
     enableReadyPi(fixture);
-    const { switches } = withSource(fixture, {
+    withSource(fixture, {
       ...byokStatus,
+      direct_pi: true,
       mode: "byok",
       runtime: "pi",
-      runtime_model: "localmodels-byok",
+      runtime_model: "localmodels-byok/vendor/model",
     });
     let agentReads = 0;
+    const patches: unknown[] = [];
     fixture.runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => {
       agentReads += 1;
       return {
@@ -3293,26 +3378,28 @@ describe("Model source", () => {
         page: { has_more: false },
       };
     });
-    fixture.runtime.server.on("POST", switchPath, ({ body }) => {
-      switches.push(body);
-      return Response.json({
-        computer_id: "computer-lab",
-        online: true,
-        status: {
-          ...byokStatus,
-          mode: "local",
-          runtime: "pi",
-          runtime_model: "localmodels-library/qwen3.8-27b",
-        },
-        viewer_is_owner: true,
-      });
-    });
+    fixture.runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/agents/{agentId}",
+      ({ body, params }) => {
+        patches.push(body);
+        const existing = fixture.runtime.seed.tenantAgents.find(
+          (item) => item.actor.id === params.agentId,
+        )!;
+        return {
+          ...existing,
+          configuration_revision: existing.configuration_revision + 1,
+          runtime: (body as { runtime: typeof existing.runtime }).runtime,
+        };
+      },
+    );
     await renderPage(fixture);
 
     fireEvent.click(await screen.findByRole("tab", { name: "Local model" }));
     await findModels();
 
-    // A newly loaded model offers Switch right on its row and refreshes Tenant Agents once chosen.
+    // On a direct-Pi Computer, expanding a newly loaded local model lets the
+    // owner assign an individual Agent even while BYOK is active.
     publishSnapshot(
       fixture,
       labView({
@@ -3320,16 +3407,42 @@ describe("Model source", () => {
         observed_at: "2026-11-13T10:08:00.000Z",
       }),
     );
-    const readsBeforeSwitch = agentReads;
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Switch to Qwen3.8 27B" }),
-    );
-    await waitFor(() => expect(switches).toHaveLength(1));
-    expect(switches[0]).toEqual({
-      local_model_id: "qwen3.8-27b:IQ3_S",
-      mode: "local",
+    const readsBeforeAssign = agentReads;
+    const largeCard = await waitFor(() => {
+      const element = card("Qwen3.8 27B");
+      expect(element).toBeDefined();
+      return element;
     });
-    await waitFor(() => expect(agentReads).toBeGreaterThan(readsBeforeSwitch));
+    fireEvent.click(
+      within(largeCard).getByRole("button", {
+        name: "Qwen3.8 27B",
+      }),
+    );
+    const details = await screen.findByRole("region", {
+      name: "Qwen3.8 27B details",
+    });
+    fireEvent.click(
+      within(details).getByRole("combobox", {
+        name: "Switch an Agent to Qwen3.8 27B",
+      }),
+    );
+    fireEvent.click(
+      await screen.findByRole("option", {
+        name: "Jenny's Delegate",
+      }),
+    );
+    await waitFor(() => expect(patches).toHaveLength(1));
+    expect(patches[0]).toMatchObject({
+      runtime: {
+        model: "localmodels-lib-qwen3-8-27b/Qwen3.8-27B",
+        placement: {
+          computer_id: "computer-lab",
+          runtime_type: "pi",
+          type: "local",
+        },
+      },
+    });
+    await waitFor(() => expect(agentReads).toBeGreaterThan(readsBeforeAssign));
   });
 
   it("offers Remove for damaged files, warns for unloaded models with Agents, and recovers from missing Computers or TOOL_FAILED", async () => {
@@ -3931,7 +4044,7 @@ describe("Model source", () => {
     fireEvent.click(submit);
     const gatewayAlert = await screen.findByRole("alert");
     expect(gatewayAlert).toHaveTextContent(
-      `The computer couldn't configure its local BYOK gateway: ${gatewayDetail}`,
+      `The computer couldn't configure its BYOK profile: ${gatewayDetail}`,
     );
     expect(gatewayAlert).not.toHaveTextContent(
       "The computer couldn't switch. Try again.",
@@ -3940,7 +4053,7 @@ describe("Model source", () => {
     fireEvent.click(submit);
     await waitFor(() =>
       expect(screen.getByRole("alert")).toHaveTextContent(
-        /^The computer couldn't configure its local BYOK gateway\.$/u,
+        /^The computer couldn't configure its BYOK profile\.$/u,
       ),
     );
 
@@ -4825,7 +4938,7 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     );
   });
 
-  it("shows Loaded state with Use for Agents and Open chat actions when applicable", async () => {
+  it("shows Loaded state with per-agent assignment and Open chat actions without a Switch button", async () => {
     const loadedView = labView({
       models: [
         ...labView().models,
@@ -4839,35 +4952,23 @@ describe("Featured Inkling 2 Mini spotlight", () => {
       ],
     });
     const fixture = setup([loadedView]);
-    const switches: unknown[] = [];
-    fixture.runtime.server
-      .on("GET", switchPath, ({ params }) =>
-        Response.json({
-          computer_id: params.computerId,
-          online: true,
-          status: {
-            byok: { configured: false, key_saved: false },
-            mode: "local",
-            runtime: "pi",
-            runtime_model: "localmodels-library/qwen3-coder-30b",
-          },
-          viewer_is_owner: true,
-        }),
-      )
-      .on("POST", switchPath, ({ body }) => {
-        switches.push(body);
-        return Response.json({
-          computer_id: "computer-lab",
-          online: true,
-          status: {
-            byok: { configured: false, key_saved: false },
-            mode: "local",
-            runtime: "pi",
-            runtime_model: "localmodels-library/inkling-2-mini",
-          },
-          viewer_is_owner: true,
-        });
-      });
+    enableReadyPi(fixture);
+    const patches: unknown[] = [];
+    fixture.runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/agents/{agentId}",
+      ({ body, params }) => {
+        patches.push(body);
+        const existing = fixture.runtime.seed.tenantAgents.find(
+          (item) => item.actor.id === params.agentId,
+        )!;
+        return {
+          ...existing,
+          configuration_revision: existing.configuration_revision + 1,
+          runtime: (body as { runtime: typeof existing.runtime }).runtime,
+        };
+      },
+    );
 
     await renderPage(fixture);
     await findModels();
@@ -4878,13 +4979,20 @@ describe("Featured Inkling 2 Mini spotlight", () => {
       "loaded",
     );
     expect(spotlight).toHaveTextContent("Loaded · GPU 1 · 19.2 GB");
+    expect(
+      within(spotlight).queryByRole("button", { name: /^Switch/u }),
+    ).not.toBeInTheDocument();
     const useButton = await within(spotlight).findByRole("button", {
-      name: "Switch to Inkling 2 Mini",
+      name: "Use Inkling 2 Mini with Jenny's Delegate",
     });
     fireEvent.click(useButton);
     await waitFor(() =>
-      expect(switches).toEqual([
-        { local_model_id: "inkling-2-mini:UD-Q4_K_M", mode: "local" },
+      expect(patches).toEqual([
+        expect.objectContaining({
+          runtime: expect.objectContaining({
+            model: "localmodels-library/inkling-2-mini",
+          }),
+        }),
       ]),
     );
 

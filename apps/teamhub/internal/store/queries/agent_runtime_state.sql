@@ -204,7 +204,7 @@ SELECT EXISTS (
 SELECT context_key, tenant_id, agent_actor_id, agent_management_id, context_kind,
     task_id, target_residency, next_input_sequence,
     state_revision, room_id, membership_epoch_id, terminal_reason, terminated_at,
-    document_id, room_kind, task_archive_suspended
+    document_id, room_kind, task_archive_suspended, compaction_state
 FROM agent_execution_contexts
 WHERE context_key=sqlc.arg(context_key)::text;
 
@@ -223,7 +223,7 @@ ORDER BY context.context_key FOR NO KEY UPDATE;
 SELECT context_key, tenant_id, agent_actor_id, agent_management_id, context_kind,
     task_id, target_residency, next_input_sequence,
     state_revision, room_id, membership_epoch_id, terminal_reason, terminated_at,
-    document_id, room_kind, task_archive_suspended
+    document_id, room_kind, task_archive_suspended, compaction_state
 FROM agent_execution_contexts
 WHERE context_key=sqlc.arg(context_key)::text
 FOR NO KEY UPDATE;
@@ -232,7 +232,7 @@ FOR NO KEY UPDATE;
 SELECT context_key, tenant_id, agent_actor_id, agent_management_id, context_kind,
     task_id, target_residency, next_input_sequence,
     state_revision, room_id, membership_epoch_id, terminal_reason, terminated_at,
-    document_id, room_kind, task_archive_suspended
+    document_id, room_kind, task_archive_suspended, compaction_state
 FROM agent_execution_contexts
 WHERE agent_management_id=sqlc.arg(agent_management_id)::text
 ORDER BY context_key;
@@ -243,7 +243,8 @@ SELECT context.context_key, context.tenant_id, context.agent_actor_id,
     context.target_residency, context.next_input_sequence,
     context.state_revision, context.room_id,
     context.membership_epoch_id, context.terminal_reason, context.terminated_at,
-    context.document_id, context.room_kind, context.task_archive_suspended
+    context.document_id, context.room_kind, context.task_archive_suspended,
+    context.compaction_state
 FROM agent_execution_contexts context
 WHERE NOT EXISTS (
     SELECT 1
@@ -262,7 +263,8 @@ SELECT context.context_key, context.tenant_id, context.agent_actor_id,
     context.target_residency, context.next_input_sequence,
     context.state_revision, context.room_id,
     context.membership_epoch_id, context.terminal_reason, context.terminated_at,
-    context.document_id, context.room_kind, context.task_archive_suspended
+    context.document_id, context.room_kind, context.task_archive_suspended,
+    context.compaction_state
 FROM agent_execution_contexts context
 WHERE context.agent_management_id=sqlc.arg(agent_management_id)::text
 ORDER BY context.context_key;
@@ -294,6 +296,17 @@ WHERE tenant_id=sqlc.arg(tenant_id)::text
   AND agent_actor_id=sqlc.arg(agent_actor_id)::text
   AND terminal_reason IS NULL
 RETURNING context_key;
+
+-- name: SetAgentExecutionContextCompactionState :execrows
+UPDATE agent_execution_contexts
+SET compaction_state=sqlc.narg(compaction_state)::jsonb,
+    updated_at=clock_timestamp()
+WHERE context_key=sqlc.arg(context_key)::text
+  AND terminal_reason IS NULL
+  AND (
+      sqlc.narg(expected_session_revision)::bigint IS NULL
+      OR session_revision=sqlc.narg(expected_session_revision)::bigint
+  );
 
 -- name: SetAgentExecutionContextResidency :execrows
 UPDATE agent_execution_contexts
@@ -925,6 +938,7 @@ UPDATE agent_execution_contexts
 SET session=NULL,session_provider_kind=NULL,session_schema_version=NULL,
     session_thread_id=NULL,session_configuration_revision=NULL,
     session_profile_revision=NULL,session_revision=0,session_updated_at=NULL,
+    compaction_state=NULL,
     updated_at=clock_timestamp()
 WHERE context_key=sqlc.arg(context_key)::text
   AND session IS NOT NULL
@@ -1095,6 +1109,7 @@ ORDER BY display_name,computer_id;
 -- The Agent Runners a Computer should hold: every active Agent its owner placed on it.
 SELECT COALESCE(registration.agent_management_id,'')::text AS agent_management_id,
        registration.actor_id,registration.tenant_id,registration.created_by_actor_id,
+       registration.agent_type,
        COALESCE(registration.local_runtime_type,'')::text AS local_runtime_type,
        registration.runtime_model,registration.runtime_reasoning_effort,
        COALESCE(registration.workspace_grant_id,'')::text AS workspace_grant_id,
@@ -1723,6 +1738,24 @@ WHERE computer_id=sqlc.arg(computer_id)::text;
 -- name: GetLocalComputerSpeechSnapshot :one
 SELECT snapshot
 FROM local_computer_speech_snapshots
+WHERE computer_id=sqlc.arg(computer_id)::text;
+
+-- name: UpsertLocalComputerTtsSnapshot :exec
+INSERT INTO local_computer_tts_snapshots(computer_id,snapshot,observed_at,updated_at)
+VALUES(sqlc.arg(computer_id)::text,sqlc.arg(snapshot)::jsonb,
+       sqlc.arg(observed_at)::timestamptz,clock_timestamp())
+ON CONFLICT (computer_id) DO UPDATE
+SET snapshot=EXCLUDED.snapshot,
+    observed_at=EXCLUDED.observed_at,
+    updated_at=EXCLUDED.updated_at;
+
+-- name: DeleteLocalComputerTtsSnapshot :exec
+DELETE FROM local_computer_tts_snapshots
+WHERE computer_id=sqlc.arg(computer_id)::text;
+
+-- name: GetLocalComputerTtsSnapshot :one
+SELECT snapshot
+FROM local_computer_tts_snapshots
 WHERE computer_id=sqlc.arg(computer_id)::text;
 
 -- name: ListLocalModelUsersOnComputer :many

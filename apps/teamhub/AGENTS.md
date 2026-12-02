@@ -123,6 +123,19 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   The instruction template describes the delegate's role without overriding
   its display name. Template migrations preserve custom instructions and
   advance only the profile configuration revision.
+- Starter Agents (`insertStarterAgent`) and General Agents spawned from Another
+  Me or another follower (`CreateSponsorAgent`) set
+  `agent_registrations.follows_another_me_runtime = true` while Web-created
+  Agents default to `false`. An in-place Runtime update to Another Me
+  (`ExecuteTenantAgentUpdate` on the same Computer and workspace grant) syncs
+  its idle followers on that placement in the same transaction (skipping busy
+  followers without failing Another Me's update, and keeping their follower
+  flag so they catch up on a later update). A Computer-wide model-source switch
+  (`SwitchComputerRuntime`) preserves the flag and locks Another Me before
+  General Agents in `actor_id` order to match `ExecuteTenantAgentUpdate`. An
+  explicit Runtime `PATCH` on a follower clears the flag; a stale runtime-only
+  `PATCH` whose target Runtime already matches the synced row settles as a
+  no-op so concurrent multi-Agent switches do not fail with a revision conflict.
 - Gmail canvas drafts persist their source digest alongside the provider draft ID.
   Preparing and executing a send confirmation both check the current authorized
   canvas against that source; changed recipients, body, or attachments require a
@@ -424,13 +437,18 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   seconds at most), and Soniox's HTTP status gives a refusal its code
   (`VOICE_KEY_REJECTED`, `VOICE_KEY_NO_BALANCE`,
   `VOICE_KEY_NO_REALTIME_PERMISSION`, else `VOICE_PROVIDER_UNAVAILABLE`).
-  Per-account voice transcription preferences live in `voice_settings`
-  (`GET/PUT /v0/tenants/{tenantId}/voice-settings`) and per-Computer local
-  speech snapshots live in `local_computer_speech_snapshots`
+  Per-account voice transcription and read-aloud preferences live in
+  `voice_settings` (`GET/PUT /v0/tenants/{tenantId}/voice-settings`),
+  per-Computer local speech snapshots live in `local_computer_speech_snapshots`
   (`GET/POST /v0/tenants/{tenantId}/local-computers/{computerId}/local-speech`,
   `POST .../local-speech/actions`, and internal
   `POST /v0/agent-runtime/local-computers/local-speech` publishing
-  `local-speech` invalidations). `voice_sessions.speech_config` persists the
+  `local-speech` invalidations), and per-Computer local TTS snapshots live in
+  `local_computer_tts_snapshots`
+  (`GET/POST /v0/tenants/{tenantId}/local-computers/{computerId}/local-tts`,
+  `POST .../local-tts/actions`, `POST .../local-tts/synthesize`, and internal
+  `POST /v0/agent-runtime/local-computers/local-tts` publishing `local-tts`
+  invalidations). `voice_sessions.speech_config` persists the
   resolved `SpeechDispatchConfig` for a session so LiveKit dispatch metadata
   stays identical across reconnects and reconciles, and archive transcript
   recovery routes `provider: "local"` sessions back to local ASR (via Node
@@ -487,8 +505,15 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   detail entry in `internal/app/handlers_model_source.go`).
 - A Computer's model source lives on the Computer
   (`internal/app/handlers_model_source.go`); TeamHub never stores a BYOK key.
-  A switch checks for running work, runs `apply` on the Computer, then moves
-  the owner's Agents on it in one transaction
+  On direct-Pi Computers (`ModelSourceStatus.direct_pi == true`), BYOK and
+  local model switches target `pi` Agents plus any legacy BYOK sentinel Agents
+  (`localmodels-byok` / `*/localmodels-byok`) via `OnlyRuntimeType: "pi"` in
+  `agentregistry.SwitchComputerRuntime` and `BusyComputerAgents`, leaving
+  external subscription Agents (`codex`, `claude`, `antigravity`) untouched
+  even while they have running work; legacy Daemons without `direct_pi` retain
+  previous unscoped switching semantics.
+  A switch checks for running work on targeted Agents, runs `apply` on the
+  Computer, then moves the owner's targeted Agents on it in one transaction
   (`agentregistry.SwitchComputerRuntime`). Both `apply` and the Agent switch run
   under a context detached from the HTTP client's cancellation (bounded by
   `modelSourceApplyLifetime`, 190 s) so navigating away mid-switch cannot leave

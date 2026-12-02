@@ -101,12 +101,16 @@ Gateway and runs Agents. The daemon exits with the app.
   naming them, with Try Again (reads it again), Show File and Quit; the file
   is never written over.
 - `src/main/local-server.ts`: LocalServer, the setup page's install
-  path. On Windows, install preflight checks both the install home and the
+  path. Install preflight rejects a previously refused location, checks
+  location writability, and on Windows checks both the install home and the
   Computer daemon directory (`<userData>/computer`) non-destructively via
-  `windowsPrivateLocation` before fetching Node or unpacking, so private-path
-  validation failures (such as symlink/junction ancestors or foreign target
-  ownership) fail immediately with the offending ancestor path or SID instead
-  of after enrollment. It reuses the pinned Node.js binary shipped with Computer
+  `windowsPrivateLocation` before migrating settings, pruning unused source
+  folders, fetching Node or unpacking, so private-path validation failures
+  (such as symlink/junction ancestors or foreign target ownership) fail
+  immediately with the offending ancestor path or SID instead of after
+  enrollment. A rejected selection blocks install until the user chooses a
+  valid folder or resets to the default. Setup reuses the pinned Node.js
+  binary shipped with Computer
   tools (`resources/runtime/bin/node(.exe)` via `bundledNodePath`, copied and
   SHA-256 verified into `<home>/desktop/node/v<version>/`, falling back to
   legacy bundled manifests or downloading in the download region's order,
@@ -598,17 +602,16 @@ Gateway and runs Agents. The daemon exits with the app.
   skeleton, TeamHub binaries, and offline native runtime) into the default home
   (`#startPrestage`, skipped for remote URLs, developer checkouts, unsupported
   macOS, or custom locations; on Windows it checks `windowsPrivateLocation`
-  first and never mutates setup UI progress or phase). The model gateway
-  (Bifrost) is never pre-fetched: inspection, BYOK model listing and endpoint
-  tests download nothing, and an install fetches the gateway only when its
-  source uses it (BYOK). Closing the setup window (`cancelPrestage()`) or
-  switching the install location (`chooseLocation()`) cancels the idle
-  pre-stage, while `runChild` awaits child exit on abort and
-  `#prestageSettling` drains prior cleanup so `.partial` cleanup and TeamHub
-  unquarantine abort cleanup never race a subsequent install. Starting Install
-  joins or reuses an in-flight or completed same-home pre-stage, so
-  `hosts.file_lock` is free and `source apply`/`stack apply` can resume partial
-  downloads with live progress instead of blocking on the lock. A byte
+  first and never mutates setup UI progress or phase). BYOK and local models
+  connect directly to Linger's bundled Pi with no separate Bifrost gateway:
+  inspection, BYOK model listing and endpoint tests download nothing. Closing
+  the setup window (`cancelPrestage()`) or switching the install location
+  (`chooseLocation()`) cancels the idle pre-stage, while `runChild` awaits child
+  exit on abort and `#prestageSettling` drains prior cleanup so `.partial`
+  cleanup and TeamHub unquarantine abort cleanup never race a subsequent
+  install. Starting Install joins or reuses an in-flight or completed same-home
+  pre-stage, so `hosts.file_lock` is free and `library download` can resume
+  partial downloads with live progress instead of blocking on the lock. A byte
   counter's `subject` (installer `ProgressCounter.subject`, `source` for the
   desktop's own source download) carries into `transfer.subject`/`name`, and
   the page's line words only fetched bytes as downloads (`bundled` keeps the
@@ -668,7 +671,8 @@ Gateway and runs Agents. The daemon exits with the app.
   step, the start failure page and the tray; the Web client's Settings runs
   the same save through the preload's `diagnostics.save`. The zip holds the
   Desktop logs, `computer/state/service-logs`, and `config.json`, the
-  installer job JSON and logs, the instance JSON and service logs under each
+  installer job JSON and logs (including the last two `installer --resume`
+  runs' `resume.log`), the instance JSON and service logs under each
   install home. Credential files (`gateway.json`, `daemon-identity.json`,
   `caller.key`, `control.key`, `credential.json`, `launch.html`, `*.env`,
   `*.input.json`, keys, cookies, databases) never go in, every saved voice key
@@ -793,17 +797,30 @@ Gateway and runs Agents. The daemon exits with the app.
   throttling on a main view that disables it. Only a window the main page
   itself opened is kept; one from a frame in it is destroyed. It opens at the
   bottom right of the main window's screen. Recording (`linger-voice-window-<n>`)
-  keeps its native title bar and resizes down to 240x96. On macOS (`darwin`),
-  Voice Mode (`linger-voice-window-island-<n>`, advertised via
-  `lingerDesktop.voiceWindow.framelessIsland`) opens as a frameless transparent
-  capsule (`360x48`, `resizable: false` throughout to avoid Electron's
-  unsupported resizable-transparent window combination) matching the in-page
-  pill and moved via `-webkit-app-region: drag`; expanding or collapsing the
-  conversation drawer resizes it programmatically through
-  `lingerDesktop.voiceWindow.setBounds` (`IPC.voiceWindowSetBounds`, clamped to
-  the display work area, returning to `360x48` plus any active banner/footer
-  when collapsed and at least `360x200` when expanded). Windows and Linux stay
-  on the framed window path until natively verified. Its title is the one
+  keeps its native title bar and resizes down to 240x96. On macOS (`darwin`)
+  and Windows (`win32`), Voice Mode (`linger-voice-window-island-inset-<n>`,
+  negotiated via `lingerDesktop.voiceWindow.framelessIsland` and
+  `framelessIslandInset`, while legacy `linger-voice-window-island-<n>` pages
+  keep `inset: 0` at `360x48` for mixed-version compatibility) opens as a
+  frameless transparent capsule (`392x80`, wrapping the `360x48` pill in a
+  16 px transparent outer shadow buffer so CSS draws the floating drop shadow
+  while `hasShadow: false`, `roundedCorners: false`, and on Windows
+  `thickFrame: false` prevent macOS's 1 px dark NSWindow border line and
+  Windows DWM rectangular frame/shadow/focus-loss corner artifacts outside the
+  CSS pill, and initial placement subtracts the inset so the visible pill keeps
+  the same 24 px screen margin), with explicit initial bounds clamped to the
+  display work area so Chromium's `window.open` popup minimum height does not
+  clamp it and `resizable: false` throughout to avoid Electron's unsupported
+  resizable-transparent window combination, matching the in-page pill and moved
+  via `-webkit-app-region: drag`; expanding or collapsing the conversation
+  drawer resizes it programmatically through `lingerDesktop.voiceWindow.setBounds`
+  (`IPC.voiceWindowSetBounds`, clamping both `setMinimumSize` and `setBounds`
+  to the display work area, returning `{ applied, bounds }` measured from the
+  native window so the SPA never assumes an unapplied resize, returning to
+  `360x48` plus any active banner/footer and shadow buffer when collapsed and at
+  least `360x200` plus shadow buffer when expanded). Linux stays on the
+  framed window path because transparent windows depend on an active
+  compositor. Its title is the one
   the page gives it in the interface language (in English, "Meeting"); a blank
   title keeps "Linger". It cannot be minimized, and closing it ends the call or
   the recording; it has no way back into the page or to the main window, and
@@ -1008,11 +1025,15 @@ Gateway and runs Agents. The daemon exits with the app.
   then `library cancel` for each `loading` model, `library status` every
   500 ms for up to 10 s until none is loading, and `library unload` for each
   model the last read shows `loaded`; a model still loading then is a stop
-  failure), to end its foundations
-  controller under `runtime/model-services` (`foundations stop`), and to stop
-  the stack's processes and the gateway the tool started, the library's
-  Bifrost included (`stack down`); it downloads nothing, and Linger does not
-  end the tool's processes itself. Every stop command runs even when an
+  failure), to retire any legacy foundations controller under
+  `runtime/model-services` via its authenticated loopback `/v1/controller/stop`
+  endpoint (`model-gateway.ts`), to run `stack down` best-effort when legacy
+  `stacks/*.run.json` or `runs/*.run.json` records remain, and to remove legacy
+  model gateway
+  descriptor/state files (without scanning or signalling orphaned pre-direct-Pi
+  Bifrost processes); it downloads nothing, and Linger does not signal external
+  tool PIDs itself. Every stop
+  command runs even when an
   earlier command fails. A present tool kit that fails verification makes
   the stop fail, so the uninstaller retains the application for repair and
   retry.
@@ -1028,8 +1049,9 @@ Gateway and runs Agents. The daemon exits with the app.
   escalation), then runs `installer.js --home <default home> [--extra-home <custom>] --stop --instance desktop`
   under `ELECTRON_RUN_AS_NODE` with output in `<home>/installer/quit-stop.log`.
   That stops every local background service (`teamhub`, `livekit`,
-  `node-services`, `web`, `postgres`), the model controller (`foundations`),
-  and local models/Bifrost. Desktop waits up to `QUIT_STOP_WAIT_MS` (20 s) so
+  `node-services`, `web`, `postgres`), unloads local models, and performs
+  best-effort retirement of any legacy foundations controller. Desktop waits up
+  to `QUIT_STOP_WAIT_MS` (20 s) so
   processes and ports release cleanly before `app.exit(0)`, detaching only if
   teardown exceeds that budget. If the installed kit fails verification, the
   helper exits with a failure and logs the repair guidance; the app still
@@ -1152,7 +1174,8 @@ building a package.
   one (`resources/computer/` when packaged, `dist/computer/` from source).
 - `LINGER_BRIDGE_STATE_DIR`: where an older version's bridge kept its state,
   for the one-time migration.
-- `LINGER_CODEX_PATH`, `LINGER_CLAUDE_PATH`, `LINGER_PI_PATH`: absolute
+- `LINGER_CODEX_PATH`, `LINGER_CLAUDE_PATH`, `LINGER_PI_PATH`, and
+  `LINGER_ANTIGRAVITY_PATH`: absolute
   runtime paths for the daemon config. Other `LINGER_*` and `ELECTRON_*`
   variables do not reach the daemon. The config's
   `runtimeEnvironment` (the local server's runtime: these paths plus
@@ -1258,3 +1281,15 @@ building a package.
   observation runs periodic health probes (recording each failed probe name
   individually per poll) and consumes `computer.failed` /
   `local-server.unreachable` via `HealthWatchdogModule.recordCrash()`.
+- `ChangelogClient` (`src/main/changelog.ts`) reads structured bilingual
+  `changelog.json` feeds (`changelogFeedUrls` and `isAllowedUpdateFeedUrl` in
+  `update-manifest.ts`, sharing `allowLoopbackUpdateFeed` from `config.ts`)
+  over the proxy-aware `outboundFetch` with bounded response reads (512 KiB
+  cap) and post-redirect scheme validation, caches to
+  `<userData>/changelog-cache.json`, and falls back offline to whichever of the
+  disk cache or build-time `__BUNDLED_CHANGELOG__` snapshot
+  (`scripts/build-steps.mjs`, built from `docs/changelog/releases.json`) holds
+  the newer release. `DesktopIpcModule` exposes
+  `window.lingerDesktop.update.getChangelog()` and `markChangelogSeen(version)`
+  and persists `lastSeenChangelogVersion` in `config.json` (returned on
+  `update.getInfo()`).

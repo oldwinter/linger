@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { isWindowsReservedName } from "@linger/service-kit";
 import { withDirectoryLock } from "./filesystem-lock.js";
 import {
   markMemoryChanged,
@@ -32,7 +33,8 @@ function readableName(value: string): string {
     .replace(/\s+/gu, " ")
     .replace(/^[. ]+|[. ]+$/gu, "");
   // Keep room for the date, extension and a disambiguating ID even for CJK titles.
-  return [...clean].slice(0, 48).join("") || "Untitled";
+  const name = [...clean].slice(0, 48).join("") || "Untitled";
+  return isWindowsReservedName(name) ? `_${name}` : name;
 }
 
 /** Published page IDs stay stable. Only filenames in the reader's tree use titles. */

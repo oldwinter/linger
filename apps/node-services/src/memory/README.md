@@ -673,7 +673,7 @@ subject's lane is free, so a subject still busy with its own earlier work does n
   only dated arrangements from meetings and the Human's own words (appointments, classes, trips, bookings), promises
   between people, unanswered questions, things blocked on outside conditions and things the Human explicitly asked to
   track; ordinary tasks given to Agents, finished items and Agents' requests and suggestions are left out. The call
-  always uses medium reasoning effort, and its input carries the program-computed dates and weekdays of the next 14
+  always uses low reasoning effort, and its input carries the program-computed dates and weekdays of the next 14
   days plus the end dates of this week, next week and this month; a relative period always resolves to its last day.
   When the day's Sessions exceed 100,000 characters in total, they are read in parts (a very large single Session is
   split by lines), each part seeing the items left by the previous one, and only the net result is written in one
@@ -726,8 +726,10 @@ boundary:
 These steps call Memory module functions directly, never a shell or `pnpm` child process.
 
 Memory update generation runs through `src/runtime-model-call.ts` on the Computer of that Human's Another Me, with
-Codex's or Claude's default model. The day read uses a step-limited Agent loop that validates the profile edits and
-the Daily separately. Tracking and Dreaming use structured model output. Session facts take at most 16 windows per
+Codex's or Claude's default model. Each model attempt to generate the Daily has a 15-minute deadline, including
+standalone Daily calls. The combined day read validates the profile edits and the Daily separately and counts the
+conversations and action schema when deciding whether to split.
+Tracking and Dreaming use structured model output. Session facts take at most 16 windows per
 call and return each window's facts by `window_sha256`. The personal knowledge query itself calls no second answering
 model; it only does deterministic search and Evidence packaging, and the final answer comes from the Agent Runtime
 that made the tool call. LLM Wiki generates candidate pages step by step through the same Runtime; see

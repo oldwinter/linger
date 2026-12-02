@@ -22,9 +22,11 @@ import { matchLanguage, translator } from "../i18n/language.js";
 import { quitRequested } from "./app-window.js";
 import { BundleStoreModule } from "./bundle-store.js";
 import { BundleUpdaterModule } from "./bundle-updater.js";
+import { ChangelogClient } from "./changelog.js";
 import { CredentialStore } from "./computer-credential.js";
 import {
   ComputerDaemonModule,
+  RUNTIME_PATHS,
   protectWithDaemon,
   spawnDaemon,
 } from "./computer-daemon.js";
@@ -93,6 +95,7 @@ import { leaveInstallDir } from "./working-directory.js";
 declare const __DESKTOP_VERSION__: string;
 declare const __SOURCE_ARCHIVE__: SourceArchive | null;
 declare const __SOURCE_DEPENDENCIES__: SourceDependencies | null;
+declare const __BUNDLED_CHANGELOG__: unknown;
 const VERSION = __DESKTOP_VERSION__;
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -837,6 +840,15 @@ async function main(): Promise<void> {
         openWithXdg,
         showItemInFolder: (filePath) => shell.showItemInFolder(filePath),
       }),
+      changelog: new ChangelogClient({
+        cacheFile: path.join(userData, "changelog-cache.json"),
+        bundled:
+          typeof __BUNDLED_CHANGELOG__ !== "undefined"
+            ? __BUNDLED_CHANGELOG__
+            : null,
+        fetch: outboundFetch,
+        log,
+      }),
     }),
   ];
   const host = new ModuleHost(modules, { config, log, bus });
@@ -1125,11 +1137,7 @@ async function daemonEnv(
     if (value === undefined || /^(ELECTRON_|LINGER_)/i.test(name)) continue;
     env[name] = value;
   }
-  for (const name of [
-    "LINGER_CODEX_PATH",
-    "LINGER_CLAUDE_PATH",
-    "LINGER_PI_PATH",
-  ]) {
+  for (const name of Object.values(RUNTIME_PATHS)) {
     const value = process.env[name];
     if (value) env[name] = value;
   }

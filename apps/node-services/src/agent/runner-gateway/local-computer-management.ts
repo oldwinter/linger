@@ -1,4 +1,8 @@
 import {
+  findRuntimeModelMatch,
+  normalizeLocalPiModel,
+} from "@linger/service-kit/local-pi-model";
+import {
   formatRuntimeFailureDetail,
   isSupportedLocalRuntimeType,
   type LocalRuntimeType,
@@ -14,6 +18,12 @@ import type {
   LocalSpeechActionAck,
   LocalSpeechActionCommand,
 } from "./runner-local-speech.js";
+import type {
+  LocalTtsActionAck,
+  LocalTtsActionCommand,
+  LocalTtsSynthesizeCommand,
+  LocalTtsSynthesizeResult,
+} from "./runner-local-tts.js";
 import type {
   BrowserConnectionStatus,
   ByokConfigInput,
@@ -125,6 +135,16 @@ export const FIRST_LOCAL_MODELS_FORCE_LOAD_COMPUTER_VERSION = "0.70.0";
 // The first release that accepts start_pairing and cancel_pairing browser
 // connection commands and emits optional pairing fields on status.
 export const FIRST_BROWSER_PAIRING_COMPUTER_VERSION = "0.71.0";
+
+// The first release that decodes `"none"` in `ModelInvoke.reasoning_effort`.
+// Older Computers reject `"none"` and fail or close the connection, so Agent
+// Service downgrades `"none"` to `"low"` for releases below this floor.
+export const FIRST_MODEL_INVOKE_NONE_EFFORT_COMPUTER_VERSION = "0.72.0";
+
+// The first release that understands the `local_voice_tts` welcome feature and
+// handles `runner.local_tts`, `execute:local_tts_action`, and
+// `execute:local_tts_synthesize`.
+export const FIRST_LOCAL_VOICE_TTS_COMPUTER_VERSION = "0.73.0";
 
 const COMPUTER_RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
@@ -246,6 +266,12 @@ export interface LocalComputerManagement {
   transcribeLocalAsr?(
     command: LocalAsrTranscribeCommand,
   ): Promise<LocalAsrTranscribeResult>;
+
+  actOnLocalTts?(command: LocalTtsActionCommand): Promise<LocalTtsActionAck>;
+
+  synthesizeLocalTts?(
+    command: LocalTtsSynthesizeCommand,
+  ): Promise<LocalTtsSynthesizeResult>;
 
   modelSource?(command: LocalModelSourceCommand): Promise<{
     readonly status?: ModelSourceStatus;
@@ -436,11 +462,36 @@ export class LocalModelUnavailableError extends LocalComputerPlacementError {
 
 export class LocalRuntimeAuthenticationRequiredError extends LocalComputerPlacementError {
   readonly code = "RUNTIME_AUTHENTICATION_REQUIRED";
+  readonly failure: RuntimeExecutionFailure;
 
-  constructor(message = "Local Runtime authentication is required") {
+  constructor(
+    runtimeType: LocalRuntimeType,
+    message = "Local Runtime authentication is required",
+  ) {
     super(message);
     this.name = "LocalRuntimeAuthenticationRequiredError";
+    this.failure = {
+      code: "authentication_required",
+      runtime_type: runtimeType,
+    };
   }
+}
+
+/**
+ * Structured Run failure carried by a local Computer placement or readiness
+ * error, so activation and the Run loop classify the same set of causes.
+ */
+export function localComputerRunFailure(
+  error: unknown,
+): RuntimeExecutionFailure | null {
+  if (
+    error instanceof LocalComputerModelError ||
+    error instanceof LocalModelUnavailableError ||
+    error instanceof LocalRuntimeAuthenticationRequiredError
+  ) {
+    return error.failure;
+  }
+  return null;
 }
 
 export class LocalAgentRunnerReadinessError extends LocalComputerPlacementError {
@@ -665,19 +716,14 @@ export const resolveOperationModel = (
   };
 };
 
+export { normalizeLocalPiModel };
+
 export const findRuntimeModel = (
   catalog: LocalRuntimeModelCatalog,
   runtimeType: LocalRuntimeType,
   modelId: string,
-): LocalRuntimeModelDefinition | undefined => {
-  const models = catalog[runtimeType];
-  const exact = models.find(({ id }) => id === modelId);
-  if (exact) return exact;
-  if (modelId === `${runtimeType}-default` && models.length > 0) {
-    return models.find(({ isDefault }) => isDefault === true) ?? models[0];
-  }
-  return undefined;
-};
+): LocalRuntimeModelDefinition | undefined =>
+  findRuntimeModelMatch(catalog[runtimeType], runtimeType, modelId);
 
 /** Claude reports no context window. On the signed-in account a model runs
  * with Anthropic's standard window unless its id selects the 1M one. */
@@ -729,7 +775,7 @@ export const runtimeModelCatalogForComputer = (
   if (localModelsSnapshot?.available) {
     for (const row of localModelsSnapshot.models) {
       if (row.pi_model) {
-        localModelsByPiId.set(row.pi_model, row);
+        localModelsByPiId.set(normalizeLocalPiModel(row.pi_model), row);
       }
     }
   }
@@ -767,7 +813,9 @@ export const runtimeModelCatalogForComputer = (
       const contextWindow = resolveModelContextWindow(
         runtimeType,
         model,
-        runtimeType === "pi" ? localModelsByPiId.get(model.id) : undefined,
+        runtimeType === "pi"
+          ? localModelsByPiId.get(normalizeLocalPiModel(model.id))
+          : undefined,
       );
       return {
         id: model.id,

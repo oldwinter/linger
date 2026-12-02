@@ -262,7 +262,7 @@ describe("extractArchiveFallback", () => {
 
     await expect(
       extractZip(symlinkZip, symlinkOut, () => true, { strip: -1 }),
-    ).rejects.toThrow("Invalid zip strip count.");
+    ).rejects.toThrow("Invalid zip strip option.");
 
     // Symlink POSIX mode bits carried under MS-DOS hostOs (0) must also be rejected.
     const dosSymlinkZip = path.join(root, "dos-symlink.zip");

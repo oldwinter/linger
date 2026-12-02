@@ -126,8 +126,9 @@ take precedence.
   credential.
 - Fixed Context activation prepares the Context workspace, publishes the
   Context View, configures CLI, and creates or resumes the Provider Runtime.
-  When the Computer does not offer the Agent's model or reasoning effort,
-  activation finishes every queued Run as failed with `model_not_offered`, so
+  When the Computer does not offer the Agent's model or reasoning effort, or
+  the Runtime requires authentication, activation finishes every queued Run as
+  failed with `model_not_offered` or `authentication_required`, so
   the Room shows the cause; the next input activates again. Ordinary
   resource reads do not repeat activation or replace filesystem policy. Keep
   this a fixed pipeline, not a dynamic hook registry.
@@ -264,12 +265,25 @@ take precedence.
   seven-value set so older Agent Services accept it, and publishes the full
   model-advertised efforts in `runner.runtime_diagnostics` once welcome names
   `dynamic_reasoning_efforts`.
-- `antigravity_usage_provider` in `runner.welcome`'s `service_features` is
-  advertised to every Computer (a Daemon ignores an unknown feature); a Daemon
-  that sees it reports `provider: "antigravity"` on Antigravity terminal
-  `RunUsage` entries, and downgrades to `"unknown"` (including on retained
-  event replay) when talking to an older Agent Service. TeamHub accepts both
-  `"antigravity"` and `"unknown"` for `antigravity` runs.
+- `antigravity_usage_provider` and `pi_usage_provider` in `runner.welcome`'s
+  `service_features` are advertised to every Computer (a Daemon ignores an
+  unknown feature); a Daemon that sees them reports `provider: "antigravity"`
+  / `"pi"` on Antigravity / Pi terminal `RunUsage` entries, and downgrades to
+  `"unknown"` (including on retained event replay) when talking to an older
+  Agent Service. TeamHub accepts both `"antigravity"` and `"unknown"` for
+  `antigravity` runs, and both `"pi"` and `"unknown"` for `pi` runs.
+- `model_invoke_usage_details` and `session_compact_usage` in
+  `runner.welcome`'s `service_features` are advertised to every Computer:
+  `model_invoke_usage_details` unlocks optional `input_includes_cached`,
+  `cache_write_input_tokens`, and `reasoning_tokens` on `ModelInvoked.usage`
+  (with `input_tokens` as total input including cached reads and cache writes,
+  falling back cleanly to uncached `input_tokens` for older Daemons without
+  `input_includes_cached` on Claude and Pi), and `session_compact_usage` unlocks
+  optional `model`, `usage`, and per-model `usage_entries` on `SessionCompacted`.
+  Matched `model_invoke` and `session.compact` receipts (including yielded and
+  caller-aborted calls that spent tokens or compacted) report usage to
+  TeamHub's standalone `POST /v0/agent-runtime/usage-totals` route
+  (`agent_usage_totals`).
 - Explicit model selection on `execute` `model_invoke` (`model`) is sent only
   to Computer 0.62.0 or later (`FIRST_MODEL_INVOKE_MODEL_COMPUTER_VERSION`),
   because an older Computer rejects unknown envelope fields and closes the
@@ -287,6 +301,12 @@ take precedence.
   `wake_local_model: true` and receive extra cold-load wait grace
   (`MODEL_INVOKE_LOCAL_LOAD_GRACE_MS`) when targeting an unloaded local Pi
   model.
+- Reasoning effort `"none"` on `execute` `model_invoke` goes only to Computer
+  0.72.0 or later (`FIRST_MODEL_INVOKE_NONE_EFFORT_COMPUTER_VERSION`), because
+  older Computers reject `"none"` and fail or close the connection; Agent
+  Service downgrades `"none"` to `"low"` for older releases, while `0.72.0`+
+  Daemons clamp `"none"` per model against discovered reasoning efforts (or pass
+  `--thinking disabled` on Claude when the model omits effort options).
 - For local Pi Run selection and prompt sizing:
   `runtimeModelCatalogForComputer()` overlays `runner.local_models`
   `effective_posture.context_tokens` when `state === "loaded"` and restores
@@ -336,6 +356,19 @@ take precedence.
   (`FIRST_ANTIGRAVITY_SESSION_COMPACTION_COMPUTER_VERSION`), because Computers
   on 0.65.0 and earlier reject `"antigravity"` in `SessionCompact.runtime_type`
   and close the connection.
+- `context-restart` durable compaction lifecycle: `succeeded_runs`,
+  `period_started_at_ms`, `last_run_at_ms`, `notice_pending`, and
+  `notice_message_id` persist on TeamHub `agent_execution_contexts.compaction_state`
+  without bumping `state_revision`, hydrating synchronously from the already-loaded
+  Context record so `user message -> provider_ready` adds zero network round
+  trips. State survives 20-minute `idle_suspend` and Agent Service restarts
+  (`IDLE_TIMER` restores remaining future delay on Context bind), retries a
+  failed write on `flush()` before maintenance suspend, idle teardown (which
+  rechecks ownership and pending activations after `flush()`), shutdown close
+  (`ContextExecutor.stop()` before Runtime state closes), or stale-session clears
+  (`onBeforeClear` / `onBeforeSessionClear`, only when clearing), fences compaction
+  writes with `epoch` and Meta `expected_session_revision`, and resets atomically
+  when the native Runtime Session is cleared.
 - `antigravity_history` in `runner.welcome`'s `service_features` is advertised
   to every Computer (a Daemon ignores an unknown feature); only a Daemon that
   sees it returns `antigravity_transcript` history inspection results. Agent

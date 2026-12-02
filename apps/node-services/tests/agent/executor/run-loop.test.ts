@@ -36,6 +36,7 @@ import {
   isSensitiveField,
 } from "../../../src/agent/observability/agent-log.js";
 import { RunnerOperationError } from "../../../src/agent/runner-gateway/runner-gateway.js";
+import { LocalRuntimeAuthenticationRequiredError } from "../../../src/agent/runner-gateway/local-computer-management.js";
 import { RunnerOperationInputError } from "../../../src/agent/runner-gateway/runner-operation.js";
 import type {
   RuntimeStatusPublisher,
@@ -3592,6 +3593,33 @@ describe("RunLoop", () => {
     harness.state.close();
   });
 
+  it.each(["antigravity", "claude"] as const)(
+    "classifies post-activation %s authentication_required failures instead of unclassified",
+    async (runtimeType) => {
+      const harness = createHarness();
+      harness.provider.startErrors.push(
+        new LocalRuntimeAuthenticationRequiredError(runtimeType),
+      );
+      const runId = enqueue(harness.state, message("auth-expired"));
+
+      harness.execution.start();
+      await vi.waitFor(() =>
+        expect(harness.state.getLocalRun(runId)?.status).toBe("failed"),
+      );
+      const run = harness.state.getLocalRun(runId);
+      expect(run?.terminal).toMatchObject({ type: "failed" });
+      expect(
+        run?.terminal?.type === "failed" ? run.terminal.failure : undefined,
+      ).toEqual({
+        code: "authentication_required",
+        runtime_type: runtimeType,
+      });
+      expect(harness.provider.starts).toHaveLength(1);
+      await harness.execution.drain({ cancelActive: false });
+      harness.state.close();
+    },
+  );
+
   it("does not retry an ambiguous Provider start failure", async () => {
     const harness = createHarness();
     harness.provider.startErrors.push(new Error("start outcome unknown"));
@@ -4278,6 +4306,37 @@ describe("RunLoop session compaction", () => {
         signal: new AbortController().signal,
       }),
     ).rejects.toThrow("Runtime compaction failed");
+    harness.state.close();
+  });
+
+  it("aborts compaction for new work and runs the input without failing or deferring", async () => {
+    const harness = createHarness();
+    harness.state.setRuntimeSession({ threadId: "thread-1" });
+    const run = new FakeRun();
+    harness.provider.runs.push(run);
+    let compactStarted!: () => void;
+    const compactStartedPromise = new Promise<void>((resolve) => {
+      compactStarted = resolve;
+    });
+    harness.provider.compactSession = async (_session, options) => {
+      compactStarted();
+      return await new Promise((_, reject) =>
+        options.signal.addEventListener(
+          "abort",
+          () => reject(new ProviderRunInterruptedError("aborted")),
+          { once: true },
+        ),
+      );
+    };
+    const compacting = harness.execution.compactSession({
+      signal: new AbortController().signal,
+    });
+    await compactStartedPromise;
+    enqueue(harness.state, message("arrived-mid-compact"));
+    harness.execution.notifyWorkAvailable();
+    await expect(compacting).resolves.toEqual({ status: "input_arrived" });
+    run.complete("done");
+    await harness.execution.drain({ cancelActive: false });
     harness.state.close();
   });
 });

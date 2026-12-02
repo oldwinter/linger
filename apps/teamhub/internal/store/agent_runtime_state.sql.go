@@ -548,6 +548,7 @@ UPDATE agent_execution_contexts
 SET session=NULL,session_provider_kind=NULL,session_schema_version=NULL,
     session_thread_id=NULL,session_configuration_revision=NULL,
     session_profile_revision=NULL,session_revision=0,session_updated_at=NULL,
+    compaction_state=NULL,
     updated_at=clock_timestamp()
 WHERE context_key=$1::text
   AND session IS NOT NULL
@@ -584,6 +585,16 @@ WHERE computer_id=$1::text
 
 func (q *Queries) DeleteLocalComputerSpeechSnapshot(ctx context.Context, computerID string) error {
 	_, err := q.db.Exec(ctx, deleteLocalComputerSpeechSnapshot, computerID)
+	return err
+}
+
+const deleteLocalComputerTtsSnapshot = `-- name: DeleteLocalComputerTtsSnapshot :exec
+DELETE FROM local_computer_tts_snapshots
+WHERE computer_id=$1::text
+`
+
+func (q *Queries) DeleteLocalComputerTtsSnapshot(ctx context.Context, computerID string) error {
+	_, err := q.db.Exec(ctx, deleteLocalComputerTtsSnapshot, computerID)
 	return err
 }
 
@@ -636,7 +647,7 @@ const getAgentExecutionContext = `-- name: GetAgentExecutionContext :one
 SELECT context_key, tenant_id, agent_actor_id, agent_management_id, context_kind,
     task_id, target_residency, next_input_sequence,
     state_revision, room_id, membership_epoch_id, terminal_reason, terminated_at,
-    document_id, room_kind, task_archive_suspended
+    document_id, room_kind, task_archive_suspended, compaction_state
 FROM agent_execution_contexts
 WHERE context_key=$1::text
 `
@@ -658,6 +669,7 @@ type GetAgentExecutionContextRow struct {
 	DocumentID           pgtype.Text        `json:"document_id"`
 	RoomKind             pgtype.Text        `json:"room_kind"`
 	TaskArchiveSuspended bool               `json:"task_archive_suspended"`
+	CompactionState      []byte             `json:"compaction_state"`
 }
 
 func (q *Queries) GetAgentExecutionContext(ctx context.Context, contextKey string) (GetAgentExecutionContextRow, error) {
@@ -680,6 +692,7 @@ func (q *Queries) GetAgentExecutionContext(ctx context.Context, contextKey strin
 		&i.DocumentID,
 		&i.RoomKind,
 		&i.TaskArchiveSuspended,
+		&i.CompactionState,
 	)
 	return i, err
 }
@@ -1374,6 +1387,19 @@ WHERE computer_id=$1::text
 
 func (q *Queries) GetLocalComputerSpeechSnapshot(ctx context.Context, computerID string) ([]byte, error) {
 	row := q.db.QueryRow(ctx, getLocalComputerSpeechSnapshot, computerID)
+	var snapshot []byte
+	err := row.Scan(&snapshot)
+	return snapshot, err
+}
+
+const getLocalComputerTtsSnapshot = `-- name: GetLocalComputerTtsSnapshot :one
+SELECT snapshot
+FROM local_computer_tts_snapshots
+WHERE computer_id=$1::text
+`
+
+func (q *Queries) GetLocalComputerTtsSnapshot(ctx context.Context, computerID string) ([]byte, error) {
+	row := q.db.QueryRow(ctx, getLocalComputerTtsSnapshot, computerID)
 	var snapshot []byte
 	err := row.Scan(&snapshot)
 	return snapshot, err
@@ -2129,7 +2155,7 @@ const listAgentExecutionContextsByManagementID = `-- name: ListAgentExecutionCon
 SELECT context_key, tenant_id, agent_actor_id, agent_management_id, context_kind,
     task_id, target_residency, next_input_sequence,
     state_revision, room_id, membership_epoch_id, terminal_reason, terminated_at,
-    document_id, room_kind, task_archive_suspended
+    document_id, room_kind, task_archive_suspended, compaction_state
 FROM agent_execution_contexts
 WHERE agent_management_id=$1::text
 ORDER BY context_key
@@ -2152,6 +2178,7 @@ type ListAgentExecutionContextsByManagementIDRow struct {
 	DocumentID           pgtype.Text        `json:"document_id"`
 	RoomKind             pgtype.Text        `json:"room_kind"`
 	TaskArchiveSuspended bool               `json:"task_archive_suspended"`
+	CompactionState      []byte             `json:"compaction_state"`
 }
 
 func (q *Queries) ListAgentExecutionContextsByManagementID(ctx context.Context, agentManagementID string) ([]ListAgentExecutionContextsByManagementIDRow, error) {
@@ -2180,6 +2207,7 @@ func (q *Queries) ListAgentExecutionContextsByManagementID(ctx context.Context, 
 			&i.DocumentID,
 			&i.RoomKind,
 			&i.TaskArchiveSuspended,
+			&i.CompactionState,
 		); err != nil {
 			return nil, err
 		}
@@ -2430,6 +2458,7 @@ func (q *Queries) ListAgentPerRoomMetaContextCandidates(ctx context.Context, age
 const listAgentRunnerPlacementsOnComputer = `-- name: ListAgentRunnerPlacementsOnComputer :many
 SELECT COALESCE(registration.agent_management_id,'')::text AS agent_management_id,
        registration.actor_id,registration.tenant_id,registration.created_by_actor_id,
+       registration.agent_type,
        COALESCE(registration.local_runtime_type,'')::text AS local_runtime_type,
        registration.runtime_model,registration.runtime_reasoning_effort,
        COALESCE(registration.workspace_grant_id,'')::text AS workspace_grant_id,
@@ -2448,6 +2477,7 @@ type ListAgentRunnerPlacementsOnComputerRow struct {
 	ActorID                string      `json:"actor_id"`
 	TenantID               string      `json:"tenant_id"`
 	CreatedByActorID       string      `json:"created_by_actor_id"`
+	AgentType              string      `json:"agent_type"`
 	LocalRuntimeType       string      `json:"local_runtime_type"`
 	RuntimeModel           string      `json:"runtime_model"`
 	RuntimeReasoningEffort pgtype.Text `json:"runtime_reasoning_effort"`
@@ -2470,6 +2500,7 @@ func (q *Queries) ListAgentRunnerPlacementsOnComputer(ctx context.Context, compu
 			&i.ActorID,
 			&i.TenantID,
 			&i.CreatedByActorID,
+			&i.AgentType,
 			&i.LocalRuntimeType,
 			&i.RuntimeModel,
 			&i.RuntimeReasoningEffort,
@@ -2983,7 +3014,8 @@ SELECT context.context_key, context.tenant_id, context.agent_actor_id,
     context.target_residency, context.next_input_sequence,
     context.state_revision, context.room_id,
     context.membership_epoch_id, context.terminal_reason, context.terminated_at,
-    context.document_id, context.room_kind, context.task_archive_suspended
+    context.document_id, context.room_kind, context.task_archive_suspended,
+    context.compaction_state
 FROM agent_execution_contexts context
 WHERE NOT EXISTS (
     SELECT 1
@@ -3012,6 +3044,7 @@ type ListRuntimeAgentExecutionContextsRow struct {
 	DocumentID           pgtype.Text        `json:"document_id"`
 	RoomKind             pgtype.Text        `json:"room_kind"`
 	TaskArchiveSuspended bool               `json:"task_archive_suspended"`
+	CompactionState      []byte             `json:"compaction_state"`
 }
 
 func (q *Queries) ListRuntimeAgentExecutionContexts(ctx context.Context) ([]ListRuntimeAgentExecutionContextsRow, error) {
@@ -3040,6 +3073,7 @@ func (q *Queries) ListRuntimeAgentExecutionContexts(ctx context.Context) ([]List
 			&i.DocumentID,
 			&i.RoomKind,
 			&i.TaskArchiveSuspended,
+			&i.CompactionState,
 		); err != nil {
 			return nil, err
 		}
@@ -3057,7 +3091,8 @@ SELECT context.context_key, context.tenant_id, context.agent_actor_id,
     context.target_residency, context.next_input_sequence,
     context.state_revision, context.room_id,
     context.membership_epoch_id, context.terminal_reason, context.terminated_at,
-    context.document_id, context.room_kind, context.task_archive_suspended
+    context.document_id, context.room_kind, context.task_archive_suspended,
+    context.compaction_state
 FROM agent_execution_contexts context
 WHERE context.agent_management_id=$1::text
 ORDER BY context.context_key
@@ -3080,6 +3115,7 @@ type ListRuntimeAgentExecutionContextsByManagementIDRow struct {
 	DocumentID           pgtype.Text        `json:"document_id"`
 	RoomKind             pgtype.Text        `json:"room_kind"`
 	TaskArchiveSuspended bool               `json:"task_archive_suspended"`
+	CompactionState      []byte             `json:"compaction_state"`
 }
 
 // A revoked Agent's Contexts stay listed: Agent Service enumerates them to
@@ -3110,6 +3146,7 @@ func (q *Queries) ListRuntimeAgentExecutionContextsByManagementID(ctx context.Co
 			&i.DocumentID,
 			&i.RoomKind,
 			&i.TaskArchiveSuspended,
+			&i.CompactionState,
 		); err != nil {
 			return nil, err
 		}
@@ -3472,7 +3509,7 @@ const lockAgentExecutionContext = `-- name: LockAgentExecutionContext :one
 SELECT context_key, tenant_id, agent_actor_id, agent_management_id, context_kind,
     task_id, target_residency, next_input_sequence,
     state_revision, room_id, membership_epoch_id, terminal_reason, terminated_at,
-    document_id, room_kind, task_archive_suspended
+    document_id, room_kind, task_archive_suspended, compaction_state
 FROM agent_execution_contexts
 WHERE context_key=$1::text
 FOR NO KEY UPDATE
@@ -3495,6 +3532,7 @@ type LockAgentExecutionContextRow struct {
 	DocumentID           pgtype.Text        `json:"document_id"`
 	RoomKind             pgtype.Text        `json:"room_kind"`
 	TaskArchiveSuspended bool               `json:"task_archive_suspended"`
+	CompactionState      []byte             `json:"compaction_state"`
 }
 
 // Context identity never changes. NO KEY UPDATE serializes state commands
@@ -3519,6 +3557,7 @@ func (q *Queries) LockAgentExecutionContext(ctx context.Context, contextKey stri
 		&i.DocumentID,
 		&i.RoomKind,
 		&i.TaskArchiveSuspended,
+		&i.CompactionState,
 	)
 	return i, err
 }
@@ -4323,6 +4362,32 @@ func (q *Queries) RotateAgentRuntimeLocalComputerCredential(ctx context.Context,
 	return i, err
 }
 
+const setAgentExecutionContextCompactionState = `-- name: SetAgentExecutionContextCompactionState :execrows
+UPDATE agent_execution_contexts
+SET compaction_state=$1::jsonb,
+    updated_at=clock_timestamp()
+WHERE context_key=$2::text
+  AND terminal_reason IS NULL
+  AND (
+      $3::bigint IS NULL
+      OR session_revision=$3::bigint
+  )
+`
+
+type SetAgentExecutionContextCompactionStateParams struct {
+	CompactionState         []byte      `json:"compaction_state"`
+	ContextKey              string      `json:"context_key"`
+	ExpectedSessionRevision pgtype.Int8 `json:"expected_session_revision"`
+}
+
+func (q *Queries) SetAgentExecutionContextCompactionState(ctx context.Context, arg SetAgentExecutionContextCompactionStateParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setAgentExecutionContextCompactionState, arg.CompactionState, arg.ContextKey, arg.ExpectedSessionRevision)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const setAgentExecutionContextResidency = `-- name: SetAgentExecutionContextResidency :execrows
 UPDATE agent_execution_contexts
 SET target_residency=$1::text,
@@ -4973,5 +5038,26 @@ type UpsertLocalComputerSpeechSnapshotParams struct {
 
 func (q *Queries) UpsertLocalComputerSpeechSnapshot(ctx context.Context, arg UpsertLocalComputerSpeechSnapshotParams) error {
 	_, err := q.db.Exec(ctx, upsertLocalComputerSpeechSnapshot, arg.ComputerID, arg.Snapshot, arg.ObservedAt)
+	return err
+}
+
+const upsertLocalComputerTtsSnapshot = `-- name: UpsertLocalComputerTtsSnapshot :exec
+INSERT INTO local_computer_tts_snapshots(computer_id,snapshot,observed_at,updated_at)
+VALUES($1::text,$2::jsonb,
+       $3::timestamptz,clock_timestamp())
+ON CONFLICT (computer_id) DO UPDATE
+SET snapshot=EXCLUDED.snapshot,
+    observed_at=EXCLUDED.observed_at,
+    updated_at=EXCLUDED.updated_at
+`
+
+type UpsertLocalComputerTtsSnapshotParams struct {
+	ComputerID string             `json:"computer_id"`
+	Snapshot   []byte             `json:"snapshot"`
+	ObservedAt pgtype.Timestamptz `json:"observed_at"`
+}
+
+func (q *Queries) UpsertLocalComputerTtsSnapshot(ctx context.Context, arg UpsertLocalComputerTtsSnapshotParams) error {
+	_, err := q.db.Exec(ctx, upsertLocalComputerTtsSnapshot, arg.ComputerID, arg.Snapshot, arg.ObservedAt)
 	return err
 }

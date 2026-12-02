@@ -211,6 +211,7 @@ describe("Runner Gateway local models", () => {
         "local_models_engine",
         "local_models_concurrency_probe",
         "local_voice_asr",
+        "local_voice_tts",
         "local_model_unavailable",
         "model_gateway_unavailable",
         "local_models_external_holders",
@@ -223,9 +224,13 @@ describe("Runner Gateway local models", () => {
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
+        "pi_usage_provider",
+        "model_invoke_usage_details",
+        "session_compact_usage",
         "local_models_admission_v2",
         "local_model_loading_status",
         "browser_pairing",
+        "direct_pi_model_source",
       ],
     ],
     [
@@ -250,9 +255,13 @@ describe("Runner Gateway local models", () => {
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
+        "pi_usage_provider",
+        "model_invoke_usage_details",
+        "session_compact_usage",
         "local_models_admission_v2",
         "local_model_loading_status",
         "browser_pairing",
+        "direct_pi_model_source",
       ],
     ],
     [
@@ -276,9 +285,13 @@ describe("Runner Gateway local models", () => {
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
+        "pi_usage_provider",
+        "model_invoke_usage_details",
+        "session_compact_usage",
         "local_models_admission_v2",
         "local_model_loading_status",
         "browser_pairing",
+        "direct_pi_model_source",
       ],
     ],
     [
@@ -302,9 +315,13 @@ describe("Runner Gateway local models", () => {
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
+        "pi_usage_provider",
+        "model_invoke_usage_details",
+        "session_compact_usage",
         "local_models_admission_v2",
         "local_model_loading_status",
         "browser_pairing",
+        "direct_pi_model_source",
       ],
     ],
     [
@@ -327,9 +344,13 @@ describe("Runner Gateway local models", () => {
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
+        "pi_usage_provider",
+        "model_invoke_usage_details",
+        "session_compact_usage",
         "local_models_admission_v2",
         "local_model_loading_status",
         "browser_pairing",
+        "direct_pi_model_source",
       ],
     ],
     [
@@ -352,9 +373,13 @@ describe("Runner Gateway local models", () => {
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
+        "pi_usage_provider",
+        "model_invoke_usage_details",
+        "session_compact_usage",
         "local_models_admission_v2",
         "local_model_loading_status",
         "browser_pairing",
+        "direct_pi_model_source",
       ],
     ],
     [
@@ -377,9 +402,13 @@ describe("Runner Gateway local models", () => {
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
+        "pi_usage_provider",
+        "model_invoke_usage_details",
+        "session_compact_usage",
         "local_models_admission_v2",
         "local_model_loading_status",
         "browser_pairing",
+        "direct_pi_model_source",
       ],
     ],
     [
@@ -401,9 +430,13 @@ describe("Runner Gateway local models", () => {
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
+        "pi_usage_provider",
+        "model_invoke_usage_details",
+        "session_compact_usage",
         "local_models_admission_v2",
         "local_model_loading_status",
         "browser_pairing",
+        "direct_pi_model_source",
       ],
     ],
     [
@@ -424,9 +457,13 @@ describe("Runner Gateway local models", () => {
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
+        "pi_usage_provider",
+        "model_invoke_usage_details",
+        "session_compact_usage",
         "local_models_admission_v2",
         "local_model_loading_status",
         "browser_pairing",
+        "direct_pi_model_source",
       ],
     ],
     [
@@ -447,9 +484,13 @@ describe("Runner Gateway local models", () => {
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
+        "pi_usage_provider",
+        "model_invoke_usage_details",
+        "session_compact_usage",
         "local_models_admission_v2",
         "local_model_loading_status",
         "browser_pairing",
+        "direct_pi_model_source",
       ],
     ],
     [
@@ -469,9 +510,13 @@ describe("Runner Gateway local models", () => {
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
+        "pi_usage_provider",
+        "model_invoke_usage_details",
+        "session_compact_usage",
         "local_models_admission_v2",
         "local_model_loading_status",
         "browser_pairing",
+        "direct_pi_model_source",
       ],
     ],
     [
@@ -491,9 +536,13 @@ describe("Runner Gateway local models", () => {
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
+        "pi_usage_provider",
+        "model_invoke_usage_details",
+        "session_compact_usage",
         "local_models_admission_v2",
         "local_model_loading_status",
         "browser_pairing",
+        "direct_pi_model_source",
       ],
     ],
     [
@@ -512,9 +561,13 @@ describe("Runner Gateway local models", () => {
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
+        "pi_usage_provider",
+        "model_invoke_usage_details",
+        "session_compact_usage",
         "local_models_admission_v2",
         "local_model_loading_status",
         "browser_pairing",
+        "direct_pi_model_source",
       ],
     ],
     [
@@ -533,9 +586,13 @@ describe("Runner Gateway local models", () => {
         "antigravity_history",
         "antigravity_usage_provider",
         "herdr_core_status_kind",
+        "pi_usage_provider",
+        "model_invoke_usage_details",
+        "session_compact_usage",
         "local_models_admission_v2",
         "local_model_loading_status",
         "browser_pairing",
+        "direct_pi_model_source",
       ],
     ],
     ["0.51.0", undefined],
@@ -2106,5 +2163,55 @@ describe("runner.local_models concurrency probing and ModelQueue wiring", () => 
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("ensureLocalModelLoaded matches normalized direct-Pi and legacy-prefixed pi_model IDs", async () => {
+    const directPiModel = "localmodels-lib-qwen3-4b/Qwen3-4B";
+    const { gateway, connection, sent } = await connect(undefined, "0.70.0");
+    const pushState = (
+      revision: number,
+      state: "idle" | "loading" | "loaded",
+    ) =>
+      connection.receive({
+        type: "runner.local_models",
+        protocol_version: "2",
+        runner_id: target.computerId,
+        sent_at: new Date().toISOString(),
+        revision,
+        local_models: {
+          ...snapshot("0.70.0"),
+          models: [
+            {
+              ...snapshot("0.70.0").models[0]!,
+              pi_model: directPiModel,
+              state,
+            },
+          ],
+        },
+      });
+    await pushState(1, "idle");
+
+    const loadPromise = gateway.ensureLocalModelLoaded({
+      computerId: target.computerId,
+      piModel: `localmodels-library/${directPiModel}`,
+      signal: new AbortController().signal,
+    });
+    await vi.waitFor(() =>
+      expect(sent.filter(isLocalModelsCommand)).toHaveLength(1),
+    );
+    const loadCmd = sent.filter(isLocalModelsCommand)[0]!;
+    await connection.receive(
+      parseDaemonToAgentEnvelope({
+        ...identityOf(loadCmd),
+        type: "executed",
+        kind: "local_models",
+        outcome: "accepted",
+        action: "load",
+        model_id: "qwen3-4b:Q4_K_M",
+      }),
+    );
+    await pushState(2, "loading");
+    await pushState(3, "loaded");
+    await expect(loadPromise).resolves.toBe(true);
   });
 });

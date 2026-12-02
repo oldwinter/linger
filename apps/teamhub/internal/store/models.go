@@ -145,6 +145,7 @@ type AgentExecutionContext struct {
 	SessionProfileRevision       pgtype.Int8        `json:"session_profile_revision"`
 	SessionRevision              int64              `json:"session_revision"`
 	SessionUpdatedAt             pgtype.Timestamptz `json:"session_updated_at"`
+	CompactionState              []byte             `json:"compaction_state"`
 }
 
 type AgentHistoryMessage struct {
@@ -257,6 +258,7 @@ type AgentRegistration struct {
 	AvatarUpdatedAt              pgtype.Timestamptz `json:"avatar_updated_at"`
 	AssignmentRevision           int64              `json:"assignment_revision"`
 	ReceivesAllMessages          bool               `json:"receives_all_messages"`
+	FollowsAnotherMeRuntime      bool               `json:"follows_another_me_runtime"`
 }
 
 type AgentRuntimeInput struct {
@@ -893,6 +895,13 @@ type LocalComputerSpeechSnapshot struct {
 	UpdatedAt  pgtype.Timestamptz `json:"updated_at"`
 }
 
+type LocalComputerTtsSnapshot struct {
+	ComputerID string             `json:"computer_id"`
+	Snapshot   []byte             `json:"snapshot"`
+	ObservedAt pgtype.Timestamptz `json:"observed_at"`
+	UpdatedAt  pgtype.Timestamptz `json:"updated_at"`
+}
+
 type MailCanvasDelivery struct {
 	DocumentID   string             `json:"document_id"`
 	ID           string             `json:"id"`
@@ -1392,6 +1401,8 @@ type ProactivePendingWake struct {
 	FiredRoutineID          pgtype.Text        `json:"fired_routine_id"`
 	FiredRoutineInstruction pgtype.Text        `json:"fired_routine_instruction"`
 	LocalComputerID         pgtype.Text        `json:"local_computer_id"`
+	DeliverAt               pgtype.Timestamptz `json:"deliver_at"`
+	Urgent                  bool               `json:"urgent"`
 }
 
 type ProactivePotentialItem struct {
@@ -2085,6 +2096,14 @@ type VoiceSetting struct {
 	UseGpu                bool               `json:"use_gpu"`
 	KeepLoadedSeconds     int32              `json:"keep_loaded_seconds"`
 	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
+	TtsShowReadButton     bool               `json:"tts_show_read_button"`
+	TtsAutoReadReply      bool               `json:"tts_auto_read_reply"`
+	TtsEngine             string             `json:"tts_engine"`
+	TtsModelID            pgtype.Text        `json:"tts_model_id"`
+	TtsVoice              pgtype.Text        `json:"tts_voice"`
+	TtsSpeed              float64            `json:"tts_speed"`
+	TtsVolume             int32              `json:"tts_volume"`
+	TtsCoexistPolicy      string             `json:"tts_coexist_policy"`
 }
 
 type VoiceTranscriptSegment struct {

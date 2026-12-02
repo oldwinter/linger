@@ -56,6 +56,10 @@ whitelist function that uses the resulting schema.
 | 00906            | 00912        | paired_phone_push_preferences             |
 | 00907            | 00913        | mobile_preview_handoff_repair             |
 | 00908            | 00914        | mobile_relay_nodes_public_only            |
+| 00909            | 00915        | proactive_pending_wake_deliver_at         |
+| 00910            | 00916        | agent_follows_another_me_runtime          |
+| 00911            | 00917        | context_restart_state                     |
+| 00912            | 00918        | voice_tts                                 |
 
 This sequence supports an empty database and an existing fork database,
 including one at version `00869`. Goose records numeric versions without a

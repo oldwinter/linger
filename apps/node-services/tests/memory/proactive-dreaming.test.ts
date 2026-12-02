@@ -132,9 +132,13 @@ describe("proactive dreaming", () => {
       },
     ]);
     expect(cleared).toEqual([before]);
-    const prompt = JSON.parse(
-      (request.mock.calls[0] as unknown as [{ user: string }])[0].user,
-    );
+    const call = (
+      request.mock.calls[0] as unknown as [
+        { user: string; reasoningEffort: string },
+      ]
+    )[0];
+    expect(call.reasoningEffort).toBe("low");
+    const prompt = JSON.parse(call.user);
     expect(prompt.today).toBe("2026-10-19");
     expect(prompt.clues).toEqual([]);
     expect(prompt.specific_rules).toEqual([]);

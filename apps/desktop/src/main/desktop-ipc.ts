@@ -13,6 +13,7 @@ import {
 import { LANGUAGES } from "../i18n/language.js";
 import type { BundleStoreModule } from "./bundle-store.js";
 import type { BundleUpdaterModule } from "./bundle-updater.js";
+import type { ChangelogReader } from "./changelog.js";
 import type { ComputerDaemonModule } from "./computer-daemon.js";
 import { configuredUpdateFeedUrl, type WorkspaceGrant } from "./config.js";
 import { ConnectorOAuth } from "./connector-oauth.js";
@@ -32,6 +33,7 @@ import {
   type DesktopPermissionHost,
 } from "./system-permissions.js";
 import type { DesktopTrayHost } from "./tray.js";
+import { DEFAULT_FEED_URL } from "./update-manifest.js";
 import {
   installDesktopUpdate,
   mergeDesktopUpdateState,
@@ -47,6 +49,12 @@ const grantIdInput = z.string().min(1).max(128);
 const badgeCountInput = z.number().int().min(0).max(1_000_000);
 const languageInput = z.enum(LANGUAGES);
 const channelInput = z.enum(["stable", "beta", "canary"]);
+const changelogVersionInput = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .regex(/^\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$/);
 const voiceWindowFrameNameInput = z.string().min(1).max(128);
 const voiceWindowBoundsInput = z
   .object({
@@ -145,6 +153,7 @@ export class DesktopIpcModule implements Module {
   readonly #driverUpdater: DriverUpdaterHost | undefined;
   readonly #herdrCoreBridge: HerdrCoreBridgeHost | undefined;
   readonly #localModelsStorage: LocalModelsStorageHost | undefined;
+  readonly #changelog: ChangelogReader | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
   constructor(options: {
@@ -156,6 +165,7 @@ export class DesktopIpcModule implements Module {
     driverUpdater?: DriverUpdaterHost;
     herdrCoreBridge?: HerdrCoreBridgeHost;
     localModelsStorage?: LocalModelsStorageHost;
+    changelog?: ChangelogReader;
   }) {
     this.#badge = options.badge;
     this.#defaultDisplayName = options.defaultDisplayName;
@@ -165,6 +175,7 @@ export class DesktopIpcModule implements Module {
     this.#driverUpdater = options.driverUpdater;
     this.#herdrCoreBridge = options.herdrCoreBridge;
     this.#localModelsStorage = options.localModelsStorage;
+    this.#changelog = options.changelog;
   }
 
   async start(ctx: ModuleContext): Promise<void> {
@@ -292,12 +303,12 @@ export class DesktopIpcModule implements Module {
     handle(IPC.languageSet, (tag) => {
       language.choose(languageInput.parse(tag));
     });
-    handle(IPC.voiceWindowSetBounds, (frameName, bounds) => {
+    handle(IPC.voiceWindowSetBounds, (frameName, bounds) =>
       windows.setVoiceWindowBounds(
         voiceWindowFrameNameInput.parse(frameName),
         voiceWindowBoundsInput.parse(bounds),
-      );
-    });
+      ),
+    );
     // The same save as the tray's; the page learns only whether it worked.
     handle(IPC.diagnosticsSave, async () => {
       try {
@@ -338,6 +349,9 @@ export class DesktopIpcModule implements Module {
         shellVersion,
         appVersion: current?.appVersion ?? shellVersion,
         channel: cfg.updateChannel ?? "stable",
+        ...(cfg.lastSeenChangelogVersion
+          ? { lastSeenChangelogVersion: cfg.lastSeenChangelogVersion }
+          : {}),
         ...(notice ? { rollbackNotice: notice } : {}),
       };
     };
@@ -361,6 +375,19 @@ export class DesktopIpcModule implements Module {
     });
     handle(IPC.updateDismissRollback, () => {
       orchestrator?.dismissRollbackNotice();
+    });
+    handle(IPC.updateChangelog, async () => {
+      if (!this.#changelog) return null;
+      const cfg = ctx.config.get();
+      return this.#changelog.getChangelog({
+        feedUrl: configuredUpdateFeedUrl(cfg) ?? DEFAULT_FEED_URL,
+        channel: cfg.updateChannel ?? "stable",
+      });
+    });
+    handle(IPC.updateMarkChangelogSeen, async (version) => {
+      const parsed = changelogVersionInput.parse(version);
+      ctx.config.update({ lastSeenChangelogVersion: parsed });
+      return versionInfo();
     });
 
     const permissions = this.#permissions;
