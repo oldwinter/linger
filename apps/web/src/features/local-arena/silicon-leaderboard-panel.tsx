@@ -491,6 +491,7 @@ export function SiliconLeaderboardPanel({
               {hasActiveFilters ? (
                 <Button
                   data-action="reset-filters"
+                  data-voice-risk="confirm"
                   onClick={() =>
                     onFiltersChange({
                       ...filters,

@@ -628,6 +628,7 @@ export function AmbientSentinelPanel({
                       {t(m.triggerWakeAnotherMe)}
                     </Button>
                     <Button
+                      data-voice-close
                       onClick={() =>
                         updateTriggerStatus.mutate({
                           triggerId: trigger.id,

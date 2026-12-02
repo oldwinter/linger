@@ -412,6 +412,7 @@ export function CommutePodcastPlayer({
                       value={bargeInDraft}
                     />
                     <Button
+                      data-voice-risk="never"
                       disabled={!bargeInDraft.trim() || isControlling}
                       onClick={() => {
                         void handleSubmitBargeIn();

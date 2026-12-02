@@ -298,7 +298,9 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
                 value={String(config.rawFrameRetentionHours)}
                 variant="pill"
               >
-                <SelectItem value="0">{t(m.retention0h)}</SelectItem>
+                <SelectItem data-voice-risk="never" value="0">
+                  {t(m.retention0h)}
+                </SelectItem>
                 <SelectItem value="1">{t(m.retention1h)}</SelectItem>
                 <SelectItem value="6">{t(m.retention6h)}</SelectItem>
                 <SelectItem value="24">{t(m.retention24h)}</SelectItem>

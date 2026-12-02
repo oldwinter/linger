@@ -306,8 +306,12 @@ export function PrivacyAirlockControls({
           }}
           value={policy.mode}
         >
-          <SelectItem value="standard">{t(m.policyModeStandard)}</SelectItem>
-          <SelectItem value="strict">{t(m.policyModeStrict)}</SelectItem>
+          <SelectItem data-voice-risk="confirm" value="standard">
+            {t(m.policyModeStandard)}
+          </SelectItem>
+          <SelectItem data-voice-risk="confirm" value="strict">
+            {t(m.policyModeStrict)}
+          </SelectItem>
           <SelectItem value="permissive">
             {t(m.policyModePermissive)}
           </SelectItem>

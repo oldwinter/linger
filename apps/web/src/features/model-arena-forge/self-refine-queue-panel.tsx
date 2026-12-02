@@ -292,7 +292,7 @@ export function SelfRefineQueuePanel({
                 {isPending ? (
                   <div className="mt-4 flex flex-wrap justify-end gap-2 border-t border-border pt-3">
                     <Button
-                      data-voice-risk="never"
+                      data-voice-close
                       loading={dismissMutation.isPending}
                       onClick={() => void handleDismiss(proposal.proposalId)}
                       tone="secondary"
@@ -302,7 +302,7 @@ export function SelfRefineQueuePanel({
                     </Button>
                     {activeVariant ? (
                       <Button
-                        data-voice-risk="never"
+                        data-voice-risk="confirm"
                         loading={acceptMutation.isPending}
                         onClick={() =>
                           void handleAccept(
