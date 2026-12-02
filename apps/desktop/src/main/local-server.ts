@@ -3091,26 +3091,22 @@ export class LocalServerModule implements Module {
       ...proxyEnv,
       LINGER_HOME: record.home,
     };
+    const launch = await this.#installerInvocation(node, [
+      this.#installerScript(),
+      "--home",
+      record.home,
+      "--instance",
+      LOCAL_INSTANCE,
+      ...args,
+    ]);
     return new Promise<{ ok?: boolean; message?: string }>(
       (resolve, reject) => {
-        const child = spawn(
-          node,
-          [
-            ...linuxNodeFdHygieneArgs(this.#options.platform),
-            this.#installerScript(),
-            "--home",
-            record.home,
-            "--instance",
-            LOCAL_INSTANCE,
-            ...args,
-          ],
-          {
-            stdio: ["ignore", "pipe", "pipe"],
-            windowsHide: true,
-            env,
-            signal,
-          },
-        );
+        const child = spawn(launch.command, launch.args, {
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true,
+          env,
+          signal,
+        });
         let stdout = "";
         let stderr = "";
         let settled = false;

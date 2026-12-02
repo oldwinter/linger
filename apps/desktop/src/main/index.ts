@@ -369,7 +369,7 @@ async function main(): Promise<void> {
     version: VERSION,
     platform: process.platform,
     arch: process.arch,
-    daemonExecutable: daemonPath,
+    daemonExecutable: shellDaemonPath,
     install: updateInstall,
     downloadDirectory: path.join(userData, "updates"),
     logDirectory: path.join(userData, "logs"),
