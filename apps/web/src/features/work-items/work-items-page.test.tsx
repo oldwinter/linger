@@ -31,6 +31,7 @@ import type {
   TeamHubWorkItem,
   TeamHubWorkItemPage,
 } from "@/features/teamhub/teamhub-types";
+import { formatWorkItemDate } from "./work-item-format";
 import { tenantWorkItemTargetQueryKey } from "./work-item-queries";
 import { WorkItemsPage } from "./work-items-page";
 import { translate } from "@/i18n/language";
@@ -632,7 +633,11 @@ describe("Dashboard page", () => {
     expect(within(card).queryByText(/Creator:/)).not.toBeInTheDocument();
     expect(within(card).queryByText(/Assignees:/)).not.toBeInTheDocument();
     expect(within(card).getByText("#all")).toBeVisible();
-    expect(within(card).getByText("Jul 30, 2026")).toBeVisible();
+    expect(
+      within(card).getByText(
+        formatWorkItemDate("2026-07-30T00:00:00Z", "en-US"),
+      ),
+    ).toBeVisible();
     expect(within(card).queryByText("Todo")).not.toBeInTheDocument();
   });
 
@@ -1787,6 +1792,23 @@ describe("Dashboard page", () => {
     );
     const compareLink = screen.getByRole("link", { name: "Read side by side" });
     expect(compareLink).toHaveClass("ui-button-compact");
+  });
+
+  it("places sm:hidden on a wrapper around the mobile Filters pill so desktop hides it cleanly", async () => {
+    const runtime = await testRuntime();
+    const human = runtime.seed.identity.actors[0]!;
+    seedWorkItems(runtime, [
+      workItem(human, { title: "Desktop filter check" }),
+    ]);
+
+    renderPage(runtime);
+    await screen.findByText("Desktop filter check");
+
+    const filtersToggle = screen.getByRole("button", { name: "Filters" });
+    expect(filtersToggle).toHaveClass("select-pill");
+    expect(filtersToggle).not.toHaveClass("sm:hidden");
+    expect(filtersToggle.parentElement).toHaveClass("sm:hidden");
+    expect(filtersToggle.parentElement).not.toHaveClass("select-pill");
   });
 });
 

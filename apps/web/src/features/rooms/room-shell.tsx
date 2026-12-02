@@ -51,6 +51,7 @@ import {
   OpenMobileNavigationContext,
 } from "./mobile-navigation";
 import { routeLayoutKey } from "./route-layout-key";
+import { requestPocketNoteClose } from "./pocket-notes/pocket-note-hold";
 import { VoiceControlProvider } from "./voice-control/voice-backend-provider";
 import { useOptionalVoiceControl } from "./voice-control/voice-control-context";
 import { useRecordingWindow } from "./voice-control/recording-window-store";
@@ -410,12 +411,18 @@ function RoomShellContent({
     setSearchQuery("");
     setSearchRoom(undefined);
   }, []);
-  const openGlobalSearch = useCallback(() => {
-    setSearchQuery("");
+  const openSearchDialog = useCallback((initialQuery = "") => {
+    requestPocketNoteClose();
+    setSearchQuery(initialQuery);
     setSearchRoom(undefined);
     setSearchOpen(true);
   }, []);
+  const openGlobalSearch = useCallback(
+    () => openSearchDialog(""),
+    [openSearchDialog],
+  );
   const openRoomSearch = useCallback((room: SearchRoomScope) => {
+    requestPocketNoteClose();
     setSearchQuery("");
     setSearchRoom(room);
     setSearchOpen(true);
@@ -449,7 +456,9 @@ function RoomShellContent({
     },
     {
       canTrigger: (event) =>
-        !(onShortcutsSettings && !isEditableEventTarget(event.target)) &&
+        !onShortcutsSettings &&
+        !isEditableEventTarget(event.target) &&
+        !isEditableEventTarget(document.activeElement) &&
         !hasOpenModal(),
       enabled: !inert,
     },
@@ -467,13 +476,9 @@ function RoomShellContent({
         back: () => void navigate(-1),
         navigate: (path) => void navigate(path),
         navigating: () => navigating.current,
-        openSearch: (query) => {
-          setSearchRoom(undefined);
-          setSearchQuery(query);
-          setSearchOpen(true);
-        },
+        openSearch: openSearchDialog,
       }),
-    [navigate],
+    [navigate, openSearchDialog],
   );
   const settingsOpen = location.pathname.startsWith(`/t/${tenantId}/settings/`);
   const pendingPathname = navigation.location?.pathname;

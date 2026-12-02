@@ -100,16 +100,9 @@ export function PanelTabStrip({
   if (launcherOpen) {
     return (
       <div
-        className="flex h-11 shrink-0 items-center justify-between bg-sidebar px-1"
+        className="flex h-11 shrink-0 items-center justify-end bg-sidebar px-1"
         data-testid="panel-launcher-toolbar"
       >
-        <ActionMenu
-          buttonClassName="flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-          items={createItems}
-          label={t(m.addPanelView)}
-          trigger={<Icon icon={PlusSignIcon} size={16} />}
-        />
-
         <div className="flex items-center gap-0.5">
           <button
             aria-label={resizeLabel}
@@ -289,6 +282,7 @@ export function PanelTabStrip({
           buttonClassName="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           items={createItems}
           label={t(m.addPanelView)}
+          placement="bottom-start"
           trigger={<Icon icon={PlusSignIcon} size={16} />}
         />
       </div>

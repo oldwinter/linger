@@ -4,10 +4,19 @@ export function capitalize(value: string) {
   return value.charAt(0).toUpperCase() + value.slice(1);
 }
 
-/** Date-only label for Work Item cards and metadata, formatted in UTC. */
-export function formatWorkItemDate(value: string, locale: string) {
+/** Date-only label for Work Item cards and metadata, formatted in the viewer's local timezone. */
+export function formatWorkItemDate(
+  value: string,
+  locale?: string,
+  timeZone?: string,
+) {
   return dateTimeFormat(
-    { day: "numeric", month: "short", timeZone: "UTC", year: "numeric" },
+    {
+      day: "numeric",
+      month: "short",
+      ...(timeZone ? { timeZone } : undefined),
+      year: "numeric",
+    },
     locale,
   ).format(new Date(value));
 }

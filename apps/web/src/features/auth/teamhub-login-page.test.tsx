@@ -14,6 +14,8 @@ import {
   teamHubErrorResponse,
   type TestRouteHandler,
 } from "@/test/teamhub-test-server";
+import zhCN from "@/i18n/locales/zh-CN.json";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 
 import { DESKTOP_LOCAL_ACCOUNT_CHECK_MS } from "./desktop-local-account";
@@ -736,6 +738,42 @@ describe("TeamHubLoginPage in the desktop app", () => {
     expect(letterPaths.length).toBeGreaterThan(0);
     for (const path of letterPaths) {
       expect(path).toHaveAttribute("fill", "currentColor");
+    }
+  });
+
+  it("re-translates an active auth error immediately when switching language on /login", async () => {
+    await setLanguage("zh-CN");
+    try {
+      renderAuthenticationPage({
+        login: () =>
+          teamHubErrorResponse(401, "INVALID_CREDENTIALS", "Invalid login"),
+      });
+
+      fireEvent.change(screen.getByPlaceholderText("name@company.com"), {
+        target: { value: "jenny@example.com" },
+      });
+      fireEvent.change(
+        screen.getByLabelText(zhCN.auth.password, { selector: "input" }),
+        { target: { value: "wrong-password" } },
+      );
+      fireEvent.click(screen.getByRole("button", { name: zhCN.auth.logIn }));
+
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(zhCN.auth.invalidCredentials);
+
+      const switcher = screen.getByRole("group", {
+        name: zhCN.settings.language,
+      });
+      const englishButton = switcher.querySelectorAll("button")[0]!;
+      fireEvent.click(englishButton);
+
+      await waitFor(() =>
+        expect(screen.getByRole("alert")).toHaveTextContent(
+          "Email or password is incorrect.",
+        ),
+      );
+    } finally {
+      resetLanguageForTest();
     }
   });
 });

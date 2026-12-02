@@ -283,11 +283,13 @@ function ComputerSystemMonitor({
     ? "offline"
     : paused
       ? "paused"
-      : activeView?.telemetry
-        ? stream.status === "connecting"
-          ? "live"
-          : stream.status
-        : stream.status;
+      : initialQuery.isPending && activeView === null
+        ? "connecting"
+        : activeView?.telemetry
+          ? stream.status === "connecting"
+            ? "live"
+            : stream.status
+          : stream.status;
 
   function statusLabel(status: SystemTelemetryStreamStatus): string {
     switch (status) {

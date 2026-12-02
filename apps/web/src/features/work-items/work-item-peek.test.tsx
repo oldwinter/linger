@@ -1734,12 +1734,22 @@ describe("Work Item peek", () => {
 
     fireEvent(dialog, new Event("cancel", { bubbles: true, cancelable: true }));
     fireEvent.click(
-      await screen.findByRole("button", { name: translate(m.discardAndClose) }),
+      await screen.findByRole("button", { name: translate(m.discardEdits) }),
     );
+    await waitFor(() =>
+      expect(
+        within(dialog).queryByRole("button", {
+          name: translate(commonMessages.save),
+        }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(dialog).toBeInTheDocument();
+    expect(runtime.server.requestsTo("PATCH", WORK_ITEM_PATH)).toHaveLength(0);
+
+    fireEvent(dialog, new Event("cancel", { bubbles: true, cancelable: true }));
     await waitFor(() =>
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
     );
-    expect(runtime.server.requestsTo("PATCH", WORK_ITEM_PATH)).toHaveLength(0);
 
     fireEvent.click(
       await screen.findByRole("link", { name: /Fix login failure/ }),
@@ -1755,6 +1765,37 @@ describe("Work Item peek", () => {
     expect(
       within(reopened).getByLabelText(translate(m.titleLabel)),
     ).toHaveValue("Fix login failure");
+  });
+
+  it("exits inline edit on first Escape while keeping WorkItemPeek open, then closes on second Escape", async () => {
+    const runtime = await testRuntime();
+    const human = runtime.seed.identity.actors[0]!;
+    seedWorkItems(runtime, [workItem(human, { title: "Fix login failure" })]);
+
+    renderPage(runtime);
+    const dialog = await openPeek("Fix login failure");
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: translate(commonMessages.edit),
+      }),
+    );
+    const titleInput = within(dialog).getByLabelText(translate(m.titleLabel));
+    expect(titleInput).toBeVisible();
+
+    fireEvent.keyDown(titleInput, { key: "Escape" });
+    await waitFor(() =>
+      expect(
+        within(dialog).queryByLabelText(translate(m.titleLabel)),
+      ).not.toBeInTheDocument(),
+    );
+    expect(
+      screen.getByRole("dialog", { name: "Fix login failure" }),
+    ).toBeVisible();
+
+    fireEvent(dialog, new Event("cancel", { bubbles: true, cancelable: true }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
   });
 
   it("counts the hidden comments and events on one control per section", async () => {

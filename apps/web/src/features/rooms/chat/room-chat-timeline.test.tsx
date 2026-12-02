@@ -599,4 +599,49 @@ describe("Room Chat", () => {
     await screen.findByText("Second");
     await waitFor(() => expect(timeline.scrollTop).toBe(600));
   });
+
+  it("scrolls to the bottom when the user sends their own message while scrolled away", async () => {
+    const fixture = createTestTeamHubRuntime();
+    fixture.server.on(
+      "POST",
+      "/v0/rooms/{roomId}/messages",
+      ({ body, params }) => ({
+        ...message(
+          "message-own-sent",
+          (body as { raw_message: string }).raw_message,
+        ),
+        author: fixture.seed.identity.actors[0]!,
+        room_id: params.roomId!,
+      }),
+    );
+    const runtime = withoutRealtime(fixture);
+    const queryClient = testQueryClient();
+
+    await renderRoomChat(runtime, queryClient);
+
+    const timeline = await screen.findByLabelText("Room timeline");
+    let scrollHeight = 900;
+    Object.defineProperty(timeline, "clientHeight", {
+      configurable: true,
+      value: 240,
+    });
+    Object.defineProperty(timeline, "scrollHeight", {
+      configurable: true,
+      get: () => scrollHeight,
+    });
+    // Simulate expanding a long code block or reading earlier content so sticky-bottom is off.
+    timeline.scrollTop = 120;
+    fireEvent.scroll(timeline);
+    expect(timeline.scrollTop).toBe(120);
+
+    const composer = screen.getByLabelText<HTMLTextAreaElement>("Message Room");
+    fireEvent.change(composer, {
+      target: { value: "My newly sent message" },
+    });
+    scrollHeight = 1040;
+    fireEvent.keyDown(composer, { key: "Enter" });
+
+    await screen.findByText("My newly sent message");
+    await waitFor(() => expect(timeline.scrollTop).toBe(1040));
+  });
 });

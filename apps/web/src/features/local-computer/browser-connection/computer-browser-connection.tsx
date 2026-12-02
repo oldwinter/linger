@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { lazy, Suspense, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
@@ -42,10 +43,16 @@ export function ComputerBrowserConnection({
     enabled: online,
   });
   const state = status.data?.state;
-  // A Personal Cloud Computer has no everyday Chrome to connect, so the chip
-  // waits for the status rather than appearing and then vanishing.
+  const unsupportedError =
+    status.error instanceof TeamHubError &&
+    (status.error.code === "BROWSER_CONNECTION_UNSUPPORTED" ||
+      status.error.code === "BROWSER_PAIRING_UNSUPPORTED");
+  // A Personal Cloud Computer or outdated daemon has no supported Chrome bridge,
+  // so the hero chip waits for a confirmed supported response instead of flashing
+  // and vanishing when clicked.
   if (state === "unsupported") return null;
-  if (variant === "chip" && online && status.isPending) return null;
+  if (variant === "chip" && online && !status.isSuccess) return null;
+  const canConnectFromRow = online && !status.isPending && !unsupportedError;
   const connected = state === "connected";
   const copy = status.data
     ? browserConnectionStateCopy(status.data.state, t)
@@ -89,7 +96,7 @@ export function ComputerBrowserConnection({
     <>
       <ComputerRow
         action={
-          online ? (
+          canConnectFromRow ? (
             <Button
               onClick={() => setOpen(true)}
               size="compact"

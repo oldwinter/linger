@@ -14,6 +14,7 @@ import {
 import { type ReactElement, type ReactNode, useState } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetThemeForTest, setThemePreference } from "@/app/theme";
 import { translate } from "@/i18n/language";
 import { roomListMessages } from "./room-list.messages";
 import { roomSurfaceMessages } from "./room-surface.messages";
@@ -1002,6 +1003,50 @@ describe("Another Me card", () => {
       expect(card.style.getPropertyValue("--am-text")).toBe(text);
       expect(card.style.getPropertyValue("--am-sub-opacity")).toBe(opacity);
     } finally {
+      record.mockRestore();
+    }
+  });
+
+  it("omits inline --am-text overrides in Town Dark so dark CSS ink stays readable", () => {
+    const record = vi
+      .spyOn(avatarImages, "useAgentAvatarRecord")
+      .mockReturnValue({ avatarKey: "figure:lion:6E3CED" });
+    setThemePreference("dark");
+    try {
+      const anotherMe = { ...deletedDirectRoom(), direct_peer_active: true };
+      render(
+        <MemoryRouter>
+          <RoomSecondaryNavigation
+            activeRoomId={anotherMe.id}
+            anotherMeRoomId={anotherMe.id}
+            onCloseMobile={() => undefined}
+            onCreateRoom={() => undefined}
+            rooms={[anotherMe]}
+            tenant={{
+              id: "tenant-a",
+              name: "Northstar",
+              created_at: anotherMe.created_at,
+            }}
+          />
+        </MemoryRouter>,
+      );
+      const card = screen.getByRole("link", {
+        name: "Codex chat",
+      }).parentElement!;
+      expect(card.style.getPropertyValue("--am-brand")).toBe("#6E3CED");
+      expect(card.style.getPropertyValue("--am-text")).toBe("");
+      expect(card.style.getPropertyValue("--am-sub-opacity")).toBe("");
+
+      act(() => {
+        setThemePreference("light");
+      });
+      expect(card.style.getPropertyValue("--am-text")).toBe(
+        "var(--app-surface)",
+      );
+      expect(card.style.getPropertyValue("--am-sub-opacity")).toBe("1");
+    } finally {
+      localStorage.removeItem("linger.theme");
+      resetThemeForTest();
       record.mockRestore();
     }
   });

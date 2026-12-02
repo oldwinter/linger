@@ -207,6 +207,44 @@ describe("Profile card content", () => {
     expect(screen.queryByRole("img", { name: "Outlook icon" })).toBeNull();
   });
 
+  it("passes appKey to AppLogo so monochrome source logos invert in Town Dark", async () => {
+    getPersonalProfile.mockResolvedValue({
+      current: {
+        profile: profileDocument(
+          "A sufficiently detailed description of the subject's work.",
+        ),
+        source_apps: ["gmail", "github"],
+      },
+    });
+    listExternalApps.mockResolvedValue({
+      apps: [
+        {
+          key: "gmail",
+          display_name: "Gmail",
+          logo_url: "https://cdn.example.test/opaque-gmail",
+        },
+        {
+          key: "github",
+          display_name: "GitHub",
+          logo_url: "https://cdn.example.test/opaque-github",
+        },
+      ],
+    });
+    renderDetails();
+
+    await screen.findByRole("img", { name: "GitHub icon" });
+    const list = screen.getByRole("list", { name: "Profile sources" });
+    const githubItem = list.querySelector('li[title="GitHub"]');
+    expect(githubItem?.querySelector("img")).toHaveAttribute(
+      "data-brand-monochrome",
+      "true",
+    );
+    const gmailItem = list.querySelector('li[title="Gmail"]');
+    expect(gmailItem?.querySelector("img")).not.toHaveAttribute(
+      "data-brand-monochrome",
+    );
+  });
+
   it("keeps the original summary if the Profile is unavailable", async () => {
     getPersonalProfile.mockRejectedValue(new Error("unavailable"));
     renderDetails();

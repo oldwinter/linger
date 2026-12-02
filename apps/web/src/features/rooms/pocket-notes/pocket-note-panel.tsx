@@ -308,12 +308,12 @@ export default function PocketNotePanel({
     <>
       <div
         aria-hidden="true"
-        className="fixed inset-0 z-[99] bg-black/25 backdrop-blur-[1px] sm:hidden"
+        className="fixed inset-0 z-30 bg-black/25 backdrop-blur-[1px] sm:hidden"
         onClick={() => void close()}
       />
       <div
         aria-label={t(m.panel)}
-        className="app-floating-enter fixed z-[100] flex h-[440px] max-h-[calc(100dvh-24px)] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-2xl bg-popover shadow-xl"
+        className="app-floating-enter fixed z-40 flex h-[440px] max-h-[calc(100dvh-24px)] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-2xl bg-popover shadow-xl"
         ref={panelRef}
         role="dialog"
         style={position}

@@ -281,6 +281,7 @@ function ProfileSetupApps(props: Props) {
                   key={key}
                 >
                   <AppLogo
+                    appKey={key}
                     name={appName(catalogApp(key), key)}
                     size="sm"
                     url={catalogApp(key)?.logo_url}
@@ -326,9 +327,14 @@ function SetupAppRow({
   );
   return (
     <div className="p-2">
-      <div className="flex min-h-8 items-center gap-2.5">
+      <div className="flex min-h-8 min-w-0 items-center gap-2.5">
         <span className="flex size-10 shrink-0 items-center justify-center [&>svg]:size-6 [&>img]:size-7">
-          <AppLogo name={name} size="profile" url={app?.logo_url} />
+          <AppLogo
+            appKey={appKey}
+            name={name}
+            size="profile"
+            url={app?.logo_url}
+          />
         </span>
         <span className="min-w-0 flex-1 truncate text-sm text-foreground">
           {name}
@@ -351,6 +357,7 @@ function SetupAppRow({
         ) : app && showConnections ? (
           <Button
             aria-label={t(cardsMessages.connectApp, { name })}
+            className="shrink-0"
             disabled={
               !interactive || !flow.canStart(app) || flow.connection.isPending
             }

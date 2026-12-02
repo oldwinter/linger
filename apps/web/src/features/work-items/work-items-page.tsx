@@ -568,16 +568,18 @@ function WorkItemsLoadedView({
                 </button>
               ) : null}
             </label>
-            <button
-              aria-expanded={mobileFiltersOpen}
-              className="select-pill min-h-9 shrink-0 sm:hidden"
-              onClick={() => setMobileFiltersOpen((open) => !open)}
-              type="button"
-            >
-              {activeSecondaryFilterCount > 0
-                ? t(m.filtersCount, { count: activeSecondaryFilterCount })
-                : t(m.filtersButton)}
-            </button>
+            <span className="inline-flex shrink-0 sm:hidden">
+              <button
+                aria-expanded={mobileFiltersOpen}
+                className="select-pill min-h-9 shrink-0"
+                onClick={() => setMobileFiltersOpen((open) => !open)}
+                type="button"
+              >
+                {activeSecondaryFilterCount > 0
+                  ? t(m.filtersCount, { count: activeSecondaryFilterCount })
+                  : t(m.filtersButton)}
+              </button>
+            </span>
             <div
               className={cn(
                 "w-full flex-wrap items-center gap-2 sm:contents",

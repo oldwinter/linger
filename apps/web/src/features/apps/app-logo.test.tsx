@@ -70,4 +70,38 @@ describe("AppLogo", () => {
     expect(fallback.querySelector("svg")).not.toBeNull();
     expect(container.querySelector("img")).toBeNull();
   });
+
+  it("marks dark monochrome brand logos such as GitHub for Town Dark inversion without inverting colorful logos", () => {
+    const { container, rerender } = render(
+      <AppLogo
+        appKey="github"
+        name="GitHub"
+        url="https://logos.composio.dev/api/github"
+      />,
+    );
+    expect(container.querySelector("img")).toHaveAttribute(
+      "data-brand-monochrome",
+      "true",
+    );
+
+    // Also works when appKey is omitted and only the brand logo URL slug is known.
+    rerender(
+      <AppLogo name="GitHub" url="https://logos.composio.dev/api/github.svg" />,
+    );
+    expect(container.querySelector("img")).toHaveAttribute(
+      "data-brand-monochrome",
+      "true",
+    );
+
+    rerender(
+      <AppLogo
+        appKey="gmail"
+        name="Gmail"
+        url="https://logos.composio.dev/api/gmail"
+      />,
+    );
+    expect(container.querySelector("img")).not.toHaveAttribute(
+      "data-brand-monochrome",
+    );
+  });
 });

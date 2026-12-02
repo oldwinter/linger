@@ -496,6 +496,19 @@ describe("Web app route contract", () => {
     expect(localAccount.signIn).not.toHaveBeenCalled();
     queryClient.clear();
   });
+
+  it("provides HydrateFallback on /shared-room-history and /connect-computer", () => {
+    const routes = createAppRoutes(
+      new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+      createTestTeamHubRuntime(),
+    );
+
+    for (const path of ["/shared-room-history", "/connect-computer"]) {
+      const route = routes.find((candidate) => candidate.path === path);
+      expect(route).toBeDefined();
+      expect(route?.HydrateFallback).toBe(InitialAppLoading);
+    }
+  });
 });
 
 function routePaths() {

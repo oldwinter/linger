@@ -45,6 +45,12 @@ import {
 import { browserRoomMessageOutbox } from "./chat/room-message-outbox";
 import { RoomShell } from "./room-shell";
 import {
+  closePocketNote,
+  openPocketNote,
+  readPocketNoteHold,
+  registerPocketNoteClose,
+} from "./pocket-notes/pocket-note-hold";
+import {
   voiceNavigate,
   voiceSearch,
   voiceSearchResults,
@@ -334,6 +340,40 @@ describe("Room shell Account menu", () => {
     );
   });
 
+  it("ignores Cmd/Ctrl+J while typing inside a textarea or contenteditable editor", async () => {
+    const { router } = await renderAccountShell({
+      initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
+    });
+
+    const textarea = document.createElement("textarea");
+    const richEditor = document.createElement("div");
+    richEditor.setAttribute("contenteditable", "true");
+    document.body.append(textarea, richEditor);
+    try {
+      textarea.focus();
+      fireEvent.keyDown(textarea, { key: "j", metaKey: true });
+      fireEvent.keyDown(textarea, { key: "j", ctrlKey: true });
+      expect(router.state.location.pathname).toBe(
+        "/t/tenant-northstar/rooms/room-all/chat",
+      );
+
+      richEditor.focus();
+      fireEvent.keyDown(richEditor, { key: "j", metaKey: true });
+      expect(router.state.location.pathname).toBe(
+        "/t/tenant-northstar/rooms/room-all/chat",
+      );
+
+      richEditor.blur();
+      fireEvent.keyDown(window, { key: "j", metaKey: true });
+      await waitFor(() =>
+        expect(router.state.location.pathname).toBe("/t/tenant-northstar/jump"),
+      );
+    } finally {
+      textarea.remove();
+      richEditor.remove();
+    }
+  });
+
   it("opens global search from a shortcut pressed as the shell first appears", async () => {
     await act(async () => {
       await import("@/features/search/global-search-dialog");
@@ -389,6 +429,37 @@ describe("Room shell Account menu", () => {
         screen.queryByRole("dialog", { name: "Search" }),
       ).not.toBeInTheDocument(),
     );
+  });
+
+  it("closes an open Pocket Note when Live voice opens search", async () => {
+    await renderAccountShell({
+      initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
+    });
+    await act(async () => {
+      await import("@/features/search/global-search-dialog");
+    });
+
+    const closeSpy = vi.fn(() => closePocketNote());
+    openPocketNote({ tenantId: "tenant-northstar" });
+    registerPocketNoteClose(closeSpy);
+    try {
+      expect(readPocketNoteHold()).toEqual({ tenantId: "tenant-northstar" });
+      act(() => {
+        expect(voiceSearch("Q3 budget")).toBe(true);
+      });
+
+      expect(closeSpy).toHaveBeenCalledOnce();
+      expect(readPocketNoteHold()).toBeUndefined();
+
+      const dialog = await screen.findByRole("dialog", { name: "Search" });
+      const input = within(dialog).getByRole("combobox", {
+        name: "Search messages, docs, people, agents and rooms",
+      });
+      expect(input).toHaveValue("Q3 budget");
+    } finally {
+      registerPocketNoteClose(undefined);
+      closePocketNote();
+    }
   });
 
   it("opens the Account menu from the mobile rail and opens the Settings page", async () => {

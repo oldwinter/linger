@@ -23,6 +23,7 @@ import {
 } from "react";
 import { Link, useNavigate } from "react-router";
 
+import { useTheme } from "@/app/theme";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
@@ -1220,6 +1221,7 @@ function AnotherMeCard({
   working: boolean;
 }) {
   const t = useT();
+  const { resolved: resolvedTheme } = useTheme();
   const name = room.direct_peer?.display_name ?? "Another Me";
   const quiet = useAnotherMeQuiet(accountId);
   const agentRecord = useAgentAvatarRecord(room.direct_peer?.id);
@@ -1298,8 +1300,12 @@ function AnotherMeCard({
       style={
         {
           "--am-brand": brand,
-          "--am-text": darkText ? "var(--app-ink)" : "var(--app-surface)",
-          "--am-sub-opacity": contrast >= 7 ? 0.82 : 1,
+          ...(resolvedTheme === "dark"
+            ? undefined
+            : {
+                "--am-text": darkText ? "var(--app-ink)" : "var(--app-surface)",
+                "--am-sub-opacity": contrast >= 7 ? 0.82 : 1,
+              }),
         } as CSSProperties
       }
     >
