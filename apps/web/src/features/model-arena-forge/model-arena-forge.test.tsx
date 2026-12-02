@@ -1,0 +1,694 @@
+import { requestUrlText } from "@linger/service-kit";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { createModelArenaForgeClient, type ModelArenaForgeClient } from "./api";
+import { ModelArenaForgePage } from "./model-arena-forge-page";
+import type {
+  CategoryScoreboardView,
+  CyberDebateResultView,
+  LoraForgeOverviewView,
+  SandboxRunView,
+  SelfRefineProposalView,
+} from "./types";
+
+afterEach(() => {
+  cleanup();
+});
+
+function createFakeClient(
+  overrides?: Partial<ModelArenaForgeClient>,
+): ModelArenaForgeClient {
+  const debateResult: CyberDebateResultView = {
+    debateId: "debate-1",
+    topic: "Nightly vs weekly personal LoRA",
+    moderatorModelId: "qwen3-8b-local",
+    requestedRounds: 3,
+    completedRounds: 2,
+    rounds: [
+      {
+        roundNumber: 1,
+        turns: [
+          {
+            turnId: "t1",
+            round: 1,
+            personaId: "sharp_pm",
+            personaName: "Sharp PM",
+            roleLabel: "Product Manager",
+            modelId: "qwen3-8b-local",
+            content: "Nightly updates keep user habits fresh.",
+            promptTokens: 40,
+            completionTokens: 25,
+            latencyMs: 110,
+            createdAt: "2026-12-02T03:00:00Z",
+          },
+          {
+            turnId: "t2",
+            round: 1,
+            personaId: "paranoid_security",
+            personaName: "Paranoid Security",
+            roleLabel: "Security Engineer",
+            modelId: "gemma3-12b-local",
+            content: "Always scrub API keys and JWTs before writing JSONL.",
+            promptTokens: 42,
+            completionTokens: 28,
+            latencyMs: 140,
+            createdAt: "2026-12-02T03:00:01Z",
+          },
+        ],
+      },
+    ],
+    synthesis: {
+      summary: "Run nightly only on AC power with mandatory PII scrubbing.",
+      consensus: ["Scrub all credentials before dataset creation."],
+      divergences: [
+        {
+          topic: "Cadence",
+          positions: [
+            { personaId: "sharp_pm", stance: "Nightly while charging." },
+            { personaId: "cost_controller", stance: "Weekly to reduce wear." },
+          ],
+        },
+      ],
+      recommendedNextSteps: ["Enforce hardware idle gate before launch."],
+      parseMode: "structured",
+    },
+    totalTokens: 240,
+    budgetExhausted: false,
+    startedAt: "2026-12-02T03:00:00Z",
+    completedAt: "2026-12-02T03:00:05Z",
+  };
+
+  let proposals: SelfRefineProposalView[] = [
+    {
+      proposalId: "prop-1",
+      documentId: "wiki-deploy",
+      documentKind: "wiki",
+      documentTitle: "Deploy Runbook",
+      originalContent: "We never run backups before deploy.",
+      modelId: "qwen3-8b-local",
+      contradictions: [
+        {
+          id: "c1",
+          claim: "Never run backups",
+          conflictingSourceId: "wiki-backup",
+          conflictingExcerpt: "Nightly backups run at 02:00 UTC.",
+          explanation: "Contradicts Backup Policy.",
+          severity: "high",
+        },
+      ],
+      missingLinks: [
+        {
+          anchorText: "Backup Policy",
+          targetDocumentId: "wiki-backup",
+          targetTitle: "Backup Policy",
+          rationale: "Explains snapshot retention.",
+        },
+      ],
+      variants: [
+        {
+          id: "v1",
+          label: "Concise Fix",
+          summary: "Updates backup line cleanly.",
+          rewrittenContent: "Verify nightly backups in [[Backup Policy]].",
+        },
+        {
+          id: "v2",
+          label: "Checklist Style",
+          summary: "Adds pre-flight bullets.",
+          rewrittenContent: "- Confirm 02:00 UTC backup\n- Deploy safely",
+        },
+        {
+          id: "v3",
+          label: "Minimal Diff",
+          summary: "Smallest text change.",
+          rewrittenContent: "We rely on automated backups before deploy.",
+        },
+      ],
+      status: "pending",
+      createdAt: "2026-12-02T02:30:00Z",
+    },
+  ];
+
+  const scoreboardByCat: Record<string, CategoryScoreboardView> = {
+    overall: {
+      category: "overall",
+      totalBattles: 4,
+      ratings: [
+        {
+          modelId: "qwen3-8b-local",
+          rating: 1532,
+          battles: 4,
+          wins: 3,
+          losses: 1,
+          ties: 0,
+          bothBad: 0,
+          winRate: 0.75,
+        },
+        {
+          modelId: "gemma3-12b-local",
+          rating: 1468,
+          battles: 4,
+          wins: 1,
+          losses: 3,
+          ties: 0,
+          bothBad: 0,
+          winRate: 0.25,
+        },
+      ],
+      headToHead: [
+        {
+          modelA: "gemma3-12b-local",
+          modelB: "qwen3-8b-local",
+          modelAWins: 1,
+          modelBWins: 3,
+          ties: 0,
+          bothBad: 0,
+          totalBattles: 4,
+          modelAWinRate: 0.25,
+        },
+      ],
+    },
+    coding: {
+      category: "coding",
+      totalBattles: 2,
+      ratings: [
+        {
+          modelId: "qwen3-8b-local",
+          rating: 1528,
+          battles: 2,
+          wins: 2,
+          losses: 0,
+          ties: 0,
+          bothBad: 0,
+          winRate: 1,
+        },
+      ],
+      headToHead: [],
+    },
+  };
+
+  let overview: LoraForgeOverviewView = {
+    idleGate: {
+      permitted: true,
+      checks: [
+        { id: "power", passed: true, detail: "Plugged into AC power" },
+        {
+          id: "idle_slots",
+          passed: true,
+          detail: "All local inference slots idle",
+        },
+        { id: "user_idle", passed: true, detail: "Host idle for 900s" },
+        { id: "thermal", passed: true, detail: "Thermal nominal (51 C)" },
+        { id: "memory", passed: true, detail: "12.0 GiB free memory headroom" },
+      ],
+      blockingReasons: [],
+      evaluatedAt: "2026-12-02T03:00:00Z",
+    },
+    latestDataset: {
+      datasetId: "ds-nightly-1",
+      format: "dpo",
+      trainCount: 84,
+      evalCount: 10,
+      sourceCounts: {
+        wiki: 20,
+        pocket_note: 24,
+        my_rules: 18,
+        blind_battle: 32,
+      },
+      totalRedactions: 7,
+      byCategory: {
+        private_key: 1,
+        jwt: 1,
+        api_key: 2,
+        credential: 1,
+        email: 1,
+        phone: 1,
+      },
+      createdAt: "2026-12-02T02:00:00Z",
+    },
+    activeJob: {
+      jobId: "job-77",
+      status: "running",
+      backend: "mlx",
+      baseModelId: "qwen3-8b-local",
+      step: 120,
+      totalSteps: 200,
+      progressPercent: 60,
+      loss: 0.912,
+      etaSeconds: 45,
+    },
+    adapters: [
+      {
+        id: "lora-v2",
+        version: 2,
+        name: "Personal Memory v2",
+        backend: "mlx",
+        baseModelId: "qwen3-8b-local",
+        weightsPath: "/local/lora/v2",
+        datasetId: "ds-nightly-1",
+        datasetFormat: "dpo",
+        trainCount: 84,
+        finalTrainLoss: 0.812,
+        totalSteps: 200,
+        createdAt: "2026-12-02T02:45:00Z",
+        status: "ready",
+        active: false,
+      },
+      {
+        id: "lora-v1",
+        version: 1,
+        name: "Personal Memory v1",
+        backend: "mlx",
+        baseModelId: "qwen3-8b-local",
+        weightsPath: "/local/lora/v1",
+        datasetId: "ds-nightly-0",
+        datasetFormat: "sft",
+        trainCount: 52,
+        finalTrainLoss: 1.094,
+        totalSteps: 150,
+        createdAt: "2026-12-01T02:45:00Z",
+        status: "ready",
+        active: true,
+      },
+    ],
+  };
+
+  let latestSandboxRun: SandboxRunView = {
+    runId: "sbx-1",
+    adapterId: "lora-v2",
+    adapterName: "Personal Memory v2",
+    adapterVersion: 2,
+    baseModelId: "qwen3-8b-local",
+    items: [
+      {
+        promptId: "p-1",
+        prompt: "Summarize my sprint focus.",
+        baseOutput: "Generic paragraph about sprint focus.",
+        baseLatencyMs: 92,
+        loraOutput: "- Finish idle gate\n- Review LoRA sandbox",
+        loraLatencyMs: 98,
+      },
+    ],
+    summary: {
+      totalPrompts: 1,
+      ratedPrompts: 0,
+      loraWins: 0,
+      baseWins: 0,
+      ties: 0,
+      loraWinRate: 0,
+      avgBaseLatencyMs: 92,
+      avgLoraLatencyMs: 98,
+      recommendation: "needs_more_samples",
+    },
+    createdAt: "2026-12-02T03:10:00Z",
+  };
+
+  return {
+    runCyberDebate: vi.fn(async () => debateResult),
+    startBlindBattle: vi.fn(async (input) => ({
+      battleId: "battle-42",
+      status: "awaiting_vote" as const,
+      prompt: input.prompt,
+      category: input.category,
+      createdAt: "2026-12-02T03:00:00Z",
+      slotA: {
+        label: "Model A" as const,
+        content: "Response Alpha with clean cancellation.",
+        latencyMs: 88,
+      },
+      slotB: {
+        label: "Model B" as const,
+        content: "Response Beta with verbose boilerplate.",
+        latencyMs: 112,
+      },
+    })),
+    submitBattleVote: vi.fn(async (battleId, vote) => ({
+      battleId,
+      status: "revealed" as const,
+      prompt: "Write a retry queue",
+      category: "coding" as const,
+      createdAt: "2026-12-02T03:00:00Z",
+      votedAt: "2026-12-02T03:01:00Z",
+      vote,
+      slotA: {
+        label: "Model A" as const,
+        modelId: "qwen3-8b-local",
+        content: "Response Alpha with clean cancellation.",
+        latencyMs: 88,
+      },
+      slotB: {
+        label: "Model B" as const,
+        modelId: "gemma3-12b-local",
+        content: "Response Beta with verbose boilerplate.",
+        latencyMs: 112,
+      },
+      winnerModelId: vote === "a_better" ? "qwen3-8b-local" : null,
+      eloDeltas: { "qwen3-8b-local": 16, "gemma3-12b-local": -16 },
+    })),
+    getScoreboard: vi.fn(
+      async (category) => scoreboardByCat[category] ?? scoreboardByCat.overall!,
+    ),
+    listSelfRefineProposals: vi.fn(async () => proposals),
+    runSelfRefinePass: vi.fn(async () => proposals),
+    acceptSelfRefineProposal: vi.fn(async (proposalId, variantId) => {
+      proposals = proposals.map((item) =>
+        item.proposalId === proposalId
+          ? { ...item, status: "accepted", acceptedVariantId: variantId }
+          : item,
+      );
+      return proposals[0]!;
+    }),
+    dismissSelfRefineProposal: vi.fn(async (proposalId) => {
+      proposals = proposals.map((item) =>
+        item.proposalId === proposalId
+          ? { ...item, status: "dismissed" }
+          : item,
+      );
+      return proposals[0]!;
+    }),
+    getLoraForgeOverview: vi.fn(async () => overview),
+    buildPersonalDataset: vi.fn(async () => overview.latestDataset!),
+    startLoraTraining: vi.fn(async () => overview.activeJob!),
+    cancelLoraTraining: vi.fn(async () => ({
+      ...overview.activeJob!,
+      status: "cancelled" as const,
+    })),
+    activateAdapter: vi.fn(async (adapterId) => {
+      overview = {
+        ...overview,
+        adapters: overview.adapters.map((adapter) => ({
+          ...adapter,
+          active: adapter.id === adapterId,
+        })),
+      };
+      return overview.adapters.find((adapter) => adapter.id === adapterId)!;
+    }),
+    rollbackAdapter: vi.fn(async (baseModelId) => {
+      overview = {
+        ...overview,
+        adapters: overview.adapters.map((adapter) => ({
+          ...adapter,
+          active: adapter.id === "lora-v1",
+        })),
+      };
+      return {
+        baseModelId,
+        activeAdapter: overview.adapters.find((a) => a.active) ?? null,
+      };
+    }),
+    runSandboxComparison: vi.fn(async () => latestSandboxRun),
+    rateSandboxPrompt: vi.fn(async (_runId, promptId, rating) => {
+      latestSandboxRun = {
+        ...latestSandboxRun,
+        items: latestSandboxRun.items.map((item) =>
+          item.promptId === promptId ? { ...item, rating } : item,
+        ),
+        summary: {
+          ...latestSandboxRun.summary,
+          ratedPrompts: 1,
+          loraWins: rating === "lora_better" ? 1 : 0,
+          baseWins: rating === "base_better" ? 1 : 0,
+          ties: rating === "tie" ? 1 : 0,
+          loraWinRate: rating === "lora_better" ? 1 : 0,
+          recommendation: rating === "lora_better" ? "activate" : "keep_base",
+        },
+      };
+      return latestSandboxRun;
+    }),
+    ...overrides,
+  };
+}
+
+function renderPage(
+  client: ModelArenaForgeClient,
+  initialTab?: "cyber_debate" | "blind_battle" | "self_refine" | "lora_forge",
+) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <ModelArenaForgePage
+        availableModels={["qwen3-8b-local", "gemma3-12b-local"]}
+        client={client}
+        initialTab={initialTab}
+      />
+    </QueryClientProvider>,
+  );
+}
+
+describe("ModelArenaForgePage", () => {
+  it("runs a multi-round Cyber Debate and renders transcript plus Consensus vs Divergence synthesis", async () => {
+    const client = createFakeClient();
+    renderPage(client, "cyber_debate");
+
+    // Step rounds from 2 to 3.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Increase debate rounds" }),
+    );
+    expect(screen.getByText("3 rounds")).toBeInTheDocument();
+
+    // Enter topic and launch debate.
+    fireEvent.change(screen.getByLabelText("Debate topic"), {
+      target: { value: "Nightly vs weekly personal LoRA" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Start Cyber Debate" }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "Run nightly only on AC power with mandatory PII scrubbing.",
+        ),
+      ).toBeInTheDocument();
+    });
+
+    expect(
+      screen.getByText("Scrub all credentials before dataset creation."),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Cadence")).toBeInTheDocument();
+    expect(
+      screen.getByText("Nightly updates keep user habits fresh."),
+    ).toBeInTheDocument();
+    expect(client.runCyberDebate).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps Blind Battle models anonymous before vote, reveals after vote, and updates Elo scoreboard", async () => {
+    const client = createFakeClient();
+    renderPage(client, "blind_battle");
+
+    fireEvent.change(screen.getByLabelText("Battle prompt"), {
+      target: { value: "Write a retry queue" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Launch Blind Battle" }),
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("Response Alpha with clean cancellation."),
+      ).toBeInTheDocument();
+    });
+
+    const slotA = document.querySelector('[data-battle-slot="slotA"]');
+    const slotB = document.querySelector('[data-battle-slot="slotB"]');
+    expect(slotA).not.toBeNull();
+    expect(slotB).not.toBeNull();
+    // Blindness check: neither card shows real model IDs before voting.
+    expect(
+      within(slotA as HTMLElement).queryByText(/qwen3-8b-local/),
+    ).toBeNull();
+    expect(
+      within(slotB as HTMLElement).queryByText(/gemma3-12b-local/),
+    ).toBeNull();
+
+    // Vote Model A -> reveals true models and winner badge.
+    fireEvent.click(screen.getByRole("button", { name: "Model A is better" }));
+
+    await waitFor(() => {
+      expect(
+        within(slotA as HTMLElement).getByText(/qwen3-8b-local \(\+16\)/),
+      ).toBeInTheDocument();
+    });
+    expect(
+      within(slotB as HTMLElement).getByText(/gemma3-12b-local \(-16\)/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Winning preference pair saved for personal LoRA Forge training.",
+      ),
+    ).toBeInTheDocument();
+
+    // Switch leaderboard filter to Coding.
+    fireEvent.click(screen.getByRole("button", { name: "Coding" }));
+    await waitFor(() => {
+      expect(client.getScoreboard).toHaveBeenCalledWith(
+        "coding",
+        expect.anything(),
+      );
+    });
+  });
+
+  it("lets the user inspect contradictions, choose among 3 rewrite variants, and explicitly Accept or Dismiss", async () => {
+    const client = createFakeClient();
+    renderPage(client, "self_refine");
+
+    await waitFor(() => {
+      expect(screen.getByText("Deploy Runbook")).toBeInTheDocument();
+    });
+    expect(screen.getByText("Never run backups")).toBeInTheDocument();
+    expect(
+      screen.getByText("Backup Policy → Backup Policy"),
+    ).toBeInTheDocument();
+
+    // Pick variant 2 of 3.
+    fireEvent.click(screen.getByRole("radio", { name: /Checklist Style/ }));
+    expect(screen.getByText(/- Confirm 02:00 UTC backup/)).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Accept Selected Rewrite" }),
+    );
+    await waitFor(() => {
+      expect(client.acceptSelfRefineProposal).toHaveBeenCalledWith(
+        "prop-1",
+        "v2",
+      );
+    });
+  });
+
+  it("renders Idle-Gate checks, privacy scrub counts, training progress, adapter activation, and Base-vs-LoRA sandbox", async () => {
+    const client = createFakeClient();
+    renderPage(client, "lora_forge");
+
+    await waitFor(() => {
+      expect(screen.getByText("Ready to Train")).toBeInTheDocument();
+    });
+    expect(
+      screen.getByText(
+        "7 sensitive items scrubbed before writing JSONL (84 train / 10 eval records).",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Step 120 / 200 (60%)")).toBeInTheDocument();
+
+    // Activate standby adapter v2.
+    const v2Row = document.querySelector('[data-lora-adapter="lora-v2"]');
+    expect(v2Row).not.toBeNull();
+    fireEvent.click(
+      within(v2Row as HTMLElement).getByRole("button", { name: "Activate" }),
+    );
+    await waitFor(() => {
+      expect(client.activateAdapter).toHaveBeenCalledWith("lora-v2");
+    });
+
+    // Run Base vs LoRA comparison and rate Personal LoRA better.
+    fireEvent.change(screen.getByLabelText("Evaluation prompt"), {
+      target: { value: "Summarize my sprint focus." },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Compare Base vs LoRA" }),
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByText("Generic paragraph about sprint focus."),
+      ).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Prefer LoRA" }));
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          /Personal LoRA outperformed Base \(1 wins\)\. Safe to activate\./,
+        ),
+      ).toBeInTheDocument();
+    });
+  });
+
+  it("disables training launch when Idle-Gate is blocked", async () => {
+    const baseClient = createFakeClient();
+    const blockedClient = createFakeClient({
+      getLoraForgeOverview: vi.fn(
+        async (): Promise<LoraForgeOverviewView> => ({
+          ...(await baseClient.getLoraForgeOverview()),
+          activeJob: null,
+          idleGate: {
+            permitted: false,
+            checks: [
+              {
+                id: "power",
+                passed: false,
+                detail: "Running on battery (54%)",
+              },
+            ],
+            blockingReasons: ["power: Running on battery (54%)"],
+            evaluatedAt: "2026-12-02T03:00:00Z",
+          },
+        }),
+      ),
+    });
+
+    renderPage(blockedClient, "lora_forge");
+    await waitFor(() => {
+      expect(screen.getByText("Gate Blocked")).toBeInTheDocument();
+    });
+    expect(
+      screen.getByRole("button", { name: "Start Idle-Gated Training" }),
+    ).toBeDisabled();
+  });
+
+  it("calls expected HTTP endpoints from createModelArenaForgeClient", async () => {
+    const requests: string[] = [];
+    const client = createModelArenaForgeClient({
+      basePath: "/v0",
+      fetchImpl: async (input) => {
+        requests.push(requestUrlText(input));
+        return Response.json({
+          category: "coding",
+          totalBattles: 0,
+          ratings: [],
+          headToHead: [],
+        });
+      },
+    });
+
+    const board = await client.getScoreboard("coding");
+    expect(board.category).toBe("coding");
+    expect(requests).toEqual(["/v0/local-arena/scoreboard?category=coding"]);
+  });
+
+  it("navigates across all four tabs and supports Dismiss and Rollback actions", async () => {
+    const client = createFakeClient();
+    renderPage(client, "cyber_debate");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Self-Refine Queue" }));
+    await waitFor(() => {
+      expect(screen.getByText("Deploy Runbook")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    await waitFor(() => {
+      expect(client.dismissSelfRefineProposal).toHaveBeenCalledWith(
+        "prop-1",
+        undefined,
+      );
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: "LoRA Forge" }));
+    await waitFor(() => {
+      expect(screen.getByText("Personal Memory v1")).toBeInTheDocument();
+    });
+    const v1Row = document.querySelector('[data-lora-adapter="lora-v1"]');
+    expect(v1Row).not.toBeNull();
+    fireEvent.click(
+      within(v1Row as HTMLElement).getByRole("button", { name: "Rollback" }),
+    );
+    await waitFor(() => {
+      expect(client.rollbackAdapter).toHaveBeenCalledWith("qwen3-8b-local");
+    });
+  });
+});
