@@ -270,10 +270,20 @@ const sampleMesh: ComputeMeshSnapshot = {
   ],
 };
 
+const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
+  navigator,
+  "clipboard",
+);
+
 afterEach(() => {
   cleanup();
   resetLanguageForTest();
   vi.restoreAllMocks();
+  if (originalClipboardDescriptor) {
+    Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
+  } else {
+    Reflect.deleteProperty(navigator, "clipboard");
+  }
 });
 
 describe("LocalArenaPage & SiliconLeaderboardPanel", () => {
@@ -282,6 +292,7 @@ describe("LocalArenaPage & SiliconLeaderboardPanel", () => {
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
       value: { writeText },
+      writable: true,
     });
 
     const getLeaderboard = vi.fn().mockImplementation(async (params) => ({

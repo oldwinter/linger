@@ -13,42 +13,7 @@ type fakePostgresBenchmarkStore struct {
 }
 
 func (f *fakePostgresBenchmarkStore) InsertLocalBenchmarkSubmission(_ context.Context, arg store.InsertLocalBenchmarkSubmissionParams) error {
-	f.rows = append(f.rows, store.LocalBenchmarkSubmission{
-		ID:                          arg.ID,
-		SubmittedAt:                 arg.SubmittedAt,
-		MeasuredAt:                  arg.MeasuredAt,
-		HardwareFingerprint:         arg.HardwareFingerprint,
-		HardwareClass:               arg.HardwareClass,
-		Architecture:                arg.Architecture,
-		Platform:                    arg.Platform,
-		Arch:                        arg.Arch,
-		GpuModel:                    arg.GpuModel,
-		NormalizedGpu:               arg.NormalizedGpu,
-		MemoryTotalGb:               arg.MemoryTotalGb,
-		VramTotalGb:                 arg.VramTotalGb,
-		ModelID:                     arg.ModelID,
-		Quant:                       arg.Quant,
-		Engine:                      arg.Engine,
-		ContextWindow:               arg.ContextWindow,
-		Slots:                       arg.Slots,
-		KvQuant:                     arg.KvQuant,
-		PrefillTokS:                 arg.PrefillTokS,
-		DecodeTokS:                  arg.DecodeTokS,
-		TtftMs:                      arg.TtftMs,
-		BandwidthEfficiencyPct:      arg.BandwidthEfficiencyPct,
-		TokSPerWatt:                 arg.TokSPerWatt,
-		AveragePowerW:               arg.AveragePowerW,
-		StabilityScore:              arg.StabilityScore,
-		ThroughputRetentionPct:      arg.ThroughputRetentionPct,
-		ThermalThrottled:            arg.ThermalThrottled,
-		JsonSchemaCompliancePct:     arg.JsonSchemaCompliancePct,
-		ToolCallFidelityPct:         arg.ToolCallFidelityPct,
-		LongContextDegradationRatio: arg.LongContextDegradationRatio,
-		AgentCompositeScore:         arg.AgentCompositeScore,
-		BottleneckKind:              arg.BottleneckKind,
-		IntegrityDigest:             arg.IntegrityDigest,
-		Badges:                      arg.Badges,
-	})
+	f.rows = append(f.rows, store.LocalBenchmarkSubmission(arg))
 	return nil
 }
 
