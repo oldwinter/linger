@@ -1,4 +1,5 @@
 import {
+  createWriteStream,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -9,11 +10,13 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { once } from "node:events";
 import path from "node:path";
+import { Writable } from "node:stream";
 
 import { describe, expect, it, vi } from "vitest";
 
-import { fileLogger } from "./log.js";
+import { createRotatingLogStream, fileLogger } from "./log.js";
 import { tempDirectory } from "./test-support.js";
 
 function readLines(file: string): Array<Record<string, unknown>> {
@@ -399,4 +402,211 @@ describe("fileLogger", () => {
       "after.start",
     ]);
   });
+});
+
+async function writeChunk(stream: Writable, data: string): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    stream.write(data, (error) => {
+      if (error) reject(error);
+      else resolve();
+    });
+  });
+}
+
+async function endStream(stream: Writable): Promise<void> {
+  const closed = once(stream, "close");
+  stream.end();
+  await closed;
+}
+
+describe("createRotatingLogStream", () => {
+  it("closes the underlying sink FD on destroy() and never opens another sink afterwards", async () => {
+    const dir = tempDirectory();
+    const logFile = path.join(dir, "daemon.log");
+    const createdSinks: Writable[] = [];
+    const sinkClosed: boolean[] = [];
+
+    const stream = createRotatingLogStream(logFile, {
+      maxFileBytes: 1024,
+      maxRotations: 2,
+      createSink: (target) => {
+        const ws = createWriteStream(target, { flags: "a", mode: 0o600 });
+        const idx = createdSinks.length;
+        createdSinks.push(ws);
+        sinkClosed.push(false);
+        ws.once("close", () => {
+          sinkClosed[idx] = true;
+        });
+        return ws;
+      },
+    });
+
+    await writeChunk(stream, "line-before-destroy\n");
+    expect(createdSinks).toHaveLength(1);
+
+    const closed = once(stream, "close");
+    stream.destroy();
+    await closed;
+
+    expect(sinkClosed).toEqual([true]);
+    expect(createdSinks[0]?.destroyed).toBe(true);
+
+    // Calling destroy during an in-flight rotation must also close cleanly
+    // without opening a replacement sink.
+    let releaseClose!: () => void;
+    const blockingClose = new Promise<void>((resolve) => {
+      releaseClose = resolve;
+    });
+    const sinksDuringRotate: Writable[] = [];
+    const rotateLog = path.join(dir, "rotate-destroy.log");
+    const rotateStream = createRotatingLogStream(rotateLog, {
+      maxFileBytes: 10,
+      maxRotations: 2,
+      createSink: () => {
+        const fake = new Writable({
+          write(_chunk, _enc, cb) {
+            cb();
+          },
+          final(cb) {
+            void blockingClose.then(() => cb());
+          },
+        });
+        sinksDuringRotate.push(fake);
+        return fake;
+      },
+    });
+    expect(sinksDuringRotate).toHaveLength(1);
+    // First write reaches maxFileBytes; second write triggers rotateSink().
+    await writeChunk(rotateStream, "0123456789");
+    const pendingWrite = new Promise<void>((resolve) => {
+      rotateStream.write("next-chunk", () => resolve());
+    });
+    // Destroy while rotateSink is awaiting closeSink().
+    const rotateClosed = once(rotateStream, "close");
+    rotateStream.destroy();
+    releaseClose();
+    await Promise.all([rotateClosed, pendingWrite]);
+    expect(sinksDuringRotate).toHaveLength(1);
+    expect(sinksDuringRotate[0]?.destroyed).toBe(true);
+  });
+
+  it("recovers from transient write errors such as ENOSPC instead of permanently latching broken", async () => {
+    const dir = tempDirectory();
+    const logFile = path.join(dir, "daemon.log");
+    let nowMs = 10_000;
+    let attempt = 0;
+
+    const stream = createRotatingLogStream(logFile, {
+      maxFileBytes: 4096,
+      maxRotations: 2,
+      retryCooldownMs: 5_000,
+      now: () => nowMs,
+      createSink: (target) => {
+        attempt += 1;
+        if (attempt === 1) {
+          // First sink fails with transient ENOSPC on first write.
+          return new Writable({
+            write(_chunk, _enc, cb) {
+              cb(
+                Object.assign(new Error("ENOSPC: no space left on device"), {
+                  code: "ENOSPC",
+                }),
+              );
+            },
+          });
+        }
+        return createWriteStream(target, { flags: "a", mode: 0o600 });
+      },
+    });
+
+    // Write 1 hits transient ENOSPC and completes without throwing.
+    await writeChunk(stream, "dropped-during-enospc\n");
+    // Write 2 immediately reopens a fresh sink and persists cleanly.
+    await writeChunk(stream, "recovered-line-1\n");
+    await writeChunk(stream, "recovered-line-2\n");
+    await endStream(stream);
+
+    expect(attempt).toBe(2);
+    expect(readFileSync(logFile, "utf8")).toBe(
+      "recovered-line-1\nrecovered-line-2\n",
+    );
+
+    // Consecutive failures back off for retryCooldownMs and recover once elapsed.
+    const backoffFile = path.join(dir, "backoff.log");
+    let backoffAttempts = 0;
+    const backoffStream = createRotatingLogStream(backoffFile, {
+      maxFileBytes: 4096,
+      maxRotations: 2,
+      retryCooldownMs: 5_000,
+      now: () => nowMs,
+      createSink: (target) => {
+        backoffAttempts += 1;
+        if (backoffAttempts <= 2) {
+          return new Writable({
+            write(_chunk, _enc, cb) {
+              cb(Object.assign(new Error("ENOSPC"), { code: "ENOSPC" }));
+            },
+          });
+        }
+        return createWriteStream(target, { flags: "a", mode: 0o600 });
+      },
+    });
+
+    await writeChunk(backoffStream, "fail-1\n");
+    await writeChunk(backoffStream, "fail-2\n");
+    // Within cooldown window, writes drop without reopening.
+    nowMs += 2_000;
+    await writeChunk(backoffStream, "during-cooldown\n");
+    expect(backoffAttempts).toBe(2);
+    // Past cooldown window, sink reopens and succeeds.
+    nowMs += 4_000;
+    await writeChunk(backoffStream, "recovered-after-cooldown\n");
+    await endStream(backoffStream);
+
+    expect(backoffAttempts).toBe(3);
+    expect(readFileSync(backoffFile, "utf8")).toBe(
+      "recovered-after-cooldown\n",
+    );
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "refuses to rotate or unlink a symlinked active log file (for both maxRotations > 0 and maxRotations === 0)",
+    async () => {
+      const root = tempDirectory();
+      const dir = path.join(root, "logs");
+      mkdirSync(dir, { recursive: true });
+      const outside = path.join(root, "outside-target.log");
+      writeFileSync(outside, "initial\n");
+
+      // Case 1: maxRotations > 0 must not rename symlink into .1.log.
+      const symlinkLog = path.join(dir, "daemon.log");
+      symlinkSync(outside, symlinkLog);
+      const stream1 = createRotatingLogStream(symlinkLog, {
+        maxFileBytes: 12,
+        maxRotations: 2,
+      });
+      await writeChunk(stream1, "first-line-1234\n");
+      await writeChunk(stream1, "second-line-5678\n");
+      await endStream(stream1);
+
+      expect(lstatSync(symlinkLog).isSymbolicLink()).toBe(true);
+      expect(existsSync(path.join(dir, "daemon.1.log"))).toBe(false);
+      expect(existsSync(path.join(dir, "daemon.rotating.tmp"))).toBe(false);
+      expect(existsSync(outside)).toBe(true);
+
+      // Case 2: maxRotations === 0 must not unlink the symlink.
+      const symlinkZero = path.join(dir, "daemon-zero.log");
+      symlinkSync(outside, symlinkZero);
+      const stream2 = createRotatingLogStream(symlinkZero, {
+        maxFileBytes: 12,
+        maxRotations: 0,
+      });
+      await writeChunk(stream2, "zero-rot-1234\n");
+      await writeChunk(stream2, "zero-rot-5678\n");
+      await endStream(stream2);
+
+      expect(lstatSync(symlinkZero).isSymbolicLink()).toBe(true);
+      expect(existsSync(outside)).toBe(true);
+    },
+  );
 });

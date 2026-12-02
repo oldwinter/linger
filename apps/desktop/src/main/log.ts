@@ -243,6 +243,8 @@ export interface RotatingLogStreamOptions {
   readonly maxFileBytes?: number;
   readonly maxRotations?: number;
   readonly now?: () => number;
+  readonly retryCooldownMs?: number;
+  readonly createSink?: (file: string) => Writable;
 }
 
 const DEFAULT_STREAM_MAX_FILE_BYTES = 5 * 1024 * 1024;
@@ -265,6 +267,17 @@ function rotateFileSync(
   maxRotations: number,
   paths: ReturnType<typeof rotatedStreamPaths>,
 ): void {
+  let activeInfo;
+  try {
+    activeInfo = lstatSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  // Refuse to rotate or unlink symbolic links or non-regular files.
+  if (!activeInfo.isFile()) {
+    throw new Error(`Active log path is not a regular file: ${file}`);
+  }
   if (maxRotations === 0) {
     rmSync(file, { force: true });
     return;
@@ -318,30 +331,89 @@ export function createRotatingLogStream(
     options.maxRotations ?? DEFAULT_MAX_ROTATIONS,
   );
   const now = options.now ?? (() => Date.now());
+  const retryCooldownMs = Math.max(
+    0,
+    options.retryCooldownMs ?? ROTATION_RETRY_COOLDOWN_MS,
+  );
+  const sinkFactory =
+    options.createSink ??
+    ((target: string): WriteStream =>
+      createWriteStream(target, { flags: "a", mode: 0o600 }));
   const paths = rotatedStreamPaths(file);
 
   try {
     mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    rmSync(paths.staging, { force: true });
+    const stagingInfo = lstatSync(paths.staging);
+    if (stagingInfo.isFile()) rmSync(paths.staging, { force: true });
   } catch {
     // Logging must never take the daemon down.
   }
 
-  let broken = false;
+  let destroyed = false;
+  let closed = false;
   let currentBytes = safeFileSize(file);
   let nextRotateAttemptMs = 0;
+  let nextReopenAttemptMs = 0;
+  let consecutiveFailures = 0;
+  let sink: Writable | undefined;
+  let closingSink: Writable | undefined;
+  const failedSinks = new WeakSet<Writable>();
 
-  const openSink = (): WriteStream => {
-    const stream = createWriteStream(file, { flags: "a", mode: 0o600 });
-    stream.on("error", () => {
-      broken = true;
-    });
-    return stream;
+  const markSinkFailed = (target: Writable): void => {
+    if (failedSinks.has(target)) return;
+    failedSinks.add(target);
+    if (sink === target) sink = undefined;
+    if (!target.destroyed) target.destroy();
+    consecutiveFailures += 1;
+    // Allow immediate recovery after a single transient write failure; back off
+    // only on repeated consecutive failures so sustained ENOSPC does not spin.
+    if (consecutiveFailures >= 2) {
+      nextReopenAttemptMs = now() + retryCooldownMs;
+    }
   };
 
-  let sink: WriteStream | undefined = openSink();
+  const openSink = (): Writable | undefined => {
+    if (destroyed || closed) return undefined;
+    try {
+      const stream = sinkFactory(file);
+      stream.on("error", () => {
+        markSinkFailed(stream);
+      });
+      return stream;
+    } catch {
+      consecutiveFailures += 1;
+      if (consecutiveFailures >= 2) {
+        nextReopenAttemptMs = now() + retryCooldownMs;
+      }
+      return undefined;
+    }
+  };
 
-  const closeSink = (target: WriteStream): Promise<void> =>
+  const ensureSink = (): Writable | undefined => {
+    if (destroyed || closed) return undefined;
+    if (
+      sink &&
+      !sink.destroyed &&
+      !sink.writableEnded &&
+      !sink.errored &&
+      !failedSinks.has(sink)
+    ) {
+      return sink;
+    }
+    if (sink) {
+      const stale = sink;
+      sink = undefined;
+      if (!stale.destroyed) stale.destroy();
+    }
+    if (now() < nextReopenAttemptMs) return undefined;
+    currentBytes = safeFileSize(file);
+    sink = openSink();
+    return sink;
+  };
+
+  sink = openSink();
+
+  const closeSink = (target: Writable): Promise<void> =>
     new Promise((resolve) => {
       if (target.closed || target.destroyed) {
         resolve();
@@ -357,55 +429,96 @@ export function createRotatingLogStream(
       target.end();
     });
 
+  const destroySink = (target: Writable): Promise<void> =>
+    new Promise((resolve) => {
+      if (target.closed) {
+        resolve();
+        return;
+      }
+      const finish = (): void => {
+        target.off("close", finish);
+        target.off("error", finish);
+        resolve();
+      };
+      target.once("close", finish);
+      target.once("error", finish);
+      if (!target.destroyed) target.destroy();
+      else if (target.closed) finish();
+    });
+
   const rotateSink = async (): Promise<void> => {
+    if (destroyed || closed) return;
     const active = sink;
     sink = undefined;
-    if (active) await closeSink(active);
+    if (active) {
+      closingSink = active;
+      try {
+        await closeSink(active);
+      } finally {
+        if (closingSink === active) closingSink = undefined;
+      }
+    }
+    if (destroyed || closed) return;
     try {
       rotateFileSync(file, maxRotations, paths);
       nextRotateAttemptMs = 0;
     } catch {
       nextRotateAttemptMs = now() + ROTATION_RETRY_COOLDOWN_MS;
     }
+    if (destroyed || closed) return;
     currentBytes = safeFileSize(file);
     sink = openSink();
   };
 
-  const writeSlice = (bytes: Buffer): Promise<void> =>
+  const writeSlice = (bytes: Buffer): Promise<boolean> =>
     new Promise((resolve) => {
-      if (broken || !sink || sink.destroyed) {
-        resolve();
+      const active = ensureSink();
+      if (!active) {
+        resolve(false);
         return;
       }
-      const active = sink;
       let settled = false;
-      const done = (): void => {
+      const done = (ok: boolean): void => {
         if (settled) return;
         settled = true;
         active.off("error", onError);
         active.off("close", onClose);
-        resolve();
+        resolve(ok);
       };
       const onError = (): void => {
-        broken = true;
-        done();
+        markSinkFailed(active);
+        done(false);
       };
       const onClose = (): void => {
-        if (active.errored) broken = true;
-        done();
+        if (active.errored || failedSinks.has(active)) {
+          markSinkFailed(active);
+        }
+        done(false);
       };
       active.once("error", onError);
       active.once("close", onClose);
-      active.write(bytes, (error) => {
-        if (error) broken = true;
-        else currentBytes += bytes.length;
-        done();
-      });
+      try {
+        active.write(bytes, (error) => {
+          if (error) {
+            markSinkFailed(active);
+            done(false);
+          } else {
+            currentBytes += bytes.length;
+            consecutiveFailures = 0;
+            nextReopenAttemptMs = 0;
+            done(true);
+          }
+        });
+      } catch {
+        markSinkFailed(active);
+        done(false);
+      }
     });
 
   const writeChunk = async (data: Buffer): Promise<void> => {
     let offset = 0;
-    while (offset < data.length && !broken) {
+    while (offset < data.length && !destroyed && !closed) {
+      if (!ensureSink()) return;
       if (maxFileBytes > 0) {
         const remaining = maxFileBytes - currentBytes;
         if (
@@ -423,7 +536,8 @@ export function createRotatingLogStream(
                 ? data.lastIndexOf(0x0a, offset + remaining - 1)
                 : -1;
             if (nl >= offset) {
-              await writeSlice(data.subarray(offset, nl + 1));
+              const ok = await writeSlice(data.subarray(offset, nl + 1));
+              if (!ok) return;
               offset = nl + 1;
               continue;
             }
@@ -435,19 +549,21 @@ export function createRotatingLogStream(
             nl >= offset
               ? nl + 1
               : Math.min(data.length, offset + maxFileBytes);
-          await writeSlice(data.subarray(offset, sliceEnd));
+          const ok = await writeSlice(data.subarray(offset, sliceEnd));
+          if (!ok) return;
           offset = sliceEnd;
           continue;
         }
       }
-      await writeSlice(data.subarray(offset));
+      const ok = await writeSlice(data.subarray(offset));
+      if (!ok) return;
       offset = data.length;
     }
   };
 
   return new Writable({
     write(chunk, encoding, callback) {
-      if (broken) {
+      if (destroyed || closed) {
         callback();
         return;
       }
@@ -457,12 +573,13 @@ export function createRotatingLogStream(
       void writeChunk(bytes).then(
         () => callback(),
         () => {
-          broken = true;
+          if (sink) markSinkFailed(sink);
           callback();
         },
       );
     },
     final(callback) {
+      closed = true;
       const active = sink;
       sink = undefined;
       if (!active) {
@@ -472,6 +589,27 @@ export function createRotatingLogStream(
       void closeSink(active).then(
         () => callback(),
         () => callback(),
+      );
+    },
+    destroy(error, callback) {
+      destroyed = true;
+      closed = true;
+      const targets: Writable[] = [];
+      if (sink) {
+        targets.push(sink);
+        sink = undefined;
+      }
+      if (closingSink && !targets.includes(closingSink)) {
+        targets.push(closingSink);
+        closingSink = undefined;
+      }
+      if (!targets.length) {
+        callback(error);
+        return;
+      }
+      void Promise.all(targets.map((target) => destroySink(target))).then(
+        () => callback(error),
+        () => callback(error),
       );
     },
   });

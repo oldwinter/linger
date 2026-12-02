@@ -2,13 +2,23 @@ import type { MenuItemConstructorOptions } from "electron";
 
 import type { Translate } from "../i18n/language.js";
 import { appMenuMessages as am } from "./app-menu.messages.js";
+import type { BundleUpdaterModule } from "./bundle-updater.js";
+import { configuredUpdateFeedUrl } from "./config.js";
 import type { DiagnosticsModule } from "./diagnostics.js";
 import type { LanguageModule } from "./language.js";
 import type { MobileCompanionModule } from "./mobile-companion.js";
 import type { Module, ModuleContext } from "./modules.js";
 import type { QuickNoteModule } from "./quick-note.js";
+import type { ReleaseOrchestratorModule } from "./release-orchestrator.js";
+import type { TrayUpdateState } from "./tray-menu.js";
 import { trayMessages as tm } from "./tray.messages.js";
-import type { UpdateState, UpdaterModule } from "./updater.js";
+import {
+  installDesktopUpdate,
+  mergeDesktopUpdateState,
+  shellUpdateView,
+  toTrayUpdateState,
+} from "./update-state.js";
+import type { UpdaterModule } from "./updater.js";
 
 export interface AppMenuActions {
   readonly checkForUpdates: () => void;
@@ -23,20 +33,23 @@ export interface AppMenuActions {
 
 export interface MacAppMenuOptions {
   readonly appName?: string;
-  readonly update: UpdateState;
+  readonly update: TrayUpdateState;
   readonly actions: AppMenuActions;
   readonly t: Translate;
 }
 
 function updateMenuItem(
-  update: UpdateState,
+  update: TrayUpdateState,
   actions: AppMenuActions,
   t: Translate,
 ): MenuItemConstructorOptions {
+  const isServiceUpdate = update.scope === "web" || update.scope === "backend";
   switch (update.kind) {
     case "ready":
       return {
-        label: t(tm.restartToUpdate, { version: update.version }),
+        label: isServiceUpdate
+          ? t(tm.updateServices)
+          : t(tm.restartToUpdate, { version: update.version }),
         click: () => actions.installUpdate(),
       };
     case "available":
@@ -46,12 +59,16 @@ function updateMenuItem(
       };
     case "downloading":
       return {
-        label: t(tm.downloading, { version: update.version }),
+        label: isServiceUpdate
+          ? t(tm.serviceDownloading)
+          : t(tm.downloading, { version: update.version }),
         enabled: false,
       };
     case "waiting":
       return {
-        label: t(tm.waiting, { version: update.version }),
+        label: isServiceUpdate
+          ? t(tm.serviceWaiting)
+          : t(tm.waiting, { version: update.version }),
         enabled: false,
       };
     case "checking":
@@ -61,7 +78,9 @@ function updateMenuItem(
       };
     case "installing":
       return {
-        label: t(tm.restartToUpdate, { version: update.version }),
+        label: isServiceUpdate
+          ? t(tm.serviceInstalling)
+          : t(tm.restartToUpdate, { version: update.version }),
         enabled: false,
       };
     case "failed":
@@ -199,12 +218,40 @@ export class AppMenuModule implements Module {
     this.#unsubscribe.push(
       ctx.bus.on("language.changed", () => this.#refresh()),
       ctx.bus.on("update.changed", () => this.#refresh()),
+      ctx.bus.on("bundle.update_changed", () => this.#refresh()),
     );
     this.#refresh();
   }
 
   async stop(): Promise<void> {
     for (const off of this.#unsubscribe.splice(0)) off();
+  }
+
+  #optional<T extends Module>(name: string): T | undefined {
+    try {
+      return this.#ctx!.get<T>(name);
+    } catch {
+      return undefined;
+    }
+  }
+
+  #mergedUpdateState(): TrayUpdateState {
+    const shellRawState = this.#ctx!.get<UpdaterModule>("Updater").state();
+    const bundleUpdater = this.#optional<BundleUpdaterModule>("BundleUpdater");
+    return toTrayUpdateState(
+      mergeDesktopUpdateState({
+        shellState: shellUpdateView(shellRawState),
+        orchestratorState: this.#optional<ReleaseOrchestratorModule>(
+          "ReleaseOrchestrator",
+        )?.state(),
+        bundleState: bundleUpdater?.state(),
+        bundleLastCheckSucceeded: bundleUpdater?.lastCheckSucceeded(),
+        hasCustomV2Feed: Boolean(
+          configuredUpdateFeedUrl(this.#ctx!.config.get()),
+        ),
+      }),
+      shellRawState,
+    );
   }
 
   #refresh(): void {
@@ -217,11 +264,22 @@ export class AppMenuModule implements Module {
       diagnostics.uploadUrl() && this.#options.sendDiagnostics,
     );
     const template = buildMacAppMenuTemplate({
-      update: updater.state(),
+      update: this.#mergedUpdateState(),
       t,
       actions: {
-        checkForUpdates: () => void updater.check(),
-        installUpdate: () => void updater.install(),
+        checkForUpdates: () => {
+          void updater.check();
+          void this.#optional<BundleUpdaterModule>("BundleUpdater")?.check();
+        },
+        installUpdate: () => {
+          void installDesktopUpdate({
+            updater,
+            orchestrator: this.#optional<ReleaseOrchestratorModule>(
+              "ReleaseOrchestrator",
+            ),
+            bundleUpdater: this.#optional<BundleUpdaterModule>("BundleUpdater"),
+          });
+        },
         newNote: () => ctx.get<QuickNoteModule>("QuickNote").show(),
         mobileCompanion: () =>
           ctx.get<MobileCompanionModule>("MobileCompanion").show(),

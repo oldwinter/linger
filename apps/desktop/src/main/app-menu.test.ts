@@ -209,4 +209,145 @@ describe("AppMenuModule", () => {
     expect(setMenu).not.toHaveBeenCalled();
     await host.stop("quit");
   });
+
+  it("subscribes to bundle.update_changed, merges V2 update state, and routes V2 check & install actions", async () => {
+    const applied: MenuItemConstructorOptions[][] = [];
+    let shellState: UpdateState = { kind: "idle" };
+    let bundleState:
+      | { kind: "idle" }
+      | {
+          kind: "downloading";
+          version: string;
+          bytesDownloaded: number;
+          bytesTotal: number;
+          changedModules: readonly string[];
+        }
+      | { kind: "shell-required"; minShellVersion: string } = { kind: "idle" };
+    let orchestratorState:
+      | { kind: "idle" }
+      | {
+          kind: "ready";
+          version: string;
+          diff: {
+            scope: "web" | "backend";
+            action: "reload-web" | "restart-services";
+          };
+        } = { kind: "idle" };
+
+    const shellCheck = vi.fn(async () => {});
+    const shellInstall = vi.fn(async () => {});
+    const openDownloadPage = vi.fn(async () => {});
+    const bundleCheck = vi.fn(async () => {});
+    const applyStaged = vi.fn(async () => true);
+    const bus = new EventBus();
+    const language = new LanguageModule({ systemLanguages: () => ["en-US"] });
+    const menuModule = new AppMenuModule({
+      platform: "darwin",
+      setMenu: (template) => applied.push(template),
+      quit: vi.fn(),
+    });
+
+    const host = testHost(
+      [
+        stubModule("Config"),
+        language,
+        {
+          ...stubModule("Updater"),
+          state: () => shellState,
+          check: shellCheck,
+          install: shellInstall,
+          openDownloadPage,
+        } as never,
+        {
+          ...stubModule("BundleUpdater"),
+          state: () => bundleState,
+          lastCheckSucceeded: () => true,
+          check: bundleCheck,
+        } as never,
+        {
+          ...stubModule("ReleaseOrchestrator"),
+          state: () => orchestratorState,
+          applyStaged,
+        } as never,
+        { ...stubModule("QuickNote"), show: vi.fn() } as never,
+        { ...stubModule("MobileCompanion"), show: vi.fn() } as never,
+        {
+          ...stubModule("Diagnostics"),
+          uploadUrl: () => undefined,
+          openLogs: vi.fn(),
+          save: vi.fn(),
+        } as never,
+        menuModule,
+      ],
+      {},
+      bus,
+    );
+
+    await host.start();
+    expect(applied).toHaveLength(1);
+
+    // Clicking Check for Updates invokes both Shell Updater and V2 BundleUpdater.
+    const checkItem = submenuOf(applied[0]!, 0).find(
+      (item) => item.label === "Check for Updates…",
+    );
+    expect(checkItem).toBeDefined();
+    checkItem?.click?.(undefined as never, undefined, undefined as never);
+    expect(shellCheck).toHaveBeenCalledOnce();
+    expect(bundleCheck).toHaveBeenCalledOnce();
+
+    // V2 service download state updates via bundle.update_changed.
+    bundleState = {
+      kind: "downloading",
+      version: "0.20.0",
+      bytesDownloaded: 50,
+      bytesTotal: 100,
+      changedModules: ["web"],
+    };
+    bus.emit("bundle.update_changed", "downloading");
+    expect(applied).toHaveLength(2);
+    const downloadingItem = submenuOf(applied[1]!, 0).find(
+      (item) => item.label === "Downloading Service Update…",
+    );
+    expect(downloadingItem).toBeDefined();
+    expect(downloadingItem?.enabled).toBe(false);
+
+    // V2 orchestrator ready state shows "Update Services" and routes to applyStaged().
+    bundleState = { kind: "idle" };
+    orchestratorState = {
+      kind: "ready",
+      version: "0.20.0",
+      diff: { scope: "backend", action: "restart-services" },
+    };
+    bus.emit("bundle.update_changed", "staged");
+    expect(applied).toHaveLength(3);
+    const updateServicesItem = submenuOf(applied[2]!, 0).find(
+      (item) => item.label === "Update Services",
+    );
+    expect(updateServicesItem).toBeDefined();
+    updateServicesItem?.click?.(
+      undefined as never,
+      undefined,
+      undefined as never,
+    );
+    expect(applyStaged).toHaveBeenCalledOnce();
+    expect(shellInstall).not.toHaveBeenCalled();
+
+    // V2 shell-required state shows Download and opens the Shell download page.
+    orchestratorState = { kind: "idle" };
+    bundleState = { kind: "shell-required", minShellVersion: "0.21.0" };
+    bus.emit("bundle.update_changed", "shell-required");
+    expect(applied).toHaveLength(4);
+    const downloadItem = submenuOf(applied[3]!, 0).find(
+      (item) => item.label === "Download LingerX 0.21.0…",
+    );
+    expect(downloadItem).toBeDefined();
+    downloadItem?.click?.(undefined as never, undefined, undefined as never);
+    expect(openDownloadPage).toHaveBeenCalledWith("0.21.0");
+
+    // Stop unsubscribes bundle.update_changed as well.
+    await host.stop("quit");
+    shellState = { kind: "idle" };
+    bus.emit("bundle.update_changed", "idle");
+    expect(applied).toHaveLength(4);
+  });
 });
