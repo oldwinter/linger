@@ -1,4 +1,7 @@
 import { createHash, hkdfSync, timingSafeEqual } from "node:crypto";
+import { realpathSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export {
   createJsonLogger,
@@ -28,6 +31,27 @@ export function hasBearerToken(
   const match = /^Bearer ([^\s]+)$/i.exec(authorizationHeader ?? "");
   if (!match?.[1]) return false;
   return tokensEqual(match[1], expectedToken);
+}
+
+/**
+ * Returns true when `argvEntry` (typically `process.argv[1]`) refers to the
+ * same canonical file on disk as `moduleUrl` (`import.meta.url`), resolving
+ * symlinks so symlinked V2 bundles and temp paths match reliably.
+ */
+export function isDirectEntrypoint(
+  argvEntry: string | undefined,
+  moduleUrl: string,
+): boolean {
+  if (!argvEntry) return false;
+  const canonical = (target: string): string => {
+    const resolved = path.resolve(target);
+    try {
+      return realpathSync(resolved);
+    } catch {
+      return resolved;
+    }
+  };
+  return canonical(argvEntry) === canonical(fileURLToPath(moduleUrl));
 }
 
 /**

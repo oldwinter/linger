@@ -262,6 +262,10 @@
   width: 24px;
 }
 
+.message-code-action-btn[data-copied="true"] {
+  color: var(--app-ink);
+}
+
 .message-code-toggle:hover,
 .message-code-action-btn:hover {
   background: hsl(var(--town-foreground) / 0.08);
@@ -405,6 +409,32 @@
 .message-mermaid-fallback {
   border-bottom: 1px solid var(--app-border);
   background: hsl(var(--town-foreground) / 0.02);
+}
+
+/* On the sender's own dark message bubble, keep copy controls high-contrast. */
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble
+  .message-code-action-btn,
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble
+  .message-code-toggle {
+  color: rgb(255 255 255 / 72%);
+}
+
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble
+  .message-code-action-btn:hover,
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble
+  .message-code-toggle:hover {
+  background: rgb(255 255 255 / 14%);
+  color: inherit;
+}
+
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble
+  .message-code-action-btn[data-copied="true"] {
+  color: inherit;
 }
 
 .message-markdown pre code {

@@ -765,9 +765,9 @@ describe("Message Markdown", () => {
 
       fireEvent.click(screen.getByRole("button", { name: "Copy failed" }));
       await vi.waitFor(() => {
-        expect(
-          screen.getByRole("button", { name: "Copied" }),
-        ).toBeInTheDocument();
+        const copiedButton = screen.getByRole("button", { name: "Copied" });
+        expect(copiedButton).toBeInTheDocument();
+        expect(copiedButton).toHaveAttribute("data-copied", "true");
       });
       expect(execCopy).toHaveBeenCalledWith("copy");
       expect(screen.queryByRole("alert")).toBeNull();

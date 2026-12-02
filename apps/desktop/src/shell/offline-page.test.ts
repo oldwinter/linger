@@ -85,8 +85,8 @@ describe("offline.html starting & updating feedback", () => {
     expect(document.getElementById("title")?.textContent).toBe(
       zhCN.offline.updatingTitle,
     );
-    expect(document.getElementById("phase")?.textContent).toBe(
-      zhCN.offline.updatingPhase,
+    expect(document.getElementById("progress-status")?.textContent).toBe(
+      `${zhCN.offline.updating} · 18%`,
     );
     expect(document.getElementById("slow-escape")?.hidden).toBe(true);
 

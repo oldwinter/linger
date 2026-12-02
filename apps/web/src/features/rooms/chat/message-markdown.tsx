@@ -31,6 +31,7 @@ import "./message-markdown.css";
 import { Icon } from "@/components/ui/icon";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { writeClipboardText } from "@/lib/clipboard";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 
 import type {
@@ -787,16 +788,14 @@ function MarkdownCodeBlock({ children }: { children: ReactNode }) {
 
   const copyCode = () => {
     const text = normalizedCode || (preRef.current?.textContent ?? "");
-    void import("@/lib/clipboard")
-      .then(({ writeClipboardText }) => writeClipboardText(text))
-      .then(
-        () => {
-          if (mountedRef.current) setCopyState("copied");
-        },
-        () => {
-          if (mountedRef.current) setCopyState("failed");
-        },
-      );
+    void writeClipboardText(text).then(
+      () => {
+        if (mountedRef.current) setCopyState("copied");
+      },
+      () => {
+        if (mountedRef.current) setCopyState("failed");
+      },
+    );
   };
 
   const codeBlockElement = (
@@ -842,6 +841,7 @@ function MarkdownCodeBlock({ children }: { children: ReactNode }) {
           <button
             aria-label={copyLabel}
             className="message-code-action-btn"
+            data-copied={copied ? "true" : undefined}
             onClick={copyCode}
             title={copyLabel}
             type="button"

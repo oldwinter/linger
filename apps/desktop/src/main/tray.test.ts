@@ -1,47 +1,78 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const fake = vi.hoisted(() => ({
-  toolTips: [] as string[],
-}));
+const state = await vi.hoisted(async () => {
+  const { EventEmitter } = await import("node:events");
+  let headlessSwitch = "";
+  let trayShouldThrow = false;
+  const trays: MockTray[] = [];
+  const toolTips: string[] = [];
+
+  class MockTray extends EventEmitter {
+    readonly setToolTip = vi.fn((value: string) => {
+      toolTips.push(value);
+    });
+    readonly setImage = vi.fn();
+    readonly setContextMenu = vi.fn();
+    readonly destroy = vi.fn();
+    constructor() {
+      super();
+      if (trayShouldThrow) throw new Error("Tray init failed");
+      trays.push(this);
+    }
+  }
+
+  return {
+    EventEmitter,
+    trays,
+    toolTips,
+    MockTray,
+    setHeadless(value: boolean) {
+      headlessSwitch = value ? "headless" : "";
+    },
+    setTrayShouldThrow(value: boolean) {
+      trayShouldThrow = value;
+    },
+    getOzonePlatform() {
+      return headlessSwitch;
+    },
+  };
+});
 
 vi.mock("electron", () => ({
-  app: { commandLine: { getSwitchValue: () => "" } },
-  Menu: { buildFromTemplate: () => ({}) },
-  Tray: class {
-    setToolTip(value: string): void {
-      fake.toolTips.push(value);
-    }
-    setImage(): void {}
-    setContextMenu(): void {}
-    on(): void {}
-    destroy(): void {}
+  app: {
+    commandLine: {
+      getSwitchValue: (name: string) =>
+        name === "ozone-platform" ? state.getOzonePlatform() : "",
+    },
   },
+  Menu: {
+    buildFromTemplate: vi.fn((template: unknown) => ({ template })),
+  },
+  Tray: state.MockTray,
+  dialog: { showMessageBox: vi.fn() },
   nativeImage: {
     createEmpty: () => ({
-      addRepresentation: () => {},
-      setTemplateImage: () => {},
+      addRepresentation: vi.fn(),
+      setTemplateImage: vi.fn(),
     }),
   },
-  nativeTheme: {
+  nativeTheme: Object.assign(new state.EventEmitter(), {
     shouldUseDarkColors: false,
-    on: () => {},
-    off: () => {},
-  },
+  }),
 }));
 
 vi.mock("./tray-icon.js", () => ({
-  renderComputerUseBadgeIcon: () => Buffer.alloc(0),
-  renderTrayIcon: () => Buffer.alloc(0),
+  renderTrayIcon: () => Buffer.alloc(16),
+  renderComputerUseBadgeIcon: () => Buffer.alloc(16),
 }));
 
 import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
+import { LanguageModule } from "./language.js";
+import { EventBus } from "./modules.js";
+import { stubModule, testHost } from "./test-support.js";
+import { TrayModule } from "./tray.js";
 
-const { LanguageModule } = await import("./language.js");
-const { TrayModule } = await import("./tray.js");
-const { EventBus } = await import("./modules.js");
-const { stubModule, testHost } = await import("./test-support.js");
-
-const startTray = async (systemLanguages: string[] = ["en-US"]) => {
+const startTooltipTray = async (systemLanguages: string[] = ["en-US"]) => {
   const status = { label: "Online · Idle", tone: "online" as const };
   const bus = new EventBus();
   const language = new LanguageModule({
@@ -82,13 +113,73 @@ const startTray = async (systemLanguages: string[] = ["en-US"]) => {
     language,
     status,
     tray,
-    toolTip: () => fake.toolTips.at(-1),
+    toolTip: () => state.toolTips.at(-1),
   };
 };
 
+function createTrayHost(probeLinuxTray?: () => Promise<boolean | undefined>) {
+  const tray = new TrayModule({
+    quit: vi.fn(),
+    ...(probeLinuxTray ? { probeLinuxTray } : {}),
+  });
+  const host = testHost(
+    [
+      stubModule("Config"),
+      {
+        ...stubModule("ComputerDaemon"),
+        computerUseApps: () => [],
+      } as never,
+      {
+        ...stubModule("Status"),
+        current: () => ({ tone: "ready", label: "Ready" }),
+      } as never,
+      {
+        ...stubModule("PowerGuard"),
+        alwaysOn: () => false,
+      } as never,
+      {
+        ...stubModule("WindowManager"),
+        show: vi.fn(),
+      } as never,
+      {
+        ...stubModule("Enrollment"),
+      },
+      {
+        ...stubModule("SetupWindow"),
+        showApp: vi.fn(),
+      } as never,
+      stubModule("QuickNote"),
+      { ...stubModule("MobileCompanion"), show: vi.fn() } as never,
+      {
+        ...stubModule("Updater"),
+        state: () => ({ kind: "idle" }),
+      } as never,
+      {
+        ...stubModule("Diagnostics"),
+        uploadUrl: () => undefined,
+      } as never,
+      {
+        ...stubModule("Language"),
+        t: (message: { en: string }) => message.en,
+      } as never,
+      tray,
+    ],
+    {},
+    new EventBus(),
+  );
+  return { host, tray };
+}
+
 describe("TrayModule tooltip", () => {
+  beforeEach(() => {
+    state.trays.length = 0;
+    state.toolTips.length = 0;
+    state.setHeadless(false);
+    state.setTrayShouldThrow(false);
+  });
+
   it("keeps the status alone while nothing is unread", async () => {
-    const f = await startTray();
+    const f = await startTooltipTray();
 
     expect(f.toolTip()).toBe("LingerX · Online · Idle");
     f.tray.setUnreadCount(0);
@@ -97,7 +188,7 @@ describe("TrayModule tooltip", () => {
   });
 
   it("names one unread and a large count", async () => {
-    const f = await startTray();
+    const f = await startTooltipTray();
 
     f.tray.setUnreadCount(1);
     expect(f.toolTip()).toBe("LingerX · Online · Idle · 1 unread mention");
@@ -109,7 +200,7 @@ describe("TrayModule tooltip", () => {
   });
 
   it("localizes the unread mention count in zh-CN", async () => {
-    const f = await startTray(["zh-CN"]);
+    const f = await startTooltipTray(["zh-CN"]);
     f.tray.setUnreadCount(3);
     expect(f.toolTip()).toBe(
       `LingerX · Online · Idle · ${zhCN.tray.unreadMentions.other.replace("{count}", "3")}`,
@@ -118,7 +209,7 @@ describe("TrayModule tooltip", () => {
   });
 
   it("follows status updates while nothing is unread", async () => {
-    const f = await startTray();
+    const f = await startTooltipTray();
 
     f.status.label = "Running 2 Tasks";
     f.bus.emit("status.changed", { tone: "busy", label: f.status.label });
@@ -128,7 +219,7 @@ describe("TrayModule tooltip", () => {
   });
 
   it("keeps both parts when the status changes after a count", async () => {
-    const f = await startTray();
+    const f = await startTooltipTray();
     f.tray.setUnreadCount(3);
 
     f.status.label = "Running 2 Tasks";
@@ -136,5 +227,86 @@ describe("TrayModule tooltip", () => {
 
     expect(f.toolTip()).toBe("LingerX · Running 2 Tasks · 3 unread mentions");
     await f.host.stop("quit");
+  });
+});
+
+describe("TrayModule availability", () => {
+  const originalPlatform = Object.getOwnPropertyDescriptor(
+    process,
+    "platform",
+  )!;
+
+  beforeEach(() => {
+    state.trays.length = 0;
+    state.toolTips.length = 0;
+    state.setHeadless(false);
+    state.setTrayShouldThrow(false);
+  });
+
+  afterEach(() => {
+    Object.defineProperty(process, "platform", originalPlatform);
+  });
+
+  it("reports unavailable when Tray construction fails or ozone is headless", async () => {
+    state.setHeadless(true);
+    const headlessHost = createTrayHost();
+    await headlessHost.host.start();
+    expect(await headlessHost.tray.checkAvailable()).toBe(false);
+    await headlessHost.host.stop("quit");
+
+    state.setHeadless(false);
+    state.setTrayShouldThrow(true);
+    const failedHost = createTrayHost();
+    await failedHost.host.start();
+    expect(await failedHost.tray.checkAvailable()).toBe(false);
+    await failedHost.host.stop("quit");
+  });
+
+  it("probes live on demand on Linux instead of caching startup state", async () => {
+    Object.defineProperty(process, "platform", { value: "linux" });
+    let hostRegistered: boolean | undefined = false;
+    const probe = vi.fn(async () => hostRegistered);
+    const { host, tray } = createTrayHost(probe);
+    await host.start();
+    // Startup must not run a one-shot probe.
+    expect(probe).not.toHaveBeenCalled();
+
+    expect(await tray.checkAvailable()).toBe(false);
+    expect(probe).toHaveBeenCalledTimes(1);
+
+    // Panel / AppIndicator extension registers later -> live probe reflects it.
+    hostRegistered = true;
+    expect(await tray.checkAvailable()).toBe(true);
+    expect(probe).toHaveBeenCalledTimes(2);
+
+    // Panel stops later -> live probe reflects it.
+    hostRegistered = false;
+    expect(await tray.checkAvailable()).toBe(false);
+    expect(probe).toHaveBeenCalledTimes(3);
+
+    // Indeterminate probe stays conservative (keeps tray available).
+    hostRegistered = undefined;
+    expect(await tray.checkAvailable()).toBe(true);
+    await host.stop("quit");
+  });
+
+  it("probes live even if called before Tray.start() finishes", async () => {
+    Object.defineProperty(process, "platform", { value: "linux" });
+    const probe = vi.fn(async () => true);
+    const { tray } = createTrayHost(probe);
+    expect(await tray.checkAvailable()).toBe(true);
+    expect(probe).toHaveBeenCalledOnce();
+  });
+
+  it("does not run the Linux D-Bus probe on macOS or Windows", async () => {
+    for (const platform of ["darwin", "win32"] as const) {
+      Object.defineProperty(process, "platform", { value: platform });
+      const probe = vi.fn(async () => false);
+      const { host, tray } = createTrayHost(probe);
+      await host.start();
+      expect(await tray.checkAvailable()).toBe(true);
+      expect(probe).not.toHaveBeenCalled();
+      await host.stop("quit");
+    }
   });
 });

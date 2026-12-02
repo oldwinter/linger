@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import path from "node:path";
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -35,6 +36,7 @@ const state = vi.hoisted(() => {
     readonly reload = vi.fn();
     readonly focus = vi.fn();
     readonly send = vi.fn();
+    readonly executeJavaScript = vi.fn(async (_script: string) => undefined);
     readonly close = vi.fn(() => {
       this.destroyed = true;
     });
@@ -285,6 +287,8 @@ function setup(
     background?: boolean;
     localServerResumable?: (serverUrl: string) => Promise<boolean>;
     microphoneAccess?: MicrophoneAccessApi;
+    hideOnClose?: () => boolean | Promise<boolean>;
+    requestQuit?: () => void | Promise<void>;
   } = {},
 ) {
   const logs: Array<{
@@ -309,6 +313,8 @@ function setup(
     preload: "/preload.cjs",
     shellPreload: "/shell.cjs",
     background: options.background ?? false,
+    ...(options.hideOnClose ? { hideOnClose: options.hideOnClose } : {}),
+    ...(options.requestQuit ? { requestQuit: options.requestQuit } : {}),
     ...(options.localServerResumable
       ? { localServerResumable: options.localServerResumable }
       : {}),
@@ -919,6 +925,64 @@ describe("WindowManagerModule", () => {
     } finally {
       Object.defineProperty(process, "platform", platform);
     }
+  });
+
+  it("loads minimal updating page once and pushes subsequent stage progress without reloading", async () => {
+    const { host, manager } = setup({ serverUrl: "http://localhost:3000" });
+    await host.start();
+    const content = state.views.at(-1)!.webContents;
+    content.loadURL.mockClear();
+
+    manager.showUpdatingProgress({
+      title: "Updating services",
+      detail: "Preparing service update…",
+      percent: 10,
+      tone: "normal",
+    });
+    expect(content.loadURL).toHaveBeenCalledTimes(1);
+    const firstUrl = new URL(content.loadURL.mock.calls[0]![0]);
+    expect(`${firstUrl.protocol}//${firstUrl.host}`).toBe("app://offline");
+    expect(firstUrl.searchParams.get("updating")).toBe("1");
+    expect(firstUrl.searchParams.get("percent")).toBe("10");
+    expect(firstUrl.searchParams.get("title")).toBe("Updating services");
+
+    // Once the app://offline updating page finishes loading, subsequent updates
+    // push directly via executeJavaScript without reloading the view.
+    content.emit("did-finish-load");
+    expect(content.executeJavaScript).toHaveBeenCalledTimes(1);
+
+    manager.showUpdatingProgress({
+      title: "Updating services",
+      detail: "Starting services and verifying health…",
+      percent: 75,
+      tone: "normal",
+    });
+    manager.showUpdatingProgress({
+      title: "Updating services",
+      detail: "Health check failed, rolling back automatically…",
+      percent: 55,
+      tone: "rollback",
+    });
+    expect(content.loadURL).toHaveBeenCalledTimes(1);
+    expect(content.executeJavaScript).toHaveBeenCalledTimes(3);
+    expect(content.executeJavaScript.mock.calls[1]![0]).toContain(
+      '"percent":75',
+    );
+    expect(content.executeJavaScript.mock.calls[2]![0]).toContain(
+      '"tone":"rollback"',
+    );
+
+    // Verify the real offline.html ships the minimal centered updating design.
+    const realOfflineHtml = readFileSync(
+      path.join(import.meta.dirname, "../shell/offline.html"),
+      "utf8",
+    );
+    expect(realOfflineHtml).toContain('body[data-mode="updating"]');
+    expect(realOfflineHtml).toContain("radial-gradient(");
+    expect(realOfflineHtml).toContain("window.__lingerSetUpdateProgress");
+    expect(realOfflineHtml).toContain("#b5320a");
+
+    await host.stop("quit");
   });
 
   it("hide() cancels a pending startup reveal so a subsequent offline load stays hidden", async () => {
@@ -1710,6 +1774,143 @@ describe("WindowManagerModule", () => {
         Object.defineProperty(process, "platform", platform);
       }
     }
+  });
+
+  it("requests quit instead of hiding when hideOnClose returns false (e.g. Linux without tray)", async () => {
+    let hideOnClose = false;
+    const requestQuit = vi.fn();
+    const { host } = setup(
+      { serverUrl: "http://localhost:3000" },
+      {
+        hideOnClose: () => hideOnClose,
+        requestQuit,
+      },
+    );
+    await host.start();
+    const win = state.windows.at(-1)!;
+
+    const noTrayClose = { preventDefault: vi.fn() };
+    win.emit("close", noTrayClose);
+    expect(noTrayClose.preventDefault).toHaveBeenCalledOnce();
+    expect(requestQuit).toHaveBeenCalledTimes(1);
+    expect(win.hide).not.toHaveBeenCalled();
+
+    hideOnClose = true;
+    const trayClose = { preventDefault: vi.fn() };
+    win.emit("close", trayClose);
+    expect(trayClose.preventDefault).toHaveBeenCalledOnce();
+    expect(requestQuit).toHaveBeenCalledTimes(1);
+    expect(win.hide).toHaveBeenCalledTimes(1);
+    await host.stop("quit");
+  });
+
+  it("handles async hideOnClose probes and ignores re-entrant closes while probing or confirming quit", async () => {
+    let resolveProbe!: (value: boolean) => void;
+    let resolveQuit!: () => void;
+    const hideOnClose = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveProbe = resolve;
+        }),
+    );
+    const requestQuit = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveQuit = resolve;
+        }),
+    );
+    const { host } = setup(
+      { serverUrl: "http://localhost:3000" },
+      { hideOnClose, requestQuit },
+    );
+    await host.start();
+    const win = state.windows.at(-1)!;
+
+    const firstClose = { preventDefault: vi.fn() };
+    const duplicateDuringProbe = { preventDefault: vi.fn() };
+    win.emit("close", firstClose);
+    win.emit("close", duplicateDuringProbe);
+    expect(firstClose.preventDefault).toHaveBeenCalledOnce();
+    expect(duplicateDuringProbe.preventDefault).toHaveBeenCalledOnce();
+    expect(hideOnClose).toHaveBeenCalledTimes(1);
+
+    resolveProbe(false);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(requestQuit).toHaveBeenCalledTimes(1);
+
+    // Re-entrant close while quit confirmation dialog is still open must be ignored.
+    const duplicateDuringQuit = { preventDefault: vi.fn() };
+    win.emit("close", duplicateDuringQuit);
+    expect(duplicateDuringQuit.preventDefault).toHaveBeenCalledOnce();
+    expect(hideOnClose).toHaveBeenCalledTimes(1);
+    expect(requestQuit).toHaveBeenCalledTimes(1);
+
+    // Once quit prompt cancels/finishes, a later close probes again and can hide.
+    resolveQuit();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const laterClose = { preventDefault: vi.fn() };
+    win.emit("close", laterClose);
+    expect(hideOnClose).toHaveBeenCalledTimes(2);
+    resolveProbe(true);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(win.hide).toHaveBeenCalledTimes(1);
+    await host.stop("quit");
+  });
+
+  it("hides the window, closes floating voice window, and blocks show() on prepareQuit while still hiding to tray on normal close", async () => {
+    const { EventEmitter } = await import("node:events");
+    const { host, manager } = setup({ serverUrl: "http://localhost:3000" });
+    await host.start();
+    const win = state.windows.at(-1)!;
+    const content = state.views.at(-1)!.webContents;
+    const childContents = Object.assign(new EventEmitter(), {
+      opener: content.mainFrame,
+      setWindowOpenHandler: vi.fn(),
+      isDestroyed: vi.fn(() => false),
+      close: vi.fn(),
+    });
+    const voiceChild = Object.assign(new EventEmitter(), {
+      webContents: childContents,
+      setAlwaysOnTop: vi.fn(),
+      setVisibleOnAllWorkspaces: vi.fn(),
+      setMenuBarVisibility: vi.fn(),
+      setTitle: vi.fn(),
+      setPosition: vi.fn(),
+      setBounds: vi.fn(),
+      setMinimumSize: vi.fn(),
+      setResizable: vi.fn(),
+      getBounds: vi.fn(() => ({ x: 100, y: 100, width: 360, height: 96 })),
+      isDestroyed: vi.fn(() => false),
+      destroy: vi.fn(() => {
+        voiceChild.isDestroyed.mockReturnValue(true);
+        voiceChild.emit("closed");
+      }),
+    });
+    content.emit("did-create-window", voiceChild, {
+      frameName: "linger-voice-window-island-quit",
+    });
+
+    const normalClose = { preventDefault: vi.fn() };
+    win.emit("close", normalClose);
+    expect(normalClose.preventDefault).toHaveBeenCalledOnce();
+    expect(win.hide).toHaveBeenCalledTimes(1);
+
+    win.hide.mockClear();
+    win.show.mockClear();
+    manager.prepareQuit();
+    expect(win.hide).toHaveBeenCalledTimes(1);
+    expect(voiceChild.destroy).toHaveBeenCalledOnce();
+
+    // Dock activate / second-instance must not re-open the window mid-quit.
+    manager.show();
+    expect(win.show).not.toHaveBeenCalled();
+
+    const quitClose = { preventDefault: vi.fn() };
+    win.emit("close", quitClose);
+    expect(quitClose.preventDefault).not.toHaveBeenCalled();
+    await host.stop("quit");
   });
 });
 

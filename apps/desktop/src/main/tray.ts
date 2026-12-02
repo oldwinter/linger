@@ -12,10 +12,12 @@ import mark16 from "../../resources/tray/mark-16.png";
 import mark32 from "../../resources/tray/mark-32.png";
 import tile16 from "../../resources/tray/tile-16.png";
 import tile32 from "../../resources/tray/tile-32.png";
+import type { BundleUpdaterModule } from "./bundle-updater.js";
 import type {
   ComputerDaemonModule,
   ComputerUseApp,
 } from "./computer-daemon.js";
+import { configuredUpdateFeedUrl } from "./config.js";
 import type { DiagnosticsModule } from "./diagnostics.js";
 import { diagnosticsDialogs } from "./diagnostics-dialogs.js";
 import { sendWithPrompts } from "./diagnostics-upload.js";
@@ -26,6 +28,7 @@ import type { MobileCompanionModule } from "./mobile-companion.js";
 import type { Module, ModuleContext } from "./modules.js";
 import type { PowerGuardModule } from "./power-guard.js";
 import type { QuickNoteModule } from "./quick-note.js";
+import type { ReleaseOrchestratorModule } from "./release-orchestrator.js";
 import type { SetupWindowModule } from "./setup-window.js";
 import type { StatusModule, StatusTone } from "./status.js";
 import {
@@ -33,14 +36,29 @@ import {
   renderTrayIcon,
   type TrayArtwork,
 } from "./tray-icon.js";
-import { trayMenu, type TrayAction, type TrayMenuItem } from "./tray-menu.js";
+import {
+  trayMenu,
+  type TrayAction,
+  type TrayMenuItem,
+  type TrayUpdateState,
+} from "./tray-menu.js";
+import { probeLinuxStatusNotifierHost } from "./linux-tray-probe.js";
 import { trayMessages } from "./tray.messages.js";
+import {
+  installDesktopUpdate,
+  mergeDesktopUpdateState,
+  shellUpdateView,
+  toTrayUpdateState,
+} from "./update-state.js";
 import type { UpdaterModule } from "./updater.js";
 import type { WindowManagerModule } from "./window-manager.js";
 
 export interface TrayOptions {
   // Owned by the app lifecycle.
   readonly quit: () => void;
+  // Linux-only probe for a registered StatusNotifierHost; defaults to
+  // probing org.kde.StatusNotifierWatcher over the session D-Bus.
+  readonly probeLinuxTray?: () => Promise<boolean | undefined>;
 }
 
 // The unread count the SPA already sends for the badge, named in the tooltip.
@@ -113,6 +131,7 @@ export class TrayModule implements Module, DesktopTrayHost {
   #ctx: ModuleContext | undefined;
   #tray: Tray | undefined;
   #unreadCount = 0;
+  #started = false;
   #frame = 0;
   #animation: NodeJS.Timeout | undefined;
   readonly #icons = new Map<string, NativeImage>();
@@ -125,6 +144,7 @@ export class TrayModule implements Module, DesktopTrayHost {
 
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
+    this.#started = false;
     const setup = ctx.get<SetupWindowModule>("SetupWindow");
     try {
       if (headlessDisplay()) throw new Error("No display");
@@ -136,6 +156,7 @@ export class TrayModule implements Module, DesktopTrayHost {
     } catch (error) {
       ctx.log.warn("tray.unavailable", { error: String(error) });
     }
+    this.#started = true;
     const onThemeUpdated = (): void => {
       if (this.#computerUseApps().length > 0) this.#refresh();
     };
@@ -145,6 +166,7 @@ export class TrayModule implements Module, DesktopTrayHost {
       ctx.bus.on("computer_use.changed", () => this.#refresh()),
       ctx.bus.on("power.changed", () => this.#refresh()),
       ctx.bus.on("update.changed", () => this.#refresh()),
+      ctx.bus.on("bundle.update_changed", () => this.#refresh()),
       ctx.bus.on("language.changed", () => this.#refresh()),
       () => nativeTheme.off("updated", onThemeUpdated),
     );
@@ -152,6 +174,7 @@ export class TrayModule implements Module, DesktopTrayHost {
   }
 
   async stop(): Promise<void> {
+    this.#started = false;
     for (const off of this.#unsubscribe.splice(0)) off();
     clearInterval(this.#animation);
     this.#tray?.destroy();
@@ -161,6 +184,30 @@ export class TrayModule implements Module, DesktopTrayHost {
   setUnreadCount(count: number): void {
     this.#unreadCount = count;
     this.#applyToolTip();
+  }
+
+  // Live check for whether a visible system tray can reopen a hidden window.
+  // Probed on demand rather than cached at startup so Linux sessions that start
+  // Linger before the panel/AppIndicator extension (or toggle the panel later)
+  // always observe current StatusNotifierHost availability.
+  async checkAvailable(): Promise<boolean> {
+    if (this.#started && !this.#tray) return false;
+    if (process.platform !== "linux") return true;
+    try {
+      const probe =
+        this.#options.probeLinuxTray ?? probeLinuxStatusNotifierHost;
+      const available = await probe();
+      if (available === false) {
+        this.#ctx?.log.warn("tray.linux_host_unavailable");
+        return false;
+      }
+      return true;
+    } catch (error) {
+      this.#ctx?.log.warn("tray.linux_host_probe_failed", {
+        error: String(error),
+      });
+      return true;
+    }
   }
 
   #status() {
@@ -233,10 +280,37 @@ export class TrayModule implements Module, DesktopTrayHost {
     return image;
   }
 
+  #optional<T extends Module>(name: string): T | undefined {
+    try {
+      return this.#ctx!.get<T>(name);
+    } catch {
+      return undefined;
+    }
+  }
+
+  #mergedUpdateState(): TrayUpdateState {
+    const shellRawState = this.#ctx!.get<UpdaterModule>("Updater").state();
+    const bundleUpdater = this.#optional<BundleUpdaterModule>("BundleUpdater");
+    return toTrayUpdateState(
+      mergeDesktopUpdateState({
+        shellState: shellUpdateView(shellRawState),
+        orchestratorState: this.#optional<ReleaseOrchestratorModule>(
+          "ReleaseOrchestrator",
+        )?.state(),
+        bundleState: bundleUpdater?.state(),
+        bundleLastCheckSucceeded: bundleUpdater?.lastCheckSucceeded(),
+        hasCustomV2Feed: Boolean(
+          configuredUpdateFeedUrl(this.#ctx!.config.get()),
+        ),
+      }),
+      shellRawState,
+    );
+  }
+
   #menu(): Menu {
     const power = this.#ctx!.get<PowerGuardModule>("PowerGuard");
     const status = this.#status();
-    const update = this.#ctx!.get<UpdaterModule>("Updater").state();
+    const update = this.#mergedUpdateState();
     const items = trayMenu(
       {
         status,
@@ -302,11 +376,19 @@ export class TrayModule implements Module, DesktopTrayHost {
       case "stop-all-computer-use":
         ctx.get<ComputerDaemonModule>("ComputerDaemon").stopAllComputerUse();
         break;
-      case "install-update":
-        void ctx.get<UpdaterModule>("Updater").install();
+      case "install-update": {
+        const updater = ctx.get<UpdaterModule>("Updater");
+        const orchestrator = this.#optional<ReleaseOrchestratorModule>(
+          "ReleaseOrchestrator",
+        );
+        const bundleUpdater =
+          this.#optional<BundleUpdaterModule>("BundleUpdater");
+        void installDesktopUpdate({ updater, orchestrator, bundleUpdater });
         break;
+      }
       case "check-update":
         void ctx.get<UpdaterModule>("Updater").check();
+        void this.#optional<BundleUpdaterModule>("BundleUpdater")?.check();
         break;
       case "show-logs":
       case "save-diagnostics": {

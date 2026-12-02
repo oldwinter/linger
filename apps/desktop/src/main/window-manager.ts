@@ -87,6 +87,18 @@ export interface WindowManagerOptions {
   // macOS system microphone permission gate so getUserMedia asks or denies
   // instead of silently receiving zero-filled PCM buffers from CoreAudio.
   readonly microphoneAccess?: MicrophoneAccessApi;
+  // Whether closing the main window should hide it to the tray (default: true).
+  // When false (for example on Linux without a system tray), closing quits.
+  readonly hideOnClose?: () => boolean | Promise<boolean>;
+  // Requests app quit when the main window closes without a tray to hide to.
+  readonly requestQuit?: () => void | Promise<void>;
+}
+
+export interface UpdatingProgressState {
+  readonly title: string;
+  readonly detail: string;
+  readonly percent: number;
+  readonly tone?: "normal" | "rollback";
 }
 
 export interface WindowBounds {
@@ -272,7 +284,7 @@ const extractAssetPaths = (documentHtml: string): string[] => {
 
 // The main window. Native window controls stay native (macOS
 // traffic lights, the Windows caption overlay); Linux gets drawn controls.
-// Closing hides the window; the tray keeps the app running.
+// Closing hides to the tray when available, or quits when no tray can reopen it.
 export class WindowManagerModule implements Module {
   readonly name = "WindowManager";
   readonly dependsOn = ["Config", "Language"];
@@ -282,6 +294,7 @@ export class WindowManagerModule implements Module {
   #titlebar: WebContentsView | undefined;
   #content: WebContentsView | undefined;
   #quitting = false;
+  #handlingClose = false;
   #openFromSetupAt: number | undefined;
   #pendingTargetOrigin: string | undefined;
   #showingShellPage: WindowLoadState["showingShellPage"] = "none";
@@ -291,6 +304,8 @@ export class WindowManagerModule implements Module {
   #lastLoadReason: WindowLoadReason | undefined;
   #pendingShow = false;
   #revealTimer: NodeJS.Timeout | undefined;
+  #updatingProgress: UpdatingProgressState | undefined;
+  #updatingPageLoaded = false;
   // Tracks the active floating voice window, when there is one.
   #voiceWindow:
     | {
@@ -354,9 +369,12 @@ export class WindowManagerModule implements Module {
     this.#window = undefined;
   }
 
-  // Lets the next close really close the window.
+  // Lets the next close really close the window and hides it immediately so
+  // explicit quit feels instant while local services finish shutting down.
   prepareQuit(): void {
     this.#quitting = true;
+    this.hide();
+    this.#voiceWindow?.close();
   }
 
   window(): BaseWindow | undefined {
@@ -414,21 +432,28 @@ export class WindowManagerModule implements Module {
   }
 
   show(): void {
+    if (this.#quitting) return;
     if (this.#window) {
       this.#pendingShow = false;
       this.#clearRevealTimer();
       const wasMinimized = this.#window.isMinimized();
       if (wasMinimized) this.#window.restore();
       this.#ensureWindowOnScreen({ allowWhileMinimized: wasMinimized });
-      this.#window.show();
-      this.#window.focus();
+      if (process.env.LINGER_NO_FOCUS === "1") {
+        this.#window.showInactive();
+      } else {
+        this.#window.show();
+        this.#window.focus();
+      }
       return;
     }
     this.#pendingShow = true;
     this.#ensureWindow();
     this.#scheduleRevealFallback();
     this.#loadConfiguredServer("boot");
-    this.#content?.webContents.focus();
+    if (process.env.LINGER_NO_FOCUS !== "1") {
+      this.#content?.webContents.focus();
+    }
   }
 
   hide(): void {
@@ -684,7 +709,34 @@ export class WindowManagerModule implements Module {
       this.#ctx!.config.update({ window: { x, y, width, height } });
       if (this.#quitting) return;
       event.preventDefault();
-      window.hide();
+      if (this.#handlingClose) return;
+      const hideDecision = this.#options.hideOnClose?.() ?? true;
+      if (typeof hideDecision === "boolean") {
+        if (hideDecision) {
+          window.hide();
+          return;
+        }
+        this.#quitFromClose(window);
+        return;
+      }
+      this.#handlingClose = true;
+      void hideDecision
+        .then(
+          async (shouldHide) => {
+            if (this.#quitting || window.isDestroyed()) return;
+            if (shouldHide) {
+              window.hide();
+              return;
+            }
+            await this.#quitFromCloseInner(window);
+          },
+          () => {
+            if (!this.#quitting && !window.isDestroyed()) window.hide();
+          },
+        )
+        .finally(() => {
+          this.#handlingClose = false;
+        });
     });
     window.on("closed", () => {
       clearLayoutTimers();
@@ -701,6 +753,7 @@ export class WindowManagerModule implements Module {
         this.#showingShellPage = "none";
         this.#loadFailed = false;
         this.#pendingShow = false;
+        this.#handlingClose = false;
       }
     });
 
@@ -718,6 +771,28 @@ export class WindowManagerModule implements Module {
     if (process.platform === "win32") {
       window.setTitleBarOverlay?.(titleBarOverlayOptions(colors));
     }
+  }
+
+  #quitFromClose(window: BaseWindow): void {
+    const pending = this.#quitFromCloseInner(window);
+    if (pending) {
+      this.#handlingClose = true;
+      void pending.finally(() => {
+        this.#handlingClose = false;
+      });
+    }
+  }
+
+  #quitFromCloseInner(window: BaseWindow): Promise<void> | undefined {
+    if (this.#options.requestQuit) {
+      const result = this.#options.requestQuit();
+      return result instanceof Promise ? result : undefined;
+    }
+    if (!window.isDestroyed()) {
+      this.#quitting = true;
+      window.close();
+    }
+    return undefined;
   }
 
   #scheduleRevealFallback(): void {
@@ -742,8 +817,12 @@ export class WindowManagerModule implements Module {
       return;
     this.#pendingShow = false;
     if (this.#window.isMinimized()) this.#window.restore();
-    this.#window.show();
-    this.#window.focus();
+    if (process.env.LINGER_NO_FOCUS === "1") {
+      this.#window.showInactive();
+    } else {
+      this.#window.show();
+      this.#window.focus();
+    }
   }
 
   // Points the app at another server; false when the address is invalid.
@@ -833,6 +912,8 @@ export class WindowManagerModule implements Module {
     this.#loadFailureSeq += 1;
     this.#pendingTargetOrigin = new URL(decision.targetUrl).origin;
     this.#showingShellPage = "none";
+    this.#updatingProgress = undefined;
+    this.#updatingPageLoaded = false;
     this.#loadFailed = false;
     this.#loadStartedAt = Date.now();
     this.#lastLoadReason = decision.reason;
@@ -842,17 +923,66 @@ export class WindowManagerModule implements Module {
   // While the services on this computer restart on a new version; the
   // server's own pages would fail until they are back.
   showUpdating(): void {
+    this.#updatingProgress = undefined;
+    this.#updatingPageLoaded = false;
     this.#loadLocal("updating", "1");
+  }
+
+  // Shows the minimal centered updating view on `app://offline/?updating=1`
+  // and pushes subsequent stage updates in-place without reloading the page.
+  showUpdatingProgress(progress: UpdatingProgressState): void {
+    const normalized: UpdatingProgressState = {
+      title: progress.title,
+      detail: progress.detail,
+      percent: Math.max(0, Math.min(100, Math.round(progress.percent))),
+      tone: progress.tone === "rollback" ? "rollback" : "normal",
+    };
+    this.#updatingProgress = normalized;
+    const contents = this.#content?.webContents;
+    if (!contents || contents.isDestroyed()) return;
+    if (
+      this.#updatingPageLoaded &&
+      this.#showingShellPage === "starting" &&
+      contents.getURL().startsWith(OFFLINE_ORIGIN)
+    ) {
+      this.#pushUpdatingProgress(contents, normalized);
+      return;
+    }
+    this.#updatingPageLoaded = false;
+    this.#loadFailureSeq += 1;
+    this.#pendingTargetOrigin = undefined;
+    this.#showingShellPage = "starting";
+    this.#loadFailed = false;
+    const url = new URL(`${OFFLINE_ORIGIN}/`);
+    url.searchParams.set("updating", "1");
+    url.searchParams.set("title", normalized.title);
+    url.searchParams.set("detail", normalized.detail);
+    url.searchParams.set("percent", String(normalized.percent));
+    url.searchParams.set("tone", normalized.tone ?? "normal");
+    void contents.loadURL(url.toString()).catch(() => undefined);
+  }
+
+  #pushUpdatingProgress(
+    contents: WebContents,
+    progress: UpdatingProgressState,
+  ): void {
+    if (contents.isDestroyed()) return;
+    const script = `window.__lingerSetUpdateProgress?.(${JSON.stringify(progress)})`;
+    void contents.executeJavaScript(script).catch(() => undefined);
   }
 
   // While the services on this computer start again after the app or the
   // computer restarted.
   showStarting(): void {
+    this.#updatingProgress = undefined;
+    this.#updatingPageLoaded = false;
     this.#loadLocal("starting", "1");
   }
 
   // The services on this computer did not start; Try Again starts them again.
   showStartFailed(reason: string): void {
+    this.#updatingProgress = undefined;
+    this.#updatingPageLoaded = false;
     this.#loadLocal("failed", reason);
   }
 
@@ -1051,6 +1181,10 @@ export class WindowManagerModule implements Module {
       this.#revealIfPending();
       const loadedUrl = contents.getURL();
       const isOffline = loadedUrl.startsWith(OFFLINE_ORIGIN);
+      if (isOffline && this.#updatingProgress) {
+        this.#updatingPageLoaded = true;
+        this.#pushUpdatingProgress(contents, this.#updatingProgress);
+      }
       if (!isOffline) {
         this.#pendingTargetOrigin = undefined;
         this.#showingShellPage = "none";

@@ -119,17 +119,23 @@ release_version() {
   echo "$DESKTOP_VERSION"
 }
 
-# Tags are v<semver> (avoiding upstream desktop-v<semver> collisions).
+# Tags are v<semver> or shell-v<semver> (V2 low-frequency shell), avoiding
+# upstream desktop-v<semver> collisions.
 # A bare version (a manual run) gets the tag it would be released under.
 cmd_version() {
-  local input="${1:-}" version
-  [[ -n "$input" ]] || die "version needs a tag such as ${tag_prefix}0.1.0"
-  version="${input#"$tag_prefix"}"
-  if [[ "$version" == "$input" && "$input" == *-v* ]]; then
-    die "$input is not a ${app_name} release tag; use ${tag_prefix}<version>"
+  local input="${1:-}" version prefix="$tag_prefix"
+  [[ -n "$input" ]] || die "version needs a tag such as ${tag_prefix}0.1.0 or shell-v0.2.0"
+  if [[ "$input" == shell-v* ]]; then
+    prefix="shell-v"
+    version="${input#shell-v}"
+  else
+    version="${input#"$tag_prefix"}"
+  fi
+  if [[ "$version" == "$input" && "$input" =~ ^[A-Za-z][A-Za-z0-9._-]*-v ]]; then
+    die "$input is not a ${app_name} release tag; use ${tag_prefix}<version> or shell-v<version>"
   fi
   [[ "$version" =~ $version_pattern ]] || die "$input does not hold a version like 0.1.0 or 0.1.0-rc.1"
-  echo "tag=${tag_prefix}${version}"
+  echo "tag=${prefix}${version}"
   echo "version=$version"
   if [[ "$version" == *-* ]]; then
     echo "prerelease=true"
