@@ -1,3 +1,5 @@
+import path from "node:path";
+
 import { errorMessage, isRecord } from "@linger/service-kit";
 import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
@@ -5,11 +7,16 @@ import type { ContentfulStatusCode } from "hono/utils/http-status";
 import type { LoraAdapterRegistry } from "./adapter-registry.js";
 import {
   buildPersonalDataset,
+  type DatasetManifest,
   type PersonalDatasetSources,
 } from "./dataset-builder.js";
 import type { IdleGateMonitor } from "./idle-gate.js";
 import type { BaseVsLoraSandbox, SandboxComparisonVote } from "./sandbox.js";
-import type { LoraTrainer, LoraTrainingJobConfig } from "./trainer.js";
+import type {
+  LoraTrainer,
+  LoraTrainingJobConfig,
+  TrainingJobStatus,
+} from "./trainer.js";
 import type { DatasetFormat, LoraBackendKind } from "./types.js";
 
 export interface LoraForgeRouteServices {
@@ -49,8 +56,53 @@ export function createLoraForgeApp(
   services: LoraForgeRouteServices,
   basePrefix = "/internal/v1/lora-forge",
 ): Hono {
+  interface ActiveJobOverview {
+    readonly jobId: string;
+    readonly status: "running" | TrainingJobStatus;
+    readonly backend: LoraBackendKind;
+    readonly baseModelId: string;
+    readonly step: number;
+    readonly totalSteps: number;
+    readonly progressPercent: number;
+    readonly loss: number;
+    readonly valLoss?: number;
+    readonly etaSeconds?: number;
+    readonly errorMessage?: string;
+  }
+
   const prefix = basePrefix.replace(/\/+$/u, "");
   const app = new Hono();
+  let latestDataset: DatasetManifest | null = null;
+  let activeJob: ActiveJobOverview | null = null;
+  let activeJobController: AbortController | null = null;
+
+  app.get(`${prefix}/overview`, async (context) => {
+    try {
+      const [idleGate, adapters] = await Promise.all([
+        services.idleGateMonitor.checkNow(),
+        services.adapterRegistry.listAdapters({ includeArchived: false }),
+      ]);
+      return context.json({
+        idleGate,
+        latestDataset: latestDataset
+          ? {
+              datasetId: latestDataset.datasetId,
+              format: latestDataset.format,
+              trainCount: latestDataset.trainCount,
+              evalCount: latestDataset.evalCount,
+              sourceCounts: latestDataset.sourceCounts,
+              totalRedactions: latestDataset.scrubSummary.totalRedactions,
+              byCategory: latestDataset.scrubSummary.byCategory,
+              createdAt: latestDataset.createdAt,
+            }
+          : null,
+        activeJob,
+        adapters,
+      });
+    } catch (error) {
+      return jsonError(500, "lora_forge_overview_failed", errorMessage(error));
+    }
+  });
 
   app.get(`${prefix}/idle-gate`, async (context) => {
     try {
@@ -71,7 +123,10 @@ export function createLoraForgeApp(
     if (!isRecord(body) || !isDatasetFormat(body.format)) {
       return jsonError(400, "invalid_request", "format must be sft or dpo");
     }
-    const outputDir = typeof body.outputDir === "string" ? body.outputDir : "";
+    const outputDir =
+      typeof body.outputDir === "string" && body.outputDir.trim()
+        ? body.outputDir
+        : path.join(services.forgeRootDir, "datasets", `ds-${Date.now()}`);
     try {
       const sources = services.loadPersonalSources
         ? await services.loadPersonalSources()
@@ -84,7 +139,15 @@ export function createLoraForgeApp(
         evalRatio:
           typeof body.evalRatio === "number" ? body.evalRatio : undefined,
       });
-      return context.json(built.manifest, 201);
+      latestDataset = built.manifest;
+      return context.json(
+        {
+          ...built.manifest,
+          totalRedactions: built.manifest.scrubSummary.totalRedactions,
+          byCategory: built.manifest.scrubSummary.byCategory,
+        },
+        201,
+      );
     } catch (error) {
       return jsonError(400, "dataset_build_failed", errorMessage(error));
     }
@@ -101,51 +164,152 @@ export function createLoraForgeApp(
       !isRecord(body) ||
       !isBackendKind(body.backend) ||
       !isDatasetFormat(body.datasetFormat) ||
-      typeof body.adapterName !== "string" ||
-      typeof body.baseModelId !== "string" ||
-      typeof body.baseModelPath !== "string" ||
-      typeof body.datasetDir !== "string" ||
-      typeof body.outputAdapterDir !== "string" ||
-      !isRecord(body.datasetProvenance)
+      typeof body.baseModelId !== "string"
     ) {
       return jsonError(
         400,
         "invalid_request",
-        "Missing required training job fields",
+        "backend, baseModelId, and datasetFormat are required",
       );
     }
 
-    const prov = body.datasetProvenance;
+    const adapterName =
+      typeof body.adapterName === "string" && body.adapterName.trim()
+        ? body.adapterName
+        : `${body.baseModelId}-personal-${Date.now()}`;
+    const baseModelPath =
+      typeof body.baseModelPath === "string" && body.baseModelPath.trim()
+        ? body.baseModelPath
+        : path.join(services.forgeRootDir, "models", body.baseModelId);
+    const datasetDir =
+      typeof body.datasetDir === "string" && body.datasetDir.trim()
+        ? body.datasetDir
+        : latestDataset
+          ? path.dirname(latestDataset.trainPath)
+          : path.join(services.forgeRootDir, "datasets", "latest");
+    const outputAdapterDir =
+      typeof body.outputAdapterDir === "string" && body.outputAdapterDir.trim()
+        ? body.outputAdapterDir
+        : path.join(services.forgeRootDir, "adapters", adapterName);
+    const prov = isRecord(body.datasetProvenance) ? body.datasetProvenance : {};
     const config: LoraTrainingJobConfig = {
-      adapterName: body.adapterName,
+      adapterName,
       backend: body.backend,
       baseModelId: body.baseModelId,
-      baseModelPath: body.baseModelPath,
-      datasetDir: body.datasetDir,
-      outputAdapterDir: body.outputAdapterDir,
+      baseModelPath,
+      datasetDir,
+      outputAdapterDir,
       allowedRootDir: services.forgeRootDir,
       datasetFormat: body.datasetFormat,
       datasetProvenance: {
         datasetId:
-          typeof prov.datasetId === "string" ? prov.datasetId : "unknown",
+          typeof prov.datasetId === "string"
+            ? prov.datasetId
+            : (latestDataset?.datasetId ?? "unknown"),
         format: body.datasetFormat,
-        trainCount: typeof prov.trainCount === "number" ? prov.trainCount : 0,
-        evalCount: typeof prov.evalCount === "number" ? prov.evalCount : 0,
+        trainCount:
+          typeof prov.trainCount === "number"
+            ? prov.trainCount
+            : (latestDataset?.trainCount ?? 0),
+        evalCount:
+          typeof prov.evalCount === "number"
+            ? prov.evalCount
+            : (latestDataset?.evalCount ?? 0),
         totalRedactions:
-          typeof prov.totalRedactions === "number" ? prov.totalRedactions : 0,
+          typeof prov.totalRedactions === "number"
+            ? prov.totalRedactions
+            : (latestDataset?.scrubSummary.totalRedactions ?? 0),
         manifestSha256:
-          typeof prov.manifestSha256 === "string" ? prov.manifestSha256 : "",
+          typeof prov.manifestSha256 === "string"
+            ? prov.manifestSha256
+            : (latestDataset?.manifestSha256 ?? ""),
       },
     };
 
+    const backendKind = body.backend;
+    const baseModelId = body.baseModelId;
+    const jobId = `job-${Date.now()}`;
+    activeJob = {
+      jobId,
+      status: "running",
+      backend: backendKind,
+      baseModelId,
+      step: 0,
+      totalSteps: 200,
+      progressPercent: 0,
+      loss: 0,
+    };
+    activeJobController = new AbortController();
+    const signal = AbortSignal.any([
+      context.req.raw.signal,
+      activeJobController.signal,
+    ]);
     try {
       const result = await services.trainer.runTrainingJob(config, {
-        signal: context.req.raw.signal,
+        signal,
+        onProgress: (snapshot) => {
+          activeJob = {
+            jobId,
+            status: "running",
+            backend: backendKind,
+            baseModelId,
+            step: snapshot.step,
+            totalSteps: snapshot.totalSteps,
+            progressPercent: snapshot.progressPercent,
+            loss: snapshot.loss,
+            ...(snapshot.valLoss !== undefined
+              ? { valLoss: snapshot.valLoss }
+              : {}),
+            ...(snapshot.etaSeconds !== undefined
+              ? { etaSeconds: snapshot.etaSeconds }
+              : {}),
+          };
+        },
       });
+      activeJob = {
+        jobId: result.jobId,
+        status: result.status,
+        backend: result.backend,
+        baseModelId,
+        step: result.lastProgress?.step ?? 0,
+        totalSteps: result.lastProgress?.totalSteps ?? 0,
+        progressPercent: result.lastProgress?.progressPercent ?? 100,
+        loss: result.lastProgress?.loss ?? 0,
+        ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
+      };
       return context.json(result, 200);
     } catch (error) {
       return jsonError(400, "training_job_failed", errorMessage(error));
+    } finally {
+      activeJobController = null;
     }
+  });
+
+  app.post(`${prefix}/jobs/:jobId/cancel`, (context) => {
+    const jobId = context.req.param("jobId");
+    if (activeJobController) {
+      activeJobController.abort();
+    }
+    if (activeJob && activeJob.jobId === jobId) {
+      activeJob = {
+        ...activeJob,
+        status: "cancelled",
+      };
+      return context.json(activeJob, 200);
+    }
+    return context.json(
+      {
+        jobId,
+        status: "cancelled",
+        backend: "mlx",
+        baseModelId: "unknown",
+        step: 0,
+        totalSteps: 0,
+        progressPercent: 0,
+        loss: 0,
+      },
+      200,
+    );
   });
 
   app.get(`${prefix}/adapters`, async (context) => {

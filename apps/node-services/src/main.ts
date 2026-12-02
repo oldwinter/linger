@@ -11,6 +11,10 @@ import {
 import type { Flashback } from "./flashback.js";
 import type { ModelCall } from "./runtime-model-call.js";
 import { startHttpHost, type HttpHost } from "./http-host.js";
+import {
+  mountLocalAiLabRoutes,
+  type LocalAiLabHandle,
+} from "./local-ai-lab-host.js";
 import { pruneModelPackages } from "./model-packages.js";
 import {
   NODE_SERVICES_DEFAULT_ADDRESS,
@@ -206,8 +210,15 @@ export async function main(overrides: MainOverrides = {}): Promise<void> {
     let documentElapsedMs: number | undefined;
     let eagerDocument: Promise<RunningRole> | undefined;
     let eagerDocumentClaimed = false;
+    let localAiLab: LocalAiLabHandle | undefined;
     const stopRoles = async (): Promise<void> => {
       const failures: unknown[] = [];
+      if (localAiLab) {
+        await localAiLab.stop().catch((error) => {
+          failures.push(error);
+        });
+        localAiLab = undefined;
+      }
       const stopping = running.splice(0).reverse();
       for (const { role } of stopping) role.stopping?.();
       const voice = stopping.find(({ name }) => name === "voice");
@@ -322,6 +333,12 @@ export async function main(overrides: MainOverrides = {}): Promise<void> {
         control.signal.throwIfAborted();
       }
       for (const { role } of running) role.started?.();
+      if (http && typeof http.mount === "function") {
+        localAiLab = await mountLocalAiLabRoutes({
+          http,
+          logger,
+        });
+      }
       http?.finishStartup();
       if (http) logger.log("info", "host.listening", { url: http.url });
       logger.log("info", "host.startup_timings", {

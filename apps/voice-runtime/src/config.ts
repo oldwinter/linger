@@ -159,6 +159,37 @@ export function loadBridgeConfig(
   return config;
 }
 
+export interface VoiceCompanionWorkerConfig {
+  healthPort: number;
+  token: string;
+  storageDir: string;
+  asrEndpointUrl: string;
+}
+
+/**
+ * The offline Voice Companion runs strictly on loopback (127.0.0.1) with no
+ * cloud provider credentials, serving local voice cloning, commute briefing
+ * podcasts, and live private meeting coach endpoints.
+ */
+export function loadCompanionConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): VoiceCompanionWorkerConfig {
+  const token = env.VOICE_COMPANION_TOKEN?.trim();
+  if (!token) throw new Error("VOICE_COMPANION_TOKEN is required");
+  const storageDir = env.VOICE_COMPANION_STORAGE_DIR?.trim();
+  if (!storageDir) throw new Error("VOICE_COMPANION_STORAGE_DIR is required");
+  const asrEndpointUrl =
+    env.VOICE_LOCAL_ASR_URL?.trim() ||
+    "http://127.0.0.1:18771/v1/audio/transcriptions";
+  validateUrl(asrEndpointUrl, ["http:", "https:"], "VOICE_LOCAL_ASR_URL");
+  return {
+    healthPort: readHealthPort(env),
+    token,
+    storageDir,
+    asrEndpointUrl,
+  };
+}
+
 export const calculateWorkerLoad = (activeJobs: number, maxSessions: number) =>
   activeJobs / maxSessions;
 

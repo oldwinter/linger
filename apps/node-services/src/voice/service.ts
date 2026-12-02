@@ -17,13 +17,18 @@ import {
   modelPackagesInstalled,
   modelPackagesRoot,
 } from "../model-packages.js";
+import { mirrorHome } from "../paths.js";
 import { proxyVoiceBridge, VOICE_BRIDGE_PATH } from "./bridge-proxy.js";
+import {
+  proxyVoiceCompanionRequest,
+  VOICE_COMPANION_PREFIX,
+} from "./companion-proxy.js";
 import { readVoiceConfig, type VoiceConfig } from "./config.js";
 
-export type VoiceWorker = "asr" | "recorder" | "live" | "bridge";
-/** Workers that run on a provider key; the Bridge needs none. */
+export type VoiceWorker = "asr" | "recorder" | "live" | "bridge" | "companion";
+/** Workers that run on a provider key; the Bridge and Companion need none. */
 const PROVIDER_WORKERS = ["asr", "recorder", "live"] as const;
-const VOICE_WORKERS = [...PROVIDER_WORKERS, "bridge"] as const;
+const VOICE_WORKERS = [...PROVIDER_WORKERS, "bridge", "companion"] as const;
 // LiveKit drains for 2 s, then allows jobs 68 s to save their final media.
 export const VOICE_DRAIN_MS = 72_000;
 /** Catches a reconcile notification that TeamHub could not deliver. */
@@ -292,7 +297,11 @@ export async function startVoiceService(options: {
         Math.min(30_000, 1_000 * 2 ** Math.min(entry.failures - 1, 5)),
       );
     }
-    if (worker !== "bridge" && !modelPackagesInstalled(models, env)) {
+    if (
+      worker !== "bridge" &&
+      worker !== "companion" &&
+      !modelPackagesInstalled(models, env)
+    ) {
       install().then(() => {
         if (current()) start(worker);
       }, restart);
@@ -443,6 +452,28 @@ export async function startVoiceService(options: {
     digest: "bridge",
   };
   start("bridge");
+  // The offline Voice Companion runs strictly on loopback with no cloud keys;
+  // skip eager child spawn only when a unit test supplies a provider-only
+  // spawnWorker spy without opting into companion supervision.
+  const companionToken = randomBytes(32).toString("base64url");
+  const companion = entries.get("companion")!;
+  if (!options.spawnWorker) {
+    companion.activation = {
+      env: {
+        VOICE_COMPANION_TOKEN: companionToken,
+        VOICE_COMPANION_STORAGE_DIR: path.join(
+          mirrorHome(env),
+          "voice-companion",
+        ),
+      },
+      digest: "companion",
+    };
+    start("companion");
+  }
+  const companionTarget = () =>
+    companion.child && companion.childGeneration === companion.generation
+      ? { port: companion.port!, token: companionToken }
+      : undefined;
   const bridgeTarget = () =>
     bridge.child && bridge.childGeneration === bridge.generation
       ? { port: bridge.port!, token: bridgeToken }
@@ -502,9 +533,21 @@ export async function startVoiceService(options: {
   // Readiness may fail while media reconnects; liveness continues to keep the
   // Agent and other media workers running. No provider credentials are returned.
   const unmount = options.http.mount({
-    prefixes: ["/voice/health", RECONCILE_PATH],
+    prefixes: ["/voice/health", RECONCILE_PATH, VOICE_COMPANION_PREFIX],
     fetch: (request) => {
       const pathname = new URL(request.url).pathname;
+      if (
+        pathname === VOICE_COMPANION_PREFIX ||
+        pathname.startsWith(`${VOICE_COMPANION_PREFIX}/`)
+      ) {
+        return proxyVoiceCompanionRequest({
+          request,
+          credential: config.managementCredential,
+          target: companionTarget,
+          logger: options.logger,
+          fetchImpl,
+        });
+      }
       if (pathname === "/voice/health")
         return Response.json({ workers: wantedWorkers() });
       if (pathname !== RECONCILE_PATH)

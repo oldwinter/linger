@@ -262,6 +262,7 @@ type Daemon struct {
 	localTts           LocalTtsLibrary
 	modelSource        ModelSourceManager
 	systemTelemetry    SystemTelemetryProvider
+	localAiControl     *LocalAiController
 	telemetryTracker   *telemetry.Tracker
 	// dialNetwork opens and closes one connection for the reachability check
 	// after a failed model call; nil dials for real.
@@ -383,6 +384,7 @@ func New(options Options) (*Daemon, error) {
 		localTts:              options.LocalTts,
 		modelSource:           options.ModelSource,
 		systemTelemetry:       options.SystemTelemetry,
+		localAiControl:        NewLocalAiController(options.ComputerID),
 		telemetryTracker:      options.TelemetryTracker,
 		contextDispatchLimit:  defaultContextDispatchLimit,
 		retryDelay:            defaultRetryDelay(options.RetryDelay),

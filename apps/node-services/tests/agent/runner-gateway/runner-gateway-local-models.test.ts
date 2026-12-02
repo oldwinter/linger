@@ -212,6 +212,7 @@ describe("Runner Gateway local models", () => {
         "local_models_concurrency_probe",
         "local_voice_asr",
         "local_voice_tts",
+        "local_ai_control",
         "local_model_unavailable",
         "model_gateway_unavailable",
         "local_models_external_holders",

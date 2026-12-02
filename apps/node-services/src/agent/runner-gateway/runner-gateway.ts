@@ -21,6 +21,7 @@ import {
   type LocalComputerPermissionCommand,
   type LocalComputerPermissionStatus,
   type LocalModelSourceCommand,
+  type LocalAiControlCommand,
   type LocalSystemTelemetryCommand,
   type LocalPlacementRequirement,
   type LocalReasoningEffort,
@@ -443,6 +444,10 @@ export class RunnerGateway
 
   async systemTelemetry(command: LocalSystemTelemetryCommand) {
     return this.#capabilities.systemTelemetry(command);
+  }
+
+  async localAiControl(command: LocalAiControlCommand) {
+    return this.#capabilities.localAiControl(command);
   }
 
   async runLocalComputerMutation<T>(

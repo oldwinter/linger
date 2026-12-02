@@ -13,6 +13,10 @@ export {
   type HybridTaskRouterOptions,
 } from "./router.js";
 export {
+  createHybridRouterApp,
+  type HybridRouterRouteServices,
+} from "./routes.js";
+export {
   computeTokenCostUsd,
   createSavingsLedger,
   DEFAULT_CLOUD_PRICING_TABLE,

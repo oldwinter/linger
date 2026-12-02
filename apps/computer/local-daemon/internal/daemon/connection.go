@@ -357,6 +357,15 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 				slog.Warn("system_telemetry.outcome_not_sent", "error", err)
 			}
 		}()
+	case protocol.CommandCapabilityLocalAiControl:
+		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+			return errors.New("Local AI control command uses a stale connection epoch")
+		}
+		go func() {
+			if err := d.handleLocalAiControlCommand(connectionCtx, stream, command); err != nil {
+				slog.Warn("local_ai_control.outcome_not_sent", "error", err)
+			}
+		}()
 	case protocol.CommandOperationCancel:
 		if !dispatch.followOperation(command, func() error { return d.handleOperationCancel(command) }) {
 			if err := d.handleOperationCancel(command); err != nil {

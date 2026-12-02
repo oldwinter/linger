@@ -1,0 +1,222 @@
+import { randomBytes } from "node:crypto";
+import os from "node:os";
+import path from "node:path";
+
+import {
+  hasBearerToken,
+  serviceCredential,
+  type JsonLogger,
+} from "@linger/service-kit/node";
+
+import type { HttpHost } from "./http-host.js";
+import {
+  createHybridRouterApp,
+  createHybridTaskRouter,
+  createSavingsLedger,
+} from "./hybrid-router/index.js";
+import {
+  BlindBattleManager,
+  createLocalArenaApp,
+  createLoopbackLlmCaller,
+  CyberDebateOrchestrator,
+  SelfRefineRunner,
+} from "./local-arena/index.js";
+import {
+  BaseVsLoraSandbox,
+  createLoraForgeApp,
+  createNodeProcessRunner,
+  IdleGateMonitor,
+  LoraAdapterRegistry,
+  LoraTrainer,
+} from "./lora-forge/index.js";
+import { mirrorHome } from "./paths.js";
+
+export const LOCAL_ARENA_PREFIX = "/internal/v1/local-arena";
+export const LORA_FORGE_PREFIX = "/internal/v1/lora-forge";
+export const HYBRID_ROUTER_PREFIX = "/internal/v1/hybrid-router";
+
+const DEFAULT_LOOPBACK_LLM_URL = "http://127.0.0.1:8080/v1/chat/completions";
+
+export interface MountLocalAiLabOptions {
+  readonly http: HttpHost;
+  readonly logger: JsonLogger;
+  readonly environment?: NodeJS.ProcessEnv;
+  readonly storageRoot?: string;
+  readonly loopbackLlmUrl?: string;
+}
+
+export interface LocalAiLabHandle {
+  stop(): Promise<void>;
+}
+
+function unauthenticatedResponse(): Response {
+  return Response.json(
+    {
+      error: {
+        code: "UNAUTHENTICATED",
+        message: "Service bearer token is required",
+        request_id: `request_${randomBytes(16).toString("hex")}`,
+      },
+    },
+    { status: 401 },
+  );
+}
+
+/**
+ * Mounts `/internal/v1/local-arena`, `/internal/v1/lora-forge`, and
+ * `/internal/v1/hybrid-router` on Node Services' shared `HttpHost`, guarded by
+ * the `node-services-internal` bearer credential.
+ */
+export async function mountLocalAiLabRoutes(
+  options: MountLocalAiLabOptions,
+): Promise<LocalAiLabHandle> {
+  const env = options.environment ?? process.env;
+  const credential = serviceCredential("node-services-internal", env);
+  const rootDir =
+    options.storageRoot ?? path.join(mirrorHome(env), "local-ai-lab");
+  const arenaDir = path.join(rootDir, "local-arena");
+  const forgeDir = path.join(rootDir, "lora-forge");
+  const routerDir = path.join(rootDir, "hybrid-router");
+
+  const llmCaller = createLoopbackLlmCaller({
+    baseUrl: options.loopbackLlmUrl ?? DEFAULT_LOOPBACK_LLM_URL,
+  });
+
+  const debateOrchestrator = new CyberDebateOrchestrator({
+    llmCaller,
+    logger: options.logger.child({ role: "local-arena" }),
+  });
+  const blindBattle = new BlindBattleManager({
+    llmCaller,
+    ledgerPath: path.join(arenaDir, "blind-battles.json"),
+    logger: options.logger.child({ role: "local-arena" }),
+  });
+  const selfRefine = new SelfRefineRunner({
+    llmCaller,
+    queuePath: path.join(arenaDir, "self-refine-proposals.json"),
+    logger: options.logger.child({ role: "local-arena" }),
+  });
+
+  const idleGateMonitor = new IdleGateMonitor({
+    telemetryProvider: () => ({
+      powerSource: "ac",
+      activeInferenceSlots: 0,
+      activeUserSessions: 0,
+      userIdleSeconds: 600,
+      thermalState: "nominal",
+      freeMemoryBytes: os.freemem(),
+      totalMemoryBytes: os.totalmem(),
+      observedAt: new Date().toISOString(),
+    }),
+    logger: options.logger.child({ role: "lora-forge" }),
+  });
+  const adapterRegistry = new LoraAdapterRegistry({
+    registryPath: path.join(forgeDir, "adapters-registry.json"),
+    logger: options.logger.child({ role: "lora-forge" }),
+  });
+  const trainer = new LoraTrainer({
+    idleGateMonitor,
+    adapterRegistry,
+    processRunner: createNodeProcessRunner(),
+    logger: options.logger.child({ role: "lora-forge" }),
+  });
+  const sandbox = new BaseVsLoraSandbox({
+    adapterRegistry,
+    modelCaller: async (req, signal) => {
+      const started = performance.now();
+      const response = await llmCaller(
+        {
+          modelId: req.adapterWeightsPath
+            ? `${req.modelId}::${path.basename(req.adapterWeightsPath)}`
+            : req.modelId,
+          messages: [{ role: "user", content: req.prompt }],
+          maxTokens: req.maxTokens,
+        },
+        signal,
+      );
+      return {
+        content: response.content,
+        latencyMs: Math.max(1, Math.round(performance.now() - started)),
+      };
+    },
+    logger: options.logger.child({ role: "lora-forge" }),
+  });
+
+  const hybridRouter = createHybridTaskRouter({
+    logger: options.logger.child({ role: "hybrid-router" }),
+  });
+  const savingsLedger = createSavingsLedger({
+    stateFilePath: path.join(routerDir, "savings-ledger.json"),
+    logger: options.logger.child({ role: "hybrid-router" }),
+  });
+
+  const arenaApp = createLocalArenaApp(
+    { debateOrchestrator, blindBattle, selfRefine },
+    LOCAL_ARENA_PREFIX,
+  );
+  const forgeApp = createLoraForgeApp(
+    {
+      idleGateMonitor,
+      adapterRegistry,
+      trainer,
+      sandbox,
+      forgeRootDir: forgeDir,
+      loadPersonalSources: async () => {
+        const pairs = await blindBattle.exportPreferencePairs();
+        return { battlePairs: pairs };
+      },
+    },
+    LORA_FORGE_PREFIX,
+  );
+  const routerApp = createHybridRouterApp(
+    { router: hybridRouter, ledger: savingsLedger },
+    HYBRID_ROUTER_PREFIX,
+  );
+
+  const authorize = (request: Request): Response | undefined => {
+    if (
+      !credential ||
+      !hasBearerToken(
+        request.headers.get("authorization") ?? undefined,
+        credential,
+      )
+    ) {
+      return unauthenticatedResponse();
+    }
+    return undefined;
+  };
+
+  const unmount = options.http.mount({
+    prefixes: [LOCAL_ARENA_PREFIX, LORA_FORGE_PREFIX, HYBRID_ROUTER_PREFIX],
+    fetch: (request) => {
+      const denied = authorize(request);
+      if (denied) return denied;
+      const pathname = new URL(request.url).pathname;
+      if (
+        pathname === LOCAL_ARENA_PREFIX ||
+        pathname.startsWith(`${LOCAL_ARENA_PREFIX}/`)
+      ) {
+        return arenaApp.fetch(request);
+      }
+      if (
+        pathname === LORA_FORGE_PREFIX ||
+        pathname.startsWith(`${LORA_FORGE_PREFIX}/`)
+      ) {
+        return forgeApp.fetch(request);
+      }
+      if (
+        pathname === HYBRID_ROUTER_PREFIX ||
+        pathname.startsWith(`${HYBRID_ROUTER_PREFIX}/`)
+      ) {
+        return routerApp.fetch(request);
+      }
+      return new Response(null, { status: 404 });
+    },
+  });
+
+  return {
+    async stop() {
+      unmount();
+    },
+  };
+}

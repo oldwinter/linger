@@ -146,6 +146,10 @@ export const FIRST_MODEL_INVOKE_NONE_EFFORT_COMPUTER_VERSION = "0.72.0";
 // `execute:local_tts_synthesize`.
 export const FIRST_LOCAL_VOICE_TTS_COMPUTER_VERSION = "0.73.0";
 
+// The first release that understands the `local_ai_control` welcome feature
+// and handles `execute:local_ai_control` for Compute Mesh & Privacy Airlock.
+export const FIRST_LOCAL_AI_CONTROL_COMPUTER_VERSION = "0.74.0";
+
 const COMPUTER_RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
 /** Source builds report `dev` and follow the current wire contract. */
@@ -282,6 +286,9 @@ export interface LocalComputerManagement {
   systemTelemetry?(
     command: LocalSystemTelemetryCommand,
   ): Promise<SystemTelemetrySnapshot>;
+  localAiControl?(
+    command: LocalAiControlCommand,
+  ): Promise<LocalAiControlResult>;
 
   /** Returns the placed model as the connected Computer reports it. */
   requireLocalPlacement(
@@ -590,6 +597,41 @@ export class LocalSystemTelemetryError extends Error {
   ) {
     super(message);
     this.name = "LocalSystemTelemetryError";
+  }
+}
+
+export type LocalAiControlActionName =
+  | "mesh_status"
+  | "set_game_mode"
+  | "airlock_status"
+  | "update_policy"
+  | "update_glossary"
+  | "purge_vault"
+  | "submit_decision";
+
+export interface LocalAiControlCommand {
+  readonly tenantId: string;
+  readonly ownerActorId: string;
+  readonly computerId: string;
+  readonly action: LocalAiControlActionName;
+  readonly payload?: Record<string, unknown>;
+  readonly signal?: AbortSignal;
+}
+
+export interface LocalAiControlResult {
+  readonly action: LocalAiControlActionName;
+  readonly result: Record<string, unknown>;
+}
+
+/** The Computer rejected a local_ai_control command or did not answer. */
+export class LocalAiControlError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly retryable: boolean,
+  ) {
+    super(message);
+    this.name = "LocalAiControlError";
   }
 }
 
