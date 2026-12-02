@@ -66,6 +66,9 @@
           "$ref": "#/$defs/CapabilitySystemTelemetry"
         },
         {
+          "$ref": "#/$defs/CapabilityLocalAiControl"
+        },
+        {
           "$ref": "#/$defs/OperationPrepare"
         },
         {
@@ -205,6 +208,12 @@
           "$ref": "#/$defs/CapabilitySystemTelemetryFailed"
         },
         {
+          "$ref": "#/$defs/CapabilityLocalAiControlSucceeded"
+        },
+        {
+          "$ref": "#/$defs/CapabilityLocalAiControlFailed"
+        },
+        {
           "$ref": "#/$defs/OperationPrepared"
         },
         {
@@ -285,7 +294,8 @@
         "local_models_admission_v2",
         "local_model_loading_status",
         "browser_pairing",
-        "direct_pi_model_source"
+        "direct_pi_model_source",
+        "local_ai_control"
       ]
     },
     "ReasoningEffort": {
@@ -2578,6 +2588,106 @@
             },
             "action": {
               "enum": ["snapshot"]
+            },
+            "error": {
+              "$ref": "#/$defs/AgentRunnerError"
+            },
+            "outcome": {
+              "const": "failed"
+            }
+          }
+        }
+      ]
+    },
+    "LocalAiControlAction": {
+      "enum": [
+        "mesh_status",
+        "set_game_mode",
+        "airlock_status",
+        "update_policy",
+        "update_glossary",
+        "purge_vault",
+        "submit_decision"
+      ]
+    },
+    "CapabilityLocalAiControl": {
+      "type": "object",
+      "unevaluatedProperties": false,
+      "allOf": [
+        {
+          "$ref": "#/$defs/LocalSkillCommandIdentity"
+        },
+        {
+          "type": "object",
+          "required": ["type", "kind", "action"],
+          "properties": {
+            "type": {
+              "const": "execute"
+            },
+            "kind": {
+              "const": "local_ai_control"
+            },
+            "action": {
+              "$ref": "#/$defs/LocalAiControlAction"
+            },
+            "payload": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          }
+        }
+      ]
+    },
+    "CapabilityLocalAiControlSucceeded": {
+      "type": "object",
+      "unevaluatedProperties": false,
+      "allOf": [
+        {
+          "$ref": "#/$defs/LocalSkillCommandIdentity"
+        },
+        {
+          "type": "object",
+          "required": ["type", "kind", "action", "outcome", "result"],
+          "properties": {
+            "type": {
+              "const": "executed"
+            },
+            "kind": {
+              "const": "local_ai_control"
+            },
+            "action": {
+              "$ref": "#/$defs/LocalAiControlAction"
+            },
+            "outcome": {
+              "const": "succeeded"
+            },
+            "result": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          }
+        }
+      ]
+    },
+    "CapabilityLocalAiControlFailed": {
+      "type": "object",
+      "unevaluatedProperties": false,
+      "allOf": [
+        {
+          "$ref": "#/$defs/LocalSkillCommandIdentity"
+        },
+        {
+          "type": "object",
+          "required": ["type", "kind", "action", "error", "outcome"],
+          "properties": {
+            "type": {
+              "const": "executed"
+            },
+            "kind": {
+              "const": "local_ai_control"
+            },
+            "action": {
+              "$ref": "#/$defs/LocalAiControlAction"
             },
             "error": {
               "$ref": "#/$defs/AgentRunnerError"

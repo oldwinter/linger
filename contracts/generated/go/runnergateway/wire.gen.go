@@ -66,6 +66,7 @@ const (
 	KindLocalTtsSynthesize = "local_tts_synthesize"
 	KindModelSource        = "model_source"
 	KindSystemTelemetry    = "system_telemetry"
+	KindLocalAiControl     = "local_ai_control"
 	TargetOperation        = "operation"
 	TargetProvider         = "provider"
 	KindSessionCompact     = "session_compact"
@@ -110,6 +111,7 @@ var AgentToDaemonMessages = []Message{
 	{Name: "CapabilityLocalTtsSynthesizeExecute", Type: "execute", Match: map[string]string{"kind": "local_tts_synthesize"}},
 	{Name: "CapabilityModelSource", Type: "execute", Match: map[string]string{"kind": "model_source"}},
 	{Name: "CapabilitySystemTelemetry", Type: "execute", Match: map[string]string{"kind": "system_telemetry"}},
+	{Name: "CapabilityLocalAiControl", Type: "execute", Match: map[string]string{"kind": "local_ai_control"}},
 	{Name: "OperationPrepare", Type: "prepare", Match: map[string]string{"target": "operation"}},
 	{Name: "ProviderPrepare", Type: "prepare", Match: map[string]string{"target": "provider"}},
 	{Name: "SessionCompact", Type: "execute", Match: map[string]string{"kind": "session_compact"}},
@@ -159,6 +161,8 @@ var DaemonToAgentMessages = []Message{
 	{Name: "CapabilityModelSourceFailed", Type: "executed", Match: map[string]string{"kind": "model_source", "outcome": "failed"}},
 	{Name: "CapabilitySystemTelemetrySucceeded", Type: "executed", Match: map[string]string{"kind": "system_telemetry", "outcome": "succeeded"}},
 	{Name: "CapabilitySystemTelemetryFailed", Type: "executed", Match: map[string]string{"kind": "system_telemetry", "outcome": "failed"}},
+	{Name: "CapabilityLocalAiControlSucceeded", Type: "executed", Match: map[string]string{"kind": "local_ai_control", "outcome": "succeeded"}},
+	{Name: "CapabilityLocalAiControlFailed", Type: "executed", Match: map[string]string{"kind": "local_ai_control", "outcome": "failed"}},
 	{Name: "OperationPrepared", Type: "prepared", Match: map[string]string{"target": "operation"}},
 	{Name: "ProviderPrepared", Type: "prepared", Match: map[string]string{"target": "provider"}},
 	{Name: "SessionCompacted", Type: "executed", Match: map[string]string{"kind": "session_compact"}},
@@ -1484,6 +1488,83 @@ func (CapabilitySystemTelemetryFailed) FixedFields() map[string]string {
 
 // RequiredFields lists the keys a CapabilitySystemTelemetryFailed must carry.
 func (CapabilitySystemTelemetryFailed) RequiredFields() []string {
+	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "action", "error", "outcome"}
+}
+
+// CapabilityLocalAiControl mirrors the CapabilityLocalAiControl schema shape.
+type CapabilityLocalAiControl struct {
+	ProtocolVersion string          `json:"protocol_version"`
+	CommandID       string          `json:"command_id"`
+	RunnerID        string          `json:"runner_id"`
+	TenantID        string          `json:"tenant_id"`
+	OwnerActorID    string          `json:"owner_actor_id"`
+	ConnectionEpoch uint64          `json:"connection_epoch"`
+	ExpiresAt       string          `json:"expires_at"`
+	Type            string          `json:"type"`
+	Kind            string          `json:"kind"`
+	Action          string          `json:"action"`
+	Payload         json.RawMessage `json:"payload,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a CapabilityLocalAiControl.
+func (CapabilityLocalAiControl) FixedFields() map[string]string {
+	return map[string]string{"protocol_version": "2", "type": "execute", "kind": "local_ai_control"}
+}
+
+// RequiredFields lists the keys a CapabilityLocalAiControl must carry.
+func (CapabilityLocalAiControl) RequiredFields() []string {
+	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "action"}
+}
+
+// CapabilityLocalAiControlSucceeded mirrors the CapabilityLocalAiControlSucceeded schema shape.
+type CapabilityLocalAiControlSucceeded struct {
+	ProtocolVersion string          `json:"protocol_version"`
+	CommandID       string          `json:"command_id"`
+	RunnerID        string          `json:"runner_id"`
+	TenantID        string          `json:"tenant_id"`
+	OwnerActorID    string          `json:"owner_actor_id"`
+	ConnectionEpoch uint64          `json:"connection_epoch"`
+	ExpiresAt       string          `json:"expires_at"`
+	Type            string          `json:"type"`
+	Kind            string          `json:"kind"`
+	Action          string          `json:"action"`
+	Outcome         string          `json:"outcome"`
+	Result          json.RawMessage `json:"result"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a CapabilityLocalAiControlSucceeded.
+func (CapabilityLocalAiControlSucceeded) FixedFields() map[string]string {
+	return map[string]string{"protocol_version": "2", "type": "executed", "kind": "local_ai_control", "outcome": "succeeded"}
+}
+
+// RequiredFields lists the keys a CapabilityLocalAiControlSucceeded must carry.
+func (CapabilityLocalAiControlSucceeded) RequiredFields() []string {
+	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "action", "outcome", "result"}
+}
+
+// CapabilityLocalAiControlFailed mirrors the CapabilityLocalAiControlFailed schema shape.
+type CapabilityLocalAiControlFailed struct {
+	ProtocolVersion string           `json:"protocol_version"`
+	CommandID       string           `json:"command_id"`
+	RunnerID        string           `json:"runner_id"`
+	TenantID        string           `json:"tenant_id"`
+	OwnerActorID    string           `json:"owner_actor_id"`
+	ConnectionEpoch uint64           `json:"connection_epoch"`
+	ExpiresAt       string           `json:"expires_at"`
+	Type            string           `json:"type"`
+	Kind            string           `json:"kind"`
+	Action          string           `json:"action"`
+	Error           AgentRunnerError `json:"error"`
+	Outcome         string           `json:"outcome"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a CapabilityLocalAiControlFailed.
+func (CapabilityLocalAiControlFailed) FixedFields() map[string]string {
+	return map[string]string{"protocol_version": "2", "type": "executed", "kind": "local_ai_control", "outcome": "failed"}
+}
+
+// RequiredFields lists the keys a CapabilityLocalAiControlFailed must carry.
+func (CapabilityLocalAiControlFailed) RequiredFields() []string {
 	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "action", "error", "outcome"}
 }
 

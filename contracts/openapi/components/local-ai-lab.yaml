@@ -1,0 +1,702 @@
+components:
+  schemas:
+    BenchmarkHardwareClass:
+      type: string
+      enum: [apple_silicon_uma, nvidia_discrete, amd_discrete, cpu_only]
+
+    BenchmarkAxis:
+      type: string
+      enum: [speed, efficiency, endurance, agent]
+
+    BenchmarkBadge:
+      type: string
+      enum:
+        - bandwidth_maximizer
+        - efficiency_king
+        - thermal_ironman
+        - tool_precision_ace
+
+    BenchmarkSubmissionInput:
+      type: object
+      additionalProperties: false
+      required:
+        - schema_version
+        - opt_in
+        - hardware_fingerprint
+        - gpu_model
+        - memory_total_gb
+        - model_id
+        - quant
+        - engine
+        - context_window
+        - slots
+        - decode_tok_s
+      properties:
+        schema_version:
+          type: string
+          minLength: 1
+          maxLength: 32
+        opt_in:
+          type: boolean
+        measured_at:
+          type: string
+        hardware_fingerprint:
+          type: string
+          minLength: 1
+          maxLength: 128
+        hardware_class:
+          $ref: "#/components/schemas/BenchmarkHardwareClass"
+        architecture:
+          type: string
+        platform:
+          type: string
+        arch:
+          type: string
+        gpu_model:
+          type: string
+          minLength: 1
+          maxLength: 128
+        memory_total_gb:
+          type: integer
+          minimum: 1
+        vram_total_gb:
+          type: integer
+          minimum: 0
+        model_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        quant:
+          type: string
+          minLength: 1
+          maxLength: 32
+        engine:
+          type: string
+          minLength: 1
+          maxLength: 64
+        context_window:
+          type: integer
+          minimum: 1
+        slots:
+          type: integer
+          minimum: 1
+        kv_quant:
+          type: string
+          maxLength: 32
+        prefill_tok_s:
+          type: number
+          minimum: 0
+        decode_tok_s:
+          type: number
+          minimum: 0
+          exclusiveMinimum: true
+        ttft_ms:
+          type: number
+          minimum: 0
+        bandwidth_efficiency_pct:
+          type: number
+          nullable: true
+        tok_s_per_watt:
+          type: number
+          nullable: true
+        average_power_w:
+          type: number
+          nullable: true
+        stability_score:
+          type: number
+          minimum: 0
+          maximum: 100
+        throughput_retention_pct:
+          type: number
+          minimum: 0
+        thermal_throttled:
+          type: boolean
+        json_schema_compliance_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+        tool_call_fidelity_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+        long_context_degradation_ratio:
+          type: number
+          minimum: 0
+        agent_composite_score:
+          type: number
+          minimum: 0
+          maximum: 100
+        bottleneck_kind:
+          type: string
+        integrity_digest:
+          type: string
+
+    BenchmarkSubmissionRecord:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - submitted_at
+        - measured_at
+        - hardware_fingerprint
+        - hardware_class
+        - architecture
+        - platform
+        - arch
+        - gpu_model
+        - normalized_gpu
+        - memory_total_gb
+        - model_id
+        - quant
+        - engine
+        - context_window
+        - slots
+        - prefill_tok_s
+        - decode_tok_s
+        - ttft_ms
+        - stability_score
+        - throughput_retention_pct
+        - thermal_throttled
+        - json_schema_compliance_pct
+        - tool_call_fidelity_pct
+        - long_context_degradation_ratio
+        - agent_composite_score
+        - bottleneck_kind
+        - badges
+      properties:
+        id:
+          type: string
+        submitted_at:
+          type: string
+          format: date-time
+        measured_at:
+          type: string
+        hardware_fingerprint:
+          type: string
+        hardware_class:
+          $ref: "#/components/schemas/BenchmarkHardwareClass"
+        architecture:
+          type: string
+        platform:
+          type: string
+        arch:
+          type: string
+        gpu_model:
+          type: string
+        normalized_gpu:
+          type: string
+        memory_total_gb:
+          type: integer
+        vram_total_gb:
+          type: integer
+        model_id:
+          type: string
+        quant:
+          type: string
+        engine:
+          type: string
+        context_window:
+          type: integer
+        slots:
+          type: integer
+        kv_quant:
+          type: string
+        prefill_tok_s:
+          type: number
+        decode_tok_s:
+          type: number
+        ttft_ms:
+          type: number
+        bandwidth_efficiency_pct:
+          type: number
+          nullable: true
+        tok_s_per_watt:
+          type: number
+          nullable: true
+        average_power_w:
+          type: number
+          nullable: true
+        stability_score:
+          type: number
+        throughput_retention_pct:
+          type: number
+        thermal_throttled:
+          type: boolean
+        json_schema_compliance_pct:
+          type: number
+        tool_call_fidelity_pct:
+          type: number
+        long_context_degradation_ratio:
+          type: number
+        agent_composite_score:
+          type: number
+        bottleneck_kind:
+          type: string
+        integrity_digest:
+          type: string
+        badges:
+          type: array
+          items:
+            $ref: "#/components/schemas/BenchmarkBadge"
+
+    BenchmarkPercentiles:
+      type: object
+      additionalProperties: false
+      required: [speed, endurance, agent, overall]
+      properties:
+        speed:
+          type: number
+        efficiency:
+          type: number
+          nullable: true
+        endurance:
+          type: number
+        agent:
+          type: number
+        overall:
+          type: number
+
+    BenchmarkSubmitResponse:
+      type: object
+      additionalProperties: false
+      required: [submission, percentiles, badges]
+      properties:
+        submission:
+          $ref: "#/components/schemas/BenchmarkSubmissionRecord"
+        percentiles:
+          $ref: "#/components/schemas/BenchmarkPercentiles"
+        badges:
+          type: array
+          items:
+            $ref: "#/components/schemas/BenchmarkBadge"
+
+    BenchmarkLeaderboardEntry:
+      type: object
+      additionalProperties: false
+      required: [rank, percentile, axis_score, submission]
+      properties:
+        rank:
+          type: integer
+        percentile:
+          type: number
+        axis_score:
+          type: number
+        submission:
+          $ref: "#/components/schemas/BenchmarkSubmissionRecord"
+
+    BenchmarkLeaderboardResponse:
+      type: object
+      additionalProperties: false
+      required: [axis, total, limit, offset, has_more, entries]
+      properties:
+        axis:
+          $ref: "#/components/schemas/BenchmarkAxis"
+        total:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer
+        has_more:
+          type: boolean
+        next_offset:
+          type: integer
+          nullable: true
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/BenchmarkLeaderboardEntry"
+
+    BenchmarkRecommendationResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - gpu_model
+        - hardware_class
+        - memory_gb
+        - match_scope
+        - sample_count
+        - median_decode_tok_s
+        - median_prefill_tok_s
+        - p90_decode_tok_s
+        - best_quant
+        - recommended_engine
+        - recommended_slots
+        - recommended_context_window
+        - recommended_kv_quant
+        - badges
+      properties:
+        gpu_model:
+          type: string
+        hardware_class:
+          $ref: "#/components/schemas/BenchmarkHardwareClass"
+        memory_gb:
+          type: integer
+        match_scope:
+          type: string
+        sample_count:
+          type: integer
+        median_decode_tok_s:
+          type: number
+        median_prefill_tok_s:
+          type: number
+        p90_decode_tok_s:
+          type: number
+        best_quant:
+          type: string
+        recommended_engine:
+          type: string
+        recommended_slots:
+          type: integer
+        recommended_context_window:
+          type: integer
+        recommended_kv_quant:
+          type: string
+        percentiles:
+          $ref: "#/components/schemas/BenchmarkPercentiles"
+          nullable: true
+        badges:
+          type: array
+          items:
+            $ref: "#/components/schemas/BenchmarkBadge"
+
+    ComputeMeshPeerStatus:
+      type: object
+      additionalProperties: true
+      required:
+        - id
+        - display_name
+        - endpoint_url
+        - transport
+        - healthy
+      properties:
+        id:
+          type: string
+        display_name:
+          type: string
+        endpoint_url:
+          type: string
+        transport:
+          type: string
+        healthy:
+          type: boolean
+        latency_ms:
+          type: number
+        free_vram_gb:
+          type: number
+        total_vram_gb:
+          type: number
+        active_slots:
+          type: integer
+        max_slots:
+          type: integer
+        queue_depth:
+          type: integer
+        thermal_throttled:
+          type: boolean
+        loaded_models:
+          type: array
+          items:
+            type: string
+        is_local:
+          type: boolean
+
+    ComputeMeshGameModeStatus:
+      type: object
+      additionalProperties: true
+      required: [enabled, state, active_action]
+      properties:
+        enabled:
+          type: boolean
+        state:
+          type: string
+        active_action:
+          type: string
+        trigger_process:
+          type: string
+        rerouted_peer_id:
+          type: string
+        cooldown_remaining_s:
+          type: integer
+        gpu_utilization_pct:
+          type: number
+
+    ComputeMeshSnapshot:
+      type: object
+      additionalProperties: true
+      required: [peers, game_mode, is_local_fallback]
+      properties:
+        computer_id:
+          type: string
+        peers:
+          type: array
+          items:
+            $ref: "#/components/schemas/ComputeMeshPeerStatus"
+        game_mode:
+          $ref: "#/components/schemas/ComputeMeshGameModeStatus"
+        failover_target_id:
+          type: string
+        is_local_fallback:
+          type: boolean
+        supported:
+          type: boolean
+        online:
+          type: boolean
+        cluster_preview:
+          type: object
+          additionalProperties: true
+          nullable: true
+
+    ComputeMeshGameModeRequest:
+      type: object
+      additionalProperties: false
+      required: [enabled]
+      properties:
+        enabled:
+          type: boolean
+
+    PrivacyPolicyState:
+      type: object
+      additionalProperties: true
+      required:
+        [
+          mode,
+          block_categories,
+          max_high_risk_before_block,
+          local_classifier_enabled,
+        ]
+      properties:
+        mode:
+          type: string
+          enum: [standard, strict, permissive, off]
+        block_categories:
+          type: array
+          items:
+            type: string
+        max_high_risk_before_block:
+          type: integer
+        local_classifier_enabled:
+          type: boolean
+
+    PrivacyPolicyPatch:
+      type: object
+      additionalProperties: true
+      properties:
+        mode:
+          type: string
+          enum: [standard, strict, permissive, off]
+        block_categories:
+          type: array
+          items:
+            type: string
+        max_high_risk_before_block:
+          type: integer
+        local_classifier_enabled:
+          type: boolean
+
+    PrivacyGlossaryEntry:
+      type: object
+      additionalProperties: false
+      required: [term, category]
+      properties:
+        term:
+          type: string
+        category:
+          type: string
+        case_sensitive:
+          type: boolean
+        whole_word:
+          type: boolean
+
+    PrivacyGlossaryUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [entries]
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/PrivacyGlossaryEntry"
+
+    PrivacyDecisionSubmitRequest:
+      type: object
+      additionalProperties: false
+      required: [choice]
+      properties:
+        choice:
+          type: string
+          enum: [pseudonymize_and_send, fallback_local, abort]
+
+    TaskRoutingPolicy:
+      type: object
+      additionalProperties: true
+      required:
+        - taskKind
+        - tier
+        - latencyBudgetMs
+        - minConfidence
+        - maxConsecutiveToolErrors
+        - maxSchemaRetries
+        - requirePrivacyAirlockOnCloud
+      properties:
+        taskKind:
+          type: string
+        tier:
+          type: string
+          enum:
+            [local_only, local_first_escalate, cloud_with_airlock, cloud_direct]
+        latencyBudgetMs:
+          type: integer
+        minConfidence:
+          type: number
+        maxConsecutiveToolErrors:
+          type: integer
+        maxSchemaRetries:
+          type: integer
+        requirePrivacyAirlockOnCloud:
+          type: boolean
+
+    TaskRoutingPolicyPatch:
+      type: object
+      additionalProperties: true
+      properties:
+        tier:
+          type: string
+          enum:
+            [local_only, local_first_escalate, cloud_with_airlock, cloud_direct]
+        latencyBudgetMs:
+          type: integer
+        minConfidence:
+          type: number
+        maxConsecutiveToolErrors:
+          type: integer
+        maxSchemaRetries:
+          type: integer
+        requirePrivacyAirlockOnCloud:
+          type: boolean
+
+    SavingsReferenceModelRequest:
+      type: object
+      additionalProperties: false
+      required: [model_id]
+      properties:
+        model_id:
+          type: string
+
+    SavingsCockpitSnapshot:
+      type: object
+      additionalProperties: true
+      required:
+        - monthKey
+        - referenceModelId
+        - month_saved_usd
+        - total_saved_tokens
+        - local_offload_ratio_pct
+        - month_cloud_spent_usd
+        - total_local_calls
+        - total_cloud_calls
+        - total_escalated_calls
+        - per_task
+        - updated_at
+      properties:
+        monthKey:
+          type: string
+        referenceModelId:
+          type: string
+        month_saved_usd:
+          type: number
+        total_saved_tokens:
+          type: integer
+        local_offload_ratio_pct:
+          type: number
+        month_cloud_spent_usd:
+          type: number
+        total_local_calls:
+          type: integer
+        total_cloud_calls:
+          type: integer
+        total_escalated_calls:
+          type: integer
+        per_task:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        updated_at:
+          type: string
+          format: date-time
+
+    PrivacyRouterOverview:
+      type: object
+      additionalProperties: true
+      required:
+        - computer_id
+        - policy
+        - glossary
+        - session_audit
+        - pending_decisions
+        - routing_policies
+        - savings
+        - pricing_models
+      properties:
+        computer_id:
+          type: string
+        policy:
+          $ref: "#/components/schemas/PrivacyPolicyState"
+        glossary:
+          type: array
+          items:
+            $ref: "#/components/schemas/PrivacyGlossaryEntry"
+        session_audit:
+          type: object
+          additionalProperties: true
+        pending_decisions:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        routing_policies:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/TaskRoutingPolicy"
+        savings:
+          $ref: "#/components/schemas/SavingsCockpitSnapshot"
+        pricing_models:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+
+    LocalAiControlRequest:
+      type: object
+      additionalProperties: false
+      required: [action]
+      properties:
+        action:
+          type: string
+          enum:
+            - mesh_status
+            - set_game_mode
+            - airlock_status
+            - update_policy
+            - update_glossary
+            - purge_vault
+            - submit_decision
+        payload:
+          type: object
+          additionalProperties: true
+
+    LocalAiControlResponse:
+      type: object
+      additionalProperties: false
+      required: [action, result]
+      properties:
+        action:
+          type: string
+        result:
+          type: object
+          additionalProperties: true
+
+    JsonObjectPayload:
+      type: object
+      additionalProperties: true

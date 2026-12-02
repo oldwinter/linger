@@ -1,0 +1,1069 @@
+benchmarkSubmissions:
+  post:
+    tags: [Local AI Lab]
+    operationId: submitLocalBenchmark
+    summary: Submit an anonymized local model hardware benchmark run.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/BenchmarkSubmissionInput"
+    responses:
+      "201":
+        description: Stored benchmark submission with computed percentiles and badges.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/BenchmarkSubmitResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+
+benchmarkLeaderboard:
+  get:
+    tags: [Local AI Lab]
+    operationId: getLocalBenchmarkLeaderboard
+    summary: List ranked Silicon Leaderboard entries across speed, efficiency, endurance, or agent axes.
+    parameters:
+      - name: axis
+        in: query
+        schema:
+          $ref: "../components/local-ai-lab.yaml#/components/schemas/BenchmarkAxis"
+      - name: hardware_class
+        in: query
+        schema:
+          $ref: "../components/local-ai-lab.yaml#/components/schemas/BenchmarkHardwareClass"
+      - name: model_id
+        in: query
+        schema:
+          type: string
+      - name: quant
+        in: query
+        schema:
+          type: string
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 0
+      - name: offset
+        in: query
+        schema:
+          type: integer
+          minimum: 0
+    responses:
+      "200":
+        description: Ranked Silicon Leaderboard page.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/BenchmarkLeaderboardResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+
+benchmarkRecommendations:
+  get:
+    tags: [Local AI Lab]
+    operationId: getLocalBenchmarkRecommendations
+    summary: Recommend optimal local model quantization, KV cache, and concurrency settings for similar hardware.
+    parameters:
+      - name: gpu_model
+        in: query
+        schema:
+          type: string
+      - name: memory_gb
+        in: query
+        schema:
+          type: integer
+          minimum: 0
+      - name: hardware_class
+        in: query
+        schema:
+          $ref: "../components/local-ai-lab.yaml#/components/schemas/BenchmarkHardwareClass"
+      - name: model_id
+        in: query
+        schema:
+          type: string
+      - name: decode_tok_s
+        in: query
+        schema:
+          type: number
+      - name: tok_s_per_watt
+        in: query
+        schema:
+          type: number
+      - name: bandwidth_efficiency_pct
+        in: query
+        schema:
+          type: number
+      - name: stability_score
+        in: query
+        schema:
+          type: number
+      - name: thermal_throttled
+        in: query
+        schema:
+          type: boolean
+      - name: json_schema_compliance_pct
+        in: query
+        schema:
+          type: number
+      - name: tool_call_fidelity_pct
+        in: query
+        schema:
+          type: number
+      - name: agent_composite_score
+        in: query
+        schema:
+          type: number
+    responses:
+      "200":
+        description: Hardware peer configuration recommendation.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/BenchmarkRecommendationResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+
+computeMesh:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local AI Lab]
+    operationId: getLocalComputerComputeMesh
+    summary: Read multi-machine local compute mesh status and game mode yield state for an owned Local Computer.
+    responses:
+      "200":
+        description: Current compute mesh snapshot.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/ComputeMeshSnapshot"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+computeMeshGameMode:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  put:
+    tags: [Local AI Lab]
+    operationId: setLocalComputerComputeMeshGameMode
+    summary: Enable or disable GPU game-mode auto-yield on an owned Local Computer.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/ComputeMeshGameModeRequest"
+    responses:
+      "200":
+        description: Updated game mode yield status.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/ComputeMeshGameModeStatus"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+privacyRouterOverview:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local AI Lab]
+    operationId: getPrivacyRouterOverview
+    summary: Read Privacy Airlock policy, custom glossary, volatile session audit, hybrid routing matrix, and savings cockpit.
+    responses:
+      "200":
+        description: Combined privacy airlock and hybrid router overview.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/PrivacyRouterOverview"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+privacyRouterPolicy:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  patch:
+    tags: [Local AI Lab]
+    operationId: updatePrivacyRouterPolicy
+    summary: Update Privacy Airlock sensitivity mode and block categories.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/PrivacyPolicyPatch"
+    responses:
+      "200":
+        description: Updated privacy policy state.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/PrivacyPolicyState"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+privacyRouterGlossary:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  put:
+    tags: [Local AI Lab]
+    operationId: updatePrivacyRouterGlossary
+    summary: Replace custom protected terms masked before cloud escalation.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/PrivacyGlossaryUpdateRequest"
+    responses:
+      "200":
+        description: Updated custom glossary entries.
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                $ref: "../components/local-ai-lab.yaml#/components/schemas/PrivacyGlossaryEntry"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+privacyRouterSessionVault:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: sessionId
+      in: path
+      required: true
+      schema:
+        type: string
+  delete:
+    tags: [Local AI Lab]
+    operationId: purgePrivacyRouterSessionVault
+    summary: Purge volatile in-memory pseudonym mappings for one session on the Local Computer Daemon.
+    responses:
+      "204":
+        description: Session vault purged.
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+privacyRouterDecision:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: decisionId
+      in: path
+      required: true
+      schema:
+        type: string
+  post:
+    tags: [Local AI Lab]
+    operationId: submitPrivacyRouterDecision
+    summary: Resolve one pending high-risk cloud request airlock gate decision.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/PrivacyDecisionSubmitRequest"
+    responses:
+      "204":
+        description: Airlock decision applied.
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+privacyRouterTaskPolicy:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: taskKind
+      in: path
+      required: true
+      schema:
+        type: string
+  patch:
+    tags: [Local AI Lab]
+    operationId: updateHybridRoutingPolicy
+    summary: Update per-task hybrid local/cloud routing tier and escalation thresholds.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/TaskRoutingPolicyPatch"
+    responses:
+      "200":
+        description: Updated task routing policy.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/TaskRoutingPolicy"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+privacyRouterReferenceModel:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  put:
+    tags: [Local AI Lab]
+    operationId: setSavingsReferenceModel
+    summary: Choose the reference cloud model used to compute local inference savings.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/SavingsReferenceModelRequest"
+    responses:
+      "200":
+        description: Recomputed monthly savings snapshot.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/SavingsCockpitSnapshot"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+arenaDebates:
+  post:
+    tags: [Local AI Lab]
+    operationId: runLocalArenaDebate
+    summary: Run a multi-persona local model cyber debate with moderator synthesis.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+    responses:
+      "200":
+        description: Completed cyber debate transcript and synthesis.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+arenaBattles:
+  post:
+    tags: [Local AI Lab]
+    operationId: startLocalArenaBattle
+    summary: Launch an anonymous blind A/B battle between two local models.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+    responses:
+      "200":
+        description: Blind battle pending user vote.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "201":
+        description: Blind battle created pending user vote.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+arenaBattleVote:
+  parameters:
+    - name: battleId
+      in: path
+      required: true
+      schema:
+        type: string
+  post:
+    tags: [Local AI Lab]
+    operationId: voteLocalArenaBattle
+    summary: Submit a blind battle vote, reveal model identities, and update personal Elo ratings.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+    responses:
+      "200":
+        description: Revealed battle outcome and Elo deltas.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+arenaScoreboard:
+  get:
+    tags: [Local AI Lab]
+    operationId: getLocalArenaScoreboard
+    summary: Read the personal private Elo leaderboard and head-to-head matrix.
+    parameters:
+      - name: category
+        in: query
+        schema:
+          type: string
+    responses:
+      "200":
+        description: Personal Elo scoreboard.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+arenaSelfRefineProposals:
+  get:
+    tags: [Local AI Lab]
+    operationId: listLocalArenaSelfRefineProposals
+    summary: List pending and reviewed nightly self-refine proposals.
+    parameters:
+      - name: status
+        in: query
+        schema:
+          type: string
+    responses:
+      "200":
+        description: Self-refine proposal list.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+arenaSelfRefineRun:
+  post:
+    tags: [Local AI Lab]
+    operationId: runLocalArenaSelfRefine
+    summary: Trigger an on-demand local self-refine pass over personal Wiki and draft notes.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+    responses:
+      "200":
+        description: Newly produced self-refine proposals awaiting human review.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+arenaSelfRefineAccept:
+  parameters:
+    - name: proposalId
+      in: path
+      required: true
+      schema:
+        type: string
+  post:
+    tags: [Local AI Lab]
+    operationId: acceptLocalArenaSelfRefineProposal
+    summary: Explicitly approve and apply one selected rewrite variant from a self-refine proposal.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+    responses:
+      "200":
+        description: Accepted proposal record.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+arenaSelfRefineDismiss:
+  parameters:
+    - name: proposalId
+      in: path
+      required: true
+      schema:
+        type: string
+  post:
+    tags: [Local AI Lab]
+    operationId: dismissLocalArenaSelfRefineProposal
+    summary: Dismiss a self-refine proposal without modifying the underlying note.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+    responses:
+      "200":
+        description: Dismissed proposal record.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+loraForgeOverview:
+  get:
+    tags: [Local AI Lab]
+    operationId: getLoraForgeOverview
+    summary: Read idle-gate readiness, latest privacy-scrubbed dataset summary, active job, and LoRA adapter versions.
+    responses:
+      "200":
+        description: Current Personal LoRA Forge overview.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+loraForgeDatasetsBuild:
+  post:
+    tags: [Local AI Lab]
+    operationId: buildLoraForgeDataset
+    summary: Build a privacy-scrubbed local SFT or DPO JSONL training dataset.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+    responses:
+      "200":
+        description: Built dataset scrub summary.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "201":
+        description: Created dataset scrub summary.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+loraForgeJobs:
+  post:
+    tags: [Local AI Lab]
+    operationId: startLoraForgeJob
+    summary: Start an idle-gated local MLX or Unsloth/PEFT LoRA training job.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+    responses:
+      "200":
+        description: Training job progress snapshot.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+loraForgeJobCancel:
+  parameters:
+    - name: jobId
+      in: path
+      required: true
+      schema:
+        type: string
+  post:
+    tags: [Local AI Lab]
+    operationId: cancelLoraForgeJob
+    summary: Pause and cancel a running local LoRA training job.
+    responses:
+      "200":
+        description: Cancelled training job progress snapshot.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+loraForgeAdapterActivate:
+  parameters:
+    - name: adapterId
+      in: path
+      required: true
+      schema:
+        type: string
+  post:
+    tags: [Local AI Lab]
+    operationId: activateLoraForgeAdapter
+    summary: Hot-mount a versioned personal LoRA adapter onto its base model.
+    responses:
+      "200":
+        description: Activated adapter version.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+loraForgeAdapterRollback:
+  post:
+    tags: [Local AI Lab]
+    operationId: rollbackLoraForgeAdapter
+    summary: Roll back the active LoRA adapter on a base model to the previous version or base weights.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+    responses:
+      "200":
+        description: Rollback result showing the active adapter.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+loraForgeSandboxRun:
+  post:
+    tags: [Local AI Lab]
+    operationId: runLoraForgeSandbox
+    summary: Compare base model vs personal LoRA outputs side by side on held-out prompts.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+    responses:
+      "200":
+        description: Sandbox comparison run.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+loraForgeSandboxRate:
+  parameters:
+    - name: runId
+      in: path
+      required: true
+      schema:
+        type: string
+  post:
+    tags: [Local AI Lab]
+    operationId: rateLoraForgeSandbox
+    summary: Record a preference vote on one Base vs LoRA comparison prompt.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+    responses:
+      "200":
+        description: Updated sandbox run with recommendation verdict.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+voiceCompanionVoices:
+  get:
+    tags: [Local AI Lab]
+    operationId: listVoiceCompanionVoices
+    summary: List locally cloned voice profiles and role assignments.
+    responses:
+      "200":
+        description: Voice registry snapshot.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+  post:
+    tags: [Local AI Lab]
+    operationId: registerVoiceCompanionVoice
+    summary: Register a local 10-second reference WAV clip as a cloned voice profile.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+    responses:
+      "201":
+        description: Created voice profile and updated assignments.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+voiceCompanionVoiceById:
+  parameters:
+    - name: profileId
+      in: path
+      required: true
+      schema:
+        type: string
+  delete:
+    tags: [Local AI Lab]
+    operationId: deleteVoiceCompanionVoice
+    summary: Delete one locally stored cloned voice profile.
+    responses:
+      "200":
+        description: Deletion receipt and remaining role assignments.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+voiceCompanionRole:
+  parameters:
+    - name: role
+      in: path
+      required: true
+      schema:
+        type: string
+  put:
+    tags: [Local AI Lab]
+    operationId: assignVoiceCompanionRole
+    summary: Assign a local cloned voice profile to Another Me, podcast host, or co-host.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+    responses:
+      "200":
+        description: Updated role assignments.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+voiceCompanionBriefingLatest:
+  get:
+    tags: [Local AI Lab]
+    operationId: getLatestVoiceCompanionBriefing
+    summary: Read the most recently generated offline daily commute briefing podcast.
+    responses:
+      "200":
+        description: Latest briefing session or null.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+voiceCompanionBriefingGenerate:
+  post:
+    tags: [Local AI Lab]
+    operationId: generateVoiceCompanionBriefing
+    summary: Generate a local offline daily commute briefing podcast in solo or duo banter style.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+    responses:
+      "201":
+        description: Generated briefing manifest and initial playback state.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+voiceCompanionBriefingPlayback:
+  parameters:
+    - name: briefingId
+      in: path
+      required: true
+      schema:
+        type: string
+  post:
+    tags: [Local AI Lab]
+    operationId: controlVoiceCompanionBriefingPlayback
+    summary: Control briefing playback, chapter navigation, speed, or barge-in Another Me handoff.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+    responses:
+      "200":
+        description: Updated playback state and optional barge-in handoff payload.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+voiceCompanionCoachState:
+  get:
+    tags: [Local AI Lab]
+    operationId: getVoiceCompanionMeetingCoachState
+    summary: Read live local-only meeting coach cue cards, quiet mode, and pinned items.
+    parameters:
+      - name: category
+        in: query
+        schema:
+          type: string
+    responses:
+      "200":
+        description: Live meeting coach state snapshot.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+voiceCompanionCoachQuietMode:
+  put:
+    tags: [Local AI Lab]
+    operationId: setVoiceCompanionMeetingCoachQuietMode
+    summary: Toggle live meeting coach quiet mode.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+    responses:
+      "200":
+        description: Updated quiet mode flag.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+voiceCompanionCoachCardPin:
+  parameters:
+    - name: cardId
+      in: path
+      required: true
+      schema:
+        type: string
+  put:
+    tags: [Local AI Lab]
+    operationId: pinVoiceCompanionMeetingCoachCard
+    summary: Pin or unpin one live meeting coach cue card into meeting notes.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+    responses:
+      "200":
+        description: Updated coach card.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/JsonObjectPayload"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"

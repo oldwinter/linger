@@ -37,12 +37,27 @@ func NewHandler(service *Service) *Handler {
 	return &Handler{service: service}
 }
 
-// RegisterRoutes mounts all local benchmark endpoints onto r so Wave-2 app wiring
-// can attach the feature in a single call.
+// RegisterRoutes mounts all local benchmark endpoints onto r so standalone
+// callers or tests can attach the feature in a single call.
 func (h *Handler) RegisterRoutes(r gin.IRouter) {
-	r.POST(RouteSubmissions, h.handleSubmit)
-	r.GET(RouteLeaderboard, h.handleLeaderboard)
-	r.GET(RouteRecommendations, h.handleRecommendations)
+	r.POST(RouteSubmissions, h.HandleSubmit)
+	r.GET(RouteLeaderboard, h.HandleLeaderboard)
+	r.GET(RouteRecommendations, h.HandleRecommendations)
+}
+
+// HandleSubmit handles POST /v0/local-benchmarks/submissions.
+func (h *Handler) HandleSubmit(c *gin.Context) {
+	h.handleSubmit(c)
+}
+
+// HandleLeaderboard handles GET /v0/local-benchmarks/leaderboard.
+func (h *Handler) HandleLeaderboard(c *gin.Context) {
+	h.handleLeaderboard(c)
+}
+
+// HandleRecommendations handles GET /v0/local-benchmarks/recommendations.
+func (h *Handler) HandleRecommendations(c *gin.Context) {
+	h.handleRecommendations(c)
 }
 
 func (h *Handler) handleSubmit(c *gin.Context) {

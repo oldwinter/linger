@@ -22,8 +22,8 @@ info:
     model_invoke), execute and executed (kind session_compact, model_invoke,
     computer_tool, skills_scan, browser_connect, computer_permission,
     local_models, local_speech_action, local_asr_transcribe, local_tts_action,
-    local_tts_synthesize, model_source, system_telemetry, debug_history or
-    cli_credential), agent_runner.state (state ready, removed or failed) and
+    local_tts_synthesize, model_source, system_telemetry, local_ai_control,
+    debug_history or cli_credential), agent_runner.state (state ready, removed or failed) and
     operation.input_result (outcome accepted, rejected or closed); the
     Operation family carries operation.start, operation.input, operation.ack,
     operation.accepted, operation.event and the three terminal outcomes.
@@ -143,6 +143,11 @@ info:
     inference telemetry (prompt/completion text stripped) on demand. The service
     sends it only to Computer 0.67.0 and later so older Computers never close
     their connection on an unknown execute kind.
+    execute with kind local_ai_control manages local Compute Mesh status, game
+    mode yield, and volatile Privacy Airlock policy, glossary, vault purge, and
+    pending decisions on the Local Computer Daemon. The service sends it only to
+    Computer 0.74.0 and later after advertising local_ai_control in
+    runner.welcome's service_features.
     Antigravity RunUsage entries report provider "antigravity" (instead of
     "unknown") only after a runner.welcome whose service_features names
     antigravity_usage_provider, and Pi RunUsage entries report provider "pi"

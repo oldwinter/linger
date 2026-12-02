@@ -874,6 +874,381 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v1/tenants/{tenantId}/owners/{ownerActorId}/local-computers/{computerId}/local-ai-control": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        ownerActorId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Dispatch a local_ai_control command (Compute Mesh or volatile Privacy Airlock) to an owned Local Computer over Runner Gateway. */
+    post: operations["executeLocalComputerAiControl"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/internal/v1/hybrid-router/overview": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read per-task hybrid routing policies, monthly savings cockpit, and reference pricing rates from Node Services. */
+    get: operations["getInternalHybridRouterOverview"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/internal/v1/hybrid-router/routing/{taskKind}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        taskKind: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Update one hybrid routing task policy inside Node Services. */
+    patch: operations["updateInternalHybridRouterTaskPolicy"];
+    trace?: never;
+  };
+  "/internal/v1/hybrid-router/savings/reference-model": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    /** Recompute the Node Services savings cockpit against a new cloud reference model. */
+    put: operations["setInternalHybridRouterReferenceModel"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/internal/v1/local-arena/debates": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Run a multi-persona local model cyber debate on Node Services. */
+    post: operations["internalRunLocalArenaDebate"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/internal/v1/local-arena/battles": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Start an anonymous blind local model A/B battle on Node Services. */
+    post: operations["internalStartLocalArenaBattle"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/internal/v1/local-arena/battles/{battleId}/vote": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        battleId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Record a vote and reveal model identities for a blind battle. */
+    post: operations["internalVoteLocalArenaBattle"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/internal/v1/local-arena/scoreboard": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read personal Elo scoreboard from Node Services. */
+    get: operations["internalGetLocalArenaScoreboard"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/internal/v1/local-arena/self-refine/proposals": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List self-refine proposals from Node Services. */
+    get: operations["internalListLocalArenaSelfRefineProposals"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/internal/v1/local-arena/self-refine/run": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Trigger an on-demand self-refine scan inside Node Services. */
+    post: operations["internalRunLocalArenaSelfRefine"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/internal/v1/local-arena/self-refine/proposals/{proposalId}/accept": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        proposalId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Accept one self-refine rewrite variant. */
+    post: operations["internalAcceptLocalArenaSelfRefineProposal"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/internal/v1/local-arena/self-refine/proposals/{proposalId}/dismiss": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        proposalId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Dismiss one self-refine proposal. */
+    post: operations["internalDismissLocalArenaSelfRefineProposal"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/internal/v1/lora-forge/overview": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read idle-gate readiness, dataset scrub summary, active job, and adapters from Node Services. */
+    get: operations["internalGetLoraForgeOverview"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/internal/v1/lora-forge/datasets/build": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Build a privacy-scrubbed local SFT or DPO dataset inside Node Services. */
+    post: operations["internalBuildLoraForgeDataset"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/internal/v1/lora-forge/jobs": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Start an idle-gated local LoRA training job. */
+    post: operations["internalStartLoraForgeJob"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/internal/v1/lora-forge/jobs/{jobId}/cancel": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        jobId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Cancel a running local LoRA training job. */
+    post: operations["internalCancelLoraForgeJob"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/internal/v1/lora-forge/adapters/{adapterId}/activate": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        adapterId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Activate a local LoRA adapter version. */
+    post: operations["internalActivateLoraForgeAdapter"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/internal/v1/lora-forge/adapters/rollback": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Roll back the active LoRA adapter for a base model. */
+    post: operations["internalRollbackLoraForgeAdapter"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/internal/v1/lora-forge/sandbox/run": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Run Base vs LoRA comparison in sandbox. */
+    post: operations["internalRunLoraForgeSandbox"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/internal/v1/lora-forge/sandbox/{runId}/rate": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        runId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Rate one Base vs LoRA prompt comparison. */
+    post: operations["internalRateLoraForgeSandbox"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/voice-companion/health": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read local Voice Companion worker health and loopback privacy status. */
+    get: operations["internalGetVoiceCompanionHealth"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -2833,6 +3208,81 @@ export interface components {
     DisconnectDocumentConnectionsRequest: {
       actor_id?: components["schemas"]["DocumentInternalId"];
     };
+    LocalAiControlRequest: {
+      /** @enum {string} */
+      action:
+        | "mesh_status"
+        | "set_game_mode"
+        | "airlock_status"
+        | "update_policy"
+        | "update_glossary"
+        | "purge_vault"
+        | "submit_decision";
+      payload?: {
+        [key: string]: unknown;
+      };
+    };
+    LocalAiControlResponse: {
+      action: string;
+      result: {
+        [key: string]: unknown;
+      };
+    };
+    JsonObjectPayload: {
+      [key: string]: unknown;
+    };
+    TaskRoutingPolicyPatch: {
+      /** @enum {string} */
+      tier?:
+        | "local_only"
+        | "local_first_escalate"
+        | "cloud_with_airlock"
+        | "cloud_direct";
+      latencyBudgetMs?: number;
+      minConfidence?: number;
+      maxConsecutiveToolErrors?: number;
+      maxSchemaRetries?: number;
+      requirePrivacyAirlockOnCloud?: boolean;
+    } & {
+      [key: string]: unknown;
+    };
+    TaskRoutingPolicy: {
+      taskKind: string;
+      /** @enum {string} */
+      tier:
+        | "local_only"
+        | "local_first_escalate"
+        | "cloud_with_airlock"
+        | "cloud_direct";
+      latencyBudgetMs: number;
+      minConfidence: number;
+      maxConsecutiveToolErrors: number;
+      maxSchemaRetries: number;
+      requirePrivacyAirlockOnCloud: boolean;
+    } & {
+      [key: string]: unknown;
+    };
+    SavingsReferenceModelRequest: {
+      model_id: string;
+    };
+    SavingsCockpitSnapshot: {
+      monthKey: string;
+      referenceModelId: string;
+      month_saved_usd: number;
+      total_saved_tokens: number;
+      local_offload_ratio_pct: number;
+      month_cloud_spent_usd: number;
+      total_local_calls: number;
+      total_cloud_calls: number;
+      total_escalated_calls: number;
+      per_task: {
+        [key: string]: unknown;
+      }[];
+      /** Format: date-time */
+      updated_at: string;
+    } & {
+      [key: string]: unknown;
+    };
     DocumentDurableHead: {
       document_id: components["schemas"]["DocumentInternalId"];
       schema_version: components["schemas"]["SchemaVersion"];
@@ -4473,6 +4923,537 @@ export interface operations {
         content?: never;
       };
       default: components["responses"]["DocumentInternalError"];
+    };
+  };
+  executeLocalComputerAiControl: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        ownerActorId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalAiControlRequest"];
+      };
+    };
+    responses: {
+      /** @description Structured response from the Local Computer Daemon. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalAiControlResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getInternalHybridRouterOverview: {
+    parameters: {
+      query?: {
+        reference_model_id?: string;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Hybrid router overview. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  updateInternalHybridRouterTaskPolicy: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        taskKind: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["TaskRoutingPolicyPatch"];
+      };
+    };
+    responses: {
+      /** @description Updated task routing policy. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TaskRoutingPolicy"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  setInternalHybridRouterReferenceModel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["SavingsReferenceModelRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated savings cockpit snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SavingsCockpitSnapshot"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  internalRunLocalArenaDebate: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Completed debate transcript and synthesis. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  internalStartLocalArenaBattle: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Blind battle pending vote. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  internalVoteLocalArenaBattle: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        battleId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Revealed battle and updated Elo deltas. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  internalGetLocalArenaScoreboard: {
+    parameters: {
+      query?: {
+        category?: string;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Category scoreboard. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  internalListLocalArenaSelfRefineProposals: {
+    parameters: {
+      query?: {
+        status?: string;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Proposal list. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  internalRunLocalArenaSelfRefine: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Created proposals. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  internalAcceptLocalArenaSelfRefineProposal: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        proposalId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Accepted proposal. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  internalDismissLocalArenaSelfRefineProposal: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        proposalId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Dismissed proposal. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  internalGetLoraForgeOverview: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description LoRA Forge overview. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  internalBuildLoraForgeDataset: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Dataset scrub summary. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  internalStartLoraForgeJob: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Training job progress. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  internalCancelLoraForgeJob: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        jobId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Cancelled job progress. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  internalActivateLoraForgeAdapter: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        adapterId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Activated adapter. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  internalRollbackLoraForgeAdapter: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Rollback state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  internalRunLoraForgeSandbox: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Sandbox run view. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  internalRateLoraForgeSandbox: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        runId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Updated sandbox run view. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  internalGetVoiceCompanionHealth: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Companion health view. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
     };
   };
 }
