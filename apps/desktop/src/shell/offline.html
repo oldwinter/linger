@@ -257,10 +257,16 @@
       .code:empty {
         display: none;
       }
+      /* Starting-mode spinner and indeterminate bar hide in updating mode,
+         which uses .update-progress while keeping #slow-escape available. */
+      body[data-mode="updating"] .progress-panel .progress-status,
+      body[data-mode="updating"] .progress-panel .progress-track {
+        display: none;
+      }
       .progress-panel {
         margin-top: 22px;
       }
-      .progress-status {
+      .progress-panel .progress-status {
         display: flex;
         align-items: center;
         gap: 10px;
@@ -277,7 +283,7 @@
         border-radius: 50%;
         animation: spin 0.85s linear infinite;
       }
-      .progress-track {
+      .progress-panel .progress-track {
         position: relative;
         height: 3px;
         margin-top: 12px;
