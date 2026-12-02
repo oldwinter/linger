@@ -92,11 +92,14 @@ Gateway and runs Agents. The daemon exits with the app.
   DesktopIpc). `status.ts`, `tray-menu.ts` and `tray-icon.ts` hold the pure
   status summary, tray menu and tray icons, drawn from the logo PNGs in
   `resources/tray/` with a status badge; `app-menu.ts` installs the localized
-  native macOS application menu (subscribing to `language.changed` and
-  `update.changed`, routing Quit through `quitGuard`, and hiding Electron's
-  default developer menu). `tool-prune.ts` prunes obsolete `tools/localmodels/*`
-  and `tools/native/components/*` caches alongside `LocalServer`'s source
-  pruning while keeping active, staged-update, package-pinned, referenced, and
+  native macOS application menu (subscribing to `language.changed`,
+  `update.changed`, and `bundle.update_changed`, using `mergeDesktopUpdateState`
+  and V2 check/install actions, routing Quit through `quitGuard`, and hiding
+  Electron's default developer menu). `tool-prune.ts` prunes obsolete
+  `tools/localmodels/*` and `tools/native/components/*` caches (restoring
+  write permissions without following symlinks on sealed kits before deletion)
+  alongside `LocalServer`'s source pruning while keeping active, staged-update,
+  package-pinned, env-overridden, deployment/instance-process-referenced, and
   `foldersInUse()` directories.
 - `src/main/config.ts`: the desktop settings, `<userData>/config.json`. A
   leading UTF-8 byte order mark (Windows PowerShell writes one) is skipped.

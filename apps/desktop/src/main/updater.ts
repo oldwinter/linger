@@ -1,16 +1,24 @@
 import { execFile, spawn as spawnProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { createReadStream, createWriteStream } from "node:fs";
 import {
+  constants as fsConstants,
+  createReadStream,
+  createWriteStream,
+  type Stats,
+} from "node:fs";
+import {
+  access,
+  chmod,
   copyFile,
   lstat,
   mkdir,
-  readFile,
+  open,
   readdir,
+  readlink,
+  realpath,
   rename,
   rm,
-  stat,
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
@@ -31,6 +39,7 @@ import {
   archivePackageFor,
   compareVersions,
   feedUrls,
+  isValidVersion,
   packageFor,
   packageUrl,
   releasePageUrl,
@@ -104,6 +113,12 @@ export interface UpdaterOptions {
   // Unpacks the archive into `directory`: on macOS the folder holding the
   // app bundle, on Windows the staged app folder itself.
   readonly extract?: (archive: string, directory: string) => Promise<void>;
+  // Verifies the macOS code signature and Team ID / signing authority of a
+  // staged app bundle against the running app bundle. Defaults to running
+  // `/usr/bin/codesign` on darwin.
+  readonly verifyMacAppSignature?: VerifyMacAppSignature;
+  // Override for the expected POSIX owner UID; defaults to `process.getuid`.
+  readonly currentUid?: () => number | undefined;
   readonly spawn?: SpawnSetup;
   // Bundled Go daemon executable; on Windows, launches the setup installer via
   // `exec-isolated --no-stdio` so the installer never inherits Electron handles.
@@ -170,48 +185,583 @@ const LEGACY_STAGED_PREFIX = ".Linger-update-";
 const LEGACY_OLD_PREFIX = ".Linger-old-";
 const STAGED_METADATA_FILE = ".lingerx-staged.json";
 const WINDOWS_APPLY_COMMAND = "apply-windows-update";
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const MAX_STAGED_METADATA_BYTES = 32 * 1024 * 1024;
+const MAX_INFO_PLIST_BYTES = 2 * 1024 * 1024;
+const HASH_CONCURRENCY = 8;
+
+export class UpdateError extends Error {}
+
+export type VerifyMacAppSignature = (
+  stagedApp: string,
+  runningApp: string,
+) => Promise<void>;
+
+export interface CodesignDetails {
+  readonly teamIdentifier: string | undefined;
+  readonly authorities: readonly string[];
+  readonly identifier: string | undefined;
+  readonly adhoc: boolean;
+}
+
+export type CodesignRunner = (
+  args: readonly string[],
+) => Promise<{ readonly stdout: string; readonly stderr: string }>;
+
+interface StagedBundleTreeManifest {
+  readonly algorithm: "sha256";
+  readonly treeDigest: string;
+  readonly entries: Record<string, string>;
+}
 
 interface StagedBundleMetadata {
   readonly version: string;
   readonly sha256: string;
   readonly size: number;
   readonly file: string;
+  readonly treeManifest: StagedBundleTreeManifest;
 }
 
-async function readStagedBundleMetadata(
-  stagedDir: string,
-): Promise<StagedBundleMetadata | undefined> {
-  const file = path.join(stagedDir, STAGED_METADATA_FILE);
-  const info = await lstat(file).catch(() => undefined);
-  if (!info?.isFile()) return undefined;
-  try {
-    const parsed = JSON.parse(
-      await readFile(file, "utf8"),
-    ) as Partial<StagedBundleMetadata>;
-    if (
-      typeof parsed.version !== "string" ||
-      typeof parsed.sha256 !== "string" ||
-      typeof parsed.size !== "number" ||
-      typeof parsed.file !== "string"
-    ) {
-      return undefined;
-    }
-    return {
-      version: parsed.version,
-      sha256: parsed.sha256,
-      size: parsed.size,
-      file: parsed.file,
-    };
-  } catch {
-    return undefined;
-  }
-}
 const WINDOWS_RM_RETRY = { maxRetries: 10, retryDelay: 200 } as const;
 const SPAWN_RETRY_CODES = new Set(["EBUSY", "EPERM", "EACCES"]);
 const SPAWN_MAX_ATTEMPTS = 10;
 const SPAWN_RETRY_DELAY_MS = 200;
 
 const run = promisify(execFile);
+
+const defaultCodesignRunner: CodesignRunner = async (args) => {
+  const { stdout, stderr } = await run("/usr/bin/codesign", [...args]);
+  return { stdout: String(stdout ?? ""), stderr: String(stderr ?? "") };
+};
+
+export function parseCodesignDetails(output: string): CodesignDetails {
+  let teamIdentifier: string | undefined;
+  let identifier: string | undefined;
+  let adhoc = false;
+  const authorities: string[] = [];
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.startsWith("TeamIdentifier=")) {
+      const value = line.slice("TeamIdentifier=".length).trim();
+      if (value && value !== "not set") teamIdentifier = value;
+    } else if (line.startsWith("Authority=")) {
+      const value = line.slice("Authority=".length).trim();
+      if (value) authorities.push(value);
+    } else if (line.startsWith("Identifier=")) {
+      const value = line.slice("Identifier=".length).trim();
+      if (value) identifier = value;
+    } else if (line === "Signature=adhoc") {
+      adhoc = true;
+    }
+  }
+  return { teamIdentifier, authorities, identifier, adhoc };
+}
+
+export async function verifyMacAppBundleSignature(
+  stagedApp: string,
+  runningApp: string,
+  runCodesign: CodesignRunner = defaultCodesignRunner,
+): Promise<void> {
+  try {
+    await runCodesign(["--verify", "--deep", "--strict", stagedApp]);
+  } catch {
+    throw new UpdateError("Staged app bundle failed codesign verification");
+  }
+  let runningInfo: CodesignDetails | undefined;
+  try {
+    const out = await runCodesign(["-dvv", runningApp]);
+    runningInfo = parseCodesignDetails(`${out.stdout}\n${out.stderr}`);
+  } catch {
+    // Unsigned local development bundles have no signing identity to compare.
+    runningInfo = undefined;
+  }
+  if (
+    !runningInfo ||
+    (!runningInfo.teamIdentifier && runningInfo.authorities.length === 0)
+  ) {
+    return;
+  }
+  let stagedInfo: CodesignDetails;
+  try {
+    const out = await runCodesign(["-dvv", stagedApp]);
+    stagedInfo = parseCodesignDetails(`${out.stdout}\n${out.stderr}`);
+  } catch {
+    throw new UpdateError(
+      "Staged app bundle signature details could not be read",
+    );
+  }
+  if (
+    runningInfo.teamIdentifier &&
+    stagedInfo.teamIdentifier !== runningInfo.teamIdentifier
+  ) {
+    throw new UpdateError(
+      "Staged app bundle Team ID does not match the running app",
+    );
+  }
+  if (
+    runningInfo.authorities.length > 0 &&
+    (stagedInfo.authorities.length === 0 ||
+      stagedInfo.authorities[0] !== runningInfo.authorities[0])
+  ) {
+    throw new UpdateError(
+      "Staged app bundle signing authority does not match the running app",
+    );
+  }
+}
+
+function readOnlyNoFollowFlags(): number {
+  const noFollow =
+    process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0);
+  return fsConstants.O_RDONLY | noFollow;
+}
+
+function verifyPosixOwnerAndMode(
+  info: Stats,
+  expectedUid: number | undefined,
+  forbiddenModeMask: number,
+  label: string,
+): void {
+  if (process.platform === "win32") return;
+  if (expectedUid !== undefined && info.uid !== expectedUid) {
+    throw new UpdateError(`${label} is not owned by the current user`);
+  }
+  if ((info.mode & forbiddenModeMask) !== 0) {
+    throw new UpdateError(`${label} has unsafe permissions`);
+  }
+}
+
+function computeTreeDigest(entries: Record<string, string>): string {
+  const hash = createHash("sha256");
+  for (const key of Object.keys(entries).sort()) {
+    hash.update(key);
+    hash.update("\0");
+    hash.update(entries[key]!);
+    hash.update("\n");
+  }
+  return hash.digest("hex");
+}
+
+function decodeXmlEntities(value: string): string {
+  return value
+    .replaceAll("&amp;", "&")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&apos;", "'");
+}
+
+async function readBundleExecutableName(
+  infoPlistPath: string,
+  expectedUid: number | undefined,
+): Promise<string> {
+  const plistInfo = await lstat(infoPlistPath).catch(() => undefined);
+  if (!plistInfo || plistInfo.isSymbolicLink() || !plistInfo.isFile()) {
+    throw new UpdateError("Update package has no Contents/Info.plist");
+  }
+  if (plistInfo.size <= 0 || plistInfo.size > MAX_INFO_PLIST_BYTES) {
+    throw new UpdateError(
+      "Update package Contents/Info.plist has invalid size",
+    );
+  }
+  if (
+    process.platform !== "win32" &&
+    expectedUid !== undefined &&
+    plistInfo.uid !== expectedUid
+  ) {
+    throw new UpdateError(
+      "Update package Contents/Info.plist is not owned by the current user",
+    );
+  }
+  const handle = await open(infoPlistPath, readOnlyNoFollowFlags());
+  let bytes: Buffer;
+  try {
+    const fdInfo = await handle.stat();
+    if (
+      !fdInfo.isFile() ||
+      fdInfo.size <= 0 ||
+      fdInfo.size > MAX_INFO_PLIST_BYTES
+    ) {
+      throw new UpdateError("Update package Contents/Info.plist is invalid");
+    }
+    bytes = await handle.readFile();
+  } finally {
+    await handle.close();
+  }
+
+  let executableName: string | undefined;
+  if (bytes.subarray(0, 6).toString("ascii") === "bplist") {
+    if (process.platform === "darwin") {
+      try {
+        const { stdout } = await run("/usr/bin/plutil", [
+          "-extract",
+          "CFBundleExecutable",
+          "raw",
+          "-o",
+          "-",
+          infoPlistPath,
+        ]);
+        executableName = String(stdout ?? "").replace(/\r?\n$/, "");
+      } catch {
+        executableName = undefined;
+      }
+    }
+  } else {
+    const text = bytes.toString("utf8");
+    const match =
+      /<key>\s*CFBundleExecutable\s*<\/key>\s*<string>([^<]+)<\/string>/.exec(
+        text,
+      );
+    if (match?.[1]) {
+      executableName = decodeXmlEntities(match[1]);
+    }
+  }
+
+  if (
+    !executableName ||
+    executableName === "." ||
+    executableName === ".." ||
+    executableName.includes("/") ||
+    executableName.includes("\\") ||
+    executableName.includes("\0")
+  ) {
+    throw new UpdateError(
+      "Update package Info.plist has no valid CFBundleExecutable",
+    );
+  }
+  return executableName;
+}
+
+async function verifyMacAppStructure(
+  appDir: string,
+  expectedUid: number | undefined,
+): Promise<void> {
+  const contentsDir = path.join(appDir, "Contents");
+  const contentsInfo = await lstat(contentsDir).catch(() => undefined);
+  if (
+    !contentsInfo ||
+    contentsInfo.isSymbolicLink() ||
+    !contentsInfo.isDirectory()
+  ) {
+    throw new UpdateError("Update package has no Contents directory");
+  }
+  const infoPlistPath = path.join(contentsDir, "Info.plist");
+  const executableName = await readBundleExecutableName(
+    infoPlistPath,
+    expectedUid,
+  );
+  const macosDir = path.join(contentsDir, "MacOS");
+  const macosInfo = await lstat(macosDir).catch(() => undefined);
+  if (!macosInfo || macosInfo.isSymbolicLink() || !macosInfo.isDirectory()) {
+    throw new UpdateError("Update package has no Contents/MacOS directory");
+  }
+  const executablePath = path.join(macosDir, executableName);
+  const execInfo = await lstat(executablePath).catch(() => undefined);
+  if (!execInfo || execInfo.isSymbolicLink() || !execInfo.isFile()) {
+    throw new UpdateError("Update package has no main executable");
+  }
+  if (execInfo.size <= 0) {
+    throw new UpdateError("Update package main executable is empty");
+  }
+  if (
+    process.platform !== "win32" &&
+    expectedUid !== undefined &&
+    execInfo.uid !== expectedUid
+  ) {
+    throw new UpdateError(
+      "Update package main executable is not owned by the current user",
+    );
+  }
+  await access(executablePath, fsConstants.R_OK).catch(() => {
+    throw new UpdateError("Update package main executable is not readable");
+  });
+  if (process.platform !== "win32" && (execInfo.mode & 0o111) === 0) {
+    throw new UpdateError("Update package main executable is not executable");
+  }
+}
+
+async function sha256RegularFileNoFollow(
+  filePath: string,
+  expectedUid: number | undefined,
+): Promise<{ readonly sha256: string; readonly size: number }> {
+  const handle = await open(filePath, readOnlyNoFollowFlags());
+  try {
+    const fdInfo = await handle.stat();
+    if (!fdInfo.isFile()) {
+      throw new UpdateError("Staged app bundle entry is not a regular file");
+    }
+    if (
+      process.platform !== "win32" &&
+      expectedUid !== undefined &&
+      fdInfo.uid !== expectedUid
+    ) {
+      throw new UpdateError(
+        "Staged app bundle contains an entry owned by another user",
+      );
+    }
+    const hash = createHash("sha256");
+    let size = 0;
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      size += bytesRead;
+      hash.update(buffer.subarray(0, bytesRead));
+    }
+    return { sha256: hash.digest("hex"), size };
+  } finally {
+    await handle.close();
+  }
+}
+
+async function computeBundleTreeManifest(
+  appDir: string,
+  expectedUid: number | undefined,
+): Promise<StagedBundleTreeManifest> {
+  const appRoot = path.resolve(appDir);
+  const realAppRoot = await realpath(appRoot);
+  const entries: Record<string, string> = {};
+  const regularFiles: {
+    readonly relPosix: string;
+    readonly fullPath: string;
+  }[] = [];
+
+  const isInside = (candidate: string, root: string): boolean =>
+    candidate === root || candidate.startsWith(`${root}${path.sep}`);
+
+  const walk = async (dir: string, relPrefix: string): Promise<void> => {
+    const names = (await readdir(dir)).sort();
+    for (const name of names) {
+      const fullPath = path.join(dir, name);
+      const relPosix = relPrefix ? `${relPrefix}/${name}` : name;
+      const info = await lstat(fullPath);
+      if (
+        process.platform !== "win32" &&
+        expectedUid !== undefined &&
+        info.uid !== expectedUid
+      ) {
+        throw new UpdateError(
+          "Staged app bundle contains an entry owned by another user",
+        );
+      }
+      if (info.isSymbolicLink()) {
+        const rawTarget = await readlink(fullPath);
+        if (!rawTarget || path.isAbsolute(rawTarget)) {
+          throw new UpdateError(
+            "Staged app bundle contains a symlink escaping the app bundle",
+          );
+        }
+        const lexicalTarget = path.resolve(dir, rawTarget);
+        if (!isInside(lexicalTarget, appRoot)) {
+          throw new UpdateError(
+            "Staged app bundle contains a symlink escaping the app bundle",
+          );
+        }
+        try {
+          const resolvedReal = await realpath(fullPath);
+          if (!isInside(resolvedReal, realAppRoot)) {
+            throw new UpdateError(
+              "Staged app bundle contains a symlink escaping the app bundle",
+            );
+          }
+        } catch (error) {
+          if (error instanceof UpdateError) throw error;
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code !== "ENOENT") {
+            throw new UpdateError(
+              "Staged app bundle contains an invalid symlink",
+            );
+          }
+          const parentReal = await realpath(dir);
+          if (!isInside(parentReal, realAppRoot)) {
+            throw new UpdateError(
+              "Staged app bundle contains a symlink escaping the app bundle",
+            );
+          }
+        }
+        entries[relPosix] = `symlink:${rawTarget}`;
+      } else if (info.isDirectory()) {
+        entries[relPosix] = "dir";
+        await walk(fullPath, relPosix);
+      } else if (info.isFile()) {
+        regularFiles.push({ relPosix, fullPath });
+      } else {
+        throw new UpdateError(
+          "Staged app bundle contains an unsupported file type",
+        );
+      }
+    }
+  };
+
+  await walk(appRoot, "");
+
+  let nextIndex = 0;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= regularFiles.length) return;
+      const item = regularFiles[index]!;
+      const hashed = await sha256RegularFileNoFollow(
+        item.fullPath,
+        expectedUid,
+      );
+      entries[item.relPosix] = `file:${hashed.size}:${hashed.sha256}`;
+    }
+  };
+  await Promise.all(
+    Array.from(
+      { length: Math.min(HASH_CONCURRENCY, Math.max(1, regularFiles.length)) },
+      () => worker(),
+    ),
+  );
+
+  const sortedEntries: Record<string, string> = {};
+  for (const key of Object.keys(entries).sort()) {
+    sortedEntries[key] = entries[key]!;
+  }
+  return {
+    algorithm: "sha256",
+    treeDigest: computeTreeDigest(sortedEntries),
+    entries: sortedEntries,
+  };
+}
+
+function parseTreeManifest(
+  value: unknown,
+): StagedBundleTreeManifest | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return undefined;
+  }
+  const candidate = value as {
+    readonly algorithm?: unknown;
+    readonly treeDigest?: unknown;
+    readonly entries?: unknown;
+  };
+  if (
+    candidate.algorithm !== "sha256" ||
+    typeof candidate.treeDigest !== "string" ||
+    !SHA256_HEX_RE.test(candidate.treeDigest) ||
+    !candidate.entries ||
+    typeof candidate.entries !== "object" ||
+    Array.isArray(candidate.entries)
+  ) {
+    return undefined;
+  }
+  const rawEntries = candidate.entries as Record<string, unknown>;
+  const keys = Object.keys(rawEntries);
+  if (keys.length === 0) return undefined;
+  const validated: Record<string, string> = {};
+  for (const key of keys.sort()) {
+    const entryVal = rawEntries[key];
+    if (typeof entryVal !== "string") return undefined;
+    validated[key] = entryVal;
+  }
+  if (computeTreeDigest(validated) !== candidate.treeDigest) {
+    return undefined;
+  }
+  return {
+    algorithm: "sha256",
+    treeDigest: candidate.treeDigest,
+    entries: validated,
+  };
+}
+
+function manifestsMatch(
+  expected: StagedBundleTreeManifest,
+  actual: StagedBundleTreeManifest,
+): boolean {
+  if (expected.treeDigest !== actual.treeDigest) return false;
+  const expectedKeys = Object.keys(expected.entries);
+  const actualKeys = Object.keys(actual.entries);
+  if (expectedKeys.length !== actualKeys.length) return false;
+  for (const key of expectedKeys) {
+    if (expected.entries[key] !== actual.entries[key]) return false;
+  }
+  return true;
+}
+
+async function writeStagedBundleMetadataAtomically(
+  stagedDir: string,
+  metadata: StagedBundleMetadata,
+): Promise<void> {
+  const target = path.join(stagedDir, STAGED_METADATA_FILE);
+  const tmp = path.join(
+    stagedDir,
+    `${STAGED_METADATA_FILE}.${randomUUID()}.tmp`,
+  );
+  try {
+    await writeFile(tmp, JSON.stringify(metadata), { mode: 0o600 });
+    if (process.platform !== "win32") {
+      await chmod(tmp, 0o600);
+    }
+    await rename(tmp, target);
+  } catch (error) {
+    await rm(tmp, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+async function readStagedBundleMetadata(
+  stagedDir: string,
+  expectedUid: number | undefined,
+): Promise<StagedBundleMetadata> {
+  const file = path.join(stagedDir, STAGED_METADATA_FILE);
+  const info = await lstat(file).catch(() => undefined);
+  if (!info || info.isSymbolicLink() || !info.isFile()) {
+    throw new UpdateError("Staged update metadata is missing or invalid");
+  }
+  verifyPosixOwnerAndMode(info, expectedUid, 0o077, "Staged update metadata");
+  if (info.size <= 0 || info.size > MAX_STAGED_METADATA_BYTES) {
+    throw new UpdateError("Staged update metadata has invalid size");
+  }
+  const handle = await open(file, readOnlyNoFollowFlags());
+  let text: string;
+  try {
+    const fdInfo = await handle.stat();
+    if (
+      !fdInfo.isFile() ||
+      fdInfo.size <= 0 ||
+      fdInfo.size > MAX_STAGED_METADATA_BYTES
+    ) {
+      throw new UpdateError("Staged update metadata is invalid");
+    }
+    text = await handle.readFile("utf8");
+  } finally {
+    await handle.close();
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new UpdateError("Staged update metadata is not valid JSON");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new UpdateError("Staged update metadata has invalid shape");
+  }
+  const record = parsed as Partial<StagedBundleMetadata>;
+  const treeManifest = parseTreeManifest(record.treeManifest);
+  if (
+    typeof record.version !== "string" ||
+    !isValidVersion(record.version) ||
+    typeof record.sha256 !== "string" ||
+    !SHA256_HEX_RE.test(record.sha256) ||
+    typeof record.size !== "number" ||
+    !Number.isSafeInteger(record.size) ||
+    record.size <= 0 ||
+    typeof record.file !== "string" ||
+    record.file.length === 0 ||
+    !treeManifest
+  ) {
+    throw new UpdateError("Staged update metadata is incomplete or corrupt");
+  }
+  return {
+    version: record.version,
+    sha256: record.sha256,
+    size: record.size,
+    file: record.file,
+    treeManifest,
+  };
+}
 
 // /usr/bin/tar keeps the symlinks and code signatures inside the bundle.
 const untar = async (archive: string, directory: string): Promise<void> => {
@@ -250,8 +800,6 @@ const verifyStagedWindowsApp = async (appDir: string): Promise<void> => {
   if (!helperStat?.isFile())
     throw new UpdateError("Update package has no update helper");
 };
-
-export class UpdateError extends Error {}
 
 // Self-update without Squirrel: a signed manifest in the newest GitHub
 // Release (or a feed with the same layout), a sha256-checked package from
@@ -793,6 +1341,92 @@ export class UpdaterModule implements Module {
     }
   }
 
+  #expectedUid(): number | undefined {
+    if (process.platform === "win32") return undefined;
+    return this.#options.currentUid
+      ? this.#options.currentUid()
+      : process.getuid?.();
+  }
+
+  async #verifyMacAppSignature(
+    stagedApp: string,
+    runningApp: string,
+  ): Promise<void> {
+    if (this.#options.verifyMacAppSignature) {
+      await this.#options.verifyMacAppSignature(stagedApp, runningApp);
+      return;
+    }
+    if (process.platform !== "darwin") return;
+    await verifyMacAppBundleSignature(stagedApp, runningApp);
+  }
+
+  async #discardInvalidStage(stagedDir: string): Promise<void> {
+    try {
+      const info = await lstat(stagedDir);
+      if (info.isSymbolicLink()) {
+        await rm(stagedDir, { force: true });
+        return;
+      }
+      await rm(stagedDir, this.#rmOptions(true));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      this.#ctx?.log.warn("update.cleanup_failed", {
+        error: String(error),
+      });
+    }
+  }
+
+  async #verifyStagedAppBundleOrThrow(
+    stagedDir: string,
+    runningAppBundle: string,
+    expected: {
+      readonly version: string;
+      readonly pkg: UpdatePackage;
+    },
+  ): Promise<string> {
+    const uid = this.#expectedUid();
+    const stagedInfo = await lstat(stagedDir).catch(() => undefined);
+    if (
+      !stagedInfo ||
+      stagedInfo.isSymbolicLink() ||
+      !stagedInfo.isDirectory()
+    ) {
+      throw new UpdateError(
+        "Staged update directory is missing or not a real directory",
+      );
+    }
+    verifyPosixOwnerAndMode(stagedInfo, uid, 0o077, "Staged update directory");
+
+    const meta = await readStagedBundleMetadata(stagedDir, uid);
+    if (
+      meta.version !== expected.version ||
+      meta.sha256 !== expected.pkg.sha256 ||
+      meta.size !== expected.pkg.size ||
+      meta.file !== expected.pkg.file
+    ) {
+      throw new UpdateError(
+        "Staged update metadata does not match the signed release manifest",
+      );
+    }
+
+    const app = path.join(stagedDir, path.basename(runningAppBundle));
+    const appInfo = await lstat(app).catch(() => undefined);
+    if (!appInfo || appInfo.isSymbolicLink() || !appInfo.isDirectory()) {
+      throw new UpdateError("Staged app bundle is missing or not a directory");
+    }
+    verifyPosixOwnerAndMode(appInfo, uid, 0o022, "Staged app bundle");
+
+    await verifyMacAppStructure(app, uid);
+    const actualManifest = await computeBundleTreeManifest(app, uid);
+    if (!manifestsMatch(meta.treeManifest, actualManifest)) {
+      throw new UpdateError(
+        "Staged app bundle contents do not match the verified file-tree manifest",
+      );
+    }
+    await this.#verifyMacAppSignature(app, runningAppBundle);
+    return app;
+  }
+
   // Unpacks next to the installed bundle so the swap is two renames on one
   // volume.
   async #extract(
@@ -803,27 +1437,58 @@ export class UpdaterModule implements Module {
     const appBundle = this.#appBundle();
     const parent = path.dirname(appBundle);
     const staged = path.join(parent, `${STAGED_PREFIX}${version}`);
-    await rm(staged, { recursive: true, force: true });
-    await mkdir(staged, { recursive: true });
+    const uid = this.#expectedUid();
+    await this.#discardInvalidStage(staged);
+    await mkdir(staged, { recursive: true, mode: 0o700 });
     try {
+      const stagedInfo = await lstat(staged);
+      if (stagedInfo.isSymbolicLink() || !stagedInfo.isDirectory()) {
+        throw new UpdateError(
+          "Staged update directory is not a regular directory",
+        );
+      }
+      if (process.platform !== "win32") {
+        if (uid !== undefined && stagedInfo.uid !== uid) {
+          throw new UpdateError(
+            "Staged update directory is not owned by the current user",
+          );
+        }
+        await chmod(staged, 0o700);
+      }
+
       await (this.#options.extract ?? untar)(archive, staged);
+
       const app = path.join(staged, path.basename(appBundle));
-      if (!(await stat(app)).isDirectory())
+      const appInfo = await lstat(app).catch(() => undefined);
+      if (!appInfo || appInfo.isSymbolicLink() || !appInfo.isDirectory()) {
         throw new UpdateError("Update package has no app");
+      }
+      if (process.platform !== "win32") {
+        if (uid !== undefined && appInfo.uid !== uid) {
+          throw new UpdateError(
+            "Staged app bundle is not owned by the current user",
+          );
+        }
+        if ((appInfo.mode & 0o022) !== 0) {
+          await chmod(app, appInfo.mode & 0o755);
+        }
+      }
+
+      await verifyMacAppStructure(app, uid);
+      const treeManifest = await computeBundleTreeManifest(app, uid);
+      await this.#verifyMacAppSignature(app, appBundle);
+
       const metadata: StagedBundleMetadata = {
         version,
         sha256: pkg.sha256,
         size: pkg.size,
         file: pkg.file,
+        treeManifest,
       };
-      await writeFile(
-        path.join(staged, STAGED_METADATA_FILE),
-        JSON.stringify(metadata),
-        { mode: 0o600 },
-      );
+      await writeStagedBundleMetadataAtomically(staged, metadata);
       return app;
     } catch (error) {
-      await rm(staged, { recursive: true, force: true });
+      await this.#discardInvalidStage(staged);
       throw error instanceof UpdateError
         ? error
         : new UpdateError(`Couldn't unpack the update: ${String(error)}`);
@@ -839,20 +1504,21 @@ export class UpdaterModule implements Module {
       path.dirname(appBundle),
       `${STAGED_PREFIX}${version}`,
     );
-    const meta = await readStagedBundleMetadata(stagedDir);
-    if (
-      !meta ||
-      meta.version !== version ||
-      meta.sha256 !== pkg.sha256 ||
-      meta.size !== pkg.size ||
-      meta.file !== pkg.file
-    ) {
+    const exists = await lstat(stagedDir).catch(() => undefined);
+    if (!exists) return undefined;
+    try {
+      return await this.#verifyStagedAppBundleOrThrow(stagedDir, appBundle, {
+        version,
+        pkg,
+      });
+    } catch (error) {
+      this.#ctx?.log.warn("update.staged_invalid", {
+        version,
+        reason: error instanceof Error ? error.message : String(error),
+      });
+      await this.#discardInvalidStage(stagedDir);
       return undefined;
     }
-    const app = path.join(stagedDir, path.basename(appBundle));
-    const appInfo = await lstat(app).catch(() => undefined);
-    if (!appInfo?.isDirectory()) return undefined;
-    return app;
   }
 
   async #isPreservableStartupStage(
@@ -863,32 +1529,67 @@ export class UpdaterModule implements Module {
     if (install.kind !== "app-bundle") return false;
     if (!entryName.startsWith(STAGED_PREFIX)) return false;
     const version = entryName.slice(STAGED_PREFIX.length);
-    if (!version || compareVersions(version, this.#options.version) <= 0)
+    if (!isValidVersion(version) || !isValidVersion(this.#options.version)) {
       return false;
+    }
+    const cmp = compareVersions(version, this.#options.version);
+    if (!Number.isFinite(cmp) || cmp <= 0) {
+      return false;
+    }
     const stagedDir = path.join(swapParent, entryName);
-    const meta = await readStagedBundleMetadata(stagedDir);
-    if (!meta || meta.version !== version) return false;
-    const app = path.join(stagedDir, path.basename(install.appBundle));
-    const appInfo = await lstat(app).catch(() => undefined);
-    return Boolean(appInfo?.isDirectory());
+    const uid = this.#expectedUid();
+    try {
+      const stagedInfo = await lstat(stagedDir);
+      if (stagedInfo.isSymbolicLink() || !stagedInfo.isDirectory()) {
+        return false;
+      }
+      verifyPosixOwnerAndMode(
+        stagedInfo,
+        uid,
+        0o077,
+        "Staged update directory",
+      );
+      const meta = await readStagedBundleMetadata(stagedDir, uid);
+      if (meta.version !== version) return false;
+      const app = path.join(stagedDir, path.basename(install.appBundle));
+      const appInfo = await lstat(app);
+      if (appInfo.isSymbolicLink() || !appInfo.isDirectory()) return false;
+      verifyPosixOwnerAndMode(appInfo, uid, 0o022, "Staged app bundle");
+      await verifyMacAppStructure(app, uid);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   // The running process keeps its open files, so the bundle can be renamed
   // under it. A failed second rename puts the old bundle back.
   async #swap(): Promise<void> {
     const bundle = this.#appBundle();
-    const staged = this.#staged?.path;
-    if (!staged) throw new UpdateError("No update is ready");
+    const staged = this.#staged;
+    if (staged?.mode !== "app-bundle")
+      throw new UpdateError("No update is ready");
+    const stagedDir = path.dirname(staged.path);
+    try {
+      await this.#verifyStagedAppBundleOrThrow(stagedDir, bundle, {
+        version: staged.version,
+        pkg: staged.pkg,
+      });
+    } catch (error) {
+      await this.#discardInvalidStage(stagedDir);
+      this.#staged = undefined;
+      throw error;
+    }
     const old = path.join(path.dirname(bundle), `${OLD_PREFIX}${Date.now()}`);
     await rename(bundle, old);
     try {
-      await rename(staged, bundle);
+      await rename(staged.path, bundle);
     } catch (error) {
       await rename(old, bundle);
       throw error;
     }
     this.#staged = undefined;
-    await rm(path.dirname(staged), { recursive: true, force: true });
+    await this.#discardInvalidStage(stagedDir);
   }
 
   #appBundle(): string {
@@ -914,7 +1615,7 @@ export class UpdaterModule implements Module {
     clearTimeout(this.#cleanupTimer);
     this.#cleanupTimer = undefined;
     return (this.#cleanupOnce ??= this.#cleanup({
-      preserveVerifiedNewer: true,
+      preserveVerifiedNewer: this.#allowPreserveStaged,
     }));
   }
 
@@ -1005,7 +1706,12 @@ export class UpdaterModule implements Module {
       }
       for (const leftover of leftovers) {
         try {
-          await rm(leftover, this.#rmOptions(true));
+          const info = await lstat(leftover).catch(() => undefined);
+          if (info?.isSymbolicLink()) {
+            await rm(leftover, { force: true });
+          } else {
+            await rm(leftover, this.#rmOptions(true));
+          }
         } catch (error) {
           this.#ctx?.log.warn("update.cleanup_failed", {
             error: String(error),

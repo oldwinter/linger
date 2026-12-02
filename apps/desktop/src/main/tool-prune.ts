@@ -1,4 +1,4 @@
-import { lstat, readdir, readFile, rm } from "node:fs/promises";
+import { chmod, lstat, readdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 
 import { pinnedNativeComponentKeys } from "@linger/local-installation/native-dependencies";
@@ -10,6 +10,8 @@ const EMBEDDED_HEX_RE = /\b[a-f0-9]{64}(?:-utf8)?\b|\b[a-f0-9]{128}\b/g;
 const VERIFIED_STAMP_SUFFIX = ".verified.json";
 const MAX_STATE_FILE_BYTES = 256 * 1024;
 
+export type ToolKeySource = Iterable<string> | (() => Iterable<string>);
+
 export interface DistributionArtifactKeys {
   readonly localmodelsKeys: readonly string[];
   readonly nativeComponentKeys: readonly string[];
@@ -18,16 +20,18 @@ export interface DistributionArtifactKeys {
 export interface PruneToolArtifactsOptions {
   readonly home: string;
   readonly distributionFile: string;
-  readonly stagedLocalmodelsKeys?: readonly string[];
-  readonly stagedNativeComponentKeys?: readonly string[];
+  readonly stagedLocalmodelsKeys?: ToolKeySource;
+  readonly stagedNativeComponentKeys?: ToolKeySource;
   readonly pinnedComponentKeys?: readonly string[];
   readonly environment?: NodeJS.ProcessEnv;
   readonly signal?: AbortSignal;
   readonly findFoldersInUse?: (
     folders: readonly string[],
   ) => Promise<Set<string>>;
+  readonly removeDirectory?: (folder: string) => Promise<void>;
   readonly log?: {
     info: (event: string, data?: Record<string, unknown>) => void;
+    warn?: (event: string, data?: Record<string, unknown>) => void;
   };
 }
 
@@ -159,7 +163,45 @@ async function collectReferencedProcessKeys(
     referenced,
     0,
   );
+  let instances;
+  try {
+    instances = await readdir(path.join(home, "instances"), {
+      withFileTypes: true,
+    });
+  } catch {
+    return referenced;
+  }
+  for (const entry of instances) {
+    if (!entry.isDirectory()) continue;
+    await collectHashesFromDirectory(
+      path.join(home, "instances", entry.name, "native", "processes"),
+      referenced,
+      0,
+    );
+  }
   return referenced;
+}
+
+function collectEnvironmentLocalmodelsOverrides(
+  environment: NodeJS.ProcessEnv | undefined,
+): { readonly ok: boolean; readonly keys: Set<string> } {
+  const keys = new Set<string>();
+  const raw = environment?.LINGER_LOCALMODELS_TOOL_JSON?.trim();
+  if (!raw) return { ok: true, keys };
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, keys };
+    }
+    const sha256 = (parsed as { readonly sha256?: unknown }).sha256;
+    if (typeof sha256 !== "string" || !SHA256_RE.test(sha256)) {
+      return { ok: false, keys };
+    }
+    keys.add(sha256);
+    return { ok: true, keys };
+  } catch {
+    return { ok: false, keys };
+  }
 }
 
 function collectEnvironmentComponentOverrides(
@@ -184,17 +226,80 @@ function collectEnvironmentComponentOverrides(
   return { ok: true, keys };
 }
 
+function readKeySource(source: ToolKeySource | undefined): Set<string> {
+  if (!source) return new Set();
+  const values = typeof source === "function" ? source() : source;
+  return new Set(values);
+}
+
+function keySourceHas(source: ToolKeySource | undefined, key: string): boolean {
+  if (!source) return false;
+  const values = typeof source === "function" ? source() : source;
+  if (values instanceof Set) return values.has(key);
+  for (const item of values) {
+    if (item === key) return true;
+  }
+  return false;
+}
+
+// Verified localmodels kits are sealed read-only (0o500 dirs / 0o400 files on
+// POSIX, read-only attribute on Windows). Restore write permissions top-down
+// before rm() while verifying every entry with lstat so symlinks are never
+// followed or chmodded.
+async function makeTreeWritableNoFollow(
+  currentPath: string,
+  isRoot = false,
+): Promise<boolean> {
+  let info;
+  try {
+    info = await lstat(currentPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return !isRoot;
+    }
+    throw error;
+  }
+  if (info.isSymbolicLink()) {
+    if (isRoot) {
+      throw new Error("Refusing to prune symbolic link target");
+    }
+    return true;
+  }
+  if (info.isDirectory()) {
+    if (process.platform === "win32") {
+      await chmod(currentPath, 0o700).catch(() => undefined);
+    } else {
+      await chmod(currentPath, 0o700);
+    }
+    const names = await readdir(currentPath);
+    for (const name of names) {
+      await makeTreeWritableNoFollow(path.join(currentPath, name), false);
+    }
+    return true;
+  }
+  if (isRoot) {
+    throw new Error("Refusing to prune non-directory cache entry");
+  }
+  if (info.isFile()) {
+    await chmod(currentPath, 0o600);
+  }
+  return true;
+}
+
 async function pruneHashDirectory(options: {
   readonly parent: string;
   readonly area: "localmodels" | "native_components";
   readonly keyPattern: RegExp;
   readonly protectedKeys: ReadonlySet<string>;
+  readonly stagedKeys?: ToolKeySource;
   readonly signal?: AbortSignal;
   readonly findFoldersInUse: (
     folders: readonly string[],
   ) => Promise<Set<string>>;
+  readonly removeDirectory: (folder: string) => Promise<void>;
   readonly log?: {
     info: (event: string, data?: Record<string, unknown>) => void;
+    warn?: (event: string, data?: Record<string, unknown>) => void;
   };
 }): Promise<string[]> {
   let entries;
@@ -205,11 +310,14 @@ async function pruneHashDirectory(options: {
   }
   const existingNames = new Set(entries.map((entry) => entry.name));
   const candidates: string[] = [];
-  const orphanStamps: string[] = [];
+  const orphanStamps: { readonly file: string; readonly key: string }[] = [];
 
   for (const entry of entries) {
     if (entry.isDirectory() && options.keyPattern.test(entry.name)) {
-      if (!options.protectedKeys.has(entry.name)) {
+      if (
+        !options.protectedKeys.has(entry.name) &&
+        !keySourceHas(options.stagedKeys, entry.name)
+      ) {
         candidates.push(path.join(options.parent, entry.name));
       }
       continue;
@@ -219,17 +327,22 @@ async function pruneHashDirectory(options: {
       if (
         options.keyPattern.test(key) &&
         !options.protectedKeys.has(key) &&
+        !keySourceHas(options.stagedKeys, key) &&
         !existingNames.has(key) &&
         !existingNames.has(`${key}.partial`)
       ) {
-        orphanStamps.push(path.join(options.parent, entry.name));
+        orphanStamps.push({
+          file: path.join(options.parent, entry.name),
+          key,
+        });
       }
     }
   }
 
   for (const stamp of orphanStamps) {
     if (options.signal?.aborted) return [];
-    await rm(stamp, { force: true }).catch(() => undefined);
+    if (keySourceHas(options.stagedKeys, stamp.key)) continue;
+    await rm(stamp.file, { force: true }).catch(() => undefined);
   }
 
   if (!candidates.length) return [];
@@ -240,6 +353,9 @@ async function pruneHashDirectory(options: {
   for (const folder of candidates) {
     if (options.signal?.aborted) break;
     const key = path.basename(folder);
+    // Re-check live staged keys after the async process scan so a concurrent
+    // prepareUpdateTool cannot lose a newly staged cache directory.
+    if (keySourceHas(options.stagedKeys, key)) continue;
     if (inUse.has(folder)) {
       options.log?.info("local_server.tool_in_use", {
         area: options.area,
@@ -247,7 +363,18 @@ async function pruneHashDirectory(options: {
       });
       continue;
     }
-    await rm(folder, { recursive: true, force: true }).catch(() => undefined);
+    try {
+      const existed = await makeTreeWritableNoFollow(folder, true);
+      if (!existed) continue;
+      await options.removeDirectory(folder);
+    } catch (error) {
+      options.log?.warn?.("local_server.tool_prune_failed", {
+        area: options.area,
+        key: key.slice(0, 12),
+        error: String(error),
+      });
+      continue;
+    }
     await rm(`${folder}${VERIFIED_STAMP_SUFFIX}`, { force: true }).catch(
       () => undefined,
     );
@@ -281,15 +408,22 @@ export async function pruneStaleToolArtifacts(
   }
 
   const findFoldersInUse = options.findFoldersInUse ?? foldersInUse;
+  const removeDirectory =
+    options.removeDirectory ??
+    ((folder: string) => rm(folder, { recursive: true, force: true }));
 
   let removedLocalmodels: string[] = [];
-  if (active.localmodelsKeys.length > 0) {
+  const envLocalmodelsOverrides = collectEnvironmentLocalmodelsOverrides(
+    options.environment,
+  );
+  if (active.localmodelsKeys.length > 0 && envLocalmodelsOverrides.ok) {
     const referencedLocalmodels = await collectReferencedLocalmodelsKeys(
       options.home,
     );
     const protectedLocalmodels = new Set<string>([
       ...active.localmodelsKeys,
-      ...(options.stagedLocalmodelsKeys ?? []),
+      ...readKeySource(options.stagedLocalmodelsKeys),
+      ...envLocalmodelsOverrides.keys,
       ...referencedLocalmodels,
     ]);
     removedLocalmodels = await pruneHashDirectory({
@@ -297,8 +431,10 @@ export async function pruneStaleToolArtifacts(
       area: "localmodels",
       keyPattern: SHA256_RE,
       protectedKeys: protectedLocalmodels,
+      stagedKeys: options.stagedLocalmodelsKeys,
       signal: options.signal,
       findFoldersInUse,
+      removeDirectory,
       log: options.log,
     });
   }
@@ -317,7 +453,7 @@ export async function pruneStaleToolArtifacts(
     );
     const protectedComponents = new Set<string>([
       ...active.nativeComponentKeys,
-      ...(options.stagedNativeComponentKeys ?? []),
+      ...readKeySource(options.stagedNativeComponentKeys),
       ...(options.pinnedComponentKeys ?? pinnedNativeComponentKeys()),
       ...envOverrides.keys,
       ...referencedProcesses,
@@ -327,8 +463,10 @@ export async function pruneStaleToolArtifacts(
       area: "native_components",
       keyPattern: COMPONENT_KEY_RE,
       protectedKeys: protectedComponents,
+      stagedKeys: options.stagedNativeComponentKeys,
       signal: options.signal,
       findFoldersInUse,
+      removeDirectory,
       log: options.log,
     });
   }
