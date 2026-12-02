@@ -66,7 +66,7 @@ const DEFAULT_PAGE_LIMIT = 20;
 export function LocalArenaPage({
   api,
   baseUrl,
-  computerId = "",
+  computerId,
   initialSection = "leaderboard",
   localHardware,
   onApplyConfig,
@@ -80,6 +80,17 @@ export function LocalArenaPage({
     modelId: "",
     quant: "",
   });
+
+  const resolvedComputerId = useMemo(() => {
+    if (computerId !== undefined) return computerId;
+    if (typeof window !== "undefined") {
+      const fromQuery = new URLSearchParams(window.location.search).get(
+        "computer",
+      );
+      if (fromQuery?.trim()) return fromQuery.trim();
+    }
+    return "local";
+  }, [computerId]);
 
   const client = useMemo(
     () => api ?? createLocalArenaApi({ baseUrl }),
@@ -95,44 +106,86 @@ export function LocalArenaPage({
     quant: filters.quant,
   });
 
+  const computeMeshQuery = useComputeMeshQuery(client, resolvedComputerId);
+  const toggleGameModeMutation = useToggleGameModeMutation(
+    client,
+    resolvedComputerId,
+  );
+
+  const effectiveHardware = useMemo(() => {
+    if (localHardware) return localHardware;
+    const localPeer = computeMeshQuery.data?.peers.find(
+      (peer) => peer.is_local,
+    );
+    const matchedSubmission =
+      leaderboardQuery.data?.entries.find((entry) =>
+        localPeer
+          ? localPeer.display_name
+              .toLowerCase()
+              .includes(entry.submission.normalized_gpu)
+          : false,
+      )?.submission ?? leaderboardQuery.data?.entries[0]?.submission;
+    if (!matchedSubmission) return undefined;
+    return {
+      agentCompositeScore: matchedSubmission.agent_composite_score,
+      bandwidthEfficiencyPct: matchedSubmission.bandwidth_efficiency_pct,
+      bottleneckKind: (matchedSubmission.bottleneck_kind ||
+        "healthy") as BottleneckKind,
+      decodeTokS: matchedSubmission.decode_tok_s,
+      engine: matchedSubmission.engine,
+      gpuModel: matchedSubmission.gpu_model,
+      hardwareClass: matchedSubmission.hardware_class,
+      jsonSchemaCompliancePct: matchedSubmission.json_schema_compliance_pct,
+      memoryGb: matchedSubmission.memory_total_gb,
+      modelId: matchedSubmission.model_id,
+      quant: matchedSubmission.quant,
+      stabilityScore: matchedSubmission.stability_score,
+      thermalThrottled: matchedSubmission.thermal_throttled,
+      toksPerWatt: matchedSubmission.tok_s_per_watt,
+      toolCallFidelityPct: matchedSubmission.tool_call_fidelity_pct,
+    };
+  }, [
+    computeMeshQuery.data?.peers,
+    leaderboardQuery.data?.entries,
+    localHardware,
+  ]);
+
   const recommendationQuery = useRecommendationsQuery(client, {
-    agentCompositeScore: localHardware?.agentCompositeScore,
-    bandwidthEfficiencyPct: localHardware?.bandwidthEfficiencyPct,
-    decodeTokS: localHardware?.decodeTokS,
-    gpuModel: localHardware?.gpuModel ?? "",
-    hardwareClass: localHardware?.hardwareClass,
-    jsonSchemaCompliancePct: localHardware?.jsonSchemaCompliancePct,
-    memoryGb: localHardware?.memoryGb,
-    modelId: localHardware?.modelId,
-    stabilityScore: localHardware?.stabilityScore,
-    thermalThrottled: localHardware?.thermalThrottled,
-    toksPerWatt: localHardware?.toksPerWatt,
-    toolCallFidelityPct: localHardware?.toolCallFidelityPct,
+    agentCompositeScore: effectiveHardware?.agentCompositeScore,
+    bandwidthEfficiencyPct: effectiveHardware?.bandwidthEfficiencyPct,
+    decodeTokS: effectiveHardware?.decodeTokS,
+    gpuModel: effectiveHardware?.gpuModel ?? "",
+    hardwareClass: effectiveHardware?.hardwareClass,
+    jsonSchemaCompliancePct: effectiveHardware?.jsonSchemaCompliancePct,
+    memoryGb: effectiveHardware?.memoryGb,
+    modelId: effectiveHardware?.modelId,
+    stabilityScore: effectiveHardware?.stabilityScore,
+    thermalThrottled: effectiveHardware?.thermalThrottled,
+    toksPerWatt: effectiveHardware?.toksPerWatt,
+    toolCallFidelityPct: effectiveHardware?.toolCallFidelityPct,
   });
 
-  const computeMeshQuery = useComputeMeshQuery(client, computerId);
-  const toggleGameModeMutation = useToggleGameModeMutation(client, computerId);
-
   const rigSummary: CyberRigSummary | null = useMemo(() => {
-    if (!localHardware || localHardware.decodeTokS == null) {
+    if (!effectiveHardware || effectiveHardware.decodeTokS == null) {
       return null;
     }
     const rec = recommendationQuery.data;
     return {
-      agentCompositeScore: localHardware.agentCompositeScore ?? 0,
+      agentCompositeScore: effectiveHardware.agentCompositeScore ?? 0,
       badges: rec?.badges ?? [],
-      bottleneckKind: localHardware.bottleneckKind ?? "healthy",
-      decodeTokS: localHardware.decodeTokS,
-      engine: localHardware.engine ?? rec?.recommended_engine ?? "llama.cpp",
-      gpuModel: localHardware.gpuModel,
-      memoryGb: localHardware.memoryGb,
-      modelId: localHardware.modelId ?? "local-model",
+      bottleneckKind: effectiveHardware.bottleneckKind ?? "healthy",
+      decodeTokS: effectiveHardware.decodeTokS,
+      engine:
+        effectiveHardware.engine ?? rec?.recommended_engine ?? "llama.cpp",
+      gpuModel: effectiveHardware.gpuModel,
+      memoryGb: effectiveHardware.memoryGb,
+      modelId: effectiveHardware.modelId ?? "local-model",
       percentile: rec?.percentiles?.overall ?? 50,
-      quant: localHardware.quant ?? rec?.best_quant ?? "Q4_K_M",
-      stabilityScore: localHardware.stabilityScore ?? 100,
-      toksPerWatt: localHardware.toksPerWatt,
+      quant: effectiveHardware.quant ?? rec?.best_quant ?? "Q4_K_M",
+      stabilityScore: effectiveHardware.stabilityScore ?? 100,
+      toksPerWatt: effectiveHardware.toksPerWatt,
     };
-  }, [localHardware, recommendationQuery.data]);
+  }, [effectiveHardware, recommendationQuery.data]);
 
   const hubTabs: readonly SegmentedTab<LocalArenaSection>[] = [
     {
@@ -216,7 +269,7 @@ export function LocalArenaPage({
             void computeMeshQuery.refetch();
           }}
           onToggleGameMode={
-            computerId
+            resolvedComputerId
               ? (enabled) => {
                   toggleGameModeMutation.mutate(enabled);
                 }
