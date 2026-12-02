@@ -19,7 +19,7 @@ export function installerUsage(): string {
     "",
     "Common options:",
     "  -h, --help                     Show this usage reference and exit",
-    "  --home <dir>                   Installation home directory (default: ~/.linger)",
+    "  --home <dir>                   Installation home directory (default: ~/.lingerx)",
     "  --source-repo <dir>            Path to the Linger source checkout",
     "  --instance <name>              Instance name (lowercase letters, digits, hyphens)",
     "  --port <port>                  Installer web UI port (0-65535)",

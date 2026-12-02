@@ -867,6 +867,7 @@ it("supports --help and -h and names unrecognized options or subcommands", async
   expect(parseInstallerArguments(["--help"]).help).toBe(true);
   expect(parseInstallerArguments(["-h"]).help).toBe(true);
   expect(installerUsage()).toContain("Usage: linger-installer [options]");
+  expect(installerUsage()).toContain("(default: ~/.lingerx)");
   expect(installerUsage()).toContain("--source-repo");
 
   expect(() => parseInstallerArguments(["--bogus"])).toThrow(
