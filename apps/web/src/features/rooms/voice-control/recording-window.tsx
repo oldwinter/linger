@@ -66,7 +66,11 @@ const pageTop = 36;
  * or closing the floating window, ends the recording. The floating window
  * is moved by its native title bar and has no way back into the page.
  */
-export default function RecordingWindow() {
+export default function RecordingWindow({
+  tenantId,
+}: {
+  tenantId?: string;
+} = {}) {
   const t = useT();
   const windowState = useRecordingWindow();
   const livekit = useOptionalVoiceControl();
@@ -308,6 +312,7 @@ export default function RecordingWindow() {
         floating={pip ? "pip" : "page"}
         onMoveStart={startMove}
         onViewChange={changeView}
+        tenantId={tenantId}
         view={view}
       />
       {/* A pinch-zoomed page places the window itself. */}
@@ -419,6 +424,7 @@ function RecordingPanel({
   floating,
   onMoveStart,
   onViewChange,
+  tenantId,
   view,
 }: {
   autoStart: boolean;
@@ -426,6 +432,7 @@ function RecordingPanel({
   floating: "page" | "pip";
   onMoveStart: (event: PointerEvent<HTMLDivElement>) => void;
   onViewChange: (view: RecordingView | undefined) => void;
+  tenantId?: string;
   view?: RecordingView;
 }) {
   const livekit = useOptionalVoiceControl();
@@ -451,6 +458,7 @@ function RecordingPanel({
         closeRecordingWindow();
       }}
       onViewChange={onViewChange}
+      tenantId={tenantId}
       panels={
         recording
           ? {

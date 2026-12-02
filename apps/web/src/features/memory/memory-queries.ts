@@ -5,6 +5,12 @@ import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
 
+export { meetingPath } from "./meeting-routes";
+
+/** Query key for the authenticated Human's Meetings list in one Tenant. */
+export function meetingsQueryKey(tenantId: string) {
+  return ["teamhub", tenantId, "personal-memory", "meetings"] as const;
+}
 /**
  * Every meeting, refreshed every 15 seconds; a caller waiting for one
  * meeting passes `until` to stop refreshing once it holds.
@@ -16,7 +22,7 @@ export function useMeetings(
   const { client } = useTeamHubRuntime();
   return useQuery({
     queryFn: () => listEveryMeetingPage(client, tenantId),
-    queryKey: ["teamhub", tenantId, "personal-memory", "meetings"],
+    queryKey: meetingsQueryKey(tenantId),
     staleTime: 15_000,
     refetchInterval: (query) =>
       until && query.state.data && until(query.state.data) ? false : 15_000,
@@ -30,7 +36,7 @@ export function useMeetings(
 export function useHideMeeting(tenantId: string) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
-  const key = ["teamhub", tenantId, "personal-memory", "meetings"];
+  const key = meetingsQueryKey(tenantId);
   return useMutation({
     mutationFn: (captureId: string) =>
       teamHubDone(

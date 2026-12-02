@@ -60,6 +60,9 @@ whitelist function that uses the resulting schema.
 | 00910            | 00916        | agent_follows_another_me_runtime          |
 | 00911            | 00917        | context_restart_state                     |
 | 00912            | 00918        | voice_tts                                 |
+| 00913            | 00919        | message_team_protocol_snapshot            |
+| 00914            | 00920        | finalized_meetings_title                  |
+| 00915            | 00921        | voice_session_closing_unlock              |
 
 This sequence supports an empty database and an existing fork database,
 including one at version `00869`. Goose records numeric versions without a

@@ -8489,6 +8489,10 @@ export interface components {
        * @description Publisher generation whose Runtime has opened its ASR consumer. Zero means not ready.
        */
       input_ready_generation?: number;
+      /** @description Live ASR failure code reported by the active Voice Runtime participant for the current publisher generation. Absent when the runtime is ready or has not reported a failure. */
+      runtime_failure_code?: string;
+      /** @description Whether the Voice Runtime stopped retrying live transcription for the current publisher generation. */
+      runtime_failure_terminal?: boolean;
       /**
        * Format: int64
        * @description Latest persisted track_started offset on the session audio clock. Absent until Runtime reports an input boundary.
@@ -8875,6 +8879,8 @@ export interface components {
       summary_ready: boolean;
       /** @description Reader-facing Markdown path under timeline/meetings in the personal memory tree. */
       summary_path?: string;
+      /** @description Generated meeting title from ready quick notes when available. */
+      title?: string;
     };
     MemoryEntry: {
       id: components["schemas"]["Id"];
@@ -10240,8 +10246,14 @@ export interface components {
       text: string;
       items: string[];
     };
-    /** @description One education or work entry; period and organization are required, and an empty place, role or description means the value is unknown. */
+    /**
+     * @description Whether a timeline entry represents formal employment (jobs, internships, founding or running a company, faculty or research appointments, or ongoing consulting/independent practice — never individual papers, projects, or conference reviewing/submissions) or education (schools, degrees, academic programs).
+     * @enum {string}
+     */
+    PersonalProfileTimelineEntryKind: "employment" | "education";
+    /** @description One employment or education entry; period and organization are required, and an empty place, role or description means the value is unknown. */
     PersonalProfileTimelineEntry: {
+      kind?: components["schemas"]["PersonalProfileTimelineEntryKind"];
       period: string;
       organization: string;
       place: string;

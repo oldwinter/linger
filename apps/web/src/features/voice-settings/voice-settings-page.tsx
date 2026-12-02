@@ -8,7 +8,7 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useSearchParams } from "react-router";
 
 import { AutoHeight } from "@/components/ui/auto-height";
@@ -53,6 +53,7 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
+  TeamHubLocalTtsView,
   TeamHubUpdateVoiceSettingsRequest,
   TeamHubVoiceProviderKeyStatus,
   TeamHubVoiceSettings,
@@ -130,10 +131,19 @@ export function VoiceSettingsPage() {
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const [searchParams] = useSearchParams();
   const requestedCloud = searchParams.get("tab") === "cloud";
+  const requestedLocal = searchParams.get("tab") === "local";
   const desktop = useDesktopComputer();
 
   const policy = useVoiceMediaPolicy(tenantId, true);
   const localSpeech = policy?.local_speech_enabled === true;
+  const localSectionRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!requestedLocal || !localSpeech) return;
+    const section = localSectionRef.current;
+    if (!section) return;
+    section.scrollIntoView?.({ block: "start" });
+    section.focus({ preventScroll: true });
+  }, [localSpeech, requestedLocal]);
   const settingsQuery = useQuery(voiceSettingsQueryOptions(client, tenantId));
   const settings: TeamHubVoiceSettings =
     settingsQuery.data ?? DEFAULT_VOICE_SETTINGS;
@@ -194,23 +204,30 @@ export function VoiceSettingsPage() {
         speechQuery.data?.available &&
         speechQuery.data.viewer_is_owner,
       );
-      if (shouldForward && computerId) {
-        await configureLocalComputerSpeech(
-          client,
-          tenantId,
-          computerId,
-          updated,
-        );
-      }
+      const ttsView = computerId
+        ? queryClient.getQueryData<TeamHubLocalTtsView>(
+            localTtsQueryKey(tenantId, computerId),
+          )
+        : undefined;
+      const effectiveTtsEngine =
+        updated.tts_engine ?? DEFAULT_VOICE_SETTINGS.tts_engine ?? "local";
       const shouldForwardTts = Boolean(
         forwardTtsConfigure &&
         localSpeech &&
         computerId &&
-        resolvedComputer?.status === "online",
+        resolvedComputer?.status === "online" &&
+        effectiveTtsEngine === "local" &&
+        ttsView?.available &&
+        ttsView.viewer_is_owner,
       );
-      if (shouldForwardTts && computerId) {
-        await configureLocalComputerTts(client, tenantId, computerId, updated);
-      }
+      await Promise.all([
+        shouldForward && computerId
+          ? configureLocalComputerSpeech(client, tenantId, computerId, updated)
+          : undefined,
+        shouldForwardTts && computerId
+          ? configureLocalComputerTts(client, tenantId, computerId, updated)
+          : undefined,
+      ]);
       return {
         forwarded: shouldForward,
         forwardedTts: shouldForwardTts,
@@ -299,6 +316,7 @@ export function VoiceSettingsPage() {
     (requestedCloud ||
       (policy !== undefined && !localSpeech && !sonioxConfigured));
 
+  const cloudFirst = sonioxConfigured && !requestedLocal;
   const cloudRow = (
     <CloudSpeechRow
       cloudActive={cloudActive}
@@ -365,15 +383,22 @@ export function VoiceSettingsPage() {
         </div>
 
         {localSpeech ? (
-          <VoiceLocalModelsSection
-            computerId={computerId}
-            computerName={resolvedComputer?.display_name}
-            computerOffline={resolvedComputer?.status === "offline"}
-            hideRefreshButton
-            leadingRow={sonioxConfigured ? cloudRow : undefined}
-            tenantId={tenantId}
-            trailingRow={sonioxConfigured ? undefined : cloudRow}
-          />
+          <div
+            className="focus:outline-none"
+            data-voice-local-models-section=""
+            ref={localSectionRef}
+            tabIndex={-1}
+          >
+            <VoiceLocalModelsSection
+              computerId={computerId}
+              computerName={resolvedComputer?.display_name}
+              computerOffline={resolvedComputer?.status === "offline"}
+              hideRefreshButton
+              leadingRow={cloudFirst ? cloudRow : undefined}
+              tenantId={tenantId}
+              trailingRow={cloudFirst ? undefined : cloudRow}
+            />
+          </div>
         ) : (
           <div className="divide-y divide-border/50 overflow-hidden rounded-2xl bg-card shadow-sm">
             {cloudRow}
@@ -399,6 +424,7 @@ export function VoiceSettingsPage() {
                 onValueChange={(nextLanguage) =>
                   settingsMutation.mutate({
                     forwardConfigure: true,
+                    forwardTtsConfigure: true,
                     patch: { language: nextLanguage },
                   })
                 }
@@ -432,6 +458,7 @@ export function VoiceSettingsPage() {
                   onChange={(event) =>
                     settingsMutation.mutate({
                       forwardConfigure: true,
+                      forwardTtsConfigure: true,
                       patch: { use_gpu: event.target.checked },
                     })
                   }

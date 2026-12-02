@@ -143,6 +143,7 @@ vi.mock("../shell/setup.html", () => ({
 }));
 
 import { SETUP_IPC, type SetupState } from "../shared/setup.js";
+import type { BundledPiPrewarmHost } from "./bundled-pi-prewarm.js";
 import { ConfigStore } from "./config.js";
 import { LanguageModule } from "./language.js";
 import type { LocalServerStatus } from "./local-server.js";
@@ -170,6 +171,7 @@ function setupHost(options: {
     | "installing"
     | "reboot_required"
     | "failed";
+  piPrewarmer?: BundledPiPrewarmHost;
 }) {
   const config = new ConfigStore(path.join(tempDirectory(), "config.json"), {
     ...(options.initialComputerId
@@ -185,6 +187,16 @@ function setupHost(options: {
   const refreshLocationSpace = vi.fn(
     options.refreshLocationSpace ?? (async () => {}),
   );
+  const setupRuntimes = {
+    check: vi.fn(async () => {}),
+    install: vi.fn(async () => {}),
+    signedIn: vi.fn(() => ["codex"]),
+  };
+  const checkModel = vi.fn(async () => {});
+  const checkByok = vi.fn(async () => {});
+  const listByokModels = vi.fn(async () => {});
+  const switchRuntime = vi.fn();
+  const beginSetup = vi.fn(async () => {});
   const defaultStatus = (): LocalServerStatus => ({
     available: true,
     phase: "idle",
@@ -209,6 +221,12 @@ function setupHost(options: {
       recheck,
       cancelPrestage,
       refreshLocationSpace,
+      setupRuntimes: () => setupRuntimes,
+      checkModel,
+      checkByok,
+      listByokModels,
+      switchRuntime,
+      beginSetup,
       status: () => options.localStatus?.() ?? defaultStatus(),
     } as Record<string, unknown>),
   };
@@ -227,6 +245,7 @@ function setupHost(options: {
           } as never,
         }
       : {}),
+    ...(options.piPrewarmer ? { piPrewarmer: options.piPrewarmer } : {}),
     ...(options.onClosedWithoutApp
       ? { onClosedWithoutApp: options.onClosedWithoutApp }
       : {}),
@@ -951,6 +970,120 @@ describe("SetupWindowModule", () => {
       )![1] as (request: Request) => Response;
       const html = await serve(new Request("app://setup/")).text();
       expect(html).toContain('<html lang="zh-CN"');
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("prewarms bundled Pi only for explicit Pi/BYOK/local commands and never for Codex, Claude, or Subscription", async () => {
+    const prewarm = vi.fn();
+    const { host } = setupHost({
+      show: true,
+      piPrewarmer: { prewarm },
+    });
+    await host.start();
+    try {
+      const window = state.windows[0]!;
+      const runHandler = state.ipcHandlers.get(SETUP_IPC.run)!;
+      const runCommand = (command: unknown) =>
+        runHandler(
+          {
+            sender: window.webContents,
+            senderFrame: { url: "app://setup/" },
+          },
+          command,
+        );
+
+      // Non-Pi commands must never prewarm Pi.
+      await runCommand({ op: "local.runtimes.check" });
+      await runCommand({ op: "local.runtime.install", runtime: "codex" });
+      await runCommand({ op: "local.runtime.install", runtime: "claude" });
+      await runCommand({ op: "local.signin.switch", runtime: "codex" });
+      await runCommand({ op: "local.signin.switch", runtime: "claude" });
+      await runCommand({ op: "local.start", runtime: "subscription" });
+      await runCommand({ op: "local.start", runtime: "recommended" });
+      await runCommand({ op: "local.start", runtime: "codex" });
+      await runCommand({ op: "local.start", runtime: "claude" });
+      expect(prewarm).not.toHaveBeenCalled();
+
+      // Explicit local.pi.prewarm and deterministic Pi-backed commands trigger prewarm.
+      await runCommand({ op: "local.pi.prewarm", source: "local" });
+      await runCommand({ op: "local.pi.prewarm", source: "byok" });
+      await runCommand({ op: "local.pi.prewarm", source: "pi" });
+      await runCommand({
+        op: "local.model.check",
+        model: "inkling-2-mini:UD-Q4_K_M",
+      });
+      await runCommand({
+        op: "local.byok.models",
+        byok: {
+          baseUrl: "https://api.example.com",
+          path: "/v1",
+          endpoint: "/chat/completions",
+          protocol: "openai-chat",
+        },
+      });
+      await runCommand({
+        op: "local.byok.check",
+        byok: {
+          baseUrl: "https://api.example.com",
+          path: "/v1",
+          endpoint: "/chat/completions",
+          protocol: "openai-chat",
+          modelId: "gpt-4.1",
+          runtime: "pi",
+        },
+      });
+      await runCommand({ op: "local.runtime.install", runtime: "pi" });
+      await runCommand({ op: "local.signin.switch", runtime: "pi" });
+
+      expect(prewarm.mock.calls).toEqual([
+        ["setup:local"],
+        ["setup:byok"],
+        ["setup:pi"],
+        ["setup:local"],
+        ["setup:byok"],
+        ["setup:byok"],
+        ["setup:pi"],
+        ["setup:pi"],
+      ]);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("forwards local_model_gpu_memory failure and gpuMemory counts through SETUP_IPC.state", async () => {
+    const gpuMemory = {
+      freeBytes: 8_268_000_000,
+      requiredBytes: 6_442_450_944,
+    };
+    const { host } = setupHost({
+      show: true,
+      localStatus: () => ({
+        available: true,
+        phase: "failed",
+        message: "Not enough free GPU memory.",
+        steps: ["prepare", "services", "connect", "agents"],
+        step: "services",
+        progress: 0.5,
+        attempt: 1,
+        localModels: { state: "unchecked" },
+        location: { path: "/tmp/linger", custom: false },
+        keys: { composio: false },
+        failure: "local_model_gpu_memory",
+        gpuMemory,
+      }),
+    });
+    await host.start();
+    try {
+      const window = state.windows[0]!;
+      const handler = state.ipcHandlers.get(SETUP_IPC.state)!;
+      const result = (await handler({
+        sender: window.webContents,
+        senderFrame: { url: "app://setup/" },
+      })) as SetupState;
+      expect(result.localServer.failure).toBe("local_model_gpu_memory");
+      expect(result.localServer.gpuMemory).toEqual(gpuMemory);
     } finally {
       await host.stop("quit");
     }
