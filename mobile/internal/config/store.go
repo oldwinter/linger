@@ -75,6 +75,7 @@ type AppPreferences struct {
 	HapticsDisabled     bool               `json:"haptics_disabled,omitempty"`
 	ComposerReturnSends bool               `json:"composer_return_sends,omitempty"`
 	ActiveHostID        string             `json:"active_host_id,omitempty"`
+	EdgeAI              EdgeAIPreferences  `json:"edge_ai,omitempty"`
 }
 
 // HapticsEnabled reports whether tactile haptic feedback is enabled (on by default).
@@ -386,6 +387,9 @@ func (s *Store) Load() {
 	if s.prefs.Get(prefsAppKey, &app) {
 		app.Theme = NormalizeThemePreference(string(app.Theme))
 		app.Language = NormalizeLanguagePreference(string(app.Language))
+		if app.EdgeAI != (EdgeAIPreferences{}) {
+			app.EdgeAI = NormalizeEdgeAIPreferences(app.EdgeAI)
+		}
 	}
 	s.app = app
 }
@@ -554,6 +558,9 @@ func (s *Store) Preferences() AppPreferences {
 func (s *Store) SetPreferences(p AppPreferences) error {
 	p.Theme = NormalizeThemePreference(string(p.Theme))
 	p.Language = NormalizeLanguagePreference(string(p.Language))
+	if p.EdgeAI != (EdgeAIPreferences{}) {
+		p.EdgeAI = NormalizeEdgeAIPreferences(p.EdgeAI)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.app = p

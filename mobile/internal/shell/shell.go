@@ -76,6 +76,14 @@ type Shell struct {
 	hostProbing         bool
 	revokeDeviceConfirm bool
 	revokeDeviceTarget  api.CompanionDevice
+
+	// Scenario E: Offline Desktop-Asleep "Mini Emergency Another Me" sheet state.
+	edgeAssistOpen        bool
+	edgeAssistDraft       string
+	edgeAssistBusy        bool
+	edgeAssistHandoffBusy bool
+	edgeAssistErr         string
+	edgeAssistTurns       []edgeAssistTurn
 }
 
 // New constructs a Shell bound to store with all 5 tabs (Rooms, Live, Work, Library, More) wired.
@@ -112,7 +120,8 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		OnOpenCompute: func(computerID, section string) {
 			s.OpenLiveCompute(computerID, section)
 		},
-		OnOpenVoice: s.OpenVoice,
+		OnOpenVoice:         s.OpenVoice,
+		OnOpenEdgeAssistant: s.OpenEdgeAssistant,
 	})
 	s.liveCtl = live.NewController(store, live.NavigationHooks{
 		OnOpenConnect: s.OpenConnect,
@@ -162,6 +171,7 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		OnClearCache: func(ctx context.Context) error {
 			return store.ClearCache(ctx)
 		},
+		OnOpenEdgeAssistant: s.OpenEdgeAssistant,
 		OnSignOut: func() {
 			s.resetScreensForHostChange()
 			store.Disconnect()
@@ -581,6 +591,7 @@ func (s *Shell) View(c *ui.Context) {
 			s.voiceScr.ViewSheet(c, snap)
 		}
 		s.viewHostSwitcherSheet(c, snap)
+		s.viewEdgeAssistantSheet(c, snap)
 		return
 	}
 
@@ -597,6 +608,7 @@ func (s *Shell) View(c *ui.Context) {
 		s.voiceScr.ViewSheet(c, snap)
 	}
 	s.viewHostSwitcherSheet(c, snap)
+	s.viewEdgeAssistantSheet(c, snap)
 }
 
 type navTabSpec struct {

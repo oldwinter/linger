@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo/plugins/sqlite"
@@ -40,19 +41,26 @@ type OutboxItem struct {
 
 // CacheStats summarizes row counts for Connection Diagnostics.
 type CacheStats struct {
-	Rooms       int64
-	Messages    int64
-	WorkItems   int64
-	Routines    int64
-	PocketNotes int64
-	Documents   int64
-	Outbox      int64
+	Rooms         int64
+	Messages      int64
+	WorkItems     int64
+	Routines      int64
+	PocketNotes   int64
+	Documents     int64
+	Outbox        int64
+	Embeddings    int64
+	MemoryEntries int64
+	WikiNodes     int64
 }
 
 // Store wraps one per-host SQLite database.
 type Store struct {
 	db   *sqlite.DB
 	path string
+
+	embedMu      sync.RWMutex
+	embedModelID string
+	embedFn      func(string) []float32
 }
 
 // Open opens (or creates) the SQLite cache database at path and applies migrations.
@@ -206,6 +214,53 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("cache: migrate v2: %w", v2Err)
 		}
 	}
+
+	// Migration v3: compact on-device quantized embedding vector store plus
+	// offline Personal Memory and Personal Wiki tables for hybrid RRF search
+	// and offline Mini Emergency Another Me grounding.
+	if maxVer < 3 {
+		v3 := []sqlite.Statement{
+			{SQL: `CREATE TABLE IF NOT EXISTS entity_embeddings (
+				entity_type TEXT NOT NULL,
+				entity_id TEXT NOT NULL,
+				room_id TEXT NOT NULL DEFAULT '',
+				title TEXT NOT NULL DEFAULT '',
+				snippet TEXT NOT NULL DEFAULT '',
+				model_id TEXT NOT NULL,
+				dim INTEGER NOT NULL,
+				quant TEXT NOT NULL DEFAULT 'int8',
+				scale REAL NOT NULL DEFAULT 0,
+				vec_blob BLOB NOT NULL,
+				updated_at TEXT NOT NULL,
+				PRIMARY KEY (entity_type, entity_id)
+			)`},
+			{SQL: `CREATE INDEX IF NOT EXISTS idx_entity_embeddings_type ON entity_embeddings(entity_type)`},
+			{SQL: `CREATE TABLE IF NOT EXISTS memory_entries (
+				entry_id TEXT PRIMARY KEY,
+				tenant_id TEXT NOT NULL,
+				kind TEXT NOT NULL,
+				title TEXT NOT NULL,
+				summary TEXT NOT NULL,
+				content TEXT NOT NULL,
+				payload_json TEXT NOT NULL,
+				updated_at TEXT NOT NULL
+			)`},
+			{SQL: `CREATE TABLE IF NOT EXISTS wiki_nodes (
+				node_id TEXT PRIMARY KEY,
+				tenant_id TEXT NOT NULL,
+				title TEXT NOT NULL,
+				category TEXT NOT NULL,
+				description TEXT NOT NULL,
+				body TEXT NOT NULL,
+				payload_json TEXT NOT NULL,
+				updated_at TEXT NOT NULL
+			)`},
+			{SQL: `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, ?)`, Args: []any{time.Now().UTC().Format(time.RFC3339)}},
+		}
+		if _, v3Err := s.db.Transaction(ctx, v3); v3Err != nil {
+			return fmt.Errorf("cache: migrate v3: %w", v3Err)
+		}
+	}
 	return nil
 }
 
@@ -237,6 +292,9 @@ func (s *Store) UpsertRooms(ctx context.Context, rooms []api.RoomListItem) error
 			sqlite.Statement{SQL: `DELETE FROM search_fts WHERE entity_type='room' AND entity_id=?`, Args: []any{r.ID}},
 			sqlite.Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('room', ?, ?, ?, ?)`, Args: []any{r.ID, r.ID, r.Name, desc}},
 		)
+		if embStmt, ok := s.buildEmbeddingStatement("room", r.ID, r.ID, r.Name, desc); ok {
+			stmts = append(stmts, embStmt)
+		}
 	}
 	_, err := s.db.Transaction(ctx, stmts)
 	return err
@@ -294,6 +352,9 @@ func (s *Store) UpsertMessages(ctx context.Context, msgs []api.Message) error {
 			sqlite.Statement{SQL: `DELETE FROM search_fts WHERE entity_type='message' AND entity_id=?`, Args: []any{m.ID}},
 			sqlite.Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('message', ?, ?, ?, ?)`, Args: []any{m.ID, m.RoomID, m.Author.DisplayName, m.RawMessage}},
 		)
+		if embStmt, ok := s.buildEmbeddingStatement("message", m.ID, m.RoomID, m.Author.DisplayName, m.RawMessage); ok {
+			stmts = append(stmts, embStmt)
+		}
 	}
 	_, err := s.db.Transaction(ctx, stmts)
 	return err
@@ -370,6 +431,9 @@ func (s *Store) UpsertWorkItems(ctx context.Context, items []api.WorkItem) error
 			sqlite.Statement{SQL: `DELETE FROM search_fts WHERE entity_type='work_item' AND entity_id=?`, Args: []any{wi.ID}},
 			sqlite.Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('work_item', ?, ?, ?, ?)`, Args: []any{wi.ID, roomID, wi.Title, wi.Description}},
 		)
+		if embStmt, ok := s.buildEmbeddingStatement("work_item", wi.ID, roomID, wi.Title, wi.Description); ok {
+			stmts = append(stmts, embStmt)
+		}
 	}
 	_, err := s.db.Transaction(ctx, stmts)
 	return err
@@ -427,6 +491,9 @@ func (s *Store) UpsertRoutines(ctx context.Context, routines []api.Routine) erro
 			sqlite.Statement{SQL: `DELETE FROM search_fts WHERE entity_type='routine' AND entity_id=?`, Args: []any{rt.ID}},
 			sqlite.Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('routine', ?, ?, ?, ?)`, Args: []any{rt.ID, rt.RoomID, rt.Name, rt.Instruction}},
 		)
+		if embStmt, ok := s.buildEmbeddingStatement("routine", rt.ID, rt.RoomID, rt.Name, rt.Instruction); ok {
+			stmts = append(stmts, embStmt)
+		}
 	}
 	_, err := s.db.Transaction(ctx, stmts)
 	return err
@@ -450,6 +517,9 @@ func (s *Store) UpsertPocketNotes(ctx context.Context, tenantID string, notes []
 			sqlite.Statement{SQL: `DELETE FROM search_fts WHERE entity_type='pocket_note' AND (entity_id=? OR entity_id=?)`, Args: []any{ftsID, n.NoteDate}},
 			sqlite.Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('pocket_note', ?, '', ?, ?)`, Args: []any{ftsID, n.NoteDate, n.Body}},
 		)
+		if embStmt, ok := s.buildEmbeddingStatement("pocket_note", ftsID, "", n.NoteDate, n.Body); ok {
+			stmts = append(stmts, embStmt)
+		}
 	}
 	_, err := s.db.Transaction(ctx, stmts)
 	return err
@@ -493,6 +563,9 @@ func (s *Store) UpsertDocuments(ctx context.Context, docs []api.Document) error 
 			sqlite.Statement{SQL: `DELETE FROM search_fts WHERE entity_type='document' AND entity_id=?`, Args: []any{d.ID}},
 			sqlite.Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('document', ?, '', ?, ?)`, Args: []any{d.ID, d.Title, d.Format}},
 		)
+		if embStmt, ok := s.buildEmbeddingStatement("document", d.ID, "", d.Title, d.Format); ok {
+			stmts = append(stmts, embStmt)
+		}
 	}
 	_, err := s.db.Transaction(ctx, stmts)
 	return err
@@ -762,6 +835,15 @@ func (s *Store) Stats(ctx context.Context) (CacheStats, error) {
 	if st.Outbox, err = count("outbox_queue"); err != nil {
 		return st, err
 	}
+	if st.Embeddings, err = count("entity_embeddings"); err != nil {
+		return st, err
+	}
+	if st.MemoryEntries, err = count("memory_entries"); err != nil {
+		return st, err
+	}
+	if st.WikiNodes, err = count("wiki_nodes"); err != nil {
+		return st, err
+	}
 	return st, nil
 }
 
@@ -782,6 +864,9 @@ func (s *Store) Clear(ctx context.Context) error {
 		{SQL: `DELETE FROM documents`},
 		{SQL: `DELETE FROM local_models_snapshot`},
 		{SQL: `DELETE FROM search_fts`},
+		{SQL: `DELETE FROM entity_embeddings`},
+		{SQL: `DELETE FROM memory_entries`},
+		{SQL: `DELETE FROM wiki_nodes`},
 	}
 	_, err := s.db.Transaction(ctx, stmts)
 	return err
