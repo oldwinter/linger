@@ -152,6 +152,38 @@ describe("AccountMoreDialog", () => {
       expect.any(String),
     );
   });
+
+  it("passes appKey to AppLogo so monochrome brand logos invert in Town Dark", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const catalog = await runtime.client.listExternalApps();
+    vi.spyOn(runtime.client, "listExternalApps").mockResolvedValue({
+      ...catalog,
+      apps: catalog.apps.map((app) =>
+        app.key === "github"
+          ? { ...app, logo_url: "https://cdn.example.test/opaque-icon-1" }
+          : app.key === "gmail"
+            ? { ...app, logo_url: "https://cdn.example.test/opaque-icon-2" }
+            : app,
+      ),
+    });
+
+    renderDialog(runtime);
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "Add to your profile",
+    });
+    const githubButton = await within(dialog).findByRole("button", {
+      name: "Choose GitHub",
+    });
+    const githubImg = githubButton.parentElement?.querySelector("img");
+    expect(githubImg).toHaveAttribute("data-brand-monochrome", "true");
+
+    const gmailButton = within(dialog).getByRole("button", {
+      name: "Add Gmail",
+    });
+    const gmailImg = gmailButton.parentElement?.querySelector("img");
+    expect(gmailImg).not.toHaveAttribute("data-brand-monochrome");
+  });
 });
 
 function installDesktopOAuth() {

@@ -6217,7 +6217,7 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     ).toBeInTheDocument();
   });
 
-  it("keeps ModelSourceTabs and BYOK reachable when TOOL_NOT_INSTALLED omits model-source status", async () => {
+  it("never exposes a fake BYOK form when TOOL_NOT_INSTALLED omits model-source status and guides install or update", async () => {
     const fixture = setup([
       labView({
         available: false,
@@ -6229,18 +6229,76 @@ describe("Featured Inkling 2 Mini spotlight", () => {
 
     await renderPage(fixture);
 
-    const tabs = await screen.findByRole("tablist", { name: "Model source" });
-    expect(within(tabs).getByRole("tab", { name: /BYOK/u })).toBeVisible();
-    expect(
-      within(tabs).queryByRole("img", { name: "In use" }),
-    ).not.toBeInTheDocument();
-
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Switch to BYOK" }),
+    const empty = await screen.findByRole("region", {
+      name: "Local models aren't set up on lab-118",
+    });
+    await waitFor(() =>
+      expect(empty).toHaveTextContent(
+        "Run Quick Install in the Linger desktop app or update Linger on that computer before configuring local models or BYOK.",
+      ),
     );
     expect(
-      await screen.findByRole("form", { name: "BYOK" }),
-    ).toBeInTheDocument();
+      within(empty).getByRole("link", { name: "Open Computers" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/settings/computers");
+    expect(
+      screen.queryByRole("tablist", { name: "Model source" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Switch to BYOK" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("form", { name: "BYOK" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("never exposes a fake BYOK form on legacy Daemon (< 0.54.0) or MODEL_SOURCE_UNSUPPORTED when local models are unreported", async () => {
+    const legacyUnreported = setup([
+      labView({
+        available: false,
+        models: [],
+        pools: [],
+        reason: { code: "NOT_REPORTED" },
+      }),
+    ]);
+
+    await renderPage(legacyUnreported);
+
+    const empty = await screen.findByRole("region", {
+      name: "lab-118 hasn't reported local models yet",
+    });
+    await waitFor(() =>
+      expect(empty).toHaveTextContent(
+        "Install or update to an up-to-date Linger app on that computer before configuring local models or BYOK.",
+      ),
+    );
+    expect(
+      within(empty).getByRole("link", { name: "Open Computers" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/settings/computers");
+    expect(
+      screen.queryByRole("tablist", { name: "Model source" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Switch to BYOK" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("form", { name: "BYOK" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("never exposes a fake BYOK form on legacy Daemon (< 0.54.0) when local models are available without model-source status", async () => {
+    const legacyWithLibrary = setup([labView()]);
+    await renderPage(legacyWithLibrary);
+    await findModels();
+
+    expect(
+      screen.queryByRole("tablist", { name: "Model source" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Switch to BYOK" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("form", { name: "BYOK" }),
+    ).not.toBeInTheDocument();
   });
 
   it("keeps downloadable models in full color and dims only unavailable models inside the single Available section", async () => {

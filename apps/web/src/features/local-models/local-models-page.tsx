@@ -333,14 +333,19 @@ function EmptyState({
 /** The link to Settings › Computers inside a sentence. */
 function ComputersLink({
   children,
+  className,
   tenantId,
 }: {
   children: ReactNode;
+  className?: string;
   tenantId: string;
 }) {
   return (
     <Link
-      className="font-medium text-app-link underline-offset-2 hover:underline"
+      className={cn(
+        "font-medium text-app-link underline-offset-2 hover:underline",
+        className,
+      )}
       to={computersPath(tenantId)}
     >
       {children}
@@ -496,19 +501,8 @@ function ComputerModels({
     tenantId,
   ]);
   const status = source.data?.status;
-  const canManageModelSource = Boolean(
-    status ||
-    (hasOwnedSource &&
-      !offline &&
-      source.data?.online &&
-      source.data.viewer_is_owner),
-  );
-  const byokStatus: ModelSourceStatus = status ?? {
-    byok: { configured: false, key_saved: false },
-    mode: "local",
-    runtime: "pi",
-    runtime_model: "",
-  };
+  const modelSourceUnavailable =
+    hasOwnedSource && !offline && source.isSuccess && !status;
   const voicePolicy = useVoiceMediaPolicy(tenantId, hasOwnedSource);
   const localSpeechEnabled = voicePolicy?.local_speech_enabled === true;
   const localSpeech = useQuery({
@@ -697,9 +691,9 @@ function ComputerModels({
         ) : null}
       </header>
 
-      {canManageModelSource ? (
+      {status ? (
         <ModelSourceTabs
-          active={status?.mode}
+          active={status.mode}
           onChange={changeTab}
           showVoiceTab={localSpeechEnabled}
           value={shownTab}
@@ -764,7 +758,7 @@ function ComputerModels({
         </p>
       ) : null}
       {feedback}
-      {canManageModelSource && shownTab === "voice" ? (
+      {status && shownTab === "voice" ? (
         <div className="mt-5">
           <VoiceLocalModelsSection
             compact
@@ -779,7 +773,7 @@ function ComputerModels({
           />
         </div>
       ) : null}
-      {canManageModelSource && (shownTab === "byok" || byokVisited) ? (
+      {status && (shownTab === "byok" || byokVisited) ? (
         <div hidden={shownTab !== "byok"}>
           {shownTab === "byok" && offline && view ? (
             <Notice>
@@ -791,7 +785,7 @@ function ComputerModels({
               />
             </Notice>
           ) : null}
-          {shownTab === "byok" && status?.mode === "subscription" ? (
+          {shownTab === "byok" && status.mode === "subscription" ? (
             <div className="mt-6">
               <FormFeedback tone="info">{t(m.subscriptionNotice)}</FormFeedback>
             </div>
@@ -799,16 +793,15 @@ function ComputerModels({
           <ByokPanel
             computerId={computerId}
             disabled={switching || offline}
-            key={`${status?.mode ?? "unreported"}:${switcher.saveRevision}`}
-            status={byokStatus}
+            key={`${status.mode}:${switcher.saveRevision}`}
+            status={status}
             switcher={switcher}
             tenantId={tenantId}
             visible={shownTab === "byok"}
           />
         </div>
       ) : null}
-      {canManageModelSource &&
-      (shownTab === "byok" || shownTab === "voice") ? null : view ? (
+      {status && (shownTab === "byok" || shownTab === "voice") ? null : view ? (
         <>
           <ModelStorageSummaryRow isLocalDesktop={isLocalDesktop} view={view} />
           {status?.mode === "subscription" ? (
@@ -821,11 +814,10 @@ function ComputerModels({
             computer={computer}
             dialog={dialog}
             isLocalDesktop={isLocalDesktop}
+            modelSourceUnavailable={modelSourceUnavailable}
             offline={offline}
             onRefresh={recheckMemory}
-            onSwitchToByok={
-              canManageModelSource ? () => changeTab("byok") : undefined
-            }
+            onSwitchToByok={status ? () => changeTab("byok") : undefined}
             onSwitchToCloud={() =>
               void navigate(`/t/${tenantId}/settings/voice?tab=cloud`)
             }
@@ -850,7 +842,7 @@ function ComputerModels({
         <EmptyState
           action={
             <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
-              {canManageModelSource ? (
+              {status ? (
                 <Button
                   onClick={() => changeTab("byok")}
                   size="compact"
@@ -863,7 +855,7 @@ function ComputerModels({
                 <Button
                   onClick={onOpenDefaultComputer}
                   size="compact"
-                  tone={canManageModelSource ? "secondary" : "primary"}
+                  tone={status ? "secondary" : "primary"}
                 >
                   {defaultComputerName
                     ? t(m.openComputer, { name: defaultComputerName })
@@ -933,6 +925,7 @@ function Library({
   computer,
   dialog,
   isLocalDesktop = false,
+  modelSourceUnavailable = false,
   offline: computerOffline,
   onRefresh,
   onSwitchToByok,
@@ -951,6 +944,7 @@ function Library({
   computer?: InventoryComputer;
   dialog: Dialog | null;
   isLocalDesktop?: boolean;
+  modelSourceUnavailable?: boolean;
   offline: boolean;
   onRefresh: () => void;
   onSwitchToByok?: () => void;
@@ -1402,7 +1396,9 @@ function Library({
 
   const unavailable = view.available
     ? undefined
-    : libraryUnavailableCopy(view.reason?.code, name, t);
+    : libraryUnavailableCopy(view.reason?.code, name, t, {
+        modelSourceUnavailable,
+      });
   const canRetryUnavailable =
     !offline && !readOnly && view.reason?.code === "TOOL_FAILED";
   const pendingSwitchTarget = pendingSwitch
@@ -1586,8 +1582,10 @@ function Library({
       {unavailable ? (
         <EmptyState
           action={
-            canRetryUnavailable || (onSwitchToByok && !readOnly) ? (
-              <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
+            canRetryUnavailable ||
+            (onSwitchToByok && !readOnly) ||
+            (modelSourceUnavailable && !readOnly) ? (
+              <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
                 {onSwitchToByok && !readOnly ? (
                   <Button
                     onClick={onSwitchToByok}
@@ -1605,6 +1603,11 @@ function Library({
                   >
                     {t(commonMessages.tryAgain)}
                   </Button>
+                ) : null}
+                {modelSourceUnavailable && !readOnly ? (
+                  <ComputersLink className="text-sm" tenantId={tenantId}>
+                    {t(m.openComputers)}
+                  </ComputersLink>
                 ) : null}
               </div>
             ) : undefined

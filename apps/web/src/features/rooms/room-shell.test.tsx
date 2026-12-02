@@ -45,6 +45,12 @@ import {
 import { browserRoomMessageOutbox } from "./chat/room-message-outbox";
 import { RoomShell } from "./room-shell";
 import {
+  closePocketNote,
+  openPocketNote,
+  readPocketNoteHold,
+  registerPocketNoteClose,
+} from "./pocket-notes/pocket-note-hold";
+import {
   voiceNavigate,
   voiceSearch,
   voiceSearchResults,
@@ -423,6 +429,37 @@ describe("Room shell Account menu", () => {
         screen.queryByRole("dialog", { name: "Search" }),
       ).not.toBeInTheDocument(),
     );
+  });
+
+  it("closes an open Pocket Note when Live voice opens search", async () => {
+    await renderAccountShell({
+      initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
+    });
+    await act(async () => {
+      await import("@/features/search/global-search-dialog");
+    });
+
+    const closeSpy = vi.fn(() => closePocketNote());
+    openPocketNote({ tenantId: "tenant-northstar" });
+    registerPocketNoteClose(closeSpy);
+    try {
+      expect(readPocketNoteHold()).toEqual({ tenantId: "tenant-northstar" });
+      act(() => {
+        expect(voiceSearch("Q3 budget")).toBe(true);
+      });
+
+      expect(closeSpy).toHaveBeenCalledOnce();
+      expect(readPocketNoteHold()).toBeUndefined();
+
+      const dialog = await screen.findByRole("dialog", { name: "Search" });
+      const input = within(dialog).getByRole("combobox", {
+        name: "Search messages, docs, people, agents and rooms",
+      });
+      expect(input).toHaveValue("Q3 budget");
+    } finally {
+      registerPocketNoteClose(undefined);
+      closePocketNote();
+    }
   });
 
   it("opens the Account menu from the mobile rail and opens the Settings page", async () => {

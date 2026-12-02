@@ -55,6 +55,7 @@ export const localModelsMessages = defineMessages("localModels", {
   readOnlyNotice:
     "Only the person who connected {name} can download, load or remove its models.",
   openComputer: "Open {name}",
+  openComputers: "Open Computers",
   openMyComputers: "Open my computers",
   loadFailedTitle: "Couldn't load the models of {name}",
   loadFailedTitleThisComputer: "Couldn't load the models of this computer",
@@ -618,12 +619,18 @@ export const localModelsMessages = defineMessages("localModels", {
   libraryNotReportedTitle: "{computer} hasn't reported local models yet",
   libraryNotReportedBody:
     "It reports them once it connects with an up-to-date Linger app.",
+  libraryNotReportedNoSourceBody:
+    "Install or update to an up-to-date Linger app on that computer before configuring local models or BYOK.",
   libraryToolFailedTitle: "Couldn't read the local models on {computer}",
   libraryToolFailedBody:
     "The local model tools on this computer didn't answer. Check that they're installed and working, then open this page again.",
+  libraryToolFailedNoSourceBody:
+    "The local model tools on this computer didn't answer. Check that Linger is installed and up to date before configuring local models or BYOK, then try again.",
   libraryToolNotInstalledTitle: "Local models aren't set up on {computer}",
   libraryToolNotInstalledBody:
     "Run Quick Install in the Linger desktop app on that computer to add them.",
+  libraryToolNotInstalledNoSourceBody:
+    "Run Quick Install in the Linger desktop app or update Linger on that computer before configuring local models or BYOK.",
 
   capabilityCoding: "Coding",
   capabilityMultilingual: "Multilingual",

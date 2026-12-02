@@ -11,8 +11,9 @@ export function jumpShortcutLabel() {
 }
 
 /**
- * Cmd/Ctrl+J opens Jump from anywhere, including the composer. An IME
- * composition in flight keeps the keystroke. Search keeps Cmd/Ctrl+K.
+ * Cmd/Ctrl+J opens Jump outside editable inputs (callers gate fields such as
+ * the composer). An IME composition in flight keeps the keystroke. Search
+ * keeps Cmd/Ctrl+K.
  */
 export function isJumpShortcut(event: KeyboardEvent) {
   if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) {

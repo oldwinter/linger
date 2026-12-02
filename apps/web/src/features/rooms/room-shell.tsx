@@ -411,12 +411,16 @@ function RoomShellContent({
     setSearchQuery("");
     setSearchRoom(undefined);
   }, []);
-  const openGlobalSearch = useCallback(() => {
+  const openSearchDialog = useCallback((initialQuery = "") => {
     requestPocketNoteClose();
-    setSearchQuery("");
+    setSearchQuery(initialQuery);
     setSearchRoom(undefined);
     setSearchOpen(true);
   }, []);
+  const openGlobalSearch = useCallback(
+    () => openSearchDialog(""),
+    [openSearchDialog],
+  );
   const openRoomSearch = useCallback((room: SearchRoomScope) => {
     requestPocketNoteClose();
     setSearchQuery("");
@@ -472,13 +476,9 @@ function RoomShellContent({
         back: () => void navigate(-1),
         navigate: (path) => void navigate(path),
         navigating: () => navigating.current,
-        openSearch: (query) => {
-          setSearchRoom(undefined);
-          setSearchQuery(query);
-          setSearchOpen(true);
-        },
+        openSearch: openSearchDialog,
       }),
-    [navigate],
+    [navigate, openSearchDialog],
   );
   const settingsOpen = location.pathname.startsWith(`/t/${tenantId}/settings/`);
   const pendingPathname = navigation.location?.pathname;

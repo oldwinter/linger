@@ -522,19 +522,22 @@ export function debugBannerCopy(
 const libraryUnavailable = {
   NOT_REPORTED: {
     body: m.libraryNotReportedBody,
+    noSourceBody: m.libraryNotReportedNoSourceBody,
     title: m.libraryNotReportedTitle,
   },
   TOOL_FAILED: {
     body: m.libraryToolFailedBody,
+    noSourceBody: m.libraryToolFailedNoSourceBody,
     title: m.libraryToolFailedTitle,
   },
   TOOL_NOT_INSTALLED: {
     body: m.libraryToolNotInstalledBody,
+    noSourceBody: m.libraryToolNotInstalledNoSourceBody,
     title: m.libraryToolNotInstalledTitle,
   },
 } satisfies Record<
   Schemas["LocalModelsViewUnavailableReason"]["code"],
-  { body: Message<string>; title: Message }
+  { body: Message<string>; noSourceBody: Message<string>; title: Message }
 >;
 
 /** Why a Computer reports no model library. */
@@ -542,12 +545,16 @@ export function libraryUnavailableCopy(
   code: Schemas["LocalModelsViewUnavailableReason"]["code"] | undefined,
   computer: string,
   t: Translate,
+  options?: { modelSourceUnavailable?: boolean },
 ) {
   const copy =
     code && Object.hasOwn(libraryUnavailable, code)
       ? libraryUnavailable[code]
       : libraryUnavailable.NOT_REPORTED;
-  return { body: t(copy.body), title: t(copy.title, { computer }) };
+  return {
+    body: t(options?.modelSourceUnavailable ? copy.noSourceBody : copy.body),
+    title: t(copy.title, { computer }),
+  };
 }
 
 const capabilityLabels: Record<

@@ -863,6 +863,41 @@ describe("Wiki Profile sources", () => {
       within(dialog).queryByText("Waiting for authorization"),
     ).not.toBeInTheDocument();
   });
+
+  it("passes appKey to AppLogo so monochrome source logos invert in Town Dark", async () => {
+    const runtime = await testRuntime();
+    const catalog = await runtime.client.listExternalApps();
+    vi.spyOn(runtime.client, "listExternalApps").mockResolvedValue({
+      ...catalog,
+      apps: catalog.apps.map((app) =>
+        app.key === "github"
+          ? { ...app, logo_url: "https://cdn.example.test/opaque-github" }
+          : app.key === "gmail"
+            ? { ...app, logo_url: "https://cdn.example.test/opaque-gmail" }
+            : app,
+      ),
+    });
+
+    renderProfile(runtime);
+
+    const sources = await screen.findByRole("list", {
+      name: "Profile sources",
+    });
+    const githubButton = await within(sources).findByRole("button", {
+      name: "Connect GitHub",
+    });
+    expect(githubButton.querySelector("img")).toHaveAttribute(
+      "data-brand-monochrome",
+      "true",
+    );
+
+    const gmailButton = within(sources).getByRole("button", {
+      name: "Gmail · jenny@linger.test — connected",
+    });
+    expect(gmailButton.querySelector("img")).not.toHaveAttribute(
+      "data-brand-monochrome",
+    );
+  });
 });
 
 async function testRuntime() {
