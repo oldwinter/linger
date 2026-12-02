@@ -68,6 +68,7 @@ export function RoomChatTimelineSection({
     timeline,
     voiceLiveDraft,
     voiceLiveReplies,
+    voiceSessionActive,
   } = state;
   const [asOf, setAsOf] = useState<string>();
   const earlierEnd = earlierConversationEnd(presentedMessages, asOf);
@@ -105,6 +106,8 @@ export function RoomChatTimelineSection({
   const readAloud = useRoomReadAloud({
     messages: presentedMessages,
     roomId: room.id,
+    skippedAutoReadMessageIds: settledLiveReplyMessageIds,
+    suppressAutoRead: voiceSessionActive,
     tenantId,
   });
   const terminalNotice =

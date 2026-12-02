@@ -11,7 +11,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
@@ -124,8 +126,25 @@ func TestByokCredentialsV1MigrationAndSummaryRedaction(t *testing.T) {
 }
 
 func TestProbeByokUpstreamAndListModelsProtocols(t *testing.T) {
+	var bodiesMu sync.Mutex
+	receivedBodies := make(map[string]map[string]any)
+	receivedBody := func(path string) map[string]any {
+		bodiesMu.Lock()
+		defer bodiesMu.Unlock()
+		return receivedBodies[path]
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			bodiesMu.Lock()
+			receivedBodies[r.URL.Path] = body
+			bodiesMu.Unlock()
+		}
 		switch r.URL.Path {
 		case "/v1/chat/completions":
 			if r.Header.Get("Authorization") != "Bearer sk-good" {
@@ -179,6 +198,35 @@ func TestProbeByokUpstreamAndListModelsProtocols(t *testing.T) {
 		}
 	}
 
+	if chatBody := receivedBody("/v1/chat/completions"); chatBody == nil {
+		t.Fatal("missing /v1/chat/completions probe body")
+	} else {
+		if _, has := chatBody["max_tokens"]; has {
+			t.Fatalf("openai-chat probe must omit max_tokens, got %v", chatBody)
+		}
+		if _, has := chatBody["max_completion_tokens"]; has {
+			t.Fatalf("openai-chat probe must omit max_completion_tokens, got %v", chatBody)
+		}
+		if stream, ok := chatBody["stream"].(bool); !ok || stream {
+			t.Fatalf("openai-chat probe stream = %v, want false", chatBody["stream"])
+		}
+	}
+	if respBody := receivedBody("/v1/responses"); respBody == nil {
+		t.Fatal("missing /v1/responses probe body")
+	} else {
+		if _, has := respBody["max_output_tokens"]; has {
+			t.Fatalf("openai-responses probe must omit max_output_tokens, got %v", respBody)
+		}
+		if stream, ok := respBody["stream"].(bool); !ok || stream {
+			t.Fatalf("openai-responses probe stream = %v, want false", respBody["stream"])
+		}
+	}
+	if antBody := receivedBody("/v1/messages"); antBody == nil {
+		t.Fatal("missing /v1/messages probe body")
+	} else if got, ok := antBody["max_tokens"].(float64); !ok || got != 16 {
+		t.Fatalf("anthropic probe max_tokens = %v, want 16", antBody["max_tokens"])
+	}
+
 	// Auth failure -> BYOK_AUTH_FAILED without leaking key.
 	badAuthEp, _ := ResolveByokEndpoint(stateDir, &wire.ByokConfigInput{
 		BaseURL: srv.URL, Path: "/v1", Endpoint: "/chat/completions", Protocol: "openai-chat", APIKey: "sk-wrong-secret", ModelID: "alpha",
@@ -205,6 +253,125 @@ func TestProbeByokUpstreamAndListModelsProtocols(t *testing.T) {
 	list, err := ListByokModels(t.Context(), srv.Client(), listEp)
 	if err != nil || len(list.Models) != 2 || list.Models[0].ID != "alpha" || list.Models[1].ID != "zeta" || list.Models[1].Name != "Zeta" {
 		t.Fatalf("ListByokModels = %+v, %v", list, err)
+	}
+}
+
+func TestProbeByokUpstreamSurfacesSanitizedUpstreamErrorDetail(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		status         int
+		body           string
+		apiKey         string
+		wantCode       string
+		wantContain    string
+		wantNotContain string
+	}{
+		{
+			name:        "429 insufficient quota JSON error",
+			status:      http.StatusTooManyRequests,
+			body:        `{"error":{"message":"You have no credits remaining.","type":"insufficient_quota"}}`,
+			apiKey:      "sk-good",
+			wantCode:    "BYOK_UPSTREAM_REJECTED",
+			wantContain: "returned HTTP 429: You have no credits remaining.",
+		},
+		{
+			name:        "400 unsupported parameter JSON error",
+			status:      http.StatusBadRequest,
+			body:        `{"error":{"message":"Unsupported parameter: 'max_tokens'"}}`,
+			apiKey:      "sk-good",
+			wantCode:    "BYOK_UPSTREAM_REJECTED",
+			wantContain: "returned HTTP 400: Unsupported parameter: 'max_tokens'",
+		},
+		{
+			name:        "400 string error field",
+			status:      http.StatusBadRequest,
+			body:        `{"error":"model not loaded"}`,
+			apiKey:      "sk-good",
+			wantCode:    "BYOK_UPSTREAM_REJECTED",
+			wantContain: "returned HTTP 400: model not loaded",
+		},
+		{
+			name:        "400 top-level detail field",
+			status:      http.StatusBadRequest,
+			body:        `{"detail":"invalid request payload"}`,
+			apiKey:      "sk-good",
+			wantCode:    "BYOK_UPSTREAM_REJECTED",
+			wantContain: "returned HTTP 400: invalid request payload",
+		},
+		{
+			name:           "401 echoes submitted api key and gets redacted",
+			status:         http.StatusUnauthorized,
+			body:           `{"error":{"message":"Incorrect API key provided: sk-secret-echo-12345."}}`,
+			apiKey:         "sk-secret-echo-12345",
+			wantCode:       "BYOK_AUTH_FAILED",
+			wantContain:    "rejected the API key (HTTP 401): Incorrect API key provided:",
+			wantNotContain: "sk-secret-echo-12345",
+		},
+		{
+			name:        "404 with upstream message replaces generic fallback",
+			status:      http.StatusNotFound,
+			body:        `{"error":{"message":"The model 'gpt-nope' does not exist"}}`,
+			apiKey:      "sk-good",
+			wantCode:    "BYOK_NOT_FOUND",
+			wantContain: "returned HTTP 404: The model 'gpt-nope' does not exist",
+		},
+		{
+			name:        "404 with empty body keeps generic fallback",
+			status:      http.StatusNotFound,
+			body:        "",
+			apiKey:      "sk-good",
+			wantCode:    "BYOK_NOT_FOUND",
+			wantContain: "returned HTTP 404: the address or the model was not found.",
+		},
+		{
+			name:           "502 HTML body is ignored",
+			status:         http.StatusBadGateway,
+			body:           "<html><body>502 Bad Gateway</body></html>",
+			apiKey:         "sk-good",
+			wantCode:       "BYOK_UPSTREAM_REJECTED",
+			wantContain:    "returned HTTP 502.",
+			wantNotContain: "<html>",
+		},
+		{
+			name:        "long multi-byte upstream JSON error stays within TeamHub byte limit",
+			status:      http.StatusTooManyRequests,
+			body:        `{"error":{"message":"` + strings.Repeat("\u3042", 400) + `"}}`,
+			apiKey:      "sk-good",
+			wantCode:    "BYOK_UPSTREAM_REJECTED",
+			wantContain: "returned HTTP 429: \u3042\u3042",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+
+			ep, err := ResolveByokEndpoint(t.TempDir(), &wire.ByokConfigInput{
+				BaseURL: srv.URL, Path: "/v1", Endpoint: "/chat/completions", Protocol: "openai-chat", APIKey: tc.apiKey, ModelID: "alpha",
+			}, true, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = ProbeByokUpstream(t.Context(), srv.Client(), ep)
+			var msErr *ModelSourceError
+			if !errors.As(err, &msErr) {
+				t.Fatalf("err = %v, want *ModelSourceError", err)
+			}
+			if msErr.Code != tc.wantCode {
+				t.Fatalf("code = %q, want %q (message=%q)", msErr.Code, tc.wantCode, msErr.Message)
+			}
+			if !strings.Contains(msErr.Message, tc.wantContain) {
+				t.Fatalf("message = %q, want substring %q", msErr.Message, tc.wantContain)
+			}
+			if tc.wantNotContain != "" && strings.Contains(msErr.Message, tc.wantNotContain) {
+				t.Fatalf("message = %q, must not contain %q", msErr.Message, tc.wantNotContain)
+			}
+			if len(msErr.Message) > maxModelSourceMessageBytes || !utf8.ValidString(msErr.Message) {
+				t.Fatalf("message len=%d validUTF8=%v, want <= %d valid UTF-8", len(msErr.Message), utf8.ValidString(msErr.Message), maxModelSourceMessageBytes)
+			}
+		})
 	}
 }
 

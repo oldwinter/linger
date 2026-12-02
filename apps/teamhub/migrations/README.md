@@ -4,7 +4,7 @@ The migration target is this fork's database history. Versions `00866` through
 `00869` identify proactive rule records, proactive mandates, Local Computer
 wake authority, and message pins; version `00901` identifies group Room Agent
 mention routing; version `00903` identifies proactive task subscriptions; and
-version `00919` identifies Local AI Lab benchmark submissions, Privacy Router
+version `00922` identifies Local AI Lab benchmark submissions, Privacy Router
 settings, and Compute Mesh preferences. Their filenames and SQL remain immutable.
 
 The upstream migrations below enter the fork as new forward migrations. Each
@@ -61,6 +61,9 @@ whitelist function that uses the resulting schema.
 | 00910            | 00916        | agent_follows_another_me_runtime          |
 | 00911            | 00917        | context_restart_state                     |
 | 00912            | 00918        | voice_tts                                 |
+| 00913            | 00919        | message_team_protocol_snapshot            |
+| 00914            | 00920        | finalized_meetings_title                  |
+| 00915            | 00921        | voice_session_closing_unlock              |
 
 This sequence supports an empty database and an existing fork database,
 including one at version `00869`. Goose records numeric versions without a

@@ -124,6 +124,7 @@ const api: LingerDesktopApi = {
     },
     setBounds: (frameName, bounds) =>
       ipcRenderer.invoke(IPC.voiceWindowSetBounds, frameName, bounds),
+    showMainWindow: () => ipcRenderer.invoke(IPC.voiceWindowShowMain),
   },
   language: {
     set: (language) => ipcRenderer.invoke(IPC.languageSet, language),
@@ -200,6 +201,9 @@ const api: LingerDesktopApi = {
     deleteLastHour: () => ipcRenderer.invoke(IPC.screenRecallDeleteLastHour),
     deleteRecord: (recordId) =>
       ipcRenderer.invoke(IPC.screenRecallDeleteRecord, recordId),
+  },
+  piRuntime: {
+    prewarm: (reason) => ipcRenderer.invoke(IPC.piRuntimePrewarm, reason),
   },
   ...(process.platform === "darwin"
     ? {

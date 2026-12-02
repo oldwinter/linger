@@ -180,6 +180,9 @@ const fixture = async (
       },
     })),
   };
+  const piPrewarmer = {
+    prewarm: vi.fn(),
+  };
   const send = vi.fn();
   const mainFrame = { origin: SERVER };
   const webContents = { send, mainFrame };
@@ -215,6 +218,7 @@ const fixture = async (
         localModelsStorage,
         ...(options.badge ? { badge: options.badge } : {}),
         ...(options.tray ? { tray: options.tray } : {}),
+        piPrewarmer,
         ...(options.changelog ? { changelog: options.changelog } : {}),
       }),
     ],
@@ -262,6 +266,7 @@ const fixture = async (
     driverUpdater,
     herdrCoreBridge,
     localModelsStorage,
+    piPrewarmer,
     permissionCalls,
     permissions,
     language,
@@ -898,6 +903,40 @@ describe("DesktopIpcModule permissions", () => {
   });
 });
 
+describe("DesktopIpcModule piRuntime", () => {
+  it("accepts byok, local, and pi reasons from the trusted main frame", async () => {
+    const f = await fixture();
+    expect(
+      await f.invoke(IPC.piRuntimePrewarm, SERVER, "byok"),
+    ).toBeUndefined();
+    expect(
+      await f.invoke(IPC.piRuntimePrewarm, SERVER, "local"),
+    ).toBeUndefined();
+    expect(await f.invoke(IPC.piRuntimePrewarm, SERVER, "pi")).toBeUndefined();
+    expect(f.piPrewarmer.prewarm.mock.calls).toEqual([
+      ["settings:byok"],
+      ["settings:local"],
+      ["settings:pi"],
+    ]);
+    await f.host.stop("quit");
+  });
+
+  it("rejects invalid reasons, cross-origin callers, and subframes", async () => {
+    const f = await fixture();
+    for (const bad of ["codex", "claude", "subscription", "", 123, null]) {
+      expect(() => f.invoke(IPC.piRuntimePrewarm, SERVER, bad)).toThrow();
+    }
+    expect(() =>
+      f.invoke(IPC.piRuntimePrewarm, "https://evil.example.com", "byok"),
+    ).toThrow("Not allowed");
+    expect(() =>
+      f.invokeSubframe(IPC.piRuntimePrewarm, SERVER, "byok"),
+    ).toThrow("Not allowed");
+    expect(f.piPrewarmer.prewarm).not.toHaveBeenCalled();
+    await f.host.stop("quit");
+  });
+});
+
 describe("DesktopIpcModule changelog", () => {
   const sampleFeed: DesktopChangelogFeed = {
     schema: 1,
@@ -993,6 +1032,22 @@ describe("DesktopIpcModule changelog", () => {
       ).toThrow("Not allowed");
     }
     expect(getChangelog).not.toHaveBeenCalled();
+    await f.host.stop("quit");
+  });
+});
+
+describe("DesktopIpcModule voiceWindow", () => {
+  it("shows and focuses the main window for same-origin main-frame requests only", async () => {
+    const f = await fixture();
+    await f.invoke(IPC.voiceWindowShowMain, SERVER);
+    expect(f.windows.show).toHaveBeenCalledOnce();
+    expect(() =>
+      f.invoke(IPC.voiceWindowShowMain, "https://evil.example.com"),
+    ).toThrow("Not allowed");
+    expect(() => f.invokeSubframe(IPC.voiceWindowShowMain, SERVER)).toThrow(
+      "Not allowed",
+    );
+    expect(f.windows.show).toHaveBeenCalledOnce();
     await f.host.stop("quit");
   });
 });

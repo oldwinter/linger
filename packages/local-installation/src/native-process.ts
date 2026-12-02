@@ -922,7 +922,6 @@ async function stopLease(
   let lastRefreshAt = Date.now();
   let tracked: number[] = [];
   let ownedFresh = true;
-  let drainedDescendants = false;
   for (let attempt = 0; ; attempt++) {
     if (ownedFresh) {
       for (const candidate of owned) {
@@ -937,7 +936,6 @@ async function stopLease(
       tracked = owned
         .filter((candidate) => candidate.pid !== record.pid)
         .map((candidate) => candidate.pid);
-      if (tracked.length) drainedDescendants = true;
       ownedFresh = false;
     }
     if (!tracked.length || Date.now() >= deadline) break;
@@ -962,7 +960,6 @@ async function stopLease(
   // Keep the supervisor alive until separate-group descendants are reclaimed.
   const forceDeadline = Date.now() + 5_000;
   while (owned.some((candidate) => candidate.pid !== record.pid)) {
-    drainedDescendants = true;
     const forced: number[] = [];
     for (const candidate of owned) {
       if (candidate.pid === record.pid) continue;
@@ -989,15 +986,16 @@ async function stopLease(
         `Native ${name} still has live descendants; identity record retained.`,
       );
   }
-  let owner = owned.find((candidate) => candidate.pid === record.pid);
-  if (owner && drainedDescendants) {
-    // Allow the supervisor to reap its exited child, flush final redacted log
-    // output, log its stop_requested exit entry, and self-exit before
-    // escalating to SIGKILL.
+  const owner = owned.find((candidate) => candidate.pid === record.pid);
+  if (owner) {
+    // Allow the supervisor a bounded grace window to reap its exited child,
+    // flush final redacted log output, record the `stop_requested` exit line,
+    // and self-exit before escalating to SIGKILL.
     const selfExitDeadline = Date.now() + POSIX_SUPERVISOR_SELF_EXIT_WAIT_MS;
+    let ownerAlive = true;
     for (let poll = 0; ; poll++) {
       if (!(await stillLive(record.pid))) {
-        owner = undefined;
+        ownerAlive = false;
         break;
       }
       const remaining = selfExitDeadline - Date.now();
@@ -1009,15 +1007,15 @@ async function stopLease(
         ),
       );
     }
-  }
-  if (owner) {
-    await signalOwned(owner, "SIGKILL");
-    // Wait briefly for the supervisor itself to exit before the full lease and
-    // process-group check so the first confirmation scan settles immediately.
-    const ownerDeadline = Date.now() + POSIX_LEASE_REFRESH_MS;
-    for (let poll = 0; Date.now() < ownerDeadline; poll++) {
-      if (!(await stillLive(record.pid))) break;
-      await pollDelay(poll);
+    if (ownerAlive && (await stillLive(record.pid))) {
+      await signalOwned(owner, "SIGKILL");
+      // Wait briefly for the supervisor itself to exit before the full lease and
+      // process-group check so the first confirmation scan settles immediately.
+      const ownerDeadline = Date.now() + POSIX_LEASE_REFRESH_MS;
+      for (let poll = 0; Date.now() < ownerDeadline; poll++) {
+        if (!(await stillLive(record.pid))) break;
+        await pollDelay(poll);
+      }
     }
   }
   // A supervisor that checked for the stop request just before it was

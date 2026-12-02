@@ -16,7 +16,7 @@ import {
   VoiceControlContext,
   type VoiceControlContextValue,
 } from "./voice-control-context";
-import { isActiveCapture } from "./voice-control-helpers";
+import { isForegroundCapture } from "./voice-control-helpers";
 import {
   subscribeSpeechConfigChanged,
   subscribeVoiceMediaPolicy,
@@ -66,10 +66,13 @@ function useVoiceControlProviderValue(
   const navigate = useNavigate();
   const state = useVoiceControlState(tenantId, runtime);
   const {
+    asrFailure,
+    asrLoading,
     boundDevice,
     captureState,
     captureSyncStatus,
     composerMicrophoneActive,
+    connectingPhase,
     devices,
     listenerError,
     listenerStatus,
@@ -129,6 +132,7 @@ function useVoiceControlProviderValue(
       runtime,
       tenantId,
       navigate,
+      cleanupMedia,
       enable,
       ensureTarget,
       setMicrophoneMuted,
@@ -183,7 +187,7 @@ function useVoiceControlProviderValue(
         state.refs.enablePromiseRef.current ??
         state.refs.leavePromiseRef.current;
       if (
-        isActiveCapture(state.refs.captureRef.current) ||
+        isForegroundCapture(state.refs.captureRef.current) ||
         state.refs.composerLeaseRef.current ||
         busyPromise
       ) {
@@ -283,7 +287,7 @@ function useVoiceControlProviderValue(
   const applyCapture = useCallback(
     (next: TeamHubVoiceCapture) => {
       const current = state.refs.captureRef.current;
-      if (isActiveCapture(current) && current?.id !== next.id) return;
+      if (isForegroundCapture(current) && current?.id !== next.id) return;
       setCapture(next);
     },
     [setCapture, state.refs],
@@ -294,10 +298,13 @@ function useVoiceControlProviderValue(
       acquireComposerMicrophone,
       adoptMicrophone,
       applyCapture,
+      asrFailure,
+      asrLoading,
       boundDevice,
       captureSyncStatus,
       captureState,
       composerMicrophoneActive,
+      connectingPhase,
       connectDevice,
       devices,
       discoverDevices,
@@ -321,6 +328,7 @@ function useVoiceControlProviderValue(
       stopCapture,
       targetAgentName,
       targetRoomId,
+      tenantId,
       transcriptItems: visibleTranscriptItems,
       transcriptStatus,
     }),
@@ -328,10 +336,13 @@ function useVoiceControlProviderValue(
       acquireComposerMicrophone,
       adoptMicrophone,
       applyCapture,
+      asrFailure,
+      asrLoading,
       boundDevice,
       captureSyncStatus,
       captureState,
       composerMicrophoneActive,
+      connectingPhase,
       connectDevice,
       devices,
       discoverDevices,
@@ -354,6 +365,7 @@ function useVoiceControlProviderValue(
       stopCapture,
       targetAgentName,
       targetRoomId,
+      tenantId,
       visibleTranscriptItems,
       transcriptStatus,
     ],

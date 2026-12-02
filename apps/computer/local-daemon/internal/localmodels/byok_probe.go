@@ -36,6 +36,7 @@ const (
 	maxByokURLPathBytes      = 256
 	maxByokAPIKeyBytes       = 4096
 	maxByokProbeBytes        = 8 << 20
+	maxByokErrorBytes        = 64 << 10
 	maxByokListedModels      = 1000
 	byokAnthropicAPIVersion  = "2023-06-01"
 	byokUserAgent            = "linger-computer-daemon"
@@ -548,23 +549,8 @@ func callByokJSON(ctx context.Context, client *http.Client, method, targetURL, p
 		}
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, &ModelSourceError{
-			Code:    "BYOK_AUTH_FAILED",
-			Message: sanitizeModelSourceMessage(fmt.Sprintf("%s rejected the API key (HTTP %d).", targetURL, resp.StatusCode), "The BYOK endpoint rejected the API key.", apiKey),
-		}
-	}
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, &ModelSourceError{
-			Code:    "BYOK_NOT_FOUND",
-			Message: sanitizeModelSourceMessage(fmt.Sprintf("%s returned HTTP 404: the address or the model was not found.", targetURL), "The BYOK endpoint or model was not found.", apiKey),
-		}
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &ModelSourceError{
-			Code:    "BYOK_UPSTREAM_REJECTED",
-			Message: sanitizeModelSourceMessage(fmt.Sprintf("%s returned HTTP %d.", targetURL, resp.StatusCode), "The BYOK endpoint rejected the request.", apiKey),
-		}
+		return nil, byokUpstreamStatusError(targetURL, resp.StatusCode, resp.Body, apiKey)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxByokProbeBytes+1))
 	if err != nil || len(raw) > maxByokProbeBytes {
@@ -577,6 +563,73 @@ func callByokJSON(ctx context.Context, client *http.Client, method, targetURL, p
 	return doc, nil
 }
 
+func byokUpstreamStatusError(targetURL string, statusCode int, body io.Reader, apiKey string) *ModelSourceError {
+	detail := readByokUpstreamErrorMessage(body)
+	switch {
+	case statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden:
+		raw := fmt.Sprintf("%s rejected the API key (HTTP %d).", targetURL, statusCode)
+		if detail != "" {
+			raw = fmt.Sprintf("%s rejected the API key (HTTP %d): %s", targetURL, statusCode, detail)
+		}
+		return &ModelSourceError{
+			Code:    "BYOK_AUTH_FAILED",
+			Message: sanitizeModelSourceMessage(raw, "The BYOK endpoint rejected the API key.", apiKey),
+		}
+	case statusCode == http.StatusNotFound:
+		raw := fmt.Sprintf("%s returned HTTP 404: the address or the model was not found.", targetURL)
+		if detail != "" {
+			raw = fmt.Sprintf("%s returned HTTP 404: %s", targetURL, detail)
+		}
+		return &ModelSourceError{
+			Code:    "BYOK_NOT_FOUND",
+			Message: sanitizeModelSourceMessage(raw, "The BYOK endpoint or model was not found.", apiKey),
+		}
+	default:
+		raw := fmt.Sprintf("%s returned HTTP %d.", targetURL, statusCode)
+		if detail != "" {
+			raw = fmt.Sprintf("%s returned HTTP %d: %s", targetURL, statusCode, detail)
+		}
+		return &ModelSourceError{
+			Code:    "BYOK_UPSTREAM_REJECTED",
+			Message: sanitizeModelSourceMessage(raw, "The BYOK endpoint rejected the request.", apiKey),
+		}
+	}
+}
+
+func readByokUpstreamErrorMessage(body io.Reader) string {
+	if body == nil {
+		return ""
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, maxByokErrorBytes))
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return ""
+	}
+	switch errField := doc["error"].(type) {
+	case map[string]any:
+		if msg, ok := errField["message"].(string); ok {
+			if trimmed := strings.TrimSpace(msg); trimmed != "" {
+				return trimmed
+			}
+		}
+	case string:
+		if trimmed := strings.TrimSpace(errField); trimmed != "" {
+			return trimmed
+		}
+	}
+	for _, key := range []string{"message", "detail"} {
+		if msg, ok := doc[key].(string); ok {
+			if trimmed := strings.TrimSpace(msg); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
 // ProbeByokUpstream sends one small request in the endpoint's wire format and
 // inspects the model list (best-effort) for its context window.
 func ProbeByokUpstream(ctx context.Context, client *http.Client, endpoint ByokEndpoint) (ByokCredentials, error) {
@@ -584,13 +637,15 @@ func ProbeByokUpstream(ctx context.Context, client *http.Client, endpoint ByokEn
 	switch endpoint.Protocol {
 	case "openai-responses":
 		body["input"] = "Reply with OK."
-		body["max_output_tokens"] = 16
 		body["stream"] = false
 	case "openai-chat":
+		// Output token limits are optional on Chat Completions; newer OpenAI
+		// models reject max_tokens while older compatible gateways reject
+		// max_completion_tokens, so omit both on the minimal probe.
 		body["messages"] = []map[string]string{{"role": "user", "content": "Reply with OK."}}
-		body["max_tokens"] = 16
 		body["stream"] = false
 	case "anthropic":
+		// Anthropic Messages requires max_tokens on every request.
 		body["messages"] = []map[string]string{{"role": "user", "content": "Reply with OK."}}
 		body["max_tokens"] = 16
 	default:

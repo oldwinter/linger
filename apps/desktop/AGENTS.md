@@ -546,8 +546,14 @@ Gateway and runs Agents. The daemon exits with the app.
   `LOCAL_MODELS_RECOVERY_REQUIRED` failure says the local model service didn't
   start or couldn't be verified and ends with
   `Details (<errorCauseCode>): <job message>`, which carries the localmodels
-  tool's own reason; only `INSUFFICIENT_VRAM` (or `VRAM_INSUFFICIENT`) blames
-  GPU memory. While installing or resuming, `LocalServer`
+  tool's own reason; only `INSUFFICIENT_VRAM`, `VRAM_INSUFFICIENT`,
+  `STACK_VRAM_INSUFFICIENT`, or a job with `errorGpuMemory` (a `library`
+  refusal such as `LOAD_NO_ROOM` on a `gpu:<index>` pool) blames GPU memory.
+  That failure is not retried on the same plan, since the GPU is still busy a moment later; the install replans once
+  (a replan that only offers the plan that just failed keeps that failure as
+  the reason), and if it still fails the error carries `local_model_gpu_memory` so the
+  setup page says it in the person's language, with the free and needed GPU
+  memory in GiB when the installer job has `errorGpuMemory`. While installing or resuming, `LocalServer`
   emits `local-server.busy` so `PowerGuard` keeps the system from suspending
   mid-download without toggling the saved `preventSleep` preference. An install that stopped
   before the computer enrolled is not resumed: setup shows again and Install
@@ -835,10 +841,11 @@ Gateway and runs Agents. The daemon exits with the app.
   compositor. Its title is the one
   the page gives it in the interface language (in English, "Meeting"); a blank
   title keeps "Linger". It cannot be minimized, and closing it ends the call or
-  the recording; it has no way back into the page or to the main window, and
-  the app has no in-page voice windows. `lingerDesktop.voiceWindow.floats`
-  tells the SPA the app supports this; an app without `voiceWindow` keeps the
-  in-page windows.
+  the recording. `lingerDesktop.voiceWindow.floats` tells the SPA the app
+  supports floating voice windows (an app without `voiceWindow` keeps in-page
+  windows), and `lingerDesktop.voiceWindow.showMainWindow` (main-frame
+  same-origin IPC) restores and focuses the main window when a floating voice
+  window navigates it (for example to Settings › Voice).
   Stacking (`voiceWindowLevel`, `voiceWindowOptions`): macOS floats it at
   `floating` on every Space and over full-screen apps; Windows and Linux use
   `pop-up-menu`, because Electron moves a Windows window at the levels up to
@@ -908,7 +915,29 @@ Gateway and runs Agents. The daemon exits with the app.
   `localServer.owned()` reports whether the window points at this app's own
   local installation regardless of startup/resume readiness, so the SPA can hide
   CLI daemon download entry points even during hot start or install-time
-  preload.
+  preload; and optional `piRuntime.prewarm(reason)` (main-frame, same-origin
+  guarded `pi-runtime.prewarm`) lets Settings › Models trigger intent-based Pi
+  prewarming on the local Desktop computer.
+- `src/main/bundled-pi-prewarm.ts`: `BundledPiPrewarmer` silently runs the
+  bundled Pi CLI (`resources/cli/computer-tools/bin/pi.exe` on Windows,
+  `bin/pi` on POSIX) with hardcoded `["--version"]` and sanitized child
+  environment (`ELECTRON_RUN_AS_NODE`, `NODE_PATH`, and `NODE_OPTIONS`
+  stripped) at most once per app session to warm OS/AV scanning and Node.js
+  compile cache. It never runs on app startup, initial setup load, auto-advice,
+  arrow-key traversal across setup cards, or any Codex, Claude Code,
+  Antigravity, Subscription, remote-computer, or Voice path; it triggers only
+  on explicit user intent for Local Model, BYOK, or Pi in the Setup wizard
+  (`local.pi.prewarm` on explicit card click/commit, continuing into Local/BYOK
+  settings, opening the sign-in BYOK form, or deterministic Pi-only setup
+  commands) or Settings › Models on this local Desktop computer (when already
+  on `local`/`byok`, when explicitly opening the `BYOK` tab, or when initiating
+  a local model `Download`, `Load`, or `Use for Agents` action — never when a
+  Subscription computer opens Settings › Models or visits `Voice`). A bounded
+  45 s timeout and a `BundledPiPrewarm` shutdown module in `ModuleHost.stop()`
+  tear down any in-flight process tree (`taskkill /T /F` with direct
+  `child.kill()` fallback on spawn error, non-zero exit, or `stopWaitMs`
+  timeout on Windows; `SIGTERM` -> `SIGKILL` on POSIX, bounded to 2.5 s) so
+  quit, restart, and updates never leak handles.
 - `src/shared/api.ts`, `src/shared/shell.ts`: preload contract types and IPC
   channel names.
 - `src/main/computer-daemon.ts`: ComputerDaemon. While the computer is

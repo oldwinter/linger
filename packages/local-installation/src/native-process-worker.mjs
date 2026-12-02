@@ -285,17 +285,32 @@ try {
     const wait =
       policy.delaysMs[Math.min(exits.length, policy.delaysMs.length) - 1];
     note(`${exit} restarting_in_ms=${wait}`);
-    await new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        cancelBackoff = undefined;
-        resolve();
-      }, wait);
-      cancelBackoff = () => {
-        clearTimeout(timer);
-        cancelBackoff = undefined;
-        resolve();
-      };
-    });
+    // Poll briefly for `.stop` during the restart delay so an intended stop
+    // cancels and exits cleanly without waiting for the full backoff window.
+    const waitUntil = Date.now() + wait;
+    while (!termRequested && !stopRequested()) {
+      const remaining = waitUntil - Date.now();
+      if (remaining <= 0) break;
+      await new Promise((resolve) => {
+        const timer = setTimeout(
+          () => {
+            cancelBackoff = undefined;
+            resolve();
+          },
+          Math.min(remaining, 50),
+        );
+        cancelBackoff = () => {
+          clearTimeout(timer);
+          cancelBackoff = undefined;
+          resolve();
+        };
+      });
+    }
+    if (termRequested || stopRequested()) {
+      stopReason = "stop_requested";
+      note("restart cancelled reason=stop_requested");
+      break;
+    }
     // What the exited service started would hold its port and files.
     await endLeftovers(lease);
     if (termRequested || stopRequested()) {
@@ -315,13 +330,11 @@ try {
   if (termRequested) {
     await terminateTreeAndExit();
   }
-  if (
-    process.platform === "win32" &&
-    (stopReason === "stop_requested" || stopRequested())
-  ) {
-    // On Windows, parent links are already severed once the direct child exits
-    // and the installer owns stopping the full tree leaves-first after writing
-    // `.stop`, so skip the PowerShell lease check and exit immediately.
+  if (stopReason === "stop_requested" || stopRequested()) {
+    // Once `.stop` is on disk, `stopNativeProcess` owns stopping every leased
+    // descendant (including separate groups on POSIX and the full tree on
+    // Windows), so flush and exit immediately instead of running a slow
+    // process-table scan before exiting.
     closeSync(output.fd);
     process.exit(0);
   }

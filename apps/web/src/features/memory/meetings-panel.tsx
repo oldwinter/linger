@@ -152,17 +152,24 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
       items: needle
         ? items.filter((item) =>
             // "meeting" finds every entry whatever the language on screen.
-            `meeting ${meetingName(item)} ${item.recordingFilename} ${item.title ?? ""} ${item.summary ?? ""} ${date} ${item.time} ${formatMeetingDay(date)}`
+            `meeting ${meetingName(item)} ${formatMeetingWhen(date, item.time, t)} ${item.recordingFilename} ${item.title ?? ""} ${item.customTitle ?? ""} ${item.summary ?? ""} ${date} ${item.time} ${formatMeetingDay(date)}`
               .toLowerCase()
               .includes(needle),
           )
         : items,
     }))
     .filter((day) => day.items.length > 0);
-  function meetingName(meeting: { date: string; time: string }) {
-    return t(m.meetingNamed, {
-      when: formatMeetingWhen(meeting.date, meeting.time, t),
-    });
+  function meetingName(meeting: {
+    date: string;
+    time: string;
+    title?: string;
+  }) {
+    return (
+      meeting.title ??
+      t(m.meetingNamed, {
+        when: formatMeetingWhen(meeting.date, meeting.time, t),
+      })
+    );
   }
   const dayRefs = useRef(new Map<string, HTMLElement>());
   // A day chosen on the calendar brings its meetings into view.
@@ -502,7 +509,10 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
                           {day.items.map((meeting) => {
                             const to = meetingPath(tenantId, meeting.id);
                             const name = meetingName(meeting);
-                            const detail = [meeting.title, meeting.summary]
+                            const detail = [
+                              meeting.customTitle,
+                              meeting.summary,
+                            ]
                               .filter(Boolean)
                               .join(" · ");
                             return (
@@ -512,6 +522,11 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
                               >
                                 <Link
                                   className="flex min-w-0 flex-1 items-baseline gap-2 py-2 text-sm text-app-ink"
+                                  title={
+                                    meeting.title
+                                      ? `${meeting.title} · ${formatMeetingWhen(meeting.date, meeting.time, t)}`
+                                      : undefined
+                                  }
                                   to={to}
                                 >
                                   <span className="shrink-0">{name}</span>
@@ -521,6 +536,11 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
                                     </span>
                                   ) : null}
                                 </Link>
+                                {meeting.title ? (
+                                  <span className="shrink-0 text-xs tabular-nums text-app-muted">
+                                    {meeting.time.slice(0, 5)}
+                                  </span>
+                                ) : null}
                                 {meeting.summaryReady ? (
                                   <StatusPill tone="neutral">
                                     {t(m.summary)}

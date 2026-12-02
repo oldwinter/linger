@@ -1605,6 +1605,39 @@ describe("MeetingPage", () => {
       "/t/tenant-northstar/library?tab=meetings&meetings=7d",
     );
   });
+
+  it("replaces the meeting heading and sidebar row with the generated title", async () => {
+    const runtime = await loggedInRuntime();
+    const base = meetingEntry();
+    const entry = meetingEntry({
+      title: "Architecture review",
+      meeting: { ...base.meeting!, title: "Architecture review" },
+    });
+    serveMeetings(runtime, [entry]);
+    renderPage(runtime, `?entry=${entry.id}`);
+
+    const reader = await screen.findByRole("article", { name: "Meeting" });
+    expect(
+      within(reader).getByRole("heading", {
+        name: "Architecture review",
+        level: 2,
+      }),
+    ).toBeVisible();
+    expect(within(reader).getByText("Sep 23, 14:30 · Read only")).toBeVisible();
+    const sidebarLink = await screen.findByRole("link", {
+      name: "Architecture review",
+    });
+    expect(sidebarLink).toHaveAttribute(
+      "title",
+      "Architecture review · 2026-09-23 14:30:05",
+    );
+    fireEvent.click(
+      within(reader).getByRole("button", { name: "Meeting actions" }),
+    );
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    const dialog = screen.getByRole("dialog", { name: "Delete meeting" });
+    expect(within(dialog).getByText("Architecture review")).toBeVisible();
+  });
 });
 
 /** The summary the reader shows for the seeded meeting, with its own title. */

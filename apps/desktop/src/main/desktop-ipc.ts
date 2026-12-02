@@ -13,6 +13,7 @@ import {
 import { LANGUAGES } from "../i18n/language.js";
 import type { BundleStoreModule } from "./bundle-store.js";
 import type { BundleUpdaterModule } from "./bundle-updater.js";
+import type { BundledPiPrewarmHost } from "./bundled-pi-prewarm.js";
 import type { ChangelogReader } from "./changelog.js";
 import type { ComputerDaemonModule } from "./computer-daemon.js";
 import { configuredUpdateFeedUrl, type WorkspaceGrant } from "./config.js";
@@ -132,6 +133,7 @@ const optionalDurationMsInput = z
 const sentinelTriggerStatusInput = z.enum(["pending", "accepted", "dismissed"]);
 const blockedEntryInput = z.string().trim().min(1).max(200);
 const plainObjectInput = z.record(z.string(), z.unknown());
+const piPrewarmReasonInput = z.enum(["byok", "local", "pi"]);
 
 const view = (grant: WorkspaceGrant): WorkspaceGrantView => ({ ...grant });
 
@@ -169,6 +171,7 @@ export class DesktopIpcModule implements Module {
   readonly #localModelsStorage: LocalModelsStorageHost | undefined;
   readonly #ambientSentinel: AmbientSentinelModule | undefined;
   readonly #screenRecall: ScreenRecallModule | undefined;
+  readonly #piPrewarmer: BundledPiPrewarmHost | undefined;
   readonly #changelog: ChangelogReader | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
@@ -183,6 +186,7 @@ export class DesktopIpcModule implements Module {
     localModelsStorage?: LocalModelsStorageHost;
     ambientSentinel?: AmbientSentinelModule;
     screenRecall?: ScreenRecallModule;
+    piPrewarmer?: BundledPiPrewarmHost;
     changelog?: ChangelogReader;
   }) {
     this.#badge = options.badge;
@@ -195,6 +199,7 @@ export class DesktopIpcModule implements Module {
     this.#localModelsStorage = options.localModelsStorage;
     this.#ambientSentinel = options.ambientSentinel;
     this.#screenRecall = options.screenRecall;
+    this.#piPrewarmer = options.piPrewarmer;
     this.#changelog = options.changelog;
   }
 
@@ -472,6 +477,11 @@ export class DesktopIpcModule implements Module {
       );
     }
 
+    handleMainFrame(IPC.voiceWindowShowMain, () => {
+      windows.show();
+      if (process.platform === "darwin") app.focus({ steal: true });
+    });
+
     const localModelsStorage = this.#localModelsStorage;
     if (localModelsStorage) {
       handleMainFrame(IPC.localModelsStorageOpenFolder, () =>
@@ -563,6 +573,13 @@ export class DesktopIpcModule implements Module {
       handleMainFrame(IPC.screenRecallDeleteRecord, (recordId) =>
         screenRecall.deleteRecord(ambientIdInput.parse(recordId)),
       );
+    }
+
+    const piPrewarmer = this.#piPrewarmer;
+    if (piPrewarmer) {
+      handleMainFrame(IPC.piRuntimePrewarm, (reason) => {
+        piPrewarmer.prewarm(`settings:${piPrewarmReasonInput.parse(reason)}`);
+      });
     }
 
     const push = (): void => {

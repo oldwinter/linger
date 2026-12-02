@@ -312,6 +312,16 @@ export function MeetingReader({
   }, [meeting.summary_ready]);
   const when = meetingWhen(entry.path);
   const title = meetingTitle(entry);
+  const whenLabel = when
+    ? formatMeetingWhen(when.date, when.time, t)
+    : undefined;
+  const generatedTitle = meeting.title?.trim() || undefined;
+  const heading =
+    generatedTitle ??
+    (whenLabel ? t(m.meetingHeading, { when: whenLabel }) : entry.title);
+  const displayName =
+    generatedTitle ??
+    (whenLabel ? t(m.meetingNamed, { when: whenLabel }) : entry.title);
   // The bar already owns this recording, so the page must not start a second one.
   const soundStayed = useCarriedMeeting()?.meetingId === entry.id;
   const trackAction = useMeetingActionTrack({
@@ -423,6 +433,7 @@ export function MeetingReader({
       }
     }
   }
+  // The Session page's H1 is a generated recording ID, not a reader title.
   const summaryMarkdown = useMemo(
     () => entry.content.replace(/^#[ \t]+[^\n]*\n?/mu, ""),
     [entry.content],
@@ -564,14 +575,12 @@ export function MeetingReader({
     >
       <header className="mb-4 flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-[12rem] flex-1">
-          <h2 className="break-words text-xl text-app-ink">
-            {when
-              ? t(m.meetingHeading, {
-                  when: formatMeetingWhen(when.date, when.time, t),
-                })
-              : entry.title}
-          </h2>
-          <p className="mt-1 text-xs text-app-muted">{t(m.readOnly)}</p>
+          <h2 className="break-words text-xl text-app-ink">{heading}</h2>
+          <p className="mt-1 text-xs text-app-muted">
+            {generatedTitle && whenLabel
+              ? `${whenLabel} · ${t(m.readOnly)}`
+              : t(m.readOnly)}
+          </p>
           {toldSentence ? (
             <p className="mt-3 text-sm text-app-ink">
               <span className="text-app-muted">
@@ -613,13 +622,7 @@ export function MeetingReader({
       {deleting ? (
         <HideMeetingDialog
           captureId={meeting.capture_id}
-          name={
-            when
-              ? t(m.meetingNamed, {
-                  when: formatMeetingWhen(when.date, when.time, t),
-                })
-              : entry.title
-          }
+          name={displayName}
           onClose={() => setDeleting(false)}
           onHidden={onHidden}
           tenantId={tenantId}

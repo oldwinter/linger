@@ -4016,6 +4016,24 @@ func (e PersonalProfileSourceSelectionKind) Valid() bool {
 	}
 }
 
+// Defines values for PersonalProfileTimelineEntryKind.
+const (
+	Education  PersonalProfileTimelineEntryKind = "education"
+	Employment PersonalProfileTimelineEntryKind = "employment"
+)
+
+// Valid indicates whether the value is a known member of the PersonalProfileTimelineEntryKind enum.
+func (e PersonalProfileTimelineEntryKind) Valid() bool {
+	switch e {
+	case Education:
+		return true
+	case Employment:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for PersonalWikiFailureReason.
 const (
 	PersonalWikiFailureReasonComputerOffline     PersonalWikiFailureReason = "computer_offline"
@@ -10083,8 +10101,11 @@ type MeetingFiles struct {
 	StartedAt           time.Time `json:"started_at"`
 
 	// SummaryPath Reader-facing Markdown path under timeline/meetings in the personal memory tree.
-	SummaryPath          *string `json:"summary_path,omitempty"`
-	SummaryReady         bool    `json:"summary_ready"`
+	SummaryPath  *string `json:"summary_path,omitempty"`
+	SummaryReady bool    `json:"summary_ready"`
+
+	// Title Generated meeting title from ready quick notes when available.
+	Title                *string `json:"title,omitempty"`
 	TranscriptDocumentId string  `json:"transcript_document_id"`
 	TranscriptVersionId  string  `json:"transcript_version_id"`
 }
@@ -10861,15 +10882,21 @@ type PersonalProfileSourceSelection struct {
 // PersonalProfileSourceSelectionKind defines model for PersonalProfileSourceSelection.Kind.
 type PersonalProfileSourceSelectionKind string
 
-// PersonalProfileTimelineEntry One education or work entry; period and organization are required, and an empty place, role or description means the value is unknown.
+// PersonalProfileTimelineEntry One employment or education entry; period and organization are required, and an empty place, role or description means the value is unknown.
 type PersonalProfileTimelineEntry struct {
-	Description  string   `json:"description"`
-	Details      []string `json:"details"`
-	Organization string   `json:"organization"`
-	Period       string   `json:"period"`
-	Place        string   `json:"place"`
-	Role         string   `json:"role"`
+	Description string   `json:"description"`
+	Details     []string `json:"details"`
+
+	// Kind Whether a timeline entry represents formal employment (jobs, internships, founding or running a company, faculty or research appointments, or ongoing consulting/independent practice — never individual papers, projects, or conference reviewing/submissions) or education (schools, degrees, academic programs).
+	Kind         *PersonalProfileTimelineEntryKind `json:"kind,omitempty"`
+	Organization string                            `json:"organization"`
+	Period       string                            `json:"period"`
+	Place        string                            `json:"place"`
+	Role         string                            `json:"role"`
 }
+
+// PersonalProfileTimelineEntryKind Whether a timeline entry represents formal employment (jobs, internships, founding or running a company, faculty or research appointments, or ongoing consulting/independent practice — never individual papers, projects, or conference reviewing/submissions) or education (schools, degrees, academic programs).
+type PersonalProfileTimelineEntryKind string
 
 // PersonalWiki defines model for PersonalWiki.
 type PersonalWiki struct {
@@ -13182,8 +13209,14 @@ type VoiceSession struct {
 	Purpose           VoiceSessionPurpose `json:"purpose"`
 
 	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	RoomId Id                 `json:"room_id"`
-	Status VoiceSessionStatus `json:"status"`
+	RoomId Id `json:"room_id"`
+
+	// RuntimeFailureCode Live ASR failure code reported by the active Voice Runtime participant for the current publisher generation. Absent when the runtime is ready or has not reported a failure.
+	RuntimeFailureCode *string `json:"runtime_failure_code,omitempty"`
+
+	// RuntimeFailureTerminal Whether the Voice Runtime stopped retrying live transcription for the current publisher generation.
+	RuntimeFailureTerminal *bool              `json:"runtime_failure_terminal,omitempty"`
+	Status                 VoiceSessionStatus `json:"status"`
 
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId Id `json:"tenant_id"`

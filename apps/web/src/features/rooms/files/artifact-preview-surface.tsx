@@ -9,7 +9,6 @@ import {
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
 import { Spinner } from "@/components/ui/spinner";
-import { formatBytes } from "@/lib/format-bytes";
 import { Icon } from "@/components/ui/icon";
 import { useEffect, useRef, useState } from "react";
 
@@ -18,6 +17,7 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { formatBytes } from "@/lib/format-bytes";
 import type {
   TeamHubDocument,
   TeamHubDocumentVersion,

@@ -35,7 +35,7 @@ and aliases.
     README.md
     me/{memory,profile}.md
     timeline/{daily,weekly}/<date>.md
-    timeline/meetings/YYYY-MM-DD HH-MM-SS.md
+    timeline/meetings/YYYY-MM-DD HH-MM-SS.md  (or YYYY-MM-DD HH-MM-SS - <Title>.md once titled)
     knowledge/{people,clients,projects,topics}/<title>.md
   memory-state/
     evidence/<date>/sessions/            # raw material and collection checkpoints
@@ -131,9 +131,9 @@ Memory's SQL references only these two schemas and that the pool is created only
 - `subject_rooms`, `conversation_messages`, `message_attachments`: the Rooms a subject may remember (the AnotherMe or
   the Human is a listed member and the Room is not deleted), with their conversation messages and attachments (the
   `message_attachments` view expands the `messages.attachments` list).
-- `subject_recordings`: the finished text transcripts in those Rooms. Private questions and task requests go only to
+- `subject_recordings`: the finished text transcripts in those Rooms, with the generated `quick_notes` title once ready. Private questions and task requests go only to
   the recorder's own AnotherMe.
-- `finalized_meetings` and `human_can_read_document()`: a meeting is listed while both its recording and transcript Documents are active; `hidden_meetings` holds the meetings the Space's Human removed (hid) from Meetings.
+- `finalized_meetings` and `human_can_read_document()`: a meeting is listed while both its recording and transcript Documents are active, carrying the generated `quick_notes` title once ready; `hidden_meetings` holds the meetings the Space's Human removed (hid) from Meetings.
 - `profile_revision_dates`: when each Profile Revision was written, used as the Profile Raw's date.
 - `pocket_notes` and `personal_documents()`: Pocket Notes (without deleted dates), and the current personal
   documents in My Pages and in the mail-import Wiki sources; a native page gives the Markdown Export Artifact of its
@@ -804,6 +804,10 @@ and the Memory scheduler reconciles Daily and Weekly reports every minute.
 Each list holds at most 200 items, error summaries are cut
 to 300 characters, and no text is included. An unconfigured store returns `{"configured": false}`, a failed query
 returns `{"error": "unavailable"}`, and the other parts still return 200.
+
+An exhausted Daily that timed out identifies the model deadline in
+`terminal_reason` and includes the size of the saved evidence collection when
+available. Daily failure logs also report that size as `daily_evidence_bytes`.
 
 Session fact diagnostics are process-local (`scope: "process"`, `observed_since`) and reset on restart;
 zero means no observed failed syncs, not that all persisted sources have facts. Each failed Agent reports

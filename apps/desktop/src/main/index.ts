@@ -24,6 +24,7 @@ import { AppMenuModule } from "./app-menu.js";
 import { quitRequested } from "./app-window.js";
 import { BundleStoreModule } from "./bundle-store.js";
 import { BundleUpdaterModule } from "./bundle-updater.js";
+import { BundledPiPrewarmer } from "./bundled-pi-prewarm.js";
 import { ChangelogClient } from "./changelog.js";
 import { CredentialStore } from "./computer-credential.js";
 import {
@@ -339,6 +340,10 @@ async function main(): Promise<void> {
         }
       : {}),
   });
+  const piPrewarmer = new BundledPiPrewarmer({
+    computerToolsDir: computerToolsDirectory(),
+    log,
+  });
   const setup = new SetupWindowModule({
     preload: path.join(here, "../preload/setup.cjs"),
     version: VERSION,
@@ -350,6 +355,7 @@ async function main(): Promise<void> {
         app.setLoginItemSettings({ openAtLogin: on, args: ["--background"] }),
     },
     driverUpdater,
+    piPrewarmer,
     onClosedWithoutApp: () => app.quit(),
     ...(process.platform === "darwin"
       ? {
@@ -802,6 +808,14 @@ async function main(): Promise<void> {
       start: async () => {},
       stop: async () => {},
     },
+    {
+      name: "BundledPiPrewarm",
+      dependsOn: [],
+      start: async () => {},
+      stop: async () => {
+        await piPrewarmer.stop();
+      },
+    },
     bundleStore,
     healthWatchdog,
     language,
@@ -877,6 +891,7 @@ async function main(): Promise<void> {
       herdrCoreBridge,
       ambientSentinel,
       screenRecall,
+      piPrewarmer,
       localModelsStorage: new LocalModelsStorage({
         resolveBaseDir: () => daemon.localmodelsBaseDirectory(),
         openPath: (directoryPath) => shell.openPath(directoryPath),
