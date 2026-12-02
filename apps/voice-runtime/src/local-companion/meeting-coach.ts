@@ -1,0 +1,814 @@
+import { randomUUID } from "node:crypto";
+
+import type { JsonLogger } from "@linger/service-kit/node";
+import { z } from "zod";
+
+import {
+  extractJsonPayload,
+  type LocalJsonLlmClient,
+} from "./briefing-podcast.js";
+import {
+  assertLoopbackEndpoint,
+  createVoiceCompanionLogger,
+  VoiceCompanionError,
+} from "./loopback.js";
+
+export const COACH_CARD_CATEGORIES = [
+  "jargon_gloss",
+  "key_figure",
+  "commitment_or_risk",
+] as const;
+
+export type CoachCardCategory = (typeof COACH_CARD_CATEGORIES)[number];
+
+export interface MeetingPrivacyStatus {
+  readonly localOnly: true;
+  readonly cloudUploadBlocked: true;
+  readonly asrEndpointHost: string;
+  readonly llmEndpointHost: string | null;
+}
+
+export interface TranscriptChunkInput {
+  readonly id?: string;
+  readonly speaker: string;
+  readonly text: string;
+  readonly timestampMs: number;
+  readonly isFinal?: boolean;
+  readonly confidence?: number;
+}
+
+export interface StoredTranscriptChunk {
+  readonly id: string;
+  readonly speaker: string;
+  readonly text: string;
+  readonly timestampMs: number;
+  readonly isFinal: boolean;
+  readonly confidence?: number;
+}
+
+export interface CoachCard {
+  readonly id: string;
+  readonly category: CoachCardCategory;
+  readonly title: string;
+  readonly summary: string;
+  readonly followUpQuestion?: string;
+  readonly speaker: string;
+  readonly sourceExcerpt: string;
+  readonly dedupeKey: string;
+  readonly confidence: number;
+  readonly createdAtMs: number;
+  readonly pinned: boolean;
+  readonly origin: "local_llm" | "deterministic";
+}
+
+export interface CoachChunkResult {
+  readonly emittedCards: readonly CoachCard[];
+  readonly suppressedByDedupe: number;
+  readonly suppressedByRateLimit: number;
+  readonly suppressedByQuietMode: number;
+  readonly windowSize: number;
+}
+
+export interface MeetingCoachStateSnapshot {
+  readonly privacy: MeetingPrivacyStatus;
+  readonly quietMode: boolean;
+  readonly cards: readonly CoachCard[];
+  readonly pinnedCardIds: readonly string[];
+  readonly windowChunkCount: number;
+}
+
+export interface MeetingCoachOptions {
+  /** Required local loopback ASR endpoint (http/https/ws/wss on localhost/127.0.0.1/::1). */
+  readonly asrEndpointUrl: string;
+  /** Optional local loopback LLM client for live card enrichment. */
+  readonly llmClient?: LocalJsonLlmClient;
+  /** Sliding transcript context window duration in milliseconds. Defaults to 90s. */
+  readonly windowDurationMs?: number;
+  /** Maximum retained chunks in the sliding window. Defaults to 40. */
+  readonly maxWindowChunks?: number;
+  /** Deduplication horizon per normalized card key. Defaults to 5 minutes. */
+  readonly dedupeWindowMs?: number;
+  /** Minimum interval between emitted bursts in milliseconds. Defaults to 3s. */
+  readonly minEmissionIntervalMs?: number;
+  /** Maximum emitted cards allowed in a rolling 60-second window. Defaults to 6. */
+  readonly maxCardsPerMinute?: number;
+  /** Maximum emitted cards per single chunk burst. Defaults to 2. */
+  readonly maxCardsPerBurst?: number;
+  /** Maximum stored cards retained in session history. Defaults to 100. */
+  readonly maxRetainedCards?: number;
+  /** Optional extra domain glossary entries (`TERM` -> plain-English gloss). */
+  readonly customGlossary?: Readonly<Record<string, string>>;
+  /** Start in quiet mode (suppresses live card emissions until toggled active). */
+  readonly initialQuietMode?: boolean;
+  readonly logger?: JsonLogger;
+}
+
+interface CoachCardDraft {
+  readonly category: CoachCardCategory;
+  readonly title: string;
+  readonly summary: string;
+  readonly followUpQuestion?: string;
+  readonly speaker: string;
+  readonly sourceExcerpt: string;
+  readonly dedupeKey: string;
+  readonly confidence: number;
+  readonly origin: "local_llm" | "deterministic";
+}
+
+interface TrackedNumericClaim {
+  readonly unitKey: string;
+  readonly numericValue: number;
+  readonly display: string;
+  readonly speaker: string;
+  readonly timestampMs: number;
+}
+
+const DEFAULT_GLOSSARY: Readonly<Record<string, string>> = {
+  ARR: "Annual Recurring Revenue — annualized predictable subscription revenue.",
+  NRR: "Net Revenue Retention — revenue kept and expanded from existing customers over 12 months.",
+  EBITDA:
+    "Earnings Before Interest, Taxes, Depreciation, and Amortization — operating cash-flow proxy.",
+  CAC: "Customer Acquisition Cost — total sales and marketing spend per new customer.",
+  LTV: "Customer Lifetime Value — total gross margin expected over a customer relationship.",
+  TAM: "Total Addressable Market — upper bound of annual revenue demand.",
+  SLA: "Service Level Agreement — contractual uptime or response commitment with remedies.",
+  SLO: "Service Level Objective — internal reliability target tighter than the external SLA.",
+  P99: "99th-percentile latency — the slowest 1% tail experienced by users.",
+  RBAC: "Role-Based Access Control — permissions assigned through named roles rather than per-user rules.",
+  OIDC: "OpenID Connect — identity authentication layer built on top of OAuth 2.0.",
+  SSO: "Single Sign-On — centralized enterprise identity login across applications.",
+  SOC2: "SOC 2 — AICPA audit attesting security, availability, and confidentiality controls.",
+  DPA: "Data Processing Addendum — contractual privacy terms governing personal data handling.",
+  MSA: "Master Services Agreement — overarching legal framework for commercial engagements.",
+  MCP: "Model Context Protocol — open interface connecting models to local tools and context.",
+  RAG: "Retrieval-Augmented Generation — grounding model answers with freshly retrieved documents.",
+  LORA: "Low-Rank Adaptation — lightweight fine-tuning adapters layered onto frozen base weights.",
+  GGUF: "GGML Unified Format — quantized single-file weights format for local llama.cpp inference.",
+  VRAM: "Video RAM — high-bandwidth GPU memory holding active model weights and KV cache.",
+  KV: "Key-Value cache — GPU memory storing past token attention states during generation.",
+  VAD: "Voice Activity Detection — classifier separating human speech from silence or noise.",
+  ASR: "Automatic Speech Recognition — converting spoken audio into text transcripts.",
+  TTS: "Text-to-Speech — synthesizing spoken audio waveforms from text.",
+  WEBRTC:
+    "Web Real-Time Communication — low-latency peer media transport for audio and video.",
+  OKR: "Objectives and Key Results — goal-setting framework pairing outcomes with measurable metrics.",
+};
+
+const llmCardsSchema = z.object({
+  cards: z.array(
+    z.object({
+      category: z.enum(COACH_CARD_CATEGORIES),
+      title: z.string().trim().min(1).max(100),
+      summary: z.string().trim().min(1).max(320),
+      followUpQuestion: z.string().trim().min(1).max(200).optional(),
+      dedupeKey: z.string().trim().min(1).max(80).optional(),
+      confidence: z.number().min(0).max(1).optional(),
+    }),
+  ),
+});
+
+const ASR_ALLOWED_PROTOCOLS: readonly string[] = [
+  "http:",
+  "https:",
+  "ws:",
+  "wss:",
+];
+
+function normalizeKey(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replaceAll(/[^a-z0-9]+/gu, "_")
+    .replaceAll(/^_+|_+$/gu, "")
+    .slice(0, 80);
+}
+
+function clipExcerpt(text: string, maxLength = 160): string {
+  const normalized = text.trim().replaceAll(/\s+/gu, " ");
+  if (normalized.length <= maxLength) return normalized;
+  return `${normalized.slice(0, maxLength - 3)}...`;
+}
+
+function parseMagnitude(rawNum: string, suffix?: string): number {
+  const base = Number.parseFloat(rawNum.replaceAll(",", ""));
+  if (!Number.isFinite(base)) return Number.NaN;
+  const lowered = suffix?.toLowerCase() ?? "";
+  if (lowered === "k" || lowered === "thousand") return base * 1_000;
+  if (lowered === "m" || lowered === "million") return base * 1_000_000;
+  if (lowered === "b" || lowered === "billion") return base * 1_000_000_000;
+  return base;
+}
+
+function extractJargonDrafts(
+  chunk: StoredTranscriptChunk,
+  glossary: Readonly<Record<string, string>>,
+): CoachCardDraft[] {
+  const drafts: CoachCardDraft[] = [];
+  const text = chunk.text;
+  const upperNormalized = text.replaceAll(/soc\s+2/giu, "SOC2");
+
+  for (const [term, explanation] of Object.entries(glossary)) {
+    const escaped = term.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+    const regex = new RegExp(`\\b${escaped}\\b`, "iu");
+    if (!regex.test(upperNormalized)) continue;
+    const displayTerm = term === "SOC2" ? "SOC 2" : term;
+    drafts.push({
+      category: "jargon_gloss",
+      title: displayTerm,
+      summary: explanation,
+      speaker: chunk.speaker,
+      sourceExcerpt: clipExcerpt(text),
+      dedupeKey: `jargon:${normalizeKey(term)}`,
+      confidence: 0.92,
+      origin: "deterministic",
+    });
+  }
+
+  return drafts;
+}
+
+function extractFigureDraftsAndClaims(chunk: StoredTranscriptChunk): {
+  readonly drafts: readonly CoachCardDraft[];
+  readonly claims: readonly TrackedNumericClaim[];
+} {
+  const drafts: CoachCardDraft[] = [];
+  const claims: TrackedNumericClaim[] = [];
+  const text = chunk.text;
+
+  // Currency amounts: $120k, $2.4M, USD 45,000, EUR 12000
+  const currencyRegex =
+    /(?:(?:\$|USD\s*|EUR\s*|GBP\s*)(\d[\d,]*(?:\.\d+)?)\s*(k|m|b|thousand|million|billion)?\b)/giu;
+  for (const match of text.matchAll(currencyRegex)) {
+    const rawDisplay = match[0].trim();
+    const numeric = parseMagnitude(match[1] ?? "", match[2]);
+    if (!Number.isFinite(numeric)) continue;
+    const currencyPrefix = rawDisplay.startsWith("EUR")
+      ? "eur"
+      : rawDisplay.startsWith("GBP")
+        ? "gbp"
+        : "usd";
+    claims.push({
+      unitKey: `currency:${currencyPrefix}`,
+      numericValue: numeric,
+      display: rawDisplay,
+      speaker: chunk.speaker,
+      timestampMs: chunk.timestampMs,
+    });
+    drafts.push({
+      category: "key_figure",
+      title: `Budget / Price: ${rawDisplay}`,
+      summary: `${chunk.speaker} cited ${rawDisplay}. Verify scope, billing period, and approval threshold.`,
+      speaker: chunk.speaker,
+      sourceExcerpt: clipExcerpt(text),
+      dedupeKey: `figure:${currencyPrefix}:${Math.round(numeric)}`,
+      confidence: 0.95,
+      origin: "deterministic",
+    });
+  }
+
+  // Percentages: 18.5%, 99.95%
+  const percentRegex = /\b(\d{1,3}(?:\.\d+)?)\s*%/gu;
+  for (const match of text.matchAll(percentRegex)) {
+    const rawDisplay = match[0].trim();
+    const numeric = Number.parseFloat(match[1] ?? "");
+    if (!Number.isFinite(numeric)) continue;
+    claims.push({
+      unitKey: "percent",
+      numericValue: numeric,
+      display: rawDisplay,
+      speaker: chunk.speaker,
+      timestampMs: chunk.timestampMs,
+    });
+    drafts.push({
+      category: "key_figure",
+      title: `Metric: ${rawDisplay}`,
+      summary: `${chunk.speaker} mentioned ${rawDisplay}. Confirm baseline and measurement window.`,
+      speaker: chunk.speaker,
+      sourceExcerpt: clipExcerpt(text),
+      dedupeKey: `figure:pct:${rawDisplay}`,
+      confidence: 0.9,
+      origin: "deterministic",
+    });
+  }
+
+  // Schedules / durations: 2 weeks, 45 days, Q3 2026, March 15
+  const durationRegex = /\b(\d{1,3})\s+(days?|weeks?|months?)\b/giu;
+  for (const match of text.matchAll(durationRegex)) {
+    const count = Number.parseInt(match[1] ?? "", 10);
+    const unitRaw = (match[2] ?? "").toLowerCase();
+    const unitBase = unitRaw.endsWith("s") ? unitRaw.slice(0, -1) : unitRaw;
+    if (!Number.isFinite(count)) continue;
+    const display = match[0].trim();
+    claims.push({
+      unitKey: `duration:${unitBase}`,
+      numericValue: count,
+      display,
+      speaker: chunk.speaker,
+      timestampMs: chunk.timestampMs,
+    });
+    drafts.push({
+      category: "key_figure",
+      title: `Timeline: ${display}`,
+      summary: `${chunk.speaker} referenced a ${display} timeline.`,
+      speaker: chunk.speaker,
+      sourceExcerpt: clipExcerpt(text),
+      dedupeKey: `figure:duration:${count}_${unitBase}`,
+      confidence: 0.85,
+      origin: "deterministic",
+    });
+  }
+
+  const quarterOrDateRegex =
+    /\b(Q[1-4](?:\s+20\d{2})?|(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?)\b/giu;
+  for (const match of text.matchAll(quarterOrDateRegex)) {
+    const display = match[0].trim();
+    drafts.push({
+      category: "key_figure",
+      title: `Target Date: ${display}`,
+      summary: `${chunk.speaker} set or referenced ${display}.`,
+      speaker: chunk.speaker,
+      sourceExcerpt: clipExcerpt(text),
+      dedupeKey: `figure:date:${normalizeKey(display)}`,
+      confidence: 0.88,
+      origin: "deterministic",
+    });
+  }
+
+  return { drafts, claims };
+}
+
+function extractCommitmentAndRiskDrafts(
+  chunk: StoredTranscriptChunk,
+  currentClaims: readonly TrackedNumericClaim[],
+  priorClaims: readonly TrackedNumericClaim[],
+): CoachCardDraft[] {
+  const drafts: CoachCardDraft[] = [];
+  const text = chunk.text;
+
+  // 1. Numeric contradiction against earlier sliding-window claims
+  for (const claim of currentClaims) {
+    const previous = [...priorClaims]
+      .reverse()
+      .find(
+        (prior) =>
+          prior.unitKey === claim.unitKey &&
+          prior.numericValue > 0 &&
+          Math.abs(prior.numericValue - claim.numericValue) /
+            Math.max(prior.numericValue, claim.numericValue) >=
+            0.15,
+      );
+    if (previous) {
+      drafts.push({
+        category: "commitment_or_risk",
+        title: `Figure Shift: ${previous.display} -> ${claim.display}`,
+        summary: `Earlier ${previous.speaker} stated ${previous.display}, while ${claim.speaker} just stated ${claim.display}.`,
+        followUpQuestion: `Could we clarify why this moved from ${previous.display} to ${claim.display}?`,
+        speaker: chunk.speaker,
+        sourceExcerpt: clipExcerpt(text),
+        dedupeKey: `contradiction:${claim.unitKey}:${previous.display}:${claim.display}`,
+        confidence: 0.93,
+        origin: "deterministic",
+      });
+    }
+  }
+
+  // 2. Explicit commitments / promises
+  const commitmentRegex =
+    /\b(?:i(?:'ll| will)|we(?:'ll| will)|i promise to|we commit to|let me send|i can deliver|action item[:\s])\b([^.!?]{6,140})/iu;
+  const commitmentMatch = commitmentRegex.exec(text);
+  if (commitmentMatch) {
+    const phrase = commitmentMatch[0].trim();
+    drafts.push({
+      category: "commitment_or_risk",
+      title: `Commitment from ${chunk.speaker}`,
+      summary: `${chunk.speaker} committed: "${clipExcerpt(phrase, 110)}".`,
+      followUpQuestion:
+        "Should we lock an exact due date and owner in the notes?",
+      speaker: chunk.speaker,
+      sourceExcerpt: clipExcerpt(text),
+      dedupeKey: `commitment:${normalizeKey(chunk.speaker)}:${normalizeKey(phrase.slice(0, 40))}`,
+      confidence: 0.89,
+      origin: "deterministic",
+    });
+  }
+
+  // 3. Risk / blocker / rollback gap signals
+  const riskPatterns: ReadonlyArray<{
+    readonly regex: RegExp;
+    readonly label: string;
+    readonly question: string;
+  }> = [
+    {
+      regex: /\b(?:blocked on|blocking us|waiting on approval|unapproved)\b/iu,
+      label: "Dependency Blocker",
+      question: "Who owns unblocking this dependency and what is the fallback?",
+    },
+    {
+      regex:
+        /\b(?:no rollback|without a rollback|cannot roll back|breaking change)\b/iu,
+      label: "Rollout / Rollback Risk",
+      question: "What is our mitigation plan if this regresses after launch?",
+    },
+    {
+      regex:
+        /\b(?:security review|audit hasn't|privacy sign-?off|compliance gap)\b/iu,
+      label: "Security / Compliance Gate",
+      question:
+        "Does this need security sign-off before the target launch date?",
+    },
+    {
+      regex:
+        /\b(?:might slip|will slip|behind schedule|at risk of missing)\b/iu,
+      label: "Schedule Slip Risk",
+      question: "Which scope item can we cut to protect the core milestone?",
+    },
+  ];
+
+  for (const pattern of riskPatterns) {
+    if (!pattern.regex.test(text)) continue;
+    drafts.push({
+      category: "commitment_or_risk",
+      title: pattern.label,
+      summary: `${chunk.speaker} surfaced a potential risk: "${clipExcerpt(text, 110)}".`,
+      followUpQuestion: pattern.question,
+      speaker: chunk.speaker,
+      sourceExcerpt: clipExcerpt(text),
+      dedupeKey: `risk:${normalizeKey(pattern.label)}`,
+      confidence: 0.9,
+      origin: "deterministic",
+    });
+    break;
+  }
+
+  return drafts;
+}
+
+/**
+ * Private live meeting earbud coach that runs strictly against loopback local
+ * ASR and optional loopback local LLM endpoints. Rejects any cloud endpoint,
+ * maintains a bounded sliding transcript window, deduplicates and rate-limits
+ * hint cards, and never logs raw transcript content.
+ */
+export class MeetingCoachEngine {
+  readonly #privacy: MeetingPrivacyStatus;
+  readonly #llmClient?: LocalJsonLlmClient;
+  readonly #windowDurationMs: number;
+  readonly #maxWindowChunks: number;
+  readonly #dedupeWindowMs: number;
+  readonly #minEmissionIntervalMs: number;
+  readonly #maxCardsPerMinute: number;
+  readonly #maxCardsPerBurst: number;
+  readonly #maxRetainedCards: number;
+  readonly #glossary: Readonly<Record<string, string>>;
+  readonly #logger: JsonLogger;
+
+  #quietMode: boolean;
+  #window: StoredTranscriptChunk[] = [];
+  #claims: TrackedNumericClaim[] = [];
+  #cards: CoachCard[] = [];
+  #dedupeLastSeenMs = new Map<string, number>();
+  #emittedTimestampsMs: number[] = [];
+  #lastBurstAtMs = Number.NEGATIVE_INFINITY;
+
+  constructor(options: MeetingCoachOptions) {
+    const asrUrl = assertLoopbackEndpoint(options.asrEndpointUrl, {
+      label: "local ASR endpoint",
+      allowedProtocols: ASR_ALLOWED_PROTOCOLS,
+    });
+    let llmHost: string | null = null;
+    if (options.llmClient) {
+      const llmUrl = assertLoopbackEndpoint(options.llmClient.endpointUrl, {
+        label: "local meeting coach LLM endpoint",
+      });
+      llmHost = llmUrl.host;
+    }
+
+    this.#privacy = {
+      localOnly: true,
+      cloudUploadBlocked: true,
+      asrEndpointHost: asrUrl.host,
+      llmEndpointHost: llmHost,
+    };
+    this.#llmClient = options.llmClient;
+    this.#windowDurationMs = options.windowDurationMs ?? 90_000;
+    this.#maxWindowChunks = options.maxWindowChunks ?? 40;
+    this.#dedupeWindowMs = options.dedupeWindowMs ?? 300_000;
+    this.#minEmissionIntervalMs = options.minEmissionIntervalMs ?? 3_000;
+    this.#maxCardsPerMinute = options.maxCardsPerMinute ?? 6;
+    this.#maxCardsPerBurst = options.maxCardsPerBurst ?? 2;
+    this.#maxRetainedCards = options.maxRetainedCards ?? 100;
+    this.#quietMode = options.initialQuietMode ?? false;
+    this.#logger =
+      options.logger ?? createVoiceCompanionLogger("meeting-coach");
+
+    const mergedGlossary: Record<string, string> = { ...DEFAULT_GLOSSARY };
+    if (options.customGlossary) {
+      for (const [term, desc] of Object.entries(options.customGlossary)) {
+        const cleaned = term.trim().toUpperCase();
+        if (cleaned && desc.trim()) {
+          mergedGlossary[cleaned] = desc.trim();
+        }
+      }
+    }
+    this.#glossary = mergedGlossary;
+  }
+
+  getPrivacyStatus(): MeetingPrivacyStatus {
+    return this.#privacy;
+  }
+
+  isQuietMode(): boolean {
+    return this.#quietMode;
+  }
+
+  setQuietMode(quiet: boolean): boolean {
+    this.#quietMode = quiet;
+    this.#logger.log("info", "voice_companion.meeting_coach_mode_changed", {
+      quiet_mode: quiet,
+    });
+    return this.#quietMode;
+  }
+
+  getState(): MeetingCoachStateSnapshot {
+    return {
+      privacy: this.#privacy,
+      quietMode: this.#quietMode,
+      cards: [...this.#cards],
+      pinnedCardIds: this.#cards
+        .filter((card) => card.pinned)
+        .map((card) => card.id),
+      windowChunkCount: this.#window.length,
+    };
+  }
+
+  getCards(filter?: CoachCardCategory): CoachCard[] {
+    if (!filter) return [...this.#cards];
+    return this.#cards.filter((card) => card.category === filter);
+  }
+
+  getPinnedCards(): CoachCard[] {
+    return this.#cards.filter((card) => card.pinned);
+  }
+
+  setCardPinned(cardId: string, pinned: boolean): CoachCard {
+    const index = this.#cards.findIndex((card) => card.id === cardId);
+    if (index < 0) {
+      throw new VoiceCompanionError({
+        code: "not_found",
+        message: `Coach card "${cardId}" was not found.`,
+        details: { card_id: cardId },
+      });
+    }
+    const existing = this.#cards[index]!;
+    const updated: CoachCard = { ...existing, pinned };
+    this.#cards[index] = updated;
+    return updated;
+  }
+
+  reset(): void {
+    this.#window = [];
+    this.#claims = [];
+    this.#cards = [];
+    this.#dedupeLastSeenMs.clear();
+    this.#emittedTimestampsMs = [];
+    this.#lastBurstAtMs = Number.NEGATIVE_INFINITY;
+  }
+
+  /**
+   * Consumes one incremental local ASR transcript chunk, updates the bounded
+   * sliding window, extracts deterministic + optional local LLM hint cards,
+   * and enforces deduplication, quiet mode, and calm rate-limiting.
+   */
+  async ingestChunk(
+    input: TranscriptChunkInput,
+    signal?: AbortSignal,
+  ): Promise<CoachChunkResult> {
+    const speaker = input.speaker.trim();
+    const text = input.text.trim();
+    if (!speaker || !text) {
+      throw new VoiceCompanionError({
+        code: "invalid_input",
+        message: "Transcript chunk requires non-empty speaker and text.",
+      });
+    }
+    if (!Number.isFinite(input.timestampMs) || input.timestampMs < 0) {
+      throw new VoiceCompanionError({
+        code: "invalid_input",
+        message: "Transcript chunk timestampMs must be a non-negative number.",
+      });
+    }
+
+    const isFinal = input.isFinal ?? true;
+    const chunk: StoredTranscriptChunk = {
+      id: input.id ?? `chk_${randomUUID().replaceAll("-", "").slice(0, 12)}`,
+      speaker,
+      text,
+      timestampMs: Math.round(input.timestampMs),
+      isFinal,
+      ...(input.confidence !== undefined
+        ? { confidence: input.confidence }
+        : {}),
+    };
+
+    if (!isFinal) {
+      return {
+        emittedCards: [],
+        suppressedByDedupe: 0,
+        suppressedByRateLimit: 0,
+        suppressedByQuietMode: 0,
+        windowSize: this.#window.length,
+      };
+    }
+
+    this.#pruneWindow(chunk.timestampMs);
+    const priorClaims = [...this.#claims];
+    this.#window.push(chunk);
+    if (this.#window.length > this.#maxWindowChunks) {
+      this.#window.splice(0, this.#window.length - this.#maxWindowChunks);
+    }
+
+    const figureAnalysis = extractFigureDraftsAndClaims(chunk);
+    const commitmentAndRiskDrafts = extractCommitmentAndRiskDrafts(
+      chunk,
+      figureAnalysis.claims,
+      priorClaims,
+    );
+    const jargonDrafts = extractJargonDrafts(chunk, this.#glossary);
+    this.#claims.push(...figureAnalysis.claims);
+
+    const llmDrafts = await this.#enrichWithLocalLlm(chunk, signal);
+
+    // Prioritize commitments/risks first, then key figures, then jargon glosses.
+    const candidates: CoachCardDraft[] = [
+      ...commitmentAndRiskDrafts,
+      ...figureAnalysis.drafts,
+      ...jargonDrafts,
+      ...llmDrafts,
+    ];
+
+    if (this.#quietMode) {
+      this.#logger.log(
+        "debug",
+        "voice_companion.meeting_coach_quiet_suppressed",
+        {
+          candidate_count: candidates.length,
+          window_size: this.#window.length,
+        },
+      );
+      return {
+        emittedCards: [],
+        suppressedByDedupe: 0,
+        suppressedByRateLimit: 0,
+        suppressedByQuietMode: candidates.length,
+        windowSize: this.#window.length,
+      };
+    }
+
+    let suppressedByDedupe = 0;
+    let suppressedByRateLimit = 0;
+    const uniqueCandidates: CoachCardDraft[] = [];
+    const seenInTurn = new Set<string>();
+
+    for (const draft of candidates) {
+      const compositeKey = `${draft.category}:${draft.dedupeKey}`;
+      if (seenInTurn.has(compositeKey)) {
+        suppressedByDedupe += 1;
+        continue;
+      }
+      const previousSeen = this.#dedupeLastSeenMs.get(compositeKey);
+      if (
+        previousSeen !== undefined &&
+        chunk.timestampMs - previousSeen < this.#dedupeWindowMs
+      ) {
+        suppressedByDedupe += 1;
+        continue;
+      }
+      seenInTurn.add(compositeKey);
+      uniqueCandidates.push(draft);
+    }
+
+    const emittedCards: CoachCard[] = [];
+    const minuteCutoff = chunk.timestampMs - 60_000;
+    this.#emittedTimestampsMs = this.#emittedTimestampsMs.filter(
+      (ts) => ts > minuteCutoff,
+    );
+
+    const withinBurstCooldown =
+      chunk.timestampMs - this.#lastBurstAtMs < this.#minEmissionIntervalMs;
+
+    if (withinBurstCooldown && uniqueCandidates.length > 0) {
+      suppressedByRateLimit += uniqueCandidates.length;
+    } else {
+      for (const draft of uniqueCandidates) {
+        if (
+          emittedCards.length >= this.#maxCardsPerBurst ||
+          this.#emittedTimestampsMs.length >= this.#maxCardsPerMinute
+        ) {
+          suppressedByRateLimit += 1;
+          continue;
+        }
+        const compositeKey = `${draft.category}:${draft.dedupeKey}`;
+        this.#dedupeLastSeenMs.set(compositeKey, chunk.timestampMs);
+        this.#emittedTimestampsMs.push(chunk.timestampMs);
+        const card: CoachCard = {
+          id: `card_${randomUUID().replaceAll("-", "").slice(0, 12)}`,
+          category: draft.category,
+          title: draft.title,
+          summary: draft.summary,
+          ...(draft.followUpQuestion !== undefined
+            ? { followUpQuestion: draft.followUpQuestion }
+            : {}),
+          speaker: draft.speaker,
+          sourceExcerpt: draft.sourceExcerpt,
+          dedupeKey: draft.dedupeKey,
+          confidence: draft.confidence,
+          createdAtMs: chunk.timestampMs,
+          pinned: false,
+          origin: draft.origin,
+        };
+        emittedCards.push(card);
+        this.#cards.unshift(card);
+      }
+
+      if (emittedCards.length > 0) {
+        this.#lastBurstAtMs = chunk.timestampMs;
+      }
+      if (this.#cards.length > this.#maxRetainedCards) {
+        this.#cards.length = this.#maxRetainedCards;
+      }
+    }
+
+    this.#logger.log("info", "voice_companion.meeting_coach_chunk_processed", {
+      emitted_count: emittedCards.length,
+      suppressed_dedupe: suppressedByDedupe,
+      suppressed_rate_limit: suppressedByRateLimit,
+      window_size: this.#window.length,
+    });
+
+    return {
+      emittedCards,
+      suppressedByDedupe,
+      suppressedByRateLimit,
+      suppressedByQuietMode: 0,
+      windowSize: this.#window.length,
+    };
+  }
+
+  #pruneWindow(nowMs: number): void {
+    const cutoff = nowMs - this.#windowDurationMs;
+    this.#window = this.#window.filter((item) => item.timestampMs >= cutoff);
+    this.#claims = this.#claims.filter((claim) => claim.timestampMs >= cutoff);
+  }
+
+  async #enrichWithLocalLlm(
+    latestChunk: StoredTranscriptChunk,
+    signal?: AbortSignal,
+  ): Promise<CoachCardDraft[]> {
+    if (!this.#llmClient) return [];
+    const contextLines = this.#window
+      .slice(-8)
+      .map((item) => `[${item.timestampMs}] ${item.speaker}: ${item.text}`)
+      .join("\n");
+
+    const systemPrompt = [
+      "You are a private local live meeting coach.",
+      "Inspect the latest utterance in context and emit at most 2 concise coach cards only when genuinely useful.",
+      'Categories: "jargon_gloss" (brief plain-English gloss), "key_figure" (important price/date/metric), "commitment_or_risk" (promise, contradiction, or sharp follow-up question).',
+      'Return strictly JSON: {"cards": [{"category": ..., "title": ..., "summary": ..., "followUpQuestion"?: ..., "dedupeKey"?: ..., "confidence"?: 0..1}]}. Return {"cards": []} if nothing notable occurred.',
+    ].join(" ");
+
+    try {
+      const raw = await this.#llmClient.completeJson({
+        systemPrompt,
+        userPrompt: contextLines,
+        temperature: 0.1,
+        maxTokens: 450,
+        signal,
+      });
+      const parsedJson: unknown = JSON.parse(extractJsonPayload(raw));
+      const validated = llmCardsSchema.safeParse(parsedJson);
+      if (!validated.success) {
+        return [];
+      }
+      return validated.data.cards.map((item) => ({
+        category: item.category,
+        title: item.title,
+        summary: item.summary,
+        ...(item.followUpQuestion !== undefined
+          ? { followUpQuestion: item.followUpQuestion }
+          : {}),
+        speaker: latestChunk.speaker,
+        sourceExcerpt: clipExcerpt(latestChunk.text),
+        dedupeKey: item.dedupeKey
+          ? normalizeKey(item.dedupeKey)
+          : normalizeKey(`${item.category}_${item.title}`),
+        confidence: item.confidence ?? 0.8,
+        origin: "local_llm",
+      }));
+    } catch {
+      this.#logger.log("warn", "voice_companion.meeting_coach_llm_fallback", {
+        window_size: this.#window.length,
+      });
+      return [];
+    }
+  }
+}
