@@ -1,0 +1,263 @@
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import {
+  AmbientClassifier,
+  createLoopbackModelClassifier,
+  isWithinQuietHours,
+  parseStrictClassificationJson,
+} from "./local-classifier.js";
+import { compileRule } from "./rule-compiler.js";
+import {
+  assertLoopbackUrl,
+  DEFAULT_SENTINEL_CONFIG,
+  LoopbackEndpointError,
+  type SentinelConfig,
+  type SentinelEvent,
+} from "./types.js";
+
+const openServers: http.Server[] = [];
+
+afterEach(async () => {
+  await Promise.all(
+    openServers.splice(0).map(
+      (server) =>
+        new Promise<void>((resolve) => {
+          server.close(() => resolve());
+        }),
+    ),
+  );
+});
+
+async function startLoopbackClassifierServer(
+  replyContent: string,
+  statusCode = 200,
+): Promise<string> {
+  const server = http.createServer((_req, res) => {
+    res.writeHead(statusCode, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        choices: [{ message: { content: replyContent } }],
+      }),
+    );
+  });
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  openServers.push(server);
+  const { port } = server.address() as AddressInfo;
+  return `http://127.0.0.1:${port}/v1/chat/completions`;
+}
+
+function makeInvoiceDownload(timestampMs: number): SentinelEvent {
+  return {
+    id: `dl-${timestampMs}`,
+    source: "downloads",
+    timestampMs,
+    fingerprint: "inv-fp",
+    summary: "New invoice downloaded: acme-invoice-2026.pdf",
+    payload: {
+      fileName: "acme-invoice-2026.pdf",
+      filePath: "/tmp/acme-invoice-2026.pdf",
+      extension: ".pdf",
+      sizeBytes: 12_345,
+      category: "invoice",
+    },
+  };
+}
+
+describe("local-classifier", () => {
+  it("enforces strictly loopback-only model endpoints", () => {
+    expect(
+      assertLoopbackUrl("http://127.0.0.1:11434/v1/chat/completions").hostname,
+    ).toBe("127.0.0.1");
+    expect(
+      assertLoopbackUrl("http://localhost:8080/v1/chat/completions").hostname,
+    ).toBe("localhost");
+    expect(
+      assertLoopbackUrl("http://[::1]:11434/v1/chat/completions").hostname,
+    ).toBe("[::1]");
+
+    expect(() =>
+      assertLoopbackUrl("https://api.openai.com/v1/chat/completions"),
+    ).toThrow(LoopbackEndpointError);
+    expect(() =>
+      assertLoopbackUrl("http://192.168.1.42:11434/v1/chat/completions"),
+    ).toThrow(LoopbackEndpointError);
+    expect(() =>
+      assertLoopbackUrl("http://user:pass@127.0.0.1:11434/v1/chat/completions"),
+    ).toThrow(LoopbackEndpointError);
+    expect(() => assertLoopbackUrl("file:///etc/passwd")).toThrow(
+      LoopbackEndpointError,
+    );
+  });
+
+  it("parses strict JSON and fenced JSON while failing closed on malformed output", () => {
+    const clean = parseStrictClassificationJson(
+      '{"decision":"quick_note_prompt","confidence":0.91,"suggestedAction":"Archive invoice","reason":"PDF invoice matched"}',
+    );
+    expect(clean.decision).toBe("quick_note_prompt");
+    expect(clean.confidence).toBe(0.91);
+
+    const fenced = parseStrictClassificationJson(
+      '```json\n{"decision":"wake_another_me","confidence":0.84,"suggestedAction":"Inspect failure","reason":"Repeated crash"}\n```',
+    );
+    expect(fenced.decision).toBe("wake_another_me");
+
+    const malformed = parseStrictClassificationJson(
+      "Sure! I think you should save it.",
+    );
+    expect(malformed.decision).toBe("ignore");
+    expect(malformed.confidence).toBe(0);
+
+    const invalidAction = parseStrictClassificationJson(
+      '{"decision":"delete_everything","confidence":0.99}',
+    );
+    expect(invalidAction.decision).toBe("ignore");
+  });
+
+  it("handles daytime and overnight quiet hours accurately", () => {
+    const overnight = { enabled: true, start: "22:00", end: "08:00" };
+    expect(isWithinQuietHours(new Date(2026, 11, 1, 23, 30), overnight)).toBe(
+      true,
+    );
+    expect(isWithinQuietHours(new Date(2026, 11, 1, 6, 15), overnight)).toBe(
+      true,
+    );
+    expect(isWithinQuietHours(new Date(2026, 11, 1, 14, 0), overnight)).toBe(
+      false,
+    );
+
+    const daytime = { enabled: true, start: "13:00", end: "14:30" };
+    expect(isWithinQuietHours(new Date(2026, 11, 1, 13, 45), daytime)).toBe(
+      true,
+    );
+    expect(isWithinQuietHours(new Date(2026, 11, 1, 15, 0), daytime)).toBe(
+      false,
+    );
+  });
+
+  it("runs 2-stage gate with loopback server, cooldowns, rate limiting, and quiet hours", async () => {
+    const endpointUrl = await startLoopbackClassifierServer(
+      JSON.stringify({
+        decision: "quick_note_prompt",
+        confidence: 0.88,
+        suggestedAction: "Save ACME invoice to Quick Note",
+        reason: "Matched downloaded PDF invoice",
+      }),
+    );
+
+    let nowMs = new Date(2026, 11, 1, 10, 0, 0).getTime();
+    const classifier = new AmbientClassifier({
+      modelClassifier: createLoopbackModelClassifier(),
+      now: () => nowMs,
+    });
+
+    const rule = compileRule(
+      {
+        id: "rule-inv",
+        name: "Invoices",
+        naturalCondition: "Downloaded invoice .pdf",
+        preferredAction: "quick_note_prompt",
+        enabled: true,
+        sources: ["downloads"],
+        cooldownMs: 60_000,
+      },
+      60_000,
+    );
+
+    const config: SentinelConfig = {
+      ...DEFAULT_SENTINEL_CONFIG,
+      enabled: true,
+      sources: { ...DEFAULT_SENTINEL_CONFIG.sources, downloads: true },
+      localModelUrl: endpointUrl,
+      minTriggerGapMs: 10_000,
+      maxTriggersPerHour: 2,
+      quietHours: { enabled: true, start: "22:00", end: "08:00" },
+    };
+
+    // 1) First invoice triggers via Stage 2 loopback server.
+    const first = await classifier.evaluate(
+      makeInvoiceDownload(nowMs),
+      [rule],
+      config,
+    );
+    expect(first.kind).toBe("triggered");
+    if (first.kind === "triggered") {
+      expect(first.trigger.decision).toBe("quick_note_prompt");
+      expect(first.trigger.confidence).toBe(0.88);
+    }
+
+    // 2) Immediate repeat hits per-rule cooldown without calling model.
+    nowMs += 15_000;
+    const cooled = await classifier.evaluate(
+      makeInvoiceDownload(nowMs),
+      [rule],
+      config,
+    );
+    expect(cooled.kind).toBe("suppressed_cooldown");
+
+    // 3) After cooldown passes, second trigger succeeds.
+    nowMs += 60_000;
+    const second = await classifier.evaluate(
+      makeInvoiceDownload(nowMs),
+      [rule],
+      config,
+    );
+    expect(second.kind).toBe("triggered");
+
+    // 4) Third trigger within the same hour hits maxTriggersPerHour=2.
+    nowMs += 70_000;
+    const limited = await classifier.evaluate(
+      makeInvoiceDownload(nowMs),
+      [rule],
+      config,
+    );
+    expect(limited.kind).toBe("suppressed_rate_limit");
+
+    // 5) During quiet hours (23:00), event is suppressed before Stage 2.
+    nowMs = new Date(2026, 11, 1, 23, 0, 0).getTime();
+    const quiet = await classifier.evaluate(
+      makeInvoiceDownload(nowMs),
+      [rule],
+      config,
+    );
+    expect(quiet.kind).toBe("suppressed_quiet_hours");
+  });
+
+  it("drops candidates when local model confidence is below threshold", async () => {
+    const spy = vi.fn().mockResolvedValue({
+      decision: "wake_another_me",
+      confidence: 0.42,
+      suggestedAction: "Maybe check",
+      reason: "Weak match",
+    });
+    const classifier = new AmbientClassifier({ modelClassifier: spy });
+    const rule = compileRule(
+      {
+        id: "rule-inv",
+        name: "Invoices",
+        naturalCondition: "Downloaded invoice .pdf",
+        preferredAction: "quick_note_prompt",
+        enabled: true,
+        sources: ["downloads"],
+      },
+      60_000,
+    );
+
+    const outcome = await classifier.evaluate(
+      makeInvoiceDownload(Date.now()),
+      [rule],
+      {
+        ...DEFAULT_SENTINEL_CONFIG,
+        enabled: true,
+        confidenceThreshold: 0.7,
+      },
+    );
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(outcome.kind).toBe("ignored_by_model");
+  });
+});

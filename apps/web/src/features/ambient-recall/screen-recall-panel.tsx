@@ -1,0 +1,666 @@
+import {
+  Cancel01Icon,
+  Clock01Icon,
+  Delete02Icon,
+  LockIcon,
+  PauseIcon,
+  PlayIcon,
+  PlusSignIcon,
+  Search01Icon,
+  SecurityCheckIcon,
+  Shield01Icon,
+} from "@hugeicons/core-free-icons";
+import { useQuery } from "@tanstack/react-query";
+import { useMemo, useState, type FormEvent } from "react";
+
+import { Button } from "@/components/ui/button";
+import { fieldControlClassName } from "@/components/ui/field";
+import { FormFeedback } from "@/components/ui/form-feedback";
+import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
+import { StatusPill } from "@/components/ui/status-pill";
+import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+
+import { ambientRecallStrings as m } from "./ambient-recall-strings";
+import type { AmbientRecallApi } from "./api";
+import {
+  screenRecallSearchQueryOptions,
+  useAddBlockedApp,
+  useAddBlockedTitlePattern,
+  useDeleteLastHour,
+  useDeleteRecallRecord,
+  usePauseScreenRecall,
+  useRemoveBlockedApp,
+  useRemoveBlockedTitlePattern,
+  useResumeScreenRecall,
+  useUpdateScreenRecallConfig,
+} from "./queries";
+import type {
+  CaptureReason,
+  DeleteLastHourResult,
+  RecallSearchQuery,
+  ScreenRecallSnapshot,
+} from "./types";
+
+const THIRTY_MINUTES_MS = 30 * 60_000;
+const HOUR_MS = 60 * 60_000;
+const DAY_MS = 24 * HOUR_MS;
+
+type DateRangePreset = "all" | "last_hour" | "today" | "last_7_days";
+
+export interface ScreenRecallPanelProps {
+  readonly api: AmbientRecallApi;
+  readonly snapshot: ScreenRecallSnapshot;
+}
+
+function computeRangeFromIso(preset: DateRangePreset): string | undefined {
+  const now = new Date();
+  switch (preset) {
+    case "all":
+      return undefined;
+    case "last_hour":
+      return new Date(now.getTime() - HOUR_MS).toISOString();
+    case "today": {
+      const start = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate(),
+        0,
+        0,
+        0,
+        0,
+      );
+      return start.toISOString();
+    }
+    case "last_7_days":
+      return new Date(now.getTime() - 7 * DAY_MS).toISOString();
+  }
+}
+
+function formatCapturedTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString([], {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
+  const t = useT();
+  const updateConfig = useUpdateScreenRecallConfig(api);
+  const pauseRecall = usePauseScreenRecall(api);
+  const resumeRecall = useResumeScreenRecall(api);
+  const deleteLastHour = useDeleteLastHour(api);
+  const deleteRecord = useDeleteRecallRecord(api);
+  const addBlockedApp = useAddBlockedApp(api);
+  const removeBlockedApp = useRemoveBlockedApp(api);
+  const addBlockedPattern = useAddBlockedTitlePattern(api);
+  const removeBlockedPattern = useRemoveBlockedTitlePattern(api);
+
+  const [queryText, setQueryText] = useState("");
+  const [appFilter, setAppFilter] = useState("all");
+  const [colorFilter, setColorFilter] = useState("all");
+  const [tagFilter, setTagFilter] = useState("all");
+  const [rangePreset, setRangePreset] = useState<DateRangePreset>("all");
+  const [newAppName, setNewAppName] = useState("");
+  const [newPattern, setNewPattern] = useState("");
+  const [deletedBanner, setDeletedBanner] =
+    useState<DeleteLastHourResult | null>(null);
+
+  const searchQuery = useMemo<RecallSearchQuery>(() => {
+    const from = computeRangeFromIso(rangePreset);
+    return {
+      ...(queryText.trim() ? { query: queryText.trim() } : {}),
+      ...(appFilter !== "all" ? { appName: appFilter } : {}),
+      ...(colorFilter !== "all" ? { color: colorFilter } : {}),
+      ...(tagFilter !== "all" ? { tag: tagFilter } : {}),
+      ...(from ? { from } : {}),
+      limit: 50,
+    };
+  }, [appFilter, colorFilter, queryText, rangePreset, tagFilter]);
+
+  const searchResult = useQuery(
+    screenRecallSearchQueryOptions(api, searchQuery),
+  );
+
+  const { config, paused, pausedUntil, running, builtinProtections } = snapshot;
+  const records = searchResult.data?.items ?? snapshot.recentRecords;
+  const totalMatches = searchResult.data?.total ?? records.length;
+  const availableApps =
+    searchResult.data?.availableApps ?? snapshot.availableApps;
+  const availableColors =
+    searchResult.data?.availableColors ?? snapshot.availableColors;
+  const availableTags =
+    searchResult.data?.availableTags ?? snapshot.availableTags;
+
+  const hasFilters =
+    queryText.trim().length > 0 ||
+    appFilter !== "all" ||
+    colorFilter !== "all" ||
+    tagFilter !== "all" ||
+    rangePreset !== "all";
+
+  function reasonLabel(reason: CaptureReason): string {
+    switch (reason) {
+      case "window_switch":
+        return t(m.recallReasonWindowSwitch);
+      case "visual_delta":
+        return t(m.recallReasonVisualDelta);
+      case "manual":
+        return t(m.recallReasonManual);
+    }
+  }
+
+  function handleAddApp(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const value = newAppName.trim();
+    if (!value) return;
+    addBlockedApp.mutate(value, {
+      onSuccess: () => setNewAppName(""),
+    });
+  }
+
+  function handleAddPattern(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const value = newPattern.trim();
+    if (!value) return;
+    addBlockedPattern.mutate(value, {
+      onSuccess: () => setNewPattern(""),
+    });
+  }
+
+  function handleDeleteLastHour() {
+    deleteLastHour.mutate(undefined, {
+      onSuccess: (result) => setDeletedBanner(result),
+    });
+  }
+
+  function clearFilters() {
+    setQueryText("");
+    setAppFilter("all");
+    setColorFilter("all");
+    setTagFilter("all");
+    setRangePreset("all");
+  }
+
+  return (
+    <div className="space-y-5" data-screen-recall-panel>
+      {/* Header + 100% Local Guarantee + Panic Controls */}
+      <section className="rounded-xl border border-border bg-card p-4 shadow-outline">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0 flex-1 space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-base font-semibold text-foreground">
+                {t(m.recallTitle)}
+              </h2>
+              <span
+                className="inline-flex items-center gap-1.5 rounded-full bg-app-status-success-surface px-2.5 py-0.5 text-xs font-medium text-app-status-success-text"
+                data-local-only-badge
+              >
+                <Icon icon={SecurityCheckIcon} size={13} />
+                {t(m.badgeLocalOnly)}
+              </span>
+              <StatusPill
+                tone={running ? "success" : paused ? "warning" : "neutral"}
+              >
+                {running
+                  ? t(m.statusActive)
+                  : paused
+                    ? pausedUntil
+                      ? t(m.statusPausedUntil, {
+                          time: formatCapturedTime(pausedUntil),
+                        })
+                      : t(m.statusPaused)
+                    : t(m.statusOff)}
+              </StatusPill>
+            </div>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {t(m.recallSubtitle)}
+            </p>
+          </div>
+
+          <button
+            aria-checked={config.enabled}
+            aria-label={t(m.recallMasterLabel)}
+            className={cn(
+              "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none",
+              config.enabled ? "bg-primary" : "bg-muted",
+            )}
+            disabled={updateConfig.isPending}
+            onClick={() => updateConfig.mutate({ enabled: !config.enabled })}
+            role="switch"
+            type="button"
+          >
+            <span
+              aria-hidden="true"
+              className={cn(
+                "inline-block size-4 rounded-full bg-card shadow-sm transition-transform duration-150 motion-reduce:transition-none",
+                config.enabled ? "translate-x-4" : "translate-x-0.5",
+              )}
+            />
+          </button>
+        </div>
+
+        <p className="mt-2 text-xs text-muted-foreground">
+          {t(m.recallMasterDescription)}
+        </p>
+
+        {/* Panic Controls & Retention TTL Bar */}
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-border/60 pt-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              loading={pauseRecall.isPending || resumeRecall.isPending}
+              onClick={() => {
+                if (paused) {
+                  resumeRecall.mutate();
+                } else {
+                  pauseRecall.mutate(THIRTY_MINUTES_MS);
+                }
+              }}
+              size="compact"
+              tone="secondary"
+            >
+              <Icon icon={paused ? PlayIcon : PauseIcon} size={13} />
+              {paused ? t(m.recallResume) : t(m.recallPause30m)}
+            </Button>
+
+            <Button
+              data-voice-risk="never"
+              loading={deleteLastHour.isPending}
+              onClick={handleDeleteLastHour}
+              size="compact"
+              tone="danger"
+            >
+              <Icon icon={Delete02Icon} size={13} />
+              {t(m.recallDeleteLastHour)}
+            </Button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="flex items-center gap-1 text-xs text-muted-foreground">
+              <Icon icon={Clock01Icon} size={13} />
+              {t(m.recallRetentionLabel)}
+            </span>
+            <div className="w-60 max-w-full">
+              <Select
+                aria-label={t(m.recallRetentionLabel)}
+                disabled={updateConfig.isPending}
+                onValueChange={(value) => {
+                  const hours = Number(value);
+                  if (Number.isFinite(hours) && hours >= 0) {
+                    updateConfig.mutate({ rawFrameRetentionHours: hours });
+                  }
+                }}
+                value={String(config.rawFrameRetentionHours)}
+                variant="pill"
+              >
+                <SelectItem value="0">{t(m.retention0h)}</SelectItem>
+                <SelectItem value="1">{t(m.retention1h)}</SelectItem>
+                <SelectItem value="6">{t(m.retention6h)}</SelectItem>
+                <SelectItem value="24">{t(m.retention24h)}</SelectItem>
+                <SelectItem value="72">{t(m.retention72h)}</SelectItem>
+              </Select>
+            </div>
+          </div>
+        </div>
+
+        {deletedBanner ? (
+          <div className="mt-3">
+            <FormFeedback tone="success">
+              {t(m.recallDeletedFeedback, {
+                records: String(deletedBanner.deletedRecords),
+                files: String(deletedBanner.deletedFiles),
+              })}
+            </FormFeedback>
+          </div>
+        ) : null}
+      </section>
+
+      {/* Natural Query Search & Visual Memory Timeline */}
+      <section className="space-y-3 rounded-xl border border-border bg-card p-4 shadow-outline">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-medium text-foreground">
+            {t(m.recallSearchHeading)}
+          </h3>
+          <span className="text-xs tabular-nums text-muted-foreground">
+            {t(m.recallResultCount, { count: String(totalMatches) })}
+          </span>
+        </div>
+
+        <div className="ui-field-frame">
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-muted-foreground"
+          >
+            <Icon icon={Search01Icon} size={14} />
+          </span>
+          <input
+            aria-label={t(m.recallSearchLabel)}
+            className={cn(fieldControlClassName, "pl-9")}
+            onChange={(event) => setQueryText(event.target.value)}
+            placeholder={t(m.recallSearchPlaceholder)}
+            type="search"
+            value={queryText}
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Select
+            aria-label={t(m.recallFilterApp)}
+            onValueChange={setAppFilter}
+            value={appFilter}
+            variant="pill"
+          >
+            <SelectItem value="all">{t(m.filterAllApps)}</SelectItem>
+            {availableApps.map((appName) => (
+              <SelectItem key={appName} value={appName}>
+                {appName}
+              </SelectItem>
+            ))}
+          </Select>
+
+          <Select
+            aria-label={t(m.recallFilterRange)}
+            onValueChange={(value) => {
+              if (
+                value === "all" ||
+                value === "last_hour" ||
+                value === "today" ||
+                value === "last_7_days"
+              ) {
+                setRangePreset(value);
+              }
+            }}
+            value={rangePreset}
+            variant="pill"
+          >
+            <SelectItem value="all">{t(m.rangeAll)}</SelectItem>
+            <SelectItem value="last_hour">{t(m.rangeLastHour)}</SelectItem>
+            <SelectItem value="today">{t(m.rangeToday)}</SelectItem>
+            <SelectItem value="last_7_days">{t(m.rangeLast7Days)}</SelectItem>
+          </Select>
+
+          <Select
+            aria-label={t(m.recallFilterColor)}
+            onValueChange={setColorFilter}
+            value={colorFilter}
+            variant="pill"
+          >
+            <SelectItem value="all">{t(m.filterAllColors)}</SelectItem>
+            {availableColors.map((color) => (
+              <SelectItem key={color} value={color}>
+                {color}
+              </SelectItem>
+            ))}
+          </Select>
+
+          <Select
+            aria-label={t(m.recallFilterTag)}
+            onValueChange={setTagFilter}
+            value={tagFilter}
+            variant="pill"
+          >
+            <SelectItem value="all">{t(m.filterAllTags)}</SelectItem>
+            {availableTags.map((tag) => (
+              <SelectItem key={tag} value={tag}>
+                {tag}
+              </SelectItem>
+            ))}
+          </Select>
+
+          {hasFilters ? (
+            <Button onClick={clearFilters} size="compact" tone="ghost">
+              {t(m.recallClearFilters)}
+            </Button>
+          ) : null}
+        </div>
+
+        {records.length === 0 ? (
+          <p className="rounded-lg bg-muted/50 px-3 py-6 text-center text-xs text-muted-foreground">
+            {t(m.recallTimelineEmpty)}
+          </p>
+        ) : (
+          <ul className="space-y-2.5" data-screen-recall-timeline>
+            {records.map((record) => (
+              <li
+                className="rounded-lg border border-border/70 bg-app-surface p-3"
+                key={record.id}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-medium text-foreground">
+                        {record.app_name}
+                      </span>
+                      <StatusPill tone="neutral">
+                        {reasonLabel(record.capture_reason)}
+                      </StatusPill>
+                      <span className="text-xs text-muted-foreground">
+                        {formatCapturedTime(record.captured_at)}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 truncate text-xs font-medium text-app-muted">
+                      {record.window_title}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] text-muted-foreground">
+                      {record.raw_frame_path
+                        ? t(m.recallRawRetained)
+                        : t(m.recallRawPurged)}
+                    </span>
+                    <Button
+                      aria-label={`${t(m.recallDeleteItem)} ${record.window_title}`}
+                      data-voice-risk="never"
+                      disabled={deleteRecord.isPending}
+                      onClick={() => deleteRecord.mutate(record.id)}
+                      size="compactIcon"
+                      tone="ghost"
+                    >
+                      <Icon icon={Delete02Icon} size={14} />
+                    </Button>
+                  </div>
+                </div>
+
+                <p className="mt-2 text-sm text-foreground">{record.summary}</p>
+                {record.extracted_text ? (
+                  <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">
+                    {record.extracted_text}
+                  </p>
+                ) : null}
+
+                {record.visual_tags.length > 0 ||
+                record.dominant_colors.length > 0 ? (
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {record.visual_tags.map((tag) => (
+                      <span
+                        className="rounded-md bg-muted px-2 py-0.5 text-[11px] font-medium text-foreground"
+                        key={`tag-${tag}`}
+                      >
+                        #{tag}
+                      </span>
+                    ))}
+                    {record.dominant_colors.map((color) => (
+                      <span
+                        className="rounded-md border border-border px-2 py-0.5 text-[11px] text-muted-foreground"
+                        key={`color-${color}`}
+                      >
+                        {color}
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+
+                {record.urls.length > 0 ? (
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    {record.urls.map((url) => (
+                      <a
+                        className="truncate text-xs text-app-link underline-offset-2 hover:underline"
+                        href={url}
+                        key={url}
+                        rel="noopener noreferrer"
+                        target="_blank"
+                      >
+                        {url}
+                      </a>
+                    ))}
+                  </div>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      {/* Privacy Exclusion Manager */}
+      <section
+        className="space-y-4 rounded-xl border border-border bg-card p-4 shadow-outline"
+        data-privacy-exclusions-section
+      >
+        <div className="space-y-1">
+          <div className="flex items-center gap-2">
+            <Icon className="text-app-muted" icon={Shield01Icon} size={16} />
+            <h3 className="text-sm font-medium text-foreground">
+              {t(m.privacyHeading)}
+            </h3>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            {t(m.privacySubtitle)}
+          </p>
+        </div>
+
+        {/* Built-in always-on guardrails */}
+        <div className="space-y-2">
+          <p className="text-xs font-medium text-app-muted">
+            {t(m.privacyBuiltinLabel)}
+          </p>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            {builtinProtections.map((item) => (
+              <div
+                className="rounded-lg border border-border/60 bg-muted/40 p-2.5"
+                key={item.id}
+              >
+                <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                  <Icon icon={LockIcon} size={13} />
+                  <span>{item.label}</span>
+                </div>
+                <p className="mt-1 text-[11px] text-muted-foreground">
+                  {item.examples.join(", ")}
+                </p>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Editable Blocked Apps */}
+        <div className="space-y-2 border-t border-border/60 pt-3">
+          <p className="text-xs font-medium text-app-muted">
+            {t(m.privacyBlockedAppsLabel)}
+          </p>
+          <form className="flex items-center gap-2" onSubmit={handleAddApp}>
+            <div className="ui-field-frame flex-1">
+              <input
+                aria-label={t(m.privacyBlockedAppsLabel)}
+                className={fieldControlClassName}
+                onChange={(event) => setNewAppName(event.target.value)}
+                placeholder={t(m.privacyBlockedAppsPlaceholder)}
+                value={newAppName}
+              />
+            </div>
+            <Button
+              loading={addBlockedApp.isPending}
+              size="compact"
+              tone="secondary"
+              type="submit"
+            >
+              <Icon icon={PlusSignIcon} size={13} />
+              {t(m.privacyAdd)}
+            </Button>
+          </form>
+          {config.exclusions.blockedApps.length === 0 ? (
+            <p className="text-xs text-muted-foreground">
+              {t(m.privacyNoBlockedApps)}
+            </p>
+          ) : (
+            <div className="flex flex-wrap gap-1.5">
+              {config.exclusions.blockedApps.map((appName) => (
+                <span
+                  className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 px-2.5 py-0.5 text-xs text-foreground"
+                  key={appName}
+                >
+                  {appName}
+                  <button
+                    aria-label={t(m.privacyRemove, { item: appName })}
+                    className="rounded-full p-0.5 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    data-voice-risk="never"
+                    onClick={() => removeBlockedApp.mutate(appName)}
+                    type="button"
+                  >
+                    <Icon icon={Cancel01Icon} size={12} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Editable Blocked Window Title Patterns */}
+        <div className="space-y-2 border-t border-border/60 pt-3">
+          <p className="text-xs font-medium text-app-muted">
+            {t(m.privacyBlockedPatternsLabel)}
+          </p>
+          <form className="flex items-center gap-2" onSubmit={handleAddPattern}>
+            <div className="ui-field-frame flex-1">
+              <input
+                aria-label={t(m.privacyBlockedPatternsLabel)}
+                className={fieldControlClassName}
+                onChange={(event) => setNewPattern(event.target.value)}
+                placeholder={t(m.privacyBlockedPatternsPlaceholder)}
+                value={newPattern}
+              />
+            </div>
+            <Button
+              loading={addBlockedPattern.isPending}
+              size="compact"
+              tone="secondary"
+              type="submit"
+            >
+              <Icon icon={PlusSignIcon} size={13} />
+              {t(m.privacyAdd)}
+            </Button>
+          </form>
+          {config.exclusions.blockedTitlePatterns.length === 0 ? (
+            <p className="text-xs text-muted-foreground">
+              {t(m.privacyNoBlockedPatterns)}
+            </p>
+          ) : (
+            <div className="flex flex-wrap gap-1.5">
+              {config.exclusions.blockedTitlePatterns.map((pattern) => (
+                <span
+                  className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 px-2.5 py-0.5 font-mono text-xs text-foreground"
+                  key={pattern}
+                >
+                  {pattern}
+                  <button
+                    aria-label={t(m.privacyRemove, { item: pattern })}
+                    className="rounded-full p-0.5 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    data-voice-risk="never"
+                    onClick={() => removeBlockedPattern.mutate(pattern)}
+                    type="button"
+                  >
+                    <Icon icon={Cancel01Icon} size={12} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}

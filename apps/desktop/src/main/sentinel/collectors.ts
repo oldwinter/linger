@@ -1,0 +1,681 @@
+import { createHash, randomUUID } from "node:crypto";
+import {
+  openSync,
+  readSync,
+  closeSync,
+  readdirSync,
+  statSync,
+  watch,
+  type FSWatcher,
+} from "node:fs";
+import path from "node:path";
+
+import {
+  terminalStatusWord,
+  type HerdrCoreTerminal,
+} from "../herdr-core/types.js";
+import type {
+  BrowserSentinelEvent,
+  ClipboardSentinelEvent,
+  DownloadFileCategory,
+  DownloadsSentinelEvent,
+  SentinelEvent,
+  SignalCollector,
+  TerminalSentinelEvent,
+} from "./types.js";
+
+const PASSWORD_MANAGER_APPS = [
+  "1password",
+  "bitwarden",
+  "keepass",
+  "keepassxc",
+  "keychain access",
+  "dashlane",
+  "lastpass",
+  "enpass",
+  "nordpass",
+  "proton pass",
+  "secrets",
+];
+
+const SECRET_PREFIX_RE =
+  /^(?:sk-[a-zA-Z0-9_-]{16,}|ghp_[a-zA-Z0-9]{20,}|gho_[a-zA-Z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z\-_]{30,}|xox[baprs]-[a-zA-Z0-9-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/;
+
+const PARTIAL_DOWNLOAD_EXTENSIONS = new Set([
+  ".crdownload",
+  ".part",
+  ".download",
+  ".tmp",
+  ".partial",
+]);
+
+const TEXT_SNIPPET_EXTENSIONS = new Set([
+  ".txt",
+  ".md",
+  ".csv",
+  ".json",
+  ".log",
+  ".xml",
+  ".yaml",
+  ".yml",
+]);
+
+const TERMINAL_ERROR_STATUSES = new Set([
+  "error",
+  "failed",
+  "crashed",
+  "blocked",
+]);
+
+const SENSITIVE_QUERY_KEYS = [
+  "token",
+  "key",
+  "api_key",
+  "apikey",
+  "secret",
+  "password",
+  "passwd",
+  "auth",
+  "session",
+  "code",
+  "access_token",
+  "refresh_token",
+];
+
+function sha256Hex(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function isPasswordManagerApp(appName: string | undefined): boolean {
+  if (!appName) return false;
+  const lower = appName.toLowerCase();
+  return PASSWORD_MANAGER_APPS.some((name) => lower.includes(name));
+}
+
+function looksLikeHighEntropySecret(text: string): boolean {
+  const trimmed = text.trim();
+  if (SECRET_PREFIX_RE.test(trimmed)) return true;
+  // Single unbroken token of 16-128 characters mixing upper, lower, digit, and symbol.
+  if (trimmed.length >= 16 && trimmed.length <= 128 && !/\s/.test(trimmed)) {
+    const classes =
+      Number(/[a-z]/.test(trimmed)) +
+      Number(/[A-Z]/.test(trimmed)) +
+      Number(/\d/.test(trimmed)) +
+      Number(/[^a-zA-Z0-9]/.test(trimmed));
+    if (
+      classes >= 4 &&
+      !trimmed.startsWith("http://") &&
+      !trimmed.startsWith("https://")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface ClipboardReader {
+  readText(): string;
+  readActiveApp?(): string | undefined;
+  hasConcealedFormat?(): boolean;
+}
+
+export interface ClipboardWatcherOptions {
+  readonly reader: ClipboardReader;
+  readonly pollIntervalMs?: number;
+  readonly debounceMs?: number;
+  readonly maxTextLength?: number;
+  readonly now?: () => number;
+}
+
+/**
+ * Watches clipboard changes with debounced diffing while skipping empty,
+ * oversized, concealed, secret-like, and password-manager copies.
+ */
+export class ClipboardWatcher implements SignalCollector {
+  readonly source = "clipboard" as const;
+  readonly #reader: ClipboardReader;
+  readonly #pollIntervalMs: number;
+  readonly #debounceMs: number;
+  readonly #maxTextLength: number;
+  readonly #now: () => number;
+  #emit: ((event: SentinelEvent) => void) | undefined;
+  #pollTimer: NodeJS.Timeout | undefined;
+  #debounceTimer: NodeJS.Timeout | undefined;
+  #lastDigest: string | undefined;
+  #pendingText: string | undefined;
+  #pendingApp: string | undefined;
+
+  constructor(options: ClipboardWatcherOptions) {
+    this.#reader = options.reader;
+    this.#pollIntervalMs = options.pollIntervalMs ?? 1_500;
+    this.#debounceMs = options.debounceMs ?? 600;
+    this.#maxTextLength = options.maxTextLength ?? 16_384;
+    this.#now = options.now ?? (() => Date.now());
+  }
+
+  start(emit: (event: SentinelEvent) => void): void {
+    this.stop();
+    this.#emit = emit;
+    // Seed initial clipboard digest so pre-existing clipboard contents do not fire on opt-in.
+    try {
+      const initial = this.#reader.readText();
+      if (initial) {
+        this.#lastDigest = sha256Hex(initial);
+      }
+    } catch {
+      // Ignore read errors during initial seed.
+    }
+    this.#pollTimer = setInterval(() => {
+      this.pollOnce();
+    }, this.#pollIntervalMs);
+    this.#pollTimer.unref?.();
+  }
+
+  stop(): void {
+    if (this.#pollTimer) {
+      clearInterval(this.#pollTimer);
+      this.#pollTimer = undefined;
+    }
+    if (this.#debounceTimer) {
+      clearTimeout(this.#debounceTimer);
+      this.#debounceTimer = undefined;
+    }
+    this.#pendingText = undefined;
+    this.#pendingApp = undefined;
+    this.#emit = undefined;
+  }
+
+  pollOnce(): void {
+    if (!this.#emit) return;
+    let raw: string;
+    try {
+      if (this.#reader.hasConcealedFormat?.()) return;
+      raw = this.#reader.readText();
+    } catch {
+      return;
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    if (trimmed.length > this.#maxTextLength) return;
+
+    const digest = sha256Hex(trimmed);
+    if (digest === this.#lastDigest) return;
+    this.#lastDigest = digest;
+
+    const sourceApp = this.#reader.readActiveApp?.();
+    if (isPasswordManagerApp(sourceApp)) return;
+    if (looksLikeHighEntropySecret(trimmed)) return;
+
+    this.#pendingText = trimmed;
+    this.#pendingApp = sourceApp;
+    if (this.#debounceTimer) {
+      clearTimeout(this.#debounceTimer);
+    }
+    if (this.#debounceMs <= 0) {
+      this.#flushPending();
+      return;
+    }
+    this.#debounceTimer = setTimeout(() => {
+      this.#debounceTimer = undefined;
+      this.#flushPending();
+    }, this.#debounceMs);
+    this.#debounceTimer.unref?.();
+  }
+
+  #flushPending(): void {
+    const emit = this.#emit;
+    const text = this.#pendingText;
+    const sourceApp = this.#pendingApp;
+    this.#pendingText = undefined;
+    this.#pendingApp = undefined;
+    if (!emit || !text) return;
+
+    const digest = sha256Hex(text);
+    const firstLine = text.split(/\r?\n/)[0]?.trim() ?? text;
+    const preview =
+      firstLine.length > 96 ? `${firstLine.slice(0, 93)}...` : firstLine;
+    const event: ClipboardSentinelEvent = {
+      id: randomUUID(),
+      source: "clipboard",
+      timestampMs: this.#now(),
+      fingerprint: digest.slice(0, 16),
+      summary: sourceApp
+        ? `Copied from ${sourceApp}: ${preview}`
+        : `Copied text: ${preview}`,
+      payload: {
+        text,
+        length: text.length,
+        digest,
+        ...(sourceApp ? { sourceApp } : {}),
+      },
+    };
+    emit(event);
+  }
+}
+
+export function classifyDownloadCategory(
+  fileName: string,
+  extension: string,
+): DownloadFileCategory {
+  const lowerName = fileName.toLowerCase();
+  const lowerExt = extension.toLowerCase();
+  if (/(invoice|receipt|billing|statement|tax)/.test(lowerName)) {
+    return "invoice";
+  }
+  if (/(paper|arxiv|preprint|manuscript|whitepaper|thesis)/.test(lowerName)) {
+    return "paper";
+  }
+  if (lowerExt === ".pdf") {
+    return "pdf";
+  }
+  if (
+    [
+      ".zip",
+      ".tar",
+      ".gz",
+      ".tgz",
+      ".7z",
+      ".rar",
+      ".bz2",
+      ".xz",
+      ".dmg",
+    ].includes(lowerExt)
+  ) {
+    return "archive";
+  }
+  if (
+    [
+      ".doc",
+      ".docx",
+      ".xls",
+      ".xlsx",
+      ".ppt",
+      ".pptx",
+      ".csv",
+      ".txt",
+      ".md",
+    ].includes(lowerExt)
+  ) {
+    return "document";
+  }
+  return "other";
+}
+
+function readBoundedTextSnippet(
+  filePath: string,
+  extension: string,
+  maxBytes: number,
+): string | undefined {
+  if (!TEXT_SNIPPET_EXTENSIONS.has(extension.toLowerCase())) return undefined;
+  let fd: number | undefined;
+  try {
+    fd = openSync(filePath, "r");
+    const buffer = Buffer.alloc(maxBytes);
+    const bytesRead = readSync(fd, buffer, 0, maxBytes, 0);
+    if (bytesRead <= 0) return undefined;
+    return buffer.subarray(0, bytesRead).toString("utf8").trim() || undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
+export interface DownloadsWatcherOptions {
+  readonly directory: string;
+  readonly maxFileBytesForSnippet?: number;
+  readonly debounceMs?: number;
+  readonly now?: () => number;
+}
+
+/**
+ * Watches a local downloads directory for newly arrived files (PDFs, invoices,
+ * papers, archives), skipping temporary browser download files and emitting
+ * bounded metadata plus optional text snippet.
+ */
+export class DownloadsWatcher implements SignalCollector {
+  readonly source = "downloads" as const;
+  readonly #directory: string;
+  readonly #maxSnippetBytes: number;
+  readonly #debounceMs: number;
+  readonly #now: () => number;
+  readonly #knownFiles = new Set<string>();
+  readonly #pendingTimers = new Map<string, NodeJS.Timeout>();
+  #watcher: FSWatcher | undefined;
+  #emit: ((event: SentinelEvent) => void) | undefined;
+
+  constructor(options: DownloadsWatcherOptions) {
+    this.#directory = options.directory;
+    this.#maxSnippetBytes = options.maxFileBytesForSnippet ?? 1_024;
+    this.#debounceMs = options.debounceMs ?? 250;
+    this.#now = options.now ?? (() => Date.now());
+  }
+
+  start(emit: (event: SentinelEvent) => void): void {
+    this.stop();
+    this.#emit = emit;
+    this.#knownFiles.clear();
+    try {
+      for (const entry of readdirSync(this.#directory)) {
+        this.#knownFiles.add(entry);
+      }
+      this.#watcher = watch(this.#directory, (_eventType, fileName) => {
+        if (!fileName) return;
+        this.#scheduleCheck(String(fileName));
+      });
+    } catch {
+      // Directory may not exist yet; scanOnce can still be called later.
+    }
+  }
+
+  stop(): void {
+    this.#watcher?.close();
+    this.#watcher = undefined;
+    for (const timer of this.#pendingTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.#pendingTimers.clear();
+    this.#emit = undefined;
+  }
+
+  /** Manually scans the directory for newly arrived files (useful in tests or fallback polling). */
+  scanOnce(): void {
+    if (!this.#emit) return;
+    let entries: string[];
+    try {
+      entries = readdirSync(this.#directory);
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!this.#knownFiles.has(entry)) {
+        this.#inspectFile(entry);
+      }
+    }
+  }
+
+  #scheduleCheck(fileName: string): void {
+    const existing = this.#pendingTimers.get(fileName);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      this.#pendingTimers.delete(fileName);
+      this.#inspectFile(fileName);
+    }, this.#debounceMs);
+    timer.unref?.();
+    this.#pendingTimers.set(fileName, timer);
+  }
+
+  #inspectFile(fileName: string): void {
+    if (!this.#emit) return;
+    if (fileName.startsWith(".")) return;
+    const extension = path.extname(fileName).toLowerCase();
+    if (PARTIAL_DOWNLOAD_EXTENSIONS.has(extension)) return;
+    if (this.#knownFiles.has(fileName)) return;
+
+    const fullPath = path.join(this.#directory, fileName);
+    let stats;
+    try {
+      stats = statSync(fullPath);
+    } catch {
+      return;
+    }
+    if (!stats.isFile() || stats.size === 0) return;
+
+    this.#knownFiles.add(fileName);
+    const category = classifyDownloadCategory(fileName, extension);
+    const snippet = readBoundedTextSnippet(
+      fullPath,
+      extension,
+      this.#maxSnippetBytes,
+    );
+    const event: DownloadsSentinelEvent = {
+      id: randomUUID(),
+      source: "downloads",
+      timestampMs: this.#now(),
+      fingerprint: sha256Hex(`${fileName}:${stats.size}`).slice(0, 16),
+      summary: `New ${category} downloaded: ${fileName}`,
+      payload: {
+        fileName,
+        filePath: fullPath,
+        extension,
+        sizeBytes: stats.size,
+        category,
+        ...(snippet ? { snippet } : {}),
+      },
+    };
+    this.#emit(event);
+  }
+}
+
+export interface HerdrTerminalFeedProvider {
+  listTerminals(): Promise<readonly HerdrCoreTerminal[]>;
+}
+
+export interface TerminalErrorCollectorOptions {
+  readonly provider?: HerdrTerminalFeedProvider;
+  readonly pollIntervalMs?: number;
+  readonly now?: () => number;
+}
+
+/**
+ * Listens to `herdr-core` terminal status/error snapshots and emits structured
+ * error events on failed exits, termination signals, or error/blocked states.
+ */
+export class TerminalErrorCollector implements SignalCollector {
+  readonly source = "terminal" as const;
+  readonly #provider: HerdrTerminalFeedProvider | undefined;
+  readonly #pollIntervalMs: number;
+  readonly #now: () => number;
+  readonly #seenKeys = new Map<string, string>();
+  #emit: ((event: SentinelEvent) => void) | undefined;
+  #pollTimer: NodeJS.Timeout | undefined;
+  #polling = false;
+
+  constructor(options: TerminalErrorCollectorOptions = {}) {
+    this.#provider = options.provider;
+    this.#pollIntervalMs = options.pollIntervalMs ?? 3_000;
+    this.#now = options.now ?? (() => Date.now());
+  }
+
+  start(emit: (event: SentinelEvent) => void): void {
+    this.stop();
+    this.#emit = emit;
+    if (this.#provider) {
+      this.#pollTimer = setInterval(() => {
+        void this.pollOnce();
+      }, this.#pollIntervalMs);
+      this.#pollTimer.unref?.();
+    }
+  }
+
+  stop(): void {
+    if (this.#pollTimer) {
+      clearInterval(this.#pollTimer);
+      this.#pollTimer = undefined;
+    }
+    this.#emit = undefined;
+  }
+
+  async pollOnce(): Promise<void> {
+    if (!this.#provider || !this.#emit || this.#polling) return;
+    this.#polling = true;
+    try {
+      const terminals = await this.#provider.listTerminals();
+      this.handleTerminalsSnapshot(terminals);
+    } catch {
+      // Ignore transient herdr-core disconnect; next poll will recover.
+    } finally {
+      this.#polling = false;
+    }
+  }
+
+  handleTerminalsSnapshot(terminals: readonly HerdrCoreTerminal[]): void {
+    for (const terminal of terminals) {
+      this.handleTerminalUpdate(terminal);
+    }
+  }
+
+  handleTerminalUpdate(terminal: HerdrCoreTerminal): void {
+    if (!this.#emit) return;
+    const statusWord = (
+      terminalStatusWord(terminal) ?? terminal.state
+    ).toLowerCase();
+    const hasNonZeroExit =
+      typeof terminal.exit_code === "number" && terminal.exit_code !== 0;
+    const hasSignal =
+      typeof terminal.signal === "number" && terminal.signal !== 0;
+    const isErrorStatus = TERMINAL_ERROR_STATUSES.has(statusWord);
+
+    if (!isErrorStatus && !hasNonZeroExit && !hasSignal) {
+      return;
+    }
+
+    const dedupKey = `${statusWord}:${terminal.exit_code ?? ""}:${terminal.signal ?? ""}:${terminal.status_ms ?? ""}:${terminal.turn ?? ""}:${terminal.status?.msg ?? ""}`;
+    if (this.#seenKeys.get(terminal.address) === dedupKey) {
+      return;
+    }
+    this.#seenKeys.set(terminal.address, dedupKey);
+
+    const command =
+      terminal.foreground?.command ||
+      (terminal.argv.length > 0 ? terminal.argv.join(" ") : undefined);
+    const label = terminal.name || terminal.title || terminal.address;
+    const detail =
+      terminal.status?.msg ||
+      terminal.status?.detail ||
+      terminal.reason ||
+      (hasNonZeroExit ? `Exited with code ${terminal.exit_code}` : undefined);
+
+    const event: TerminalSentinelEvent = {
+      id: randomUUID(),
+      source: "terminal",
+      timestampMs: this.#now(),
+      fingerprint: sha256Hex(
+        `${terminal.address}:${command ?? ""}:${statusWord}`,
+      ).slice(0, 16),
+      summary: detail
+        ? `Terminal ${label} (${statusWord}): ${detail}`
+        : `Terminal ${label} reported ${statusWord}`,
+      payload: {
+        address: terminal.address,
+        ...(terminal.name ? { terminalName: terminal.name } : {}),
+        cwd: terminal.cwd,
+        ...(command ? { command } : {}),
+        statusWord,
+        ...(detail ? { message: detail } : {}),
+        exitCode: terminal.exit_code ?? null,
+        signal: terminal.signal ?? null,
+        ...(terminal.turn !== undefined ? { turn: terminal.turn } : {}),
+      },
+    };
+    this.#emit(event);
+  }
+}
+
+export interface BrowserContextInput {
+  readonly title: string;
+  readonly url: string;
+  readonly tabCount?: number;
+  readonly clusterLabel?: string;
+  readonly dwellSeconds?: number;
+  readonly incognito?: boolean;
+}
+
+export function sanitizeBrowserUrl(rawUrl: string): {
+  readonly sanitizedUrl: string;
+  readonly domain: string;
+} | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+  parsed.username = "";
+  parsed.password = "";
+  for (const key of [...parsed.searchParams.keys()]) {
+    const lower = key.toLowerCase();
+    if (SENSITIVE_QUERY_KEYS.some((sensitive) => lower.includes(sensitive))) {
+      parsed.searchParams.delete(key);
+    }
+  }
+  return {
+    sanitizedUrl: parsed.toString(),
+    domain: parsed.hostname.toLowerCase(),
+  };
+}
+
+export interface BrowserContextCollectorOptions {
+  readonly now?: () => number;
+}
+
+/**
+ * Push-based browser context adapter that receives page title / URL cluster
+ * signals while stripping sensitive query params and dropping private windows.
+ */
+export class BrowserContextCollector implements SignalCollector {
+  readonly source = "browser" as const;
+  readonly #now: () => number;
+  #emit: ((event: SentinelEvent) => void) | undefined;
+
+  constructor(options: BrowserContextCollectorOptions = {}) {
+    this.#now = options.now ?? (() => Date.now());
+  }
+
+  start(emit: (event: SentinelEvent) => void): void {
+    this.#emit = emit;
+  }
+
+  stop(): void {
+    this.#emit = undefined;
+  }
+
+  pushContext(input: BrowserContextInput): boolean {
+    if (!this.#emit) return false;
+    if (input.incognito) return false;
+    const title = input.title.trim();
+    if (!title) return false;
+    if (
+      /\b(incognito|inprivate|private browsing|private window)\b/i.test(title)
+    ) {
+      return false;
+    }
+    const clean = sanitizeBrowserUrl(input.url);
+    if (!clean) return false;
+
+    const tabCount = Math.max(1, Math.floor(input.tabCount ?? 1));
+    const event: BrowserSentinelEvent = {
+      id: randomUUID(),
+      source: "browser",
+      timestampMs: this.#now(),
+      fingerprint: sha256Hex(
+        `${clean.domain}:${input.clusterLabel ?? title}`,
+      ).slice(0, 16),
+      summary:
+        tabCount > 1
+          ? `${tabCount} tabs on ${clean.domain}: ${title}`
+          : `${clean.domain}: ${title}`,
+      payload: {
+        title,
+        url: clean.sanitizedUrl,
+        domain: clean.domain,
+        tabCount,
+        ...(input.clusterLabel ? { clusterLabel: input.clusterLabel } : {}),
+        ...(input.dwellSeconds !== undefined
+          ? { dwellSeconds: input.dwellSeconds }
+          : {}),
+      },
+    };
+    this.#emit(event);
+    return true;
+  }
+}

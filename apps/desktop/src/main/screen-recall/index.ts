@@ -1,0 +1,54 @@
+export {
+  CapturePipeline,
+  computePerceptualSignature,
+  visualDeltaRatio,
+  type CapturePipelineOptions,
+  type CaptureTickOutcome,
+  type PerceptualSignature,
+} from "./capture-pipeline.js";
+export {
+  ScreenRecallModule,
+  type ScreenRecallModuleOptions,
+} from "./module.js";
+export {
+  BUILTIN_PRIVACY_CATEGORIES,
+  evaluatePrivacyGuard,
+  type PrivacyGuardInput,
+} from "./privacy-exclusions.js";
+export {
+  RecallStore,
+  type RecallStoreOptions,
+  type ScreenRecallConfigPatch,
+} from "./recall-store.js";
+export {
+  assertLoopbackOnlyUrl,
+  DEFAULT_SCREEN_RECALL_CONFIG,
+  EMPTY_RECALL_STATS,
+  LocalOnlySecurityError,
+  privacyExclusionConfigSchema,
+  screenRecallConfigSchema,
+  type ActiveWindowInfo,
+  type BuiltinPrivacyCategory,
+  type CapturedFrame,
+  type CaptureReason,
+  type CurrentScreenContext,
+  type ExtractedVisionMetadata,
+  type PrivacyBlockReason,
+  type PrivacyDecision,
+  type PrivacyExclusionConfig,
+  type RecallRecord,
+  type RecallSearchQuery,
+  type RecallSearchResult,
+  type RecallStats,
+  type ScreenCapturer,
+  type ScreenRecallConfig,
+  type ScreenRecallSnapshot,
+} from "./types.js";
+export {
+  assertFramePathWithinRoot,
+  LocalVisionIndexer,
+  purgeExpiredRawFrames,
+  type LocalVisionIndexerOptions,
+  type PurgeExpiredResult,
+  type VisionIndexer,
+} from "./vision-indexer.js";

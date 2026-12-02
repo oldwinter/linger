@@ -1,0 +1,377 @@
+import { randomBytes } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import path from "node:path";
+
+import { z } from "zod";
+
+import { compileRule } from "./rule-compiler.js";
+import {
+  DEFAULT_SENTINEL_CONFIG,
+  EMPTY_SENTINEL_STATS,
+  sentinelConfigSchema,
+  sentinelRuleInputSchema,
+  sentinelSourceSchema,
+  type CompiledRule,
+  type SentinelConfig,
+  type SentinelRuleInput,
+  type SentinelStats,
+  type SentinelTriggerRecord,
+  type SentinelTriggerStatus,
+} from "./types.js";
+
+const triggerRecordSchema = z.object({
+  id: z.string().min(1),
+  createdAt: z.string().min(1),
+  source: sentinelSourceSchema,
+  ruleId: z.string().min(1),
+  ruleName: z.string().min(1),
+  decision: z.enum(["quick_note_prompt", "wake_another_me"]),
+  confidence: z.number().min(0).max(1),
+  summary: z.string(),
+  suggestedAction: z.string(),
+  reason: z.string(),
+  matchedSignals: z.array(z.string()),
+  status: z.enum(["pending", "accepted", "dismissed"]),
+});
+
+const statsSchema = z.object({
+  eventsSeen: z.number().int().min(0),
+  silentlyDropped: z.number().int().min(0),
+  stage2Evaluated: z.number().int().min(0),
+  triggered: z.number().int().min(0),
+  quietHoursSuppressed: z.number().int().min(0),
+  cooldownSuppressed: z.number().int().min(0),
+  rateLimited: z.number().int().min(0),
+  cloudCallsAvoided: z.number().int().min(0),
+  lastEventAt: z.string().nullable(),
+  lastTriggerAt: z.string().nullable(),
+});
+
+const persistedStateSchema = z.object({
+  version: z.literal(1),
+  config: sentinelConfigSchema,
+  paused: z.boolean(),
+  pausedUntilMs: z.number().int().nullable(),
+  ruleInputs: z.array(sentinelRuleInputSchema),
+  stats: statsSchema,
+  triggers: z.array(triggerRecordSchema),
+});
+
+interface PersistedSentinelState {
+  readonly version: 1;
+  readonly config: SentinelConfig;
+  readonly paused: boolean;
+  readonly pausedUntilMs: number | null;
+  readonly ruleInputs: readonly SentinelRuleInput[];
+  readonly stats: SentinelStats;
+  readonly triggers: readonly SentinelTriggerRecord[];
+}
+
+export interface SentinelStoreOptions {
+  readonly filePath: string;
+  readonly now?: () => number;
+}
+
+/**
+ * Bounded ring-buffer ledger and atomic JSON persistence store for Ambient Sentinel.
+ * Keeps trigger history, compiled rules, filter statistics, and pause controls
+ * local on disk with 0600 permissions.
+ */
+export class SentinelStore {
+  readonly #filePath: string;
+  readonly #now: () => number;
+  #config: SentinelConfig = {
+    ...DEFAULT_SENTINEL_CONFIG,
+    sources: { ...DEFAULT_SENTINEL_CONFIG.sources },
+    quietHours: { ...DEFAULT_SENTINEL_CONFIG.quietHours },
+  };
+  #paused = false;
+  #pausedUntilMs: number | null = null;
+  #ruleInputs: SentinelRuleInput[] = [];
+  #compiledRules: CompiledRule[] = [];
+  #stats: SentinelStats = { ...EMPTY_SENTINEL_STATS };
+  #triggers: SentinelTriggerRecord[] = [];
+
+  constructor(options: SentinelStoreOptions) {
+    this.#filePath = options.filePath;
+    this.#now = options.now ?? (() => Date.now());
+    this.#load();
+  }
+
+  config(): SentinelConfig {
+    return this.#config;
+  }
+
+  rules(): readonly CompiledRule[] {
+    return this.#compiledRules;
+  }
+
+  ruleInputs(): readonly SentinelRuleInput[] {
+    return this.#ruleInputs;
+  }
+
+  stats(): SentinelStats {
+    return this.#stats;
+  }
+
+  triggers(): readonly SentinelTriggerRecord[] {
+    return this.#triggers;
+  }
+
+  isPaused(nowMs: number = this.#now()): boolean {
+    if (!this.#paused) return false;
+    if (this.#pausedUntilMs !== null && nowMs >= this.#pausedUntilMs) {
+      this.#paused = false;
+      this.#pausedUntilMs = null;
+      this.#save();
+      return false;
+    }
+    return true;
+  }
+
+  pausedUntilIso(nowMs: number = this.#now()): string | null {
+    if (!this.isPaused(nowMs)) return null;
+    return this.#pausedUntilMs !== null
+      ? new Date(this.#pausedUntilMs).toISOString()
+      : null;
+  }
+
+  updateConfig(
+    patch: Partial<
+      Omit<SentinelConfig, "sources" | "quietHours"> & {
+        readonly sources?: Partial<SentinelConfig["sources"]>;
+        readonly quietHours?: Partial<SentinelConfig["quietHours"]>;
+      }
+    >,
+  ): SentinelConfig {
+    const merged: SentinelConfig = sentinelConfigSchema.parse({
+      ...this.#config,
+      ...patch,
+      sources: {
+        ...this.#config.sources,
+        ...(patch.sources ?? {}),
+      },
+      quietHours: {
+        ...this.#config.quietHours,
+        ...(patch.quietHours ?? {}),
+      },
+    });
+    this.#config = merged;
+    // Recompile rules if default cooldown changed.
+    this.#compiledRules = this.#ruleInputs.map((input) =>
+      compileRule(
+        input,
+        this.#config.defaultRuleCooldownMs,
+        new Date(this.#now()),
+      ),
+    );
+    this.#trimLedger();
+    this.#save();
+    return this.#config;
+  }
+
+  setRules(inputs: readonly SentinelRuleInput[]): readonly CompiledRule[] {
+    const validated = inputs.map((item) => sentinelRuleInputSchema.parse(item));
+    this.#ruleInputs = validated;
+    const nowDate = new Date(this.#now());
+    this.#compiledRules = validated.map((input) =>
+      compileRule(input, this.#config.defaultRuleCooldownMs, nowDate),
+    );
+    this.#save();
+    return this.#compiledRules;
+  }
+
+  addRule(input: SentinelRuleInput): CompiledRule {
+    const validated = sentinelRuleInputSchema.parse(input);
+    const existingIndex = this.#ruleInputs.findIndex(
+      (item) => item.id === validated.id,
+    );
+    if (existingIndex >= 0) {
+      this.#ruleInputs[existingIndex] = validated;
+    } else {
+      this.#ruleInputs.push(validated);
+    }
+    const compiled = compileRule(
+      validated,
+      this.#config.defaultRuleCooldownMs,
+      new Date(this.#now()),
+    );
+    if (existingIndex >= 0) {
+      this.#compiledRules[existingIndex] = compiled;
+    } else {
+      this.#compiledRules.push(compiled);
+    }
+    this.#save();
+    return compiled;
+  }
+
+  removeRule(ruleId: string): boolean {
+    const index = this.#ruleInputs.findIndex((item) => item.id === ruleId);
+    if (index < 0) return false;
+    this.#ruleInputs.splice(index, 1);
+    this.#compiledRules.splice(index, 1);
+    this.#save();
+    return true;
+  }
+
+  toggleRule(ruleId: string, enabled: boolean): CompiledRule | null {
+    const index = this.#ruleInputs.findIndex((item) => item.id === ruleId);
+    if (index < 0) return null;
+    const updated: SentinelRuleInput = {
+      ...this.#ruleInputs[index]!,
+      enabled,
+    };
+    this.#ruleInputs[index] = updated;
+    const compiled = compileRule(
+      updated,
+      this.#config.defaultRuleCooldownMs,
+      new Date(this.#now()),
+    );
+    this.#compiledRules[index] = compiled;
+    this.#save();
+    return compiled;
+  }
+
+  pause(durationMs?: number): void {
+    this.#paused = true;
+    this.#pausedUntilMs =
+      durationMs !== undefined && durationMs > 0
+        ? this.#now() + durationMs
+        : null;
+    this.#save();
+  }
+
+  resume(): void {
+    this.#paused = false;
+    this.#pausedUntilMs = null;
+    this.#save();
+  }
+
+  recordEventSeen(nowMs: number = this.#now()): void {
+    this.#stats = {
+      ...this.#stats,
+      eventsSeen: this.#stats.eventsSeen + 1,
+      lastEventAt: new Date(nowMs).toISOString(),
+    };
+  }
+
+  recordPrefilterDrop(): void {
+    this.#stats = {
+      ...this.#stats,
+      silentlyDropped: this.#stats.silentlyDropped + 1,
+      cloudCallsAvoided: this.#stats.cloudCallsAvoided + 1,
+    };
+    this.#save();
+  }
+
+  recordSuppressed(reason: "quiet_hours" | "cooldown" | "rate_limit"): void {
+    this.#stats = {
+      ...this.#stats,
+      silentlyDropped: this.#stats.silentlyDropped + 1,
+      cloudCallsAvoided: this.#stats.cloudCallsAvoided + 1,
+      quietHoursSuppressed:
+        this.#stats.quietHoursSuppressed + (reason === "quiet_hours" ? 1 : 0),
+      cooldownSuppressed:
+        this.#stats.cooldownSuppressed + (reason === "cooldown" ? 1 : 0),
+      rateLimited: this.#stats.rateLimited + (reason === "rate_limit" ? 1 : 0),
+    };
+    this.#save();
+  }
+
+  recordStage2Ignored(): void {
+    this.#stats = {
+      ...this.#stats,
+      stage2Evaluated: this.#stats.stage2Evaluated + 1,
+      silentlyDropped: this.#stats.silentlyDropped + 1,
+      cloudCallsAvoided: this.#stats.cloudCallsAvoided + 1,
+    };
+    this.#save();
+  }
+
+  recordTrigger(trigger: SentinelTriggerRecord): void {
+    this.#stats = {
+      ...this.#stats,
+      stage2Evaluated: this.#stats.stage2Evaluated + 1,
+      triggered: this.#stats.triggered + 1,
+      cloudCallsAvoided: this.#stats.cloudCallsAvoided + 1,
+      lastTriggerAt: trigger.createdAt,
+    };
+    // Newest first inside the bounded ring buffer.
+    this.#triggers.unshift(trigger);
+    this.#trimLedger();
+    this.#save();
+  }
+
+  updateTriggerStatus(
+    triggerId: string,
+    status: SentinelTriggerStatus,
+  ): SentinelTriggerRecord | null {
+    const index = this.#triggers.findIndex((item) => item.id === triggerId);
+    if (index < 0) return null;
+    const updated: SentinelTriggerRecord = {
+      ...this.#triggers[index]!,
+      status,
+    };
+    this.#triggers[index] = updated;
+    this.#save();
+    return updated;
+  }
+
+  clearTriggers(): void {
+    this.#triggers = [];
+    this.#save();
+  }
+
+  #trimLedger(): void {
+    const limit = this.#config.maxLedgerEntries;
+    if (this.#triggers.length > limit) {
+      this.#triggers = this.#triggers.slice(0, limit);
+    }
+  }
+
+  #load(): void {
+    let raw: string;
+    try {
+      raw = readFileSync(this.#filePath, "utf8");
+    } catch {
+      return;
+    }
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      const validated = persistedStateSchema.safeParse(parsed);
+      if (!validated.success) return;
+      const data = validated.data;
+      this.#config = data.config;
+      this.#paused = data.paused;
+      this.#pausedUntilMs = data.pausedUntilMs;
+      this.#ruleInputs = [...data.ruleInputs];
+      const nowDate = new Date(this.#now());
+      this.#compiledRules = this.#ruleInputs.map((input) =>
+        compileRule(input, this.#config.defaultRuleCooldownMs, nowDate),
+      );
+      this.#stats = data.stats;
+      this.#triggers = [...data.triggers];
+      this.#trimLedger();
+    } catch {
+      // Corrupt ledger file falls back to safe default-OFF defaults without crashing.
+    }
+  }
+
+  #save(): void {
+    const payload: PersistedSentinelState = {
+      version: 1,
+      config: this.#config,
+      paused: this.#paused,
+      pausedUntilMs: this.#pausedUntilMs,
+      ruleInputs: this.#ruleInputs,
+      stats: this.#stats,
+      triggers: this.#triggers,
+    };
+    mkdirSync(path.dirname(this.#filePath), { recursive: true, mode: 0o700 });
+    const staged = `${this.#filePath}.${randomBytes(4).toString("hex")}.tmp`;
+    writeFileSync(staged, `${JSON.stringify(payload, null, 2)}\n`, {
+      mode: 0o600,
+    });
+    renameSync(staged, this.#filePath);
+  }
+}

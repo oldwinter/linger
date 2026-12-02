@@ -1,0 +1,132 @@
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
+
+import { describe, expect, it } from "vitest";
+
+import { tempDirectory } from "../test-support.js";
+import { RecallStore } from "./recall-store.js";
+import type { RecallRecord } from "./types.js";
+
+function makeRecord(
+  id: string,
+  capturedAt: string,
+  overrides: Partial<RecallRecord> = {},
+): RecallRecord {
+  return {
+    id,
+    captured_at: capturedAt,
+    app_name: "Google Chrome",
+    window_title: "Default Title",
+    summary: "Default summary",
+    extracted_text: "Default extracted text",
+    visual_tags: ["web"],
+    dominant_colors: ["white"],
+    urls: [],
+    frame_hash: `hash-${id}`,
+    raw_frame_path: null,
+    raw_frame_purged_at: capturedAt,
+    capture_reason: "window_switch",
+    ...overrides,
+  };
+}
+
+describe("RecallStore", () => {
+  it("persists NDJSON records across restarts and supports tokenized keyword, app, tag, color, and date-range search", () => {
+    const dataDir = tempDirectory();
+    let nowMs = Date.parse("2026-12-01T15:00:00Z");
+    const store = new RecallStore({ dataDir, now: () => nowMs });
+
+    store.insertRecord(
+      makeRecord("rec-1", "2026-12-01T10:00:00Z", {
+        app_name: "Figma",
+        window_title: "Linger Ambient Recall Mockups",
+        summary: "Terracotta header cards with warm monochrome timeline",
+        extracted_text: "100% Local Zero Cloud Upload Pause 30m",
+        visual_tags: ["design", "mockups"],
+        dominant_colors: ["terracotta", "cream"],
+        urls: ["https://figma.com/file/linger-ambient"],
+      }),
+    );
+    store.insertRecord(
+      makeRecord("rec-2", "2026-12-01T14:55:00Z", {
+        app_name: "VS Code",
+        window_title: "recall-store.ts — linger",
+        summary: "Editing inverted token index in TypeScript",
+        extracted_text:
+          "export class RecallStore implements local NDJSON search",
+        visual_tags: ["code", "typescript"],
+        dominant_colors: ["slate", "blue"],
+      }),
+    );
+
+    // Reload fresh store from NDJSON on disk.
+    const reloaded = new RecallStore({ dataDir, now: () => nowMs });
+    expect(reloaded.records()).toHaveLength(2);
+
+    // Natural keyword query finds Figma record.
+    const figmaHit = reloaded.search({ query: "terracotta mockups" });
+    expect(figmaHit.total).toBe(1);
+    expect(figmaHit.items[0]!.id).toBe("rec-1");
+
+    // Color & app filters work cleanly.
+    const blueCode = reloaded.search({ appName: "VS Code", color: "blue" });
+    expect(blueCode.total).toBe(1);
+    expect(blueCode.items[0]!.id).toBe("rec-2");
+
+    // Time range filter narrows results.
+    const afternoon = reloaded.search({
+      from: "2026-12-01T13:00:00Z",
+      to: "2026-12-01T16:00:00Z",
+    });
+    expect(afternoon.total).toBe(1);
+    expect(afternoon.items[0]!.id).toBe("rec-2");
+
+    // getCurrentScreenContext exposes live screen context for Quick Note.
+    const live = reloaded.getCurrentScreenContext(10 * 60_000);
+    expect(live.available).toBe(true);
+    expect(live.stale).toBe(false);
+    expect(live.app_name).toBe("VS Code");
+    expect(live.window_title).toBe("recall-store.ts — linger");
+
+    // Stale flag flips when latest record exceeds maxAgeMs.
+    nowMs = Date.parse("2026-12-01T16:00:00Z");
+    const stale = reloaded.getCurrentScreenContext(10 * 60_000);
+    expect(stale.available).toBe(true);
+    expect(stale.stale).toBe(true);
+  });
+
+  it("deleteSince removes both structured records and raw frame files from disk", () => {
+    const dataDir = tempDirectory();
+    const nowMs = Date.parse("2026-12-01T15:00:00Z");
+    const store = new RecallStore({ dataDir, now: () => nowMs });
+    mkdirSync(store.framesDir(), { recursive: true });
+
+    const oldFrame = path.join(store.framesDir(), "old.png");
+    const recentFrame = path.join(store.framesDir(), "recent.png");
+    writeFileSync(oldFrame, "old-png");
+    writeFileSync(recentFrame, "recent-png");
+
+    store.insertRecord(
+      makeRecord("rec-old", "2026-12-01T12:00:00Z", {
+        raw_frame_path: oldFrame,
+        raw_frame_purged_at: null,
+      }),
+    );
+    store.insertRecord(
+      makeRecord("rec-recent", "2026-12-01T14:40:00Z", {
+        raw_frame_path: recentFrame,
+        raw_frame_purged_at: null,
+      }),
+    );
+
+    const deleted = store.deleteSince(nowMs - 60 * 60_000);
+    expect(deleted.deletedRecords).toBe(1);
+    expect(deleted.deletedFiles).toBe(1);
+    expect(existsSync(recentFrame)).toBe(false);
+    expect(existsSync(oldFrame)).toBe(true);
+
+    // Confirm deletion persisted to NDJSON.
+    const reloaded = new RecallStore({ dataDir, now: () => nowMs });
+    expect(reloaded.records().map((r) => r.id)).toEqual(["rec-old"]);
+  });
+});
