@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, readdir } from "node:fs/promises";
+import { sleep } from "@linger/service-kit";
 import { windowsPrivatePath } from "./windows-private.js";
 import {
   atomicPrivate,
@@ -350,24 +351,56 @@ export async function preparePrivateLockFile(
     await handle.close();
   }
 }
+
+export interface InstanceLockOptions {
+  /** Maximum milliseconds to wait while another process holds the lock. */
+  waitMs?: number;
+  /** Absolute epoch ms deadline; takes precedence over `waitMs` when given. */
+  deadline?: number;
+  /** Delay between lock retries (defaults to 100 ms). */
+  retryMs?: number;
+  /** Aborts waiting when triggered. */
+  signal?: AbortSignal;
+}
 export async function withInstanceLock<T>(
   instance: Instance,
   callback: () => Promise<T>,
+  options: InstanceLockOptions = {},
 ): Promise<T> {
   const lockFile = instanceLockFile(instance.root);
-  await preparePrivateLockFile(lockFile, "Unsafe instance lock file");
-  const database = new DatabaseSync(lockFile);
-  try {
-    if (process.platform === "win32")
-      await windowsPrivatePath(lockFile, "file", true);
-    database.exec("PRAGMA busy_timeout=0; BEGIN EXCLUSIVE");
-  } catch (error) {
-    database.close();
-    if (error instanceof Error && error.message.includes("database is locked"))
-      throw Object.assign(new Error("Instance busy", { cause: error }), {
-        code: INSTANCE_BUSY,
-      });
-    throw error;
+  const deadline =
+    options.deadline ??
+    (options.waitMs && options.waitMs > 0 ? Date.now() + options.waitMs : 0);
+  const retryMs = options.retryMs ?? 100;
+  let database: DatabaseSync;
+  for (;;) {
+    options.signal?.throwIfAborted();
+    await preparePrivateLockFile(lockFile, "Unsafe instance lock file");
+    database = new DatabaseSync(lockFile);
+    try {
+      if (process.platform === "win32")
+        await windowsPrivatePath(lockFile, "file", true);
+      database.exec("PRAGMA busy_timeout=0; BEGIN EXCLUSIVE");
+      break;
+    } catch (error) {
+      database.close();
+      if (
+        error instanceof Error &&
+        error.message.includes("database is locked")
+      ) {
+        if (deadline > 0 && !options.signal?.aborted && Date.now() < deadline) {
+          await sleep(
+            Math.min(retryMs, Math.max(1, deadline - Date.now())),
+            options.signal,
+          );
+          continue;
+        }
+        throw Object.assign(new Error("Instance busy", { cause: error }), {
+          code: INSTANCE_BUSY,
+        });
+      }
+      throw error;
+    }
   }
   try {
     return await callback();

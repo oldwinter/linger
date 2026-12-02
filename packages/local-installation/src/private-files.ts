@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, rm } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import path from "node:path";
+import { renameRetrying } from "./fs-retry.js";
 import { windowsPrivatePath } from "./windows-private.js";
 
 // Owner-only files and directories, kept apart from instance.ts so callers
@@ -64,7 +65,7 @@ export async function atomicPrivate(
     } finally {
       await handle.close();
     }
-    await rename(temporary, file);
+    await renameRetrying(temporary, file);
   } finally {
     await rm(temporary, { force: true });
   }

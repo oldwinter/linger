@@ -3,7 +3,7 @@ import path from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGunzip, createZstdDecompress } from "node:zlib";
-import { x as extractTar } from "tar";
+import { x as extractTar, type ReadEntry } from "tar";
 import {
   DEFAULT_MAX_ZIP_BYTES,
   DEFAULT_MAX_ZIP_ENTRIES,
@@ -35,6 +35,67 @@ function createByteLimiter(getMaxBytes: () => number): Transform {
   });
 }
 
+function validateTarEntry(
+  entry: ReadEntry,
+  resolvedDest: string,
+  strip: number,
+): Error | undefined {
+  const rawPath = entry.path;
+  if (!rawPath || rawPath.includes("\0")) {
+    return new Error(`Unsafe tar archive entry rejected: ${rawPath}`);
+  }
+  const normalized = rawPath.replace(/\\/g, "/");
+  if (
+    normalized.startsWith("/") ||
+    /^[A-Za-z]:/.test(normalized) ||
+    normalized.split("/").includes("..")
+  ) {
+    return new Error(`Unsafe tar archive entry rejected: ${rawPath}`);
+  }
+
+  const strippedParts = normalized
+    .split("/")
+    .filter((part) => part.length > 0 && part !== ".")
+    .slice(strip);
+  const entryTarget = path.resolve(resolvedDest, ...strippedParts);
+  const entryRel = path.relative(resolvedDest, entryTarget);
+  if (entryRel.startsWith("..") || path.isAbsolute(entryRel)) {
+    return new Error(
+      `Unsafe tar archive entry escapes destination: ${rawPath}`,
+    );
+  }
+
+  if (entry.type === "SymbolicLink" || entry.type === "Link") {
+    const linkpath = entry.linkpath;
+    if (!linkpath || linkpath.includes("\0")) {
+      return new Error(`Unsafe tar link entry rejected: ${rawPath}`);
+    }
+    const normalizedLink = linkpath.replace(/\\/g, "/");
+    if (normalizedLink.startsWith("/") || /^[A-Za-z]:/.test(normalizedLink)) {
+      return new Error(
+        `Unsafe absolute tar link target rejected: ${rawPath} -> ${linkpath}`,
+      );
+    }
+    const resolvedLinkTarget =
+      entry.type === "SymbolicLink"
+        ? path.resolve(path.dirname(entryTarget), normalizedLink)
+        : path.resolve(
+            resolvedDest,
+            ...normalizedLink
+              .split("/")
+              .filter((part) => part.length > 0 && part !== ".")
+              .slice(strip),
+          );
+    const linkRel = path.relative(resolvedDest, resolvedLinkTarget);
+    if (linkRel.startsWith("..") || path.isAbsolute(linkRel)) {
+      return new Error(
+        `Unsafe tar link target escapes destination: ${rawPath} -> ${linkpath}`,
+      );
+    }
+  }
+  return undefined;
+}
+
 // Windows' built-in bsdtar accepts drive-letter paths (C:\...), whereas MSYS
 // GNU tar earlier on PATH (Git Bash) treats "C:" as a remote host name.
 export function tarCommand(
@@ -49,7 +110,9 @@ export function tarCommand(
 
 /**
  * Pure-Node fallback extractor used when system tar.exe is absent on stripped
- * Windows images. Supports verified .zip, .tar, .tar.gz/.tgz, and .tar.zst.
+ * Windows images or for streaming verified V2 `.tar.zst` bundles without a
+ * system `tar` dependency or 1 MB listing buffer limit. Rejects absolute paths,
+ * `..` traversal, and symlink/hardlink targets escaping `directory`.
  */
 export async function extractArchiveFallback(
   file: string,
@@ -70,11 +133,12 @@ export async function extractArchiveFallback(
     throw new Error("Invalid archive entry byte limit.");
   if (!Number.isSafeInteger(maxEntries) || maxEntries < 1)
     throw new Error("Invalid archive entry limit.");
+  const resolvedDest = path.resolve(directory);
   const lower = path.basename(file).toLowerCase();
   if (lower.endsWith(".zip")) {
     await extractZip(
       file,
-      directory,
+      resolvedDest,
       () => {
         signal?.throwIfAborted();
         return true;
@@ -86,15 +150,26 @@ export async function extractArchiveFallback(
   const createTarPipeline = () => {
     let entries = 0;
     let extractedBytes = 0;
+    let validationError: Error | undefined;
     let limitError: Error | undefined;
     const limiter = createByteLimiter(
       () => maxBytes + entries * 1024 + TAR_OVERHEAD_BYTES,
     );
     const extractor = extractTar({
-      cwd: directory,
+      cwd: resolvedDest,
       strip,
       strict: true,
+      preservePaths: false,
+      onReadEntry: (entry) => {
+        const err = validateTarEntry(entry, resolvedDest, strip);
+        if (err) {
+          validationError = err;
+          limiter.destroy(err);
+          extractor.abort(err);
+        }
+      },
       filter: (_entryPath, entry) => {
+        if (validationError) return false;
         entries += 1;
         const size =
           "size" in entry && typeof entry.size === "number" ? entry.size : 0;
@@ -111,41 +186,60 @@ export async function extractArchiveFallback(
         return !limitError;
       },
     });
-    return { extractor, limiter, getLimitError: () => limitError };
+    return {
+      extractor,
+      limiter,
+      throwIfInvalid: () => {
+        if (validationError) throw validationError;
+        if (limitError) throw limitError;
+      },
+    };
   };
   if (lower.endsWith(".tar.zst") || lower.endsWith(".tzst")) {
-    const { extractor, limiter, getLimitError } = createTarPipeline();
-    await pipeline(
-      createReadStream(file, { signal }),
-      createZstdDecompress(),
-      limiter,
-      extractor,
-      { signal },
-    );
-    const limitError = getLimitError();
-    if (limitError) throw limitError;
+    const { extractor, limiter, throwIfInvalid } = createTarPipeline();
+    try {
+      await pipeline(
+        createReadStream(file, { signal }),
+        createZstdDecompress(),
+        limiter,
+        extractor,
+        { signal },
+      );
+    } catch (error) {
+      throwIfInvalid();
+      throw error;
+    }
+    throwIfInvalid();
     return;
   }
   if (lower.endsWith(".tar.gz") || lower.endsWith(".tgz")) {
-    const { extractor, limiter, getLimitError } = createTarPipeline();
-    await pipeline(
-      createReadStream(file, { signal }),
-      createGunzip(),
-      limiter,
-      extractor,
-      { signal },
-    );
-    const limitError = getLimitError();
-    if (limitError) throw limitError;
+    const { extractor, limiter, throwIfInvalid } = createTarPipeline();
+    try {
+      await pipeline(
+        createReadStream(file, { signal }),
+        createGunzip(),
+        limiter,
+        extractor,
+        { signal },
+      );
+    } catch (error) {
+      throwIfInvalid();
+      throw error;
+    }
+    throwIfInvalid();
     return;
   }
   if (lower.endsWith(".tar")) {
-    const { extractor, limiter, getLimitError } = createTarPipeline();
-    await pipeline(createReadStream(file, { signal }), limiter, extractor, {
-      signal,
-    });
-    const limitError = getLimitError();
-    if (limitError) throw limitError;
+    const { extractor, limiter, throwIfInvalid } = createTarPipeline();
+    try {
+      await pipeline(createReadStream(file, { signal }), limiter, extractor, {
+        signal,
+      });
+    } catch (error) {
+      throwIfInvalid();
+      throw error;
+    }
+    throwIfInvalid();
     return;
   }
   throw new Error(`Unsupported archive format: ${path.basename(file)}`);

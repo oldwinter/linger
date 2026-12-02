@@ -704,7 +704,11 @@ Gateway and runs Agents. The daemon exits with the app.
   so dark mode opens without a white flash, and the main SPA `WebContentsView`
   sets `backgroundThrottling: false` so hidden or occluded windows keep live
   Room updates flowing. Closing hides
-  the window to the tray. All user-initiated quit paths (`before-quit`,
+  the window to the tray when a tray host can reopen it; on Linux,
+  `TrayModule.checkAvailable()` probes `org.freedesktop.DBus.NameHasOwner` and
+  `IsStatusNotifierHostRegistered` live on close (`src/main/linux-tray-probe.ts`),
+  and closes trigger an orderly quit instead of hiding when no StatusNotifierHost
+  is registered. All user-initiated quit paths (`before-quit`,
   including macOS `Cmd+Q` and Dock Quit, as well as Tray Quit) pass through
   `quit-guard.ts` so active tasks prompt with **Quit and Stop Tasks** /
   **Keep Running** before quitting while automatic updater/uninstaller exits
@@ -715,13 +719,14 @@ Gateway and runs Agents. The daemon exits with the app.
   `desktop_quit_stop_tasks` shutdown reason on stdin before EOF so the Daemon
   drains and delivers `operation.cancelled` before closing the Gateway stream,
   and TeamHub keeps stopped Tasks stopped rather than re-dispatching them on
-  reopen). Local background services (`PostgreSQL`, `TeamHub`, `node-services`,
-  `web`, `LiveKit`, and the `local-models` controller) intentionally stay
-  running after desktop quit so web and mobile clients keep working, while
-  local models unload via detached `--stop-local-models`. Closing the setup window does not quit either: an
-  installation keeps running, and opening Linger again (a second launch, the
-  Dock, the tray) shows setup until the computer is enrolled
-  (`app-window.ts`), the main window after. The main window's server form
+  reopen). Explicit quit runs `installer.js --stop --instance desktop` to stop
+  local background services, `foundations`, and local models/Bifrost cleanly.
+  Closing the setup window quits the app while un-enrolled and
+  idle/failed, and stays alive when an installation (`preparing`/`installing`/`ready`),
+  subscription runtime install/sign-in, Windows NVIDIA driver install, or visible
+  main window is active; opening LingerX again (a second launch, the Dock, the
+  tray) shows setup until the computer is enrolled (`app-window.ts`), the main
+  window after. The main window's server form
   without a server says Back to Setup instead of Cancel.
   Main window loading policy (`windowLoadDecision` in `src/main/navigation.ts`):
   all server loads (`boot`, `local_ready`, `resume_ready`, `resume_revived`,
@@ -1013,24 +1018,31 @@ Gateway and runs Agents. The daemon exits with the app.
   retry.
   On Windows the tool cannot prove and end a controller from a kit that has
   no stop command.
-  A quit the person chose (the tray, the app menu, the Dock) does the same
-  for the local models, except the controller, which serves the services
-  that keep running: `LocalServer` starts `installer.js --home <default
-home> --stop-local-models` under `ELECTRON_RUN_AS_NODE`, detached, with
-  its output in `<home>/installer/local-models-stop.log`, and does not wait
-  for it. If the installed kit fails verification, the helper exits with a
-  failure and logs the repair guidance; the app still quits, and no unverified
-  tool runs. It runs only when `desktop/local-server.json` names an
-  installation. The Computer exits with the app, so nothing uses the models
-  until the next launch, whose resume applies the approved plan again even
-  though the services still run, unless the person switched the Computer's
-  model source to a subscription; a BYOK source gets its gateway mounted
-  again instead. A
-  quit for an update or a relaunch, and the `--quit` of setup or the
-  uninstaller, leave local models running: manual setup and the uninstaller
-  stop services and local models themselves right after `--quit`, whereas
-  `/update` leaves them warm for in-place resume unless the wait-expiry
-  fallback or Retry forces `--stop`.
+  An explicit Quit (the tray, the app menu, the Dock, or closing without a
+  tray) hides the window and closes any floating voice window right away
+  (`WindowManager.prepareQuit()`, which also blocks `show()` while quitting),
+  stops all modules in `ModuleHost.stop("quit")` (stopping `ComputerDaemon`
+  and `WindowManager` first), and then runs `LocalServer.stopLocalServicesOnQuit()`
+  outside `ModuleHost`'s 5 s module timeout. It waits briefly for any aborted
+  `--resume` / fast-ready reconcile child to exit (`SIGTERM` with `SIGKILL`
+  escalation), then runs `installer.js --home <default home> [--extra-home <custom>] --stop --instance desktop`
+  under `ELECTRON_RUN_AS_NODE` with output in `<home>/installer/quit-stop.log`.
+  That stops every local background service (`teamhub`, `livekit`,
+  `node-services`, `web`, `postgres`), the model controller (`foundations`),
+  and local models/Bifrost. Desktop waits up to `QUIT_STOP_WAIT_MS` (20 s) so
+  processes and ports release cleanly before `app.exit(0)`, detaching only if
+  teardown exceeds that budget. If the installed kit fails verification, the
+  helper exits with a failure and logs the repair guidance; the app still
+  quits, and no unverified tool runs. It runs only when
+  `desktop/local-server.json` names an installation or an install is active.
+  On the next launch, cold `--resume` waits boundedly on `INSTANCE_BUSY` if a
+  detached `--stop` is still finishing and brings services and models back up.
+  Closing the main window still hides to the tray for warm reopen without
+  stopping services. A quit for an update or a relaunch, and the `--quit` of
+  setup or the uninstaller, pass `reason = "update"` and skip this: manual
+  setup and the uninstaller stop services and local models themselves right
+  after `--quit`, whereas `/update` leaves them warm for in-place resume unless
+  the wait-expiry fallback or Retry forces `--stop`.
 - `src/main/legacy-migration.ts`: on start, stops a bridge an older version
   left running and moves its credential and the Desktop 0.16 daemon identity
   into the daemon layout, so the computer keeps its id.
@@ -1180,3 +1192,69 @@ building a package.
 - Without a display, run with `--ozone-platform=headless --disable-gpu`. The
   tray, native menus, and the quick note's global shortcut are skipped in
   that mode; use Xvfb to check them.
+
+## V2 Modular Incremental Updates
+
+- Desktop supports V2 2+1 split-bundle updates (`web` + `backend` + shared
+  `node-native-deps`) alongside full Shell updates, managed by
+  `BundleStoreModule` (`bundle-store.ts`), `BundleUpdaterModule`
+  (`bundle-updater.ts`), `ReleaseOrchestratorModule` (`release-orchestrator.ts`),
+  and `HealthWatchdogModule` (`health-watchdog.ts`).
+- `BundleStoreModule` owns `<LINGER_HOME>/{state,releases,store,infra,downloads}`:
+  content-addressed extraction via `extractArchiveFallback` (streaming zstd+tar
+  with path-traversal and symlink/hardlink escape checks) and `renameRetrying`,
+  crash-safe pointers (`current.json`, `pending.json`, `previous.json`,
+  `denylist.json`), shell-baseline cold-start seeding (`ensureSeeded`), and
+  reference-counted GC. On startup, `BundleStore.start()` preserves both
+  `state/pending.json` and `state/upgrade-write-fence` whenever a valid pending
+  pointer exists; `ReleaseOrchestrator.recoverInterruptedPending()` runs via
+  `LocalServer.beforeResume` before local services resume to stop fenced
+  services, ensure private PostgreSQL is running (`LocalServer.startDatabase()`
+  via `--start-database`) without starting application services, run atomic DB
+  restore if `dbBackupFile` was recorded, denylist the interrupted release,
+  restart `current`, clear the fence, and delete `pending.json`.
+- `BundleUpdaterModule` polls signed Schema 3 `app-manifest.json` feeds (via
+  `configuredUpdateFeedUrl` in `config.ts`) with bounded request/idle timeouts
+  and `stop()` cancellation (capturing `generation` and `stopSignal` before
+  initial awaits and threading `stopSignal` through manifest/mirror/artifact
+  fetches), enforcing rollout buckets, anti-downgrade, denylist, and
+  `minShellVersion` / `compatIndex` gates. `update-state.ts` merges Shell,
+  BundleUpdater (`shell-required` included), and Orchestrator states once and
+  routes `installDesktopUpdate()` for both `DesktopIpcModule` and `TrayModule`
+  (opening the Shell release page when `shell-required` is active without a
+  staged Shell installer).
+- `ReleaseOrchestratorModule` serializes `applyStaged()` with a synchronous
+  in-flight guard, cancels any active post-commit `HealthWatchdog` observation
+  window on entering `"applying"`, treats `node-native-deps`-only updates as
+  backend restarts, suspends `LocalServer` auto-recovery during
+  transitions/rollbacks (`LocalServer.suspendRecovery()` also awaits bounded
+  completion of any in-flight `#activeResume`/`#activeReconcile` child before
+  yielding), guards `rollbackSafe: false` backend upgrades with
+  `stopServices` -> `pg_dump` (`v2-db-backup.ts`) -> `upgrade-write-fence`,
+  switches services via `LocalServer.switchRelease(release.appVersion)` so
+  process leases carry `release.appVersion`, and verifies probes
+  (`buildV2HealthProbes`, including `verifyServiceProcess` and
+  `LocalServer.verifyLocalIdentity()` HMAC proof). During explicit Quit,
+  `quit()` prompts if `isTransitioning()` is true, and `before-quit` awaits
+  `ReleaseOrchestrator.prepareShutdown()` before `ModuleHost.stop()` and
+  `LocalServer.stopLocalServicesOnQuit()`: active `waitForHealthy`/backup steps
+  abort via a shutdown `AbortSignal` without rolling back or denylisting healthy
+  releases (`rollbackSafe: true` clears `pending.json`; `rollbackSafe: false`
+  marks `abortedByShutdown: true` on `pending.json` so next startup restores the
+  DB without denylisting), while an already-running `restoreDatabase` finishes
+  before PostgreSQL stops. Pre-commit rollback validates
+  the backup first via `pg_restore --list`, then streams schema reset +
+  `pg_restore --no-owner --no-privileges --file -` into one atomic
+  `psql --single-transaction --set=ON_ERROR_STOP=1 --no-psqlrc` transaction
+  (under `LC_MESSAGES=C`, unpiping and terminating `psql` before closing stdin
+  on any `pg_restore` failure so schemas are never dropped on restore errors).
+  When `dbRestoreFailed && !rollbackSafe`, rollback fails closed: it skips
+  restarting older services, preserves `upgrade-write-fence` and `pending.json`
+  on disk, invokes `onManualRecoveryBlocked` (`LocalServer.blockForManualRecovery`,
+  blocking watch/unreachable/retry auto-resume and showing `showStartFailed`)
+  while `suspendAutoRecovery` is still held, and rejects `beforeResume()` on
+  startup recovery. Rollback outcomes and failed service log tails are recorded
+  in `state/rollback-history.jsonl` (`v2-rollback-history.ts`). Post-commit
+  observation runs periodic health probes (recording each failed probe name
+  individually per poll) and consumes `computer.failed` /
+  `local-server.unreachable` via `HealthWatchdogModule.recordCrash()`.
