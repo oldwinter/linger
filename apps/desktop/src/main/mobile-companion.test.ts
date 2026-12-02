@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import net from "node:net";
 import vm from "node:vm";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -160,6 +161,49 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+async function allocateFreePort(): Promise<number> {
+  const server = net.createServer();
+  try {
+    return await new Promise<number>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "0.0.0.0", () => {
+        server.off("error", reject);
+        const address = server.address();
+        if (!address || typeof address === "string") {
+          reject(new Error("Failed to allocate free port"));
+          return;
+        }
+        resolve(address.port);
+      });
+    });
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
+
+async function enableGatewayOnFreePort(
+  invokeRun: (command: unknown) => Promise<MobileCompanionState>,
+  patch: {
+    readonly tls: boolean;
+    readonly advertiseMdns: boolean;
+    readonly customHost?: string;
+  },
+): Promise<{ readonly port: number; readonly state: MobileCompanionState }> {
+  let lastPort = 0;
+  let lastState: MobileCompanionState | undefined;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const port = await allocateFreePort();
+    const state = await invokeRun({
+      op: "config.update",
+      patch: { enabled: true, port, ...patch },
+    });
+    if (state.running) return { port, state };
+    lastPort = port;
+    lastState = state;
+  }
+  return { port: lastPort, state: lastState! };
+}
+
 async function createFixture(
   options: {
     readonly serverUrl?: string;
@@ -292,20 +336,18 @@ describe("MobileCompanionModule", () => {
   it("enables gateway, opens pairing with QR SVG + PIN, copies URI, and disables cleanly", async () => {
     const f = await createFixture();
     try {
-      // Pick a high test port and enable gateway.
-      const randomPort = 49152 + Math.floor(Math.random() * 10000);
-      const enabled = await f.invokeRun({
-        op: "config.update",
-        patch: {
-          enabled: true,
-          port: randomPort,
+      // Allocate an OS-assigned free port and enable gateway.
+      const { port, state: enabled } = await enableGatewayOnFreePort(
+        f.invokeRun,
+        {
           tls: true,
           advertiseMdns: false,
           customHost: "mac.tailnet.ts.net",
         },
-      });
+      );
+      expect(enabled.error).toBeUndefined();
       expect(enabled.running).toBe(true);
-      expect(enabled.listenPort).toBe(randomPort);
+      expect(enabled.listenPort).toBe(port);
       expect(enabled.config.customHost).toBe("mac.tailnet.ts.net");
       expect(enabled.tlsFingerprint).toMatch(/^[A-Za-z0-9_-]{43}$/u);
       expect(enabled.shortFingerprint).toMatch(
@@ -317,7 +359,7 @@ describe("MobileCompanionModule", () => {
       expect(opened.pairing).toBeDefined();
       expect(opened.pairing!.pin).toMatch(/^\d{6}$/u);
       expect(opened.pairing!.pairingUri).toContain(
-        `lingerx://pair?v=1&host=mac.tailnet.ts.net&port=${randomPort}&tls=1&fp=${opened.tlsFingerprint}`,
+        `lingerx://pair?v=1&host=mac.tailnet.ts.net&port=${port}&tls=1&fp=${opened.tlsFingerprint}`,
       );
       expect(opened.pairing!.qrSvg).toMatch(/^<svg /u);
 
@@ -393,22 +435,20 @@ describe("MobileCompanionModule", () => {
       fetcher: failingFetcher,
     });
     try {
-      const randomPort = 49152 + Math.floor(Math.random() * 10000);
-      const enabled = await f.invokeRun({
-        op: "config.update",
-        patch: {
-          enabled: true,
-          port: randomPort,
+      const { port, state: enabled } = await enableGatewayOnFreePort(
+        f.invokeRun,
+        {
           tls: false,
           advertiseMdns: false,
         },
-      });
+      );
+      expect(enabled.error).toBeUndefined();
       expect(enabled.running).toBe(true);
       const opened = await f.invokeRun({ op: "pairing.open" });
       expect(opened.pairing).toBeDefined();
 
       const pairRes = await fetch(
-        `http://127.0.0.1:${randomPort}/companion/v1/pair`,
+        `http://127.0.0.1:${port}/companion/v1/pair`,
         {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -483,16 +523,15 @@ describe("MobileCompanionModule", () => {
         zhCN.mobileCompanion.errEnableBeforePairing,
       );
 
-      const randomPort = 49152 + Math.floor(Math.random() * 10000);
-      await fDark.invokeRun({
-        op: "config.update",
-        patch: {
-          enabled: true,
-          port: randomPort,
+      const { state: enabled } = await enableGatewayOnFreePort(
+        fDark.invokeRun,
+        {
           tls: false,
           advertiseMdns: false,
         },
-      });
+      );
+      expect(enabled.error).toBeUndefined();
+      expect(enabled.running).toBe(true);
       await expect(fDark.invokeRun({ op: "pairing.copyUri" })).rejects.toThrow(
         zhCN.mobileCompanion.errPairingNotOpen,
       );
