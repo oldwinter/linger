@@ -15,8 +15,10 @@ import {
   SentIcon,
   SmilePlusIcon,
   TextQuoteIcon,
+  StopIcon,
   Tick02Icon,
   Undo03Icon,
+  VolumeHighIcon,
 } from "@hugeicons/core-free-icons";
 import { AnimatePresence, motion } from "motion/react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -173,6 +175,8 @@ interface MessageRowProps {
   ) => Promise<void>;
   onTogglePin?: (message: TeamHubMessage, pinned: boolean) => Promise<void>;
   isPinned?: boolean;
+  onToggleReadAloud?: (message: TeamHubMessage) => void;
+  readingAloud?: boolean;
   actorKinds?: Readonly<Record<string, "human" | "agent">>;
   presentation?: TeamHubMessagePresentation;
   tenantId: string;
@@ -273,6 +277,8 @@ function ConversationMessageRow({
   onToggleReaction,
   onTogglePin,
   isPinned = false,
+  onToggleReadAloud,
+  readingAloud = false,
   actorKinds = EMPTY_ACTOR_KINDS,
   presentation,
   tenantId,
@@ -389,6 +395,8 @@ function ConversationMessageRow({
       message={message}
       onTogglePin={togglePin}
       onToggleReaction={toggleReaction}
+      onToggleReadAloud={onToggleReadAloud}
+      readingAloud={readingAloud}
       onOpenThread={onOpenThread}
       onCreateIssueMessage={onCreateIssueMessage}
       onForwardMessage={onForwardMessage}
@@ -869,6 +877,8 @@ function ConversationMessageActions({
   onToggleReaction,
   onTogglePin,
   tenantId,
+  onToggleReadAloud,
+  readingAloud = false,
 }: Pick<
   MessageRowProps,
   | "message"
@@ -878,6 +888,8 @@ function ConversationMessageActions({
   | "onForwardMessage"
   | "onReply"
   | "onReplyWithQuote"
+  | "onToggleReadAloud"
+  | "readingAloud"
   | "tenantId"
 > & {
   /** The name the row shows for the author, quoted with the Message text. */
@@ -1102,6 +1114,30 @@ function ConversationMessageActions({
           tooltip={t(chatMessages.replyToMessage)}
         >
           <Icon icon={MailReply01Icon} size={16} />
+        </MessageActionButton>
+      ) : null}
+      {onToggleReadAloud &&
+      message.author.kind === "agent" &&
+      message.raw_message.trim().length > 0 ? (
+        <MessageActionButton
+          aria-label={
+            readingAloud
+              ? t(chatMessages.stopReadingAloud)
+              : t(chatMessages.readAloudMessage)
+          }
+          aria-pressed={readingAloud}
+          onClick={() => onToggleReadAloud(message)}
+          tooltip={
+            readingAloud
+              ? t(chatMessages.stopReadingAloud)
+              : t(chatMessages.readAloudMessage)
+          }
+        >
+          {readingAloud ? (
+            <Icon icon={StopIcon} size={16} />
+          ) : (
+            <Icon icon={VolumeHighIcon} size={16} />
+          )}
         </MessageActionButton>
       ) : null}
       <MessageActionButton

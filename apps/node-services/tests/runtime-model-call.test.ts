@@ -4,11 +4,13 @@ import {
   COMPUTER_OFFLINE_MESSAGE,
   createRuntimeModelCall,
   createTeamHubBackgroundOutcomeReporter,
+  createTeamHubModelCallUsageReporter,
   isComputerOffline,
   ModelCallError,
   ModelBudgetSpentError,
   ModelRunBudget,
   type BackgroundCallOutcome,
+  type ModelCallUsageReport,
   type ModelPlacement,
   type RuntimeModelGateway,
   type RuntimeModelInfo,
@@ -1765,5 +1767,244 @@ describe("Structured model invoke outcomes and interactive-isolated background b
     });
     expect(textReply.output).toBe("ok");
     expect(invokeModel).toHaveBeenCalledTimes(3);
+  });
+
+  it("routes legacy local Pi selectors to their matching local model instead of falling back to a paid BYOK default", async () => {
+    const legacyLocalPlacement: ModelPlacement = {
+      ...alice,
+      runtimeType: "pi",
+      model: "localmodels-library/localmodels-lib-qwen3-4b/Qwen3-4B",
+    };
+    const legacyGenericLocalPlacement: ModelPlacement = {
+      ...alice,
+      agentId: "agent-legacy-generic",
+      runtimeType: "pi",
+      model: "localmodels/localmodels-agent",
+    };
+    const legacyByokPlacement: ModelPlacement = {
+      ...alice,
+      agentId: "agent-legacy-byok",
+      runtimeType: "pi",
+      model: "localmodels/localmodels-byok",
+    };
+    const { modelCall, invokeModel } = setup({
+      placements: [legacyLocalPlacement],
+      runtimeModels: (_computerId, runtimeType) =>
+        runtimeType === "pi"
+          ? [
+              {
+                id: "localmodels-byok/claude-sonnet-4",
+                runtimeModel: "localmodels-byok/claude-sonnet-4",
+                contextWindow: 200_000,
+                isDefault: true,
+              },
+              {
+                id: "localmodels-lib-qwen3-4b/Qwen3-4B",
+                runtimeModel: "localmodels-lib-qwen3-4b/Qwen3-4B",
+                contextWindow: 32_768,
+                isDefault: false,
+              },
+            ]
+          : [],
+      outcomes: [
+        {
+          outcome: "completed",
+          text: "local-1",
+          model: "localmodels-lib-qwen3-4b/Qwen3-4B",
+          duration_ms: 5,
+        },
+        {
+          outcome: "completed",
+          text: "local-2",
+          model: "localmodels-lib-qwen3-4b/Qwen3-4B",
+          duration_ms: 5,
+        },
+        {
+          outcome: "completed",
+          text: "byok-1",
+          model: "localmodels-byok/claude-sonnet-4",
+          duration_ms: 5,
+        },
+      ],
+    });
+
+    await expect(
+      modelCall.contextWindow?.({ placement: legacyLocalPlacement }),
+    ).resolves.toBe(32_768);
+    await expect(
+      modelCall.contextWindow?.({ placement: legacyByokPlacement }),
+    ).resolves.toBe(200_000);
+
+    await modelCall.text({
+      kind: "agent_memory",
+      key: "legacy-local-1",
+      placement: legacyLocalPlacement,
+      input: "extract memory",
+    });
+    await modelCall.text({
+      kind: "agent_memory",
+      key: "legacy-local-2",
+      placement: legacyGenericLocalPlacement,
+      input: "extract memory",
+    });
+    await modelCall.text({
+      kind: "agent_memory",
+      key: "legacy-byok-1",
+      placement: legacyByokPlacement,
+      input: "extract memory",
+    });
+
+    expect(invokeModel).toHaveBeenNthCalledWith(
+      1,
+      alice.computerId,
+      expect.objectContaining({
+        runtimeType: "pi",
+        model: "localmodels-lib-qwen3-4b/Qwen3-4B",
+      }),
+    );
+    expect(invokeModel).toHaveBeenNthCalledWith(
+      2,
+      alice.computerId,
+      expect.objectContaining({
+        runtimeType: "pi",
+        model: "localmodels-lib-qwen3-4b/Qwen3-4B",
+      }),
+    );
+    expect(invokeModel).toHaveBeenNthCalledWith(
+      3,
+      alice.computerId,
+      expect.objectContaining({
+        runtimeType: "pi",
+        model: "localmodels-byok/claude-sonnet-4",
+      }),
+    );
+  });
+});
+
+describe("Model call usage accounting", () => {
+  it("posts normalized usage totals to TeamHub and handles legacy uncached payloads safely", async () => {
+    const responses = [
+      async () =>
+        new Response(JSON.stringify({ success: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      async () => new Response("{}", { status: 500 }),
+      async () =>
+        new Response(JSON.stringify({ success: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    ];
+    const fetch = vi.fn<typeof globalThis.fetch>(() => responses.shift()!());
+    const logger = { log: vi.fn() };
+    const report = createTeamHubModelCallUsageReporter({
+      baseUrl: "http://teamhub.test",
+      serviceToken: "service-token",
+      logger,
+      fetch,
+    });
+
+    const payload: ModelCallUsageReport = {
+      kind: "wiki",
+      runtimeType: "antigravity",
+      model: "gemini-2.5-pro",
+      outcome: "completed",
+      usage: {
+        input_tokens: 103_000,
+        cached_input_tokens: 100_000,
+        cache_write_input_tokens: 2_500,
+        input_includes_cached: true,
+        output_tokens: 100,
+        reasoning_tokens: 20,
+      },
+    };
+    report(payload);
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+    const [url, init] = fetch.mock.calls[0]!;
+    expect((url as URL).href).toBe(
+      "http://teamhub.test/v0/agent-runtime/usage-totals",
+    );
+    expect(JSON.parse(init?.body as string)).toEqual({
+      runtime_type: "antigravity",
+      usage: [
+        {
+          provider: "antigravity",
+          model: "gemini-2.5-pro",
+          input: 500,
+          cache_read: 100_000,
+          cache_write: 2_500,
+          output: 100,
+          reasoning: 20,
+        },
+      ],
+    });
+    await settled();
+    expect(logger.log).not.toHaveBeenCalled();
+
+    report({
+      kind: "memory",
+      runtimeType: "pi",
+      outcome: "failed",
+      usage: {
+        input_tokens: 40,
+        cached_input_tokens: 10,
+        output_tokens: 5,
+      },
+    });
+    await vi.waitFor(() => expect(logger.log).toHaveBeenCalledTimes(1));
+    expect(logger.log).toHaveBeenCalledWith(
+      "warn",
+      "model_call.usage_report_failed",
+      expect.objectContaining({
+        runtime_type: "pi",
+        model: "pi",
+        kind: "memory",
+        outcome: "failed",
+        status: 500,
+      }),
+    );
+
+    // Legacy Daemon on Claude omits input_includes_cached; input_tokens stays uncached.
+    report({
+      kind: "memory",
+      runtimeType: "claude",
+      model: "claude-sonnet-4-6",
+      outcome: "completed",
+      usage: {
+        input_tokens: 40,
+        cached_input_tokens: 200,
+        output_tokens: 5,
+      },
+    });
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
+    expect(JSON.parse(fetch.mock.calls[2]![1]?.body as string)).toEqual({
+      runtime_type: "claude",
+      usage: [
+        {
+          provider: "anthropic",
+          model: "claude-sonnet-4-6",
+          input: 40,
+          cache_read: 200,
+          cache_write: 0,
+          output: 5,
+        },
+      ],
+    });
+
+    // Zero-token receipts are skipped without making an HTTP call.
+    report({
+      kind: "memory",
+      runtimeType: "codex",
+      model: "gpt-5",
+      outcome: "failed",
+      usage: {
+        input_tokens: 0,
+        cached_input_tokens: 0,
+        output_tokens: 0,
+      },
+    });
+    await settled();
+    expect(fetch).toHaveBeenCalledTimes(3);
   });
 });

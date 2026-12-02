@@ -113,6 +113,7 @@ export const localModelsMessages = defineMessages("localModels", {
   openChat: "Open chat",
   featured: "Featured",
   featuredSpotlightRegion: "Featured model: Inkling 2 Mini",
+  featuredDismiss: "Dismiss featured model spotlight",
   featuredByThinkingMachines: "Featured · Thinking Machines",
   featuredReadAnnouncement: "Read announcement",
   featuredHuggingFace: "Hugging Face",
@@ -178,11 +179,12 @@ export const localModelsMessages = defineMessages("localModels", {
   copyEndpointOf: "Copy {name} endpoint",
   copiedEndpointOf: "Copied {name} endpoint",
   copyEndpoint: "Copy endpoint",
-  gatewayPiNotInstalled: "Bifrost · Pi not installed",
-  gatewayReady: "Ready · Bifrost (Pi)",
-  gatewayRegistering: "Bifrost · Registering with Pi…",
-  gatewaySettingUp: "Bifrost · Setting up Pi…",
-  gatewayPiUnavailable: "Bifrost · Pi unavailable",
+  gatewayDirect: "Direct (Pi)",
+  gatewayPiNotInstalled: "Direct · Pi not installed",
+  gatewayReady: "Ready · Direct (Pi)",
+  gatewayRegistering: "Direct · Registering with Pi…",
+  gatewaySettingUp: "Direct · Setting up Pi…",
+  gatewayPiUnavailable: "Direct · Pi unavailable",
   factLastDownload: "Last download",
   factLastLoad: "Last load",
   factCapabilities: "Capabilities",
@@ -198,7 +200,7 @@ export const localModelsMessages = defineMessages("localModels", {
   factContext: "Context",
   factLicense: "License",
   factUsedBy: "Used by",
-  factGateway: "Gateway",
+  factGateway: "Connection",
   factEndpoint: "Endpoint",
   factFreeDisk: "Free disk",
   factModelStorage: "Model storage",
@@ -305,9 +307,11 @@ export const localModelsMessages = defineMessages("localModels", {
     "This computer currently uses Subscription. Switching away from Subscription cannot be reversed from this page.",
   sourceByok: "BYOK · {model}",
   sourceSubscription: "Subscription · {runtime}",
-  byokExplanation: "Use your own OpenAI- or Anthropic-compatible endpoint.",
+  byokExplanation:
+    "Use your own OpenAI- or Anthropic-compatible endpoint with Pi.",
   switched: "Switched.",
-  agentsNowUse: "Agents now use {source}.",
+  agentsNowUse: "Pi Agents now use {source}.",
+  agentsNowUseAll: "Agents now use {source}.",
   agentsMoved: {
     one: "{count} Agent was moved.",
     other: "{count} Agents were moved.",
@@ -318,11 +322,18 @@ export const localModelsMessages = defineMessages("localModels", {
   },
   terminateTitle: "End running tasks?",
   terminateDescription: {
-    one: "{names} is working on tasks on {computer}. Switching now ends them for good; to keep them, switch later.",
+    one: "{names} is working on tasks on {computer}. Switching Pi's model source ends them for good; to keep them, switch later.",
     other:
-      "{names} are working on tasks on {computer}. Switching now ends them for good; to keep them, switch later.",
+      "{names} are working on tasks on {computer}. Switching Pi's model source ends them for good; to keep them, switch later.",
+  },
+  terminateDescriptionAll: {
+    one: "{names} is working on tasks on {computer}. Switching the model source ends them for good; to keep them, switch later.",
+    other:
+      "{names} are working on tasks on {computer}. Switching the model source ends them for good; to keep them, switch later.",
   },
   terminateDescriptionSome:
+    "Some Pi Agents are working on tasks on {computer}. Switching now ends them for good; to keep them, switch later.",
+  terminateDescriptionSomeAll:
     "Some Agents are working on tasks on {computer}. Switching now ends them for good; to keep them, switch later.",
   terminateConfirm: "Terminate tasks & Switch",
   modelSource: "Model source",
@@ -341,6 +352,12 @@ export const localModelsMessages = defineMessages("localModels", {
   byokSuggestions: "{label} suggestions",
   keySavedHint: "Saved. Leave blank to keep it.",
   apiKey: "API key",
+  byokShowApiKey: "Show API key",
+  byokMaskApiKey: "Mask API key",
+  byokDiscardUnsavedTitle: "Discard unsaved changes?",
+  byokDiscardUnsavedDescription:
+    "You have unsaved changes. Leave this page and discard them?",
+  byokDiscardChanges: "Discard",
   model: "Model",
   listModels: "List models",
   byokContextTokens: "{tokens}-token context",
@@ -643,10 +660,9 @@ export const localModelsMessages = defineMessages("localModels", {
   // Why a model-source switch, endpoint test or read failed.
   sourceAgentsWorking: "Agents on this computer are working on tasks.",
   sourceByokAuthFailed: "The endpoint rejected the API key.",
-  sourceByokGatewayFailed:
-    "The computer couldn't configure its local BYOK gateway.",
+  sourceByokGatewayFailed: "The computer couldn't configure its BYOK profile.",
   sourceByokGatewayFailedDetail:
-    "The computer couldn't configure its local BYOK gateway: {detail}",
+    "The computer couldn't configure its BYOK profile: {detail}",
   sourceByokInvalidConfig:
     "The computer can't use this endpoint. An HTTPS endpoint needs an API key; plain HTTP works only on this computer or your local network.",
   sourceByokNotFound:

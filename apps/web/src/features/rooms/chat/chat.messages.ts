@@ -30,6 +30,8 @@ export const chatMessages = defineMessages("chat", {
   couldNotPinMessage: "Could not pin the message.",
   couldNotUnpinMessage: "Could not unpin the message.",
   saidAtTheSameMoment: "Said at the same moment",
+  readAloudMessage: "Read aloud",
+  stopReadingAloud: "Stop reading aloud",
   moreMessageActions: "More message actions",
   sending: "Sending...",
   notSent: "Not sent",

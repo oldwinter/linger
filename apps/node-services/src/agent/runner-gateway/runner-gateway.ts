@@ -28,6 +28,7 @@ import {
   type LocalRuntimeType,
   type LocalSkillScanCommand,
   type LocalSkillScanResult,
+  normalizeLocalPiModel,
 } from "./local-computer-management.js";
 import { RunnerCliCredentials } from "./runner-cli-credentials.js";
 import {
@@ -73,6 +74,13 @@ import {
   type LocalSpeechActionAck,
   type LocalSpeechActionCommand,
 } from "./runner-local-speech.js";
+import {
+  RunnerLocalTts,
+  type LocalTtsActionAck,
+  type LocalTtsActionCommand,
+  type LocalTtsSynthesizeCommand,
+  type LocalTtsSynthesizeResult,
+} from "./runner-local-tts.js";
 import { RunnerOperationPreparation } from "./runner-operation-preparation.js";
 import type {
   RunnerCapacityPermit,
@@ -118,6 +126,8 @@ export type {
   RunnerGatewayOptions,
   RunnerGatewayPeer,
   RunnerGatewayWriteGuard,
+  RunnerModelInvokeUsageEvent,
+  RunnerSessionCompactUsageEvent,
 } from "./runner-gateway-context.js";
 export type { RunnerGatewayPrincipal } from "./runner-gateway-principal.js";
 export {
@@ -166,6 +176,7 @@ export class RunnerGateway
   readonly #herdrCore: RunnerHerdrCore;
   readonly #localModels: RunnerLocalModels;
   readonly #localSpeech: RunnerLocalSpeech;
+  readonly #localTts: RunnerLocalTts;
   constructor(options: RunnerGatewayOptions) {
     const context = createRunnerGatewayContext(options);
     const owners: RunnerGatewayControllers = {
@@ -183,6 +194,7 @@ export class RunnerGateway
       herdrCore: () => this.#herdrCore,
       localModels: () => this.#localModels,
       localSpeech: () => this.#localSpeech,
+      localTts: () => this.#localTts,
       contextViewContent: () => this.contextViewContent,
     };
     this.#connections = new RunnerConnections(context, owners);
@@ -237,6 +249,7 @@ export class RunnerGateway
     this.#herdrCore = new RunnerHerdrCore(context, owners);
     this.#localModels = new RunnerLocalModels(context, owners);
     this.#localSpeech = new RunnerLocalSpeech(context, owners);
+    this.#localTts = new RunnerLocalTts(context, owners);
     validateRunnerGatewayContext(context);
     if (options.contextContent) {
       this.contextViewContent = createContextViewContent({
@@ -412,6 +425,18 @@ export class RunnerGateway
     return this.#localSpeech.transcribe(command);
   }
 
+  async actOnLocalTts(
+    command: LocalTtsActionCommand,
+  ): Promise<LocalTtsActionAck> {
+    return this.#localTts.act(command);
+  }
+
+  async synthesizeLocalTts(
+    command: LocalTtsSynthesizeCommand,
+  ): Promise<LocalTtsSynthesizeResult> {
+    return this.#localTts.synthesize(command);
+  }
+
   async modelSource(command: LocalModelSourceCommand) {
     return this.#capabilities.modelSource(command);
   }
@@ -472,12 +497,17 @@ export class RunnerGateway
         Number.isSafeInteger(row.concurrency) &&
         row.concurrency >= 1
       ) {
-        loadedConcurrency.set(row.pi_model, row.concurrency);
+        loadedConcurrency.set(
+          normalizeLocalPiModel(row.pi_model),
+          row.concurrency,
+        );
       }
     }
     if (loadedConcurrency.size === 0) return models;
     return models.map((model) => {
-      const concurrency = loadedConcurrency.get(model.id);
+      const concurrency = loadedConcurrency.get(
+        normalizeLocalPiModel(model.id),
+      );
       return concurrency === undefined ? model : { ...model, concurrency };
     });
   }

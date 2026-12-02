@@ -6,6 +6,7 @@ import {
   LinkSquare02Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
+import { normalizeLocalPiModel } from "@linger/service-kit/local-pi-model";
 import { NVIDIA_DRIVER_GUIDE_URL } from "@linger/service-kit/nvidia-driver";
 
 import { Button } from "@/components/ui/button";
@@ -174,8 +175,8 @@ function gatewayFactValue(
   computer: TeamHubLocalComputerPage["items"][number] | undefined,
   t: Translate,
 ): ReactNode {
-  // The gateway's name alone, the same in every language.
-  if (!computer || !entry.model.pi_model) return "Bifrost";
+  // The direct connection label when Pi details are unavailable.
+  if (!computer || !entry.model.pi_model) return t(m.gatewayDirect);
   const piRuntime = computer.runtimes.find((runtime) => runtime.type === "pi");
   if (!piRuntime) {
     return (
@@ -185,7 +186,13 @@ function gatewayFactValue(
     );
   }
   if (piRuntime.status === "ready") {
-    if (piRuntime.models.some((item) => item.id === entry.model.pi_model)) {
+    if (
+      piRuntime.models.some(
+        (item) =>
+          normalizeLocalPiModel(item.id) ===
+          normalizeLocalPiModel(entry.model.pi_model),
+      )
+    ) {
       return (
         <span className="inline-flex items-center gap-1.5">
           <span

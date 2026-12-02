@@ -35,6 +35,21 @@ export const offlineMessages = defineMessages("offline", {
   startingPhase: "Starting local services…",
   takingLonger: "Taking longer than expected?",
   failedTitle: "LingerX couldn't start on this computer",
+  failedDescription:
+    "A local service stopped during startup. Your account and local data are safely retained.",
+  retryingNow: "Retrying…",
+  errorDetailsToggle: "Error details & more options",
+  errorDetailsHeading: "Startup error details",
+  copyDetails: "Copy",
+  detailsCopied: "Error details copied",
+  copyFailed: "Couldn't copy error details",
+  resetConfirmTitle: "Run setup again?",
+  resetConfirmSubtitle:
+    "Returns to the install wizard to reconfigure your AI source",
+  resetConfirmBody:
+    "Your conversations and local data are preserved. Use this if retrying does not resolve startup.",
+  resetConfirmAction: "Reset setup",
+  closeDialog: "Close",
   setupTitle: "Connect to LingerX",
   setup: "Enter your team's server address, then sign in.",
   backToSetup: "Back to Setup",

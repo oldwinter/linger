@@ -17,6 +17,7 @@ import {
 } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { Button } from "@/components/ui/button";
+import { DesktopBarTitle } from "@/app/desktop-frame";
 import { Icon } from "@/components/ui/icon";
 import { useTabIndicator } from "@/components/ui/tab-indicator";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
@@ -168,7 +169,9 @@ export function WikiHomePage() {
     <main className="workspace-content-viewport workspace-scrollbar wiki-landing min-w-0 flex-1 overflow-y-auto bg-app-surface [scrollbar-gutter:stable]">
       {/* Same column, heading and tabs as the Library page. */}
       <div className="workspace-file-browser">
-        <h1 className="sr-only">{t(m.title)}</h1>
+        <DesktopBarTitle>
+          <h1 className="mb-5 text-2xl text-foreground">{t(m.title)}</h1>
+        </DesktopBarTitle>
         <WikiOvernightWait
           refreshing={refresh.refreshing}
           tenantId={tenantId}

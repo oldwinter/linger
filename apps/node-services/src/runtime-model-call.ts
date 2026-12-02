@@ -1,6 +1,7 @@
 import type { ModelLease } from "./model-tasks.js";
 import { Ajv, type ValidateFunction } from "ajv";
 import { isRecord, sleep } from "@linger/service-kit";
+import { findRuntimeModelMatch } from "@linger/service-kit/local-pi-model";
 import { sha256Hex, type JsonLogger } from "@linger/service-kit/node";
 import type {
   ModelInvoke,
@@ -16,10 +17,12 @@ import type { ModelCallLog } from "./model-call-log.js";
 import {
   createTeamHubAnotherMePlacementSource,
   createTeamHubBackgroundOutcomeReporter,
+  createTeamHubModelCallUsageReporter,
   type AnotherMePlacementSource,
   type BackgroundCallOutcome,
   type BackgroundFailureReason,
   type LocalRuntimeType,
+  type ModelCallUsageReport,
   type ModelOwner,
   type ModelPlacement,
 } from "./runtime-model-call-teamhub.js";
@@ -29,10 +32,12 @@ import { modelCallPolicies, type ModelCallKind } from "./model-tasks.js";
 export {
   createTeamHubAnotherMePlacementSource,
   createTeamHubBackgroundOutcomeReporter,
+  createTeamHubModelCallUsageReporter,
   type AnotherMePlacementSource,
   type BackgroundCallOutcome,
   type BackgroundFailureReason,
   type LocalRuntimeType,
+  type ModelCallUsageReport,
   type ModelOwner,
   type ModelPlacement,
 };
@@ -46,6 +51,7 @@ export {
 
 export type ModelCallEffort = ModelInvoke["reasoning_effort"];
 export const modelCallEfforts: readonly ModelCallEffort[] = [
+  "none",
   "low",
   "medium",
   "high",
@@ -808,7 +814,7 @@ function resolveTarget(
   const models = gateway.runtimeModels(placement.computerId, runtimeType);
   const configured =
     runtimeType === placement.runtimeType && placement.model
-      ? models?.find(({ id }) => id === placement.model)
+      ? findRuntimeModelMatch(models, runtimeType, placement.model)
       : undefined;
   const fallbackModel = defaultRuntimeModel(models);
   const model =

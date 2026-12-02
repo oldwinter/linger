@@ -143,7 +143,7 @@ export async function extractArchiveFallback(
         signal?.throwIfAborted();
         return true;
       },
-      { strip, maxBytes, maxEntryBytes, maxEntries },
+      { strip, signal, maxBytes, maxEntryBytes, maxEntries },
     );
     return;
   }

@@ -6,12 +6,14 @@ import {
   realpath,
   stat,
 } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { readLinkedRuntimes, readSetupChoice } from "./setup-selection.js";
 import { privateDirectory, readPrivate } from "./instance.js";
 import {
   localmodelsStateDirectory,
+  localmodelsToolsDirectory,
   pinnedToolSource,
   runLocalmodels,
 } from "./localmodels-tool.js";
@@ -328,6 +330,24 @@ export async function readModelSourceRuntimeHints(
     if (parsed.schema !== "localmodels.model-source/v1") {
       return { environment: {}, runtimePaths: {} };
     }
+    const stateDir = localmodelsStateDirectory(home);
+    const toolsDir = localmodelsToolsDirectory(home);
+    const sharedLocalmodels = path.join(
+      homedir(),
+      ".local",
+      "share",
+      "localmodels",
+    );
+    const legacyBifrostHomes = [
+      path.join(stateDir, "byok-home"),
+      path.join(stateDir, "gateway-home"),
+      path.join(toolsDir, "byok-home"),
+      path.join(toolsDir, "gateway-home"),
+      path.join(sharedLocalmodels, "tools", "byok-home"),
+      path.join(sharedLocalmodels, "tools", "gateway-home"),
+      path.join(sharedLocalmodels, "state", "byok-home"),
+      path.join(sharedLocalmodels, "state", "gateway-home"),
+    ];
     const environment: Record<string, string> = {};
     if (parsed.environment && typeof parsed.environment === "object") {
       for (const key of [
@@ -336,9 +356,14 @@ export async function readModelSourceRuntimeHints(
         "PI_CODING_AGENT_DIR",
       ]) {
         const val = (parsed.environment as Record<string, unknown>)[key];
-        if (typeof val === "string" && path.isAbsolute(val)) {
-          environment[key] = val;
+        if (typeof val !== "string" || !path.isAbsolute(val)) continue;
+        if (
+          key !== "PI_CODING_AGENT_DIR" &&
+          legacyBifrostHomes.some((legacy) => isWithinRoot(legacy, val))
+        ) {
+          continue;
         }
+        environment[key] = val;
       }
     }
     const runtimePaths: Partial<Record<NativeRuntime, string>> = {};
@@ -1029,7 +1054,12 @@ export async function inspectRuntime(
   options: Omit<RuntimePreparationOptions, "onEvent">,
   dependencies: RuntimeDependencies = {},
 ): Promise<RuntimeInspection> {
-  if (runtime !== "pi" && !(await hasManagedHarness(options.home))) {
+  // Prefer local-daemon directly so fresh installs and bundled Pi need no
+  // Python subprocess when the daemon binary is available.
+  if (
+    (runtime === "pi" && !dependencies.localmodels) ||
+    (runtime !== "pi" && !(await hasManagedHarness(options.home)))
+  ) {
     const seen = await inspectRuntimeWithDaemon(runtime, options, dependencies);
     if (seen) return seen;
   }

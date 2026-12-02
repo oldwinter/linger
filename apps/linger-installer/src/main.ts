@@ -25,8 +25,6 @@ export function parseInstallerArguments(args: string[]) {
     resume?: boolean;
     inspect?: boolean;
     inspectTarget?: string;
-    prefetchBifrost?: boolean;
-    abortOnStdinClose?: boolean;
     byokCommand?: "check" | "models";
     userKeys?: boolean;
     migrate?: boolean;
@@ -59,14 +57,6 @@ export function parseInstallerArguments(args: string[]) {
     }
     if (flag === "--inspect") {
       options.inspect = true;
-      continue;
-    }
-    if (flag === "--prefetch-bifrost") {
-      options.prefetchBifrost = true;
-      continue;
-    }
-    if (flag === "--abort-on-stdin-close") {
-      options.abortOnStdinClose = true;
       continue;
     }
     if (flag === "--check-byok" || flag === "--list-byok-models") {
@@ -191,7 +181,6 @@ export function parseInstallerArguments(args: string[]) {
   if (
     !options.sourceRepo &&
     !options.inspect &&
-    !options.prefetchBifrost &&
     !options.byokCommand &&
     !options.userKeys &&
     !options.migrate &&
@@ -211,8 +200,6 @@ export function parseInstallerArguments(args: string[]) {
     throw new Error("Choose either --device-login or --browser-login.");
   if (options.inspectTarget && !options.inspect)
     throw new Error("An inspection target requires --inspect.");
-  if (options.abortOnStdinClose && !options.prefetchBifrost)
-    throw new Error("--abort-on-stdin-close requires --prefetch-bifrost.");
   if (options.resume && !options.instanceName)
     throw new Error("Resume needs a source checkout and an instance.");
   if (options.userKeys && !options.instanceName)
@@ -283,54 +270,71 @@ const serveFailed = (error: unknown) => {
 async function resume(options: ReturnType<typeof parseInstallerArguments>) {
   // Headless restart for the desktop client: progress on stderr, the outcome
   // as one JSON line on stdout.
-  const [{ resumeSourceInstance }, { withLocalmodelsToolCache }] =
-    await Promise.all([
-      import("./server/resume.js"),
-      import("@linger/local-installation/localmodels-tool"),
-    ]);
+  const [
+    { resumeSourceInstance },
+    { withLocalmodelsToolCache },
+    { openResumeLog },
+  ] = await Promise.all([
+    import("./server/resume.js"),
+    import("@linger/local-installation/localmodels-tool"),
+    import("./server/resume-log.js"),
+  ]);
+  const resumeLog = await openResumeLog(options.home);
   const controller = new AbortController();
   process.once("SIGTERM", () => controller.abort());
   let runtimeDescriptors: RuntimeDescriptor[] | undefined;
   let resumeTimings: ResumeTimings | undefined;
   let runtimeLookupTimings: RuntimeLookupTimings | undefined;
-  const { outcome, runtime } = await withLocalmodelsToolCache(async () => {
-    const resumeOutcome = await resumeSourceInstance({
-      home: options.home,
-      sourceRepo: options.sourceRepo!,
-      instanceName: options.instanceName!,
-      externalComputer: options.externalComputer,
-      onRuntimeDescriptors: (descriptors) => {
-        runtimeDescriptors = descriptors;
-      },
-      onTimings: (timings) => {
-        resumeTimings = timings;
-      },
-      signal: controller.signal,
-      log: (message) => process.stderr.write(message.replace(/\n?$/, "\n")),
-    }).catch((error: unknown) => ({
-      code: 1,
-      state: "failed",
-      message: error instanceof Error ? error.message : String(error),
-      details: undefined,
-    }));
-    // The desktop's own Computer takes the runtime and localmodels tool paths
-    // from every resume, so an install from before it knew one gains it.
-    // The desktop does not read resume stderr, so timings ride in the outcome.
-    const instanceRuntimeResult =
-      resumeOutcome.code === 0 && options.externalComputer
-        ? await import("./server/instance-runtime.js")
-            .then(({ instanceRuntime }) =>
-              instanceRuntime(options.home, options.instanceName!, {
-                runtimeDescriptors,
-                onTimings: (timings) => {
-                  runtimeLookupTimings = timings;
-                },
-              }),
-            )
-            .catch(() => undefined)
-        : undefined;
-    return { outcome: resumeOutcome, runtime: instanceRuntimeResult };
-  });
+  const { outcome, runtime } = await (async () => {
+    try {
+      return await withLocalmodelsToolCache(async () => {
+        const resumeOutcome = await resumeSourceInstance({
+          home: options.home,
+          sourceRepo: options.sourceRepo!,
+          instanceName: options.instanceName!,
+          externalComputer: options.externalComputer,
+          onRuntimeDescriptors: (descriptors) => {
+            runtimeDescriptors = descriptors;
+          },
+          onTimings: (timings) => {
+            resumeTimings = timings;
+          },
+          signal: controller.signal,
+          log: (message) => {
+            process.stderr.write(message.replace(/\n?$/, "\n"));
+            resumeLog.write(message);
+          },
+        }).catch((error: unknown) => ({
+          code: 1,
+          state: "failed",
+          message: error instanceof Error ? error.message : String(error),
+          details: undefined,
+        }));
+        resumeLog.write(
+          `outcome code=${resumeOutcome.code} state=${resumeOutcome.state}: ${resumeOutcome.message}`,
+        );
+        // The desktop's own Computer takes the runtime and localmodels tool paths
+        // from every resume, so an install from before it knew one gains it.
+        // The desktop does not read resume stderr, so timings ride in the outcome.
+        const instanceRuntimeResult =
+          resumeOutcome.code === 0 && options.externalComputer
+            ? await import("./server/instance-runtime.js")
+                .then(({ instanceRuntime }) =>
+                  instanceRuntime(options.home, options.instanceName!, {
+                    runtimeDescriptors,
+                    onTimings: (timings) => {
+                      runtimeLookupTimings = timings;
+                    },
+                  }),
+                )
+                .catch(() => undefined)
+            : undefined;
+        return { outcome: resumeOutcome, runtime: instanceRuntimeResult };
+      });
+    } finally {
+      resumeLog.close();
+    }
+  })();
   // Detached service processes may keep handles open; exit once flushed.
   process.stdout.write(
     `${JSON.stringify({
@@ -400,51 +404,6 @@ async function inspect(options: ReturnType<typeof parseInstallerArguments>) {
     report ?? (refusal ? { error: failureMessage ?? "", refusal } : null);
   process.stdout.write(`${JSON.stringify(output)}\n`, () =>
     process.exit(report ? 0 : 1),
-  );
-}
-// Headless background Bifrost pre-fetch for the desktop setup page: downloads
-// the pinned Bifrost archive into localmodels' archive cache without allocating
-// a port or starting the gateway, writing one JSON line on stdout.
-async function prefetchBifrost(
-  options: ReturnType<typeof parseInstallerArguments>,
-) {
-  const { prefetchLocalmodelsBifrost } =
-    await import("@linger/local-installation/localmodels-tool");
-  const controller = new AbortController();
-  const onTerm = () => controller.abort();
-  process.once("SIGTERM", onTerm);
-  if (options.abortOnStdinClose) {
-    if (process.stdin.readableEnded || process.stdin.destroyed) {
-      controller.abort();
-    } else {
-      process.stdin.once("end", onTerm);
-      process.stdin.once("close", onTerm);
-      process.stdin.resume();
-    }
-  }
-  let result: Awaited<ReturnType<typeof prefetchLocalmodelsBifrost>>;
-  try {
-    result = await prefetchLocalmodelsBifrost(options.home, {
-      signal: AbortSignal.any([
-        controller.signal,
-        AbortSignal.timeout(10 * 60_000),
-      ]),
-    });
-  } catch (error) {
-    result = {
-      ok: false,
-      message: error instanceof Error ? error.message : String(error),
-    };
-  } finally {
-    process.off("SIGTERM", onTerm);
-    if (options.abortOnStdinClose) {
-      process.stdin.off("end", onTerm);
-      process.stdin.off("close", onTerm);
-      process.stdin.pause();
-    }
-  }
-  process.stdout.write(`${JSON.stringify(result)}\n`, () =>
-    process.exit(result.ok || result.unsupported ? 0 : 1),
   );
 }
 // Headless key update for the desktop client: the changes arrive as JSON on
@@ -897,8 +856,7 @@ if (
   }
   // Installs from before the rename move to the Linger home once, before
   // any mode opens it; --migrate does only that, for the desktop client.
-  // Inspecting, pre-fetching, or stopping for an uninstall or a quit never
-  // migrates it.
+  // Inspecting or stopping for an uninstall or a quit never migrates it.
   // Only --migrate reports the instances it skipped, as warnings and as one
   // JSON line on stdout: the desktop runs it first, and in the other modes a
   // warning on stderr would read as the reason a start failed. A skipped
@@ -908,7 +866,6 @@ if (
   if (
     options &&
     !options.inspect &&
-    !options.prefetchBifrost &&
     !options.stop &&
     !options.stopServices &&
     !options.startDatabase &&
@@ -940,7 +897,6 @@ if (
   else if (options && setupCommand(options)) await runSetupCommand(options);
   else if (options?.byokCommand)
     await byokEndpointCommand(options, options.byokCommand);
-  else if (options?.prefetchBifrost) await prefetchBifrost(options);
   else if (options?.inspect) await inspect(options);
   else if (options?.resume) await resume(options);
   else if (options) await serve(options).catch(serveFailed);

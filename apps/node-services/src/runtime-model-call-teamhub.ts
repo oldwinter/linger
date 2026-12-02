@@ -1,9 +1,15 @@
 import { isRecord } from "@linger/service-kit";
 import type { JsonLogger } from "@linger/service-kit/node";
+import type { ModelInvoked } from "@linger/wire-contracts/runner-gateway/types";
 import { createTeamHubAgentRuntimeStateClient } from "@linger/wire-contracts/teamhub-internal/client";
 import type { components } from "@linger/wire-contracts/teamhub-internal/types";
 
 import type { ModelCallKind } from "./model-tasks.js";
+import {
+  hasNonZeroUsageCounts,
+  normalizeModelInvokeUsageToRunUsage,
+  reportStandaloneUsageTotals,
+} from "./usage-totals.js";
 
 type AnotherMePlacement = components["schemas"]["AnotherMePlacement"];
 
@@ -46,6 +52,15 @@ export interface BackgroundCallOutcome {
   readonly kind: ModelCallKind;
   /** Absent for a completed call. */
   readonly failure?: BackgroundFailureReason;
+}
+
+/** One Runtime invocation's token usage passed to usage accounting. */
+export interface ModelCallUsageReport {
+  readonly kind: string;
+  readonly runtimeType: LocalRuntimeType;
+  readonly model?: string;
+  readonly outcome: ModelInvoked["outcome"];
+  readonly usage: NonNullable<ModelInvoked["usage"]>;
 }
 
 /** Active Another Me placements read from TeamHub. */
@@ -124,6 +139,40 @@ export function createTeamHubBackgroundOutcomeReporter(options: {
         },
         (error: unknown) => failed({ error }),
       );
+  };
+}
+
+/**
+ * Reports each Runtime model-call attempt's token usage to TeamHub's standalone
+ * agent_usage_totals endpoint. Nobody waits on a report; failures only log a
+ * warning.
+ */
+export function createTeamHubModelCallUsageReporter(options: {
+  readonly baseUrl: string;
+  readonly serviceToken: string;
+  readonly logger: Pick<JsonLogger, "log">;
+  readonly fetch?: typeof fetch;
+}): (report: ModelCallUsageReport) => void {
+  const client = createTeamHubAgentRuntimeStateClient({
+    baseUrl: options.baseUrl,
+    serviceToken: options.serviceToken,
+    ...(options.fetch ? { fetch: options.fetch } : {}),
+  });
+  return (report) => {
+    const entry = normalizeModelInvokeUsageToRunUsage(
+      report.runtimeType,
+      report.model,
+      report.usage,
+    );
+    if (!hasNonZeroUsageCounts(entry)) return;
+    reportStandaloneUsageTotals({
+      client,
+      logger: options.logger,
+      failureEvent: "model_call.usage_report_failed",
+      runtimeType: report.runtimeType,
+      entry,
+      logFields: { kind: report.kind, outcome: report.outcome },
+    });
   };
 }
 

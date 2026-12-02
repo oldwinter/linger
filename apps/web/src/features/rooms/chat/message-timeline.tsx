@@ -144,6 +144,8 @@ interface MessageTimelineProps {
   ) => Promise<void>;
   onTogglePin?: (message: TeamHubMessage, pinned: boolean) => Promise<void>;
   pinnedMessageIds?: ReadonlySet<string>;
+  onToggleReadAloud?: (message: TeamHubMessage) => void;
+  readingAloudMessageId?: string | null;
   actorKinds?: Readonly<Record<string, "human" | "agent">>;
   onRestoreToDraft?: (clientId: string) => Promise<void> | void;
   onRetry: (clientId: string) => void;
@@ -204,6 +206,8 @@ export function MessageTimeline({
   onToggleReaction,
   onTogglePin,
   pinnedMessageIds = EMPTY_STATIC_AGENT_ACTOR_IDS,
+  onToggleReadAloud,
+  readingAloudMessageId,
   actorKinds = EMPTY_ACTOR_KINDS,
   onRestoreToDraft,
   onRetry,
@@ -420,6 +424,8 @@ export function MessageTimeline({
           onToggleReaction={onToggleReaction}
           onTogglePin={onTogglePin}
           isPinned={pinnedMessageIds.has(message.id)}
+          onToggleReadAloud={onToggleReadAloud}
+          readingAloud={readingAloudMessageId === message.id}
           actorKinds={actorKinds}
           selectedAsContext={selectedContextMessageIds.has(message.id)}
           tenantId={tenantId}

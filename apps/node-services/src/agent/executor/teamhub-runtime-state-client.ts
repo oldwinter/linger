@@ -93,6 +93,10 @@ export interface TeamHubRuntimeStateClient {
     body: RuntimeStateSchemas["SetAgentExecutionContextResidencyRequest"],
     signal?: AbortSignal,
   ): Promise<RuntimeContext>;
+  setContextCompactionState(
+    body: RuntimeStateSchemas["SetAgentExecutionContextCompactionStateRequest"],
+    signal?: AbortSignal,
+  ): Promise<RuntimeStateSchemas["AgentRuntimeSuccessResult"]>;
   deleteContext(
     body: RuntimeStateSchemas["DeleteAgentExecutionContextRequest"],
     signal?: AbortSignal,
@@ -199,6 +203,10 @@ export interface TeamHubRuntimeStateClient {
   ): Promise<void>;
   recordLocalSpeech(
     body: RuntimeStateSchemas["RecordLocalSpeechRequest"],
+    signal?: AbortSignal,
+  ): Promise<void>;
+  recordLocalTts(
+    body: RuntimeStateSchemas["RecordLocalTtsRequest"],
     signal?: AbortSignal,
   ): Promise<void>;
   recordRunOperation(
@@ -365,6 +373,11 @@ export const createTeamHubRuntimeStateClient = (
       ),
     setContextResidency: (body, signal) =>
       request<RuntimeContext>(raw.setContextResidency(body, signal), signal),
+    setContextCompactionState: (body, signal) =>
+      request<RuntimeStateSchemas["AgentRuntimeSuccessResult"]>(
+        raw.setContextCompactionState(body, signal),
+        signal,
+      ),
     deleteContext: (body, signal) =>
       request<RuntimeStateSchemas["AgentRuntimeDeletedResult"]>(
         raw.deleteContext(body, signal),
@@ -484,6 +497,8 @@ export const createTeamHubRuntimeStateClient = (
       request<void>(raw.recordLocalModels(body, signal), signal),
     recordLocalSpeech: (body, signal) =>
       request<void>(raw.recordLocalSpeech(body, signal), signal),
+    recordLocalTts: (body, signal) =>
+      request<void>(raw.recordLocalTts(body, signal), signal),
     recordRunOperation: (body, signal) =>
       request<RuntimeStateSchemas["AgentRuntimeSuccessResult"]>(
         raw.recordRunOperation(body, signal),
@@ -541,6 +556,7 @@ const REPEATABLE_POST_PATHS = [
   "/v0/agent-runtime/contexts",
   "/v0/agent-runtime/contexts/reconcile",
   "/v0/agent-runtime/contexts/residency",
+  "/v0/agent-runtime/contexts/compaction",
   "/v0/agent-runtime/contexts/delete",
   "/v0/agent-runtime/computer-daemon-identity/bind",
   "/v0/agent-runtime/local-runtime-registrations/observe",

@@ -238,7 +238,7 @@ export interface Transfer {
 export interface LocalServerPlan {
   // "local" runs tasks on an inference model deployed on this computer.
   readonly runtime: "recommended" | "codex" | "claude" | "pi" | "local";
-  // Optional BYOK configuration mounted onto local Bifrost.
+  // Optional BYOK configuration connected directly to Linger's bundled Pi.
   readonly byok?: SetupByokConfig;
   // Provider keys edited on the page, saved before the installer runs.
   readonly keys?: ProviderKeyChanges;
@@ -2434,44 +2434,11 @@ export class LocalServerModule implements Module {
       this.#progress = 0;
       this.#endSignIn();
       this.#advance("prepare", 0, "Checking this computer…");
-      await this.#adoptSourceKeys(home);
-      // Keep what runs now until this version replaces it, and keep an
-      // in-flight pre-stage's .partial folder for this same home.
-      const record = await this.#readRecord();
-      const sourcePrefix = this.#options.sourceArchive?.sha256.slice(0, 16);
-      await this.#timed("prune_sources", () =>
-        this.#schedulePruneSources(home, [
-          record?.repo,
-          sourcePrefix,
-          ...(sourcePrefix &&
-          (this.#prestage?.home === resolvedHome ||
-            this.#prestageSettling.has(resolvedHome))
-            ? [`${sourcePrefix}.partial`]
-            : []),
-        ]),
-      );
-      signal.throwIfAborted();
+      if (this.#locationError) throw new Error(this.#locationError);
       const platform = this.#options.platform ?? process.platform;
-      // Check the target install location (default or custom) for write access
-      // and free space, including any planned local model's disk budget.
-      const model =
-        this.#check.state === "checked" &&
-        (plan.runtime === "local" ||
-          (plan.runtime === "recommended" &&
-            this.#check.recommendation === "local-models"))
-          ? this.#check.model
-          : undefined;
-      const error = await checkLocation(
-        home,
-        this.#freeBytes() +
-          (this.#modelDiskBytes(plan) ?? model?.diskBytes ?? 0),
-      );
-      if (error) throw new Error(`${home}: ${error}`);
       // On Windows, pre-check both the install home and the Computer daemon
-      // directory (<userData>/computer) before unpacking so private-path
-      // validation failures (such as symlink/junction ancestors or foreign
-      // target ownership) fail immediately instead of after installation and
-      // enrollment.
+      // directory (<userData>/computer) before changing install state so a
+      // refusal leaves existing settings and source folders intact.
       if (platform === "win32") {
         await this.#timed("private_paths", async () => {
           await this.#checkPrivateLocation(home);
@@ -2495,6 +2462,41 @@ export class LocalServerModule implements Module {
           }
         });
       }
+      signal.throwIfAborted();
+      const writableError = await checkLocationWritable(home);
+      if (writableError) throw new Error(`${home}: ${writableError}`);
+      await this.#adoptSourceKeys(home);
+      // Keep what runs now until this version replaces it, and keep an
+      // in-flight pre-stage's .partial folder for this same home.
+      const record = await this.#readRecord();
+      const sourcePrefix = this.#options.sourceArchive?.sha256.slice(0, 16);
+      await this.#timed("prune_sources", () =>
+        this.#schedulePruneSources(home, [
+          record?.repo,
+          sourcePrefix,
+          ...(sourcePrefix &&
+          (this.#prestage?.home === resolvedHome ||
+            this.#prestageSettling.has(resolvedHome))
+            ? [`${sourcePrefix}.partial`]
+            : []),
+        ]),
+      );
+      signal.throwIfAborted();
+      // Count space reclaimed by source cleanup and reserve room for the
+      // planned local model on the disk that holds the install location.
+      const model =
+        this.#check.state === "checked" &&
+        (plan.runtime === "local" ||
+          (plan.runtime === "recommended" &&
+            this.#check.recommendation === "local-models"))
+          ? this.#check.model
+          : undefined;
+      const spaceError = await checkLocationSpace(
+        home,
+        this.#freeBytes() +
+          (this.#modelDiskBytes(plan) ?? model?.diskBytes ?? 0),
+      );
+      if (spaceError) throw new Error(`${home}: ${spaceError}`);
       const node = await this.#timed("node", () => this.#ensureNode(signal));
       const keysChanged = Object.keys(plan.keys ?? {}).length > 0;
       if (keysChanged)
@@ -5064,6 +5066,7 @@ export class LocalServerModule implements Module {
   }
 
   async #resumeInner(record: LocalRecord, signal: AbortSignal): Promise<void> {
+    const retryingFromFailed = this.#phase === "failed";
     this.#cancelBackgroundReconcile();
     let currentRecord = record;
     this.#origin = record.origin;
@@ -5191,6 +5194,11 @@ export class LocalServerModule implements Module {
                 return;
               }
             }
+          }
+          // Fast-ready did not return, so foreground resume will run next;
+          // replace the start-failed page with Starting before #ensureSource / #runResume.
+          if (retryingFromFailed) {
+            windows?.showStarting();
           }
         }
       }
@@ -7649,13 +7657,10 @@ export async function freeDiskBytes(
   }
 }
 
-// Why Linger cannot install into `directory`, or undefined when it can: the
-// folder (or the one it will be made in) must take files and its disk must
-// have `neededBytes` free.
-export const checkLocation = async (
+// Why Linger cannot write to `directory`, or undefined when it can.
+async function checkLocationWritable(
   directory: string,
-  neededBytes: number,
-): Promise<string | undefined> => {
+): Promise<string | undefined> {
   if (!path.isAbsolute(directory)) return "Choose a folder on this computer.";
   const existing = await nearestExistingDirectory(directory);
   if (!existing) return "This folder can't be found.";
@@ -7667,11 +7672,34 @@ export const checkLocation = async (
   } finally {
     await rm(probe, { force: true });
   }
+  return undefined;
+}
+
+// Why `directory`'s disk lacks `neededBytes` free, or undefined when it fits.
+async function checkLocationSpace(
+  directory: string,
+  neededBytes: number,
+): Promise<string | undefined> {
+  if (!path.isAbsolute(directory)) return "Choose a folder on this computer.";
+  const existing = await nearestExistingDirectory(directory);
+  if (!existing) return "This folder can't be found.";
   const disk = await statfs(existing);
   const free = Number(disk.bavail) * Number(disk.bsize);
   if (free < neededBytes)
     return `Needs ${Math.ceil(neededBytes / GiB)} GB free; this disk has ${Math.floor(free / GiB)} GB.`;
   return undefined;
+}
+
+// Why Linger cannot install into `directory`, or undefined when it can: the
+// folder (or the one it will be made in) must take files and its disk must
+// have `neededBytes` free.
+export const checkLocation = async (
+  directory: string,
+  neededBytes: number,
+): Promise<string | undefined> => {
+  const writableError = await checkLocationWritable(directory);
+  if (writableError) return writableError;
+  return checkLocationSpace(directory, neededBytes);
 };
 
 const isDirectory = async (file: string): Promise<boolean> => {

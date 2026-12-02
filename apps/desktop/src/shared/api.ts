@@ -94,10 +94,47 @@ export type UpdateActionKind =
   | "restart-app"
   | "download-shell";
 
+export type DesktopChangelogIcon =
+  | "sparkles"
+  | "zap"
+  | "message"
+  | "cpu"
+  | "shield"
+  | "wrench"
+  | "layout"
+  | "plug";
+
+export interface DesktopChangelogHighlight {
+  readonly icon: DesktopChangelogIcon;
+  readonly title: string;
+  readonly summary: string;
+  readonly image?: string;
+}
+
+export interface DesktopChangelogLocaleBlock {
+  readonly headline: string;
+  readonly highlights: readonly DesktopChangelogHighlight[];
+  readonly fixes: readonly string[];
+}
+
+export interface DesktopChangelogEntry {
+  readonly version: string;
+  readonly publishedAt: string;
+  readonly zh: DesktopChangelogLocaleBlock;
+  readonly en: DesktopChangelogLocaleBlock;
+}
+
+export interface DesktopChangelogFeed {
+  readonly schema: 1;
+  readonly generatedAt: string;
+  readonly releases: readonly DesktopChangelogEntry[];
+}
+
 export interface DesktopVersionInfo {
   readonly shellVersion: string;
   readonly appVersion: string;
   readonly channel: UpdateChannel;
+  readonly lastSeenChangelogVersion?: string;
   readonly rollbackNotice?: {
     readonly fromVersion: string;
     readonly toVersion: string;
@@ -157,6 +194,14 @@ export interface PreviewViewApi {
   onState(callback: (id: string, state: PreviewViewState) => void): () => void;
 }
 
+export interface VoiceWindowBoundsResult {
+  readonly applied: boolean;
+  readonly bounds?: {
+    readonly height: number;
+    readonly width: number;
+  };
+}
+
 export interface LingerDesktopApi {
   readonly version: string;
   readonly platform: "darwin" | "win32" | "linux";
@@ -208,6 +253,9 @@ export interface LingerDesktopApi {
     setChannel?(channel: UpdateChannel): Promise<DesktopVersionInfo>;
     reloadPage?(): Promise<void>;
     dismissRollbackNotice?(): Promise<void>;
+    // Structured bilingual release notes feed and What's New read tracking.
+    getChangelog?(): Promise<DesktopChangelogFeed | null>;
+    markChangelogSeen?(version: string): Promise<DesktopVersionInfo>;
   };
   readonly connectorOAuth: {
     prepare(): Promise<string>;
@@ -229,13 +277,18 @@ export interface LingerDesktopApi {
   // The page floats its Voice Mode and Recording windows in a window of their
   // own opened with `window.open("")`; present only when this app allows that,
   // so an older app keeps them in the page. On platforms where native
-  // transparent capsules are verified (macOS), `framelessIsland` is true and
-  // Voice Mode opens a non-resizable frameless capsule sized through
-  // `setBounds`; other platforms and Recording keep a titled window. Neither
-  // has a way back into the page or to the main window.
+  // transparent capsules are supported (macOS and Windows), `framelessIsland`
+  // is true and Voice Mode opens a non-resizable frameless capsule sized
+  // through `setBounds`; other platforms and Recording keep a titled window.
+  // Neither has a way back into the page or to the main window.
   readonly voiceWindow: {
     readonly floats: true;
     readonly framelessIsland: boolean;
+    // Transparent outer padding (in CSS px per side) reserved for CSS drop
+    // shadows on platforms using frameless transparent capsules (macOS and
+    // Windows), where native window shadows and OS corner masks are disabled
+    // to avoid outer dark border lines and DWM frame artifacts.
+    readonly framelessIslandInset: number;
     // Fired when the floating voice window closes directly (user or WM close,
     // not main-process teardown), with the frame name passed to `window.open`.
     onClosed(callback: (frameName: string) => void): () => void;
@@ -249,7 +302,7 @@ export interface LingerDesktopApi {
         readonly height: number;
         readonly width: number;
       },
-    ): Promise<void>;
+    ): Promise<VoiceWindowBoundsResult>;
   };
   // The page reports the language the person chose in Settings › Language,
   // and again on every change, so the app's menus, tray, notifications and
@@ -326,11 +379,22 @@ export interface DesktopHerdrCoreApi {
   startServer(): Promise<DesktopHerdrCoreStartResult>;
 }
 
-// Frameless transparent Voice Mode capsules are enabled only on platforms
+// Frameless transparent Voice Mode capsules are enabled on macOS and Windows,
 // where Electron's transparent non-resizable window + programmatic setBounds
-// path is natively verified. Other platforms stay on the framed window path.
+// path renders the floating pill cleanly. Linux stays on the framed window path
+// because transparent windows depend on an active X11/Wayland compositor.
 export function supportsFramelessVoiceIsland(platform: string): boolean {
-  return platform === "darwin";
+  return platform === "darwin" || platform === "win32";
+}
+
+// Transparent outer buffer per side on supported frameless capsule platforms
+// (macOS and Windows) so CSS renders the pill's soft drop shadow while native
+// window shadows and OS corner masks stay disabled (preventing macOS's 1 px
+// dark window outline and Windows DWM rectangular artifacts).
+export const VOICE_ISLAND_SHADOW_INSET = 16;
+
+export function framelessVoiceIslandInset(platform: string): number {
+  return supportsFramelessVoiceIsland(platform) ? VOICE_ISLAND_SHADOW_INSET : 0;
 }
 
 export const IPC = {
@@ -370,6 +434,8 @@ export const IPC = {
   updateSetChannel: "update.set-channel",
   updateReloadPage: "update.reload-page",
   updateDismissRollback: "update.dismiss-rollback",
+  updateChangelog: "update.changelog",
+  updateMarkChangelogSeen: "update.mark-changelog-seen",
   connectorOAuthPrepare: "connector-oauth.prepare",
   connectorOAuthReturn: "connector-oauth.return",
   previewFrameRefused: "preview.frame-refused",
