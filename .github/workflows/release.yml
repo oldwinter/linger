@@ -71,7 +71,10 @@ jobs:
   build-macos-window-share:
     name: build-helper (darwin-arm64)
     needs: prepare
-    runs-on: macos-15
+    # Use the standard Intel macOS 26 pool rather than the contended macOS arm64
+    # pool (macos-15), which has suffered 15-minute runner acquisition timeouts;
+    # swiftc cross-compiles arm64-apple-macos14.0 on any macOS host.
+    runs-on: macos-26-intel
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
