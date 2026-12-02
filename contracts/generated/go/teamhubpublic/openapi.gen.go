@@ -488,6 +488,78 @@ func (e AnotherMePlacementBlockerReason) Valid() bool {
 	}
 }
 
+// Defines values for BenchmarkAxis.
+const (
+	BenchmarkAxisAgent      BenchmarkAxis = "agent"
+	BenchmarkAxisEfficiency BenchmarkAxis = "efficiency"
+	BenchmarkAxisEndurance  BenchmarkAxis = "endurance"
+	BenchmarkAxisSpeed      BenchmarkAxis = "speed"
+)
+
+// Valid indicates whether the value is a known member of the BenchmarkAxis enum.
+func (e BenchmarkAxis) Valid() bool {
+	switch e {
+	case BenchmarkAxisAgent:
+		return true
+	case BenchmarkAxisEfficiency:
+		return true
+	case BenchmarkAxisEndurance:
+		return true
+	case BenchmarkAxisSpeed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for BenchmarkBadge.
+const (
+	BandwidthMaximizer BenchmarkBadge = "bandwidth_maximizer"
+	EfficiencyKing     BenchmarkBadge = "efficiency_king"
+	ThermalIronman     BenchmarkBadge = "thermal_ironman"
+	ToolPrecisionAce   BenchmarkBadge = "tool_precision_ace"
+)
+
+// Valid indicates whether the value is a known member of the BenchmarkBadge enum.
+func (e BenchmarkBadge) Valid() bool {
+	switch e {
+	case BandwidthMaximizer:
+		return true
+	case EfficiencyKing:
+		return true
+	case ThermalIronman:
+		return true
+	case ToolPrecisionAce:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for BenchmarkHardwareClass.
+const (
+	AmdDiscrete     BenchmarkHardwareClass = "amd_discrete"
+	AppleSiliconUma BenchmarkHardwareClass = "apple_silicon_uma"
+	CpuOnly         BenchmarkHardwareClass = "cpu_only"
+	NvidiaDiscrete  BenchmarkHardwareClass = "nvidia_discrete"
+)
+
+// Valid indicates whether the value is a known member of the BenchmarkHardwareClass enum.
+func (e BenchmarkHardwareClass) Valid() bool {
+	switch e {
+	case AmdDiscrete:
+		return true
+	case AppleSiliconUma:
+		return true
+	case CpuOnly:
+		return true
+	case NvidiaDiscrete:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for BrowserConnectionErrorCode.
 const (
 	BrowserConnectionErrorBrowserBusy           BrowserConnectionErrorCode = "BROWSER_BUSY"
@@ -4049,6 +4121,75 @@ func (e PhonePlatform) Valid() bool {
 	}
 }
 
+// Defines values for PrivacyDecisionSubmitRequestChoice.
+const (
+	Abort               PrivacyDecisionSubmitRequestChoice = "abort"
+	FallbackLocal       PrivacyDecisionSubmitRequestChoice = "fallback_local"
+	PseudonymizeAndSend PrivacyDecisionSubmitRequestChoice = "pseudonymize_and_send"
+)
+
+// Valid indicates whether the value is a known member of the PrivacyDecisionSubmitRequestChoice enum.
+func (e PrivacyDecisionSubmitRequestChoice) Valid() bool {
+	switch e {
+	case Abort:
+		return true
+	case FallbackLocal:
+		return true
+	case PseudonymizeAndSend:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PrivacyPolicyPatchMode.
+const (
+	PrivacyPolicyPatchModeOff        PrivacyPolicyPatchMode = "off"
+	PrivacyPolicyPatchModePermissive PrivacyPolicyPatchMode = "permissive"
+	PrivacyPolicyPatchModeStandard   PrivacyPolicyPatchMode = "standard"
+	PrivacyPolicyPatchModeStrict     PrivacyPolicyPatchMode = "strict"
+)
+
+// Valid indicates whether the value is a known member of the PrivacyPolicyPatchMode enum.
+func (e PrivacyPolicyPatchMode) Valid() bool {
+	switch e {
+	case PrivacyPolicyPatchModeOff:
+		return true
+	case PrivacyPolicyPatchModePermissive:
+		return true
+	case PrivacyPolicyPatchModeStandard:
+		return true
+	case PrivacyPolicyPatchModeStrict:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PrivacyPolicyStateMode.
+const (
+	PrivacyPolicyStateModeOff        PrivacyPolicyStateMode = "off"
+	PrivacyPolicyStateModePermissive PrivacyPolicyStateMode = "permissive"
+	PrivacyPolicyStateModeStandard   PrivacyPolicyStateMode = "standard"
+	PrivacyPolicyStateModeStrict     PrivacyPolicyStateMode = "strict"
+)
+
+// Valid indicates whether the value is a known member of the PrivacyPolicyStateMode enum.
+func (e PrivacyPolicyStateMode) Valid() bool {
+	switch e {
+	case PrivacyPolicyStateModeOff:
+		return true
+	case PrivacyPolicyStateModePermissive:
+		return true
+	case PrivacyPolicyStateModeStandard:
+		return true
+	case PrivacyPolicyStateModeStrict:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ProactiveAction.
 const (
 	Notify ProactiveAction = "notify"
@@ -4132,16 +4273,16 @@ func (e ProactiveMandateStrength) Valid() bool {
 
 // Defines values for ProactiveRuleSource.
 const (
-	Learned ProactiveRuleSource = "learned"
-	User    ProactiveRuleSource = "user"
+	ProactiveRuleSourceLearned ProactiveRuleSource = "learned"
+	ProactiveRuleSourceUser    ProactiveRuleSource = "user"
 )
 
 // Valid indicates whether the value is a known member of the ProactiveRuleSource enum.
 func (e ProactiveRuleSource) Valid() bool {
 	switch e {
-	case Learned:
+	case ProactiveRuleSourceLearned:
 		return true
-	case User:
+	case ProactiveRuleSourceUser:
 		return true
 	default:
 		return false
@@ -5117,6 +5258,54 @@ func (e TaskExecutionStatus) Valid() bool {
 	case TaskExecutionStatusRunning:
 		return true
 	case TaskExecutionStatusWaitingForApproval:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TaskRoutingPolicyTier.
+const (
+	TaskRoutingPolicyTierCloudDirect        TaskRoutingPolicyTier = "cloud_direct"
+	TaskRoutingPolicyTierCloudWithAirlock   TaskRoutingPolicyTier = "cloud_with_airlock"
+	TaskRoutingPolicyTierLocalFirstEscalate TaskRoutingPolicyTier = "local_first_escalate"
+	TaskRoutingPolicyTierLocalOnly          TaskRoutingPolicyTier = "local_only"
+)
+
+// Valid indicates whether the value is a known member of the TaskRoutingPolicyTier enum.
+func (e TaskRoutingPolicyTier) Valid() bool {
+	switch e {
+	case TaskRoutingPolicyTierCloudDirect:
+		return true
+	case TaskRoutingPolicyTierCloudWithAirlock:
+		return true
+	case TaskRoutingPolicyTierLocalFirstEscalate:
+		return true
+	case TaskRoutingPolicyTierLocalOnly:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TaskRoutingPolicyPatchTier.
+const (
+	TaskRoutingPolicyPatchTierCloudDirect        TaskRoutingPolicyPatchTier = "cloud_direct"
+	TaskRoutingPolicyPatchTierCloudWithAirlock   TaskRoutingPolicyPatchTier = "cloud_with_airlock"
+	TaskRoutingPolicyPatchTierLocalFirstEscalate TaskRoutingPolicyPatchTier = "local_first_escalate"
+	TaskRoutingPolicyPatchTierLocalOnly          TaskRoutingPolicyPatchTier = "local_only"
+)
+
+// Valid indicates whether the value is a known member of the TaskRoutingPolicyPatchTier enum.
+func (e TaskRoutingPolicyPatchTier) Valid() bool {
+	switch e {
+	case TaskRoutingPolicyPatchTierCloudDirect:
+		return true
+	case TaskRoutingPolicyPatchTierCloudWithAirlock:
+		return true
+	case TaskRoutingPolicyPatchTierLocalFirstEscalate:
+		return true
+	case TaskRoutingPolicyPatchTierLocalOnly:
 		return true
 	default:
 		return false
@@ -6704,6 +6893,143 @@ type ArtifactTreeSegment1 = interface{}
 // AttachmentUploadToken Service-signed upload credential. It names the uploading Human, the Room, and the stored file, and it expires at the upload's expires_at; clients must not construct or parse it.
 type AttachmentUploadToken = string
 
+// BenchmarkAxis defines model for BenchmarkAxis.
+type BenchmarkAxis string
+
+// BenchmarkBadge defines model for BenchmarkBadge.
+type BenchmarkBadge string
+
+// BenchmarkHardwareClass defines model for BenchmarkHardwareClass.
+type BenchmarkHardwareClass string
+
+// BenchmarkLeaderboardEntry defines model for BenchmarkLeaderboardEntry.
+type BenchmarkLeaderboardEntry struct {
+	AxisScore  float32                   `json:"axis_score"`
+	Percentile float32                   `json:"percentile"`
+	Rank       int                       `json:"rank"`
+	Submission BenchmarkSubmissionRecord `json:"submission"`
+}
+
+// BenchmarkLeaderboardResponse defines model for BenchmarkLeaderboardResponse.
+type BenchmarkLeaderboardResponse struct {
+	Axis       BenchmarkAxis               `json:"axis"`
+	Entries    []BenchmarkLeaderboardEntry `json:"entries"`
+	HasMore    bool                        `json:"has_more"`
+	Limit      int                         `json:"limit"`
+	NextOffset *int                        `json:"next_offset,omitempty"`
+	Offset     int                         `json:"offset"`
+	Total      int                         `json:"total"`
+}
+
+// BenchmarkPercentiles defines model for BenchmarkPercentiles.
+type BenchmarkPercentiles struct {
+	Agent      float32  `json:"agent"`
+	Efficiency *float32 `json:"efficiency,omitempty"`
+	Endurance  float32  `json:"endurance"`
+	Overall    float32  `json:"overall"`
+	Speed      float32  `json:"speed"`
+}
+
+// BenchmarkRecommendationResponse defines model for BenchmarkRecommendationResponse.
+type BenchmarkRecommendationResponse struct {
+	Badges                   []BenchmarkBadge       `json:"badges"`
+	BestQuant                string                 `json:"best_quant"`
+	GpuModel                 string                 `json:"gpu_model"`
+	HardwareClass            BenchmarkHardwareClass `json:"hardware_class"`
+	MatchScope               string                 `json:"match_scope"`
+	MedianDecodeTokS         float32                `json:"median_decode_tok_s"`
+	MedianPrefillTokS        float32                `json:"median_prefill_tok_s"`
+	MemoryGb                 int                    `json:"memory_gb"`
+	P90DecodeTokS            float32                `json:"p90_decode_tok_s"`
+	Percentiles              *BenchmarkPercentiles  `json:"percentiles,omitempty"`
+	RecommendedContextWindow int                    `json:"recommended_context_window"`
+	RecommendedEngine        string                 `json:"recommended_engine"`
+	RecommendedKvQuant       string                 `json:"recommended_kv_quant"`
+	RecommendedSlots         int                    `json:"recommended_slots"`
+	SampleCount              int                    `json:"sample_count"`
+}
+
+// BenchmarkSubmissionInput defines model for BenchmarkSubmissionInput.
+type BenchmarkSubmissionInput struct {
+	AgentCompositeScore         *float32                `json:"agent_composite_score,omitempty"`
+	Arch                        *string                 `json:"arch,omitempty"`
+	Architecture                *string                 `json:"architecture,omitempty"`
+	AveragePowerW               *float32                `json:"average_power_w,omitempty"`
+	BandwidthEfficiencyPct      *float32                `json:"bandwidth_efficiency_pct,omitempty"`
+	BottleneckKind              *string                 `json:"bottleneck_kind,omitempty"`
+	ContextWindow               int                     `json:"context_window"`
+	DecodeTokS                  float32                 `json:"decode_tok_s"`
+	Engine                      string                  `json:"engine"`
+	GpuModel                    string                  `json:"gpu_model"`
+	HardwareClass               *BenchmarkHardwareClass `json:"hardware_class,omitempty"`
+	HardwareFingerprint         string                  `json:"hardware_fingerprint"`
+	IntegrityDigest             *string                 `json:"integrity_digest,omitempty"`
+	JsonSchemaCompliancePct     *float32                `json:"json_schema_compliance_pct,omitempty"`
+	KvQuant                     *string                 `json:"kv_quant,omitempty"`
+	LongContextDegradationRatio *float32                `json:"long_context_degradation_ratio,omitempty"`
+	MeasuredAt                  *string                 `json:"measured_at,omitempty"`
+	MemoryTotalGb               int                     `json:"memory_total_gb"`
+	ModelId                     string                  `json:"model_id"`
+	OptIn                       bool                    `json:"opt_in"`
+	Platform                    *string                 `json:"platform,omitempty"`
+	PrefillTokS                 *float32                `json:"prefill_tok_s,omitempty"`
+	Quant                       string                  `json:"quant"`
+	SchemaVersion               string                  `json:"schema_version"`
+	Slots                       int                     `json:"slots"`
+	StabilityScore              *float32                `json:"stability_score,omitempty"`
+	ThermalThrottled            *bool                   `json:"thermal_throttled,omitempty"`
+	ThroughputRetentionPct      *float32                `json:"throughput_retention_pct,omitempty"`
+	TokSPerWatt                 *float32                `json:"tok_s_per_watt,omitempty"`
+	ToolCallFidelityPct         *float32                `json:"tool_call_fidelity_pct,omitempty"`
+	TtftMs                      *float32                `json:"ttft_ms,omitempty"`
+	VramTotalGb                 *int                    `json:"vram_total_gb,omitempty"`
+}
+
+// BenchmarkSubmissionRecord defines model for BenchmarkSubmissionRecord.
+type BenchmarkSubmissionRecord struct {
+	AgentCompositeScore         float32                `json:"agent_composite_score"`
+	Arch                        string                 `json:"arch"`
+	Architecture                string                 `json:"architecture"`
+	AveragePowerW               *float32               `json:"average_power_w,omitempty"`
+	Badges                      []BenchmarkBadge       `json:"badges"`
+	BandwidthEfficiencyPct      *float32               `json:"bandwidth_efficiency_pct,omitempty"`
+	BottleneckKind              string                 `json:"bottleneck_kind"`
+	ContextWindow               int                    `json:"context_window"`
+	DecodeTokS                  float32                `json:"decode_tok_s"`
+	Engine                      string                 `json:"engine"`
+	GpuModel                    string                 `json:"gpu_model"`
+	HardwareClass               BenchmarkHardwareClass `json:"hardware_class"`
+	HardwareFingerprint         string                 `json:"hardware_fingerprint"`
+	Id                          string                 `json:"id"`
+	IntegrityDigest             *string                `json:"integrity_digest,omitempty"`
+	JsonSchemaCompliancePct     float32                `json:"json_schema_compliance_pct"`
+	KvQuant                     *string                `json:"kv_quant,omitempty"`
+	LongContextDegradationRatio float32                `json:"long_context_degradation_ratio"`
+	MeasuredAt                  string                 `json:"measured_at"`
+	MemoryTotalGb               int                    `json:"memory_total_gb"`
+	ModelId                     string                 `json:"model_id"`
+	NormalizedGpu               string                 `json:"normalized_gpu"`
+	Platform                    string                 `json:"platform"`
+	PrefillTokS                 float32                `json:"prefill_tok_s"`
+	Quant                       string                 `json:"quant"`
+	Slots                       int                    `json:"slots"`
+	StabilityScore              float32                `json:"stability_score"`
+	SubmittedAt                 time.Time              `json:"submitted_at"`
+	ThermalThrottled            bool                   `json:"thermal_throttled"`
+	ThroughputRetentionPct      float32                `json:"throughput_retention_pct"`
+	TokSPerWatt                 *float32               `json:"tok_s_per_watt,omitempty"`
+	ToolCallFidelityPct         float32                `json:"tool_call_fidelity_pct"`
+	TtftMs                      float32                `json:"ttft_ms"`
+	VramTotalGb                 *int                   `json:"vram_total_gb,omitempty"`
+}
+
+// BenchmarkSubmitResponse defines model for BenchmarkSubmitResponse.
+type BenchmarkSubmitResponse struct {
+	Badges      []BenchmarkBadge          `json:"badges"`
+	Percentiles BenchmarkPercentiles      `json:"percentiles"`
+	Submission  BenchmarkSubmissionRecord `json:"submission"`
+}
+
 // BrowserConnectionConfigureRequest The text a Human pasted from the Playwright Extension. TeamHub trims it, removes one optional PLAYWRIGHT_MCP_EXTENSION_TOKEN= prefix and optional surrounding quotes, then validates the token. TeamHub never stores it.
 type BrowserConnectionConfigureRequest struct {
 	ExtensionToken *string `json:"extension_token,omitempty"`
@@ -6923,6 +7249,55 @@ type CardChangedPayload struct {
 type CompleteExternalConnectionAuthorizationRequest struct {
 	// ConnectedAccountId The connected account the Composio callback named, when it named one.
 	ConnectedAccountId *string `json:"connected_account_id,omitempty"`
+}
+
+// ComputeMeshGameModeRequest defines model for ComputeMeshGameModeRequest.
+type ComputeMeshGameModeRequest struct {
+	Enabled bool `json:"enabled"`
+}
+
+// ComputeMeshGameModeStatus defines model for ComputeMeshGameModeStatus.
+type ComputeMeshGameModeStatus struct {
+	ActiveAction         string                 `json:"active_action"`
+	CooldownRemainingS   *int                   `json:"cooldown_remaining_s,omitempty"`
+	Enabled              bool                   `json:"enabled"`
+	GpuUtilizationPct    *float32               `json:"gpu_utilization_pct,omitempty"`
+	ReroutedPeerId       *string                `json:"rerouted_peer_id,omitempty"`
+	State                string                 `json:"state"`
+	TriggerProcess       *string                `json:"trigger_process,omitempty"`
+	AdditionalProperties map[string]interface{} `json:"-"`
+}
+
+// ComputeMeshPeerStatus defines model for ComputeMeshPeerStatus.
+type ComputeMeshPeerStatus struct {
+	ActiveSlots          *int                   `json:"active_slots,omitempty"`
+	DisplayName          string                 `json:"display_name"`
+	EndpointUrl          string                 `json:"endpoint_url"`
+	FreeVramGb           *float32               `json:"free_vram_gb,omitempty"`
+	Healthy              bool                   `json:"healthy"`
+	Id                   string                 `json:"id"`
+	IsLocal              *bool                  `json:"is_local,omitempty"`
+	LatencyMs            *float32               `json:"latency_ms,omitempty"`
+	LoadedModels         *[]string              `json:"loaded_models,omitempty"`
+	MaxSlots             *int                   `json:"max_slots,omitempty"`
+	QueueDepth           *int                   `json:"queue_depth,omitempty"`
+	ThermalThrottled     *bool                  `json:"thermal_throttled,omitempty"`
+	TotalVramGb          *float32               `json:"total_vram_gb,omitempty"`
+	Transport            string                 `json:"transport"`
+	AdditionalProperties map[string]interface{} `json:"-"`
+}
+
+// ComputeMeshSnapshot defines model for ComputeMeshSnapshot.
+type ComputeMeshSnapshot struct {
+	ClusterPreview       *map[string]interface{}   `json:"cluster_preview,omitempty"`
+	ComputerId           *string                   `json:"computer_id,omitempty"`
+	FailoverTargetId     *string                   `json:"failover_target_id,omitempty"`
+	GameMode             ComputeMeshGameModeStatus `json:"game_mode"`
+	IsLocalFallback      bool                      `json:"is_local_fallback"`
+	Online               *bool                     `json:"online,omitempty"`
+	Peers                []ComputeMeshPeerStatus   `json:"peers"`
+	Supported            *bool                     `json:"supported,omitempty"`
+	AdditionalProperties map[string]interface{}    `json:"-"`
 }
 
 // ComputerPermissionAction One step the owner takes on their own Mac. prompt raises the macOS prompt, open_settings opens the System Settings pane, and relaunch restarts the Linger desktop app or CuaDriver service so a new grant takes effect.
@@ -8528,6 +8903,9 @@ type Id = string
 
 // IdempotencyKey Client-generated key scoped to the authenticated principal and operation.
 type IdempotencyKey = string
+
+// JsonObjectPayload defines model for JsonObjectPayload.
+type JsonObjectPayload map[string]interface{}
 
 // LatestMessageSummary defines model for LatestMessageSummary.
 type LatestMessageSummary struct {
@@ -10653,6 +11031,64 @@ type PocketNoteUpdateRequest struct {
 	Text              PocketNoteText `json:"text"`
 }
 
+// PrivacyDecisionSubmitRequest defines model for PrivacyDecisionSubmitRequest.
+type PrivacyDecisionSubmitRequest struct {
+	Choice PrivacyDecisionSubmitRequestChoice `json:"choice"`
+}
+
+// PrivacyDecisionSubmitRequestChoice defines model for PrivacyDecisionSubmitRequest.Choice.
+type PrivacyDecisionSubmitRequestChoice string
+
+// PrivacyGlossaryEntry defines model for PrivacyGlossaryEntry.
+type PrivacyGlossaryEntry struct {
+	CaseSensitive *bool  `json:"case_sensitive,omitempty"`
+	Category      string `json:"category"`
+	Term          string `json:"term"`
+	WholeWord     *bool  `json:"whole_word,omitempty"`
+}
+
+// PrivacyGlossaryUpdateRequest defines model for PrivacyGlossaryUpdateRequest.
+type PrivacyGlossaryUpdateRequest struct {
+	Entries []PrivacyGlossaryEntry `json:"entries"`
+}
+
+// PrivacyPolicyPatch defines model for PrivacyPolicyPatch.
+type PrivacyPolicyPatch struct {
+	BlockCategories        *[]string               `json:"block_categories,omitempty"`
+	LocalClassifierEnabled *bool                   `json:"local_classifier_enabled,omitempty"`
+	MaxHighRiskBeforeBlock *int                    `json:"max_high_risk_before_block,omitempty"`
+	Mode                   *PrivacyPolicyPatchMode `json:"mode,omitempty"`
+	AdditionalProperties   map[string]interface{}  `json:"-"`
+}
+
+// PrivacyPolicyPatchMode defines model for PrivacyPolicyPatch.Mode.
+type PrivacyPolicyPatchMode string
+
+// PrivacyPolicyState defines model for PrivacyPolicyState.
+type PrivacyPolicyState struct {
+	BlockCategories        []string               `json:"block_categories"`
+	LocalClassifierEnabled bool                   `json:"local_classifier_enabled"`
+	MaxHighRiskBeforeBlock int                    `json:"max_high_risk_before_block"`
+	Mode                   PrivacyPolicyStateMode `json:"mode"`
+	AdditionalProperties   map[string]interface{} `json:"-"`
+}
+
+// PrivacyPolicyStateMode defines model for PrivacyPolicyState.Mode.
+type PrivacyPolicyStateMode string
+
+// PrivacyRouterOverview defines model for PrivacyRouterOverview.
+type PrivacyRouterOverview struct {
+	ComputerId           string                       `json:"computer_id"`
+	Glossary             []PrivacyGlossaryEntry       `json:"glossary"`
+	PendingDecisions     []map[string]interface{}     `json:"pending_decisions"`
+	Policy               PrivacyPolicyState           `json:"policy"`
+	PricingModels        []map[string]interface{}     `json:"pricing_models"`
+	RoutingPolicies      map[string]TaskRoutingPolicy `json:"routing_policies"`
+	Savings              SavingsCockpitSnapshot       `json:"savings"`
+	SessionAudit         map[string]interface{}       `json:"session_audit"`
+	AdditionalProperties map[string]interface{}       `json:"-"`
+}
+
 // ProactiveAction notify tells the Human now, track records a Tracking Item to follow up, silent does nothing.
 type ProactiveAction string
 
@@ -11509,6 +11945,27 @@ type SaveWebSearchKeyRequest struct {
 	DecisionId *string `json:"decision_id,omitempty"`
 }
 
+// SavingsCockpitSnapshot defines model for SavingsCockpitSnapshot.
+type SavingsCockpitSnapshot struct {
+	LocalOffloadRatioPct float32                  `json:"local_offload_ratio_pct"`
+	MonthKey             string                   `json:"monthKey"`
+	MonthCloudSpentUsd   float32                  `json:"month_cloud_spent_usd"`
+	MonthSavedUsd        float32                  `json:"month_saved_usd"`
+	PerTask              []map[string]interface{} `json:"per_task"`
+	ReferenceModelId     string                   `json:"referenceModelId"`
+	TotalCloudCalls      int                      `json:"total_cloud_calls"`
+	TotalEscalatedCalls  int                      `json:"total_escalated_calls"`
+	TotalLocalCalls      int                      `json:"total_local_calls"`
+	TotalSavedTokens     int                      `json:"total_saved_tokens"`
+	UpdatedAt            time.Time                `json:"updated_at"`
+	AdditionalProperties map[string]interface{}   `json:"-"`
+}
+
+// SavingsReferenceModelRequest defines model for SavingsReferenceModelRequest.
+type SavingsReferenceModelRequest struct {
+	ModelId string `json:"model_id"`
+}
+
 // SearchKeyDecisionView The view of a search_key decision: the web search backend the card shows. origin is requested when the Agent's command named it, and suggested when the command named none and nothing was usable, so TeamHub picked the first backend in its order that still needs a key. reason says why: no key is saved (missing), the provider refused the saved one (rejected), or the keyless You.com searches are used up (free_limit). The Human may add a key for any other backend instead; saving any web search key answers the card configured with that backend.
 type SearchKeyDecisionView struct {
 	// Backend A backend that takes an API key saved in the product.
@@ -12073,6 +12530,35 @@ type TaskExecutionProjectionDesiredControl string
 
 // TaskExecutionStatus A delegated Task's state. None is terminal: a Meta message wakes every state but running.
 type TaskExecutionStatus string
+
+// TaskRoutingPolicy defines model for TaskRoutingPolicy.
+type TaskRoutingPolicy struct {
+	LatencyBudgetMs              int                    `json:"latencyBudgetMs"`
+	MaxConsecutiveToolErrors     int                    `json:"maxConsecutiveToolErrors"`
+	MaxSchemaRetries             int                    `json:"maxSchemaRetries"`
+	MinConfidence                float32                `json:"minConfidence"`
+	RequirePrivacyAirlockOnCloud bool                   `json:"requirePrivacyAirlockOnCloud"`
+	TaskKind                     string                 `json:"taskKind"`
+	Tier                         TaskRoutingPolicyTier  `json:"tier"`
+	AdditionalProperties         map[string]interface{} `json:"-"`
+}
+
+// TaskRoutingPolicyTier defines model for TaskRoutingPolicy.Tier.
+type TaskRoutingPolicyTier string
+
+// TaskRoutingPolicyPatch defines model for TaskRoutingPolicyPatch.
+type TaskRoutingPolicyPatch struct {
+	LatencyBudgetMs              *int                        `json:"latencyBudgetMs,omitempty"`
+	MaxConsecutiveToolErrors     *int                        `json:"maxConsecutiveToolErrors,omitempty"`
+	MaxSchemaRetries             *int                        `json:"maxSchemaRetries,omitempty"`
+	MinConfidence                *float32                    `json:"minConfidence,omitempty"`
+	RequirePrivacyAirlockOnCloud *bool                       `json:"requirePrivacyAirlockOnCloud,omitempty"`
+	Tier                         *TaskRoutingPolicyPatchTier `json:"tier,omitempty"`
+	AdditionalProperties         map[string]interface{}      `json:"-"`
+}
+
+// TaskRoutingPolicyPatchTier defines model for TaskRoutingPolicyPatch.Tier.
+type TaskRoutingPolicyPatchTier string
 
 // TaskRunSpecV1 defines model for TaskRunSpecV1.
 type TaskRunSpecV1 struct {
@@ -13525,6 +14011,42 @@ type SearchLibraryDocumentsParams struct {
 	Limit    *int    `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// GetLocalArenaScoreboardParams defines parameters for GetLocalArenaScoreboard.
+type GetLocalArenaScoreboardParams struct {
+	Category *string `form:"category,omitempty" json:"category,omitempty"`
+}
+
+// ListLocalArenaSelfRefineProposalsParams defines parameters for ListLocalArenaSelfRefineProposals.
+type ListLocalArenaSelfRefineProposalsParams struct {
+	Status *string `form:"status,omitempty" json:"status,omitempty"`
+}
+
+// GetLocalBenchmarkLeaderboardParams defines parameters for GetLocalBenchmarkLeaderboard.
+type GetLocalBenchmarkLeaderboardParams struct {
+	Axis          *BenchmarkAxis          `form:"axis,omitempty" json:"axis,omitempty"`
+	HardwareClass *BenchmarkHardwareClass `form:"hardware_class,omitempty" json:"hardware_class,omitempty"`
+	ModelId       *string                 `form:"model_id,omitempty" json:"model_id,omitempty"`
+	Quant         *string                 `form:"quant,omitempty" json:"quant,omitempty"`
+	Limit         *int                    `form:"limit,omitempty" json:"limit,omitempty"`
+	Offset        *int                    `form:"offset,omitempty" json:"offset,omitempty"`
+}
+
+// GetLocalBenchmarkRecommendationsParams defines parameters for GetLocalBenchmarkRecommendations.
+type GetLocalBenchmarkRecommendationsParams struct {
+	GpuModel                *string                 `form:"gpu_model,omitempty" json:"gpu_model,omitempty"`
+	MemoryGb                *int                    `form:"memory_gb,omitempty" json:"memory_gb,omitempty"`
+	HardwareClass           *BenchmarkHardwareClass `form:"hardware_class,omitempty" json:"hardware_class,omitempty"`
+	ModelId                 *string                 `form:"model_id,omitempty" json:"model_id,omitempty"`
+	DecodeTokS              *float32                `form:"decode_tok_s,omitempty" json:"decode_tok_s,omitempty"`
+	TokSPerWatt             *float32                `form:"tok_s_per_watt,omitempty" json:"tok_s_per_watt,omitempty"`
+	BandwidthEfficiencyPct  *float32                `form:"bandwidth_efficiency_pct,omitempty" json:"bandwidth_efficiency_pct,omitempty"`
+	StabilityScore          *float32                `form:"stability_score,omitempty" json:"stability_score,omitempty"`
+	ThermalThrottled        *bool                   `form:"thermal_throttled,omitempty" json:"thermal_throttled,omitempty"`
+	JsonSchemaCompliancePct *float32                `form:"json_schema_compliance_pct,omitempty" json:"json_schema_compliance_pct,omitempty"`
+	ToolCallFidelityPct     *float32                `form:"tool_call_fidelity_pct,omitempty" json:"tool_call_fidelity_pct,omitempty"`
+	AgentCompositeScore     *float32                `form:"agent_composite_score,omitempty" json:"agent_composite_score,omitempty"`
+}
+
 // ListRoomDocumentsParams defines parameters for ListRoomDocuments.
 type ListRoomDocumentsParams struct {
 	Cursor *string `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -13855,6 +14377,11 @@ type UnarchiveWorkItemParams struct {
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
+// GetVoiceCompanionMeetingCoachStateParams defines parameters for GetVoiceCompanionMeetingCoachState.
+type GetVoiceCompanionMeetingCoachStateParams struct {
+	Category *string `form:"category,omitempty" json:"category,omitempty"`
+}
+
 // PutHerdrCoreDocJSONRequestBody defines body for PutHerdrCoreDoc for application/json ContentType.
 type PutHerdrCoreDocJSONRequestBody = HerdrCoreDocPutRequest
 
@@ -13951,14 +14478,53 @@ type CreateExternalConnectionReauthorizationJSONRequestBody = CreateExternalConn
 // CreateExternalConnectionStatusCheckJSONRequestBody defines body for CreateExternalConnectionStatusCheck for application/json ContentType.
 type CreateExternalConnectionStatusCheckJSONRequestBody = ExternalConnectionStatusCheckRequest
 
+// StartLocalArenaBattleJSONRequestBody defines body for StartLocalArenaBattle for application/json ContentType.
+type StartLocalArenaBattleJSONRequestBody = JsonObjectPayload
+
+// VoteLocalArenaBattleJSONRequestBody defines body for VoteLocalArenaBattle for application/json ContentType.
+type VoteLocalArenaBattleJSONRequestBody = JsonObjectPayload
+
+// RunLocalArenaDebateJSONRequestBody defines body for RunLocalArenaDebate for application/json ContentType.
+type RunLocalArenaDebateJSONRequestBody = JsonObjectPayload
+
+// AcceptLocalArenaSelfRefineProposalJSONRequestBody defines body for AcceptLocalArenaSelfRefineProposal for application/json ContentType.
+type AcceptLocalArenaSelfRefineProposalJSONRequestBody = JsonObjectPayload
+
+// DismissLocalArenaSelfRefineProposalJSONRequestBody defines body for DismissLocalArenaSelfRefineProposal for application/json ContentType.
+type DismissLocalArenaSelfRefineProposalJSONRequestBody = JsonObjectPayload
+
+// RunLocalArenaSelfRefineJSONRequestBody defines body for RunLocalArenaSelfRefine for application/json ContentType.
+type RunLocalArenaSelfRefineJSONRequestBody = JsonObjectPayload
+
+// SubmitLocalBenchmarkJSONRequestBody defines body for SubmitLocalBenchmark for application/json ContentType.
+type SubmitLocalBenchmarkJSONRequestBody = BenchmarkSubmissionInput
+
 // ExchangeLocalComputerEnrollmentJSONRequestBody defines body for ExchangeLocalComputerEnrollment for application/json ContentType.
 type ExchangeLocalComputerEnrollmentJSONRequestBody = LocalComputerEnrollmentExchangeRequest
+
+// SetLocalComputerComputeMeshGameModeJSONRequestBody defines body for SetLocalComputerComputeMeshGameMode for application/json ContentType.
+type SetLocalComputerComputeMeshGameModeJSONRequestBody = ComputeMeshGameModeRequest
 
 // ProveLocalIdentityJSONRequestBody defines body for ProveLocalIdentity for application/json ContentType.
 type ProveLocalIdentityJSONRequestBody = LocalIdentityChallenge
 
 // CreateLocalSessionJSONRequestBody defines body for CreateLocalSession for application/json ContentType.
 type CreateLocalSessionJSONRequestBody = LocalSessionRequest
+
+// RollbackLoraForgeAdapterJSONRequestBody defines body for RollbackLoraForgeAdapter for application/json ContentType.
+type RollbackLoraForgeAdapterJSONRequestBody = JsonObjectPayload
+
+// BuildLoraForgeDatasetJSONRequestBody defines body for BuildLoraForgeDataset for application/json ContentType.
+type BuildLoraForgeDatasetJSONRequestBody = JsonObjectPayload
+
+// StartLoraForgeJobJSONRequestBody defines body for StartLoraForgeJob for application/json ContentType.
+type StartLoraForgeJobJSONRequestBody = JsonObjectPayload
+
+// RunLoraForgeSandboxJSONRequestBody defines body for RunLoraForgeSandbox for application/json ContentType.
+type RunLoraForgeSandboxJSONRequestBody = JsonObjectPayload
+
+// RateLoraForgeSandboxJSONRequestBody defines body for RateLoraForgeSandbox for application/json ContentType.
+type RateLoraForgeSandboxJSONRequestBody = JsonObjectPayload
 
 // PutPhonePushGrantJSONRequestBody defines body for PutPhonePushGrant for application/json ContentType.
 type PutPhonePushGrantJSONRequestBody = PhonePushGrantRequest
@@ -14083,6 +14649,21 @@ type TestLocalComputerModelSourceJSONRequestBody = ByokTestRequest
 // ActOnLocalComputerPermissionJSONRequestBody defines body for ActOnLocalComputerPermission for application/json ContentType.
 type ActOnLocalComputerPermissionJSONRequestBody = ComputerPermissionAction
 
+// SubmitPrivacyRouterDecisionJSONRequestBody defines body for SubmitPrivacyRouterDecision for application/json ContentType.
+type SubmitPrivacyRouterDecisionJSONRequestBody = PrivacyDecisionSubmitRequest
+
+// UpdatePrivacyRouterGlossaryJSONRequestBody defines body for UpdatePrivacyRouterGlossary for application/json ContentType.
+type UpdatePrivacyRouterGlossaryJSONRequestBody = PrivacyGlossaryUpdateRequest
+
+// UpdatePrivacyRouterPolicyJSONRequestBody defines body for UpdatePrivacyRouterPolicy for application/json ContentType.
+type UpdatePrivacyRouterPolicyJSONRequestBody = PrivacyPolicyPatch
+
+// UpdateHybridRoutingPolicyJSONRequestBody defines body for UpdateHybridRoutingPolicy for application/json ContentType.
+type UpdateHybridRoutingPolicyJSONRequestBody = TaskRoutingPolicyPatch
+
+// SetSavingsReferenceModelJSONRequestBody defines body for SetSavingsReferenceModel for application/json ContentType.
+type SetSavingsReferenceModelJSONRequestBody = SavingsReferenceModelRequest
+
 // ScanLocalSkillsJSONRequestBody defines body for ScanLocalSkills for application/json ContentType.
 type ScanLocalSkillsJSONRequestBody = LocalSkillScanRequest
 
@@ -14178,6 +14759,598 @@ type TransitionWorkItemJSONRequestBody = WorkItemTransitionRequest
 
 // UnarchiveWorkItemJSONRequestBody defines body for UnarchiveWorkItem for application/json ContentType.
 type UnarchiveWorkItemJSONRequestBody = WorkItemVersionRequest
+
+// GenerateVoiceCompanionBriefingJSONRequestBody defines body for GenerateVoiceCompanionBriefing for application/json ContentType.
+type GenerateVoiceCompanionBriefingJSONRequestBody = JsonObjectPayload
+
+// ControlVoiceCompanionBriefingPlaybackJSONRequestBody defines body for ControlVoiceCompanionBriefingPlayback for application/json ContentType.
+type ControlVoiceCompanionBriefingPlaybackJSONRequestBody = JsonObjectPayload
+
+// PinVoiceCompanionMeetingCoachCardJSONRequestBody defines body for PinVoiceCompanionMeetingCoachCard for application/json ContentType.
+type PinVoiceCompanionMeetingCoachCardJSONRequestBody = JsonObjectPayload
+
+// SetVoiceCompanionMeetingCoachQuietModeJSONRequestBody defines body for SetVoiceCompanionMeetingCoachQuietMode for application/json ContentType.
+type SetVoiceCompanionMeetingCoachQuietModeJSONRequestBody = JsonObjectPayload
+
+// RegisterVoiceCompanionVoiceJSONRequestBody defines body for RegisterVoiceCompanionVoice for application/json ContentType.
+type RegisterVoiceCompanionVoiceJSONRequestBody = JsonObjectPayload
+
+// AssignVoiceCompanionRoleJSONRequestBody defines body for AssignVoiceCompanionRole for application/json ContentType.
+type AssignVoiceCompanionRoleJSONRequestBody = JsonObjectPayload
+
+// Getter for additional properties for ComputeMeshGameModeStatus. Returns the specified
+// element and whether it was found
+func (a ComputeMeshGameModeStatus) Get(fieldName string) (value interface{}, found bool) {
+	if a.AdditionalProperties != nil {
+		value, found = a.AdditionalProperties[fieldName]
+	}
+	return
+}
+
+// Setter for additional properties for ComputeMeshGameModeStatus
+func (a *ComputeMeshGameModeStatus) Set(fieldName string, value interface{}) {
+	if a.AdditionalProperties == nil {
+		a.AdditionalProperties = make(map[string]interface{})
+	}
+	a.AdditionalProperties[fieldName] = value
+}
+
+// Override default JSON handling for ComputeMeshGameModeStatus to handle AdditionalProperties
+func (a *ComputeMeshGameModeStatus) UnmarshalJSON(b []byte) error {
+	object := make(map[string]json.RawMessage)
+	err := json.Unmarshal(b, &object)
+	if err != nil {
+		return err
+	}
+
+	if raw, found := object["active_action"]; found {
+		err = json.Unmarshal(raw, &a.ActiveAction)
+		if err != nil {
+			return fmt.Errorf("error reading 'active_action': %w", err)
+		}
+		delete(object, "active_action")
+	}
+
+	if raw, found := object["cooldown_remaining_s"]; found {
+		err = json.Unmarshal(raw, &a.CooldownRemainingS)
+		if err != nil {
+			return fmt.Errorf("error reading 'cooldown_remaining_s': %w", err)
+		}
+		delete(object, "cooldown_remaining_s")
+	}
+
+	if raw, found := object["enabled"]; found {
+		err = json.Unmarshal(raw, &a.Enabled)
+		if err != nil {
+			return fmt.Errorf("error reading 'enabled': %w", err)
+		}
+		delete(object, "enabled")
+	}
+
+	if raw, found := object["gpu_utilization_pct"]; found {
+		err = json.Unmarshal(raw, &a.GpuUtilizationPct)
+		if err != nil {
+			return fmt.Errorf("error reading 'gpu_utilization_pct': %w", err)
+		}
+		delete(object, "gpu_utilization_pct")
+	}
+
+	if raw, found := object["rerouted_peer_id"]; found {
+		err = json.Unmarshal(raw, &a.ReroutedPeerId)
+		if err != nil {
+			return fmt.Errorf("error reading 'rerouted_peer_id': %w", err)
+		}
+		delete(object, "rerouted_peer_id")
+	}
+
+	if raw, found := object["state"]; found {
+		err = json.Unmarshal(raw, &a.State)
+		if err != nil {
+			return fmt.Errorf("error reading 'state': %w", err)
+		}
+		delete(object, "state")
+	}
+
+	if raw, found := object["trigger_process"]; found {
+		err = json.Unmarshal(raw, &a.TriggerProcess)
+		if err != nil {
+			return fmt.Errorf("error reading 'trigger_process': %w", err)
+		}
+		delete(object, "trigger_process")
+	}
+
+	if len(object) != 0 {
+		a.AdditionalProperties = make(map[string]interface{})
+		for fieldName, fieldBuf := range object {
+			var fieldVal interface{}
+			err := json.Unmarshal(fieldBuf, &fieldVal)
+			if err != nil {
+				return fmt.Errorf("error unmarshaling field %s: %w", fieldName, err)
+			}
+			a.AdditionalProperties[fieldName] = fieldVal
+		}
+	}
+	return nil
+}
+
+// Override default JSON handling for ComputeMeshGameModeStatus to handle AdditionalProperties
+func (a ComputeMeshGameModeStatus) MarshalJSON() ([]byte, error) {
+	var err error
+	object := make(map[string]json.RawMessage)
+
+	object["active_action"], err = json.Marshal(a.ActiveAction)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'active_action': %w", err)
+	}
+
+	if a.CooldownRemainingS != nil {
+		object["cooldown_remaining_s"], err = json.Marshal(a.CooldownRemainingS)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'cooldown_remaining_s': %w", err)
+		}
+	}
+
+	object["enabled"], err = json.Marshal(a.Enabled)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'enabled': %w", err)
+	}
+
+	if a.GpuUtilizationPct != nil {
+		object["gpu_utilization_pct"], err = json.Marshal(a.GpuUtilizationPct)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'gpu_utilization_pct': %w", err)
+		}
+	}
+
+	if a.ReroutedPeerId != nil {
+		object["rerouted_peer_id"], err = json.Marshal(a.ReroutedPeerId)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'rerouted_peer_id': %w", err)
+		}
+	}
+
+	object["state"], err = json.Marshal(a.State)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'state': %w", err)
+	}
+
+	if a.TriggerProcess != nil {
+		object["trigger_process"], err = json.Marshal(a.TriggerProcess)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'trigger_process': %w", err)
+		}
+	}
+
+	for fieldName, field := range a.AdditionalProperties {
+		object[fieldName], err = json.Marshal(field)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling '%s': %w", fieldName, err)
+		}
+	}
+	return json.Marshal(object)
+}
+
+// Getter for additional properties for ComputeMeshPeerStatus. Returns the specified
+// element and whether it was found
+func (a ComputeMeshPeerStatus) Get(fieldName string) (value interface{}, found bool) {
+	if a.AdditionalProperties != nil {
+		value, found = a.AdditionalProperties[fieldName]
+	}
+	return
+}
+
+// Setter for additional properties for ComputeMeshPeerStatus
+func (a *ComputeMeshPeerStatus) Set(fieldName string, value interface{}) {
+	if a.AdditionalProperties == nil {
+		a.AdditionalProperties = make(map[string]interface{})
+	}
+	a.AdditionalProperties[fieldName] = value
+}
+
+// Override default JSON handling for ComputeMeshPeerStatus to handle AdditionalProperties
+func (a *ComputeMeshPeerStatus) UnmarshalJSON(b []byte) error {
+	object := make(map[string]json.RawMessage)
+	err := json.Unmarshal(b, &object)
+	if err != nil {
+		return err
+	}
+
+	if raw, found := object["active_slots"]; found {
+		err = json.Unmarshal(raw, &a.ActiveSlots)
+		if err != nil {
+			return fmt.Errorf("error reading 'active_slots': %w", err)
+		}
+		delete(object, "active_slots")
+	}
+
+	if raw, found := object["display_name"]; found {
+		err = json.Unmarshal(raw, &a.DisplayName)
+		if err != nil {
+			return fmt.Errorf("error reading 'display_name': %w", err)
+		}
+		delete(object, "display_name")
+	}
+
+	if raw, found := object["endpoint_url"]; found {
+		err = json.Unmarshal(raw, &a.EndpointUrl)
+		if err != nil {
+			return fmt.Errorf("error reading 'endpoint_url': %w", err)
+		}
+		delete(object, "endpoint_url")
+	}
+
+	if raw, found := object["free_vram_gb"]; found {
+		err = json.Unmarshal(raw, &a.FreeVramGb)
+		if err != nil {
+			return fmt.Errorf("error reading 'free_vram_gb': %w", err)
+		}
+		delete(object, "free_vram_gb")
+	}
+
+	if raw, found := object["healthy"]; found {
+		err = json.Unmarshal(raw, &a.Healthy)
+		if err != nil {
+			return fmt.Errorf("error reading 'healthy': %w", err)
+		}
+		delete(object, "healthy")
+	}
+
+	if raw, found := object["id"]; found {
+		err = json.Unmarshal(raw, &a.Id)
+		if err != nil {
+			return fmt.Errorf("error reading 'id': %w", err)
+		}
+		delete(object, "id")
+	}
+
+	if raw, found := object["is_local"]; found {
+		err = json.Unmarshal(raw, &a.IsLocal)
+		if err != nil {
+			return fmt.Errorf("error reading 'is_local': %w", err)
+		}
+		delete(object, "is_local")
+	}
+
+	if raw, found := object["latency_ms"]; found {
+		err = json.Unmarshal(raw, &a.LatencyMs)
+		if err != nil {
+			return fmt.Errorf("error reading 'latency_ms': %w", err)
+		}
+		delete(object, "latency_ms")
+	}
+
+	if raw, found := object["loaded_models"]; found {
+		err = json.Unmarshal(raw, &a.LoadedModels)
+		if err != nil {
+			return fmt.Errorf("error reading 'loaded_models': %w", err)
+		}
+		delete(object, "loaded_models")
+	}
+
+	if raw, found := object["max_slots"]; found {
+		err = json.Unmarshal(raw, &a.MaxSlots)
+		if err != nil {
+			return fmt.Errorf("error reading 'max_slots': %w", err)
+		}
+		delete(object, "max_slots")
+	}
+
+	if raw, found := object["queue_depth"]; found {
+		err = json.Unmarshal(raw, &a.QueueDepth)
+		if err != nil {
+			return fmt.Errorf("error reading 'queue_depth': %w", err)
+		}
+		delete(object, "queue_depth")
+	}
+
+	if raw, found := object["thermal_throttled"]; found {
+		err = json.Unmarshal(raw, &a.ThermalThrottled)
+		if err != nil {
+			return fmt.Errorf("error reading 'thermal_throttled': %w", err)
+		}
+		delete(object, "thermal_throttled")
+	}
+
+	if raw, found := object["total_vram_gb"]; found {
+		err = json.Unmarshal(raw, &a.TotalVramGb)
+		if err != nil {
+			return fmt.Errorf("error reading 'total_vram_gb': %w", err)
+		}
+		delete(object, "total_vram_gb")
+	}
+
+	if raw, found := object["transport"]; found {
+		err = json.Unmarshal(raw, &a.Transport)
+		if err != nil {
+			return fmt.Errorf("error reading 'transport': %w", err)
+		}
+		delete(object, "transport")
+	}
+
+	if len(object) != 0 {
+		a.AdditionalProperties = make(map[string]interface{})
+		for fieldName, fieldBuf := range object {
+			var fieldVal interface{}
+			err := json.Unmarshal(fieldBuf, &fieldVal)
+			if err != nil {
+				return fmt.Errorf("error unmarshaling field %s: %w", fieldName, err)
+			}
+			a.AdditionalProperties[fieldName] = fieldVal
+		}
+	}
+	return nil
+}
+
+// Override default JSON handling for ComputeMeshPeerStatus to handle AdditionalProperties
+func (a ComputeMeshPeerStatus) MarshalJSON() ([]byte, error) {
+	var err error
+	object := make(map[string]json.RawMessage)
+
+	if a.ActiveSlots != nil {
+		object["active_slots"], err = json.Marshal(a.ActiveSlots)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'active_slots': %w", err)
+		}
+	}
+
+	object["display_name"], err = json.Marshal(a.DisplayName)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'display_name': %w", err)
+	}
+
+	object["endpoint_url"], err = json.Marshal(a.EndpointUrl)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'endpoint_url': %w", err)
+	}
+
+	if a.FreeVramGb != nil {
+		object["free_vram_gb"], err = json.Marshal(a.FreeVramGb)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'free_vram_gb': %w", err)
+		}
+	}
+
+	object["healthy"], err = json.Marshal(a.Healthy)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'healthy': %w", err)
+	}
+
+	object["id"], err = json.Marshal(a.Id)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'id': %w", err)
+	}
+
+	if a.IsLocal != nil {
+		object["is_local"], err = json.Marshal(a.IsLocal)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'is_local': %w", err)
+		}
+	}
+
+	if a.LatencyMs != nil {
+		object["latency_ms"], err = json.Marshal(a.LatencyMs)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'latency_ms': %w", err)
+		}
+	}
+
+	if a.LoadedModels != nil {
+		object["loaded_models"], err = json.Marshal(a.LoadedModels)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'loaded_models': %w", err)
+		}
+	}
+
+	if a.MaxSlots != nil {
+		object["max_slots"], err = json.Marshal(a.MaxSlots)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'max_slots': %w", err)
+		}
+	}
+
+	if a.QueueDepth != nil {
+		object["queue_depth"], err = json.Marshal(a.QueueDepth)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'queue_depth': %w", err)
+		}
+	}
+
+	if a.ThermalThrottled != nil {
+		object["thermal_throttled"], err = json.Marshal(a.ThermalThrottled)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'thermal_throttled': %w", err)
+		}
+	}
+
+	if a.TotalVramGb != nil {
+		object["total_vram_gb"], err = json.Marshal(a.TotalVramGb)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'total_vram_gb': %w", err)
+		}
+	}
+
+	object["transport"], err = json.Marshal(a.Transport)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'transport': %w", err)
+	}
+
+	for fieldName, field := range a.AdditionalProperties {
+		object[fieldName], err = json.Marshal(field)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling '%s': %w", fieldName, err)
+		}
+	}
+	return json.Marshal(object)
+}
+
+// Getter for additional properties for ComputeMeshSnapshot. Returns the specified
+// element and whether it was found
+func (a ComputeMeshSnapshot) Get(fieldName string) (value interface{}, found bool) {
+	if a.AdditionalProperties != nil {
+		value, found = a.AdditionalProperties[fieldName]
+	}
+	return
+}
+
+// Setter for additional properties for ComputeMeshSnapshot
+func (a *ComputeMeshSnapshot) Set(fieldName string, value interface{}) {
+	if a.AdditionalProperties == nil {
+		a.AdditionalProperties = make(map[string]interface{})
+	}
+	a.AdditionalProperties[fieldName] = value
+}
+
+// Override default JSON handling for ComputeMeshSnapshot to handle AdditionalProperties
+func (a *ComputeMeshSnapshot) UnmarshalJSON(b []byte) error {
+	object := make(map[string]json.RawMessage)
+	err := json.Unmarshal(b, &object)
+	if err != nil {
+		return err
+	}
+
+	if raw, found := object["cluster_preview"]; found {
+		err = json.Unmarshal(raw, &a.ClusterPreview)
+		if err != nil {
+			return fmt.Errorf("error reading 'cluster_preview': %w", err)
+		}
+		delete(object, "cluster_preview")
+	}
+
+	if raw, found := object["computer_id"]; found {
+		err = json.Unmarshal(raw, &a.ComputerId)
+		if err != nil {
+			return fmt.Errorf("error reading 'computer_id': %w", err)
+		}
+		delete(object, "computer_id")
+	}
+
+	if raw, found := object["failover_target_id"]; found {
+		err = json.Unmarshal(raw, &a.FailoverTargetId)
+		if err != nil {
+			return fmt.Errorf("error reading 'failover_target_id': %w", err)
+		}
+		delete(object, "failover_target_id")
+	}
+
+	if raw, found := object["game_mode"]; found {
+		err = json.Unmarshal(raw, &a.GameMode)
+		if err != nil {
+			return fmt.Errorf("error reading 'game_mode': %w", err)
+		}
+		delete(object, "game_mode")
+	}
+
+	if raw, found := object["is_local_fallback"]; found {
+		err = json.Unmarshal(raw, &a.IsLocalFallback)
+		if err != nil {
+			return fmt.Errorf("error reading 'is_local_fallback': %w", err)
+		}
+		delete(object, "is_local_fallback")
+	}
+
+	if raw, found := object["online"]; found {
+		err = json.Unmarshal(raw, &a.Online)
+		if err != nil {
+			return fmt.Errorf("error reading 'online': %w", err)
+		}
+		delete(object, "online")
+	}
+
+	if raw, found := object["peers"]; found {
+		err = json.Unmarshal(raw, &a.Peers)
+		if err != nil {
+			return fmt.Errorf("error reading 'peers': %w", err)
+		}
+		delete(object, "peers")
+	}
+
+	if raw, found := object["supported"]; found {
+		err = json.Unmarshal(raw, &a.Supported)
+		if err != nil {
+			return fmt.Errorf("error reading 'supported': %w", err)
+		}
+		delete(object, "supported")
+	}
+
+	if len(object) != 0 {
+		a.AdditionalProperties = make(map[string]interface{})
+		for fieldName, fieldBuf := range object {
+			var fieldVal interface{}
+			err := json.Unmarshal(fieldBuf, &fieldVal)
+			if err != nil {
+				return fmt.Errorf("error unmarshaling field %s: %w", fieldName, err)
+			}
+			a.AdditionalProperties[fieldName] = fieldVal
+		}
+	}
+	return nil
+}
+
+// Override default JSON handling for ComputeMeshSnapshot to handle AdditionalProperties
+func (a ComputeMeshSnapshot) MarshalJSON() ([]byte, error) {
+	var err error
+	object := make(map[string]json.RawMessage)
+
+	if a.ClusterPreview != nil {
+		object["cluster_preview"], err = json.Marshal(a.ClusterPreview)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'cluster_preview': %w", err)
+		}
+	}
+
+	if a.ComputerId != nil {
+		object["computer_id"], err = json.Marshal(a.ComputerId)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'computer_id': %w", err)
+		}
+	}
+
+	if a.FailoverTargetId != nil {
+		object["failover_target_id"], err = json.Marshal(a.FailoverTargetId)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'failover_target_id': %w", err)
+		}
+	}
+
+	object["game_mode"], err = json.Marshal(a.GameMode)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'game_mode': %w", err)
+	}
+
+	object["is_local_fallback"], err = json.Marshal(a.IsLocalFallback)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'is_local_fallback': %w", err)
+	}
+
+	if a.Online != nil {
+		object["online"], err = json.Marshal(a.Online)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'online': %w", err)
+		}
+	}
+
+	if a.Peers != nil {
+		object["peers"], err = json.Marshal(a.Peers)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'peers': %w", err)
+		}
+	}
+
+	if a.Supported != nil {
+		object["supported"], err = json.Marshal(a.Supported)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'supported': %w", err)
+		}
+	}
+
+	for fieldName, field := range a.AdditionalProperties {
+		object[fieldName], err = json.Marshal(field)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling '%s': %w", fieldName, err)
+		}
+	}
+	return json.Marshal(object)
+}
 
 // Getter for additional properties for HerdrCoreMachine. Returns the specified
 // element and whether it was found
@@ -14465,6 +15638,878 @@ func (a HerdrCoreTemplate) MarshalJSON() ([]byte, error) {
 	object["name"], err = json.Marshal(a.Name)
 	if err != nil {
 		return nil, fmt.Errorf("error marshaling 'name': %w", err)
+	}
+
+	for fieldName, field := range a.AdditionalProperties {
+		object[fieldName], err = json.Marshal(field)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling '%s': %w", fieldName, err)
+		}
+	}
+	return json.Marshal(object)
+}
+
+// Getter for additional properties for PrivacyPolicyPatch. Returns the specified
+// element and whether it was found
+func (a PrivacyPolicyPatch) Get(fieldName string) (value interface{}, found bool) {
+	if a.AdditionalProperties != nil {
+		value, found = a.AdditionalProperties[fieldName]
+	}
+	return
+}
+
+// Setter for additional properties for PrivacyPolicyPatch
+func (a *PrivacyPolicyPatch) Set(fieldName string, value interface{}) {
+	if a.AdditionalProperties == nil {
+		a.AdditionalProperties = make(map[string]interface{})
+	}
+	a.AdditionalProperties[fieldName] = value
+}
+
+// Override default JSON handling for PrivacyPolicyPatch to handle AdditionalProperties
+func (a *PrivacyPolicyPatch) UnmarshalJSON(b []byte) error {
+	object := make(map[string]json.RawMessage)
+	err := json.Unmarshal(b, &object)
+	if err != nil {
+		return err
+	}
+
+	if raw, found := object["block_categories"]; found {
+		err = json.Unmarshal(raw, &a.BlockCategories)
+		if err != nil {
+			return fmt.Errorf("error reading 'block_categories': %w", err)
+		}
+		delete(object, "block_categories")
+	}
+
+	if raw, found := object["local_classifier_enabled"]; found {
+		err = json.Unmarshal(raw, &a.LocalClassifierEnabled)
+		if err != nil {
+			return fmt.Errorf("error reading 'local_classifier_enabled': %w", err)
+		}
+		delete(object, "local_classifier_enabled")
+	}
+
+	if raw, found := object["max_high_risk_before_block"]; found {
+		err = json.Unmarshal(raw, &a.MaxHighRiskBeforeBlock)
+		if err != nil {
+			return fmt.Errorf("error reading 'max_high_risk_before_block': %w", err)
+		}
+		delete(object, "max_high_risk_before_block")
+	}
+
+	if raw, found := object["mode"]; found {
+		err = json.Unmarshal(raw, &a.Mode)
+		if err != nil {
+			return fmt.Errorf("error reading 'mode': %w", err)
+		}
+		delete(object, "mode")
+	}
+
+	if len(object) != 0 {
+		a.AdditionalProperties = make(map[string]interface{})
+		for fieldName, fieldBuf := range object {
+			var fieldVal interface{}
+			err := json.Unmarshal(fieldBuf, &fieldVal)
+			if err != nil {
+				return fmt.Errorf("error unmarshaling field %s: %w", fieldName, err)
+			}
+			a.AdditionalProperties[fieldName] = fieldVal
+		}
+	}
+	return nil
+}
+
+// Override default JSON handling for PrivacyPolicyPatch to handle AdditionalProperties
+func (a PrivacyPolicyPatch) MarshalJSON() ([]byte, error) {
+	var err error
+	object := make(map[string]json.RawMessage)
+
+	if a.BlockCategories != nil {
+		object["block_categories"], err = json.Marshal(a.BlockCategories)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'block_categories': %w", err)
+		}
+	}
+
+	if a.LocalClassifierEnabled != nil {
+		object["local_classifier_enabled"], err = json.Marshal(a.LocalClassifierEnabled)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'local_classifier_enabled': %w", err)
+		}
+	}
+
+	if a.MaxHighRiskBeforeBlock != nil {
+		object["max_high_risk_before_block"], err = json.Marshal(a.MaxHighRiskBeforeBlock)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'max_high_risk_before_block': %w", err)
+		}
+	}
+
+	if a.Mode != nil {
+		object["mode"], err = json.Marshal(a.Mode)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'mode': %w", err)
+		}
+	}
+
+	for fieldName, field := range a.AdditionalProperties {
+		object[fieldName], err = json.Marshal(field)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling '%s': %w", fieldName, err)
+		}
+	}
+	return json.Marshal(object)
+}
+
+// Getter for additional properties for PrivacyPolicyState. Returns the specified
+// element and whether it was found
+func (a PrivacyPolicyState) Get(fieldName string) (value interface{}, found bool) {
+	if a.AdditionalProperties != nil {
+		value, found = a.AdditionalProperties[fieldName]
+	}
+	return
+}
+
+// Setter for additional properties for PrivacyPolicyState
+func (a *PrivacyPolicyState) Set(fieldName string, value interface{}) {
+	if a.AdditionalProperties == nil {
+		a.AdditionalProperties = make(map[string]interface{})
+	}
+	a.AdditionalProperties[fieldName] = value
+}
+
+// Override default JSON handling for PrivacyPolicyState to handle AdditionalProperties
+func (a *PrivacyPolicyState) UnmarshalJSON(b []byte) error {
+	object := make(map[string]json.RawMessage)
+	err := json.Unmarshal(b, &object)
+	if err != nil {
+		return err
+	}
+
+	if raw, found := object["block_categories"]; found {
+		err = json.Unmarshal(raw, &a.BlockCategories)
+		if err != nil {
+			return fmt.Errorf("error reading 'block_categories': %w", err)
+		}
+		delete(object, "block_categories")
+	}
+
+	if raw, found := object["local_classifier_enabled"]; found {
+		err = json.Unmarshal(raw, &a.LocalClassifierEnabled)
+		if err != nil {
+			return fmt.Errorf("error reading 'local_classifier_enabled': %w", err)
+		}
+		delete(object, "local_classifier_enabled")
+	}
+
+	if raw, found := object["max_high_risk_before_block"]; found {
+		err = json.Unmarshal(raw, &a.MaxHighRiskBeforeBlock)
+		if err != nil {
+			return fmt.Errorf("error reading 'max_high_risk_before_block': %w", err)
+		}
+		delete(object, "max_high_risk_before_block")
+	}
+
+	if raw, found := object["mode"]; found {
+		err = json.Unmarshal(raw, &a.Mode)
+		if err != nil {
+			return fmt.Errorf("error reading 'mode': %w", err)
+		}
+		delete(object, "mode")
+	}
+
+	if len(object) != 0 {
+		a.AdditionalProperties = make(map[string]interface{})
+		for fieldName, fieldBuf := range object {
+			var fieldVal interface{}
+			err := json.Unmarshal(fieldBuf, &fieldVal)
+			if err != nil {
+				return fmt.Errorf("error unmarshaling field %s: %w", fieldName, err)
+			}
+			a.AdditionalProperties[fieldName] = fieldVal
+		}
+	}
+	return nil
+}
+
+// Override default JSON handling for PrivacyPolicyState to handle AdditionalProperties
+func (a PrivacyPolicyState) MarshalJSON() ([]byte, error) {
+	var err error
+	object := make(map[string]json.RawMessage)
+
+	if a.BlockCategories != nil {
+		object["block_categories"], err = json.Marshal(a.BlockCategories)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'block_categories': %w", err)
+		}
+	}
+
+	object["local_classifier_enabled"], err = json.Marshal(a.LocalClassifierEnabled)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'local_classifier_enabled': %w", err)
+	}
+
+	object["max_high_risk_before_block"], err = json.Marshal(a.MaxHighRiskBeforeBlock)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'max_high_risk_before_block': %w", err)
+	}
+
+	object["mode"], err = json.Marshal(a.Mode)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'mode': %w", err)
+	}
+
+	for fieldName, field := range a.AdditionalProperties {
+		object[fieldName], err = json.Marshal(field)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling '%s': %w", fieldName, err)
+		}
+	}
+	return json.Marshal(object)
+}
+
+// Getter for additional properties for PrivacyRouterOverview. Returns the specified
+// element and whether it was found
+func (a PrivacyRouterOverview) Get(fieldName string) (value interface{}, found bool) {
+	if a.AdditionalProperties != nil {
+		value, found = a.AdditionalProperties[fieldName]
+	}
+	return
+}
+
+// Setter for additional properties for PrivacyRouterOverview
+func (a *PrivacyRouterOverview) Set(fieldName string, value interface{}) {
+	if a.AdditionalProperties == nil {
+		a.AdditionalProperties = make(map[string]interface{})
+	}
+	a.AdditionalProperties[fieldName] = value
+}
+
+// Override default JSON handling for PrivacyRouterOverview to handle AdditionalProperties
+func (a *PrivacyRouterOverview) UnmarshalJSON(b []byte) error {
+	object := make(map[string]json.RawMessage)
+	err := json.Unmarshal(b, &object)
+	if err != nil {
+		return err
+	}
+
+	if raw, found := object["computer_id"]; found {
+		err = json.Unmarshal(raw, &a.ComputerId)
+		if err != nil {
+			return fmt.Errorf("error reading 'computer_id': %w", err)
+		}
+		delete(object, "computer_id")
+	}
+
+	if raw, found := object["glossary"]; found {
+		err = json.Unmarshal(raw, &a.Glossary)
+		if err != nil {
+			return fmt.Errorf("error reading 'glossary': %w", err)
+		}
+		delete(object, "glossary")
+	}
+
+	if raw, found := object["pending_decisions"]; found {
+		err = json.Unmarshal(raw, &a.PendingDecisions)
+		if err != nil {
+			return fmt.Errorf("error reading 'pending_decisions': %w", err)
+		}
+		delete(object, "pending_decisions")
+	}
+
+	if raw, found := object["policy"]; found {
+		err = json.Unmarshal(raw, &a.Policy)
+		if err != nil {
+			return fmt.Errorf("error reading 'policy': %w", err)
+		}
+		delete(object, "policy")
+	}
+
+	if raw, found := object["pricing_models"]; found {
+		err = json.Unmarshal(raw, &a.PricingModels)
+		if err != nil {
+			return fmt.Errorf("error reading 'pricing_models': %w", err)
+		}
+		delete(object, "pricing_models")
+	}
+
+	if raw, found := object["routing_policies"]; found {
+		err = json.Unmarshal(raw, &a.RoutingPolicies)
+		if err != nil {
+			return fmt.Errorf("error reading 'routing_policies': %w", err)
+		}
+		delete(object, "routing_policies")
+	}
+
+	if raw, found := object["savings"]; found {
+		err = json.Unmarshal(raw, &a.Savings)
+		if err != nil {
+			return fmt.Errorf("error reading 'savings': %w", err)
+		}
+		delete(object, "savings")
+	}
+
+	if raw, found := object["session_audit"]; found {
+		err = json.Unmarshal(raw, &a.SessionAudit)
+		if err != nil {
+			return fmt.Errorf("error reading 'session_audit': %w", err)
+		}
+		delete(object, "session_audit")
+	}
+
+	if len(object) != 0 {
+		a.AdditionalProperties = make(map[string]interface{})
+		for fieldName, fieldBuf := range object {
+			var fieldVal interface{}
+			err := json.Unmarshal(fieldBuf, &fieldVal)
+			if err != nil {
+				return fmt.Errorf("error unmarshaling field %s: %w", fieldName, err)
+			}
+			a.AdditionalProperties[fieldName] = fieldVal
+		}
+	}
+	return nil
+}
+
+// Override default JSON handling for PrivacyRouterOverview to handle AdditionalProperties
+func (a PrivacyRouterOverview) MarshalJSON() ([]byte, error) {
+	var err error
+	object := make(map[string]json.RawMessage)
+
+	object["computer_id"], err = json.Marshal(a.ComputerId)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'computer_id': %w", err)
+	}
+
+	if a.Glossary != nil {
+		object["glossary"], err = json.Marshal(a.Glossary)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'glossary': %w", err)
+		}
+	}
+
+	if a.PendingDecisions != nil {
+		object["pending_decisions"], err = json.Marshal(a.PendingDecisions)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'pending_decisions': %w", err)
+		}
+	}
+
+	object["policy"], err = json.Marshal(a.Policy)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'policy': %w", err)
+	}
+
+	if a.PricingModels != nil {
+		object["pricing_models"], err = json.Marshal(a.PricingModels)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'pricing_models': %w", err)
+		}
+	}
+
+	if a.RoutingPolicies != nil {
+		object["routing_policies"], err = json.Marshal(a.RoutingPolicies)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'routing_policies': %w", err)
+		}
+	}
+
+	object["savings"], err = json.Marshal(a.Savings)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'savings': %w", err)
+	}
+
+	if a.SessionAudit != nil {
+		object["session_audit"], err = json.Marshal(a.SessionAudit)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'session_audit': %w", err)
+		}
+	}
+
+	for fieldName, field := range a.AdditionalProperties {
+		object[fieldName], err = json.Marshal(field)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling '%s': %w", fieldName, err)
+		}
+	}
+	return json.Marshal(object)
+}
+
+// Getter for additional properties for SavingsCockpitSnapshot. Returns the specified
+// element and whether it was found
+func (a SavingsCockpitSnapshot) Get(fieldName string) (value interface{}, found bool) {
+	if a.AdditionalProperties != nil {
+		value, found = a.AdditionalProperties[fieldName]
+	}
+	return
+}
+
+// Setter for additional properties for SavingsCockpitSnapshot
+func (a *SavingsCockpitSnapshot) Set(fieldName string, value interface{}) {
+	if a.AdditionalProperties == nil {
+		a.AdditionalProperties = make(map[string]interface{})
+	}
+	a.AdditionalProperties[fieldName] = value
+}
+
+// Override default JSON handling for SavingsCockpitSnapshot to handle AdditionalProperties
+func (a *SavingsCockpitSnapshot) UnmarshalJSON(b []byte) error {
+	object := make(map[string]json.RawMessage)
+	err := json.Unmarshal(b, &object)
+	if err != nil {
+		return err
+	}
+
+	if raw, found := object["local_offload_ratio_pct"]; found {
+		err = json.Unmarshal(raw, &a.LocalOffloadRatioPct)
+		if err != nil {
+			return fmt.Errorf("error reading 'local_offload_ratio_pct': %w", err)
+		}
+		delete(object, "local_offload_ratio_pct")
+	}
+
+	if raw, found := object["monthKey"]; found {
+		err = json.Unmarshal(raw, &a.MonthKey)
+		if err != nil {
+			return fmt.Errorf("error reading 'monthKey': %w", err)
+		}
+		delete(object, "monthKey")
+	}
+
+	if raw, found := object["month_cloud_spent_usd"]; found {
+		err = json.Unmarshal(raw, &a.MonthCloudSpentUsd)
+		if err != nil {
+			return fmt.Errorf("error reading 'month_cloud_spent_usd': %w", err)
+		}
+		delete(object, "month_cloud_spent_usd")
+	}
+
+	if raw, found := object["month_saved_usd"]; found {
+		err = json.Unmarshal(raw, &a.MonthSavedUsd)
+		if err != nil {
+			return fmt.Errorf("error reading 'month_saved_usd': %w", err)
+		}
+		delete(object, "month_saved_usd")
+	}
+
+	if raw, found := object["per_task"]; found {
+		err = json.Unmarshal(raw, &a.PerTask)
+		if err != nil {
+			return fmt.Errorf("error reading 'per_task': %w", err)
+		}
+		delete(object, "per_task")
+	}
+
+	if raw, found := object["referenceModelId"]; found {
+		err = json.Unmarshal(raw, &a.ReferenceModelId)
+		if err != nil {
+			return fmt.Errorf("error reading 'referenceModelId': %w", err)
+		}
+		delete(object, "referenceModelId")
+	}
+
+	if raw, found := object["total_cloud_calls"]; found {
+		err = json.Unmarshal(raw, &a.TotalCloudCalls)
+		if err != nil {
+			return fmt.Errorf("error reading 'total_cloud_calls': %w", err)
+		}
+		delete(object, "total_cloud_calls")
+	}
+
+	if raw, found := object["total_escalated_calls"]; found {
+		err = json.Unmarshal(raw, &a.TotalEscalatedCalls)
+		if err != nil {
+			return fmt.Errorf("error reading 'total_escalated_calls': %w", err)
+		}
+		delete(object, "total_escalated_calls")
+	}
+
+	if raw, found := object["total_local_calls"]; found {
+		err = json.Unmarshal(raw, &a.TotalLocalCalls)
+		if err != nil {
+			return fmt.Errorf("error reading 'total_local_calls': %w", err)
+		}
+		delete(object, "total_local_calls")
+	}
+
+	if raw, found := object["total_saved_tokens"]; found {
+		err = json.Unmarshal(raw, &a.TotalSavedTokens)
+		if err != nil {
+			return fmt.Errorf("error reading 'total_saved_tokens': %w", err)
+		}
+		delete(object, "total_saved_tokens")
+	}
+
+	if raw, found := object["updated_at"]; found {
+		err = json.Unmarshal(raw, &a.UpdatedAt)
+		if err != nil {
+			return fmt.Errorf("error reading 'updated_at': %w", err)
+		}
+		delete(object, "updated_at")
+	}
+
+	if len(object) != 0 {
+		a.AdditionalProperties = make(map[string]interface{})
+		for fieldName, fieldBuf := range object {
+			var fieldVal interface{}
+			err := json.Unmarshal(fieldBuf, &fieldVal)
+			if err != nil {
+				return fmt.Errorf("error unmarshaling field %s: %w", fieldName, err)
+			}
+			a.AdditionalProperties[fieldName] = fieldVal
+		}
+	}
+	return nil
+}
+
+// Override default JSON handling for SavingsCockpitSnapshot to handle AdditionalProperties
+func (a SavingsCockpitSnapshot) MarshalJSON() ([]byte, error) {
+	var err error
+	object := make(map[string]json.RawMessage)
+
+	object["local_offload_ratio_pct"], err = json.Marshal(a.LocalOffloadRatioPct)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'local_offload_ratio_pct': %w", err)
+	}
+
+	object["monthKey"], err = json.Marshal(a.MonthKey)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'monthKey': %w", err)
+	}
+
+	object["month_cloud_spent_usd"], err = json.Marshal(a.MonthCloudSpentUsd)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'month_cloud_spent_usd': %w", err)
+	}
+
+	object["month_saved_usd"], err = json.Marshal(a.MonthSavedUsd)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'month_saved_usd': %w", err)
+	}
+
+	if a.PerTask != nil {
+		object["per_task"], err = json.Marshal(a.PerTask)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'per_task': %w", err)
+		}
+	}
+
+	object["referenceModelId"], err = json.Marshal(a.ReferenceModelId)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'referenceModelId': %w", err)
+	}
+
+	object["total_cloud_calls"], err = json.Marshal(a.TotalCloudCalls)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'total_cloud_calls': %w", err)
+	}
+
+	object["total_escalated_calls"], err = json.Marshal(a.TotalEscalatedCalls)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'total_escalated_calls': %w", err)
+	}
+
+	object["total_local_calls"], err = json.Marshal(a.TotalLocalCalls)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'total_local_calls': %w", err)
+	}
+
+	object["total_saved_tokens"], err = json.Marshal(a.TotalSavedTokens)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'total_saved_tokens': %w", err)
+	}
+
+	object["updated_at"], err = json.Marshal(a.UpdatedAt)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'updated_at': %w", err)
+	}
+
+	for fieldName, field := range a.AdditionalProperties {
+		object[fieldName], err = json.Marshal(field)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling '%s': %w", fieldName, err)
+		}
+	}
+	return json.Marshal(object)
+}
+
+// Getter for additional properties for TaskRoutingPolicy. Returns the specified
+// element and whether it was found
+func (a TaskRoutingPolicy) Get(fieldName string) (value interface{}, found bool) {
+	if a.AdditionalProperties != nil {
+		value, found = a.AdditionalProperties[fieldName]
+	}
+	return
+}
+
+// Setter for additional properties for TaskRoutingPolicy
+func (a *TaskRoutingPolicy) Set(fieldName string, value interface{}) {
+	if a.AdditionalProperties == nil {
+		a.AdditionalProperties = make(map[string]interface{})
+	}
+	a.AdditionalProperties[fieldName] = value
+}
+
+// Override default JSON handling for TaskRoutingPolicy to handle AdditionalProperties
+func (a *TaskRoutingPolicy) UnmarshalJSON(b []byte) error {
+	object := make(map[string]json.RawMessage)
+	err := json.Unmarshal(b, &object)
+	if err != nil {
+		return err
+	}
+
+	if raw, found := object["latencyBudgetMs"]; found {
+		err = json.Unmarshal(raw, &a.LatencyBudgetMs)
+		if err != nil {
+			return fmt.Errorf("error reading 'latencyBudgetMs': %w", err)
+		}
+		delete(object, "latencyBudgetMs")
+	}
+
+	if raw, found := object["maxConsecutiveToolErrors"]; found {
+		err = json.Unmarshal(raw, &a.MaxConsecutiveToolErrors)
+		if err != nil {
+			return fmt.Errorf("error reading 'maxConsecutiveToolErrors': %w", err)
+		}
+		delete(object, "maxConsecutiveToolErrors")
+	}
+
+	if raw, found := object["maxSchemaRetries"]; found {
+		err = json.Unmarshal(raw, &a.MaxSchemaRetries)
+		if err != nil {
+			return fmt.Errorf("error reading 'maxSchemaRetries': %w", err)
+		}
+		delete(object, "maxSchemaRetries")
+	}
+
+	if raw, found := object["minConfidence"]; found {
+		err = json.Unmarshal(raw, &a.MinConfidence)
+		if err != nil {
+			return fmt.Errorf("error reading 'minConfidence': %w", err)
+		}
+		delete(object, "minConfidence")
+	}
+
+	if raw, found := object["requirePrivacyAirlockOnCloud"]; found {
+		err = json.Unmarshal(raw, &a.RequirePrivacyAirlockOnCloud)
+		if err != nil {
+			return fmt.Errorf("error reading 'requirePrivacyAirlockOnCloud': %w", err)
+		}
+		delete(object, "requirePrivacyAirlockOnCloud")
+	}
+
+	if raw, found := object["taskKind"]; found {
+		err = json.Unmarshal(raw, &a.TaskKind)
+		if err != nil {
+			return fmt.Errorf("error reading 'taskKind': %w", err)
+		}
+		delete(object, "taskKind")
+	}
+
+	if raw, found := object["tier"]; found {
+		err = json.Unmarshal(raw, &a.Tier)
+		if err != nil {
+			return fmt.Errorf("error reading 'tier': %w", err)
+		}
+		delete(object, "tier")
+	}
+
+	if len(object) != 0 {
+		a.AdditionalProperties = make(map[string]interface{})
+		for fieldName, fieldBuf := range object {
+			var fieldVal interface{}
+			err := json.Unmarshal(fieldBuf, &fieldVal)
+			if err != nil {
+				return fmt.Errorf("error unmarshaling field %s: %w", fieldName, err)
+			}
+			a.AdditionalProperties[fieldName] = fieldVal
+		}
+	}
+	return nil
+}
+
+// Override default JSON handling for TaskRoutingPolicy to handle AdditionalProperties
+func (a TaskRoutingPolicy) MarshalJSON() ([]byte, error) {
+	var err error
+	object := make(map[string]json.RawMessage)
+
+	object["latencyBudgetMs"], err = json.Marshal(a.LatencyBudgetMs)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'latencyBudgetMs': %w", err)
+	}
+
+	object["maxConsecutiveToolErrors"], err = json.Marshal(a.MaxConsecutiveToolErrors)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'maxConsecutiveToolErrors': %w", err)
+	}
+
+	object["maxSchemaRetries"], err = json.Marshal(a.MaxSchemaRetries)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'maxSchemaRetries': %w", err)
+	}
+
+	object["minConfidence"], err = json.Marshal(a.MinConfidence)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'minConfidence': %w", err)
+	}
+
+	object["requirePrivacyAirlockOnCloud"], err = json.Marshal(a.RequirePrivacyAirlockOnCloud)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'requirePrivacyAirlockOnCloud': %w", err)
+	}
+
+	object["taskKind"], err = json.Marshal(a.TaskKind)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'taskKind': %w", err)
+	}
+
+	object["tier"], err = json.Marshal(a.Tier)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'tier': %w", err)
+	}
+
+	for fieldName, field := range a.AdditionalProperties {
+		object[fieldName], err = json.Marshal(field)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling '%s': %w", fieldName, err)
+		}
+	}
+	return json.Marshal(object)
+}
+
+// Getter for additional properties for TaskRoutingPolicyPatch. Returns the specified
+// element and whether it was found
+func (a TaskRoutingPolicyPatch) Get(fieldName string) (value interface{}, found bool) {
+	if a.AdditionalProperties != nil {
+		value, found = a.AdditionalProperties[fieldName]
+	}
+	return
+}
+
+// Setter for additional properties for TaskRoutingPolicyPatch
+func (a *TaskRoutingPolicyPatch) Set(fieldName string, value interface{}) {
+	if a.AdditionalProperties == nil {
+		a.AdditionalProperties = make(map[string]interface{})
+	}
+	a.AdditionalProperties[fieldName] = value
+}
+
+// Override default JSON handling for TaskRoutingPolicyPatch to handle AdditionalProperties
+func (a *TaskRoutingPolicyPatch) UnmarshalJSON(b []byte) error {
+	object := make(map[string]json.RawMessage)
+	err := json.Unmarshal(b, &object)
+	if err != nil {
+		return err
+	}
+
+	if raw, found := object["latencyBudgetMs"]; found {
+		err = json.Unmarshal(raw, &a.LatencyBudgetMs)
+		if err != nil {
+			return fmt.Errorf("error reading 'latencyBudgetMs': %w", err)
+		}
+		delete(object, "latencyBudgetMs")
+	}
+
+	if raw, found := object["maxConsecutiveToolErrors"]; found {
+		err = json.Unmarshal(raw, &a.MaxConsecutiveToolErrors)
+		if err != nil {
+			return fmt.Errorf("error reading 'maxConsecutiveToolErrors': %w", err)
+		}
+		delete(object, "maxConsecutiveToolErrors")
+	}
+
+	if raw, found := object["maxSchemaRetries"]; found {
+		err = json.Unmarshal(raw, &a.MaxSchemaRetries)
+		if err != nil {
+			return fmt.Errorf("error reading 'maxSchemaRetries': %w", err)
+		}
+		delete(object, "maxSchemaRetries")
+	}
+
+	if raw, found := object["minConfidence"]; found {
+		err = json.Unmarshal(raw, &a.MinConfidence)
+		if err != nil {
+			return fmt.Errorf("error reading 'minConfidence': %w", err)
+		}
+		delete(object, "minConfidence")
+	}
+
+	if raw, found := object["requirePrivacyAirlockOnCloud"]; found {
+		err = json.Unmarshal(raw, &a.RequirePrivacyAirlockOnCloud)
+		if err != nil {
+			return fmt.Errorf("error reading 'requirePrivacyAirlockOnCloud': %w", err)
+		}
+		delete(object, "requirePrivacyAirlockOnCloud")
+	}
+
+	if raw, found := object["tier"]; found {
+		err = json.Unmarshal(raw, &a.Tier)
+		if err != nil {
+			return fmt.Errorf("error reading 'tier': %w", err)
+		}
+		delete(object, "tier")
+	}
+
+	if len(object) != 0 {
+		a.AdditionalProperties = make(map[string]interface{})
+		for fieldName, fieldBuf := range object {
+			var fieldVal interface{}
+			err := json.Unmarshal(fieldBuf, &fieldVal)
+			if err != nil {
+				return fmt.Errorf("error unmarshaling field %s: %w", fieldName, err)
+			}
+			a.AdditionalProperties[fieldName] = fieldVal
+		}
+	}
+	return nil
+}
+
+// Override default JSON handling for TaskRoutingPolicyPatch to handle AdditionalProperties
+func (a TaskRoutingPolicyPatch) MarshalJSON() ([]byte, error) {
+	var err error
+	object := make(map[string]json.RawMessage)
+
+	if a.LatencyBudgetMs != nil {
+		object["latencyBudgetMs"], err = json.Marshal(a.LatencyBudgetMs)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'latencyBudgetMs': %w", err)
+		}
+	}
+
+	if a.MaxConsecutiveToolErrors != nil {
+		object["maxConsecutiveToolErrors"], err = json.Marshal(a.MaxConsecutiveToolErrors)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'maxConsecutiveToolErrors': %w", err)
+		}
+	}
+
+	if a.MaxSchemaRetries != nil {
+		object["maxSchemaRetries"], err = json.Marshal(a.MaxSchemaRetries)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'maxSchemaRetries': %w", err)
+		}
+	}
+
+	if a.MinConfidence != nil {
+		object["minConfidence"], err = json.Marshal(a.MinConfidence)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'minConfidence': %w", err)
+		}
+	}
+
+	if a.RequirePrivacyAirlockOnCloud != nil {
+		object["requirePrivacyAirlockOnCloud"], err = json.Marshal(a.RequirePrivacyAirlockOnCloud)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'requirePrivacyAirlockOnCloud': %w", err)
+		}
+	}
+
+	if a.Tier != nil {
+		object["tier"], err = json.Marshal(a.Tier)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'tier': %w", err)
+		}
 	}
 
 	for fieldName, field := range a.AdditionalProperties {

@@ -59,6 +59,12 @@ const notActions: Record<string, string> = {
     "resets the image zoom in place; it decides nothing",
   "/src/features/rooms/documents/room-document-comment-thread.tsx: documentComments.deletedReference":
     "says the quoted text of a comment was deleted; the button only scrolls to the quote",
+  "/src/features/local-arena/silicon-leaderboard-panel.tsx: localArena.badgeBandwidthMaximizer":
+    "status badge label ('Bandwidth Maximizer'); contains the word 'bandwidth', not a moderation ban action",
+  "/src/features/local-arena/silicon-leaderboard-panel.tsx: localArena.bottleneckMemoryBw":
+    "diagnostic label ('Memory Bandwidth Ceiling'); contains 'bandwidth', not a moderation ban action",
+  "/src/features/voice-companion/commute-podcast-player.tsx: voiceCompanion.styleDuo":
+    "podcast dialogue style toggle ('Duo Banter'); contains 'banter', not a moderation ban action",
 };
 
 type Need = "confirm" | "never" | "close";

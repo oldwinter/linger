@@ -1,0 +1,676 @@
+import {
+  ClipboardIcon,
+  ComputerTerminal01Icon,
+  Delete02Icon,
+  Download01Icon,
+  FlashIcon,
+  Globe02Icon,
+  Notification01Icon,
+  PauseIcon,
+  PlayIcon,
+  PlusSignIcon,
+  Shield01Icon,
+  SparklesIcon,
+} from "@hugeicons/core-free-icons";
+import { useState, type FormEvent } from "react";
+
+import { Button } from "@/components/ui/button";
+import { Field } from "@/components/ui/field";
+import { FormFeedback } from "@/components/ui/form-feedback";
+import { Icon, type IconSvgElement } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
+import {
+  SettingsGroup,
+  SettingsRow,
+  SettingsRowText,
+} from "@/components/ui/settings-group";
+import { StatusPill } from "@/components/ui/status-pill";
+import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+
+import { ambientRecallStrings as m } from "./ambient-recall.messages";
+import type { AmbientRecallApi } from "./api";
+import {
+  useAddSentinelRule,
+  usePauseSentinel,
+  useRemoveSentinelRule,
+  useResumeSentinel,
+  useToggleSentinelRule,
+  useUpdateSentinelConfig,
+  useUpdateTriggerStatus,
+} from "./queries";
+import type {
+  CompiledRule,
+  SentinelDecisionAction,
+  SentinelSnapshot,
+  SentinelSourceKind,
+  SentinelTriggerRecord,
+} from "./types";
+
+export interface AmbientSentinelPanelProps {
+  readonly api: AmbientRecallApi;
+  readonly snapshot: SentinelSnapshot;
+  readonly onQuickAction?: (
+    trigger: SentinelTriggerRecord,
+    action: SentinelDecisionAction,
+  ) => void;
+}
+
+interface SwitchControlProps {
+  readonly checked: boolean;
+  readonly disabled?: boolean;
+  readonly label: string;
+  readonly onCheckedChange: (checked: boolean) => void;
+}
+
+function ToggleSwitch({
+  checked,
+  disabled = false,
+  label,
+  onCheckedChange,
+}: SwitchControlProps) {
+  return (
+    <button
+      aria-checked={checked}
+      aria-label={label}
+      className={cn(
+        "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none",
+        checked ? "bg-primary" : "bg-muted",
+      )}
+      disabled={disabled}
+      onClick={() => onCheckedChange(!checked)}
+      role="switch"
+      type="button"
+    >
+      <span
+        aria-hidden="true"
+        className={cn(
+          "inline-block size-4 rounded-full bg-card shadow-sm transition-transform duration-150 motion-reduce:transition-none",
+          checked ? "translate-x-4" : "translate-x-0.5",
+        )}
+      />
+    </button>
+  );
+}
+
+function sourceIcon(source: SentinelSourceKind): IconSvgElement {
+  switch (source) {
+    case "clipboard":
+      return ClipboardIcon;
+    case "downloads":
+      return Download01Icon;
+    case "terminal":
+      return ComputerTerminal01Icon;
+    case "browser":
+      return Globe02Icon;
+  }
+}
+
+function formatShortTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function summarizeRuleTokens(rule: CompiledRule): readonly string[] {
+  const chips: string[] = [];
+  for (const ext of rule.predicates.fileExtensions) {
+    chips.push(`ext:${ext}`);
+  }
+  for (const domain of rule.predicates.urlDomains) {
+    chips.push(`domain:${domain}`);
+  }
+  for (const kw of rule.predicates.keywords.slice(0, 4)) {
+    chips.push(`kw:${kw}`);
+  }
+  for (const pattern of rule.predicates.regexSources.slice(0, 2)) {
+    chips.push(`/${pattern}/`);
+  }
+  if (rule.predicates.requireTerminalError) {
+    chips.push("terminal:error");
+  }
+  return chips;
+}
+
+export function AmbientSentinelPanel({
+  api,
+  snapshot,
+  onQuickAction,
+}: AmbientSentinelPanelProps) {
+  const t = useT();
+  const updateConfig = useUpdateSentinelConfig(api);
+  const addRule = useAddSentinelRule(api);
+  const toggleRule = useToggleSentinelRule(api);
+  const removeRule = useRemoveSentinelRule(api);
+  const pauseSentinel = usePauseSentinel(api);
+  const resumeSentinel = useResumeSentinel(api);
+  const updateTriggerStatus = useUpdateTriggerStatus(api);
+
+  const [ruleName, setRuleName] = useState("");
+  const [ruleCondition, setRuleCondition] = useState("");
+  const [preferredAction, setPreferredAction] =
+    useState<SentinelDecisionAction>("quick_note_prompt");
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const { config, stats, rules, recentTriggers, paused, running } = snapshot;
+
+  const activeSourceCount = (
+    ["clipboard", "downloads", "terminal", "browser"] as const
+  ).filter((source) => config.sources[source]).length;
+
+  const dropPct =
+    stats.eventsSeen > 0
+      ? Math.round((stats.silentlyDropped / stats.eventsSeen) * 100)
+      : 100;
+
+  const sourceRows: readonly {
+    readonly key: SentinelSourceKind;
+    readonly title: string;
+    readonly description: string;
+  }[] = [
+    {
+      key: "clipboard",
+      title: t(m.sourceClipboardTitle),
+      description: t(m.sourceClipboardDescription),
+    },
+    {
+      key: "downloads",
+      title: t(m.sourceDownloadsTitle),
+      description: t(m.sourceDownloadsDescription),
+    },
+    {
+      key: "terminal",
+      title: t(m.sourceTerminalTitle),
+      description: t(m.sourceTerminalDescription),
+    },
+    {
+      key: "browser",
+      title: t(m.sourceBrowserTitle),
+      description: t(m.sourceBrowserDescription),
+    },
+  ];
+
+  function handleAddRule(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const trimmedName = ruleName.trim();
+    const trimmedCondition = ruleCondition.trim();
+    if (!trimmedName || trimmedCondition.length < 3) {
+      setFormError(t(m.ruleFormError));
+      return;
+    }
+    setFormError(null);
+    const id = `rule-${Date.now().toString(36)}`;
+    addRule.mutate(
+      {
+        id,
+        name: trimmedName,
+        naturalCondition: trimmedCondition,
+        preferredAction,
+        enabled: true,
+      },
+      {
+        onSuccess: () => {
+          setRuleName("");
+          setRuleCondition("");
+        },
+      },
+    );
+  }
+
+  function handleTriggerAction(
+    trigger: SentinelTriggerRecord,
+    action: SentinelDecisionAction,
+  ) {
+    onQuickAction?.(trigger, action);
+    updateTriggerStatus.mutate({ triggerId: trigger.id, status: "accepted" });
+  }
+
+  return (
+    <div className="space-y-5" data-ambient-sentinel-panel>
+      {/* Header & Master Opt-In Card */}
+      <section className="rounded-xl border border-border bg-card p-4 shadow-outline">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-base font-semibold text-foreground">
+                {t(m.sentinelTitle)}
+              </h2>
+              <StatusPill
+                tone={running ? "success" : paused ? "warning" : "neutral"}
+              >
+                {running
+                  ? t(m.statusActive)
+                  : paused
+                    ? t(m.statusPaused)
+                    : t(m.statusOff)}
+              </StatusPill>
+              <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
+                <Icon icon={Shield01Icon} size={12} />
+                {t(m.badgeZeroCost)}
+              </span>
+            </div>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {t(m.sentinelSubtitle)}
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            {config.enabled ? (
+              <Button
+                loading={pauseSentinel.isPending || resumeSentinel.isPending}
+                onClick={() => {
+                  if (paused) {
+                    resumeSentinel.mutate();
+                  } else {
+                    pauseSentinel.mutate(undefined);
+                  }
+                }}
+                size="compact"
+                tone="secondary"
+              >
+                <Icon icon={paused ? PlayIcon : PauseIcon} size={13} />
+                {paused ? t(m.sentinelResume) : t(m.sentinelPause)}
+              </Button>
+            ) : null}
+            <ToggleSwitch
+              checked={config.enabled}
+              disabled={updateConfig.isPending}
+              label={t(m.sentinelMasterLabel)}
+              onCheckedChange={(enabled) => updateConfig.mutate({ enabled })}
+            />
+          </div>
+        </div>
+        <p className="mt-2 text-xs text-muted-foreground">
+          {t(m.sentinelMasterDescription)}
+        </p>
+      </section>
+
+      {/* Efficiency Metrics Card */}
+      <section
+        aria-label={t(m.efficiencyHeading)}
+        className="rounded-xl border border-border bg-card p-4 shadow-outline"
+        data-sentinel-efficiency-card
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Icon className="text-app-muted" icon={FlashIcon} size={16} />
+            <h3 className="text-sm font-medium text-foreground">
+              {t(m.efficiencyHeading)}
+            </h3>
+          </div>
+          <StatusPill tone="success">
+            {t(m.efficiencyDropRate, { pct: String(dropPct) })}
+          </StatusPill>
+        </div>
+
+        <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <MetricTile
+            label={t(m.metricEventsSeen)}
+            value={stats.eventsSeen.toLocaleString()}
+          />
+          <MetricTile
+            label={t(m.metricSilentlyDropped)}
+            value={stats.silentlyDropped.toLocaleString()}
+          />
+          <MetricTile
+            label={t(m.metricTriggered)}
+            value={stats.triggered.toLocaleString()}
+          />
+          <MetricTile
+            emphasis
+            label={t(m.metricCloudAvoided)}
+            value={stats.cloudCallsAvoided.toLocaleString()}
+          />
+        </div>
+
+        <div
+          aria-hidden="true"
+          className="mt-3 flex h-2 w-full overflow-hidden rounded-full bg-muted"
+        >
+          <div
+            className="h-full bg-app-success transition-all duration-300 motion-reduce:transition-none"
+            style={{ width: `${Math.min(100, Math.max(0, dropPct))}%` }}
+          />
+        </div>
+        <p className="mt-2 text-xs text-muted-foreground">
+          {t(m.efficiencyFootnote)}
+        </p>
+      </section>
+
+      {/* Per-Source Opt-In Toggles */}
+      <SettingsGroup
+        label={t(m.sentinelSourcesHeading)}
+        meta={t(m.sentinelSourcesMeta, { active: String(activeSourceCount) })}
+      >
+        {sourceRows.map((row) => (
+          <SettingsRow
+            className="border-t border-border/60"
+            icon={<Icon icon={sourceIcon(row.key)} size={16} />}
+            key={row.key}
+          >
+            <SettingsRowText description={row.description} title={row.title} />
+            <ToggleSwitch
+              checked={config.sources[row.key]}
+              disabled={!config.enabled || updateConfig.isPending}
+              label={row.title}
+              onCheckedChange={(checked) =>
+                updateConfig.mutate({ sources: { [row.key]: checked } })
+              }
+            />
+          </SettingsRow>
+        ))}
+      </SettingsGroup>
+
+      {/* Compiled Rules List + Add Rule Form */}
+      <section className="space-y-3 rounded-xl border border-border bg-card p-4 shadow-outline">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-sm font-medium text-foreground">
+            {t(m.rulesHeading)}
+          </h3>
+          <span className="text-xs tabular-nums text-muted-foreground">
+            {rules.length}
+          </span>
+        </div>
+
+        {rules.length === 0 ? (
+          <p className="rounded-lg bg-muted/50 px-3 py-4 text-center text-xs text-muted-foreground">
+            {t(m.rulesEmpty)}
+          </p>
+        ) : (
+          <ul className="space-y-2">
+            {rules.map((rule) => {
+              const chips = summarizeRuleTokens(rule);
+              const cooldownMinutes = Math.max(
+                1,
+                Math.round(rule.cooldownMs / 60_000),
+              );
+              return (
+                <li
+                  className="rounded-lg border border-border/70 bg-app-surface p-3"
+                  key={rule.id}
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-medium text-foreground">
+                          {rule.name}
+                        </span>
+                        <StatusPill
+                          tone={
+                            rule.preferredAction === "wake_another_me"
+                              ? "info"
+                              : "neutral"
+                          }
+                        >
+                          {rule.preferredAction === "wake_another_me"
+                            ? t(m.actionWakeAnotherMe)
+                            : t(m.actionQuickNote)}
+                        </StatusPill>
+                        <span className="text-xs text-muted-foreground">
+                          {t(m.ruleCooldownLabel, {
+                            minutes: String(cooldownMinutes),
+                          })}
+                        </span>
+                        {rule.predicates.frequency ? (
+                          <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+                            {t(m.ruleFrequencyBadge, {
+                              count: String(
+                                rule.predicates.frequency.minOccurrences,
+                              ),
+                              minutes: String(
+                                Math.max(
+                                  1,
+                                  Math.round(
+                                    rule.predicates.frequency.windowMs / 60_000,
+                                  ),
+                                ),
+                              ),
+                            })}
+                          </span>
+                        ) : null}
+                      </div>
+                      <p className="text-xs text-muted-foreground">
+                        {rule.naturalCondition}
+                      </p>
+                      {chips.length > 0 ? (
+                        <div className="flex flex-wrap gap-1 pt-1">
+                          {chips.map((chip) => (
+                            <span
+                              className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
+                              key={chip}
+                            >
+                              {chip}
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <ToggleSwitch
+                        checked={rule.enabled}
+                        disabled={toggleRule.isPending}
+                        label={t(m.ruleToggleLabel, { name: rule.name })}
+                        onCheckedChange={(enabled) =>
+                          toggleRule.mutate({ ruleId: rule.id, enabled })
+                        }
+                      />
+                      <Button
+                        aria-label={`${t(m.ruleRemove)} ${rule.name}`}
+                        data-voice-risk="never"
+                        disabled={removeRule.isPending}
+                        onClick={() => removeRule.mutate(rule.id)}
+                        size="compactIcon"
+                        tone="ghost"
+                      >
+                        <Icon icon={Delete02Icon} size={14} />
+                      </Button>
+                    </div>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+
+        <form
+          className="space-y-3 border-t border-border/60 pt-3"
+          onSubmit={handleAddRule}
+        >
+          <p className="text-xs font-medium text-app-muted">
+            {t(m.addRuleHeading)}
+          </p>
+          {formError ? (
+            <FormFeedback tone="danger">{formError}</FormFeedback>
+          ) : null}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field
+              label={t(m.ruleNameLabel)}
+              onChange={(event) => setRuleName(event.target.value)}
+              placeholder={t(m.ruleNamePlaceholder)}
+              value={ruleName}
+            />
+            <div className="ui-field">
+              <span className="mb-1.5 block text-sm font-medium text-foreground">
+                {t(m.ruleActionLabel)}
+              </span>
+              <Select
+                aria-label={t(m.ruleActionLabel)}
+                onValueChange={(value) => {
+                  if (
+                    value === "quick_note_prompt" ||
+                    value === "wake_another_me"
+                  ) {
+                    setPreferredAction(value);
+                  }
+                }}
+                value={preferredAction}
+              >
+                <SelectItem value="quick_note_prompt">
+                  {t(m.actionQuickNote)}
+                </SelectItem>
+                <SelectItem value="wake_another_me">
+                  {t(m.actionWakeAnotherMe)}
+                </SelectItem>
+              </Select>
+            </div>
+          </div>
+          <Field
+            label={t(m.ruleConditionLabel)}
+            onChange={(event) => setRuleCondition(event.target.value)}
+            placeholder={t(m.ruleConditionPlaceholder)}
+            value={ruleCondition}
+          />
+          <div className="flex justify-end">
+            <Button
+              loading={addRule.isPending}
+              size="compact"
+              tone="primary"
+              type="submit"
+            >
+              <Icon icon={PlusSignIcon} size={14} />
+              {t(m.ruleAddButton)}
+            </Button>
+          </div>
+        </form>
+      </section>
+
+      {/* Recent Trigger Feed */}
+      <section className="space-y-3 rounded-xl border border-border bg-card p-4 shadow-outline">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Icon
+              className="text-app-muted"
+              icon={Notification01Icon}
+              size={16}
+            />
+            <h3 className="text-sm font-medium text-foreground">
+              {t(m.triggersHeading)}
+            </h3>
+          </div>
+          <span className="text-xs tabular-nums text-muted-foreground">
+            {recentTriggers.length}
+          </span>
+        </div>
+
+        {recentTriggers.length === 0 ? (
+          <p className="rounded-lg bg-muted/50 px-3 py-5 text-center text-xs text-muted-foreground">
+            {t(m.triggersEmpty)}
+          </p>
+        ) : (
+          <ul className="space-y-2.5" data-sentinel-trigger-feed>
+            {recentTriggers.map((trigger) => (
+              <li
+                className="rounded-lg border border-border/70 bg-app-surface p-3"
+                key={trigger.id}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-muted text-foreground">
+                      <Icon icon={sourceIcon(trigger.source)} size={14} />
+                    </span>
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-medium text-foreground">
+                        {trigger.ruleName}
+                      </p>
+                      <p className="text-xs text-muted-foreground">
+                        {formatShortTime(trigger.createdAt)} ·{" "}
+                        {t(m.triggerConfidence, {
+                          pct: String(Math.round(trigger.confidence * 100)),
+                        })}
+                      </p>
+                    </div>
+                  </div>
+                  <StatusPill
+                    tone={
+                      trigger.status === "accepted"
+                        ? "success"
+                        : trigger.status === "dismissed"
+                          ? "neutral"
+                          : "info"
+                    }
+                  >
+                    {trigger.status === "accepted"
+                      ? t(m.triggerAccepted)
+                      : trigger.status === "dismissed"
+                        ? t(m.triggerDismissed)
+                        : t(m.triggerPending)}
+                  </StatusPill>
+                </div>
+
+                <p className="mt-2 text-sm text-foreground">
+                  {trigger.summary}
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {trigger.suggestedAction}
+                </p>
+
+                {trigger.status === "pending" ? (
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    <Button
+                      onClick={() =>
+                        handleTriggerAction(trigger, "quick_note_prompt")
+                      }
+                      size="compact"
+                      tone="subtle"
+                    >
+                      <Icon icon={SparklesIcon} size={13} />
+                      {t(m.triggerSaveQuickNote)}
+                    </Button>
+                    <Button
+                      onClick={() =>
+                        handleTriggerAction(trigger, "wake_another_me")
+                      }
+                      size="compact"
+                      tone="secondary"
+                    >
+                      <Icon icon={FlashIcon} size={13} />
+                      {t(m.triggerWakeAnotherMe)}
+                    </Button>
+                    <Button
+                      data-voice-close
+                      onClick={() =>
+                        updateTriggerStatus.mutate({
+                          triggerId: trigger.id,
+                          status: "dismissed",
+                        })
+                      }
+                      size="compact"
+                      tone="ghost"
+                    >
+                      {t(m.triggerDismiss)}
+                    </Button>
+                  </div>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function MetricTile({
+  emphasis = false,
+  label,
+  value,
+}: {
+  readonly emphasis?: boolean;
+  readonly label: string;
+  readonly value: string;
+}) {
+  return (
+    <div className="rounded-lg border border-border/60 bg-muted/40 px-3 py-2.5">
+      <p className="text-xs text-muted-foreground">{label}</p>
+      <p
+        className={cn(
+          "mt-1 text-lg font-semibold tabular-nums",
+          emphasis ? "text-app-success" : "text-foreground",
+        )}
+      >
+        {value}
+      </p>
+    </div>
+  );
+}

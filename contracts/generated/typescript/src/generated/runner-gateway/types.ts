@@ -21,6 +21,7 @@ export type AgentToDaemonEnvelope =
   | CapabilityLocalTtsSynthesizeExecute
   | CapabilityModelSource
   | CapabilitySystemTelemetry
+  | CapabilityLocalAiControl
   | OperationPrepare
   | ProviderPrepare
   | SessionCompact
@@ -64,7 +65,8 @@ export type ServiceFeature =
   | "local_models_admission_v2"
   | "local_model_loading_status"
   | "browser_pairing"
-  | "direct_pi_model_source";
+  | "direct_pi_model_source"
+  | "local_ai_control";
 export type JsonValue =
   | null
   | boolean
@@ -252,6 +254,22 @@ export type CapabilitySystemTelemetry = LocalSkillCommandIdentity & {
   kind: "system_telemetry";
   action: "snapshot";
 };
+export type CapabilityLocalAiControl = LocalSkillCommandIdentity & {
+  type: "execute";
+  kind: "local_ai_control";
+  action: LocalAiControlAction;
+  payload?: {
+    [k: string]: unknown;
+  };
+};
+export type LocalAiControlAction =
+  | "mesh_status"
+  | "set_game_mode"
+  | "airlock_status"
+  | "update_policy"
+  | "update_glossary"
+  | "purge_vault"
+  | "submit_decision";
 export type OperationPrepare = OperationIdentity & {
   type: "prepare";
   command_id: Id;
@@ -362,6 +380,8 @@ export type DaemonToAgentEnvelope =
   | CapabilityModelSourceFailed
   | CapabilitySystemTelemetrySucceeded
   | CapabilitySystemTelemetryFailed
+  | CapabilityLocalAiControlSucceeded
+  | CapabilityLocalAiControlFailed
   | OperationPrepared
   | ProviderPrepared
   | SessionCompacted
@@ -906,6 +926,22 @@ export type CapabilitySystemTelemetryFailed = LocalSkillCommandIdentity & {
   type: "executed";
   kind: "system_telemetry";
   action: "snapshot";
+  error: AgentRunnerError;
+  outcome: "failed";
+};
+export type CapabilityLocalAiControlSucceeded = LocalSkillCommandIdentity & {
+  type: "executed";
+  kind: "local_ai_control";
+  action: LocalAiControlAction;
+  outcome: "succeeded";
+  result: {
+    [k: string]: unknown;
+  };
+};
+export type CapabilityLocalAiControlFailed = LocalSkillCommandIdentity & {
+  type: "executed";
+  kind: "local_ai_control";
+  action: LocalAiControlAction;
   error: AgentRunnerError;
   outcome: "failed";
 };

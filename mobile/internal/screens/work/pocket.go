@@ -15,6 +15,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/cache"
 	"github.com/oldwinter/linger/mobile/internal/components"
+	"github.com/oldwinter/linger/mobile/internal/edgemodel"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/layout"
 	"github.com/oldwinter/linger/mobile/internal/theme"
@@ -141,7 +142,13 @@ func (s *Screen) viewPocketSegment(c *ui.Context) {
 							Label(i18n.T("work.pocket.note_input_a11y"))
 						if ta.Changed() {
 							s.pocketDirty = true
+							s.pocketStructured = nil
 							s.queuePocketSave(s.pocketDraft)
+						}
+
+						// Scenario A: On-device voice/scratchpad structured preview panel.
+						if s.pocketStructured != nil {
+							s.viewStructuredPocketPreview(c, *s.pocketStructured)
 						}
 
 						ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
@@ -150,6 +157,19 @@ func (s *Screen) viewPocketSegment(c *ui.Context) {
 							if saveBtn.Clicked() {
 								s.pocketDirty = true
 								s.queuePocketSave(s.pocketDraft)
+							}
+
+							if s.edgeVoiceStructureEnabled() {
+								structLbl := i18n.T("work.pocket.edge_structure_btn")
+								if s.pocketStructureBusy {
+									structLbl = i18n.T("work.pocket.edge_structuring")
+								}
+								structBtn := components.SecondaryTouchButton(c, structLbl, s.pocketStructureBusy || strings.TrimSpace(s.pocketDraft) == "")
+								structBtn.Grow(1).Basis(0)
+								if structBtn.Clicked() {
+									components.HapticLight()
+									s.StructurePocketDraft()
+								}
 							}
 
 							if state != PocketStateConflict && (state != PocketStateSaved || outboxCount > 0) {
@@ -261,6 +281,91 @@ func (s *Screen) CurrentPocketState() (PocketSaveState, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.pocketState, s.outboxPending + len(s.memOutbox)
+}
+
+func (s *Screen) edgeVoiceStructureEnabled() bool {
+	if s.deps.Store == nil || s.deps.Store.EdgeModel() == nil {
+		return false
+	}
+	return s.deps.Store.Snapshot().Prefs.EdgeAI.VoiceStructureEnabled()
+}
+
+// StructurePocketDraft runs Scenario A on-device voice/scratchpad structuring
+// over today's Pocket Note draft and displays the structured preview card.
+func (s *Screen) StructurePocketDraft() {
+	if !s.edgeVoiceStructureEnabled() {
+		return
+	}
+	em := s.deps.Store.EdgeModel()
+	raw := strings.TrimSpace(s.pocketDraft)
+	if raw == "" {
+		return
+	}
+	s.pocketStructureBusy = true
+	go func() {
+		res, err := em.StructurePocketNote(context.Background(), raw)
+		s.enqueueUI(func() {
+			s.pocketStructureBusy = false
+			if err != nil {
+				s.pocketActionErr = api.PresentError(err)
+				return
+			}
+			cp := res
+			s.pocketStructured = &cp
+		})
+	}()
+}
+
+func (s *Screen) viewStructuredPocketPreview(c *ui.Context, note edgemodel.StructuredPocketNote) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+	ui.Column(c).FillWidth().Padding(11, 12).Radius(12).Background(ex.BrandTint).
+		Border(0.75, ex.Brand.Alpha(0.30)).Gap(8).Children(func() {
+		ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
+			components.StatusDotPill(c, i18n.T("work.pocket.edge_preview_badge"), components.ToneBrand)
+			if note.RemovedFillers > 0 {
+				components.StatusPill(c, i18n.Tf("work.pocket.edge_fillers_removed", map[string]any{"count": note.RemovedFillers}), components.ToneSuccess)
+			}
+		})
+		if note.Title != "" {
+			ui.Text(c, note.Title).FontSize(14.5).FontWeight(700).TextColor(t.Text)
+		}
+		if note.CleanedText != "" {
+			ui.Text(c, note.CleanedText).FontSize(12.5).LineHeight(1.38).TextColor(t.TextMuted)
+		}
+		if len(note.Todos) > 0 {
+			ui.Column(c).FillWidth().Gap(3).Children(func() {
+				ui.Text(c, i18n.Tf("work.pocket.edge_todos_title", map[string]any{"count": len(note.Todos)})).
+					FontSize(11.5).FontWeight(600).TextColor(t.TextMuted)
+				for i, td := range note.Todos {
+					ui.Text(c.Key(i), "\u2610 "+td).FontSize(12.5).LineHeight(1.35).TextColor(t.Text)
+				}
+			})
+		}
+		if len(note.Tags) > 0 {
+			ui.Row(c).FillWidth().Wrap().Gap(5).Children(func() {
+				for _, tg := range note.Tags {
+					components.StatusPill(c, "#"+tg, components.ToneNeutral)
+				}
+			})
+		}
+		ui.Row(c).FillWidth().Gap(8).Children(func() {
+			applyBtn := components.PrimaryTouchButton(c, i18n.T("work.pocket.edge_apply_save"), false)
+			applyBtn.Grow(1).Basis(0)
+			if applyBtn.Clicked() {
+				components.HapticSuccess()
+				s.pocketDraft = note.Markdown
+				s.pocketDirty = true
+				s.pocketStructured = nil
+				s.queuePocketSave(s.pocketDraft)
+				s.toast(i18n.T("work.pocket.edge_applied_toast"))
+			}
+			dismissBtn := components.SecondaryTouchButton(c, i18n.T("common.dismiss"), false)
+			if dismissBtn.Clicked() {
+				s.pocketStructured = nil
+			}
+		})
+	})
 }
 
 func (s *Screen) queuePocketSave(text string) {

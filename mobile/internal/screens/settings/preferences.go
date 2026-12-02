@@ -2,6 +2,7 @@ package settings
 
 import (
 	"context"
+	"strings"
 
 	"github.com/egoist/mygo/plugins/biometrics"
 	"github.com/egoist/mygo/ui"
@@ -9,8 +10,11 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/components"
 	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/edgemodel"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/layout"
+	"github.com/oldwinter/linger/mobile/internal/state"
+	"github.com/oldwinter/linger/mobile/internal/theme"
 )
 
 func (s *Screen) viewPreferencesSection(c *ui.Context) {
@@ -153,6 +157,9 @@ func (s *Screen) viewPreferencesSection(c *ui.Context) {
 					}
 				})
 
+				// On-Device Small Models (Edge AI)
+				s.viewEdgeAIPreferencesCard(c, prefs)
+
 				// Offline Cache
 				components.SectionCard(c, i18n.T("settings.prefs.sqlite_title"), i18n.T("settings.prefs.sqlite_subtitle"), nil, func() {
 					ui.Text(c, i18n.Tf("settings.prefs.sqlite_row1", map[string]any{
@@ -225,6 +232,355 @@ func (s *Screen) clearCacheAsync() {
 			s.prefsError = ""
 			s.prefsNotice = notice
 			s.toast(notice)
+		})
+	}()
+}
+
+func (s *Screen) viewEdgeAIPreferencesCard(c *ui.Context, prefs config.AppPreferences) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+	edge := config.NormalizeEdgeAIPreferences(prefs.EdgeAI)
+	if !s.edgeBridgeInit {
+		s.edgeBridgeDraft = edge.BridgeURL
+		s.edgeBridgeInit = true
+	}
+
+	var edgeStatus edgemodel.EngineStatus
+	var cacheStats state.Snapshot
+	if s.deps.Store != nil {
+		cacheStats = s.deps.Store.Snapshot()
+		edgeStatus = cacheStats.EdgeStatus
+	} else {
+		edgeStatus = edgemodel.New(edge).Status()
+	}
+
+	statusLbl := i18n.T("edge.prefs.status_off")
+	statusTone := components.ToneNeutral
+	if edge.Enabled {
+		if edgeStatus.Budget.Degraded {
+			statusLbl = i18n.T("edge.prefs.status_guarded")
+			statusTone = components.ToneWarning
+		} else if edgeStatus.BridgeReachable {
+			statusLbl = i18n.Tf("edge.prefs.status_bridge", map[string]any{"backend": edgemodel.BackendDisplayName(edgeStatus.ActiveBackend)})
+			statusTone = components.ToneSuccess
+		} else {
+			statusLbl = i18n.T("edge.prefs.status_builtin")
+			statusTone = components.ToneBrand
+		}
+	}
+
+	saveEdge := func(next config.EdgeAIPreferences) {
+		if s.deps.Store != nil {
+			_ = s.deps.Store.SetEdgeAIPreferences(next)
+		}
+	}
+
+	components.SectionCard(c, i18n.T("edge.prefs.title"), i18n.T("edge.prefs.subtitle"), func() {
+		components.StatusDotPill(c, statusLbl, statusTone)
+	}, func() {
+		// Master opt-in switch.
+		enabled := edge.Enabled
+		ui.Row(c).FillWidth().MinHeight(44).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+			ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+				ui.Text(c, i18n.T("edge.prefs.enable_label")).FontSize(14).FontWeight(600).TextColor(t.Text)
+				ui.Text(c, i18n.T("edge.prefs.enable_sub")).FontSize(12).TextColor(t.TextMuted)
+			})
+			sw := mobile.Switch(c, &enabled).Label(i18n.T("edge.prefs.enable_a11y"))
+			if sw.Changed() {
+				components.HapticLight()
+				edge.Enabled = enabled
+				saveEdge(edge)
+			}
+		})
+
+		if !edge.Enabled {
+			return
+		}
+
+		// Runtime backend & optional loopback bridge URL.
+		ui.Text(c, i18n.T("edge.prefs.backend_label")).FontSize(12).FontWeight(600).TextColor(t.TextMuted)
+		backendIdx := 0
+		switch edge.EffectiveBackend() {
+		case "builtin":
+			backendIdx = 1
+		case "llama_cpp", "apple_fm", "mlx_swift", "litert":
+			backendIdx = 2
+		}
+		if components.SegmentedControl(c, &backendIdx,
+			i18n.T("edge.prefs.backend_auto"),
+			i18n.T("edge.prefs.backend_builtin"),
+			i18n.T("edge.prefs.backend_bridge")) {
+			components.HapticLight()
+			switch backendIdx {
+			case 1:
+				edge.Backend = "builtin"
+			case 2:
+				edge.Backend = "llama_cpp"
+				if strings.TrimSpace(edge.BridgeURL) == "" {
+					edge.BridgeURL = edgemodel.DefaultLocalBridgeURL
+					s.edgeBridgeDraft = edge.BridgeURL
+				}
+			default:
+				edge.Backend = "auto"
+			}
+			saveEdge(edge)
+		}
+
+		if backendIdx != 1 {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+				in := ui.TextInput(c.Key("edge_bridge_url"), &s.edgeBridgeDraft).Grow(1).Basis(0).MinHeight(theme.TouchTarget).
+					Placeholder(edgemodel.DefaultLocalBridgeURL).
+					Label(i18n.T("edge.prefs.bridge_url_a11y"))
+				if in.Changed() {
+					edge.BridgeURL = strings.TrimSpace(s.edgeBridgeDraft)
+					saveEdge(edge)
+				}
+				probeLbl := i18n.T("edge.prefs.probe_btn")
+				if s.edgeProbeBusy {
+					probeLbl = i18n.T("common.syncing")
+				}
+				probeBtn := components.CompactSecondaryButton(c, probeLbl, theme.IconRefresh, s.edgeProbeBusy)
+				probeBtn.MinHeight(theme.TouchTarget)
+				if probeBtn.Clicked() {
+					components.HapticLight()
+					edge.BridgeURL = strings.TrimSpace(s.edgeBridgeDraft)
+					saveEdge(edge)
+					s.probeEdgeBridgeAsync()
+				}
+			})
+			if edgeStatus.LastProbeErr != "" {
+				ui.Text(c, i18n.Tf("edge.prefs.bridge_fallback_hint", map[string]any{"err": edgeStatus.LastProbeErr})).
+					FontSize(11.5).TextColor(t.TextMuted)
+			}
+		}
+
+		// Curated mini-model catalog (4 on-device profiles).
+		components.InsetDivider(c, 0)
+		ui.Text(c, i18n.Tf("edge.prefs.models_title", map[string]any{"count": len(edgeStatus.Models)})).
+			FontSize(12).FontWeight(600).TextColor(t.TextMuted)
+		ui.Column(c).FillWidth().Gap(6).Children(func() {
+			for _, prof := range edgeStatus.Models {
+				prof := prof
+				stTone := components.ToneNeutral
+				switch prof.State {
+				case edgemodel.ModelStateLoaded:
+					stTone = components.ToneSuccess
+				case edgemodel.ModelStateReady:
+					stTone = components.ToneInfo
+				case edgemodel.ModelStatePaused:
+					stTone = components.ToneWarning
+				}
+				ui.Row(c.Key("edge_m_"+string(prof.ID))).FillWidth().Padding(9, 10).Radius(11).
+					Background(ex.MutedBg).Border(0.75, ex.SubtleBorder).AlignItems(ui.Center).Gap(8).Children(func() {
+					ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+						ui.Text(c, prof.DisplayName).FontSize(13).FontWeight(600).TextColor(t.Text).MaxLines(1)
+						ui.Text(c, i18n.Tf("edge.prefs.model_meta", map[string]any{
+							"id":    string(prof.ID),
+							"quant": prof.Quant,
+							"ram":   i18n.FormatMemorySize(prof.MemoryBytes),
+						})).FontSize(11).TextColor(t.TextMuted).MaxLines(1)
+					})
+					components.StatusPill(c, i18n.StatusLabel(string(prof.State)), stTone)
+					actLbl := i18n.T("edge.prefs.load_btn")
+					if prof.State == edgemodel.ModelStateLoaded {
+						actLbl = i18n.T("edge.prefs.unload_btn")
+					}
+					actBtn := components.CompactSecondaryButton(c, actLbl, nil, false)
+					actBtn.MinHeight(theme.TouchTarget)
+					if actBtn.Clicked() && s.deps.Store != nil {
+						components.HapticLight()
+						if prof.State == edgemodel.ModelStateLoaded {
+							_ = s.deps.Store.UnloadEdgeModel(prof.ID)
+						} else if err := s.deps.Store.LoadEdgeModel(prof.ID); err != nil {
+							s.prefsError = api.PresentError(err)
+						}
+					}
+				})
+			}
+		})
+
+		// Memory, Battery & Thermal Guardrails.
+		components.InsetDivider(c, 0)
+		ui.Text(c, i18n.T("edge.prefs.guardrails_title")).FontSize(12).FontWeight(600).TextColor(t.TextMuted)
+
+		memOptions := []int{512, 1024, 2048}
+		memIdx := 1
+		for i, mb := range memOptions {
+			if edge.EffectiveMaxMemoryMB() == mb {
+				memIdx = i
+				break
+			}
+		}
+		if components.SegmentedControl(c, &memIdx,
+			i18n.T("edge.prefs.mem_512"),
+			i18n.T("edge.prefs.mem_1024"),
+			i18n.T("edge.prefs.mem_2048")) {
+			edge.MaxMemoryMB = memOptions[memIdx]
+			saveEdge(edge)
+		}
+
+		batOptions := []int{15, 20, 30}
+		batIdx := 1
+		for i, pct := range batOptions {
+			if edge.EffectiveMinBatteryPercent() == pct {
+				batIdx = i
+				break
+			}
+		}
+		if components.SegmentedControl(c, &batIdx,
+			i18n.T("edge.prefs.bat_15"),
+			i18n.T("edge.prefs.bat_20"),
+			i18n.T("edge.prefs.bat_30")) {
+			edge.MinBatteryPercent = batOptions[batIdx]
+			saveEdge(edge)
+		}
+
+		thermIdx := 1
+		switch edge.EffectiveThermalGuard() {
+		case "strict":
+			thermIdx = 0
+		case "off":
+			thermIdx = 2
+		}
+		if components.SegmentedControl(c, &thermIdx,
+			i18n.T("edge.prefs.thermal_strict"),
+			i18n.T("edge.prefs.thermal_balanced"),
+			i18n.T("edge.prefs.thermal_off")) {
+			switch thermIdx {
+			case 0:
+				edge.ThermalGuard = "strict"
+			case 2:
+				edge.ThermalGuard = "off"
+			default:
+				edge.ThermalGuard = "balanced"
+			}
+			saveEdge(edge)
+		}
+
+		// Per-scenario toggles (Scenarios A..E).
+		components.InsetDivider(c, 0)
+		ui.Text(c, i18n.T("edge.prefs.scenarios_title")).FontSize(12).FontWeight(600).TextColor(t.TextMuted)
+		renderScenarioToggle := func(key, labelKey, subKey, a11yKey string, on bool, onChange func(bool)) {
+			val := on
+			ui.Row(c.Key(key)).FillWidth().MinHeight(44).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+				ui.Column(c).Grow(1).Basis(0).Gap(1).Children(func() {
+					ui.Text(c, i18n.T(labelKey)).FontSize(13.5).FontWeight(600).TextColor(t.Text)
+					ui.Text(c, i18n.T(subKey)).FontSize(11.5).TextColor(t.TextMuted)
+				})
+				sw := mobile.Switch(c, &val).Label(i18n.T(a11yKey))
+				if sw.Changed() {
+					components.HapticLight()
+					onChange(val)
+				}
+			})
+		}
+
+		renderScenarioToggle("sc_a", "edge.prefs.sc_voice_label", "edge.prefs.sc_voice_sub", "edge.prefs.sc_voice_a11y",
+			!edge.VoiceStructureDisabled, func(on bool) {
+				edge.VoiceStructureDisabled = !on
+				saveEdge(edge)
+			})
+		renderScenarioToggle("sc_b", "edge.prefs.sc_search_label", "edge.prefs.sc_search_sub", "edge.prefs.sc_search_a11y",
+			!edge.HybridSearchDisabled, func(on bool) {
+				edge.HybridSearchDisabled = !on
+				saveEdge(edge)
+			})
+		renderScenarioToggle("sc_c", "edge.prefs.sc_triage_label", "edge.prefs.sc_triage_sub", "edge.prefs.sc_triage_a11y",
+			!edge.DecisionTriageDisabled, func(on bool) {
+				edge.DecisionTriageDisabled = !on
+				saveEdge(edge)
+			})
+		renderScenarioToggle("sc_d", "edge.prefs.sc_guard_label", "edge.prefs.sc_guard_sub", "edge.prefs.sc_guard_a11y",
+			!edge.DraftGuardDisabled, func(on bool) {
+				edge.DraftGuardDisabled = !on
+				saveEdge(edge)
+			})
+		if !edge.DraftGuardDisabled {
+			modeIdx := 0
+			if edge.EffectiveSecretGuardMode() == "warn" {
+				modeIdx = 1
+			}
+			if components.SegmentedControl(c, &modeIdx,
+				i18n.T("edge.prefs.secret_block"),
+				i18n.T("edge.prefs.secret_warn")) {
+				if modeIdx == 1 {
+					edge.SecretGuardMode = "warn"
+				} else {
+					edge.SecretGuardMode = "block"
+				}
+				saveEdge(edge)
+			}
+		}
+		renderScenarioToggle("sc_e", "edge.prefs.sc_assist_label", "edge.prefs.sc_assist_sub", "edge.prefs.sc_assist_a11y",
+			!edge.EmergencyAssistDisabled, func(on bool) {
+				edge.EmergencyAssistDisabled = !on
+				saveEdge(edge)
+			})
+
+		// Vector index status + quick actions.
+		ui.Text(c, i18n.Tf("edge.prefs.vectors_summary", map[string]any{
+			"vectors": cacheStats.CacheStats.Embeddings,
+			"memory":  cacheStats.CacheStats.MemoryEntries,
+			"wiki":    cacheStats.CacheStats.WikiNodes,
+		})).FontSize(11.5).TextColor(t.TextMuted)
+
+		ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
+			reidxLbl := i18n.T("edge.prefs.reindex_btn")
+			if s.edgeReindexBusy {
+				reidxLbl = i18n.T("common.syncing")
+			}
+			reidxBtn := components.SecondaryTouchButton(c, reidxLbl, s.edgeReindexBusy || s.deps.Store == nil)
+			reidxBtn.Grow(1).Basis(0)
+			if reidxBtn.Clicked() {
+				components.HapticLight()
+				s.reindexVectorsAsync()
+			}
+			if !edge.EmergencyAssistDisabled && s.deps.OnOpenEdgeAssistant != nil {
+				openAssistBtn := components.PrimaryTouchButton(c, i18n.T("edge.assist.open_btn"), false)
+				openAssistBtn.Grow(1).Basis(0)
+				if openAssistBtn.Clicked() {
+					components.HapticLight()
+					s.deps.OnOpenEdgeAssistant()
+				}
+			}
+		})
+	})
+}
+
+func (s *Screen) probeEdgeBridgeAsync() {
+	if s.deps.Store == nil || s.edgeProbeBusy {
+		return
+	}
+	s.edgeProbeBusy = true
+	go func() {
+		st := s.deps.Store.ProbeEdgeBridge(context.Background())
+		s.enqueueUI(func() {
+			s.edgeProbeBusy = false
+			if st.BridgeReachable {
+				s.prefsNotice = i18n.Tf("edge.prefs.toast.bridge_ready", map[string]any{"backend": edgemodel.BackendDisplayName(st.ActiveBackend)})
+				s.prefsError = ""
+			} else {
+				s.prefsNotice = i18n.T("edge.prefs.toast.bridge_fallback")
+			}
+		})
+	}()
+}
+
+func (s *Screen) reindexVectorsAsync() {
+	if s.deps.Store == nil || s.edgeReindexBusy {
+		return
+	}
+	s.edgeReindexBusy = true
+	go func() {
+		n, err := s.deps.Store.ReindexCacheEmbeddings(context.Background())
+		s.enqueueUI(func() {
+			s.edgeReindexBusy = false
+			if err != nil {
+				s.prefsError = api.PresentError(err)
+				return
+			}
+			s.prefsError = ""
+			s.prefsNotice = i18n.Tf("edge.prefs.toast.reindexed", map[string]any{"count": n})
 		})
 	}()
 }

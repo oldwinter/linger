@@ -35,15 +35,17 @@ const (
 	SegmentMemory = 2
 )
 
-// SearchHit represents a merged global search match from offline FTS5 or live TeamHub API.
+// SearchHit represents a merged global search match from offline FTS5/Vector RRF or live TeamHub API.
 type SearchHit struct {
-	ID       string
-	Kind     string // "message" | "document" | "work_item" | "room" | "pocket_note" | "routine"
-	Source   string // "Live" | "Offline Cache"
-	RoomID   string
-	Title    string
-	Subtitle string
-	EntityID string
+	ID        string
+	Kind      string // "message" | "document" | "work_item" | "room" | "pocket_note" | "routine" | "memory" | "wiki"
+	Source    string // "live" | "offline_cache" | "hybrid" | "semantic"
+	MatchMode string // "live" | "hybrid" | "semantic" | "fts"
+	Score     float64
+	RoomID    string
+	Title     string
+	Subtitle  string
+	EntityID  string
 }
 
 // Deps supplies host services, file/media pickers, and callbacks for Library.
@@ -95,14 +97,15 @@ type Screen struct {
 	scroll  [3]ui.ScrollState
 
 	// Global Search UI state.
-	searchQuery     string
-	searchFilter    int // 0: All, 1: Messages, 2: Documents, 3: Offline Cache
-	searchBusy      bool
-	searchSubmitted bool
-	searchErr       string
-	ftsHits         []SearchHit
-	liveMsgHits     []SearchHit
-	liveDocHits     []SearchHit
+	searchQuery        string
+	searchFilter       int // 0: All, 1: Messages, 2: Documents, 3: Offline Cache
+	searchBusy         bool
+	searchSubmitted    bool
+	searchErr          string
+	hybridSearchActive bool
+	ftsHits            []SearchHit
+	liveMsgHits        []SearchHit
+	liveDocHits        []SearchHit
 
 	// Docs segment & Reader state.
 	docTreeTab        int // 0: My Docs, 1: Shared, 2: Room Docs
@@ -278,11 +281,17 @@ func (s *Screen) Refresh(ctx context.Context) {
 	var graphPtr *api.WikiGraphData
 	if wg, err := client.GetPersonalWikiGraphData(ctx, tenantID); err == nil {
 		graphPtr = &wg
+		if cs := s.cacheStore(); cs != nil && len(wg.Nodes) > 0 {
+			_ = cs.UpsertWikiNodes(ctx, tenantID, wg.Nodes)
+		}
 	}
 
 	var memItems []api.PersonalMemoryEntryC2
 	if mp, err := client.ListPersonalMemoryC2(ctx, tenantID, "", 50, ""); err == nil {
 		memItems = mp.Items
+		if cs := s.cacheStore(); cs != nil && len(memItems) > 0 {
+			_ = cs.UpsertMemoryEntries(ctx, tenantID, memItems)
+		}
 	}
 
 	var activeCapPtr *api.VoiceCapture
@@ -438,6 +447,13 @@ func (s *Screen) viewSearchFilterChips(c *ui.Context) {
 	components.FilterPillBar(c, &s.searchFilter, labels...)
 }
 
+func (s *Screen) edgeHybridSearchEnabled() bool {
+	if s.deps.Store == nil || s.deps.Store.EdgeModel() == nil {
+		return false
+	}
+	return s.deps.Store.Snapshot().Prefs.EdgeAI.HybridSearchEnabled()
+}
+
 func (s *Screen) runLocalFTS5Search(q string) {
 	q = strings.TrimSpace(q)
 	s.searchErr = ""
@@ -446,13 +462,44 @@ func (s *Screen) runLocalFTS5Search(q string) {
 		s.liveMsgHits = nil
 		s.liveDocHits = nil
 		s.searchSubmitted = false
+		s.hybridSearchActive = false
 		return
 	}
 	cs := s.cacheStore()
 	if cs == nil {
 		s.ftsHits = nil
+		s.hybridSearchActive = false
 		return
 	}
+	if s.edgeHybridSearchEnabled() {
+		em := s.deps.Store.EdgeModel()
+		qVec, _ := em.EmbedText(context.Background(), q)
+		res, err := cs.HybridSearch(context.Background(), q, qVec, 30)
+		if err == nil {
+			s.hybridSearchActive = true
+			hits := make([]SearchHit, 0, len(res))
+			for _, r := range res {
+				src := "offline_cache"
+				if r.MatchMode == "hybrid" || r.MatchMode == "semantic" {
+					src = r.MatchMode
+				}
+				hits = append(hits, SearchHit{
+					ID:        "hybrid:" + r.EntityType + ":" + r.EntityID,
+					Kind:      r.EntityType,
+					Source:    src,
+					MatchMode: r.MatchMode,
+					Score:     r.RRFScore,
+					RoomID:    r.RoomID,
+					EntityID:  r.EntityID,
+					Title:     r.Title,
+					Subtitle:  r.Snippet,
+				})
+			}
+			s.ftsHits = hits
+			return
+		}
+	}
+	s.hybridSearchActive = false
 	res, err := cs.Search(context.Background(), q, 30)
 	if err != nil {
 		return
@@ -460,13 +507,14 @@ func (s *Screen) runLocalFTS5Search(q string) {
 	hits := make([]SearchHit, 0, len(res))
 	for _, r := range res {
 		hits = append(hits, SearchHit{
-			ID:       "fts:" + r.EntityType + ":" + r.EntityID,
-			Kind:     r.EntityType,
-			Source:   "offline_cache",
-			RoomID:   r.RoomID,
-			EntityID: r.EntityID,
-			Title:    r.Title,
-			Subtitle: r.Snippet,
+			ID:        "fts:" + r.EntityType + ":" + r.EntityID,
+			Kind:      r.EntityType,
+			Source:    "offline_cache",
+			MatchMode: "fts",
+			RoomID:    r.RoomID,
+			EntityID:  r.EntityID,
+			Title:     r.Title,
+			Subtitle:  r.Snippet,
 		})
 	}
 	s.ftsHits = hits
@@ -593,8 +641,8 @@ func (s *Screen) matchSearchFilter(h SearchHit) bool {
 		return h.Kind == "message"
 	case 2: // Documents
 		return h.Kind == "document"
-	case 3: // Offline Cache
-		return h.Source == "offline_cache"
+	case 3: // Offline Cache (including Hybrid & Semantic local hits)
+		return h.Source != "live"
 	default:
 		return true
 	}
@@ -629,10 +677,15 @@ func (s *Screen) viewGlobalSearchResults(c *ui.Context) {
 					return
 				}
 
-				ui.Text(c, i18n.Tf("library.search.count", map[string]any{
-					"count": len(hits),
-					"query": strconv.Quote(q),
-				})).FontSize(12).FontWeight(600).TextColor(t.TextMuted)
+				ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
+					ui.Text(c, i18n.Tf("library.search.count", map[string]any{
+						"count": len(hits),
+						"query": strconv.Quote(q),
+					})).FontSize(12).FontWeight(600).TextColor(t.TextMuted)
+					if s.hybridSearchActive {
+						components.StatusDotPill(c, i18n.T("library.search.hybrid_badge"), components.ToneBrand)
+					}
+				})
 
 				layout.TwoColumnCards(c, m.GridColumns, 10, len(hits), func(i int) {
 					hit := hits[i]
@@ -651,8 +704,13 @@ func (s *Screen) viewGlobalSearchResults(c *ui.Context) {
 							ui.Row(c).Gap(4).Shrink(0).Children(func() {
 								components.StatusPill(c, kindLabel, components.ToneInfo)
 								srcTone := components.ToneNeutral
-								if hit.Source == "live" {
+								switch hit.Source {
+								case "live":
 									srcTone = components.ToneSuccess
+								case "hybrid":
+									srcTone = components.ToneBrand
+								case "semantic":
+									srcTone = components.ToneInfo
 								}
 								components.StatusPill(c, srcLabel, srcTone)
 							})
@@ -671,6 +729,10 @@ func (s *Screen) viewGlobalSearchResults(c *ui.Context) {
 							if hit.EntityID != "" {
 								s.openDocumentByID(hit.EntityID)
 							}
+						case "memory":
+							s.openCachedMemoryByID(hit.EntityID)
+						case "wiki":
+							s.openCachedWikiByID(hit.EntityID)
 						}
 					}
 				})
@@ -718,6 +780,57 @@ func (s *Screen) syncStoreFallback() {
 	s.mu.Unlock()
 }
 
+func (s *Screen) openCachedMemoryByID(entryID string) {
+	s.mu.Lock()
+	entries := append([]api.PersonalMemoryEntryC2(nil), s.memoryEntries...)
+	s.mu.Unlock()
+	for _, e := range entries {
+		if e.ID == entryID {
+			s.openMemoryEntry(e)
+			return
+		}
+	}
+	if cs := s.cacheStore(); cs != nil {
+		if mems, err := cs.ListMemoryEntries(context.Background(), s.tenantID()); err == nil {
+			for _, e := range mems {
+				if e.ID == entryID {
+					s.openMemoryEntry(e)
+					return
+				}
+			}
+		}
+	}
+}
+
+func (s *Screen) openCachedWikiByID(nodeID string) {
+	s.mu.Lock()
+	var nodes []api.WikiGraphNode
+	if s.wikiGraph != nil {
+		nodes = append(nodes, s.wikiGraph.Nodes...)
+	}
+	s.mu.Unlock()
+	for _, n := range nodes {
+		if n.ID == nodeID {
+			cp := n
+			s.wikiSelectedNode = &cp
+			s.wikiPageSheet = true
+			return
+		}
+	}
+	if cs := s.cacheStore(); cs != nil {
+		if cached, err := cs.ListWikiNodes(context.Background(), s.tenantID()); err == nil {
+			for _, n := range cached {
+				if n.ID == nodeID {
+					cp := n
+					s.wikiSelectedNode = &cp
+					s.wikiPageSheet = true
+					return
+				}
+			}
+		}
+	}
+}
+
 func (s *Screen) hydrateOfflineCache(ctx context.Context) {
 	cs := s.cacheStore()
 	if cs == nil {
@@ -726,12 +839,20 @@ func (s *Screen) hydrateOfflineCache(ctx context.Context) {
 	tid := s.tenantID()
 	docs, _ := cs.ListDocuments(ctx, tid)
 	rooms, _ := cs.ListRooms(ctx, tid)
+	mems, _ := cs.ListMemoryEntries(ctx, tid)
+	wikiNodes, _ := cs.ListWikiNodes(ctx, tid)
 	s.mu.Lock()
 	if len(docs) > 0 && len(s.documents) == 0 {
 		s.documents = docs
 	}
 	if len(rooms) > 0 && len(s.rooms) == 0 {
 		s.rooms = rooms
+	}
+	if len(mems) > 0 && len(s.memoryEntries) == 0 {
+		s.memoryEntries = mems
+	}
+	if len(wikiNodes) > 0 && s.wikiGraph == nil {
+		s.wikiGraph = &api.WikiGraphData{Nodes: wikiNodes}
 	}
 	s.mu.Unlock()
 }

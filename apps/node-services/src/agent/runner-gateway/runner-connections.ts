@@ -40,6 +40,7 @@ import {
   FIRST_ANTIGRAVITY_SESSION_COMPACTION_COMPUTER_VERSION,
   FIRST_LOCAL_VOICE_ASR_COMPUTER_VERSION,
   FIRST_LOCAL_VOICE_TTS_COMPUTER_VERSION,
+  FIRST_LOCAL_AI_CONTROL_COMPUTER_VERSION,
   FIRST_SERVICE_FEATURES_COMPUTER_VERSION,
   resolveSupportedReasoningEffort,
   type LocalPlacementRequirement,
@@ -543,6 +544,12 @@ export class RunnerConnections {
               )
                 ? (["local_voice_tts"] as const)
                 : []),
+              ...(isComputerVersionAtLeast(
+                connection.hello.daemon_version,
+                FIRST_LOCAL_AI_CONTROL_COMPUTER_VERSION,
+              )
+                ? (["local_ai_control"] as const)
+                : []),
               // A Computer ignores a feature it does not know, so these
               // need no release gate.
               "local_model_unavailable",
@@ -844,6 +851,12 @@ export class RunnerConnections {
       this.owners
         .capabilities()
         .receiveSystemTelemetryOutcome(connection, envelope);
+      return;
+    }
+    if (envelope.type === "executed" && envelope.kind === "local_ai_control") {
+      this.owners
+        .capabilities()
+        .receiveLocalAiControlOutcome(connection, envelope);
       return;
     }
     if (envelope.type === "executed" && envelope.kind === "computer_tool") {

@@ -16,6 +16,7 @@ import (
 	"github.com/egoist/mygo/ui/mobile"
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/components"
+	"github.com/oldwinter/linger/mobile/internal/edgemodel"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/layout"
 	"github.com/oldwinter/linger/mobile/internal/state"
@@ -24,10 +25,11 @@ import (
 
 // NavigationHooks connects Rooms actions to other tabs without tight coupling.
 type NavigationHooks struct {
-	OnOpenConnect     func()
-	OnOpenSettingsKey func(kind, key string)
-	OnOpenCompute     func(computerID, section string)
-	OnOpenVoice       func(roomID, roomName string)
+	OnOpenConnect       func()
+	OnOpenSettingsKey   func(kind, key string)
+	OnOpenCompute       func(computerID, section string)
+	OnOpenVoice         func(roomID, roomName string)
+	OnOpenEdgeAssistant func()
 }
 
 // Controller manages Tab 1 Rooms state, sheets, inspector, run watch, and composer state.
@@ -59,6 +61,10 @@ type Controller struct {
 	sendErrors         map[string]string
 	uploadingRooms     map[string]int
 	sendingRooms       map[string]bool
+	draftGuard         map[string]*edgemodel.DraftGuardResult
+	secretOverride     map[string]string
+	polishPreview      map[string]*edgemodel.DraftGuardResult
+	polishUndo         map[string]string
 	mentionSheetOpen   bool
 	skillSheetOpen     bool
 	msgActionSheetOpen bool
@@ -145,6 +151,10 @@ func NewController(store *state.AppStore, nav NavigationHooks) *Controller {
 		sendErrors:         map[string]string{},
 		uploadingRooms:     map[string]int{},
 		sendingRooms:       map[string]bool{},
+		draftGuard:         map[string]*edgemodel.DraftGuardResult{},
+		secretOverride:     map[string]string{},
+		polishPreview:      map[string]*edgemodel.DraftGuardResult{},
+		polishUndo:         map[string]string{},
 		expandedActivities: map[string]bool{},
 		chatScrolls:        map[string]*ui.ScrollState{},
 		scrollToBottom:     map[string]bool{},
@@ -405,6 +415,12 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 						go func() { _ = ctl.store.ConnectHost(context.Background(), snap.ActiveHost.ID) }()
 					}
 				})
+				if snap.Prefs.EdgeAI.EmergencyAssistEnabled() && ctl.nav.OnOpenEdgeAssistant != nil {
+					components.StatusBanner(c, components.ToneBrand, i18n.T("edge.assist.offline_cta_banner"), i18n.T("edge.assist.open_btn"), func() {
+						components.HapticLight()
+						ctl.nav.OnOpenEdgeAssistant()
+					})
+				}
 			} else if snap.TransientError != "" {
 				components.StatusBanner(c, components.ToneDanger, snap.TransientError, i18n.T("nav.connect"), func() {
 					if ctl.nav.OnOpenConnect != nil {

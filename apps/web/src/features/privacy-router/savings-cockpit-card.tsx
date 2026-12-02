@@ -1,0 +1,251 @@
+import { CoinsDollarIcon, CpuIcon } from "@hugeicons/core-free-icons";
+
+import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
+import { useT } from "@/i18n/use-translation";
+
+import type { ModelPricingRate, SavingsCockpitSnapshot } from "./api";
+import { workloadLabelMessage } from "./hybrid-routing-matrix";
+import { privacyRouterStrings as m } from "./privacy-router.messages";
+
+export interface SavingsCockpitCardProps {
+  readonly snapshot: SavingsCockpitSnapshot;
+  readonly pricingModels: readonly ModelPricingRate[];
+  readonly onSelectReferenceModel?: (modelId: string) => void;
+  readonly isUpdatingReferenceModel?: boolean;
+}
+
+export function formatUsdAmount(amount: number): string {
+  const safe = Number.isFinite(amount) && amount >= 0 ? amount : 0;
+  return new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(safe);
+}
+
+export function formatTokenVolume(tokens: number): string {
+  const safe = Number.isFinite(tokens) && tokens >= 0 ? tokens : 0;
+  if (safe >= 1_000_000) {
+    return `${(safe / 1_000_000).toFixed(2)}M tokens`;
+  }
+  if (safe >= 1_000) {
+    return `${(safe / 1_000).toFixed(1)}K tokens`;
+  }
+  return `${String(Math.round(safe))} tokens`;
+}
+
+/**
+ * Real-Time "Local Model Savings" cockpit dashboard card displaying monthly
+ * USD saved, offloaded token volume, local-vs-cloud offload split bar, and
+ * per-workload breakdown.
+ */
+export function SavingsCockpitCard({
+  isUpdatingReferenceModel = false,
+  onSelectReferenceModel,
+  pricingModels,
+  snapshot,
+}: SavingsCockpitCardProps) {
+  const t = useT();
+  const localPct = Math.min(
+    100,
+    Math.max(
+      0,
+      Number.isFinite(snapshot.local_offload_ratio_pct)
+        ? snapshot.local_offload_ratio_pct
+        : 0,
+    ),
+  );
+  const cloudPct = Math.round((100 - localPct) * 10) / 10;
+
+  const activeRows = [...snapshot.per_task]
+    .filter((row) => row.localCalls > 0 || row.cloudCalls > 0)
+    .sort(
+      (a, b) =>
+        b.savedUsd - a.savedUsd || b.localInputTokens - a.localInputTokens,
+    );
+
+  return (
+    <section
+      aria-label={t(m.savingsHeading)}
+      className="flex flex-col gap-5 rounded-2xl bg-app-surface p-5 shadow-outline"
+      data-savings-cockpit-card="true"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div className="flex flex-col gap-1">
+          <div className="flex items-center gap-2 text-xs font-medium text-app-muted">
+            <Icon
+              className="text-app-success"
+              icon={CoinsDollarIcon}
+              size={16}
+            />
+            <span>{t(m.savingsHeading)}</span>
+            <span className="text-muted-foreground">·</span>
+            <span>{t(m.savingsMonthLabel, { month: snapshot.monthKey })}</span>
+          </div>
+          <div className="flex flex-wrap items-baseline gap-3">
+            <span
+              className="text-3xl font-bold tracking-tight tabular-nums text-app-ink"
+              data-savings-usd="true"
+            >
+              {formatUsdAmount(snapshot.month_saved_usd)}
+            </span>
+            <span
+              className="inline-flex items-center gap-1 rounded-full bg-(--app-status-success-surface) px-2.5 py-0.5 text-xs font-medium tabular-nums text-app-success"
+              data-savings-tokens="true"
+            >
+              <Icon icon={CpuIcon} size={12} />
+              {t(m.savingsTokensOffloaded, {
+                tokens: formatTokenVolume(snapshot.total_saved_tokens),
+              })}
+            </span>
+          </div>
+        </div>
+
+        {onSelectReferenceModel && pricingModels.length > 0 ? (
+          <div className="flex flex-col gap-1">
+            <span className="text-[11px] font-medium text-app-muted">
+              {t(m.savingsReferenceModelLabel)}
+            </span>
+            <div className="w-48">
+              <Select
+                aria-label={t(m.savingsReferenceModelAria)}
+                disabled={isUpdatingReferenceModel}
+                onValueChange={onSelectReferenceModel}
+                value={snapshot.referenceModelId}
+                variant="pill"
+              >
+                {pricingModels.map((model) => (
+                  <SelectItem key={model.modelId} value={model.modelId}>
+                    {model.displayName}
+                  </SelectItem>
+                ))}
+              </Select>
+            </div>
+          </div>
+        ) : null}
+      </div>
+
+      <div className="flex flex-col gap-2">
+        <div className="flex items-center justify-between text-xs">
+          <span className="font-medium text-app-ink">
+            {t(m.savingsOffloadRatioLabel)}
+          </span>
+          <span className="flex items-center gap-3 tabular-nums text-app-muted">
+            <span className="font-medium text-app-success">
+              {t(m.savingsLocalShare, { pct: localPct })}
+            </span>
+            <span>{t(m.savingsCloudShare, { pct: cloudPct })}</span>
+          </span>
+        </div>
+        <div
+          aria-label={t(m.savingsOffloadRatioLabel)}
+          aria-valuemax={100}
+          aria-valuemin={0}
+          aria-valuenow={Math.round(localPct)}
+          className="h-2.5 w-full overflow-hidden rounded-full bg-muted"
+          role="progressbar"
+        >
+          <div
+            className="h-full rounded-full bg-telemetry-weights transition-[width] duration-300 motion-reduce:transition-none"
+            data-savings-local-bar="true"
+            style={{ width: `${String(localPct)}%` }}
+          />
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+        <div className="rounded-xl bg-muted/50 px-3 py-2.5">
+          <p className="text-[11px] text-app-muted">
+            {t(m.savingsLocalCallsLabel)}
+          </p>
+          <p className="mt-0.5 text-base font-semibold tabular-nums text-app-ink">
+            {String(snapshot.total_local_calls)}
+          </p>
+        </div>
+        <div className="rounded-xl bg-muted/50 px-3 py-2.5">
+          <p className="text-[11px] text-app-muted">
+            {t(m.savingsCloudCallsLabel)}
+          </p>
+          <p className="mt-0.5 text-base font-semibold tabular-nums text-app-ink">
+            {String(snapshot.total_cloud_calls)}
+          </p>
+        </div>
+        <div className="rounded-xl bg-muted/50 px-3 py-2.5">
+          <p className="text-[11px] text-app-muted">
+            {t(m.savingsEscalatedCallsLabel)}
+          </p>
+          <p className="mt-0.5 text-base font-semibold tabular-nums text-app-ink">
+            {String(snapshot.total_escalated_calls)}
+          </p>
+        </div>
+        <div className="rounded-xl bg-muted/50 px-3 py-2.5">
+          <p className="text-[11px] text-app-muted">
+            {t(m.savingsCloudSpendLabel)}
+          </p>
+          <p className="mt-0.5 text-base font-semibold tabular-nums text-app-ink">
+            {formatUsdAmount(snapshot.month_cloud_spent_usd)}
+          </p>
+        </div>
+      </div>
+
+      <div className="flex flex-col gap-2">
+        <h3 className="text-xs font-medium text-app-muted">
+          {t(m.savingsBreakdownHeading)}
+        </h3>
+        {activeRows.length === 0 ? (
+          <p className="rounded-xl bg-muted/40 px-3 py-4 text-center text-xs text-muted-foreground">
+            {t(m.savingsBreakdownEmpty)}
+          </p>
+        ) : (
+          <div className="overflow-x-auto rounded-xl border border-border">
+            <table
+              className="w-full text-left text-xs"
+              data-savings-breakdown-table="true"
+            >
+              <thead className="bg-muted/50 text-[11px] text-app-muted">
+                <tr>
+                  <th className="px-3 py-2 font-medium">
+                    {t(m.savingsColWorkload)}
+                  </th>
+                  <th className="px-3 py-2 text-right font-medium">
+                    {t(m.savingsColCalls)}
+                  </th>
+                  <th className="px-3 py-2 text-right font-medium">
+                    {t(m.savingsColTokens)}
+                  </th>
+                  <th className="px-3 py-2 text-right font-medium">
+                    {t(m.savingsColSaved)}
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border">
+                {activeRows.map((row) => {
+                  const localTokens =
+                    row.localInputTokens + row.localOutputTokens;
+                  return (
+                    <tr key={row.taskKind}>
+                      <td className="px-3 py-2 font-medium text-app-ink">
+                        {t(workloadLabelMessage(row.taskKind))}
+                      </td>
+                      <td className="px-3 py-2 text-right tabular-nums text-app-muted">
+                        {String(row.localCalls)} / {String(row.cloudCalls)}
+                      </td>
+                      <td className="px-3 py-2 text-right tabular-nums text-app-muted">
+                        {formatTokenVolume(localTokens)}
+                      </td>
+                      <td className="px-3 py-2 text-right font-medium tabular-nums text-app-success">
+                        {formatUsdAmount(row.savedUsd)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

@@ -29,6 +29,9 @@ import type { Module, ModuleContext } from "./modules.js";
 import { sameOrigin } from "./navigation.js";
 import type { PowerGuardModule } from "./power-guard.js";
 import type { ReleaseOrchestratorModule } from "./release-orchestrator.js";
+import type { ScreenRecallModule } from "./screen-recall/module.js";
+import type { AmbientSentinelModule } from "./sentinel/module.js";
+import type { SentinelRuleInput } from "./sentinel/types.js";
 import {
   runDesktopPermissionStep,
   type DesktopPermissionHost,
@@ -120,6 +123,16 @@ const storageTargetPathInput = z
   .max(4096)
   .refine((value) => !value.includes("\0"), "Path must not contain NUL bytes");
 
+const ambientIdInput = z.string().trim().min(1).max(160);
+const optionalDurationMsInput = z
+  .number()
+  .finite()
+  .positive()
+  .max(7 * 24 * 60 * 60_000)
+  .optional();
+const sentinelTriggerStatusInput = z.enum(["pending", "accepted", "dismissed"]);
+const blockedEntryInput = z.string().trim().min(1).max(200);
+const plainObjectInput = z.record(z.string(), z.unknown());
 const piPrewarmReasonInput = z.enum(["byok", "local", "pi"]);
 
 const view = (grant: WorkspaceGrant): WorkspaceGrantView => ({ ...grant });
@@ -156,6 +169,8 @@ export class DesktopIpcModule implements Module {
   readonly #driverUpdater: DriverUpdaterHost | undefined;
   readonly #herdrCoreBridge: HerdrCoreBridgeHost | undefined;
   readonly #localModelsStorage: LocalModelsStorageHost | undefined;
+  readonly #ambientSentinel: AmbientSentinelModule | undefined;
+  readonly #screenRecall: ScreenRecallModule | undefined;
   readonly #piPrewarmer: BundledPiPrewarmHost | undefined;
   readonly #changelog: ChangelogReader | undefined;
   readonly #unsubscribe: (() => void)[] = [];
@@ -169,6 +184,8 @@ export class DesktopIpcModule implements Module {
     driverUpdater?: DriverUpdaterHost;
     herdrCoreBridge?: HerdrCoreBridgeHost;
     localModelsStorage?: LocalModelsStorageHost;
+    ambientSentinel?: AmbientSentinelModule;
+    screenRecall?: ScreenRecallModule;
     piPrewarmer?: BundledPiPrewarmHost;
     changelog?: ChangelogReader;
   }) {
@@ -180,6 +197,8 @@ export class DesktopIpcModule implements Module {
     this.#driverUpdater = options.driverUpdater;
     this.#herdrCoreBridge = options.herdrCoreBridge;
     this.#localModelsStorage = options.localModelsStorage;
+    this.#ambientSentinel = options.ambientSentinel;
+    this.#screenRecall = options.screenRecall;
     this.#piPrewarmer = options.piPrewarmer;
     this.#changelog = options.changelog;
   }
@@ -475,6 +494,85 @@ export class DesktopIpcModule implements Module {
         }
         return localModelsStorage.revealPath(parsed.data);
       });
+    }
+
+    const ambientSentinel = this.#ambientSentinel;
+    if (ambientSentinel) {
+      handleMainFrame(IPC.ambientSentinelGetSnapshot, () =>
+        ambientSentinel.getSnapshot(),
+      );
+      handleMainFrame(IPC.ambientSentinelUpdateConfig, (patch) =>
+        ambientSentinel.updateConfig(plainObjectInput.parse(patch)),
+      );
+      handleMainFrame(IPC.ambientSentinelAddRule, (rule) =>
+        ambientSentinel.addRule(
+          plainObjectInput.parse(rule) as unknown as SentinelRuleInput,
+        ),
+      );
+      handleMainFrame(IPC.ambientSentinelToggleRule, (ruleId, enabled) =>
+        ambientSentinel.toggleRule(
+          ambientIdInput.parse(ruleId),
+          z.boolean().parse(enabled),
+        ),
+      );
+      handleMainFrame(IPC.ambientSentinelRemoveRule, (ruleId) =>
+        ambientSentinel.removeRule(ambientIdInput.parse(ruleId)),
+      );
+      handleMainFrame(IPC.ambientSentinelPause, (durationMs) =>
+        ambientSentinel.pause(optionalDurationMsInput.parse(durationMs)),
+      );
+      handleMainFrame(IPC.ambientSentinelResume, () =>
+        ambientSentinel.resume(),
+      );
+      handleMainFrame(
+        IPC.ambientSentinelUpdateTriggerStatus,
+        (triggerId, nextStatus) =>
+          ambientSentinel.updateTriggerStatus(
+            ambientIdInput.parse(triggerId),
+            sentinelTriggerStatusInput.parse(nextStatus),
+          ),
+      );
+    }
+
+    const screenRecall = this.#screenRecall;
+    if (screenRecall) {
+      handleMainFrame(IPC.screenRecallGetSnapshot, () =>
+        screenRecall.getSnapshot(),
+      );
+      handleMainFrame(IPC.screenRecallUpdateConfig, (patch) =>
+        screenRecall.updateConfig(plainObjectInput.parse(patch)),
+      );
+      handleMainFrame(IPC.screenRecallSearch, (query) =>
+        screenRecall.search(
+          query === undefined ? {} : plainObjectInput.parse(query),
+        ),
+      );
+      handleMainFrame(IPC.screenRecallAddBlockedApp, (appName) =>
+        screenRecall.addBlockedApp(blockedEntryInput.parse(appName)),
+      );
+      handleMainFrame(IPC.screenRecallRemoveBlockedApp, (appName) =>
+        screenRecall.removeBlockedApp(blockedEntryInput.parse(appName)),
+      );
+      handleMainFrame(IPC.screenRecallAddBlockedTitlePattern, (pattern) =>
+        screenRecall.addBlockedTitlePattern(blockedEntryInput.parse(pattern)),
+      );
+      handleMainFrame(IPC.screenRecallRemoveBlockedTitlePattern, (pattern) =>
+        screenRecall.removeBlockedTitlePattern(
+          blockedEntryInput.parse(pattern),
+        ),
+      );
+      handleMainFrame(IPC.screenRecallPause, (durationMs) => {
+        screenRecall.pause(optionalDurationMsInput.parse(durationMs));
+      });
+      handleMainFrame(IPC.screenRecallResume, () => {
+        screenRecall.resume();
+      });
+      handleMainFrame(IPC.screenRecallDeleteLastHour, () =>
+        screenRecall.deleteLastHour(),
+      );
+      handleMainFrame(IPC.screenRecallDeleteRecord, (recordId) =>
+        screenRecall.deleteRecord(ambientIdInput.parse(recordId)),
+      );
     }
 
     const piPrewarmer = this.#piPrewarmer;

@@ -1,0 +1,844 @@
+package privacy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	// HeaderSessionID carries the session identifier scoping the reversible vault.
+	HeaderSessionID = "X-Linger-Privacy-Session"
+	// HeaderDecisionChoice carries an explicit owner Decision Card choice on retry.
+	HeaderDecisionChoice = "X-Linger-Privacy-Decision"
+	// HeaderAirlockAction reports the policy action applied to the request.
+	HeaderAirlockAction = "X-Linger-Airlock-Action"
+	// HeaderAirlockMaskedCount reports how many sensitive spans were masked.
+	HeaderAirlockMaskedCount = "X-Linger-Airlock-Masked-Count"
+
+	defaultMaxPayloadBytes = 16 * 1024 * 1024
+)
+
+// DecisionResolver optionally resolves a blocked PolicyDecision synchronously
+// (for example, prompting a local Decision Card or consulting a cached choice).
+type DecisionResolver func(ctx context.Context, sessionID string, decision PolicyDecision) DecisionChoice
+
+// AirlockConfig configures the HTTP Privacy Airlock middleware and RoundTripper.
+type AirlockConfig struct {
+	Detector         *HybridDetector
+	Policy           *PolicyEngine
+	Vault            *Vault
+	AuditSink        AuditSink
+	Logger           *slog.Logger
+	DecisionResolver DecisionResolver
+	SessionIDFunc    func(r *http.Request) string
+	MaxPayloadBytes  int64
+	Clock            func() time.Time
+}
+
+type airlockCore struct {
+	detector         *HybridDetector
+	policy           *PolicyEngine
+	vault            *Vault
+	audit            AuditSink
+	logger           *slog.Logger
+	decisionResolver DecisionResolver
+	sessionIDFunc    func(r *http.Request) string
+	maxPayloadBytes  int64
+	now              func() time.Time
+	seq              atomic.Uint64
+}
+
+func newAirlockCore(cfg AirlockConfig) *airlockCore {
+	detector := cfg.Detector
+	if detector == nil {
+		detector = NewHybridDetector(DetectorConfig{EnableHighEntropy: true})
+	}
+	policy := cfg.Policy
+	if policy == nil {
+		policy = NewPolicyEngine(DefaultPolicyConfig())
+	}
+	vault := cfg.Vault
+	if vault == nil {
+		vault = NewVault(VaultConfig{})
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	maxBytes := cfg.MaxPayloadBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxPayloadBytes
+	}
+	clock := cfg.Clock
+	if clock == nil {
+		clock = time.Now
+	}
+	return &airlockCore{
+		detector:         detector,
+		policy:           policy,
+		vault:            vault,
+		audit:            cfg.AuditSink,
+		logger:           logger,
+		decisionResolver: cfg.DecisionResolver,
+		sessionIDFunc:    cfg.SessionIDFunc,
+		maxPayloadBytes:  maxBytes,
+		now:              clock,
+	}
+}
+
+func (c *airlockCore) nextRecordID() string {
+	return fmt.Sprintf("airlock-%d-%d", c.now().UnixMilli(), c.seq.Add(1))
+}
+
+func (c *airlockCore) resolveSessionID(r *http.Request) string {
+	if c.sessionIDFunc != nil {
+		if id := strings.TrimSpace(c.sessionIDFunc(r)); id != "" {
+			return id
+		}
+	}
+	if id := strings.TrimSpace(r.Header.Get(HeaderSessionID)); id != "" {
+		return id
+	}
+	return "req-" + c.nextRecordID()
+}
+
+func detectWireProtocol(path string) WireProtocol {
+	switch {
+	case strings.HasSuffix(path, "/chat/completions"):
+		return ProtocolOpenAIChat
+	case strings.HasSuffix(path, "/responses"):
+		return ProtocolOpenAIResponses
+	case strings.HasSuffix(path, "/messages"):
+		return ProtocolAnthropicMessages
+	default:
+		return ProtocolUnknown
+	}
+}
+
+func shouldInspectRequest(r *http.Request) (WireProtocol, bool) {
+	if r == nil || r.Method != http.MethodPost {
+		return ProtocolUnknown, false
+	}
+	proto := detectWireProtocol(r.URL.Path)
+	if proto == ProtocolUnknown {
+		return ProtocolUnknown, false
+	}
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if ct != "" && !strings.Contains(ct, "application/json") {
+		return proto, false
+	}
+	return proto, true
+}
+
+type inspectedRequest struct {
+	sessionID          string
+	protocol           WireProtocol
+	endpoint           string
+	rewrittenBody      []byte
+	action             PolicyAction
+	decision           PolicyDecision
+	resolved           ResolvedDecision
+	maskedCount        int
+	classifierUsed     bool
+	classifierDegraded bool
+}
+
+func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Request, proto WireProtocol) (*inspectedRequest, error) {
+	sessionID := c.resolveSessionID(r)
+	if r.Body == nil {
+		return &inspectedRequest{
+			sessionID: sessionID,
+			protocol:  proto,
+			endpoint:  r.URL.Path,
+			action:    ActionAllow,
+		}, nil
+	}
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, c.maxPayloadBytes+1))
+	_ = r.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(rawBody)) > c.maxPayloadBytes {
+		return nil, fmt.Errorf("request payload exceeds airlock limit of %d bytes", c.maxPayloadBytes)
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(rawBody, &doc); err != nil {
+		// Pass malformed JSON upstream unchanged rather than hiding syntax errors.
+		return &inspectedRequest{
+			sessionID:     sessionID,
+			protocol:      proto,
+			endpoint:      r.URL.Path,
+			rewrittenBody: rawBody,
+			action:        ActionAllow,
+		}, nil
+	}
+
+	// Collect all prompt text slots and inspect each one.
+	slots := collectPromptSlots(doc, proto)
+	allFindings := make([]Finding, 0)
+	slotFindings := make([][]Finding, len(slots))
+	classifierUsed := false
+	classifierDegraded := false
+
+	for i, slot := range slots {
+		text := slot.get()
+		if text == "" {
+			continue
+		}
+		res := c.detector.Detect(ctx, text)
+		if res.ClassifierUsed {
+			classifierUsed = true
+		}
+		if res.ClassifierDegraded {
+			classifierDegraded = true
+		}
+		slotFindings[i] = res.Findings
+		allFindings = append(allFindings, res.Findings...)
+	}
+
+	decision := c.policy.Evaluate(allFindings)
+	choice := DecisionChoice(strings.TrimSpace(r.Header.Get(HeaderDecisionChoice)))
+	if decision.Action == ActionBlock && choice == "" && c.decisionResolver != nil {
+		choice = c.decisionResolver(ctx, sessionID, decision)
+	}
+	resolved := c.policy.ApplyDecision(decision, choice)
+
+	out := &inspectedRequest{
+		sessionID:          sessionID,
+		protocol:           proto,
+		endpoint:           r.URL.Path,
+		rewrittenBody:      rawBody,
+		action:             resolved.Action,
+		decision:           decision,
+		resolved:           resolved,
+		classifierUsed:     classifierUsed,
+		classifierDegraded: classifierDegraded,
+	}
+
+	if resolved.Action == ActionPseudonymize {
+		allowSet := make(map[EntityCategory]struct{}, len(c.policy.Config().AllowCategories))
+		for _, cat := range c.policy.Config().AllowCategories {
+			allowSet[cat] = struct{}{}
+		}
+		totalMasked := 0
+		for i, slot := range slots {
+			if len(slotFindings[i]) == 0 {
+				continue
+			}
+			filtered := make([]Finding, 0, len(slotFindings[i]))
+			for _, f := range slotFindings[i] {
+				if _, allowed := allowSet[f.Category]; !allowed {
+					filtered = append(filtered, f)
+				}
+			}
+			if len(filtered) == 0 {
+				continue
+			}
+			masked, count := c.vault.Pseudonymize(sessionID, slot.get(), filtered)
+			if count > 0 {
+				slot.set(masked)
+				totalMasked += count
+			}
+		}
+		out.maskedCount = totalMasked
+		encoded, err := json.Marshal(doc)
+		if err != nil {
+			return nil, err
+		}
+		out.rewrittenBody = encoded
+	}
+	return out, nil
+}
+
+func (c *airlockCore) emitAudit(inspected *inspectedRequest, rehydratedCount int) {
+	counts := make(map[EntityCategory]int, len(inspected.decision.CategoryCounts))
+	total := 0
+	for cat, n := range inspected.decision.CategoryCounts {
+		counts[cat] = n
+		total += n
+	}
+	blockedReason := ""
+	if inspected.action == ActionBlock {
+		blockedReason = inspected.resolved.Reason
+	}
+	rec := AuditRecord{
+		ID:                 c.nextRecordID(),
+		Timestamp:          c.now(),
+		SessionID:          inspected.sessionID,
+		Protocol:           inspected.protocol,
+		Endpoint:           inspected.endpoint,
+		Action:             inspected.action,
+		DecisionChoice:     inspected.resolved.Choice,
+		EntityCounts:       counts,
+		TotalEntities:      total,
+		ClassifierUsed:     inspected.classifierUsed,
+		ClassifierDegraded: inspected.classifierDegraded,
+		RehydratedCount:    rehydratedCount,
+		BlockedReason:      blockedReason,
+	}
+	if c.audit != nil {
+		c.audit.Record(rec)
+	}
+	// Structured slog telemetry: strictly metadata and counts, NEVER raw secret strings.
+	c.logger.Info(
+		"privacy.airlock_processed",
+		"session_id", rec.SessionID,
+		"protocol", string(rec.Protocol),
+		"endpoint", rec.Endpoint,
+		"action", string(rec.Action),
+		"decision_choice", string(rec.DecisionChoice),
+		"total_entities", rec.TotalEntities,
+		"entity_counts", rec.EntityCounts,
+		"rehydrated_count", rec.RehydratedCount,
+		"classifier_used", rec.ClassifierUsed,
+		"classifier_degraded", rec.ClassifierDegraded,
+		"blocked_reason", rec.BlockedReason,
+	)
+}
+
+func (c *airlockCore) buildBlockedResponse(inspected *inspectedRequest) (int, []byte, map[string]string) {
+	status := http.StatusForbidden
+	code := "PRIVACY_AIRLOCK_BLOCKED"
+	msg := "Request contains restricted sensitive data and requires an owner privacy decision before leaving this computer."
+	actionHeader := string(ActionBlock)
+
+	if inspected.resolved.FallbackLocal {
+		status = http.StatusPreconditionRequired
+		code = "PRIVACY_AIRLOCK_FALLBACK_LOCAL"
+		msg = "Request diverted to local model by owner privacy decision."
+		actionHeader = string(DecisionFallbackLocal)
+	}
+
+	payload := map[string]any{
+		"error": map[string]any{
+			"code":    code,
+			"message": msg,
+			"details": map[string]any{
+				"session_id":    inspected.sessionID,
+				"reason":        inspected.resolved.Reason,
+				"entity_counts": inspected.decision.CategoryCounts,
+				"choices":       inspected.decision.AllowedChoices,
+			},
+		},
+	}
+	body, _ := json.Marshal(payload)
+	headers := map[string]string{
+		"Content-Type":         "application/json",
+		HeaderAirlockAction:    actionHeader,
+		HeaderSessionID:        inspected.sessionID,
+		"X-Linger-Privacy-Msg": inspected.resolved.Reason,
+	}
+	return status, body, headers
+}
+
+func (c *airlockCore) rehydrateJSONBody(sessionID string, proto WireProtocol, body []byte) ([]byte, int) {
+	if !c.vault.HasSession(sessionID) || len(body) == 0 {
+		return body, 0
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return body, 0
+	}
+	slots := collectResponseSlots(doc, proto)
+	total := 0
+	for _, slot := range slots {
+		text := slot.get()
+		if text == "" {
+			continue
+		}
+		restored, count := c.vault.RehydrateText(sessionID, text)
+		if count > 0 {
+			slot.set(restored)
+			total += count
+		}
+	}
+	if total == 0 {
+		return body, 0
+	}
+	encoded, err := json.Marshal(doc)
+	if err != nil {
+		return body, 0
+	}
+	return encoded, total
+}
+
+// AirlockRoundTripper wraps an http.RoundTripper so outbound cloud requests pass
+// through the Privacy Airlock and inbound JSON or SSE responses are transparently
+// re-hydrated before reaching the caller. It plugs directly into localmodels.byokPathProxy.
+type AirlockRoundTripper struct {
+	next http.RoundTripper
+	core *airlockCore
+}
+
+// NewAirlockRoundTripper creates a Privacy Airlock http.RoundTripper wrapper.
+func NewAirlockRoundTripper(next http.RoundTripper, cfg AirlockConfig) *AirlockRoundTripper {
+	if next == nil {
+		next = http.DefaultTransport
+	}
+	return &AirlockRoundTripper{
+		next: next,
+		core: newAirlockCore(cfg),
+	}
+}
+
+// RoundTrip implements http.RoundTripper.
+func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	proto, inspect := shouldInspectRequest(req)
+	if !inspect {
+		return t.next.RoundTrip(req)
+	}
+
+	inspected, err := t.core.inspectAndRewriteRequest(req.Context(), req, proto)
+	if err != nil {
+		return nil, err
+	}
+
+	if inspected.action == ActionBlock {
+		t.core.emitAudit(inspected, 0)
+		status, body, headers := t.core.buildBlockedResponse(inspected)
+		hdr := make(http.Header, len(headers))
+		for k, v := range headers {
+			hdr.Set(k, v)
+		}
+		return &http.Response{
+			StatusCode:    status,
+			Status:        fmt.Sprintf("%d %s", status, http.StatusText(status)),
+			Header:        hdr,
+			Body:          io.NopCloser(bytes.NewReader(body)),
+			ContentLength: int64(len(body)),
+			Request:       req,
+		}, nil
+	}
+
+	outReq := req.Clone(req.Context())
+	// Strip internal airlock decision headers before forwarding to third-party cloud endpoints.
+	outReq.Header.Del(HeaderSessionID)
+	outReq.Header.Del(HeaderDecisionChoice)
+	outReq.Body = io.NopCloser(bytes.NewReader(inspected.rewrittenBody))
+	outReq.ContentLength = int64(len(inspected.rewrittenBody))
+	outReq.Header.Set("Content-Length", strconv.Itoa(len(inspected.rewrittenBody)))
+
+	resp, err := t.next.RoundTrip(outReq)
+	if err != nil {
+		t.core.emitAudit(inspected, 0)
+		return nil, err
+	}
+
+	resp.Header.Set(HeaderAirlockAction, string(inspected.action))
+	resp.Header.Set(HeaderSessionID, inspected.sessionID)
+	resp.Header.Set(HeaderAirlockMaskedCount, strconv.Itoa(inspected.maskedCount))
+
+	needsRehydration := t.core.vault.HasSession(inspected.sessionID)
+	if !needsRehydration {
+		t.core.emitAudit(inspected, 0)
+		return resp, nil
+	}
+
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "text/event-stream") {
+		resp.Header.Del("Content-Length")
+		resp.ContentLength = -1
+		resp.Body = NewRehydratingSSEReader(
+			resp.Body,
+			t.core.vault,
+			inspected.sessionID,
+			proto,
+			func(rehydratedCount int) {
+				t.core.emitAudit(inspected, rehydratedCount)
+			},
+		)
+		return resp, nil
+	}
+
+	if strings.Contains(ct, "application/json") {
+		rawResp, readErr := io.ReadAll(io.LimitReader(resp.Body, t.core.maxPayloadBytes))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			t.core.emitAudit(inspected, 0)
+			return nil, readErr
+		}
+		rehydrated, count := t.core.rehydrateJSONBody(inspected.sessionID, proto, rawResp)
+		resp.Body = io.NopCloser(bytes.NewReader(rehydrated))
+		resp.ContentLength = int64(len(rehydrated))
+		resp.Header.Set("Content-Length", strconv.Itoa(len(rehydrated)))
+		t.core.emitAudit(inspected, count)
+		return resp, nil
+	}
+
+	t.core.emitAudit(inspected, 0)
+	return resp, nil
+}
+
+// AirlockHandler wraps an http.Handler (such as an httputil.ReverseProxy) with
+// the Privacy Airlock for both JSON and streaming SSE responses.
+type AirlockHandler struct {
+	next http.Handler
+	core *airlockCore
+}
+
+// NewAirlockHandler creates a Privacy Airlock http.Handler middleware.
+func NewAirlockHandler(next http.Handler, cfg AirlockConfig) *AirlockHandler {
+	return &AirlockHandler{
+		next: next,
+		core: newAirlockCore(cfg),
+	}
+}
+
+// ServeHTTP implements http.Handler.
+func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	proto, inspect := shouldInspectRequest(r)
+	if !inspect {
+		h.next.ServeHTTP(w, r)
+		return
+	}
+
+	inspected, err := h.core.inspectAndRewriteRequest(r.Context(), r, proto)
+	if err != nil {
+		http.Error(w, "invalid privacy airlock payload", http.StatusBadRequest)
+		return
+	}
+
+	if inspected.action == ActionBlock {
+		h.core.emitAudit(inspected, 0)
+		status, body, headers := h.core.buildBlockedResponse(inspected)
+		for k, v := range headers {
+			w.Header().Set(k, v)
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
+		return
+	}
+
+	outReq := r.Clone(r.Context())
+	outReq.Header.Del(HeaderSessionID)
+	outReq.Header.Del(HeaderDecisionChoice)
+	outReq.Body = io.NopCloser(bytes.NewReader(inspected.rewrittenBody))
+	outReq.ContentLength = int64(len(inspected.rewrittenBody))
+	outReq.Header.Set("Content-Length", strconv.Itoa(len(inspected.rewrittenBody)))
+
+	if !h.core.vault.HasSession(inspected.sessionID) {
+		w.Header().Set(HeaderAirlockAction, string(inspected.action))
+		w.Header().Set(HeaderSessionID, inspected.sessionID)
+		w.Header().Set(HeaderAirlockMaskedCount, strconv.Itoa(inspected.maskedCount))
+		h.next.ServeHTTP(w, outReq)
+		h.core.emitAudit(inspected, 0)
+		return
+	}
+
+	// Stream-aware response interceptor: passes SSE chunks incrementally while
+	// buffering JSON responses cleanly so Content-Length stays accurate.
+	sw := &airlockResponseWriter{
+		dst:       w,
+		core:      h.core,
+		inspected: inspected,
+		proto:     proto,
+		header:    make(http.Header),
+		status:    http.StatusOK,
+	}
+	h.next.ServeHTTP(sw, outReq)
+	sw.finish()
+}
+
+type airlockResponseWriter struct {
+	dst         http.ResponseWriter
+	core        *airlockCore
+	inspected   *inspectedRequest
+	proto       WireProtocol
+	header      http.Header
+	status      int
+	wroteHeader bool
+	isSSE       bool
+	sse         *SSERehydrator
+	jsonBuf     bytes.Buffer
+	flusher     http.Flusher
+}
+
+func (w *airlockResponseWriter) Header() http.Header {
+	return w.header
+}
+
+func (w *airlockResponseWriter) WriteHeader(code int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	w.status = code
+	ct := strings.ToLower(w.header.Get("Content-Type"))
+	if strings.Contains(ct, "text/event-stream") {
+		w.isSSE = true
+		w.sse = NewSSERehydrator(w.core.vault, w.inspected.sessionID, w.proto)
+		copyHeaders(w.dst.Header(), w.header)
+		w.dst.Header().Del("Content-Length")
+		w.dst.Header().Set(HeaderAirlockAction, string(w.inspected.action))
+		w.dst.Header().Set(HeaderSessionID, w.inspected.sessionID)
+		w.dst.Header().Set(HeaderAirlockMaskedCount, strconv.Itoa(w.inspected.maskedCount))
+		w.dst.WriteHeader(code)
+		if f, ok := w.dst.(http.Flusher); ok {
+			w.flusher = f
+		}
+	}
+}
+
+func (w *airlockResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		if w.header.Get("Content-Type") == "" {
+			w.header.Set("Content-Type", http.DetectContentType(p))
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.isSSE {
+		out := w.sse.ProcessChunk(string(p))
+		if out != "" {
+			if _, err := io.WriteString(w.dst, out); err != nil {
+				return 0, err
+			}
+		}
+		return len(p), nil
+	}
+	return w.jsonBuf.Write(p)
+}
+
+func (w *airlockResponseWriter) Flush() {
+	if w.isSSE && w.flusher != nil {
+		w.flusher.Flush()
+	}
+}
+
+func (w *airlockResponseWriter) finish() {
+	if w.isSSE {
+		if tail := w.sse.Flush(); tail != "" {
+			_, _ = io.WriteString(w.dst, tail)
+		}
+		if w.flusher != nil {
+			w.flusher.Flush()
+		}
+		w.core.emitAudit(w.inspected, w.sse.RehydratedCount())
+		return
+	}
+	raw := w.jsonBuf.Bytes()
+	rehydratedCount := 0
+	ct := strings.ToLower(w.header.Get("Content-Type"))
+	if strings.Contains(ct, "application/json") {
+		raw, rehydratedCount = w.core.rehydrateJSONBody(w.inspected.sessionID, w.proto, raw)
+	}
+	copyHeaders(w.dst.Header(), w.header)
+	w.dst.Header().Set(HeaderAirlockAction, string(w.inspected.action))
+	w.dst.Header().Set(HeaderSessionID, w.inspected.sessionID)
+	w.dst.Header().Set(HeaderAirlockMaskedCount, strconv.Itoa(w.inspected.maskedCount))
+	w.dst.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+	w.dst.WriteHeader(w.status)
+	_, _ = w.dst.Write(raw)
+	w.core.emitAudit(w.inspected, rehydratedCount)
+}
+
+func copyHeaders(dst, src http.Header) {
+	for k, vals := range src {
+		dst[k] = append([]string(nil), vals...)
+	}
+}
+
+type textSlot struct {
+	get func() string
+	set func(string)
+}
+
+// collectPromptSlots extracts mutable references to every user/system/tool text
+// string inside OpenAI Chat, OpenAI Responses, or Anthropic Messages request JSON.
+func collectPromptSlots(doc map[string]any, proto WireProtocol) []textSlot {
+	var slots []textSlot
+	addMapKey := func(m map[string]any, key string) {
+		if _, ok := m[key].(string); ok {
+			slots = append(slots, textSlot{
+				get: func() string { return m[key].(string) },
+				set: func(v string) { m[key] = v },
+			})
+		}
+	}
+
+	var walkContent func(parent map[string]any, key string)
+	walkContent = func(parent map[string]any, key string) {
+		switch val := parent[key].(type) {
+		case string:
+			addMapKey(parent, key)
+		case []any:
+			for _, elem := range val {
+				m, ok := elem.(map[string]any)
+				if !ok {
+					continue
+				}
+				addMapKey(m, "text")
+				addMapKey(m, "input_text")
+				addMapKey(m, "output_text")
+				if _, hasContent := m["content"]; hasContent {
+					walkContent(m, "content")
+				}
+				if inputObj, ok := m["input"].(map[string]any); ok {
+					collectAllStrings(inputObj, &slots)
+				}
+			}
+		}
+	}
+
+	switch proto {
+	case ProtocolOpenAIChat:
+		if msgs, ok := doc["messages"].([]any); ok {
+			for _, msgAny := range msgs {
+				msg, ok := msgAny.(map[string]any)
+				if !ok {
+					continue
+				}
+				walkContent(msg, "content")
+				if tcs, ok := msg["tool_calls"].([]any); ok {
+					for _, tcAny := range tcs {
+						if tc, ok := tcAny.(map[string]any); ok {
+							if fn, ok := tc["function"].(map[string]any); ok {
+								addMapKey(fn, "arguments")
+							}
+						}
+					}
+				}
+			}
+		}
+	case ProtocolOpenAIResponses:
+		addMapKey(doc, "instructions")
+		switch inp := doc["input"].(type) {
+		case string:
+			addMapKey(doc, "input")
+		case []any:
+			for _, itemAny := range inp {
+				item, ok := itemAny.(map[string]any)
+				if !ok {
+					continue
+				}
+				walkContent(item, "content")
+				addMapKey(item, "output")
+				addMapKey(item, "arguments")
+			}
+		}
+	case ProtocolAnthropicMessages:
+		walkContent(doc, "system")
+		if msgs, ok := doc["messages"].([]any); ok {
+			for _, msgAny := range msgs {
+				msg, ok := msgAny.(map[string]any)
+				if !ok {
+					continue
+				}
+				walkContent(msg, "content")
+			}
+		}
+	}
+	return slots
+}
+
+// collectResponseSlots extracts mutable text references inside non-streaming JSON
+// responses from OpenAI Chat, OpenAI Responses, and Anthropic Messages endpoints.
+func collectResponseSlots(doc map[string]any, proto WireProtocol) []textSlot {
+	var slots []textSlot
+	addMapKey := func(m map[string]any, key string) {
+		if _, ok := m[key].(string); ok {
+			slots = append(slots, textSlot{
+				get: func() string { return m[key].(string) },
+				set: func(v string) { m[key] = v },
+			})
+		}
+	}
+
+	switch proto {
+	case ProtocolOpenAIChat:
+		if choices, ok := doc["choices"].([]any); ok {
+			for _, chAny := range choices {
+				ch, ok := chAny.(map[string]any)
+				if !ok {
+					continue
+				}
+				if msg, ok := ch["message"].(map[string]any); ok {
+					addMapKey(msg, "content")
+					addMapKey(msg, "reasoning_content")
+					addMapKey(msg, "refusal")
+					if tcs, ok := msg["tool_calls"].([]any); ok {
+						for _, tcAny := range tcs {
+							if tc, ok := tcAny.(map[string]any); ok {
+								if fn, ok := tc["function"].(map[string]any); ok {
+									addMapKey(fn, "arguments")
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	case ProtocolOpenAIResponses:
+		addMapKey(doc, "output_text")
+		if outputs, ok := doc["output"].([]any); ok {
+			for _, itemAny := range outputs {
+				item, ok := itemAny.(map[string]any)
+				if !ok {
+					continue
+				}
+				addMapKey(item, "arguments")
+				if content, ok := item["content"].([]any); ok {
+					for _, partAny := range content {
+						if part, ok := partAny.(map[string]any); ok {
+							addMapKey(part, "text")
+							addMapKey(part, "refusal")
+						}
+					}
+				}
+			}
+		}
+	case ProtocolAnthropicMessages:
+		if content, ok := doc["content"].([]any); ok {
+			for _, blockAny := range content {
+				block, ok := blockAny.(map[string]any)
+				if !ok {
+					continue
+				}
+				addMapKey(block, "text")
+				addMapKey(block, "thinking")
+				if inputObj, ok := block["input"].(map[string]any); ok {
+					collectAllStrings(inputObj, &slots)
+				}
+			}
+		}
+	}
+	return slots
+}
+
+func collectAllStrings(v any, slots *[]textSlot) {
+	switch typed := v.(type) {
+	case map[string]any:
+		for k, val := range typed {
+			key := k
+			if _, ok := val.(string); ok {
+				*slots = append(*slots, textSlot{
+					get: func() string { return typed[key].(string) },
+					set: func(nv string) { typed[key] = nv },
+				})
+			} else {
+				collectAllStrings(val, slots)
+			}
+		}
+	case []any:
+		for i, item := range typed {
+			idx := i
+			if _, ok := item.(string); ok {
+				*slots = append(*slots, textSlot{
+					get: func() string { return typed[idx].(string) },
+					set: func(nv string) { typed[idx] = nv },
+				})
+			} else {
+				collectAllStrings(item, slots)
+			}
+		}
+	}
+}

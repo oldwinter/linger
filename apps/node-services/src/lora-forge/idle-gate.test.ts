@@ -1,0 +1,117 @@
+import { createJsonLogger } from "@linger/service-kit/node";
+import { describe, expect, it } from "vitest";
+
+import {
+  evaluateIdleGate,
+  IdleGateMonitor,
+  type HostTelemetrySnapshot,
+} from "./idle-gate.js";
+
+const GIB = 1024 ** 3;
+
+function healthyTelemetry(
+  overrides?: Partial<HostTelemetrySnapshot>,
+): HostTelemetrySnapshot {
+  return {
+    powerSource: "ac",
+    batteryPercent: 100,
+    activeInferenceSlots: 0,
+    activeUserSessions: 0,
+    userIdleSeconds: 900,
+    thermalState: "nominal",
+    gpuTempCelsius: 52,
+    freeMemoryBytes: 12 * GIB,
+    totalMemoryBytes: 32 * GIB,
+    observedAt: "2026-12-02T03:00:00Z",
+    ...overrides,
+  };
+}
+
+describe("evaluateIdleGate", () => {
+  it("permits training when AC power, idle slots, healthy thermals, and memory headroom all pass", () => {
+    const result = evaluateIdleGate(healthyTelemetry());
+    expect(result.permitted).toBe(true);
+    expect(result.blockingReasons).toEqual([]);
+    expect(result.checks.every((check) => check.passed)).toBe(true);
+  });
+
+  it("blocks training on battery, active inference slots, active user, thermal throttling, or low memory", () => {
+    const battery = evaluateIdleGate(
+      healthyTelemetry({ powerSource: "battery", batteryPercent: 64 }),
+    );
+    expect(battery.permitted).toBe(false);
+    expect(battery.checks.find((c) => c.id === "power")?.passed).toBe(false);
+
+    const busySlots = evaluateIdleGate(
+      healthyTelemetry({ activeInferenceSlots: 2 }),
+    );
+    expect(busySlots.permitted).toBe(false);
+    expect(busySlots.checks.find((c) => c.id === "idle_slots")?.passed).toBe(
+      false,
+    );
+
+    const userActive = evaluateIdleGate(
+      healthyTelemetry({ activeUserSessions: 1, userIdleSeconds: 20 }),
+    );
+    expect(userActive.permitted).toBe(false);
+    expect(userActive.checks.find((c) => c.id === "user_idle")?.passed).toBe(
+      false,
+    );
+
+    const hotThermal = evaluateIdleGate(
+      healthyTelemetry({ thermalState: "serious" }),
+    );
+    expect(hotThermal.permitted).toBe(false);
+    expect(hotThermal.checks.find((c) => c.id === "thermal")?.passed).toBe(
+      false,
+    );
+
+    const hotGpu = evaluateIdleGate(healthyTelemetry({ gpuTempCelsius: 87 }));
+    expect(hotGpu.permitted).toBe(false);
+    expect(hotGpu.checks.find((c) => c.id === "thermal")?.passed).toBe(false);
+
+    const lowMem = evaluateIdleGate(
+      healthyTelemetry({ freeMemoryBytes: 2 * GIB }),
+    );
+    expect(lowMem.permitted).toBe(false);
+    expect(lowMem.checks.find((c) => c.id === "memory")?.passed).toBe(false);
+  });
+});
+
+describe("IdleGateMonitor", () => {
+  it("aborts the active controller immediately when thermal threshold trips during polling", async () => {
+    let snapshot = healthyTelemetry();
+    const monitor = new IdleGateMonitor({
+      telemetryProvider: () => snapshot,
+      pollIntervalMs: 50,
+      logger: createJsonLogger({ service: "node-services", level: "off" }),
+    });
+
+    const preflight = await monitor.checkNow();
+    expect(preflight.permitted).toBe(true);
+
+    const controller = new AbortController();
+    let trippedReasons: readonly string[] = [];
+    const stop = monitor.watch(controller, (evaluation) => {
+      trippedReasons = evaluation.blockingReasons;
+    });
+
+    try {
+      snapshot = healthyTelemetry({
+        thermalState: "critical",
+        gpuTempCelsius: 91,
+      });
+      await new Promise<void>((resolve) => {
+        controller.signal.addEventListener("abort", () => resolve(), {
+          once: true,
+        });
+      });
+      expect(controller.signal.aborted).toBe(true);
+      expect(
+        trippedReasons.some((reason) => reason.startsWith("thermal:")),
+      ).toBe(true);
+    } finally {
+      stop();
+    }
+  });
+});

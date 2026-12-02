@@ -2,6 +2,7 @@ import { type Context, Hono } from "hono";
 import * as AgentManagementRoutes from "@linger/wire-contracts/node-services-internal/server";
 import type { ByokConfigInput } from "@linger/wire-contracts/runner-gateway/types";
 import {
+  LocalAiControlError,
   LocalComputerBusyError,
   LocalComputerHasAgentsError,
   LocalComputerCapabilityError,
@@ -12,6 +13,7 @@ import {
   LocalModelSourceError,
   LocalSkillOperationError,
   LocalSystemTelemetryError,
+  type LocalAiControlActionName,
   type LocalBrowserConnectionCommand,
   type LocalComputerPermissionCommand,
   type LocalComputerManagement,
@@ -88,6 +90,7 @@ export interface LocalComputerRouteHandlers {
   getLocalComputerSystemTelemetry(
     context: Context,
   ): Promise<Response> | Response;
+  executeLocalComputerAiControl(context: Context): Promise<Response> | Response;
 }
 
 export const createLocalComputerRouteHandlers = (options: {
@@ -587,6 +590,40 @@ export const createLocalComputerRouteHandlers = (options: {
       throw systemTelemetryRequestError(error);
     }
   },
+  executeLocalComputerAiControl: async (context) => {
+    const available = requireLocalComputerManagement(
+      options.localComputerManagement,
+    );
+    if (!available.localAiControl) {
+      throw new LocalComputerHttpError(
+        503,
+        "LOCAL_AI_CONTROL_SERVICE_UNAVAILABLE",
+        "Local AI control is unavailable",
+      );
+    }
+    const rawBody = await options.readJsonBody(context);
+    if (!isRecord(rawBody) || !isLocalAiControlAction(rawBody.action)) {
+      throw new LocalComputerHttpError(
+        400,
+        "LOCAL_AI_CONTROL_INVALID",
+        "A valid local AI control action is required",
+      );
+    }
+    const payload = isRecord(rawBody.payload) ? rawBody.payload : undefined;
+    try {
+      const result = await available.localAiControl({
+        tenantId: options.pathId(context, "tenantId"),
+        ownerActorId: options.pathId(context, "ownerActorId"),
+        computerId: options.pathId(context, "computerId"),
+        action: rawBody.action,
+        ...(payload ? { payload } : {}),
+        signal: context.req.raw.signal,
+      });
+      return writeJson(context, 200, result);
+    } catch (error) {
+      throw localAiControlRequestError(error);
+    }
+  },
 });
 
 const requireModelSourceManagement = (
@@ -883,6 +920,78 @@ export function registerLocalComputerSystemTelemetryRoutes(
     "/v1/tenants/:tenantId/owners/:ownerActorId/local-computers/:computerId/system-telemetry";
   app.get(path, handlers.getLocalComputerSystemTelemetry);
   app.all(path, (context) => methodNotAllowed(context, "GET"));
+}
+
+const VALID_LOCAL_AI_CONTROL_ACTIONS = new Set<LocalAiControlActionName>([
+  "mesh_status",
+  "set_game_mode",
+  "airlock_status",
+  "update_policy",
+  "update_glossary",
+  "purge_vault",
+  "submit_decision",
+]);
+
+function isLocalAiControlAction(
+  value: unknown,
+): value is LocalAiControlActionName {
+  return (
+    typeof value === "string" &&
+    VALID_LOCAL_AI_CONTROL_ACTIONS.has(value as LocalAiControlActionName)
+  );
+}
+
+const localAiControlRequestError = (error: unknown): Error => {
+  if (error instanceof LocalComputerHttpError) return error;
+  if (error instanceof LocalComputerOfflineError) {
+    return new LocalComputerHttpError(
+      503,
+      "LOCAL_COMPUTER_OFFLINE",
+      "Local Computer is offline",
+    );
+  }
+  if (error instanceof LocalComputerNotFoundError) {
+    return new LocalComputerHttpError(
+      404,
+      "local_computer_not_found",
+      "Local Computer was not found",
+    );
+  }
+  if (error instanceof LocalComputerCapabilityError) {
+    return new LocalComputerHttpError(
+      409,
+      "LOCAL_AI_CONTROL_UNSUPPORTED",
+      error.message,
+    );
+  }
+  if (error instanceof LocalAiControlError) {
+    if (error.code === "LOCAL_AI_CONTROL_UNSUPPORTED") {
+      return new LocalComputerHttpError(409, error.code, error.message);
+    }
+    if (
+      error.code === "LOCAL_AI_CONTROL_TIMEOUT" ||
+      error.code === "LOCAL_AI_CONTROL_EXPIRED"
+    ) {
+      return new LocalComputerHttpError(504, error.code, error.message);
+    }
+    if (error.code === "LOCAL_AI_CONTROL_INVALID") {
+      return new LocalComputerHttpError(400, error.code, error.message);
+    }
+    return new LocalComputerHttpError(502, error.code, error.message);
+  }
+  return error instanceof Error
+    ? error
+    : new Error("Local AI control command failed");
+};
+
+export function registerLocalComputerAiControlRoutes(
+  app: Hono,
+  handlers: Pick<LocalComputerRouteHandlers, "executeLocalComputerAiControl">,
+): void {
+  const path =
+    "/v1/tenants/:tenantId/owners/:ownerActorId/local-computers/:computerId/local-ai-control";
+  app.post(path, handlers.executeLocalComputerAiControl);
+  app.all(path, (context) => methodNotAllowed(context, "POST"));
 }
 
 const computerPermissions = async (

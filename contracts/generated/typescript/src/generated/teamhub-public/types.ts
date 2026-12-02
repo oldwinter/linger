@@ -4830,6 +4830,684 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/local-benchmarks/submissions": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Submit an anonymized local model hardware benchmark run. */
+    post: operations["submitLocalBenchmark"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/local-benchmarks/leaderboard": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List ranked Silicon Leaderboard entries across speed, efficiency, endurance, or agent axes. */
+    get: operations["getLocalBenchmarkLeaderboard"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/local-benchmarks/recommendations": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Recommend optimal local model quantization, KV cache, and concurrency settings for similar hardware. */
+    get: operations["getLocalBenchmarkRecommendations"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/local-computers/{computerId}/compute-mesh": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read multi-machine local compute mesh status and game mode yield state for an owned Local Computer. */
+    get: operations["getLocalComputerComputeMesh"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/local-computers/{computerId}/compute-mesh/game-mode": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /** Enable or disable GPU game-mode auto-yield on an owned Local Computer. */
+    put: operations["setLocalComputerComputeMeshGameMode"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read Privacy Airlock policy, custom glossary, volatile session audit, hybrid routing matrix, and savings cockpit. */
+    get: operations["getPrivacyRouterOverview"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/policy": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Update Privacy Airlock sensitivity mode and block categories. */
+    patch: operations["updatePrivacyRouterPolicy"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/glossary": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /** Replace custom protected terms masked before cloud escalation. */
+    put: operations["updatePrivacyRouterGlossary"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/sessions/{sessionId}/vault": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+        sessionId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Purge volatile in-memory pseudonym mappings for one session on the Local Computer Daemon. */
+    delete: operations["purgePrivacyRouterSessionVault"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/decisions/{decisionId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+        decisionId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Resolve one pending high-risk cloud request airlock gate decision. */
+    post: operations["submitPrivacyRouterDecision"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/routing/{taskKind}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+        taskKind: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Update per-task hybrid local/cloud routing tier and escalation thresholds. */
+    patch: operations["updateHybridRoutingPolicy"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/savings/reference-model": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /** Choose the reference cloud model used to compute local inference savings. */
+    put: operations["setSavingsReferenceModel"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/local-arena/debates": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Run a multi-persona local model cyber debate with moderator synthesis. */
+    post: operations["runLocalArenaDebate"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/local-arena/battles": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Launch an anonymous blind A/B battle between two local models. */
+    post: operations["startLocalArenaBattle"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/local-arena/battles/{battleId}/vote": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        battleId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Submit a blind battle vote, reveal model identities, and update personal Elo ratings. */
+    post: operations["voteLocalArenaBattle"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/local-arena/scoreboard": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read the personal private Elo leaderboard and head-to-head matrix. */
+    get: operations["getLocalArenaScoreboard"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/local-arena/self-refine/proposals": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List pending and reviewed nightly self-refine proposals. */
+    get: operations["listLocalArenaSelfRefineProposals"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/local-arena/self-refine/run": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Trigger an on-demand local self-refine pass over personal Wiki and draft notes. */
+    post: operations["runLocalArenaSelfRefine"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/local-arena/self-refine/proposals/{proposalId}/accept": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        proposalId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Explicitly approve and apply one selected rewrite variant from a self-refine proposal. */
+    post: operations["acceptLocalArenaSelfRefineProposal"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/local-arena/self-refine/proposals/{proposalId}/dismiss": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        proposalId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Dismiss a self-refine proposal without modifying the underlying note. */
+    post: operations["dismissLocalArenaSelfRefineProposal"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/lora-forge/overview": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read idle-gate readiness, latest privacy-scrubbed dataset summary, active job, and LoRA adapter versions. */
+    get: operations["getLoraForgeOverview"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/lora-forge/datasets/build": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Build a privacy-scrubbed local SFT or DPO JSONL training dataset. */
+    post: operations["buildLoraForgeDataset"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/lora-forge/jobs": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Start an idle-gated local MLX or Unsloth/PEFT LoRA training job. */
+    post: operations["startLoraForgeJob"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/lora-forge/jobs/{jobId}/cancel": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        jobId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Pause and cancel a running local LoRA training job. */
+    post: operations["cancelLoraForgeJob"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/lora-forge/adapters/{adapterId}/activate": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        adapterId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Hot-mount a versioned personal LoRA adapter onto its base model. */
+    post: operations["activateLoraForgeAdapter"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/lora-forge/adapters/rollback": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Roll back the active LoRA adapter on a base model to the previous version or base weights. */
+    post: operations["rollbackLoraForgeAdapter"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/lora-forge/sandbox/run": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Compare base model vs personal LoRA outputs side by side on held-out prompts. */
+    post: operations["runLoraForgeSandbox"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/lora-forge/sandbox/{runId}/rate": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        runId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Record a preference vote on one Base vs LoRA comparison prompt. */
+    post: operations["rateLoraForgeSandbox"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/voice-companion/voices": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List locally cloned voice profiles and role assignments. */
+    get: operations["listVoiceCompanionVoices"];
+    put?: never;
+    /** Register a local 10-second reference WAV clip as a cloned voice profile. */
+    post: operations["registerVoiceCompanionVoice"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/voice-companion/voices/{profileId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        profileId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Delete one locally stored cloned voice profile. */
+    delete: operations["deleteVoiceCompanionVoice"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/voice-companion/voices/roles/{role}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        role: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /** Assign a local cloned voice profile to Another Me, podcast host, or co-host. */
+    put: operations["assignVoiceCompanionRole"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/voice-companion/briefings/latest": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read the most recently generated offline daily commute briefing podcast. */
+    get: operations["getLatestVoiceCompanionBriefing"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/voice-companion/briefings/generate": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Generate a local offline daily commute briefing podcast in solo or duo banter style. */
+    post: operations["generateVoiceCompanionBriefing"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/voice-companion/briefings/{briefingId}/playback": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        briefingId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Control briefing playback, chapter navigation, speed, or barge-in Another Me handoff. */
+    post: operations["controlVoiceCompanionBriefingPlayback"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/voice-companion/meeting-coach/state": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read live local-only meeting coach cue cards, quiet mode, and pinned items. */
+    get: operations["getVoiceCompanionMeetingCoachState"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/voice-companion/meeting-coach/quiet-mode": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    /** Toggle live meeting coach quiet mode. */
+    put: operations["setVoiceCompanionMeetingCoachQuietMode"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/voice-companion/meeting-coach/cards/{cardId}/pin": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        cardId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /** Pin or unpin one live meeting coach cue card into meeting notes. */
+    put: operations["pinVoiceCompanionMeetingCoachCard"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -10684,6 +11362,287 @@ export interface components {
     HerdrCoreDocPutResponse: {
       /** Format: int64 */
       version: number;
+    };
+    /** @enum {string} */
+    BenchmarkHardwareClass:
+      | "apple_silicon_uma"
+      | "nvidia_discrete"
+      | "amd_discrete"
+      | "cpu_only";
+    BenchmarkSubmissionInput: {
+      schema_version: string;
+      opt_in: boolean;
+      measured_at?: string;
+      hardware_fingerprint: string;
+      hardware_class?: components["schemas"]["BenchmarkHardwareClass"];
+      architecture?: string;
+      platform?: string;
+      arch?: string;
+      gpu_model: string;
+      memory_total_gb: number;
+      vram_total_gb?: number;
+      model_id: string;
+      quant: string;
+      engine: string;
+      context_window: number;
+      slots: number;
+      kv_quant?: string;
+      prefill_tok_s?: number;
+      decode_tok_s: number;
+      ttft_ms?: number;
+      bandwidth_efficiency_pct?: number | null;
+      tok_s_per_watt?: number | null;
+      average_power_w?: number | null;
+      stability_score?: number;
+      throughput_retention_pct?: number;
+      thermal_throttled?: boolean;
+      json_schema_compliance_pct?: number;
+      tool_call_fidelity_pct?: number;
+      long_context_degradation_ratio?: number;
+      agent_composite_score?: number;
+      bottleneck_kind?: string;
+      integrity_digest?: string;
+    };
+    /** @enum {string} */
+    BenchmarkBadge:
+      | "bandwidth_maximizer"
+      | "efficiency_king"
+      | "thermal_ironman"
+      | "tool_precision_ace";
+    BenchmarkSubmissionRecord: {
+      id: string;
+      /** Format: date-time */
+      submitted_at: string;
+      measured_at: string;
+      hardware_fingerprint: string;
+      hardware_class: components["schemas"]["BenchmarkHardwareClass"];
+      architecture: string;
+      platform: string;
+      arch: string;
+      gpu_model: string;
+      normalized_gpu: string;
+      memory_total_gb: number;
+      vram_total_gb?: number;
+      model_id: string;
+      quant: string;
+      engine: string;
+      context_window: number;
+      slots: number;
+      kv_quant?: string;
+      prefill_tok_s: number;
+      decode_tok_s: number;
+      ttft_ms: number;
+      bandwidth_efficiency_pct?: number | null;
+      tok_s_per_watt?: number | null;
+      average_power_w?: number | null;
+      stability_score: number;
+      throughput_retention_pct: number;
+      thermal_throttled: boolean;
+      json_schema_compliance_pct: number;
+      tool_call_fidelity_pct: number;
+      long_context_degradation_ratio: number;
+      agent_composite_score: number;
+      bottleneck_kind: string;
+      integrity_digest?: string;
+      badges: components["schemas"]["BenchmarkBadge"][];
+    };
+    BenchmarkPercentiles: {
+      speed: number;
+      efficiency?: number | null;
+      endurance: number;
+      agent: number;
+      overall: number;
+    };
+    BenchmarkSubmitResponse: {
+      submission: components["schemas"]["BenchmarkSubmissionRecord"];
+      percentiles: components["schemas"]["BenchmarkPercentiles"];
+      badges: components["schemas"]["BenchmarkBadge"][];
+    };
+    /** @enum {string} */
+    BenchmarkAxis: "speed" | "efficiency" | "endurance" | "agent";
+    BenchmarkLeaderboardEntry: {
+      rank: number;
+      percentile: number;
+      axis_score: number;
+      submission: components["schemas"]["BenchmarkSubmissionRecord"];
+    };
+    BenchmarkLeaderboardResponse: {
+      axis: components["schemas"]["BenchmarkAxis"];
+      total: number;
+      limit: number;
+      offset: number;
+      has_more: boolean;
+      next_offset?: number | null;
+      entries: components["schemas"]["BenchmarkLeaderboardEntry"][];
+    };
+    BenchmarkRecommendationResponse: {
+      gpu_model: string;
+      hardware_class: components["schemas"]["BenchmarkHardwareClass"];
+      memory_gb: number;
+      match_scope: string;
+      sample_count: number;
+      median_decode_tok_s: number;
+      median_prefill_tok_s: number;
+      p90_decode_tok_s: number;
+      best_quant: string;
+      recommended_engine: string;
+      recommended_slots: number;
+      recommended_context_window: number;
+      recommended_kv_quant: string;
+      percentiles?: components["schemas"]["BenchmarkPercentiles"];
+      badges: components["schemas"]["BenchmarkBadge"][];
+    };
+    ComputeMeshPeerStatus: {
+      id: string;
+      display_name: string;
+      endpoint_url: string;
+      transport: string;
+      healthy: boolean;
+      latency_ms?: number;
+      free_vram_gb?: number;
+      total_vram_gb?: number;
+      active_slots?: number;
+      max_slots?: number;
+      queue_depth?: number;
+      thermal_throttled?: boolean;
+      loaded_models?: string[];
+      is_local?: boolean;
+    } & {
+      [key: string]: unknown;
+    };
+    ComputeMeshGameModeStatus: {
+      enabled: boolean;
+      state: string;
+      active_action: string;
+      trigger_process?: string;
+      rerouted_peer_id?: string;
+      cooldown_remaining_s?: number;
+      gpu_utilization_pct?: number;
+    } & {
+      [key: string]: unknown;
+    };
+    ComputeMeshSnapshot: {
+      computer_id?: string;
+      peers: components["schemas"]["ComputeMeshPeerStatus"][];
+      game_mode: components["schemas"]["ComputeMeshGameModeStatus"];
+      failover_target_id?: string;
+      is_local_fallback: boolean;
+      supported?: boolean;
+      online?: boolean;
+      cluster_preview?: {
+        [key: string]: unknown;
+      } | null;
+    } & {
+      [key: string]: unknown;
+    };
+    ComputeMeshGameModeRequest: {
+      enabled: boolean;
+    };
+    PrivacyPolicyState: {
+      /** @enum {string} */
+      mode: "standard" | "strict" | "permissive" | "off";
+      block_categories: string[];
+      max_high_risk_before_block: number;
+      local_classifier_enabled: boolean;
+    } & {
+      [key: string]: unknown;
+    };
+    PrivacyGlossaryEntry: {
+      term: string;
+      category: string;
+      case_sensitive?: boolean;
+      whole_word?: boolean;
+    };
+    TaskRoutingPolicy: {
+      taskKind: string;
+      /** @enum {string} */
+      tier:
+        | "local_only"
+        | "local_first_escalate"
+        | "cloud_with_airlock"
+        | "cloud_direct";
+      latencyBudgetMs: number;
+      minConfidence: number;
+      maxConsecutiveToolErrors: number;
+      maxSchemaRetries: number;
+      requirePrivacyAirlockOnCloud: boolean;
+    } & {
+      [key: string]: unknown;
+    };
+    SavingsCockpitSnapshot: {
+      monthKey: string;
+      referenceModelId: string;
+      month_saved_usd: number;
+      total_saved_tokens: number;
+      local_offload_ratio_pct: number;
+      month_cloud_spent_usd: number;
+      total_local_calls: number;
+      total_cloud_calls: number;
+      total_escalated_calls: number;
+      per_task: {
+        [key: string]: unknown;
+      }[];
+      /** Format: date-time */
+      updated_at: string;
+    } & {
+      [key: string]: unknown;
+    };
+    PrivacyRouterOverview: {
+      computer_id: string;
+      policy: components["schemas"]["PrivacyPolicyState"];
+      glossary: components["schemas"]["PrivacyGlossaryEntry"][];
+      session_audit: {
+        [key: string]: unknown;
+      };
+      pending_decisions: {
+        [key: string]: unknown;
+      }[];
+      routing_policies: {
+        [key: string]: components["schemas"]["TaskRoutingPolicy"];
+      };
+      savings: components["schemas"]["SavingsCockpitSnapshot"];
+      pricing_models: {
+        [key: string]: unknown;
+      }[];
+    } & {
+      [key: string]: unknown;
+    };
+    PrivacyPolicyPatch: {
+      /** @enum {string} */
+      mode?: "standard" | "strict" | "permissive" | "off";
+      block_categories?: string[];
+      max_high_risk_before_block?: number;
+      local_classifier_enabled?: boolean;
+    } & {
+      [key: string]: unknown;
+    };
+    PrivacyGlossaryUpdateRequest: {
+      entries: components["schemas"]["PrivacyGlossaryEntry"][];
+    };
+    PrivacyDecisionSubmitRequest: {
+      /** @enum {string} */
+      choice: "pseudonymize_and_send" | "fallback_local" | "abort";
+    };
+    TaskRoutingPolicyPatch: {
+      /** @enum {string} */
+      tier?:
+        | "local_only"
+        | "local_first_escalate"
+        | "cloud_with_airlock"
+        | "cloud_direct";
+      latencyBudgetMs?: number;
+      minConfidence?: number;
+      maxConsecutiveToolErrors?: number;
+      maxSchemaRetries?: number;
+      requirePrivacyAirlockOnCloud?: boolean;
+    } & {
+      [key: string]: unknown;
+    };
+    SavingsReferenceModelRequest: {
+      model_id: string;
+    };
+    JsonObjectPayload: {
+      [key: string]: unknown;
     };
     /** @description WebRTC audio statistics the browser observed since its previous audio_stats report, as deltas rather than cumulative totals. Reply fields come from the reply track's inbound-rtp stats and packets_sent from the microphone's outbound-rtp stats; a field is absent when the browser does not report it, a replaced reply or microphone track counts from zero, and a counter that went down (packets_lost after late packets) reports 0. No audio or text. */
     VoiceLiveAudioStats: {
@@ -19420,6 +20379,1036 @@ export interface operations {
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
       502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  submitLocalBenchmark: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["BenchmarkSubmissionInput"];
+      };
+    };
+    responses: {
+      /** @description Stored benchmark submission with computed percentiles and badges. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["BenchmarkSubmitResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  getLocalBenchmarkLeaderboard: {
+    parameters: {
+      query?: {
+        axis?: components["schemas"]["BenchmarkAxis"];
+        hardware_class?: components["schemas"]["BenchmarkHardwareClass"];
+        model_id?: string;
+        quant?: string;
+        limit?: number;
+        offset?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Ranked Silicon Leaderboard page. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["BenchmarkLeaderboardResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  getLocalBenchmarkRecommendations: {
+    parameters: {
+      query?: {
+        gpu_model?: string;
+        memory_gb?: number;
+        hardware_class?: components["schemas"]["BenchmarkHardwareClass"];
+        model_id?: string;
+        decode_tok_s?: number;
+        tok_s_per_watt?: number;
+        bandwidth_efficiency_pct?: number;
+        stability_score?: number;
+        thermal_throttled?: boolean;
+        json_schema_compliance_pct?: number;
+        tool_call_fidelity_pct?: number;
+        agent_composite_score?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Hardware peer configuration recommendation. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["BenchmarkRecommendationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  getLocalComputerComputeMesh: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current compute mesh snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ComputeMeshSnapshot"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  setLocalComputerComputeMeshGameMode: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ComputeMeshGameModeRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated game mode yield status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ComputeMeshGameModeStatus"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  getPrivacyRouterOverview: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Combined privacy airlock and hybrid router overview. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PrivacyRouterOverview"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updatePrivacyRouterPolicy: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PrivacyPolicyPatch"];
+      };
+    };
+    responses: {
+      /** @description Updated privacy policy state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PrivacyPolicyState"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updatePrivacyRouterGlossary: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PrivacyGlossaryUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated custom glossary entries. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PrivacyGlossaryEntry"][];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  purgePrivacyRouterSessionVault: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+        sessionId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Session vault purged. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  submitPrivacyRouterDecision: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+        decisionId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PrivacyDecisionSubmitRequest"];
+      };
+    };
+    responses: {
+      /** @description Airlock decision applied. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateHybridRoutingPolicy: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+        taskKind: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["TaskRoutingPolicyPatch"];
+      };
+    };
+    responses: {
+      /** @description Updated task routing policy. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TaskRoutingPolicy"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  setSavingsReferenceModel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["SavingsReferenceModelRequest"];
+      };
+    };
+    responses: {
+      /** @description Recomputed monthly savings snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SavingsCockpitSnapshot"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  runLocalArenaDebate: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Completed cyber debate transcript and synthesis. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  startLocalArenaBattle: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Blind battle pending user vote. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      /** @description Blind battle created pending user vote. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  voteLocalArenaBattle: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        battleId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Revealed battle outcome and Elo deltas. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getLocalArenaScoreboard: {
+    parameters: {
+      query?: {
+        category?: string;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Personal Elo scoreboard. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listLocalArenaSelfRefineProposals: {
+    parameters: {
+      query?: {
+        status?: string;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Self-refine proposal list. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  runLocalArenaSelfRefine: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Newly produced self-refine proposals awaiting human review. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  acceptLocalArenaSelfRefineProposal: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        proposalId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Accepted proposal record. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  dismissLocalArenaSelfRefineProposal: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        proposalId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Dismissed proposal record. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getLoraForgeOverview: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current Personal LoRA Forge overview. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  buildLoraForgeDataset: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Built dataset scrub summary. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      /** @description Created dataset scrub summary. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  startLoraForgeJob: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Training job progress snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  cancelLoraForgeJob: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        jobId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Cancelled training job progress snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  activateLoraForgeAdapter: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        adapterId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Activated adapter version. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  rollbackLoraForgeAdapter: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Rollback result showing the active adapter. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  runLoraForgeSandbox: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Sandbox comparison run. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  rateLoraForgeSandbox: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        runId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Updated sandbox run with recommendation verdict. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listVoiceCompanionVoices: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Voice registry snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  registerVoiceCompanionVoice: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Created voice profile and updated assignments. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  deleteVoiceCompanionVoice: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        profileId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Deletion receipt and remaining role assignments. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  assignVoiceCompanionRole: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        role: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Updated role assignments. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getLatestVoiceCompanionBriefing: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Latest briefing session or null. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  generateVoiceCompanionBriefing: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Generated briefing manifest and initial playback state. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  controlVoiceCompanionBriefingPlayback: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        briefingId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Updated playback state and optional barge-in handoff payload. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getVoiceCompanionMeetingCoachState: {
+    parameters: {
+      query?: {
+        category?: string;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Live meeting coach state snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  setVoiceCompanionMeetingCoachQuietMode: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Updated quiet mode flag. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  pinVoiceCompanionMeetingCoachCard: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        cardId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["JsonObjectPayload"];
+      };
+    };
+    responses: {
+      /** @description Updated coach card. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
       503: components["responses"]["ServiceUnavailable"];
     };
   };

@@ -3,8 +3,9 @@
 The migration target is this fork's database history. Versions `00866` through
 `00869` identify proactive rule records, proactive mandates, Local Computer
 wake authority, and message pins; version `00901` identifies group Room Agent
-mention routing; and version `00903` identifies proactive task subscriptions.
-Their filenames and SQL remain immutable.
+mention routing; version `00903` identifies proactive task subscriptions; and
+version `00922` identifies Local AI Lab benchmark submissions, Privacy Router
+settings, and Compute Mesh preferences. Their filenames and SQL remain immutable.
 
 The upstream migrations below enter the fork as new forward migrations. Each
 import preserves the upstream filename suffix, SQL bytes, and relative order.

@@ -1,0 +1,213 @@
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import path from "node:path";
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import { tempDirectory } from "../test-support.js";
+import {
+  assertLoopbackOnlyUrl,
+  LocalOnlySecurityError,
+  type CapturedFrame,
+  type RecallRecord,
+} from "./types.js";
+import {
+  assertFramePathWithinRoot,
+  LocalVisionIndexer,
+  purgeExpiredRawFrames,
+} from "./vision-indexer.js";
+
+const openServers: http.Server[] = [];
+
+afterEach(async () => {
+  await Promise.all(
+    openServers.splice(0).map(
+      (server) =>
+        new Promise<void>((resolve) => {
+          server.close(() => resolve());
+        }),
+    ),
+  );
+});
+
+async function startLocalServer(
+  handler: (body: string) => { status?: number; json: unknown },
+): Promise<string> {
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const reply = handler(Buffer.concat(chunks).toString("utf8"));
+      res.writeHead(reply.status ?? 200, {
+        "content-type": "application/json",
+      });
+      res.end(JSON.stringify(reply.json));
+    });
+  });
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  openServers.push(server);
+  const { port } = server.address() as AddressInfo;
+  return `http://127.0.0.1:${port}/v1/chat/completions`;
+}
+
+function sampleFrame(): CapturedFrame {
+  return {
+    window: {
+      windowId: "w-figma",
+      appName: "Figma",
+      windowTitle: "LingerX Dashboard Redlines",
+    },
+    capturedAtMs: Date.parse("2026-12-01T12:00:00Z"),
+    mimeType: "image/png",
+    imageBytes: Buffer.from("fake-png-bytes-123456"),
+  };
+}
+
+describe("vision-indexer", () => {
+  it("rejects any non-loopback endpoint with LocalOnlySecurityError before any network request", async () => {
+    const indexer = new LocalVisionIndexer({
+      fetchFn: () => {
+        throw new Error("fetch must never be called for non-loopback URLs");
+      },
+    });
+
+    const badUrls = [
+      "https://api.openai.com/v1/chat/completions",
+      "http://192.168.1.50:11434/v1/chat/completions",
+      "http://10.0.0.5:8080/v1/chat/completions",
+      "http://localhost.evil.com/v1/chat/completions",
+      "http://user:pass@127.0.0.1:11434/v1/chat/completions",
+      "file:///tmp/model",
+    ];
+
+    for (const url of badUrls) {
+      expect(() => assertLoopbackOnlyUrl(url)).toThrow(LocalOnlySecurityError);
+      await expect(
+        indexer.indexFrame(sampleFrame(), {
+          localVlmUrl: url,
+          localVlmModelId: "qwen2.5vl:3b",
+          localOcrUrl: null,
+          inferenceTimeoutMs: 5_000,
+        }),
+      ).rejects.toThrow(LocalOnlySecurityError);
+    }
+
+    // Also rejects non-loopback OCR URL even when VLM URL is loopback.
+    await expect(
+      indexer.indexFrame(sampleFrame(), {
+        localVlmUrl: "http://127.0.0.1:11434/v1/chat/completions",
+        localVlmModelId: "qwen2.5vl:3b",
+        localOcrUrl: "https://ocr.cloud.example.com/extract",
+        inferenceTimeoutMs: 5_000,
+      }),
+    ).rejects.toThrow(LocalOnlySecurityError);
+  });
+
+  it("extracts structured metadata from a real loopback VLM endpoint and strips URL secrets", async () => {
+    const vlmUrl = await startLocalServer(() => ({
+      json: {
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                app_name: "Figma",
+                window_title: "LingerX Dashboard Redlines",
+                summary:
+                  "Reviewing redlined spacing and typography for the Ambient Recall screen.",
+                extracted_text:
+                  "Ambient Recall 100% Local Zero Cloud Upload https://docs.linger.dev/spec?page=2&token=secret99",
+                visual_tags: ["Design", "Dashboard", "design", "Wireframe"],
+                dominant_colors: ["Warm-Gray", "Terracotta", "warm-gray"],
+                urls: [
+                  "https://docs.linger.dev/spec?page=2&token=secret99",
+                  "https://github.com/oldwinter/linger",
+                ],
+              }),
+            },
+          },
+        ],
+      },
+    }));
+
+    const indexer = new LocalVisionIndexer();
+    const result = await indexer.indexFrame(sampleFrame(), {
+      localVlmUrl: vlmUrl,
+      localVlmModelId: "qwen2.5vl:3b",
+      localOcrUrl: null,
+      inferenceTimeoutMs: 5_000,
+    });
+
+    expect(result.app_name).toBe("Figma");
+    expect(result.summary).toContain("Ambient Recall");
+    expect(result.visual_tags).toEqual(["design", "dashboard", "wireframe"]);
+    expect(result.dominant_colors).toEqual(["warm-gray", "terracotta"]);
+    expect(result.urls).toEqual([
+      "https://docs.linger.dev/spec?page=2",
+      "https://github.com/oldwinter/linger",
+    ]);
+  });
+
+  it("purges expired raw frame files on rolling TTL and rejects paths outside framesDir", () => {
+    const dir = tempDirectory();
+    const framesDir = path.join(dir, "frames");
+    mkdirSync(framesDir, { recursive: true });
+
+    const oldFile = path.join(framesDir, "old.png");
+    const freshFile = path.join(framesDir, "fresh.png");
+    writeFileSync(oldFile, "old-bytes");
+    writeFileSync(freshFile, "fresh-bytes");
+
+    const nowMs = Date.parse("2026-12-02T12:00:00Z");
+    const records: RecallRecord[] = [
+      {
+        id: "rec-old",
+        captured_at: "2026-12-01T10:00:00Z", // 26h old
+        app_name: "VS Code",
+        window_title: "old.ts",
+        summary: "Old frame",
+        extracted_text: "",
+        visual_tags: [],
+        dominant_colors: [],
+        urls: [],
+        frame_hash: "h1",
+        raw_frame_path: oldFile,
+        raw_frame_purged_at: null,
+        capture_reason: "window_switch",
+      },
+      {
+        id: "rec-fresh",
+        captured_at: "2026-12-02T11:00:00Z", // 1h old
+        app_name: "VS Code",
+        window_title: "fresh.ts",
+        summary: "Fresh frame",
+        extracted_text: "",
+        visual_tags: [],
+        dominant_colors: [],
+        urls: [],
+        frame_hash: "h2",
+        raw_frame_path: freshFile,
+        raw_frame_purged_at: null,
+        capture_reason: "visual_delta",
+      },
+    ];
+
+    const purged24h = purgeExpiredRawFrames(framesDir, records, 24, nowMs);
+    expect(purged24h.purgedRecordIds).toEqual(["rec-old"]);
+    expect(purged24h.purgedFiles).toBe(1);
+    expect(existsSync(oldFile)).toBe(false);
+    expect(existsSync(freshFile)).toBe(true);
+
+    // 0h TTL deletes all remaining raw frames immediately.
+    const purged0h = purgeExpiredRawFrames(framesDir, records, 0, nowMs);
+    expect(purged0h.purgedRecordIds).toEqual(["rec-old", "rec-fresh"]);
+    expect(existsSync(freshFile)).toBe(false);
+
+    // Path confinement rejects escaping framesDir.
+    expect(() =>
+      assertFramePathWithinRoot(framesDir, path.join(dir, "outside.png")),
+    ).toThrow(LocalOnlySecurityError);
+  });
+});

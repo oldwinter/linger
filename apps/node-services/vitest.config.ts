@@ -18,7 +18,12 @@ export default defineConfig({
         extends: true,
         test: {
           name: "roles",
-          include: ["tests/**/*.test.ts"],
+          include: [
+            "tests/**/*.test.ts",
+            "src/hybrid-router/**/*.test.ts",
+            "src/local-arena/**/*.test.ts",
+            "src/lora-forge/**/*.test.ts",
+          ],
           exclude: [
             ...configDefaults.exclude,
             "tests/agent/**",

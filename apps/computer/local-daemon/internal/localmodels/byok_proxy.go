@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
 )
 
 // piAPIForByokProtocol maps a BYOK wire protocol to Pi's native provider API.
@@ -63,6 +65,14 @@ type byokPathProxy struct {
 }
 
 func startByokPathProxy(creds ByokCredentials, transport http.RoundTripper) (*byokPathProxy, error) {
+	return startByokPathProxyWithAirlock(creds, transport, nil)
+}
+
+func startByokPathProxyWithAirlock(
+	creds ByokCredentials,
+	transport http.RoundTripper,
+	airlock *privacy.AirlockConfig,
+) (*byokPathProxy, error) {
 	reqURL, err := url.Parse(creds.RequestURL())
 	if err != nil || reqURL.Scheme == "" || reqURL.Host == "" {
 		return nil, &ModelSourceError{Code: "BYOK_INVALID_CONFIG", Message: "Endpoint URL format is invalid."}
@@ -84,6 +94,9 @@ func startByokPathProxy(creds ByokCredentials, transport http.RoundTripper) (*by
 		t.DialContext = byokDialContext(strings.EqualFold(reqURL.Scheme, "http"))
 		ownedTransport = t
 		transport = t
+	}
+	if airlock != nil {
+		transport = privacy.NewAirlockRoundTripper(transport, *airlock)
 	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {

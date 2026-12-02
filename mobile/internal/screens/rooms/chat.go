@@ -18,6 +18,7 @@ import (
 	"github.com/egoist/mygo/ui/netimage"
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/components"
+	"github.com/oldwinter/linger/mobile/internal/edgemodel"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/layout"
 	"github.com/oldwinter/linger/mobile/internal/state"
@@ -86,7 +87,13 @@ func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, 
 		// Offline / transient error banner (disappears automatically on recovery).
 		if snap.OfflineViewingCache {
 			ui.Box(c).FillWidth().Padding(6, 12, 0, 12).Children(func() {
-				components.StatusBanner(c, components.ToneWarning, i18n.T("chat.offline_cached"), "", nil)
+				actionLbl := ""
+				var onAction func()
+				if ctl.nav.OnOpenEdgeAssistant != nil {
+					actionLbl = i18n.T("edge.assist.open_btn")
+					onAction = ctl.nav.OnOpenEdgeAssistant
+				}
+				components.StatusBanner(c, components.ToneWarning, i18n.T("chat.offline_cached"), actionLbl, onAction)
 			})
 		} else if snap.TransientError != "" {
 			ui.Box(c).FillWidth().Padding(6, 12, 0, 12).Children(func() {
@@ -265,7 +272,7 @@ func (ctl *Controller) viewMessageRow(c *ui.Context, snap state.Snapshot, roomID
 		// Inline Decision Card sits directly outside the bubble as a first-class elevated surface.
 		if m.Card != nil {
 			card := *m.Card
-			components.DecisionCardView(c, roomID, roomTitle(snap, roomID), card, ctl.decisionStateFor(card.DecisionID), ctl.decisionCallbacks())
+			components.DecisionCardView(c, roomID, roomTitle(snap, roomID), card, ctl.decisionStateFor(card.DecisionID), ctl.decisionCallbacks(snap))
 		}
 
 		// Active reactions & thread replies only (secondary actions live cleanly in the overflow ActionSheet).
@@ -463,10 +470,34 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 	uploading := ctl.uploadingRooms[roomID] > 0
 	sending := ctl.sendingRooms[roomID]
 	sendErr := ctl.sendErrors[roomID]
+	guardRes := ctl.draftGuard[roomID]
+	polishRes := ctl.polishPreview[roomID]
+	undoDraft := ctl.polishUndo[roomID]
 	ctl.mu.Unlock()
+
+	draftGuardEnabled := snap.Prefs.EdgeAI.DraftGuardEnabled() && ctl.store.EdgeModel() != nil
 
 	sendNow := func(text string) {
 		text = strings.TrimSpace(text)
+		// Scenario D: Pre-send Local Secret Guard inspects outgoing drafts before network send.
+		if draftGuardEnabled && text != "" {
+			ctl.mu.Lock()
+			overridden := ctl.secretOverride[roomID] == text
+			ctl.mu.Unlock()
+			if !overridden {
+				if res, err := ctl.store.EdgeModel().GuardAndPolishDraft(context.Background(), text); err == nil && len(res.Findings) > 0 {
+					cp := res
+					ctl.mu.Lock()
+					ctl.draftGuard[roomID] = &cp
+					delete(ctl.polishPreview, roomID)
+					ctl.mu.Unlock()
+					components.HapticWarning()
+					ctl.store.Notify()
+					return
+				}
+			}
+		}
+
 		ctl.mu.Lock()
 		if ctl.sendingRooms[roomID] {
 			ctl.mu.Unlock()
@@ -491,6 +522,10 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 		}
 		ctl.sendingRooms[roomID] = true
 		delete(ctl.sendErrors, roomID)
+		delete(ctl.draftGuard, roomID)
+		delete(ctl.secretOverride, roomID)
+		delete(ctl.polishPreview, roomID)
+		delete(ctl.polishUndo, roomID)
 		ctl.mu.Unlock()
 
 		// Preserve draft text, uploads, and reply target until SendMessage succeeds
@@ -561,6 +596,100 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 					sendNow(ctl.store.GetDraft(roomID))
 				})
 			}
+
+			// Scenario D: Local Secret Guard alert card with one-tap Redact or Send Anyway.
+			if guardRes != nil && len(guardRes.Findings) > 0 {
+				gTone := components.ToneDanger
+				gTitle := i18n.Tf("chat.edge_secret_blocked_title", map[string]any{"count": len(guardRes.Findings)})
+				if guardRes.WarnOnly {
+					gTone = components.ToneWarning
+					gTitle = i18n.Tf("chat.edge_secret_warn_title", map[string]any{"count": len(guardRes.Findings)})
+				}
+				gBg := ex.DangerTint
+				gBorder := t.Danger.Alpha(0.30)
+				if guardRes.WarnOnly {
+					gBg = ex.WarnTint
+					gBorder = t.Warning.Alpha(0.30)
+				}
+				ui.Column(c).FillWidth().Padding(9, 11).Radius(12).Background(gBg).Border(0.75, gBorder).Gap(6).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
+						components.StatusDotPill(c, gTitle, gTone)
+					})
+					for fi, f := range guardRes.Findings {
+						if fi >= 3 {
+							break
+						}
+						ui.Text(c.Key(fi), fmt.Sprintf("\u2022 %s (%s)", f.Label, f.Masked)).FontSize(12).TextColor(t.Text)
+					}
+					ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
+						redactBtn := components.CompactPrimaryButton(c, i18n.T("chat.edge_redact_btn"), theme.IconShield, false)
+						redactBtn.MinHeight(theme.TouchTarget)
+						if redactBtn.Clicked() {
+							components.HapticSuccess()
+							ctl.store.SetDraft(roomID, guardRes.Redacted)
+							ctl.mu.Lock()
+							delete(ctl.draftGuard, roomID)
+							delete(ctl.secretOverride, roomID)
+							ctl.mu.Unlock()
+							ctl.store.SetStatusMessage(i18n.T("chat.edge_redacted_toast"))
+						}
+						overrideBtn := components.CompactSecondaryButton(c, i18n.T("chat.edge_send_anyway_btn"), nil, false)
+						overrideBtn.MinHeight(theme.TouchTarget)
+						if overrideBtn.Clicked() {
+							cur := strings.TrimSpace(ctl.store.GetDraft(roomID))
+							if cur == "" {
+								cur = strings.TrimSpace(guardRes.Original)
+							}
+							ctl.mu.Lock()
+							ctl.secretOverride[roomID] = cur
+							delete(ctl.draftGuard, roomID)
+							ctl.mu.Unlock()
+							sendNow(cur)
+						}
+						dismBtn := components.CompactSecondaryButton(c, i18n.T("common.dismiss"), nil, false)
+						dismBtn.MinHeight(theme.TouchTarget)
+						if dismBtn.Clicked() {
+							ctl.mu.Lock()
+							delete(ctl.draftGuard, roomID)
+							ctl.mu.Unlock()
+						}
+					})
+				})
+			}
+
+			// Scenario D: One-tap offline typo & tone polish preview.
+			if polishRes != nil && polishRes.PolishChanged {
+				ui.Column(c).FillWidth().Padding(9, 11).Radius(12).Background(ex.BrandTint).
+					Border(0.75, ex.Brand.Alpha(0.28)).Gap(6).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
+						components.StatusDotPill(c, i18n.T("chat.edge_polish_preview_title"), components.ToneBrand)
+						if len(polishRes.PolishNotes) > 0 {
+							ui.Text(c, strings.Join(polishRes.PolishNotes, " \u00b7 ")).FontSize(11).TextColor(t.TextMuted).MaxLines(1)
+						}
+					})
+					ui.Text(c, polishRes.Polished).FontSize(12.5).LineHeight(1.38).TextColor(t.Text)
+					ui.Row(c).FillWidth().Gap(6).Children(func() {
+						applyBtn := components.CompactPrimaryButton(c, i18n.T("chat.edge_polish_apply_btn"), theme.IconSparkle, false)
+						applyBtn.MinHeight(theme.TouchTarget)
+						if applyBtn.Clicked() {
+							components.HapticSuccess()
+							ctl.mu.Lock()
+							ctl.polishUndo[roomID] = polishRes.Original
+							delete(ctl.polishPreview, roomID)
+							ctl.mu.Unlock()
+							ctl.store.SetDraft(roomID, polishRes.Polished)
+						}
+						dismBtn := components.CompactSecondaryButton(c, i18n.T("common.dismiss"), nil, false)
+						dismBtn.MinHeight(theme.TouchTarget)
+						if dismBtn.Clicked() {
+							ctl.mu.Lock()
+							delete(ctl.polishPreview, roomID)
+							ctl.mu.Unlock()
+						}
+					})
+				})
+			}
+
 			if replyMsg != nil {
 				ui.Row(c).FillWidth().Padding(5, 10).Radius(10).Background(ex.MutedBg).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
 					ui.Text(c, i18n.Tf("chat.replying_to", map[string]any{"text": replyMsg.Author.DisplayName})).FontSize(12).TextColor(t.TextMuted).MaxLines(1)
@@ -620,6 +749,13 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 				})
 				if area.Changed() {
 					ctl.store.SetDraft(roomID, draft)
+					ctl.mu.Lock()
+					delete(ctl.draftGuard, roomID)
+					delete(ctl.polishPreview, roomID)
+					if ctl.secretOverride[roomID] != strings.TrimSpace(draft) {
+						delete(ctl.secretOverride, roomID)
+					}
+					ctl.mu.Unlock()
 				}
 
 				canSend := !sending && (strings.TrimSpace(draft) != "" || len(uploads) > 0)
@@ -654,13 +790,68 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 						ctl.nav.OnOpenVoice(roomID, roomTitle(snap, roomID))
 					})
 				}
+				if draftGuardEnabled {
+					composerToolChip(c, i18n.T("chat.edge_polish_btn"), func() {
+						ctl.runComposerPolish(roomID)
+					})
+					if undoDraft != "" {
+						composerToolChip(c, i18n.T("chat.edge_polish_undo"), func() {
+							ctl.store.SetDraft(roomID, undoDraft)
+							ctl.mu.Lock()
+							delete(ctl.polishUndo, roomID)
+							ctl.mu.Unlock()
+						})
+					}
+				}
 			})
 		})
 	})
 }
 
-func (ctl *Controller) decisionCallbacks() components.DecisionCardCallbacks {
-	return components.DecisionCardCallbacks{
+// RunComposerPolish runs Scenario D local secret check & offline typo/tone polish
+// on roomID's current composer draft.
+func (ctl *Controller) RunComposerPolish(roomID string) {
+	ctl.runComposerPolish(roomID)
+}
+
+func (ctl *Controller) runComposerPolish(roomID string) {
+	em := ctl.store.EdgeModel()
+	if em == nil {
+		return
+	}
+	draft := strings.TrimSpace(ctl.store.GetDraft(roomID))
+	if draft == "" {
+		return
+	}
+	res, err := em.GuardAndPolishDraft(context.Background(), draft)
+	if err != nil {
+		return
+	}
+	cp := res
+	ctl.mu.Lock()
+	if len(res.Findings) > 0 {
+		ctl.draftGuard[roomID] = &cp
+		delete(ctl.polishPreview, roomID)
+		ctl.mu.Unlock()
+		components.HapticWarning()
+		ctl.store.Notify()
+		return
+	}
+	delete(ctl.draftGuard, roomID)
+	if res.PolishChanged {
+		ctl.polishPreview[roomID] = &cp
+		ctl.mu.Unlock()
+		components.HapticLight()
+		ctl.store.Notify()
+		return
+	}
+	delete(ctl.polishPreview, roomID)
+	ctl.mu.Unlock()
+	ctl.store.SetStatusMessage(i18n.T("chat.edge_polish_clean"))
+}
+
+func (ctl *Controller) decisionCallbacks(snap state.Snapshot) components.DecisionCardCallbacks {
+	cb := components.DecisionCardCallbacks{
 		ResolveURL: func(path string) string {
 			if cl := ctl.store.Client(); cl != nil {
 				return cl.ResolveEndpointURL(path)
@@ -678,6 +869,17 @@ func (ctl *Controller) decisionCallbacks() components.DecisionCardCallbacks {
 		OnOpenCompute:     ctl.nav.OnOpenCompute,
 		OnZoomImage:       ctl.openZoom,
 	}
+	if snap.Prefs.EdgeAI.DecisionTriageEnabled() && ctl.store.EdgeModel() != nil {
+		em := ctl.store.EdgeModel()
+		cb.TriageCard = func(card api.DecisionRequestedMessageCard) *edgemodel.DecisionTriageResult {
+			res, err := em.TriageTeamHubDecision(context.Background(), card)
+			if err != nil {
+				return nil
+			}
+			return &res
+		}
+	}
+	return cb
 }
 
 func (ctl *Controller) openZoom(url, title string) {

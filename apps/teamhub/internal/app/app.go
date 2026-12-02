@@ -34,12 +34,14 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentsendmessage"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/benchmark"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/documenttext"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/localailab"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localidentity"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mailcanvas"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mcpcontext"
@@ -168,6 +170,8 @@ type App struct {
 	collaboration                  *collaboration.Service
 	sessions                       *account.Sessions
 	pairedPhones                   *pairedphone.Service
+	benchmarkHandler               *benchmark.Handler
+	localAiLab                     *localailab.Service
 	mobileEnabled                  bool
 	mobileGateway                  *mobilegateway.Gateway
 	mobileRelays                   *mobilerelay.Service
@@ -499,8 +503,9 @@ func newApp(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte,
 		broker = realtime.NewBroker(cfg.SSEQueueCapacity)
 	}
 	workerContext, stopWorkers := context.WithCancel(context.Background())
+	queries := store.New(pool)
 	return &App{
-		cfg: cfg, pool: pool, queries: store.New(pool), logger: slog.Default(),
+		cfg: cfg, pool: pool, queries: queries, logger: slog.Default(),
 		broker: broker, streamsDone: streamsDone, stopStreams: stopStreams,
 		workerContext: workerContext, stopWorkers: stopWorkers,
 		artifacts: core.artifacts, documentPreviews: document.NewPreviewService(pool, core.artifacts, cfg.DocumentPreviewPublicOrigin, signingKey), signingKey: signingKey, agentManagement: deps.AgentManagement,
@@ -512,6 +517,8 @@ func newApp(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte,
 		documentTextNormalizer: core.documentTextNormalizer,
 		wikiDispatch:           core.wikiDispatch,
 		localSessionNonces:     localidentity.NewNonceCache(),
+		benchmarkHandler:       benchmark.NewHandler(benchmark.NewService(benchmark.NewPostgresRepository(queries))),
+		localAiLab:             localailab.NewService(queries),
 	}
 }
 

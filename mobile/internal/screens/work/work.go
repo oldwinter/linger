@@ -13,6 +13,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/cache"
 	"github.com/oldwinter/linger/mobile/internal/components"
+	"github.com/oldwinter/linger/mobile/internal/edgemodel"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/layout"
 	"github.com/oldwinter/linger/mobile/internal/state"
@@ -144,13 +145,15 @@ type Screen struct {
 	routineDeleteItem  *api.Routine
 
 	// Pocket Notes UI state.
-	pocketDraft        string
-	pocketDirty        bool
-	pocketExpandedDate string
-	pocketDeleteSheet  bool
-	pocketDeleteDate   string
-	pocketActionErr    string
-	pocketSendBusy     bool
+	pocketDraft         string
+	pocketDirty         bool
+	pocketExpandedDate  string
+	pocketDeleteSheet   bool
+	pocketDeleteDate    string
+	pocketActionErr     string
+	pocketSendBusy      bool
+	pocketStructureBusy bool
+	pocketStructured    *edgemodel.StructuredPocketNote
 }
 
 // New constructs a Work screen controller and starts its serialized Pocket Note worker.

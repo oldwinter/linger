@@ -330,7 +330,8 @@ func decodeGatewayCommand(encoded []byte) (protocol.Command, error) {
 		protocol.CommandCapabilityComputerPermission, protocol.CommandCapabilityLocalModels,
 		protocol.CommandCapabilityLocalSpeechAction, protocol.CommandCapabilityLocalAsrTranscribe,
 		protocol.CommandCapabilityLocalTtsAction, protocol.CommandCapabilityLocalTtsSynthesize,
-		protocol.CommandCapabilityModelSource, protocol.CommandCapabilitySystemTelemetry:
+		protocol.CommandCapabilityModelSource, protocol.CommandCapabilitySystemTelemetry,
+		protocol.CommandCapabilityLocalAiControl:
 		// Their handlers decode the generated shape from the frame itself.
 		command.Payload = append(json.RawMessage(nil), encoded...)
 	}
@@ -510,6 +511,7 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 		event.Type == protocol.EventCapabilityLocalTtsSynthesizeSucceeded || event.Type == protocol.EventCapabilityLocalTtsSynthesizeFailed ||
 		event.Type == protocol.EventCapabilityModelSourceSucceeded || event.Type == protocol.EventCapabilityModelSourceFailed ||
 		event.Type == protocol.EventCapabilitySystemTelemetrySucceeded || event.Type == protocol.EventCapabilitySystemTelemetryFailed ||
+		event.Type == protocol.EventCapabilityLocalAiControlSucceeded || event.Type == protocol.EventCapabilityLocalAiControlFailed ||
 		event.Type == protocol.EventLocalModels || event.Type == protocol.EventLocalSpeech || event.Type == protocol.EventLocalTts ||
 		event.Type == protocol.EventProviderPrepared || event.Type == protocol.EventSessionCompacted ||
 		event.Type == protocol.EventModelInvoked || event.Type == protocol.EventComputerToolResult ||

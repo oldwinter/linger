@@ -713,13 +713,13 @@ func TestBrowserCallNotRunNamesACallThatNeverReachedChrome(t *testing.T) {
 		errNoManagedBrowser:   "browser_unavailable",
 		&BrowserCommandError{Code: "BROWSER_UNAVAILABLE", Message: "missing"}: "browser_unavailable",
 		errors.Join(errUserChromeRejected, errors.New("cleanup")):             "browser_connection_invalid",
-		errUserChromeDisconnected:                                 "browser_disconnected",
-		errUserChromeTransient:                                    "browser_connection_failed",
-		errors.Join(errUserChromeDisconnected, errOutcomeUnknown): "",
-		errors.Join(errUserChromeRejected, errOutcomeUnknown):     "",
-		errors.Join(errUserChromeTransient, errOutcomeUnknown):    "",
-		errors.New("page did not load"):                           "",
-		nil:                                                       "",
+		errUserChromeDisconnected:                                             "browser_disconnected",
+		errUserChromeTransient:                                                "browser_connection_failed",
+		errors.Join(errUserChromeDisconnected, errOutcomeUnknown):             "",
+		errors.Join(errUserChromeRejected, errOutcomeUnknown):                 "",
+		errors.Join(errUserChromeTransient, errOutcomeUnknown):                "",
+		errors.New("page did not load"):                                       "",
+		nil:                                                                   "",
 	} {
 		if got := BrowserCallNotRun(err); got != want {
 			t.Fatalf("BrowserCallNotRun(%v) = %q, want %q", err, got, want)

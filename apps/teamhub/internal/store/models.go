@@ -826,6 +826,49 @@ type GmailCanvasDraftLease struct {
 	ExpiresAt    pgtype.Timestamptz `json:"expires_at"`
 }
 
+type LocalBenchmarkSubmission struct {
+	ID                          string             `json:"id"`
+	SubmittedAt                 pgtype.Timestamptz `json:"submitted_at"`
+	MeasuredAt                  string             `json:"measured_at"`
+	HardwareFingerprint         string             `json:"hardware_fingerprint"`
+	HardwareClass               string             `json:"hardware_class"`
+	Architecture                string             `json:"architecture"`
+	Platform                    string             `json:"platform"`
+	Arch                        string             `json:"arch"`
+	GpuModel                    string             `json:"gpu_model"`
+	NormalizedGpu               string             `json:"normalized_gpu"`
+	MemoryTotalGb               int64              `json:"memory_total_gb"`
+	VramTotalGb                 int64              `json:"vram_total_gb"`
+	ModelID                     string             `json:"model_id"`
+	Quant                       string             `json:"quant"`
+	Engine                      string             `json:"engine"`
+	ContextWindow               int64              `json:"context_window"`
+	Slots                       int64              `json:"slots"`
+	KvQuant                     string             `json:"kv_quant"`
+	PrefillTokS                 float64            `json:"prefill_tok_s"`
+	DecodeTokS                  float64            `json:"decode_tok_s"`
+	TtftMs                      float64            `json:"ttft_ms"`
+	BandwidthEfficiencyPct      pgtype.Float8      `json:"bandwidth_efficiency_pct"`
+	TokSPerWatt                 pgtype.Float8      `json:"tok_s_per_watt"`
+	AveragePowerW               pgtype.Float8      `json:"average_power_w"`
+	StabilityScore              float64            `json:"stability_score"`
+	ThroughputRetentionPct      float64            `json:"throughput_retention_pct"`
+	ThermalThrottled            bool               `json:"thermal_throttled"`
+	JsonSchemaCompliancePct     float64            `json:"json_schema_compliance_pct"`
+	ToolCallFidelityPct         float64            `json:"tool_call_fidelity_pct"`
+	LongContextDegradationRatio float64            `json:"long_context_degradation_ratio"`
+	AgentCompositeScore         float64            `json:"agent_composite_score"`
+	BottleneckKind              string             `json:"bottleneck_kind"`
+	IntegrityDigest             string             `json:"integrity_digest"`
+	Badges                      []byte             `json:"badges"`
+}
+
+type LocalComputeMeshConfig struct {
+	ComputerID      string             `json:"computer_id"`
+	GameModeEnabled bool               `json:"game_mode_enabled"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
 type LocalComputer struct {
 	ComputerID            string             `json:"computer_id"`
 	DisplayName           string             `json:"display_name"`
@@ -900,6 +943,16 @@ type LocalComputerTtsSnapshot struct {
 	Snapshot   []byte             `json:"snapshot"`
 	ObservedAt pgtype.Timestamptz `json:"observed_at"`
 	UpdatedAt  pgtype.Timestamptz `json:"updated_at"`
+}
+
+type LocalPrivacyRouterConfig struct {
+	TenantID            string             `json:"tenant_id"`
+	ComputerID          string             `json:"computer_id"`
+	PolicyJson          []byte             `json:"policy_json"`
+	GlossaryJson        []byte             `json:"glossary_json"`
+	RoutingPoliciesJson []byte             `json:"routing_policies_json"`
+	ReferenceModelID    string             `json:"reference_model_id"`
+	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
 }
 
 type MailCanvasDelivery struct {

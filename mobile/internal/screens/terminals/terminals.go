@@ -849,6 +849,15 @@ func (s *Screen) viewBlockedInbox(c *ui.Context, blocked []herdr.Terminal, m lay
 					}
 				})
 
+				// Scenario C: On-device commute risk triage badge for blocked herdr-core prompts.
+				if s.deps.Store != nil && s.deps.Store.Snapshot().Prefs.EdgeAI.DecisionTriageEnabled() {
+					if em := s.deps.Store.EdgeModel(); em != nil {
+						if triage, err := em.TriageHerdrPrompt(context.Background(), term.DisplayName(), term.EffectiveApp(), st.Kind, msg, st.Detail, term.EffectiveCwd()); err == nil {
+							components.EdgeTriageStrip(c, triage)
+						}
+					}
+				}
+
 				// Comfortable >=44pt quick approval keys (Enter, Esc, Up, Down, y, n).
 				quickKeys := []struct {
 					label   string

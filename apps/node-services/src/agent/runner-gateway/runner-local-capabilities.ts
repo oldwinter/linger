@@ -5,6 +5,8 @@ import type {
   CapabilityBrowserFailed,
   CapabilityComputerPermissionFailed,
   CapabilityComputerPermissionSucceeded,
+  CapabilityLocalAiControlFailed,
+  CapabilityLocalAiControlSucceeded,
   CapabilityModelSourceFailed,
   CapabilityModelSourceSucceeded,
   CapabilitySkillsScanned,
@@ -21,9 +23,11 @@ import {
 import {
   FIRST_BROWSER_PAIRING_COMPUTER_VERSION,
   FIRST_BYOK_ENDPOINT_COMPUTER_VERSION,
+  FIRST_LOCAL_AI_CONTROL_COMPUTER_VERSION,
   FIRST_MODEL_SOURCE_COMPUTER_VERSION,
   FIRST_SYSTEM_TELEMETRY_COMPUTER_VERSION,
   isComputerVersionAtLeast,
+  LocalAiControlError,
   LocalBrowserConnectionError,
   LocalComputerCapabilityError,
   LocalComputerNotFoundError,
@@ -32,6 +36,8 @@ import {
   LocalModelSourceError,
   LocalSkillOperationError,
   LocalSystemTelemetryError,
+  type LocalAiControlCommand,
+  type LocalAiControlResult,
   type LocalBrowserConnectionCommand,
   type LocalBrowserConnectionStatus,
   type LocalComputerPermissionCommand,
@@ -114,6 +120,21 @@ export class RunnerLocalCapabilities {
         outcome:
           | CapabilitySystemTelemetrySucceeded
           | CapabilitySystemTelemetryFailed,
+      ) => void;
+      readonly reject: (error: unknown) => void;
+    }
+  >();
+
+  readonly #localAiControlWaiters = new Map<
+    string,
+    {
+      readonly connection: ConnectedRunner;
+      readonly tenantId: string;
+      readonly ownerActorId: string;
+      readonly resolve: (
+        outcome:
+          | CapabilityLocalAiControlSucceeded
+          | CapabilityLocalAiControlFailed,
       ) => void;
       readonly reject: (error: unknown) => void;
     }
@@ -543,6 +564,99 @@ export class RunnerLocalCapabilities {
     return result.telemetry;
   }
 
+  async localAiControl(
+    command: LocalAiControlCommand,
+  ): Promise<LocalAiControlResult> {
+    command.signal?.throwIfAborted();
+    const connection = this.owners
+      .connections()
+      .getConnection(command.computerId);
+    if (!isServingConnection(connection)) {
+      throw new LocalComputerOfflineError();
+    }
+    if (
+      connection.tenantOwners.get(command.tenantId) !== command.ownerActorId
+    ) {
+      throw new LocalComputerNotFoundError();
+    }
+    if (
+      !isComputerVersionAtLeast(
+        connection.hello.daemon_version,
+        FIRST_LOCAL_AI_CONTROL_COMPUTER_VERSION,
+      )
+    ) {
+      throw new LocalComputerCapabilityError(
+        "Local Computer must be upgraded to support Local AI control",
+      );
+    }
+    const commandId = this.context.createId();
+    const envelope = parseAgentToDaemonEnvelope({
+      type: "execute",
+      kind: "local_ai_control",
+      protocol_version: RUNNER_GATEWAY_PROTOCOL_VERSION,
+      command_id: commandId,
+      runner_id: command.computerId,
+      tenant_id: command.tenantId,
+      owner_actor_id: command.ownerActorId,
+      connection_epoch: connection.connectionEpoch,
+      expires_at: new Date(
+        Date.now() + LOCAL_AI_CONTROL_TIMEOUT_MS,
+      ).toISOString(),
+      action: command.action,
+      ...(command.payload ? { payload: command.payload } : {}),
+    });
+    const signal = command.signal;
+    let onAbort: (() => void) | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const outcome = new Promise<
+      CapabilityLocalAiControlSucceeded | CapabilityLocalAiControlFailed
+    >((resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(
+          new LocalAiControlError(
+            "LOCAL_AI_CONTROL_TIMEOUT",
+            "Local Computer did not answer the local AI control command",
+            true,
+          ),
+        );
+      }, LOCAL_AI_CONTROL_TIMEOUT_MS);
+      timer.unref();
+      onAbort = () => reject(signal?.reason);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.#localAiControlWaiters.set(commandId, {
+        connection,
+        tenantId: command.tenantId,
+        ownerActorId: command.ownerActorId,
+        resolve,
+        reject,
+      });
+    });
+    let result:
+      | CapabilityLocalAiControlSucceeded
+      | CapabilityLocalAiControlFailed;
+    try {
+      [, result] = await Promise.all([
+        this.owners.connections().sendToCurrentRunner(envelope),
+        outcome,
+      ]);
+    } finally {
+      clearTimeout(timer);
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+      this.#localAiControlWaiters.delete(commandId);
+    }
+    if (result.outcome === "failed") {
+      throw new LocalAiControlError(
+        result.error.code,
+        result.error.message,
+        result.error.retryable,
+      );
+    }
+    return {
+      action: command.action,
+      result: result.result,
+    };
+  }
+
   /** Fails every browser, permission, model-source, telemetry, and local-skill command waiting on this connection. */
   rejectConnectionWaiters(connection: ConnectedRunner): void {
     for (const [commandId, waiter] of this.#browserWaiters) {
@@ -563,6 +677,11 @@ export class RunnerLocalCapabilities {
     for (const [commandId, waiter] of this.#telemetryWaiters) {
       if (waiter.connection !== connection) continue;
       this.#telemetryWaiters.delete(commandId);
+      waiter.reject(new LocalComputerOfflineError());
+    }
+    for (const [commandId, waiter] of this.#localAiControlWaiters) {
+      if (waiter.connection !== connection) continue;
+      this.#localAiControlWaiters.delete(commandId);
       waiter.reject(new LocalComputerOfflineError());
     }
     for (const [commandId, waiters] of this.#localSkillWaiters) {
@@ -835,6 +954,36 @@ export class RunnerLocalCapabilities {
     this.#telemetryWaiters.delete(envelope.command_id);
     waiter.resolve(envelope);
   }
+
+  receiveLocalAiControlOutcome(
+    connection: ConnectedRunner,
+    envelope:
+      | CapabilityLocalAiControlSucceeded
+      | CapabilityLocalAiControlFailed,
+  ): void {
+    if (
+      envelope.connection_epoch !== connection.connectionEpoch ||
+      connection.tenantOwners.get(envelope.tenant_id) !==
+        envelope.owner_actor_id
+    ) {
+      throw new RunnerGatewayProtocolError(
+        "Runner local AI control outcome identity mismatch",
+      );
+    }
+    const waiter = this.#localAiControlWaiters.get(envelope.command_id);
+    if (!waiter) return;
+    if (
+      waiter.connection !== connection ||
+      waiter.tenantId !== envelope.tenant_id ||
+      waiter.ownerActorId !== envelope.owner_actor_id
+    ) {
+      throw new RunnerGatewayProtocolError(
+        "Runner local AI control command identity mismatch",
+      );
+    }
+    this.#localAiControlWaiters.delete(envelope.command_id);
+    waiter.resolve(envelope);
+  }
 }
 
 export const isLocalSkillOutcome = (
@@ -850,6 +999,7 @@ const COMPUTER_PERMISSION_TIMEOUT_MS = 30_000;
 const MODEL_SOURCE_STATUS_TIMEOUT_MS = 45_000;
 const MODEL_SOURCE_APPLY_TIMEOUT_MS = 180_000;
 const SYSTEM_TELEMETRY_TIMEOUT_MS = 10_000;
+const LOCAL_AI_CONTROL_TIMEOUT_MS = 10_000;
 
 const requireLocalSkillScan = (
   outcome: LocalSkillOutcome,

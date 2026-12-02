@@ -1,0 +1,131 @@
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { MeetingCoachSidebar } from "./meeting-coach-sidebar";
+import type { MeetingCoachStateSnapshot } from "./types";
+
+const sampleCoachState: MeetingCoachStateSnapshot = {
+  privacy: {
+    localOnly: true,
+    cloudUploadBlocked: true,
+    asrEndpointHost: "127.0.0.1:8765",
+    llmEndpointHost: "127.0.0.1:11434",
+  },
+  quietMode: false,
+  pinnedCardIds: ["card-fig"],
+  windowChunkCount: 4,
+  cards: [
+    {
+      id: "card-jargon",
+      category: "jargon_gloss",
+      title: "NRR",
+      summary:
+        "Net Revenue Retention — revenue kept and expanded from existing customers over 12 months.",
+      speaker: "Elena",
+      sourceExcerpt: "Our Q3 NRR reached 118%.",
+      dedupeKey: "jargon:nrr",
+      confidence: 0.92,
+      createdAtMs: 12_000,
+      pinned: false,
+      origin: "deterministic",
+    },
+    {
+      id: "card-fig",
+      category: "key_figure",
+      title: "Budget / Price: $85k",
+      summary: "Marcus cited $85k. Verify scope and billing period.",
+      speaker: "Marcus",
+      sourceExcerpt: "The pilot budget is $85k for Q3.",
+      dedupeKey: "figure:usd:85000",
+      confidence: 0.95,
+      createdAtMs: 25_000,
+      pinned: true,
+      origin: "deterministic",
+    },
+    {
+      id: "card-risk",
+      category: "commitment_or_risk",
+      title: "Security / Compliance Gate",
+      summary: "Marcus surfaced a security review blocker.",
+      followUpQuestion:
+        "Does this need security sign-off before the target launch date?",
+      speaker: "Marcus",
+      sourceExcerpt: "We are blocked on security review.",
+      dedupeKey: "risk:security_compliance_gate",
+      confidence: 0.9,
+      createdAtMs: 42_000,
+      pinned: false,
+      origin: "deterministic",
+    },
+  ],
+};
+
+afterEach(() => {
+  cleanup();
+});
+
+describe("MeetingCoachSidebar", () => {
+  it("displays the local-only shield, filters hint cards, pins to notes, and toggles quiet mode", () => {
+    const onTogglePinCard = vi.fn();
+    const onToggleQuietMode = vi.fn();
+
+    render(
+      <MeetingCoachSidebar
+        onTogglePinCard={onTogglePinCard}
+        onToggleQuietMode={onToggleQuietMode}
+        state={sampleCoachState}
+      />,
+    );
+
+    const badge = screen.getByTestId("local-only-privacy-badge");
+    expect(badge.textContent).toContain("100% Local Audio — Zero Cloud Upload");
+    expect(badge.textContent).toContain("127.0.0.1:8765");
+
+    // All three cards visible initially.
+    expect(screen.getByText("NRR")).toBeInTheDocument();
+    expect(screen.getByText("Budget / Price: $85k")).toBeInTheDocument();
+    expect(screen.getByText("Security / Compliance Gate")).toBeInTheDocument();
+
+    // Filter to Jargon only.
+    fireEvent.click(screen.getByRole("tab", { name: "Jargon" }));
+    expect(screen.getByText("NRR")).toBeInTheDocument();
+    expect(screen.queryByText("Budget / Price: $85k")).not.toBeInTheDocument();
+
+    // Filter to Risks & Questions and inspect suggested follow-up.
+    fireEvent.click(screen.getByRole("tab", { name: "Risks & Questions" }));
+    expect(
+      screen.getByText(
+        "Does this need security sign-off before the target launch date?",
+      ),
+    ).toBeInTheDocument();
+
+    // Pin the risk card.
+    fireEvent.click(screen.getByRole("button", { name: "Pin to notes" }));
+    expect(onTogglePinCard).toHaveBeenCalledWith("card-risk", true);
+
+    // Switch back to All and filter to Pinned only.
+    fireEvent.click(screen.getByRole("tab", { name: "All" }));
+    fireEvent.click(screen.getByRole("button", { name: "1 pinned" }));
+    expect(screen.getByText("Budget / Price: $85k")).toBeInTheDocument();
+    expect(screen.queryByText("NRR")).not.toBeInTheDocument();
+
+    // Toggle Quiet mode.
+    fireEvent.click(screen.getByRole("button", { name: "Active" }));
+    expect(onToggleQuietMode).toHaveBeenCalledWith(true);
+  });
+
+  it("renders the quiet-mode status banner when quietMode is enabled", () => {
+    render(
+      <MeetingCoachSidebar
+        onTogglePinCard={vi.fn()}
+        onToggleQuietMode={vi.fn()}
+        state={{ ...sampleCoachState, quietMode: true }}
+      />,
+    );
+
+    expect(screen.getByRole("status").textContent).toContain(
+      "Quiet mode is on",
+    );
+    expect(screen.getByRole("button", { name: "Quiet" })).toBeInTheDocument();
+  });
+});

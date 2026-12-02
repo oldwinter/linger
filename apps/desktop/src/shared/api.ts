@@ -7,6 +7,22 @@ import type {
   DesktopDriverInstallRequest,
   DesktopDriverInstallState,
 } from "@linger/service-kit/nvidia-driver";
+import type {
+  CompiledRule as SentinelCompiledRule,
+  SentinelConfig,
+  SentinelRuleInput,
+  SentinelSnapshot,
+  SentinelTriggerRecord,
+  SentinelTriggerStatus,
+} from "../main/sentinel/types.js";
+import type { SentinelConfigPatch } from "../main/sentinel/module.js";
+import type {
+  RecallSearchQuery,
+  RecallSearchResult,
+  ScreenRecallConfig,
+  ScreenRecallSnapshot,
+} from "../main/screen-recall/types.js";
+import type { ScreenRecallConfigPatch } from "../main/screen-recall/recall-store.js";
 
 export type {
   DesktopDriverActionResult,
@@ -354,6 +370,42 @@ export interface LingerDesktopApi {
   readonly piRuntime?: {
     prewarm(reason: "byok" | "local" | "pi"): Promise<void>;
   };
+  readonly ambientSentinel?: DesktopAmbientSentinelApi;
+  readonly screenRecall?: DesktopScreenRecallApi;
+}
+
+export interface DesktopAmbientSentinelApi {
+  getSnapshot(): Promise<SentinelSnapshot>;
+  updateConfig(patch: SentinelConfigPatch): Promise<SentinelConfig>;
+  addRule(rule: SentinelRuleInput): Promise<SentinelCompiledRule>;
+  toggleRule(
+    ruleId: string,
+    enabled: boolean,
+  ): Promise<SentinelCompiledRule | null>;
+  removeRule(ruleId: string): Promise<boolean>;
+  pause(durationMs?: number): Promise<void>;
+  resume(): Promise<void>;
+  updateTriggerStatus(
+    triggerId: string,
+    status: SentinelTriggerStatus,
+  ): Promise<SentinelTriggerRecord | null>;
+}
+
+export interface DesktopScreenRecallApi {
+  getSnapshot(): Promise<ScreenRecallSnapshot>;
+  updateConfig(patch: ScreenRecallConfigPatch): Promise<ScreenRecallConfig>;
+  search(query: RecallSearchQuery): Promise<RecallSearchResult>;
+  addBlockedApp(appName: string): Promise<ScreenRecallConfig>;
+  removeBlockedApp(appName: string): Promise<ScreenRecallConfig>;
+  addBlockedTitlePattern(pattern: string): Promise<ScreenRecallConfig>;
+  removeBlockedTitlePattern(pattern: string): Promise<ScreenRecallConfig>;
+  pause(durationMs?: number): Promise<void>;
+  resume(): Promise<void>;
+  deleteLastHour(): Promise<{
+    readonly deletedRecords: number;
+    readonly deletedFiles: number;
+  }>;
+  deleteRecord(recordId: string): Promise<boolean>;
 }
 
 export interface DesktopHerdrCoreDetection {
@@ -460,4 +512,24 @@ export const IPC = {
   voiceWindowShowMain: "voice-window.show-main",
   languageSet: "language.set",
   diagnosticsSave: "diagnostics.save",
+  ambientSentinelGetSnapshot: "ambient-sentinel.get-snapshot",
+  ambientSentinelUpdateConfig: "ambient-sentinel.update-config",
+  ambientSentinelAddRule: "ambient-sentinel.add-rule",
+  ambientSentinelToggleRule: "ambient-sentinel.toggle-rule",
+  ambientSentinelRemoveRule: "ambient-sentinel.remove-rule",
+  ambientSentinelPause: "ambient-sentinel.pause",
+  ambientSentinelResume: "ambient-sentinel.resume",
+  ambientSentinelUpdateTriggerStatus: "ambient-sentinel.update-trigger-status",
+  screenRecallGetSnapshot: "screen-recall.get-snapshot",
+  screenRecallUpdateConfig: "screen-recall.update-config",
+  screenRecallSearch: "screen-recall.search",
+  screenRecallAddBlockedApp: "screen-recall.add-blocked-app",
+  screenRecallRemoveBlockedApp: "screen-recall.remove-blocked-app",
+  screenRecallAddBlockedTitlePattern: "screen-recall.add-blocked-title-pattern",
+  screenRecallRemoveBlockedTitlePattern:
+    "screen-recall.remove-blocked-title-pattern",
+  screenRecallPause: "screen-recall.pause",
+  screenRecallResume: "screen-recall.resume",
+  screenRecallDeleteLastHour: "screen-recall.delete-last-hour",
+  screenRecallDeleteRecord: "screen-recall.delete-record",
 } as const;

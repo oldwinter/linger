@@ -432,6 +432,14 @@ func SearchSourceLabel(src string) string {
 		return T("library.search.source_pocket_note")
 	case "routine":
 		return T("library.search.source_routine")
+	case "memory":
+		return T("library.search.source_memory")
+	case "wiki":
+		return T("library.search.source_wiki")
+	case "hybrid":
+		return T("library.search.source_hybrid")
+	case "semantic":
+		return T("library.search.source_semantic")
 	case "offline_cache", "offline cache":
 		return T("library.search.filter_offline")
 	default:

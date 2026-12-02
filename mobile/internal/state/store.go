@@ -23,6 +23,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/components"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/discovery"
+	"github.com/oldwinter/linger/mobile/internal/edgemodel"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/realtime"
 )
@@ -91,6 +92,8 @@ type Snapshot struct {
 	HostProbes          map[string]HostProbeResult
 	CompanionHealth     *api.CompanionHealth
 	CompanionDevices    []api.CompanionDevice
+	EdgeStatus          edgemodel.EngineStatus
+	PendingHandoffs     int
 }
 
 // Options configures AppStore construction.
@@ -175,6 +178,9 @@ type AppStore struct {
 	hostProbes          map[string]HostProbeResult
 	companionHealth     *api.CompanionHealth
 	companionDevices    []api.CompanionDevice
+	edgeModel           *edgemodel.EdgeModel
+	pendingHandoffs     int
+	memHandoffs         []edgeHandoffJob
 }
 
 // NewAppStore initializes an AppStore with 5 independent per-tab routers.
@@ -219,6 +225,7 @@ func NewAppStore(opts Options) *AppStore {
 		runPresEvents:     map[string][]api.RuntimePresentationEvent{},
 		workingRoomIDs:    map[string]bool{},
 		hostProbes:        map[string]HostProbeResult{},
+		edgeModel:         edgemodel.New(prefs.EdgeAI),
 		Routers: [5]*ui.Router{
 			ui.NewRouter("/rooms"),
 			ui.NewRouter("/live"),
@@ -393,6 +400,8 @@ func (s *AppStore) Snapshot() Snapshot {
 		HostProbes:          probesCopy,
 		CompanionHealth:     healthCopy,
 		CompanionDevices:    append([]api.CompanionDevice(nil), s.companionDevices...),
+		EdgeStatus:          s.edgeModel.Status(),
+		PendingHandoffs:     s.pendingHandoffs + len(s.memHandoffs),
 	}
 }
 
@@ -591,6 +600,9 @@ func (s *AppStore) UpdatePreferences(prefs config.AppPreferences) error {
 	if langChanged || i18n.ActivePreference() != prefs.Language {
 		i18n.SetPreference(prefs.Language)
 	}
+	if s.edgeModel != nil {
+		s.edgeModel.Configure(prefs.EdgeAI)
+	}
 	components.SetHapticsEnabled(prefs.HapticsEnabled())
 	s.notify()
 	return nil
@@ -641,7 +653,10 @@ func (s *AppStore) SetOnline(online bool) {
 		stream.SetOnline(online)
 	}
 	if online && client != nil {
-		go func() { _, _ = s.DrainMessageOutbox(context.Background()) }()
+		go func() {
+			_, _ = s.DrainMessageOutbox(context.Background())
+			_, _ = s.DrainEdgeHandoffOutbox(context.Background())
+		}()
 	}
 	s.notify()
 }
@@ -1095,10 +1110,11 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 		return context.Canceled
 	}
 
-	// Start single /v0/events SSE engine and drain any queued offline messages.
+	// Start single /v0/events SSE engine and drain any queued offline messages & edge handoffs.
 	s.startRealtime(client, myGen)
 	go func() {
 		_, _ = s.DrainMessageOutbox(context.Background())
+		_, _ = s.DrainEdgeHandoffOutbox(context.Background())
 	}()
 
 	profile.LastConnectedAt = time.Now().UTC()
@@ -1529,7 +1545,10 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 				if needHydrate {
 					s.scheduleCoalescedRefresh(ctx, gen)
 				}
-				go func() { _, _ = s.DrainMessageOutbox(ctx) }()
+				go func() {
+					_, _ = s.DrainMessageOutbox(ctx)
+					_, _ = s.DrainEdgeHandoffOutbox(ctx)
+				}()
 			}
 			s.notify()
 		},
@@ -1596,23 +1615,33 @@ func (s *AppStore) openHostCache(ctx context.Context, hostID string) (*cache.Sto
 	s.mu.RLock()
 	dataDir := s.dataDir
 	s.mu.RUnlock()
+	var cs *cache.Store
+	var err error
 	if dataDir == "" {
-		return cache.Open(ctx, ":memory:")
+		cs, err = cache.Open(ctx, ":memory:")
+	} else {
+		safeName := strings.NewReplacer("/", "_", "\\", "_", ":", "_").Replace(hostID)
+		dbPath := filepath.Join(dataDir, "cache", safeName+".sqlite")
+		cs, err = cache.Open(ctx, dbPath)
 	}
-	safeName := strings.NewReplacer("/", "_", "\\", "_", ":", "_").Replace(hostID)
-	dbPath := filepath.Join(dataDir, "cache", safeName+".sqlite")
-	return cache.Open(ctx, dbPath)
+	if err != nil {
+		return nil, err
+	}
+	s.attachCacheEmbedder(cs)
+	return cs, nil
 }
 
 func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenantID string) {
 	rooms, _ := cs.ListRooms(ctx, tenantID)
 	wis, _ := cs.ListWorkItems(ctx, tenantID)
 	docs, _ := cs.ListDocuments(ctx, tenantID)
+	rts, _ := cs.ListRoutines(ctx)
 	var notes []api.PocketNote
 	if tenantID != "" {
 		notes, _ = cs.ListPocketNotes(ctx, tenantID)
 	}
 	stats, _ := cs.Stats(ctx)
+	handoffs, _ := cs.ListOutboxByKind(ctx, OutboxKindEdgeHandoff)
 
 	s.mu.Lock()
 	if len(rooms) > 0 && len(s.rooms) == 0 {
@@ -1621,6 +1650,9 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 	if len(wis) > 0 && len(s.workItems) == 0 {
 		s.workItems = wis
 	}
+	if len(rts) > 0 && len(s.routines) == 0 {
+		s.routines = rts
+	}
 	if len(docs) > 0 && len(s.documents) == 0 {
 		s.documents = docs
 	}
@@ -1628,6 +1660,7 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 		s.pocketNotes = notes
 	}
 	s.cacheStats = stats
+	s.pendingHandoffs = len(handoffs)
 	s.mu.Unlock()
 	s.notify()
 }

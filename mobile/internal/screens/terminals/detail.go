@@ -449,6 +449,14 @@ func (s *Screen) viewDetail(c *ui.Context) {
 						})
 						ui.Text(c, msg).FontSize(13).FontWeight(600).LineHeight(1.35).TextColor(t.Text).MaxLines(3)
 					})
+					// Scenario C: On-device commute risk triage strip on terminal detail blocked prompt.
+					if s.deps.Store != nil && s.deps.Store.Snapshot().Prefs.EdgeAI.DecisionTriageEnabled() {
+						if em := s.deps.Store.EdgeModel(); em != nil {
+							if triage, err := em.TriageHerdrPrompt(context.Background(), term.DisplayName(), term.EffectiveApp(), st.Kind, msg, st.Detail, term.EffectiveCwd()); err == nil {
+								components.EdgeTriageStrip(c, triage)
+							}
+						}
+					}
 				} else if pct, hasProg := st.ProgressPercent(); hasProg && !term.IsFinished() {
 					ui.Column(c).FillWidth().Padding(8, 10).Radius(10).Background(ex.MutedBg).
 						Border(0.75, ex.SubtleBorder).Gap(5).Children(func() {

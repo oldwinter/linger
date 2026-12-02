@@ -1,12 +1,17 @@
 import {
   Activity01Icon,
+  AiBrain01Icon,
   AiChipIcon,
+  Award01Icon,
+  EyeIcon,
+  HeadphonesIcon,
   Idea01Icon,
   KeyboardIcon,
   LanguageSkillIcon,
   LaptopIcon,
-  SmartPhone01Icon,
   Mic01Icon,
+  Shield01Icon,
+  SmartPhone01Icon,
   UserIcon,
 } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
@@ -82,6 +87,34 @@ export function SettingsLayout() {
             icon={<Icon icon={LanguageSkillIcon} size={14} />}
             label={t(settingsMessages.language)}
             to="language"
+          />
+          <p className="hidden px-2 pt-3 pb-1 text-[11px] font-medium tracking-wide text-app-muted uppercase md:block">
+            {t(settingsMessages.localAiLab)}
+          </p>
+          <SettingsLink
+            icon={<Icon icon={Award01Icon} size={14} />}
+            label={t(settingsMessages.localArena)}
+            to="local-arena"
+          />
+          <SettingsLink
+            icon={<Icon icon={Shield01Icon} size={14} />}
+            label={t(settingsMessages.privacyRouter)}
+            to="privacy-router"
+          />
+          <SettingsLink
+            icon={<Icon icon={EyeIcon} size={14} />}
+            label={t(settingsMessages.ambientRecall)}
+            to="ambient-recall"
+          />
+          <SettingsLink
+            icon={<Icon icon={HeadphonesIcon} size={14} />}
+            label={t(settingsMessages.voiceCompanion)}
+            to="voice-companion"
+          />
+          <SettingsLink
+            icon={<Icon icon={AiBrain01Icon} size={14} />}
+            label={t(settingsMessages.modelArena)}
+            to="model-arena"
           />
         </nav>
         <SaveDiagnosticsButton />

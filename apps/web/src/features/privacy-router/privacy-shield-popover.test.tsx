@@ -1,0 +1,186 @@
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type {
+  GlossaryEntry,
+  PendingAirlockDecision,
+  PrivacyPolicyState,
+  SessionAuditSummary,
+} from "./api";
+import { PrivacyShieldPopover } from "./privacy-shield-popover";
+
+afterEach(cleanup);
+
+function sampleAudit(): SessionAuditSummary {
+  return {
+    session_id: "sess-alpha",
+    total_requests: 6,
+    pseudonymized_count: 4,
+    blocked_count: 1,
+    allowed_count: 1,
+    total_masked: 7,
+    total_rehydrated: 5,
+    entity_counts: {
+      API_KEY: 2,
+      EMAIL: 3,
+      INTERNAL_IP: 1,
+      COMPANY: 1,
+    },
+    last_activity: "2026-12-02T16:00:00Z",
+  };
+}
+
+function samplePolicy(): PrivacyPolicyState {
+  return {
+    mode: "standard",
+    block_categories: ["PRIVATE_KEY", "CONTRACT", "SOURCE_CODE"],
+    max_high_risk_before_block: 0,
+    local_classifier_enabled: true,
+  };
+}
+
+function sampleGlossary(): GlossaryEntry[] {
+  return [
+    { term: "Project Nightingale", category: "COMPANY", whole_word: true },
+  ];
+}
+
+function samplePendingDecision(): PendingAirlockDecision {
+  return {
+    decision_id: "dec-1",
+    session_id: "sess-alpha",
+    endpoint: "/v1/messages",
+    reason: "blocked_category:PRIVATE_KEY",
+    entity_counts: { PRIVATE_KEY: 1 },
+    choices: ["pseudonymize_and_send", "fallback_local", "abort"],
+    created_at: "2026-12-02T16:01:00Z",
+  };
+}
+
+describe("PrivacyShieldPopover", () => {
+  it("opens audit popover showing category counts, never raw secrets, and closes on Escape", () => {
+    const onPurgeSession = vi.fn();
+    render(
+      <PrivacyShieldPopover
+        glossary={sampleGlossary()}
+        onPolicyModeChange={vi.fn()}
+        onPurgeSession={onPurgeSession}
+        onUpdateGlossary={vi.fn()}
+        pendingDecisions={[]}
+        policy={samplePolicy()}
+        sessionAudit={sampleAudit()}
+      />,
+    );
+
+    const trigger = screen.getByRole("button", { name: /Privacy Shield/i });
+    expect(trigger).toHaveTextContent("7 masked");
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    fireEvent.click(trigger);
+
+    const dialog = screen.getByRole("dialog", {
+      name: "Session Privacy Shield",
+    });
+    expect(dialog).toBeInTheDocument();
+    expect(dialog).toHaveTextContent("7 masked · 5 restored");
+    expect(dialog).toHaveTextContent("API Keys");
+    expect(dialog).toHaveTextContent("Emails");
+    expect(dialog).toHaveTextContent("Internal IPs");
+    expect(dialog).toHaveTextContent("volatile local RAM");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Purge session vault/i }),
+    );
+    expect(onPurgeSession).toHaveBeenCalledWith("sess-alpha");
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("adds and removes custom glossary terms and updates 3-tier policy mode", async () => {
+    const onUpdateGlossary = vi.fn();
+    const onPolicyModeChange = vi.fn();
+
+    render(
+      <PrivacyShieldPopover
+        glossary={sampleGlossary()}
+        onPolicyModeChange={onPolicyModeChange}
+        onPurgeSession={vi.fn()}
+        onUpdateGlossary={onUpdateGlossary}
+        pendingDecisions={[]}
+        policy={samplePolicy()}
+        sessionAudit={sampleAudit()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Privacy Shield/i }));
+
+    // Add a custom glossary term.
+    const input = screen.getByLabelText("Protected term");
+    fireEvent.change(input, { target: { value: "Helios Core" } });
+    fireEvent.click(screen.getByRole("button", { name: /Add term/i }));
+
+    expect(onUpdateGlossary).toHaveBeenCalledWith([
+      { term: "Project Nightingale", category: "COMPANY", whole_word: true },
+      { term: "Helios Core", category: "COMPANY", whole_word: true },
+    ]);
+
+    // Remove an existing term.
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Remove glossary term Project Nightingale",
+      }),
+    );
+    expect(onUpdateGlossary).toHaveBeenLastCalledWith([]);
+
+    // Switch 3-tier policy mode via Select.
+    const policySelect = screen.getByRole("combobox", {
+      name: "Select privacy airlock policy mode",
+    });
+    fireEvent.click(policySelect);
+    const strictOption = await waitFor(() =>
+      screen.getByRole("option", { name: /Strict/i }),
+    );
+    fireEvent.click(strictOption);
+    expect(onPolicyModeChange).toHaveBeenCalledWith("strict");
+  });
+
+  it("renders pending Decision Card actions when a high-risk request is blocked", () => {
+    const onSubmitDecision = vi.fn();
+    render(
+      <PrivacyShieldPopover
+        glossary={[]}
+        onPolicyModeChange={vi.fn()}
+        onPurgeSession={vi.fn()}
+        onSubmitDecision={onSubmitDecision}
+        onUpdateGlossary={vi.fn()}
+        pendingDecisions={[samplePendingDecision()]}
+        policy={samplePolicy()}
+        sessionAudit={sampleAudit()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Privacy Shield/i }));
+    expect(screen.getByText("Decision required")).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Pseudonymize & send" }),
+    );
+    expect(onSubmitDecision).toHaveBeenCalledWith(
+      "dec-1",
+      "pseudonymize_and_send",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Fallback to local" }));
+    expect(onSubmitDecision).toHaveBeenCalledWith("dec-1", "fallback_local");
+
+    fireEvent.click(screen.getByRole("button", { name: "Abort" }));
+    expect(onSubmitDecision).toHaveBeenCalledWith("dec-1", "abort");
+  });
+});

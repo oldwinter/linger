@@ -282,6 +282,8 @@ func runnerWireDaemonEvents(t *testing.T) []protocol.Event {
 	}
 	capability(protocol.EventCapabilitySystemTelemetrySucceeded, "system_telemetry", "succeeded", map[string]any{"action": "snapshot", "telemetry": telemetrySnapshot})
 	capability(protocol.EventCapabilitySystemTelemetryFailed, "system_telemetry", "failed", map[string]any{"action": "snapshot", "error": failure})
+	capability(protocol.EventCapabilityLocalAiControlSucceeded, "local_ai_control", "succeeded", map[string]any{"action": "mesh_status", "result": map[string]any{"online": true}})
+	capability(protocol.EventCapabilityLocalAiControlFailed, "local_ai_control", "failed", map[string]any{"action": "mesh_status", "error": failure})
 	appendEvent(protocol.EventLocalModels, map[string]any{"type": "runner.local_models", "protocol_version": "2", "runner_id": "computer-1", "sent_at": "2026-10-28T00:00:00Z", "revision": 1, "local_models": map[string]any{"available": false, "reason": map[string]any{"code": "TOOL_NOT_INSTALLED"}, "observed_at": "2026-10-28T00:00:00Z", "pools": []any{}, "models": []any{}}})
 	appendEvent(protocol.EventLocalSpeech, map[string]any{"type": "runner.local_speech", "protocol_version": "2", "runner_id": "computer-1", "sent_at": "2026-10-28T00:00:00Z", "revision": 1, "local_speech": map[string]any{"available": false, "reason": map[string]any{"code": "SPEECH_UNSUPPORTED"}, "observed_at": "2026-10-28T00:00:00Z", "models": []any{}}})
 	appendEvent(protocol.EventLocalTts, map[string]any{"type": "runner.local_tts", "protocol_version": "2", "runner_id": "computer-1", "sent_at": "2026-10-28T00:00:00Z", "revision": 1, "local_tts": map[string]any{"available": false, "reason": map[string]any{"code": "TTS_UNSUPPORTED"}, "observed_at": "2026-10-28T00:00:00Z", "models": []any{}}})

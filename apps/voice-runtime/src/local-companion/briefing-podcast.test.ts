@@ -1,0 +1,317 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import {
+  BriefingPodcastProducer,
+  buildDeterministicBriefingScript,
+  CommutePlaybackController,
+  concatenateChapterWavBuffers,
+  HttpLoopbackLlmClient,
+  type BriefingInput,
+  type LocalJsonLlmClient,
+} from "./briefing-podcast.js";
+import { VoiceCompanionError } from "./loopback.js";
+import {
+  encodeMonoWav16,
+  parseWavPcm,
+  VoiceCloneRegistry,
+  type LocalVoiceCloneTtsAdapter,
+} from "./voice-clone.js";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "linger-briefing-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function makeCleanWav(durationSec: number, sampleRateHz = 16_000): Buffer {
+  const total = Math.round(durationSec * sampleRateHz);
+  const samples = new Float32Array(total);
+  const cycle = Math.round(0.8 * sampleRateHz);
+  const voiced = Math.round(0.55 * sampleRateHz);
+  for (let i = 0; i < total; i += 1) {
+    const active = i % cycle < voiced;
+    samples[i] = active
+      ? 0.3 * Math.sin((2 * Math.PI * 220 * i) / sampleRateHz)
+      : 0;
+  }
+  return encodeMonoWav16(samples, sampleRateHz);
+}
+
+const sampleBriefingInput: BriefingInput = {
+  dateLabel: "Wednesday, Dec 2",
+  listenerName: "Alex",
+  awayRecap: [
+    {
+      roomName: "Core Platform",
+      summary:
+        "Zero-downtime migration plan passed review with two open benchmarks.",
+      unreadCount: 9,
+      highlightedBy: "Sam",
+    },
+  ],
+  calendarEvents: [
+    {
+      title: "Architecture Sync",
+      startTime: "10:00 AM",
+      endTime: "10:45 AM",
+      location: "Room B",
+      notes: "Finalize Q1 latency targets.",
+    },
+  ],
+  meetingFollowUps: [
+    {
+      meetingTitle: "Q4 Planning",
+      action: "Share revised rollout checklist with QA",
+      owner: "Alex",
+      dueAt: "Thursday",
+      status: "pending_decision",
+    },
+  ],
+  pocketNotes: [
+    {
+      title: "Commute thought",
+      content: "Test local voice cloning quality on AirPods microphone.",
+    },
+  ],
+  highlights: [
+    {
+      source: "LLM Wiki",
+      summary: "Offline Whisper accuracy improved 12% after VAD tuning.",
+      importance: "high",
+    },
+  ],
+};
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("BriefingPodcastProducer", () => {
+  it("builds structured solo and duo deterministic scripts covering every briefing section", () => {
+    const solo = buildDeterministicBriefingScript({
+      input: sampleBriefingInput,
+      style: "solo",
+      hostName: "Alex Clone",
+    });
+    expect(solo.chapters.length).toBeGreaterThanOrEqual(5);
+    expect(solo.chapters.every((ch) => ch.speakerRole === "podcast_host")).toBe(
+      true,
+    );
+    expect(solo.chapters.map((ch) => ch.text).join(" ")).toContain(
+      "Core Platform",
+    );
+    expect(solo.chapters.map((ch) => ch.text).join(" ")).toContain(
+      "Architecture Sync",
+    );
+
+    const duo = buildDeterministicBriefingScript({
+      input: sampleBriefingInput,
+      style: "duo",
+      hostName: "Alex Clone",
+      coHostName: "Maya",
+    });
+    const speakers = new Set(duo.chapters.map((ch) => ch.speakerRole));
+    expect(speakers.has("podcast_host")).toBe(true);
+    expect(speakers.has("co_host")).toBe(true);
+  });
+
+  it("uses loopback local LLM output when valid and falls back cleanly on invalid JSON", async () => {
+    const dir = await makeTempDir();
+    const registry = new VoiceCloneRegistry({ storageDir: dir });
+    const hostProfile = await registry.registerProfile({
+      id: "host-alex",
+      name: "Alex Voice",
+      role: "podcast_host",
+      wavAudio: makeCleanWav(10),
+    });
+    const coHostProfile = await registry.registerProfile({
+      id: "cohost-maya",
+      name: "Maya Voice",
+      role: "co_host",
+      wavAudio: makeCleanWav(10),
+    });
+
+    const validLlm: LocalJsonLlmClient = {
+      endpointUrl: "http://127.0.0.1:11434",
+      completeJson: vi.fn(async () =>
+        JSON.stringify({
+          title: "Morning Commute Duo",
+          chapters: [
+            {
+              title: "Opening Catch-Up",
+              speakerRole: "podcast_host",
+              text: "Welcome back Alex! Core Platform approved the migration plan overnight.",
+            },
+            {
+              title: "Calendar & Decisions",
+              speakerRole: "co_host",
+              text: "You have Architecture Sync at 10 AM and a rollout checklist decision due Thursday.",
+            },
+          ],
+        }),
+      ),
+    };
+
+    const synthCalls: string[] = [];
+    const mockTts: LocalVoiceCloneTtsAdapter = {
+      endpointUrl: "http://127.0.0.1:8090",
+      async synthesize(input) {
+        synthCalls.push(input.voiceProfileId ?? "none");
+        const wavAudio = makeCleanWav(2, 16_000);
+        return {
+          wavAudio,
+          sampleRateHz: 16_000,
+          durationMs: 2_000,
+          contentType: "audio/wav",
+        };
+      },
+    };
+
+    const producer = new BriefingPodcastProducer({
+      voiceRegistry: registry,
+      llmClient: validLlm,
+      ttsAdapter: mockTts,
+    });
+
+    const manifest = await producer.produce({
+      input: sampleBriefingInput,
+      style: "duo",
+      targetDurationSec: 240,
+    });
+
+    expect(manifest.generatedBy).toBe("local_llm");
+    expect(manifest.audioFormat).toBe("audio/wav");
+    expect(manifest.chapters).toHaveLength(2);
+    expect(manifest.chapters[0]?.speaker).toBe("Alex Voice");
+    expect(manifest.chapters[0]?.voiceProfileId).toBe(hostProfile.id);
+    expect(manifest.chapters[0]?.startMs).toBe(0);
+    expect(manifest.chapters[0]?.endMs).toBe(2_000);
+    expect(manifest.chapters[1]?.speaker).toBe("Maya Voice");
+    expect(manifest.chapters[1]?.voiceProfileId).toBe(coHostProfile.id);
+    expect(manifest.chapters[1]?.startMs).toBe(2_000);
+    expect(manifest.chapters[1]?.endMs).toBe(4_000);
+    expect(manifest.totalDurationMs).toBe(4_000);
+    expect(synthCalls).toEqual(["host-alex", "cohost-maya"]);
+
+    const merged = concatenateChapterWavBuffers(
+      manifest.chapters.map((ch) =>
+        Buffer.from(ch.audioBase64 ?? "", "base64"),
+      ),
+      250,
+    );
+    const parsedMerged = parseWavPcm(merged);
+    expect(parsedMerged.durationSec).toBeCloseTo(4.25, 2);
+
+    // Invalid LLM output should fall back without failing the briefing.
+    const brokenLlm: LocalJsonLlmClient = {
+      endpointUrl: "http://127.0.0.1:11434",
+      completeJson: vi.fn(async () => "not valid json"),
+    };
+    const fallbackProducer = new BriefingPodcastProducer({
+      voiceRegistry: registry,
+      llmClient: brokenLlm,
+    });
+    const fallbackManifest = await fallbackProducer.produce({
+      input: sampleBriefingInput,
+      style: "solo",
+      synthesizeAudio: false,
+    });
+    expect(fallbackManifest.generatedBy).toBe("deterministic_fallback");
+    expect(fallbackManifest.audioFormat).toBe("script_only");
+    expect(fallbackManifest.chapters.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("rejects non-loopback LLM endpoints", () => {
+    expect(
+      () =>
+        new HttpLoopbackLlmClient({
+          endpointUrl: "https://api.anthropic.com",
+          model: "local-qwen",
+        }),
+    ).toThrowError(
+      expect.objectContaining({ code: "privacy_non_loopback_endpoint" }),
+    );
+  });
+});
+
+describe("CommutePlaybackController", () => {
+  it("supports play/pause/seek/chapters/speed and barge-in handoff with rewind", async () => {
+    const producer = new BriefingPodcastProducer();
+    const manifest = await producer.produce({
+      input: sampleBriefingInput,
+      style: "duo",
+      synthesizeAudio: false,
+    });
+
+    let now = 1_000;
+    const controller = new CommutePlaybackController(manifest, {
+      nowMs: () => now,
+    });
+    const seenKinds: string[] = [];
+    const unsubscribe = controller.subscribe((state) => {
+      seenKinds.push(state.kind);
+    });
+
+    expect(controller.getState().kind).toBe("idle");
+
+    controller.play();
+    expect(controller.getState().kind).toBe("playing");
+
+    controller.setPlaybackRate(1.5);
+    expect(controller.getState().playbackRate).toBe(1.5);
+
+    controller.advanceByMs(4_000); // +6000ms at 1.5x
+    expect(controller.getState().positionMs).toBe(6_000);
+
+    controller.pause();
+    expect(controller.getState().kind).toBe("paused");
+
+    controller.skipToChapter(1);
+    const secondChapter = manifest.chapters[1]!;
+    expect(controller.getState().chapterIndex).toBe(1);
+    expect(controller.getState().positionMs).toBe(secondChapter.startMs);
+
+    controller.resume();
+    controller.advanceByMs(3_000); // +4500ms into chapter 1
+    const positionBeforeBargeIn = controller.getState().positionMs;
+
+    now = 9_500;
+    const handoff = controller.bargeIn({
+      utterance: "Ask Sam whether the latency benchmark blocks Friday launch.",
+    });
+    expect(handoff.chapterId).toBe(secondChapter.chapterId);
+    expect(handoff.chapterTitle).toBe(secondChapter.title);
+    expect(handoff.userUtterance).toContain("latency benchmark");
+    expect(controller.getState().kind).toBe("handed_off");
+
+    // Playing directly while handoff is active throws.
+    expect(() => controller.play()).toThrow(VoiceCompanionError);
+
+    // Completing handoff resumes with a 2s rewind for context continuity.
+    const resumed = controller.completeHandoff({
+      resume: true,
+      rewindMs: 2_000,
+    });
+    expect(resumed.kind).toBe("playing");
+    expect(resumed.positionMs).toBe(Math.max(0, positionBeforeBargeIn - 2_000));
+
+    // Seeking to end reaches completed.
+    const ended = controller.seekToMs(manifest.totalDurationMs + 500);
+    expect(ended.kind).toBe("completed");
+
+    unsubscribe();
+    expect(seenKinds).toContain("handed_off");
+    expect(seenKinds).toContain("completed");
+  });
+});

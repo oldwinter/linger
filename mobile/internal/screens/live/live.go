@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui/netimage"
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/components"
+	"github.com/oldwinter/linger/mobile/internal/edgemodel"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/layout"
 	"github.com/oldwinter/linger/mobile/internal/state"
@@ -575,6 +576,16 @@ func (ctl *Controller) viewApprovalsInbox(c *ui.Context, snap state.Snapshot) {
 		OnOpenCompute:     ctl.OpenComputeSection,
 		OnZoomImage:       ctl.openZoom,
 		OnJumpToRoom:      ctl.nav.OnOpenRoom,
+	}
+	if snap.Prefs.EdgeAI.DecisionTriageEnabled() && ctl.store.EdgeModel() != nil {
+		em := ctl.store.EdgeModel()
+		cb.TriageCard = func(card api.DecisionRequestedMessageCard) *edgemodel.DecisionTriageResult {
+			res, err := em.TriageTeamHubDecision(context.Background(), card)
+			if err != nil {
+				return nil
+			}
+			return &res
+		}
 	}
 
 	for _, item := range snap.PendingDecisions {

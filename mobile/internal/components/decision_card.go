@@ -2,6 +2,7 @@ package components
 
 import (
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -10,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/netimage"
 	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/edgemodel"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/theme"
 )
@@ -22,6 +24,7 @@ type DecisionCardCallbacks struct {
 	OnOpenCompute      func(computerID, section string) // browser_connection / computer_permission
 	OnZoomImage        func(url, title string)
 	OnJumpToRoom       func(roomID string)
+	TriageCard         func(card api.DecisionRequestedMessageCard) *edgemodel.DecisionTriageResult
 	ShowSourceRoomChip bool
 }
 
@@ -40,6 +43,9 @@ type DecisionCardState struct {
 	// Cached editor.DiffState per patch string so diff buffers are not rebuilt every frame.
 	diffPatch string
 	diffState *editor.DiffState
+	// Cached Scenario C on-device commute risk triage result per card revision.
+	triageKey    string
+	triageResult *edgemodel.DecisionTriageResult
 }
 
 // SetBusy marks a decision action in flight (or clears it when empty) to prevent duplicate taps.
@@ -111,6 +117,65 @@ func reconstructUnifiedPatchSides(patch string) (oldText, newText string) {
 		}
 	}
 	return strings.Join(oldLines, "\n"), strings.Join(newLines, "\n")
+}
+
+func (s *DecisionCardState) triageForCard(card api.DecisionRequestedMessageCard, fn func(api.DecisionRequestedMessageCard) *edgemodel.DecisionTriageResult) *edgemodel.DecisionTriageResult {
+	if fn == nil {
+		return nil
+	}
+	key := fmt.Sprintf("%s:%d:%s", card.DecisionID, card.Version, card.Status)
+	s.mu.Lock()
+	if s.triageKey == key && s.triageResult != nil {
+		res := s.triageResult
+		s.mu.Unlock()
+		return res
+	}
+	s.mu.Unlock()
+
+	computed := fn(card)
+	s.mu.Lock()
+	s.triageKey = key
+	s.triageResult = computed
+	s.mu.Unlock()
+	return computed
+}
+
+// EdgeTriageStrip renders a compact, glanceable commute risk triage card
+// (SAFE / REVIEW / HIGH RISK badge + 1-to-3 bullets) shared by Decision Cards
+// and herdr-core blocked terminal approvals.
+func EdgeTriageStrip(c *ui.Context, res edgemodel.DecisionTriageResult) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+	tone := ToneSuccess
+	badgeLbl := i18n.T("edge.triage.safe")
+	switch res.Risk {
+	case edgemodel.RiskHigh:
+		tone = ToneDanger
+		badgeLbl = i18n.T("edge.triage.high")
+	case edgemodel.RiskReview:
+		tone = ToneWarning
+		badgeLbl = i18n.T("edge.triage.review")
+	}
+	bg, fg := toneColors(t, tone)
+	ms := res.LatencyMs
+	if ms < 1 {
+		ms = 1
+	}
+	ui.Column(c).FillWidth().Padding(8, 10).Radius(11).Background(bg).
+		Border(0.75, fg.Alpha(0.26)).Gap(4).
+		Role(ui.RoleStatus).Label(i18n.Tf("edge.triage.a11y", map[string]any{"risk": badgeLbl})).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
+			StatusDotPill(c, badgeLbl, tone)
+			ui.Text(c, i18n.Tf("edge.triage.meta", map[string]any{"ms": ms})).
+				FontSize(11).FontWeight(500).TextColor(ex.TextSubtle).NoWrap()
+		})
+		for i, bullet := range res.Bullets {
+			if i >= 3 {
+				break
+			}
+			ui.Text(c, "\u2022 "+bullet).FontSize(12).LineHeight(1.32).TextColor(t.Text)
+		}
+	})
 }
 
 // DecisionCardView renders any of Linger's 12 typed DecisionRequestedMessageCard kinds
@@ -191,6 +256,13 @@ func DecisionCardView(
 				ui.Text(c, meta).FontSize(12.5).LineHeight(1.35).TextColor(t.TextMuted)
 			}
 		})
+
+		// Scenario C: On-device commute risk triage badge + 1-to-3 bullet summary.
+		if pending && cb.TriageCard != nil {
+			if triage := st.triageForCard(card, cb.TriageCard); triage != nil {
+				EdgeTriageStrip(c, *triage)
+			}
+		}
 
 		// Kind-specific rich body & actions (all 12 real TeamHub decision kinds).
 		switch card.Kind {

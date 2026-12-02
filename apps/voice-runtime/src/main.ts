@@ -14,9 +14,14 @@ import { startBridgeServer } from "./bridge-server.js";
 import {
   calculateWorkerLoad,
   loadBridgeConfig,
+  loadCompanionConfig,
   loadConfig,
   maxSessions,
 } from "./config.js";
+import {
+  startCompanionHttpServer,
+  VoiceCompanionService,
+} from "./local-companion/companion-service.js";
 
 export interface WorkerMainOptions {
   argv?: string[];
@@ -40,7 +45,8 @@ export async function runWorkerMain(options: WorkerMainOptions = {}) {
   const recorder = argv.includes("--recorder");
   const live = argv.includes("--live");
   const bridge = argv.includes("--bridge");
-  if ([recorder, live, bridge].filter(Boolean).length > 1)
+  const companion = argv.includes("--companion");
+  if ([recorder, live, bridge, companion].filter(Boolean).length > 1)
     throw new Error("Worker roles are exclusive");
   const production = env.NODE_ENV === "production";
 
@@ -84,6 +90,30 @@ export async function runWorkerMain(options: WorkerMainOptions = {}) {
       logger,
     });
     logger.log("info", "voice_bridge.listening", { port: server.port });
+    if (registerProcessHandlers) {
+      const stop = () => {
+        void server.close().finally(() => process.exit(0));
+      };
+      process.once("SIGTERM", stop);
+      process.once("SIGINT", stop);
+    }
+    return;
+  }
+
+  if (companion) {
+    const companionConfig = loadCompanionConfig(env);
+    const logger =
+      options.logger ?? createJsonLogger({ service: "voice-companion" });
+    const service = new VoiceCompanionService({
+      storageDir: companionConfig.storageDir,
+      asrEndpointUrl: companionConfig.asrEndpointUrl,
+      authToken: companionConfig.token,
+      logger,
+    });
+    const server = await startCompanionHttpServer(service, {
+      port: companionConfig.healthPort,
+    });
+    logger.log("info", "voice_companion.listening", { port: server.port });
     if (registerProcessHandlers) {
       const stop = () => {
         void server.close().finally(() => process.exit(0));

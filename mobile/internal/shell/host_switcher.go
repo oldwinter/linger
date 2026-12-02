@@ -213,6 +213,17 @@ func (s *Shell) viewHostSwitcherSheet(c *ui.Context, snap state.Snapshot) {
 					})
 				}
 
+				// Optional Scenario E offline Mini Another Me launcher when enabled.
+				if snap.Prefs.EdgeAI.EmergencyAssistEnabled() {
+					assistBtn := components.PrimaryTouchButton(c, i18n.T("edge.assist.open_btn"), false)
+					assistBtn.FillWidth()
+					if assistBtn.Clicked() {
+						components.HapticLight()
+						s.hostSwitcherOpen = false
+						s.edgeAssistOpen = true
+					}
+				}
+
 				// Footer: Open full Connection Hub or Close.
 				ui.Row(c).FillWidth().Gap(8).Children(func() {
 					hubBtn := components.SecondaryTouchButton(c, i18n.T("rooms.open_hub"), false)

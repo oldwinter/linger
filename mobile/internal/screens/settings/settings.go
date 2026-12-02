@@ -50,6 +50,7 @@ type Deps struct {
 	OnClearCache            func(ctx context.Context) error
 	OnHapticsChanged        func(bool)
 	OnComposerReturnChanged func(sendOnEnter bool)
+	OnOpenEdgeAssistant     func()
 	ShowToast               func(msg string)
 	ShowErrorToast          func(msg string)
 	OnNotify                func()
@@ -138,6 +139,10 @@ type Screen struct {
 	clearCacheConfirm  bool
 	prefsNotice        string
 	prefsError         string
+	edgeBridgeDraft    string
+	edgeBridgeInit     bool
+	edgeProbeBusy      bool
+	edgeReindexBusy    bool
 }
 
 // New constructs a Settings screen controller and checks biometric availability.

@@ -195,6 +195,11 @@ describe("Settings surfaces", () => {
       "Voice",
       "System",
       "Language",
+      "Silicon Arena & Mesh",
+      "Privacy & Router",
+      "Ambient & Recall",
+      "Offline Voice",
+      "Arena & LoRA Forge",
     ]);
     expect(
       await screen.findByRole("button", { name: "Edit display name" }),
@@ -350,6 +355,11 @@ describe("Settings surfaces", () => {
       "Voice",
       "System",
       "Language",
+      "Silicon Arena & Mesh",
+      "Privacy & Router",
+      "Ambient & Recall",
+      "Offline Voice",
+      "Arena & LoRA Forge",
     ]);
     for (const link of links) {
       expect(link).toHaveClass("shrink-0");
