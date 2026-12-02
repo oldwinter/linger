@@ -7,7 +7,7 @@
 import { lstat, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { readPrivate, type Instance } from "./instance.js";
-import type { SetupChoice, SetupSelection } from "./setup-plan.js";
+import type { SetupChoice, SetupSelection } from "./setup-selection.js";
 import type { InstallerEvent } from "./events.js";
 
 const MAX_LEGACY_CONTROL_BYTES = 64 * 1024;

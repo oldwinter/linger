@@ -64,8 +64,8 @@ describe("ChangelogClient", () => {
   it("resolves GitHub Releases and CDN changelog candidate URLs in priority order", () => {
     const gh = changelogFeedUrls(DEFAULT_FEED_URL, "beta");
     expect(gh.map((u) => u.toString())).toEqual([
-      "https://github.com/simplexai-labs/linger/releases/download/channel-beta/changelog.json",
-      "https://github.com/simplexai-labs/linger/releases/latest/download/changelog.json",
+      `${DEFAULT_FEED_URL}/download/channel-beta/changelog.json`,
+      `${DEFAULT_FEED_URL}/latest/download/changelog.json`,
     ]);
 
     const cdn = changelogFeedUrls("https://cdn.example.com/linger", "stable");

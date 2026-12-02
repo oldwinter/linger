@@ -6,6 +6,26 @@ import {
   type Instance,
 } from "./instance.js";
 export type SetupChoice = "local-models" | "codex" | "claude" | "pi";
+export type RuntimeChoice = Exclude<SetupChoice, "local-models">;
+/**
+ * Runtime and model source are separate: local models also run behind a
+ * runtime, and only they need the local stack's gateway. The stored choice
+ * names one combination per runtime; "local-models" is the local source served
+ * by Pi, the only runtime the local stack binds today.
+ */
+export type ModelSource = "local" | "runtime" | "byok";
+export interface SetupSelection {
+  runtime: RuntimeChoice;
+  modelSource: ModelSource;
+}
+export function setupSelection(
+  choice: SetupChoice | SetupSelection,
+): SetupSelection {
+  if (typeof choice !== "string") return choice;
+  return choice === "local-models"
+    ? { runtime: "pi", modelSource: "local" }
+    : { runtime: choice, modelSource: "runtime" };
+}
 
 /**
  * Whether local-model planning shares GPUs that other programs also use.

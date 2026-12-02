@@ -107,11 +107,13 @@ function isBlockedIpv4([a, b, c, d]: [
   number,
 ]): boolean {
   // Unspecified / current network (0.0.0.0/8), link-local & AWS/GCP/Azure IMDS
-  // (169.254.0.0/16), and Alibaba Cloud IMDS (100.100.100.200).
+  // (169.254.0.0/16), Alibaba Cloud IMDS (100.100.100.200), multicast
+  // (224.0.0.0/4), and reserved / broadcast (240.0.0.0/4).
   return (
     a === 0 ||
     (a === 169 && b === 254) ||
-    (a === 100 && b === 100 && c === 100 && d === 200)
+    (a === 100 && b === 100 && c === 100 && d === 200) ||
+    a >= 224
   );
 }
 

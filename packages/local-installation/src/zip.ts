@@ -177,7 +177,7 @@ export async function extractZip(
 ): Promise<void> {
   const strip = options.strip ?? 0;
   if (!Number.isSafeInteger(strip) || strip < 0)
-    throw new Error("Invalid zip strip count.");
+    throw new Error("Invalid zip strip option.");
   const signal = options.signal;
   signal?.throwIfAborted();
   const maxBytes = validateLimit(
@@ -290,6 +290,7 @@ export async function extractZip(
 
   const createdFiles: string[] = [];
   const createdDirs: string[] = [];
+  signal?.throwIfAborted();
   try {
     if (planned.length > 0)
       await mkdir(resolvedRoot, { recursive: true, mode: 0o700 });
@@ -337,10 +338,12 @@ export async function extractZip(
       }
     }
   } catch (error) {
-    for (let i = createdFiles.length - 1; i >= 0; i--)
-      await rm(createdFiles[i]!, { force: true }).catch(() => {});
-    for (let i = createdDirs.length - 1; i >= 0; i--)
-      await rmdir(createdDirs[i]!).catch(() => {});
+    if (!signal?.aborted) {
+      for (let i = createdFiles.length - 1; i >= 0; i--)
+        await rm(createdFiles[i]!, { force: true }).catch(() => {});
+      for (let i = createdDirs.length - 1; i >= 0; i--)
+        await rmdir(createdDirs[i]!).catch(() => {});
+    }
     throw error;
   }
   signal?.throwIfAborted();

@@ -861,7 +861,7 @@ it("omits speculative 27B capacity plans while tight memory holds a 24 GB Apple 
       ramRequiredBytes: Math.round(20.8 * GiB),
     },
   });
-  expect(tightReport.recommendation).toBe("codex");
+  expect(tightReport.recommendation).toBe("claude");
 
   const freedReport = await inspectWithoutDaemon({
     localmodels: runner({

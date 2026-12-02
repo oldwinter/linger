@@ -11,7 +11,14 @@ import {
   recommendRuntimeFromDaemon,
   type DaemonRuntimeStatus,
 } from "./daemon-runtime-probe.js";
-import { DEFAULT_GPU_SHARING, type SetupChoice } from "./setup-selection.js";
+import {
+  DEFAULT_GPU_SHARING,
+  setupSelection,
+  type ModelSource,
+  type RuntimeChoice,
+  type SetupChoice,
+  type SetupSelection,
+} from "./setup-selection.js";
 import {
   isLibraryModel,
   listSetupModels,
@@ -20,28 +27,14 @@ import {
 } from "./setup-models.js";
 import { windowsPrivateRefusal } from "./windows-private.js";
 
-export { DEFAULT_GPU_SHARING, type SetupChoice };
-
-export type RuntimeChoice = Exclude<SetupChoice, "local-models">;
-/**
- * Runtime and model source are separate: local models also run behind a
- * runtime, and only they need the local stack's gateway. The stored choice
- * names one combination per runtime; "local-models" is the local source served
- * by Pi, the only runtime the local stack binds today.
- */
-export type ModelSource = "local" | "runtime" | "byok";
-export interface SetupSelection {
-  runtime: RuntimeChoice;
-  modelSource: ModelSource;
-}
-export function setupSelection(
-  choice: SetupChoice | SetupSelection,
-): SetupSelection {
-  if (typeof choice !== "string") return choice;
-  return choice === "local-models"
-    ? { runtime: "pi", modelSource: "local" }
-    : { runtime: choice, modelSource: "runtime" };
-}
+export {
+  DEFAULT_GPU_SHARING,
+  setupSelection,
+  type ModelSource,
+  type RuntimeChoice,
+  type SetupChoice,
+  type SetupSelection,
+};
 /**
  * One upstream stack reason. Clients pick their copy by `code` and its counts;
  * `message` is upstream diagnostic text for logs, never shown or matched on.

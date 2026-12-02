@@ -136,7 +136,7 @@ it("retires legacy foundations controller over loopback", async () => {
     url: string;
     auth: string | null;
     method?: string;
-    redirect?: RequestRedirect;
+    redirect?: RequestInit["redirect"];
   }[] = [];
   const fakeFetch: typeof fetch = async (input, init) => {
     const headers = new Headers(init?.headers);
