@@ -317,7 +317,7 @@ function VoiceModeWindowHost(props: {
  * whichever page is showing, so leaving a page never ends a recording. A
  * stopped recording saves in the background without reopening the window.
  */
-function RecordingWindowHost() {
+function RecordingWindowHost({ tenantId }: { tenantId: string }) {
   const livekit = useOptionalVoiceControl();
   const { open } = useRecordingWindow();
   const status = livekit?.captureState?.status;
@@ -325,7 +325,7 @@ function RecordingWindowHost() {
   if (!open && !running) return null;
   return (
     <Suspense fallback={null}>
-      <RecordingWindow />
+      <RecordingWindow tenantId={tenantId} />
     </Suspense>
   );
 }
@@ -492,7 +492,7 @@ function RoomShellContent({
     <ActorAvatarImageProvider identity={identity} tenantId={tenantId}>
       <OpenMobileNavigationContext value={openMobileNavigation}>
         {/* Inside the avatar provider so the window can show Another Me. */}
-        <RecordingWindowHost />
+        <RecordingWindowHost tenantId={tenantId} />
         <Suspense fallback={null}>
           <PocketNoteHost accountId={identity.account.id} />
         </Suspense>

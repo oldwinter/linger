@@ -280,7 +280,8 @@ export interface LingerDesktopApi {
   // transparent capsules are supported (macOS and Windows), `framelessIsland`
   // is true and Voice Mode opens a non-resizable frameless capsule sized
   // through `setBounds`; other platforms and Recording keep a titled window.
-  // Neither has a way back into the page or to the main window.
+  // `showMainWindow` restores and focuses the main window when a floating
+  // voice window navigates it (such as opening Settings › Voice).
   readonly voiceWindow: {
     readonly floats: true;
     readonly framelessIsland: boolean;
@@ -303,6 +304,8 @@ export interface LingerDesktopApi {
         readonly width: number;
       },
     ): Promise<VoiceWindowBoundsResult>;
+    // Restores and focuses the main window behind a floating voice window.
+    showMainWindow?(): Promise<void>;
   };
   // The page reports the language the person chose in Settings › Language,
   // and again on every change, so the app's menus, tray, notifications and
@@ -344,6 +347,12 @@ export interface LingerDesktopApi {
   readonly localModelsStorage?: {
     openFolder(): Promise<LocalModelsStorageActionResult>;
     revealPath(targetPath: string): Promise<LocalModelsStorageActionResult>;
+  };
+  // Silently prewarms the bundled Pi CLI once when the user opens a Pi-backed
+  // Settings › Models tab for this computer. Older desktop apps lack it, so
+  // the page treats it as an optional hint.
+  readonly piRuntime?: {
+    prewarm(reason: "byok" | "local" | "pi"): Promise<void>;
   };
 }
 
@@ -423,6 +432,7 @@ export const IPC = {
   herdrCoreStartServer: "herdr-core.start-server",
   localModelsStorageOpenFolder: "local-models-storage.open-folder",
   localModelsStorageRevealPath: "local-models-storage.reveal-path",
+  piRuntimePrewarm: "pi-runtime.prewarm",
   localAccountAvailable: "local-account.available",
   localAccountSignIn: "local-account.sign-in",
   localServerOwned: "local-server.owned",
@@ -447,6 +457,7 @@ export const IPC = {
   previewState: "preview.state",
   voiceWindowClosed: "voice-window.closed",
   voiceWindowSetBounds: "voice-window.set-bounds",
+  voiceWindowShowMain: "voice-window.show-main",
   languageSet: "language.set",
   diagnosticsSave: "diagnostics.save",
 } as const;

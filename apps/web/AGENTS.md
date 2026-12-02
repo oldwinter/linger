@@ -162,7 +162,9 @@ build:assets` to check the initial JS budget.
   `Voice` tab of Settings › Models, and the `Voice model` subsection under
   Settings › Models › Local model. Settings › Voice renders `Soniox Cloud` and
   local speech models in one unified list without provider tabs (configured
-  Soniox Cloud first, unconfigured last), sharing the same 3-part expanded spec
+  Soniox Cloud first, unconfigured last; `?tab=local` prioritizes local speech
+  models above `Soniox Cloud` and scrolls/focuses them into view), sharing the
+  same 3-part expanded spec
   layout (`SpecTile` / `MetaItem`), `Remove from Computer` inside expanded
   local rows, inline Refresh in the heading row, and shared Language + Use GPU
   controls (silence auto-stop and idle-unload TTL are fixed to defaults of `0`
@@ -203,13 +205,21 @@ build:assets` to check the initial JS budget.
   unified `Read aloud` (`VoiceTtsSection`) section (`tts_show_read_button`,
   `tts_auto_read_reply`, `tts_engine` for local/system/cloud, inline local TTS
   model selector + metadata pills + download/cancel/remove subrow driven by
-  `local-tts` invalidations, `tts_coexist_policy` with contextual VRAM
-  admission guidance, `tts_voice` with GB 45438-2025 compliance notice on
-  cloning voices, `tts_speed`, `tts_volume`, and live Preview via local TTS
-  synthesis or `window.speechSynthesis`). Room timelines wire the assistant
-  message read-aloud action button and opt-in auto-read for newly arriving
-  completed Agent replies through `use-room-read-aloud.ts`, lazy-loading
-  `voice-tts-player.ts` on demand.
+  `local-tts` invalidations whose accepted actions hold pending state and active
+  polling until the snapshot advances or 60 seconds pass, `tts_coexist_policy`
+  with contextual VRAM admission guidance, `tts_voice` with GB 45438-2025
+  compliance notice on cloning voices, `tts_speed`, `tts_volume`, and live
+  Preview via local TTS synthesis or `window.speechSynthesis`). Shared
+  `Language` and `Use GPU` controls also forward `configure` to local TTS when
+  local TTS is available and selected, and local synthesis requests carry
+  `use_gpu`. Room timelines wire the assistant message read-aloud action button
+  and opt-in auto-read for newly arriving completed Agent replies through
+  `use-room-read-aloud.ts`, lazy-loading `voice-tts-player.ts` on demand while
+  suppressing auto-read during active Voice Mode sessions (Live Voice and
+  dictation, including cross-room sessions and closing teardown) and retaining
+  unsettled Live Voice replies for the 60-second post-close persistence window
+  so late `settledLiveReplyMessageIds` are skipped without replaying after call
+  teardown.
 - `src/i18n`: the interface languages (English and Simplified Chinese).
   `messages.ts` re-exports the React-free core from
   `@linger/service-kit/messages`, which the desktop shell shares,
@@ -295,6 +305,28 @@ build:assets` to check the initial JS budget.
   `local_asr_model_` family, as an offline Computer for
   `local_asr_local_computer_offline`, and otherwise as local speech
   recognition that is not responding.
+  Meeting startup separates microphone connection (`Connecting the microphone…`)
+  from speech recognition readiness (`Starting speech recognition…`), bounds
+  retryable Capture start errors (`requestVoiceCaptureStart`, max 4 retries /
+  20 s), never re-prompts the microphone on non-microphone readiness or
+  connection timeouts, and fails fast when the LiveKit agent participant or
+  TeamHub's `GET /v0/voice-sessions/{id}` (`runtime_failure_code` /
+  `runtime_failure_terminal`) reports a terminal ASR failure. During an active
+  Meeting capture, `observeVoiceRoom` tracks `linger.voice_asr_failure_*` and
+  `linger.voice_asr_loading` as structured `asrFailure` / `asrLoading` state and
+  `VoiceFocusNotices` surfaces live ASR failures while keeping the microphone
+  published so the separate recorder continues saving meeting audio. When a
+  cloud ASR failure (`isCloudAsrSwitchableFailure`) occurs while
+  `local_speech_enabled` and `local_speech_available` are true and
+  `active_speech_provider !== "local"`, all four voice error surfaces (Meeting
+  `VoiceFocusNotices`, chat `VoiceLiveDraftRow`, floating `VoiceModeMiniWindow`
+  error banner with PiP auto-expand, and `PocketNotePanel`) offer a gated
+  `Switch to Local Speech Model` (`Switch to Local Speech` once ready) CTA:
+  in-page non-recording surfaces open `VoiceKeyDialog` with `preferLocal`, while
+  active Meeting recordings and floating PiP windows navigate the main window to
+  `/t/:tenantId/settings/voice?tab=local` (and restore/focus the main window via
+  `window.lingerDesktop.voiceWindow.showMainWindow` + `window.focus()`) without
+  interrupting active audio capture.
   In the Room the Human's live words fade in phrase by phrase as in the
   window, and leave the moment the turn shows in the outbox. Active microphone
   capture in Voice Mode (Live and dictation) and Meeting recordings monitors

@@ -473,6 +473,7 @@ export class RunnerModelInvocation {
         .observe(
           { computerId: call.runnerId, runtimeType: call.runtimeType },
           signal,
+          { deferDrain: call.yieldable },
         );
     call.lease.release(
       "outcome" in result

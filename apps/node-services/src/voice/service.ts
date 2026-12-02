@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { isNodeError, isRecord } from "@linger/service-kit";
 import {
   hasBearerToken,
+  sanitizeLiveKitProxyEnv,
   sha256Hex,
   type JsonLogger,
 } from "@linger/service-kit/node";
@@ -331,16 +332,19 @@ export async function startVoiceService(options: {
             "start",
             ...(worker === "asr" ? [] : [`--${worker}`]),
           ],
-          env: {
-            ...env,
-            ...modelPath,
-            SONIOX_API_KEY: "",
-            XAI_API_KEY: "",
-            ...localRelayEnv,
-            ...activation.env,
-            TEAMHUB_BASE_URL: config.teamHubBaseUrl,
-            VOICE_WORKER_PORT: String(port),
-          },
+          env: sanitizeLiveKitProxyEnv(
+            {
+              ...env,
+              ...modelPath,
+              SONIOX_API_KEY: "",
+              XAI_API_KEY: "",
+              ...localRelayEnv,
+              ...activation.env,
+              TEAMHUB_BASE_URL: config.teamHubBaseUrl,
+              VOICE_WORKER_PORT: String(port),
+            },
+            config.livekitUrl,
+          ),
         });
       } catch (error) {
         restart(error);

@@ -20,7 +20,6 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubPersonalProfileDocument,
   TeamHubPersonalProfileModule,
-  TeamHubPersonalProfileTimelineEntry,
 } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
@@ -38,14 +37,20 @@ import {
   profileSectionBeingWritten,
   profileSectionDomId,
 } from "./profile-writing";
+import {
+  formatTimelinePeriod,
+  timelineGroups,
+  type TimelineGroup,
+} from "./wiki-profile-timeline";
 import { wikiMessages as m } from "./wiki.messages";
 import "./wiki-profile-page.css";
 
 type ProfilePart =
-  | { kind: "markdown"; markdown: string; section: string }
+  | { key: string; kind: "markdown"; markdown: string; section: string }
   | {
+      key: string;
       kind: "timeline";
-      entries: TeamHubPersonalProfileTimelineEntry[];
+      groups: TimelineGroup[];
       section: string;
     };
 
@@ -81,6 +86,7 @@ function profileArticleParts(
   const { background } = profile;
   const parts: ProfilePart[] = [
     {
+      key: "background-heading",
       kind: "markdown",
       markdown: `## ${plainMarkdown(t(m.background))}`,
       section: "Background",
@@ -88,34 +94,49 @@ function profileArticleParts(
   ];
   if (background.overview.trim())
     parts.push({
+      key: "background-overview",
       kind: "markdown",
       markdown: plainMarkdown(background.overview),
       section: "Background",
     });
   if (background.timeline.length)
     parts.push({
+      key: "background-timeline",
       kind: "timeline",
-      entries: oldestFirst(background.timeline),
+      groups: timelineGroups(background.timeline, t),
       section: "Background",
     });
   if (background.points.length)
     parts.push({
+      key: "background-points",
       kind: "markdown",
       markdown: pointsMarkdown(background.points).join("\n"),
       section: "Background",
     });
-  for (const [section, label, module] of [
+  for (const [key, section, label, module] of [
     [
+      "communication-style",
       "Communication style",
       t(m.communicationStyle),
       profile.communication_style,
     ],
-    ["Working style", t(m.workingStyle), profile.working_style],
-    ["Preferences", t(m.preferences), profile.preferences],
-    ["Writing style", t(m.writingStyle), profile.writing_style],
+    [
+      "working-style",
+      "Working style",
+      t(m.workingStyle),
+      profile.working_style,
+    ],
+    ["preferences", "Preferences", t(m.preferences), profile.preferences],
+    [
+      "writing-style",
+      "Writing style",
+      t(m.writingStyle),
+      profile.writing_style,
+    ],
   ] as const) {
     const overview = module.overview.trim();
     parts.push({
+      key,
       kind: "markdown",
       markdown: [
         `## ${plainMarkdown(label)}`,
@@ -128,28 +149,6 @@ function profileArticleParts(
   return parts.filter(
     (part) => part.kind === "timeline" || part.markdown.trim(),
   );
-}
-
-// Orders entries by start date, oldest first, whatever order the model wrote;
-// an entry without a readable year keeps its place after the dated ones.
-function oldestFirst(
-  entries: TeamHubPersonalProfileTimelineEntry[],
-): TeamHubPersonalProfileTimelineEntry[] {
-  // A bare year is a start year. Known ends and upper bounds sort before
-  // starts in the same year; periods without a year retain their relative
-  // order last.
-  const start = (period: string) => {
-    const match = /(\d{4})/.exec(period);
-    if (!match) return Infinity;
-    const endsHere = /^\s*[–≤-]\s*\d{4}/.test(period);
-    return Number(match[1]) * 10 + (endsHere ? 0 : 1);
-  };
-  return entries
-    .map((entry, index) => ({ entry, index, key: start(entry.period) }))
-    .sort((left, right) =>
-      left.key === right.key ? left.index - right.index : left.key - right.key,
-    )
-    .map(({ entry }) => entry);
 }
 
 function sectionAnchor(
@@ -169,7 +168,7 @@ function ProfileSection({ id, part }: { id?: string; part: ProfilePart }) {
   return (
     <div id={id}>
       {part.kind === "timeline" ? (
-        <ProfileTimeline entries={part.entries} />
+        <ProfileTimeline groups={part.groups} />
       ) : (
         <ReadOnlyBlockNoteDocument
           ariaLabel={t(m.profileSection)}
@@ -182,48 +181,52 @@ function ProfileSection({ id, part }: { id?: string; part: ProfilePart }) {
   );
 }
 
-function ProfileTimeline({
-  entries,
-}: {
-  entries: TeamHubPersonalProfileTimelineEntry[];
-}) {
-  const t = useT();
+function ProfileTimeline({ groups }: { groups: TimelineGroup[] }) {
   return (
-    <ol aria-label={t(m.timeline)} className="wiki-profile-timeline">
-      {entries.map((entry, index) => (
-        <li className="wiki-profile-timeline-entry" key={index}>
-          <span className="wiki-profile-timeline-period">
-            {entry.period.replace(/^\s*≤\s*(\d{4})\s*$/, "–$1")}
-          </span>
-          <div className="min-w-0">
-            <p className="wiki-profile-timeline-organization">
-              {entry.organization}
-              {entry.place ? (
-                <span className="wiki-profile-timeline-place">
-                  {" "}
-                  · {entry.place}
+    <div className="wiki-profile-timeline-groups">
+      {groups.map((group) => (
+        <section className="wiki-profile-timeline-group" key={group.key}>
+          {group.heading ? (
+            <h3 className="wiki-profile-timeline-heading">{group.heading}</h3>
+          ) : null}
+          <ol aria-label={group.label} className="wiki-profile-timeline">
+            {group.entries.map(({ key, entry, details }) => (
+              <li className="wiki-profile-timeline-entry" key={key}>
+                <span className="wiki-profile-timeline-period">
+                  {formatTimelinePeriod(entry.period)}
                 </span>
-              ) : null}
-            </p>
-            {entry.role ? (
-              <p className="wiki-profile-timeline-role">{entry.role}</p>
-            ) : null}
-            {entry.description ? (
-              <p className="wiki-profile-timeline-detail">
-                {entry.description}
-              </p>
-            ) : null}
-            {entry.details.length ? (
-              <ul className="wiki-profile-timeline-highlights">
-                {entry.details.map((highlight, highlightIndex) => (
-                  <li key={highlightIndex}>{highlight}</li>
-                ))}
-              </ul>
-            ) : null}
-          </div>
-        </li>
+                <div className="min-w-0">
+                  <p className="wiki-profile-timeline-organization">
+                    {entry.organization}
+                    {entry.place ? (
+                      <span className="wiki-profile-timeline-place">
+                        {" "}
+                        · {entry.place}
+                      </span>
+                    ) : null}
+                  </p>
+                  {entry.role ? (
+                    <p className="wiki-profile-timeline-role">{entry.role}</p>
+                  ) : null}
+                  {entry.description ? (
+                    <p className="wiki-profile-timeline-detail">
+                      {entry.description}
+                    </p>
+                  ) : null}
+                  {details.length ? (
+                    <ul className="wiki-profile-timeline-highlights">
+                      {details.map((detail) => (
+                        <li key={detail.key}>{detail.text}</li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </div>
+              </li>
+            ))}
+          </ol>
+        </section>
       ))}
-    </ol>
+    </div>
   );
 }
 
@@ -413,7 +416,7 @@ export function WikiProfilePage() {
               {parts.map((part, index) => (
                 <ProfileSection
                   id={sectionAnchor(parts, index)}
-                  key={index}
+                  key={part.key}
                   part={part}
                 />
               ))}

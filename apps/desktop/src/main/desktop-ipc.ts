@@ -13,6 +13,7 @@ import {
 import { LANGUAGES } from "../i18n/language.js";
 import type { BundleStoreModule } from "./bundle-store.js";
 import type { BundleUpdaterModule } from "./bundle-updater.js";
+import type { BundledPiPrewarmHost } from "./bundled-pi-prewarm.js";
 import type { ChangelogReader } from "./changelog.js";
 import type { ComputerDaemonModule } from "./computer-daemon.js";
 import { configuredUpdateFeedUrl, type WorkspaceGrant } from "./config.js";
@@ -119,6 +120,8 @@ const storageTargetPathInput = z
   .max(4096)
   .refine((value) => !value.includes("\0"), "Path must not contain NUL bytes");
 
+const piPrewarmReasonInput = z.enum(["byok", "local", "pi"]);
+
 const view = (grant: WorkspaceGrant): WorkspaceGrantView => ({ ...grant });
 
 /** The part of Electron's `app` that the unread badge uses; Windows has none. */
@@ -153,6 +156,7 @@ export class DesktopIpcModule implements Module {
   readonly #driverUpdater: DriverUpdaterHost | undefined;
   readonly #herdrCoreBridge: HerdrCoreBridgeHost | undefined;
   readonly #localModelsStorage: LocalModelsStorageHost | undefined;
+  readonly #piPrewarmer: BundledPiPrewarmHost | undefined;
   readonly #changelog: ChangelogReader | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
@@ -165,6 +169,7 @@ export class DesktopIpcModule implements Module {
     driverUpdater?: DriverUpdaterHost;
     herdrCoreBridge?: HerdrCoreBridgeHost;
     localModelsStorage?: LocalModelsStorageHost;
+    piPrewarmer?: BundledPiPrewarmHost;
     changelog?: ChangelogReader;
   }) {
     this.#badge = options.badge;
@@ -175,6 +180,7 @@ export class DesktopIpcModule implements Module {
     this.#driverUpdater = options.driverUpdater;
     this.#herdrCoreBridge = options.herdrCoreBridge;
     this.#localModelsStorage = options.localModelsStorage;
+    this.#piPrewarmer = options.piPrewarmer;
     this.#changelog = options.changelog;
   }
 
@@ -452,6 +458,11 @@ export class DesktopIpcModule implements Module {
       );
     }
 
+    handleMainFrame(IPC.voiceWindowShowMain, () => {
+      windows.show();
+      if (process.platform === "darwin") app.focus({ steal: true });
+    });
+
     const localModelsStorage = this.#localModelsStorage;
     if (localModelsStorage) {
       handleMainFrame(IPC.localModelsStorageOpenFolder, () =>
@@ -463,6 +474,13 @@ export class DesktopIpcModule implements Module {
           return { ok: false, code: "INVALID_PATH" } as const;
         }
         return localModelsStorage.revealPath(parsed.data);
+      });
+    }
+
+    const piPrewarmer = this.#piPrewarmer;
+    if (piPrewarmer) {
+      handleMainFrame(IPC.piRuntimePrewarm, (reason) => {
+        piPrewarmer.prewarm(`settings:${piPrewarmReasonInput.parse(reason)}`);
       });
     }
 

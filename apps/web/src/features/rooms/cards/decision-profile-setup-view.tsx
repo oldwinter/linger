@@ -10,7 +10,6 @@ import { useQuery } from "@tanstack/react-query";
 import { type ReactNode, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
-import { formatBytes } from "@/lib/format-bytes";
 import { Icon } from "@/components/ui/icon";
 import { AppLogo } from "@/features/apps/app-logo";
 import {
@@ -35,6 +34,7 @@ import {
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { translate, type Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { formatBytes } from "@/lib/format-bytes";
 import type {
   TeamHubExternalApp,
   TeamHubExternalConnection,

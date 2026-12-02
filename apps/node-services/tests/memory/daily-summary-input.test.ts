@@ -1,11 +1,18 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { createJsonLogger } from "@linger/service-kit/node";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const tracking = vi.hoisted(() => vi.fn(async () => undefined));
 const stagedPocketNote = vi.hoisted(() => vi.fn(async () => false));
 const readWiki = vi.hoisted(() => vi.fn());
+const dayRead = vi.hoisted(() =>
+  vi.fn(async () => ({
+    dailyPath: "agent_alice/timeline/daily/2026-10-17.md",
+  })),
+);
+vi.mock("../../src/memory/day-read.js", () => ({ runDayRead: dayRead }));
 vi.mock("../../src/memory/tracking-items.js", () => ({
   updateDailyTrackingItems: tracking,
 }));
@@ -22,11 +29,6 @@ vi.mock("../../src/memory/collector.js", async (original) => ({
 vi.mock("../../src/memory/pocket-note-source.js", () => ({
   stagePocketNote: stagedPocketNote,
 }));
-vi.mock("../../src/memory/day-read.js", () => ({
-  runDayRead: vi.fn(async () => ({
-    dailyPath: "agent_alice/timeline/daily/2026-10-17.md",
-  })),
-}));
 vi.mock("../../src/memory/proactive-dreaming.js", () => ({
   dreamProactiveForSubject: vi.fn(async () => ({ updated: false })),
 }));
@@ -35,7 +37,12 @@ vi.mock("../../src/memory/teamhub-wiki.js", async (original) => ({
   readPublishedWiki: readWiki,
 }));
 import { dailySourceCatalog, runDailyCli } from "../../src/memory/daily-cli.js";
+import {
+  memoryLogger,
+  setMemoryLogger,
+} from "../../src/memory/run-telemetry.js";
 import { recordSessionTrackingCompleted } from "../../src/memory/tracking-checkpoint.js";
+import { ModelCallError } from "../../src/runtime-model-call.js";
 let root: string;
 const date = "2026-10-17";
 // stagePocketNote writes this frontmatter for every Pocket Note.
@@ -280,4 +287,54 @@ it("falls back to nightly reconciliation when a tracking receipt is unreadable",
       content: recordingFile,
     },
   ]);
+});
+
+it("reports the saved collection size when the Daily model runs out of time", async () => {
+  const lines: string[] = [];
+  const previous = memoryLogger();
+  setMemoryLogger(
+    createJsonLogger({
+      service: "test",
+      write: (line) => lines.push(line),
+    }),
+  );
+  try {
+    dayRead.mockRejectedValueOnce(
+      new ModelCallError("timed_out", "The Runtime did not answer in time", {
+        output: "private model output",
+      }),
+    );
+    const run = runDailyCli(["run", "--date", date, "--memory-root", root]);
+    await expect(run).rejects.toThrow("Daily model call exceeded its deadline");
+    const { size } = await fs.stat(
+      path.join(root, "updates/daily", date, "agent_alice/collection.json"),
+    );
+    expect(size).toBeGreaterThan(0);
+    await expect(run).rejects.toMatchObject({
+      evidenceBytes: size,
+      message: `Daily model call exceeded its deadline (${size} bytes of collected evidence)`,
+    });
+    expect(lines.map((line) => JSON.parse(line))).toContainEqual(
+      expect.objectContaining({
+        event: "memory_daily_subject_failed",
+        memory_subject_key: "agent_alice",
+        daily_evidence_bytes: size,
+        error: `Daily model call exceeded its deadline (${size} bytes of collected evidence)`,
+      }),
+    );
+    expect(lines.join("\n")).not.toContain("private");
+  } finally {
+    setMemoryLogger(previous);
+  }
+});
+
+it("keeps a Runtime availability failure distinct from a model deadline", async () => {
+  dayRead.mockRejectedValueOnce(
+    new ModelCallError("runtime_unavailable", "The Runtime never started"),
+  );
+  await expect(
+    runDailyCli(["run", "--date", date, "--memory-root", root]),
+  ).rejects.toThrow(
+    "1 of 1 Daily subjects failed: agent_alice: The Runtime never started",
+  );
 });

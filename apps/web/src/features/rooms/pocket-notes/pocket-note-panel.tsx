@@ -1,5 +1,6 @@
 import { suppressFollowUpClick } from "@/components/ui/suppress-follow-up-click";
 import {
+  AlertCircleIcon,
   ArrowLeft01Icon,
   ArrowUp01Icon,
   Cancel01Icon,
@@ -86,6 +87,8 @@ import { pocketNoteBefore } from "./pocket-note-before";
 import { pocketNoteCopyText } from "./pocket-note-copy";
 import { groupPocketNotesByMonth } from "./pocket-note-months";
 import { todayNoteOutOfView } from "./pocket-note-today-jump";
+import { VoiceLocalSpeechCtaButton } from "@/features/rooms/voice-control/voice-local-speech-cta";
+import { canOfferSwitchToLocalSpeech } from "@/features/rooms/voice-control/voice-speech-switch";
 import { pocketNotesMessages as m } from "./pocket-notes.messages";
 import { usePocketDictation } from "./use-pocket-dictation";
 import {
@@ -116,6 +119,8 @@ type PocketNoteView =
 
 /** Keeps the page open until its last words have been saved. */
 interface CloseGuard {
+  /** A nested modal dialog owns Escape until it closes. */
+  dialogOpen?: () => boolean;
   /** The microphone is still open; Escape stops it before anything else. */
   listening: () => boolean;
   /** Handles an inner step (clearing a dialog/filter) before closing the panel. */
@@ -219,8 +224,9 @@ export default function PocketNotePanel({
       ) {
         return;
       }
-      event.preventDefault();
       const guard = closeGuard.current;
+      if (guard?.dialogOpen?.()) return;
+      event.preventDefault();
       if (guard?.listening()) {
         void guard.stop();
         return;
@@ -691,12 +697,18 @@ function TodayPocketNote({
     update(before + fitted + tail);
   }
 
-  const [keyDialogOpen, setKeyDialogOpen] = useState(false);
+  const [keyDialogMode, setKeyDialogMode] = useState<
+    "closed" | "default" | "local"
+  >("closed");
   const dictation = usePocketDictation({
     onTurn: insertSpoken,
     roomId: anotherMeRoomId,
     tenantId,
   });
+  const canSwitchToLocal = Boolean(
+    dictation.error &&
+    canOfferSwitchToLocalSpeech(dictation.policy, dictation.errorCode),
+  );
   // One stop at a time: a second request while the last words drain would
   // otherwise write them twice.
   const stopping = useRef<Promise<void> | undefined>(undefined);
@@ -714,6 +726,7 @@ function TodayPocketNote({
   useLayoutEffect(() => {
     closeGuard.current = {
       beforeLeave,
+      dialogOpen: () => keyDialogMode !== "closed",
       listening: () => dictation.active && !dictation.stopping,
       onEscape: () => {
         if (confirmingDiscard) {
@@ -877,7 +890,7 @@ function TodayPocketNote({
       return;
     }
     if (dictation.needsKey) {
-      setKeyDialogOpen(true);
+      setKeyDialogMode("default");
       return;
     }
     startDictation();
@@ -1087,27 +1100,25 @@ function TodayPocketNote({
   const saveFailed = !conflict && save.isError && unsaved;
   const showUnsyncedBar =
     !conflict && (offlineLoad || (unsaved && (restoredDraft || saveFailed)));
-  const status = dictation.error
-    ? dictation.error
-    : truncated
-      ? t(m.pageFull, {
-          limit: maximumNoteLength.toLocaleString(formatLocale()),
-        })
-      : dictation.connecting
-        ? t(m.connecting)
-        : dictation.stopping
-          ? t(m.saving)
-          : dictating
-            ? t(m.listening)
-            : conflict
-              ? t(m.conflictStatus)
-              : saveFailed
-                ? t(m.couldNotSave)
-                : offlineLoad || (restoredDraft && !save.isPending && unsaved)
-                  ? t(m.unsyncedLocalDraft)
-                  : save.isPending || unsaved
-                    ? t(m.saving)
-                    : t(m.saved);
+  const status = truncated
+    ? t(m.pageFull, {
+        limit: maximumNoteLength.toLocaleString(formatLocale()),
+      })
+    : dictation.connecting
+      ? t(m.connecting)
+      : dictation.stopping
+        ? t(m.saving)
+        : dictating
+          ? t(m.listening)
+          : conflict
+            ? t(m.conflictStatus)
+            : saveFailed
+              ? t(m.couldNotSave)
+              : offlineLoad || (restoredDraft && !save.isPending && unsaved)
+                ? t(m.unsyncedLocalDraft)
+                : save.isPending || unsaved
+                  ? t(m.saving)
+                  : t(m.saved);
   // While speaking, the words still being recognized sit at the anchor.
   const at = Math.min(anchor.current, text.length);
   const before = text.slice(0, at);
@@ -1160,6 +1171,32 @@ function TodayPocketNote({
           showSaveAction={offlineLoad || restoredDraft}
           storageUnavailable={storageUnavailable}
         />
+      ) : null}
+      {dictation.error ? (
+        <div
+          className="mx-3 mb-2 flex shrink-0 flex-col gap-1 rounded-lg border border-app-border bg-app-surface-soft/40 px-2.5 py-1.5 text-xs leading-4 text-app-danger"
+          data-pocket-dictation-error=""
+          role="alert"
+        >
+          <p className="flex items-start gap-1.5">
+            <Icon
+              className="mt-[2px] shrink-0 text-app-danger"
+              icon={AlertCircleIcon}
+              size={12}
+            />
+            <span>{dictation.error}</span>
+          </p>
+          {canSwitchToLocal ? (
+            <div className="pl-[18px]">
+              <VoiceLocalSpeechCtaButton
+                onOpenDialog={() => setKeyDialogMode("local")}
+                policy={dictation.policy}
+                tenantId={tenantId}
+                variant="link"
+              />
+            </div>
+          ) : null}
+        </div>
       ) : null}
       <div className="relative flex min-h-0 flex-1 flex-col">
         <div
@@ -1224,14 +1261,15 @@ function TodayPocketNote({
             roomId={anotherMeRoomId}
           />
         ) : null}
-        {keyDialogOpen ? (
+        {keyDialogMode !== "closed" ? (
           <LazyVoiceKeyDialog
-            onClose={() => setKeyDialogOpen(false)}
+            onClose={() => setKeyDialogMode("closed")}
             onReady={() => {
-              setKeyDialogOpen(false);
+              setKeyDialogMode("closed");
               startDictation();
             }}
             policy={dictation.policy}
+            preferLocal={keyDialogMode === "local"}
             providers={["soniox"]}
             tenantId={tenantId}
           />

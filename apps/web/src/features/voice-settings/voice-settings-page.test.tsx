@@ -811,7 +811,7 @@ describe("VoiceSettingsPage", () => {
     });
 
     renderVoicePage(fixture, {
-      initialEntry: `/t/${tenantId}/settings/voice?tab=local`,
+      initialEntry: `/t/${tenantId}/settings/voice`,
     });
 
     const svCard = (await screen.findByText("SenseVoice Small")).closest(
@@ -942,5 +942,230 @@ describe("VoiceSettingsPage", () => {
       .closest("button") as HTMLButtonElement;
     fireEvent.click(headerToggle);
     expect(headerToggle).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("forwards Use GPU and Language updates to local TTS configure when available and skips forwarding when engine is system", async () => {
+    const localTtsPath =
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-tts";
+    const localTtsActionPath =
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-tts/actions";
+    const ttsActions: unknown[] = [];
+
+    const fixture = setupFixture({
+      settings: {
+        tts_engine: "local",
+        tts_model_id: "qwen3-tts-0.6b-customvoice",
+        tts_voice: "vivian",
+        use_gpu: true,
+      },
+    });
+    fixture.runtime.server
+      .on("GET", localTtsPath, () => ({
+        available: true,
+        computer: {
+          computer_id: computerId,
+          display_name: "Studio Mac",
+          status: "online" as const,
+        },
+        config: {
+          keep_loaded_seconds: 600,
+          language: "auto",
+          model_id: "qwen3-tts-0.6b-customvoice",
+          response_format: "wav" as const,
+          speed: 1,
+          use_gpu: true,
+          voice: "vivian",
+        },
+        models: [
+          {
+            active: true,
+            default_voice: "vivian",
+            disk_size_bytes: 1_213_328_261,
+            engine: "speech.cpp",
+            gpu_supported: true,
+            id: "qwen3-tts-0.6b-customvoice",
+            language_count: 10,
+            languages: ["zh", "en", "ja", "ko"],
+            license: "Apache-2.0",
+            license_url: "https://www.apache.org/licenses/LICENSE-2.0",
+            name: "Qwen3-TTS 0.6B",
+            opt_in_only: false,
+            ram_estimate_bytes: 1_500_000_000,
+            sample_rate: 24_000,
+            state: "idle" as const,
+            streaming: true,
+            supports_clone: false,
+            voice_count: 1,
+            voices: [
+              {
+                gender: "female",
+                id: "vivian",
+                language: "zh",
+                name: "Vivian",
+              },
+            ],
+            vram_estimate_bytes: 1_213_328_261,
+          },
+        ],
+        observed_at: "2026-12-01T12:00:00Z",
+        viewer_is_owner: true,
+      }))
+      .on("POST", localTtsActionPath, ({ body }) => {
+        ttsActions.push(body);
+        const parsed = body as { action: string; model_id?: string };
+        return Response.json(
+          {
+            action: parsed.action,
+            computer_id: computerId,
+            model_id: parsed.model_id,
+          },
+          { status: 202 },
+        );
+      });
+
+    renderVoicePage(fixture);
+    await screen.findByText("Whisper Large v3 Turbo");
+    const ttsSection = await screen.findByRole("region", {
+      name: "Read aloud",
+    });
+    await within(ttsSection).findByText("speech.cpp");
+
+    // Toggle Use GPU off -> forwards configure to both local speech and local TTS.
+    const ttsReadsBefore = fixture.runtime.server.requestsTo(
+      "GET",
+      localTtsPath,
+    ).length;
+    fireEvent.click(screen.getByRole("switch", { name: "Use GPU" }));
+    await waitFor(() =>
+      expect(ttsActions).toContainEqual(
+        expect.objectContaining({
+          action: "configure",
+          language: "auto",
+          model_id: "qwen3-tts-0.6b-customvoice",
+          use_gpu: false,
+        }),
+      ),
+    );
+    await waitFor(() =>
+      expect(
+        fixture.runtime.server.requestsTo("GET", localTtsPath).length,
+      ).toBeGreaterThan(ttsReadsBefore),
+    );
+
+    // Change Language to Japanese -> forwards updated language + use_gpu to local TTS.
+    fireEvent.click(screen.getByRole("combobox", { name: "Language" }));
+    fireEvent.click(await screen.findByRole("option", { name: "Japanese" }));
+    await waitFor(() =>
+      expect(ttsActions).toContainEqual(
+        expect.objectContaining({
+          action: "configure",
+          language: "ja",
+          model_id: "qwen3-tts-0.6b-customvoice",
+          use_gpu: false,
+        }),
+      ),
+    );
+
+    // Switch TTS engine to System speech -> subsequent GPU/Language changes no-op for local TTS.
+    fireEvent.click(
+      within(ttsSection).getByRole("combobox", { name: "TTS engine" }),
+    );
+    fireEvent.click(
+      await screen.findByRole("option", { name: "System speech" }),
+    );
+    await waitFor(() =>
+      expect(fixture.settingsUpdates).toContainEqual({
+        tts_engine: "system",
+        tts_voice: null,
+      }),
+    );
+
+    const ttsActionsBeforeSystemChange = ttsActions.length;
+    fireEvent.click(screen.getByRole("switch", { name: "Use GPU" }));
+    await waitFor(() =>
+      expect(fixture.settingsUpdates).toContainEqual({ use_gpu: true }),
+    );
+    fireEvent.click(screen.getByRole("combobox", { name: "Language" }));
+    fireEvent.click(await screen.findByRole("option", { name: "English" }));
+    await waitFor(() =>
+      expect(fixture.settingsUpdates).toContainEqual({ language: "en" }),
+    );
+    expect(ttsActions).toHaveLength(ttsActionsBeforeSystemChange);
+  });
+
+  it("prioritizes local speech models above Soniox Cloud and focuses the section on ?tab=local", async () => {
+    const scrollIntoView = vi.fn();
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scrollIntoView;
+    try {
+      const fixture = setupFixture({
+        policy: {
+          active_speech_provider: "cloud",
+          local_speech_available: true,
+          local_speech_enabled: true,
+          local_speech_ready: false,
+          soniox_key: { can_save: true, source: "stored" },
+          voice_available: true,
+          voice_media_supported: true,
+        },
+        view: {
+          models: [
+            senseVoiceModel({ active: false, state: "absent" }),
+            whisperModel({ active: false, state: "absent" }),
+          ],
+        },
+      });
+
+      renderVoicePage(fixture, {
+        initialEntry: `/t/${tenantId}/settings/voice?tab=local`,
+      });
+
+      await screen.findByText("SenseVoice Small");
+      const rows = Array.from(
+        document.querySelectorAll("[data-speech-model]"),
+      ).map((el) => el.getAttribute("data-speech-model"));
+      expect(rows).toEqual([
+        "sensevoice-small",
+        "whisper-large-v3-turbo",
+        "soniox-cloud",
+      ]);
+
+      const localSection = document.querySelector(
+        "[data-voice-local-models-section]",
+      ) as HTMLElement;
+      expect(localSection).not.toBeNull();
+      expect(scrollIntoView).toHaveBeenCalledWith({ block: "start" });
+      expect(localSection).toHaveFocus();
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  });
+
+  it("degrades gracefully on ?tab=local when local speech is disabled (SaaS)", async () => {
+    const fixture = setupFixture({
+      policy: {
+        active_speech_provider: "cloud",
+        local_speech_available: false,
+        local_speech_enabled: false,
+        local_speech_ready: false,
+        soniox_key: { can_save: true, source: "stored" },
+        voice_available: true,
+        voice_media_supported: true,
+      },
+    });
+
+    renderVoicePage(fixture, {
+      initialEntry: `/t/${tenantId}/settings/voice?tab=local`,
+    });
+
+    await screen.findByText("Soniox Cloud");
+    expect(
+      document.querySelector("[data-voice-local-models-section]"),
+    ).toBeNull();
+    expect(
+      Array.from(document.querySelectorAll("[data-speech-model]")).map((el) =>
+        el.getAttribute("data-speech-model"),
+      ),
+    ).toEqual(["soniox-cloud"]);
   });
 });

@@ -12,10 +12,12 @@ export interface CalendarMeeting {
   captureId: string;
   date: string;
   time: string;
+  /** Generated meeting title from the backend when present. */
+  title?: string;
+  /** Meaningful entry title when no generated meeting title is set. */
+  customTitle?: string;
   recordingFilename: string;
   summaryReady: boolean;
-  /** Meaningful meeting title when distinct from the generated path timestamp. */
-  title?: string;
   /** Plain-text summary excerpt when present on the memory entry. */
   summary?: string;
 }
@@ -62,16 +64,18 @@ export function meetingsByDate(
     if (!entry.meeting || !when) continue;
     const { date, time } = when;
     const meetings = days.get(date) ?? [];
-    const customTitle = meetingCustomTitle(entry);
+    const title = entry.meeting.title?.trim() || undefined;
+    const customTitle = title ? undefined : meetingCustomTitle(entry);
     const summaryPreview = meetingSummaryPreview(entry.summary);
     meetings.push({
       id: entry.id,
       captureId: entry.meeting.capture_id,
       date,
       time,
+      ...(title ? { title } : {}),
+      ...(customTitle ? { customTitle } : {}),
       recordingFilename: entry.meeting.recording_filename,
       summaryReady: entry.meeting.summary_ready,
-      ...(customTitle ? { title: customTitle } : {}),
       ...(summaryPreview ? { summary: summaryPreview } : {}),
     });
     days.set(date, meetings);

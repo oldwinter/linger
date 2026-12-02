@@ -353,7 +353,16 @@ loads (`library load --jsonl`) the approved model directly without `stack` or
 `setup binding`; structured failures carry their `causeCode` in
 `details.causeCode` (a `stack-error/v1` without one gives its `code`, and its
 own `message` follows the known explanation of its cause instead of being
-replaced by it), and an unreadable saved plan returns
+replaced by it). A `LOAD_NO_ROOM` or `MEMORY_INSUFFICIENT` library refusal on a
+`gpu:<index>` pool, from a load or from a failed status row of a load it
+joined, also passes its `free_bytes`/`need_bytes` on as `details.gpuMemory`,
+which the installer publishes as the job's `errorGpuMemory`. A download that
+stays `idle` with the note `NO_ROOM_TO_LOAD` (which names no pool or counts) is
+loaded once more, so the outcome either succeeds or keeps that note as its
+`causeCode` with the load refusal's counts; `localmodelsFailure` likewise reads `STACK_VRAM_INSUFFICIENT`
+with its byte counts from `stack-error/v1` (`freeBytes`/`requiredBytes`, guard
+or execution) and `stack-result/v1` (`free_bytes`/`required_bytes`, with or
+without `event`). An unreadable saved plan returns
 `LOCAL_MODELS_RECOVERY_REQUIRED` with `STACK_PLAN_INVALID`.
 `localModelsEnvironment` derives `PI_CODING_AGENT_DIR`, bundled `LINGER_PI_PATH`,
 and `LINGER_LOCAL_MODELS_REVISION` directly from `model-source.json` whenever
@@ -520,12 +529,13 @@ During POSIX `stopLease`, draining descendants are polled by PID
 (`posixLivePids`: `/bin/ps -p ... -o pid=,stat=` on macOS, `/proc/<pid>/stat`
 on Linux, excluding zombies) with full `nativeLeaseProcesses` refreshes once
 tracked PIDs exit or every 500 ms so newly spawned descendants are caught and
-reused PIDs cannot stall shutdown; once drained descendants exit, `stopLease`
-waits briefly for the supervisor PID to self-exit (so it can finish reaping,
-flushing redacted logs, and writing its `stop_requested` exit line) before
-escalating to `SIGKILL` and waiting for exit, then runs the post-supervisor
-lease and process-group confirmation and skips any extra scan once that loop
-settles cleanly.
+reused PIDs cannot stall shutdown; once descendants have drained, `stopLease`
+gives the supervisor up to 1,000 ms (`POSIX_SUPERVISOR_SELF_EXIT_WAIT_MS`) to
+finish reaping, flush redacted logs, write its `stop_requested` exit line, and
+exit on its own before escalating to `SIGKILL` (and, when `SIGKILL` is needed,
+waits briefly for the supervisor PID to exit) before running the
+post-supervisor lease and process-group confirmation, and skips any extra scan
+once that loop settles cleanly.
 On macOS every identity check reads `ps` start times in the C locale, and
 `nativeLeaseProcesses` streams the current user's processes in one
 `ps ewwx -U <uid>` invocation so busy hosts with 1,000+ processes avoid
@@ -561,12 +571,13 @@ supervision with a `gave up restarting` line, the supervisor exits, and the
 next resume starts the service as one that is not running. Every intended
 stop (`stopNativeProcess`, `stopNativeProcesses`, a configuration restart, quit,
 uninstall, `reclaimNativeOrphans`) first writes `<name>.<lease>.stop` beside the
-record; the supervisor reads it before deciding and again right before
-restarting, and on Windows skips its post-exit PowerShell lease check and exits
-immediately once `.stop` is present (since child parent links are already
-severed and the installer stops the tree leaves-first), while the POSIX stop
-also kills what holds the lease after the supervisor, so a restart racing the
-stop cannot outlive it. A start without `restartOnExit` logs exits with
+record; the supervisor reads it before deciding, polls it at 50 ms granularity
+during restart backoff, and checks it again right before restarting, and on all
+platforms skips its post-exit lease check to flush and exit immediately once
+`.stop` is present (since `stopNativeProcess` owns stopping every leased
+descendant on both POSIX and Windows), while the POSIX stop also kills what
+holds the lease after the supervisor, so a restart racing the stop cannot
+outlive it. A start without `restartOnExit` logs exits with
 `reason=not_supervised`.
 
 Native runtime and localmodels kit verification (`native-runtime.ts` and
