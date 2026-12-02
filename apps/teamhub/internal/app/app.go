@@ -34,6 +34,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentsendmessage"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/benchmark"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
@@ -168,6 +169,7 @@ type App struct {
 	collaboration                  *collaboration.Service
 	sessions                       *account.Sessions
 	pairedPhones                   *pairedphone.Service
+	benchmarkHandler               *benchmark.Handler
 	mobileEnabled                  bool
 	mobileGateway                  *mobilegateway.Gateway
 	mobileRelays                   *mobilerelay.Service
@@ -1024,6 +1026,11 @@ func (a *App) routes() *gin.Engine {
 	engine.GET("/v0/document-previews/:token/*previewPath", a.serveDocumentPreview)
 	engine.HEAD("/v0/document-previews/:token/*previewPath", a.headDocumentPreview)
 	a.registerContractRoutes(engine)
+	benchHandler := a.benchmarkHandler
+	if benchHandler == nil {
+		benchHandler = benchmark.NewHandler(benchmark.NewService(benchmark.NewMemoryRepository()))
+	}
+	benchHandler.RegisterRoutes(engine.Group("", a.requireSession()))
 	return engine
 }
 

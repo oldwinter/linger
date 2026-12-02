@@ -162,6 +162,45 @@ const api: LingerDesktopApi = {
     revealPath: (targetPath) =>
       ipcRenderer.invoke(IPC.localModelsStorageRevealPath, targetPath),
   },
+  ambientSentinel: {
+    getSnapshot: () => ipcRenderer.invoke(IPC.ambientSentinelGetSnapshot),
+    updateConfig: (patch) =>
+      ipcRenderer.invoke(IPC.ambientSentinelUpdateConfig, patch),
+    addRule: (rule) => ipcRenderer.invoke(IPC.ambientSentinelAddRule, rule),
+    toggleRule: (ruleId, enabled) =>
+      ipcRenderer.invoke(IPC.ambientSentinelToggleRule, ruleId, enabled),
+    removeRule: (ruleId) =>
+      ipcRenderer.invoke(IPC.ambientSentinelRemoveRule, ruleId),
+    pause: (durationMs) =>
+      ipcRenderer.invoke(IPC.ambientSentinelPause, durationMs),
+    resume: () => ipcRenderer.invoke(IPC.ambientSentinelResume),
+    updateTriggerStatus: (triggerId, status) =>
+      ipcRenderer.invoke(
+        IPC.ambientSentinelUpdateTriggerStatus,
+        triggerId,
+        status,
+      ),
+  },
+  screenRecall: {
+    getSnapshot: () => ipcRenderer.invoke(IPC.screenRecallGetSnapshot),
+    updateConfig: (patch) =>
+      ipcRenderer.invoke(IPC.screenRecallUpdateConfig, patch),
+    search: (query) => ipcRenderer.invoke(IPC.screenRecallSearch, query),
+    addBlockedApp: (appName) =>
+      ipcRenderer.invoke(IPC.screenRecallAddBlockedApp, appName),
+    removeBlockedApp: (appName) =>
+      ipcRenderer.invoke(IPC.screenRecallRemoveBlockedApp, appName),
+    addBlockedTitlePattern: (pattern) =>
+      ipcRenderer.invoke(IPC.screenRecallAddBlockedTitlePattern, pattern),
+    removeBlockedTitlePattern: (pattern) =>
+      ipcRenderer.invoke(IPC.screenRecallRemoveBlockedTitlePattern, pattern),
+    pause: (durationMs) =>
+      ipcRenderer.invoke(IPC.screenRecallPause, durationMs),
+    resume: () => ipcRenderer.invoke(IPC.screenRecallResume),
+    deleteLastHour: () => ipcRenderer.invoke(IPC.screenRecallDeleteLastHour),
+    deleteRecord: (recordId) =>
+      ipcRenderer.invoke(IPC.screenRecallDeleteRecord, recordId),
+  },
   ...(process.platform === "darwin"
     ? {
         permissions: {

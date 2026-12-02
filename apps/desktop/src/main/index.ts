@@ -55,6 +55,8 @@ import { GlobalShortcutModule } from "./global-shortcut.js";
 import { HealthWatchdogModule } from "./health-watchdog.js";
 import { headlessDisplay } from "./headless.js";
 import { HerdrCoreBridgeModule } from "./herdr-core/module.js";
+import { ScreenRecallModule } from "./screen-recall/module.js";
+import { AmbientSentinelModule } from "./sentinel/module.js";
 import { LanguageModule } from "./language.js";
 import { offlineMessages } from "../shell/offline.messages.js";
 import {
@@ -472,6 +474,12 @@ async function main(): Promise<void> {
   });
   const power = new PowerGuardModule(electronPower());
   const herdrCoreBridge = new HerdrCoreBridgeModule();
+  const ambientSentinel = new AmbientSentinelModule({
+    storeFilePath: path.join(userData, "sentinel", "ledger.json"),
+  });
+  const screenRecall = new ScreenRecallModule({
+    dataDir: path.join(userData, "screen-recall"),
+  });
   const bundleTarget =
     (!app.isPackaged && process.env.LINGER_BUNDLE_TARGET) ||
     `${process.platform}-${process.arch}`;
@@ -784,6 +792,8 @@ async function main(): Promise<void> {
     healthWatchdog,
     language,
     herdrCoreBridge,
+    ambientSentinel,
+    screenRecall,
     new EnrollmentModule({
       defaultDisplayName,
       credentials,
@@ -851,6 +861,8 @@ async function main(): Promise<void> {
       tray,
       driverUpdater,
       herdrCoreBridge,
+      ambientSentinel,
+      screenRecall,
       localModelsStorage: new LocalModelsStorage({
         resolveBaseDir: () => daemon.localmodelsBaseDirectory(),
         openPath: (directoryPath) => shell.openPath(directoryPath),
