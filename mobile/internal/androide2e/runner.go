@@ -319,6 +319,35 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 				}
 				recordPIDs(pids)
 
+				// If denying camera permission opened the in-app recovery modal
+				// ("Camera Access Needed"), capture it and dismiss it cleanly so
+				// Connect Hub is foregrounded before the granted-state tap below.
+				closeLabels := LocalizedLabels("common.close", "common.cancel", "nav.back")
+				nodesPostDeny, xmlPostDeny, _ := r.dumpNodes(ctx)
+				if _, stillOnHub := FindNode(nodesPostDeny, NodeQuery{
+					ExactTexts:       scanLabels,
+					PreferClickable:  true,
+					RequireClickable: true,
+				}); !stillOnHub {
+					metrics["recovery_modal_observed"] = "true"
+					if artsModal, _, modalErr := r.captureAndVerify(ctx, "02a-camera-recovery-modal", xmlPostDeny); modalErr == nil {
+						artifacts = append(artifacts, artsModal...)
+					}
+					if closeBtn, ok := FindNode(nodesPostDeny, NodeQuery{
+						ExactTexts:       closeLabels,
+						PreferClickable:  true,
+						RequireClickable: true,
+					}); ok {
+						bx, by := closeBtn.Bounds.Center()
+						_ = r.ADB.Tap(ctx, bx, by)
+					} else {
+						_ = r.ADB.KeyEvent(ctx, "KEYCODE_BACK")
+					}
+					r.sleep(ctx, r.SettleDelay)
+				} else {
+					metrics["recovery_modal_observed"] = "false"
+				}
+
 				// Step 4b: Grant CAMERA permission and verify Scan QR works without crash.
 				if err := r.ADB.GrantPermission(ctx, r.Cfg.PackageID, "android.permission.CAMERA"); err != nil {
 					return StepResult{}, fmt.Errorf("grant CAMERA permission: %w", err)
@@ -359,10 +388,17 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 
 				// Forward-compatible cleanup: if a full-screen QR scanner sheet is open,
 				// close it cleanly so subsequent deep-link pairing starts from Connect Hub.
-				if _, stillOnHub := FindNode(nodesAfterGrantedTap, NodeQuery{ContainsTexts: scanLabels}); !stillOnHub {
+				if _, stillOnHub := FindNode(nodesAfterGrantedTap, NodeQuery{
+					ExactTexts:       scanLabels,
+					PreferClickable:  true,
+					RequireClickable: true,
+				}); !stillOnHub {
 					metrics["scanner_overlay_opened"] = "true"
-					closeLabels := LocalizedLabels("common.close", "common.cancel", "nav.back")
-					if closeBtn, ok := FindNode(nodesAfterGrantedTap, NodeQuery{ExactTexts: closeLabels, PreferClickable: true}); ok {
+					if closeBtn, ok := FindNode(nodesAfterGrantedTap, NodeQuery{
+						ExactTexts:       closeLabels,
+						PreferClickable:  true,
+						RequireClickable: true,
+					}); ok {
 						bx, by := closeBtn.Bounds.Center()
 						_ = r.ADB.Tap(ctx, bx, by)
 					} else {

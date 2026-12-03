@@ -154,7 +154,10 @@ func (h *Hub) SelectSegment(idx int) {
 }
 
 // PrefillPairURI fills the lingerx://pair?... input and focuses the Pair segment.
+// Any active QR scanner overlay or camera permission modal is closed so the
+// prefilled pairing link is immediately visible.
 func (h *Hub) PrefillPairURI(raw string) {
+	h.CloseScanner()
 	h.mu.Lock()
 	h.pairURI = strings.TrimSpace(raw)
 	h.segment = 1
