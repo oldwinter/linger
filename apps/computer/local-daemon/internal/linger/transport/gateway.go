@@ -194,6 +194,7 @@ var agentShapes = map[string]func() wire.Shape{
 	"CapabilityLocalTtsSynthesizeExecute": func() wire.Shape { return &wire.CapabilityLocalTtsSynthesizeExecute{} },
 	"CapabilityModelSource":               func() wire.Shape { return &wire.CapabilityModelSource{} },
 	"CapabilitySystemTelemetry":           func() wire.Shape { return &wire.CapabilitySystemTelemetry{} },
+	"CapabilityLocalAiControl":            func() wire.Shape { return &wire.CapabilityLocalAiControl{} },
 	"OperationPrepare":                    func() wire.Shape { return &wire.OperationPrepare{} },
 	"ProviderPrepare":                     func() wire.Shape { return &wire.ProviderPrepare{} },
 	"SessionCompact":                      func() wire.Shape { return &wire.SessionCompact{} },
