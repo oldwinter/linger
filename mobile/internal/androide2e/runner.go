@@ -292,9 +292,33 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 				if err := r.ADB.Tap(ctx, cx, cy); err != nil {
 					return StepResult{}, fmt.Errorf("tap Scan QR (revoked state): %w", err)
 				}
-				r.sleep(ctx, r.SettleDelay*2)
 
-				nodesAfterRevokedTap, xmlAfterRevokedTap, _ := r.dumpNodes(ctx)
+				uiWait := r.SettleDelay * 8
+				if uiWait < 10*time.Millisecond {
+					uiWait = 10 * time.Millisecond
+				}
+				if uiWait > 6*time.Second {
+					uiWait = 6 * time.Second
+				}
+
+				// Wait deterministically for Android's runtime permission dialog or an
+				// in-app modal to replace Connect Hub rather than relying on a fixed sleep.
+				var nodesAfterRevokedTap []UINode
+				var xmlAfterRevokedTap string
+				dialogDeadline := time.Now().Add(uiWait)
+				for {
+					nodesAfterRevokedTap, xmlAfterRevokedTap, _ = r.dumpNodes(ctx)
+					_, stillOnHub := FindNode(nodesAfterRevokedTap, NodeQuery{
+						ExactTexts:       scanLabels,
+						PreferClickable:  true,
+						RequireClickable: true,
+					})
+					if IsPermissionDialogVisible(nodesAfterRevokedTap) || !stillOnHub || !time.Now().Before(dialogDeadline) {
+						break
+					}
+					r.sleep(ctx, r.PollInterval)
+				}
+
 				arts, _, capErr := r.captureAndVerify(ctx, "02a-camera-revoked-tap", xmlAfterRevokedTap)
 				artifacts = append(artifacts, arts...)
 				if capErr != nil {
@@ -309,7 +333,15 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 					} else {
 						_ = r.ADB.KeyEvent(ctx, "KEYCODE_BACK")
 					}
-					r.sleep(ctx, r.SettleDelay)
+					// Wait for system permission dialog to close before inspecting the app state.
+					closeDeadline := time.Now().Add(uiWait)
+					for time.Now().Before(closeDeadline) {
+						r.sleep(ctx, r.PollInterval)
+						postNodes, _, err := r.dumpNodes(ctx)
+						if err == nil && !IsPermissionDialogVisible(postNodes) {
+							break
+						}
+					}
 				} else {
 					metrics["permission_dialog_observed"] = "false"
 				}
@@ -318,6 +350,35 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 					return StepResult{Artifacts: artifacts, Metrics: metrics}, fmt.Errorf("app crashed after Scan QR (revoked): %w", err)
 				}
 				recordPIDs(pids)
+
+				// If denying camera permission opened the in-app recovery modal
+				// ("Camera Access Needed"), capture it and dismiss it cleanly so
+				// Connect Hub is foregrounded before the granted-state tap below.
+				closeLabels := LocalizedLabels("common.close", "common.cancel", "nav.back")
+				nodesPostDeny, xmlPostDeny, _ := r.dumpNodes(ctx)
+				if _, stillOnHub := FindNode(nodesPostDeny, NodeQuery{
+					ExactTexts:       scanLabels,
+					PreferClickable:  true,
+					RequireClickable: true,
+				}); !stillOnHub {
+					metrics["recovery_modal_observed"] = "true"
+					if artsModal, _, modalErr := r.captureAndVerify(ctx, "02a-camera-recovery-modal", xmlPostDeny); modalErr == nil {
+						artifacts = append(artifacts, artsModal...)
+					}
+					if closeBtn, ok := FindNode(nodesPostDeny, NodeQuery{
+						ExactTexts:       closeLabels,
+						PreferClickable:  true,
+						RequireClickable: true,
+					}); ok {
+						bx, by := closeBtn.Bounds.Center()
+						_ = r.ADB.Tap(ctx, bx, by)
+					} else {
+						_ = r.ADB.KeyEvent(ctx, "KEYCODE_BACK")
+					}
+					r.sleep(ctx, r.SettleDelay)
+				} else {
+					metrics["recovery_modal_observed"] = "false"
+				}
 
 				// Step 4b: Grant CAMERA permission and verify Scan QR works without crash.
 				if err := r.ADB.GrantPermission(ctx, r.Cfg.PackageID, "android.permission.CAMERA"); err != nil {
@@ -343,9 +404,24 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 				if err := r.ADB.Tap(ctx, cx, cy); err != nil {
 					return StepResult{Artifacts: artifacts, Metrics: metrics}, fmt.Errorf("tap Scan QR (granted state): %w", err)
 				}
-				r.sleep(ctx, r.SettleDelay*2)
 
-				nodesAfterGrantedTap, xmlAfterGrantedTap, _ := r.dumpNodes(ctx)
+				// Wait briefly for the live QR scanner overlay to mount (or stay on hub in stub builds).
+				var nodesAfterGrantedTap []UINode
+				var xmlAfterGrantedTap string
+				overlayDeadline := time.Now().Add(uiWait)
+				for {
+					r.sleep(ctx, r.PollInterval)
+					nodesAfterGrantedTap, xmlAfterGrantedTap, _ = r.dumpNodes(ctx)
+					_, stillOnHub := FindNode(nodesAfterGrantedTap, NodeQuery{
+						ExactTexts:       scanLabels,
+						PreferClickable:  true,
+						RequireClickable: true,
+					})
+					if !stillOnHub || !time.Now().Before(overlayDeadline) {
+						break
+					}
+				}
+
 				arts2, _, capErr2 := r.captureAndVerify(ctx, "02b-camera-granted-tap", xmlAfterGrantedTap)
 				artifacts = append(artifacts, arts2...)
 				if capErr2 != nil {
@@ -359,10 +435,17 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 
 				// Forward-compatible cleanup: if a full-screen QR scanner sheet is open,
 				// close it cleanly so subsequent deep-link pairing starts from Connect Hub.
-				if _, stillOnHub := FindNode(nodesAfterGrantedTap, NodeQuery{ContainsTexts: scanLabels}); !stillOnHub {
+				if _, stillOnHub := FindNode(nodesAfterGrantedTap, NodeQuery{
+					ExactTexts:       scanLabels,
+					PreferClickable:  true,
+					RequireClickable: true,
+				}); !stillOnHub {
 					metrics["scanner_overlay_opened"] = "true"
-					closeLabels := LocalizedLabels("common.close", "common.cancel", "nav.back")
-					if closeBtn, ok := FindNode(nodesAfterGrantedTap, NodeQuery{ExactTexts: closeLabels, PreferClickable: true}); ok {
+					if closeBtn, ok := FindNode(nodesAfterGrantedTap, NodeQuery{
+						ExactTexts:       closeLabels,
+						PreferClickable:  true,
+						RequireClickable: true,
+					}); ok {
 						bx, by := closeBtn.Bounds.Center()
 						_ = r.ADB.Tap(ctx, bx, by)
 					} else {
