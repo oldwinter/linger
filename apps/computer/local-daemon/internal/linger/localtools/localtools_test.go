@@ -1049,12 +1049,16 @@ func TestLocalToolCuaMacAgentChromeKeysStayInTheBackground(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := fixtureCalls(t, marker)
-	if len(calls) != 1 || calls[0].Name != "press_key" {
-		t.Fatalf("driver calls=%v, want one background key", calls)
+	if len(calls) != 2 || calls[0].Name != "press_key" || calls[1].Name != "get_window_state" {
+		t.Fatalf("driver calls=%v, want one background key followed by background readback", calls)
 	}
 	keys := calls[0].Arguments
 	if keys["pid"] != float64(42) || keys["window_id"] != float64(9) || keys["scope"] != nil || keys["delivery_mode"] != nil || keys["session"] != "owned-session" {
 		t.Fatalf("keys=%v, want the window of pid 42 in the background", keys)
+	}
+	readback := calls[1].Arguments
+	if readback["pid"] != float64(42) || readback["window_id"] != float64(9) || readback["session"] != "owned-session" {
+		t.Fatalf("readback=%v, want background readback of window 9 for pid 42", readback)
 	}
 	if err := c.drain(); err != nil {
 		t.Fatal(err)
