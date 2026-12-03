@@ -186,14 +186,18 @@ func (s *Shell) viewEdgeAssistantSheet(c *ui.Context, snap state.Snapshot) {
 							for i, qp := range quickPrompts {
 								qp := qp
 								lbl := i18n.T(qp.labelKey)
-								chip := ui.Row(c.Key(i)).MinHeight(theme.TouchTarget).Padding(6, 12).Radius(999).
-									Background(t.Surface).Border(0.75, ex.SubtleBorder).AlignItems(ui.Center).Shrink(0).
+								chipBg := t.Surface
+								chip := ui.Row(c.Key(i)).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
+									AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 									Role(ui.RoleButton).Label(lbl).Disabled(busy)
 								if chip.Pressed() {
-									chip.Background(t.SurfacePressed)
+									chipBg = t.SurfacePressed
 								}
 								chip.Children(func() {
-									ui.Text(c, lbl).FontSize(12).FontWeight(600).TextColor(t.Text).NoWrap()
+									ui.Row(c).Height(30).Padding(0, 10).Radius(6).Background(chipBg).Border(0.75, ex.SubtleBorder).
+										AlignItems(ui.Center).Children(func() {
+										ui.Text(c, lbl).FontSize(12).FontWeight(500).TextColor(t.Text).NoWrap()
+									})
 								})
 								if chip.Clicked() {
 									components.HapticLight()
@@ -235,7 +239,7 @@ func (s *Shell) viewEdgeAssistantSheet(c *ui.Context, snap state.Snapshot) {
 					for idx, turn := range turns {
 						idx := idx
 						turn := turn
-						card := ui.Column(c.Key(idx)).FillWidth().Background(t.Surface).Radius(16).Padding(13, 14).Gap(8)
+						card := ui.Column(c.Key(idx)).FillWidth().Background(t.Surface).Radius(10).Padding(12, 14).Gap(7)
 						components.ApplyCardElevation(card, t)
 						card.Children(func() {
 							ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {

@@ -544,24 +544,24 @@ func (s *Screen) viewWorkspaceChips(c *ui.Context, list []api.WorkspaceSummary, 
 					fg = t.AccentText
 					borderCol = t.Accent
 				}
-				chip := ui.Row(c.Key("ws_chip_"+ws.ID)).MinHeight(38).Padding(6, 12).Radius(999).
-					Background(bg).Border(0.75, borderCol).AlignItems(ui.Center).Gap(6).Shrink(0).
+				chip := ui.Row(c.Key("ws_chip_" + ws.ID)).MinHeight(theme.TouchTarget).
+					AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 					Role(ui.RoleTab).Label(ws.Name).Checked(active)
-				if chip.Pressed() {
-					chip.Scale(0.97, 0.97)
-				}
 				chip.Children(func() {
-					ui.Text(c, ws.Name).FontSize(12.5).FontWeight(600).TextColor(fg).NoWrap()
-					if ws.Branch != "" {
-						ui.Text(c, ws.Branch).FontSize(11).TextColor(fg.Alpha(0.80)).NoWrap()
-					}
-					if ws.DirtyCount > 0 {
-						dotCol := ex.Brand
-						if active {
-							dotCol = t.AccentText
+					ui.Row(c).Height(30).Padding(0, 10).Radius(6).
+						Background(bg).Border(0.75, borderCol).AlignItems(ui.Center).Gap(6).Children(func() {
+						ui.Text(c, ws.Name).FontSize(12).FontWeight(600).TextColor(fg).NoWrap()
+						if ws.Branch != "" {
+							ui.Text(c, ws.Branch).FontSize(11).TextColor(fg.Alpha(0.80)).NoWrap()
 						}
-						ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
-					}
+						if ws.DirtyCount > 0 {
+							dotCol := ex.Brand
+							if active {
+								dotCol = t.AccentText
+							}
+							ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
+						}
+					})
 				})
 				if chip.Clicked() && !active {
 					components.HapticLight()

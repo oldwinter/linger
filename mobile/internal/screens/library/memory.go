@@ -75,8 +75,8 @@ func (s *Screen) viewMemorySegment(c *ui.Context) {
 
 				layout.TwoColumnCards(c, m.GridColumns, 10, len(filtered), func(i int) {
 					entry := filtered[i]
-					row := ui.Column(c.Key(entry.ID)).FillWidth().Padding(13, 14).Gap(6).
-						Radius(16).Background(t.Surface).
+					row := ui.Column(c.Key(entry.ID)).FillWidth().Padding(12, 14).Gap(5).
+						Radius(10).Background(t.Surface).
 						Role(ui.RoleButton).Label(i18n.Tf("library.memory.entry_a11y", map[string]any{"title": entry.Title}))
 					components.ApplyCardElevation(row, t)
 					if row.Pressed() {

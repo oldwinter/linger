@@ -425,7 +425,7 @@ func (s *Screen) viewDiffReader(c *ui.Context, wsID string) {
 					if s.diffWrap {
 						wrapLbl = i18n.T("terminals.detail.wrap_on")
 					}
-					wrapBtn := ui.Row(c.Key("ws_diff_wrap")).MinHeight(28).Padding(4, 9).Radius(999).
+					wrapBtn := ui.Row(c.Key("ws_diff_wrap")).MinHeight(26).Padding(3, 8).Radius(6).
 						Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 						Role(ui.RoleButton).Label(wrapLbl).Checked(s.diffWrap)
 					wrapBtn.Children(func() {

@@ -68,15 +68,20 @@ func (s *Screen) viewRoutinesSegment(c *ui.Context) {
 						ui.Row(c).Gap(6).Padding(1, 1).Role(ui.RoleTabList).Children(func() {
 							allOn := s.routineRoomFilter == ""
 							allRoomsLabel := i18n.T("work.routines.all_rooms")
-							allBg, allFg, allBorder := t.Surface, t.TextMuted, ex.SubtleBorder
+							allBg, allFg, allBorder := ui.Transparent, t.TextMuted, ui.Transparent
 							if allOn {
-								allBg, allFg, allBorder = t.Accent, t.AccentText, t.Accent
+								allBg, allFg, allBorder = ex.ElevatedBg, t.Text, t.Border
 							}
-							allChip := ui.Row(c.Key("all")).MinHeight(theme.TouchTarget).PaddingX(12).Radius(999).
-								Background(allBg).Border(0.75, allBorder).
-								AlignItems(ui.Center).Shrink(0).Role(ui.RoleTab).Label(allRoomsLabel).Checked(allOn)
+							allChip := ui.Row(c.Key("all")).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
+								AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Role(ui.RoleTab).Label(allRoomsLabel).Checked(allOn)
 							allChip.Children(func() {
-								ui.Text(c, allRoomsLabel).FontSize(12.5).FontWeight(600).TextColor(allFg).NoWrap()
+								pill := ui.Row(c).Height(30).Padding(0, 10).Radius(6).Background(allBg).AlignItems(ui.Center)
+								if allOn {
+									pill.Border(0.75, allBorder)
+								}
+								pill.Children(func() {
+									ui.Text(c, allRoomsLabel).FontSize(12.5).FontWeight(500).TextColor(allFg).NoWrap()
+								})
 							})
 							if allChip.Clicked() {
 								s.routineRoomFilter = ""
@@ -85,15 +90,20 @@ func (s *Screen) viewRoutinesSegment(c *ui.Context) {
 							for _, rm := range rooms {
 								rm := rm
 								on := s.routineRoomFilter == rm.ID
-								bg, fg, borderCol := t.Surface, t.TextMuted, ex.SubtleBorder
+								bg, fg, borderCol := ui.Transparent, t.TextMuted, ui.Transparent
 								if on {
-									bg, fg, borderCol = t.Accent, t.AccentText, t.Accent
+									bg, fg, borderCol = ex.ElevatedBg, t.Text, t.Border
 								}
-								chip := ui.Row(c.Key(rm.ID)).MinHeight(theme.TouchTarget).PaddingX(12).Radius(999).
-									Background(bg).Border(0.75, borderCol).
-									AlignItems(ui.Center).Shrink(0).Role(ui.RoleTab).Label(rm.Name).Checked(on)
+								chip := ui.Row(c.Key(rm.ID)).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
+									AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Role(ui.RoleTab).Label(rm.Name).Checked(on)
 								chip.Children(func() {
-									ui.Text(c, rm.Name).FontSize(12.5).FontWeight(600).TextColor(fg).NoWrap()
+									pill := ui.Row(c).Height(30).Padding(0, 10).Radius(6).Background(bg).AlignItems(ui.Center)
+									if on {
+										pill.Border(0.75, borderCol)
+									}
+									pill.Children(func() {
+										ui.Text(c, rm.Name).FontSize(12.5).FontWeight(500).TextColor(fg).NoWrap()
+									})
 								})
 								if chip.Clicked() {
 									s.routineRoomFilter = rm.ID
@@ -120,8 +130,8 @@ func (s *Screen) viewRoutinesSegment(c *ui.Context) {
 					rt := filtered[i]
 					rowBusy := s.routineBusyID == rt.ID
 					runBusy := s.routineRunBusyID == rt.ID
-					card := ui.Column(c.Key(rt.ID)).FillWidth().Padding(14, 15).Gap(9).
-						Radius(16).Background(t.Surface)
+					card := ui.Column(c.Key(rt.ID)).FillWidth().Padding(13, 14).Gap(8).
+						Radius(10).Background(t.Surface)
 					components.ApplyCardElevation(card, t)
 					card.Children(func() {
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
@@ -297,10 +307,13 @@ func (s *Screen) viewRoutineFormSheet(c *ui.Context) {
 										bg = t.Accent
 										fg = t.AccentText
 									}
-									chip := ui.Row(c.Key(rm.ID)).MinHeight(theme.TouchTarget).PaddingX(12).Radius(999).Background(bg).
-										AlignItems(ui.Center).Shrink(0).Role(ui.RoleTab).Label(i18n.Tf("work.routines.room_chip_a11y", map[string]any{"name": rm.Name})).Checked(on).Disabled(s.routineSaving)
+									chip := ui.Row(c.Key(rm.ID)).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
+										AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Role(ui.RoleTab).Label(i18n.Tf("work.routines.room_chip_a11y", map[string]any{"name": rm.Name})).Checked(on).Disabled(s.routineSaving)
 									chip.Children(func() {
-										ui.Text(c, rm.Name).FontSize(12).FontWeight(600).TextColor(fg).NoWrap()
+										pill := ui.Row(c).Height(30).Padding(0, 10).Radius(6).Background(bg).AlignItems(ui.Center)
+										pill.Children(func() {
+											ui.Text(c, rm.Name).FontSize(12).FontWeight(500).TextColor(fg).NoWrap()
+										})
 									})
 									if chip.Clicked() && !s.routineSaving {
 										s.routineFormRoomID = rm.ID

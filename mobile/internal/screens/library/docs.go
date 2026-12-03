@@ -78,16 +78,23 @@ func (s *Screen) viewDocsSegment(c *ui.Context) {
 							for _, rm := range rooms {
 								rm := rm
 								on := selectedDocRoomID == rm.ID
-								bg := theme.Extra(t).MutedBg
+								ex := theme.Extra(t)
+								bg := ui.Transparent
 								fg := t.TextMuted
 								if on {
-									bg = t.Accent
-									fg = t.AccentText
+									bg = ex.ElevatedBg
+									fg = t.Text
 								}
-								chip := ui.Row(c.Key(rm.ID)).MinHeight(theme.TouchTarget).PaddingX(12).Radius(999).Background(bg).
-									AlignItems(ui.Center).Shrink(0).Role(ui.RoleTab).Label(i18n.Tf("library.docs.room_chip_a11y", map[string]any{"name": rm.Name})).Checked(on)
+								chip := ui.Row(c.Key(rm.ID)).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
+									AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Role(ui.RoleTab).Label(i18n.Tf("library.docs.room_chip_a11y", map[string]any{"name": rm.Name})).Checked(on)
 								chip.Children(func() {
-									ui.Text(c, rm.Name).FontSize(12).FontWeight(600).TextColor(fg).NoWrap()
+									pill := ui.Row(c).Height(30).Padding(0, 10).Radius(6).Background(bg).AlignItems(ui.Center)
+									if on {
+										pill.Border(0.75, t.Border)
+									}
+									pill.Children(func() {
+										ui.Text(c, rm.Name).FontSize(12).FontWeight(500).TextColor(fg).NoWrap()
+									})
 								})
 								if chip.Clicked() {
 									s.mu.Lock()

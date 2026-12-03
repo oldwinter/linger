@@ -55,8 +55,20 @@ func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, 
 				} else {
 					ui.Text(c, i18n.Tf("chat.reply_count_bar", map[string]any{"count": len(msgs)})).FontSize(12).FontWeight(500).TextColor(ex.TextSubtle).Grow(1).Basis(0)
 				}
-				inspBtn := components.CompactSecondaryButton(c, i18n.T("chat.inspector"), theme.IconSliders, false)
-				inspBtn.MinHeight(theme.TouchTarget).Label(i18n.T("rooms.title.inspector"))
+				inspBg := ex.ElevatedBg
+				inspBtn := ui.Row(c).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
+					AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+					Role(ui.RoleButton).Label(i18n.T("rooms.title.inspector"))
+				if inspBtn.Pressed() {
+					inspBg = t.SurfacePressed
+				}
+				inspBtn.Children(func() {
+					ui.Row(c).Height(30).Padding(0, 10).Radius(6).Background(inspBg).Border(0.75, t.Border).
+						AlignItems(ui.Center).Gap(5).Children(func() {
+						theme.IconBox(c, 13.5, t.TextMuted, theme.IconSliders)
+						ui.Text(c, i18n.T("chat.inspector")).FontSize(12).FontWeight(500).TextColor(t.Text).NoWrap()
+					})
+				})
 				if inspBtn.Clicked() {
 					ctl.openInspector(roomID, snap)
 				}
@@ -218,7 +230,7 @@ func (ctl *Controller) viewMessageRow(c *ui.Context, snap state.Snapshot, roomID
 						if title == "" {
 							title = i18n.T("chat.html_widget_title")
 						}
-						ui.Row(c.Key(si)).FillWidth().Padding(10, 12).Radius(12).Background(ex.MutedBg).
+						ui.Row(c.Key(si)).FillWidth().Padding(9, 11).Radius(8).Background(ex.MutedBg).
 							Border(0.75, ex.SubtleBorder).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
 							ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
 								ui.Text(c, title).FontSize(13).FontWeight(600).TextColor(t.Text)
@@ -240,27 +252,28 @@ func (ctl *Controller) viewMessageRow(c *ui.Context, snap state.Snapshot, roomID
 
 			if isOwn {
 				ownTheme := *t
-				ownTheme.Dark = !t.Dark
+				ownTheme.Dark = true
 				ownTheme.Text = ex.OwnBubbleText
-				ownTheme.TextMuted = ex.OwnBubbleText.Alpha(0.76)
+				ownTheme.TextMuted = ex.OwnBubbleText.Alpha(0.78)
 				ownTheme.Background = ex.OwnBubbleBg
 				ownTheme.Surface = ex.OwnBubbleBg
 				ownTheme.Border = ex.OwnBubbleText.Alpha(0.18)
 				ownTheme.Accent = ex.Brand
-				ui.Box(c).FillWidth().Padding(0, 0, 0, 40).Children(func() {
+				ownBorder := ex.Brand.Alpha(0.32)
+				if !t.Dark {
+					ownBorder = t.Accent
+				}
+				ui.Box(c).FillWidth().Padding(0, 0, 0, 36).Children(func() {
 					bubble := ui.Themed(c, &ownTheme).FillWidth().Background(ex.OwnBubbleBg).
-						Radius(18, 18, 5, 18).Padding(11, 14).Gap(8)
-					if !t.Dark {
-						bubble.Shadow(0, 2, 8, 0, theme.Elevation.Raised)
-					}
+						Border(0.75, ownBorder).Radius(10).Padding(10, 13).Gap(7)
 					bubble.Children(func() {
 						renderBody(ex.OwnBubbleText)
 					})
 				})
 			} else {
-				ui.Box(c).FillWidth().Padding(0, 18, 0, 0).Children(func() {
+				ui.Box(c).FillWidth().Padding(0, 16, 0, 0).Children(func() {
 					bubble := ui.Column(c).FillWidth().Background(ex.PeerBubbleBg).
-						Radius(5, 18, 18, 18).Padding(11, 14).Gap(8)
+						Radius(10).Padding(10, 13).Gap(7)
 					components.ApplyCardElevation(bubble, t)
 					bubble.Children(func() {
 						renderBody(t.Text)
@@ -291,7 +304,7 @@ func (ctl *Controller) viewMessageRow(c *ui.Context, snap state.Snapshot, roomID
 			if isOwn {
 				actionJustify = ui.End
 			}
-			ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Justify(actionJustify).Gap(6).Padding(0, 2).Children(func() {
+			ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Justify(actionJustify).Gap(4).Padding(0, 2).Children(func() {
 				for _, rx := range m.Reactions {
 					rx := rx
 					reacted := rx.ReactedBy(currentActorID)
@@ -301,21 +314,34 @@ func (ctl *Controller) viewMessageRow(c *ui.Context, snap state.Snapshot, roomID
 						rxBg = ex.BrandTint
 						rxBorder = ex.Brand.Alpha(0.32)
 					}
-					pill := ui.Row(c.Key("rx_"+rx.ReactionID)).MinHeight(theme.TouchTarget).Padding(4, 10).Radius(999).
-						Background(rxBg).Border(0.75, rxBorder).AlignItems(ui.Center).
+					pill := ui.Row(c.Key("rx_" + rx.ReactionID)).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
+						AlignItems(ui.Center).Justify(ui.Center).
 						Role(ui.RoleButton).Label(i18n.Tf("chat.react_a11y", map[string]any{"emoji": rx.ReactionID}))
+					if pill.Pressed() {
+						rxBg = t.SurfacePressed
+					}
 					pill.Children(func() {
-						ui.Text(c, fmt.Sprintf("%s %d", rx.DisplayEmoji(), rx.Count())).FontSize(11.5).FontWeight(500).TextColor(t.Text).NoWrap()
+						ui.Row(c).Height(26).Padding(0, 8).Radius(6).Background(rxBg).Border(0.75, rxBorder).
+							AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+							ui.Text(c, fmt.Sprintf("%s %d", rx.DisplayEmoji(), rx.Count())).FontSize(11.5).FontWeight(500).TextColor(t.Text).NoWrap()
+						})
 					})
 					if pill.Clicked() {
 						ctl.toggleReactionAsync(roomID, m.ID, rx.ReactionID, reacted)
 					}
 				}
 				if hasThreadReplies {
-					thBtn := ui.Row(c).MinHeight(theme.TouchTarget).Padding(4, 10).Radius(999).Background(ex.BrandTint).
-						Border(0.75, ex.Brand.Alpha(0.28)).AlignItems(ui.Center).Role(ui.RoleButton).Label(i18n.T("chat.thread_btn"))
+					thBg := ex.BrandTint
+					thBtn := ui.Row(c).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
+						AlignItems(ui.Center).Justify(ui.Center).Role(ui.RoleButton).Label(i18n.T("chat.thread_btn"))
+					if thBtn.Pressed() {
+						thBg = t.SurfacePressed
+					}
 					thBtn.Children(func() {
-						ui.Text(c, i18n.Tf("chat.thread_replies", map[string]any{"count": m.Thread.ReplyCount})+" ›").FontSize(11.5).FontWeight(600).TextColor(ex.BrandText).NoWrap()
+						ui.Row(c).Height(26).Padding(0, 9).Radius(6).Background(thBg).Border(0.75, ex.Brand.Alpha(0.28)).
+							AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+							ui.Text(c, i18n.Tf("chat.thread_replies", map[string]any{"count": m.Thread.ReplyCount})+" ›").FontSize(11.5).FontWeight(600).TextColor(ex.BrandText).NoWrap()
+						})
 					})
 					if thBtn.Clicked() {
 						ctl.store.Routers[state.TabRooms].Push("/rooms/" + roomID + "/thread/" + m.Thread.ThreadRoomID)
@@ -575,235 +601,232 @@ func (ctl *Controller) viewComposer(c *ui.Context, snap state.Snapshot, roomID s
 	}
 
 	m := layout.Of(c)
-	outerPadTop, outerPadBottom := float32(6), float32(10)
-	cardPadTop, cardPadH, cardPadBottom, cardGap := float32(10), float32(12), float32(8), float32(8)
-	areaMinH, areaMaxH, sendMinH, toolPadTop := float32(42), float32(120), float32(40), float32(6)
+	cardPadTop, cardPadH, cardPadBottom, cardGap := float32(9), float32(12), float32(6), float32(6)
+	areaMinH, areaMaxH, sendMinH, toolPadTop := float32(40), float32(120), float32(40), float32(2)
 	if m.ShortHeight {
 		// Tighten composer chrome on short displays (iPhone Duo cover 466x678, landscape)
 		// so the conversation timeline retains comfortable scroll room.
-		outerPadTop, outerPadBottom = 4, 6
-		cardPadTop, cardPadH, cardPadBottom, cardGap = 7, 10, 6, 5
-		areaMinH, areaMaxH, sendMinH, toolPadTop = 36, 88, 36, 4
+		cardPadTop, cardPadH, cardPadBottom, cardGap = 6, 10, 4, 4
+		areaMinH, areaMaxH, sendMinH, toolPadTop = 36, 88, 36, 1
 	}
 
-	// Unified floating elevated composer card above keyboard/bottom edge.
-	ui.Box(c).FillWidth().Padding(outerPadTop, 12, outerPadBottom, 12).Background(t.Background).Children(func() {
-		composer := ui.Column(c).FillWidth().Background(t.Surface).Radius(20).Padding(cardPadTop, cardPadH, cardPadBottom, cardPadH).Gap(cardGap)
-		components.ApplyCardElevation(composer, t)
-		composer.Children(func() {
-			if sendErr != "" {
-				components.StatusBanner(c, components.ToneDanger, sendErr, i18n.T("common.retry"), func() {
-					sendNow(ctl.store.GetDraft(roomID))
-				})
-			}
+	// Docked Linear composer tray separated by a crisp hairline above the keyboard/bottom edge.
+	composer := ui.Column(c).FillWidth().Background(t.Surface).
+		BorderWidth(0.75, 0, 0, 0).BorderColor(ex.Divider).
+		Padding(cardPadTop, cardPadH, cardPadBottom, cardPadH).Gap(cardGap)
+	composer.Children(func() {
+		if sendErr != "" {
+			components.StatusBanner(c, components.ToneDanger, sendErr, i18n.T("common.retry"), func() {
+				sendNow(ctl.store.GetDraft(roomID))
+			})
+		}
 
-			// Scenario D: Local Secret Guard alert card with one-tap Redact or Send Anyway.
-			if guardRes != nil && len(guardRes.Findings) > 0 {
-				gTone := components.ToneDanger
-				gTitle := i18n.Tf("chat.edge_secret_blocked_title", map[string]any{"count": len(guardRes.Findings)})
-				if guardRes.WarnOnly {
-					gTone = components.ToneWarning
-					gTitle = i18n.Tf("chat.edge_secret_warn_title", map[string]any{"count": len(guardRes.Findings)})
-				}
-				gBg := ex.DangerTint
-				gBorder := t.Danger.Alpha(0.30)
-				if guardRes.WarnOnly {
-					gBg = ex.WarnTint
-					gBorder = t.Warning.Alpha(0.30)
-				}
-				ui.Column(c).FillWidth().Padding(9, 11).Radius(12).Background(gBg).Border(0.75, gBorder).Gap(6).Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
-						components.StatusDotPill(c, gTitle, gTone)
-					})
-					for fi, f := range guardRes.Findings {
-						if fi >= 3 {
-							break
-						}
-						ui.Text(c.Key(fi), fmt.Sprintf("\u2022 %s (%s)", f.Label, f.Masked)).FontSize(12).TextColor(t.Text)
+		// Scenario D: Local Secret Guard alert card with one-tap Redact or Send Anyway.
+		if guardRes != nil && len(guardRes.Findings) > 0 {
+			gTone := components.ToneDanger
+			gTitle := i18n.Tf("chat.edge_secret_blocked_title", map[string]any{"count": len(guardRes.Findings)})
+			if guardRes.WarnOnly {
+				gTone = components.ToneWarning
+				gTitle = i18n.Tf("chat.edge_secret_warn_title", map[string]any{"count": len(guardRes.Findings)})
+			}
+			gBg := ex.DangerTint
+			gBorder := t.Danger.Alpha(0.30)
+			if guardRes.WarnOnly {
+				gBg = ex.WarnTint
+				gBorder = t.Warning.Alpha(0.30)
+			}
+			ui.Column(c).FillWidth().Padding(8, 10).Radius(8).Background(gBg).Border(0.75, gBorder).Gap(6).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
+					components.StatusDotPill(c, gTitle, gTone)
+				})
+				for fi, f := range guardRes.Findings {
+					if fi >= 3 {
+						break
 					}
-					ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
-						redactBtn := components.CompactPrimaryButton(c, i18n.T("chat.edge_redact_btn"), theme.IconShield, false)
-						redactBtn.MinHeight(theme.TouchTarget)
-						if redactBtn.Clicked() {
-							components.HapticSuccess()
-							ctl.store.SetDraft(roomID, guardRes.Redacted)
-							ctl.mu.Lock()
-							delete(ctl.draftGuard, roomID)
-							delete(ctl.secretOverride, roomID)
-							ctl.mu.Unlock()
-							ctl.store.SetStatusMessage(i18n.T("chat.edge_redacted_toast"))
-						}
-						overrideBtn := components.CompactSecondaryButton(c, i18n.T("chat.edge_send_anyway_btn"), nil, false)
-						overrideBtn.MinHeight(theme.TouchTarget)
-						if overrideBtn.Clicked() {
-							cur := strings.TrimSpace(ctl.store.GetDraft(roomID))
-							if cur == "" {
-								cur = strings.TrimSpace(guardRes.Original)
-							}
-							ctl.mu.Lock()
-							ctl.secretOverride[roomID] = cur
-							delete(ctl.draftGuard, roomID)
-							ctl.mu.Unlock()
-							sendNow(cur)
-						}
-						dismBtn := components.CompactSecondaryButton(c, i18n.T("common.dismiss"), nil, false)
-						dismBtn.MinHeight(theme.TouchTarget)
-						if dismBtn.Clicked() {
-							ctl.mu.Lock()
-							delete(ctl.draftGuard, roomID)
-							ctl.mu.Unlock()
-						}
-					})
-				})
-			}
-
-			// Scenario D: One-tap offline typo & tone polish preview.
-			if polishRes != nil && polishRes.PolishChanged {
-				ui.Column(c).FillWidth().Padding(9, 11).Radius(12).Background(ex.BrandTint).
-					Border(0.75, ex.Brand.Alpha(0.28)).Gap(6).Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
-						components.StatusDotPill(c, i18n.T("chat.edge_polish_preview_title"), components.ToneBrand)
-						if len(polishRes.PolishNotes) > 0 {
-							ui.Text(c, strings.Join(polishRes.PolishNotes, " \u00b7 ")).FontSize(11).TextColor(t.TextMuted).MaxLines(1)
-						}
-					})
-					ui.Text(c, polishRes.Polished).FontSize(12.5).LineHeight(1.38).TextColor(t.Text)
-					ui.Row(c).FillWidth().Gap(6).Children(func() {
-						applyBtn := components.CompactPrimaryButton(c, i18n.T("chat.edge_polish_apply_btn"), theme.IconSparkle, false)
-						applyBtn.MinHeight(theme.TouchTarget)
-						if applyBtn.Clicked() {
-							components.HapticSuccess()
-							ctl.mu.Lock()
-							ctl.polishUndo[roomID] = polishRes.Original
-							delete(ctl.polishPreview, roomID)
-							ctl.mu.Unlock()
-							ctl.store.SetDraft(roomID, polishRes.Polished)
-						}
-						dismBtn := components.CompactSecondaryButton(c, i18n.T("common.dismiss"), nil, false)
-						dismBtn.MinHeight(theme.TouchTarget)
-						if dismBtn.Clicked() {
-							ctl.mu.Lock()
-							delete(ctl.polishPreview, roomID)
-							ctl.mu.Unlock()
-						}
-					})
-				})
-			}
-
-			if replyMsg != nil {
-				ui.Row(c).FillWidth().Padding(5, 10).Radius(10).Background(ex.MutedBg).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-					ui.Text(c, i18n.Tf("chat.replying_to", map[string]any{"text": replyMsg.Author.DisplayName})).FontSize(12).TextColor(t.TextMuted).MaxLines(1)
-					ghostActionButton(c, i18n.T("common.cancel"), func() {
+					ui.Text(c.Key(fi), fmt.Sprintf("\u2022 %s (%s)", f.Label, f.Masked)).FontSize(12).TextColor(t.Text)
+				}
+				ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
+					redactBtn := components.CompactPrimaryButton(c, i18n.T("chat.edge_redact_btn"), theme.IconShield, false)
+					redactBtn.MinHeight(theme.TouchTarget)
+					if redactBtn.Clicked() {
+						components.HapticSuccess()
+						ctl.store.SetDraft(roomID, guardRes.Redacted)
 						ctl.mu.Lock()
-						delete(ctl.replyTarget, roomID)
+						delete(ctl.draftGuard, roomID)
+						delete(ctl.secretOverride, roomID)
+						ctl.mu.Unlock()
+						ctl.store.SetStatusMessage(i18n.T("chat.edge_redacted_toast"))
+					}
+					overrideBtn := components.CompactSecondaryButton(c, i18n.T("chat.edge_send_anyway_btn"), nil, false)
+					overrideBtn.MinHeight(theme.TouchTarget)
+					if overrideBtn.Clicked() {
+						cur := strings.TrimSpace(ctl.store.GetDraft(roomID))
+						if cur == "" {
+							cur = strings.TrimSpace(guardRes.Original)
+						}
+						ctl.mu.Lock()
+						ctl.secretOverride[roomID] = cur
+						delete(ctl.draftGuard, roomID)
+						ctl.mu.Unlock()
+						sendNow(cur)
+					}
+					dismBtn := components.CompactSecondaryButton(c, i18n.T("common.dismiss"), nil, false)
+					dismBtn.MinHeight(theme.TouchTarget)
+					if dismBtn.Clicked() {
+						ctl.mu.Lock()
+						delete(ctl.draftGuard, roomID)
+						ctl.mu.Unlock()
+					}
+				})
+			})
+		}
+
+		// Scenario D: One-tap offline typo & tone polish preview.
+		if polishRes != nil && polishRes.PolishChanged {
+			ui.Column(c).FillWidth().Padding(8, 10).Radius(8).Background(ex.BrandTint).
+				Border(0.75, ex.Brand.Alpha(0.28)).Gap(6).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
+					components.StatusDotPill(c, i18n.T("chat.edge_polish_preview_title"), components.ToneBrand)
+					if len(polishRes.PolishNotes) > 0 {
+						ui.Text(c, strings.Join(polishRes.PolishNotes, " \u00b7 ")).FontSize(11).TextColor(t.TextMuted).MaxLines(1)
+					}
+				})
+				ui.Text(c, polishRes.Polished).FontSize(12.5).LineHeight(1.38).TextColor(t.Text)
+				ui.Row(c).FillWidth().Gap(6).Children(func() {
+					applyBtn := components.CompactPrimaryButton(c, i18n.T("chat.edge_polish_apply_btn"), theme.IconSparkle, false)
+					applyBtn.MinHeight(theme.TouchTarget)
+					if applyBtn.Clicked() {
+						components.HapticSuccess()
+						ctl.mu.Lock()
+						ctl.polishUndo[roomID] = polishRes.Original
+						delete(ctl.polishPreview, roomID)
+						ctl.mu.Unlock()
+						ctl.store.SetDraft(roomID, polishRes.Polished)
+					}
+					dismBtn := components.CompactSecondaryButton(c, i18n.T("common.dismiss"), nil, false)
+					dismBtn.MinHeight(theme.TouchTarget)
+					if dismBtn.Clicked() {
+						ctl.mu.Lock()
+						delete(ctl.polishPreview, roomID)
+						ctl.mu.Unlock()
+					}
+				})
+			})
+		}
+
+		if replyMsg != nil {
+			ui.Row(c).FillWidth().Padding(5, 10).Radius(10).Background(ex.MutedBg).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+				ui.Text(c, i18n.Tf("chat.replying_to", map[string]any{"text": replyMsg.Author.DisplayName})).FontSize(12).TextColor(t.TextMuted).MaxLines(1)
+				ghostActionButton(c, i18n.T("common.cancel"), func() {
+					ctl.mu.Lock()
+					delete(ctl.replyTarget, roomID)
+					ctl.mu.Unlock()
+				})
+			})
+		}
+
+		// Attachment upload chips with remove button
+		if len(uploads) > 0 || uploading {
+			ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+				if uploading {
+					components.StatusDotPill(c, i18n.T("chat.uploading"), components.ToneInfo)
+				}
+				for _, up := range uploads {
+					up := up
+					ui.Row(c.Key(up.ID)).MinHeight(theme.TouchTarget).Padding(4, 9).Radius(6).Background(ex.MutedBg).
+						Border(0.75, ex.SubtleBorder).Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, up.Filename).FontSize(11.5).FontWeight(500).TextColor(t.Text).MaxLines(1)
+						rmBtn := ui.Row(c).Size(theme.TouchTarget, theme.TouchTarget).AlignItems(ui.Center).Justify(ui.Center).Role(ui.RoleButton).Label(i18n.Tf("chat.remove_att_a11y", map[string]any{"name": up.Filename}))
+						rmBtn.Children(func() { ui.Text(c, "×").FontSize(14).TextColor(t.Danger) })
+						if rmBtn.Clicked() {
+							ctl.removeUploadAsync(roomID, up.ID)
+						}
+					})
+				}
+			})
+		}
+
+		// Multiline IME-safe TextArea + sleek pill Send button
+		ui.Row(c).FillWidth().AlignItems(ui.End).Gap(8).Children(func() {
+			area := ui.TextArea(c.Key("draft_"+roomID), &draft).Grow(1).Basis(0).MinHeight(areaMinH).MaxHeight(areaMaxH).
+				Placeholder(i18n.T("chat.composer_placeholder")).Label(i18n.T("chat.composer_a11y")).Multiline(true)
+			// Snapshot IME composing state during build; ui.Element handles expire before OnTextKey runs.
+			composing := area.Composing()
+			area.OnTextKey(func(k ui.TextKey) bool {
+				if k.Key != ui.KeyEnter {
+					return false
+				}
+				// Never submit during IME composition; Cmd/Ctrl+Enter always sends;
+				// bare Enter sends only when ComposerReturnSends is enabled.
+				if composing {
+					return false
+				}
+				isCmdOrCtrl := k.Mods&(ui.Super|ui.Ctrl) != 0
+				if isCmdOrCtrl || (k.Mods == 0 && snap.ComposerReturnSends) {
+					txt := k.Text()
+					if strings.TrimSpace(txt) != "" || len(uploads) > 0 {
+						sendNow(txt)
+					}
+					return true
+				}
+				return false
+			})
+			if area.Changed() {
+				ctl.store.SetDraft(roomID, draft)
+				ctl.mu.Lock()
+				delete(ctl.draftGuard, roomID)
+				delete(ctl.polishPreview, roomID)
+				if ctl.secretOverride[roomID] != strings.TrimSpace(draft) {
+					delete(ctl.secretOverride, roomID)
+				}
+				ctl.mu.Unlock()
+			}
+
+			canSend := !sending && (strings.TrimSpace(draft) != "" || len(uploads) > 0)
+			sendBtn := components.CompactPrimaryButton(c, func() string {
+				if sending {
+					return i18n.T("common.syncing")
+				}
+				return i18n.T("chat.send")
+			}(), theme.IconSend, !canSend)
+			sendBtn.MinHeight(sendMinH)
+			if sendBtn.Clicked() {
+				sendNow(draft)
+			}
+		})
+
+		// Quiet Linear inline tool strip tucked under the composer input.
+		ui.Row(c).FillWidth().Wrap().Gap(4).AlignItems(ui.Center).Padding(toolPadTop, 0, 0, 0).Children(func() {
+			composerToolChip(c, i18n.T("chat.photo"), func() { ctl.pickPhotoAndUpload(roomID) })
+			composerToolChip(c, i18n.T("chat.file"), func() { ctl.pickFileAndUpload(roomID) })
+			composerToolChip(c, i18n.T("chat.mention_btn"), func() {
+				ctl.mu.Lock()
+				ctl.mentionSheetOpen = true
+				ctl.mu.Unlock()
+			})
+			composerToolChip(c, i18n.T("chat.skill_btn"), func() {
+				ctl.mu.Lock()
+				ctl.skillSheetOpen = true
+				ctl.mu.Unlock()
+			})
+			if ctl.nav.OnOpenVoice != nil {
+				composerToolChip(c, i18n.T("chat.voice_btn"), func() {
+					ctl.nav.OnOpenVoice(roomID, roomTitle(snap, roomID))
+				})
+			}
+			if draftGuardEnabled {
+				composerToolChip(c, i18n.T("chat.edge_polish_btn"), func() {
+					ctl.runComposerPolish(roomID)
+				})
+				if undoDraft != "" {
+					composerToolChip(c, i18n.T("chat.edge_polish_undo"), func() {
+						ctl.store.SetDraft(roomID, undoDraft)
+						ctl.mu.Lock()
+						delete(ctl.polishUndo, roomID)
 						ctl.mu.Unlock()
 					})
-				})
+				}
 			}
-
-			// Attachment upload chips with remove button
-			if len(uploads) > 0 || uploading {
-				ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
-					if uploading {
-						components.StatusDotPill(c, i18n.T("chat.uploading"), components.ToneInfo)
-					}
-					for _, up := range uploads {
-						up := up
-						ui.Row(c.Key(up.ID)).MinHeight(theme.TouchTarget).Padding(4, 9).Radius(999).Background(ex.MutedBg).
-							Border(0.75, ex.SubtleBorder).Gap(6).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, up.Filename).FontSize(11.5).FontWeight(500).TextColor(t.Text).MaxLines(1)
-							rmBtn := ui.Row(c).Size(theme.TouchTarget, theme.TouchTarget).AlignItems(ui.Center).Justify(ui.Center).Role(ui.RoleButton).Label(i18n.Tf("chat.remove_att_a11y", map[string]any{"name": up.Filename}))
-							rmBtn.Children(func() { ui.Text(c, "×").FontSize(14).TextColor(t.Danger) })
-							if rmBtn.Clicked() {
-								ctl.removeUploadAsync(roomID, up.ID)
-							}
-						})
-					}
-				})
-			}
-
-			// Multiline IME-safe TextArea + sleek pill Send button
-			ui.Row(c).FillWidth().AlignItems(ui.End).Gap(8).Children(func() {
-				area := ui.TextArea(c.Key("draft_"+roomID), &draft).Grow(1).Basis(0).MinHeight(areaMinH).MaxHeight(areaMaxH).
-					Placeholder(i18n.T("chat.composer_placeholder")).Label(i18n.T("chat.composer_a11y")).Multiline(true)
-				// Snapshot IME composing state during build; ui.Element handles expire before OnTextKey runs.
-				composing := area.Composing()
-				area.OnTextKey(func(k ui.TextKey) bool {
-					if k.Key != ui.KeyEnter {
-						return false
-					}
-					// Never submit during IME composition; Cmd/Ctrl+Enter always sends;
-					// bare Enter sends only when ComposerReturnSends is enabled.
-					if composing {
-						return false
-					}
-					isCmdOrCtrl := k.Mods&(ui.Super|ui.Ctrl) != 0
-					if isCmdOrCtrl || (k.Mods == 0 && snap.ComposerReturnSends) {
-						txt := k.Text()
-						if strings.TrimSpace(txt) != "" || len(uploads) > 0 {
-							sendNow(txt)
-						}
-						return true
-					}
-					return false
-				})
-				if area.Changed() {
-					ctl.store.SetDraft(roomID, draft)
-					ctl.mu.Lock()
-					delete(ctl.draftGuard, roomID)
-					delete(ctl.polishPreview, roomID)
-					if ctl.secretOverride[roomID] != strings.TrimSpace(draft) {
-						delete(ctl.secretOverride, roomID)
-					}
-					ctl.mu.Unlock()
-				}
-
-				canSend := !sending && (strings.TrimSpace(draft) != "" || len(uploads) > 0)
-				sendBtn := components.CompactPrimaryButton(c, func() string {
-					if sending {
-						return i18n.T("common.syncing")
-					}
-					return i18n.T("chat.send")
-				}(), theme.IconSend, !canSend)
-				sendBtn.MinHeight(sendMinH)
-				if sendBtn.Clicked() {
-					sendNow(draft)
-				}
-			})
-
-			// Quiet inline tool strip tucked inside the unified composer card.
-			ui.Row(c).FillWidth().Wrap().Gap(4).AlignItems(ui.Center).BorderWidth(0.75, 0, 0, 0).BorderColor(ex.Divider).Padding(toolPadTop, 0, 0, 0).Children(func() {
-				composerToolChip(c, i18n.T("chat.photo"), func() { ctl.pickPhotoAndUpload(roomID) })
-				composerToolChip(c, i18n.T("chat.file"), func() { ctl.pickFileAndUpload(roomID) })
-				composerToolChip(c, i18n.T("chat.mention_btn"), func() {
-					ctl.mu.Lock()
-					ctl.mentionSheetOpen = true
-					ctl.mu.Unlock()
-				})
-				composerToolChip(c, i18n.T("chat.skill_btn"), func() {
-					ctl.mu.Lock()
-					ctl.skillSheetOpen = true
-					ctl.mu.Unlock()
-				})
-				if ctl.nav.OnOpenVoice != nil {
-					composerToolChip(c, i18n.T("chat.voice_btn"), func() {
-						ctl.nav.OnOpenVoice(roomID, roomTitle(snap, roomID))
-					})
-				}
-				if draftGuardEnabled {
-					composerToolChip(c, i18n.T("chat.edge_polish_btn"), func() {
-						ctl.runComposerPolish(roomID)
-					})
-					if undoDraft != "" {
-						composerToolChip(c, i18n.T("chat.edge_polish_undo"), func() {
-							ctl.store.SetDraft(roomID, undoDraft)
-							ctl.mu.Lock()
-							delete(ctl.polishUndo, roomID)
-							ctl.mu.Unlock()
-						})
-					}
-				}
-			})
 		})
 	})
 }
@@ -1344,13 +1367,17 @@ func ghostActionButton(c *ui.Context, label string, onTap func()) {
 func composerToolChip(c *ui.Context, label string, onTap func()) {
 	t := c.Theme()
 	ex := theme.Extra(t)
-	btn := ui.Row(c).MinHeight(theme.TouchTarget).Padding(4, 9).Radius(999).Background(ex.MutedBg).
+	btn := ui.Row(c).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
 		AlignItems(ui.Center).Justify(ui.Center).Role(ui.RoleButton).Label(label)
+	chipBg := ex.MutedBg
 	if btn.Pressed() {
-		btn.Background(t.SurfacePressed)
+		chipBg = t.SurfacePressed
 	}
 	btn.Children(func() {
-		ui.Text(c, label).FontSize(12).FontWeight(500).TextColor(t.TextMuted).NoWrap()
+		ui.Row(c).Height(26).Padding(0, 8).Radius(6).Background(chipBg).Border(0.75, ex.SubtleBorder).
+			AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+			ui.Text(c, label).FontSize(11.5).FontWeight(500).TextColor(t.TextMuted).NoWrap()
+		})
 	})
 	if btn.Clicked() && onTap != nil {
 		onTap()

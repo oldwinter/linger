@@ -50,7 +50,7 @@ func (s *Screen) viewWikiSegment(c *ui.Context) {
 				if pageCount == 0 && graph != nil {
 					pageCount = len(graph.Nodes)
 				}
-				wikiCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(16).Padding(13, 14).Gap(6)
+				wikiCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(10).Padding(12, 14).Gap(6)
 				components.ApplyCardElevation(wikiCard, t)
 				wikiCard.Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
@@ -119,15 +119,20 @@ func (s *Screen) viewKnowledgeGraph(c *ui.Context, graph *api.WikiGraphData, fal
 	ui.ScrollHorizontal(c).FillWidth().Children(func() {
 		ui.Row(c).Gap(6).Padding(1, 1).Children(func() {
 			allOn := s.wikiCategory == ""
-			allBg, allFg, allBorder := t.Surface, t.TextMuted, ex.SubtleBorder
+			allBg, allFg, allBorder := ui.Transparent, t.TextMuted, ui.Transparent
 			if allOn {
-				allBg, allFg, allBorder = t.Accent, t.AccentText, t.Accent
+				allBg, allFg, allBorder = ex.ElevatedBg, t.Text, t.Border
 			}
-			allChip := ui.Row(c.Key("all")).MinHeight(theme.TouchTarget).PaddingX(13).Radius(999).
-				Background(allBg).Border(0.75, allBorder).
-				AlignItems(ui.Center).Shrink(0).Role(ui.RoleTab).Label(i18n.T("library.wiki.all_cat_a11y")).Checked(allOn)
+			allChip := ui.Row(c.Key("all")).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
+				AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Role(ui.RoleTab).Label(i18n.T("library.wiki.all_cat_a11y")).Checked(allOn)
 			allChip.Children(func() {
-				ui.Text(c, i18n.T("library.wiki.cat_all")).FontSize(12.5).FontWeight(600).TextColor(allFg).NoWrap()
+				pill := ui.Row(c).Height(30).Padding(0, 10).Radius(6).Background(allBg).AlignItems(ui.Center)
+				if allOn {
+					pill.Border(0.75, allBorder)
+				}
+				pill.Children(func() {
+					ui.Text(c, i18n.T("library.wiki.cat_all")).FontSize(12.5).FontWeight(500).TextColor(allFg).NoWrap()
+				})
 			})
 			if allChip.Clicked() {
 				s.wikiCategory = ""
@@ -137,15 +142,20 @@ func (s *Screen) viewKnowledgeGraph(c *ui.Context, graph *api.WikiGraphData, fal
 				cat := cat
 				catLbl := i18n.WikiCategoryLabel(cat)
 				on := s.wikiCategory == cat
-				bg, fg, borderCol := t.Surface, t.TextMuted, ex.SubtleBorder
+				bg, fg, borderCol := ui.Transparent, t.TextMuted, ui.Transparent
 				if on {
-					bg, fg, borderCol = t.Accent, t.AccentText, t.Accent
+					bg, fg, borderCol = ex.ElevatedBg, t.Text, t.Border
 				}
-				chip := ui.Row(c.Key(cat)).MinHeight(theme.TouchTarget).PaddingX(13).Radius(999).
-					Background(bg).Border(0.75, borderCol).
-					AlignItems(ui.Center).Shrink(0).Role(ui.RoleTab).Label(i18n.Tf("library.wiki.cat_a11y", map[string]any{"cat": catLbl})).Checked(on)
+				chip := ui.Row(c.Key(cat)).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
+					AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Role(ui.RoleTab).Label(i18n.Tf("library.wiki.cat_a11y", map[string]any{"cat": catLbl})).Checked(on)
 				chip.Children(func() {
-					ui.Text(c, catLbl).FontSize(12.5).FontWeight(600).TextColor(fg).NoWrap()
+					pill := ui.Row(c).Height(30).Padding(0, 10).Radius(6).Background(bg).AlignItems(ui.Center)
+					if on {
+						pill.Border(0.75, borderCol)
+					}
+					pill.Children(func() {
+						ui.Text(c, catLbl).FontSize(12.5).FontWeight(500).TextColor(fg).NoWrap()
+					})
 				})
 				if chip.Clicked() {
 					s.wikiCategory = cat
@@ -202,7 +212,7 @@ func (s *Screen) viewKnowledgeGraph(c *ui.Context, graph *api.WikiGraphData, fal
 			DoubleTap: 2.0,
 		}, func() {
 			canvas := ui.Box(c).FillWidth().Height(canvasH).Background(t.Surface).
-				Radius(16).
+				Radius(10).
 				Role(ui.RoleImage).Label(i18n.T("library.wiki.graph_a11y"))
 			canvas.Draw(func(p *ui.Painter, r ui.Rect) {
 				if r.W <= 1 || r.H <= 1 {
@@ -223,26 +233,29 @@ func (s *Screen) viewKnowledgeGraph(c *ui.Context, graph *api.WikiGraphData, fal
 				}
 			}
 		})
-		zoomBox.FillWidth().Height(canvasH).Radius(16)
+		zoomBox.FillWidth().Height(canvasH).Radius(10)
 		components.ApplyCardElevation(zoomBox, t)
 	}
 
 	renderLegend := func() {
-		// Accessible node legend pills for reliable tapping & screen-reader navigation.
-		ui.Row(c).FillWidth().Wrap().Gap(7).Children(func() {
+		// Accessible node legend chips for reliable tapping & screen-reader navigation.
+		ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
 			for _, n := range visibleNodes {
 				n := n
 				col := wikiCategoryColor(n.Category)
-				chip := ui.Row(c.Key("node:"+n.ID)).MinHeight(theme.TouchTarget).Padding(6, 11).Radius(999).
-					Background(t.Surface).AlignItems(ui.Center).Gap(7).
+				chipBg := t.Surface
+				chip := ui.Row(c.Key("node:" + n.ID)).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
+					AlignItems(ui.Center).Justify(ui.Center).
 					Role(ui.RoleButton).Label(i18n.Tf("library.wiki.open_node_a11y", map[string]any{"title": n.Title}))
-				components.ApplyCardElevation(chip, t)
 				if chip.Pressed() {
-					chip.Background(t.SurfacePressed)
+					chipBg = t.SurfacePressed
 				}
 				chip.Children(func() {
-					ui.Box(c).Size(8, 8).Radius(4).Background(col).Shrink(0)
-					ui.Text(c, n.Title).FontSize(12).FontWeight(600).TextColor(t.Text).MaxLines(1)
+					ui.Row(c).Height(30).Padding(0, 10).Radius(6).Background(chipBg).Border(0.75, ex.SubtleBorder).
+						AlignItems(ui.Center).Gap(6).Children(func() {
+						ui.Box(c).Size(7, 7).Radius(3.5).Background(col).Shrink(0)
+						ui.Text(c, n.Title).FontSize(12).FontWeight(500).TextColor(t.Text).MaxLines(1)
+					})
 				})
 				if chip.Clicked() {
 					cp := n

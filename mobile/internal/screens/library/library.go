@@ -691,8 +691,8 @@ func (s *Screen) viewGlobalSearchResults(c *ui.Context) {
 					hit := hits[i]
 					kindLabel := i18n.SearchSourceLabel(hit.Kind)
 					srcLabel := i18n.SearchSourceLabel(hit.Source)
-					row := ui.Column(c.Key(hit.ID)).FillWidth().Padding(13, 14).Gap(6).
-						Radius(16).Background(t.Surface).
+					row := ui.Column(c.Key(hit.ID)).FillWidth().Padding(12, 14).Gap(5).
+						Radius(10).Background(t.Surface).
 						Role(ui.RoleButton).Label(kindLabel + " " + hit.Title)
 					components.ApplyCardElevation(row, t)
 					if row.Pressed() {

@@ -45,9 +45,12 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 			}
 			components.StatusDotPill(c, i18n.StatusLabel(cs.RuntimeState), tone)
 		}, func() {
-			telemetryCell := func(text string, dotCol ui.Color) {
-				ui.Row(c).Grow(1).Basis(0).Padding(9, 10).Radius(10).Background(ex.MutedBg).
-					Border(0.75, ex.SubtleBorder).AlignItems(ui.Center).Gap(7).Children(func() {
+			telemetryCell := func(text string, dotCol ui.Color, rightBorder bool) {
+				cell := ui.Row(c).Grow(1).Basis(0).Padding(8, 10).AlignItems(ui.Center).Gap(7)
+				if rightBorder {
+					cell.BorderWidth(0, 0.75, 0, 0).BorderColor(ex.Divider)
+				}
+				cell.Children(func() {
 					ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
 					ui.Text(c, text).FontSize(12).FontWeight(500).TextColor(t.Text).MaxLines(1)
 				})
@@ -56,14 +59,14 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 			if !daemonOK {
 				daemonDot = t.Warning
 			}
-			ui.Column(c).FillWidth().Gap(6).Children(func() {
-				ui.Row(c).FillWidth().Gap(6).Children(func() {
-					telemetryCell(i18n.Tf("live.compute.daemon", map[string]any{"status": i18n.StatusLabel(cs.DaemonConnection)}), daemonDot)
-					telemetryCell(i18n.Tf("live.compute.server", map[string]any{"status": i18n.StatusLabel(cs.LocalServerPhase)}), ex.Info)
+			ui.Column(c).FillWidth().Radius(8).Background(ex.MutedBg).Border(0.75, ex.SubtleBorder).Clip().Children(func() {
+				ui.Row(c).FillWidth().BorderWidth(0, 0, 0.75, 0).BorderColor(ex.Divider).Children(func() {
+					telemetryCell(i18n.Tf("live.compute.daemon", map[string]any{"status": i18n.StatusLabel(cs.DaemonConnection)}), daemonDot, true)
+					telemetryCell(i18n.Tf("live.compute.server", map[string]any{"status": i18n.StatusLabel(cs.LocalServerPhase)}), ex.Info, false)
 				})
-				ui.Row(c).FillWidth().Gap(6).Children(func() {
-					telemetryCell(i18n.Tf("live.compute.active_ops", map[string]any{"count": cs.ActiveOperations}), ex.Brand)
-					telemetryCell(i18n.Tf("live.compute.url", map[string]any{"url": i18n.ServerURLModeLabel(cs.ServerURLMode)}), ex.TextSubtle)
+				ui.Row(c).FillWidth().Children(func() {
+					telemetryCell(i18n.Tf("live.compute.active_ops", map[string]any{"count": cs.ActiveOperations}), ex.Brand, true)
+					telemetryCell(i18n.Tf("live.compute.url", map[string]any{"url": i18n.ServerURLModeLabel(cs.ServerURLMode)}), ex.TextSubtle, false)
 				})
 			})
 			if cs.PreventSleep || cs.LocalModelsDegraded {
@@ -108,21 +111,23 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 				ui.Text(c, i18n.T("live.compute.computers_empty")).FontSize(13).TextColor(t.TextMuted)
 				return
 			}
-			for _, comp := range snap.Computers {
+			for idx, comp := range snap.Computers {
 				comp := comp
+				if idx > 0 {
+					components.InsetDivider(c, 0)
+				}
 				tone := components.ToneSuccess
 				if strings.ToLower(comp.Status) != "online" {
 					tone = components.ToneWarning
 				}
-				ui.Column(c.Key(comp.ComputerID)).FillWidth().Padding(12, 12).Radius(12).Background(ex.MutedBg).
-					Border(0.75, ex.SubtleBorder).Gap(10).Children(func() {
+				ui.Column(c.Key(comp.ComputerID)).FillWidth().Padding(2, 0).Gap(9).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-						ui.Row(c).Size(36, 36).Radius(10).Background(t.Surface).Border(0.75, ex.SubtleBorder).
+						ui.Row(c).Size(34, 34).Radius(8).Background(ex.MutedBg).Border(0.75, ex.SubtleBorder).
 							AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
-							theme.IconBox(c, 18, t.Text, theme.IconHost)
+							theme.IconBox(c, 16, t.TextMuted, theme.IconHost)
 						})
 						ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
-							ui.Text(c, comp.DisplayName).FontSize(14.5).FontWeight(600).TextColor(t.Text).MaxLines(1)
+							ui.Text(c, comp.DisplayName).FontSize(14).FontWeight(600).TextColor(t.Text).MaxLines(1)
 							ui.Text(c, i18n.Tf("live.compute.computer_ops_runtimes", map[string]any{
 								"ops":      comp.ActiveOperations,
 								"runtimes": len(comp.Runtimes),
@@ -132,17 +137,17 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 					})
 					ui.Row(c).FillWidth().Gap(6).Children(func() {
 						permBtn := components.CompactSecondaryButton(c, i18n.T("live.compute.permissions_btn"), nil, false)
-						permBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget).Padding(6, 6)
+						permBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget+0.5).Padding(6, 6)
 						if permBtn.Clicked() {
 							ctl.openPermissionsSheet(comp.ComputerID)
 						}
 						brBtn := components.CompactSecondaryButton(c, i18n.T("live.compute.chrome_link_btn"), nil, false)
-						brBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget).Padding(6, 6)
+						brBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget+0.5).Padding(6, 6)
 						if brBtn.Clicked() {
 							ctl.openBrowserSheet(comp.ComputerID)
 						}
 						scanBtn := components.CompactSecondaryButton(c, i18n.T("live.compute.scan_skills_btn"), nil, false)
-						scanBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget).Padding(6, 6)
+						scanBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget+0.5).Padding(6, 6)
 						if scanBtn.Clicked() {
 							ctl.scanSkillsAsync(snap.TenantID, comp.ComputerID)
 						}
@@ -150,13 +155,13 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 					if ctl.nav.OnOpenTerminals != nil || ctl.nav.OnOpenWorkspaces != nil {
 						ui.Row(c).FillWidth().Gap(6).Children(func() {
 							monBtn := components.CompactSecondaryButton(c, i18n.T("live.compute.monitor_btn"), theme.IconCpu, false)
-							monBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget).Padding(6, 6)
+							monBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget+0.5).Padding(6, 6)
 							if monBtn.Clicked() {
 								components.HapticLight()
 								ctl.openTelemetrySheet(comp.ComputerID)
 							}
 							spBtn := components.CompactSecondaryButton(c, i18n.T("live.compute.speech_btn"), theme.IconMic, false)
-							spBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget).Padding(6, 6)
+							spBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget+0.5).Padding(6, 6)
 							if spBtn.Clicked() {
 								components.HapticLight()
 								ctl.openSpeechSheet(comp.ComputerID)
@@ -165,14 +170,14 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 						ui.Row(c).FillWidth().Gap(6).Children(func() {
 							if ctl.nav.OnOpenTerminals != nil {
 								termBtn := components.CompactSecondaryButton(c, i18n.T("terminals.live_entry_btn"), theme.IconTerminal, false)
-								termBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget)
+								termBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget + 0.5)
 								if termBtn.Clicked() {
 									ctl.nav.OnOpenTerminals(comp.ComputerID)
 								}
 							}
 							if ctl.nav.OnOpenWorkspaces != nil {
 								wsBtn := components.CompactSecondaryButton(c, i18n.T("ws.live_entry_btn"), theme.IconFolder, false)
-								wsBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget)
+								wsBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget + 0.5)
 								if wsBtn.Clicked() {
 									ctl.nav.OnOpenWorkspaces("")
 								}
@@ -181,13 +186,13 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 					} else {
 						ui.Row(c).FillWidth().Gap(6).Children(func() {
 							monBtn := components.CompactSecondaryButton(c, i18n.T("live.compute.monitor_btn"), theme.IconCpu, false)
-							monBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget).Padding(6, 6)
+							monBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget+0.5).Padding(6, 6)
 							if monBtn.Clicked() {
 								components.HapticLight()
 								ctl.openTelemetrySheet(comp.ComputerID)
 							}
 							spBtn := components.CompactSecondaryButton(c, i18n.T("live.compute.speech_btn"), theme.IconMic, false)
-							spBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget).Padding(6, 6)
+							spBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget+0.5).Padding(6, 6)
 							if spBtn.Clicked() {
 								components.HapticLight()
 								ctl.openSpeechSheet(comp.ComputerID)
@@ -221,36 +226,51 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 	}), func() {
 		components.StatusDotPill(c, i18n.ModelSourceLabel(msMode), components.ToneBrand)
 	}, func() {
-		// Full-width 3-column tactile switcher tray (no ragged wrapping, high-contrast active state).
-		ui.Row(c).FillWidth().Background(ex.MutedBg).Radius(12).Padding(3, 3).Gap(3).Children(func() {
+		// Linear recessed 3-column switcher tray with subtle elevated active thumb.
+		ui.Row(c).FillWidth().Background(ex.MutedBg).Border(0.75, ex.SubtleBorder).Radius(8).Padding(2, 2).Gap(2).Children(func() {
 			for _, m := range []string{"local", "subscription", "byok"} {
 				m := m
 				isCurrent := strings.EqualFold(msMode, m)
 				label := i18n.ModelSourceLabel(m)
 				disabled := activeCompID == ""
-				bg := ui.Transparent
 				fg := t.TextMuted
 				if isCurrent {
-					bg = t.Accent
-					fg = t.AccentText
+					fg = t.Text
 				}
-				segLabel := label
-				if isCurrent {
-					segLabel = label + " \u2713"
-				}
-				btn := ui.Row(c.Key("ms_" + m)).Grow(1).Basis(0).MinHeight(theme.TouchTarget).PaddingX(6).Radius(9).
-					Background(bg).AlignItems(ui.Center).Justify(ui.Center).
+				btn := ui.Row(c.Key("ms_" + m)).Grow(1).Basis(0).MinHeight(theme.TouchTarget).
+					AlignItems(ui.Center).Justify(ui.Center).
 					Role(ui.RoleTab).Label(label).Checked(isCurrent).Disabled(disabled)
-				if !disabled && !isCurrent && btn.Pressed() {
-					btn.Background(t.SurfacePressed)
+				innerBg := ui.Transparent
+				if isCurrent {
+					if t.Dark {
+						innerBg = ex.ElevatedBg
+					} else {
+						innerBg = t.Surface
+					}
+				} else if !disabled && btn.Pressed() {
+					innerBg = t.SurfacePressed
 				}
 				btn.Children(func() {
-					txt := ui.Text(c, segLabel).FontSize(12.5).TextColor(fg).NoWrap().MaxLines(1)
+					thumb := ui.Row(c).FillWidth().Height(36).PaddingX(6).Radius(6).Background(innerBg).
+						AlignItems(ui.Center).Justify(ui.Center).Gap(5)
 					if isCurrent {
-						txt.FontWeight(700)
-					} else {
-						txt.FontWeight(500)
+						if t.Dark {
+							thumb.Border(0.75, t.Border)
+						} else {
+							thumb.Border(0.75, ex.SubtleBorder).Shadow(0, 1, 2, 0, ex.CardShadow)
+						}
 					}
+					thumb.Children(func() {
+						if isCurrent {
+							ui.Box(c).Size(6, 6).Radius(3).Background(ex.Brand).Shrink(0)
+						}
+						txt := ui.Text(c, label).FontSize(12.5).TextColor(fg).NoWrap().MaxLines(1)
+						if isCurrent {
+							txt.FontWeight(600)
+						} else {
+							txt.FontWeight(500)
+						}
+					})
 				})
 				if btn.Clicked() && !isCurrent && !disabled {
 					switch m {
@@ -345,7 +365,7 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 							"total": i18n.FormatMemorySize(pool.TotalBytes),
 						})).FontSize(11.5).TextColor(t.TextMuted)
 					})
-					ui.Progress(c, frac).FillWidth().Height(7)
+					ui.Progress(c, frac).FillWidth().Height(4)
 				})
 			}
 
@@ -387,7 +407,7 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 					stateTone = components.ToneDanger
 				}
 
-				ui.Column(c.Key("lm_"+mod.ID)).FillWidth().Padding(12, 12).Radius(12).Background(ex.MutedBg).Border(0.75, ex.SubtleBorder).Gap(8).Children(func() {
+				ui.Column(c.Key("lm_"+mod.ID)).FillWidth().Padding(11, 12).Radius(8).Background(ex.MutedBg).Border(0.75, ex.SubtleBorder).Gap(7).Children(func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 						ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
 							ui.Text(c, mod.Name).FontSize(14.5).FontWeight(600).TextColor(t.Text).MaxLines(1)

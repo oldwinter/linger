@@ -131,7 +131,7 @@ func (ctl *Controller) ViewRunWatch(c *ui.Context, snap state.Snapshot, roomID, 
 	ui.Scroll(c).FillWidth().Grow(1).Basis(0).Children(func() {
 		ui.Column(c).FillWidth().Padding(12, 14, 24, 14).Gap(12).Children(func() {
 			// Run Hero Card & Balanced Remote Controls
-			hero := ui.Column(c).FillWidth().Background(t.Surface).Radius(18).Padding(16, 16).Gap(12)
+			hero := ui.Column(c).FillWidth().Background(t.Surface).Radius(10).Padding(14, 14).Gap(10)
 			components.ApplyCardElevation(hero, t)
 			hero.Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
@@ -191,23 +191,14 @@ func (ctl *Controller) ViewRunWatch(c *ui.Context, snap state.Snapshot, roomID, 
 						for i, step := range planSteps {
 							step := step
 							ui.Row(c.Key(i)).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-								ui.Box(c).Size(20, 20).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
-									cx := r.X + r.W/2
-									cy := r.Y + r.H/2
-									switch step.Status {
-									case "completed":
-										p.Fill(r, t.Success, r.W/2)
-										theme.IconCheck(p, ui.Rect{X: r.X + 4, Y: r.Y + 4, W: r.W - 8, H: r.H - 8}, ex.OnAvatar)
-									case "in_progress":
-										p.Fill(r, ex.Brand.Alpha(0.22), r.W/2)
-										d := float32(8)
-										p.Fill(ui.Rect{X: cx - d/2, Y: cy - d/2, W: d, H: d}, ex.Brand, d/2)
-									default:
-										var ring ui.Path
-										ring.Circle(cx, cy, 7)
-										p.StrokePath(&ring, 1.5, ex.TextSubtle)
-									}
-								})
+								switch step.Status {
+								case "completed":
+									theme.IconBox(c, 16, t.Success, theme.IconIssueDone)
+								case "in_progress":
+									theme.IconBox(c, 16, ex.Brand, theme.IconIssueInProgress)
+								default:
+									theme.IconBox(c, 16, ex.TextSubtle, theme.IconIssueOpen)
+								}
 								txtCol := t.Text
 								weight := 500
 								if step.Status == "completed" {

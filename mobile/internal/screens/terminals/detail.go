@@ -350,15 +350,18 @@ func (s *Screen) viewDetail(c *ui.Context) {
 						(term.EffectiveMachine() == "" || term.EffectiveMachine() == "local") {
 						clNow, _, _ := s.activeClient()
 						if clNow != nil && clNow.API() != nil && clNow.API().Mode() == api.AuthModeCompanion {
-							wsBtn := ui.Row(c.Key("detail_open_ws")).Size(theme.TouchTarget, theme.TouchTarget).Radius(theme.TouchTarget / 2).
-								Background(ex.ElevatedBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+							wsBg := ex.ElevatedBg
+							wsBtn := ui.Row(c.Key("detail_open_ws")).Size(theme.TouchTarget, theme.TouchTarget).
+								AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 								Role(ui.RoleButton).Label(i18n.T("ws.open_from_term"))
-							components.ApplyCardElevation(wsBtn, t)
 							if wsBtn.Pressed() {
-								wsBtn.Scale(0.96, 0.96)
+								wsBg = t.SurfacePressed
 							}
 							wsBtn.Children(func() {
-								theme.IconBox(c, 16, t.Text, theme.IconFolder)
+								ui.Row(c).Size(32, 32).Radius(7).Background(wsBg).Border(0.75, ex.SubtleBorder).
+									AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+									theme.IconBox(c, 15, t.TextMuted, theme.IconFolder)
+								})
 							})
 							if wsBtn.Clicked() {
 								components.HapticLight()
@@ -381,7 +384,7 @@ func (s *Screen) viewDetail(c *ui.Context) {
 						liveBg = t.Accent
 						liveFg = t.AccentText
 					}
-					liveBtn := ui.Row(c.Key("detail_live_toggle")).MinHeight(theme.TouchTarget).Padding(7, 12).Radius(999).
+					liveBtn := ui.Row(c.Key("detail_live_toggle")).MinHeight(theme.TouchTarget).Padding(6, 11).Radius(7).
 						Background(liveBg).AlignItems(ui.Center).Justify(ui.Center).Gap(6).Shrink(0).
 						Role(ui.RoleButton).Label(streamLbl).Checked(attActive).Disabled(liveDisabled)
 					if !liveDisabled && !attActive {
@@ -437,8 +440,8 @@ func (s *Screen) viewDetail(c *ui.Context) {
 					if msg == "" {
 						msg = i18n.T("terminals.blocked.prompt_fallback")
 					}
-					ui.Column(c).FillWidth().Padding(9, 11).Radius(11).Background(ex.BrandTint).
-						Border(0.75, ex.Brand.Alpha(0.30)).Gap(2).Children(func() {
+					ui.Column(c).FillWidth().Padding(9, 11).Radius(8).Background(ex.MutedBg).
+						Border(0.75, ex.SubtleBorder).Gap(2).Children(func() {
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 							ui.Text(c, i18n.T("terminals.detail.blocked_label")).FontSize(11).FontWeight(600).TextColor(ex.BrandText)
 							if kind := strings.TrimSpace(st.Kind); kind != "" {
@@ -458,13 +461,13 @@ func (s *Screen) viewDetail(c *ui.Context) {
 						}
 					}
 				} else if pct, hasProg := st.ProgressPercent(); hasProg && !term.IsFinished() {
-					ui.Column(c).FillWidth().Padding(8, 10).Radius(10).Background(ex.MutedBg).
+					ui.Column(c).FillWidth().Padding(8, 10).Radius(8).Background(ex.MutedBg).
 						Border(0.75, ex.SubtleBorder).Gap(5).Children(func() {
 						if msg := strings.TrimSpace(st.Msg); msg != "" {
 							ui.Text(c, msg).FontSize(12).FontWeight(500).TextColor(t.Text).MaxLines(1)
 						}
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-							ui.Progress(c, float64(pct)/100.0).Grow(1).Basis(0).Height(6)
+							ui.Progress(c, float64(pct)/100.0).Grow(1).Basis(0).Height(4)
 							ui.Text(c, fmt.Sprintf("%d%%", pct)).FontSize(11.5).FontWeight(600).TextColor(ex.Info).NoWrap()
 						})
 					})
@@ -493,7 +496,7 @@ func (s *Screen) viewDetail(c *ui.Context) {
 
 		// Monospace screen & scrollback plate with integrated toolbar (stream beacon, wrap/scroll, jump-to-bottom).
 		ui.Box(c).FillWidth().Grow(1).Basis(0).Padding(8, 12, 8, 12).Children(func() {
-			frame := ui.Column(c).Fill().Background(plateCol.Bg).Radius(14).Border(0.75, plateCol.Border).Clip()
+			frame := ui.Column(c).Fill().Background(plateCol.Bg).Radius(10).Border(0.75, plateCol.Border).Clip()
 			if m.ReadableMaxWidth > 0 {
 				frame.MaxWidth(m.ReadableMaxWidth).AlignSelf(ui.Center)
 			}
@@ -521,7 +524,7 @@ func (s *Screen) viewDetail(c *ui.Context) {
 							if attObserve {
 								modeLbl = i18n.T("terminals.detail.mode_observe")
 							}
-							modeBtn := ui.Row(c.Key("plate_mode_toggle")).MinHeight(28).Padding(4, 9).Radius(999).
+							modeBtn := ui.Row(c.Key("plate_mode_toggle")).MinHeight(26).Padding(3, 8).Radius(6).
 								Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 								Role(ui.RoleButton).Label(modeLbl).Checked(attObserve)
 							if modeBtn.Pressed() {
@@ -554,7 +557,7 @@ func (s *Screen) viewDetail(c *ui.Context) {
 						// Scrollback depth cycler (120L -> 500L -> 2000L).
 						curDepth := s.currentReadLines()
 						depthLbl := i18n.Tf("terminals.detail.depth_lines", map[string]any{"count": curDepth})
-						depthBtn := ui.Row(c.Key("plate_depth_cycle")).MinHeight(28).Padding(4, 9).Radius(999).
+						depthBtn := ui.Row(c.Key("plate_depth_cycle")).MinHeight(26).Padding(3, 8).Radius(6).
 							Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 							Role(ui.RoleButton).Label(depthLbl)
 						if depthBtn.Pressed() {
@@ -574,7 +577,7 @@ func (s *Screen) viewDetail(c *ui.Context) {
 
 						// Output search toggle pill.
 						searchLbl := i18n.T("terminals.detail.search_btn")
-						searchBtn := ui.Row(c.Key("plate_search_toggle")).MinHeight(28).Padding(4, 9).Radius(999).
+						searchBtn := ui.Row(c.Key("plate_search_toggle")).MinHeight(26).Padding(3, 8).Radius(6).
 							Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 							Role(ui.RoleButton).Label(searchLbl).Checked(s.detailSearchOpen)
 						if searchBtn.Pressed() {
@@ -596,7 +599,7 @@ func (s *Screen) viewDetail(c *ui.Context) {
 						if s.detailWrap {
 							wrapLbl = i18n.T("terminals.detail.wrap_on")
 						}
-						wrapBtn := ui.Row(c.Key("plate_wrap_toggle")).MinHeight(28).Padding(4, 9).Radius(999).
+						wrapBtn := ui.Row(c.Key("plate_wrap_toggle")).MinHeight(26).Padding(3, 8).Radius(6).
 							Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 							Role(ui.RoleButton).Label(wrapLbl).Checked(s.detailWrap)
 						if wrapBtn.Pressed() {
@@ -613,7 +616,7 @@ func (s *Screen) viewDetail(c *ui.Context) {
 
 						// Quick jump-to-bottom pill.
 						bottomLbl := i18n.T("terminals.detail.jump_bottom")
-						botBtn := ui.Row(c.Key("plate_jump_bottom")).MinHeight(28).Padding(4, 9).Radius(999).
+						botBtn := ui.Row(c.Key("plate_jump_bottom")).MinHeight(26).Padding(3, 8).Radius(6).
 							Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 							Role(ui.RoleButton).Label(bottomLbl)
 						if botBtn.Pressed() {
@@ -631,7 +634,7 @@ func (s *Screen) viewDetail(c *ui.Context) {
 						// Share sanitized terminal output pill.
 						if strings.TrimSpace(output) != "" {
 							shareLbl := i18n.T("ws.share_btn")
-							shareBtn := ui.Row(c.Key("plate_share_output")).MinHeight(28).Padding(4, 9).Radius(999).
+							shareBtn := ui.Row(c.Key("plate_share_output")).MinHeight(26).Padding(3, 8).Radius(6).
 								Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 								Role(ui.RoleButton).Label(shareLbl)
 							if shareBtn.Pressed() {
@@ -728,7 +731,7 @@ func (s *Screen) viewDetail(c *ui.Context) {
 						{"Ctrl+C", "ctrl+c", false},
 						{"\u2191", "up", false},
 						{"\u2193", "down", false},
-						{"y", "y", term.IsBlocked()},
+						{"y", "y", false},
 						{"n", "n", false},
 						{"Tab", "tab", false},
 					}
@@ -737,9 +740,6 @@ func (s *Screen) viewDetail(c *ui.Context) {
 							for _, dk := range detailKeys {
 								dk := dk
 								btn := quickKeyButton(c, "dk_"+dk.key, dk.label, dk.primary, actionBusy || term.IsFinished())
-								if dk.key == "ctrl+c" {
-									btn.Padding(8, 9)
-								}
 								if btn.Clicked() {
 									s.detailSendKeysAsync(addr, term.DisplayName(), dk.key, dk.label)
 								}

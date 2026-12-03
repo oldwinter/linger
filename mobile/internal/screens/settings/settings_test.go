@@ -517,7 +517,7 @@ func TestSettingsProfileInsightsBiometricsThemeAndHostControls(t *testing.T) {
 	if len(h.biometrics) != 1 || !h.biometrics[0] {
 		t.Fatalf("expected OnBiometricChanged(true), got %v", h.biometrics)
 	}
-	clickOrScroll(t, tt, "Town Dark")
+	clickOrScroll(t, tt, i18n.Tp("en", "theme.dark", nil))
 	if len(h.themes) != 1 || h.themes[0] != config.ThemeDark {
 		t.Fatalf("expected OnThemeChanged(ThemeDark), got %v", h.themes)
 	}

@@ -161,8 +161,8 @@ func EdgeTriageStrip(c *ui.Context, res edgemodel.DecisionTriageResult) {
 	if ms < 1 {
 		ms = 1
 	}
-	ui.Column(c).FillWidth().Padding(8, 10).Radius(11).Background(bg).
-		Border(0.75, fg.Alpha(0.26)).Gap(4).
+	ui.Column(c).FillWidth().Padding(8, 10).Radius(8).Background(bg).
+		Border(0.75, fg.Alpha(0.24)).Gap(4).
 		Role(ui.RoleStatus).Label(i18n.Tf("edge.triage.a11y", map[string]any{"risk": badgeLbl})).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
 			StatusDotPill(c, badgeLbl, tone)
@@ -215,28 +215,33 @@ func DecisionCardView(
 		accentRail = ex.Info
 	}
 
-	outer := ui.Column(c.Key(card.DecisionID)).FillWidth().Background(t.Surface).Radius(16).Clip().
-		Padding(14, 15, 14, 18).Gap(10).
+	outer := ui.Column(c.Key(card.DecisionID)).FillWidth().Background(t.Surface).Radius(10).Clip().
+		Padding(12, 14, 12, 16).Gap(9).
 		Role(ui.RoleGroup).Label(i18n.Tf("decision.a11y_header", map[string]any{"kind": i18n.DecisionKindLabel(card.Kind), "title": card.Title}))
 	ApplyCardElevation(outer, t)
 	outer.DrawOver(func(p *ui.Painter, r ui.Rect) {
-		p.Fill(ui.Rect{X: r.X, Y: r.Y + 10, W: 3.5, H: r.H - 20}, accentRail, 2)
+		alpha := float32(0.85)
+		if !pending {
+			alpha = 0.45
+		}
+		p.Fill(ui.Rect{X: r.X, Y: r.Y + 10, W: 2, H: r.H - 20}, accentRail.Alpha(alpha), 1)
 	})
 
 	return outer.Children(func() {
 		// Header row: kind eyebrow + status dot pill + optional jump-to-room link
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 			ui.Row(c).Wrap().AlignItems(ui.Center).Gap(6).Grow(1).Basis(0).Children(func() {
-				ui.Text(c, i18n.DecisionKindLabel(card.Kind)).FontSize(11.5).FontWeight(700).
-					LetterSpacing(0.3).TextColor(t.TextMuted).NoWrap()
+				ui.Text(c, i18n.DecisionKindLabel(card.Kind)).FontSize(11).FontWeight(600).
+					LetterSpacing(0.35).TextColor(ex.TextSubtle).NoWrap()
 				StatusDotPill(c, i18n.StatusLabel(card.Status), statusTone)
 			})
 			if cb.ShowSourceRoomChip && roomName != "" && cb.OnJumpToRoom != nil {
-				jump := ui.Row(c).MinHeight(28).Padding(3, 9).Radius(999).Background(ex.MutedBg).
+				jump := ui.Row(c).MinHeight(28).Padding(3, 8).Radius(6).Background(ex.MutedBg).
+					Border(0.75, ex.SubtleBorder).
 					AlignItems(ui.Center).Gap(3).Shrink(0).
 					Role(ui.RoleButton).Label(i18n.Tf("decision.open_room", map[string]any{"name": roomName}))
 				jump.Children(func() {
-					ui.Text(c, roomName).FontSize(11.5).FontWeight(600).TextColor(t.Text).NoWrap()
+					ui.Text(c, roomName).FontSize(11.5).FontWeight(500).TextColor(t.Text).NoWrap()
 					theme.IconBox(c, 11, t.TextMuted, theme.IconChevronRight)
 				})
 				if jump.Clicked() {
@@ -247,13 +252,13 @@ func DecisionCardView(
 
 		// Card title & requester
 		ui.Column(c).FillWidth().Gap(3).Children(func() {
-			ui.Text(c, card.Title).FontSize(15.5).FontWeight(600).LetterSpacing(-0.2).TextColor(t.Text)
+			ui.Text(c, card.Title).FontSize(14.5).FontWeight(600).LetterSpacing(-0.18).TextColor(t.Text)
 			if card.Requester.DisplayName != "" {
 				meta := i18n.Tf("decision.requested_by", map[string]any{"actor": card.Requester.DisplayName})
 				if card.Intent != "" && card.Intent != card.Title {
 					meta += " · " + card.Intent
 				}
-				ui.Text(c, meta).FontSize(12.5).LineHeight(1.35).TextColor(t.TextMuted)
+				ui.Text(c, meta).FontSize(12).LineHeight(1.35).TextColor(t.TextMuted)
 			}
 		})
 
