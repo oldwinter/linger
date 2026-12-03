@@ -72,7 +72,7 @@ func ActionSheet(c *ui.Context, open *bool, o mobile.ActionSheetOptions, actions
 			outer.MaxWidth(cardMaxW).AlignSelf(ui.Center)
 		}
 		outer.Children(func() {
-			card := ui.Column(c).FillWidth().Background(t.Surface).Radius(16).Clip()
+			card := ui.Column(c).FillWidth().Background(theme.Extra(t).ElevatedBg).Radius(12).Clip()
 			ApplyCardElevation(card, t)
 			if scrollable {
 				card.Grow(1).Basis(0)
@@ -108,8 +108,8 @@ func ActionSheet(c *ui.Context, open *bool, o mobile.ActionSheetOptions, actions
 				}
 			})
 
-			cancelCard := ui.Row(c).FillWidth().MinHeight(cancelH).Padding(8, 16).Radius(16).
-				Background(t.Surface).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+			cancelCard := ui.Row(c).FillWidth().MinHeight(cancelH).Padding(8, 16).Radius(12).
+				Background(theme.Extra(t).ElevatedBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 				Role(ui.RoleButton).Label(cancelLabel)
 			ApplyCardElevation(cancelCard, t)
 			if mobile.Current() == mobile.Material {
@@ -118,7 +118,7 @@ func ActionSheet(c *ui.Context, open *bool, o mobile.ActionSheetOptions, actions
 				cancelCard.Background(t.SurfacePressed)
 			}
 			cancelCard.Children(func() {
-				ui.Text(c, cancelLabel).FontSize(16).FontWeight(600).TextColor(t.Text).NoWrap()
+				ui.Text(c, cancelLabel).FontSize(14.5).FontWeight(600).TextColor(t.Text).NoWrap()
 			})
 			if cancelCard.Clicked() {
 				*open = false
@@ -129,7 +129,7 @@ func ActionSheet(c *ui.Context, open *bool, o mobile.ActionSheetOptions, actions
 
 func renderActionSheetRow(c *ui.Context, idx int, a mobile.Action, open *bool, minH float32, t *ui.Theme) {
 	ex := theme.Extra(t)
-	fg := t.Accent
+	fg := t.Text
 	if a.Destructive {
 		fg = t.Danger
 	}
@@ -155,7 +155,7 @@ func renderActionSheetRow(c *ui.Context, idx int, a mobile.Action, open *bool, m
 		if a.Destructive {
 			weight = 600
 		}
-		ui.Text(c, a.Label).FontSize(16).FontWeight(weight).TextColor(fg).TextAlign(ui.Center)
+		ui.Text(c, a.Label).FontSize(14.5).FontWeight(weight).TextColor(fg).TextAlign(ui.Center)
 	})
 	if row.Clicked() && !a.Disabled {
 		*open = false

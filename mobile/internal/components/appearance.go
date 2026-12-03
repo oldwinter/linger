@@ -83,24 +83,28 @@ func AppearanceQuickCard(
 	curTheme := config.NormalizeThemePreference(string(prefs.Theme))
 	curLang := config.NormalizeLanguagePreference(string(prefs.Language))
 
-	card := ui.Column(c).FillWidth().Background(t.Surface).Radius(16).Padding(8, 12).Gap(5).
+	card := ui.Column(c).FillWidth().Background(t.Surface).Radius(10).Padding(10, 12).Gap(4).
 		Role(ui.RoleGroup).Label(i18n.T("appearance.title"))
 	ApplyCardElevation(card, t)
 	card.Children(func() {
 		ui.Row(c).FillWidth().Shrink(0).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
 			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-				theme.IconBox(c, 14, t.TextMuted, theme.IconSliders)
-				ui.Text(c, i18n.T("appearance.title")).FontSize(12.5).FontWeight(600).TextColor(t.TextMuted).NoWrap()
+				theme.IconBox(c, 13.5, ex.TextSubtle, theme.IconSliders)
+				ui.Text(c, i18n.T("appearance.title")).FontSize(12).FontWeight(600).TextColor(t.TextMuted).NoWrap()
 			})
 			if onOpenPrefs != nil {
-				btn := ui.Row(c).MinHeight(theme.TouchTarget).Padding(3, 9).Radius(999).Background(ex.MutedBg).
-					AlignItems(ui.Center).Gap(3).Role(ui.RoleButton).Label(i18n.T("appearance.all_prefs"))
-				if btn.Pressed() {
-					btn.Background(t.SurfacePressed)
-				}
+				btn := ui.Row(c).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
+					AlignItems(ui.Center).Justify(ui.End).Role(ui.RoleButton).Label(i18n.T("appearance.all_prefs"))
 				btn.Children(func() {
-					ui.Text(c, i18n.T("appearance.all_prefs")).FontSize(11.5).FontWeight(600).TextColor(t.Text).NoWrap()
-					theme.IconBox(c, 11, t.TextMuted, theme.IconChevronRight)
+					bg := ex.MutedBg
+					if btn.Pressed() {
+						bg = t.SurfacePressed
+					}
+					ui.Row(c).Height(28).Padding(0, 8).Radius(6).Background(bg).
+						Border(0.75, ex.SubtleBorder).AlignItems(ui.Center).Gap(3).Children(func() {
+						ui.Text(c, i18n.T("appearance.all_prefs")).FontSize(11.5).FontWeight(500).TextColor(t.Text).NoWrap()
+						theme.IconBox(c, 11, t.TextMuted, theme.IconChevronRight)
+					})
 				})
 				if btn.Clicked() {
 					onOpenPrefs()
@@ -108,10 +112,10 @@ func AppearanceQuickCard(
 			}
 		})
 
-		// Row 1: Theme pills (Auto | Light | Dark)
+		// Row 1: Theme selector (Auto | Light | Dark)
 		ui.Row(c).FillWidth().Shrink(0).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 			ui.Text(c, i18n.T("appearance.theme")).FontSize(13).FontWeight(500).TextColor(t.Text).NoWrap()
-			ui.Row(c).Background(ex.MutedBg).Radius(10).Padding(2, 2).Gap(2).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Background(ex.MutedBg).Radius(7).Padding(2, 2).Gap(2).Border(0.75, ex.SubtleBorder).AlignItems(ui.Center).Children(func() {
 				for _, opt := range []config.ThemePreference{config.ThemeSystem, config.ThemeLight, config.ThemeDark} {
 					label := i18n.ThemePillLabel(opt)
 					selected := curTheme == opt
@@ -127,10 +131,10 @@ func AppearanceQuickCard(
 
 		InsetDivider(c, 0)
 
-		// Row 2: Language pills (Auto | EN | zh-Hans autonym)
+		// Row 2: Language selector (Auto | EN | zh-Hans autonym)
 		ui.Row(c).FillWidth().Shrink(0).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 			ui.Text(c, i18n.T("appearance.language")).FontSize(13).FontWeight(500).TextColor(t.Text).NoWrap()
-			ui.Row(c).Background(ex.MutedBg).Radius(10).Padding(2, 2).Gap(2).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Background(ex.MutedBg).Radius(7).Padding(2, 2).Gap(2).Border(0.75, ex.SubtleBorder).AlignItems(ui.Center).Children(func() {
 				for _, opt := range []config.LanguagePreference{config.LanguageSystem, config.LanguageEN, config.LanguageZhHans} {
 					label := i18n.LanguagePillLabel(opt)
 					selected := curLang == opt
@@ -152,22 +156,33 @@ func quickPill(c *ui.Context, key, label, a11yLabel string, active bool) bool {
 	bg := ui.Transparent
 	fg := t.TextMuted
 	if active {
-		bg = t.Accent
-		fg = t.AccentText
+		bg = ex.ElevatedBg
+		fg = t.Text
 	}
-	pill := ui.Row(c.Key(key)).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).Shrink(0).Padding(4, 10).Radius(8).
-		Background(bg).AlignItems(ui.Center).Justify(ui.Center).
-		Role(ui.RoleTab).Label(a11yLabel).Selected(active)
-	if active && !t.Dark {
-		pill.Shadow(0, 1, 3, 0, ex.CardShadow)
-	}
+	pill := ui.Row(c.Key(key)).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).Shrink(0).
+		AlignItems(ui.Center).Justify(ui.Center).
+		Role(ui.RoleTab).Label(a11yLabel).Checked(active)
 	pill.Children(func() {
-		txt := ui.Text(c, label).FontSize(11.5).TextColor(fg).NoWrap()
+		inner := ui.Row(c).Height(30).MinWidth(42).Padding(0, 9).Radius(5).
+			Background(bg).AlignItems(ui.Center).Justify(ui.Center)
 		if active {
-			txt.FontWeight(600)
-		} else {
-			txt.FontWeight(500)
+			inner.Border(0.75, t.Border)
+			if t.Dark {
+				inner.InsetShadow(0, 1, 0, 0, ex.CardHighlight)
+			} else {
+				inner.Shadow(0, 1, 2, 0, ex.CardShadow)
+			}
+		} else if pill.Pressed() {
+			inner.Background(t.SurfacePressed)
 		}
+		inner.Children(func() {
+			txt := ui.Text(c, label).FontSize(11.5).TextColor(fg).NoWrap()
+			if active {
+				txt.FontWeight(600)
+			} else {
+				txt.FontWeight(500)
+			}
+		})
 	})
 	return pill.Clicked()
 }

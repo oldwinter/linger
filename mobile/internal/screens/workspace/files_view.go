@@ -134,7 +134,7 @@ func (s *Screen) viewFilesSegment(c *ui.Context, ws api.WorkspaceSummary) {
 				rootBg = t.Accent
 				rootFg = t.AccentText
 			}
-			rootBtn := ui.Row(c.Key("crumb_root")).MinHeight(34).Padding(5, 10).Radius(999).
+			rootBtn := ui.Row(c.Key("crumb_root")).MinHeight(32).Padding(4, 9).Radius(6).
 				Background(rootBg).AlignItems(ui.Center).Shrink(0).
 				Role(ui.RoleButton).Label(ws.Name)
 			rootBtn.Children(func() {
@@ -163,7 +163,7 @@ func (s *Screen) viewFilesSegment(c *ui.Context, ws api.WorkspaceSummary) {
 						pBg = t.Accent
 						pFg = t.AccentText
 					}
-					pBtn := ui.Row(c.Key("crumb_"+target)).MinHeight(34).Padding(5, 10).Radius(999).
+					pBtn := ui.Row(c.Key("crumb_"+target)).MinHeight(32).Padding(4, 9).Radius(6).
 						Background(pBg).AlignItems(ui.Center).Shrink(0).
 						Role(ui.RoleButton).Label(part)
 					pBtn.Children(func() {
@@ -363,7 +363,7 @@ func (s *Screen) viewFileReader(c *ui.Context, wsID, relPath string) {
 					if s.fileWrap {
 						wrapLbl = i18n.T("terminals.detail.wrap_on")
 					}
-					wrapBtn := ui.Row(c.Key("ws_file_wrap")).MinHeight(28).Padding(4, 9).Radius(999).
+					wrapBtn := ui.Row(c.Key("ws_file_wrap")).MinHeight(26).Padding(3, 8).Radius(6).
 						Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 						Role(ui.RoleButton).Label(wrapLbl).Checked(s.fileWrap)
 					wrapBtn.Children(func() {

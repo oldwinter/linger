@@ -487,7 +487,7 @@ func (ctl *Controller) viewActiveRuns(c *ui.Context, snap state.Snapshot) {
 		}
 		elapsed := formatElapsedSince(run.CreatedAt)
 
-		card := ui.Column(c.Key(run.RunID)).FillWidth().Background(t.Surface).Radius(16).Padding(14, 15).Gap(10)
+		card := ui.Column(c.Key(run.RunID)).FillWidth().Background(t.Surface).Radius(10).Padding(13, 14).Gap(9)
 		components.ApplyCardElevation(card, t)
 		card.Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(11).Children(func() {

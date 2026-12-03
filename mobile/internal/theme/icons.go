@@ -6,23 +6,23 @@ import "github.com/egoist/mygo/ui"
 type IconFunc func(p *ui.Painter, r ui.Rect, color ui.Color)
 
 func iconStrokeWidth(r ui.Rect) float32 {
-	w := r.W * 0.075
-	if w < 1.45 {
-		return 1.45
+	w := r.W * 0.068
+	if w < 1.3 {
+		return 1.3
 	}
-	if w > 2.2 {
-		return 2.2
+	if w > 1.85 {
+		return 1.85
 	}
 	return w
 }
 
-// IconBrandMark draws the signature LingerX sculpted obsidian squircle, ivory curve, and solar marigold orb.
+// IconBrandMark draws the signature LingerX Linear-obsidian squircle, crisp curve, and indigo orb.
 func IconBrandMark(p *ui.Painter, r ui.Rect, _ ui.Color) {
 	rad := r.W * 0.24
-	p.Fill(r, ui.Hex("#161614"), rad)
-	p.Stroke(r, ui.RGBA(255, 252, 242, 0.14), rad, 1)
+	p.Fill(r, ui.Hex("#111318"), rad)
+	p.Stroke(r, ui.RGBA(255, 255, 255, 0.14), rad, 1)
 
-	// Sculpted ivory L-curve matching mobile/resources/icon.png.
+	// Sculpted white L-curve matching mobile/resources/icon.png.
 	var curve ui.Path
 	x0 := r.X + r.W*0.23
 	y0 := r.Y + r.H*0.23
@@ -40,13 +40,13 @@ func IconBrandMark(p *ui.Painter, r ui.Rect, _ ui.Color) {
 		LineTo(x0+cr, y1).
 		QuadTo(x0, y1, x0, y1-cr).
 		Close()
-	p.FillPath(&curve, ui.Hex("#F5F4EE"))
+	p.FillPath(&curve, ui.Hex("#F7F8F8"))
 
-	// Radiant solar marigold orb.
+	// Luminous Linear indigo orb.
 	orbD := r.W * 0.22
 	orbX := r.X + r.W*0.58 - orbD/2
 	orbY := r.Y + r.H*0.42 - orbD/2
-	p.Fill(ui.Rect{X: orbX, Y: orbY, W: orbD, H: orbD}, ui.Hex("#F5A442"), orbD/2)
+	p.Fill(ui.Rect{X: orbX, Y: orbY, W: orbD, H: orbD}, ui.Hex("#5E6AD2"), orbD/2)
 }
 
 // IconRooms draws an editorial rounded chat bubble icon for the Rooms tab.
@@ -86,12 +86,12 @@ func IconLive(p *ui.Painter, r ui.Rect, color ui.Color) {
 	p.StrokePath(&path, sw, color)
 }
 
-// IconLiveActive draws a highlighted pulse waveform with a solar beacon dot for the active Live tab.
+// IconLiveActive draws a highlighted pulse waveform with an indigo beacon dot for the active Live tab.
 func IconLiveActive(p *ui.Painter, r ui.Rect, color ui.Color) {
 	p.Fill(ui.Rect{X: r.X + r.W*0.12, Y: r.Y + r.H*0.16, W: r.W * 0.76, H: r.H * 0.68}, color.Alpha(0.12), r.W*0.22)
 	IconLive(p, r, color)
 	dot := r.W * 0.16
-	p.Fill(ui.Rect{X: r.X + r.W*0.82 - dot/2, Y: r.Y + r.H*0.24 - dot/2, W: dot, H: dot}, ui.Hex("#E58A28"), dot/2)
+	p.Fill(ui.Rect{X: r.X + r.W*0.82 - dot/2, Y: r.Y + r.H*0.24 - dot/2, W: dot, H: dot}, ui.Hex("#5E6AD2"), dot/2)
 }
 
 // IconWork draws a refined rounded checklist card icon for the Work tab.
@@ -144,7 +144,7 @@ func IconMore(p *ui.Painter, r ui.Rect, color ui.Color) {
 	p.Stroke(ui.Rect{X: x0 + s + gap, Y: y0 + s + gap, W: s, H: s}, color, rad, sw)
 }
 
-// IconMoreActive draws a duotone four-squircle icon with a solar orb accent for the active More tab.
+// IconMoreActive draws a duotone four-squircle icon with an indigo accent for the active More tab.
 func IconMoreActive(p *ui.Painter, r ui.Rect, color ui.Color) {
 	s := r.W * 0.28
 	gap := r.W * 0.14
@@ -155,7 +155,82 @@ func IconMoreActive(p *ui.Painter, r ui.Rect, color ui.Color) {
 	p.Fill(ui.Rect{X: x0, Y: y0 + s + gap, W: s, H: s}, color.Alpha(0.18), rad)
 	p.Fill(ui.Rect{X: x0 + s + gap, Y: y0 + s + gap, W: s, H: s}, color.Alpha(0.18), rad)
 	IconMore(p, r, color)
-	p.Fill(ui.Rect{X: x0 + s + gap, Y: y0, W: s, H: s}, ui.Hex("#E58A28"), s/2)
+	p.Fill(ui.Rect{X: x0 + s + gap, Y: y0, W: s, H: s}, ui.Hex("#5E6AD2"), rad)
+}
+
+// IconIssueOpen draws Linear's crisp hollow todo status ring.
+func IconIssueOpen(p *ui.Painter, r ui.Rect, color ui.Color) {
+	sw := iconStrokeWidth(r)
+	inset := r.W * 0.14
+	ring := ui.Rect{X: r.X + inset, Y: r.Y + inset, W: r.W - 2*inset, H: r.H - 2*inset}
+	p.Stroke(ring, color, ring.W/2, sw)
+}
+
+// IconIssueInProgress draws Linear's signature half-filled progress status ring.
+func IconIssueInProgress(p *ui.Painter, r ui.Rect, color ui.Color) {
+	sw := iconStrokeWidth(r)
+	inset := r.W * 0.14
+	ring := ui.Rect{X: r.X + inset, Y: r.Y + inset, W: r.W - 2*inset, H: r.H - 2*inset}
+	p.Stroke(ring, color, ring.W/2, sw)
+	inner := ring.W * 0.56
+	cx := r.X + r.W/2
+	cy := r.Y + r.H/2
+	p.Fill(ui.Rect{X: cx - inner/2, Y: cy - inner/2, W: inner, H: inner}, color.Alpha(0.28), inner/2)
+	p.Fill(ui.Rect{X: cx, Y: cy - inner/2, W: inner / 2, H: inner}, color, inner/4)
+}
+
+// IconIssueDone draws Linear's crisp filled emerald check circle.
+func IconIssueDone(p *ui.Painter, r ui.Rect, color ui.Color) {
+	inset := r.W * 0.12
+	circle := ui.Rect{X: r.X + inset, Y: r.Y + inset, W: r.W - 2*inset, H: r.H - 2*inset}
+	p.Fill(circle, color, circle.W/2)
+	sw := iconStrokeWidth(r) * 1.05
+	var check ui.Path
+	check.Cap(ui.RoundCap).Join(ui.RoundJoin)
+	check.MoveTo(r.X+r.W*0.32, r.Y+r.H*0.52).
+		LineTo(r.X+r.W*0.45, r.Y+r.H*0.65).
+		LineTo(r.X+r.W*0.70, r.Y+r.H*0.37)
+	p.StrokePath(&check, sw, ui.Hex("#FFFFFF"))
+}
+
+// IconIssueArchived draws Linear's muted canceled/archived slash ring.
+func IconIssueArchived(p *ui.Painter, r ui.Rect, color ui.Color) {
+	sw := iconStrokeWidth(r)
+	inset := r.W * 0.14
+	ring := ui.Rect{X: r.X + inset, Y: r.Y + inset, W: r.W - 2*inset, H: r.H - 2*inset}
+	p.Stroke(ring, color, ring.W/2, sw)
+	p.Line(r.X+r.W*0.33, r.Y+r.H*0.67, r.X+r.W*0.67, r.Y+r.H*0.33, sw, color)
+}
+
+// IconPriorityUrgent draws Linear's crisp rounded-square exclamation glyph.
+func IconPriorityUrgent(p *ui.Painter, r ui.Rect, color ui.Color) {
+	inset := r.W * 0.12
+	box := ui.Rect{X: r.X + inset, Y: r.Y + inset, W: r.W - 2*inset, H: r.H - 2*inset}
+	p.Fill(box, color, r.W*0.22)
+	sw := iconStrokeWidth(r) * 1.15
+	cx := r.X + r.W/2
+	p.Line(cx, r.Y+r.H*0.30, cx, r.Y+r.H*0.54, sw, ui.Hex("#FFFFFF"))
+	dot := sw * 1.05
+	p.Fill(ui.Rect{X: cx - dot/2, Y: r.Y + r.H*0.65 - dot/2, W: dot, H: dot}, ui.Hex("#FFFFFF"), dot/2)
+}
+
+// IconPriorityBars draws Linear's iconic 3-bar signal strength priority glyph (level 1=low, 2=medium, 3=high).
+func IconPriorityBars(level int) IconFunc {
+	return func(p *ui.Painter, r ui.Rect, color ui.Color) {
+		bw := r.W * 0.16
+		gap := r.W * 0.11
+		startX := r.X + (r.W-3*bw-2*gap)/2
+		baseY := r.Y + r.H*0.82
+		heights := [3]float32{r.H * 0.24, r.H * 0.44, r.H * 0.64}
+		for i := range 3 {
+			col := color.Alpha(0.25)
+			if i < level {
+				col = color
+			}
+			h := heights[i]
+			p.Fill(ui.Rect{X: startX + float32(i)*(bw+gap), Y: baseY - h, W: bw, H: h}, col, bw*0.38)
+		}
+	}
 }
 
 // IconShield draws a TLS security shield icon.

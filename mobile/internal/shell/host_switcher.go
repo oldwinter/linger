@@ -137,8 +137,8 @@ func (s *Shell) viewHostSwitcherSheet(c *ui.Context, snap state.Snapshot) {
 									borderW = 1.25
 								}
 
-								ui.Row(c.Key("sw_host_"+host.ID)).FillWidth().MinHeight(58).Padding(10, 12).Gap(10).
-									Radius(12).Background(ex.MutedBg).Border(borderW, borderCol).AlignItems(ui.Center).Children(func() {
+								ui.Row(c.Key("sw_host_"+host.ID)).FillWidth().MinHeight(56).Padding(10, 12).Gap(10).
+									Radius(8).Background(ex.MutedBg).Border(borderW, borderCol).AlignItems(ui.Center).Children(func() {
 									components.AvatarBadge(c, host.Name, 36)
 									ui.Column(c).Grow(1).Basis(0).Gap(3).Children(func() {
 										ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {

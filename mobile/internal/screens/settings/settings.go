@@ -305,7 +305,7 @@ func (s *Screen) View(c *ui.Context) {
 						}
 						secTitle := secTitles[s.section%len(secTitles)]
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-							backBtn := ui.Row(c).MinHeight(44).Padding(6, 12).Radius(999).Background(t.Surface).
+							backBtn := ui.Row(c).MinHeight(44).Padding(6, 10).Radius(7).Background(t.Surface).
 								AlignItems(ui.Center).Gap(5).Shrink(0).
 								Role(ui.RoleButton).Label(i18n.T("tab.more"))
 							components.ApplyCardElevation(backBtn, t)
@@ -426,17 +426,17 @@ func (s *Screen) viewOverviewSection(c *ui.Context, loading bool) {
 
 				ex := theme.Extra(t)
 				renderHostCard := func() {
-					hostCard := ui.Column(c).FillWidth().Gradient(ex.HeroGradFrom, ex.HeroGradTo, 180).Radius(18).Padding(16, 16).Gap(12)
+					hostCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(10).Padding(14, 14).Gap(10)
 					components.ApplyCardElevation(hostCard, t)
 					hostCard.Children(func() {
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(11).Children(func() {
 							if snap.ActiveHost == nil && s.client() == nil {
-								theme.IconBox(c, 44, t.Accent, theme.IconBrandMark)
+								theme.IconBox(c, 38, t.Accent, theme.IconBrandMark)
 							} else {
-								components.AvatarBadge(c, hostName, 44)
+								components.AvatarBadge(c, hostName, 38)
 							}
 							ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
-								ui.Text(c, hostName).FontSize(16.5).FontWeight(600).LetterSpacing(-0.2).TextColor(t.Text).MaxLines(1)
+								ui.Text(c, hostName).FontSize(15.5).FontWeight(600).LetterSpacing(-0.2).TextColor(t.Text).MaxLines(1)
 								ui.Text(c, hostSub).FontSize(12).TextColor(t.TextMuted).MaxLines(1)
 							})
 						})
@@ -487,7 +487,7 @@ func (s *Screen) viewOverviewSection(c *ui.Context, loading bool) {
 
 						if snap.ActiveHost != nil || s.client() != nil {
 							components.InsetDivider(c, 0)
-							signOutBtn := ui.Row(c).FillWidth().MinHeight(theme.TouchTarget).Padding(8, 12).Radius(10).
+							signOutBtn := ui.Row(c).FillWidth().MinHeight(theme.TouchTarget).Padding(8, 12).Radius(8).
 								Background(ex.DangerTint).Border(0.75, t.Danger.Alpha(0.24)).
 								AlignItems(ui.Center).Justify(ui.Center).
 								Role(ui.RoleButton).Label(i18n.T("settings.host.unpair_signout")).Disabled(s.hostBusy)
@@ -546,19 +546,19 @@ func (s *Screen) viewOverviewSection(c *ui.Context, loading bool) {
 						i18n.Tf("settings.nav.rules_sub", map[string]any{"active": activeRuleCount, "shadow": shadowCount}), func() {
 							s.section = SectionRules
 						})
-					components.InsetDivider(c, 60)
+					components.InsetDivider(c, 56)
 					s.hubRow(c, theme.IconUser, theme.Nature.Lake,
 						i18n.T("settings.nav.profile_title"),
 						i18n.Tf("settings.nav.profile_sub", map[string]any{"count": insightCount}), func() {
 							s.section = SectionProfile
 						})
-					components.InsetDivider(c, 60)
+					components.InsetDivider(c, 56)
 					s.hubRow(c, theme.IconPlug, theme.Nature.Bluebell,
 						i18n.T("settings.nav.connectors_title"),
 						i18n.Tf("settings.nav.connectors_sub", map[string]any{"count": connCount}), func() {
 							s.section = SectionIntegrations
 						})
-					components.InsetDivider(c, 60)
+					components.InsetDivider(c, 56)
 					s.hubRow(c, theme.IconSliders, theme.Nature.Lavender,
 						i18n.T("settings.nav.prefs_title"),
 						i18n.T("settings.nav.prefs_sub"), func() {
@@ -570,27 +570,27 @@ func (s *Screen) viewOverviewSection(c *ui.Context, loading bool) {
 	})
 }
 
-func (s *Screen) hubRow(c *ui.Context, icon theme.IconFunc, accent ui.Color, title, sub string, onTap func()) {
+func (s *Screen) hubRow(c *ui.Context, icon theme.IconFunc, _ ui.Color, title, sub string, onTap func()) {
 	t := c.Theme()
 	ex := theme.Extra(t)
-	row := ui.Row(c).FillWidth().MinHeight(58).Padding(11, 14).Gap(12).
+	row := ui.Row(c).FillWidth().MinHeight(54).Padding(10, 14).Gap(11).
 		Background(t.Surface).AlignItems(ui.Center).
 		Role(ui.RoleButton).Label(title)
 	if row.Pressed() {
 		row.Background(t.SurfacePressed)
 	}
 	row.Children(func() {
-		ui.Row(c).Size(34, 34).Radius(10).Background(accent.Alpha(0.14)).
+		ui.Row(c).Size(30, 30).Radius(7).Background(ex.MutedBg).Border(0.75, ex.SubtleBorder).
 			AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
-			theme.IconBox(c, 17, accent, icon)
+			theme.IconBox(c, 15, t.TextMuted, icon)
 		})
 		ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
-			ui.Text(c, title).FontSize(14.5).FontWeight(600).TextColor(t.Text).MaxLines(1)
+			ui.Text(c, title).FontSize(14).FontWeight(500).TextColor(t.Text).MaxLines(1)
 			if sub != "" {
 				ui.Text(c, sub).FontSize(12).TextColor(t.TextMuted).MaxLines(1)
 			}
 		})
-		theme.IconBox(c, 16, ex.TextSubtle, theme.IconChevronRight)
+		theme.IconBox(c, 15, ex.TextSubtle, theme.IconChevronRight)
 	})
 	if row.Clicked() && onTap != nil {
 		onTap()

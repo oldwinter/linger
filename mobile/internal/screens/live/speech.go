@@ -272,11 +272,14 @@ func (ctl *Controller) viewSpeechSheet(c *ui.Context, snap state.Snapshot) {
 											bg = t.Accent
 											fg = t.AccentText
 										}
-										btn := ui.Row(c.Key("sp_lang_"+lg.code)).MinHeight(36).Padding(6, 11).Radius(999).
-											Background(bg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+										btn := ui.Row(c.Key("sp_lang_" + lg.code)).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
+											AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 											Role(ui.RoleTab).Label(lg.label).Checked(active).Disabled(busyKey != "")
 										btn.Children(func() {
-											ui.Text(c, lg.label).FontSize(12).FontWeight(600).TextColor(fg).NoWrap()
+											ui.Row(c).Height(28).Padding(0, 10).Radius(6).Background(bg).
+												AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+												ui.Text(c, lg.label).FontSize(12).FontWeight(500).TextColor(fg).NoWrap()
+											})
 										})
 										if btn.Clicked() && !active && busyKey == "" {
 											components.HapticLight()

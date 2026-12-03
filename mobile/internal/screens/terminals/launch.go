@@ -142,7 +142,7 @@ func (s *Screen) viewLaunchSheet(c *ui.Context, machines []herdr.MachineView) {
 										fg = t.AccentText
 										borderCol = t.Accent
 									}
-									chip := ui.Row(c.Key("lm_"+id)).MinHeight(theme.TouchTarget).Padding(6, 12).Radius(999).
+									chip := ui.Row(c.Key("lm_"+id)).MinHeight(theme.TouchTarget).Padding(5, 10).Radius(6).
 										Background(bg).Border(0.75, borderCol).AlignItems(ui.Center).Gap(5).Shrink(0).
 										Role(ui.RoleButton).Label(label).Checked(on).Disabled(s.launchBusy)
 									if !s.launchBusy && !on && chip.Pressed() {

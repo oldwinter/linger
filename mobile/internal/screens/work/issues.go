@@ -64,73 +64,131 @@ func (s *Screen) viewIssuesSegment(c *ui.Context) {
 					return
 				}
 
-				layout.TwoColumnCards(c, m.GridColumns, 10, len(filtered), func(i int) {
-					wi := filtered[i]
-					railCol := ex.TextSubtle
-					switch wi.Priority {
-					case "urgent":
-						railCol = t.Danger
-					case "high":
-						railCol = ex.Brand
-					case "medium":
-						railCol = ex.Info
-					}
-					row := ui.Column(c.Key(wi.ID)).FillWidth().Padding(13, 14, 13, 18).Gap(7).
-						Radius(16).Background(t.Surface).Clip().
-						Role(ui.RoleButton).Label(i18n.Tf("work.issues.item_a11y", map[string]any{
-						"num":   wi.Number,
-						"title": wi.Title,
-					}))
-					components.ApplyCardElevation(row, t)
-					if row.Pressed() {
-						row.Background(t.SurfacePressed)
-					}
-					row.DrawOver(func(p *ui.Painter, r ui.Rect) {
-						p.Fill(ui.Rect{X: r.X, Y: r.Y + 12, W: 3.5, H: r.H - 24}, railCol, 2)
-					})
-					row.Children(func() {
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-							ui.Text(c, fmt.Sprintf("#%d \u00b7 %s", wi.Number, strings.ToUpper(i18n.WorkKindLabel(wi.Kind)))).
-								FontSize(11).FontWeight(600).LetterSpacing(0.3).TextColor(ex.TextSubtle).NoWrap()
-							ui.Row(c).Gap(5).Shrink(0).Children(func() {
-								components.StatusPill(c, i18n.WorkPriorityLabel(wi.Priority), priorityTone(wi.Priority))
-								if wi.ArchivedAt != nil {
-									components.StatusDotPill(c, i18n.WorkStateLabel("archived"), components.ToneNeutral)
-								} else {
-									components.StatusDotPill(c, formatWorkItemState(wi.State), stateTone(wi.State))
-								}
-							})
+				renderIssueBody := func(wi api.WorkItem) {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+						ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
+							renderIssuePriorityIcon(c, wi.Priority)
+							renderIssueStatusIcon(c, wi.State, wi.ArchivedAt != nil)
+							ui.Text(c, fmt.Sprintf("#%d", wi.Number)).
+								Font("monospace").FontSize(11.5).FontWeight(500).TextColor(ex.TextSubtle).NoWrap()
+							ui.Text(c, "\u00b7 "+i18n.WorkKindLabel(wi.Kind)).
+								FontSize(11.5).FontWeight(500).TextColor(ex.TextSubtle).NoWrap()
 						})
-						ui.Text(c, wi.Title).FontSize(15.5).FontWeight(600).LetterSpacing(-0.15).LineHeight(1.3).TextColor(t.Text).MaxLines(2)
-						if strings.TrimSpace(wi.Description) != "" {
-							ui.Text(c, wi.Description).FontSize(13).LineHeight(1.38).TextColor(t.TextMuted).MaxLines(2)
-						}
-						if len(wi.Assignees) > 0 || wi.TaskExecution != nil {
-							ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Justify(ui.SpaceBetween).Padding(2, 0, 0, 0).Children(func() {
-								if len(wi.Assignees) > 0 {
-									names := make([]string, 0, len(wi.Assignees))
-									for _, a := range wi.Assignees {
-										names = append(names, a.Actor.DisplayName)
-									}
-									ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-										components.AvatarBadge(c, wi.Assignees[0].Actor.DisplayName, 20)
-										ui.Text(c, i18n.Tf("work.issues.assigned", map[string]any{"names": strings.Join(names, ", ")})).
-											FontSize(11.5).TextColor(t.TextMuted)
-									})
+						ui.Row(c).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
+							if wi.TaskExecution != nil {
+								components.StatusDotPill(c, i18n.Tf("work.issues.exec", map[string]any{"status": i18n.StatusLabel(wi.TaskExecution.Status)}), components.ToneBrand)
+							}
+							if len(wi.Assignees) > 0 {
+								components.AvatarBadge(c, wi.Assignees[0].Actor.DisplayName, 20)
+							}
+						})
+					})
+					ui.Text(c, wi.Title).FontSize(14.5).FontWeight(500).LetterSpacing(-0.15).LineHeight(1.32).TextColor(t.Text).MaxLines(2)
+					if strings.TrimSpace(wi.Description) != "" {
+						ui.Text(c, wi.Description).FontSize(12.5).LineHeight(1.35).TextColor(t.TextMuted).MaxLines(2)
+					}
+					if len(wi.Assignees) > 0 || wi.ArchivedAt != nil {
+						ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+							if len(wi.Assignees) > 0 {
+								names := make([]string, 0, len(wi.Assignees))
+								for _, a := range wi.Assignees {
+									names = append(names, a.Actor.DisplayName)
 								}
-								if wi.TaskExecution != nil {
-									components.StatusDotPill(c, i18n.Tf("work.issues.exec", map[string]any{"status": i18n.StatusLabel(wi.TaskExecution.Status)}), components.ToneBrand)
-								}
+								ui.Text(c, i18n.Tf("work.issues.assigned", map[string]any{"names": strings.Join(names, ", ")})).
+									FontSize(11.5).TextColor(ex.TextSubtle).MaxLines(1)
+							}
+							stateLbl := formatWorkItemState(wi.State)
+							stTone := stateTone(wi.State)
+							if wi.ArchivedAt != nil {
+								stateLbl = i18n.WorkStateLabel("archived")
+								stTone = components.ToneNeutral
+							}
+							components.StatusPill(c, stateLbl, stTone)
+						})
+					}
+				}
+
+				if m.GridColumns < 2 {
+					// Linear grouped issue list on phone: crisp hairline rows inside one card.
+					components.GroupedCard(c, func() {
+						for i, wi := range filtered {
+							wi := wi
+							if i > 0 {
+								components.InsetDivider(c, 14)
+							}
+							row := ui.Column(c.Key(wi.ID)).FillWidth().Padding(11, 14).Gap(5).
+								Background(t.Surface).
+								Role(ui.RoleButton).Label(i18n.Tf("work.issues.item_a11y", map[string]any{
+								"num":   wi.Number,
+								"title": wi.Title,
+							}))
+							if row.Pressed() {
+								row.Background(t.SurfacePressed)
+							}
+							row.Children(func() {
+								renderIssueBody(wi)
 							})
+							if row.Clicked() {
+								s.openWorkItemDetail(wi)
+							}
 						}
 					})
-					if row.Clicked() {
-						s.openWorkItemDetail(wi)
-					}
-				})
+				} else {
+					layout.TwoColumnCards(c, m.GridColumns, 10, len(filtered), func(i int) {
+						wi := filtered[i]
+						row := ui.Column(c.Key(wi.ID)).FillWidth().Padding(12, 14).Gap(6).
+							Radius(10).Background(t.Surface).Clip().
+							Role(ui.RoleButton).Label(i18n.Tf("work.issues.item_a11y", map[string]any{
+							"num":   wi.Number,
+							"title": wi.Title,
+						}))
+						components.ApplyCardElevation(row, t)
+						if row.Pressed() {
+							row.Background(t.SurfacePressed)
+						}
+						row.Children(func() {
+							renderIssueBody(wi)
+						})
+						if row.Clicked() {
+							s.openWorkItemDetail(wi)
+						}
+					})
+				}
 			})
 		})
 	})
+}
+
+func renderIssuePriorityIcon(c *ui.Context, priority string) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+	switch priority {
+	case "urgent":
+		theme.IconBox(c, 14, t.Danger, theme.IconPriorityUrgent)
+	case "high":
+		theme.IconBox(c, 14, t.Warning, theme.IconPriorityBars(3))
+	case "medium":
+		theme.IconBox(c, 14, t.TextMuted, theme.IconPriorityBars(2))
+	default:
+		theme.IconBox(c, 14, ex.TextSubtle, theme.IconPriorityBars(1))
+	}
+}
+
+func renderIssueStatusIcon(c *ui.Context, state string, archived bool) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+	if archived {
+		theme.IconBox(c, 14, ex.TextSubtle, theme.IconIssueArchived)
+		return
+	}
+	switch state {
+	case "resolved":
+		theme.IconBox(c, 14, ex.Brand, theme.IconIssueDone)
+	case "in_progress":
+		theme.IconBox(c, 14, t.Warning, theme.IconIssueInProgress)
+	default:
+		theme.IconBox(c, 14, ex.TextSubtle, theme.IconIssueOpen)
+	}
 }
 
 func (s *Screen) filterWorkItems(items []api.WorkItem) []api.WorkItem {
@@ -475,11 +533,15 @@ func (s *Screen) viewWorkItemDetailSheet(c *ui.Context) {
 					ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
 						for _, a := range wi.Assignees {
 							a := a
-							chip := ui.Row(c.Key(a.Actor.ID)).MinHeight(theme.TouchTarget).Padding(4, 10).Radius(999).
-								Background(theme.Extra(t).MutedBg).AlignItems(ui.Center).Gap(6).
+							chip := ui.Row(c.Key(a.Actor.ID)).MinHeight(theme.TouchTarget).
+								AlignItems(ui.Center).Justify(ui.Center).
 								Role(ui.RoleButton).Label(i18n.Tf("work.issues.remove_assignee_a11y", map[string]any{"name": a.Actor.DisplayName}))
 							chip.Children(func() {
-								ui.Text(c, a.Actor.DisplayName+" \u00d7").FontSize(12).FontWeight(600).TextColor(t.Text)
+								ui.Row(c).Height(28).Padding(0, 9).Radius(6).
+									Background(theme.Extra(t).MutedBg).Border(0.75, theme.Extra(t).SubtleBorder).
+									AlignItems(ui.Center).Gap(5).Children(func() {
+									ui.Text(c, a.Actor.DisplayName+" \u00d7").FontSize(12).FontWeight(500).TextColor(t.Text).NoWrap()
+								})
 							})
 							if chip.Clicked() {
 								s.removeWorkItemAssignee(wi.ID, a.Actor.ID)

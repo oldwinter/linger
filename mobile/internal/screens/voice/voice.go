@@ -295,7 +295,7 @@ func (s *Screen) ViewBody(c *ui.Context) {
 				}
 
 				// Acoustic hero card: orbital visualizer + speaking status + input/output meters.
-				heroCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(18).Padding(18, 16).Gap(14).AlignItems(ui.Center)
+				heroCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(10).Padding(16, 14).Gap(12).AlignItems(ui.Center)
 				components.ApplyCardElevation(heroCard, t)
 				heroCard.Children(func() {
 					renderAcousticOrb(c, vsnap)
