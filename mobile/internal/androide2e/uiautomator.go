@@ -273,8 +273,7 @@ func IsANRDialogVisible(nodes []UINode) bool {
 		lowText := strings.ToLower(n.Text)
 		if strings.Contains(lowText, "isn't responding") ||
 			strings.Contains(lowText, "isn\u2019t responding") ||
-			strings.Contains(lowText, "not responding") ||
-			strings.Contains(n.Text, "无响应") {
+			strings.Contains(lowText, "not responding") {
 			return true
 		}
 	}
