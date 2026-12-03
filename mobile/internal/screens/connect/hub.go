@@ -12,7 +12,6 @@ import (
 	"sync"
 
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/plugins/camera"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/mobile"
 	"github.com/oldwinter/linger/mobile/internal/api"
@@ -21,6 +20,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/discovery"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/layout"
+	"github.com/oldwinter/linger/mobile/internal/qrscan"
 	"github.com/oldwinter/linger/mobile/internal/state"
 	"github.com/oldwinter/linger/mobile/internal/theme"
 )
@@ -74,18 +74,33 @@ type Hub struct {
 	revokeDevTarget  api.CompanionDevice
 	swipeStates      map[string]*mobile.SwipeState
 
-	// Optional window reference for mobile camera QR scan trigger.
+	// Optional window reference and live QR camera scanner controller.
 	win         *mygo.Window
+	scanner     *qrscan.Controller
 	onOpenPrefs func()
 	onConnected func(toastMsg string)
 }
 
 // NewHub constructs a Connection Hub bound to store.
 func NewHub(store *state.AppStore) *Hub {
-	return &Hub{
+	h := &Hub{
 		store:       store,
 		swipeStates: map[string]*mobile.SwipeState{},
 	}
+	h.scanner = qrscan.NewController(qrscan.Dependencies{
+		OnChange: func() {
+			if h.store != nil {
+				h.store.Notify()
+			}
+		},
+		OnPairingScanned: func(rawURI string, payload discovery.PairingPayload) {
+			h.handleScannedPairingURI(rawURI, payload)
+		},
+		OnInvalidQR: func(_ string, _ error) {
+			components.HapticWarning()
+		},
+	})
+	return h
 }
 
 // SetOnOpenPreferences registers a navigation callback from the offline quick-switch card to Preferences.
@@ -128,6 +143,9 @@ func (h *Hub) OpenDiagnostics() {
 // SelectSegment switches between Saved Hosts (0), Pair Desktop (1), and Direct Login (2).
 func (h *Hub) SelectSegment(idx int) {
 	if idx >= 0 && idx <= 2 {
+		if idx != 1 {
+			h.CloseScanner()
+		}
 		h.mu.Lock()
 		h.segment = idx
 		h.segmentChosen = true
@@ -232,6 +250,9 @@ func (h *Hub) View(c *ui.Context) {
 
 				// Narrow-screen-safe segmented switcher.
 				if components.SegmentedControl(c, &seg, i18n.T("connect.tab.saved"), i18n.T("connect.tab.pair"), i18n.T("connect.tab.direct")) {
+					if seg != 1 {
+						h.CloseScanner()
+					}
 					h.mu.Lock()
 					h.segment = seg
 					h.segmentChosen = true
@@ -265,13 +286,14 @@ func (h *Hub) View(c *ui.Context) {
 		})
 	})
 
-	// Modal sheets and action sheets rendered in overlay layer.
+	// Modal sheets, live QR scanner overlay, and action sheets rendered in overlay layer.
 	h.viewHostActionSheet(c, snap)
 	h.viewEditHostSheet(c)
 	h.viewRemoveHostConfirm(c)
 	h.viewPINSheet(c)
 	h.viewDiagnosticsSheet(c, snap)
 	h.viewRevokeDeviceConfirm(c)
+	h.viewQRScannerOverlay(c, snap)
 }
 
 func (h *Hub) viewConnectionOverviewCard(c *ui.Context, snap state.Snapshot) {
@@ -984,23 +1006,11 @@ func (h *Hub) setInlineNotice(msg string) {
 func (h *Hub) triggerCameraScan() {
 	h.mu.Lock()
 	win := h.win
+	h.inlineError = ""
+	h.inlineNotice = ""
 	h.mu.Unlock()
-	if win == nil {
-		h.setInlineError(i18n.T("connect.qr_unavailable_mobile"))
-		return
-	}
-	cam, err := camera.New(win, camera.Options{Front: false})
-	if err != nil {
-		if errors.Is(err, errors.ErrUnsupported) {
-			h.setInlineError(i18n.T("connect.qr_unavailable_preview"))
-		} else {
-			h.setInlineError(i18n.Tf("connect.camera_unavailable", map[string]any{"err": err.Error()}))
-		}
-		return
-	}
-	// Release immediately until full live QR frame decoder overlay is wired on physical mobile builds.
-	cam.Destroy()
-	h.setInlineNotice(i18n.T("connect.camera_ready"))
+	components.HapticLight()
+	h.scanner.Open(win)
 }
 
 func (h *Hub) openPINProbe(targetURL, hostName string, allowPlain bool) {

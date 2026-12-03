@@ -204,6 +204,9 @@ func (s *Shell) Close() {
 	if cancel != nil {
 		cancel()
 	}
+	if s.connectHub != nil {
+		s.connectHub.Close()
+	}
 	if s.roomsCtl != nil {
 		s.roomsCtl.Close()
 	}
@@ -325,8 +328,11 @@ func (s *Shell) OpenVoice(roomID, roomName string) {
 	}
 }
 
-// SetSuspended propagates OS background/suspend lifecycle transitions to real-time voice resources.
+// SetSuspended propagates OS background/suspend lifecycle transitions to real-time voice and camera resources.
 func (s *Shell) SetSuspended(suspended bool) {
+	if s.connectHub != nil {
+		s.connectHub.SetSuspended(suspended)
+	}
 	if s.voiceScr != nil {
 		s.voiceScr.SetSuspended(suspended)
 	}
@@ -504,6 +510,11 @@ func (s *Shell) View(c *ui.Context) {
 	s.maybeSyncTabsForConnection(snap)
 	if snap.ActiveTab != state.TabLive || s.store.Routers[state.TabLive].Path() != "/live" {
 		s.stopLiveTelemetry()
+	}
+	if snap.ActiveTab != state.TabMore || !strings.HasPrefix(s.store.Routers[state.TabMore].Path(), "/more/connect") {
+		if s.connectHub != nil {
+			s.connectHub.CloseScanner()
+		}
 	}
 	resolvedTheme := theme.ResolveWithDensity(snap.Prefs.Theme, s.systemDark(), snap.Prefs.CompactMode)
 	c.SetTheme(resolvedTheme)

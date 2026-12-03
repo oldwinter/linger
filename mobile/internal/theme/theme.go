@@ -278,6 +278,56 @@ var (
 	TerminalStatusPolling = ui.Hex("#6CA4F8")
 )
 
+// ScannerPalette holds the full-screen camera viewfinder and modal scrim tokens.
+// Camera chrome remains high-contrast dark over the live preview in both Light and Dark themes.
+type ScannerPalette struct {
+	Backdrop      ui.Color
+	MaskScrim     ui.Color
+	ModalScrim    ui.Color
+	FrameGuide    ui.Color
+	ControlBg     ui.Color
+	ControlBorder ui.Color
+	Ink           ui.Color
+	MutedInk      ui.Color
+	WarnBg        ui.Color
+	WarnAccent    ui.Color
+}
+
+var (
+	scannerPaletteLight = ScannerPalette{
+		Backdrop:      ui.Hex("#0B0C0D"),
+		MaskScrim:     ui.RGBA(0, 0, 0, 0.56),
+		ModalScrim:    ui.RGBA(0, 0, 0, 0.52),
+		FrameGuide:    ui.RGBA(255, 255, 255, 0.24),
+		ControlBg:     ui.RGBA(14, 15, 18, 0.78),
+		ControlBorder: ui.RGBA(255, 255, 255, 0.22),
+		Ink:           ui.Hex("#F7F8F8"),
+		MutedInk:      ui.Hex("#D4D6DC"),
+		WarnBg:        ui.RGBA(58, 34, 12, 0.92),
+		WarnAccent:    ui.Hex("#F0AA3E"),
+	}
+	scannerPaletteDark = ScannerPalette{
+		Backdrop:      ui.Hex("#08090A"),
+		MaskScrim:     ui.RGBA(0, 0, 0, 0.60),
+		ModalScrim:    ui.RGBA(0, 0, 0, 0.62),
+		FrameGuide:    ui.RGBA(255, 255, 255, 0.24),
+		ControlBg:     ui.RGBA(14, 15, 18, 0.82),
+		ControlBorder: ui.RGBA(255, 255, 255, 0.20),
+		Ink:           ui.Hex("#F7F8F8"),
+		MutedInk:      ui.Hex("#D4D6DC"),
+		WarnBg:        ui.RGBA(58, 34, 12, 0.92),
+		WarnAccent:    ui.Hex("#F0AA3E"),
+	}
+)
+
+// ScannerOverlayColors returns the camera scanner overlay palette matching t.Dark.
+func ScannerOverlayColors(t *ui.Theme) ScannerPalette {
+	if t != nil && t.Dark {
+		return scannerPaletteDark
+	}
+	return scannerPaletteLight
+}
+
 // Resolve picks Light or Dark according to user preference and system appearance.
 func Resolve(pref config.ThemePreference, systemDark bool) *ui.Theme {
 	return ResolveWithDensity(pref, systemDark, false)
