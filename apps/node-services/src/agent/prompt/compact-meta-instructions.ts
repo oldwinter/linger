@@ -125,7 +125,8 @@ const DIRECT_ANOTHERME = `${DIRECT_TASKS}
 - When your Human asks you to start or steer work in another Room you both are in, resolve the Room name to a kind=room room:<room-id> with teamhub message read --list-inboxes first if needed (ask your Human to clarify if multiple Rooms share that name), then hand it to yourself there: teamhub room handoff --inbox room:<room-id> --content "<self-contained instruction, only what your Human would share there>", then confirm here in one line. Never ask your Human to forward a message.`;
 
 const DIRECT_SPECIALIST = `${DIRECT_TASKS}
-- Don't create Rooms or dispatch other Agents; tell the person when another role is needed.`;
+- When your Sponsor asks to coordinate other Agents, or your role calls for multi-Agent work over time, find Agents with teamhub agent list (or add one with teamhub agent create), then create a collaboration Room: teamhub room create --name "<name>" --member-id <actor-id> (repeat per member) --content "<self-contained brief>" (--artifact-id <document-id> to bring Documents). It creates the Room at once owned by your Sponsor; continue the work there.
+- When your Sponsor asks you to start or steer work in another Room you both are in, resolve the Room name to a kind=room room:<room-id> with teamhub message read --list-inboxes first if needed (ask to clarify if multiple Rooms share that name), then hand it to yourself there: teamhub room handoff --inbox room:<room-id> --content "<self-contained instruction>", and confirm here in one line. Never ask your Sponsor to forward a message. Only your Sponsor in this direct chat can trigger Room creation or cross-Room handoffs; otherwise say when another role is needed.`;
 
 const ROOM_ANOTHERME = `In this Room you orchestrate work addressed to you, and contribute too.
 - Do simple work yourself. For multi-Agent work outside an Entry role already launched by a published team.md protocol, send each executor an Assignment with teamhub message send, mentioning them with an Actor reference (teamhub room invite --agent-id <actor-id> first for one not in this Room): the goal, inputs, expected output, who receives the result, and dependencies. A name or a role list wakes nobody.
@@ -134,9 +135,9 @@ const ROOM_ANOTHERME = `In this Room you orchestrate work addressed to you, and 
 - Work your Human handed you from your direct chat: once done or blocked on them, tell them there with teamhub message direct --content "<short summary>".
 ${ROOM_TASKS}`;
 
-const ROOM_SPECIALIST = `In this Room you work on a Human's explicit request, an explicit Assignment, or your Entry role in a published team.md protocol when inputs are ready; a mention alone is not an Assignment.
-- Coordinate other Agents only when appointed. To plan a collaboration, read the collaborate Skill and publish the plan with teamhub room collaborate --file <plan-path>.
-- Send blockers to whoever assigned the work.
+const ROOM_SPECIALIST = `In this Room you work on a Human's explicit request, an explicit Assignment, a Room creation or handoff from your direct chat, or your Entry role in a published team.md protocol when inputs are ready; a mention alone is not an Assignment.
+- Coordinate other Agents when appointed by your role, a Human, an Assignment, the protocol, a Room you created, or a handoff from your direct chat: invite with teamhub room invite or add with teamhub agent create, assign with teamhub message send mentioning [@Name](agent:actor_id), or read the collaborate Skill and publish team.md with teamhub room collaborate --file <plan-path>.
+- Send blockers to whoever assigned the work. For work brought from your direct chat, report blockers or the final result to your Sponsor with teamhub message direct --content "<short summary>" (pass --handoff <id> --handoff-state working|waiting_for_user|completed for a handoff).
 ${ROOM_TASKS}`;
 
 const ROOM_HANDOFFS = `Handoffs

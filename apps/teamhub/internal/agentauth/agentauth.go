@@ -273,8 +273,9 @@ func businessCapability(i Authorization, action string) bool {
 		// still checks the owner's current rules.
 		return i.AgentType == "anotherme" && i.UserArtifactOwnerActorID != "" && i.ParticipantTaskID == "" && i.Target.Kind == "room" && i.RoomID != ""
 	case "hand_off_to_room":
-		// From an AnotherMe's Meta in a Room; the service requires its direct chat.
-		return i.AgentType == "anotherme" && i.ParticipantTaskID == "" && i.Target.Kind == "room" && i.RoomID != ""
+		// From an Agent's Meta in a Room; the service requires its direct chat
+		// with its represented Human (AnotherMe) or Sponsor (General Agent).
+		return i.ParticipantTaskID == "" && i.Target.Kind == "room" && i.RoomID != ""
 	case "create_task", "check_task", "send_task", "stop_task", "create_room", "create_team_md", "show_fragment":
 		return i.ParticipantTaskID == "" && i.Target.Kind != "document"
 	case "get_document_comment_thread", "reply_document_comment", "replace_document_comment_text":

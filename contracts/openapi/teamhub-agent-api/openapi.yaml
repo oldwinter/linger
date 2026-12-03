@@ -658,14 +658,14 @@ paths:
     post:
       tags: [Agent Business API]
       operationId: handOffAgentRoomWork
-      summary: Hand a Human's request from the direct chat to the calling AnotherMe in another Room
+      summary: Hand a Human's request from the direct chat to the calling Agent in another Room
       description: >-
-        Authorizes an AnotherMe Meta Context in its direct chat with its Human, in a Run
-        that the Human's own message there started. TeamHub posts one hidden handoff
-        message in the target Room, where the Human and the AnotherMe must both be
-        members, and it wakes the AnotherMe's Context in that Room to carry out the
-        instruction. The caller never writes in the target Room itself. The invocation_id
-        makes a replay return the original handoff.
+        Authorizes an AnotherMe or General Agent Meta Context in its direct chat with its
+        represented Human or Sponsor, in a Run that the Human's own message or decided card
+        there started. TeamHub posts one hidden handoff message in the target Room, where
+        both the Human and the calling Agent must be members, and it wakes the Agent's
+        Context in that Room to carry out the instruction. The caller never writes in the
+        target Room itself. The invocation_id makes a replay return the original handoff.
       security:
         - agentBearer: []
       x-deadline-ms: 5000
@@ -677,7 +677,7 @@ paths:
               $ref: "../components/agent-collaboration.yaml#/components/schemas/AgentRoomHandoffRequest"
       responses:
         "200":
-          description: The handoff is in the target Room and wakes the AnotherMe there.
+          description: The handoff is in the target Room and wakes the calling Agent there.
           content:
             application/json:
               schema:
