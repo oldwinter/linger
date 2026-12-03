@@ -4,7 +4,7 @@ export GOTOOLCHAIN
 BIN_DIR := .bin
 APP_PKG := ./cmd/linger-mobile
 
-.PHONY: tidy vet test golden update-golden build build-e2e build-release preview check clean
+.PHONY: tidy vet test golden update-golden build build-e2e build-release build-android-arm64 build-android-amd64 test-android-e2e preview check clean
 
 tidy:
 	go mod tidy
@@ -33,10 +33,28 @@ build-release:
 	mkdir -p $(BIN_DIR)
 	CGO_ENABLED=0 go build -trimpath -tags mygo_noinspector -ldflags "-s -w -X github.com/egoist/mygo.production=1" -o $(BIN_DIR)/linger-mobile-release $(APP_PKG)
 
+build-android-arm64:
+	mygo build -platform android/arm64
+
+build-android-amd64:
+	mygo build -platform android/amd64
+
+# Run Android E2E on a USB/wireless device or running Android Emulator.
+# Examples:
+#   make -C mobile test-android-e2e
+#   make -C mobile test-android-e2e SERIAL=R5CW12345AB APK=./dist/android/lingerx-0.1.0.apk
+#   make -C mobile test-android-e2e ARGS="--skip-install --skip-pairing"
+test-android-e2e:
+	./scripts/android-e2e.sh \
+		$(if $(SERIAL),--serial "$(SERIAL)") \
+		$(if $(APK),--apk "$(APK)" --skip-build) \
+		$(if $(ARTIFACTS_DIR),--artifacts-dir "$(ARTIFACTS_DIR)") \
+		$(ARGS)
+
 preview:
 	go run $(APP_PKG) $(ARGS)
 
 check: vet test build-e2e build-release
 
 clean:
-	rm -rf $(BIN_DIR)
+	rm -rf $(BIN_DIR) .artifacts

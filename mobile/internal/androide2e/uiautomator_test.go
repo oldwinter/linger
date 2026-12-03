@@ -1,0 +1,127 @@
+package androide2e
+
+import (
+	"fmt"
+	"testing"
+
+	"github.com/oldwinter/linger/mobile/internal/i18n"
+)
+
+func TestParseBoundsAndCenter(t *testing.T) {
+	b, err := ParseBounds("[100,200][500,320]")
+	if err != nil {
+		t.Fatalf("ParseBounds: %v", err)
+	}
+	if !b.IsValid() || b.Width() != 400 || b.Height() != 120 {
+		t.Fatalf("unexpected bounds: %+v", b)
+	}
+	cx, cy := b.Center()
+	if cx != 300 || cy != 260 {
+		t.Fatalf("Center = (%d, %d), want (300, 260)", cx, cy)
+	}
+	if _, err := ParseBounds("bad"); err == nil {
+		t.Fatal("expected error on invalid bounds")
+	}
+}
+
+func TestParseUIHierarchyAndBilingualLookup(t *testing.T) {
+	zhScan := i18n.Tp("zh-Hans", "connect.scan_qr", nil)
+	zhMore := i18n.Tp("zh-Hans", "tab.more", nil)
+
+	xmlDump := fmt.Sprintf(`<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="" class="android.widget.FrameLayout" package="%s" bounds="[0,0][1080,2400]">
+    <node index="0" text="%s" class="android.widget.Button" package="%s" clickable="true" enabled="true" bounds="[60,500][1020,640]" />
+    <node index="1" text="%s" class="android.view.View" package="%s" clickable="false" enabled="true" bounds="[60,200][300,260]" />
+    <node index="2" text="%s" class="android.widget.Button" package="%s" clickable="true" enabled="true" bounds="[864,2180][1080,2340]" />
+  </node>
+</hierarchy>`, PackageID, zhScan, PackageID, zhMore, PackageID, zhMore, PackageID)
+
+	nodes, err := ParseUIHierarchy(xmlDump)
+	if err != nil {
+		t.Fatalf("ParseUIHierarchy: %v", err)
+	}
+	if len(nodes) != 4 {
+		t.Fatalf("expected 4 flattened nodes, got %d", len(nodes))
+	}
+
+	scanLabels := LocalizedLabels("connect.scan_qr")
+	btn, ok := FindNode(nodes, NodeQuery{ExactTexts: scanLabels, PreferClickable: true})
+	if !ok {
+		t.Fatalf("expected LocalizedLabels(%v) to match Chinese Scan QR button", scanLabels)
+	}
+	if cx, cy := btn.Bounds.Center(); cx != 540 || cy != 570 {
+		t.Fatalf("unexpected Scan QR center: (%d, %d)", cx, cy)
+	}
+
+	// Bottom-region filter must pick the bottom dock More tab, not the header text.
+	moreTab, ok := FindNode(nodes, NodeQuery{
+		ExactTexts:      LocalizedLabels("tab.more"),
+		PreferClickable: true,
+		MinTopY:         2400 * 80 / 100,
+	})
+	if !ok {
+		t.Fatal("expected bottom dock More tab match")
+	}
+	if moreTab.Bounds.Top != 2180 {
+		t.Fatalf("expected bottom dock node (top=2180), got top=%d", moreTab.Bounds.Top)
+	}
+}
+
+func TestPermissionDialogDetection(t *testing.T) {
+	xmlDump := `<hierarchy rotation="0">
+  <node text="Allow LingerX to take pictures and record video?" package="com.google.android.permissioncontroller" class="android.widget.TextView" bounds="[80,900][1000,1040]" />
+  <node text="While using the app" resource-id="com.android.permissioncontroller:id/permission_allow_foreground_only_button" package="com.google.android.permissioncontroller" class="android.widget.Button" clickable="true" enabled="true" bounds="[120,1100][960,1220]" />
+  <node text="Don't allow" resource-id="com.android.permissioncontroller:id/permission_deny_button" package="com.android.permissioncontroller" class="android.widget.Button" clickable="true" enabled="true" bounds="[120,1260][960,1380]" />
+</hierarchy>`
+
+	nodes, err := ParseUIHierarchy(xmlDump)
+	if err != nil {
+		t.Fatalf("ParseUIHierarchy: %v", err)
+	}
+	if !IsPermissionDialogVisible(nodes) {
+		t.Fatal("expected permission dialog to be detected")
+	}
+	if allow, ok := FindPermissionAllowButton(nodes); !ok || allow.Bounds.Top != 1100 {
+		t.Fatalf("unexpected allow button: ok=%v node=%+v", ok, allow)
+	}
+	if deny, ok := FindPermissionDenyButton(nodes); !ok || deny.Bounds.Top != 1260 {
+		t.Fatalf("unexpected deny button: ok=%v node=%+v", ok, deny)
+	}
+}
+
+func TestANRDialogDetection(t *testing.T) {
+	xmlDump := `<hierarchy rotation="0">
+  <node text="LingerX isn't responding" resource-id="android:id/alertTitle" package="android" class="android.widget.TextView" bounds="[133,1033][947,1104]" />
+  <node text="Close app" resource-id="android:id/aerr_close" package="android" class="android.widget.Button" clickable="true" enabled="true" bounds="[70,1143][1010,1269]" />
+  <node text="Wait" resource-id="android:id/aerr_wait" package="android" class="android.widget.Button" clickable="true" enabled="true" bounds="[70,1269][1010,1395]" />
+</hierarchy>`
+
+	nodes, err := ParseUIHierarchy(xmlDump)
+	if err != nil {
+		t.Fatalf("ParseUIHierarchy: %v", err)
+	}
+	if !IsANRDialogVisible(nodes) {
+		t.Fatal("expected ANR dialog to be detected")
+	}
+}
+
+func TestFindNodeRequireClickableAndOffscreenSkipped(t *testing.T) {
+	xmlDump := `<hierarchy rotation="0">
+  <node text="Camera ready; scan Desktop's QR code or paste a lingerx://pair link." package="dev.oldwinter.lingerx.mobile" class="android.view.View" clickable="false" enabled="true" bounds="[24,207][516,299]" />
+  <node text="Pair Link" package="dev.oldwinter.lingerx.mobile" class="android.widget.Button" clickable="true" enabled="true" bounds="[0,0][0,0]" />
+</hierarchy>`
+
+	nodes, err := ParseUIHierarchy(xmlDump)
+	if err != nil {
+		t.Fatalf("ParseUIHierarchy: %v", err)
+	}
+	if _, ok := FindNode(nodes, NodeQuery{
+		ExactTexts:       []string{"Pair Link"},
+		PreferClickable:  true,
+		RequireClickable: true,
+		MaxBottomY:       950,
+	}); ok {
+		t.Fatal("expected offscreen [0,0][0,0] button and non-clickable banner to be skipped")
+	}
+}
