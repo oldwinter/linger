@@ -81,7 +81,19 @@ func (s *Service) CreateRoomInTx(ctx context.Context, tx pgx.Tx, input CreationA
 	if err != nil {
 		return CreateResult{}, err
 	}
-	if !owner.AccountID.Valid {
+	if owner.Kind != "human" || !owner.AccountID.Valid {
+		return CreateResult{}, ErrForbidden
+	}
+	// Immediate Room creation acts on the Sponsor's authority, so the Sponsor
+	// must be an active member of the origin Room (matching agent create and
+	// room invite).
+	sponsorMember, err := queries.IsActiveRoomMember(ctx, store.IsActiveRoomMemberParams{
+		RoomID: input.RoomID, TenantID: source.TenantID, ActorID: owner.ID,
+	})
+	if err != nil {
+		return CreateResult{}, err
+	}
+	if !sponsorMember {
 		return CreateResult{}, ErrForbidden
 	}
 	if input.BeforeCreate != nil {

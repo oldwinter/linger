@@ -1,8 +1,8 @@
 // Package agentroomhandoff hands a Human's request from the direct chat with
-// their AnotherMe to that AnotherMe's Context in another Room. An Agent writes
-// only in its Context Room, so the direct chat never posts in the other Room:
-// it leaves a hidden handoff there that wakes the AnotherMe's own Context,
-// which then decides what to say to that Room.
+// their AnotherMe or sponsored General Agent to that Agent's Context in
+// another Room. An Agent writes only in its Context Room, so the direct chat
+// never posts in the other Room: it leaves a hidden handoff there that wakes
+// the Agent's own Context, which then decides what to say to that Room.
 package agentroomhandoff
 
 import (
@@ -38,14 +38,14 @@ const (
 var (
 	// ErrInvalid reports a malformed request.
 	ErrInvalid = errors.New("Room handoff input is invalid")
-	// ErrNotFromDirectChat reports a caller that is not an AnotherMe Meta in
-	// its direct chat with its Human.
-	ErrNotFromDirectChat = fmt.Errorf("%w: only an AnotherMe hands off from its direct chat", agentauth.ErrForbidden)
+	// ErrNotFromDirectChat reports a caller that is not an Agent Meta in its
+	// direct chat with its represented Human or Sponsor.
+	ErrNotFromDirectChat = fmt.Errorf("%w: only an Agent in its direct chat with its Human or Sponsor hands off", agentauth.ErrForbidden)
 	// ErrNotRequestedByHuman reports a Run that nothing the Human did in the
 	// direct chat started, such as a proactive wake, Routine or Task report.
 	ErrNotRequestedByHuman = fmt.Errorf("%w: only a turn the Human started hands off", agentauth.ErrForbidden)
 	// ErrRoomUnavailable reports a target Room that is missing, being
-	// deleted, the direct chat itself, or lacks the AnotherMe or its Human.
+	// deleted, the direct chat itself, or lacks the Agent or its Human.
 	ErrRoomUnavailable = errors.New("Room handoff target is unavailable")
 	// ErrIdempotencyConflict reports an invocation reused with other input.
 	ErrIdempotencyConflict = errors.New("Room handoff invocation was reused with different input")
@@ -106,13 +106,13 @@ func (s *Service) HandOff(ctx context.Context, token string, input Input) (Resul
 		return Result{}, err
 	}
 	queries := store.New(tx)
-	directRoomID, err := directChat(ctx, queries, authorization)
+	directRoomID, humanActorID, err := directChat(ctx, queries, authorization)
 	if err != nil {
 		return Result{}, err
 	}
 
-	result, err := handOffInTx(ctx, tx, handoffCaller{authorization.TenantID, authorization.UserArtifactOwnerActorID, authorization.AgentActorID}, directRoomID, input, func() error {
-		return requireHumanRequest(ctx, queries, authorization, directRoomID, authorization.UserArtifactOwnerActorID)
+	result, err := handOffInTx(ctx, tx, handoffCaller{authorization.TenantID, humanActorID, authorization.AgentActorID}, directRoomID, input, func() error {
+		return requireHumanRequest(ctx, queries, authorization, directRoomID, humanActorID)
 	})
 	if err != nil {
 		return Result{}, err
@@ -225,8 +225,8 @@ func handOffInTx(ctx context.Context, tx pgx.Tx, caller handoffCaller, directRoo
 	if err != nil {
 		return Result{}, err
 	}
-	// The Human speaks the hidden message so the AnotherMe does not ignore it
-	// as its own; the mention wakes only that AnotherMe's Context.
+	// The Human speaks the hidden message so the Agent does not ignore it as
+	// its own; the mention wakes only that Agent's Context.
 	persisted, err := messagecreation.CardHandoff(ctx, queries, messagecreation.Draft{
 		ID: messageID, TenantID: caller.tenant, RoomID: input.RoomID, Author: humanActor,
 		HumanWaiting: true,
@@ -258,27 +258,36 @@ func handOffInTx(ctx context.Context, tx pgx.Tx, caller handoffCaller, directRoo
 	return Result{InboxID: stored.InboxID, HandoffID: handoffID}, nil
 }
 
-// directChat returns the caller's Context Room when it is the AnotherMe's
-// live direct chat with its Human.
-func directChat(ctx context.Context, queries *store.Queries, authorization agentauth.Authorization) (string, error) {
-	human := authorization.UserArtifactOwnerActorID
-	if authorization.AgentType != "anotherme" || authorization.ParticipantTaskID != "" ||
+// directChat returns the caller's Context Room and owning Human when it is
+// the Agent's live direct chat with its represented Human (AnotherMe) or
+// Sponsor (General Agent).
+func directChat(ctx context.Context, queries *store.Queries, authorization agentauth.Authorization) (string, string, error) {
+	var human string
+	switch authorization.AgentType {
+	case "anotherme":
+		human = authorization.UserArtifactOwnerActorID
+	case "general":
+		human = authorization.SponsorActorID
+	default:
+		return "", "", ErrNotFromDirectChat
+	}
+	if authorization.ParticipantTaskID != "" ||
 		authorization.Target.Kind != "room" || authorization.RoomID == "" || human == "" {
-		return "", ErrNotFromDirectChat
+		return "", "", ErrNotFromDirectChat
 	}
 	direct, err := queries.GetDirectRoomByPair(ctx, store.GetDirectRoomByPairParams{
 		TenantID: authorization.TenantID, HumanActorID: human, AgentActorID: authorization.AgentActorID,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", ErrNotFromDirectChat
+		return "", "", ErrNotFromDirectChat
 	}
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if direct.ID != authorization.RoomID || direct.DeletionStartedAt.Valid {
-		return "", ErrNotFromDirectChat
+		return "", "", ErrNotFromDirectChat
 	}
-	return direct.ID, nil
+	return direct.ID, human, nil
 }
 
 // requireHumanRequest admits only the Run the request names when it carries
@@ -308,8 +317,8 @@ func requireHumanRequest(
 	return nil
 }
 
-// targetMembers locks the live target Room and returns its Human and
-// AnotherMe members, key-share locked until the handoff commits.
+// targetMembers locks the live target Room and returns its Human and Agent
+// members, key-share locked until the handoff commits.
 func targetMembers(
 	ctx context.Context,
 	queries *store.Queries,

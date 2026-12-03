@@ -88,6 +88,40 @@ func TestRoomMemberAdditionNeedsTheMetaOfARoom(t *testing.T) {
 	}
 }
 
+func TestRoomHandoffNeedsARoomMetaContext(t *testing.T) {
+	if !businessAction("hand_off_to_room") {
+		t.Fatal("hand_off_to_room is not exposed")
+	}
+	if !taskContextBlocked("hand_off_to_room") {
+		t.Fatal("hand_off_to_room must remain blocked in Task Contexts")
+	}
+	for _, agentType := range []string{"general", "anotherme"} {
+		principal := &agentcredential.Principal{AgentType: agentType}
+		for _, test := range []struct {
+			name      string
+			authority Authorization
+			want      bool
+		}{
+			{name: "Room Meta", authority: Authorization{Principal: principal, Target: Target{Kind: "room", ID: "room_1"}, RoomID: "room_1"}, want: true},
+			{name: "no Context", authority: Authorization{Principal: principal}},
+			{name: "Task", authority: Authorization{Principal: principal, Target: Target{Kind: "task", ID: "task_1"}, RoomID: "room_1", ParticipantTaskID: "task_1"}},
+			{name: "document", authority: Authorization{Principal: principal, Target: Target{Kind: "document", ID: "document_1"}}},
+		} {
+			if got := businessCapability(test.authority, "hand_off_to_room"); got != test.want {
+				t.Errorf("%s %s: allowed=%v want %v", agentType, test.name, got, test.want)
+			}
+		}
+	}
+	builder := Authorization{
+		Principal: &agentcredential.Principal{AgentType: "builder"},
+		Target:    Target{Kind: "room", ID: "room_1"},
+		RoomID:    "room_1",
+	}
+	if businessCapability(builder, "hand_off_to_room") {
+		t.Fatal("retired Builder must not acquire hand_off_to_room")
+	}
+}
+
 func TestOwnerProfileActionsNeedAnAnotherMeWithAnOwner(t *testing.T) {
 	principal := func(agentType, owner string) *agentcredential.Principal {
 		return &agentcredential.Principal{AgentType: agentType, UserArtifactOwnerActorID: owner}

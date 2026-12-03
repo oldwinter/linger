@@ -1400,7 +1400,7 @@ const roomHandoff = definition(
     unavailableInTask:
       "A Task cannot hand off work. Say in your final reply which Room should take it; the Meta that started the Task can hand it off.",
     notes: [
-      "Only Another Me, from its direct chat with its Human, in a turn the Human started by writing to it or deciding one of its cards.",
+      "From your direct chat with your represented Human (Another Me) or Sponsor (General Agent), in a turn they started by writing to you or deciding one of your cards.",
       "When your Human names a Room without its room_id, run teamhub message read --list-inboxes first and match kind=room entries to resolve the Room name to room:<room-id>; if multiple Rooms share the same name, ask your Human to clarify before handing off.",
       "Private reports carry room_handoff metadata; use its room_id and --handoff handoff_id when passing the Human's answer back.",
       "The instruction is hidden from that Room. You there are woken with it, read that Room, and post and @ the Agents yourself; the direct chat's messages are not copied.",

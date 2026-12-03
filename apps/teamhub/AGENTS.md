@@ -241,12 +241,13 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   explicitly mention.
 
 - An Agent writes only in its Context Room. To act in another Room, an
-  AnotherMe in its direct chat uses Room handoff (`internal/agentroomhandoff`,
+  AnotherMe or General Agent in its direct chat with its represented Human or
+  Sponsor uses Room handoff (`internal/agentroomhandoff`,
   `teamhub room handoff`): TeamHub posts a hidden `agent_runtime` message,
-  authored by the Human and mentioning the AnotherMe, in another live Room
-  where both are members, and it wakes the AnotherMe's Context there, which
+  authored by that Human and mentioning the calling Agent, in another live Room
+  where both are members, and it wakes the Agent's Context there, which
   then speaks for itself. `teamhub message read --list-inboxes` returns each
-  authorized Room's display `name` alongside `inbox_id` so AnotherMe can
+  authorized Room's display `name` alongside `inbox_id` so the Agent can
   resolve a natural-language Room name to `room:<room-id>` before handing off.
   Only a Run whose inputs carry a message the Human
   wrote, or a card they decided, in the direct chat may hand off
@@ -259,9 +260,9 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   identity and lease instead of a direct-chat Meta Run. Live-created Rooms
   include the call's Agent through ordinary member admission. Existing groups
   require both members before handoff; a missing Agent is invited explicitly.
-  `room_handoffs` binds each request to its Human, AnotherMe, origin and target;
+  `room_handoffs` binds each request to its Human, Agent, origin and target;
   `handoff_id` continues that request. Agent message history exposes the
-  report's `room_handoff` routing metadata to its owning AnotherMe, so text
+  report's `room_handoff` routing metadata to its owning Agent, so text
   follow-ups preserve the same target. Target-room `send_direct_message` reports
   carry `handoff_id` and `handoff_state` (`working`, `waiting_for_user`, or
   `completed`), remain visible in private chat after the call, and wake the
@@ -269,9 +270,12 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   its private call, scoped to both identities and current target membership.
   `ack_room_reports` records completed speech for restart deduplication;
   interrupted or unspoken updates stay unacknowledged. The private Message is
-  the durable fallback, not an audio-heard receipt. Task delegation still
-  creates AlterEgo Tasks; it does not perform Room coordination. No additional
-  network round trip or file walk is added before `provider_ready`.
+  the durable fallback, not an audio-heard receipt. Immediate Room creation
+  (`typedcard.CreateRoomInTx`, `teamhub room create`) also requires the
+  calling Agent's Sponsor to be an active member of the origin Room. Task
+  delegation still creates AlterEgo Tasks; it does not perform Room
+  coordination. No additional network round trip or file walk is added before
+  `provider_ready`.
 
 - Go generates only types for the contracts TeamHub serves. Mount each
   operation in the caller's route table in `internal/app/routes_*.go`;

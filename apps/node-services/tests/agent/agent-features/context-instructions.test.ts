@@ -442,13 +442,32 @@ describe("static prompt prefix stability", () => {
         connectableAppKeys: ["github"],
         instructionTier,
       });
-      expect(specialistDirect).toContain(
-        instructionTier === "compact"
-          ? "Don't create Rooms or dispatch other Agents"
-          : "Don't create collaboration Rooms or dispatch other Agents.",
+      expect(specialistDirect).not.toContain(
+        "Don't create collaboration Rooms",
       );
-      expect(specialistDirect).not.toContain("teamhub room handoff");
+      expect(specialistDirect).not.toContain("Don't create Rooms or dispatch");
+      expect(specialistDirect).toContain("teamhub room create");
+      expect(specialistDirect).toContain("teamhub room handoff");
+      expect(specialistDirect).toContain(
+        "Only your Sponsor in this direct chat can trigger Room creation or cross-Room handoffs",
+      );
       expect(specialistDirect).not.toContain("you orchestrate work");
+
+      const specialistRoom = composedFor({
+        contextKind: "meta",
+        agentType: "general",
+        agentName: "Reviewer",
+        agentActorId: "actor:spec-2",
+        roomId: "room-delta",
+        roomKind: "collaboration",
+        connectedAppKeys: [],
+        connectableAppKeys: [],
+        instructionTier,
+      });
+      expect(specialistRoom).toContain("teamhub room invite");
+      expect(specialistRoom).toContain("teamhub message direct");
+      expect(specialistRoom).toContain("a Room you created");
+      expect(specialistRoom).not.toContain("you orchestrate work");
     },
   );
 
@@ -605,6 +624,22 @@ describe("16K minimal instruction tier", () => {
   });
 
   it("supports specialist Meta, AlterEgo, and Document contexts in the minimal tier", () => {
+    const specialistDirect = renderComposed(
+      {
+        agentType: "general",
+        contextKind: "meta",
+        roomId: "room-1",
+        roomKind: "direct",
+      },
+      minimalDeployment,
+    )!;
+    expect(specialistDirect).toContain("specialist Agent");
+    expect(specialistDirect).not.toContain("Don't create Rooms");
+    expect(specialistDirect).toContain("teamhub room create --help");
+    expect(specialistDirect).toContain("teamhub room handoff --help");
+    expect(specialistDirect).not.toContain("collaborate");
+    expect(specialistDirect.length).toBeLessThanOrEqual(9_200);
+
     const specialistRoom = renderComposed(
       {
         agentType: "general",
@@ -616,7 +651,10 @@ describe("16K minimal instruction tier", () => {
     )!;
     expect(specialistRoom).toContain("specialist Agent");
     expect(specialistRoom).toContain("## Who you answer to");
+    expect(specialistRoom).toContain("teamhub room invite");
+    expect(specialistRoom).toContain("teamhub message direct");
     expect(specialistRoom).not.toContain("collaborate");
+    expect(specialistRoom.length).toBeLessThanOrEqual(9_200);
 
     const alterEgoPrompt = renderComposed(
       {

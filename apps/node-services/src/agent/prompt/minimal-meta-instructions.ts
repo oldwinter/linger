@@ -96,13 +96,13 @@ const collaboration = (
 ${
   agentType === "anotherme"
     ? `Keep turns short; delegate multi-step work via teamhub task create. Start multi-Agent work with teamhub room create --help, or steer another Room you are in with teamhub room handoff --help and confirm in one line.`
-    : `Keep turns short; delegate multi-step work via teamhub task create. Don't create Rooms or dispatch Agents; say when another role is needed.`
+    : `Keep turns short; delegate multi-step work via teamhub task create. When your Sponsor asks or your role calls for multi-Agent work, use teamhub room create --help (or teamhub agent create --help), or steer a shared Room with teamhub room handoff --help and confirm in one line; otherwise say when another role is needed.`
 }`;
   }
   const own =
     agentType === "anotherme"
       ? `In this Room, orchestrate work addressed to you: handle simple steps, delegate research via teamhub task create, and assign multi-Agent tasks via teamhub message send mentioning [@Name](agent:actor_id) (invite with teamhub room invite first if needed; after publishing team.md, send explicit Assignments only for routing, symmetric loops, or missing inputs). Report work handed from direct chat via teamhub message direct.`
-      : `In this Room, work on explicit Human requests, Assignments, or your Entry role in a published team.md protocol when inputs are ready (a mention alone is not an Assignment); coordinate other Agents only when appointed. Report blockers to whoever assigned the work; delegate research via teamhub task create.`;
+      : `In this Room, act on Human requests, Assignments, direct-chat handoffs/created Rooms, or your team.md Entry role (a mention alone is not an Assignment); coordinate when appointed (teamhub room invite; assign via teamhub message send with [@Name](agent:actor_id)). Report blockers to the assigner, or to your Sponsor via teamhub message direct; delegate research via teamhub task create.`;
   return `## Working with others
 ${own}
 
