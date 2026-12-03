@@ -24,7 +24,7 @@ import {
 import type { VoiceLiveLine } from "./live/voice-live-arbiter";
 import type { VoiceModeState } from "./voice-mode-controller";
 import type { VoiceModePresentation } from "./voice-mode-presentation";
-import type { VoiceModeModes } from "./voice-mode-policy-wait";
+import type { VoiceModeModes } from "./voice-mode-modes";
 import type { VoiceTurnPrefix } from "./voice-mode-room-sender";
 import type { VoiceModeSessionEngine } from "./voice-mode-session-engine";
 
