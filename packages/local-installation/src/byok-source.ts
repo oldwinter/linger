@@ -1,11 +1,12 @@
 import { constants } from "node:fs";
-import { access, stat } from "node:fs/promises";
+import { access, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import {
   isByokProtocol,
   validByokPath,
   type ByokProtocol,
 } from "@linger/service-kit/byok-endpoint";
+import { resolveBundledPi } from "./bundled-pi.js";
 import { atomicPrivate, readPrivate } from "./instance.js";
 import {
   runDaemonModelSource,
@@ -609,6 +610,27 @@ function harnessRootDirectory(home: string): string {
   return path.join(path.resolve(home), "runtime", "harness");
 }
 
+function bundledPiRootDirectory(home: string): string {
+  return path.join(path.resolve(home), "runtime", "bundled-pi");
+}
+
+async function sameExecutablePath(
+  a: string,
+  b: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<boolean> {
+  const normalize = (value: string) => {
+    const resolved = path.resolve(value);
+    return platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+  if (normalize(a) === normalize(b)) return true;
+  const [realA, realB] = await Promise.all([
+    realpath(a).catch(() => undefined),
+    realpath(b).catch(() => undefined),
+  ]);
+  return Boolean(realA && realB && normalize(realA) === normalize(realB));
+}
+
 async function isExecutableFile(
   candidate: unknown,
 ): Promise<string | undefined> {
@@ -691,6 +713,10 @@ async function persistAppliedRuntimePaths(
   stdout: string,
   previousPaths: Partial<Record<NativeRuntime, string>>,
   descriptor?: RuntimeDescriptor,
+  options?: {
+    resolveBundledPi?: typeof resolveBundledPi;
+    platform?: NodeJS.Platform;
+  },
 ): Promise<void> {
   let raw: string | undefined;
   try {
@@ -707,9 +733,28 @@ async function persistAppliedRuntimePaths(
   } catch {
     return;
   }
+  const platform = options?.platform ?? process.platform;
   const harnessRoot = harnessRootDirectory(home);
-  const outsideHarness = (exe: string | undefined): string | undefined =>
-    exe && !isPathWithin(harnessRoot, exe) ? exe : undefined;
+  const bundledRoot = bundledPiRootDirectory(home);
+  const bundledPiExe = (
+    await (options?.resolveBundledPi ?? resolveBundledPi)({ platform })
+  )?.executable;
+  const shouldPersistPath = async (
+    rt: NativeRuntime,
+    exe: string | undefined,
+  ): Promise<string | undefined> => {
+    if (!exe || isPathWithin(harnessRoot, exe)) return undefined;
+    if (rt === "pi") {
+      if (isPathWithin(bundledRoot, exe)) return undefined;
+      if (
+        bundledPiExe &&
+        (await sameExecutablePath(exe, bundledPiExe, platform))
+      ) {
+        return undefined;
+      }
+    }
+    return exe;
+  };
   const existingPaths = await extractValidRuntimePaths(doc.runtime_paths);
   const stdoutDoc = lastJsonObject(stdout);
   const stdoutPaths = await extractValidRuntimePaths(stdoutDoc?.runtime_paths);
@@ -724,13 +769,15 @@ async function persistAppliedRuntimePaths(
   const merged: Partial<Record<NativeRuntime, string>> = {};
   for (const rt of NATIVE_RUNTIMES) {
     if (stdoutPaths[rt]) {
-      merged[rt] = stdoutPaths[rt];
+      const chosen = await shouldPersistPath(rt, stdoutPaths[rt]);
+      if (chosen) merged[rt] = chosen;
     } else if (descriptorPaths[rt]) {
-      const nonHarnessDescriptor = outsideHarness(descriptorPaths[rt]);
-      if (nonHarnessDescriptor) merged[rt] = nonHarnessDescriptor;
+      const chosen = await shouldPersistPath(rt, descriptorPaths[rt]);
+      if (chosen) merged[rt] = chosen;
     } else {
       const chosen =
-        outsideHarness(existingPaths[rt]) ?? outsideHarness(previousPaths[rt]);
+        (await shouldPersistPath(rt, existingPaths[rt])) ??
+        (await shouldPersistPath(rt, previousPaths[rt]));
       if (chosen) merged[rt] = chosen;
     }
   }
@@ -766,6 +813,7 @@ async function applySource(
     runDaemon?: typeof runDaemonModelSource;
     daemonExecutable?: string;
     platform?: NodeJS.Platform;
+    resolveBundledPi?: typeof resolveBundledPi;
   } = {},
 ) {
   const effectiveRuntime: NativeRuntime = mode === "byok" ? "pi" : runtime;
@@ -834,6 +882,10 @@ async function applySource(
       result.stdout,
       previousPaths,
       options.descriptor,
+      {
+        resolveBundledPi: dependencies.resolveBundledPi,
+        platform: dependencies.platform,
+      },
     );
   }
   return result;
@@ -1009,6 +1061,7 @@ export async function prepareByokRuntime(
         runDaemon: dependencies.runDaemon,
         daemonExecutable: dependencies.daemonExecutable,
         platform: dependencies.platform,
+        resolveBundledPi: dependencies.resolveBundledPi,
       },
     );
   } finally {
@@ -1058,6 +1111,7 @@ export async function applyNativeSource(
     runDaemon?: typeof runDaemonModelSource;
     daemonExecutable?: string;
     platform?: NodeJS.Platform;
+    resolveBundledPi?: typeof resolveBundledPi;
   } = {},
 ): Promise<InstallOutcome | undefined> {
   const result = await applySource(
@@ -1208,6 +1262,7 @@ export async function mountSavedByokSource(
     runDaemon?: typeof runDaemonModelSource;
     daemonExecutable?: string;
     platform?: NodeJS.Platform;
+    resolveBundledPi?: typeof resolveBundledPi;
   } = {},
 ): Promise<ByokGatewayFailure | undefined> {
   options.signal.throwIfAborted();
@@ -1235,6 +1290,7 @@ export async function mountSavedByokSource(
         runDaemon: dependencies.runDaemon,
         daemonExecutable: dependencies.daemonExecutable,
         platform: dependencies.platform,
+        resolveBundledPi: dependencies.resolveBundledPi,
       },
     );
     if (result.code !== 0)

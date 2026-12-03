@@ -79,6 +79,8 @@ import {
   RunnerLocalTts,
   type LocalTtsActionAck,
   type LocalTtsActionCommand,
+  type LocalTtsStreamCommand,
+  type LocalTtsStreamStart,
   type LocalTtsSynthesizeCommand,
   type LocalTtsSynthesizeResult,
 } from "./runner-local-tts.js";
@@ -436,6 +438,12 @@ export class RunnerGateway
     command: LocalTtsSynthesizeCommand,
   ): Promise<LocalTtsSynthesizeResult> {
     return this.#localTts.synthesize(command);
+  }
+
+  async streamLocalTts(
+    command: LocalTtsStreamCommand,
+  ): Promise<LocalTtsStreamStart> {
+    return this.#localTts.stream(command);
   }
 
   async modelSource(command: LocalModelSourceCommand) {

@@ -53,6 +53,7 @@ import {
   checkLocation,
   computerNotOnline,
   followHttps,
+  fetchLocalOwnerEmail,
   formatInstallJobFailure,
   freeDiskBytes,
   hasNativePostgres,
@@ -205,6 +206,7 @@ if (args.includes("--check-byok")) {
       NODE_OPTIONS: process.env.NODE_OPTIONS,
       PGHOST: process.env.PGHOST,
       LINGER_COMPUTER_DAEMON: process.env.LINGER_COMPUTER_DAEMON,
+      LINGER_SYSTEM_HTTPS_PROXY: process.env.LINGER_SYSTEM_HTTPS_PROXY,
     }),
   );
   process.stdout.write(JSON.stringify({ ok: true, protocol: "openai-responses", url: "https://byok.example/v1/responses", modelId: "m" }) + "\n");
@@ -260,6 +262,7 @@ if (args.includes("--prefetch-bifrost")) {
       NODE_OPTIONS: process.env.NODE_OPTIONS,
       PGHOST: process.env.PGHOST,
       LINGER_COMPUTER_DAEMON: process.env.LINGER_COMPUTER_DAEMON,
+      LINGER_SYSTEM_HTTPS_PROXY: process.env.LINGER_SYSTEM_HTTPS_PROXY,
     }),
   );
   const hardware = { totalMemoryBytes: 64 * 1024 ** 3, diskFreeBytes: 200 * 1024 ** 3, gpus: [{ name: "RTX 4090" }] };
@@ -382,6 +385,7 @@ if (args.includes("--resume")) {
       NODE_OPTIONS: process.env.NODE_OPTIONS,
       PGHOST: process.env.PGHOST,
       LINGER_COMPUTER_DAEMON: process.env.LINGER_COMPUTER_DAEMON,
+      LINGER_SYSTEM_HTTPS_PROXY: process.env.LINGER_SYSTEM_HTTPS_PROXY,
     }),
   );
   const code = fs.existsSync(path.join(home, "resume-fails")) ? 1 : 0;
@@ -1523,6 +1527,40 @@ describe("LocalServerModule", () => {
     expect(during).toEqual(["running"]);
     expect(readdirSync(sources)).toEqual([current]);
     await f.host.stop("quit");
+  });
+
+  it("keeps edits in a retired source folder until its marker is removed", async () => {
+    const archive = sourceArchive(tempDirectory());
+    const f = fixture({
+      sourceArchive: {
+        url: "https://cdn.example/linger.tar.gz",
+        sha256: archive.sha256,
+      },
+      fetch: async () => new Response(archive.bytes),
+    });
+    const sources = path.join(f.home, "desktop", "source");
+    const marked = path.join(sources, "marked");
+    const unmarked = path.join(sources, "unmarked");
+    mkdirSync(marked, { recursive: true });
+    mkdirSync(unmarked);
+    const marker = path.join(marked, ".linger-keep");
+    const edit = path.join(marked, "local-edit.txt");
+    writeFileSync(marker, "");
+    writeFileSync(edit, "local changes");
+
+    await f.host.start();
+    try {
+      await f.module.begin();
+      expect(f.module.status().phase).toBe("ready");
+      expect(existsSync(unmarked)).toBe(false);
+      expect(readFileSync(edit, "utf8")).toBe("local changes");
+      rmSync(marker);
+      await f.module.begin();
+      expect(f.module.status().phase).toBe("ready");
+      expect(existsSync(marked)).toBe(false);
+    } finally {
+      await f.host.stop("quit");
+    }
   });
 
   it("opens the app once the Another Me and the starter agents are there", async () => {
@@ -2821,6 +2859,69 @@ describe("LocalServerModule", () => {
     expect(seenServer.XAI_API_KEY).not.toBe("shell-xai-secret");
     expect(seenServer.NODE_OPTIONS).not.toBe("--max-old-space-size=9999");
     expect(seenServer.PGHOST).not.toBe("shell-pg.invalid");
+
+    // 2. --check-byok resolves OS system proxy against input.baseUrl.
+    const resolvedProxyUrls: string[] = [];
+    const proxyFixture = fixture(
+      (home) => ({
+        ...withCheckout(home),
+        daemonExecutable: daemonPath,
+        resolveProxy: async (url) => {
+          resolvedProxyUrls.push(url);
+          return url.startsWith("http://127.0.0.1")
+            ? "DIRECT"
+            : "PROXY 127.0.0.1:7890";
+        },
+      }),
+      {},
+      checkout,
+      installerApi(),
+    );
+    await proxyFixture.host.start();
+    vi.stubEnv("HTTPS_PROXY", "");
+    vi.stubEnv("https_proxy", "");
+    try {
+      await proxyFixture.module.checkByok({
+        runtime: "pi",
+        baseUrl: "https://byok.example",
+        path: "/v1",
+        endpoint: "/chat/completions",
+        apiKey: "test-key",
+        modelId: "m",
+        protocol: "openai-chat",
+      });
+      const remoteByokEnv = JSON.parse(
+        readFileSync(
+          path.join(proxyFixture.home, "installer", "byok-env.json"),
+          "utf8",
+        ),
+      ) as Record<string, string | undefined>;
+      expect(remoteByokEnv.LINGER_SYSTEM_HTTPS_PROXY).toBe(
+        "http://127.0.0.1:7890",
+      );
+
+      await proxyFixture.module.checkByok({
+        runtime: "pi",
+        baseUrl: "http://127.0.0.1:11434",
+        path: "/v1",
+        endpoint: "/chat/completions",
+        modelId: "m",
+        protocol: "openai-chat",
+      });
+      const localByokEnv = JSON.parse(
+        readFileSync(
+          path.join(proxyFixture.home, "installer", "byok-env.json"),
+          "utf8",
+        ),
+      ) as Record<string, string | undefined>;
+      expect(localByokEnv.LINGER_SYSTEM_HTTPS_PROXY).toBeUndefined();
+      expect(resolvedProxyUrls).toEqual([
+        "https://byok.example/",
+        "http://127.0.0.1:11434/",
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
     expect(seenServer.ANTHROPIC_BASE_URL).not.toBe(
       "https://shell-profile.example",
     );
@@ -3383,6 +3484,11 @@ describe("LocalServerModule", () => {
         "PORT_PROBE_FAILED",
         "Couldn't check whether the local ports the local model needs are free. Wait a moment and try again.",
         "free memory",
+      ],
+      [
+        "PORTS_IN_USE",
+        "Some local ports the local model needs are in use. Close the programs using them and try again.",
+        "another AI runtime",
       ],
       [
         "GPU_CONFLICT",
@@ -9250,6 +9356,140 @@ describe("signInWithLocalIdentity", () => {
       ),
     ).rejects.toEqual(new SignInRejectedError(401));
   });
+
+  it("extracts the verified owner email from the local session response", async () => {
+    const set = vi.fn(async () => {});
+    const fetcher = vi.fn(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url,
+        );
+        const body =
+          typeof init?.body === "string"
+            ? (JSON.parse(init.body) as never)
+            : {};
+        if (url.pathname === "/v0/local/identity") {
+          const { nonce } = body as { nonce: string };
+          return Response.json({
+            proof: localIdentityProof(KEY, nonce, WEB_ORIGIN).toString(
+              "base64url",
+            ),
+          });
+        }
+        return Response.json(
+          {
+            id: "session_1",
+            account_id: "account_1",
+            identity: {
+              account: { id: "account_1", email: "alice@example.com" },
+            },
+          },
+          {
+            headers: {
+              "set-cookie": "linger_session=v; Path=/; HttpOnly; SameSite=Lax",
+            },
+          },
+        );
+      },
+    );
+    const result = await signInWithLocalIdentity(
+      server(WEB_ORIGIN),
+      set,
+      fetcher,
+    );
+    expect(result).toEqual({ email: "alice@example.com" });
+  });
+});
+
+describe("fetchLocalOwnerEmail", () => {
+  it("reads the owner email from the verified local server and logs out the probe session", async () => {
+    const seenPaths: string[] = [];
+    let logoutCookie: string | undefined;
+    const fetcher = vi.fn(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url,
+        );
+        seenPaths.push(url.pathname);
+        if (url.pathname === "/v0/local/identity") {
+          const { nonce } = JSON.parse(
+            typeof init?.body === "string" ? init.body : "{}",
+          ) as { nonce: string };
+          return Response.json({
+            proof: localIdentityProof(KEY, nonce, WEB_ORIGIN).toString(
+              "base64url",
+            ),
+          });
+        }
+        if (url.pathname === "/v0/local/session") {
+          return Response.json(
+            {
+              id: "session_2",
+              account_id: "account_1",
+              identity: {
+                account: { id: "account_1", email: "yunhe@linger.ai" },
+              },
+            },
+            {
+              headers: {
+                "set-cookie":
+                  "linger_session=probe-token; Path=/; HttpOnly; SameSite=Lax",
+              },
+            },
+          );
+        }
+        if (url.pathname === "/v0/auth/logout") {
+          logoutCookie = (init?.headers as Record<string, string>)?.cookie;
+          return new Response(null, { status: 204 });
+        }
+        return new Response(null, { status: 404 });
+      },
+    );
+    const email = await fetchLocalOwnerEmail(server(WEB_ORIGIN), fetcher);
+    expect(email).toBe("yunhe@linger.ai");
+    expect(seenPaths).toEqual([
+      "/v0/local/identity",
+      "/v0/local/session",
+      "/v0/auth/logout",
+    ]);
+    expect(logoutCookie).toBe("linger_session=probe-token");
+  });
+
+  it("returns undefined on 404 for older TeamHub builds", async () => {
+    const fetcher = vi.fn(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url,
+        );
+        if (url.pathname === "/v0/local/identity") {
+          const { nonce } = JSON.parse(
+            typeof init?.body === "string" ? init.body : "{}",
+          ) as { nonce: string };
+          return Response.json({
+            proof: localIdentityProof(KEY, nonce, WEB_ORIGIN).toString(
+              "base64url",
+            ),
+          });
+        }
+        return new Response(null, { status: 404 });
+      },
+    );
+    expect(
+      await fetchLocalOwnerEmail(server(WEB_ORIGIN), fetcher as typeof fetch),
+    ).toBeUndefined();
+  });
 });
 
 // A TeamHub with KEY whose owner signs in with `current`; the password
@@ -9965,6 +10205,82 @@ describe("LocalServerModule owner account", () => {
     } finally {
       info.mockRestore();
       warn.mockRestore();
+      await f.host.stop("quit");
+    }
+  });
+
+  it("syncs local-account.json email from the verified local server", async () => {
+    const seenPaths: string[] = [];
+    const fetcher = vi.fn(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url,
+        );
+        seenPaths.push(url.pathname);
+        if (url.pathname === "/v0/local/identity") {
+          const { nonce } = JSON.parse(
+            typeof init?.body === "string" ? init.body : "{}",
+          ) as { nonce: string };
+          return Response.json({
+            proof: localIdentityProof(KEY, nonce, ORIGIN).toString("base64url"),
+          });
+        }
+        if (url.pathname === "/v0/local/session") {
+          return Response.json(
+            {
+              id: "session_sync",
+              account_id: "account_owner",
+              identity: {
+                account: { id: "account_owner", email: "Yunhe@Linger.ai" },
+              },
+            },
+            {
+              headers: {
+                "set-cookie":
+                  "linger_session=sync-probe; Path=/; HttpOnly; SameSite=Lax",
+              },
+            },
+          );
+        }
+        if (url.pathname === "/v0/auth/logout") {
+          return new Response(null, { status: 204 });
+        }
+        return new Response(null, { status: 404 });
+      },
+    );
+    const f = fixture({ fetch: fetcher }, enrolled, installed(OWNER));
+    const info = vi.spyOn(silentLog, "info");
+    await f.host.start();
+    try {
+      await waitForInstaller(() =>
+        expect(f.module.status().phase).toBe("ready"),
+      );
+      seenPaths.length = 0;
+      await f.module.syncAccountEmail();
+      const file = path.join(
+        f.home,
+        "instances",
+        LOCAL_INSTANCE,
+        "local-account.json",
+      );
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+        ...OWNER,
+        email: "yunhe@linger.ai",
+      });
+      if (process.platform !== "win32")
+        expect(statSync(file).mode & 0o777).toBe(0o600);
+      expect(seenPaths).toEqual([
+        "/v0/local/identity",
+        "/v0/local/session",
+        "/v0/auth/logout",
+      ]);
+      expect(info).toHaveBeenCalledWith("local_server.account_email_synced");
+    } finally {
+      info.mockRestore();
       await f.host.stop("quit");
     }
   });

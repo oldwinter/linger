@@ -1379,6 +1379,12 @@ async function runLocalmodelsCommand(
 // cancelling loads, until none is loading.
 const CANCEL_POLL_MS = 500;
 const CANCEL_WAIT_MS = 10_000;
+const STOP_PROBE_TIMEOUT_MS = 30_000;
+const STOP_UNLOAD_TIMEOUT_MS = 60_000;
+const STOP_STACK_DOWN_TIMEOUT_MS = 120_000;
+const STACK_DOWN_RESERVE_MS = 30_000;
+const MIN_STOP_STEP_TIMEOUT_MS = 5_000;
+const DEFAULT_STOP_DEADLINE_MS = 120_000;
 /**
  * Stops what the pinned kit runs for a home, through that kit: first every
  * load the model library is running (`library cancel`), reading the library
@@ -1396,6 +1402,7 @@ export async function stopLocalmodels(
     signal: AbortSignal;
     log?: (message: string) => void;
     keepController?: boolean;
+    deadlineAt?: number;
   },
   dependencies: {
     run?: typeof runLocalmodels;
@@ -1434,19 +1441,69 @@ export async function stopLocalmodels(
         () => installedPinnedTool(home),
         dependencies.runProcess,
       ));
+  const deadlineAt =
+    options.deadlineAt ?? Date.now() + DEFAULT_STOP_DEADLINE_MS;
   const base = localmodelsBaseDirectory(home);
+  const stateDir = localmodelsStateDirectory(home);
+  // If an earlier stack-managed release left active run records behind (stored
+  // under state/stacks/*.run.json, or state/runs/*.run.json in older layouts),
+  // reserve budget for a best-effort `stack down` at the end.
+  const legacyRunEntries = await Promise.all(
+    ["stacks", "runs"].map((dir) =>
+      readdir(path.join(stateDir, dir)).catch(() => [] as string[]),
+    ),
+  );
+  const hasLegacyStacks = legacyRunEntries.some((entries) =>
+    entries.some((name) => name.endsWith(".run.json")),
+  );
+  const reserveMs = hasLegacyStacks ? STACK_DOWN_RESERVE_MS : 0;
   const failed: string[] = [];
   const step = async (
     args: string[],
-    name = args.slice(0, 2).join(" "),
-    report = true,
+    {
+      name = args.slice(0, 2).join(" "),
+      report = true,
+      timeoutCapMs,
+      reserveForStackDown = true,
+    }: {
+      name?: string;
+      report?: boolean;
+      timeoutCapMs: number;
+      reserveForStackDown?: boolean;
+    },
   ) => {
     options.signal.throwIfAborted();
+    const remaining = deadlineAt - Date.now();
+    const effectiveReserveMs = reserveForStackDown ? reserveMs : 0;
+    const availableForPreStep = remaining - effectiveReserveMs;
+    if (
+      effectiveReserveMs > 0 &&
+      availableForPreStep < MIN_STOP_STEP_TIMEOUT_MS
+    ) {
+      options.log?.(
+        `Skipping localmodels ${name} to reserve stop budget for stack down.`,
+      );
+      if (report) {
+        failed.push(
+          `localmodels ${name}: skipped to reserve budget for stack down`,
+        );
+      }
+      return {
+        code: 1,
+        stdout: "",
+        stderr: "",
+        skipped: true,
+      };
+    }
+    const timeoutMs =
+      effectiveReserveMs > 0
+        ? Math.min(timeoutCapMs, availableForPreStep)
+        : Math.min(timeoutCapMs, Math.max(MIN_STOP_STEP_TIMEOUT_MS, remaining));
     options.log?.(`Stopping the local models (localmodels ${name}).`);
     const startedAt = Date.now();
     const result = await run(home, args, {
       signal: options.signal,
-      timeoutMs: 30_000,
+      timeoutMs,
     }).catch((error: unknown) => {
       options.signal.throwIfAborted();
       return {
@@ -1465,21 +1522,31 @@ export async function stopLocalmodels(
     );
     if (report && result.code !== 0)
       failed.push(`localmodels ${name}: ${stopFailure(result)}`);
-    return result;
+    return { ...result, skipped: false };
   };
-  const status = await step([
-    "library",
-    "status",
-    "--base-dir",
-    base,
-    "--json",
-  ]);
+  const status = await step(
+    ["library", "status", "--base-dir", base, "--json"],
+    { timeoutCapMs: STOP_PROBE_TIMEOUT_MS },
+  );
   const unloadAll = async (models: string[]) => {
-    for (const model of models)
-      await step(
+    for (let i = 0; i < models.length; i++) {
+      const model = models[i]!;
+      const result = await step(
         ["library", "unload", model, "--base-dir", base, "--json"],
-        `library unload ${model}`,
+        {
+          name: `library unload ${model}`,
+          timeoutCapMs: STOP_UNLOAD_TIMEOUT_MS,
+        },
       );
+      if (result.skipped) {
+        for (const remainingModel of models.slice(i + 1)) {
+          failed.push(
+            `localmodels library unload ${remainingModel}: skipped to reserve budget for stack down`,
+          );
+        }
+        break;
+      }
+    }
   };
   if (status.code === 0) {
     let last = status.stdout;
@@ -1518,9 +1585,9 @@ export async function stopLocalmodels(
       const name = `library cancel ${model}`;
       const result = await step(
         ["library", "cancel", model, "--base-dir", base, "--json"],
-        name,
-        false,
+        { name, report: false, timeoutCapMs: STOP_PROBE_TIMEOUT_MS },
       );
+      if (result.skipped) break;
       if (result.code !== 0)
         cancelFailures.set(
           model,
@@ -1534,9 +1601,13 @@ export async function stopLocalmodels(
       for (;;) {
         const again = await step(
           ["library", "status", "--base-dir", base, "--json"],
-          "library status",
-          false,
+          {
+            name: "library status",
+            report: false,
+            timeoutCapMs: STOP_PROBE_TIMEOUT_MS,
+          },
         );
+        if (again.skipped) break;
         if (again.code === 0 && libraryModelsIn(again.stdout, "loading"))
           last = again.stdout;
         if (!libraryModelsIn(last, "loading")?.length || Date.now() >= deadline)
@@ -1554,48 +1625,52 @@ export async function stopLocalmodels(
     }
     await unloadAll(unloadableLibraryModels(last) ?? []);
   }
-  const stateDir = localmodelsStateDirectory(home);
   if (existsSync(path.join(stateDir, "speech"))) {
     const speechStatus = await step(
       ["speech", "status", "--base-dir", base, "--json"],
-      "speech status",
-      false,
+      {
+        name: "speech status",
+        report: false,
+        timeoutCapMs: STOP_PROBE_TIMEOUT_MS,
+      },
     );
-    if (speechStatus.code === 0) {
+    if (speechStatus.skipped) {
+      failed.push(
+        "localmodels speech status: skipped to reserve budget for stack down",
+      );
+    } else if (speechStatus.code === 0) {
       const parsed = parseSpeechStatusForStop(speechStatus.stdout);
       for (const model of parsed.activeJobs) {
-        await step(
+        const result = await step(
           ["speech", "cancel", model, "--base-dir", base, "--json"],
-          `speech cancel ${model}`,
-          false,
+          {
+            name: `speech cancel ${model}`,
+            report: false,
+            timeoutCapMs: STOP_PROBE_TIMEOUT_MS,
+          },
         );
+        if (result.skipped) break;
       }
       if (parsed.shouldStop) {
-        await step(
-          ["speech", "stop", "--base-dir", base, "--json"],
-          "speech stop",
-        );
+        await step(["speech", "stop", "--base-dir", base, "--json"], {
+          name: "speech stop",
+          timeoutCapMs: STOP_UNLOAD_TIMEOUT_MS,
+        });
       }
     }
   }
   if (!options.keepController) {
     await retireLegacyFoundationsController(home, options.signal);
   }
-  // If an earlier stack-managed release left active run records behind (stored
-  // under state/stacks/*.run.json, or state/runs/*.run.json in older layouts),
-  // ask localmodels to bring them down best-effort so upgraded installs never
-  // leak legacy stack engines.
-  const legacyRunEntries = await Promise.all(
-    ["stacks", "runs"].map((dir) =>
-      readdir(path.join(stateDir, dir)).catch(() => [] as string[]),
-    ),
-  );
-  if (
-    legacyRunEntries.some((entries) =>
-      entries.some((name) => name.endsWith(".run.json")),
-    )
-  ) {
-    await step(["stack", "down", "--json"], "stack down", false);
+  // Ask localmodels to bring down legacy stack run records best-effort so
+  // upgraded installs never leak legacy stack engines.
+  if (hasLegacyStacks) {
+    await step(["stack", "down", "--json"], {
+      name: "stack down",
+      report: false,
+      timeoutCapMs: STOP_STACK_DOWN_TIMEOUT_MS,
+      reserveForStackDown: false,
+    });
   }
   if (failed.length) throw new Error(failed.join("; "));
 }
@@ -1635,12 +1710,27 @@ const STOPPED_DOWNLOAD_ERROR_CODES = new Set([
   "DISK_INSUFFICIENT",
 ]);
 
+const NON_RECOVERABLE_FAILED_ERROR_CODES = new Set([
+  ...STOPPED_DOWNLOAD_ERROR_CODES,
+  "INVALID_STATE",
+]);
+
 /**
  * Reports whether a failed library model row represents a stopped download
  * rather than a downloaded model whose server or load failed.
  */
 export function isStoppedDownloadErrorCode(code: unknown): boolean {
   return typeof code === "string" && STOPPED_DOWNLOAD_ERROR_CODES.has(code);
+}
+
+/**
+ * Reports whether a failed library model row cannot be automatically unloaded
+ * or reloaded on startup (stopped downloads and retired INVALID_STATE models).
+ */
+export function isNonRecoverableFailedErrorCode(code: unknown): boolean {
+  return (
+    typeof code === "string" && NON_RECOVERABLE_FAILED_ERROR_CODES.has(code)
+  );
 }
 
 // Parses `library status` JSON output and returns valid model IDs matching
@@ -1677,7 +1767,7 @@ function isRecoverableFailedLibraryModel(error: unknown): boolean {
     error && typeof error === "object"
       ? (error as { code?: unknown }).code
       : undefined;
-  return !isStoppedDownloadErrorCode(errorCode);
+  return !isNonRecoverableFailedErrorCode(errorCode);
 }
 // The ids of the models `library status` reports as loaded or failed after a
 // server/load failure (excluding stopped downloads, which hold no library

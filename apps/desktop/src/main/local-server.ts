@@ -36,6 +36,7 @@ import {
   proveLocalIdentity,
   readLocalIdentity,
   readLocalLogin,
+  writeLocalLoginEmail,
   writeLocalLoginPassword,
 } from "@linger/local-installation/account";
 import {
@@ -502,7 +503,9 @@ export interface LocalServerOptions {
   ) => Promise<void>;
   // Signs the app's web session in to the local server using the installation
   // identity key without a password (signInWithLocalIdentity).
-  readonly signInLocal?: (server: LocalServerIdentity) => Promise<void>;
+  readonly signInLocal?: (
+    server: LocalServerIdentity,
+  ) => Promise<{ readonly email?: string } | void>;
   // The installed server's identity; read from its private files by default.
   readonly serverIdentity?: (
     home: string,
@@ -1957,12 +1960,16 @@ export class LocalServerModule implements Module {
   ): Promise<Record<string, unknown>> {
     const home = this.#location ?? this.#home;
     try {
-      const daemonEnv = await this.#daemonEnv();
-      const launch = await this.#installerInvocation(process.execPath, [
-        this.#installerScript(),
-        "--home",
-        home,
-        flag,
+      const targetUrl = byokProxyTargetUrl(input.baseUrl);
+      const [daemonEnv, proxyEnv, launch] = await Promise.all([
+        this.#daemonEnv(),
+        this.#systemProxyEnv(targetUrl),
+        this.#installerInvocation(process.execPath, [
+          this.#installerScript(),
+          "--home",
+          home,
+          flag,
+        ]),
       ]);
       const output = await new Promise<string>((resolve, reject) => {
         const child = spawn(launch.command, launch.args, {
@@ -1970,6 +1977,7 @@ export class LocalServerModule implements Module {
           windowsHide: true,
           env: {
             ...daemonEnv,
+            ...proxyEnv,
             ELECTRON_RUN_AS_NODE: "1",
             LINGER_HOME: home,
           },
@@ -2665,11 +2673,17 @@ export class LocalServerModule implements Module {
       const signInOwner = async (): Promise<void> => {
         if (this.#options.signInLocal) {
           try {
-            await this.#timed("sign_in_as", async () => {
-              await this.#options.signInLocal!(
+            const signedIn = await this.#timed("sign_in_as", async () =>
+              this.#options.signInLocal!(
                 await this.#serverIdentity(home, job.origin),
-              );
-            });
+              ),
+            );
+            if (signedIn?.email) {
+              await writeLocalLoginEmail(
+                { root: path.join(home, "instances", LOCAL_INSTANCE) },
+                signedIn.email,
+              ).catch(() => undefined);
+            }
             return;
           } catch (error) {
             if (error instanceof LocalServerUnverifiedError) {
@@ -3300,9 +3314,15 @@ export class LocalServerModule implements Module {
       );
     if (this.#options.signInLocal) {
       try {
-        await this.#options.signInLocal(
+        const signedIn = await this.#options.signInLocal(
           await this.#serverIdentity(record.home, record.origin),
         );
+        if (signedIn?.email) {
+          await writeLocalLoginEmail(
+            { root: path.join(record.home, "instances", LOCAL_INSTANCE) },
+            signedIn.email,
+          ).catch(() => undefined);
+        }
         return;
       } catch (error) {
         if (error instanceof LocalServerUnverifiedError) {
@@ -3377,6 +3397,23 @@ export class LocalServerModule implements Module {
         { cause: error },
       );
     }
+  }
+
+  // Refreshes local-account.json with the owner email verified directly from
+  // this installation's TeamHub server (never trusts an email from the page).
+  async syncAccountEmail(): Promise<void> {
+    const record = await this.#windowRecord();
+    if (!record) return;
+    const email = await fetchLocalOwnerEmail(
+      await this.#serverIdentity(record.home, record.origin),
+      this.#options.fetch,
+    );
+    if (!email) return;
+    await writeLocalLoginEmail(
+      { root: path.join(record.home, "instances", LOCAL_INSTANCE) },
+      email,
+    );
+    this.#ctx?.log.info("local_server.account_email_synced");
   }
 
   // The installation the window shows while its services run.
@@ -4542,6 +4579,12 @@ export class LocalServerModule implements Module {
         });
         continue;
       }
+      if (existsSync(path.join(folder, ".linger-keep"))) {
+        this.#ctx?.log.info("local_server.source_retained", {
+          source: path.basename(folder),
+        });
+        continue;
+      }
       await rm(folder, { recursive: true, force: true }).catch(() => undefined);
     }
   }
@@ -4675,12 +4718,14 @@ export class LocalServerModule implements Module {
     });
   }
 
-  // The system proxy for the installer runs that start the services, which
-  // pass it to TeamHub and node-services only. Logged without its address.
-  async #systemProxyEnv(): Promise<Record<string, string>> {
+  // The system proxy for the installer runs that start the services or check
+  // BYOK endpoints, passed under LINGER_SYSTEM_HTTPS_PROXY. Logged without its
+  // address.
+  async #systemProxyEnv(targetUrl?: string): Promise<Record<string, string>> {
     const startedAt = Date.now();
     const proxy = await systemProxy(process.env, this.#options.resolveProxy, {
       loginShellEnv: this.#options.loginShellEnv,
+      ...(targetUrl ? { targetUrl } : {}),
     });
     this.#ctx?.log.info("local_server.system_proxy", {
       source: proxy.source,
@@ -6634,6 +6679,8 @@ export function formatInstallJobFailure(
         return `This computer doesn't have enough free disk space for the local model. Free up disk space, or choose another AI runtime, and try again.${suffix}`;
       case "PORT_PROBE_FAILED":
         return `Couldn't check whether the local ports the local model needs are free. Wait a moment and try again.${suffix}`;
+      case "PORTS_IN_USE":
+        return `Some local ports the local model needs are in use. Close the programs using them and try again.${suffix}`;
       case "GPU_CONFLICT":
       case "STACK_PLAN_FAILED":
         return `This computer can't run the local model right now. Choose another AI runtime and try again.${suffix}`;
@@ -7317,6 +7364,18 @@ const startRefusal = (output: string): WindowsPrivateRefusal | undefined => {
 const byokFailure = (out: Record<string, unknown>, fallback: string): string =>
   typeof out.message === "string" && out.message ? out.message : fallback;
 
+function byokProxyTargetUrl(baseUrl: string | undefined): string | undefined {
+  if (!baseUrl) return undefined;
+  try {
+    const parsed = new URL(baseUrl.trim());
+    return parsed.protocol === "http:" || parsed.protocol === "https:"
+      ? parsed.href
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 const setupRuntime = (choice: string | undefined): LocalRuntime | undefined =>
   choice === "local-models"
     ? "pi"
@@ -7560,13 +7619,16 @@ export const proveLocalServer = async (
   }
 };
 
-// Signs in to the local server using the installation's shared identity key
-// (POST /v0/local/session) without reading or transmitting the owner password.
-export async function signInWithLocalIdentity(
+interface LocalSessionResponse {
+  readonly cookies: readonly SetCookie[];
+  readonly cookieHeader: string;
+  readonly email?: string;
+}
+
+async function requestLocalSession(
   server: LocalServerIdentity,
-  setCookie: (cookie: SetCookie) => Promise<void>,
   fetcher: typeof fetch = fetch,
-): Promise<void> {
+): Promise<LocalSessionResponse> {
   await proveLocalServer(server, fetcher);
   const nonce = randomBytes(32).toString("base64url");
   const timestamp = Math.floor(Date.now() / 1000);
@@ -7587,14 +7649,75 @@ export async function signInWithLocalIdentity(
     redirect: "error",
     signal: AbortSignal.timeout(30_000),
   });
-  await response.body?.cancel();
-  if (!response.ok) throw new SignInRejectedError(response.status);
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new SignInRejectedError(response.status);
+  }
   const cookies = response.headers
     .getSetCookie()
     .map(parseSetCookie)
     .filter((cookie) => cookie !== undefined);
+  const cookieHeader = cookies
+    .flatMap((entry) => (entry.value ? [`${entry.name}=${entry.value}`] : []))
+    .join("; ");
+  let email: string | undefined;
+  try {
+    const payload = (await response.json()) as {
+      identity?: { account?: { email?: unknown } };
+    } | null;
+    const candidate = payload?.identity?.account?.email;
+    if (typeof candidate === "string" && candidate) {
+      email = candidate;
+    }
+  } catch {
+    // Older or minimal test fixtures may return an empty body.
+  }
+  return { cookies, cookieHeader, email };
+}
+
+// Signs in to the local server using the installation's shared identity key
+// (POST /v0/local/session) without reading or transmitting the owner password.
+export async function signInWithLocalIdentity(
+  server: LocalServerIdentity,
+  setCookie: (cookie: SetCookie) => Promise<void>,
+  fetcher: typeof fetch = fetch,
+): Promise<{ readonly email?: string }> {
+  const { cookies, email } = await requestLocalSession(server, fetcher);
   if (!cookies.length) throw new Error("Signing in to Linger failed");
   for (const cookie of cookies) await setCookie(cookie);
+  return { email };
+}
+
+// Queries the verified local TeamHub server for its current owner email using
+// a short-lived local-identity session and immediately revokes that session.
+export async function fetchLocalOwnerEmail(
+  server: LocalServerIdentity,
+  fetcher: typeof fetch = fetch,
+): Promise<string | undefined> {
+  let session: LocalSessionResponse;
+  try {
+    session = await requestLocalSession(server, fetcher);
+  } catch (error) {
+    if (error instanceof SignInRejectedError && error.status === 404) {
+      return undefined;
+    }
+    throw error;
+  }
+  if (session.cookieHeader) {
+    await fetcher(new URL("/v0/auth/logout", server.teamhub), {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        origin: server.origin,
+        cookie: session.cookieHeader,
+      },
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+    })
+      .then((res) => res.body?.cancel())
+      .catch(() => undefined);
+  }
+  return session.email;
 }
 
 // Signs in to the local server with its owner and hands the session cookies

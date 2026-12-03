@@ -192,6 +192,7 @@ var agentShapes = map[string]func() wire.Shape{
 	"CapabilityLocalAsrTranscribeExecute": func() wire.Shape { return &wire.CapabilityLocalAsrTranscribeExecute{} },
 	"CapabilityLocalTtsActionExecute":     func() wire.Shape { return &wire.CapabilityLocalTtsActionExecute{} },
 	"CapabilityLocalTtsSynthesizeExecute": func() wire.Shape { return &wire.CapabilityLocalTtsSynthesizeExecute{} },
+	"CapabilityLocalTtsStreamExecute":     func() wire.Shape { return &wire.CapabilityLocalTtsStreamExecute{} },
 	"CapabilityModelSource":               func() wire.Shape { return &wire.CapabilityModelSource{} },
 	"CapabilitySystemTelemetry":           func() wire.Shape { return &wire.CapabilitySystemTelemetry{} },
 	"CapabilityLocalAiControl":            func() wire.Shape { return &wire.CapabilityLocalAiControl{} },
@@ -203,6 +204,7 @@ var agentShapes = map[string]func() wire.Shape{
 	"OperationInput":                      func() wire.Shape { return &wire.OperationInput{} },
 	"OperationCancel":                     func() wire.Shape { return &wire.OperationCancel{} },
 	"ModelInvokeCancel":                   func() wire.Shape { return &wire.ModelInvokeCancel{} },
+	"LocalTtsStreamCancel":                func() wire.Shape { return &wire.LocalTtsStreamCancel{} },
 	"OperationAck":                        func() wire.Shape { return &wire.OperationAck{} },
 	"ComputerToolCall":                    func() wire.Shape { return &wire.ComputerToolCall{} },
 }
@@ -325,12 +327,14 @@ func decodeGatewayCommand(encoded []byte) (protocol.Command, error) {
 		}
 	case protocol.CommandProviderPrepare,
 		protocol.CommandSessionCompact, protocol.CommandModelInvoke, protocol.CommandModelInvokeCancel,
+		protocol.CommandLocalTtsStreamCancel,
 		protocol.CommandComputerToolCall,
 		protocol.CommandDebugInspect, protocol.CommandAgentCLICredentialPut,
 		protocol.CommandCapabilitySkillsScan, protocol.CommandCapabilityBrowserConnect,
 		protocol.CommandCapabilityComputerPermission, protocol.CommandCapabilityLocalModels,
 		protocol.CommandCapabilityLocalSpeechAction, protocol.CommandCapabilityLocalAsrTranscribe,
 		protocol.CommandCapabilityLocalTtsAction, protocol.CommandCapabilityLocalTtsSynthesize,
+		protocol.CommandCapabilityLocalTtsStream,
 		protocol.CommandCapabilityModelSource, protocol.CommandCapabilitySystemTelemetry,
 		protocol.CommandCapabilityLocalAiControl:
 		// Their handlers decode the generated shape from the frame itself.
@@ -510,6 +514,7 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 		event.Type == protocol.EventCapabilityLocalAsrTranscribeSucceeded || event.Type == protocol.EventCapabilityLocalAsrTranscribeFailed ||
 		event.Type == protocol.EventCapabilityLocalTtsActionAccepted || event.Type == protocol.EventCapabilityLocalTtsActionRefused ||
 		event.Type == protocol.EventCapabilityLocalTtsSynthesizeSucceeded || event.Type == protocol.EventCapabilityLocalTtsSynthesizeFailed ||
+		event.Type == protocol.EventCapabilityLocalTtsStreamChunk || event.Type == protocol.EventCapabilityLocalTtsStreamSucceeded || event.Type == protocol.EventCapabilityLocalTtsStreamFailed ||
 		event.Type == protocol.EventCapabilityModelSourceSucceeded || event.Type == protocol.EventCapabilityModelSourceFailed ||
 		event.Type == protocol.EventCapabilitySystemTelemetrySucceeded || event.Type == protocol.EventCapabilitySystemTelemetryFailed ||
 		event.Type == protocol.EventCapabilityLocalAiControlSucceeded || event.Type == protocol.EventCapabilityLocalAiControlFailed ||

@@ -71,6 +71,8 @@ import {
 } from "./runner-local-speech.js";
 import {
   isLocalTtsActionOutcome,
+  isLocalTtsStreamChunk,
+  isLocalTtsStreamOutcome,
   isLocalTtsSynthesizeOutcome,
 } from "./runner-local-tts.js";
 import {
@@ -906,6 +908,14 @@ export class RunnerConnections {
     }
     if (isLocalTtsSynthesizeOutcome(envelope)) {
       this.owners.localTts().receiveSynthesizeOutcome(connection, envelope);
+      return;
+    }
+    if (isLocalTtsStreamChunk(envelope)) {
+      this.owners.localTts().receiveStreamChunk(connection, envelope);
+      return;
+    }
+    if (isLocalTtsStreamOutcome(envelope)) {
+      this.owners.localTts().receiveStreamOutcome(connection, envelope);
       return;
     }
     if (envelope.type === "prepared" && envelope.target === "provider") {

@@ -1,6 +1,7 @@
 import {
   ArrowDown01Icon,
   ArrowRight01Icon,
+  Download01Icon,
   InformationCircleIcon,
   LinkSquare02Icon,
   RefreshIcon,
@@ -37,6 +38,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { RichMessage, useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { ModelLicenseDialog } from "./model-license-dialog";
 import {
   requestedVoiceModelSnapshot,
   type RequestedVoiceModelSnapshot,
@@ -59,6 +61,7 @@ import {
 } from "./voice-settings-queries";
 import {
   fallbackReasonCopy,
+  formatDownloadLiveAnnouncement,
   formatLicenseDisplayName,
   formatSpeechDownloadPercent,
   formatSpeechDownloadStats,
@@ -70,6 +73,8 @@ import {
   speechModelDetailsMeta,
   speechModelDisplayName,
   speechUnavailableMessage,
+  steadyModelDownload,
+  type SteadyModelDownload,
 } from "./voice-speech-copy";
 
 export interface VoiceLocalModelsSectionProps {
@@ -577,12 +582,12 @@ export function VoiceLocalModelsSection({
   ) : null;
 
   const fallbackLeadingCard = leadingRow ? (
-    <div className="divide-y divide-border/50 overflow-hidden rounded-2xl bg-card shadow-sm">
+    <div className="divide-y divide-border/50 overflow-hidden rounded-2xl border border-border/60 bg-card shadow-xs">
       {leadingRow}
     </div>
   ) : null;
   const fallbackTrailingCard = trailingRow ? (
-    <div className="divide-y divide-border/50 overflow-hidden rounded-2xl bg-card shadow-sm">
+    <div className="divide-y divide-border/50 overflow-hidden rounded-2xl border border-border/60 bg-card shadow-xs">
       {trailingRow}
     </div>
   ) : null;
@@ -620,7 +625,7 @@ export function VoiceLocalModelsSection({
         {fallbackLeadingCard}
         <div
           aria-busy="true"
-          className="space-y-2.5 rounded-xl border border-border bg-card p-4"
+          className="space-y-2.5 rounded-2xl border border-border/60 bg-card p-4 shadow-xs"
           role="status"
         >
           <Skeleton className="h-5 w-44" />
@@ -809,7 +814,7 @@ export function VoiceLocalModelsSection({
         />
       ) : null}
 
-      <div className="divide-y divide-border/50 overflow-hidden rounded-2xl bg-card shadow-sm">
+      <div className="divide-y divide-border/50 overflow-hidden rounded-2xl border border-border/60 bg-card shadow-xs">
         {leadingRow}
         {models.map((model) => {
           const downloaded =
@@ -844,56 +849,13 @@ export function VoiceLocalModelsSection({
       </div>
 
       {activeLicenseTarget ? (
-        <ModalDialog
-          closeOnBackdrop
-          footer={
-            <div className="flex justify-end gap-2">
-              <Button
-                onClick={() => setLicenseTarget(null)}
-                size="compact"
-                tone="secondary"
-              >
-                {t(commonMessages.cancel)}
-              </Button>
-              <Button
-                onClick={handleConfirmLicenseDownload}
-                size="compact"
-                tone="primary"
-              >
-                {t(m.licenseDialogConfirm)}
-              </Button>
-            </div>
-          }
+        <ModelLicenseDialog
+          license={activeLicenseTarget.model.license}
+          licenseUrl={activeLicenseTarget.model.license_url}
+          modelName={activeLicenseTarget.model.name}
           onClose={() => setLicenseTarget(null)}
-          size="sm"
-          title={t(m.licenseDialogTitle)}
-        >
-          <div className="space-y-3 px-5 py-4 text-sm text-muted-foreground">
-            <p>
-              {t(m.licenseDialogBody, {
-                license: formatLicenseDisplayName(
-                  activeLicenseTarget.model.license,
-                ),
-                name: speechModelDisplayName(activeLicenseTarget.model.name),
-              })}
-            </p>
-            <a
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground underline underline-offset-2 hover:text-app-info focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              href={activeLicenseTarget.model.license_url}
-              rel="noopener noreferrer"
-              target="_blank"
-            >
-              <span>
-                {t(m.licenseDialogViewLink, {
-                  license: formatLicenseDisplayName(
-                    activeLicenseTarget.model.license,
-                  ),
-                })}
-              </span>
-              <Icon icon={LinkSquare02Icon} size={12} />
-            </a>
-          </div>
-        </ModalDialog>
+          onConfirm={handleConfirmLicenseDownload}
+        />
       ) : null}
 
       {activeDeleteTarget ? (
@@ -982,8 +944,8 @@ function SpeechModelRow({
 }) {
   const t = useT();
   const [expanded, setExpanded] = useState(false);
-  const [steady, setSteady] = useState<SteadyDownload | null>(null);
-  const nextSteady = steadyDownload(steady, model);
+  const [steady, setSteady] = useState<SteadyModelDownload | null>(null);
+  const nextSteady = steadyModelDownload(steady, model.state, model.download);
   if (nextSteady !== steady) setSteady(nextSteady);
   const download: TeamHubLocalSpeechModel["download"] =
     model.download && nextSteady
@@ -1072,6 +1034,15 @@ function SpeechModelRow({
                     ? t(m.statusFailed)
                     : undefined;
 
+  const liveAnnouncement = formatDownloadLiveAnnouncement({
+    displayName,
+    download,
+    isDownloading,
+    progressPercent,
+    statusDownloadingText: t(m.statusDownloading),
+    t,
+  });
+
   const rowClasses = cn(
     "overflow-hidden transition-colors duration-150 motion-reduce:transition-none has-[button:focus-visible]:bg-muted/35",
     isFailed || isLoadFailed
@@ -1111,30 +1082,49 @@ function SpeechModelRow({
                 </span>
               </Hint>
             </span>
-            <span className="mt-0.5 flex items-center gap-1.5 text-xs leading-snug tabular-nums text-muted-foreground">
-              {statusDotClass ? (
-                <span
-                  aria-hidden="true"
-                  className={cn(
-                    "size-1.5 shrink-0 rounded-full",
-                    statusDotClass,
-                  )}
-                />
-              ) : null}
-              {statusLabel ? (
-                <span
-                  className={cn(
-                    isInUse && "font-medium text-app-success",
-                    (isFailed || isLoadFailed) && "text-app-danger",
-                    (isDownloading || isLoading) && "town-shimmer-text",
-                  )}
-                >
-                  {statusLabel}
-                </span>
-              ) : null}
-              {statusLabel ? <span>{"·"}</span> : null}
-              <span>{sizeLabel}</span>
-            </span>
+            {isDownloading ? (
+              <span className="mt-0.5 flex items-start gap-1.5 text-xs leading-snug tabular-nums text-muted-foreground">
+                {statusDotClass ? (
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "mt-1.5 size-1.5 shrink-0 rounded-full",
+                      statusDotClass,
+                    )}
+                  />
+                ) : null}
+                {statusLabel ? (
+                  <span className="min-w-0 town-shimmer-text">
+                    {statusLabel}
+                  </span>
+                ) : null}
+              </span>
+            ) : (
+              <span className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs leading-snug tabular-nums text-muted-foreground">
+                {statusDotClass ? (
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "size-1.5 shrink-0 rounded-full",
+                      statusDotClass,
+                    )}
+                  />
+                ) : null}
+                {statusLabel ? (
+                  <span
+                    className={cn(
+                      isInUse && "font-medium text-app-success",
+                      (isFailed || isLoadFailed) && "text-app-danger",
+                      isLoading && "town-shimmer-text",
+                    )}
+                  >
+                    {statusLabel}
+                  </span>
+                ) : null}
+                {statusLabel ? <span>{"·"}</span> : null}
+                <span>{sizeLabel}</span>
+              </span>
+            )}
           </span>
         </button>
 
@@ -1147,7 +1137,8 @@ function SpeechModelRow({
               size="compact"
               tone="subtle"
             >
-              {t(m.actionDownload)}
+              <Icon icon={Download01Icon} size={13} />
+              <span>{t(m.actionDownload)}</span>
             </Button>
           ) : null}
 
@@ -1178,7 +1169,7 @@ function SpeechModelRow({
           ) : null}
 
           {isInUse && deviceBadge ? (
-            <span className="inline-flex h-6 items-center rounded-full bg-muted/80 px-2 text-[11px] font-medium text-muted-foreground">
+            <span className="inline-flex h-5 items-center rounded-md bg-muted/75 px-2 text-[11px] font-medium text-muted-foreground">
               {deviceBadge}
             </span>
           ) : null}
@@ -1204,7 +1195,7 @@ function SpeechModelRow({
           >
             <Icon
               className={cn(
-                "transition-transform duration-150",
+                "transition-transform duration-150 motion-reduce:transition-none",
                 expanded ? "rotate-0" : "-rotate-90",
               )}
               icon={ArrowDown01Icon}
@@ -1226,13 +1217,16 @@ function SpeechModelRow({
           >
             <div
               className={cn(
-                "h-full rounded-full bg-app-info transition-[width] duration-200",
-                isVerifying && "motion-safe:animate-pulse",
+                "h-full rounded-full bg-app-info transition-[width] duration-200 motion-reduce:transition-none",
+                isVerifying && "animate-pulse motion-reduce:animate-none",
               )}
               data-download-step={download?.step}
               style={{ width: `${progressPercent}%` }}
             />
           </div>
+          <span aria-live="polite" className="sr-only">
+            {liveAnnouncement}
+          </span>
         </div>
       ) : null}
 
@@ -1278,14 +1272,13 @@ function SpeechModelRow({
               />
             </div>
 
-            <div className="grid grid-cols-2 gap-x-6 gap-y-3 border-t border-border/40 pt-3.5 @lg:grid-cols-4">
+            <div className="grid grid-cols-2 gap-x-6 gap-y-3 border-t border-border/40 pt-3.5 @lg:grid-cols-3">
               {detailsMeta.publisher ? (
                 <MetaItem
                   label={t(m.factPublisher)}
                   value={detailsMeta.publisher}
                 />
               ) : null}
-              <MetaItem label={t(m.factEngine)} value={model.engine} />
               <MetaItem
                 label={t(m.factDevice)}
                 value={t(
@@ -1369,43 +1362,6 @@ function SpeechModelRow({
   );
 }
 
-/**
- * What a downloading row last showed, so progress never runs backwards: the
- * kit restarts a file's byte count when it starts hashing it, and some kits
- * report those bytes as download progress.
- */
-interface SteadyDownload {
-  /** The last measured speed; a report between measurements carries 0. */
-  bytesPerSecond: number;
-  doneBytes: number;
-  verifying: boolean;
-}
-
-function steadyDownload(
-  previous: SteadyDownload | null,
-  model: TeamHubLocalSpeechModel,
-): SteadyDownload | null {
-  const download = model.download;
-  if (model.state !== "downloading" || !download) return null;
-  const doneBytes = Math.max(previous?.doneBytes ?? 0, download.done_bytes);
-  const verifying =
-    download.step === "verify" ||
-    Boolean(previous?.verifying && download.done_bytes < previous.doneBytes);
-  const bytesPerSecond =
-    download.bytes_per_second > 0
-      ? download.bytes_per_second
-      : (previous?.bytesPerSecond ?? 0);
-  if (
-    previous &&
-    previous.doneBytes === doneBytes &&
-    previous.verifying === verifying &&
-    previous.bytesPerSecond === bytesPerSecond
-  ) {
-    return previous;
-  }
-  return { bytesPerSecond, doneBytes, verifying };
-}
-
 function RuntimeFailureCard({
   alternative,
   canAct,
@@ -1427,7 +1383,7 @@ function RuntimeFailureCard({
   const detail = model?.error?.message;
   return (
     <div
-      className="rounded-xl border border-[var(--app-status-danger-border)] bg-card p-4"
+      className="rounded-2xl border border-[var(--app-status-danger-border)] bg-card p-5 shadow-xs"
       data-speech-runtime-error=""
       role="alert"
     >
@@ -1505,7 +1461,7 @@ function UnavailableCard({
   const t = useT();
   return (
     <div
-      className="rounded-xl border border-border bg-card p-5"
+      className="rounded-2xl border border-border/60 bg-card p-5 shadow-xs"
       data-tenant-id={tenantId}
     >
       <h3 className="text-sm font-medium text-foreground">{title}</h3>

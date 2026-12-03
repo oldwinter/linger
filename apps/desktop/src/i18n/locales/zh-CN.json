@@ -505,7 +505,10 @@
     "waiting": "正在等待…",
     "waitingForCode": "等你输入代码",
     "waitingRuntime": "正在检查 AI 运行环境…",
-    "welcomeTitle": "欢迎使用 LingerX"
+    "welcomeTitle": "欢迎使用 LingerX",
+    "reasonPortsInUse": "本地模型所需的部分本地端口已被其他程序占用。请关闭这些程序，然后选择“重新检查”。",
+    "modelPortsInUse": "本地模型所需的部分本地端口已被其他程序占用。请关闭这些程序，然后重新选择这个模型。",
+    "modelPortCheckFailed": "暂时无法确认本地模型所需的端口是否空闲。请稍等片刻，然后重新选择这个模型。"
   },
   "status": {
     "identityConflict": "电脑身份冲突 · 请重新连接这台电脑",

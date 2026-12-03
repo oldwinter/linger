@@ -107,9 +107,12 @@ The desktop passes the HTTP(S) proxy it resolved from the login shell or OS
 system proxy as `LINGER_SYSTEM_HTTPS_PROXY` and any login-shell `NO_PROXY`
 entries as `LINGER_SYSTEM_NO_PROXY` (`service-proxy.ts`). When the person set
 no `HTTPS_PROXY` themselves and `LINGER_SYSTEM_HTTPS_PROXY` is a valid
-`http://`/`https://` URL, Native gives only TeamHub and node-services
+`http://`/`https://` URL, Native gives TeamHub and node-services
 `HTTPS_PROXY` with `LINGER_SYSTEM_NO_PROXY` and loopback merged into `NO_PROXY`
-(under the existing `NO_PROXY`/`no_proxy` casing). TeamHub then sends every
+(under the existing `NO_PROXY`/`no_proxy` casing), and `runDaemonModelSource`
+(`daemon-model-source.ts`) forwards the same `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`
+to `linger-computer-daemon model-source` commands so BYOK checks, model listing,
+and setup apply honor OS proxies. TeamHub then sends every
 https call to the outside through it (voice key checks and file
 transcription, Composio, web search, connected-app file transfers), and the
 node-services voice workers tunnel Soniox and xAI through it. Native records
@@ -364,11 +367,13 @@ with its byte counts from `stack-error/v1` (`freeBytes`/`requiredBytes`, guard
 or execution) and `stack-result/v1` (`free_bytes`/`required_bytes`, with or
 without `event`). An unreadable saved plan returns
 `LOCAL_MODELS_RECOVERY_REQUIRED` with `STACK_PLAN_INVALID`.
-`localModelsEnvironment` derives `PI_CODING_AGENT_DIR`, bundled `LINGER_PI_PATH`,
-and `LINGER_LOCAL_MODELS_REVISION` directly from `model-source.json` whenever
-its mode is `local`. Quit-time and upgrade `stopLocalmodels`
+`localModelsEnvironment` derives `PI_CODING_AGENT_DIR` and
+`LINGER_LOCAL_MODELS_REVISION` directly from `model-source.json` whenever its
+mode is `local` (leaving bundled Pi discovery to the daemon rather than pinning
+a volatile app-bundle `LINGER_PI_PATH`). Quit-time and upgrade `stopLocalmodels`
 (`localmodels-tool.ts`) records all active library models (`loaded`, `loading`,
-and non-stopped-download `failed`) into private
+and recoverable `failed` — excluding stopped-download and retired `INVALID_STATE`
+rows) into private
 `<home>/runtime/localmodels/resume-models.json` (`linger.localmodels-resume/v1`)
 before cancelling loads and unloading models into `idle`, merging with any
 remaining pending list from an interrupted restore, preserving a pending
@@ -385,8 +390,9 @@ local `runtime_model` (`localmodels-lib-*`, or legacy `localmodels/` and
 `localmodels-library/`) or saved `plan.json` model ID only when no post-stop
 record exists without guessing an arbitrary idle model. Each model settles
 independently under the per-home lock (preserving remaining pending models on
-abort and continuing past partial failures), resets non-stopped-download
-`failed` records via `library unload` before loading, reports restored models
+abort and continuing past partial failures), resets recoverable
+`failed` records via `library unload` before loading (skipping unload/load for
+stopped downloads and retired `INVALID_STATE` models), reports restored models
 through `onRestored` (surfaced as `details.localModelsRestored` and
 `details.restoredLocalModels`), and returns any failure outcome for resume
 callers to surface in `details.localModelsDegraded` so startup stays usable and
@@ -406,7 +412,14 @@ a generated password unless the caller names others; `ensureLocalAccount` leaves
 an existing `local-account.json` as it is, so an upgrade keeps its sign-in.
 `writeLocalLoginPassword` replaces only the password there after TeamHub
 accepted a change (same checks as a read, written beside the file and renamed
-over it, owner-only). A plan whose model names a quantization carries
+over it, owner-only), and `writeLocalLoginEmail` replaces only the normalized
+email under the same owner-only invariants. If `ensureLocalAccount` hits 401
+for a provisioned `local-account.json` and `provisionOwner` cannot confirm the
+stale saved email (for example after an email change in Settings or another
+browser), it confirms the owner through the verified `POST /v0/local/session`
+endpoint, immediately logs that probe session out, and reconciles
+`local-account.json` with `writeLocalLoginEmail` so startup, resume, and
+upgrades keep working. A plan whose model names a quantization carries
 `libraryModel` (`<id>:<quant>`, `LIBRARY_MODEL_ID`), which setup downloads on in
 the background when the person leaves the local model's installation for another
 source. `inspectSetup` also lists every model the kit's catalog offers there
