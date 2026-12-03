@@ -292,9 +292,33 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 				if err := r.ADB.Tap(ctx, cx, cy); err != nil {
 					return StepResult{}, fmt.Errorf("tap Scan QR (revoked state): %w", err)
 				}
-				r.sleep(ctx, r.SettleDelay*2)
 
-				nodesAfterRevokedTap, xmlAfterRevokedTap, _ := r.dumpNodes(ctx)
+				uiWait := r.SettleDelay * 8
+				if uiWait < 10*time.Millisecond {
+					uiWait = 10 * time.Millisecond
+				}
+				if uiWait > 6*time.Second {
+					uiWait = 6 * time.Second
+				}
+
+				// Wait deterministically for Android's runtime permission dialog or an
+				// in-app modal to replace Connect Hub rather than relying on a fixed sleep.
+				var nodesAfterRevokedTap []UINode
+				var xmlAfterRevokedTap string
+				dialogDeadline := time.Now().Add(uiWait)
+				for {
+					nodesAfterRevokedTap, xmlAfterRevokedTap, _ = r.dumpNodes(ctx)
+					_, stillOnHub := FindNode(nodesAfterRevokedTap, NodeQuery{
+						ExactTexts:       scanLabels,
+						PreferClickable:  true,
+						RequireClickable: true,
+					})
+					if IsPermissionDialogVisible(nodesAfterRevokedTap) || !stillOnHub || !time.Now().Before(dialogDeadline) {
+						break
+					}
+					r.sleep(ctx, r.PollInterval)
+				}
+
 				arts, _, capErr := r.captureAndVerify(ctx, "02a-camera-revoked-tap", xmlAfterRevokedTap)
 				artifacts = append(artifacts, arts...)
 				if capErr != nil {
@@ -309,7 +333,15 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 					} else {
 						_ = r.ADB.KeyEvent(ctx, "KEYCODE_BACK")
 					}
-					r.sleep(ctx, r.SettleDelay)
+					// Wait for system permission dialog to close before inspecting the app state.
+					closeDeadline := time.Now().Add(uiWait)
+					for time.Now().Before(closeDeadline) {
+						r.sleep(ctx, r.PollInterval)
+						postNodes, _, err := r.dumpNodes(ctx)
+						if err == nil && !IsPermissionDialogVisible(postNodes) {
+							break
+						}
+					}
 				} else {
 					metrics["permission_dialog_observed"] = "false"
 				}
@@ -372,9 +404,24 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 				if err := r.ADB.Tap(ctx, cx, cy); err != nil {
 					return StepResult{Artifacts: artifacts, Metrics: metrics}, fmt.Errorf("tap Scan QR (granted state): %w", err)
 				}
-				r.sleep(ctx, r.SettleDelay*2)
 
-				nodesAfterGrantedTap, xmlAfterGrantedTap, _ := r.dumpNodes(ctx)
+				// Wait briefly for the live QR scanner overlay to mount (or stay on hub in stub builds).
+				var nodesAfterGrantedTap []UINode
+				var xmlAfterGrantedTap string
+				overlayDeadline := time.Now().Add(uiWait)
+				for {
+					r.sleep(ctx, r.PollInterval)
+					nodesAfterGrantedTap, xmlAfterGrantedTap, _ = r.dumpNodes(ctx)
+					_, stillOnHub := FindNode(nodesAfterGrantedTap, NodeQuery{
+						ExactTexts:       scanLabels,
+						PreferClickable:  true,
+						RequireClickable: true,
+					})
+					if !stillOnHub || !time.Now().Before(overlayDeadline) {
+						break
+					}
+				}
+
 				arts2, _, capErr2 := r.captureAndVerify(ctx, "02b-camera-granted-tap", xmlAfterGrantedTap)
 				artifacts = append(artifacts, arts2...)
 				if capErr2 != nil {
