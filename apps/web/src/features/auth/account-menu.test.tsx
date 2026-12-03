@@ -197,6 +197,29 @@ describe("AccountMenu desktop update", () => {
     expect(lightOption).toHaveAttribute("aria-checked", "true");
     expect(document.documentElement.dataset.theme).toBe("light");
   });
+
+  it("widens the account menu and keeps theme icons non-shrinking so labels fit", async () => {
+    renderMenu();
+    const menu = await openMenu();
+    expect(menu).toHaveClass("w-[264px]");
+    expect(menu).toHaveClass("max-w-[calc(100vw-16px)]");
+
+    const appearance = within(menu).getByRole("radiogroup", {
+      name: "Appearance",
+    });
+    const radios = within(appearance).getAllByRole("radio");
+    expect(radios.map((radio) => radio.textContent)).toEqual([
+      "System",
+      "Light",
+      "Dark",
+    ]);
+    for (const radio of radios) {
+      expect(radio).toHaveClass("min-w-0");
+      const icon = radio.querySelector("svg");
+      expect(icon).not.toBeNull();
+      expect(icon).toHaveClass("shrink-0");
+    }
+  });
 });
 
 function AccountMenuWithLogout({
