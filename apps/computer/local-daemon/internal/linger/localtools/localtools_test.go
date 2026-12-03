@@ -471,7 +471,7 @@ func runToolFixture(mode string) {
 						result = map[string]any{"content": []any{map[string]string{"type": "text", "text": "[3] AXButton Save"}}, "structuredContent": map[string]string{"snapshot_id": "s00000002"}}
 					case a["since"] == "latest", a["include_screenshot"] == false:
 						result = map[string]any{"content": []any{}, "structuredContent": map[string]string{"degraded_reason": "ax_window_unresolved"}}
-					case a["display_only"] == true && a["include_accessibility_tree"] == false:
+					case a["include_accessibility_tree"] == false && (a["display_only"] == true || a["include_screenshot"] != false):
 						result = map[string]any{"content": []any{map[string]string{"type": "text", "text": "window metadata"}, map[string]string{"type": "image", "mimeType": "image/png", "data": "after"}}}
 					default:
 						os.Exit(29)
@@ -1049,12 +1049,16 @@ func TestLocalToolCuaMacAgentChromeKeysStayInTheBackground(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := fixtureCalls(t, marker)
-	if len(calls) != 1 || calls[0].Name != "press_key" {
-		t.Fatalf("driver calls=%v, want one background key", calls)
+	if len(calls) != 2 || calls[0].Name != "press_key" || calls[1].Name != "get_window_state" {
+		t.Fatalf("driver calls=%v, want one background key followed by background readback", calls)
 	}
 	keys := calls[0].Arguments
 	if keys["pid"] != float64(42) || keys["window_id"] != float64(9) || keys["scope"] != nil || keys["delivery_mode"] != nil || keys["session"] != "owned-session" {
 		t.Fatalf("keys=%v, want the window of pid 42 in the background", keys)
+	}
+	readback := calls[1].Arguments
+	if readback["pid"] != float64(42) || readback["window_id"] != float64(9) || readback["session"] != "owned-session" {
+		t.Fatalf("readback=%v, want background readback of window 9 for pid 42", readback)
 	}
 	if err := c.drain(); err != nil {
 		t.Fatal(err)
@@ -1808,7 +1812,7 @@ func TestLocalToolCuaMacTextAreaPressSaysToTypeInstead(t *testing.T) {
 	}
 	c := cuaFixtureSession(t, "textarea", filepath.Join(t.TempDir(), "calls.jsonl"))
 	result, err := c.call(t.Context(), "click", json.RawMessage(`{"pid":42,"window_id":9,"element_token":"s1:1"}`))
-	if err != nil || !strings.Contains(string(result), "send type_text with only pid") {
+	if err != nil || !strings.Contains(string(result), "await v.type('text')") || !strings.Contains(string(result), "ui.computer.type_text") || strings.Contains(string(result), "send type_text with only pid") {
 		t.Fatalf("result=%s err=%v", result, err)
 	}
 	if err := c.drain(); err != nil {
@@ -1822,7 +1826,7 @@ func TestLocalToolCuaMacMenuItemNotFoundSaysToSendItsShortcut(t *testing.T) {
 	}
 	c := cuaFixtureSession(t, "menutitle", filepath.Join(t.TempDir(), "calls.jsonl"))
 	result, err := c.call(t.Context(), "click", json.RawMessage(`{"pid":42,"window_id":9,"element_token":"s1:4"}`))
-	if err != nil || !strings.Contains(string(result), "Send the item's keyboard shortcut instead") {
+	if err != nil || !strings.Contains(string(result), "Check the listed items first") || !strings.Contains(string(result), "do not blindly send its toggle shortcut") {
 		t.Fatalf("result=%s err=%v", result, err)
 	}
 	if err := c.drain(); err != nil {

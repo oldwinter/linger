@@ -971,11 +971,28 @@ calls also include visible named layer-3 floating utility panels such as
 and `await view.observe(opts?)` return the visible text and actions (`text`,
 `observe(opts?)`, `click`, `clickMany`, `type`, `setValue`, `paste`, `press`,
 `hotkey`, and `screenshot()`), while `ui.window(pid, window_id).screenshot()`
-also captures a display-only screenshot directly without requiring a prior
-`observe()`. `view.click(...)` accepts `(role, name)`, numeric index `n`, or
+also captures a coordinate-grounded screenshot directly without requiring a prior
+`observe()`. `view.click(...)` accepts `(role, name)` (matching quoted titles or macOS parenthesized AX descriptions such as `AXButton (All Clear)`), `[role, name]` tuples, numeric index `n`, explicit `snapshot_id:N` tokens, or
 logical window coordinates `{x, y}` / `[x, y]` with optional `{visual, delivery_mode}`;
 `view.clickMany(targets, opts?)` batches up to 20 clicks per `run_actions` call
-with one final readback (pass `{screenshot: true}` for a final image). On both
+with one final readback (pass `{screenshot: true}` for a final image). Snapshot-independent
+keyboard helpers (`view.press`, `view.hotkey`, `view.paste`, and single-argument
+`view.type(text)`) can be chained without reassigning `view`, and `press`/`hotkey`
+normalize variadic or `cmd+s` chord strings. Direct browser refs accept `"e4"`,
+`"ref=e4"`, or `"[ref=e4]"` (and `click`/`hover` accept an optional trailing
+label alongside a direct ref). Returned verbatim text and observations are capped
+at 8 KiB for the model (while `v.text` inside QuickJS retains the full snapshot),
+error `last_results` entries cap embedded text at 2 KiB so failed turns never
+leak full snapshots, `ui.help("<namespace>")` strips verbose per-property prose
+while keeping valid JSON schemas (`type`, `required`, `enum`, `items`) to keep
+16K–32K local models within context limits, and `ui.window()` / `ui.app()` expose
+`bringToFront()` / `bring_to_front()`. On macOS, background clicks targeting menu bar items
+(`AXMenuBarItem` / `AXMenuItem`) that `cua-driver` refuses with
+`element_outside_target_window` automatically retry in foreground mode under the
+focus gate; background launches and background inputs re-check and silently restore
+the user's previous frontmost app after post-action readback settles (and at
+`run_actions` batch boundaries) so delayed self-activation by wxWidgets/AppKit
+dialogs does not leave the target app stuck in the foreground. On both
 macOS and Windows, post-input unchanged/reindexed/unavailable readbacks (on both
 single inputs and `run_actions` batches — including explicit-screenshot full
 readbacks — seeded from `list_windows` and `launch_app`, including `agent_browser`)
@@ -991,9 +1008,10 @@ macOS `list_windows` records known ordinary windows (including minimized ones)
 and merges visible floating panels before off-screen filtering, and
 `bring_to_front` overlay recovery fails closed if modal panel probing fails or
 no verified overlay/floating panel sits above the target window. `observe({screenshot: true})` attaches
-both the accessibility tree and screenshot; after an unfiltered read within the
-same `ui_exec` turn, subsequent unfiltered `observe()` calls automatically pass
-`since: "latest"` (pass `{full: true}` to force a full tree). Returning an
+both the accessibility tree and screenshot; once a complete unfiltered window
+tree has been delivered to the model, subsequent unfiltered `observe()` calls
+automatically pass `since: "latest"` across turns (pass `{full: true}` to force
+a full tree). Returning an
 observation object (`return v;`) emits `v.text` verbatim ahead of the summary
 JSON and strips duplicate text copies from `value.content`. Call
 `view.click(role, name)` on that observation and use its returned view for
@@ -1030,8 +1048,10 @@ inside embedded frames is unavailable. Use a control reference there.
 A confirmed click whose readback fails retains its receipt. An unknown
 outcome blocks further writes. Never replay either click.
 
-On macOS, `return await view.click(role, name, {visual: 'always'})` returns
-the screenshot from the existing post-click read of that process and window.
+On macOS and Windows, `return await view.click(role, name, {visual: 'always'})`
+returns the screenshot from the existing post-click read of that process and
+window (stripping pixels and returning `visual_status: "unavailable"` whenever
+the driver reports `screenshot_frame_valid: false` or omits the frame).
 `ui.emit(view)` or emitting its image handle also delivers the frame.
 `if_changed` compares with the last visual click frame included in a previous
 `ui_exec` response. It compares the pixels at the resolution supplied by the
@@ -1040,13 +1060,16 @@ or image size starts a new baseline. Identical pixels produce
 `visual_status: "unchanged"` and the click receipt. Reading only the text,
 discarding a frame, or exceeding an image budget does not establish a new
 baseline. After `ui_reset`, the first selected frame is delivered again.
-
-On Windows, the driver may substitute a desktop crop when window capture
-fails. Its occlusion check cannot establish the image source. Both visual
-modes therefore request only the target window's text and return the click
-receipt with `visual_status: "unavailable"`. On macOS, a missing post-click
-frame also returns this status. Read the window again to check the effect.
 Ordinary window reads and clicks keep their existing screenshot behavior.
+
+Inside `ui_exec`, `ui.computer.press_key` called with a `keys` array (and no
+`key`) normalizes to `hotkey`, and `ui.computer.list_windows` called with
+`app_name` (and no `app`) normalizes to `app` before permission review; calling
+an unavailable method names the method and provides a targeted recovery hint
+(such as `app.observe({screenshot: true})` / `get_window_state` for
+`computer.observe`). Pure `ui.help(...)` scripts exempted from the zero-action
+loop guard also accept `await ui.help(...); return;` and
+`const/let/var h = await ui.help(...); return h;`.
 
 The public tool allows ten minutes. The default script budget is 165 seconds,
 with up to nine minutes per call. Nested calls reserve time to return their
@@ -1102,6 +1125,7 @@ wait for it, because a browser call can bring Chrome forward or copy and paste
 in the page. A browser call holds its turn until it returns, so one long call,
 such as a slow navigation or `browser_wait_for`, delays the waiting input and
 with it every Agent's next browser call. These inputs are keys and text, foreground and modifier clicks,
+menu bar and floating inline-editor clicks, `invoke_menu`,
 double-clicks, which may fall back to the front app, drags, cursor moves,
 scripts, batches, app launches, bringing a window to the front, window moves,
 the clipboard tools, all native Linux input, every Windows input, and text
@@ -1128,14 +1152,76 @@ running application is then found by either name or by that path.
 On macOS, key input means `press_key`, `hotkey` and `type_text` without an
 `element_token` or coordinates. With only `pid`, keys go to that application's
 current focus, as a person typing would. If the application is not frontmost, the
-Daemon activates it once and sends keys through Cua's desktop session. With
-`window_id` as well, that window must be the application's focused window, and
-keys use Cua's exact-window foreground delivery; otherwise the call returns
-`COMPUTER_INPUT_NOT_SENT`, names the window in front and suggests `bring_to_front`
-first. When the application is already frontmost, the Daemon does not raise any
-of its windows again, since re-raising would end a rename field or close a menu.
-On macOS the key tools take no `scope` or `target`; `delivery_mode` applies only to
-input with an element or coordinates.
+Daemon activates it once and sends keys through Cua's desktop session. With `window_id` as well, that window must be the application's focused window,
+and keys use Cua's exact-window foreground delivery (retrying once via desktop
+scope when Cua refuses with `exact target window did not become focused` while
+`checkFront` confirms the target app is still frontmost, such as Finder's
+floating inline rename field); otherwise the call returns
+`COMPUTER_INPUT_NOT_SENT`, names the window in front and suggests
+`bring_to_front` first. When `type_text`, `set_value`, or `click` targeting an outside-window
+overlay editable control (such as Finder's `ShrinkToFit Text Field`) is refused
+with `element_outside_target_window` while holding `focusGate` on a non-agent
+browser app, the Daemon enforces user-focus lease (all three), everyday-Chrome
+key refusal (`type_text`/`set_value`), and target-window focus (`set_value`/`click`)
+before falling back to app-focused `sendKeys` (for `type_text`, or `cmd+a` +
+`type_text`/`backspace` for `set_value` after process-only activation that
+preserves the inline editor) or foreground click.
+When `bring_to_front({pid, window_id})` reports `bring_to_front_exact_window_unverified`
+with `request_accepted=true`, `process_activated=true`, `focused=true`,
+`target_visible_ordinary=true`, and `front_in_process_on_display=false`, the
+Daemon accepts the activation only if `frontmostPID == pid`, `modalPanels`
+confirms zero blocking dialogs, `observed.focused_window_id == window_id`,
+`observed.process_front_window_on_display` names a non-target window, and every
+higher window on that display (including `process_front_window_on_display`) is
+proven to be a non-blocking overlay. In the `ui_exec` window cache, `reindexed`
+partial diffs evict the cached row table so the next `observe()` (or an
+auto-diffed `observe()` / `no_change` readback, preserving trailing post-action
+notes) fetches a complete tree with true shifted indices. On non-Darwin
+platforms, `ui.app()` falls back to matching trailing `" - <app>"` /
+`" — <app>"` window title segments (excluding browsers, terminals, code
+editors, Explorer, and 1-char targets) when `app_name` and exact titles miss,
+and on Windows a multi-key `hotkey`, modified `press_key`, or `run_actions`
+batch containing one delivered `via PostMessage` appends a single trailing note
+after the final post-action readback warning that WinUI 3 apps can ignore
+background modifier state. `invoke_menu` is exposed on macOS under `focusGate`
+and retries once via `focusApp` when Cua refuses a disabled
+background menu item (`!agentChrome`). Role/name `locate` and `invoke_menu`
+auto-fill missing `window_id` from `focusedWindow` (falling back to
+`c.named[pid]`), and multi-window `bring_to_front({pid})` prefers
+`focusedWindow` once focus is tracked (or `c.named[pid]` before focus tracking
+starts). When an alive macOS app has zero open windows (for example after
+closing its last document), both `bring_to_front({pid})` and `focusApp`
+(such as `hotkey({pid, keys: ["cmd","n"]})`) activate the process directly
+when Cua refuses with `No eligible top-level windows found`, while windowless
+`invoke_menu` refuses immediately with `COMPUTER_INPUT_NOT_SENT`. When an
+`AXTextArea` / `AXTextField` / `AXSearchField` / `AXComboBox` / `AXDateTimeArea`
+click fails with `AXPress` `-25206`, the Daemon falls back to a validated
+in-bounds center pixel click using a dedicated bounds-checked `logicalScales`
+cache (kept separate from `coordScales` used by normalized screenshot scaling). `cleanWindowStateResult`
+annotates `AXSlider` rows with `= "<value>"` and `range=min..max`, `bring_to_front`
+surfaces visible floating panels, and empty `get_window_state` reads mark
+`_meta.window_closed: true` only after confirming the window is absent from
+both `list_windows` and `modalPanels`. When the application is already frontmost,
+the Daemon does not raise any of its windows again, since re-raising would end a
+rename field or close a menu. On macOS the key tools take no `scope` or
+`target`; `delivery_mode` applies only to input with an element or coordinates.
+
+Unfiltered `list_windows({})` retains live macOS windows on other Spaces
+(`on_current_space: false`, `minimized: false`) behind current-Space visible
+windows while still dropping minimized/hidden ghost windows and honoring
+explicit `on_screen_only: true`. When `get_window_state` hits an AX-unresolved
+other-Space window, it marks `_meta.window_other_space: true` (and
+`_meta.window_auto_surface: true` when `checkFront` allows taking focus) so
+`ui.app().observe()` automatically surfaces it via
+`bring_to_front({pid, window_id, respect_user_focus: true})` and re-observes
+through `runWithAppWindow` (including Space-2 modals even when `bring_to_front`
+reports `bring_to_front_exact_window_unverified`). Background inputs refused
+with `off_space_or_ax_unresolved` refresh `appWindows` space visibility and,
+when holding `focusGate`, escalate through `focusApp` to switch Spaces or bring
+on-screen AX-unresolved overlays forward. In `uiruntime`, view handles expose
+`doubleClick`/`rightClick`, expand cached full trees into JS `v.text` on
+`no_change` while keeping the wire reply compact, and synchronize cached
+`ui.app()` handles on modal open or window close.
 
 Cua's `z_index` does not follow window switches inside an application, so the
 Daemon tracks each application's focused window itself. After `bring_to_front`
@@ -1163,16 +1249,22 @@ the application forward without a `window_id`, which Cua accepts only for
 ordinary windows. Floating utility panels and non-blocking overlays (off-screen,
 transparent, tiny, or untitled child windows without an AX window during
 foreground pointer clicks) do not hijack `focusedWindow` or block input to the
-application's main window. Each query takes about 150 ms: a read or a
+application's main window, while unfiltered `list_windows({})` merges visible
+named layer-3 floating panels in one CoreGraphics pass and `focusedWindow`
+surfaces newly opened named layer-3 panels that appeared after input. Each query takes about 150 ms: a read or a
 background input makes one, and a foreground input or key that names a window
 makes two.
 
 The Daemon remembers the application it raised last. When the user brings
 another application forward, key input returns `COMPUTER_USER_TOOK_OVER` and the
 Daemon does not take the foreground back (switching to the Linger desktop client
-itself to view or reply in chat is exempt so `focusApp` can re-front the target
-app without interrupting the flow, while mid-typing and paste guards still check
-that the target app itself is frontmost). Before every key and every 16
+itself or to this Operation's own live managed Playwright/isolated Agent Chrome
+profile is exempt so `focusApp` can re-front the target app without false
+takeovers while still enforcing real user Chrome takeover and mid-typing/paste
+frontmost checks; `restoreFocusIfStolen` skips pushing an actively `c.leased`
+foreground target behind Linger or our own managed browser and skips whenever
+an input explicitly upgraded to foreground, while still restoring genuine user
+apps). Before every key and every 16
 characters of text, the Daemon checks the frontmost application; if it changed
 midway, it stops and returns `COMPUTER_INPUT_PARTIAL` with the number of
 characters typed.
@@ -1196,9 +1288,12 @@ multi-select in Finder, uses foreground delivery, because Cua holds modifier key
 only for foreground events. A `type_text` right after a shortcut in the same batch
 waits 300 ms first, for cmd+shift+n or cmd+shift+g to open its field. An AX click
 on a menu bar title (`AXMenuBarItem`, such as File) opens the menu, and the
-application takes no other input until the menu closes; the Daemon then adds a
-hint to click a menu item from the window read, or to press escape with only
-`pid`. The tool descriptions also tell the model that cmd+delete on a file
+application takes no other input until the menu closes; when post-click readback
+shows changes the Daemon adds a hint to click a menu item or press escape, and
+when readback is `no_change` it points to `invoke_menu` / `query`. Verified
+idempotent `set_value` replies (`Value already matched; write was idempotent.`)
+keep the snapshot generation unchanged so sibling tokens from the same read
+remain usable. The tool descriptions also tell the model that cmd+delete on a file
 selected in the Trash puts it back, and that context menus do not appear in
 window reads.
 
@@ -1224,9 +1319,9 @@ input with `pid` and `window_id`, the Daemon still reads that window's text diff
 and appends it to the result. When the Agent calls `get_window_state` itself,
 macOS reads text only, with no screenshot by default.
 
-A read without `timeout_ms` gets a 4000 ms walk budget for the accessibility tree: Cua's own 1000 ms cuts a browser page of a thousand nodes, and a cut tree counts as unreadable.
+A read without `timeout_ms` gets a 4000 ms walk budget for the accessibility tree: Cua's own 1000 ms cuts a browser page of a thousand nodes, and a cut tree counts as unreadable. Truncated or degraded full-depth macOS `AXSheet` reads without an explicit `max_depth` or `query` automatically retry once with `max_depth: 3` so Save/Open sheet buttons surface quickly.
 A screenshot is attached only when the Agent passes `include_screenshot: true`. When a window's tree cannot be read, the Daemon waits 400 ms and reads the text again with a 6000 ms budget, and only then reads once more with a screenshot.
-Screenshots are compacted to JPEG before they reach the Runtime: the Runtime resends earlier screenshots every turn, so a 1 MB PNG slows every later turn. On macOS, Retina window captures larger than the window's logical `window_bounds` are downscaled to 1:1 logical dimensions (updating only the leading `window_id=...` header's `size=WxH`) and pointer coordinates sent back to `cua-driver` (`click`, `double_click`, `right_click`, `move_cursor`, `drag`, `scroll`) are scaled back to driver pixel space using the recorded window scale; verbose Objective-C `NSImage` dumps are stripped and unlabeled titlebar close/minimize/zoom chrome buttons are annotated from `window_bounds`. On Windows and non-Retina captures, coordinate clicks keep the same pixel grid.
+Screenshots are compacted to JPEG before they reach the Runtime: the Runtime resends earlier screenshots every turn, so a 1 MB PNG slows every later turn. On macOS Retina and Windows HiDPI captures larger than the window's logical `window_bounds`, window screenshots are downscaled to 1:1 logical dimensions (updating only the leading `window_id=...` header's `size=WxH`) and pointer coordinates sent back to `cua-driver` (`click`, `double_click`, `right_click`, `move_cursor`, `drag`, `scroll`) are scaled back to driver pixel space using the recorded window scale; on macOS, verbose Objective-C `NSImage` dumps are stripped and unlabeled titlebar close/minimize/zoom chrome buttons are annotated from `window_bounds`. Non-scaled captures keep the same pixel grid.
 macOS also offers `run_script`: Cua runs one JavaScript program in a single call, with loops, waits, reads and input inside the driver, and returns only its value to the model.
 The Daemon admits only background, output-file-free scripts, fits the time limit into the call's remaining time, and cuts the result to its text: the first and last call-log lines and 40000 characters, with no screenshots.
 On macOS, `click` takes `delivery_mode: "foreground"` and `action`: the first for web controls that react only to a real pointer, the second for accessibility actions such as `show_alternate_ui`.
@@ -1442,8 +1537,15 @@ routes send real input through the system queue, where it reaches whichever
 window is in front or under the pointer when it arrives. The Daemon hides
 `delivery_mode` and `scope` from the Windows input tools and refuses them with
 `COMPUTER_INPUT_NOT_SENT` before anything is sent. It also leaves out
-`bring_to_front`, which keeps another app in front of the user, and
-`move_cursor`, which moves the user's pointer. `double_click` and
+`bring_to_front`, which keeps another app in front of the user, `move_cursor`,
+which moves the user's pointer, and `invoke_menu`. As defense in depth against
+accidental workstation locks (`Win+L`), Windows `hotkey`, `press_key`, and
+modified pointer calls normalize `cmd`/`command`/`super`/`meta` to `ctrl` and
+`option`/`opt` to `alt`, and tool hints emit platform-appropriate `ctrl`
+shortcuts instead of macOS `cmd`/Finder hints. `run_actions` also exposes the
+optional `read` argument on Windows (for `clickMany({screenshot: true})`), and
+post-input `detectNewOwnedWindows` populates `_meta.modal_window_ids` for newly
+opened visible titled owned dialogs (larger than `40x40`). `double_click` and
 `right_click` are refused in a Chromium window (class `Chrome_WidgetWin_*` or
 `CefBrowser*`: Chrome, Edge and Electron apps), where Cua sends them as real
 mouse events. Cua's background refusals, which recommend a foreground retry or
@@ -1505,7 +1607,19 @@ terminal pastes; any other window gets it on the clipboard and receives
 `ctrl+v`, so a GTK field keeps the selection the paste replaces. `scroll` first moves the pointer to
 the middle of the active window when the pointer is outside it, because the
 wheel scrolls whatever is under the pointer. `press_key` accepts key names in any
-case, such as `f5` or `insert`. Text over 64 KiB is refused before any input.
+case, such as `f5` or `insert`, and `hotkey` sends multi-key chords while
+mapping cross-OS modifier aliases (`cmd`/`command`/`super`/`meta` -> `ctrl` in
+chords, bare `super`/`meta` -> `Super_L`, `option`/`opt` -> `alt`). Text over 64 KiB is refused before any
+input. `list_windows` enumerates open X11 top-level windows (with `pid`,
+`window_id`, `title`, `app_name`, bounds, and `active` flag) for `ui.app()`
+discovery; `focus_window` / `bring_to_front` activates a target window by
+`window_id`, `pid`, `title`, or `app` (failing closed on PID mismatch or
+unverifiable `_NET_WM_PID`, and reporting a confirmed `failed` status without
+write-latching the Operation when a modal dialog blocks focus). Targeted
+`get_window_state({pid, window_id})` verifies ownership and reads that window
+directly instead of falling back to an unrelated active X11 window. `set_value`
+resolves and validates the target editable control before `begin_input()` so
+pre-input target errors stay confirmed rather than latching unknown outcomes.
 
 Input goes to the active window, so input planned for the window the Agent
 last observed fails with `WINDOW_CHANGED` when another window, such as one the
@@ -1549,15 +1663,19 @@ record; a screenshot or window read that a Daemon crash interrupts sent
 nothing and leaves no block. When an Operation ends cleanly without unknown
 actions, the Daemon resets `local_linux.py` (clearing clipboards and held
 inputs) and retains it in a 1-slot idle pool (5 minutes) so subsequent
-Operations skip Python and AT-SPI startup. When the driver exits, as after a
-lost accessibility bus, the next call starts a new driver. `paste_text` detects
+Operations skip Python and AT-SPI startup. When the driver exits (such as after
+a lost accessibility bus or a hung read), read-only actions on the active lease
+confirm cleanup of the exited helper and respawn it automatically (or fail
+closed with `ErrCleanupUnconfirmed` if cleanup cannot be confirmed), while
+subsequent calls start a fresh driver. `paste_text` detects
 terminal windows by inspecting the active window's `WM_CLASS` via `libX11`
 directly rather than scanning all windows on the display.
 
-A window read walks at most 1,500 shown accessibility nodes, 30 levels deep, and
-skips hidden subtrees such as closed menus. A larger page still returns the
-browser toolbar and the top of the page, and the result says that part of the
-window was left out. GNOME's `toolkit-accessibility` setting is off by default,
+A window read walks at most 1,500 shown accessibility nodes, 30 levels deep,
+bounds large container children to 20 per container within a 4.0-second total
+read deadline, and skips hidden subtrees such as closed menus. A larger page
+still returns the browser toolbar and the top of the page, and the result marks
+`truncated` when part of the window was left out or the read deadline expired. GNOME's `toolkit-accessibility` setting is off by default,
 and then Firefox and Chrome expose no controls; a window without controls then
 tells the Agent to ask the user to turn it on. Screenshots are sent as JPEG
 unless the PNG is smaller, as on macOS and Windows.

@@ -83,7 +83,7 @@ func ParseLoopbackEndpoint(rawURL string) (string, error) {
 	}
 	parsed, err := url.Parse(trimmed)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrInvalidLoopbackURL, err)
+		return "", fmt.Errorf("%w: %w", ErrInvalidLoopbackURL, err)
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	if scheme != "http" && scheme != "https" {

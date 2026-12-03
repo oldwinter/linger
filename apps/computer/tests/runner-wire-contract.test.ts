@@ -210,6 +210,12 @@ const agentFrames = [
     action: "snapshot",
   },
   {
+    type: "execute",
+    kind: "local_ai_control",
+    ...localCapability,
+    action: "mesh_status",
+  },
+  {
     type: "prepare",
     target: "operation",
     ...operation,

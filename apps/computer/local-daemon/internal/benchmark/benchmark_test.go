@@ -38,8 +38,6 @@ func (f *fakeTelemetrySampler) Sample(_ context.Context) (wire.SystemTelemetrySn
 
 func floatPtr(v float64) *float64 { return &v }
 
-func uint64Ptr(v uint64) *uint64 { return &v }
-
 func newFakeLLMServer(t *testing.T, opts fakeLLMOptions) *httptest.Server {
 	t.Helper()
 	var mu sync.Mutex

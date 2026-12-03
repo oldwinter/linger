@@ -2,6 +2,7 @@ package privacy
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -117,7 +118,7 @@ func TestRehydratingReaderIO(t *testing.T) {
 		if n > 0 {
 			out.Write(buf[:n])
 		}
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
@@ -172,7 +173,7 @@ func TestSSERehydratorOpenAIChatSplitAcrossFrames(t *testing.T) {
 		if n > 0 {
 			rawOut.Write(buf[:n])
 		}
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {

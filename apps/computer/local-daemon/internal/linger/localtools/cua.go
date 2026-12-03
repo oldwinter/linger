@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -72,13 +75,34 @@ type cuaSession struct {
 	// windowShare keeps macOS's per-window ScreenCaptureKit indicator active
 	// and cancels the Operation immediately if the user clicks "Stop Sharing".
 	windowShare *windowShareWatcher
-	// offscreen tracks window_ids last reported as is_on_screen=false on macOS
-	// so get_window_state can warn when reading a hidden ghost window.
+	// offscreen tracks window_ids last reported as hidden or minimized on macOS
+	// (excluding live open windows on another Space) so get_window_state can
+	// warn when reading a hidden ghost window.
 	offscreen map[uint32]bool
+	// otherSpace tracks macOS window_ids last reported as open (not minimized)
+	// on another desktop/Space than the active Space so discovery, bring_to_front,
+	// focusApp, and off-Space refusal recovery handle cross-Space apps cleanly.
+	otherSpace map[uint32]bool
+	// axUnresolved tracks macOS window_ids whose Accessibility surface could not
+	// be resolved (ax_window_unresolved), so pixel clicks hold focus and can
+	// safely escalate on off_space_or_ax_unresolved refusals.
+	axUnresolved map[uint32]bool
 	// coordScales maps "<pid>:<window_id>" to the scale factor converting
 	// delivered logical screenshot coordinates back to cua-driver physical pixels.
 	coordScales map[string]windowCoordScale
-	frame       windowFrame
+	// logicalScales maps "<pid>:<window_id>" to the verified AX-point-to-physical-
+	// pixel scale factor (plus the window size it was measured at) used solely by
+	// retryEditableTextClickByCenter. Kept separate from coordScales so wide
+	// (>1366pt) windows never cross-contaminate normalized screenshot scaling.
+	logicalScales map[string]logicalWindowScale
+	frame         windowFrame
+}
+
+type logicalWindowScale struct {
+	scaleX float64
+	scaleY float64
+	winW   float64
+	winH   float64
 }
 
 func (c *cuaSession) checkDesktop() error {
@@ -107,7 +131,7 @@ const checkPermissionsTool = "check_permissions"
 // cuaTools are the Cua 0.35.4 tools an Agent may call. Both platforms ship the
 // same catalog; Cua owns the platform-specific input routes.
 var cuaTools = map[string]bool{"list_windows": true, "get_window_state": true, "get_desktop_state": true, "get_screen_size": true, "get_cursor_position": true,
-	"click": true, "double_click": true, "right_click": true, "move_cursor": true, "drag": true, "scroll": true, "type_text": true, "set_value": true, "press_key": true, "hotkey": true,
+	"click": true, "double_click": true, "right_click": true, "move_cursor": true, "drag": true, "scroll": true, "type_text": true, "set_value": true, "press_key": true, "hotkey": true, "invoke_menu": true,
 	"clipboard_read": true, "clipboard_write": true, "launch_app": true, "bring_to_front": true, "set_window_frame": true}
 
 func (m *Manager) openCua(ctx context.Context, op *operation) (*cuaSession, []tool, error) {
@@ -194,6 +218,9 @@ func (m *Manager) openCuaWithCatalog(ctx context.Context, op *operation, needCat
 		if !cuaTools[item.Name] && (item.Name != "run_script" || runtime.GOOS != "darwin") {
 			continue
 		}
+		if runtime.GOOS != "darwin" && item.Name == "invoke_menu" {
+			continue
+		}
 		if runtime.GOOS == "darwin" && item.Name == "get_desktop_state" {
 			continue
 		}
@@ -228,8 +255,13 @@ func (m *Manager) openCuaWithCatalog(ctx context.Context, op *operation, needCat
 			windowsSchema(input)
 		}
 		item.InputSchema, _ = json.Marshal(input)
-		if item.Name == "scroll" && runtime.GOOS == "windows" {
-			item.Description = windowsScrollDescription
+		if runtime.GOOS == "windows" {
+			switch item.Name {
+			case "scroll":
+				item.Description = windowsScrollDescription
+			case "hotkey":
+				item.Description = windowsHotkeyDescription
+			}
 		}
 		if inputTools[item.Name] {
 			if runtime.GOOS == "darwin" {
@@ -262,21 +294,11 @@ func (m *Manager) openCuaWithCatalog(ctx context.Context, op *operation, needCat
 			item.Description, item.InputSchema = macScriptDescription, macScriptSchema()
 		}
 		if item.Name == "type_text" {
-			item.Description += " In a macOS Open or Save panel, the name field takes a file name only: a slash there becomes a colon in the saved name. To choose the folder, press cmd+shift+g on that window, enter the folder path in the field that opens, press return, then set the name."
+			item.Description += typeTextOSNote(runtime.GOOS)
 		}
 		tools = append(tools, item)
 	}
-	names := slices.Sorted(maps.Keys(inputTools))
-	step := map[string]any{"type": "object", "properties": map[string]any{"tool": map[string]any{"type": "string", "enum": names}}, "required": []string{"tool"}}
-	batchDescription := "Preferred for two or more inputs you can already plan on one get_window_state snapshot, for example set a field, click Save and press Return. Each step names an input tool with its usual arguments, such as pid, window_id and element_token. Runs the steps in order, stops at the first failed step and says which steps ran, then reads the last step's window once, as one input does. Steps keep their tokens valid for the next steps; a token from an older read is refused."
-	if runtime.GOOS == "darwin" {
-		batchDescription = "Runs one or more planned inputs in one call, for example cmd+shift+g, type a path and press Return. Each step names an input tool with its usual arguments, such as pid, window_id and element_token. Runs the steps in order and stops at the first failed step and says which steps ran. Inputs keep the read's tokens valid, so later steps can use them; a token from an older read is refused, and a step with role and name is found when it runs. Steps report only whether they were sent. The call then reads the window once and returns what changed: by default the last step's window, or the app's focused window when that step names none; pass read with get_window_state arguments, such as {pid, window_id, query}, to read another window."
-	}
-	batchProperties := map[string]any{"actions": map[string]any{"type": "array", "minItems": 1, "maxItems": maxBatchActions, "items": step}}
-	if runtime.GOOS == "darwin" {
-		batchProperties["read"] = map[string]any{"type": "object", "description": "get_window_state arguments for the read after the last step; defaults to the last step's window with since: \"latest\"."}
-	}
-	tools = append(tools, tool{Name: "run_actions", Description: batchDescription, InputSchema: schema(batchProperties, "actions")})
+	tools = append(tools, buildRunActionsTool(runtime.GOOS))
 	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
 		tools = append(tools, tool{Name: "report_blocker", Description: reportBlockerDescription, InputSchema: reportBlockerSchema()})
 	}
@@ -289,6 +311,27 @@ func (m *Manager) openCuaWithCatalog(ctx context.Context, op *operation, needCat
 	}
 	tools = append(tools, tool{Name: checkPermissionsTool, Description: "Read Cua application permissions without prompting. Also reports an unresolved prior action.", InputSchema: schema(map[string]any{})})
 	return session, tools, nil
+}
+
+func buildRunActionsTool(goos string) tool {
+	names := slices.Sorted(maps.Keys(inputTools))
+	if goos != "darwin" {
+		names = slices.DeleteFunc(names, func(n string) bool { return n == "invoke_menu" })
+	}
+	step := map[string]any{"type": "object", "properties": map[string]any{"tool": map[string]any{"type": "string", "enum": names}}, "required": []string{"tool"}}
+	batchDescription := "Preferred for two or more inputs you can already plan on one get_window_state snapshot, for example set a field, click Save and press Return. Each step names an input tool with its usual arguments, such as pid, window_id and element_token. Runs the steps in order, stops at the first failed step and says which steps ran, then reads the last step's window once, as one input does. Steps keep their tokens valid for the next steps; a token from an older read is refused. Pass read with get_window_state arguments such as {pid, window_id, include_screenshot: true} to attach a final screenshot."
+	if goos == "darwin" {
+		batchDescription = "Runs one or more planned inputs in one call, for example cmd+shift+g, type a path and press Return. Each step names an input tool with its usual arguments, such as pid, window_id and element_token. Runs the steps in order and stops at the first failed step and says which steps ran. Inputs keep the read's tokens valid, so later steps can use them; a token from an older read is refused, and a step with role and name is found when it runs. Steps report only whether they were sent. The call then reads the window once and returns what changed: by default the last step's window, or the app's focused window when that step names none; pass read with get_window_state arguments, such as {pid, window_id, query}, to read another window."
+	}
+	batchProperties := map[string]any{"actions": map[string]any{"type": "array", "minItems": 1, "maxItems": maxBatchActions, "items": step}}
+	if goos == "darwin" || goos == "windows" {
+		desc := "get_window_state arguments for the read after the last step; pass {pid, window_id, include_screenshot: true} for a final screenshot."
+		if goos == "darwin" {
+			desc = "get_window_state arguments for the read after the last step; defaults to the last step's window with since: \"latest\"."
+		}
+		batchProperties["read"] = map[string]any{"type": "object", "description": desc}
+	}
+	return tool{Name: "run_actions", Description: batchDescription, InputSchema: schema(batchProperties, "actions")}
 }
 
 // macKeyDescriptions replace Cua's descriptions of the macOS key tools,
@@ -348,6 +391,7 @@ var macCompactTools = map[string]macCompactTool{
 	"type_text":    {macKeyDescriptions["type_text"] + macKeyRouting + macInputResult, map[string]any{"pid": macPID, "text": macString, "window_id": macWindowID, "element_token": macToken, "role": macRole, "name": macLabel, "nth": macNth}, []string{"pid", "text"}},
 	"set_value":    {"Set an element's value directly by element_token from the latest get_window_state read, or by role and name (works on AXSlider, AXTextField, AXCheckBox, etc.)." + macInputResult, map[string]any{"pid": macPID, "window_id": macWindowID, "element_token": macToken, "value": map[string]any{"description": "Value to set (string, number, or boolean)."}, "role": macRole, "name": macLabel, "nth": macNth}, []string{"pid", "value"}},
 	"scroll":       {"Scroll a window, or the element element_token, by amount lines in direction." + macInputResult, map[string]any{"pid": macPID, "window_id": macWindowID, "element_token": macToken, "role": macRole, "name": macLabel, "nth": macNth, "direction": map[string]any{"type": "string", "enum": []string{"up", "down", "left", "right"}}, "amount": map[string]any{"type": "integer"}}, []string{"pid", "direction"}},
+	"invoke_menu":  {"Invoke a native application menu item by exact path, such as [\"File\", \"Save As...\"] or [\"Edit\", \"Find\", \"Find and Replace...\"]. Omit window_id to use the app's focused window." + macInputResult, map[string]any{"pid": macPID, "window_id": macWindowID, "path": map[string]any{"type": "array", "items": macString, "minItems": 1, "maxItems": 16, "description": "Menu labels from top-level menu to target item."}}, []string{"pid", "path"}},
 	"get_window_state": {macWindowStateDescription, map[string]any{
 		"pid": macPID, "window_id": macWindowID, "since": map[string]any{"type": "string", "description": "\"latest\" returns only what changed since your last read of this window."},
 		"query": macString, "max_depth": map[string]any{"type": "integer"}, "max_elements": map[string]any{"type": "integer"},
@@ -375,20 +419,53 @@ var cuaQuietEnvironment = []string{"CUA_TELEMETRY_ENABLED=false", "CUA_DRIVER_RS
 // click and key by 0.3–0.4 seconds.
 var cuaServiceEnvironment = append([]string{"CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS=0"}, cuaQuietEnvironment...)
 
+type cuaStructuredError struct {
+	Code string `json:"code"`
+}
+
+func (e *cuaStructuredError) UnmarshalJSON(data []byte) error {
+	var obj struct {
+		Code string `json:"code"`
+	}
+	if json.Unmarshal(data, &obj) == nil {
+		e.Code = obj.Code
+	}
+	return nil
+}
+
+type cuaExactWindowEffect struct {
+	Verified                bool `json:"verified"`
+	Focused                 bool `json:"focused"`
+	FrontInProcessOnDisplay bool `json:"front_in_process_on_display"`
+	FrontmostOrdinary       bool `json:"frontmost_ordinary"`
+	TargetVisibleOrdinary   bool `json:"target_visible_ordinary"`
+}
+
+type cuaBringToFrontObserved struct {
+	FrontProcessMatches   *bool    `json:"front_process_matches_target"`
+	FocusedWindowID       *float64 `json:"focused_window_id"`
+	ProcessFrontOnDisplay *float64 `json:"process_front_window_on_display"`
+}
+
 type cuaResult struct {
 	IsError    bool `json:"isError"`
 	Structured struct {
-		Session         string `json:"session"`
-		Active          *bool  `json:"active"`
-		Code            string `json:"code"`
-		Effect          string `json:"effect"`
-		Detail          string `json:"detail"`
-		Degraded        string `json:"degraded_reason"`
-		Tool            string `json:"tool"`
-		Accessibility   bool   `json:"accessibility"`
-		ScreenRecording bool   `json:"screen_recording"`
-		UIA             bool   `json:"uia"`
-		Source          struct {
+		Session           string                   `json:"session"`
+		Active            *bool                    `json:"active"`
+		Code              string                   `json:"code"`
+		Error             cuaStructuredError       `json:"error"`
+		Effect            string                   `json:"effect"`
+		Detail            string                   `json:"detail"`
+		Degraded          string                   `json:"degraded_reason"`
+		Tool              string                   `json:"tool"`
+		Accessibility     bool                     `json:"accessibility"`
+		ScreenRecording   bool                     `json:"screen_recording"`
+		UIA               bool                     `json:"uia"`
+		RequestAccepted   bool                     `json:"request_accepted"`
+		ProcessActivated  bool                     `json:"process_activated"`
+		ExactWindowEffect *cuaExactWindowEffect    `json:"exact_window_effect"`
+		Observed          *cuaBringToFrontObserved `json:"observed"`
+		Source            struct {
 			Attribution string `json:"attribution"`
 			Embedded    bool   `json:"embedded"`
 		} `json:"source"`
@@ -460,7 +537,7 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 	if err != nil {
 		return nil, err
 	}
-	if runtime.GOOS == "darwin" && arguments["scope"] == "desktop" && macPointerTools[name] {
+	if runtime.GOOS == "darwin" && arguments["scope"] == "desktop" && windowPointerTools[name] {
 		return nil, fmt.Errorf("COMPUTER_POLICY_DENIED: whole-desktop pointer input is disabled on macOS; target one approved window with pid and window_id instead: %w", errNotSent)
 	}
 	visual := ""
@@ -475,6 +552,10 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		if err := windowsInputRefusal(name, arguments, func() bool { return c.chromiumTarget(arguments) }); err != nil {
 			return nil, err
 		}
+		normalizeWindowsKeyArgs(name, arguments)
+	}
+	if runtime.GOOS != "darwin" && name == "invoke_menu" {
+		return nil, fmt.Errorf("COMPUTER_INPUT_NOT_SENT: invoke_menu is only supported on macOS: %w", errNotSent)
 	}
 	namedWindow := arguments["window_id"] != nil
 	if inputTools[name] && ctx.Value(cuaInternalInput{}) == nil {
@@ -493,9 +574,10 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 			}
 		}
 	}
-	// A key to the user's Chrome reaches the window that has the keyboard,
-	// whichever window it names, so it is refused before anything is taken.
-	if name == "hotkey" || name == "type_text" || name == "press_key" {
+	// A key or app-wide menu command to the user's Chrome reaches the window
+	// that has the keyboard, whichever window it names, so it is refused before
+	// anything is taken.
+	if name == "hotkey" || name == "type_text" || name == "press_key" || name == "invoke_menu" {
 		if err := c.userChromeKeys(ctx, arguments); err != nil {
 			return nil, err
 		}
@@ -554,8 +636,11 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 			return nil, err
 		}
 	}
-	if err := c.checkDesktop(); err != nil {
-		return nil, err
+	batch, inBatch := ctx.Value(cuaInternalInput{}).(cuaBatchContext)
+	if !inBatch || !batch.checked {
+		if err := c.checkDesktop(); err != nil {
+			return nil, err
+		}
 	}
 	// Only a call that passed every refusal above may un-minimize a window.
 	if runtime.GOOS == "windows" {
@@ -603,8 +688,10 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 			callErr = errors.Join(callErr, mcpproxy.ErrCleanupUnconfirmed, err)
 		}
 	}()
-	if err := c.requirePermissions(ctx); err != nil {
-		return nil, err
+	if !inBatch || !batch.checked {
+		if err := c.requirePermissions(ctx); err != nil {
+			return nil, err
+		}
 	}
 	// Only a script to the Computer's own browser wakes it first.
 	wake := scriptTarget
@@ -614,6 +701,9 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 	appKeys, textRead, err := c.prepareInput(ctx, name, arguments, agentChrome, wake)
 	if err != nil {
 		return nil, err
+	}
+	if !appKeys && arguments["window_id"] != nil {
+		namedWindow = true
 	}
 	label, err := c.startInputSessions(ctx, name, arguments, appKeys)
 	if err != nil {
@@ -625,6 +715,15 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		c.mu.Lock()
 		c.mutated = true
 		c.mu.Unlock()
+	}
+	if runtime.GOOS == "darwin" && (name == "invoke_menu" || name == "bring_to_front") && arguments["window_id"] == nil && arguments["pid"] != nil {
+		if wid, ok := c.resolveWindowID(ctx, arguments["pid"], name == "bring_to_front"); ok {
+			arguments["window_id"] = wid
+			if name == "invoke_menu" {
+				namedWindow = true
+			}
+		}
+		ctx = context.WithValue(ctx, cuaWindowResolved{}, true)
 	}
 	owner, picked, pickConfirmed, err := c.pickFocusedWindow(ctx, name, arguments)
 	if err != nil {
@@ -682,7 +781,7 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		}
 	}
 	prevFrontPID := 0
-	if runtime.GOOS == "darwin" && inputTools[name] && !appKeys && !foregroundInput(name, arguments) {
+	if runtime.GOOS == "darwin" && inputTools[name] && !appKeys && !foregroundInput(name, arguments) && (!inBatch || !batch.focusManaged) {
 		if front, frontErr := frontmostPID(ctx); frontErr == nil && front > 0 {
 			prevFrontPID = front
 		}
@@ -695,8 +794,15 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 	token, _ := arguments["element_token"].(string)
 	pagePress := agentChrome && name == "click" && c.snapshots != nil && c.snapshots.unpressable(token)
 	driverStarted := time.Now()
-	result, err := c.sendInput(ctx, name, arguments, appKeys, agentChrome)
-	if err == nil && prevFrontPID > 0 && !foregroundInput(name, arguments) {
+	if inBatch && batch.dispatched != nil {
+		*batch.dispatched = true
+	}
+	result, activatedForeground, extraFocusMs, err := c.sendInputDetailed(ctx, name, arguments, appKeys, agentChrome)
+	focusMs += extraFocusMs
+	if inBatch && activatedForeground && batch.escalated != nil {
+		*batch.escalated = true
+	}
+	if err == nil && prevFrontPID > 0 && !activatedForeground && !foregroundInput(name, arguments) {
 		if targetPID, ok := asFloat64(arguments["pid"]); ok && targetPID > 0 {
 			c.restoreFocusIfStolen(ctx, prevFrontPID, int(targetPID))
 		}
@@ -712,7 +818,9 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		result, scriptReads = scriptResultReads(result)
 	}
 	if c.snapshots != nil {
-		c.snapshots.sent(name)
+		if !(err == nil && name == "set_value" && isIdempotentSetValueResult(result)) {
+			c.snapshots.sent(name)
+		}
 		// The script's reads after its last input come after the fence, so
 		// their tokens carry over the Computer's reads before the next call.
 		for _, read := range scriptReads {
@@ -727,7 +835,7 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		result = c.annotateInputResult(name, result)
 	}
 	result, err = c.rereadWindow(ctx, name, arguments, result, err, owner, picked, textRead)
-	confirmed = !errors.Is(err, errOutcomeUnknown)
+	confirmed = !errors.Is(err, errOutcomeUnknown) && !errors.Is(err, errUnconfirmedSession)
 	if paced && name == "run_script" && err == nil {
 		c.countScriptInputs(result)
 	}
@@ -754,16 +862,26 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 			err = scriptInputError(result)
 		}
 	}
-	return c.finishInput(ctx, name, arguments, appKeys, namedWindow, visual, result, err)
+	result, err = c.finishInput(ctx, name, arguments, appKeys, namedWindow, visual, result, err)
+	if err == nil && prevFrontPID > 0 && !appKeys && !activatedForeground && !foregroundInput(name, arguments) && !inBatch {
+		// Re-check after finishInput's post-action settle/readback window so
+		// delayed self-activation (e.g. wxWidgets dialogs/dropdowns popping up
+		// 150-300 ms after a background click) is silently pushed back too.
+		if targetPID, ok := asFloat64(arguments["pid"]); ok && targetPID > 0 {
+			c.restoreFocusIfStolen(ctx, prevFrontPID, int(targetPID))
+		}
+	}
+	return result, err
 }
 
 // cuaReadTools send no input.
 var cuaReadTools = map[string]bool{"list_windows": true, "get_window_state": true, "get_desktop_state": true, "get_screen_size": true, "get_cursor_position": true, checkPermissionsTool: true, "report_blocker": true}
 
 // backgroundTools are the macOS inputs Cua delivers to the target app in the
-// background, without the front window or the clipboard. A double-click is
-// not one: when a Finder row refuses AXOpen, sendInput brings Finder to the
-// front and double-clicks there.
+// background, without the front window or the clipboard. A double-click and
+// invoke_menu are excluded: double_click may fall back to foreground on Finder
+// rows, and invoke_menu may activate or retry in foreground when macOS disables
+// a menu item in the background.
 var backgroundTools = map[string]bool{"click": true, "right_click": true, "scroll": true}
 
 // needsFocus reports a call that must not run beside browser calls; see
@@ -786,10 +904,31 @@ func (c *cuaSession) needsFocus(ctx context.Context, name string, args json.RawM
 	if modifiers, _ := arguments["modifier"].([]any); len(modifiers) > 0 || foregroundInput(name, arguments) {
 		return true
 	}
+	if c.isWindowOtherSpace(arguments["window_id"]) {
+		// Windows open on another macOS Space refuse background input until
+		// their Space is brought active via focusApp.
+		return true
+	}
+	if name == "click" && arguments["x"] != nil && c.isWindowAXUnresolved(arguments["window_id"]) {
+		// On-screen windows with unresolved AX surfaces refuse background pixel
+		// clicks and may upgrade to foreground delivery in sendInputDetailed.
+		return true
+	}
 	pid, _ := arguments["pid"].(float64)
-	if token, ok := arguments["element_token"].(string); ok && pid == 0 {
+	if token, ok := arguments["element_token"].(string); ok {
+		if name == "click" && (c.isMenuBarToken(token) || c.isOverlayEditableToken(token)) {
+			// Menu bar items and floating inline editors (such as Finder's
+			// ShrinkToFit Text Field) sit outside the window bounds and may
+			// upgrade to foreground delivery in sendInput.
+			return true
+		}
 		if key, _, found := c.op.reads.row(token); found {
-			pid = float64(key.pid)
+			if c.isWindowOtherSpace(float64(key.window)) {
+				return true
+			}
+			if pid == 0 {
+				pid = float64(key.pid)
+			}
 		}
 	}
 	return pid <= 0 || c.op.manager.chromiumProcess(ctx, int(pid))
@@ -905,6 +1044,16 @@ func (c *cuaSession) claimAgentChromeInput(ctx context.Context, name string, arg
 // textRead a macOS window read the Computer turned into text.
 func (c *cuaSession) prepareInput(ctx context.Context, name string, arguments map[string]any, agentChrome bool, scriptTarget map[string]any) (appKeys, textRead bool, err error) {
 	modifiedClick(name, arguments)
+	if name == "set_value" {
+		switch v := arguments["value"].(type) {
+		case float64:
+			if !math.IsNaN(v) && !math.IsInf(v, 0) {
+				arguments["value"] = strconv.FormatFloat(v, 'f', -1, 64)
+			}
+		case bool:
+			arguments["value"] = strconv.FormatBool(v)
+		}
+	}
 	if name == "run_script" && agentChrome && scriptTarget != nil {
 		if err := c.startSession(ctx, "auto"); err != nil {
 			return false, false, err
@@ -913,7 +1062,7 @@ func (c *cuaSession) prepareInput(ctx context.Context, name string, arguments ma
 			return false, false, err
 		}
 	}
-	if runtime.GOOS == "darwin" && located(name, arguments) {
+	if (runtime.GOOS == "darwin" || runtime.GOOS == "windows") && located(name, arguments) {
 		arguments["session"] = c.label
 		if err := c.startSession(ctx, "auto"); err != nil {
 			return false, false, err
@@ -937,7 +1086,7 @@ func (c *cuaSession) prepareInput(ctx context.Context, name string, arguments ma
 	if agentChrome && name == "type_text" && arguments["delay_ms"] == nil {
 		arguments["delay_ms"] = agentChromeTypeDelay
 	}
-	if pid, ok := arguments["pid"].(float64); ok && runtime.GOOS == "darwin" {
+	if pid, ok := arguments["pid"].(float64); ok && (runtime.GOOS == "darwin" || runtime.GOOS == "windows") {
 		if window, ok := arguments["window_id"].(float64); ok {
 			c.mu.Lock()
 			if c.named == nil {
@@ -978,8 +1127,8 @@ func (c *cuaSession) prepareInput(ctx context.Context, name string, arguments ma
 			arguments["timeout_ms"] = float64(windowReadTimeoutMs)
 		}
 	}
-	if runtime.GOOS == "darwin" && arguments["scope"] != "desktop" {
-		c.scaleMacPointerArgs(name, arguments)
+	if (runtime.GOOS == "darwin" || runtime.GOOS == "windows") && arguments["scope"] != "desktop" {
+		c.scalePointerArgs(name, arguments)
 	}
 	if appKeys {
 		if _, ok := arguments["scope"]; ok {
@@ -1043,6 +1192,40 @@ func (c *cuaSession) pickFocusedWindow(ctx context.Context, name string, argumen
 	if top == nil {
 		return nil, nil, true, fmt.Errorf("COMPUTER_WINDOW_NOT_FOUND: the app with pid %v shows no window", arguments["pid"])
 	}
+	if runtime.GOOS == "darwin" && !sent.IsZero() && top.Layer == 0 {
+		c.mu.Lock()
+		prevPanels := c.panelKnown[int(number)]
+		rec, hasRec := c.focus[int(number)]
+		c.mu.Unlock()
+		// Only surface a newly opened layer-3 floating panel when top is still
+		// the recorded key window (not a newly opened layer-0 document/dialog).
+		if prevPanels != nil && (!hasRec || rec.window == top.WindowID) {
+			if panels, panelErr := modalPanels(ctx, int(number)); panelErr == nil {
+				for _, panel := range panels {
+					if !isListableMacFloatingPanel(panel, int(number), top.AppName) || prevPanels[panel.WindowID] {
+						continue
+					}
+					c.recordPanelsKnown(int(number), panels)
+					alreadyListed := slices.ContainsFunc(windows, func(w listedWindow) bool { return w.WindowID == panel.WindowID })
+					synth := listedWindow{
+						WindowID:   panel.WindowID,
+						PID:        number,
+						AppName:    top.AppName,
+						Title:      panel.Title,
+						Layer:      floatingPanelLayer,
+						IsOnScreen: true,
+					}
+					synth.Bounds.Width = panel.Width
+					synth.Bounds.Height = panel.Height
+					if !alreadyListed {
+						windows = append(windows, synth)
+					}
+					top = &synth
+					break
+				}
+			}
+		}
+	}
 	arguments["window_id"] = top.WindowID
 	c.mu.Lock()
 	record, recorded := c.focus[int(number)]
@@ -1053,10 +1236,88 @@ func (c *cuaSession) pickFocusedWindow(ctx context.Context, name string, argumen
 	return owner, windows, true, nil
 }
 
+// resolveWindowID picks the best window_id for pid when a call omitted it.
+// It prefers focusedWindow(pid)'s top window so newly opened dialogs and
+// documents win over an older c.named[pid], except for bring_to_front before
+// focus tracking has started (preferNamedIfUnfocused && !hasFocus), where
+// c.named[pid] raises the window the Agent last worked on.
+func (c *cuaSession) resolveWindowID(ctx context.Context, pid any, preferNamedIfUnfocused bool) (float64, bool) {
+	number, ok := asFloat64(pid)
+	if !ok || number <= 0 {
+		return 0, false
+	}
+	windows, top, err := c.focusedWindow(ctx, pid)
+	if err != nil || len(windows) == 0 {
+		return 0, false
+	}
+	c.mu.Lock()
+	named, hasNamed := c.named[int(number)]
+	_, hasFocus := c.focus[int(number)]
+	c.mu.Unlock()
+	namedOnScreen := hasNamed && named > 0 && slices.ContainsFunc(windows, func(item listedWindow) bool { return item.WindowID == named && item.IsOnScreen })
+	if preferNamedIfUnfocused && !hasFocus && namedOnScreen {
+		return named, true
+	}
+	if top != nil && top.WindowID > 0 && top.IsOnScreen {
+		return top.WindowID, true
+	}
+	if namedOnScreen {
+		return named, true
+	}
+	namedOtherSpace := hasNamed && named > 0 && slices.ContainsFunc(windows, func(item listedWindow) bool { return item.WindowID == named && isOtherSpaceWindow(item) })
+	if preferNamedIfUnfocused && !hasFocus && namedOtherSpace {
+		return named, true
+	}
+	if top != nil && top.WindowID > 0 && isOtherSpaceWindow(*top) {
+		return top.WindowID, true
+	}
+	if namedOtherSpace {
+		return named, true
+	}
+	for _, item := range windows {
+		if item.WindowID > 0 && isOtherSpaceWindow(item) {
+			return item.WindowID, true
+		}
+	}
+	return 0, false
+}
+
+type cuaWindowResolved struct{}
+
 // sendInput makes the driver call: keys to the app's focus, or the tool itself.
 func (c *cuaSession) sendInput(ctx context.Context, name string, arguments map[string]any, appKeys, agentChrome bool) (json.RawMessage, error) {
+	result, _, _, err := c.sendInputDetailed(ctx, name, arguments, appKeys, agentChrome)
+	return result, err
+}
+
+func (c *cuaSession) sendInputDetailed(ctx context.Context, name string, arguments map[string]any, appKeys, agentChrome bool) (result json.RawMessage, activatedForeground bool, focusMs int64, err error) {
 	if appKeys {
-		return c.sendKeys(ctx, name, arguments, int(arguments["pid"].(float64)))
+		result, err = c.sendKeys(ctx, name, arguments, int(arguments["pid"].(float64)))
+		return result, false, 0, err
+	}
+	if runtime.GOOS == "darwin" && (name == "bring_to_front" || name == "invoke_menu") && arguments["window_id"] == nil && arguments["pid"] != nil {
+		if ctx.Value(cuaWindowResolved{}) == nil {
+			if wid, ok := c.resolveWindowID(ctx, arguments["pid"], name == "bring_to_front"); ok {
+				arguments["window_id"] = wid
+			}
+		}
+		if name == "invoke_menu" && arguments["window_id"] == nil {
+			if pidVal, hasPID := asFloat64(arguments["pid"]); hasPID && pidVal > 0 {
+				return nil, false, 0, fmt.Errorf("COMPUTER_INPUT_NOT_SENT: app pid %d has no visible open windows, so invoke_menu cannot target a window: %w. Send hotkey({pid: %d, keys: [\"cmd\",\"n\"]}) to open a new window first", int(pidVal), errNotSent, int(pidVal))
+			}
+		}
+	}
+	respectUserFocus := false
+	if name == "bring_to_front" {
+		respectUserFocus, _ = arguments["respect_user_focus"].(bool)
+		delete(arguments, "respect_user_focus")
+	}
+	if runtime.GOOS == "darwin" && name == "bring_to_front" && respectUserFocus {
+		if pidVal, hasPID := asFloat64(arguments["pid"]); hasPID && pidVal > 0 {
+			if _, frontErr := c.checkFront(ctx, int(pidVal)); frontErr != nil {
+				return nil, false, 0, frontErr
+			}
+		}
 	}
 	if name == "bring_to_front" && isModalPanel(ctx, arguments["pid"], arguments["window_id"]) {
 		// Cua fronts only ordinary layer-0 windows. Floating and modal panels
@@ -1064,13 +1325,42 @@ func (c *cuaSession) sendInput(ctx context.Context, name string, arguments map[s
 		// puts them in front.
 		window := arguments["window_id"]
 		delete(arguments, "window_id")
-		result, err := c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
+		result, err = c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
 		if err == nil && !failed(result) {
 			result = withNote(result, fmt.Sprintf("Window %v is this app's open dialog, which stays above its other windows, so the app was brought forward with it in front.", window))
 		}
-		return result, err
+		return result, false, 0, err
 	}
-	result, err := c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
+	if runtime.GOOS == "darwin" && name == "bring_to_front" {
+		pidVal, hasPID := asFloat64(arguments["pid"])
+		widVal, hasWid := asFloat64(arguments["window_id"])
+		if agentChrome && hasPID && pidVal > 0 {
+			other := false
+			if windows, winErr := c.appWindows(ctx, pidVal); winErr == nil {
+				if hasWid && widVal > 0 {
+					idx := slices.IndexFunc(windows, func(item listedWindow) bool { return item.WindowID == widVal })
+					other = idx >= 0 && offSpace(windows[idx])
+				} else {
+					other = len(windows) > 0 && slices.ContainsFunc(windows, offSpace) && !slices.ContainsFunc(windows, func(item listedWindow) bool { return item.IsOnScreen })
+				}
+			} else if hasWid && widVal > 0 {
+				other = c.isWindowOtherSpace(widVal)
+			}
+			if other {
+				return nil, false, 0, errAgentChromeOffSpace
+			}
+		}
+		if !agentChrome && hasPID && pidVal > 0 && hasWid && widVal > 0 && c.isWindowOtherSpace(widVal) {
+			if switchErr := c.bringOtherSpaceWindowOnScreen(ctx, int(pidVal), widVal); switchErr != nil {
+				return nil, false, 0, switchErr
+			}
+		}
+	}
+	result, err = c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
+	if err == nil && runtime.GOOS == "darwin" && name == "bring_to_front" && !failed(result) && arguments["window_id"] != nil {
+		c.clearWindowOtherSpace(arguments["window_id"])
+		c.setWindowAXUnresolved(arguments["window_id"], false)
+	}
 	if err == nil && runtime.GOOS == "darwin" && name == "bring_to_front" && arguments["window_id"] != nil && failed(result) {
 		if isBringToFrontNotOrdinaryError(result) {
 			window := arguments["window_id"]
@@ -1079,10 +1369,30 @@ func (c *cuaSession) sendInput(ctx context.Context, name string, arguments map[s
 			retryResult, retryErr := c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": retryArgs})
 			if retryErr == nil && !failed(retryResult) {
 				delete(arguments, "window_id")
-				return withNote(retryResult, fmt.Sprintf("Window %v is not an ordinary layer-0 window, so the app was brought forward instead.", window)), nil
+				return withNote(retryResult, fmt.Sprintf("Window %v is not an ordinary layer-0 window, so the app was brought forward instead.", window)), false, 0, nil
 			}
 		} else if isBringToFrontUnverifiedError(result) {
 			if pid, ok := arguments["pid"].(float64); ok {
+				if window, ok := arguments["window_id"].(float64); ok && !agentChrome {
+					if windows, winErr := c.appWindows(ctx, pid); winErr == nil {
+						idx := slices.IndexFunc(windows, func(item listedWindow) bool { return item.WindowID == window })
+						if idx >= 0 && isOtherSpaceWindow(windows[idx]) {
+							if switchErr := c.bringOtherSpaceWindowOnScreen(ctx, int(pid), window); switchErr != nil {
+								return nil, false, 0, switchErr
+							}
+							retryResult, retryErr := c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
+							if retryErr == nil && !failed(retryResult) {
+								c.clearWindowOtherSpace(window)
+								c.setWindowAXUnresolved(window, false)
+								return retryResult, false, 0, nil
+							}
+							if retryErr != nil {
+								return nil, false, 0, retryErr
+							}
+							result = retryResult
+						}
+					}
+				}
 				if front, frontErr := frontmostPID(ctx); frontErr == nil && front == int(pid) {
 					if window, ok := arguments["window_id"].(float64); ok {
 						panels, panelErr := modalPanels(ctx, int(pid))
@@ -1100,12 +1410,30 @@ func (c *cuaSession) sendInput(ctx context.Context, name string, arguments map[s
 													c.recordExcluding(front, window, windows, unresolved)
 													delete(arguments, "window_id")
 												}
-												return json.Marshal(map[string]any{
+												c.setWindowAXUnresolved(window, false)
+												encoded, marshalErr := json.Marshal(map[string]any{
 													"content": []map[string]string{{
 														"type": "text",
 														"text": fmt.Sprintf("App pid %d is now frontmost with window %v active (an attached non-blocking overlay remains above it in WindowServer order).", front, window),
 													}},
 												})
+												return encoded, false, 0, marshalErr
+											}
+										}
+										if focusedUnderOverlay, frontOnDisp := isBringToFrontFocusedUnderUnlistedOverlay(result, window); focusedUnderOverlay {
+											if ok, unresolved := c.focusedWindowUnderNonBlockingDisplayOverlay(ctx, pid, windows, targetIdx, frontOnDisp); ok {
+												if len(unresolved) > 0 {
+													c.recordExcluding(front, window, windows, unresolved)
+													delete(arguments, "window_id")
+												}
+												c.setWindowAXUnresolved(window, false)
+												encoded, marshalErr := json.Marshal(map[string]any{
+													"content": []map[string]string{{
+														"type": "text",
+														"text": fmt.Sprintf("App pid %d is now frontmost with window %v focused (an attached non-blocking overlay remains above it on its display).", front, window),
+													}},
+												})
+												return encoded, false, 0, marshalErr
 											}
 										}
 									}
@@ -1117,19 +1445,346 @@ func (c *cuaSession) sendInput(ctx context.Context, name string, arguments map[s
 			}
 		}
 	}
+	if err == nil && runtime.GOOS == "darwin" && name == "bring_to_front" && arguments["window_id"] == nil && !agentChrome && failed(result) && strings.Contains(string(result), "No eligible top-level windows found") {
+		if pidVal, hasPID := asFloat64(arguments["pid"]); hasPID && pidVal > 0 {
+			activated, actErr := c.activateWindowlessApp(ctx, int(pidVal))
+			if actErr != nil {
+				return nil, false, 0, actErr
+			}
+			if activated {
+				front := int(pidVal)
+				msg := fmt.Sprintf("Activated windowless app pid %d (0 open windows). Send hotkey({pid: %d, keys: [\"cmd\",\"n\"]}) to open a new window.", front, front)
+				if windows, winErr := c.appWindows(ctx, pidVal); winErr == nil && len(windows) > 0 {
+					msg = fmt.Sprintf("Activated app pid %d (%d window(s) now available; call list_windows({pid: %d}) to inspect them).", front, len(windows), front)
+				}
+				encoded, marshalErr := json.Marshal(map[string]any{
+					"content": []map[string]string{{
+						"type": "text",
+						"text": msg,
+					}},
+				})
+				return encoded, false, 0, marshalErr
+			}
+		}
+	}
+	if err == nil && runtime.GOOS == "darwin" && name == "invoke_menu" && !agentChrome && holdsFocus(ctx) && isInvokeMenuBackgroundRefusal(result) {
+		// macOS disables certain menu items while the app is behind another
+		// window. Activate the target app through focusApp (honoring
+		// COMPUTER_USER_TOOK_OVER) and retry invoke_menu once.
+		focusStarted := time.Now()
+		focusErr := c.focusApp(ctx, name, arguments)
+		focusMs += time.Since(focusStarted).Milliseconds()
+		if focusErr != nil {
+			return nil, false, focusMs, focusErr
+		}
+		activatedForeground = true
+		result, err = c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
+	}
+	if err == nil && runtime.GOOS == "darwin" && name == "click" && arguments["delivery_mode"] != "foreground" && !agentChrome && holdsFocus(ctx) && isMenuBarOutsideWindowError(result) && (c.isMenuBarToken(arguments["element_token"]) || c.isOverlayEditableToken(arguments["element_token"])) {
+		// macOS menu bar items (AXMenuBarItem / AXMenuItem) and floating inline
+		// rename fields (e.g. Finder's ShrinkToFit Text Field) sit outside the
+		// target AXWindow bounds, so cua-driver refuses background clicks before
+		// sending anything. Bring the app forward and retry in foreground mode.
+		arguments["delivery_mode"] = "foreground"
+		focusStarted := time.Now()
+		focusErr := c.focusApp(ctx, name, arguments)
+		focusMs += time.Since(focusStarted).Milliseconds()
+		if focusErr != nil {
+			return nil, false, focusMs, focusErr
+		}
+		activatedForeground = true
+		result, err = c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
+	}
+	if err == nil && runtime.GOOS == "darwin" && inputTools[name] && arguments["delivery_mode"] != "foreground" && !agentChrome && isAXUnresolvedBackgroundRefusal(result) {
+		targetPID, targetWID := c.targetWindow(arguments)
+		targetWIDFloat := float64(targetWID)
+		if !c.isWindowOffscreen(targetWIDFloat) {
+			isOther := targetWID > 0 && c.isWindowOtherSpace(targetWIDFloat)
+			if !isOther && targetPID > 0 && targetWID > 0 {
+				if _, winErr := c.appWindows(ctx, float64(targetPID)); winErr == nil {
+					isOther = c.isWindowOtherSpace(targetWIDFloat)
+				}
+			}
+			isPixelClick := (name == "click" || name == "double_click") && arguments["x"] != nil
+			// Re-check offscreen after appWindows refresh so a window minimized
+			// or hidden since the last read never escalates to focusApp.
+			if holdsFocus(ctx) && !c.isWindowOffscreen(targetWIDFloat) && (isOther || isPixelClick) {
+				focusArgs := maps.Clone(arguments)
+				if targetPID > 0 && focusArgs["pid"] == nil {
+					focusArgs["pid"] = float64(targetPID)
+				}
+				if targetWID > 0 && focusArgs["window_id"] == nil {
+					focusArgs["window_id"] = targetWIDFloat
+				}
+				if isPixelClick {
+					arguments["delivery_mode"] = "foreground"
+					focusArgs["delivery_mode"] = "foreground"
+				}
+				// Switch Spaces (for other-Space windows) or front on-screen
+				// AX-unresolved overlays through focusApp (honoring
+				// COMPUTER_USER_TOOK_OVER) and retry the refused input once.
+				focusStarted := time.Now()
+				focusErr := c.focusApp(ctx, name, focusArgs)
+				focusMs += time.Since(focusStarted).Milliseconds()
+				if focusErr != nil {
+					return nil, false, focusMs, focusErr
+				}
+				activatedForeground = true
+				result, err = c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
+			}
+		}
+	}
+	if err == nil && runtime.GOOS == "darwin" && name == "type_text" && arguments["delivery_mode"] != "foreground" && !agentChrome && holdsFocus(ctx) && isMenuBarOutsideWindowError(result) && c.isOverlayEditableToken(arguments["element_token"]) {
+		// Floating inline editors such as Finder's ShrinkToFit Text Field sit
+		// outside the target AXWindow hierarchy. Bring the app forward and
+		// deliver the text to the app's focused field via sendKeys.
+		if pid, ok := asFloat64(arguments["pid"]); ok && pid > 0 {
+			if sessErr := c.startSession(ctx, "desktop"); sessErr != nil {
+				return nil, false, focusMs, sessErr
+			}
+			focusArgs := map[string]any{"pid": arguments["pid"]}
+			focusStarted := time.Now()
+			focusErr := c.focusApp(ctx, name, focusArgs)
+			focusMs += time.Since(focusStarted).Milliseconds()
+			if focusErr != nil {
+				return nil, false, focusMs, focusErr
+			}
+			activatedForeground = true
+			keyArgs := map[string]any{"pid": arguments["pid"], "text": arguments["text"]}
+			if delay, ok := arguments["delay_ms"]; ok {
+				keyArgs["delay_ms"] = delay
+			}
+			result, err = c.sendKeys(ctx, "type_text", keyArgs, int(pid))
+		}
+	}
+	if err == nil && runtime.GOOS == "darwin" && name == "set_value" && !agentChrome && holdsFocus(ctx) && isMenuBarOutsideWindowError(result) && c.isOverlayEditableToken(arguments["element_token"]) {
+		// Floating inline editors such as Finder's ShrinkToFit Text Field sit
+		// outside the target AXWindow hierarchy, so background set_value is
+		// refused before dispatch. Enforce everyday Chrome key refusal, user
+		// focus lease, and target-window focus before activating at process
+		// level (without raising a window) and replacing the focused text.
+		if keyErr := c.userChromeKeys(ctx, arguments); keyErr != nil {
+			return nil, false, focusMs, keyErr
+		}
+		if value, isString := arguments["value"].(string); isString {
+			if pid, ok := asFloat64(arguments["pid"]); ok && pid > 0 {
+				if targetWid, hasTargetWid := asFloat64(arguments["window_id"]); hasTargetWid && targetWid > 0 {
+					front, frontErr := c.checkFront(ctx, int(pid))
+					if frontErr != nil {
+						return nil, false, focusMs, frontErr
+					}
+					panels, panelErr := modalPanels(ctx, int(pid))
+					_, blockingModals := modalPanelInfoFrom(panels, targetWid)
+					if panelErr == nil && len(blockingModals) == 0 {
+						windows, top, winErr := c.focusedWindow(ctx, arguments["pid"])
+						targetIdx := slices.IndexFunc(windows, func(item listedWindow) bool {
+							return item.WindowID == targetWid && item.IsOnScreen && item.Layer == 0
+						})
+						targetIsTop := winErr == nil && top != nil && targetIdx >= 0 && top.WindowID == targetWid
+						if !targetIsTop && winErr == nil && top != nil && targetIdx >= 0 {
+							targetIsTop, _ = c.nonBlockingAboveTarget(ctx, pid, windows, targetIdx, top, false)
+						}
+						if targetIsTop {
+							ready := front == int(pid)
+							if !ready {
+								focusStarted := time.Now()
+								btfRes, btfErr := c.client.request(ctx, "tools/call", map[string]any{
+									"name":      "bring_to_front",
+									"arguments": map[string]any{"pid": arguments["pid"], "session": c.label},
+								})
+								focusMs += time.Since(focusStarted).Milliseconds()
+								if btfErr != nil {
+									return nil, false, focusMs, btfErr
+								}
+								if !failed(btfRes) {
+									if frontAfter, afterErr := frontmostPID(ctx); afterErr == nil && frontAfter == int(pid) {
+										ready = true
+									}
+								}
+							}
+							if ready {
+								c.mu.Lock()
+								c.leased = int(pid)
+								c.mu.Unlock()
+								activatedForeground = true
+								if sessErr := c.startSession(ctx, "desktop"); sessErr != nil {
+									return nil, activatedForeground, focusMs, sessErr
+								}
+								selRes, selErr := c.sendKeys(ctx, "hotkey", map[string]any{"pid": arguments["pid"], "keys": []any{"cmd", "a"}}, int(pid))
+								if selErr != nil || failed(selRes) {
+									return selRes, activatedForeground, focusMs, selErr
+								}
+								if value == "" {
+									result, err = c.sendKeys(ctx, "press_key", map[string]any{"pid": arguments["pid"], "key": "backspace"}, int(pid))
+								} else {
+									result, err = c.sendKeys(ctx, "type_text", map[string]any{"pid": arguments["pid"], "text": value}, int(pid))
+								}
+								if err != nil && errors.Is(err, errNotSent) {
+									err = fmt.Errorf("COMPUTER_INPUT_PARTIAL: selected text in inline overlay before stopping: %v", err) //nolint:errorlint // a partial input must not inherit the cause's classification
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if err == nil && runtime.GOOS == "darwin" && name == "click" && !agentChrome && failed(result) && strings.Contains(string(result), "AXPress) returned -25206") && c.isEditableClickFallbackToken(arguments["element_token"]) {
+		// Editable macOS text and date controls (AXTextArea, AXTextField,
+		// AXSearchField, AXComboBox, AXDateTimeArea) do not implement AXPress
+		// (-25206), so click their validated in-bounds center to focus the
+		// exact control instead of failing the script.
+		if pxResult, pxErr := c.retryEditableTextClickByCenter(ctx, arguments); pxErr != nil {
+			return nil, activatedForeground, focusMs, pxErr
+		} else if pxResult != nil {
+			result = pxResult
+		}
+	}
 	if err == nil && runtime.GOOS == "darwin" && name == "double_click" && arguments["delivery_mode"] != "foreground" && !agentChrome && isDoubleClickFallbackError(result) {
 		// Finder list/outline rows can refuse AXOpen or report an unresolvable
 		// screen center in background mode, so nothing was sent. Open the row
 		// as a person does: a double-click on the app in front.
 		arguments["delivery_mode"] = "foreground"
-		if err = c.focusApp(ctx, name, arguments); err == nil {
-			result, err = c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
-			if err == nil && isDoubleClickFallbackError(result) {
-				result = withNote(result, "The element cannot be opened by double_click: click or select it, then send hotkey cmd+o or cmd+down to open the selected item in Finder.")
-			}
+		focusStarted := time.Now()
+		focusErr := c.focusApp(ctx, name, arguments)
+		focusMs += time.Since(focusStarted).Milliseconds()
+		if focusErr != nil {
+			return nil, false, focusMs, focusErr
+		}
+		activatedForeground = true
+		result, err = c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
+		if err == nil && isDoubleClickFallbackError(result) {
+			result = withNote(result, strings.TrimSpace(doubleClickFallbackHint(runtime.GOOS)))
 		}
 	}
-	return result, err
+	return result, activatedForeground, focusMs, err
+}
+
+func isNoScreenshotFrameError(result json.RawMessage) bool {
+	if !failed(result) {
+		return false
+	}
+	return strings.Contains(string(result), "No screenshot frame for window") ||
+		strings.Contains(string(result), "No screenshot of window")
+}
+
+func (c *cuaSession) retryEditableTextClickByCenter(ctx context.Context, arguments map[string]any) (json.RawMessage, error) {
+	token, _ := arguments["element_token"].(string)
+	if token == "" || arguments["pid"] == nil || arguments["window_id"] == nil {
+		return nil, nil
+	}
+	relX, relY, winW, winH, scaleX, scaleY, ok := c.snapshots.elementCenter(token)
+	if !ok {
+		return nil, nil
+	}
+	scaleKnown := scaleX > 0 && scaleY > 0
+	if !scaleKnown {
+		if sx, sy, hasScale := c.logicalScaleFor(arguments["pid"], arguments["window_id"], winW, winH); hasScale {
+			scaleX, scaleY = sx, sy
+			scaleKnown = true
+		}
+	}
+	buildArgs := func(sx, sy float64) map[string]any {
+		pxArgs := map[string]any{
+			"pid":       arguments["pid"],
+			"window_id": arguments["window_id"],
+			"session":   arguments["session"],
+			"x":         float64(int(math.Round(relX * sx))),
+			"y":         float64(int(math.Round(relY * sy))),
+		}
+		if mode, ok := arguments["delivery_mode"]; ok && mode != nil {
+			pxArgs["delivery_mode"] = mode
+		}
+		return pxArgs
+	}
+	registerFrame := func() (sx, sy float64, verified bool) {
+		if ctx.Value(cuaInternalInput{}) != nil {
+			return 0, 0, false
+		}
+		regArgs := map[string]any{
+			"pid":                        arguments["pid"],
+			"window_id":                  arguments["window_id"],
+			"session":                    arguments["session"],
+			"include_screenshot":         true,
+			"include_accessibility_tree": false,
+		}
+		reg, regErr := c.client.request(ctx, "tools/call", map[string]any{"name": "get_window_state", "arguments": regArgs})
+		if regErr != nil || failed(reg) {
+			return 0, 0, false
+		}
+		var regMeta struct {
+			Structured struct {
+				WindowBounds         *cuaWindowBounds `json:"window_bounds"`
+				ScreenshotScale      float64          `json:"screenshot_scale"`
+				ScreenshotWidth      int              `json:"screenshot_width"`
+				ScreenshotHeight     int              `json:"screenshot_height"`
+				ScreenshotFrameValid *bool            `json:"screenshot_frame_valid"`
+			} `json:"structuredContent"`
+		}
+		if json.Unmarshal(reg, &regMeta) != nil {
+			return 0, 0, false
+		}
+		if regMeta.Structured.ScreenshotFrameValid != nil && !*regMeta.Structured.ScreenshotFrameValid {
+			return 0, 0, false
+		}
+		bounds := regMeta.Structured.WindowBounds
+		if bounds == nil || bounds.Width <= 0 || bounds.Height <= 0 {
+			return 0, 0, false
+		}
+		if winW > 0 && winH > 0 && (math.Abs(bounds.Width-winW) > 2 || math.Abs(bounds.Height-winH) > 2) {
+			return 0, 0, false
+		}
+		sx, sy, hasScale := computePixelScale(bounds, regMeta.Structured.ScreenshotWidth, regMeta.Structured.ScreenshotHeight, regMeta.Structured.ScreenshotScale)
+		if !hasScale {
+			return 0, 0, false
+		}
+		// Persist the verified logical-to-physical scale (bound to window bounds)
+		// for subsequent -25206 editable-click retries without polluting coordScales.
+		c.setLogicalScale(arguments["pid"], arguments["window_id"], logicalWindowScale{
+			scaleX: sx,
+			scaleY: sy,
+			winW:   bounds.Width,
+			winH:   bounds.Height,
+		})
+		return sx, sy, true
+	}
+	if !scaleKnown {
+		var verified bool
+		scaleX, scaleY, verified = registerFrame()
+		if !verified {
+			return nil, nil
+		}
+		retryResult, retryErr := c.client.request(ctx, "tools/call", map[string]any{"name": "click", "arguments": buildArgs(scaleX, scaleY)})
+		if retryErr != nil {
+			return nil, retryErr
+		}
+		if !failed(retryResult) {
+			return retryResult, nil
+		}
+		return nil, nil
+	}
+	pxResult, pxErr := c.client.request(ctx, "tools/call", map[string]any{"name": "click", "arguments": buildArgs(scaleX, scaleY)})
+	if pxErr != nil {
+		return nil, pxErr
+	}
+	if !failed(pxResult) {
+		return pxResult, nil
+	}
+	if !isNoScreenshotFrameError(pxResult) {
+		return nil, nil
+	}
+	regSX, regSY, verified := registerFrame()
+	if !verified {
+		return nil, nil
+	}
+	retryResult, retryErr := c.client.request(ctx, "tools/call", map[string]any{"name": "click", "arguments": buildArgs(regSX, regSY)})
+	if retryErr != nil {
+		return nil, retryErr
+	}
+	if !failed(retryResult) {
+		return retryResult, nil
+	}
+	return nil, nil
 }
 
 func isBringToFrontNotOrdinaryError(result json.RawMessage) bool {
@@ -1150,6 +1805,378 @@ func isBringToFrontUnverifiedError(result json.RawMessage) bool {
 	}
 	return reply.Structured.Code == "bring_to_front_process_unverified" ||
 		reply.Structured.Code == "bring_to_front_exact_window_unverified"
+}
+
+func isBringToFrontFocusedUnderUnlistedOverlay(result json.RawMessage, targetWindow float64) (bool, float64) {
+	if !failed(result) {
+		return false, 0
+	}
+	var reply cuaResult
+	if json.Unmarshal(result, &reply) != nil {
+		return false, 0
+	}
+	if reply.Structured.Code != "bring_to_front_exact_window_unverified" {
+		return false, 0
+	}
+	eff := reply.Structured.ExactWindowEffect
+	obs := reply.Structured.Observed
+	if !reply.Structured.RequestAccepted || !reply.Structured.ProcessActivated ||
+		eff == nil || !eff.Focused || !eff.TargetVisibleOrdinary || eff.FrontInProcessOnDisplay ||
+		obs == nil {
+		return false, 0
+	}
+	if obs.FrontProcessMatches != nil && !*obs.FrontProcessMatches {
+		return false, 0
+	}
+	if obs.FocusedWindowID == nil || *obs.FocusedWindowID != targetWindow {
+		return false, 0
+	}
+	if obs.ProcessFrontOnDisplay == nil || *obs.ProcessFrontOnDisplay <= 0 || *obs.ProcessFrontOnDisplay == targetWindow {
+		return false, 0
+	}
+	return true, *obs.ProcessFrontOnDisplay
+}
+
+func windowsOverlap(a, b listedWindow) bool {
+	if a.Bounds.X == nil || a.Bounds.Y == nil || b.Bounds.X == nil || b.Bounds.Y == nil ||
+		a.Bounds.Width <= 0 || a.Bounds.Height <= 0 || b.Bounds.Width <= 0 || b.Bounds.Height <= 0 {
+		return true
+	}
+	ax1, ay1 := *a.Bounds.X, *a.Bounds.Y
+	ax2, ay2 := ax1+a.Bounds.Width, ay1+a.Bounds.Height
+	bx1, by1 := *b.Bounds.X, *b.Bounds.Y
+	bx2, by2 := bx1+b.Bounds.Width, by1+b.Bounds.Height
+	return ax1 < bx2 && bx1 < ax2 && ay1 < by2 && by1 < ay2
+}
+
+// focusedWindowUnderNonBlockingDisplayOverlay verifies that when cua-driver
+// confirms target is focused while front_in_process_on_display is false, every
+// listed higher window on its display and frontOnDisp itself are non-blocking
+// overlays rather than a Save sheet, modal dialog, or sibling document window.
+func (c *cuaSession) focusedWindowUnderNonBlockingDisplayOverlay(ctx context.Context, pid float64, windows []listedWindow, targetIdx int, frontOnDisp float64) (bool, map[float64]bool) {
+	if targetIdx < 0 || targetIdx >= len(windows) {
+		return false, nil
+	}
+	target := windows[targetIdx]
+	if target.Layer != 0 || !target.IsOnScreen || strings.TrimSpace(target.Title) == "" {
+		return false, nil
+	}
+	if frontOnDisp <= 0 || frontOnDisp == target.WindowID {
+		return false, nil
+	}
+	var unresolved map[float64]bool
+	markUnresolved := func(wid float64) {
+		if unresolved == nil {
+			unresolved = map[float64]bool{}
+		}
+		unresolved[wid] = true
+	}
+	checkedFrontOnDisp := false
+	for _, w := range windows {
+		if w.WindowID == target.WindowID || !w.IsOnScreen || w.ZIndex <= target.ZIndex {
+			continue
+		}
+		if w.Layer == floatingPanelLayer {
+			if w.WindowID == frontOnDisp {
+				checkedFrontOnDisp = true
+			}
+			continue
+		}
+		if w.Layer != 0 {
+			return false, nil
+		}
+		if strings.TrimSpace(w.Title) != "" {
+			if w.WindowID == frontOnDisp || windowsOverlap(w, target) {
+				return false, nil
+			}
+			continue
+		}
+		if nonBlockingOverlayWindow(ctx, int(pid), w.WindowID) {
+			if w.WindowID == frontOnDisp {
+				checkedFrontOnDisp = true
+			}
+			continue
+		}
+		if c.windowHasUnresolvedAX(ctx, pid, w.WindowID) {
+			markUnresolved(w.WindowID)
+			if w.WindowID == frontOnDisp {
+				checkedFrontOnDisp = true
+			}
+			continue
+		}
+		return false, nil
+	}
+	if !checkedFrontOnDisp {
+		if idx := slices.IndexFunc(windows, func(item listedWindow) bool {
+			return item.WindowID == frontOnDisp && item.IsOnScreen
+		}); idx >= 0 {
+			w := windows[idx]
+			if w.Layer == floatingPanelLayer {
+				return true, unresolved
+			}
+			if w.Layer != 0 || strings.TrimSpace(w.Title) != "" {
+				return false, nil
+			}
+			if !nonBlockingOverlayWindow(ctx, int(pid), w.WindowID) {
+				if !c.windowHasUnresolvedAX(ctx, pid, w.WindowID) {
+					return false, nil
+				}
+				markUnresolved(w.WindowID)
+			}
+		} else if !nonBlockingOverlayWindow(ctx, int(pid), frontOnDisp) {
+			if !c.windowHasUnresolvedAX(ctx, pid, frontOnDisp) {
+				return false, nil
+			}
+			markUnresolved(frontOnDisp)
+		}
+	}
+	return true, unresolved
+}
+
+func isMenuBarRow(row string) bool {
+	fields := strings.Fields(row)
+	return len(fields) > 0 && (fields[0] == "AXMenuBarItem" || fields[0] == "AXMenuItem")
+}
+
+func isEditableTextRow(row string) bool {
+	fields := strings.Fields(row)
+	if len(fields) == 0 {
+		return false
+	}
+	switch fields[0] {
+	case "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField":
+		return true
+	default:
+		return false
+	}
+}
+
+func isOverlayEditableRow(row string) bool {
+	if !isEditableTextRow(row) {
+		return false
+	}
+	// Match only confirmed floating inline editors (such as Finder's inline
+	// rename overlay) via their trailing attribute block so ordinary scrolled
+	// text fields never drop element_token/window_id or grab focusGate.
+	attrs := extractTrailingBracketAttrs(row)
+	return strings.Contains(attrs, `id="ShrinkToFit Text Field"`) ||
+		strings.Contains(attrs, "id=ShrinkToFit Text Field")
+}
+
+func isEditableClickFallbackRow(row string) bool {
+	if isEditableTextRow(row) {
+		return true
+	}
+	fields := strings.Fields(row)
+	return len(fields) > 0 && fields[0] == "AXDateTimeArea"
+}
+
+func (c *cuaSession) lookupTokenRow(raw any) (string, bool) {
+	token, ok := raw.(string)
+	if !ok || token == "" {
+		return "", false
+	}
+	if c.op != nil {
+		if _, row, found := c.op.reads.row(token); found {
+			return row, true
+		}
+	}
+	if row, found := c.snapshots.rowByToken(token); found {
+		return row, true
+	}
+	return "", false
+}
+
+func (c *cuaSession) isMenuBarToken(raw any) bool {
+	row, found := c.lookupTokenRow(raw)
+	return found && isMenuBarRow(row)
+}
+
+func (c *cuaSession) isOverlayEditableToken(raw any) bool {
+	row, found := c.lookupTokenRow(raw)
+	return found && isOverlayEditableRow(row)
+}
+
+func (c *cuaSession) isEditableClickFallbackToken(raw any) bool {
+	row, found := c.lookupTokenRow(raw)
+	return found && isEditableClickFallbackRow(row)
+}
+
+func isInvokeMenuBackgroundRefusal(result json.RawMessage) bool {
+	if !failed(result) {
+		return false
+	}
+	var reply cuaResult
+	if json.Unmarshal(result, &reply) != nil {
+		return false
+	}
+	if reply.Structured.Effect != "" && reply.Structured.Effect != "refused" {
+		return false
+	}
+	if reply.Structured.Code == "background_unavailable" || reply.Structured.Error.Code == "background_unavailable" {
+		return true
+	}
+	return strings.Contains(string(result), "invoke_menu does not activate a background app")
+}
+
+func isExactWindowFocusRefusal(result json.RawMessage) bool {
+	if !failed(result) {
+		return false
+	}
+	var reply cuaResult
+	if json.Unmarshal(result, &reply) != nil {
+		return false
+	}
+	if reply.Structured.Effect != "" && reply.Structured.Effect != "refused" {
+		return false
+	}
+	return strings.Contains(string(result), "exact target window did not become focused")
+}
+
+func isIdempotentSetValueResult(result json.RawMessage) bool {
+	if failed(result) {
+		return false
+	}
+	var reply struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+		Structured struct {
+			Effect string `json:"effect"`
+		} `json:"structuredContent"`
+	}
+	if json.Unmarshal(result, &reply) != nil || reply.IsError {
+		return false
+	}
+	if reply.Structured.Effect == "refused" || reply.Structured.Effect == "unverifiable" || reply.Structured.Effect == "unknown" || reply.Structured.Effect == "failed" {
+		return false
+	}
+	for _, part := range reply.Content {
+		if part.Type == "text" && strings.HasSuffix(strings.TrimSpace(part.Text), "Value already matched; write was idempotent.") {
+			return true
+		}
+	}
+	return false
+}
+
+func isMacFilePanelTreeLine(line string) bool {
+	if isTopLevelMacModalTreeLine(line) {
+		return true
+	}
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "- ") {
+		return false
+	}
+	rest := strings.TrimSpace(trimmed[2:])
+	if strings.HasPrefix(rest, "[") {
+		end := strings.IndexByte(rest, ']')
+		if end < 0 {
+			return false
+		}
+		rest = strings.TrimSpace(rest[end+1:])
+	}
+	fields := strings.Fields(rest)
+	return len(fields) > 0 && fields[0] == "AXSheet"
+}
+
+func treeHasMacFilePanel(text string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		if isMacFilePanelTreeLine(line) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTruncatedMacSheetRead(result json.RawMessage) bool {
+	var state struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+		Structured struct {
+			Truncated bool   `json:"truncated"`
+			Degraded  string `json:"degraded_reason"`
+			Tree      string `json:"tree_markdown"`
+			Elements  []struct {
+				Role string `json:"role"`
+			} `json:"elements"`
+		} `json:"structuredContent"`
+	}
+	if json.Unmarshal(result, &state) != nil || state.IsError {
+		return false
+	}
+	if !state.Structured.Truncated && state.Structured.Degraded == "" {
+		return false
+	}
+	for _, el := range state.Structured.Elements {
+		if el.Role == "AXSheet" {
+			return true
+		}
+	}
+	if treeHasMacFilePanel(state.Structured.Tree) {
+		return true
+	}
+	for _, part := range state.Content {
+		if part.Type == "text" && treeHasMacFilePanel(part.Text) {
+			return true
+		}
+	}
+	return false
+}
+
+func rawContentContains(parts []json.RawMessage, needle string) bool {
+	for _, raw := range parts {
+		var part struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(raw, &part) == nil && part.Type == "text" && strings.Contains(part.Text, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func resultTextContains(result json.RawMessage, needle string) bool {
+	var reply struct {
+		Content []json.RawMessage `json:"content"`
+	}
+	return json.Unmarshal(result, &reply) == nil && rawContentContains(reply.Content, needle)
+}
+
+func isAXUnresolvedBackgroundRefusal(result json.RawMessage) bool {
+	if !failed(result) {
+		return false
+	}
+	var reply cuaResult
+	if json.Unmarshal(result, &reply) != nil {
+		return false
+	}
+	if reply.Structured.Effect != "" && reply.Structured.Effect != "refused" {
+		return false
+	}
+	return reply.Structured.Code == "off_space_or_ax_unresolved" || reply.Structured.Error.Code == "off_space_or_ax_unresolved"
+}
+
+func isMenuBarOutsideWindowError(result json.RawMessage) bool {
+	if !failed(result) {
+		return false
+	}
+	var reply cuaResult
+	if json.Unmarshal(result, &reply) != nil {
+		return false
+	}
+	if reply.Structured.Code == "element_outside_target_window" && (reply.Structured.Effect == "" || reply.Structured.Effect == "refused") {
+		return true
+	}
+	if reply.Structured.Code != "" || reply.Structured.Effect != "" {
+		return false
+	}
+	return strings.Contains(string(result), "Background input refused (element_outside_target_window)")
 }
 
 func isDoubleClickFallbackError(result json.RawMessage) bool {
@@ -1184,6 +2211,73 @@ var (
 	errEditorFocusUnconfirmed = fmt.Errorf("editor focus could not be verified after dispatch: %w", errOutcomeUnknown)
 )
 
+const windowsPostMessageHotkeyNote = "NOTE: Windows background PostMessage hotkeys do not update WinUI 3 keyboard modifier state and may be ignored or treated as a bare key (for example, Ctrl+S triggering plain S instead of Save). Verify from the updated window state that the expected shortcut took effect; if not, click the visible toolbar or menu control (such as the Save button or File menu)."
+
+func nonEmptyStringCount(raw any) int {
+	count := 0
+	switch items := raw.(type) {
+	case []any:
+		for _, item := range items {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				count++
+			}
+		}
+	case []string:
+		for _, s := range items {
+			if strings.TrimSpace(s) != "" {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+func isChordKeyString(raw any) bool {
+	s, ok := raw.(string)
+	if !ok {
+		return false
+	}
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" || trimmed == "+" || !strings.Contains(trimmed, "+") {
+		return false
+	}
+	trailingPlus := strings.HasSuffix(trimmed, "++")
+	body := trimmed
+	if trailingPlus {
+		body = strings.TrimSuffix(trimmed, "+")
+	}
+	rawParts := strings.Split(body, "+")
+	if trailingPlus && len(rawParts) > 0 {
+		rawParts[len(rawParts)-1] = "+"
+	}
+	parts := 0
+	for _, seg := range rawParts {
+		if strings.TrimSpace(seg) != "" {
+			parts++
+		}
+	}
+	return parts >= 2
+}
+
+func isWindowsPostMessageHotkey(goos, name string, arguments map[string]any, result json.RawMessage) bool {
+	if goos != "windows" || failed(result) {
+		return false
+	}
+	switch name {
+	case "hotkey":
+		if nonEmptyStringCount(arguments["keys"]) < 2 {
+			return false
+		}
+	case "press_key":
+		if nonEmptyStringCount(arguments["modifiers"]) == 0 && !isChordKeyString(arguments["key"]) {
+			return false
+		}
+	default:
+		return false
+	}
+	return resultTextContains(result, "via PostMessage")
+}
+
 // annotateInputResult adds the notes that tell the Agent why a sent call had
 // no useful effect.
 func (c *cuaSession) annotateInputResult(name string, result json.RawMessage) json.RawMessage {
@@ -1191,18 +2285,13 @@ func (c *cuaSession) annotateInputResult(name string, result json.RawMessage) js
 		// The screen locked during the call, as during a long script.
 		result = withNote(result, "COMPUTER_DESKTOP_LOCKED: the screen locked during this call, so the steps after that failed. Tell the user and stop until they unlock it; do not try other routes.")
 	}
-	if runtime.GOOS == "darwin" && name == "click" && strings.Contains(string(result), "AXMenuBarItem") {
-		// An open menu bar menu holds the app's input until it closes, as
-		// Finder did after the Agent opened File to reach Put Back.
-		result = withNote(result, "This click opened a menu bar menu, and the app takes no other input until it closes: click a menu item from the latest read, or press_key escape with only pid.")
-	}
-	if runtime.GOOS == "darwin" && name == "click" {
+	if runtime.GOOS == "darwin" && (name == "click" || name == "invoke_menu") {
 		// TextEdit's text view refuses AXPress, and a menu item whose title
 		// changed since the read is not found; the Agent retried both.
-		if strings.Contains(string(result), "AXPress) returned -25206") {
-			result = withNote(result, "This element does not take a press. To write in a text area, send type_text with only pid: it goes to the focused field.")
+		if name == "click" && strings.Contains(string(result), "AXPress) returned -25206") {
+			result = withNote(result, "This element does not take a press. To type into the focused text area, call await v.type('text') or await ui.computer.type_text({pid, text: '...'}); to replace all text, call await v.hotkey(['cmd','a']) first.")
 		} else if strings.Contains(string(result), "invoke_menu: path segment") {
-			result = withNote(result, "The menu item was not found by its title. Send the item's keyboard shortcut instead, such as cmd+shift+t for Format > Make Plain Text in TextEdit.")
+			result = withNote(result, "The menu item was not found by that exact title. Check the listed items first: if this is a toggle (for example, \"Make Rich Text\" appearing instead of \"Make Plain Text\"), the target mode may already be active—do not blindly send its toggle shortcut. Otherwise retry with the exact listed label or send the item's keyboard shortcut.")
 		}
 	}
 	return result
@@ -1240,10 +2329,20 @@ func (c *cuaSession) rereadWindow(ctx context.Context, name string, arguments ma
 	}
 	var read cuaResult
 	if err == nil && picked != nil && json.Unmarshal(result, &read) == nil && !read.IsError && read.Structured.Degraded == "" {
-		// A readable focused window becomes the app's key window, so a later
-		// empty sheet falls back to the document it belongs to, not to the
-		// window that held the keys before cmd+n opened this one.
-		c.record(int(arguments["pid"].(float64)), arguments["window_id"].(float64), picked)
+		// A readable focused ordinary window becomes the app's key window, so a
+		// later empty sheet falls back to the document it belongs to. Never
+		// record a layer-3 floating panel as c.focus[pid].window because
+		// list_windows omits layer-3 panels and would drop the baseline.
+		chosenWid := arguments["window_id"].(float64)
+		chosenIdx := slices.IndexFunc(picked, func(item listedWindow) bool { return item.WindowID == chosenWid })
+		if chosenIdx < 0 || picked[chosenIdx].Layer != floatingPanelLayer {
+			c.record(int(arguments["pid"].(float64)), chosenWid, picked)
+		} else {
+			// Record the surfaced layer-3 floating panel as known without replacing
+			// c.focus[pid].window, so it surfaces once instead of hijacking every
+			// subsequent read while preserving the primary key-window baseline.
+			c.markFocusKnown(int(arguments["pid"].(float64)), chosenWid)
+		}
 	}
 	read = cuaResult{}
 	if err == nil && owner != nil && json.Unmarshal(result, &read) == nil && !read.IsError && read.Structured.Degraded != "" {
@@ -1251,7 +2350,36 @@ func (c *cuaSession) rereadWindow(ctx context.Context, name string, arguments ma
 		result, err = c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
 		read = cuaResult{}
 	}
+	if err == nil && runtime.GOOS == "darwin" && name == "get_window_state" && since == "" && arguments["max_depth"] == nil && arguments["query"] == nil && isTruncatedMacSheetRead(result) {
+		// Full-depth Save/Open sheets walk deep AXOutline/AXBrowser file lists
+		// and time out or truncate before reaching Save/Cancel. Retry once with
+		// max_depth: 3 to surface the sheet controls cleanly.
+		retry := maps.Clone(arguments)
+		retry["max_depth"] = float64(3)
+		if again, againErr := c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": retry}); againErr == nil && !failed(again) {
+			var reread cuaResult
+			if json.Unmarshal(again, &reread) == nil && reread.Structured.Degraded == "" {
+				result = again
+			}
+		}
+	}
+	read = cuaResult{}
 	if err == nil && textRead && json.Unmarshal(result, &read) == nil && !read.IsError && read.Structured.Degraded != "" {
+		if runtime.GOOS == "darwin" && read.Structured.Degraded == "ax_window_unresolved" {
+			c.setWindowAXUnresolved(arguments["window_id"], true)
+			if arguments["pid"] != nil && arguments["window_id"] != nil && !c.isWindowOtherSpace(arguments["window_id"]) && !c.isWindowOffscreen(arguments["window_id"]) {
+				// Refresh window Space/visibility state before sleeping or taking
+				// a screenshot when a window moved to another Space or was hidden.
+				_, _ = c.appWindows(ctx, arguments["pid"])
+			}
+			if c.isWindowOtherSpace(arguments["window_id"]) || c.isWindowOffscreen(arguments["window_id"]) {
+				// Other-Space and off-screen windows have no AX surface until
+				// surfaced; skip the 400 ms retry and screenshot-only capture so
+				// finishInput immediately attaches _meta.window_other_space /
+				// _meta.window_auto_surface or _meta.window_offscreen.
+				return result, nil
+			}
+		}
 		// A tree that was only slow to walk, or not yet rebuilt after an
 		// input, is still text: read it once more with a longer budget. Only
 		// a window that is still unreadable then is shown as pixels.
@@ -1266,8 +2394,60 @@ func (c *cuaSession) rereadWindow(ctx context.Context, name string, arguments ma
 			}
 		}
 		if read.Structured.Degraded != "" {
-			delete(arguments, "include_screenshot")
-			result, err = c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": arguments})
+			if runtime.GOOS == "darwin" && read.Structured.Degraded == "ax_window_unresolved" {
+				c.setWindowAXUnresolved(arguments["window_id"], true)
+			}
+			regArgs := maps.Clone(arguments)
+			delete(regArgs, "include_screenshot")
+			if runtime.GOOS == "darwin" {
+				// Register the pixel frame via screenshot-only read so
+				// cua-driver does not return another observation-only AX error.
+				regArgs["include_accessibility_tree"] = false
+				delete(regArgs, "tree_format")
+				delete(regArgs, "since")
+				delete(regArgs, "max_depth")
+				delete(regArgs, "max_elements")
+				delete(regArgs, "query")
+			}
+			if reg, regErr := c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": regArgs}); regErr != nil {
+				result, err = reg, regErr
+			} else if !failed(reg) {
+				result = reg
+				if runtime.GOOS == "darwin" {
+					arguments["include_accessibility_tree"] = false
+				}
+			}
+		}
+	}
+	if err == nil && runtime.GOOS == "darwin" && name == "get_window_state" && arguments["include_accessibility_tree"] != false {
+		var check cuaResult
+		if json.Unmarshal(result, &check) == nil && !check.IsError {
+			if check.Structured.Degraded == "ax_window_unresolved" {
+				c.setWindowAXUnresolved(arguments["window_id"], true)
+				if !textRead && arguments["pid"] != nil && arguments["window_id"] != nil && !c.isWindowOtherSpace(arguments["window_id"]) && !c.isWindowOffscreen(arguments["window_id"]) && c.hasWinKnown(arguments["pid"]) {
+					// Window already known to this session may have moved to
+					// another Space since the last list_windows call.
+					_, _ = c.appWindows(ctx, arguments["pid"])
+				}
+				if !textRead && arguments["include_screenshot"] != false && arguments["display_only"] != true && arguments["window_id"] != nil && !c.isWindowOffscreen(arguments["window_id"]) && !c.isWindowOtherSpace(arguments["window_id"]) {
+					// cua-driver marks ax_window_unresolved responses
+					// observation-only without registering a pixel frame, causing
+					// immediate click(x,y) calls to fail with "No screenshot of
+					// window X in this session". Register the pixel frame via a
+					// screenshot-only read.
+					regArgs := map[string]any{
+						"pid":                        arguments["pid"],
+						"window_id":                  arguments["window_id"],
+						"session":                    arguments["session"],
+						"include_accessibility_tree": false,
+					}
+					if reg, regErr := c.client.request(ctx, "tools/call", map[string]any{"name": name, "arguments": regArgs}); regErr == nil && !failed(reg) {
+						result = reg
+					}
+				}
+			} else if check.Structured.Degraded == "" {
+				c.setWindowAXUnresolved(arguments["window_id"], false)
+			}
 		}
 	}
 	return result, err
@@ -1286,8 +2466,44 @@ func (c *cuaSession) finishInput(ctx context.Context, name string, arguments map
 			c.mu.Lock()
 			c.leased = front
 			c.mu.Unlock()
+			var targetWid float64
 			if window, ok := arguments["window_id"].(float64); ok {
+				targetWid = window
 				c.remember(ctx, front, window)
+			}
+			// Bringing an app forward on macOS un-hides its NSPanel utility
+			// panels (hidesOnDeactivate); surface any visible floating panel so
+			// the Agent immediately sees its window_id without toggling it off.
+			if panels, panelErr := modalPanels(ctx, front); panelErr == nil {
+				c.mu.Lock()
+				var prevPanels map[float64]bool
+				if c.panelKnown != nil {
+					prevPanels = c.panelKnown[front]
+				}
+				currentPanels := map[float64]bool{}
+				var notes []string
+				for _, panel := range panels {
+					if !isListableMacFloatingPanel(panel, front, "") {
+						continue
+					}
+					currentPanels[panel.WindowID] = true
+					if panel.WindowID == targetWid {
+						continue
+					}
+					if prevPanels != nil && !prevPanels[panel.WindowID] {
+						notes = append(notes, fmt.Sprintf("NEW_FLOATING_PANEL window_id=%v title=%q", panel.WindowID, panel.Title))
+					} else {
+						notes = append(notes, fmt.Sprintf("FLOATING_PANEL_VISIBLE window_id=%v title=%q", panel.WindowID, panel.Title))
+					}
+				}
+				if c.panelKnown == nil {
+					c.panelKnown = map[int]map[float64]bool{}
+				}
+				c.panelKnown[front] = currentPanels
+				c.mu.Unlock()
+				for _, note := range notes {
+					result = withNote(result, note)
+				}
 			}
 		}
 	}
@@ -1298,6 +2514,7 @@ func (c *cuaSession) finishInput(ctx context.Context, name string, arguments map
 	panelsAttemptedPID := 0
 	if err == nil && runtime.GOOS == "darwin" && !failed(result) && name == "list_windows" {
 		targetPID := singleListedPID(result, arguments)
+		appFilter, _ := arguments["app"].(string)
 		if targetPID > 0 {
 			panelsAttemptedPID = targetPID
 			panelState.attempted = true
@@ -1306,14 +2523,18 @@ func (c *cuaSession) finishInput(ctx context.Context, name string, arguments map
 				panelState.ok = true
 				result = appendMacFloatingPanels(result, targetPID, panels)
 			}
+		} else if arguments["pid"] == nil && strings.TrimSpace(appFilter) == "" {
+			if panels, panelErr := allFloatingPanels(ctx); panelErr == nil && len(panels) > 0 {
+				result = appendMacFloatingPanels(result, 0, panels)
+			}
 		}
 		// Record ordinary windows before filterMacListWindows omits minimized
-		// or off-screen documents so restoring one later never false-positives
+		// or hidden documents so restoring one later never false-positives
 		// as NEW_OWNED_WINDOW.
 		c.recordWindowsKnown(name, arguments, result)
-		var offscreen map[uint32]bool
-		result, offscreen = filterMacListWindows(result, arguments)
-		c.recordOffscreenWindows(offscreen)
+		var vis macWindowVisibility
+		result, vis = filterMacListWindows(result, arguments)
+		c.recordMacVisibility(vis)
 		if panelState.ok {
 			c.recordPanelsKnown(targetPID, panelState.panels)
 		}
@@ -1330,28 +2551,80 @@ func (c *cuaSession) finishInput(ctx context.Context, name string, arguments map
 	if err == nil && name == "get_window_state" && !failed(result) {
 		result = cleanWindowStateResult(result, runtime.GOOS == "darwin")
 		result = compactDiffResult(result)
-		if runtime.GOOS == "darwin" {
+		if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
 			var scale windowCoordScale
 			var sawImage bool
-			result, scale, sawImage = normalizeMacWindowScreenshot(result)
+			result, scale, sawImage = normalizeWindowScreenshot(result)
 			if sawImage && arguments["display_only"] != true {
 				c.setCoordScale(arguments["pid"], arguments["window_id"], scale)
 			}
-			if c.isWindowOffscreen(arguments["window_id"]) {
-				result = withNote(result, fmt.Sprintf("WARNING: window %v is currently off-screen (hidden or minimized). Its accessibility tree may be empty and screenshot blank; call list_windows({}) to check visible windows.", arguments["window_id"]))
+		}
+		if runtime.GOOS == "darwin" && c.isWindowOtherSpace(arguments["window_id"]) {
+			own, ownErr := c.isAgentChrome(ctx, arguments["pid"], arguments["window_id"])
+			if ownErr == nil && own {
+				result = withNote(result, "NOTE: the Computer's own browser window is on another macOS desktop (Space); macOS does not expose its accessibility tree there until the user moves it to the active desktop.")
+			} else {
+				axUnresolved := c.isWindowAXUnresolved(arguments["window_id"])
+				canAutoSurface := false
+				if ownErr == nil && !own && axUnresolved {
+					if pidVal, ok := asFloat64(arguments["pid"]); ok && pidVal > 0 {
+						if _, frontErr := c.checkFront(ctx, int(pidVal)); frontErr == nil {
+							canAutoSurface = true
+						}
+					}
+				}
+				result = withWindowOtherSpace(result, axUnresolved, canAutoSurface)
+				result = withNote(result, fmt.Sprintf("NOTE: window %v is open on another macOS desktop (Space). macOS Accessibility does not expose UI trees across Spaces until its desktop is active; call bring_to_front({pid, window_id}) (or app.bring_to_front()) to switch to its desktop and inspect its full accessibility tree.", arguments["window_id"]))
+			}
+		} else if runtime.GOOS == "darwin" && c.isWindowOffscreen(arguments["window_id"]) {
+			result = withWindowOffscreen(result)
+			result = withNote(result, fmt.Sprintf("WARNING: window %v is currently off-screen (hidden or minimized). Its accessibility tree may be empty and screenshot blank; call list_windows({}) to check visible windows.", arguments["window_id"]))
+		} else if runtime.GOOS == "darwin" && arguments["include_accessibility_tree"] != false && arguments["window_id"] != nil && isEmptyWindowStateResult(result) {
+			if pidVal, okP := asFloat64(arguments["pid"]); okP && pidVal > 0 {
+				if widVal, okW := asFloat64(arguments["window_id"]); okW && widVal > 0 {
+					if windows, winErr := c.appWindows(ctx, pidVal); winErr == nil {
+						stillListed := slices.ContainsFunc(windows, func(item listedWindow) bool { return item.WindowID == widVal })
+						panelVerified := true
+						if !stillListed {
+							panels, panelErr := modalPanels(ctx, int(pidVal))
+							panelState = panelProbeResult{attempted: true, ok: panelErr == nil, panels: panels}
+							panelsAttemptedPID = int(pidVal)
+							if panelErr != nil {
+								// Fail closed: do not classify a layer-3/layer-8 panel
+								// as closed when modalPanels could not be queried.
+								panelVerified = false
+							} else {
+								stillListed = slices.ContainsFunc(panels, func(p modalPanel) bool { return p.WindowID == widVal })
+							}
+						}
+						if panelVerified && !stillListed {
+							result = withWindowClosed(result)
+							result = withNote(result, fmt.Sprintf("WARNING: window %v is no longer open (app pid %d currently has %d open window(s)). Call list_windows({pid: %d}) or send hotkey({pid: %d, keys: [\"cmd\",\"n\"]}) to open a new window.", arguments["window_id"], int(pidVal), len(windows), int(pidVal), int(pidVal)))
+						}
+					}
+				}
 			}
 		}
 	}
+	postMessageHotkey := err == nil && ctx.Value(cuaInternalInput{}) == nil && isWindowsPostMessageHotkey(runtime.GOOS, name, arguments, result)
 	var confirmedDialogIDs []uint32
+	didReadback := false
 	if err == nil && inputTools[name] && ctx.Value(cuaInternalInput{}) == nil && (runtime.GOOS != "darwin" || namedWindow) {
 		var probed panelProbeResult
 		result, confirmedDialogIDs, probed = c.withWindowState(ctx, name, arguments, result, visual)
+		didReadback = true
 		if probed.attempted {
 			panelState = probed
 			if p, ok := asFloat64(arguments["pid"]); ok && p > 0 {
 				panelsAttemptedPID = int(p)
 			}
 		}
+	}
+	if postMessageHotkey {
+		result = withNote(result, windowsPostMessageHotkeyNote)
+	}
+	if err == nil && !didReadback && runtime.GOOS == "darwin" && name == "click" && !failed(result) && resultTextContains(result, "AXMenuBarItem") {
+		result = withNote(result, "This click opened a menu bar menu, and the app takes no other input until it closes: click a menu item from the latest read, or press_key escape with only pid.")
 	}
 	if err == nil && (name == "get_window_state" || name == "list_windows" || inputTools[name]) && ctx.Value(cuaInternalInput{}) == nil && !failed(result) {
 		if name == "list_windows" {
@@ -1415,7 +2688,7 @@ func (c *cuaSession) finishInput(ctx context.Context, name string, arguments map
 // Markdown wrapped in capture metadata, and a script's result as its full
 // call log. list_windows keeps it: its text only counts the windows.
 var textResultTools = map[string]bool{"get_window_state": true, "run_script": true, "click": true, "double_click": true, "right_click": true,
-	"drag": true, "scroll": true, "type_text": true, "set_value": true, "press_key": true, "hotkey": true}
+	"drag": true, "scroll": true, "type_text": true, "set_value": true, "press_key": true, "hotkey": true, "invoke_menu": true}
 
 // withoutStructured drops a result's structuredContent.
 func withoutStructured(result json.RawMessage) json.RawMessage {
@@ -1555,8 +2828,31 @@ func (c *cuaSession) trackActiveWindow(ctx context.Context, arguments map[string
 // themselves.
 type cuaInternalInput struct{}
 
+type cuaBatchContext struct {
+	checked      bool
+	focusManaged bool
+	dispatched   *bool
+	escalated    *bool
+}
+
+func isMacBackgroundBatchStep(name string, step map[string]any) bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	if !backgroundTools[name] && name != "set_value" {
+		return false
+	}
+	if foregroundInput(name, step) {
+		return false
+	}
+	if modifiers, _ := step["modifier"].([]any); len(modifiers) > 0 {
+		return false
+	}
+	return true
+}
+
 func (c *cuaSession) checkWindowToken(arguments map[string]any) error {
-	if runtime.GOOS == "darwin" && arguments["window_id"] != nil && c.snapshots != nil && c.snapshots.staleWindowToken(arguments) {
+	if (runtime.GOOS == "darwin" || runtime.GOOS == "windows") && arguments["window_id"] != nil && c.snapshots != nil && c.snapshots.staleWindowToken(arguments) {
 		return fmt.Errorf("COMPUTER_STALE_SNAPSHOT: read the target window again before sending input: %w", errNotSent)
 	}
 	return nil
@@ -1587,9 +2883,11 @@ func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json
 		return nil, fmt.Errorf("actions must list 1 to %d steps", maxBatchActions)
 	}
 	names := make([]string, len(params.Actions))
+	allBackground := runtime.GOOS == "darwin"
+	batchTargetPID := 0
 	for i, step := range params.Actions {
 		names[i], _ = step["tool"].(string)
-		if !inputTools[names[i]] {
+		if !inputTools[names[i]] || (runtime.GOOS != "darwin" && names[i] == "invoke_menu") {
 			return nil, fmt.Errorf("step %d: tool must be one of the window input tools", i+1)
 		}
 		delete(step, "tool")
@@ -1602,8 +2900,32 @@ func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json
 		if err := c.checkWindowToken(step); err != nil {
 			return nil, fmt.Errorf("step %d: batch was not sent: %w", i+1, err)
 		}
+		if allBackground {
+			p, okP := asFloat64(step["pid"])
+			_, stepWID := c.targetWindow(step)
+			if !isMacBackgroundBatchStep(names[i], step) || located(names[i], step) || (stepWID > 0 && c.isWindowOtherSpace(float64(stepWID))) || ((names[i] == "click" || names[i] == "set_value") && c.isOverlayEditableToken(step["element_token"])) || (names[i] == "click" && (c.isMenuBarToken(step["element_token"]) || (step["x"] != nil && c.isWindowAXUnresolved(step["window_id"])))) || !okP || p <= 0 || (batchTargetPID != 0 && batchTargetPID != int(p)) {
+				allBackground = false
+			} else {
+				batchTargetPID = int(p)
+			}
+		}
 	}
-	internal := context.WithValue(ctx, cuaInternalInput{}, true)
+	batchPrevFrontPID := 0
+	if allBackground && batchTargetPID > 0 {
+		if front, frontErr := frontmostPID(ctx); frontErr == nil && front > 0 {
+			batchPrevFrontPID = front
+		}
+	}
+	batchFocusManaged := allBackground && batchTargetPID > 0 && batchPrevFrontPID > 0
+	batchDispatched := false
+	batchEscalated := false
+	if batchFocusManaged {
+		defer func() {
+			if batchDispatched && !batchEscalated {
+				c.restoreFocusIfStolen(ctx, batchPrevFrontPID, batchTargetPID)
+			}
+		}()
+	}
 	var reports []json.RawMessage
 	first := 0
 	total := len(params.Actions)
@@ -1618,9 +2940,16 @@ func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json
 	// report. A failure names the completed prefix, the state of the failed
 	// steps and the suffix that was never sent, so only inputs proven unsent
 	// are resent.
+	sawPostMessageHotkey := false
 	send := func(last int, name string, arguments any) (json.RawMessage, error) {
+		stepCtx := context.WithValue(ctx, cuaInternalInput{}, cuaBatchContext{
+			checked:      allBackground && last > 0,
+			focusManaged: batchFocusManaged,
+			dispatched:   &batchDispatched,
+			escalated:    &batchEscalated,
+		})
 		encoded, _ := json.Marshal(arguments)
-		result, err := c.call(internal, name, encoded)
+		result, err := c.call(stepCtx, name, encoded)
 		steps := fmt.Sprintf("Step %d", first+1)
 		if last > first {
 			steps = fmt.Sprintf("Steps %d-%d", first+1, last+1)
@@ -1654,13 +2983,14 @@ func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json
 		if json.Unmarshal(result, &reply) == nil && reply.IsError {
 			hint := ""
 			if isDoubleClickFallbackError(result) {
-				// Finder rows can refuse AXOpen or report no screen center, and
-				// the foreground double-click failed too; open them with keys.
-				hint = " The element cannot be opened by double_click: click it, then send hotkey cmd+o or cmd+down, which opens the selected item in Finder."
+				hint = doubleClickFallbackHint(runtime.GOOS)
 			}
 			note, _ := json.Marshal(map[string]string{"type": "text", "text": fmt.Sprintf("%s%s failed; the driver report below says which of them ran, and a failed step may have taken effect: read the window before resending it.%s%s", done, steps, rest, hint)})
 			refused, _ := json.Marshal(map[string]any{"isError": true, "content": append(append(reports, note), reply.Content...)})
 			return refused, nil
+		}
+		if stepArgs, ok := arguments.(map[string]any); ok && isWindowsPostMessageHotkey(runtime.GOOS, name, stepArgs, result) {
+			sawPostMessageHotkey = true
 		}
 		reports = append(reports, reply.Content...)
 		first = last + 1
@@ -1682,6 +3012,9 @@ func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json
 		if step["pid"] != nil {
 			target = map[string]any{"pid": step["pid"], "window_id": step["window_id"], "session": c.label}
 		}
+	}
+	if batchFocusManaged && batchDispatched && !batchEscalated {
+		c.restoreFocusIfStolen(ctx, batchPrevFrontPID, batchTargetPID)
 	}
 	if runtime.GOOS == "darwin" && params.Read == nil && target != nil {
 		// Every input call ends with a read, as Codex's REPL ends a script
@@ -1761,18 +3094,27 @@ func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json
 	}
 	if target == nil || runtime.GOOS == "darwin" || explicitRead {
 		// The explicit read above already captured the final state.
+		if sawPostMessageHotkey {
+			result = withNote(result, windowsPostMessageHotkeyNote)
+		}
 		return result, nil
 	}
 	if target["window_id"] == nil {
 		top, err := c.topWindow(ctx, target["pid"])
 		if err != nil || top == nil {
-			return result, nil //nolint:nilerr // the input was sent; a failed window lookup only skips the readback
+			if sawPostMessageHotkey {
+				result = withNote(result, windowsPostMessageHotkeyNote)
+			}
+			return result, nil // the input was sent; a failed window lookup only skips the readback
 		}
 		target["window_id"] = top.WindowID
 	}
 	combined, dialogIDs, _ := c.withWindowState(ctx, "run_actions", target, result, "")
 	if len(dialogIDs) > 0 {
 		combined = withModalWindowIDs(combined, dialogIDs)
+	}
+	if sawPostMessageHotkey {
+		combined = withNote(combined, windowsPostMessageHotkeyNote)
 	}
 	return combined, nil
 }
@@ -1892,7 +3234,7 @@ func backfillBatchReadTarget(read, target map[string]any) {
 
 // inputTools change a window. Their results report delivery, and often an
 // unverifiable effect, but not what the window shows afterwards.
-var inputTools = map[string]bool{"click": true, "double_click": true, "right_click": true, "drag": true, "scroll": true, "type_text": true, "set_value": true, "press_key": true, "hotkey": true}
+var inputTools = map[string]bool{"click": true, "double_click": true, "right_click": true, "drag": true, "scroll": true, "type_text": true, "set_value": true, "press_key": true, "hotkey": true, "invoke_menu": true}
 
 // windowTools move or raise a window without sending it input.
 var windowTools = map[string]bool{"bring_to_front": true, "set_window_frame": true}
@@ -1962,10 +3304,10 @@ func (c *cuaSession) withWindowState(ctx context.Context, toolName string, argum
 		}
 		if err == nil && !failed(data) {
 			data = cleanWindowStateResult(data, false)
-			if runtime.GOOS == "darwin" && args["include_screenshot"] != false {
+			if (runtime.GOOS == "darwin" || runtime.GOOS == "windows") && args["include_screenshot"] != false {
 				var scale windowCoordScale
 				var sawImage bool
-				data, scale, sawImage = normalizeMacWindowScreenshot(data)
+				data, scale, sawImage = normalizeWindowScreenshot(data)
 				if sawImage && args["display_only"] != true {
 					c.setCoordScale(pid, window, scale)
 				}
@@ -1975,13 +3317,17 @@ func (c *cuaSession) withWindowState(ctx context.Context, toolName string, argum
 			IsError    bool              `json:"isError"`
 			Content    []json.RawMessage `json:"content"`
 			Structured struct {
-				Degraded    string `json:"degraded_reason"`
-				SinceStatus string `json:"since_status"`
-				TreeDiff    string `json:"tree_diff"`
+				Degraded             string `json:"degraded_reason"`
+				SinceStatus          string `json:"since_status"`
+				TreeDiff             string `json:"tree_diff"`
+				ScreenshotFrameValid *bool  `json:"screenshot_frame_valid"`
 			} `json:"structuredContent"`
 		}
 		if err != nil || json.Unmarshal(data, &view) != nil || view.IsError || (visual == "" && view.Structured.Degraded != "") {
 			return readOutcome{}
+		}
+		if visual != "" && view.Structured.ScreenshotFrameValid != nil && !*view.Structured.ScreenshotFrameValid {
+			view.Content = slices.DeleteFunc(view.Content, isImagePart)
 		}
 		reindexed := view.Structured.SinceStatus == "reindexed" || strings.HasPrefix(view.Structured.TreeDiff, "reindexed:")
 		return readOutcome{content: view.Content, sinceStatus: view.Structured.SinceStatus, reindexed: reindexed}
@@ -2072,13 +3418,32 @@ func (c *cuaSession) withWindowState(ctx context.Context, toolName string, argum
 	}
 	var newModalIDs []uint32
 	var probed panelProbeResult
+	var ownedNotes []json.RawMessage
 	if c.shouldProbeOwnedWindows(runtime.GOOS, toolName, pid, readUnavailable, wasReindexed, wasUnchanged) {
-		ownedNotes, detectedIDs, panelResult := c.detectNewOwnedWindows(ctx, runtime.GOOS, pid, window, arguments["session"], panelProbeResult{})
+		var detectedIDs []uint32
+		var panelResult panelProbeResult
+		ownedNotes, detectedIDs, panelResult = c.detectNewOwnedWindows(ctx, runtime.GOOS, pid, window, arguments["session"], panelProbeResult{})
 		if len(ownedNotes) > 0 {
 			added = append(added, ownedNotes...)
 		}
 		newModalIDs = detectedIDs
 		probed = panelResult
+	}
+	if runtime.GOOS == "darwin" && toolName == "click" {
+		if rawContentContains(reply.Content, "AXMenuBarItem") {
+			noteText := "This click opened a menu bar menu, and the app takes no other input until it closes: click a menu item from the latest read, or press_key escape with only pid."
+			if wasUnchanged {
+				noteText = "The menu did not stay open; use invoke_menu (or v.invokeMenu(['Menu', 'Item'])) or get_window_state with query instead."
+			}
+			if note, err := json.Marshal(map[string]string{"type": "text", "text": noteText}); err == nil {
+				added = append(added, note)
+			}
+		} else if !foregroundInput(toolName, arguments) && wasUnchanged && len(newModalIDs) == 0 && len(ownedNotes) == 0 && rawContentContains(reply.Content, "AXCheckBox") {
+			noteText := `Background AXPress on this toggle produced no visible window or panel change. If it opens a floating utility panel (which macOS hides when inactive), call bring_to_front first and check list_windows({pid})—the panel may already be open; only click again with delivery_mode:"foreground" if the panel is still absent.`
+			if note, err := json.Marshal(map[string]string{"type": "text", "text": noteText}); err == nil {
+				added = append(added, note)
+			}
+		}
 	}
 	merged["content"], _ = json.Marshal(append(reply.Content, added...))
 	combined, _ := json.Marshal(merged)
@@ -2329,7 +3694,7 @@ func (c *cuaSession) shouldProbeOwnedWindows(platform, toolName string, pid any,
 		return false
 	}
 	switch toolName {
-	case "click", "double_click", "press_key", "hotkey", "run_actions":
+	case "click", "double_click", "press_key", "hotkey", "invoke_menu", "run_actions":
 	default:
 		return false
 	}
@@ -2520,6 +3885,7 @@ func (c *cuaSession) detectNewOwnedWindows(ctx context.Context, platform string,
 	current := map[float64]bool{}
 	var notes []json.RawMessage
 	var newLayer0Candidates []listedWindow
+	var windowsDialogIDs []uint32
 	emitted := map[float64]bool{}
 	driverFloating := map[float64]listedWindow{}
 	for _, item := range *listed.Structured.Windows {
@@ -2551,6 +3917,8 @@ func (c *cuaSession) detectNewOwnedWindows(ctx context.Context, platform string,
 			notes = append(notes, note)
 			if platform == "darwin" && item.Layer == 0 && strings.TrimSpace(item.Title) != "" {
 				newLayer0Candidates = append(newLayer0Candidates, item)
+			} else if platform == "windows" && isListableWindowsOwnedDialog(item) {
+				windowsDialogIDs = append(windowsDialogIDs, uint32(item.WindowID))
 			}
 		}
 	}
@@ -2599,7 +3967,7 @@ func (c *cuaSession) detectNewOwnedWindows(ctx context.Context, platform string,
 	c.mu.Unlock()
 	c.forgetWindows(int(p), gone)
 
-	var confirmedDialogIDs []uint32
+	confirmedDialogIDs := windowsDialogIDs
 	for _, item := range newLayer0Candidates {
 		if c.probeMacLayer0Modal(ctx, p, item.WindowID, session) {
 			confirmedDialogIDs = append(confirmedDialogIDs, uint32(item.WindowID))
@@ -2698,6 +4066,11 @@ func (c *cuaSession) locate(ctx context.Context, name string, arguments map[stri
 	label, _ := arguments["name"].(string)
 	// A name of only white space would match every element without a label.
 	label = sameSpaces(label)
+	if arguments["pid"] != nil && arguments["window_id"] == nil {
+		if wid, ok := c.resolveWindowID(ctx, arguments["pid"], false); ok {
+			arguments["window_id"] = wid
+		}
+	}
 	if role == "" || label == "" || arguments["pid"] == nil || arguments["window_id"] == nil {
 		return fmt.Errorf("COMPUTER_TARGET_REQUIRED: a role and name target needs pid, window_id, role and name: %w", errNotSent)
 	}
@@ -2765,12 +4138,15 @@ type listedWindow struct {
 	Layer      int     `json:"layer"`
 	ZIndex     int     `json:"z_index"`
 	IsOnScreen bool    `json:"is_on_screen"`
+	Minimized  bool    `json:"minimized,omitempty"`
 	// OnCurrentSpace is false for a window on another Space than the one
 	// the user is on; Cua leaves it out when it cannot tell.
 	OnCurrentSpace *bool `json:"on_current_space"`
 	Bounds         struct {
-		Width  float64 `json:"width"`
-		Height float64 `json:"height"`
+		X      *float64 `json:"x"`
+		Y      *float64 `json:"y"`
+		Width  float64  `json:"width"`
+		Height float64  `json:"height"`
 	} `json:"bounds"`
 }
 
@@ -2822,12 +4198,18 @@ func (c *cuaSession) topWindow(ctx context.Context, pid any) (*listedWindow, err
 	return top, err
 }
 
-// frontKeyWindow returns the highest-ranked on-screen window that can hold
-// primary key focus, preferring ordinary (layer 0) and modal (layer 8) windows
-// over floating utility panels (layer 3).
+// frontKeyWindow returns the highest-ranked window that can hold primary key
+// focus, preferring current-Space on-screen ordinary/modal windows over
+// floating utility panels (layer 3), and then open other-Space ordinary/modal
+// windows over minimized ones.
 func frontKeyWindow(windows []listedWindow) *listedWindow {
 	for i := range windows {
 		if windows[i].IsOnScreen && windows[i].Layer != floatingPanelLayer {
+			return &windows[i]
+		}
+	}
+	for i := range windows {
+		if isOtherSpaceWindow(windows[i]) && windows[i].Layer != floatingPanelLayer {
 			return &windows[i]
 		}
 	}
@@ -2843,6 +4225,7 @@ func (c *cuaSession) focusedWindow(ctx context.Context, pid any) ([]listedWindow
 	number, _ := pid.(float64)
 	c.mu.Lock()
 	record, ok := c.focus[int(number)]
+	sentInput := !c.input[int(number)].IsZero()
 	c.mu.Unlock()
 	if !ok {
 		return windows, frontKeyWindow(windows), nil
@@ -2855,18 +4238,38 @@ func (c *cuaSession) focusedWindow(ctx context.Context, pid any) ([]listedWindow
 	key, base, opened := &windows[index], windows[index].ZIndex, false
 	for i := range windows {
 		// An off-screen helper window, such as a Save panel's accessory
-		// view, never holds the keys. A floating utility panel (layer 3)
-		// hovers above ordinary windows without taking key focus from them.
-		// A titled window opened since the record wins even below it: Cua
-		// ranks a new TextEdit document under the documents TextEdit restored.
-		// An untitled one, such as a sheet, must rank above it, since Finder
-		// shows short-lived untitled windows.
+		// view, never holds the keys. Pre-existing or untitled floating utility
+		// panels (layer 3) hover above ordinary windows without taking key
+		// focus from them, whereas a newly opened named floating panel that
+		// appeared after input (such as Preview's Inspector or Adjust Color) is
+		// surfaced so focused reads discover it immediately. A titled window
+		// opened since the record wins even below it: Cua ranks a new TextEdit
+		// document under the documents TextEdit restored. An untitled one, such
+		// as a sheet, must rank above it, since Finder shows short-lived
+		// untitled windows.
 		w := windows[i]
-		if w.Layer == floatingPanelLayer && windows[index].Layer == 0 {
-			continue
+		if w.Layer == floatingPanelLayer && windows[index].Layer != floatingPanelLayer {
+			if record.known[w.WindowID] || strings.TrimSpace(w.Title) == "" || !sentInput {
+				continue
+			}
 		}
-		if w.IsOnScreen && !record.known[w.WindowID] && (w.ZIndex > base || w.Title != "") && (!opened || w.ZIndex > key.ZIndex) {
-			key, opened = &windows[i], true
+		if w.IsOnScreen && !record.known[w.WindowID] && (w.ZIndex > base || w.Title != "") {
+			if !opened {
+				key, opened = &windows[i], true
+				continue
+			}
+			// Prefer unseen ordinary/sheet/modal windows (layers != 3) over unseen
+			// layer-3 floating panels even though floating panels carry a higher z_index.
+			if key.Layer == floatingPanelLayer && w.Layer != floatingPanelLayer {
+				key = &windows[i]
+				continue
+			}
+			if key.Layer != floatingPanelLayer && w.Layer == floatingPanelLayer {
+				continue
+			}
+			if w.ZIndex > key.ZIndex {
+				key = &windows[i]
+			}
 		}
 	}
 	return windows, key, nil
@@ -2973,6 +4376,24 @@ func (c *cuaSession) record(pid int, window float64, windows []listedWindow) {
 	c.recordExcluding(pid, window, windows, nil)
 }
 
+// markFocusKnown adds windowID to c.focus[pid].known without altering the
+// tracked layer-0 baseline window.
+func (c *cuaSession) markFocusKnown(pid int, windowID float64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	rec, ok := c.focus[pid]
+	if !ok {
+		return
+	}
+	known := maps.Clone(rec.known)
+	if known == nil {
+		known = map[float64]bool{}
+	}
+	known[windowID] = true
+	rec.known = known
+	c.focus[pid] = rec
+}
+
 // recordExcluding sets window as the key window of app pid while omitting any
 // window IDs in exclude from known so unverified overlays such as Save sheets
 // still trigger keyboard focus checks.
@@ -3004,6 +4425,142 @@ var errNotSent = errors.New("nothing was sent")
 // front since, the user has taken over and nothing is sent. It never fronts
 // a window of an app that is already in front, which would end a rename
 // field or close a menu, and never redirects input to another window.
+// spaceSwitchWait bounds how long macOS gets to finish switching Spaces when
+// bringing an off-Space app window into view.
+var spaceSwitchWait = 1500 * time.Millisecond
+var spaceSwitchPoll = 150 * time.Millisecond
+
+// bringOtherSpaceWindowOnScreen switches macOS to the Space holding windowID
+// of pid. Calling cua-driver bring_to_front with window_id while the window is
+// off-Space can fail immediately because AXWindows excludes inactive Spaces;
+// activating the app at process level first (and falling back to a Launch
+// Services reopen if the app was already frontmost on another Space) lets
+// macOS complete the Space transition before verifying visibility.
+func (c *cuaSession) bringOtherSpaceWindowOnScreen(ctx context.Context, pid int, windowID float64) error {
+	if runtime.GOOS != "darwin" || pid <= 0 {
+		return nil
+	}
+	if own, err := c.isAgentChrome(ctx, float64(pid), windowID); err != nil {
+		return err
+	} else if own {
+		return errAgentChromeOffSpace
+	}
+	syncLeasedIfFront := func() {
+		if front, frontErr := frontmostPID(ctx); frontErr == nil && front == pid {
+			c.mu.Lock()
+			c.leased = pid
+			c.mu.Unlock()
+		}
+	}
+	if _, err := c.client.request(ctx, "tools/call", map[string]any{
+		"name":      "bring_to_front",
+		"arguments": map[string]any{"pid": float64(pid), "session": c.label},
+	}); err != nil {
+		return err
+	}
+	syncLeasedIfFront()
+
+	checkVisible := func() (done bool, windows []listedWindow, err error) {
+		windows, err = c.appWindows(ctx, float64(pid))
+		if err != nil {
+			return false, nil, err
+		}
+		if windowID > 0 {
+			idx := slices.IndexFunc(windows, func(item listedWindow) bool { return item.WindowID == windowID })
+			if idx < 0 {
+				return false, nil, fmt.Errorf("COMPUTER_WINDOW_NOT_FOUND: window %v closed while switching to its desktop: %w", windowID, errNotSent)
+			}
+			if windows[idx].IsOnScreen {
+				return true, windows, nil
+			}
+			if !isOtherSpaceWindow(windows[idx]) {
+				return false, nil, fmt.Errorf("COMPUTER_INPUT_NOT_SENT: window %v is minimized or hidden rather than open on another Space: %w", windowID, errNotSent)
+			}
+			return false, windows, nil
+		}
+		if slices.ContainsFunc(windows, func(item listedWindow) bool { return item.IsOnScreen && item.Layer != floatingPanelLayer }) {
+			return true, windows, nil
+		}
+		return false, windows, nil
+	}
+
+	finishOnScreen := func(windows []listedWindow) error {
+		syncLeasedIfFront()
+		if windowID <= 0 {
+			return nil
+		}
+		c.clearWindowOtherSpace(windowID)
+		c.setWindowAXUnresolved(windowID, false)
+		top := frontKeyWindow(windows)
+		if top != nil && top.WindowID != windowID {
+			// On a multi-window app on Space 2, process-level activation can
+			// bring a sibling window above windowID. Raise exact windowID now
+			// that it is on the active Space.
+			raiseRes, err := c.client.request(ctx, "tools/call", map[string]any{
+				"name":      "bring_to_front",
+				"arguments": map[string]any{"pid": float64(pid), "window_id": windowID, "session": c.label},
+			})
+			if err != nil {
+				return err
+			}
+			syncLeasedIfFront()
+			if !failed(raiseRes) {
+				c.remember(ctx, pid, windowID)
+			}
+		} else if top != nil && top.WindowID == windowID {
+			c.record(pid, windowID, windows)
+		}
+		return nil
+	}
+
+	// Phase 1: wait for process-level activation to complete macOS's Space swoosh.
+	activateBudget := min(spaceSwitchWait/3, 450*time.Millisecond)
+	activateDeadline := time.Now().Add(activateBudget)
+	for poll := 0; ; poll++ {
+		done, windows, err := checkVisible()
+		if err != nil {
+			return err
+		}
+		if done {
+			return finishOnScreen(windows)
+		}
+		if poll >= 2 && time.Now().After(activateDeadline) {
+			break
+		}
+		if err := sleepContext(ctx, spaceSwitchPoll); err != nil {
+			return err
+		}
+	}
+
+	// Phase 2: if pid was already frontmost (e.g. user swiped Spaces without
+	// clicking another app), activate alone does not switch Spaces; send one
+	// Launch Services reopen event and give it a fresh settle window.
+	if reopenMacApp(ctx, pid) {
+		syncLeasedIfFront()
+		reopenDeadline := time.Now().Add(spaceSwitchWait)
+		for {
+			done, windows, err := checkVisible()
+			if err != nil {
+				return err
+			}
+			if done {
+				return finishOnScreen(windows)
+			}
+			if time.Now().After(reopenDeadline) {
+				break
+			}
+			if err := sleepContext(ctx, spaceSwitchPoll); err != nil {
+				return err
+			}
+		}
+	}
+	syncLeasedIfFront()
+	if windowID > 0 {
+		return fmt.Errorf("COMPUTER_WINDOW_OFF_SPACE: window %v is open on another macOS desktop (Space) and macOS did not switch to it automatically; enable System Settings > Desktop & Dock > Mission Control > 'When switching to an application, switch to a Space with open windows for the application' or move the window to this desktop: %w", windowID, errNotSent)
+	}
+	return fmt.Errorf("COMPUTER_WINDOW_OFF_SPACE: the app with pid %d only has windows on another macOS desktop (Space) and macOS did not switch to it automatically; enable System Settings > Desktop & Dock > Mission Control > 'When switching to an application, switch to a Space with open windows for the application' or move the app to this desktop: %w", pid, errNotSent)
+}
+
 func (c *cuaSession) focusApp(ctx context.Context, name string, arguments map[string]any) error {
 	pid, window := arguments["pid"], arguments["window_id"]
 	number, ok := pid.(float64)
@@ -3013,7 +4570,7 @@ func (c *cuaSession) focusApp(ctx context.Context, name string, arguments map[st
 	if _, ok := window.(float64); window != nil && !ok {
 		return fmt.Errorf("COMPUTER_TARGET_REQUIRED: window_id must be a number: %w", errNotSent)
 	}
-	if window == nil && !keyboardInput(name, arguments) {
+	if window == nil && !keyboardInput(name, arguments) && name != "invoke_menu" {
 		return fmt.Errorf("COMPUTER_TARGET_REQUIRED: foreground input at an element or point needs pid and window_id: %w", errNotSent)
 	}
 	// A floating or modal panel sits above the app's ordinary windows without
@@ -3021,6 +4578,7 @@ func (c *cuaSession) focusApp(ctx context.Context, name string, arguments map[st
 	panel := window != nil && isModalPanel(ctx, pid, window)
 	isPointer := foregroundInput(name, arguments) && !keyboardInput(name, arguments)
 	var fronted any
+	switchedSpace := false
 	for attempt := range 4 {
 		front, err := c.checkFront(ctx, int(number))
 		if err != nil {
@@ -3041,7 +4599,14 @@ func (c *cuaSession) focusApp(ctx context.Context, name string, arguments map[st
 			if windowIdx >= 0 && windows[windowIdx].IsOnScreen {
 				targetIdx = windowIdx
 			} else if len(windows) > 0 {
-				otherSpace := windowIdx >= 0 && windows[windowIdx].OnCurrentSpace != nil && !*windows[windowIdx].OnCurrentSpace
+				otherSpace := windowIdx >= 0 && isOtherSpaceWindow(windows[windowIdx])
+				if otherSpace && !switchedSpace {
+					switchedSpace = true
+					if err := c.bringOtherSpaceWindowOnScreen(ctx, int(number), window.(float64)); err != nil {
+						return err
+					}
+					continue
+				}
 				fallback := frontKeyWindow(windows)
 				if (!otherSpace && fallback.IsOnScreen) || front == int(number) || attempt > 0 {
 					if !fallback.IsOnScreen || fallback.WindowID == window {
@@ -3050,6 +4615,12 @@ func (c *cuaSession) focusApp(ctx context.Context, name string, arguments map[st
 					return fmt.Errorf("COMPUTER_INPUT_NOT_SENT: window %v is not an on-screen focusable window of this app; the app's front window is window %v %q: %w. Act on window %v or pass only pid to follow the app's current focus", window, fallback.WindowID, fallback.Title, errNotSent, fallback.WindowID)
 				}
 			}
+		} else if window == nil && !panel && top != nil && isOtherSpaceWindow(*top) && !switchedSpace {
+			switchedSpace = true
+			if err := c.bringOtherSpaceWindowOnScreen(ctx, int(number), top.WindowID); err != nil {
+				return err
+			}
+			continue
 		}
 		if front == int(number) {
 			effectiveTop := top
@@ -3114,11 +4685,47 @@ func (c *cuaSession) focusApp(ctx context.Context, name string, arguments map[st
 		}
 		// Cua reports an activation it could not fully verify as an error,
 		// although the app may have come to the front; the next pass checks.
-		if _, err := c.client.request(ctx, "tools/call", map[string]any{"name": "bring_to_front", "arguments": arguments}); err != nil {
+		frontRes, err := c.client.request(ctx, "tools/call", map[string]any{"name": "bring_to_front", "arguments": arguments})
+		if err != nil {
 			return err
+		}
+		// When an alive app has zero open windows (e.g. TextEdit after closing
+		// its last document), cua-driver refuses bring_to_front({pid}). Activate
+		// the process directly so windowless hotkeys like Cmd+N succeed.
+		if fronted == nil && failed(frontRes) && strings.Contains(string(frontRes), "No eligible top-level windows found") {
+			if _, actErr := c.activateWindowlessApp(ctx, int(number)); actErr != nil {
+				return actErr
+			}
 		}
 	}
 	return nil
+}
+
+// activateWindowlessApp activates an alive macOS application with zero open
+// windows and waits up to 600 ms for frontmostPID to confirm it came forward.
+func (c *cuaSession) activateWindowlessApp(ctx context.Context, pid int) (bool, error) {
+	if pid <= 0 {
+		return false, nil
+	}
+	if _, _, alive := pidAppIdentity(ctx, pid); !alive {
+		return false, nil
+	}
+	activateAppPID(ctx, pid)
+	waitUntil := time.Now().Add(600 * time.Millisecond)
+	for {
+		if front, frontErr := frontmostPID(ctx); frontErr == nil && front == pid {
+			c.mu.Lock()
+			c.leased = front
+			c.mu.Unlock()
+			return true, nil
+		}
+		if time.Now().After(waitUntil) {
+			return false, nil
+		}
+		if sleepErr := sleepContext(ctx, 100*time.Millisecond); sleepErr != nil {
+			return false, sleepErr
+		}
+	}
 }
 
 // shows reports whether the app still shows window.
@@ -3154,9 +4761,43 @@ var isLingerHostApp = func(ctx context.Context, pid int) bool {
 	return false
 }
 
+// isOwnedBrowserPID reports whether pid belongs to this Operation's own
+// managed Playwright Chrome or isolated zero-CDP Agent Chrome process (never
+// the user's everyday Chrome), so switching between browser and desktop in the
+// same Operation does not trigger a false COMPUTER_USER_TOOK_OVER.
+func (c *cuaSession) isOwnedBrowserPID(ctx context.Context, pid int) bool {
+	if runtime.GOOS != "darwin" || pid <= 0 || c.op == nil || c.op.manager == nil {
+		return false
+	}
+	m := c.op.manager
+	if c.op.spec.AgentID != "" && strings.TrimSpace(m.options.StateDirectory) != "" {
+		m.mu.Lock()
+		nb := m.browsers[c.op.spec.AgentID]
+		m.mu.Unlock()
+		if nb != nil && nb.done != nil {
+			select {
+			case <-nb.done:
+				nb = nil
+			default:
+			}
+		}
+		if nb != nil {
+			sum := sha256.Sum256([]byte(c.op.spec.AgentID))
+			profile := filepath.Join(m.options.StateDirectory, "computer-tools", "browser-profiles", hex.EncodeToString(sum[:]))
+			if ownPID, _, err := agentChromePID(ctx, profile); err == nil && ownPID > 0 && ownPID == pid {
+				return true
+			}
+		}
+	}
+	m.mu.Lock()
+	ownsAgentChrome := m.agentChromeOwner == c.op
+	m.mu.Unlock()
+	return ownsAgentChrome && isIsolatedAntiBotBrowserPID(ctx, c.op, pid)
+}
+
 // checkFront returns the front app's pid, or refuses when the user has
 // brought an app forward that is neither the target, the Computer's own
-// last-fronted app, nor Linger itself.
+// last-fronted app, Linger itself, nor this Operation's own managed browser.
 func (c *cuaSession) checkFront(ctx context.Context, target int) (int, error) {
 	front, err := frontmostPID(ctx)
 	if err != nil {
@@ -3165,8 +4806,8 @@ func (c *cuaSession) checkFront(ctx context.Context, target int) (int, error) {
 	c.mu.Lock()
 	leased := c.leased
 	c.mu.Unlock()
-	if front != target && leased != 0 && front != leased && !isLingerHostApp(ctx, front) {
-		return 0, fmt.Errorf("COMPUTER_USER_TOOK_OVER: the user brought the app with pid %d to the front, so the Computer does not take the screen back by itself: %w. Ask the user, or call bring_to_front to continue", front, errNotSent)
+	if front != target && leased != 0 && front != leased && !isLingerHostApp(ctx, front) && !c.isOwnedBrowserPID(ctx, front) {
+		return 0, fmt.Errorf("COMPUTER_USER_TOOK_OVER: the user brought the app with pid %d to the front, so the Computer does not take the screen back by itself: %w. Ask the user, or if continuing an approved task call await app.bring_to_front() (or ui.computer.bring_to_front({pid, window_id}))", front, errNotSent)
 	}
 	return front, nil
 }
@@ -3319,6 +4960,7 @@ func (c *cuaSession) sendKeys(ctx context.Context, name string, arguments map[st
 	}
 	runes := []rune(text)
 	var result json.RawMessage
+	retriedDesktop := false
 	for sent := 0; sent == 0 || sent < len(runes); {
 		front, err := c.checkFront(ctx, pid)
 		if err == nil && front != pid {
@@ -3342,6 +4984,28 @@ func (c *cuaSession) sendKeys(ctx context.Context, name string, arguments map[st
 			return nil, err
 		}
 		if failed(result) {
+			if sent == 0 && !retriedDesktop && arguments["window_id"] != nil && isExactWindowFocusRefusal(result) {
+				// Inline editors (such as Finder's ShrinkToFit Text Field) and
+				// attached sheets can hold key focus inside the frontmost app
+				// while the parent AXWindow does not match exact-window focus.
+				// Verify the target app is still frontmost, then retry once via
+				// desktop scope (checked again by checkFront before dispatch).
+				retryFront, frontErr := c.checkFront(ctx, pid)
+				if frontErr != nil {
+					return nil, frontErr
+				}
+				if retryFront == pid {
+					if sessErr := c.startSession(ctx, "desktop"); sessErr != nil {
+						return nil, sessErr
+					}
+					delete(keys, "pid")
+					delete(keys, "window_id")
+					delete(keys, "delivery_mode")
+					keys["scope"], keys["session"] = "desktop", c.desktopLabel()
+					retriedDesktop = true
+					continue
+				}
+			}
 			if sent > 0 {
 				return nil, fmt.Errorf("COMPUTER_INPUT_PARTIAL: typed the first %d of %d characters, then the driver refused the rest; read the field before typing the rest", sent, len(runes))
 			}
@@ -3416,6 +5080,95 @@ func withModalWindowIDs(result json.RawMessage, modalIDs []uint32) json.RawMessa
 		return result
 	}
 	meta["modal_window_ids"] = merged
+	reply["_meta"] = meta
+	encoded, _ := json.Marshal(reply)
+	return encoded
+}
+
+// isEmptyWindowStateResult reports whether a non-error get_window_state reply
+// returned zero accessibility elements and no snapshot_id (as happens when
+// reading a macOS dialog/panel that just closed).
+func isEmptyWindowStateResult(result json.RawMessage) bool {
+	var parsed struct {
+		IsError    bool `json:"isError"`
+		Structured struct {
+			SnapshotID   string `json:"snapshot_id"`
+			ElementCount *int   `json:"element_count"`
+		} `json:"structuredContent"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if json.Unmarshal(result, &parsed) != nil || parsed.IsError {
+		return false
+	}
+	if parsed.Structured.SnapshotID != "" {
+		return false
+	}
+	if parsed.Structured.ElementCount != nil {
+		return *parsed.Structured.ElementCount == 0
+	}
+	for _, part := range parsed.Content {
+		if part.Type == "text" && strings.Contains(part.Text, "elements=0") && !strings.Contains(part.Text, "snapshot_id=") {
+			return true
+		}
+	}
+	return false
+}
+
+// withWindowClosed attaches structured _meta.window_closed=true metadata so
+// runtime helpers evict closed window handles without parsing prose.
+func withWindowClosed(result json.RawMessage) json.RawMessage {
+	var reply map[string]any
+	if json.Unmarshal(result, &reply) != nil {
+		return result
+	}
+	meta, _ := reply["_meta"].(map[string]any)
+	if meta == nil {
+		meta = map[string]any{}
+	}
+	meta["window_closed"] = true
+	reply["_meta"] = meta
+	encoded, _ := json.Marshal(reply)
+	return encoded
+}
+
+// withWindowOffscreen attaches structured _meta.window_offscreen=true metadata
+// so runtime helpers evict stale off-screen window handles without parsing prose.
+func withWindowOffscreen(result json.RawMessage) json.RawMessage {
+	var reply map[string]any
+	if json.Unmarshal(result, &reply) != nil {
+		return result
+	}
+	meta, _ := reply["_meta"].(map[string]any)
+	if meta == nil {
+		meta = map[string]any{}
+	}
+	meta["window_offscreen"] = true
+	reply["_meta"] = meta
+	encoded, _ := json.Marshal(reply)
+	return encoded
+}
+
+// withWindowOtherSpace attaches structured _meta.window_other_space=true (and
+// _meta.window_ax_unresolved=true / _meta.window_auto_surface when applicable)
+// so runtime helpers distinguish live windows on another macOS Space from
+// hidden/minimized ghost windows and honor focus takeover & browser isolation.
+func withWindowOtherSpace(result json.RawMessage, axUnresolved, autoSurface bool) json.RawMessage {
+	var reply map[string]any
+	if json.Unmarshal(result, &reply) != nil {
+		return result
+	}
+	meta, _ := reply["_meta"].(map[string]any)
+	if meta == nil {
+		meta = map[string]any{}
+	}
+	meta["window_other_space"] = true
+	if axUnresolved {
+		meta["window_ax_unresolved"] = true
+	}
+	meta["window_auto_surface"] = autoSurface
 	reply["_meta"] = meta
 	encoded, _ := json.Marshal(reply)
 	return encoded
@@ -3717,10 +5470,19 @@ func (c *cuaSession) launchApp(ctx context.Context, arguments map[string]any) (j
 				if !before[item.WindowID] {
 					text += " new"
 				}
-				if !item.IsOnScreen {
+				if isOtherSpaceWindow(item) {
+					text += " on another desktop (Space)"
+				} else if !item.IsOnScreen {
 					text += " not on this screen"
 				}
-				listed = append(listed, map[string]any{"window_id": item.WindowID, "title": item.Title, "new": !before[item.WindowID], "on_screen": item.IsOnScreen})
+				entry := map[string]any{"window_id": item.WindowID, "title": item.Title, "new": !before[item.WindowID], "on_screen": item.IsOnScreen}
+				if item.OnCurrentSpace != nil {
+					entry["on_current_space"] = *item.OnCurrentSpace
+				}
+				if item.Minimized {
+					entry["minimized"] = true
+				}
+				listed = append(listed, entry)
 			}
 			if runtime.GOOS == "darwin" {
 				c.recordWindowsList(pid, windows)
@@ -3745,6 +5507,9 @@ func (c *cuaSession) launchApp(ctx context.Context, arguments map[string]any) (j
 			text += "\n" + note
 			return json.Marshal(map[string]any{"content": []any{map[string]string{"type": "text", "text": text}}, "structuredContent": map[string]any{"pid": pid, "windows": listed, "note": note}})
 		}
+		if runtime.GOOS == "darwin" && pidErr == nil && prevFrontPID > 0 {
+			c.restoreFocusIfStolen(ctx, prevFrontPID, pid)
+		}
 		if err := sleepContext(ctx, 150*time.Millisecond); err != nil {
 			return nil, err
 		}
@@ -3766,8 +5531,8 @@ func includeAppWindow(item listedWindow) bool {
 	return (item.Layer == floatingPanelLayer || item.Layer == modalPanelLayer) && item.IsOnScreen && item.Bounds.Width > minVisiblePanelSide && item.Bounds.Height > minVisiblePanelSide
 }
 
-func (c *cuaSession) recordOffscreenWindows(flags map[uint32]bool) {
-	if len(flags) == 0 {
+func (c *cuaSession) recordMacVisibility(vis macWindowVisibility) {
+	if len(vis.offscreen) == 0 && len(vis.otherSpace) == 0 {
 		return
 	}
 	c.mu.Lock()
@@ -3775,13 +5540,44 @@ func (c *cuaSession) recordOffscreenWindows(flags map[uint32]bool) {
 	if c.offscreen == nil {
 		c.offscreen = map[uint32]bool{}
 	}
-	for id, isOff := range flags {
+	if c.otherSpace == nil {
+		c.otherSpace = map[uint32]bool{}
+	}
+	for id, isOff := range vis.offscreen {
 		if isOff {
 			c.offscreen[id] = true
 		} else {
 			delete(c.offscreen, id)
 		}
 	}
+	for id, isOther := range vis.otherSpace {
+		if isOther {
+			c.otherSpace[id] = true
+			delete(c.offscreen, id)
+		} else {
+			delete(c.otherSpace, id)
+		}
+	}
+}
+
+func (c *cuaSession) recordWindowSpaceState(windows []listedWindow) {
+	if runtime.GOOS != "darwin" || len(windows) == 0 {
+		return
+	}
+	vis := macWindowVisibility{
+		offscreen:  make(map[uint32]bool, len(windows)),
+		otherSpace: make(map[uint32]bool, len(windows)),
+	}
+	for _, item := range windows {
+		if item.WindowID <= 0 || isHelperMacWindow(item) {
+			continue
+		}
+		wid := uint32(item.WindowID)
+		other := isOtherSpaceWindow(item)
+		vis.otherSpace[wid] = other
+		vis.offscreen[wid] = !item.IsOnScreen && !other
+	}
+	c.recordMacVisibility(vis)
 }
 
 func (c *cuaSession) isWindowOffscreen(windowID any) bool {
@@ -3792,6 +5588,54 @@ func (c *cuaSession) isWindowOffscreen(windowID any) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.offscreen[uint32(wid)]
+}
+
+func (c *cuaSession) isWindowOtherSpace(windowID any) bool {
+	wid, ok := asFloat64(windowID)
+	if !ok || wid <= 0 {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.otherSpace[uint32(wid)]
+}
+
+func (c *cuaSession) clearWindowOtherSpace(windowID any) {
+	wid, ok := asFloat64(windowID)
+	if !ok || wid <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.otherSpace, uint32(wid))
+	delete(c.offscreen, uint32(wid))
+}
+
+func (c *cuaSession) setWindowAXUnresolved(windowID any, unresolved bool) {
+	wid, ok := asFloat64(windowID)
+	if !ok || wid <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if unresolved {
+		if c.axUnresolved == nil {
+			c.axUnresolved = map[uint32]bool{}
+		}
+		c.axUnresolved[uint32(wid)] = true
+		return
+	}
+	delete(c.axUnresolved, uint32(wid))
+}
+
+func (c *cuaSession) isWindowAXUnresolved(windowID any) bool {
+	wid, ok := asFloat64(windowID)
+	if !ok || wid <= 0 {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.axUnresolved[uint32(wid)]
 }
 
 func (c *cuaSession) setCoordScale(pid, windowID any, scale windowCoordScale) {
@@ -3822,7 +5666,43 @@ func (c *cuaSession) coordScaleFor(pid, windowID any) (windowCoordScale, bool) {
 	return scale, ok
 }
 
-var macPointerTools = map[string]bool{
+func (c *cuaSession) setLogicalScale(pid, windowID any, scale logicalWindowScale) {
+	key := windowSnapshotKey(pid, windowID)
+	if key == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.logicalScales == nil {
+		c.logicalScales = map[string]logicalWindowScale{}
+	}
+	if scale.scaleX <= 0 || scale.scaleY <= 0 || scale.winW <= 0 || scale.winH <= 0 {
+		delete(c.logicalScales, key)
+		return
+	}
+	c.logicalScales[key] = scale
+}
+
+func (c *cuaSession) logicalScaleFor(pid, windowID any, winW, winH float64) (float64, float64, bool) {
+	key := windowSnapshotKey(pid, windowID)
+	if key == "" {
+		return 0, 0, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	scale, ok := c.logicalScales[key]
+	if !ok || scale.scaleX <= 0 || scale.scaleY <= 0 {
+		return 0, 0, false
+	}
+	if winW > 0 && winH > 0 {
+		if scale.winW <= 0 || scale.winH <= 0 || math.Abs(scale.winW-winW) > 2 || math.Abs(scale.winH-winH) > 2 {
+			return 0, 0, false
+		}
+	}
+	return scale.scaleX, scale.scaleY, true
+}
+
+var windowPointerTools = map[string]bool{
 	"click":        true,
 	"double_click": true,
 	"right_click":  true,
@@ -3831,8 +5711,8 @@ var macPointerTools = map[string]bool{
 	"scroll":       true,
 }
 
-func (c *cuaSession) scaleMacPointerArgs(name string, arguments map[string]any) {
-	if !macPointerTools[name] {
+func (c *cuaSession) scalePointerArgs(name string, arguments map[string]any) {
+	if !windowPointerTools[name] {
 		return
 	}
 	pid := arguments["pid"]
@@ -3874,6 +5754,15 @@ func (c *cuaSession) restoreFocusIfStolenForOS(ctx context.Context, goos string,
 	if goos != "darwin" || prevFrontPID <= 0 || targetPID <= 0 || prevFrontPID == targetPID {
 		return
 	}
+	c.mu.Lock()
+	leased := c.leased
+	c.mu.Unlock()
+	if leased == targetPID && (isLingerHostApp(ctx, prevFrontPID) || c.isOwnedBrowserPID(ctx, prevFrontPID)) {
+		// targetPID is already this session's actively leased foreground app
+		// and prevFrontPID was Linger or our own managed browser, not a user
+		// app takeover; do not push targetPID away and poison our own lease.
+		return
+	}
 	currentFront, err := frontmostPID(ctx)
 	if err != nil || currentFront != targetPID {
 		return
@@ -3888,16 +5777,24 @@ func (c *cuaSession) appWindows(ctx context.Context, pid any) ([]listedWindow, e
 		return nil, err
 	}
 	var listed struct {
+		IsError    bool `json:"isError"`
 		Structured struct {
 			Windows []listedWindow `json:"windows"`
 		} `json:"structuredContent"`
 	}
-	_ = json.Unmarshal(result, &listed)
+	if err := json.Unmarshal(result, &listed); err != nil {
+		return nil, err
+	}
+	if listed.IsError {
+		return nil, errors.New("list_windows returned an error")
+	}
 	windows := slices.DeleteFunc(listed.Structured.Windows, func(item listedWindow) bool { return !includeAppWindow(item) })
-	// A minimized window or one on another Space does not hold the keys.
+	c.recordWindowSpaceState(windows)
+	// Prefer current-Space visible windows first, then open other-Space windows,
+	// then minimized or hidden windows.
 	slices.SortStableFunc(windows, func(a, b listedWindow) int {
-		if a.IsOnScreen != b.IsOnScreen {
-			return map[bool]int{true: -1, false: 1}[a.IsOnScreen]
+		if ra, rb := windowVisibilityRank(a), windowVisibilityRank(b); ra != rb {
+			return rb - ra
 		}
 		return b.ZIndex - a.ZIndex
 	})

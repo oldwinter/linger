@@ -248,10 +248,8 @@ func heuristicRecommendation(hw HardwareProfile, nowStr string) PeerConfigRecomm
 		memGB = hw.VRAMTotalGB
 	}
 
-	bestQuant := "Q4_K_M"
-	slots := uint64(1)
-	ctxWindow := uint64(8192)
-	kvQuant := "q8_0"
+	var bestQuant, kvQuant string
+	var slots, ctxWindow uint64
 	engine := "llama.cpp"
 
 	switch {

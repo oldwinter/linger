@@ -108,7 +108,7 @@ func (r *Runner) probeJSONSchemaCaseA(
 	raw := stripMarkdownJSONFence(call.content)
 	var doc map[string]any
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
-		return AgentProbeCaseResult{
+		return AgentProbeCaseResult{ //nolint:nilerr // malformed model output is reported as a failed probe case
 			CaseID:    "json_schema_task_plan",
 			Category:  agentProbeCategoryJSONSchema,
 			Passed:    false,
@@ -177,7 +177,7 @@ func (r *Runner) probeJSONSchemaCaseB(
 	raw := stripMarkdownJSONFence(call.content)
 	var doc map[string]any
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
-		return AgentProbeCaseResult{
+		return AgentProbeCaseResult{ //nolint:nilerr // malformed model output is reported as a failed probe case
 			CaseID:    "json_schema_nested_filter",
 			Category:  agentProbeCategoryJSONSchema,
 			Passed:    false,
