@@ -777,7 +777,10 @@ describe("VoiceTtsSection inside VoiceSettingsPage", () => {
     expect(within(modal).getByRole("alert")).toHaveTextContent(
       "ONNX runtime DLL failed to initialize",
     );
-    expect(within(section).getAllByRole("alert")).toHaveLength(2);
+    expect(within(section).getByRole("alert")).toHaveTextContent(
+      "ONNX runtime DLL failed to initialize",
+    );
+    expect(screen.getAllByRole("alert")).toHaveLength(2);
 
     // Clicking Use on a downloaded model with no default voice switches to local and clears tts_voice: null.
     fireEvent.click(
