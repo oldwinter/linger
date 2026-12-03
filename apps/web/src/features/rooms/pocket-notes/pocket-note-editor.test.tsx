@@ -90,4 +90,30 @@ describe("PocketNoteEditor", () => {
     expect(onChange).not.toHaveBeenCalled();
     expect(onFull).toHaveBeenCalledOnce();
   });
+
+  it("forwards non-IME Escape keydown events before ProseMirror captures keyCode 27", () => {
+    const onEscape = vi.fn(() => true);
+    render(
+      <PocketNoteEditor
+        ref={createRef()}
+        value="Draft"
+        maxLength={20000}
+        onChange={vi.fn()}
+        onEscape={onEscape}
+        onFull={vi.fn()}
+      />,
+    );
+    const editor = screen.getByRole("textbox");
+
+    fireEvent.keyDown(editor, {
+      isComposing: true,
+      key: "Escape",
+      keyCode: 27,
+    });
+    fireEvent.keyDown(editor, { key: "Escape", keyCode: 229 });
+    expect(onEscape).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(editor, { key: "Escape", keyCode: 27 });
+    expect(onEscape).toHaveBeenCalledOnce();
+  });
 });

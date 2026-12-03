@@ -104,6 +104,7 @@ export function PocketNoteEditor({
   fitContent,
   maxLength,
   onChange,
+  onEscape,
   onFull,
   ref,
   value,
@@ -112,6 +113,8 @@ export function PocketNoteEditor({
   fitContent?: boolean;
   maxLength: number;
   onChange: (value: string) => void;
+  /** Runs on non-IME Escape before ProseMirror prevents default on keyCode 27. */
+  onEscape?: (event: KeyboardEvent) => boolean;
   onFull: () => void;
   ref: Ref<PocketNoteEditorHandle>;
   value: string;
@@ -120,6 +123,9 @@ export function PocketNoteEditor({
   const view = useRef<EditorView | null>(null);
   const [initialDoc] = useState(() => parseNote(value));
   const changed = useEffectEvent(onChange);
+  const escape = useEffectEvent(
+    (event: KeyboardEvent) => onEscape?.(event) ?? false,
+  );
   const full = useEffectEvent(onFull);
   const t = useT();
   const label = t(m.todayNote);
@@ -171,6 +177,18 @@ export function PocketNoteEditor({
       attributes: attributes(),
       clipboardTextParser: (text) => new Slice(parseNote(text).content, 0, 0),
       clipboardTextSerializer: (slice) => noteText(slice.content),
+      handleKeyDown(editor, event) {
+        if (
+          event.key !== "Escape" ||
+          event.defaultPrevented ||
+          editor.composing ||
+          event.isComposing ||
+          event.keyCode === 229
+        ) {
+          return false;
+        }
+        return escape(event);
+      },
       handleDOMEvents: {
         paste(editor, event) {
           const text = event.clipboardData?.getData("text/plain");

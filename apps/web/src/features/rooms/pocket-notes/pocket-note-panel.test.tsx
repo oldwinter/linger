@@ -112,7 +112,7 @@ function renderPanel(
       </TeamHubRuntimeProvider>
     </QueryClientProvider>,
   );
-  return { onClose, runtime };
+  return { anchor, onClose, runtime };
 }
 
 async function openAllNotes() {
@@ -608,6 +608,132 @@ describe("PocketNotePanel jump to today", () => {
 
     fireEvent.keyDown(document, { key: "Escape" });
     expect(onClose).toHaveBeenCalledOnce();
+  });
+});
+
+describe("PocketNotePanel Escape from focused editor", () => {
+  it("closes from the focused editor on Escape with keyCode 27, saves unsaved text, and restores anchor focus", async () => {
+    const putTodayPocketNote = vi.fn((text: string) =>
+      note("2026-10-01", text),
+    );
+    const { anchor, onClose } = renderPanel(
+      async () => page([note("2026-10-01", "Initial text")]),
+      putTodayPocketNote,
+    );
+    document.body.append(anchor);
+    try {
+      const editor = await screen.findByRole("textbox", {
+        name: "Today’s note",
+      });
+      expect(editor).toHaveFocus();
+
+      pasteText(editor, " appended");
+      const escapeEvent = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "Escape",
+        keyCode: 27,
+      });
+      act(() => {
+        editor.dispatchEvent(escapeEvent);
+      });
+
+      expect(escapeEvent.defaultPrevented).toBe(true);
+      await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+      expect(putTodayPocketNote).toHaveBeenCalledWith("Initial text appended");
+      await waitFor(() => expect(anchor).toHaveFocus());
+    } finally {
+      anchor.remove();
+    }
+  });
+
+  it("ignores Escape from the focused editor during IME composition", async () => {
+    const { onClose } = renderPanel(async () =>
+      page([note("2026-10-01", "Draft")]),
+    );
+    const editor = await screen.findByRole("textbox", {
+      name: "Today’s note",
+    });
+    expect(editor).toHaveFocus();
+
+    fireEvent.keyDown(editor, {
+      isComposing: true,
+      key: "Escape",
+      keyCode: 27,
+    });
+    fireEvent.keyDown(editor, {
+      key: "Escape",
+      keyCode: 229,
+    });
+
+    expect(onClose).not.toHaveBeenCalled();
+    expect(editor).toHaveFocus();
+  });
+
+  it("keeps the panel open on Escape from the focused editor while an inner menu or dialog is open", async () => {
+    const { anchor, onClose } = renderPanel(async () =>
+      page([note("2026-10-01", "Draft")]),
+    );
+    document.body.append(anchor);
+    const menu = document.createElement("div");
+    menu.setAttribute("role", "menu");
+    const modal = document.createElement("dialog");
+    modal.setAttribute("open", "");
+    const expandedTrigger = document.createElement("button");
+    expandedTrigger.setAttribute("aria-expanded", "true");
+    const innerAlert = document.createElement("div");
+    innerAlert.setAttribute("role", "alertdialog");
+    try {
+      const editor = await screen.findByRole("textbox", {
+        name: "Today’s note",
+      });
+      const panel = screen.getByRole("dialog", { name: "Pocket notes" });
+      expect(editor).toHaveFocus();
+
+      document.body.append(menu);
+      fireEvent.keyDown(editor, { key: "Escape", keyCode: 27 });
+      expect(onClose).not.toHaveBeenCalled();
+      menu.remove();
+
+      panel.append(expandedTrigger);
+      fireEvent.keyDown(editor, { key: "Escape", keyCode: 27 });
+      expect(onClose).not.toHaveBeenCalled();
+      expandedTrigger.remove();
+
+      document.body.append(modal);
+      fireEvent.keyDown(editor, { key: "Escape", keyCode: 27 });
+      expect(onClose).not.toHaveBeenCalled();
+      modal.remove();
+
+      panel.append(innerAlert);
+      fireEvent.keyDown(editor, { key: "Escape", keyCode: 27 });
+      expect(onClose).not.toHaveBeenCalled();
+      innerAlert.remove();
+
+      // Already-prevented Escape (e.g. handled by a capture-phase inner popup) also leaves the panel open.
+      const preventedEscape = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: "Escape",
+        keyCode: 27,
+      });
+      preventedEscape.preventDefault();
+      act(() => {
+        editor.dispatchEvent(preventedEscape);
+      });
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Once inner overlays are gone, Escape from the focused editor closes cleanly.
+      fireEvent.keyDown(editor, { key: "Escape", keyCode: 27 });
+      await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+      await waitFor(() => expect(anchor).toHaveFocus());
+    } finally {
+      menu.remove();
+      modal.remove();
+      expandedTrigger.remove();
+      innerAlert.remove();
+      anchor.remove();
+    }
   });
 });
 
