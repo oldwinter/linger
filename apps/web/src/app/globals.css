@@ -4358,6 +4358,86 @@ button.question-choice:focus-visible {
   box-shadow: inset 0 0 0 1px var(--app-border-strong);
 }
 
+/* Reclaim the side action gutter whenever the chat column itself is narrow
+   (for example at 1024px with expanded navigation or in a 3-column split with
+   the right panel open), placing row actions below the message instead of
+   squeezing cards or clipping actions. */
+@container (max-width: 560px) {
+  .room-message-card,
+  .room-message-card[data-has-read-aloud="true"] {
+    --message-actions-room: 0px;
+  }
+
+  .room-message-card.has-wide-card > .room-message-content {
+    width: calc(100% - 44px);
+    max-width: calc(100% - 44px);
+  }
+
+  .room-message-bubble:has(> .message-row-actions) {
+    margin-bottom: 36px;
+  }
+
+  .room-message-bubble > .message-row-actions {
+    top: calc(100% + 2px);
+    right: auto;
+    left: 0;
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    transform: none;
+  }
+
+  .room-message-card[data-current-actor="true"]
+    .room-message-bubble
+    > .message-row-actions {
+    right: 0;
+    left: auto;
+    margin: 0;
+  }
+
+  .room-message-body-line:has(> .message-row-actions) {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .room-message-card[data-current-actor="true"]
+    .room-message-body-line:has(> .message-row-actions) {
+    align-items: flex-end;
+  }
+
+  .room-message-card .room-message-body-line > .message-row-actions,
+  .room-message-card[data-current-actor="true"]
+    .room-message-body-line
+    > .message-row-actions,
+  .room-message-card.has-wide-card
+    .room-message-body-line
+    > .message-row-actions {
+    position: static;
+    top: auto;
+    right: auto;
+    left: auto;
+    margin: 2px 0 0;
+    padding: 0;
+    background: transparent;
+    transform: none;
+  }
+
+  .room-message-bubble[data-has-reactions="true"] {
+    padding-bottom: var(--chat-bubble-padding-y);
+  }
+
+  .room-message-bubble + .message-reactions {
+    margin-top: 4px;
+    padding-left: 0;
+  }
+
+  .room-message-card[data-current-actor="true"]
+    .room-message-bubble
+    + .message-reactions {
+    padding-right: 0;
+  }
+}
+
 @media (pointer: coarse), (max-width: 47.999rem) {
   .document-comment-input {
     padding-block: 10px;
