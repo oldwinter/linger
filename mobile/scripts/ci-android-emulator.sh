@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Boot a headless KVM-accelerated Android x86_64 emulator on Linux CI runners
+# (ubuntu-latest), wait for full boot + PackageManager readiness, execute the
+# given command after `--`, and tear down the emulator cleanly on exit.
+#
+# Usage:
+#   mobile/scripts/ci-android-emulator.sh [options] -- <command> [args...]
+
+AVD_NAME="${ANDROID_E2E_AVD_NAME:-linger-api34-x86_64}"
+SYSTEM_IMAGE="${ANDROID_E2E_SYSTEM_IMAGE:-system-images;android-34;default;x86_64}"
+ABI="${ANDROID_E2E_ABI:-x86_64}"
+TAG="${ANDROID_E2E_TAG:-default}"
+DEVICE_PROFILE="${ANDROID_E2E_DEVICE:-pixel_6}"
+BOOT_TIMEOUT="${ANDROID_E2E_BOOT_TIMEOUT:-300}"
+ARTIFACTS_DIR="${ANDROID_E2E_ARTIFACTS_DIR:-mobile/.artifacts/android-e2e}"
+DRY_RUN=false
+
+usage() {
+  cat <<'EOF'
+Usage: ci-android-emulator.sh [options] -- <command> [args...]
+
+Options:
+  --avd-name <name>         AVD name (default: linger-api34-x86_64)
+  --system-image <pkg>      sdkmanager system image package (default: system-images;android-34;default;x86_64)
+  --abi <abi>               AVD ABI (default: x86_64)
+  --tag <tag>               AVD system image tag (default: default)
+  --device <profile>        avdmanager hardware profile (default: pixel_6)
+  --boot-timeout <seconds>  Emulator boot timeout in seconds (default: 300)
+  --artifacts-dir <dir>     Directory to store emulator.log (default: mobile/.artifacts/android-e2e)
+  --dry-run                 Validate options and print the planned emulator command without booting
+  -h, --help                Show this help message
+EOF
+}
+
+require_arg() {
+  if [[ $# -lt 2 || -z "$2" ]]; then
+    echo "ci-android-emulator.sh: option $1 requires a value" >&2
+    exit 2
+  fi
+}
+
+while (($# > 0)); do
+  case "$1" in
+    --avd-name)
+      require_arg "$@"
+      AVD_NAME="$2"
+      shift 2
+      ;;
+    --system-image)
+      require_arg "$@"
+      SYSTEM_IMAGE="$2"
+      shift 2
+      ;;
+    --abi)
+      require_arg "$@"
+      ABI="$2"
+      shift 2
+      ;;
+    --tag)
+      require_arg "$@"
+      TAG="$2"
+      shift 2
+      ;;
+    --device)
+      require_arg "$@"
+      DEVICE_PROFILE="$2"
+      shift 2
+      ;;
+    --boot-timeout)
+      require_arg "$@"
+      BOOT_TIMEOUT="$2"
+      shift 2
+      ;;
+    --artifacts-dir)
+      require_arg "$@"
+      ARTIFACTS_DIR="$2"
+      shift 2
+      ;;
+    --dry-run)
+      DRY_RUN=true
+      shift
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      break
+      ;;
+    *)
+      echo "ci-android-emulator.sh: unknown option: $1 (pass '-- <command>' before the target command)" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if (($# == 0)); then
+  echo "ci-android-emulator.sh: missing target command after '--'" >&2
+  usage >&2
+  exit 2
+fi
+
+if ! [[ "$BOOT_TIMEOUT" =~ ^[0-9]+$ ]] || ((BOOT_TIMEOUT <= 0)); then
+  echo "ci-android-emulator.sh: --boot-timeout must be a positive integer (got '$BOOT_TIMEOUT')" >&2
+  exit 2
+fi
+
+EMULATOR_ARGS=(
+  -avd "$AVD_NAME"
+  -no-window
+  -no-audio
+  -no-boot-anim
+  -gpu swiftshader_indirect
+  -no-snapshot-save
+  -camera-back emulated
+  -camera-front emulated
+  -wipe-data
+)
+
+if [[ "$DRY_RUN" == true ]]; then
+  echo "[ci-android-emulator] dry-run"
+  echo "  avd_name:      ${AVD_NAME}"
+  echo "  system_image:  ${SYSTEM_IMAGE}"
+  echo "  abi/tag:       ${ABI}/${TAG}"
+  echo "  device:        ${DEVICE_PROFILE}"
+  echo "  boot_timeout:  ${BOOT_TIMEOUT}s"
+  echo "  artifacts_dir: ${ARTIFACTS_DIR}"
+  echo "  emulator_cmd:  emulator ${EMULATOR_ARGS[*]}"
+  echo "  target_cmd:    $*"
+  exit 0
+fi
+
+SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+export ANDROID_HOME="$SDK_ROOT"
+export ANDROID_SDK_ROOT="$SDK_ROOT"
+export PATH="${SDK_ROOT}/emulator:${SDK_ROOT}/platform-tools:${SDK_ROOT}/cmdline-tools/latest/bin:${PATH}"
+
+for bin in avdmanager emulator adb; do
+  if ! command -v "$bin" >/dev/null 2>&1; then
+    echo "ci-android-emulator.sh: required tool '$bin' not found under SDK '${SDK_ROOT}'" >&2
+    exit 1
+  fi
+done
+
+if [[ "$(uname -s)" == "Linux" ]]; then
+  if [[ ! -e /dev/kvm ]]; then
+    echo "ci-android-emulator.sh: /dev/kvm is unavailable on this Linux host; hardware acceleration is required for x86_64 emulator" >&2
+    exit 1
+  fi
+  if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+    echo "ci-android-emulator.sh: /dev/kvm is not readable/writable by $(id -un); enable kvm group/udev permissions first" >&2
+    exit 1
+  fi
+fi
+
+mkdir -p "$ARTIFACTS_DIR"
+EMULATOR_LOG="${ARTIFACTS_DIR}/emulator.log"
+AVD_DIR="${ANDROID_AVD_HOME:-${HOME}/.android/avd}/${AVD_NAME}.avd"
+
+ensure_avd_prop() {
+  local file="$1"
+  local key="$2"
+  local value="$3"
+  if grep -q "^${key}=" "$file" 2>/dev/null; then
+    local tmp="${file}.tmp"
+    awk -v k="$key" -v v="$value" 'index($0, k "=") == 1 { print k "=" v; next } { print }' "$file" >"$tmp"
+    mv "$tmp" "$file"
+  else
+    printf '%s=%s\n' "$key" "$value" >>"$file"
+  fi
+}
+
+echo "[ci-android-emulator] creating fresh AVD '${AVD_NAME}' (${SYSTEM_IMAGE}, device=${DEVICE_PROFILE})"
+echo "no" | avdmanager create avd \
+  --force \
+  --name "$AVD_NAME" \
+  --package "$SYSTEM_IMAGE" \
+  --device "$DEVICE_PROFILE" \
+  --tag "$TAG" \
+  --abi "$ABI"
+
+if [[ -f "${AVD_DIR}/config.ini" ]]; then
+  ensure_avd_prop "${AVD_DIR}/config.ini" "hw.camera.back" "emulated"
+  ensure_avd_prop "${AVD_DIR}/config.ini" "hw.camera.front" "emulated"
+  ensure_avd_prop "${AVD_DIR}/config.ini" "hw.keyboard" "yes"
+  ensure_avd_prop "${AVD_DIR}/config.ini" "hw.ramSize" "2048"
+  ensure_avd_prop "${AVD_DIR}/config.ini" "disk.dataPartition.size" "2048M"
+fi
+
+EMU_PID=""
+cleanup() {
+  local rc=$?
+  echo "[ci-android-emulator] shutting down emulator..."
+  adb emu kill >/dev/null 2>&1 || true
+  if [[ -n "$EMU_PID" ]] && kill -0 "$EMU_PID" >/dev/null 2>&1; then
+    kill "$EMU_PID" >/dev/null 2>&1 || true
+    wait "$EMU_PID" >/dev/null 2>&1 || true
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+
+adb start-server
+echo "[ci-android-emulator] launching emulator (log: ${EMULATOR_LOG})"
+emulator "${EMULATOR_ARGS[@]}" >"$EMULATOR_LOG" 2>&1 &
+EMU_PID=$!
+
+deadline=$((SECONDS + BOOT_TIMEOUT))
+booted=false
+while ((SECONDS < deadline)); do
+  if ! kill -0 "$EMU_PID" >/dev/null 2>&1; then
+    echo "ci-android-emulator.sh: emulator process exited prematurely:" >&2
+    tail -n 60 "$EMULATOR_LOG" >&2 || true
+    exit 1
+  fi
+  if [[ "$(adb get-state 2>/dev/null || true)" == "device" ]]; then
+    boot_completed="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n' || true)"
+    if [[ "$boot_completed" == "1" ]]; then
+      if adb shell pm path android >/dev/null 2>&1; then
+        booted=true
+        break
+      fi
+    fi
+  fi
+  sleep 2
+done
+
+if [[ "$booted" != true ]]; then
+  echo "ci-android-emulator.sh: emulator failed to finish booting within ${BOOT_TIMEOUT}s" >&2
+  adb devices -l >&2 || true
+  tail -n 80 "$EMULATOR_LOG" >&2 || true
+  exit 1
+fi
+
+echo "[ci-android-emulator] emulator booted cleanly"
+adb devices -l
+adb shell wm dismiss-keyguard >/dev/null 2>&1 || true
+adb shell input keyevent 82 >/dev/null 2>&1 || true
+adb shell settings put global window_animation_scale 0 >/dev/null 2>&1 || true
+adb shell settings put global transition_animation_scale 0 >/dev/null 2>&1 || true
+adb shell settings put global animator_duration_scale 0 >/dev/null 2>&1 || true
+
+echo "[ci-android-emulator] executing: $*"
+"$@"

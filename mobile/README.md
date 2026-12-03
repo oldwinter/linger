@@ -122,11 +122,18 @@ make test
 make golden
 make build-e2e
 make build-release
+
+# Run real Android device/emulator E2E (auto-detects ABI, installs APK, tests camera permissions,
+# TLS 1.3 deep-link pairing over adb reverse, 5-tab navigation, screenshots, and logcat):
+make test-android-e2e
+# Or test a prebuilt APK on a specific USB/wireless device (watch live with `scrcpy -s <serial>`):
+make test-android-e2e SERIAL=<device-serial> APK=/path/to/lingerx-0.1.0.apk
 ```
 
 The `go test -race -count=1 ./...` suite includes:
 
 - **Cross-Stack E2E (`internal/e2e/companion_gateway_e2e_test.go`)**: Boots a real TeamHub-compatible HTTP/SSE upstream and the real Node `apps/desktop/src/main/companion/standalone.ts` TLS 1.3 gateway, proving SPKI pinning rejection/acceptance, QR & PIN pairing, 5-attempt `PAIRING_LOCKED`, live `/v0/events` SSE delivery, all 5 tabs' `/v0/*` proxy flows, SQLite offline Pocket Note outbox drain, token rotation (`401` on old token), unpair instant SSE termination, and CSRF/Host/forbidden-path `403` defenses.
+- **Android Emulator & Physical Device E2E (`internal/androide2e`, `cmd/android-e2e`, `scripts/android-e2e.sh`)**: Installs and runs the real APK on an Android emulator or USB/wireless phone, verifies `AndroidManifest` permissions and `lingerx://` / `linger://` deep-link registration, tests `CAMERA` permission revoke/grant + Scan QR behavior, executes a real TLS 1.3 SPKI-pinned deep-link pairing handshake against an in-process Companion Gateway over `adb reverse`, sweeps all 5 tabs via MyGo's `AccessibilityNodeProvider` + UIAutomator (supporting both English and Simplified Chinese locales), validates every captured screenshot is non-blank, and audits `logcat` for zero crashes/ANRs/panics. See [docs/ANDROID_E2E.md](./docs/ANDROID_E2E.md) for local phone (`adb` + `scrcpy`) and CI setup.
 - **Golden UI, Foldable, & Bilingual Safety Tests**: Pixel-verified `390x844` Town Light & Town Dark snapshots in both English and Simplified Chinese (`zh-Hans`), `320x640` / `390x844` / `420x800` Chinese viewport overflow checks (`internal/shell/theme_i18n_test.go`), dynamic fold/unfold & hinge-aligned layout tests covering Android foldables (`344x882` cover, `720x840` Z Fold, `800x840` Pixel Fold) and iPhone Duo (`466x678` cover with right-edge status pillar, `669x951` unfolded portrait, `951x669` unfolded landscape) (`internal/layout/layout_test.go`, `internal/shell/foldable_test.go`), and ICU MessageFormat catalog parity & plural/interpolation checks (`internal/i18n/catalog_test.go`).
 - **Desktop Companion Tests**: Run `make check-desktop` from the repository root to validate the Electron gateway, mDNS responder, pairing store, QR generator, TLS material, tray wiring, and bilingual Mobile Companion pairing window (`apps/desktop/src/shell/mobile-companion.html`).
 
@@ -154,11 +161,14 @@ mygo build -platform ios/simulator
 # iOS Device (requires Apple signing team configured in Xcode / mygo.json):
 mygo build -platform ios/arm64
 
-# Android ARM64 APK (requires JDK 17 + Android SDK/NDK + CMake):
+# Android ARM64 APK for physical devices (requires JDK 17 + Android SDK/NDK + CMake):
 mygo build -platform android/arm64
+
+# Android x86_64 APK for Linux KVM emulators:
+mygo build -platform android/amd64
 ```
 
-GitHub Actions automates Go vet/race tests, iOS Simulator builds (`macos-latest`), Android ARM64 APK builds (`ubuntu-latest`), and Desktop Companion checks in [`.github/workflows/mobile-ci.yml`](../.github/workflows/mobile-ci.yml).
+GitHub Actions automates Go vet/race tests, iOS Simulator builds (`macos-26-intel`), Android ARM64 APK builds (`ubuntu-latest`), Android x86_64 KVM Emulator E2E verification (`ubuntu-latest`), and Desktop Companion checks in [`.github/workflows/mobile-ci.yml`](../.github/workflows/mobile-ci.yml).
 
 ---
 

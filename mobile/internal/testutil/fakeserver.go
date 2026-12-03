@@ -127,6 +127,13 @@ func (f *FakeServer) CancelledBackgroundTaskIDs() []string {
 	return append([]string(nil), f.CancelledBackgroundTasks...)
 }
 
+// SnapshotRequestedEndpoints returns a thread-safe copy of recorded "METHOD /path" requests.
+func (f *FakeServer) SnapshotRequestedEndpoints() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.RequestedEndpoints...)
+}
+
 // SeedAllFixtures populates rich fixtures for all 5 tabs (Wave C-1 Rooms & Live Ops
 // plus Wave C-2 Work, Library, Wiki, Memory, and Settings) on one unified FakeServer.
 func (f *FakeServer) SeedAllFixtures() {
