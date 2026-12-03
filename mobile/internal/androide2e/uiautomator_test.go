@@ -89,3 +89,19 @@ func TestPermissionDialogDetection(t *testing.T) {
 		t.Fatalf("unexpected deny button: ok=%v node=%+v", ok, deny)
 	}
 }
+
+func TestANRDialogDetection(t *testing.T) {
+	xmlDump := `<hierarchy rotation="0">
+  <node text="LingerX isn't responding" resource-id="android:id/alertTitle" package="android" class="android.widget.TextView" bounds="[133,1033][947,1104]" />
+  <node text="Close app" resource-id="android:id/aerr_close" package="android" class="android.widget.Button" clickable="true" enabled="true" bounds="[70,1143][1010,1269]" />
+  <node text="Wait" resource-id="android:id/aerr_wait" package="android" class="android.widget.Button" clickable="true" enabled="true" bounds="[70,1269][1010,1395]" />
+</hierarchy>`
+
+	nodes, err := ParseUIHierarchy(xmlDump)
+	if err != nil {
+		t.Fatalf("ParseUIHierarchy: %v", err)
+	}
+	if !IsANRDialogVisible(nodes) {
+		t.Fatal("expected ANR dialog to be detected")
+	}
+}

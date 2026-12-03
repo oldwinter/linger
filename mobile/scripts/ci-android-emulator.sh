@@ -200,8 +200,24 @@ fi
 ensure_avd_prop "${AVD_DIR}/config.ini" "hw.camera.back" "emulated"
 ensure_avd_prop "${AVD_DIR}/config.ini" "hw.camera.front" "emulated"
 ensure_avd_prop "${AVD_DIR}/config.ini" "hw.keyboard" "yes"
-ensure_avd_prop "${AVD_DIR}/config.ini" "hw.ramSize" "2048"
+ensure_avd_prop "${AVD_DIR}/config.ini" "hw.cpu.ncore" "2"
+ensure_avd_prop "${AVD_DIR}/config.ini" "hw.ramSize" "3072"
 ensure_avd_prop "${AVD_DIR}/config.ini" "disk.dataPartition.size" "2048M"
+ensure_avd_prop "${AVD_DIR}/config.ini" "fastboot.forceColdBoot" "yes"
+ensure_avd_prop "${AVD_DIR}/config.ini" "hw.gpu.enabled" "yes"
+ensure_avd_prop "${AVD_DIR}/config.ini" "hw.gpu.mode" "swiftshader_indirect"
+# Use a compact phone display (360x720 dp @ 240dpi = 540x1080 px, ~4.45x fewer
+# pixels than pixel_6's 1080x2400) so CPU-bound SwiftShader renders frames fast
+# enough to avoid FocusEvent ANRs on headless CI runners.
+ensure_avd_prop "${AVD_DIR}/config.ini" "hw.lcd.width" "540"
+ensure_avd_prop "${AVD_DIR}/config.ini" "hw.lcd.height" "1080"
+ensure_avd_prop "${AVD_DIR}/config.ini" "hw.lcd.density" "240"
+ensure_avd_prop "${AVD_DIR}/config.ini" "skin.name" "540x1080"
+ensure_avd_prop "${AVD_DIR}/config.ini" "skin.path" "_no_skin"
+ensure_avd_prop "${AVD_DIR}/config.ini" "skin.dynamic" "yes"
+
+echo "[ci-android-emulator] AVD config summary:"
+grep -E '^(hw\.(lcd|cpu|ram|gpu|camera)|skin\.|disk\.dataPartition|fastboot\.)' "${AVD_DIR}/config.ini" || true
 
 EMU_PID=""
 cleanup() {
@@ -255,6 +271,22 @@ adb shell input keyevent 82 >/dev/null 2>&1 || true
 adb shell settings put global window_animation_scale 0 >/dev/null 2>&1 || true
 adb shell settings put global transition_animation_scale 0 >/dev/null 2>&1 || true
 adb shell settings put global animator_duration_scale 0 >/dev/null 2>&1 || true
+
+# Wait for boot animation to stop and initial first-boot CPU spike (SystemUI,
+# Settings, PackageManager dexopt) to settle before launching the app under test.
+settle_deadline=$((SECONDS + 30))
+while ((SECONDS < settle_deadline)); do
+  bootanim="$(adb shell getprop init.svc.bootanim 2>/dev/null | tr -d '\r\n' || true)"
+  load1="$(adb shell cat /proc/loadavg 2>/dev/null | awk '{print $1}' | tr -d '\r\n' || true)"
+  if [[ -z "$bootanim" || "$bootanim" == "stopped" ]]; then
+    if [[ -n "$load1" ]] && awk -v l="$load1" 'BEGIN { exit !(l < 2.5) }'; then
+      echo "[ci-android-emulator] post-boot system settled (load1=${load1})"
+      break
+    fi
+  fi
+  sleep 2
+done
+echo "[ci-android-emulator] pre-test loadavg: $(adb shell cat /proc/loadavg 2>/dev/null | tr -d '\r\n' || true)"
 
 echo "[ci-android-emulator] executing: $*"
 "$@"

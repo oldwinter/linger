@@ -225,10 +225,9 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 		recordPIDs(pids)
 
 		// Wait for Connect Hub or main navigation shell to appear in accessibility tree.
-		startupLabels := append(
-			LocalizedLabels("connect.scan_qr", "connect.no_active_host", "connect.qr_title", "tab.rooms", "tab.more"),
-			"LingerX",
-		)
+		// Do not include bare "LingerX" here because Android's ANR dialog title
+		// ("LingerX isn't responding") would match it.
+		startupLabels := LocalizedLabels("connect.scan_qr", "connect.no_active_host", "connect.qr_title", "tab.rooms", "tab.more")
 		nodes, rawXML, err := r.waitForAnyNode(ctx, NodeQuery{ContainsTexts: startupLabels}, r.Cfg.StepTimeout)
 		if err != nil {
 			_, _ = r.captureArtifact(ctx, "01-cold-launch-failed", rawXML)
@@ -664,6 +663,9 @@ func (r *Runner) waitForAnyNode(ctx context.Context, q NodeQuery, timeout time.D
 		if err == nil {
 			lastNodes = nodes
 			lastXML = rawXML
+			if IsANRDialogVisible(nodes) {
+				return nodes, rawXML, fmt.Errorf("Android ANR dialog visible while waiting for %v (visible: %v)", append(q.ExactTexts, q.ContainsTexts...), VisibleLabels(nodes, 15))
+			}
 			if _, ok := FindNode(nodes, q); ok {
 				return nodes, rawXML, nil
 			}

@@ -262,6 +262,25 @@ func FindPermissionDenyButton(nodes []UINode) (UINode, bool) {
 	})
 }
 
+// IsANRDialogVisible reports whether Android's "Application Not Responding"
+// system dialog is currently foregrounded.
+func IsANRDialogVisible(nodes []UINode) bool {
+	for _, n := range nodes {
+		if strings.Contains(n.ResourceID, "aerr_close") ||
+			strings.Contains(n.ResourceID, "aerr_wait") {
+			return true
+		}
+		lowText := strings.ToLower(n.Text)
+		if strings.Contains(lowText, "isn't responding") ||
+			strings.Contains(lowText, "isn\u2019t responding") ||
+			strings.Contains(lowText, "not responding") ||
+			strings.Contains(n.Text, "无响应") {
+			return true
+		}
+	}
+	return false
+}
+
 // FindPermissionAllowButton locates the Allow / While using the app button in
 // an Android system runtime permission dialog.
 func FindPermissionAllowButton(nodes []UINode) (UINode, bool) {
