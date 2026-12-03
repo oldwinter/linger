@@ -1653,7 +1653,11 @@ func TestUIRuntimeDispatchNormalizationHelpPatternAndMethodHints(t *testing.T) {
 	}
 
 	resObserve := f.execute(t, `return await ui.computer.observe({screenshot: true});`)
-	if !strings.Contains(string(resObserve), `"isError":true`) || !strings.Contains(string(resObserve), "computer.observe") || !strings.Contains(string(resObserve), "app.observe({screenshot: true})") || !strings.Contains(string(resObserve), "get_window_state") {
+	if runtime.GOOS == "linux" {
+		if !strings.Contains(string(resObserve), `"isError":true`) || !strings.Contains(string(resObserve), "computer.observe") || !strings.Contains(string(resObserve), "ui.computer.get_window_state({})") {
+			t.Fatalf("computer.observe missing Linux recovery hint: %s", resObserve)
+		}
+	} else if !strings.Contains(string(resObserve), `"isError":true`) || !strings.Contains(string(resObserve), "computer.observe") || !strings.Contains(string(resObserve), "app.observe({screenshot: true})") || !strings.Contains(string(resObserve), "get_window_state") {
 		t.Fatalf("computer.observe missing targeted recovery hint: %s", resObserve)
 	}
 
@@ -1689,5 +1693,142 @@ func TestUIRuntimeDispatchNormalizationHelpPatternAndMethodHints(t *testing.T) {
 	helpRes := f.execute(t, `const h = await ui.help('computer'); return h;`)
 	if strings.Contains(string(helpRes), `"isError":true`) || !strings.Contains(string(helpRes), `"namespace":"computer"`) {
 		t.Fatalf("assigned pure ui.help script was unexpectedly blocked by loop guard: %s", helpRes)
+	}
+
+	// Leading JS comments must still satisfy the pure ui.help() exemption,
+	// while \r / \u2028 / \u2029 line terminators must NOT allow statement smuggling.
+	commentedHelp := f.execute(t, "// check computer methods\n/* block comment */\nreturn await ui.help('computer');")
+	if strings.Contains(string(commentedHelp), `"isError":true`) || !strings.Contains(string(commentedHelp), `"namespace":"computer"`) {
+		t.Fatalf("commented pure ui.help script should stay exempted from loop guard: %s", commentedHelp)
+	}
+	if isPureUIHelpScript("// comment\rconsole.log(1);\nreturn await ui.help('computer');") ||
+		isPureUIHelpScript("// comment\u2028console.log(1);\nreturn await ui.help('computer');") {
+		t.Fatal("ECMAScript line terminators inside // comments must not bypass pure ui.help() check")
+	}
+
+	// ui.emit() text output (plain, padded object, and repeated calls) must strictly honor maxReturnedTextBytes.
+	fEmit := newUIRuntimeDriverFixture(t, false, "computer", []string{"list_windows"}, func(_ context.Context, _ string, _ json.RawMessage) (json.RawMessage, error) {
+		return uiTextResult("ok"), nil
+	})
+	clearEmit, errEmit := fEmit.set.RegisterToolReviewer(nil)
+	if errEmit != nil {
+		t.Fatal(errEmit)
+	}
+	defer clearEmit()
+	hugeEmit := fEmit.execute(t, `ui.emit("A".repeat(20000)); return "done";`)
+	var emitReply struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(hugeEmit, &emitReply); err != nil || len(emitReply.Content) == 0 {
+		t.Fatalf("failed to parse ui.emit reply: err=%v raw=%s", err, hugeEmit)
+	}
+	if !strings.Contains(emitReply.Content[0].Text, "truncated") || len(emitReply.Content[0].Text) > maxReturnedTextBytes+256 {
+		t.Fatalf("expected ui.emit text part to be capped near %d bytes, got len=%d", maxReturnedTextBytes, len(emitReply.Content[0].Text))
+	}
+	paddedAndLooped := fEmit.execute(t, `ui.emit({type:"text", text:"ok", pad:"B".repeat(50000)}); for (let i = 0; i < 60; i++) ui.emit("C".repeat(400)); return "done";`)
+	if len(paddedAndLooped) > maxReturnedTextBytes*2+4096 {
+		t.Fatalf("padded/looped ui.emit bypassed cap: total len=%d", len(paddedAndLooped))
+	}
+
+	// State-mutating desktop tools must be blocked after an unknown-outcome failure.
+	for _, method := range []string{"bring_to_front", "scroll", "move_cursor", "set_window_frame"} {
+		if !isBlockedOnUnknownDesktopTool("computer", method) {
+			t.Fatalf("expected computer.%s to be blocked on unknown desktop state", method)
+		}
+	}
+	if isBlockedOnUnknownDesktopTool("computer", "get_window_state") || isBlockedOnUnknownDesktopTool("browser", "bring_to_front") {
+		t.Fatal("read-only computer tools and non-computer servers must not be flagged as unknown-desktop writes")
+	}
+}
+
+func TestCompactWindowTreePreservesHeaderFocusedAndFooterControls(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("window_id=42 pid=900 snapshot_id=s1\n")
+	b.WriteString("- [1] AXTextField \"Save As:\" = \"draft.txt\"\n")
+	for i := 2; i <= 320; i++ {
+		if i == 180 {
+			fmt.Fprintf(&b, "- [%d] AXRow \"TargetFolder\" [focused]\n", i)
+			continue
+		}
+		fmt.Fprintf(&b, "- [%d] AXRow \"VeryLongDirectoryEntryItemNumber_%04d_WithPaddingTextForCompaction\"\n", i, i)
+	}
+	b.WriteString("- [321] AXButton \"New Folder\"\n")
+	b.WriteString("- [322] AXButton \"Cancel\"\n")
+	b.WriteString("- [323] AXButton \"Save\"\n")
+
+	full := b.String()
+	if len(full) <= maxReturnedTextBytes {
+		t.Fatalf("test fixture too small: %d <= %d", len(full), maxReturnedTextBytes)
+	}
+	compacted := capReturnedText(full, maxReturnedTextBytes)
+	for _, want := range []string{
+		`window_id=42 pid=900 snapshot_id=s1`,
+		`AXTextField "Save As:"`,
+		`AXRow "TargetFolder" [focused]`,
+		`...(truncated `,
+		`AXButton "New Folder"`,
+		`AXButton "Cancel"`,
+		`AXButton "Save"`,
+	} {
+		if !strings.Contains(compacted, want) {
+			t.Fatalf("compacted window tree missing %q:\n%s", want, compacted)
+		}
+	}
+	if len(compacted) > maxReturnedTextBytes {
+		t.Fatalf("compacted window tree exceeded cap: len=%d limit=%d", len(compacted), maxReturnedTextBytes)
+	}
+	// A huge single last line (e.g. 40KB AXTextArea) must never bypass the byte cap.
+	var hugeTail strings.Builder
+	hugeTail.WriteString("window_id=42 pid=900 snapshot_id=s2\n")
+	for i := 1; i <= 15; i++ {
+		fmt.Fprintf(&hugeTail, "- [%d] AXButton \"B%d\"\n", i, i)
+	}
+	hugeTail.WriteString(`- [16] AXTextArea = "` + strings.Repeat("Z", 40000) + `"`)
+	cappedHugeTail := capReturnedText(hugeTail.String(), maxReturnedTextBytes)
+	if len(cappedHugeTail) > maxReturnedTextBytes+256 {
+		t.Fatalf("huge tail line bypassed capReturnedText: len=%d limit=%d", len(cappedHugeTail), maxReturnedTextBytes)
+	}
+}
+
+func TestUnifiedUITimeout10sAndStructuredError(t *testing.T) {
+	f := newUIRuntimeFixture(t, false, func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+		return uiTextResult("ok"), nil
+	})
+	clear, err := f.set.RegisterToolReviewer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear()
+
+	// Common 10s model budget must be accepted instead of failing before dispatch.
+	okRes := f.rpc(t, t.Context(), "tools/call", map[string]any{
+		"name":      "ui_exec",
+		"arguments": map[string]any{"code": "return await ui.browser.snapshot({})", "timeout_ms": 10000},
+	})
+	if strings.Contains(string(okRes), `"isError":true`) {
+		t.Fatalf("expected timeout_ms=10000 to succeed, got %s", okRes)
+	}
+
+	// Out-of-range budgets must include structuredContent.error so MCP clients
+	// that prefer structuredContent over content[].text never display bare {"outcome":"failed"}.
+	badRes := f.rpc(t, t.Context(), "tools/call", map[string]any{
+		"name":      "ui_exec",
+		"arguments": map[string]any{"code": "return 1;", "timeout_ms": 500},
+	})
+	var parsed struct {
+		IsError    bool `json:"isError"`
+		Structured struct {
+			Outcome string `json:"outcome"`
+			Error   string `json:"error"`
+		} `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(badRes, &parsed); err != nil {
+		t.Fatalf("unmarshal bad timeout response: %v (%s)", err, badRes)
+	}
+	if !parsed.IsError || parsed.Structured.Outcome != "failed" || !strings.Contains(parsed.Structured.Error, "outside the allowed range") {
+		t.Fatalf("expected structuredContent.error on out-of-range timeout_ms, got %s", badRes)
 	}
 }

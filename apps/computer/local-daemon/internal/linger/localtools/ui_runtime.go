@@ -32,10 +32,11 @@ const unifiedToolTimeout = 10 * time.Minute
 const uiImageBudget = 12 * 1024 * 1024
 
 // maxReturnedTextBytes caps a single returned observation or text value sent
-// back to the model (~2.5K tokens for YAML/AX trees) so multi-step browsing and
-// dense pages do not overflow 16K-32K local-model context windows; inside the
-// QuickJS guest, v.text still holds the full snapshot for programmatic filtering.
-const maxReturnedTextBytes = 8 * 1024
+// back to the model (~3K tokens for YAML/AX trees) so multi-step browsing and
+// dense pages do not overflow 16K-32K local-model context windows while still
+// preserving top and footer controls of native windows; inside the QuickJS
+// guest, v.text still holds the full snapshot for programmatic filtering.
+const maxReturnedTextBytes = 12 * 1024
 
 // maxLastResultTextBytes caps text snippets attached under error last_results so
 // a single failed ui_exec call never leaks a full 40K+ snapshot into context.
@@ -43,8 +44,12 @@ const maxLastResultTextBytes = 2 * 1024
 
 const uiMethodUnavailablePrefix = "UI method is unavailable"
 
-// Leave enough time for a driver to act and return its receipt.
-const minUIExecutionBudget = 3 * toolResponseMargin
+// Leave enough time for a driver to act and return its receipt while accepting
+// common model-supplied budgets such as 10000 ms.
+const (
+	uiDispatchReserve    = toolResponseMargin + 2*time.Second
+	minUIExecutionBudget = uiDispatchReserve + time.Second
+)
 
 type uiDispatchReceipt struct {
 	Server string `json:"server"`
@@ -167,13 +172,14 @@ func unifiedUITools() []tool {
 }
 
 var (
+	leadingJSCommentsPattern = regexp.MustCompile(`^(?:\s*(?://[^\r\n\x{2028}\x{2029}]*|/\*[\s\S]*?\*/))+`)
 	pureUIHelpReturnPattern  = regexp.MustCompile(`^return\s+(?:await\s+)?ui\.help\((?:\s*(?:'[A-Za-z0-9_-]*'|"[A-Za-z0-9_-]*")\s*)?\)\s*;?$`)
 	pureUIHelpAwaitPattern   = regexp.MustCompile(`^await\s+ui\.help\((?:\s*(?:'[A-Za-z0-9_-]*'|"[A-Za-z0-9_-]*")\s*)?\)\s*;?(?:\s*return\s*;?)?$`)
 	pureUIHelpBindingPattern = regexp.MustCompile(`^(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*await\s+ui\.help\((?:\s*(?:'[A-Za-z0-9_-]*'|"[A-Za-z0-9_-]*")\s*)?\)\s*;?(?:\s*return\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*;?)?$`)
 )
 
 func isPureUIHelpScript(code string) bool {
-	trimmed := strings.TrimSpace(code)
+	trimmed := strings.TrimSpace(leadingJSCommentsPattern.ReplaceAllString(code, ""))
 	if pureUIHelpReturnPattern.MatchString(trimmed) || pureUIHelpAwaitPattern.MatchString(trimmed) {
 		return true
 	}
@@ -254,9 +260,11 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	budget := 165 * time.Second
 	if input.TimeoutMS != nil {
 		if *input.TimeoutMS < minUIExecutionBudget.Milliseconds() || *input.TimeoutMS > (9*time.Minute).Milliseconds() {
-			return nil, errors.New("UI execution budget is outside the allowed range")
+			return nil, fmt.Errorf("UI execution budget timeout_ms=%d is outside the allowed range (%d..%d ms); omit timeout_ms to use the default 165000 ms", *input.TimeoutMS, minUIExecutionBudget.Milliseconds(), (9*time.Minute).Milliseconds())
 		}
-		budget = time.Duration(*input.TimeoutMS) * time.Millisecond
+		// Add the internal dispatch reserve so a caller requesting e.g. 10000 ms
+		// receives the full requested script time before dispatch stops.
+		budget = min(time.Duration(*input.TimeoutMS)*time.Millisecond+uiDispatchReserve, 9*time.Minute)
 	}
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
@@ -292,7 +300,7 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		if haltNoAction {
 			err = errors.New("UI_LOOP_GUARD: ui_exec was called " + strconv.Itoa(u.noActionStreak) + " times in a row with zero browser or desktop actions. ui_exec cannot send chat messages, ask-user cards, or run shell/teamhub commands. Stop calling ui_exec; use bash/teamhub or reply directly to the user.")
 		} else if hardNoAction {
-			err = errors.New("UI_NO_ACTION: script ran 0 browser/desktop actions. ui_exec only automates live browsers (ui.page) or desktop windows (ui.app/ui.window/ui.computer); it cannot send chat messages, ask-user cards, or run shell/teamhub commands. Use bash/teamhub or reply directly to the user.") //nolint:revive // structured UI_NO_ACTION user-facing error message
+			err = errors.New("UI_NO_ACTION: script ran 0 browser/desktop actions; ui_exec only automates live browsers (ui.page) or desktop windows (ui.app/ui.window/ui.computer) and cannot send chat messages, ask-user cards, or run shell/teamhub commands; use bash/teamhub or reply directly to the user")
 		}
 	} else if len(u.receipts) > 0 || hasRetainedImage {
 		u.noActionStreak = 0
@@ -373,11 +381,12 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	hasImage := false
 	deliveredViewport := false
 	lastWindow := u.delivered
+	emittedTextBytes := 0
 	expand := func(outputs []json.RawMessage) bool {
 		for _, output := range outputs {
 			var outputHasImage bool
 			candidate := lastWindow
-			parts, expandErr := u.expandContent(output, 0, &outputHasImage, &deliveredViewport, &candidate)
+			parts, expandErr := u.expandContent(output, 0, &outputHasImage, &deliveredViewport, &candidate, &emittedTextBytes)
 			for _, part := range parts {
 				expandedBytes += len(part)
 			}
@@ -527,9 +536,121 @@ func compactReturnedObservation(raw json.RawMessage) (obsText string, dedupVal, 
 	return cappedText, json.RawMessage(dedupEncoded), json.RawMessage(shownEncoded), true
 }
 
+func isWindowTreeText(text string) bool {
+	return strings.HasPrefix(text, "window_id=") || strings.HasPrefix(text, `Window "`)
+}
+
+func isImportantMiddleTreeLine(line string) bool {
+	return strings.Contains(line, "[focused]") ||
+		strings.Contains(line, "[selected]") ||
+		strings.Contains(line, "AXTextField") ||
+		strings.Contains(line, "AXComboBox") ||
+		strings.Contains(line, "AXSheet") ||
+		strings.Contains(line, "AXDefaultButton") ||
+		strings.Contains(line, `AXButton "Save`) ||
+		strings.Contains(line, `AXButton "Export`) ||
+		strings.Contains(line, `AXButton "Replace"`) ||
+		strings.Contains(line, `AXButton "Cancel"`) ||
+		strings.Contains(line, `AXButton "New Folder"`) ||
+		strings.Contains(line, `Edit "File name`) ||
+		strings.Contains(line, `Button "Save"`)
+}
+
+// compactWindowTreeText keeps the window header and leading controls, high-signal
+// middle lines (focused/selected/editable/sheet controls), and the trailing footer
+// controls (such as Save/Cancel/New Folder buttons) when a native AX/UIA tree
+// exceeds limit, folding only repetitive middle rows.
+func compactWindowTreeText(text string, limit int) string {
+	lines := strings.Split(text, "\n")
+	if len(lines) < 12 {
+		return ""
+	}
+	const markerReserve = 180
+	contentBudget := limit - markerReserve
+	if contentBudget < 512 {
+		return ""
+	}
+	headBudget := (contentBudget * 56) / 100
+	tailBudget := (contentBudget * 30) / 100
+	midBudget := contentBudget - headBudget - tailBudget
+
+	headEnd := 0
+	headBytes := 0
+	for headEnd < len(lines) {
+		add := len(lines[headEnd]) + 1
+		if headBytes+add > headBudget {
+			break
+		}
+		headBytes += add
+		headEnd++
+	}
+	if headEnd == 0 {
+		return ""
+	}
+
+	tailStart := len(lines)
+	tailBytes := 0
+	for tailStart > headEnd {
+		add := len(lines[tailStart-1]) + 1
+		if tailBytes+add > tailBudget {
+			break
+		}
+		tailBytes += add
+		tailStart--
+	}
+	if tailStart == len(lines) || tailStart <= headEnd+2 {
+		return ""
+	}
+
+	var midKeep []string
+	midBytes := 0
+	omittedLines := 0
+	omittedBytes := 0
+	for i := headEnd; i < tailStart; i++ {
+		line := lines[i]
+		if isImportantMiddleTreeLine(line) && midBytes+len(line)+1 <= midBudget {
+			midKeep = append(midKeep, line)
+			midBytes += len(line) + 1
+			continue
+		}
+		omittedLines++
+		omittedBytes += len(line) + 1
+	}
+	if omittedLines == 0 {
+		return ""
+	}
+
+	var out strings.Builder
+	out.Grow(limit)
+	for i := 0; i < headEnd; i++ {
+		if i > 0 {
+			out.WriteByte('\n')
+		}
+		out.WriteString(lines[i])
+	}
+	fmt.Fprintf(&out, "\n...(truncated %d middle bytes across %d lines; tail controls preserved below; inspect deeper lines via v.text inside ui_exec)", omittedBytes, omittedLines)
+	for _, line := range midKeep {
+		out.WriteByte('\n')
+		out.WriteString(line)
+	}
+	for i := tailStart; i < len(lines); i++ {
+		out.WriteByte('\n')
+		out.WriteString(lines[i])
+	}
+	if out.Len() > limit {
+		return ""
+	}
+	return out.String()
+}
+
 func capReturnedText(text string, limit int) string {
 	if limit <= 0 || len(text) <= limit {
 		return text
+	}
+	if limit >= 1024 && isWindowTreeText(text) {
+		if compacted := compactWindowTreeText(text, limit); compacted != "" {
+			return compacted
+		}
 	}
 	cut := limit
 	for cut > 0 && !utf8.RuneStart(text[cut]) {
@@ -791,7 +912,7 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 	}
 	if !found {
 		skipDriverFailed = true
-		return nil, unavailableUIMethodError(call.Namespace, call.Method, methods)
+		return nil, unavailableUIMethodError(u.targetOS(), call.Namespace, call.Method, methods)
 	}
 	if !validObject {
 		return nil, errors.New("UI method arguments must be an object")
@@ -821,11 +942,11 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 		u.viewportObservation, u.viewportImageID, u.viewportDelivered = "", "", false
 	}
 	fullName := "mcp__" + endpoint.Name + "__" + name
-	write := !permission.ReadOnlyLocalTool(fullName, string(call.Arguments))
+	write := !permission.ReadOnlyLocalTool(fullName, string(call.Arguments)) || isBlockedOnUnknownDesktopTool(endpoint.Name, name)
 	if write && u.blocked[endpoint.Name] {
 		return nil, errUnknownActionBlocked
 	}
-	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 2*toolResponseMargin {
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= uiDispatchReserve {
 		return nil, errors.New("UI action was not dispatched: insufficient response budget")
 	}
 	receipt := uiDispatchReceipt{Server: endpoint.Name, Method: name, Status: "not_dispatched"}
@@ -847,7 +968,7 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 	if err = schedulingError(ctx); err != nil {
 		return nil, err
 	}
-	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 2*toolResponseMargin {
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= uiDispatchReserve {
 		return nil, errors.New("UI action was not dispatched: permission review exhausted the response budget")
 	}
 	u.receipts[index].Status = "dispatched"
@@ -975,23 +1096,46 @@ func normalizeComputerDispatchArgs(name string, object map[string]json.RawMessag
 	return name, raw
 }
 
-func unavailableUIMethodError(namespace, method string, methods []tool) error {
+func isBlockedOnUnknownDesktopTool(server, method string) bool {
+	if server != "computer" {
+		return false
+	}
+	switch method {
+	case "bring_to_front", "scroll", "move_cursor", "set_window_frame":
+		return true
+	default:
+		return false
+	}
+}
+
+func unavailableUIMethodError(targetOS, namespace, method string, methods []tool) error {
 	if namespace == "computer" {
-		switch method {
-		case "observe":
-			return fmt.Errorf(`UI method is unavailable: "computer.observe" does not exist; use await app.observe({screenshot: true}), await ui.window(pid, window_id).observe(), or await ui.computer.get_window_state({pid, window_id, include_screenshot: true})`)
-		case "screenshot", "capture":
-			return fmt.Errorf(`UI method is unavailable: "computer.%s" does not exist; use await v.screenshot() or await ui.computer.get_window_state({pid, window_id, include_screenshot: true})`, method)
-		case "invokeMenu":
-			if catalogHasMethod(methods, "invoke_menu") {
-				return errors.New(`UI method is unavailable: "computer.invokeMenu" does not exist; use await v.invokeMenu(path) or await ui.computer.invoke_menu({pid, window_id, path})`)
+		if targetOS == "linux" {
+			switch method {
+			case "observe":
+				return errors.New(`UI method is unavailable: "computer.observe" does not exist; on Linux use await ui.computer.get_window_state({})`)
+			case "capture":
+				return errors.New(`UI method is unavailable: "computer.capture" does not exist; on Linux use await ui.computer.screenshot({})`)
+			case "bringToFront", "raiseToFront", "focus":
+				return fmt.Errorf(`UI method is unavailable: "computer.%s" does not exist; on Linux use await ui.computer.focus_window({window_id})`, method)
 			}
-		case "bringToFront", "raiseToFront", "focus":
-			if catalogHasMethod(methods, "bring_to_front") {
-				return fmt.Errorf(`UI method is unavailable: "computer.%s" does not exist; use await app.bringToFront() or await ui.computer.bring_to_front({pid, window_id})`, method)
-			}
-			if catalogHasMethod(methods, "focus_window") {
-				return fmt.Errorf(`UI method is unavailable: "computer.%s" does not exist; use await ui.computer.focus_window({window_id})`, method)
+		} else {
+			switch method {
+			case "observe":
+				return fmt.Errorf(`UI method is unavailable: "computer.observe" does not exist; use await app.observe({screenshot: true}), await ui.window(pid, window_id).observe(), or await ui.computer.get_window_state({pid, window_id, include_screenshot: true})`)
+			case "screenshot", "capture":
+				return fmt.Errorf(`UI method is unavailable: "computer.%s" does not exist; use await v.screenshot() or await ui.computer.get_window_state({pid, window_id, include_screenshot: true})`, method)
+			case "invokeMenu":
+				if catalogHasMethod(methods, "invoke_menu") {
+					return errors.New(`UI method is unavailable: "computer.invokeMenu" does not exist; use await v.invokeMenu(path) or await ui.computer.invoke_menu({pid, window_id, path})`)
+				}
+			case "bringToFront", "raiseToFront", "focus":
+				if catalogHasMethod(methods, "bring_to_front") {
+					return fmt.Errorf(`UI method is unavailable: "computer.%s" does not exist; use await app.bringToFront() or await ui.computer.bring_to_front({pid, window_id})`, method)
+				}
+				if catalogHasMethod(methods, "focus_window") {
+					return fmt.Errorf(`UI method is unavailable: "computer.%s" does not exist; use await ui.computer.focus_window({window_id})`, method)
+				}
 			}
 		}
 	}
@@ -1345,23 +1489,52 @@ func (u *uiExecution) returnedImages(value json.RawMessage) []json.RawMessage {
 	return images
 }
 
-func (u *uiExecution) expandContent(raw json.RawMessage, depth int, hasImage, deliveredViewport *bool, lastWindow *deliveredWindowFrame) ([]json.RawMessage, error) {
+func capEmittedText(text string, emittedTextBytes *int) (string, bool) {
+	if emittedTextBytes == nil {
+		return capReturnedText(text, maxReturnedTextBytes), true
+	}
+	if *emittedTextBytes > maxReturnedTextBytes {
+		return "", false
+	}
+	remaining := maxReturnedTextBytes - *emittedTextBytes
+	if remaining <= 0 {
+		*emittedTextBytes = maxReturnedTextBytes + 1
+		return "...(emitted text limit reached; remaining emitted text omitted)", true
+	}
+	capped := capReturnedText(text, remaining)
+	*emittedTextBytes += len(capped)
+	if *emittedTextBytes > maxReturnedTextBytes {
+		*emittedTextBytes = maxReturnedTextBytes
+	}
+	return capped, true
+}
+
+func (u *uiExecution) expandContent(raw json.RawMessage, depth int, hasImage, deliveredViewport *bool, lastWindow *deliveredWindowFrame, emittedTextBytes *int) ([]json.RawMessage, error) {
 	if depth > 1 {
 		return nil, errors.New("UI content envelopes cannot be nested")
 	}
 	var text string
 	if json.Unmarshal(raw, &text) == nil {
-		part, _ := json.Marshal(map[string]string{"type": "text", "text": text})
+		capped, keep := capEmittedText(text, emittedTextBytes)
+		if !keep {
+			return nil, nil
+		}
+		part, _ := json.Marshal(map[string]string{"type": "text", "text": capped})
 		return []json.RawMessage{part}, nil
 	}
 	var object struct {
 		Type    string            `json:"type"`
+		Text    string            `json:"text"`
 		ImageID string            `json:"image_id"`
 		Content []json.RawMessage `json:"content"`
 	}
 	if json.Unmarshal(raw, &object) != nil {
-		part, _ := json.Marshal(map[string]string{"type": "text", "text": string(raw)})
-		return []json.RawMessage{part}, nil //nolint:nilerr // Non-object values are represented as text.
+		capped, keep := capEmittedText(string(raw), emittedTextBytes)
+		if !keep {
+			return nil, nil
+		}
+		part, _ := json.Marshal(map[string]string{"type": "text", "text": capped})
+		return []json.RawMessage{part}, nil
 	}
 	if object.Type == "image" {
 		image, ok := u.images[object.ImageID]
@@ -1380,7 +1553,7 @@ func (u *uiExecution) expandContent(raw json.RawMessage, depth int, hasImage, de
 	if object.Content != nil {
 		var out []json.RawMessage
 		for _, c := range object.Content {
-			parts, err := u.expandContent(c, depth+1, hasImage, deliveredViewport, lastWindow)
+			parts, err := u.expandContent(c, depth+1, hasImage, deliveredViewport, lastWindow, emittedTextBytes)
 			if err != nil {
 				return nil, err
 			}
@@ -1388,10 +1561,34 @@ func (u *uiExecution) expandContent(raw json.RawMessage, depth int, hasImage, de
 		}
 		return out, nil
 	}
-	if object.Type == "text" || object.Type == "resource_link" || object.Type == "resource" {
+	if object.Type == "text" {
+		capped, keep := capEmittedText(object.Text, emittedTextBytes)
+		if !keep {
+			return nil, nil
+		}
+		part, _ := json.Marshal(map[string]string{"type": "text", "text": capped})
+		return []json.RawMessage{part}, nil
+	}
+	if object.Type == "resource_link" || object.Type == "resource" {
+		if emittedTextBytes != nil {
+			if *emittedTextBytes+len(raw) <= maxReturnedTextBytes {
+				*emittedTextBytes += len(raw)
+				return []json.RawMessage{raw}, nil
+			}
+			capped, keep := capEmittedText(string(raw), emittedTextBytes)
+			if !keep {
+				return nil, nil
+			}
+			part, _ := json.Marshal(map[string]string{"type": "text", "text": capped})
+			return []json.RawMessage{part}, nil
+		}
 		return []json.RawMessage{raw}, nil
 	}
-	part, _ := json.Marshal(map[string]string{"type": "text", "text": string(raw)})
+	capped, keep := capEmittedText(string(raw), emittedTextBytes)
+	if !keep {
+		return nil, nil
+	}
+	part, _ := json.Marshal(map[string]string{"type": "text", "text": capped})
 	return []json.RawMessage{part}, nil
 }
 

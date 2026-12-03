@@ -7,6 +7,7 @@ import type { Message } from "@/i18n/messages";
 import { localModelsMessages as m } from "./local-models.messages";
 import {
   architectureCopy,
+  engineBadgeCopy,
   formatGigabytes,
   joinList,
   loadNoRoomShortfallBytes,
@@ -15,7 +16,7 @@ import {
   type LocalModelRefusalDetails,
 } from "./local-models-rules";
 
-export { architectureCopy };
+export { architectureCopy, engineBadgeCopy };
 
 type Schemas = components["schemas"];
 
@@ -590,23 +591,6 @@ export function capabilityCopy(
   return Object.hasOwn(capabilityLabels, capability)
     ? t(capabilityLabels[capability])
     : capability;
-}
-
-/** Inference engine names read the same in every language. */
-const engineBadgeLabels: Record<Schemas["LocalModelEngine"], string> = {
-  "llama.cpp": "llama.cpp",
-  polystrata: "PolyStrata",
-  strata: "Strata",
-};
-
-/** Compact engine pill label from the structured `engine` field. */
-export function engineBadgeCopy(
-  engine: Schemas["LocalModelEngine"] | undefined,
-): string | undefined {
-  if (!engine) return undefined;
-  return Object.hasOwn(engineBadgeLabels, engine)
-    ? engineBadgeLabels[engine]
-    : undefined;
 }
 
 /** Concise explanation of how this inference engine uses memory, for details. */
