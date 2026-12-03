@@ -37,12 +37,37 @@ const minVisibleWindowAlpha = 0.01
 // modalPanel is one visible floating or modal panel of an app.
 type modalPanel struct {
 	WindowID float64  `json:"window_id"`
+	PID      int      `json:"pid,omitempty"`
+	AppName  string   `json:"app_name,omitempty"`
 	Title    string   `json:"title"`
 	Layer    int      `json:"layer,omitempty"`
 	Width    float64  `json:"width,omitempty"`
 	Height   float64  `json:"height,omitempty"`
 	Alpha    *float64 `json:"alpha,omitempty"`
 }
+
+const allFloatingPanelScript = `ObjC.import('CoreGraphics');
+function run(argv) {
+	const layer = Number(argv[0]);
+	const raw = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0);
+	const list = raw ? (ObjC.deepUnwrap(ObjC.castRefToObject(raw)) || []) : [];
+	const out = [];
+	for (const w of list) {
+		if (w.kCGWindowLayer !== layer) continue;
+		if (w.kCGWindowIsOnscreen === false) continue;
+		const pid = Number(w.kCGWindowOwnerPID || 0);
+		if (pid <= 0) continue;
+		const title = String(w.kCGWindowName || '');
+		if (!title.trim()) continue;
+		const alpha = typeof w.kCGWindowAlpha === 'number' ? w.kCGWindowAlpha : 1;
+		if (alpha <= 0.01) continue;
+		const b = w.kCGWindowBounds || {};
+		const width = Number(b.Width || 0), height = Number(b.Height || 0);
+		if (width <= 40 || height <= 40) continue;
+		out.push({window_id: w.kCGWindowNumber, pid: pid, app_name: String(w.kCGWindowOwnerName || ''), title: title, layer: w.kCGWindowLayer, width: width, height: height, alpha: alpha});
+	}
+	return JSON.stringify(out);
+}`
 
 const modalPanelScript = `ObjC.import('CoreGraphics');
 function run(argv) {
@@ -162,6 +187,26 @@ var modalPanels = func(ctx context.Context, pid int) ([]modalPanel, error) {
 	ctx, cancel := context.WithTimeout(ctx, macLookupTimeout)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "/usr/bin/osascript", "-l", "JavaScript", "-e", modalPanelScript, strconv.Itoa(pid), strconv.Itoa(modalPanelLayer), strconv.Itoa(floatingPanelLayer)).Output()
+	if err != nil {
+		return nil, err
+	}
+	var panels []modalPanel
+	if err := json.Unmarshal(out, &panels); err != nil {
+		return nil, err
+	}
+	return panels, nil
+}
+
+// allFloatingPanels lists every visible, named layer-3 floating utility panel
+// across running macOS apps in a single CoreGraphics pass for unfiltered
+// list_windows({}) discovery.
+var allFloatingPanels = func(ctx context.Context) ([]modalPanel, error) {
+	if runtime.GOOS != "darwin" {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, macLookupTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/usr/bin/osascript", "-l", "JavaScript", "-e", allFloatingPanelScript, strconv.Itoa(floatingPanelLayer)).Output()
 	if err != nil {
 		return nil, err
 	}
@@ -459,10 +504,12 @@ func singleListedPID(result json.RawMessage, arguments map[string]any) int {
 
 // appendMacFloatingPanels merges visible, named non-helper layer-3 floating
 // utility panels (such as Preview's Adjust Color or Inspector panels) into a
-// filtered macOS list_windows reply so callers can discover and target them
-// without confusing them with blocking layer-8 modal dialogs.
+// macOS list_windows reply. When pid > 0, panels are attributed to that single
+// filtered pid; when pid == 0 (unfiltered list_windows({})), each panel uses
+// its own panel.PID and panel.AppName (falling back to the window list's app
+// name for that pid).
 func appendMacFloatingPanels(result json.RawMessage, pid int, panels []modalPanel) json.RawMessage {
-	if pid <= 0 || len(panels) == 0 {
+	if len(panels) == 0 {
 		return result
 	}
 	var reply map[string]json.RawMessage
@@ -482,7 +529,8 @@ func appendMacFloatingPanels(result json.RawMessage, pid int, panels []modalPane
 		return result
 	}
 	existing := map[float64]bool{}
-	appName := ""
+	singleAppName := ""
+	appByPID := map[int]string{}
 	for _, raw := range rawWindows {
 		var meta listedWindow
 		if json.Unmarshal(raw, &meta) != nil {
@@ -491,18 +539,40 @@ func appendMacFloatingPanels(result json.RawMessage, pid int, panels []modalPane
 		if meta.WindowID > 0 {
 			existing[meta.WindowID] = true
 		}
-		if appName == "" && !isHelperMacWindow(meta) && strings.TrimSpace(meta.AppName) != "" {
-			appName = meta.AppName
+		if !isHelperMacWindow(meta) && strings.TrimSpace(meta.AppName) != "" {
+			if singleAppName == "" {
+				singleAppName = meta.AppName
+			}
+			if meta.PID > 0 {
+				if _, ok := appByPID[int(meta.PID)]; !ok {
+					appByPID[int(meta.PID)] = meta.AppName
+				}
+			}
 		}
 	}
 	added := 0
 	for _, panel := range panels {
-		if !isListableMacFloatingPanel(panel, pid, appName) || existing[panel.WindowID] {
+		if existing[panel.WindowID] {
+			continue
+		}
+		targetPID := pid
+		appName := singleAppName
+		if targetPID <= 0 {
+			targetPID = panel.PID
+			if targetPID <= 0 {
+				continue
+			}
+			appName = strings.TrimSpace(panel.AppName)
+			if appName == "" {
+				appName = appByPID[targetPID]
+			}
+		}
+		if !isListableMacFloatingPanel(panel, targetPID, appName) {
 			continue
 		}
 		entry := map[string]any{
 			"window_id":    panel.WindowID,
-			"pid":          pid,
+			"pid":          targetPID,
 			"app_name":     appName,
 			"title":        panel.Title,
 			"layer":        floatingPanelLayer,
@@ -619,6 +689,51 @@ var activateAppPID = func(ctx context.Context, pid int) {
 	_ = exec.CommandContext(lookupCtx, "/usr/bin/osascript", "-l", "JavaScript", "-e", activatePIDScript, strconv.Itoa(pid)).Run()
 }
 
+// reopenMacApp sends a foreground Launch Services reopen event for a running
+// macOS app identified by its OS-resolved bundle ID. Unlike app activation
+// alone (which is a no-op when the app is already frontmost while the user is
+// on another Space), `open -b <bundleID>` prompts WindowServer to switch to
+// the Space holding the app's open windows.
+var reopenMacApp = func(ctx context.Context, pid int) bool {
+	if runtime.GOOS != "darwin" || pid <= 0 {
+		return false
+	}
+	bundleID, _, ok := pidAppIdentity(ctx, pid)
+	bundleID = strings.TrimSpace(bundleID)
+	if !ok || bundleID == "" || strings.HasPrefix(bundleID, "-") {
+		return false
+	}
+	reopenCtx, cancel := context.WithTimeout(ctx, macLookupTimeout)
+	defer cancel()
+	return exec.CommandContext(reopenCtx, "/usr/bin/open", "-b", bundleID).Run() == nil
+}
+
+// isOtherSpaceWindow reports whether a macOS window is open (not minimized) on
+// a different desktop/Space than the user's currently active Space.
+func isOtherSpaceWindow(item listedWindow) bool {
+	return !item.IsOnScreen && item.OnCurrentSpace != nil && !*item.OnCurrentSpace && !item.Minimized
+}
+
+// windowVisibilityRank orders macOS windows from most immediately operable to
+// least: on-screen on the current Space (2), open on another Space (1), then
+// hidden or minimized (0).
+func windowVisibilityRank(item listedWindow) int {
+	if item.IsOnScreen {
+		return 2
+	}
+	if isOtherSpaceWindow(item) {
+		return 1
+	}
+	return 0
+}
+
+// macWindowVisibility separates genuinely hidden/minimized windows from live
+// open windows sitting on another macOS desktop/Space.
+type macWindowVisibility struct {
+	offscreen  map[uint32]bool
+	otherSpace map[uint32]bool
+}
+
 // isHelperMacWindow identifies internal driver, window-share, tiny helper
 // badge, and macOS ScreenCaptureKit/WindowServer helper windows that should
 // never be exposed to the model as controllable app windows.
@@ -638,33 +753,40 @@ func isHelperMacWindow(item listedWindow) bool {
 }
 
 // filterMacListWindows strips internal driver/ScreenCaptureKit helper windows,
-// sorts visible on-screen windows ahead of off-screen ones by z_index, and
-// hides off-screen ghost windows by default unless on_screen_only is explicitly
-// false or every matching window for an explicit app/pid filter is off-screen.
-func filterMacListWindows(result json.RawMessage, arguments map[string]any) (json.RawMessage, map[uint32]bool) {
+// sorts current-Space visible windows ahead of open other-Space windows and
+// hidden/minimized windows by z_index, and keeps live other-Space windows
+// discoverable by default while hiding same-Space ghost/hidden windows unless
+// on_screen_only is explicitly false or every matching window for an explicit
+// app/pid filter is hidden/minimized.
+func filterMacListWindows(result json.RawMessage, arguments map[string]any) (json.RawMessage, macWindowVisibility) {
 	var reply map[string]json.RawMessage
 	if json.Unmarshal(result, &reply) != nil {
-		return result, nil
+		return result, macWindowVisibility{}
 	}
 	var isErr bool
 	if json.Unmarshal(reply["isError"], &isErr) == nil && isErr {
-		return result, nil
+		return result, macWindowVisibility{}
 	}
 	var sc map[string]json.RawMessage
 	if json.Unmarshal(reply["structuredContent"], &sc) != nil {
-		return result, nil
+		return result, macWindowVisibility{}
 	}
 	var rawWindows []json.RawMessage
 	if json.Unmarshal(sc["windows"], &rawWindows) != nil {
-		return result, nil
+		return result, macWindowVisibility{}
 	}
 	type windowEntry struct {
-		meta listedWindow
-		raw  json.RawMessage
+		meta       listedWindow
+		raw        json.RawMessage
+		otherSpace bool
 	}
-	offscreen := make(map[uint32]bool)
+	vis := macWindowVisibility{
+		offscreen:  make(map[uint32]bool),
+		otherSpace: make(map[uint32]bool),
+	}
 	entries := make([]windowEntry, 0, len(rawWindows))
 	visibleCount := 0
+	otherSpaceCount := 0
 	for _, raw := range rawWindows {
 		var meta listedWindow
 		if json.Unmarshal(raw, &meta) != nil {
@@ -673,26 +795,33 @@ func filterMacListWindows(result json.RawMessage, arguments map[string]any) (jso
 		if isHelperMacWindow(meta) {
 			continue
 		}
+		other := isOtherSpaceWindow(meta)
 		if meta.WindowID > 0 {
-			offscreen[uint32(meta.WindowID)] = !meta.IsOnScreen
+			wid := uint32(meta.WindowID)
+			vis.otherSpace[wid] = other
+			vis.offscreen[wid] = !meta.IsOnScreen && !other
 		}
 		if meta.IsOnScreen {
 			visibleCount++
+		} else if other {
+			otherSpaceCount++
 		}
-		entries = append(entries, windowEntry{meta: meta, raw: raw})
+		entries = append(entries, windowEntry{meta: meta, raw: raw, otherSpace: other})
 	}
 	slices.SortStableFunc(entries, func(a, b windowEntry) int {
-		if a.meta.IsOnScreen != b.meta.IsOnScreen {
-			if a.meta.IsOnScreen {
-				return -1
-			}
-			return 1
+		if ra, rb := windowVisibilityRank(a.meta), windowVisibilityRank(b.meta); ra != rb {
+			return rb - ra
 		}
 		return b.meta.ZIndex - a.meta.ZIndex
 	})
+	explicitOnScreenOnly := false
 	explicitIncludeOffscreen := false
-	if v, ok := arguments["on_screen_only"].(bool); ok && !v {
-		explicitIncludeOffscreen = true
+	if v, ok := arguments["on_screen_only"].(bool); ok {
+		if v {
+			explicitOnScreenOnly = true
+		} else {
+			explicitIncludeOffscreen = true
+		}
 	}
 	hasFilter := arguments["pid"] != nil
 	if app, _ := arguments["app"].(string); strings.TrimSpace(app) != "" {
@@ -700,7 +829,7 @@ func filterMacListWindows(result json.RawMessage, arguments map[string]any) (jso
 	}
 	kept := entries
 	droppedOffscreen := 0
-	if !explicitIncludeOffscreen && (visibleCount > 0 || !hasFilter) {
+	if explicitOnScreenOnly {
 		filtered := make([]windowEntry, 0, visibleCount)
 		for _, entry := range entries {
 			if entry.meta.IsOnScreen {
@@ -710,30 +839,69 @@ func filterMacListWindows(result json.RawMessage, arguments map[string]any) (jso
 			}
 		}
 		kept = filtered
+	} else if !explicitIncludeOffscreen && (visibleCount > 0 || otherSpaceCount > 0 || !hasFilter) {
+		filtered := make([]windowEntry, 0, visibleCount+otherSpaceCount)
+		for _, entry := range entries {
+			if entry.meta.IsOnScreen || entry.otherSpace {
+				filtered = append(filtered, entry)
+			} else {
+				droppedOffscreen++
+			}
+		}
+		kept = filtered
 	}
 	outWindows := make([]json.RawMessage, len(kept))
 	floatingCount := 0
+	keptVisible := 0
+	keptOtherSpace := 0
 	for i, entry := range kept {
 		outWindows[i] = entry.raw
-		if entry.meta.Layer == floatingPanelLayer && entry.meta.IsOnScreen {
-			floatingCount++
+		if entry.meta.IsOnScreen {
+			keptVisible++
+			if entry.meta.Layer == floatingPanelLayer {
+				floatingCount++
+			}
+		} else if entry.otherSpace {
+			keptOtherSpace++
 		}
 	}
 	sc["windows"], _ = json.Marshal(outWindows)
 	reply["structuredContent"], _ = json.Marshal(sc)
 	var content []json.RawMessage
 	if json.Unmarshal(reply["content"], &content) == nil && len(content) > 0 {
-		summary := fmt.Sprintf("Listed %d visible window(s).", len(kept))
-		if len(kept) == 0 && droppedOffscreen > 0 {
+		var summary string
+		switch {
+		case len(kept) == 0 && droppedOffscreen > 0:
 			summary = fmt.Sprintf("Listed 0 visible windows (%d off-screen window(s) omitted; pass on_screen_only: false to inspect hidden windows).", droppedOffscreen)
-		} else if len(kept) > 0 && visibleCount == 0 {
+		case len(kept) > 0 && keptVisible == 0 && keptOtherSpace == 0:
 			summary = fmt.Sprintf("Listed %d window(s), all currently off-screen (hidden or minimized).", len(kept))
-		} else if floatingCount > 0 && droppedOffscreen > 0 {
-			summary = fmt.Sprintf("Listed %d visible window(s) (including %d floating panel(s); %d off-screen ghost/hidden window(s) omitted).", len(kept), floatingCount, droppedOffscreen)
-		} else if floatingCount > 0 {
-			summary = fmt.Sprintf("Listed %d visible window(s) (including %d floating panel(s)).", len(kept), floatingCount)
-		} else if droppedOffscreen > 0 {
-			summary = fmt.Sprintf("Listed %d visible window(s) (%d off-screen ghost/hidden window(s) omitted).", len(kept), droppedOffscreen)
+		case keptVisible == 0 && keptOtherSpace > 0:
+			keptOffscreen := len(kept) - keptOtherSpace
+			switch {
+			case keptOffscreen > 0:
+				summary = fmt.Sprintf("Listed %d window(s) (%d on another desktop (Space), %d off-screen).", len(kept), keptOtherSpace, keptOffscreen)
+			case droppedOffscreen > 0:
+				summary = fmt.Sprintf("Listed %d window(s) on another desktop (Space) (%d off-screen ghost/hidden window(s) omitted).", keptOtherSpace, droppedOffscreen)
+			default:
+				summary = fmt.Sprintf("Listed %d window(s) on another desktop (Space).", keptOtherSpace)
+			}
+		default:
+			base := fmt.Sprintf("Listed %d visible window(s)", keptVisible)
+			if keptOtherSpace > 0 {
+				base += fmt.Sprintf(" and %d window(s) on another desktop (Space)", keptOtherSpace)
+			}
+			var details []string
+			if floatingCount > 0 {
+				details = append(details, fmt.Sprintf("including %d floating panel(s)", floatingCount))
+			}
+			if droppedOffscreen > 0 {
+				details = append(details, fmt.Sprintf("%d off-screen ghost/hidden window(s) omitted", droppedOffscreen))
+			}
+			if len(details) > 0 {
+				summary = base + " (" + strings.Join(details, "; ") + ")."
+			} else {
+				summary = base + "."
+			}
 		}
 		if textPart, err := json.Marshal(map[string]string{"type": "text", "text": summary}); err == nil {
 			content[0] = textPart
@@ -741,7 +909,7 @@ func filterMacListWindows(result json.RawMessage, arguments map[string]any) (jso
 		}
 	}
 	if encoded, err := json.Marshal(reply); err == nil {
-		return encoded, offscreen
+		return encoded, vis
 	}
-	return result, offscreen
+	return result, vis
 }
