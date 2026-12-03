@@ -140,12 +140,13 @@ func LocalizedLabels(keys ...string) []string {
 
 // NodeQuery specifies how to locate a UINode in a UIAutomator snapshot.
 type NodeQuery struct {
-	ExactTexts      []string
-	ContainsTexts   []string
-	ResourceIDs     []string
-	PreferClickable bool
-	MinTopY         int
-	MaxBottomY      int
+	ExactTexts       []string
+	ContainsTexts    []string
+	ResourceIDs      []string
+	PreferClickable  bool
+	RequireClickable bool
+	MinTopY          int
+	MaxBottomY       int
 }
 
 // FindNode returns the best matching UINode for query. Exact matches take
@@ -156,6 +157,9 @@ func FindNode(nodes []UINode, q NodeQuery) (UINode, bool) {
 
 	for _, n := range nodes {
 		if !n.Bounds.IsValid() {
+			continue
+		}
+		if q.RequireClickable && !n.Clickable {
 			continue
 		}
 		if q.MinTopY > 0 && n.Bounds.Top < q.MinTopY {

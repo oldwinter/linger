@@ -105,3 +105,23 @@ func TestANRDialogDetection(t *testing.T) {
 		t.Fatal("expected ANR dialog to be detected")
 	}
 }
+
+func TestFindNodeRequireClickableAndOffscreenSkipped(t *testing.T) {
+	xmlDump := `<hierarchy rotation="0">
+  <node text="Camera ready; scan Desktop's QR code or paste a lingerx://pair link." package="dev.oldwinter.lingerx.mobile" class="android.view.View" clickable="false" enabled="true" bounds="[24,207][516,299]" />
+  <node text="Pair Link" package="dev.oldwinter.lingerx.mobile" class="android.widget.Button" clickable="true" enabled="true" bounds="[0,0][0,0]" />
+</hierarchy>`
+
+	nodes, err := ParseUIHierarchy(xmlDump)
+	if err != nil {
+		t.Fatalf("ParseUIHierarchy: %v", err)
+	}
+	if _, ok := FindNode(nodes, NodeQuery{
+		ExactTexts:       []string{"Pair Link"},
+		PreferClickable:  true,
+		RequireClickable: true,
+		MaxBottomY:       950,
+	}); ok {
+		t.Fatal("expected offscreen [0,0][0,0] button and non-clickable banner to be skipped")
+	}
+}

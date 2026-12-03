@@ -281,9 +281,9 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 
 				scanLabels := LocalizedLabels("connect.scan_qr")
 				scanNode, _, err := r.waitForNode(ctx, NodeQuery{
-					ExactTexts:      scanLabels,
-					ContainsTexts:   scanLabels,
-					PreferClickable: true,
+					ExactTexts:       scanLabels,
+					PreferClickable:  true,
+					RequireClickable: true,
 				}, r.Cfg.StepTimeout)
 				if err != nil {
 					return StepResult{}, fmt.Errorf("find Scan QR button (revoked state): %w", err)
@@ -332,9 +332,9 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 				}
 
 				scanNode, _, err = r.waitForNode(ctx, NodeQuery{
-					ExactTexts:      scanLabels,
-					ContainsTexts:   scanLabels,
-					PreferClickable: true,
+					ExactTexts:       scanLabels,
+					PreferClickable:  true,
+					RequireClickable: true,
 				}, r.Cfg.StepTimeout)
 				if err != nil {
 					return StepResult{Artifacts: artifacts, Metrics: metrics}, fmt.Errorf("find Scan QR button (granted state): %w", err)
@@ -415,11 +415,11 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 
 				pairBtnLabels := LocalizedLabels("connect.pair_link")
 				pairBtn, rawXML, err := r.findOrScrollToNode(ctx, NodeQuery{
-					ExactTexts:      pairBtnLabels,
-					ContainsTexts:   pairBtnLabels,
-					PreferClickable: true,
-					MaxBottomY:      screenH * 88 / 100,
-				}, screenW, screenH, 4)
+					ExactTexts:       pairBtnLabels,
+					PreferClickable:  true,
+					RequireClickable: true,
+					MaxBottomY:       screenH * 88 / 100,
+				}, screenW, screenH, 6)
 				if err != nil {
 					_, _ = r.captureArtifact(ctx, "03-deeplink-prefill-failed", rawXML)
 					return StepResult{}, fmt.Errorf("locate Pair Link button after deep link: %w", err)
