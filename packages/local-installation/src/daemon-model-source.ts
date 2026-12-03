@@ -1,5 +1,9 @@
 import { resolveDaemonExecutable } from "./daemon-executable.js";
 import { runProcess } from "./process.js";
+import {
+  childProcessProxyEnv,
+  mergeCaseInsensitiveEnv,
+} from "./service-proxy.js";
 
 export interface DaemonModelSourceOptions {
   readonly daemonExecutable?: string;
@@ -36,8 +40,12 @@ export async function runDaemonModelSource(
   if (!daemon) return null;
 
   const run = options.run ?? runProcess;
+  const proxyEnv = childProcessProxyEnv(env);
   const result = await run(daemon, ["model-source", ...args], {
-    env,
+    env:
+      Object.keys(proxyEnv).length > 0
+        ? mergeCaseInsensitiveEnv(env, proxyEnv)
+        : env,
     signal: options.signal,
     ...(options.timeoutMs === undefined
       ? {}

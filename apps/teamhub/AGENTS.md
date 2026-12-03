@@ -29,6 +29,9 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
 - Connector authorization defaults to the public Web callback. For a desktop
   request, pass only a validated one-time loopback address to Composio.
   TeamHub verifies connection status independently under the signed-in Account.
+- Google Calendar imports group events by their start day. A recurring
+  instance without a current start uses its original start, including the
+  date of an all-day occurrence.
 - Feishu Mail is the one connected app TeamHub runs itself
   (`internal/feishu`, `externalsource/feishu.go`): Composio has no Feishu
   toolkit. Every call runs through the owner's own lark-cli on the online
@@ -94,6 +97,8 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   every address the name resolves to before asking; the proxy resolves the
   name again, so only certificates guard https against a name that changes
   its answer in between.
+- Slack imports with thread replies enabled expand history messages with
+  replies when their thread ID is absent or matches their message ID.
 - `internal/<feature>`: business behavior, transactions and data access with
   package tests: `collaboration` (Human Rooms and Messages),
   `agentregistry` (Agents, starter Agents, Skill bindings, Another Me),
@@ -302,7 +307,14 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   `github.com/simplexai-labs/linger/contracts-go`; it resolves only
   through that `replace`.
 - Commit a persisted collaboration fact and its Room Event in the same transaction.
+- Artifact uploads check cancellation after reading the source and before
+  publishing the flushed object. A cancelled upload removes its staging file
+  instead of returning an object; an already-blocked source read still has to
+  return before cancellation can be observed.
 - PostgreSQL is recovery authority; SSE is a low-latency wake signal.
+- Realtime subscribers may close while a full queue disconnects them;
+  concurrent shutdown must not block delivery to other Topics. The Done
+  signal marks closure, while the Events channel stays open.
 - PostgreSQL is also the recovery authority for Agent Runtime configuration,
   Execution Context, accepted input, Inbox cursor, Local Run, RuntimeSession,
   Runtime status coordination, and Local Computer state. Expose
@@ -468,7 +480,10 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   `POST /v0/agent-runtime/local-computers/local-tts` publishing `local-tts`
   invalidations). `voice_sessions.speech_config` persists the
   resolved `SpeechDispatchConfig` for a session so LiveKit dispatch metadata
-  stays identical across reconnects and reconciles, and archive transcript
+  stays identical across reconnects and reconciles. Its `tts` part is set only
+  when the account's read-aloud engine is local and an online Computer reports
+  a downloaded TTS model (the selected one, when a model is selected), so a
+  session without one publishes no reply track and warms no model. Archive transcript
   recovery routes `provider: "local"` sessions back to local ASR (via Node
   Services `/internal/v1/voice/local-asr/transcribe` or `VOICE_LOCAL_ASR_URL`,
   serially on 25 s non-overlapping quiet-cut blocks without requiring a Soniox
@@ -494,7 +509,10 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   without a backend runs the chosen default as if it were named, even when its
   key stopped working; without one it uses the first backend with a usable key,
   else You.com's keyless MCP trial, which TeamHub does not count. A failed call
-  never falls back to another backend. `include_quota=false` lists the
+  never falls back to another backend. MCP calls send the protocol version
+  even when the server creates no session, and complete when their matching
+  response arrives instead of waiting for the event stream to close.
+  `include_quota=false` lists the
   backends without calling any provider. A missing or refused key,
   or the end of the trial, posts a `search_key` card that stores the request.
   A key added from that card replays the request first: a provider 401/403

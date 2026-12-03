@@ -251,9 +251,17 @@ Gateway and runs Agents. The daemon exits with the app.
   the server and then posts a fresh nonce, Unix timestamp and domain-separated
   HMAC-SHA256 proof to `POST /v0/local/session` on TeamHub's port to mint a
   long-lived local owner session without reading `local-account.json`
-  (surviving password changes); if an older TeamHub answers 404, it falls back
+  (surviving password and email changes, and refreshing the saved email in
+  `local-account.json` from the verified `identity.account.email` payload);
+  if an older TeamHub answers 404, it falls back
   to reading `local-account.json` in the main process and signing in with
-  `signInWithPassword`. On a 401 from TeamHub, the SPA silently calls
+  `signInWithPassword`. After the SPA changes the login email in Settings
+  (`POST /v0/account/email`), it calls `window.lingerDesktop.localAccount.syncEmail()`
+  (`local-account.sync-email`), which uses `fetchLocalOwnerEmail` (verifying
+  the server, probing `POST /v0/local/session` for `identity.account.email`,
+  and immediately logging that probe session out) to update `local-account.json`
+  through `writeLocalLoginEmail` without trusting any renderer-supplied email
+  and logs `local_server.account_email_synced`. On a 401 from TeamHub, the SPA silently calls
   `localAccount.signIn()` (with a 30 s failure cooldown and concurrent
   deduplication) unless the person explicitly logged out (persisted in
   `localStorage` across app restarts and new windows until the user signs back
@@ -327,7 +335,9 @@ Gateway and runs Agents. The daemon exits with the app.
   may use three quarters). Setup's words name no operating system except
   where a step is truly specific to one (the macOS permissions). A pick other than the kit's is priced again for
   this computer (`local.model.check`, the answer as state's `modelCheck`);
-  Install waits for it and passes `model` only when one was picked. BYOK
+  Install waits for it and passes `model` only when one was picked. A check
+  refused for its ports (`PORTS_IN_USE`, `PORT_PROBE_FAILED`) says so, and
+  picking a refused model again checks it again. BYOK
   asks only for the URL, API key and Model ID and always runs on Pi
   (`runtime: "pi"`); the URL picks the format (a path ending in a format's
   endpoint such as `/messages` or `/chat/completions` uses that format, a
@@ -406,7 +416,11 @@ Gateway and runs Agents. The daemon exits with the app.
   tool's `stack.memory` when the reason has none). The page still words
   `gpu-ownership-unknown`, which localmodels 0.1.0.dev39 reports.
   `port-check-failed` (no port the stack needs could be confirmed free) is
-  retryable: it says to wait and Check again rather than close programs. Step 1
+  retryable: it says to wait and Check again rather than close programs.
+  `ports-in-use` (other programs hold every LLM or decision port) is
+  retryable too: it says to close those programs and Check again. Either
+  port reason may follow another blocker, so the page words and rechecks
+  every reason, not only the first. Step 1
   picks Subscription instead, and Check again
   (`local.recheck`) runs the check again. A tool before `stack.state` still
   recommends `local-models` there, so the installer's setup adapter
@@ -447,8 +461,16 @@ Gateway and runs Agents. The daemon exits with the app.
   for the Soniox websocket URL (`system`, at most 1.5 s, taking the first
   choice of a fixed or PAC setting). It passes the resolved HTTP proxy as
   `LINGER_SYSTEM_HTTPS_PROXY` and any login-shell `NO_PROXY`/`no_proxy` as
-  `LINGER_SYSTEM_NO_PROXY`; the installer gives them to TeamHub and
-  node-services only. `DIRECT`, SOCKS, a failure or a timeout pass none. It logs
+  `LINGER_SYSTEM_NO_PROXY`; the installer gives them to TeamHub, node-services,
+  and daemon `model-source` commands (including `#byokCommand`, which resolves
+  against the BYOK endpoint URL so local/bypassed hosts stay direct).
+  `ComputerDaemonModule` resolves the same OS proxy via `processProxyEnv` on
+  launch (after reading the computer credential, when the daemon environment
+  has no explicit `HTTPS_PROXY`), setting `HTTP_PROXY`, `HTTPS_PROXY`, and
+  `NO_PROXY` merged with loopback plus any non-loopback `gatewayUrl`/`serverUrl`
+  host that the OS proxy resolves to `DIRECT`, logging
+  `computer_daemon.system_proxy` (`source`, `ms`) without the address. `DIRECT`,
+  SOCKS, a failure or a timeout pass none. It logs
   `local_server.system_proxy` (`source`, `ms`), never the address. A
   system proxy changed while the app runs applies at the next launch. A
   launch whose resolution fails (a PAC or WPAD lookup past the timeout, or a
@@ -516,7 +538,13 @@ Gateway and runs Agents. The daemon exits with the app.
   getting deleted by background pruning (failures warn as
   `update.prepare_failed` without blocking the app update). A prune never removes a folder a running process
   still starts from (`foldersInUse`; when processes cannot be listed, it
-  removes nothing) and logs `local_server.source_in_use` instead. An app older than the recorded version
+  removes nothing) and logs `local_server.source_in_use` instead. To keep a retired source folder
+  during cleanup, create an empty `.linger-keep` in `<home>/desktop/source/<archive-hash-prefix>/`
+  before upgrading. Cleanup skips the marked folder and logs `local_server.source_retained`.
+  Removing the marker makes the folder eligible for the next cleanup. Staging the same archive
+  again can still rebuild a damaged folder or replace its runtime. Keep a separate copy of edits
+  you need to preserve through a repair.
+  An app older than the recorded version
   (a downgrade) leaves the services on their newer source and logs
   `local_server.source_newer_than_app`. When local models fail to come back on a
   resume, the installer still brings up the services and reports
@@ -541,7 +569,8 @@ Gateway and runs Agents. The daemon exits with the app.
   `LOCAL_MODELS_RECOVERY_REQUIRED` causes (including ones without a prior
   approval in the same run) still replan once, and `LOCAL_MODELS_UNAVAILABLE`
   selects user guidance by `errorCauseCode` (`HUB_UNREACHABLE`,
-  `DISK_INSUFFICIENT`, retryable `PORT_PROBE_FAILED`, `GPU_CONFLICT`,
+  `DISK_INSUFFICIENT`, retryable `PORT_PROBE_FAILED` and `PORTS_IN_USE`,
+  `GPU_CONFLICT`,
   `STACK_PLAN_FAILED`, or memory when `MEMORY_INSUFFICIENT`/absent). Any other
   `LOCAL_MODELS_RECOVERY_REQUIRED` failure says the local model service didn't
   start or couldn't be verified and ends with

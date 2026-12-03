@@ -1,18 +1,23 @@
 import {
-  Cancel01Icon,
-  Delete02Icon,
-  Download01Icon,
+  ArrowDown01Icon,
+  InformationCircleIcon,
   LinkSquare02Icon,
-  RefreshIcon,
+  VolumeHighIcon,
 } from "@hugeicons/core-free-icons";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Link } from "react-router";
 
+import { AutoHeight } from "@/components/ui/auto-height";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
-import { Select, SelectItem } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Hint } from "@/features/local-computer/computer-hint";
+import { SpeechModelBrandIcon } from "@/features/local-models/local-model-brand-icon";
+import {
+  MetaItem,
+  SpecTile,
+} from "@/features/local-models/local-model-details";
 import type {
   TeamHubLocalTtsModel,
   TeamHubLocalTtsView,
@@ -31,9 +36,10 @@ import {
   speechModelDisplayName,
 } from "./voice-speech-copy";
 import {
-  formatTtsMemoryPill,
-  formatTtsModelStatus,
+  requiresTtsLicenseDisclosure,
   ttsFallbackReasonCopy,
+  ttsModelDescription,
+  ttsModelDetailsMeta,
   ttsUnavailableMessage,
 } from "./voice-tts-copy";
 
@@ -43,6 +49,7 @@ export interface VoiceTtsModelRowProps {
   computerId?: string;
   computerName?: string;
   computerOffline: boolean;
+  engine: "local" | "system";
   isError: boolean;
   isLoading: boolean;
   localSpeech: boolean;
@@ -56,17 +63,26 @@ export interface VoiceTtsModelRowProps {
   onSwitchToSystem: () => void;
   pendingAction?: { action: string; modelId: string } | null;
   refreshing: boolean;
+  savingSettings: boolean;
   selectedModel?: TeamHubLocalTtsModel;
+  /** Show the trailing System speech fallback row (true in Settings → Voice, false in Settings → Models). */
+  showSystemSpeech?: boolean;
   tenantId: string;
   view?: TeamHubLocalTtsView;
 }
 
+/**
+ * Unified Text-to-speech list card matching the Speech-to-text card
+ * layout: local TTS model rows with status, inline download/use actions, and
+ * expandable specs, followed by a System speech fallback row.
+ */
 export function VoiceTtsModelRow({
   canAct,
   canRefresh,
   computerId,
   computerName,
   computerOffline,
+  engine,
   isError,
   isLoading,
   localSpeech,
@@ -80,135 +96,158 @@ export function VoiceTtsModelRow({
   onSwitchToSystem,
   pendingAction,
   refreshing,
+  savingSettings,
   selectedModel,
+  showSystemSpeech = true,
   tenantId,
   view,
 }: VoiceTtsModelRowProps) {
   const t = useT();
-
-  if (!localSpeech) {
-    return (
-      <div className="px-4 py-3.5">
-        <TtsUnavailableNotice
-          onSwitchToSystem={onSwitchToSystem}
-          title={t(m.ttsUnavailableDeploymentTitle)}
-        >
-          {t(m.ttsUnavailableDeploymentBody)}
-        </TtsUnavailableNotice>
-      </div>
-    );
-  }
-
-  if (!computerId) {
-    return (
-      <div className="px-4 py-3.5">
-        <TtsUnavailableNotice
-          onSwitchToSystem={onSwitchToSystem}
-          title={t(m.ttsUnavailableNoComputerTitle)}
-        >
-          <RichMessage
-            message={m.ttsUnavailableNoComputerBody}
-            tags={{
-              link: (text: ReactNode) => (
-                <ComputersLink tenantId={tenantId}>{text}</ComputersLink>
-              ),
-            }}
-          />
-        </TtsUnavailableNotice>
-      </div>
-    );
-  }
-
-  if (isLoading && !view) {
-    return (
-      <div aria-busy="true" className="space-y-2.5 px-4 py-3.5" role="status">
-        <Skeleton className="h-5 w-40" />
-        <Skeleton className="h-12 w-full rounded-xl" />
-      </div>
-    );
-  }
-
-  if (isError && !view) {
-    return (
-      <div className="px-4 py-3.5">
-        <TtsUnavailableNotice
-          extraAction={
-            <Button onClick={onRetryQuery} size="compact" tone="secondary">
-              {t(commonMessages.tryAgain)}
-            </Button>
-          }
-          onSwitchToSystem={onSwitchToSystem}
-          title={t(m.ttsUnavailableToolFailed)}
-        >
-          {t(m.ttsErrorServiceUnavailable)}
-        </TtsUnavailableNotice>
-      </div>
-    );
-  }
-
   const resolvedName =
     computerName || view?.computer.display_name || t(m.tabLocal);
 
-  if (computerOffline && (!view || !view.available || models.length === 0)) {
-    return (
-      <div className="px-4 py-3.5">
-        <TtsUnavailableNotice
-          onSwitchToSystem={onSwitchToSystem}
-          title={t(m.ttsUnavailableOfflineTitle, { name: resolvedName })}
-        >
-          <RichMessage
-            message={m.ttsUnavailableOfflineBody}
-            tags={{
-              link: (text: ReactNode) => (
-                <ComputersLink tenantId={tenantId}>{text}</ComputersLink>
-              ),
-            }}
-            values={{ name: resolvedName }}
-          />
-        </TtsUnavailableNotice>
+  let localContent: ReactNode;
+  if (!localSpeech) {
+    localContent = (
+      <TtsUnavailableRow title={t(m.ttsUnavailableDeploymentTitle)}>
+        {t(m.ttsUnavailableDeploymentBody)}
+      </TtsUnavailableRow>
+    );
+  } else if (!computerId) {
+    localContent = (
+      <TtsUnavailableRow title={t(m.ttsUnavailableNoComputerTitle)}>
+        <RichMessage
+          message={m.ttsUnavailableNoComputerBody}
+          tags={{
+            link: (text: ReactNode) => (
+              <ComputersLink tenantId={tenantId}>{text}</ComputersLink>
+            ),
+          }}
+        />
+      </TtsUnavailableRow>
+    );
+  } else if (isLoading && !view) {
+    localContent = (
+      <div aria-busy="true" className="divide-y divide-border/50" role="status">
+        <div className="flex items-center gap-3 px-4 py-3">
+          <Skeleton className="size-8 rounded-lg" />
+          <div className="flex-1 space-y-1.5">
+            <Skeleton className="h-4 w-36" />
+            <Skeleton className="h-3 w-28" />
+          </div>
+          <Skeleton className="h-7 w-16 rounded-full" />
+        </div>
+        <div className="flex items-center gap-3 px-4 py-3">
+          <Skeleton className="size-8 rounded-lg" />
+          <div className="flex-1 space-y-1.5">
+            <Skeleton className="h-4 w-44" />
+            <Skeleton className="h-3 w-24" />
+          </div>
+          <Skeleton className="h-7 w-20 rounded-full" />
+        </div>
       </div>
     );
-  }
-
-  if (view && !view.available) {
+  } else if (isError && !view) {
+    localContent = (
+      <TtsUnavailableRow
+        extraAction={
+          <Button onClick={onRetryQuery} size="compact" tone="secondary">
+            {t(commonMessages.tryAgain)}
+          </Button>
+        }
+        title={t(m.ttsUnavailableToolFailed)}
+      >
+        {t(m.ttsErrorServiceUnavailable)}
+      </TtsUnavailableRow>
+    );
+  } else if (
+    computerOffline &&
+    (!view || !view.available || models.length === 0)
+  ) {
+    localContent = (
+      <TtsUnavailableRow
+        title={t(m.ttsUnavailableOfflineTitle, { name: resolvedName })}
+      >
+        <RichMessage
+          message={m.ttsUnavailableOfflineBody}
+          tags={{
+            link: (text: ReactNode) => (
+              <ComputersLink tenantId={tenantId}>{text}</ComputersLink>
+            ),
+          }}
+          values={{ name: resolvedName }}
+        />
+      </TtsUnavailableRow>
+    );
+  } else if (view && !view.available) {
     const code = view.reason?.code;
     const title =
       code === "TTS_UNSUPPORTED"
         ? t(m.ttsUnavailableUnsupportedTitle)
         : t(m.ttsModelLabel);
-    return (
-      <div className="px-4 py-3.5">
-        <TtsUnavailableNotice
-          extraAction={
-            canRefresh ? (
-              <Button
-                loading={refreshing}
-                onClick={onRefresh}
-                size="compact"
-                tone="secondary"
-              >
-                {t(m.actionRefresh)}
-              </Button>
-            ) : undefined
-          }
-          onSwitchToSystem={onSwitchToSystem}
-          title={title}
-        >
-          <RichMessage
-            message={ttsUnavailableMessage(code)}
-            tags={{
-              link: (text: ReactNode) => (
-                <ComputersLink tenantId={tenantId}>{text}</ComputersLink>
-              ),
-            }}
-          />
-        </TtsUnavailableNotice>
-      </div>
+    localContent = (
+      <TtsUnavailableRow
+        extraAction={
+          canRefresh ? (
+            <Button
+              loading={refreshing}
+              onClick={onRefresh}
+              size="compact"
+              tone="secondary"
+            >
+              {t(m.actionRefresh)}
+            </Button>
+          ) : undefined
+        }
+        title={title}
+      >
+        <RichMessage
+          message={ttsUnavailableMessage(code)}
+          tags={{
+            link: (text: ReactNode) => (
+              <ComputersLink tenantId={tenantId}>{text}</ComputersLink>
+            ),
+          }}
+        />
+      </TtsUnavailableRow>
     );
+  } else {
+    const runtime = view?.runtime;
+    localContent = models.map((model) => {
+      const isRuntimeFailed =
+        runtime?.state === "error" &&
+        (!runtime.active_model || runtime.active_model === model.id);
+      return (
+        <TtsModelListItem
+          canAct={canAct && !computerOffline}
+          isOwner={view?.viewer_is_owner !== false}
+          isSelected={engine === "local" && selectedModel?.id === model.id}
+          key={model.id}
+          model={model}
+          onCancel={() => onCancel(model)}
+          onDownload={() => onDownload(model)}
+          onRemoveRequest={() => onRemoveRequest(model)}
+          onUse={() => onSelectModel(model.id)}
+          pendingAction={
+            pendingAction?.modelId === model.id
+              ? pendingAction.action
+              : undefined
+          }
+          runtimeEffectiveDevice={
+            runtime?.active_model === model.id
+              ? runtime.effective_device
+              : undefined
+          }
+          runtimeFailed={isRuntimeFailed}
+          savingSettings={savingSettings}
+        />
+      );
+    });
   }
 
   const runtime = view?.runtime;
   const fallbackNotice =
+    engine === "local" &&
     runtime?.fallback_reason &&
     selectedModel &&
     selectedModel.id === runtime.active_model
@@ -216,61 +255,20 @@ export function VoiceTtsModelRow({
       : undefined;
 
   return (
-    <div className="space-y-3 px-4 py-3.5" data-tts-model-row>
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="min-w-0 flex-1">
-          <p className="text-sm font-medium text-foreground">
-            {t(m.ttsModelLabel)}
-          </p>
-          <p className="mt-0.5 text-xs text-muted-foreground">
-            {t(m.ttsModelDescription)}
-          </p>
-        </div>
-        <div className="shrink-0 sm:w-64">
-          <Select
-            aria-label={t(m.ttsModelLabel)}
-            className="w-full"
-            disabled={models.length === 0}
-            onValueChange={onSelectModel}
-            placeholder={t(m.ttsModelPlaceholder)}
-            value={selectedModel?.id ?? ""}
-          >
-            {models.map((model) => (
-              <SelectItem key={model.id} value={model.id}>
-                {speechModelDisplayName(model.name)}
-              </SelectItem>
-            ))}
-          </Select>
-        </div>
+    <div className="space-y-2" data-tts-model-row>
+      <div className="divide-y divide-border/50 overflow-hidden rounded-2xl bg-card shadow-sm">
+        {localContent}
+        {showSystemSpeech ? (
+          <SystemSpeechRow
+            active={engine === "system"}
+            onUse={onSwitchToSystem}
+            savingSettings={savingSettings}
+          />
+        ) : null}
       </div>
 
-      {selectedModel ? (
-        <TtsModelInlineSubrow
-          canAct={canAct && !computerOffline}
-          isOwner={view?.viewer_is_owner !== false}
-          model={selectedModel}
-          onCancel={() => onCancel(selectedModel)}
-          onDownload={() => onDownload(selectedModel)}
-          onRemoveRequest={() => onRemoveRequest(selectedModel)}
-          pendingAction={
-            pendingAction?.modelId === selectedModel.id
-              ? pendingAction.action
-              : undefined
-          }
-          runtimeEffectiveDevice={
-            runtime?.active_model === selectedModel.id
-              ? runtime.effective_device
-              : undefined
-          }
-          runtimeFailed={
-            runtime?.state === "error" &&
-            (!runtime.active_model || runtime.active_model === selectedModel.id)
-          }
-        />
-      ) : null}
-
       {fallbackNotice ? (
-        <p className="text-xs text-muted-foreground" role="status">
+        <p className="px-1 text-xs text-muted-foreground" role="status">
           {fallbackNotice}
         </p>
       ) : null}
@@ -278,40 +276,43 @@ export function VoiceTtsModelRow({
   );
 }
 
-function TtsModelInlineSubrow({
+function TtsModelListItem({
   canAct,
   isOwner,
+  isSelected,
   model,
   onCancel,
   onDownload,
   onRemoveRequest,
+  onUse,
   pendingAction,
   runtimeEffectiveDevice,
   runtimeFailed = false,
+  savingSettings,
 }: {
   canAct: boolean;
   isOwner: boolean;
+  isSelected: boolean;
   model: TeamHubLocalTtsModel;
   onCancel: () => void;
   onDownload: () => void;
   onRemoveRequest: () => void;
+  onUse: () => void;
   pendingAction?: string;
   runtimeEffectiveDevice?: string | null;
   runtimeFailed?: boolean;
+  savingSettings: boolean;
 }) {
   const t = useT();
+  const [expanded, setExpanded] = useState(false);
+
   const displayName = speechModelDisplayName(model.name);
-  const isCancelling = pendingAction === "cancel";
-  const isRemoving = pendingAction === "remove";
   const isDownloading =
     model.state === "downloading" || pendingAction === "download";
-  const isFailed =
-    model.state === "failed" && pendingAction !== "download" && !isCancelling;
-  const isAbsent =
-    model.state === "absent" && pendingAction !== "download" && !isCancelling;
+  const isFailed = model.state === "failed" && pendingAction !== "download";
+  const isAbsent = model.state === "absent" && pendingAction !== "download";
   const isLoadFailed =
     !isDownloading &&
-    !isCancelling &&
     !isAbsent &&
     !isFailed &&
     (runtimeFailed || Boolean(model.error?.message));
@@ -319,152 +320,212 @@ function TtsModelInlineSubrow({
     (model.state === "loading" || pendingAction === "load") && !isLoadFailed;
   const isDownloaded =
     (model.state === "idle" || model.state === "loaded") && !isLoadFailed;
+  const isInUse = !isLoadFailed && isSelected && (isDownloaded || isLoading);
   const hasError = isFailed || isLoadFailed;
   const errorMessage =
     model.error?.message ?? (runtimeFailed ? t(m.runtimeError) : undefined);
+
   const percent = formatSpeechDownloadPercent(model.download);
+  const sizeLabel = formatSpeechSize(model.disk_size_bytes, t);
+  const description = ttsModelDescription(model, t);
+  const detailsMeta = ttsModelDetailsMeta(model);
+  const needsDisclosure = requiresTtsLicenseDisclosure(model);
+  const licenseName = formatLicenseDisplayName(model.license);
+  const isOnComputer = isDownloaded || isLoading;
+  const memoryBytes =
+    model.vram_estimate_bytes > 0
+      ? model.vram_estimate_bytes
+      : model.ram_estimate_bytes;
+  const languagesValue =
+    model.language_count <= 10
+      ? t(m.factLanguagesExact, { count: model.language_count })
+      : t(m.modelLanguagesCount, { count: model.language_count });
+  const languagesSubline =
+    model.language_count <= 2
+      ? t(m.factLanguagesBilingual)
+      : t(m.factLanguagesMultilingual);
   const sampleRateKhz = model.sample_rate
     ? Math.round(model.sample_rate / 1000)
     : undefined;
-  const statusText = isCancelling
-    ? t(m.endingCancel)
-    : isRemoving
-      ? t(m.endingRemove)
-      : isDownloading
-        ? t(m.ttsModelStatusDownloading)
-        : isLoading
-          ? t(m.ttsModelStatusLoading)
-          : isLoadFailed
-            ? t(m.statusLoadFailed)
-            : formatTtsModelStatus(model, t);
+
+  const deviceBadge =
+    isInUse && runtimeEffectiveDevice
+      ? isGpuDevice(runtimeEffectiveDevice as "cpu" | "cuda" | "metal")
+        ? t(m.badgeGpu)
+        : t(m.badgeCpu)
+      : isInUse && !model.gpu_supported
+        ? t(m.badgeCpu)
+        : null;
+
+  const statusDotClass = isInUse
+    ? "bg-app-success"
+    : isDownloading || isLoading
+      ? "bg-app-info"
+      : hasError
+        ? "bg-app-danger"
+        : isDownloaded
+          ? "bg-muted-foreground/60"
+          : undefined;
+
+  const statusLabel =
+    pendingAction === "cancel"
+      ? t(m.endingCancel)
+      : pendingAction === "remove"
+        ? t(m.endingRemove)
+        : isDownloading
+          ? model.download
+            ? formatSpeechDownloadStats(model.download, t)
+            : t(m.statusDownloading)
+          : isLoading
+            ? t(m.statusLoading)
+            : isLoadFailed
+              ? t(m.statusLoadFailed)
+              : isInUse
+                ? t(m.statusInUse)
+                : isDownloaded
+                  ? t(m.statusDownloaded)
+                  : isFailed
+                    ? t(m.statusFailed)
+                    : undefined;
+
+  const rowClasses = cn(
+    "@container overflow-hidden transition-colors duration-150 motion-reduce:transition-none has-[button:focus-visible]:bg-muted/35",
+    hasError
+      ? "bg-[var(--app-status-danger-surface)]/30 hover:bg-[var(--app-status-danger-surface)]/45"
+      : expanded
+        ? "bg-muted/[0.14]"
+        : "bg-card hover:bg-muted/30",
+  );
 
   return (
-    <div
-      className="space-y-2.5 rounded-xl border border-border/50 bg-muted/25 px-3.5 py-3"
-      data-tts-model={model.id}
-    >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
-          <span
-            aria-hidden="true"
-            className={cn(
-              "size-2 shrink-0 rounded-full",
-              hasError
-                ? "bg-app-danger"
-                : isDownloading || isLoading || isCancelling || isRemoving
-                  ? "bg-app-info"
-                  : isDownloaded
-                    ? "bg-app-success"
-                    : "bg-muted-foreground/45",
-            )}
-          />
-          <span
-            className={cn(
-              "font-medium",
-              hasError
-                ? "text-app-danger"
-                : isDownloaded && !isRemoving && !isCancelling
-                  ? "text-app-success"
-                  : "text-foreground",
-            )}
-          >
-            {statusText}
-          </span>
-          {model.state === "loaded" &&
-          !isLoadFailed &&
-          runtimeEffectiveDevice ? (
-            <span className="inline-flex h-5 items-center rounded-md bg-muted px-1.5 font-mono text-[11px] font-medium text-muted-foreground">
-              {isGpuDevice(runtimeEffectiveDevice as "cpu" | "cuda" | "metal")
-                ? t(m.badgeGpu)
-                : t(m.badgeCpu)}
+    <article className={rowClasses} data-tts-model={model.id}>
+      <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 px-4 py-3">
+        <button
+          aria-expanded={expanded}
+          className="flex min-w-0 items-center gap-3 rounded-md text-left focus-visible:outline-none"
+          onClick={() => setExpanded((value) => !value)}
+          type="button"
+        >
+          <SpeechModelBrandIcon modelId={model.id} muted={hasError} />
+          <span className="min-w-0 flex-1">
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span className="truncate text-sm font-medium text-foreground">
+                {displayName}
+              </span>
+              <Hint align="start" floating placement="top" text={description}>
+                <span
+                  aria-hidden
+                  className="inline-flex size-4 shrink-0 items-center justify-center text-muted-foreground/50 transition-colors hover:text-muted-foreground"
+                >
+                  <Icon icon={InformationCircleIcon} size={13} />
+                </span>
+              </Hint>
             </span>
-          ) : null}
-        </div>
+            <span className="mt-0.5 flex items-center gap-1.5 text-xs leading-snug tabular-nums text-muted-foreground">
+              {statusDotClass ? (
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "size-1.5 shrink-0 rounded-full",
+                    statusDotClass,
+                  )}
+                />
+              ) : null}
+              {statusLabel ? (
+                <span
+                  className={cn(
+                    isInUse && "font-medium text-app-success",
+                    hasError && "text-app-danger",
+                    (isDownloading || isLoading) && "town-shimmer-text",
+                  )}
+                >
+                  {statusLabel}
+                </span>
+              ) : null}
+              {statusLabel ? <span>{"·"}</span> : null}
+              <span>{sizeLabel}</span>
+            </span>
+          </span>
+        </button>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          {isDownloading || isCancelling ? (
-            <Button
-              aria-label={`${t(m.ttsModelActionCancel)} ${displayName}`}
-              disabled={!canAct || isCancelling}
-              loading={isCancelling}
-              onClick={onCancel}
-              size="compact"
-              tone="ghost"
-            >
-              {isCancelling ? null : <Icon icon={Cancel01Icon} size={13} />}
-              <span>{t(m.ttsModelActionCancel)}</span>
-            </Button>
-          ) : isDownloaded || isLoadFailed ? (
-            <Button
-              aria-label={`${t(m.ttsModelActionRemove)} ${displayName}`}
-              data-voice-risk="never"
-              disabled={!canAct || isRemoving}
-              loading={isRemoving}
-              onClick={onRemoveRequest}
-              size="compact"
-              tone="ghost"
-            >
-              {isRemoving ? null : <Icon icon={Delete02Icon} size={13} />}
-              <span>{t(m.ttsModelActionRemove)}</span>
-            </Button>
-          ) : isFailed ? (
-            <Button
-              aria-label={`${t(m.ttsModelActionRetry)} ${displayName}`}
-              disabled={!canAct}
-              onClick={onDownload}
-              size="compact"
-              tone="primary"
-            >
-              <Icon icon={RefreshIcon} size={13} />
-              <span>{t(m.ttsModelActionRetry)}</span>
-            </Button>
-          ) : (
+          {isAbsent ? (
             <Button
               aria-label={`${t(m.ttsModelActionDownload)} ${displayName}`}
-              disabled={!canAct || isLoading}
+              disabled={!canAct || isLoading || pendingAction !== undefined}
               loading={isLoading}
               onClick={onDownload}
               size="compact"
+              tone="subtle"
+            >
+              {t(m.ttsModelActionDownload)}
+            </Button>
+          ) : null}
+
+          {isDownloading ? (
+            <Button
+              aria-label={`${t(m.ttsModelActionCancel)} ${displayName}`}
+              disabled={!canAct || pendingAction === "cancel"}
+              loading={pendingAction === "cancel"}
+              onClick={onCancel}
+              size="compact"
+              tone="secondary"
+            >
+              {t(m.ttsModelActionCancel)}
+            </Button>
+          ) : null}
+
+          {isDownloaded && !isInUse ? (
+            <Button
+              aria-label={`${t(m.actionUse)} ${displayName}`}
+              disabled={savingSettings || pendingAction !== undefined}
+              onClick={onUse}
+              size="compact"
               tone="primary"
             >
-              {isLoading ? null : <Icon icon={Download01Icon} size={13} />}
-              <span>{t(m.ttsModelActionDownload)}</span>
+              {t(m.actionUse)}
             </Button>
-          )}
+          ) : null}
+
+          {isInUse && deviceBadge ? (
+            <span className="inline-flex h-6 items-center rounded-full bg-muted/80 px-2 text-[11px] font-medium text-muted-foreground">
+              {deviceBadge}
+            </span>
+          ) : null}
+
+          {isFailed ? (
+            <Button
+              aria-label={`${t(m.ttsModelActionRetry)} ${displayName}`}
+              disabled={!canAct || pendingAction !== undefined}
+              onClick={onDownload}
+              size="compact"
+              tone="secondary"
+            >
+              {t(m.ttsModelActionRetry)}
+            </Button>
+          ) : null}
+
+          <button
+            aria-expanded={expanded}
+            aria-label={displayName}
+            className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            onClick={() => setExpanded((value) => !value)}
+            type="button"
+          >
+            <Icon
+              className={cn(
+                "transition-transform duration-150",
+                expanded ? "rotate-0" : "-rotate-90",
+              )}
+              icon={ArrowDown01Icon}
+              size={14}
+            />
+          </button>
         </div>
       </div>
 
-      {/* Metadata pills: engine, streaming vs sentence, memory/VRAM, sample rate, license */}
-      <div className="flex flex-wrap items-center gap-1.5">
-        <MetaPill>{model.engine}</MetaPill>
-        <MetaPill>
-          {model.streaming
-            ? t(m.ttsModelPillStreaming)
-            : t(m.ttsModelPillSentence)}
-        </MetaPill>
-        <MetaPill>{formatTtsMemoryPill(model, t)}</MetaPill>
-        {sampleRateKhz ? (
-          <MetaPill>
-            {t(m.ttsModelPillSampleRate, { khz: sampleRateKhz })}
-          </MetaPill>
-        ) : null}
-        {model.license_url ? (
-          <a
-            className="inline-flex h-5 items-center gap-1 rounded-md bg-muted/75 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            href={model.license_url}
-            rel="noopener noreferrer"
-            target="_blank"
-          >
-            <span>{formatLicenseDisplayName(model.license)}</span>
-            <Icon icon={LinkSquare02Icon} size={10} />
-          </a>
-        ) : (
-          <MetaPill>{formatLicenseDisplayName(model.license)}</MetaPill>
-        )}
-      </div>
-
       {isDownloading ? (
-        <div className="space-y-1.5 pt-0.5">
+        <div className="px-4 pb-3">
           <div
             aria-label={t(m.downloadProgressLabel, { name: displayName })}
             aria-valuemax={100}
@@ -474,67 +535,252 @@ function TtsModelInlineSubrow({
             role="progressbar"
           >
             <div
-              className="h-full rounded-full bg-primary transition-[width] duration-200 motion-reduce:transition-none"
+              className="h-full rounded-full bg-app-info transition-[width] duration-200 motion-reduce:transition-none"
               style={{ width: `${Math.max(4, percent)}%` }}
             />
           </div>
-          {model.download ? (
-            <p className="text-[11px] tabular-nums text-muted-foreground">
-              {formatSpeechDownloadStats(model.download, t)}
-            </p>
-          ) : null}
         </div>
       ) : null}
 
       {hasError && errorMessage ? (
-        <p className="text-xs text-app-danger" role="alert">
-          {errorMessage}
-        </p>
+        <div className="px-4 pb-3">
+          <p className="text-xs text-app-danger" role="alert">
+            {errorMessage}
+          </p>
+        </div>
       ) : null}
 
-      {!isOwner ? (
-        <p className="text-[11px] text-muted-foreground">
-          {t(m.ttsUnavailableReadOnly)}
-        </p>
-      ) : null}
-    </div>
+      <AutoHeight open={expanded}>
+        <div className="border-t border-border/40 bg-muted/20 px-5 py-4">
+          <div className="space-y-4">
+            <div
+              className={cn(
+                "grid grid-cols-2 gap-x-6 gap-y-4",
+                detailsMeta.parameters ? "@lg:grid-cols-4" : "@lg:grid-cols-3",
+              )}
+            >
+              {detailsMeta.parameters ? (
+                <SpecTile
+                  label={t(m.factParameters)}
+                  value={detailsMeta.parameters}
+                />
+              ) : null}
+              <SpecTile
+                label={t(m.factMemory)}
+                subline={t(
+                  model.gpu_supported ? m.factMemoryGpuOrCpu : m.factMemoryCpu,
+                )}
+                value={formatSpeechSize(memoryBytes, t)}
+              />
+              <SpecTile
+                label={t(isOnComputer ? m.factOnDisk : m.factDownload)}
+                subline={t(m.factDiskSpace)}
+                value={sizeLabel}
+              />
+              <SpecTile
+                label={t(m.factLanguages)}
+                subline={languagesSubline}
+                value={languagesValue}
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-x-6 gap-y-3 border-t border-border/40 pt-3.5 @lg:grid-cols-4">
+              {detailsMeta.publisher ? (
+                <MetaItem
+                  label={t(m.factPublisher)}
+                  value={detailsMeta.publisher}
+                />
+              ) : null}
+              <MetaItem label={t(m.factEngine)} value={model.engine} />
+              <MetaItem
+                label={t(m.factDevice)}
+                value={t(
+                  model.gpu_supported
+                    ? m.factDeviceGpuOrCpu
+                    : m.factDeviceCpuOnly,
+                )}
+              />
+              <MetaItem
+                label={t(m.factLicense)}
+                subline={
+                  needsDisclosure ? t(m.modelLicenseOptInNotice) : undefined
+                }
+                value={
+                  model.license_url ? (
+                    <a
+                      className="inline-flex max-w-full items-center gap-1 text-xs font-medium text-foreground/90 underline-offset-2 transition-colors hover:text-foreground hover:underline focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      href={model.license_url}
+                      rel="noopener noreferrer"
+                      target="_blank"
+                    >
+                      <span className="truncate">{licenseName}</span>
+                      <Icon
+                        className="shrink-0 text-muted-foreground"
+                        icon={LinkSquare02Icon}
+                        size={11}
+                      />
+                    </a>
+                  ) : (
+                    licenseName
+                  )
+                }
+                wrapSubline
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 border-t border-border/40 pt-3 text-xs">
+              <div className="flex min-w-0 flex-wrap items-center gap-x-6 gap-y-2">
+                {detailsMeta.sourceUrl && detailsMeta.sourceLabel ? (
+                  <a
+                    className="inline-flex max-w-full items-center gap-1 text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    href={detailsMeta.sourceUrl}
+                    rel="noopener noreferrer"
+                    target="_blank"
+                  >
+                    <span className="truncate">{detailsMeta.sourceLabel}</span>
+                    <Icon
+                      className="shrink-0"
+                      icon={LinkSquare02Icon}
+                      size={12}
+                    />
+                  </a>
+                ) : null}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {detailsMeta.quant ? (
+                  <code className="inline-flex h-5 items-center rounded-md bg-muted/75 px-2 font-mono text-[11px] font-medium text-muted-foreground">
+                    {detailsMeta.quant}
+                  </code>
+                ) : null}
+                {sampleRateKhz ? (
+                  <span className="inline-flex h-5 items-center rounded-md bg-muted/75 px-2 font-mono text-[11px] font-medium text-muted-foreground">
+                    {t(m.ttsModelPillSampleRate, { khz: sampleRateKhz })}
+                  </span>
+                ) : null}
+                <span className="inline-flex h-5 items-center rounded-md bg-muted/75 px-2 text-[11px] font-medium text-muted-foreground">
+                  {model.streaming
+                    ? t(m.ttsModelPillStreaming)
+                    : t(m.ttsModelPillSentence)}
+                </span>
+                <span className="inline-flex h-5 items-center rounded-md bg-muted/75 px-2 text-[11px] font-medium text-muted-foreground">
+                  {t(m.capabilityTts)}
+                </span>
+              </div>
+            </div>
+
+            {!isOwner ? (
+              <p className="text-[11px] text-muted-foreground">
+                {t(m.ttsUnavailableReadOnly)}
+              </p>
+            ) : null}
+
+            {canAct && (isDownloaded || isLoadFailed) ? (
+              <div className="flex flex-wrap items-center gap-2 border-t border-border/40 pt-3">
+                <Button
+                  aria-label={`${t(m.actionRemoveFromComputer)} ${displayName}`}
+                  data-voice-risk="never"
+                  disabled={pendingAction !== undefined}
+                  loading={pendingAction === "remove"}
+                  onClick={onRemoveRequest}
+                  size="compact"
+                  tone="danger"
+                >
+                  {t(m.actionRemoveFromComputer)}
+                </Button>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      </AutoHeight>
+    </article>
   );
 }
 
-function MetaPill({ children }: { children: ReactNode }) {
+function SystemSpeechRow({
+  active,
+  onUse,
+  savingSettings,
+}: {
+  active: boolean;
+  onUse: () => void;
+  savingSettings: boolean;
+}) {
+  const t = useT();
   return (
-    <span className="inline-flex h-5 items-center rounded-md bg-muted/75 px-2 text-[11px] font-medium text-muted-foreground">
-      {children}
-    </span>
+    <article
+      className="bg-card transition-colors duration-150 hover:bg-muted/30"
+      data-tts-model="system-speech"
+    >
+      <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 px-4 py-3">
+        <div className="flex min-w-0 items-center gap-3">
+          <span
+            aria-hidden="true"
+            className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted/35 text-foreground/75 ring-1 ring-inset ring-border/45"
+          >
+            <Icon icon={VolumeHighIcon} size={15} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-sm font-medium text-foreground">
+              {t(m.ttsEngineSystem)}
+            </p>
+            <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs leading-snug text-muted-foreground">
+              {active ? (
+                <>
+                  <span
+                    aria-hidden="true"
+                    className="size-1.5 shrink-0 rounded-full bg-app-success"
+                  />
+                  <span className="font-medium text-app-success">
+                    {t(m.statusInUse)}
+                  </span>
+                  <span>{"·"}</span>
+                </>
+              ) : null}
+              <span>{t(m.ttsEngineSystemHint)}</span>
+            </p>
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          {!active ? (
+            <Button
+              aria-label={`${t(m.actionUse)} ${t(m.ttsEngineSystem)}`}
+              disabled={savingSettings}
+              onClick={onUse}
+              size="compact"
+              tone="primary"
+            >
+              {t(m.actionUse)}
+            </Button>
+          ) : null}
+        </div>
+      </div>
+    </article>
   );
 }
 
-function TtsUnavailableNotice({
+function TtsUnavailableRow({
   children,
   extraAction,
-  onSwitchToSystem,
   title,
 }: {
   children: ReactNode;
   extraAction?: ReactNode;
-  onSwitchToSystem: () => void;
   title: string;
 }) {
-  const t = useT();
   return (
-    <div className="flex flex-col gap-3 rounded-xl border border-border/50 bg-muted/25 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between">
+    <div className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
       <div className="min-w-0 flex-1 space-y-0.5">
         <p className="text-sm font-medium text-foreground">{title}</p>
         <p className="text-xs leading-relaxed text-muted-foreground">
           {children}
         </p>
       </div>
-      <div className="flex shrink-0 flex-wrap items-center gap-2">
-        {extraAction}
-        <Button onClick={onSwitchToSystem} size="compact" tone="subtle">
-          {t(m.ttsSwitchToSystemAction)}
-        </Button>
-      </div>
+      {extraAction ? (
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          {extraAction}
+        </div>
+      ) : null}
     </div>
   );
 }

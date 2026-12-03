@@ -52,6 +52,7 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { VoiceLocalModelsSection } from "@/features/voice-settings/voice-local-models-section";
+import { VoiceLocalTtsModelsSection } from "@/features/voice-settings/voice-tts-section";
 import { localSpeechQueryOptions } from "@/features/voice-settings/voice-settings-queries";
 import { voiceSettingsMessages } from "@/features/voice-settings/voice-settings.messages";
 import type {
@@ -846,7 +847,7 @@ function ComputerModels({
       ) : null}
       {feedback}
       {status && shownTab === "voice" ? (
-        <div className="mt-5">
+        <div className="mt-5 space-y-6">
           <VoiceLocalModelsSection
             compact
             computerId={computerId}
@@ -856,6 +857,12 @@ function ComputerModels({
             onSwitchToCloud={() =>
               void navigate(`/t/${tenantId}/settings/voice?tab=cloud`)
             }
+            tenantId={tenantId}
+          />
+          <VoiceLocalTtsModelsSection
+            computerId={computerId}
+            computerName={computerName}
+            computerOffline={offline}
             tenantId={tenantId}
           />
         </div>
@@ -1894,7 +1901,11 @@ function Library({
                       const reason =
                         failure.code === "LOCAL_MODEL_NO_ROOM"
                           ? loadNoRoomRefusalCopy(failure.refusal, t)
-                          : actionErrorCopy(failure.code, t);
+                          : actionErrorCopy(
+                              failure.code,
+                              t,
+                              failure.refusal?.detail,
+                            );
                       return failedEntry
                         ? t(m.modelFailure, {
                             name: failedEntry.model.name,
@@ -2141,17 +2152,23 @@ function Library({
               </EmptyState>
               {showVoiceModels ? (
                 <section
-                  aria-label={t(m.sectionVoiceModel)}
-                  className="mt-6 grid gap-2"
+                  aria-label={t(voiceSettingsMessages.modelsTabVoice)}
+                  className="mt-6 grid gap-4"
                 >
                   <VoiceLocalModelsSection
                     compact
                     computerId={computerId}
                     computerName={name}
                     computerOffline={offline}
-                    heading={t(m.sectionVoiceModel)}
                     headingLevel="h2"
                     onSwitchToCloud={onSwitchToCloud}
+                    tenantId={tenantId}
+                  />
+                  <VoiceLocalTtsModelsSection
+                    computerId={computerId}
+                    computerName={name}
+                    computerOffline={offline}
+                    headingLevel="h2"
                     tenantId={tenantId}
                   />
                 </section>
@@ -2191,15 +2208,21 @@ function Library({
                           </div>
                         </div>
                       ) : null}
-                      <div className="grid gap-2">
+                      <div className="grid gap-4">
                         <VoiceLocalModelsSection
                           compact
                           computerId={computerId}
                           computerName={name}
                           computerOffline={offline}
-                          heading={t(m.sectionVoiceModel)}
                           headingLevel="h3"
                           onSwitchToCloud={onSwitchToCloud}
+                          tenantId={tenantId}
+                        />
+                        <VoiceLocalTtsModelsSection
+                          computerId={computerId}
+                          computerName={name}
+                          computerOffline={offline}
+                          headingLevel="h3"
                           tenantId={tenantId}
                         />
                       </div>

@@ -10,6 +10,7 @@ import {
   localmodelsToolFromEnvironment,
   type LocalmodelsComputerTool,
 } from "@linger/local-installation/localmodels-computer";
+import { mergeCaseInsensitiveEnv } from "@linger/local-installation/service-proxy";
 
 import type { RuntimeState } from "../shared/api.js";
 import type {
@@ -31,6 +32,7 @@ import {
   SYSTEM_PERMISSION_IDS,
   type SystemPermissions,
 } from "./system-permissions.js";
+import { processProxyEnv } from "./system-proxy.js";
 
 // The child process seam; tests use a fake child.
 export interface DaemonChild {
@@ -88,6 +90,10 @@ export interface ComputerDaemonOptions {
   // Development override pointing the daemon's localmodels runner at a local
   // llm-inference-lab checkout, even when connecting directly to `pnpm dev`.
   readonly devLocalmodels?: LocalmodelsComputerTool;
+  // Resolves OS system proxy settings (fixed or PAC, e.g. Windows WinINET)
+  // into standard HTTP_PROXY / HTTPS_PROXY / NO_PROXY when the environment has
+  // no explicit HTTPS_PROXY.
+  readonly resolveProxy?: (url: string) => Promise<string>;
 }
 
 function parseComputerUseApps(raw: unknown): ComputerUseApp[] {
@@ -568,7 +574,37 @@ export class ComputerDaemonModule implements Module {
         this.#setState("stopped");
         return;
       }
-      const env = this.#launchEnvironment(this.#env, config);
+      const credential = this.#options.credentials.read();
+      if (credential?.computerId !== config.computerId) {
+        // Reconnecting this computer stores a new credential.
+        ctx.log.warn("computer_daemon.no_credential");
+        this.#setConnection("auth_failed");
+        this.#setState("stopped");
+        return;
+      }
+      let env = this.#launchEnvironment(this.#env, config);
+      if (this.#options.resolveProxy) {
+        const startedAt = Date.now();
+        const directUrls = [
+          credential.gatewayUrl,
+          ...(config.serverUrl ? [config.serverUrl] : []),
+        ];
+        const proxy = await processProxyEnv(env, this.#options.resolveProxy, {
+          directUrls,
+        });
+        if (
+          this.#stopping ||
+          this.#child ||
+          this.#driver ||
+          generation !== this.#launchGeneration
+        )
+          return;
+        ctx.log.info("computer_daemon.system_proxy", {
+          source: proxy.source,
+          ms: Date.now() - startedAt,
+        });
+        env = mergeCaseInsensitiveEnv(env, proxy.env);
+      }
       if (this.#options.devLocalmodels) {
         await ensureDevLocalmodelsDirectories(env);
         if (
@@ -578,14 +614,6 @@ export class ComputerDaemonModule implements Module {
           generation !== this.#launchGeneration
         )
           return;
-      }
-      const credential = this.#options.credentials.read();
-      if (credential?.computerId !== config.computerId) {
-        // Reconnecting this computer stores a new credential.
-        ctx.log.warn("computer_daemon.no_credential");
-        this.#setConnection("auth_failed");
-        this.#setState("stopped");
-        return;
       }
       if (this.#options.createEmbeddedDriver) {
         const selected = (): boolean => {

@@ -69,6 +69,8 @@ export function RecordingEntry({
   const saving = status === "finalizing" || recovering;
   // Stop gave up with the recording still running; the window offers Retry.
   const stopFailed = Boolean(voice?.retryStop);
+  // A healthy recording circles the button; trouble keeps the corner dot.
+  const orbiting = recording && !connectionFailed && !stopFailed;
   const capture =
     voice?.captureState && "capture" in voice.captureState
       ? voice.captureState.capture
@@ -232,7 +234,7 @@ export function RecordingEntry({
       <button
         aria-description={hint === label ? undefined : hint}
         aria-label={label}
-        className="xs-nav-btn relative"
+        className={`xs-nav-btn relative${orbiting ? " is-recording" : ""}`}
         disabled={
           !connectionFailed &&
           !needsKey &&
@@ -256,11 +258,12 @@ export function RecordingEntry({
               ? t(roomListMessages.newMeeting)
               : label}
         </span>
-        {recording ||
-        connectionFailed ||
-        recovering ||
-        recoveryFailed ||
-        stopFailed ? (
+        {!orbiting &&
+        (recording ||
+          connectionFailed ||
+          recovering ||
+          recoveryFailed ||
+          stopFailed) ? (
           <span
             aria-hidden="true"
             className={`absolute top-1 right-1 size-2 rounded-full ring-2 ring-app-sidebar ${recording || recoveryFailed || stopFailed ? "bg-app-danger" : "bg-app-warning"}`}

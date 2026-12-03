@@ -98,7 +98,9 @@ take precedence.
   so the model can still send a visible reply in the same turn. A Run woken
   only by a Task report is blocked once too when it sent no visible message,
   since the report is private. TeamHub does not count a message sent with
-  `--continuing` as the reply. When the Stop
+  `--continuing` as the reply, unless the Run also delegated or messaged a
+  background Task for this Context (so a visible handoff message satisfies the
+  check instead of failing with `reply_not_sent`). When the Stop
   hook confirms delivery (`replyConfirmed`), the Run loop skips both
   `reply_undelivered` and `reply_not_sent` and avoids a redundant post-hoc check.
   Otherwise (for instance, when a Stop hook blocked once, its check failed, or
@@ -307,6 +309,13 @@ take precedence.
   Service downgrades `"none"` to `"low"` for older releases, while `0.72.0`+
   Daemons clamp `"none"` per model against discovered reasoning efforts (or pass
   `--thinking disabled` on Claude when the model omits effort options).
+- Streaming local TTS (`execute` `local_tts_stream` and `cancel`
+  `local_tts_stream`) goes only to Computer 0.74.0 or later
+  (`FIRST_LOCAL_TTS_STREAM_COMPUTER_VERSION`), because an older Computer
+  closes the connection on a kind it cannot decode. Below it the stream route
+  answers 501 `LOCAL_TTS_STREAM_UNSUPPORTED` before sending anything, and Voice
+  Runtime falls back to batch WAV synthesis (`local_tts_synthesize`, Computer
+  0.73.0 or later).
 - For local Pi Run selection and prompt sizing:
   `runtimeModelCatalogForComputer()` overlays `runner.local_models`
   `effective_posture.context_tokens` when `state === "loaded"` and restores
@@ -362,7 +371,11 @@ take precedence.
   without bumping `state_revision`, hydrating synchronously from the already-loaded
   Context record so `user message -> provider_ready` adds zero network round
   trips. State survives 20-minute `idle_suspend` and Agent Service restarts
-  (`IDLE_TIMER` restores remaining future delay on Context bind), retries a
+  (`IDLE_TIMER` restores remaining future delay on Context bind, and timers
+  marked `surviveIdleRelease` hand off to `ExecutorRegistry` on `releaseIfIdle`
+  so an idle-released Context can re-bind once when due if the Computer is
+  online, without retrying on offline/unavailable or scanning across process
+  restarts), retries a
   failed write on `flush()` before maintenance suspend, idle teardown (which
   rechecks ownership and pending activations after `flush()`), shutdown close
   (`ContextExecutor.stop()` before Runtime state closes), or stale-session clears

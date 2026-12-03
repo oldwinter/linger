@@ -6,6 +6,7 @@ import {
   CheckListIcon,
   Copy01Icon,
   Link01Icon,
+  Loading03Icon,
   MailReply01Icon,
   Message01Icon,
   MoreHorizontalIcon,
@@ -15,7 +16,6 @@ import {
   SentIcon,
   SmilePlusIcon,
   TextQuoteIcon,
-  StopIcon,
   Tick02Icon,
   Undo03Icon,
   VolumeHighIcon,
@@ -107,11 +107,14 @@ import { ReplyContext } from "./reply-context";
 import { quoteReplyFromMessage, type StagedQuoteReply } from "./quote-reply";
 import { RoomNoticeRow } from "./room-notice-row";
 import { ThreadReplyPreview } from "./thread-reply-preview";
-import { ownSendStartedAt } from "./recent-own-sends";
+import { OWN_ENTRANCE_MS, ownSendStartedAt } from "./recent-own-sends";
+import { ReadAloudWaveBars } from "./read-aloud-mini-bar";
+import {
+  isSpeakableAgentMessage,
+  type RoomReadAloudPhase,
+} from "./use-room-read-aloud";
 import { isVoiceTurnIdempotencyKey } from "./voice-mode/voice-turn-key";
 
-// Matches --chat-pop-duration.
-const OWN_ENTRANCE_MS = 450;
 const SENDING_NOTICE_DELAY_MS = 1000;
 const EMPTY_ACTOR_KINDS: Readonly<Record<string, "human" | "agent">> = {};
 
@@ -176,6 +179,8 @@ interface MessageRowProps {
   onTogglePin?: (message: TeamHubMessage, pinned: boolean) => Promise<void>;
   isPinned?: boolean;
   onToggleReadAloud?: (message: TeamHubMessage) => void;
+  readAloudDisabled?: boolean;
+  readAloudPhase?: RoomReadAloudPhase;
   readingAloud?: boolean;
   actorKinds?: Readonly<Record<string, "human" | "agent">>;
   presentation?: TeamHubMessagePresentation;
@@ -278,6 +283,8 @@ function ConversationMessageRow({
   onTogglePin,
   isPinned = false,
   onToggleReadAloud,
+  readAloudDisabled,
+  readAloudPhase,
   readingAloud = false,
   actorKinds = EMPTY_ACTOR_KINDS,
   presentation,
@@ -386,6 +393,17 @@ function ConversationMessageRow({
         );
       }
     : undefined;
+  const hasSpeakableReadAloudText = useMemo(
+    () => isSpeakableAgentMessage(message),
+    [message],
+  );
+  const showReadAloudAction =
+    Boolean(onToggleReadAloud) && (readingAloud || hasSpeakableReadAloudText);
+  const effectiveReadAloudPhase: RoomReadAloudPhase | undefined = readingAloud
+    ? (readAloudPhase ?? "playing")
+    : undefined;
+  const effectiveReadAloudDisabled =
+    !readingAloud && Boolean(readAloudDisabled);
   const messageActions = (
     <ConversationMessageActions
       authorName={authorName}
@@ -396,7 +414,10 @@ function ConversationMessageRow({
       onTogglePin={togglePin}
       onToggleReaction={toggleReaction}
       onToggleReadAloud={onToggleReadAloud}
+      readAloudDisabled={effectiveReadAloudDisabled}
+      readAloudPhase={effectiveReadAloudPhase}
       readingAloud={readingAloud}
+      showReadAloudAction={showReadAloudAction}
       onOpenThread={onOpenThread}
       onCreateIssueMessage={onCreateIssueMessage}
       onForwardMessage={onForwardMessage}
@@ -491,7 +512,7 @@ function ConversationMessageRow({
           ? documentFileName(metadata)
           : (metadata.version?.filename ?? attachedName),
       previewEnabled: messageFilePreview === "enabled",
-      sizeBytes: attachment?.sizeBytes,
+      sizeBytes: attachment?.sizeBytes ?? metadata?.version?.size_bytes,
     };
   };
   const renderBlock = (
@@ -645,10 +666,13 @@ function ConversationMessageRow({
       data-author-kind={message.author.kind}
       data-current-actor={isOwn}
       data-group-start={showAuthor}
+      data-has-read-aloud={showReadAloudAction ? "true" : undefined}
       data-focused-message={focused || undefined}
       data-message-author={authorName}
       data-message-id={message.id}
       data-message-kind={message.message_kind}
+      data-reading-aloud={readingAloud ? "true" : undefined}
+      data-reading-aloud-phase={effectiveReadAloudPhase}
       data-selected-context={selectedAsContext}
     >
       <div className="room-message-avatar">
@@ -883,7 +907,10 @@ function ConversationMessageActions({
   onTogglePin,
   tenantId,
   onToggleReadAloud,
+  readAloudDisabled = false,
+  readAloudPhase,
   readingAloud = false,
+  showReadAloudAction = false,
 }: Pick<
   MessageRowProps,
   | "message"
@@ -894,6 +921,8 @@ function ConversationMessageActions({
   | "onReply"
   | "onReplyWithQuote"
   | "onToggleReadAloud"
+  | "readAloudDisabled"
+  | "readAloudPhase"
   | "readingAloud"
   | "tenantId"
 > & {
@@ -903,6 +932,7 @@ function ConversationMessageActions({
   isPinned: boolean;
   onToggleReaction?: (reactionId: TeamHubMessageReactionId) => void;
   onTogglePin?: () => void;
+  showReadAloudAction: boolean;
 }) {
   const t = useT();
   const [copyFeedback, setCopyFeedback] = useState<{
@@ -1121,25 +1151,41 @@ function ConversationMessageActions({
           <Icon icon={MailReply01Icon} size={16} />
         </MessageActionButton>
       ) : null}
-      {onToggleReadAloud &&
-      message.author.kind === "agent" &&
-      message.raw_message.trim().length > 0 ? (
+      {showReadAloudAction && onToggleReadAloud ? (
         <MessageActionButton
           aria-label={
-            readingAloud
-              ? t(chatMessages.stopReadingAloud)
-              : t(chatMessages.readAloudMessage)
+            readAloudDisabled
+              ? t(chatMessages.readAloudUnavailableDuringVoice)
+              : readingAloud
+                ? t(chatMessages.stopReadingAloud)
+                : t(chatMessages.readAloudMessage)
           }
           aria-pressed={readingAloud}
+          buttonClassName={
+            readingAloud ? "message-read-aloud-active" : undefined
+          }
+          disabled={readAloudDisabled}
           onClick={() => onToggleReadAloud(message)}
           tooltip={
-            readingAloud
-              ? t(chatMessages.stopReadingAloud)
-              : t(chatMessages.readAloudMessage)
+            readAloudDisabled
+              ? t(chatMessages.readAloudUnavailableDuringVoice)
+              : readingAloud
+                ? readAloudPhase === "synthesizing"
+                  ? t(chatMessages.synthesizingSpeech)
+                  : t(chatMessages.stopReadingAloud)
+                : t(chatMessages.readAloudMessage)
           }
         >
           {readingAloud ? (
-            <Icon icon={StopIcon} size={16} />
+            readAloudPhase === "synthesizing" ? (
+              <Icon
+                className="animate-spin motion-reduce:animate-none"
+                icon={Loading03Icon}
+                size={16}
+              />
+            ) : (
+              <ReadAloudWaveBars animated={readAloudPhase !== "paused"} />
+            )
           ) : (
             <Icon icon={VolumeHighIcon} size={16} />
           )}
@@ -1212,6 +1258,7 @@ function ConversationMessageActions({
 function MessageActionButton({
   "aria-label": ariaLabel,
   "aria-pressed": ariaPressed,
+  buttonClassName,
   children,
   disabled = false,
   onClick,
@@ -1219,6 +1266,7 @@ function MessageActionButton({
 }: {
   "aria-label": string;
   "aria-pressed"?: boolean;
+  buttonClassName?: string;
   children: React.ReactNode;
   disabled?: boolean;
   onClick: () => void;
@@ -1229,7 +1277,10 @@ function MessageActionButton({
       <Button
         aria-label={ariaLabel}
         aria-pressed={ariaPressed}
-        className="message-inline-action-button !border-0 rounded-lg p-0.5 text-muted-foreground shadow-none hover:text-accent-foreground [&_svg]:!size-4 [&_svg]:shrink-0"
+        className={cn(
+          "message-inline-action-button !border-0 rounded-lg p-0.5 text-muted-foreground shadow-none hover:text-accent-foreground [&_svg]:!size-4 [&_svg]:shrink-0",
+          buttonClassName,
+        )}
         disabled={disabled}
         onClick={onClick}
         size="compactIcon"
@@ -1296,7 +1347,7 @@ export function PendingMessageRow({
           />
         ) : null}
       </div>
-      <div className="room-message-content min-w-0">
+      <div className="room-message-content min-w-0 flex-1">
         {message.contextMessages.length ? (
           <ReplyContext
             label={t(chatMessages.pendingReplyContext)}
@@ -1309,14 +1360,20 @@ export function PendingMessageRow({
           />
         ) : null}
         {message.body ? (
-          <div className="room-message-bubble ml-auto w-fit text-app-ink">
-            <MessageMarkdown
-              authorKind="human"
-              body={message.body}
-              mentions={message.mentions}
-              onOpenActor={onOpenProfile}
-              onOpenUrl={onOpenUrl}
-            />
+          <div className="room-message-body-line flex min-w-0 items-end">
+            <div className="room-message-body-main min-w-0">
+              <div className="room-message-bubble ml-auto w-fit min-w-0 text-app-ink">
+                <div className="message-row-body text-app-ink">
+                  <MessageMarkdown
+                    authorKind="human"
+                    body={message.body}
+                    mentions={message.mentions}
+                    onOpenActor={onOpenProfile}
+                    onOpenUrl={onOpenUrl}
+                  />
+                </div>
+              </div>
+            </div>
           </div>
         ) : null}
         {message.attachments.map((attachment, index) => (

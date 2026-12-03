@@ -66,6 +66,10 @@ export const setupMessages = defineMessages("setup", {
   modelNoMemory: "Needs {needed} of free memory.",
   modelNoDisk: "Needs {needed} of disk space; {free} is free.",
   modelCantPlan: "This model can't be set up here. Pick another.",
+  modelPortsInUse:
+    "Some local ports that local models need are in use. Close the programs using them, then pick this model again.",
+  modelPortCheckFailed:
+    "Couldn't check whether the ports local models need are free. Wait a moment, then pick this model again.",
   subscription: "Subscription",
   show: "Show",
   hide: "Hide",
@@ -99,6 +103,8 @@ export const setupMessages = defineMessages("setup", {
     "Another program is using the local model gateway port.",
   reasonPortCheckFailed:
     "Couldn't check whether the ports local models need are free.",
+  reasonPortsInUse:
+    "Some local ports that local models need are in use. Close the programs using them, then choose Check again.",
   reasonHarnessUnavailable:
     "The Pi runtime required for local models isn't ready right now. Check your connection or permissions.",
   reasonFacts: "LingerX couldn't read this computer's memory, disk or GPU.",
