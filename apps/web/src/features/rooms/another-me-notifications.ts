@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 
+import { desktopPlatform, type DesktopPlatform } from "@/app/desktop-shell";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 
@@ -35,6 +36,24 @@ export function anotherMeNotice(
 }
 
 /**
+ * The options for the notice's system notification. Its Message id is the tag,
+ * so two windows of the same browser show one notification for a Message.
+ * The Linux desktop app shows it without a tag: Electron hands a tag to
+ * libnotify as the id of an existing notification to replace, and a fresh tag
+ * names none. Plasma then logs "Trying to replace notification with id …
+ * which doesn't exist", and the made-up id can match another notification on
+ * screen, which this one would then replace (#1068). The desktop app has one
+ * window, so the tag deduplicates nothing there.
+ */
+export function anotherMeNotificationOptions(
+  notice: AnotherMeNotice,
+  platform: DesktopPlatform | undefined,
+): NotificationOptions {
+  if (platform === "linux") return { body: notice.body };
+  return { body: notice.body, tag: notice.messageId };
+}
+
+/**
  * Shows a system notification when the Another Me posts in its Chat while this
  * window is not in front, such as a proactive reminder. Clicking it brings the
  * window back on that Chat. Nothing is shown until the Human allowed
@@ -66,10 +85,10 @@ export function useAnotherMeNotifications({
       document.hasFocus()
     )
       return;
-    const notification = new Notification(notice.title, {
-      body: notice.body,
-      tag: notice.messageId,
-    });
+    const notification = new Notification(
+      notice.title,
+      anotherMeNotificationOptions(notice, desktopPlatform()),
+    );
     notification.onclick = () => {
       window.focus();
       open(roomId);

@@ -2,7 +2,10 @@ import { describe, expect, it } from "vitest";
 
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 
-import { anotherMeNotice } from "./another-me-notifications";
+import {
+  anotherMeNotice,
+  anotherMeNotificationOptions,
+} from "./another-me-notifications";
 
 const agent = {
   id: "actor_agent",
@@ -74,5 +77,24 @@ describe("anotherMeNotice", () => {
       "msg_1",
     );
     expect(notice?.body).toHaveLength(161);
+  });
+});
+
+describe("anotherMeNotificationOptions", () => {
+  const notice = { messageId: "msg_2", title: "Another Me", body: "Hi" };
+
+  it("tags the notification with its Message in a browser and on macOS and Windows", () => {
+    expect(anotherMeNotificationOptions(notice, undefined)).toEqual({
+      body: "Hi",
+      tag: "msg_2",
+    });
+    expect(anotherMeNotificationOptions(notice, "darwin").tag).toBe("msg_2");
+    expect(anotherMeNotificationOptions(notice, "win32").tag).toBe("msg_2");
+  });
+
+  it("leaves the tag out in the Linux desktop app, where libnotify reads it as a notification to replace (#1068)", () => {
+    expect(anotherMeNotificationOptions(notice, "linux")).toEqual({
+      body: "Hi",
+    });
   });
 });

@@ -43,6 +43,7 @@ import {
 } from "../shared/setup.js";
 import { appWindow } from "./app-window.js";
 import type { BundledPiPrewarmHost } from "./bundled-pi-prewarm.js";
+import { showNotification } from "./desktop-notification.js";
 import { dialogMessages } from "./dialogs.messages.js";
 import type { DiagnosticsModule } from "./diagnostics.js";
 import type { DriverUpdaterHost } from "./driver-updater.js";
@@ -553,10 +554,12 @@ export class SetupWindowModule implements Module {
         return;
       case "notifications.test":
         if (Notification.isSupported())
-          new Notification({
-            title: this.#t(dialogMessages.notificationsOnTitle),
-            body: this.#t(dialogMessages.notificationsOn),
-          }).show();
+          showNotification(
+            new Notification({
+              title: this.#t(dialogMessages.notificationsOnTitle),
+              body: this.#t(dialogMessages.notificationsOn),
+            }),
+          );
         return;
       case "prevent-sleep.set":
         ctx.get<PowerGuardModule>("PowerGuard").setAlwaysOn(command.on);

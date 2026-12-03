@@ -37,6 +37,7 @@ import {
   type UnreadableConfig,
 } from "./config.js";
 import { DesktopIpcModule } from "./desktop-ipc.js";
+import { showNotification } from "./desktop-notification.js";
 import { readDevLocalmodelsOverride } from "./dev-localmodels.js";
 import { dialogMessages } from "./dialogs.messages.js";
 import { DiagnosticsModule } from "./diagnostics.js";
@@ -417,9 +418,9 @@ async function main(): Promise<void> {
       localServer.prepareUpdateTool(stagedPath, signal),
     announce: (state) => {
       if (!Notification.isSupported()) return;
-      const notice = new Notification(updateNotice(state, language.t));
-      notice.on("click", () => void updater.install());
-      notice.show();
+      showNotification(new Notification(updateNotice(state, language.t)), {
+        onClick: () => void updater.install(),
+      });
     },
     restart: async () => {
       relaunch = true;
