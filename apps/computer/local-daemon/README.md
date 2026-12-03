@@ -983,14 +983,27 @@ with one final readback (pass `{screenshot: true}` for a final image). Snapshot-
 keyboard helpers (`view.press`, `view.hotkey`, `view.paste`, and single-argument
 `view.type(text)`) can be chained without reassigning `view`, and `press`/`hotkey`
 normalize variadic or `cmd+s` chord strings. Direct browser refs accept `"e4"`,
-`"ref=e4"`, or `"[ref=e4]"` (and `click`/`hover` accept an optional trailing
-label alongside a direct ref). Returned verbatim text and observations are capped
-at 8 KiB for the model (while `v.text` inside QuickJS retains the full snapshot),
+`"ref=e4"`, or `"[ref=e4]"`, and desktop window targets also accept bracketed
+`"[18]"` or prefixed `"e18"` indices alongside plain numeric indices (and
+`click`/`hover` accept an optional trailing label alongside a direct ref).
+`app.openSheet(path, opts?)` and `app.saveSheet(path, opts?)` drive native
+Open/Save file sheets across macOS, Windows, and Linux using parsed structural
+accessibility rows and `windowRowCaches` (including macOS `Cmd+Shift+G`
+Go-to-Folder navigation and localized `id=open-panel`/`id=save-panel`/`id=OKButton`
+panels). Returned verbatim text and observations are capped at 12 KiB for the
+model (using tail-preserving accessibility tree compaction when a window tree
+exceeds the cap, while `v.text` inside QuickJS retains the full snapshot),
 error `last_results` entries cap embedded text at 2 KiB so failed turns never
 leak full snapshots, `ui.help("<namespace>")` strips verbose per-property prose
 while keeping valid JSON schemas (`type`, `required`, `enum`, `items`) to keep
-16K–32K local models within context limits, and `ui.window()` / `ui.app()` expose
-`bringToFront()` / `bring_to_front()`. On macOS, background clicks targeting menu bar items
+16K–32K local models within context limits, `ui_exec` enforces an 8 s minimum
+execution budget (`minUIExecutionBudget`, adding a 7 s dispatch reserve) and
+includes `"error"` inside failed `structuredContent` envelopes so MCP clients
+surface the exact error reason, and `ui.window()` / `ui.app()` expose
+`bringToFront()` / `bring_to_front()` (preserving the current `view` revision on
+`v.bringToFront()`). On macOS, keyboard input targeting an active layer-8 modal
+panel routes through desktop-scoped HID events after `focusApp` verifies the
+target app is frontmost and the panel is on screen; background clicks targeting menu bar items
 (`AXMenuBarItem` / `AXMenuItem`) that `cua-driver` refuses with
 `element_outside_target_window` automatically retry in foreground mode under the
 focus gate; background launches and background inputs re-check and silently restore
@@ -1324,7 +1337,7 @@ and appends it to the result. When the Agent calls `get_window_state` itself,
 macOS reads text only, with no screenshot by default.
 
 A read without `timeout_ms` gets a 4000 ms walk budget for the accessibility tree: Cua's own 1000 ms cuts a browser page of a thousand nodes, and a cut tree counts as unreadable. Truncated or degraded full-depth macOS `AXSheet` reads without an explicit `max_depth` or `query` automatically retry once with `max_depth: 3` so Save/Open sheet buttons surface quickly.
-A screenshot is attached only when the Agent passes `include_screenshot: true`. When a window's tree cannot be read, the Daemon waits 400 ms and reads the text again with a 6000 ms budget, and only then reads once more with a screenshot.
+A screenshot is attached only when the Agent passes `include_screenshot: true`. When a window's tree cannot be read, the Daemon waits 200 ms and reads the text again with a 4500 ms budget, and only then reads once more with a screenshot.
 Screenshots are compacted to JPEG before they reach the Runtime: the Runtime resends earlier screenshots every turn, so a 1 MB PNG slows every later turn. On macOS Retina and Windows HiDPI captures larger than the window's logical `window_bounds`, window screenshots are downscaled to 1:1 logical dimensions (updating only the leading `window_id=...` header's `size=WxH`) and pointer coordinates sent back to `cua-driver` (`click`, `double_click`, `right_click`, `move_cursor`, `drag`, `scroll`) are scaled back to driver pixel space using the recorded window scale; on macOS, verbose Objective-C `NSImage` dumps are stripped and unlabeled titlebar close/minimize/zoom chrome buttons are annotated from `window_bounds`. Non-scaled captures keep the same pixel grid.
 macOS also offers `run_script`: Cua runs one JavaScript program in a single call, with loops, waits, reads and input inside the driver, and returns only its value to the model.
 The Daemon admits only background, output-file-free scripts, fits the time limit into the call's remaining time, and cuts the result to its text: the first and last call-log lines and 40000 characters, with no screenshots.
@@ -1383,13 +1396,18 @@ with a random token prefix and realpath containment) and rewrites the URL, while
 rejecting out-of-workspace `file://` URLs with `FILE_URL_OUTSIDE_WORKSPACE`.
 Structured URL and iframe bot-wall detection (11 challenge families: Cloudflare,
 Google Sorry, DataDome, PerimeterX, Akamai, GeeTest, Tencent Captcha, NetEase
-YiDun, Taobao Verify, Aliyun WAF, and Xiaohongshu Verify) attaches
-`_meta.bot_wall` (`detected`, `family`, `channel`, `recommended_route`,
-`recommended_action`, and `upgrade_available`) plus a `COMPUTER_BOT_WALL` text
-hint to successful `browser_navigate`/`browser_snapshot` results on both local
-CDP (`agent_cdp`) and connected Chrome (`user_chrome_extension`, recommending
-in-place `report_blocker` or user-approved upgrade without auto-persisting a
-route). Per-owner Domain Route Memory persists remembered `humanlike_browse`
+YiDun, Taobao Verify, Aliyun WAF, and Xiaohongshu Verify including
+`/website-login/error`, `/website-login/security`, and `verifyType`/`verifyUuid`
+redirects) attaches `_meta.bot_wall` (`detected`, `family`, `channel`,
+`recommended_route`, `recommended_action`, and `upgrade_available`) plus a
+`COMPUTER_BOT_WALL` text hint to successful `browser_navigate`/`browser_snapshot`
+results on both local CDP (`agent_cdp`) and connected Chrome
+(`user_chrome_extension`, recommending in-place `report_blocker` or
+user-approved upgrade without auto-persisting a route), as well as to held
+zero-CDP `agent_browser` window reads and post-action readbacks (inspecting only
+browser chrome address-bar values, never web page content, and immediately
+halting further task inputs with `COMPUTER_SITE_BLOCKED` so a blind `ui_exec`
+loop cannot keep clicking into a challenge or risk-control wall). Per-owner Domain Route Memory persists remembered `humanlike_browse`
 registrable domains under `computer-tools/domain-routes-<owner>.json` with a
 14-day TTL (bounded to 256 entries per owner; loopback, `.local`, and raw IP
 hosts are never stored). After resolving Chrome connection readiness, subsequent
@@ -1450,8 +1468,11 @@ installed of Chrome, Edge, Firefox and Safari.
 It opens a site only at its home page and refuses any other web address with
 `COMPUTER_HOME_PAGE_ONLY`: the Agent reaches a search, listing or item through
 the site's own search box, menus and links, as a person does.
-Input to that browser is paced: 150 to 400 ms between inputs (100 to 250 ms inside a script; typed text 8 ms per character; one script `cua.sleep` at most 1.5 s), at most 300
-inputs per task and 1500 per day, and at most 20 inputs per `run_script`.
+Input to that browser is paced after each action completes: 650 to 1800 ms
+between inputs (plus an automatic 3 to 6 s reading breather once 10 inputs land
+within 60 s; 600 to 1500 ms inside a script; typed text 45 ms per character;
+one script `cua.sleep` at most 1.5 s), at most 120 inputs per task and 600 per
+day, and at most 10 inputs per `run_script`.
 `report_blocker` with the page URL stops
 the task; `rate_limited` also puts the site (its registrable domain) in a
 60-minute cooldown. The record lives in `computer-tools/agent-chrome-pace.json`.
@@ -1569,9 +1590,10 @@ On macOS, Windows, and Linux, `launch_app` with `agent_browser: true` opens one
 site's home page in the user's browser without a remote debugging port (Chrome,
 Edge, Firefox, or Safari on macOS; Chrome, Edge, or Firefox on Windows; Chrome,
 Chromium, or Firefox on Linux — suited for unattended/Xvfb displays) and routes
-subsequent inputs through the shared pacing, budget (`300`/task, `1500`/day),
-site-lock, and `report_blocker` (60-minute domain cooldown) guardrails. The
-`humanlike-browse` built-in Skill (`1.2.0`) documents this cross-platform route.
+subsequent inputs through the shared pacing, burst breather, budget (`120`/task,
+`600`/day), site-lock, address-bar bot-wall circuit breaker, and
+`report_blocker` (60-minute domain cooldown) guardrails. The
+`humanlike-browse` built-in Skill (`1.2.2`) documents this cross-platform route.
 
 `ui_exec` exposes a concise OS-scoped tool description and lazily injects the
 full OS- and surface-scoped playbook (`ui_guide`) once on the first `ui_exec`

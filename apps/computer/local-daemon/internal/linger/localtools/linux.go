@@ -371,6 +371,7 @@ func (op *operation) linuxComputerCall(ctx context.Context, name string, args js
 			lease.Finish(true)
 			return nil, err
 		}
+		defer op.finishAgentChromeInput()
 	}
 	var window launchMark
 	if action.opens() {
@@ -481,6 +482,7 @@ func (op *operation) runActions(ctx context.Context, args json.RawMessage) (json
 		if _, err := op.paceAgentChrome(ctx, len(actions)); err != nil {
 			return nil, err
 		}
+		defer op.finishAgentChromeInput()
 	}
 	lease, err := op.beginDesktop(ctx, true)
 	if err != nil {
@@ -714,7 +716,7 @@ func activeWindowPID(lease *localLinuxLease, window []byte) (int, error) {
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
 	if err != nil || pid <= 0 {
-		return 0, nil //nolint:nilerr // unparseable or non-positive PID indicates no active window PID
+		return 0, nil //nolint:nilerr // unparseable window PID means no owner process could be resolved
 	}
 	return pid, nil
 }

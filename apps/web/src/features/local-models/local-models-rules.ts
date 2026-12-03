@@ -31,6 +31,26 @@ export function architectureCopy(
     : architecture;
 }
 
+/** Inference engine names read the same in every language. */
+const engineBadgeLabels: Record<
+  components["schemas"]["LocalModelEngine"],
+  string
+> = {
+  "llama.cpp": "llama.cpp",
+  polystrata: "PolyStrata",
+  strata: "Strata",
+};
+
+/** Compact engine pill label from the structured `engine` field. */
+export function engineBadgeCopy(
+  engine: components["schemas"]["LocalModelEngine"] | undefined,
+): string | undefined {
+  if (!engine) return undefined;
+  return Object.hasOwn(engineBadgeLabels, engine)
+    ? engineBadgeLabels[engine]
+    : undefined;
+}
+
 /**
  * Presentation rules of the Local models page. The Computer decides fit,
  * availability, placement, the recommendation and every memory figure; these
@@ -251,10 +271,19 @@ export function modelGroupKey(model: LocalModel): string {
 /**
  * Clean model title for a grouped multi-version card: removes the structured
  * trailing `(<quant>)` suffix appended by localmodels when a separate version
- * picker shows the selected quantization.
+ * picker shows the selected quantization, and the ` · <engine>` suffix it
+ * appends to a non-llama.cpp row sharing that name and quantization.
  */
 export function modelBaseName(model: LocalModel): string {
-  const name = model.name.trim();
+  let name = model.name.trim();
+  const engineLabel =
+    model.engine === "llama.cpp" ? undefined : engineBadgeCopy(model.engine);
+  if (engineLabel) {
+    const suffix = ` · ${engineLabel}`;
+    if (name.length > suffix.length && name.endsWith(suffix)) {
+      name = name.slice(0, -suffix.length).trimEnd();
+    }
+  }
   if (model.quant) {
     const suffix = ` (${model.quant})`;
     if (
@@ -271,7 +300,7 @@ export function modelBaseName(model: LocalModel): string {
   ) {
     return "Inkling 2 Mini";
   }
-  return model.name;
+  return name;
 }
 
 export interface ModelCardGroup {
