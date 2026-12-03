@@ -137,6 +137,8 @@ fi
 SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
 export ANDROID_HOME="$SDK_ROOT"
 export ANDROID_SDK_ROOT="$SDK_ROOT"
+export ANDROID_USER_HOME="${ANDROID_USER_HOME:-${HOME}/.android}"
+export ANDROID_AVD_HOME="${ANDROID_AVD_HOME:-${ANDROID_USER_HOME}/avd}"
 export PATH="${SDK_ROOT}/emulator:${SDK_ROOT}/platform-tools:${SDK_ROOT}/cmdline-tools/latest/bin:${PATH}"
 
 for bin in avdmanager emulator adb; do
@@ -157,9 +159,10 @@ if [[ "$(uname -s)" == "Linux" ]]; then
   fi
 fi
 
-mkdir -p "$ARTIFACTS_DIR"
+mkdir -p "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME" "$ARTIFACTS_DIR"
 EMULATOR_LOG="${ARTIFACTS_DIR}/emulator.log"
-AVD_DIR="${ANDROID_AVD_HOME:-${HOME}/.android/avd}/${AVD_NAME}.avd"
+AVD_INI="${ANDROID_AVD_HOME}/${AVD_NAME}.ini"
+AVD_DIR="${ANDROID_AVD_HOME}/${AVD_NAME}.avd"
 
 ensure_avd_prop() {
   local file="$1"
@@ -174,7 +177,7 @@ ensure_avd_prop() {
   fi
 }
 
-echo "[ci-android-emulator] creating fresh AVD '${AVD_NAME}' (${SYSTEM_IMAGE}, device=${DEVICE_PROFILE})"
+echo "[ci-android-emulator] creating fresh AVD '${AVD_NAME}' (${SYSTEM_IMAGE}, device=${DEVICE_PROFILE}, avd_home=${ANDROID_AVD_HOME})"
 echo "no" | avdmanager create avd \
   --force \
   --name "$AVD_NAME" \
@@ -183,13 +186,22 @@ echo "no" | avdmanager create avd \
   --tag "$TAG" \
   --abi "$ABI"
 
-if [[ -f "${AVD_DIR}/config.ini" ]]; then
-  ensure_avd_prop "${AVD_DIR}/config.ini" "hw.camera.back" "emulated"
-  ensure_avd_prop "${AVD_DIR}/config.ini" "hw.camera.front" "emulated"
-  ensure_avd_prop "${AVD_DIR}/config.ini" "hw.keyboard" "yes"
-  ensure_avd_prop "${AVD_DIR}/config.ini" "hw.ramSize" "2048"
-  ensure_avd_prop "${AVD_DIR}/config.ini" "disk.dataPartition.size" "2048M"
+if [[ ! -f "$AVD_INI" || ! -f "${AVD_DIR}/config.ini" ]]; then
+  echo "ci-android-emulator.sh: AVD '${AVD_NAME}' was not created under '${ANDROID_AVD_HOME}'" >&2
+  echo "--- avdmanager list avd ---" >&2
+  avdmanager list avd >&2 || true
+  echo "--- emulator -list-avds ---" >&2
+  emulator -list-avds >&2 || true
+  echo "--- ls -la ${ANDROID_AVD_HOME} ---" >&2
+  ls -la "$ANDROID_AVD_HOME" >&2 || true
+  exit 1
 fi
+
+ensure_avd_prop "${AVD_DIR}/config.ini" "hw.camera.back" "emulated"
+ensure_avd_prop "${AVD_DIR}/config.ini" "hw.camera.front" "emulated"
+ensure_avd_prop "${AVD_DIR}/config.ini" "hw.keyboard" "yes"
+ensure_avd_prop "${AVD_DIR}/config.ini" "hw.ramSize" "2048"
+ensure_avd_prop "${AVD_DIR}/config.ini" "disk.dataPartition.size" "2048M"
 
 EMU_PID=""
 cleanup() {
