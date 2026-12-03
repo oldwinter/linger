@@ -194,7 +194,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
-      ANDROID_E2E_SYSTEM_IMAGE: system-images;android-34;default;x86_64
+      ANDROID_E2E_SYSTEM_IMAGE: system-images;android-34;aosp_atd;x86_64
+      ANDROID_E2E_TAG: aosp_atd
       ANDROID_E2E_AVD_NAME: linger-api34-x86_64
     steps:
       - uses: actions/checkout@v7
@@ -218,8 +219,8 @@ jobs:
       - uses: actions/cache@v6
         id: android-sysimg-cache
         with:
-          path: /usr/local/lib/android/sdk/system-images/android-34/default/x86_64
-          key: mobile-android-sysimg-${{ runner.os }}-api34-default-x86_64-v1
+          path: /usr/local/lib/android/sdk/system-images/android-34/aosp_atd/x86_64
+          key: mobile-android-sysimg-${{ runner.os }}-api34-aosp_atd-x86_64-v1
       - name: Enable KVM for hardware-accelerated Android Emulator
         run: |
           set -euo pipefail
@@ -277,6 +278,7 @@ jobs:
           bash mobile/scripts/ci-android-emulator.sh \
             --avd-name "${ANDROID_E2E_AVD_NAME}" \
             --system-image "${ANDROID_E2E_SYSTEM_IMAGE}" \
+            --tag "${ANDROID_E2E_TAG}" \
             --artifacts-dir mobile/.artifacts/android-e2e \
             -- \
             bash mobile/scripts/android-e2e.sh \

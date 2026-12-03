@@ -9,9 +9,9 @@ set -euo pipefail
 #   mobile/scripts/ci-android-emulator.sh [options] -- <command> [args...]
 
 AVD_NAME="${ANDROID_E2E_AVD_NAME:-linger-api34-x86_64}"
-SYSTEM_IMAGE="${ANDROID_E2E_SYSTEM_IMAGE:-system-images;android-34;default;x86_64}"
-ABI="${ANDROID_E2E_ABI:-x86_64}"
-TAG="${ANDROID_E2E_TAG:-default}"
+SYSTEM_IMAGE="${ANDROID_E2E_SYSTEM_IMAGE:-system-images;android-34;aosp_atd;x86_64}"
+ABI="${ANDROID_E2E_ABI:-}"
+TAG="${ANDROID_E2E_TAG:-}"
 DEVICE_PROFILE="${ANDROID_E2E_DEVICE:-pixel_6}"
 BOOT_TIMEOUT="${ANDROID_E2E_BOOT_TIMEOUT:-300}"
 ARTIFACTS_DIR="${ANDROID_E2E_ARTIFACTS_DIR:-mobile/.artifacts/android-e2e}"
@@ -23,9 +23,9 @@ Usage: ci-android-emulator.sh [options] -- <command> [args...]
 
 Options:
   --avd-name <name>         AVD name (default: linger-api34-x86_64)
-  --system-image <pkg>      sdkmanager system image package (default: system-images;android-34;default;x86_64)
-  --abi <abi>               AVD ABI (default: x86_64)
-  --tag <tag>               AVD system image tag (default: default)
+  --system-image <pkg>      sdkmanager system image package (default: system-images;android-34;aosp_atd;x86_64)
+  --abi <abi>               AVD ABI (default: derived from --system-image)
+  --tag <tag>               AVD system image tag (default: derived from --system-image)
   --device <profile>        avdmanager hardware profile (default: pixel_6)
   --boot-timeout <seconds>  Emulator boot timeout in seconds (default: 300)
   --artifacts-dir <dir>     Directory to store emulator.log (default: mobile/.artifacts/android-e2e)
@@ -107,6 +107,16 @@ fi
 if ! [[ "$BOOT_TIMEOUT" =~ ^[0-9]+$ ]] || ((BOOT_TIMEOUT <= 0)); then
   echo "ci-android-emulator.sh: --boot-timeout must be a positive integer (got '$BOOT_TIMEOUT')" >&2
   exit 2
+fi
+
+# Derive default tag and ABI from the system-image package id (system-images;<api>;<tag>;<abi>)
+# when not explicitly overridden, so switching between default and aosp_atd stays consistent.
+IFS=';' read -r _sys_prefix _sys_api _sys_tag _sys_abi <<<"$SYSTEM_IMAGE"
+if [[ -z "$TAG" ]]; then
+  TAG="${_sys_tag:-default}"
+fi
+if [[ -z "$ABI" ]]; then
+  ABI="${_sys_abi:-x86_64}"
 fi
 
 EMULATOR_ARGS=(
@@ -200,8 +210,8 @@ fi
 ensure_avd_prop "${AVD_DIR}/config.ini" "hw.camera.back" "emulated"
 ensure_avd_prop "${AVD_DIR}/config.ini" "hw.camera.front" "emulated"
 ensure_avd_prop "${AVD_DIR}/config.ini" "hw.keyboard" "yes"
-ensure_avd_prop "${AVD_DIR}/config.ini" "hw.cpu.ncore" "2"
-ensure_avd_prop "${AVD_DIR}/config.ini" "hw.ramSize" "3072"
+ensure_avd_prop "${AVD_DIR}/config.ini" "hw.cpu.ncore" "4"
+ensure_avd_prop "${AVD_DIR}/config.ini" "hw.ramSize" "4096"
 ensure_avd_prop "${AVD_DIR}/config.ini" "disk.dataPartition.size" "2048M"
 ensure_avd_prop "${AVD_DIR}/config.ini" "fastboot.forceColdBoot" "yes"
 ensure_avd_prop "${AVD_DIR}/config.ini" "hw.gpu.enabled" "yes"
@@ -289,4 +299,16 @@ done
 echo "[ci-android-emulator] pre-test loadavg: $(adb shell cat /proc/loadavg 2>/dev/null | tr -d '\r\n' || true)"
 
 echo "[ci-android-emulator] executing: $*"
-"$@"
+rc=0
+"$@" || rc=$?
+if ((rc != 0)); then
+  # Capture ANR traces if any were recorded so CI artifacts include thread stacks.
+  anr_file="$(adb shell 'ls -1t /data/anr 2>/dev/null | head -n 1' 2>/dev/null | tr -d '\r\n' || true)"
+  if [[ -n "$anr_file" ]]; then
+    adb shell "head -n 300 /data/anr/${anr_file}" >"${ARTIFACTS_DIR}/anr-trace.txt" 2>/dev/null || true
+  fi
+  if [[ ! -s "${ARTIFACTS_DIR}/anr-trace.txt" ]]; then
+    adb shell "dumpsys dropbox --print data_app_anr" >"${ARTIFACTS_DIR}/anr-trace.txt" 2>/dev/null || true
+  fi
+fi
+exit "$rc"
