@@ -2767,6 +2767,18 @@ a[href][aria-disabled="true"],
   background: var(--composer-send-hover);
 }
 
+/* Override the send fill tokens instead of setting background directly so the
+   coarse/narrow-viewport rule keeps its transparent hit box while ::before and
+   hover inherit the muted disabled surface without highlighting. */
+.message-composer-send:disabled {
+  --composer-send: var(--composer-action-surface);
+  --composer-send-hover: var(--composer-action-surface);
+  color: var(--app-muted);
+  opacity: 1;
+  box-shadow: none;
+  cursor: default;
+}
+
 .message-composer-editor {
   font-size: 15px;
   font-weight: 400;
