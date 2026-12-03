@@ -3105,7 +3105,7 @@ func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json
 			if sawPostMessageHotkey {
 				result = withNote(result, windowsPostMessageHotkeyNote)
 			}
-			return result, nil //nolint:nilerr // the input was sent; a failed window lookup only skips the readback
+			return result, nil // the input was sent; a failed window lookup only skips the readback
 		}
 		target["window_id"] = top.WindowID
 	}

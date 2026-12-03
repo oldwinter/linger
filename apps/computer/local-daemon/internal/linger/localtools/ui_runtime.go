@@ -292,7 +292,7 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		if haltNoAction {
 			err = errors.New("UI_LOOP_GUARD: ui_exec was called " + strconv.Itoa(u.noActionStreak) + " times in a row with zero browser or desktop actions. ui_exec cannot send chat messages, ask-user cards, or run shell/teamhub commands. Stop calling ui_exec; use bash/teamhub or reply directly to the user.")
 		} else if hardNoAction {
-			err = errors.New("UI_NO_ACTION: script ran 0 browser/desktop actions. ui_exec only automates live browsers (ui.page) or desktop windows (ui.app/ui.window/ui.computer); it cannot send chat messages, ask-user cards, or run shell/teamhub commands. Use bash/teamhub or reply directly to the user.")
+			err = errors.New("UI_NO_ACTION: script ran 0 browser/desktop actions. ui_exec only automates live browsers (ui.page) or desktop windows (ui.app/ui.window/ui.computer); it cannot send chat messages, ask-user cards, or run shell/teamhub commands. Use bash/teamhub or reply directly to the user.") //nolint:revive // structured UI_NO_ACTION user-facing error message
 		}
 	} else if len(u.receipts) > 0 || hasRetainedImage {
 		u.noActionStreak = 0

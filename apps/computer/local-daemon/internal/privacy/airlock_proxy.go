@@ -174,7 +174,7 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 	var doc map[string]any
 	if err := json.Unmarshal(rawBody, &doc); err != nil {
 		// Pass malformed JSON upstream unchanged rather than hiding syntax errors.
-		return &inspectedRequest{
+		return &inspectedRequest{ //nolint:nilerr // malformed JSON is forwarded upstream unchanged
 			sessionID:     sessionID,
 			protocol:      proto,
 			endpoint:      r.URL.Path,

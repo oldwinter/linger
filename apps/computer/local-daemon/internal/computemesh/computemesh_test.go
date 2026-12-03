@@ -222,7 +222,7 @@ func TestGameModeYieldControllerHysteresisAndCooldown(t *testing.T) {
 
 	// Re-spike mid-cooldown returns to yielding and resets cooldown timer.
 	now = now.Add(10 * time.Second)
-	act = ctrl.Evaluate(gameSnap, ForegroundContext{ProcessName: "Cyberpunk2077", IsFullscreen: true, PreferredPeerID: "peer-studio"})
+	_ = ctrl.Evaluate(gameSnap, ForegroundContext{ProcessName: "Cyberpunk2077", IsFullscreen: true, PreferredPeerID: "peer-studio"})
 	if ctrl.Status().State != YieldStateYielding {
 		t.Fatalf("expected return to yielding on mid-cooldown re-spike, got %+v", ctrl.Status())
 	}
