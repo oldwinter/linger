@@ -117,23 +117,28 @@ type Screen struct {
 	mdOpts          markdown.Options
 	insightDelSheet bool
 	insightDelItem  *api.PersonalInsight
+	insightErr      string
 
 	// Integrations UI state.
-	integBusyID      string
-	integError       string
-	integNotice      string
-	grantsSheetOpen  bool
-	grantsConn       *api.ExternalConnectionC2
-	grantsAgents     []api.ExternalConnectionAgentAccess
-	grantsBusy       bool
-	connDisconnSheet bool
-	connDisconnItem  *api.ExternalConnectionC2
-	searchKeyInputs  map[string]*string
-	sonioxKeyInput   string
-	xaiKeyInput      string
-	voiceKeyBusy     string
+	integBusyID             string
+	integError              string
+	integNotice             string
+	grantsSheetOpen         bool
+	grantsConn              *api.ExternalConnectionC2
+	grantsAgents            []api.ExternalConnectionAgentAccess
+	grantsBusy              bool
+	connDisconnSheet        bool
+	connDisconnItem         *api.ExternalConnectionC2
+	searchKeyInputs         map[string]*string
+	searchKeyDelSheet       bool
+	searchKeyDelBackendID   string
+	searchKeyDelBackendName string
+	sonioxKeyInput          string
+	xaiKeyInput             string
+	voiceKeyBusy            string
 
 	// Security & Preferences UI state.
+	updatesFocused     bool
 	hapticsEnabled     bool
 	composerReturnSend bool
 	clearCacheConfirm  bool
@@ -174,6 +179,17 @@ func (s *Screen) SelectSection(idx int) {
 	}
 	s.enqueueUI(func() {
 		s.section = idx
+		s.updatesFocused = false
+	})
+}
+
+// FocusUpdates opens Preferences with the App Updates card hoisted to the top of
+// the viewport (used when tapping the global update banner).
+func (s *Screen) FocusUpdates() {
+	s.enqueueUI(func() {
+		s.section = SectionPreferences
+		s.updatesFocused = true
+		s.scroll[SectionPreferences] = ui.ScrollState{}
 	})
 }
 
@@ -326,6 +342,7 @@ func (s *Screen) View(c *ui.Context) {
 							})
 							if backBtn.Clicked() {
 								s.section = SectionOverview
+								s.updatesFocused = false
 							}
 							ui.Text(c, secTitle).FontSize(16).FontWeight(600).LetterSpacing(-0.2).TextColor(t.Text).Grow(1).Basis(0).MaxLines(1)
 						})
@@ -362,6 +379,7 @@ func (s *Screen) View(c *ui.Context) {
 	s.viewInsightDeleteSheet(c)
 	s.viewAgentGrantsSheet(c)
 	s.viewDisconnectConfirmSheet(c)
+	s.viewDeleteSearchKeyConfirmSheet(c)
 	s.viewClearCacheConfirmSheet(c)
 }
 
@@ -576,6 +594,7 @@ func (s *Screen) viewOverviewSection(c *ui.Context, loading bool) {
 						i18n.T("settings.nav.prefs_title"),
 						prefsSub, func() {
 							s.section = SectionPreferences
+							s.updatesFocused = false
 						})
 				})
 			})

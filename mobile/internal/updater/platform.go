@@ -17,6 +17,12 @@ type Platform interface {
 	OpenURL(rawURL string) error
 }
 
+// CurrentVersion returns the normalized running app version from mygo.App.Version
+// or the compile-time BuildVersion fallback.
+func CurrentVersion() string {
+	return fallbackAppVersion()
+}
+
 func fallbackAppVersion() string {
 	if v := strings.TrimSpace(mygo.App.Version()); v != "" {
 		return NormalizeVersion(v)

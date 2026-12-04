@@ -7,20 +7,28 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/cache"
+	"github.com/oldwinter/linger/mobile/internal/herdr"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
+	"github.com/oldwinter/linger/mobile/internal/updater"
 )
 
 // PendingDecisionItem aggregates an unresolved DecisionRequestedMessageCard with its source Room context.
 type PendingDecisionItem struct {
-	RoomID    string
-	RoomName  string
-	MessageID string
-	Card      api.DecisionRequestedMessageCard
-	CreatedAt time.Time
+	RoomID         string
+	RoomName       string
+	RoomKind       string
+	ParentRoomID   *string
+	AlterEgoTaskID *string
+	MessageID      string
+	Card           api.DecisionRequestedMessageCard
+	CreatedAt      time.Time
+	Snoozed        bool
+	SnoozedUntil   *time.Time
 }
 
 // SetComposerReturnSends toggles and persists whether pressing bare Return in the mobile chat
@@ -497,11 +505,249 @@ func (s *AppStore) DecideCard(ctx context.Context, roomID, decisionID string, re
 		}
 		s.needsYouDecisions = kept
 	}
+	if len(s.snoozedDecisions) > 0 {
+		kept := s.snoozedDecisions[:0]
+		for _, item := range s.snoozedDecisions {
+			if item.Card.DecisionID != decisionID {
+				kept = append(kept, item)
+				continue
+			}
+			if updated.Card != nil && IsDecisionPending(updated.Card.Status) {
+				item.Card = *updated.Card
+				kept = append(kept, item)
+			}
+		}
+		s.snoozedDecisions = kept
+	}
 	s.rebuildPendingDecisionsLocked()
+	if s.needsYouAvailable {
+		s.needsYouCounts.NeedsYou = len(s.pendingDecisions) + len(s.blockedTerminals)
+		s.needsYouCounts.Snoozed = len(s.snoozedDecisions) + len(s.snoozedWorkItems) + len(s.snoozedTerminals)
+	}
 	s.transientError = ""
 	s.mu.Unlock()
 	s.notify()
 	return updated, nil
+}
+
+// RefreshNeedsYouInbox fetches the unified Needs You / Waiting / Snoozed inbox
+// for the active tenant and updates store state without running room message scans.
+func (s *AppStore) RefreshNeedsYouInbox(ctx context.Context) error {
+	client := s.Client()
+	if client == nil {
+		return errors.New(i18n.T("state.err.not_connected"))
+	}
+	s.mu.RLock()
+	tenantID := s.tenantID
+	s.mu.RUnlock()
+	if tenantID == "" {
+		return nil
+	}
+	ny, err := client.GetNeedsYouInbox(ctx, tenantID, true, 100)
+	if err != nil {
+		return err
+	}
+	activeDec, snoozedDec := partitionNeedsYouDecisions(ny.Decisions)
+	activeWait, snoozedWait := partitionNeedsYouWorkItems(ny.WaitingWorkItems)
+	activeTerm, snoozedTerm := partitionNeedsYouTerminals(ny.HerdrTerminals)
+
+	s.mu.Lock()
+	s.needsYouAvailable = true
+	s.needsYouCounts = ny.Counts
+	s.needsYouDecisions = activeDec
+	s.snoozedDecisions = snoozedDec
+	s.waitingWorkItems = activeWait
+	s.snoozedWorkItems = snoozedWait
+	s.blockedTerminals = activeTerm
+	s.snoozedTerminals = snoozedTerm
+	s.rebuildPendingDecisionsLocked()
+	s.mu.Unlock()
+	s.notify()
+	return nil
+}
+
+// SnoozeNeedsYouItem defers one Needs You inbox item (decision, work_item, or
+// herdr_terminal) until snoozedUntil and refreshes the inbox snapshot.
+func (s *AppStore) SnoozeNeedsYouItem(ctx context.Context, itemKind, itemID string, snoozedUntil time.Time) error {
+	client := s.Client()
+	if client == nil {
+		err := errors.New(i18n.T("state.err.not_connected"))
+		s.SetTransientError(err.Error())
+		return err
+	}
+	s.mu.RLock()
+	tenantID := s.tenantID
+	s.mu.RUnlock()
+	if tenantID == "" {
+		return errors.New(i18n.T("state.err.not_connected"))
+	}
+	if _, err := client.SnoozeNeedsYouItem(ctx, tenantID, itemKind, itemID, snoozedUntil); err != nil {
+		s.SetTransientError(api.PresentError(err))
+		return err
+	}
+	s.ClearTransientError()
+	_ = s.RefreshNeedsYouInbox(ctx)
+	return nil
+}
+
+// UnsnoozeNeedsYouItem restores one snoozed Needs You inbox item back into active
+// Needs You / Waiting state and refreshes the inbox snapshot.
+func (s *AppStore) UnsnoozeNeedsYouItem(ctx context.Context, itemKind, itemID string) error {
+	client := s.Client()
+	if client == nil {
+		err := errors.New(i18n.T("state.err.not_connected"))
+		s.SetTransientError(err.Error())
+		return err
+	}
+	s.mu.RLock()
+	tenantID := s.tenantID
+	s.mu.RUnlock()
+	if tenantID == "" {
+		return errors.New(i18n.T("state.err.not_connected"))
+	}
+	if _, err := client.UnsnoozeNeedsYouItem(ctx, tenantID, itemKind, itemID); err != nil {
+		s.SetTransientError(api.PresentError(err))
+		return err
+	}
+	s.ClearTransientError()
+	_ = s.RefreshNeedsYouInbox(ctx)
+	return nil
+}
+
+// ResumeWaitingWorkItem transitions a waiting Work Item back to in_progress
+// and updates both store work items and the Needs You inbox snapshot.
+func (s *AppStore) ResumeWaitingWorkItem(ctx context.Context, workItemID string, expectedVersion int64) (api.WorkItem, error) {
+	client := s.Client()
+	if client == nil {
+		err := errors.New(i18n.T("state.err.not_connected"))
+		s.SetTransientError(err.Error())
+		return api.WorkItem{}, err
+	}
+	updated, err := client.TransitionWorkItemIdempotent(ctx, workItemID, "in_progress", nil, expectedVersion, "")
+	if err != nil {
+		s.SetTransientError(api.PresentError(err))
+		return api.WorkItem{}, err
+	}
+	s.mu.Lock()
+	replaced := false
+	for i := range s.workItems {
+		if s.workItems[i].ID == updated.ID {
+			s.workItems[i] = updated
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		s.workItems = append([]api.WorkItem{updated}, s.workItems...)
+	}
+	keptWait := s.waitingWorkItems[:0]
+	for _, entry := range s.waitingWorkItems {
+		if entry.WorkItem.ID != updated.ID {
+			keptWait = append(keptWait, entry)
+		}
+	}
+	s.waitingWorkItems = keptWait
+	if s.needsYouAvailable {
+		s.needsYouCounts.Waiting = len(s.waitingWorkItems)
+	}
+	s.transientError = ""
+	s.mu.Unlock()
+	s.notify()
+	_ = s.RefreshNeedsYouInbox(ctx)
+	return updated, nil
+}
+
+// ReplyBlockedTerminal sends an inline reply to a blocked herdr-core terminal
+// guarded by if="blocked" (and turn number when numeric) and refreshes the inbox.
+func (s *AppStore) ReplyBlockedTerminal(ctx context.Context, item api.NeedsYouInboxHerdrTerminalItem, text string) error {
+	client := s.Client()
+	if client == nil {
+		err := errors.New(i18n.T("state.err.not_connected"))
+		s.SetTransientError(err.Error())
+		return err
+	}
+	req := herdr.SendRequest{
+		Address: item.Address,
+		Text:    text,
+		If:      "blocked",
+	}
+	if turn, ok := item.Turn.Int(); ok {
+		req.Turn = &turn
+	}
+	hc := herdr.NewClientFromAPI(client, item.ComputerID)
+	if _, err := hc.Send(ctx, req); err != nil {
+		s.SetTransientError(api.PresentError(err))
+		return err
+	}
+	s.ClearTransientError()
+	_ = s.RefreshNeedsYouInbox(ctx)
+	return nil
+}
+
+func (s *AppStore) currentAppVersion() string {
+	s.mu.RLock()
+	mgr := s.updaterMgr
+	s.mu.RUnlock()
+	if mgr != nil {
+		if v := strings.TrimSpace(mgr.Snapshot().CurrentVersion); v != "" {
+			return v
+		}
+	}
+	return updater.CurrentVersion()
+}
+
+func fetchAllRoomRoutines(ctx context.Context, client *api.Client, rooms []api.RoomListItem) []api.Routine {
+	if client == nil || len(rooms) == 0 {
+		return nil
+	}
+	const maxConcurrent = 4
+	sem := make(chan struct{}, maxConcurrent)
+	type roomResult struct {
+		idx      int
+		routines []api.Routine
+	}
+	results := make([]roomResult, len(rooms))
+	var wg sync.WaitGroup
+	for i, rm := range rooms {
+		if strings.TrimSpace(rm.ID) == "" {
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, roomID string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			if rts, err := client.ListRoomRoutines(ctx, roomID); err == nil && len(rts) > 0 {
+				results[idx] = roomResult{idx: idx, routines: rts}
+			}
+		}(i, rm.ID)
+	}
+	wg.Wait()
+
+	seen := make(map[string]struct{})
+	var all []api.Routine
+	for _, res := range results {
+		for _, rt := range res.routines {
+			if rt.ID != "" {
+				if _, ok := seen[rt.ID]; ok {
+					continue
+				}
+				seen[rt.ID] = struct{}{}
+			}
+			all = append(all, rt)
+		}
+	}
+	sort.SliceStable(all, func(i, j int) bool {
+		if !all[i].UpdatedAt.Equal(all[j].UpdatedAt) {
+			return all[i].UpdatedAt.After(all[j].UpdatedAt)
+		}
+		return all[i].ID < all[j].ID
+	})
+	return all
 }
 
 // SyncRunPresentation pulls latest incremental runtime presentation events for runID.
@@ -757,13 +1003,12 @@ func (s *AppStore) rebuildWorkingRoomsLocked() {
 	s.workingRoomIDs = working
 }
 
-func decodeNeedsYouDecisions(items []api.NeedsYouInboxDecisionItem) []PendingDecisionItem {
+func partitionNeedsYouDecisions(items []api.NeedsYouInboxDecisionItem) (active, snoozed []PendingDecisionItem) {
 	if len(items) == 0 {
-		return nil
+		return nil, nil
 	}
-	out := make([]PendingDecisionItem, 0, len(items))
 	for _, it := range items {
-		if it.Snoozed || len(it.Card) == 0 {
+		if len(it.Card) == 0 {
 			continue
 		}
 		var card api.DecisionRequestedMessageCard
@@ -780,21 +1025,65 @@ func decodeNeedsYouDecisions(items []api.NeedsYouInboxDecisionItem) []PendingDec
 		if name == "" {
 			name = it.RoomID
 		}
-		out = append(out, PendingDecisionItem{
-			RoomID:    it.RoomID,
-			RoomName:  name,
-			MessageID: it.MessageID,
-			Card:      card,
-			CreatedAt: it.CreatedAt,
-		})
+		entry := PendingDecisionItem{
+			RoomID:         it.RoomID,
+			RoomName:       name,
+			RoomKind:       it.RoomKind,
+			ParentRoomID:   it.ParentRoomID,
+			AlterEgoTaskID: it.AlterEgoTaskID,
+			MessageID:      it.MessageID,
+			Card:           card,
+			CreatedAt:      it.CreatedAt,
+			Snoozed:        it.Snoozed,
+			SnoozedUntil:   it.SnoozedUntil,
+		}
+		if it.Snoozed {
+			snoozed = append(snoozed, entry)
+		} else {
+			active = append(active, entry)
+		}
 	}
-	return out
+	return active, snoozed
+}
+
+func partitionNeedsYouWorkItems(items []api.NeedsYouInboxWorkItemEntry) (active, snoozed []api.NeedsYouInboxWorkItemEntry) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	for _, it := range items {
+		if it.Snoozed {
+			snoozed = append(snoozed, it)
+		} else {
+			active = append(active, it)
+		}
+	}
+	return active, snoozed
+}
+
+func partitionNeedsYouTerminals(items []api.NeedsYouInboxHerdrTerminalItem) (active, snoozed []api.NeedsYouInboxHerdrTerminalItem) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	for _, it := range items {
+		if it.Snoozed {
+			snoozed = append(snoozed, it)
+		} else {
+			active = append(active, it)
+		}
+	}
+	return active, snoozed
 }
 
 func (s *AppStore) rebuildPendingDecisionsLocked() {
 	roomNames := make(map[string]string, len(s.rooms))
 	for _, rm := range s.rooms {
 		roomNames[rm.ID] = rm.Name
+	}
+	snoozedIDs := make(map[string]bool, len(s.snoozedDecisions))
+	for _, item := range s.snoozedDecisions {
+		if item.Card.DecisionID != "" {
+			snoozedIDs[item.Card.DecisionID] = true
+		}
 	}
 	var out []PendingDecisionItem
 	seen := map[string]bool{}
@@ -810,7 +1099,7 @@ func (s *AppStore) rebuildPendingDecisionsLocked() {
 				}
 				continue
 			}
-			if seen[m.Card.DecisionID] {
+			if seen[m.Card.DecisionID] || (s.needsYouAvailable && snoozedIDs[m.Card.DecisionID]) {
 				continue
 			}
 			seen[m.Card.DecisionID] = true
@@ -829,7 +1118,7 @@ func (s *AppStore) rebuildPendingDecisionsLocked() {
 	}
 	for _, item := range s.needsYouDecisions {
 		id := item.Card.DecisionID
-		if id == "" || seen[id] || resolved[id] || !IsDecisionPending(item.Card.Status) {
+		if id == "" || seen[id] || resolved[id] || snoozedIDs[id] || !IsDecisionPending(item.Card.Status) {
 			continue
 		}
 		seen[id] = true

@@ -55,6 +55,12 @@ func (s *Screen) viewPreferencesSection(c *ui.Context) {
 					})
 				}
 
+				// When navigated via the top update banner (focus=updates), hoist App Updates
+				// to the top of Preferences so it is immediately visible without scrolling.
+				if s.updatesFocused {
+					s.viewAppUpdatesCard(c, prefs)
+				}
+
 				// Biometric App Lock
 				components.SectionCard(c, i18n.T("settings.prefs.security_title"), i18n.T("settings.prefs.security_subtitle"), nil, func() {
 					bioOn := prefs.BiometricLock
@@ -159,8 +165,10 @@ func (s *Screen) viewPreferencesSection(c *ui.Context) {
 					}
 				})
 
-				// App Updates (GitHub Releases)
-				s.viewAppUpdatesCard(c, prefs)
+				// App Updates (GitHub Releases on Android; clean version card on non-Android)
+				if !s.updatesFocused {
+					s.viewAppUpdatesCard(c, prefs)
+				}
 
 				// 3-Tier Relay Routing & Background Push Alerts
 				s.viewRelayAndPushCard(c)

@@ -767,3 +767,56 @@ func TestControllerConcurrentStartStopCallbacksAndShutdownRaceSafe(t *testing.T)
 		t.Fatal("Shutdown blocked on uncanceled permission check")
 	}
 }
+
+func TestControllerInvalidQRErrorAutoDismissesAndCancelsCleanly(t *testing.T) {
+	perm := &fakePermProvider{checkStatus: qrscan.PermissionGranted}
+	backend := &fakeBackend{supported: true, autoReady: true}
+	var changes atomic.Int32
+	ctl := qrscan.NewController(qrscan.Dependencies{
+		Backend:           backend,
+		Permissions:       perm,
+		FrameInterval:     -1,
+		DuplicateCooldown: -1,
+		InvalidErrorTTL:   40 * time.Millisecond,
+		OnChange:          func() { changes.Add(1) },
+	})
+	t.Cleanup(ctl.Shutdown)
+
+	ctl.Open(nil)
+	waitForPhase(t, ctl, qrscan.PhaseScanning)
+
+	badImg, err := qrscan.EncodeQRImage("https://example.com/not-lingerx", 300)
+	if err != nil {
+		t.Fatalf("EncodeQRImage: %v", err)
+	}
+	if _, err := ctl.InjectFrame(badImg); err != nil {
+		t.Fatalf("InjectFrame(bad): %v", err)
+	}
+	if got := ctl.Snapshot().InvalidQRError; got == "" {
+		t.Fatal("expected InvalidQRError set immediately after stray QR")
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if ctl.Snapshot().InvalidQRError == "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := ctl.Snapshot().InvalidQRError; got != "" {
+		t.Fatalf("expected InvalidQRError to auto-dismiss after TTL, still %q", got)
+	}
+
+	// Re-trigger invalid error and immediately close/shutdown to verify zero timer leak or race.
+	if _, err := ctl.InjectFrame(badImg); err != nil {
+		t.Fatalf("InjectFrame(bad): %v", err)
+	}
+	if ctl.Snapshot().InvalidQRError == "" {
+		t.Fatal("expected InvalidQRError set on second stray QR")
+	}
+	ctl.Close()
+	if ctl.Snapshot().InvalidQRError != "" {
+		t.Fatal("expected Close() to clear InvalidQRError immediately")
+	}
+	time.Sleep(60 * time.Millisecond)
+}

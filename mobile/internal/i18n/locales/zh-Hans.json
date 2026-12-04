@@ -1,19 +1,15 @@
 {
   "@@locale": "zh-Hans",
-
   "app.title": "LingerX 移动端",
   "app.title_with_host": "{app} ({host})",
-
   "tab.rooms": "房间",
   "tab.live": "实时",
   "tab.work": "工作",
   "tab.library": "资料库",
   "tab.more": "更多",
-
   "nav.back": "返回",
   "nav.connect": "连接",
   "nav.navigation": "导航",
-
   "common.ok": "确定",
   "common.cancel": "取消",
   "common.dismiss": "关闭",
@@ -38,7 +34,6 @@
   "common.paused": "已暂停",
   "common.creating": "创建中…",
   "common.default": "默认",
-
   "time.just_now": "刚刚",
   "time.minutes_short": "{count}分钟",
   "time.hours_short": "{count}小时",
@@ -49,7 +44,6 @@
   "size.kb": "{value} KB",
   "size.mb": "{value} MB",
   "size.gb": "{value} GB",
-
   "appearance.title": "外观与语言",
   "appearance.subtitle": "主题、显示语言与界面密度",
   "appearance.quick_subtitle": "随时一键切换主题与语言，离线或配对前均可使用",
@@ -59,21 +53,18 @@
   "appearance.density_comfortable": "舒适",
   "appearance.density_compact": "紧凑",
   "appearance.all_prefs": "偏好设置",
-
   "theme.system": "跟随系统",
   "theme.light": "浅色",
   "theme.dark": "深色",
   "theme.pill_auto": "自动",
   "theme.pill_light": "浅色",
   "theme.pill_dark": "深色",
-
   "lang.system": "跟随系统",
   "lang.en": "English",
   "lang.zh_hans": "简体中文",
   "lang.pill_auto": "自动",
   "lang.pill_en": "EN",
   "lang.pill_zh": "中文",
-
   "auth.biometric_title": "生物识别应用锁",
   "auth.locked_title": "LingerX 移动端已锁定",
   "auth.locked_subtitle": "请验证身份以访问已配对的 LingerX 桌面端主机。",
@@ -83,7 +74,6 @@
   "auth.biometrics_unavailable": "当前设备不支持生物识别验证。确认后可停用生物识别锁。",
   "auth.canceled": "已取消验证，点击“解锁”重试。",
   "auth.failed": "身份验证失败：{err}",
-
   "err.payload_too_large_limit": "文件大小超出 {limit} 限制。",
   "err.payload_too_large": "文件过大，无法上传。",
   "err.pairing_invalid_code": "配对码或 6 位 PIN 不正确，请核对 LingerX 桌面端显示的配对码后重试。",
@@ -104,12 +94,10 @@
   "err.detail_suffix": " — 详情：{detail}",
   "err.request_failed": "服务器拒绝了该请求（{code}）。",
   "err.unexpected": "出了点问题，请重试。",
-
   "role.owner": "所有者",
   "role.member": "成员",
   "role.agent": "智能体",
   "role.human": "成员",
-
   "status.ready": "就绪",
   "status.active": "运行中",
   "status.doc_active": "正常",
@@ -175,7 +163,6 @@
   "status.browser_unavailable": "浏览器不可用",
   "status.extension_unavailable": "扩展未就绪",
   "status.unsupported": "不支持",
-
   "conn.badge.disconnected": "未连接",
   "conn.badge.tls_pinned": "已加密连接",
   "conn.badge.plain_http": "明文 HTTP",
@@ -184,7 +171,6 @@
   "conn.badge.with_rtt": "{label} · {ms}ms",
   "conn.badge.a11y": "连接状态：{label}",
   "conn.badge.sse_status": "实时流：{status}",
-
   "state.err.plain_http_required": "使用明文 HTTP 配对需要明确开启允许选项",
   "state.err.pin_six_digits": "配对 PIN 码必须为 6 位数字",
   "state.err.no_session_cookie": "服务器未返回会话凭证",
@@ -218,7 +204,6 @@
   "state.diag.desktop": "桌面端：v{version} 运行时={runtime} 守护={daemon} 任务={ops} 设备={devices}",
   "state.diag.sse_cursors": "事件流游标：已跟踪 {count} 个房间",
   "state.diag.sqlite_cache": "SQLite 缓存：房间={rooms} 消息={messages} 工作项={work} 文档={docs} 待发={outbox}",
-
   "connect.tab.saved": "已存主机",
   "connect.tab.pair": "配对桌面端",
   "connect.tab.direct": "直连登录",
@@ -313,7 +298,6 @@
   "connect.toast.connected": "已连接",
   "connect.toast.token_rotated": "设备令牌已轮换",
   "connect.toast.host_removed": "已移除主机",
-
   "decision.a11y_header": "{kind}：{title}",
   "decision.open_room": "打开房间 {name}",
   "decision.requested_by": "发起人：{actor}",
@@ -381,7 +365,6 @@
   "decision.external_access.preview_label": "消息预览",
   "decision.external_access.open_source": "打开原始线程",
   "decision.external_access.security_note": "批准后会将对方加入 {agent} 的 LingerX 提问白名单，所有外部写入操作仍需你本人确认。",
-
   "decision.kind.runtime_permission": "权限审批",
   "decision.kind.connector_write": "外发确认",
   "decision.kind.question": "提问确认",
@@ -395,7 +378,6 @@
   "decision.kind.profile_setup_apps": "档案应用",
   "decision.kind.profile_setup_sources": "资料来源",
   "decision.kind.external_access_request": "外部访问请求",
-
   "mail.title": "邮件预览：{subject}",
   "mail.draft_fallback": "邮件草稿",
   "mail.to": "收件人：{list}",
@@ -404,7 +386,6 @@
   "mail.send_again": "再次发送",
   "mail.sending": "发送中…",
   "mail.dont_send": "不发送",
-
   "rooms.title.live_run": "实时运行",
   "rooms.title.thread": "话题串",
   "rooms.title.inspector": "房间详情",
@@ -456,7 +437,6 @@
   "rooms.dm_select_hint": "选择一位智能体或成员开启私聊房间",
   "rooms.dm_a11y": "私聊 {name}",
   "rooms.direct_chat_title": "私聊对话",
-
   "chat.thread_in": "话题串：{name}",
   "chat.reply_count_bar": "{count, plural, other {# 条消息}}",
   "chat.inspector": "详情",
@@ -520,7 +500,6 @@
   "chat.err_read_attach": "无法读取附件：{err}",
   "chat.err_upload_attach": "附件上传失败：{err}",
   "chat.err_download": "下载失败：{err}",
-
   "inspector.tab.settings": "设置",
   "inspector.tab.members": "成员",
   "inspector.tab.pins_docs": "置顶文档",
@@ -552,7 +531,6 @@
   "inspector.revoke_share_title": "撤销分享链接？",
   "inspector.revoke_share_body": "撤销“{title}”后，任何持有该链接的人都将无法继续查看历史快照。",
   "inspector.revoke_share_confirm": "撤销分享",
-
   "run.title": "智能体运行",
   "run.live_pill": "实时",
   "run.header": "运行 {id} · {status}",
@@ -578,7 +556,6 @@
   "run.bg_cancel_body": "确定立即停止“{title}”？尚未完成的后台执行将被中断。",
   "run.bg_keep_running": "继续运行",
   "run.bg_cancel_confirm": "取消任务",
-
   "live.title": "实时控制台",
   "live.tab.runs": "运行中",
   "live.tab.runs_count": "运行 ({count})",
@@ -600,7 +577,6 @@
   "live.approvals_empty_title": "暂无待审批项",
   "live.approvals_empty_body": "当智能体请求执行命令、外发消息或向你提问时，将显示在这里。",
   "live.screenshot_title": "界面截图查看",
-
   "live.agents.title": "工作区智能体 ({count})",
   "live.agents.create_btn": "新建智能体",
   "live.agents.empty_title": "暂未配置智能体",
@@ -632,7 +608,6 @@
   "live.agents.toast.deleted": "已删除智能体 {name}",
   "live.agents.toast.saved": "已保存 {name}",
   "live.agents.toast.created": "已创建智能体 {name}",
-
   "live.compute.desktop_title": "桌面伴侣主机",
   "live.compute.not_configured": "未配置",
   "live.compute.rtt_ms": "{ms}ms 延迟",
@@ -763,12 +738,10 @@
   "live.compute.toast.loaded_models": "已从提供商加载 {count, plural, other {# 个模型}}",
   "live.compute.toast.skill_scan_failed": "技能扫描失败：{err}",
   "live.compute.toast.skill_scan_ok": "技能扫描完成。",
-
   "work.workspace_fallback": "工作区",
   "work.tab.issues": "事项",
   "work.tab.routines": "定时",
   "work.tab.pocket": "随手记",
-
   "work.filter.mine": "我的",
   "work.filter.open": "待处理",
   "work.filter.in_progress": "进行中",
@@ -784,7 +757,6 @@
   "work.priority.urgent": "紧急",
   "work.kind.issue": "问题",
   "work.kind.task": "任务",
-
   "work.issues.header": "{filter} · {count, plural, other {# 项}}",
   "work.issues.new_short": "+ 新建",
   "work.issues.empty_title": "暂无工作项",
@@ -875,7 +847,6 @@
   "work.issues.no_actors": "暂无可指派成员。",
   "work.issues.assign_a11y": "指派给 {name}",
   "work.issues.assigned_badge": "已指派",
-
   "work.routines.all_rooms": "全部房间",
   "work.routines.new_short": "+ 定时任务",
   "work.routines.empty_title": "暂无定时任务",
@@ -939,7 +910,6 @@
   "work.routines.summary.once_at": "单次执行：{time}",
   "work.routines.summary.once": "单次执行",
   "work.routines.summary.scheduled": "已计划",
-
   "work.pocket.today_title": "今日随手记",
   "work.pocket.conflict_banner": "今日随手记已在另一台设备上更新。请选择加载最新版本，或用当前内容覆盖保存。",
   "work.pocket.reload_latest": "加载最新",
@@ -968,7 +938,6 @@
   "work.pocket.delete_body": "确定隐藏移除 {date} 的随手记？",
   "work.pocket.delete_btn": "删除随手记",
   "work.pocket.toast.deleted": "已删除 {date} 随手记",
-
   "library.tab.docs": "文档",
   "library.tab.wiki": "知识库",
   "library.tab.memory": "记忆",
@@ -991,7 +960,6 @@
   "library.search.empty_offline": "本地缓存中未找到匹配内容，点击“在线搜索”或按键盘搜索键查询 TeamHub。",
   "library.search.clear_btn": "清除搜索",
   "library.search.count": "找到 {count, plural, other {# 条}}与 {query} 相关的结果",
-
   "library.docs.view_my": "我的文档",
   "library.docs.view_shared": "共享给我",
   "library.docs.view_room": "房间文档",
@@ -1082,7 +1050,6 @@
   "library.docs.kind_code": "代码",
   "library.docs.kind_file": "文件",
   "library.docs.kind_document": "文档",
-
   "library.wiki.title": "个人知识库 Wiki",
   "library.wiki.meta_summary": "{status} · {count, plural, other {共 # 页}}",
   "library.wiki.refresh_btn": "刷新知识库",
@@ -1112,7 +1079,6 @@
   "library.wiki.jump_a11y": "跳转到 {title}",
   "library.wiki.body_empty": "该节点暂未收录正文内容。",
   "library.wiki.toast.refreshed": "已请求刷新知识库",
-
   "library.memory.filter_all": "全部",
   "library.memory.filter_daily": "日记",
   "library.memory.filter_weekly": "周报",
@@ -1163,7 +1129,6 @@
   "library.memory.status_paused": "已暂停",
   "library.memory.status_playing": "播放中",
   "library.memory.status_stopped": "已停止",
-
   "settings.tab.rules": "规则",
   "settings.tab.profile": "档案",
   "settings.tab.connectors": "连接器",
@@ -1202,7 +1167,6 @@
   "settings.signout.body": "将清除此设备上保存的当前主机凭证。",
   "settings.signout.confirm": "解绑并退出",
   "settings.toast.signed_out": "已退出登录",
-
   "settings.prefs.security_title": "安全",
   "settings.prefs.security_subtitle": "保护本机存储的已配对主机凭证",
   "settings.prefs.biometric_hint": "恢复前台时要求面容 ID / 触控 ID 验证",
@@ -1235,7 +1199,6 @@
   "settings.prefs.clear_confirm": "确认清除",
   "settings.prefs.toast.cleared": "本地缓存已清除",
   "settings.prefs.toast.cleared_preserved": "本地缓存已清除（已保留 {count, plural, other {# 条未同步记录}}）",
-
   "settings.rules.shadow_title": "影子规则审核 ({count})",
   "settings.rules.shadow_sub": "等待升格为正式规则的习得行为",
   "settings.rules.review_badge": "待审",
@@ -1275,7 +1238,6 @@
   "settings.rules.mandate_delegate": "创建并指派任务",
   "settings.rules.delete_title": "删除规则？",
   "settings.rules.delete_btn": "删除规则",
-
   "settings.profile.account_title": "账号资料",
   "settings.profile.display_name": "显示名称",
   "settings.profile.display_name_ph": "你的名字",
@@ -1298,7 +1260,6 @@
   "settings.profile.prune_title": "移除该洞察？",
   "settings.profile.prune_btn": "删除洞察",
   "settings.profile.toast.pruned": "已移除洞察",
-
   "settings.integrations.ext_title": "外部应用连接 ({count})",
   "settings.integrations.ext_sub": "{count} 个目录应用可连接",
   "settings.integrations.ext_empty": "尚未授权任何外部应用连接。",
@@ -1347,7 +1308,6 @@
   "settings.integrations.toast.saved_key": "已保存 {name} API 密钥",
   "settings.integrations.toast.removed_key": "已清除 {name} API 密钥",
   "settings.integrations.toast.validated_voice": "已验证并保存 {name} 密钥",
-
   "terminals.title": "终端控制台",
   "terminals.nav_a11y": "打开终端控制台",
   "terminals.live_entry_btn": "终端",
@@ -1454,7 +1414,6 @@
   "terminals.toast.interrupted": "已中断 {name}",
   "terminals.toast.killed": "已终止 {name}",
   "terminals.toast.removed": "已移除 {name}",
-
   "chat.voice_btn": "语音",
   "voice.sheet_a11y": "实时语音会话",
   "voice.title": "实时语音",
@@ -1522,7 +1481,6 @@
   "voice.transcript.interrupted": "（已打断）",
   "voice.toast.draft_inserted": "已将语音转写插入草稿",
   "voice.toast.settings_failed": "请前往系统设置为 LingerX 开启麦克风权限。",
-
   "connect.action.edit_host": "编辑主机名称与 Tailscale",
   "connect.edit_host_title": "编辑已保存主机",
   "connect.edit_host_subtitle": "自定义主机显示名称，或配置 HTTPS Tailscale 备用回退地址。",
@@ -1531,7 +1489,6 @@
   "connect.edit_host_tailscale_label": "Tailscale 备用地址（可选）",
   "connect.edit_host_tailscale_placeholder": "https://100.64.0.10:39443",
   "connect.toast.host_updated": "主机配置已保存",
-
   "live.compute.monitor_btn": "系统监控",
   "live.compute.speech_btn": "本地语音",
   "live.runs.filter_all": "全部",
@@ -1543,7 +1500,6 @@
   "live.runs.filter_empty_title": "无匹配运行",
   "live.runs.filter_empty_body": "当前状态筛选或关键词下没有匹配的智能体运行。",
   "live.runs.filter_reset": "重置筛选",
-
   "live.speech.sheet_a11y": "本地语音引擎控制",
   "live.speech.title": "本地语音引擎",
   "live.speech.unavailable_title": "本地语音不可用",
@@ -1565,7 +1521,6 @@
   "live.speech.remove_body": "这将从桌面端磁盘删除该本地语音模型权重文件。",
   "live.speech.toast.configured": "本地语音设置已更新",
   "live.speech.toast.action_ok": "{name}：{action} 请求已接受",
-
   "live.telemetry.sheet_a11y": "实时系统遥测监控",
   "live.telemetry.title": "系统监控",
   "live.telemetry.streaming": "实时流",
@@ -1603,7 +1558,6 @@
   "live.telemetry.bottleneck.vram_pressure": "显存压力高",
   "live.telemetry.bottleneck.thermal_throttled": "温度降频",
   "live.telemetry.bottleneck.prefill_compute_bound": "预填充算力受限",
-
   "run.history_btn": "运行历史",
   "run.history_title": "房间运行历史",
   "run.history_subtitle": "切换到此房间内任意正在运行或已结束的智能体任务。",
@@ -1617,12 +1571,10 @@
   "run.filter.running": "执行中",
   "run.filter.failed": "失败",
   "run.filter.commands": "工具",
-
   "state.diag.gateway_health": "伴侣网关健康：{total} 连接（{sse} SSE，{ws} WS），{workspaces} 个工作区，运行 {uptime}",
   "state.err.companion_only": "此功能需要连接到已配对的 LingerX 伴侣网关主机。",
   "state.err.host_name_required": "请输入主机显示名称。",
   "state.err.invalid_fallback_url": "请输入以 https:// 开头的有效 Tailscale 地址。",
-
   "switcher.sheet_a11y": "快速切换主机与连接控制",
   "switcher.title": "主机与连接",
   "switcher.subtitle": "查看局域网延迟、快速切换桌面端或管理已配对设备。",
@@ -1645,7 +1597,6 @@
   "switcher.toast.switched": "已切换至 {name}",
   "switcher.toast.reconnected": "已重新连接当前主机",
   "switcher.toast.revoked": "已撤销 {name}",
-
   "terminals.search_placeholder": "按名称、应用、路径或状态搜索终端…",
   "terminals.search_a11y": "搜索终端",
   "terminals.detail.depth_lines": "{count}行",
@@ -1653,7 +1604,6 @@
   "terminals.detail.search_placeholder": "筛选终端输出行…",
   "terminals.detail.more_keys_btn": "更多按键",
   "terminals.detail.output_shared": "终端输出已分享",
-
   "ws.title": "工作区",
   "ws.nav_a11y": "打开工作区查看器",
   "ws.live_entry_btn": "工作区",
@@ -1711,7 +1661,6 @@
   "ws.file.filter_a11y": "在文件内筛选行",
   "ws.file.filter_matches": "共 {count} 行匹配",
   "ws.file.filter_no_matches": "没有匹配当前筛选条件的内容行。",
-
   "work.pocket.edge_structure_btn": "端侧整理",
   "work.pocket.edge_structuring": "整理中…",
   "work.pocket.edge_preview_badge": "端侧结构化预览",
@@ -1719,19 +1668,16 @@
   "work.pocket.edge_todos_title": "提取的待办事项 ({count})",
   "work.pocket.edge_apply_save": "应用并离线保存",
   "work.pocket.edge_applied_toast": "结构化随手记已存入离线待发队列",
-
   "library.search.hybrid_badge": "混合检索 FTS5 + 向量 RRF",
   "library.search.source_memory": "记忆",
   "library.search.source_wiki": "知识库",
   "library.search.source_hybrid": "混合",
   "library.search.source_semantic": "语义",
-
   "edge.triage.safe": "安全",
   "edge.triage.review": "需核查",
   "edge.triage.high": "高风险",
   "edge.triage.meta": "端侧研判 · {ms}ms",
   "edge.triage.a11y": "端侧风险研判 {risk}",
-
   "chat.edge_polish_btn": "润色",
   "chat.edge_polish_undo": "撤销润色",
   "chat.edge_polish_clean": "草稿已很清晰，无需润色",
@@ -1742,7 +1688,6 @@
   "chat.edge_redact_btn": "本地脱敏",
   "chat.edge_send_anyway_btn": "仍要发送",
   "chat.edge_redacted_toast": "已在本地脱敏敏感凭证",
-
   "edge.prefs.title": "端侧小模型 (Edge AI)",
   "edge.prefs.subtitle": "零上云本地隐私智能与设备资源护栏",
   "edge.prefs.status_off": "已关闭",
@@ -1796,7 +1741,6 @@
   "edge.prefs.toast.bridge_ready": "本地推理桥接已就绪（{backend}）",
   "edge.prefs.toast.bridge_fallback": "未检测到本地桥接，将继续使用内置引擎",
   "edge.prefs.toast.reindexed": "{count, plural, other {已在本地重建 # 条向量索引}}",
-
   "edge.assist.sheet_a11y": "离线迷你应急 Another Me 面板",
   "edge.assist.title": "迷你 Another Me",
   "edge.assist.subtitle": "基于本地 SQLite 缓存的端侧离线应急助手",
@@ -1829,7 +1773,6 @@
   "edge.assist.handoff_relayed_pill": "已转交给 Another Me",
   "edge.assist.toast.queued": "交接记录已入队，桌面重连后将自动发给 Another Me",
   "edge.assist.toast.relayed": "已转交给完整版 Another Me",
-
   "updater.title": "应用更新",
   "updater.version_meta": "当前版本 v{version}",
   "updater.version_meta_abi": "当前版本 v{version} · {abi}",
@@ -1849,7 +1792,7 @@
   "updater.status.installing": "安装中",
   "updater.status.error": "更新失败",
   "updater.release_heading": "LingerX v{version}",
-  "updater.sha256_available_pill": "提供 SHA-256 校验",
+  "updater.sha256_available_pill": "含 SHA-256 校验",
   "updater.sha256_verified_pill": "SHA-256 已校验",
   "updater.progress_known": "正在下载 {downloaded} / {total}（{percent}%）",
   "updater.progress_unknown": "正在下载 {downloaded}…",
@@ -1931,5 +1874,70 @@
   "settings.push.err_backend_not_configured": "当前推送服务未配置所请求的推送通道（503）。请在中继上配置 APNs/FCM，或在下方填写 Expo 推送令牌。",
   "settings.push.err_os_unsupported": "当前平台不支持系统原生推送注册。如需测试推送授权，请在下方填写 Expo 推送令牌。",
   "settings.push.err_missing_host_id": "当前主机尚无中继主机 ID，请先通过中继完成配对或重连后再开启后台推送。",
-  "settings.push.err_invalid_token": "推送令牌格式无效。请注册系统推送，或输入有效的 Expo、APNs 或 FCM 令牌。"
+  "settings.push.err_invalid_token": "推送令牌格式无效。请注册系统推送，或输入有效的 Expo、APNs 或 FCM 令牌。",
+  "chat.pinned_focus_banner": "置顶消息（{author}）：{message}",
+  "inspector.jump_pin_a11y": "跳转到 {author} 的置顶消息",
+  "inspector.open_doc_a11y": "打开文档 {title}",
+  "inspector.open_routine_a11y": "打开定时任务 {name}",
+  "inspector.routines_empty": "当前房间暂无定时任务。",
+  "inspector.share_created_title": "分享链接已生成",
+  "inspector.copy_share_link": "复制链接",
+  "inspector.share_link_copied": "链接已复制",
+  "connect.qr_default_host": "LingerX 桌面端",
+  "connect.qr_pairing_progress": "正在与 {name} 配对…",
+  "connect.qr_pairing_progress_sub": "正在完成安全握手并加载工作区。",
+  "connect.qr_pairing_spinner_a11y": "正在配对",
+  "connect.qr_scan_again": "重新扫码",
+  "connect.qr_plain_http_title": "未加密的 HTTP 网络",
+  "connect.qr_plain_http_risk_detail": "此配对链接使用明文 HTTP，未启用 TLS 加密。请仅在你信任当前局域网时继续。",
+  "connect.qr_plain_http_trust_btn": "信任此网络并配对",
+  "connect.pin_manual_title": "输入电脑地址与 6 位 PIN",
+  "connect.pin_manual_subtitle": "当前局域网未发现电脑。请输入电脑的局域网或 Tailscale 地址以使用 6 位 PIN 配对。",
+  "connect.pin_manual_continue": "检测电脑并继续",
+  "connect.pin_change_address": "更换地址",
+  "live.inbox.needs_you": "待你处理",
+  "live.inbox.needs_you_count": "待你处理 ({count})",
+  "live.inbox.waiting": "等待中",
+  "live.inbox.waiting_count": "等待中 ({count})",
+  "live.inbox.running": "运行中",
+  "live.inbox.running_count": "运行中 ({count})",
+  "live.inbox.snoozed": "已稍后",
+  "live.inbox.snoozed_count": "已稍后 ({count})",
+  "live.inbox.waiting_empty_title": "暂无等待中的工作项",
+  "live.inbox.waiting_empty_body": "等待外部回复、审批或定时唤醒的工作项会显示在这里。",
+  "live.inbox.snoozed_empty_title": "暂无稍后处理的项目",
+  "live.inbox.snoozed_empty_body": "已设为稍后处理的审批、终端阻塞与等待工作项会在此跨设备同步。",
+  "live.inbox.needs_approval_pill": "待批准",
+  "live.inbox.resume_btn": "继续处理",
+  "live.inbox.resuming_btn": "正在恢复…",
+  "live.inbox.open_room_btn": "进入房间",
+  "live.inbox.open_terminal_btn": "打开终端",
+  "live.inbox.terminal_reply_ph": "输入回复以解除终端阻塞…",
+  "live.inbox.terminal_reply_a11y": "终端回复",
+  "live.inbox.terminal_reply_btn": "发送",
+  "live.inbox.snooze_label": "稍后提醒：",
+  "live.inbox.snooze_1h": "1 小时后",
+  "live.inbox.snooze_later": "今天稍后",
+  "live.inbox.snooze_tomorrow": "明天",
+  "live.inbox.snooze_preset_a11y": "稍后提醒：{preset}",
+  "live.inbox.snoozed_until": "提醒时间：{time}",
+  "live.inbox.unsnooze_btn": "取消稍后",
+  "live.inbox.toast_snoozed": "已同步设为稍后处理。",
+  "live.inbox.toast_unsnoozed": "已恢复到待处理收件箱。",
+  "live.inbox.toast_resumed": "工作项已恢复进行中。",
+  "live.inbox.toast_terminal_replied": "已向终端发送回复。",
+  "work.filter.waiting": "等待中",
+  "work.state.waiting": "等待中",
+  "work.issues.waiting_banner_title": "等待唤醒",
+  "work.issues.wait_reason_line": "等待原因：{reason}",
+  "work.issues.wake_source_line": "唤醒来源：{source}",
+  "work.issues.resume_btn": "继续处理",
+  "work.issues.remove_assignee_title": "移除负责人 {name}？",
+  "work.issues.remove_assignee_body": "将从该工作项中移除 {name}。",
+  "work.issues.remove_assignee_confirm": "移除负责人",
+  "settings.integrations.remove_key_title": "清除 {name} 的 API 密钥？",
+  "settings.integrations.remove_key_body": "这将删除已保存的 {name} API 密钥，之后可随时重新保存。",
+  "updater.about_title": "应用版本",
+  "updater.non_android_version_note": "应用更新通过设备的应用商店推送。",
+  "updater.btn.retry_download": "重试下载"
 }

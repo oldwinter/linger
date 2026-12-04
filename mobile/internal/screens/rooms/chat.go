@@ -96,6 +96,25 @@ func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, 
 			})
 		}
 
+		// Optional focused pinned message banner (when jumped from Room Inspector > Pins).
+		ctl.mu.Lock()
+		focusedPin := ctl.focusedPinByRoom[roomID]
+		ctl.mu.Unlock()
+		if focusedPin != nil {
+			ui.Box(c.Key("focused_pin_"+focusedPin.ID)).FillWidth().Padding(6, 12, 0, 12).Children(func() {
+				components.StatusBanner(c, components.ToneInfo,
+					i18n.Tf("chat.pinned_focus_banner", map[string]any{
+						"author":  focusedPin.Author.DisplayName,
+						"message": focusedPin.RawMessage,
+					}),
+					i18n.T("common.dismiss"), func() {
+						ctl.mu.Lock()
+						delete(ctl.focusedPinByRoom, roomID)
+						ctl.mu.Unlock()
+					})
+			})
+		}
+
 		// Offline / transient error banner (disappears automatically on recovery).
 		if snap.OfflineViewingCache {
 			ui.Box(c).FillWidth().Padding(6, 12, 0, 12).Children(func() {

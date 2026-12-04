@@ -71,8 +71,13 @@ type Snapshot struct {
 	RelayEncrypted      bool
 	RelayPendingCode    string
 	PushStatus          pushbridge.Status
+	NeedsYouAvailable   bool
 	NeedsYouCounts      api.NeedsYouInboxCounts
 	BlockedTerminals    []api.NeedsYouInboxHerdrTerminalItem
+	WaitingWorkItems    []api.NeedsYouInboxWorkItemEntry
+	SnoozedDecisions    []PendingDecisionItem
+	SnoozedWorkItems    []api.NeedsYouInboxWorkItemEntry
+	SnoozedTerminals    []api.NeedsYouInboxHerdrTerminalItem
 	LastHeartbeat       time.Time
 	StatusMessage       string
 	TransientError      string
@@ -157,9 +162,14 @@ type AppStore struct {
 	relayEncrypted    bool
 	relayPendingCode  string
 	pushStatus        pushbridge.Status
+	needsYouAvailable bool
 	needsYouCounts    api.NeedsYouInboxCounts
 	blockedTerminals  []api.NeedsYouInboxHerdrTerminalItem
+	waitingWorkItems  []api.NeedsYouInboxWorkItemEntry
 	needsYouDecisions []PendingDecisionItem
+	snoozedDecisions  []PendingDecisionItem
+	snoozedWorkItems  []api.NeedsYouInboxWorkItemEntry
+	snoozedTerminals  []api.NeedsYouInboxHerdrTerminalItem
 	lastHB            time.Time
 	statusMessage     string
 	transientError    string
@@ -462,8 +472,13 @@ func (s *AppStore) Snapshot() Snapshot {
 		RelayEncrypted:      s.relayEncrypted,
 		RelayPendingCode:    s.relayPendingCode,
 		PushStatus:          s.pushStatus,
+		NeedsYouAvailable:   s.needsYouAvailable,
 		NeedsYouCounts:      s.needsYouCounts,
 		BlockedTerminals:    append([]api.NeedsYouInboxHerdrTerminalItem(nil), s.blockedTerminals...),
+		WaitingWorkItems:    append([]api.NeedsYouInboxWorkItemEntry(nil), s.waitingWorkItems...),
+		SnoozedDecisions:    append([]PendingDecisionItem(nil), s.snoozedDecisions...),
+		SnoozedWorkItems:    append([]api.NeedsYouInboxWorkItemEntry(nil), s.snoozedWorkItems...),
+		SnoozedTerminals:    append([]api.NeedsYouInboxHerdrTerminalItem(nil), s.snoozedTerminals...),
 		LastHeartbeat:       s.lastHB,
 		StatusMessage:       s.statusMessage,
 		TransientError:      s.transientError,
@@ -855,7 +870,7 @@ func (s *AppStore) PairWithURI(ctx context.Context, rawURI string, allowPlainHTT
 		Code:       payload.Code,
 		DeviceName: defaultDeviceName(),
 		Platform:   runtime.GOOS,
-		AppVersion: "0.1.0",
+		AppVersion: s.currentAppVersion(),
 	})
 	if err != nil {
 		s.SetTransientError(api.PresentError(err))
@@ -965,7 +980,7 @@ func (s *AppStore) PairWithPIN(ctx context.Context, baseURL, pin, confirmedFP st
 		PIN:        pin,
 		DeviceName: defaultDeviceName(),
 		Platform:   runtime.GOOS,
-		AppVersion: "0.1.0",
+		AppVersion: s.currentAppVersion(),
 	})
 	if err != nil {
 		s.SetTransientError(api.PresentError(err))
@@ -1358,6 +1373,14 @@ func (s *AppStore) Disconnect() {
 	s.companionDevices = nil
 	s.relayEncrypted = false
 	s.relayPendingCode = ""
+	s.needsYouAvailable = false
+	s.needsYouCounts = api.NeedsYouInboxCounts{}
+	s.blockedTerminals = nil
+	s.waitingWorkItems = nil
+	s.needsYouDecisions = nil
+	s.snoozedDecisions = nil
+	s.snoozedWorkItems = nil
+	s.snoozedTerminals = nil
 	s.mu.Unlock()
 
 	if connectCancel != nil {
@@ -1420,15 +1443,22 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 	var agents []api.TenantAgent
 	var avail []api.TenantAgentAvailabilitySnapshot
 	var skills []api.SkillManifest
+	var needsYouAvailable bool
 	var needsYouCounts api.NeedsYouInboxCounts
 	var blockedTerminals []api.NeedsYouInboxHerdrTerminalItem
+	var snoozedTerminals []api.NeedsYouInboxHerdrTerminalItem
+	var waitingWorkItems []api.NeedsYouInboxWorkItemEntry
+	var snoozedWorkItems []api.NeedsYouInboxWorkItemEntry
 	var needsYouDecisions []PendingDecisionItem
+	var snoozedDecisions []PendingDecisionItem
 
 	if tenantID != "" {
-		if ny, nyErr := client.GetNeedsYouInbox(ctx, tenantID, false, 100); nyErr == nil {
+		if ny, nyErr := client.GetNeedsYouInbox(ctx, tenantID, true, 100); nyErr == nil {
+			needsYouAvailable = true
 			needsYouCounts = ny.Counts
-			blockedTerminals = ny.HerdrTerminals
-			needsYouDecisions = decodeNeedsYouDecisions(ny.Decisions)
+			needsYouDecisions, snoozedDecisions = partitionNeedsYouDecisions(ny.Decisions)
+			waitingWorkItems, snoozedWorkItems = partitionNeedsYouWorkItems(ny.WaitingWorkItems)
+			blockedTerminals, snoozedTerminals = partitionNeedsYouTerminals(ny.HerdrTerminals)
 		}
 		if rp, rErr := client.ListRooms(ctx, tenantID, 50, ""); rErr == nil {
 			rooms = rp.Items
@@ -1474,23 +1504,24 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 			}
 		}
 		if len(rooms) > 0 {
-			if rts, rtErr := client.ListRoomRoutines(ctx, rooms[0].ID); rtErr == nil {
-				routines = rts
-			}
+			routines = fetchAllRoomRoutines(ctx, client, rooms)
 		}
 	}
 	if dp, dErr := client.ListLibraryDocuments(ctx, 50, ""); dErr == nil {
 		docs = dp.Items
 	}
 
-	// Scan latest messages for active rooms so Pending Decisions Inbox has live unresolved cards immediately.
+	// Legacy fallback: only scan the first 12 rooms when connected to an older host
+	// that does not expose /v0/tenants/{tenantId}/inbox/needs-you.
 	scannedMsgs := map[string][]api.Message{}
-	for i, rm := range rooms {
-		if i >= 12 {
-			break
-		}
-		if mp, mErr := client.ListMessages(ctx, rm.ID, 30, ""); mErr == nil {
-			scannedMsgs[rm.ID] = mp.Items
+	if !needsYouAvailable {
+		for i, rm := range rooms {
+			if i >= 12 {
+				break
+			}
+			if mp, mErr := client.ListMessages(ctx, rm.ID, 30, ""); mErr == nil {
+				scannedMsgs[rm.ID] = mp.Items
+			}
 		}
 	}
 
@@ -1510,9 +1541,14 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 		s.agentAvailability[av.ActorID] = av
 	}
 	s.skillManifests = skills
+	s.needsYouAvailable = needsYouAvailable
 	s.needsYouCounts = needsYouCounts
 	s.blockedTerminals = blockedTerminals
+	s.snoozedTerminals = snoozedTerminals
+	s.waitingWorkItems = waitingWorkItems
+	s.snoozedWorkItems = snoozedWorkItems
 	s.needsYouDecisions = needsYouDecisions
+	s.snoozedDecisions = snoozedDecisions
 	s.workItems = append([]api.WorkItem(nil), workItems...)
 	s.routines = append([]api.Routine(nil), routines...)
 	s.pocketNotes = append([]api.PocketNote(nil), notes...)

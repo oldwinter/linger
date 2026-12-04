@@ -134,12 +134,12 @@ func TestSettingsAndroidAutoUpdateSkipPersistenceAndSHA256Transitions(t *testing
 	}, testutil.StandardMobileViewports[1])
 	tt.Frame()
 
-	// 1. Check for Updates -> surfaces pre-download SHA-256 checksum badge and Skip button.
+	// 1. Check for Updates -> surfaces pre-download SHA-256 protected badge and Skip button.
 	clickOrScroll(t, tt, "Check for Updates")
 	waitUntil(t, 5*time.Second, func() bool {
 		settle(tt)
 		return tt.HasText("LingerX v0.4.2") &&
-			tt.HasText("SHA-256 checksum") &&
+			tt.HasText("SHA-256 protected") &&
 			!tt.HasText("SHA-256 verified") &&
 			tt.HasText("Skip This Version")
 	})
@@ -170,8 +170,8 @@ func TestSettingsAndroidAutoUpdateSkipPersistenceAndSHA256Transitions(t *testing
 		t.Fatalf("expected Skip This Version to stay hidden for persisted skipped release v0.4.2, texts=%v", tt.Texts())
 	}
 
-	// 4. Explicit Download & Install against a corrupted APK -> fails closed with checksum mismatch banner
-	// and never displays SHA-256 verified.
+	// 4. Explicit Download & Install against a corrupted APK -> fails closed with checksum mismatch banner,
+	// offers direct Retry Download button, and never displays SHA-256 verified.
 	mu.Lock()
 	serveCorruptAPK = true
 	mu.Unlock()
@@ -179,25 +179,21 @@ func TestSettingsAndroidAutoUpdateSkipPersistenceAndSHA256Transitions(t *testing
 	clickOrScroll(t, tt, "Download & Install")
 	waitUntil(t, 5*time.Second, func() bool {
 		settle(tt)
-		return tt.HasText(i18n.T("updater.err.checksum_mismatch")) && !tt.HasText("SHA-256 verified")
+		return tt.HasText(i18n.T("updater.err.checksum_mismatch")) &&
+			tt.HasText("Retry Download") &&
+			!tt.HasText("SHA-256 verified")
 	})
 	if got := h.cfg.Preferences().Updates.SkippedVersion; got != "" {
 		t.Fatalf("expected explicit Download & Install to clear SkippedVersion, got %q", got)
 	}
 
-	// 5. Restore valid APK -> re-check and Download & Install transitions cleanly from
-	// pre-download "SHA-256 checksum" to post-download "SHA-256 verified" and Ready to install.
+	// 5. Restore valid APK -> tap direct Retry Download (without re-checking releases API) and verify
+	// clean transition to post-download green "SHA-256 verified" and Ready to install.
 	mu.Lock()
 	serveCorruptAPK = false
 	mu.Unlock()
 
-	clickOrScroll(t, tt, "Check for Updates")
-	waitUntil(t, 5*time.Second, func() bool {
-		settle(tt)
-		return tt.HasText("Download & Install") && tt.HasText("SHA-256 checksum") && !tt.HasText("SHA-256 verified")
-	})
-
-	clickOrScroll(t, tt, "Download & Install")
+	clickOrScroll(t, tt, "Retry Download")
 	waitUntil(t, 5*time.Second, func() bool {
 		settle(tt)
 		return tt.HasText("SHA-256 verified") && tt.HasText("Ready to install") && tt.HasText("Install v0.4.2")
@@ -221,7 +217,7 @@ func TestSettingsAndroidAutoUpdateSkipPersistenceAndSHA256Transitions(t *testing
 	waitUntil(t, 5*time.Second, func() bool {
 		settle(tt)
 		return tt.HasText("LingerX v0.4.3") &&
-			tt.HasText("SHA-256 checksum") &&
+			tt.HasText("SHA-256 protected") &&
 			tt.HasText("Skip This Version") &&
 			!tt.HasText("Skipped")
 	})

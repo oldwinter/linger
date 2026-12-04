@@ -69,6 +69,7 @@ type Dependencies struct {
 	Permissions       PermissionProvider
 	FrameInterval     time.Duration
 	DuplicateCooldown time.Duration
+	InvalidErrorTTL   time.Duration
 	Now               func() time.Time
 	OnChange          func()
 	OnPairingScanned  func(rawURI string, payload discovery.PairingPayload)
@@ -78,6 +79,7 @@ type Dependencies struct {
 const (
 	defaultFrameInterval     = 150 * time.Millisecond
 	defaultDuplicateCooldown = 2 * time.Second
+	defaultInvalidErrorTTL   = 3 * time.Second
 	maxQRPayloadBytes        = 8192
 	maxInvalidQRPreviewRunes = 256
 )
@@ -97,6 +99,7 @@ type Controller struct {
 	perm              PermissionProvider
 	frameInterval     time.Duration
 	duplicateCooldown time.Duration
+	invalidErrorTTL   time.Duration
 	nowFn             func() time.Time
 	onChange          func()
 	onPairingScanned  func(rawURI string, payload discovery.PairingPayload)
@@ -118,6 +121,8 @@ type Controller struct {
 	invalidQRText   string
 	invalidQRError  string
 	invalidCount    int
+	invalidErrGen   uint64
+	invalidTimer    *time.Timer
 	lastInvalidText string
 	lastInvalidAt   time.Time
 	lastValidURI    string
@@ -151,6 +156,12 @@ func NewController(deps Dependencies) *Controller {
 	} else if dupCooldown < 0 {
 		dupCooldown = 0
 	}
+	invalidTTL := deps.InvalidErrorTTL
+	if invalidTTL == 0 {
+		invalidTTL = defaultInvalidErrorTTL
+	} else if invalidTTL < 0 {
+		invalidTTL = 0
+	}
 	nowFn := deps.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -160,6 +171,7 @@ func NewController(deps Dependencies) *Controller {
 		perm:              perm,
 		frameInterval:     frameInterval,
 		duplicateCooldown: dupCooldown,
+		invalidErrorTTL:   invalidTTL,
 		nowFn:             nowFn,
 		onChange:          deps.OnChange,
 		onPairingScanned:  deps.OnPairingScanned,
@@ -227,6 +239,7 @@ func (c *Controller) Open(win *mygo.Window) {
 		return
 	}
 	c.win = win
+	c.stopInvalidTimerLocked()
 	c.invalidQRText = ""
 	c.invalidQRError = ""
 	c.lastInvalidText = ""
@@ -286,6 +299,7 @@ func (c *Controller) Retry() {
 	}
 	win := c.win
 	backend := c.backend
+	c.stopInvalidTimerLocked()
 	c.invalidQRText = ""
 	c.invalidQRError = ""
 	c.errorCode = ""
@@ -397,6 +411,7 @@ func (c *Controller) closeInternal(permanent bool) {
 	c.phase = PhaseClosed
 	c.hasTorch = false
 	c.torchOn = false
+	c.stopInvalidTimerLocked()
 	c.invalidQRText = ""
 	c.invalidQRError = ""
 	c.errorCode = ""
@@ -437,6 +452,9 @@ func (c *Controller) SetSuspended(suspended bool) {
 			return
 		}
 		c.gen++
+		c.stopInvalidTimerLocked()
+		c.invalidQRText = ""
+		c.invalidQRError = ""
 		c.pausedBySuspend = true
 		c.torchOn = false
 		c.decodingGen = 0
@@ -793,6 +811,23 @@ func (c *Controller) handleQRForGen(gen uint64, raw string) {
 		c.invalidQRText = preview
 		c.invalidQRError = parseErr.Error()
 		c.invalidCount++
+		c.stopInvalidTimerLocked()
+		if c.invalidErrorTTL > 0 && !c.shutdown {
+			errGen := c.invalidErrGen
+			sessionGen := c.gen
+			c.invalidTimer = time.AfterFunc(c.invalidErrorTTL, func() {
+				c.mu.Lock()
+				if c.shutdown || c.gen != sessionGen || c.invalidErrGen != errGen || c.invalidQRError == "" {
+					c.mu.Unlock()
+					return
+				}
+				c.invalidQRError = ""
+				c.invalidQRText = ""
+				c.invalidTimer = nil
+				c.mu.Unlock()
+				c.notify()
+			})
+		}
 		onInvalid := c.onInvalidQR
 		c.mu.Unlock()
 		c.notify()
@@ -807,6 +842,7 @@ func (c *Controller) handleQRForGen(gen uint64, raw string) {
 	c.open = false
 	c.phase = PhaseDetected
 	c.lastValidURI = trimmed
+	c.stopInvalidTimerLocked()
 	c.invalidQRText = ""
 	c.invalidQRError = ""
 	c.hasTorch = false
@@ -863,6 +899,14 @@ func sanitizeInvalidQRPreview(raw string, maxRunes int) string {
 		return out + "..."
 	}
 	return out
+}
+
+func (c *Controller) stopInvalidTimerLocked() {
+	c.invalidErrGen++
+	if c.invalidTimer != nil {
+		c.invalidTimer.Stop()
+		c.invalidTimer = nil
+	}
 }
 
 func (c *Controller) notify() {

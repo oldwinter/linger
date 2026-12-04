@@ -29,21 +29,30 @@ import (
 type Hub struct {
 	store *state.AppStore
 
-	mu             sync.Mutex
-	pending        []func()
-	segment        int // 0: Hosts, 1: Pair, 2: Direct
-	segmentChosen  bool
-	advancedOpen   bool
-	pairURI        string
-	pairPlainHTTP  bool
-	manualHostURL  string
-	directURL      string
-	directEmail    string
-	directPassword string
-	directPlain    bool
-	busy           bool
-	inlineError    string
-	inlineNotice   string
+	mu              sync.Mutex
+	pending         []func()
+	segment         int // 0: Hosts, 1: Pair, 2: Direct
+	segmentChosen   bool
+	advancedOpen    bool
+	pairURI         string
+	pairPlainHTTP   bool
+	manualHostURL   string
+	directURL       string
+	directEmail     string
+	directPassword  string
+	directPlain     bool
+	busy            bool
+	pairingHostName string
+	lastPairFromQR  bool
+	qrPairFailed    bool
+	inlineError     string
+	inlineNotice    string
+
+	// Plain-HTTP QR confirmation sheet state
+	plainHTTPConfirmOpen bool
+	plainHTTPConfirmURI  string
+	plainHTTPConfirmHost string
+	plainHTTPConfirmURL  string
 
 	// Host ActionSheet, Edit Host Sheet & destructive removal confirmation state
 	actionSheetOpen   bool
@@ -61,14 +70,16 @@ type Hub struct {
 	editHostErr       string
 
 	// PIN + TOFU verification Sheet state
-	pinSheetOpen bool
-	pinTargetURL string
-	pinPlainHTTP bool
-	pinHostName  string
-	pinCode      string
-	pinTOFU      *api.TOFUProbeResult
-	pinProbing   bool
-	pinError     string
+	pinSheetOpen    bool
+	pinManualMode   bool
+	pinAddressDraft string
+	pinTargetURL    string
+	pinPlainHTTP    bool
+	pinHostName     string
+	pinCode         string
+	pinTOFU         *api.TOFUProbeResult
+	pinProbing      bool
+	pinError        string
 
 	// Diagnostics Sheet & paired device revocation state
 	diagOpen         bool
@@ -207,6 +218,7 @@ func (h *Hub) View(c *ui.Context) {
 	inlineErr := h.inlineError
 	inlineNotice := h.inlineNotice
 	busy := h.busy
+	qrPairFailed := h.qrPairFailed
 	openPrefs := h.onOpenPrefs
 	h.mu.Unlock()
 
@@ -218,13 +230,27 @@ func (h *Hub) View(c *ui.Context) {
 			ui.Column(c).FillWidth().Padding(2, 16, 16, 16).Gap(8).Children(func() {
 				// Active transient error or status banners (cleared automatically on recovery).
 				if snap.TransientError != "" {
-					components.StatusBanner(c, components.ToneDanger, snap.TransientError, i18n.T("common.dismiss"), func() {
-						h.store.ClearTransientError()
-					})
+					actionLbl := i18n.T("common.dismiss")
+					onAct := func() { h.store.ClearTransientError() }
+					if qrPairFailed && !busy {
+						actionLbl = i18n.T("connect.qr_scan_again")
+						onAct = func() {
+							h.store.ClearTransientError()
+							h.triggerCameraScan()
+						}
+					}
+					components.StatusBanner(c, components.ToneDanger, snap.TransientError, actionLbl, onAct)
 				} else if inlineErr != "" {
-					components.StatusBanner(c, components.ToneDanger, inlineErr, i18n.T("common.dismiss"), func() {
-						h.setInlineError("")
-					})
+					actionLbl := i18n.T("common.dismiss")
+					onAct := func() { h.setInlineError("") }
+					if qrPairFailed && !busy {
+						actionLbl = i18n.T("connect.qr_scan_again")
+						onAct = func() {
+							h.setInlineError("")
+							h.triggerCameraScan()
+						}
+					}
+					components.StatusBanner(c, components.ToneDanger, inlineErr, actionLbl, onAct)
 				}
 				if inlineNotice != "" {
 					components.StatusBanner(c, components.ToneSuccess, inlineNotice, i18n.T("common.ok"), func() {
@@ -304,6 +330,7 @@ func (h *Hub) View(c *ui.Context) {
 	h.viewEditHostSheet(c)
 	h.viewRemoveHostConfirm(c)
 	h.viewPINSheet(c)
+	h.viewPlainHTTPConfirmSheet(c)
 	h.viewDiagnosticsSheet(c, snap)
 	h.viewRevokeDeviceConfirm(c)
 	h.viewQRScannerOverlay(c, snap)
@@ -539,6 +566,27 @@ func (h *Hub) viewSavedHosts(c *ui.Context, snap state.Snapshot, busy bool) {
 func (h *Hub) viewPairDesktop(c *ui.Context, snap state.Snapshot, busy bool) {
 	t := c.Theme()
 	ex := theme.Extra(t)
+
+	h.mu.Lock()
+	pairingHost := h.pairingHostName
+	h.mu.Unlock()
+
+	if busy && pairingHost != "" {
+		progCard := ui.Column(c).FillWidth().Background(ex.BrandTint).Radius(18).Padding(14, 16).Gap(6).
+			Role(ui.RoleStatus).
+			Label(i18n.Tf("connect.qr_pairing_progress", map[string]any{"name": pairingHost}))
+		progCard.Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+				ui.Spinner(c).FontSize(18).TextColor(ex.BrandText).Label(i18n.T("connect.qr_pairing_spinner_a11y"))
+				ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+					ui.Text(c, i18n.Tf("connect.qr_pairing_progress", map[string]any{"name": pairingHost})).
+						FontSize(14).FontWeight(600).TextColor(t.Text)
+					ui.Text(c, i18n.T("connect.qr_pairing_progress_sub")).
+						FontSize(12).TextColor(t.TextMuted)
+				})
+			})
+		})
+	}
 
 	// 1. Primary above-the-fold CTA: Scan Desktop QR Code.
 	qrCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(20).Padding(11, 14).Gap(8)
@@ -891,6 +939,7 @@ func (h *Hub) viewPINSheet(c *ui.Context) {
 		Label:   i18n.T("connect.pin_sheet_a11y"),
 	}, func() {
 		h.mu.Lock()
+		manualMode := h.pinManualMode
 		targetURL := h.pinTargetURL
 		hostName := h.pinHostName
 		probing := h.pinProbing
@@ -902,12 +951,48 @@ func (h *Hub) viewPINSheet(c *ui.Context) {
 
 		ui.Scroll(c).FillWidth().Grow(1).Basis(0).Children(func() {
 			ui.Column(c).FillWidth().Padding(12, 16, 24, 16).Gap(12).Children(func() {
+				if manualMode && strings.TrimSpace(targetURL) == "" {
+					ui.Text(c, i18n.T("connect.pin_manual_title")).FontSize(18).Bold().TextColor(t.Text)
+					ui.Text(c, i18n.T("connect.pin_manual_subtitle")).FontSize(13).LineHeight(1.4).TextColor(t.TextMuted)
+					if pinErr != "" {
+						components.ErrorInline(c, pinErr, nil)
+					}
+					components.FormField(c, i18n.T("connect.manual_url_label"), i18n.T("connect.manual_url_placeholder"), &h.pinAddressDraft, false)
+					ui.Row(c).FillWidth().MinHeight(theme.TouchTarget).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+						ui.Text(c, i18n.T("connect.allow_plain_http_pairing")).FontSize(12).TextColor(t.TextMuted).Grow(1).Basis(0)
+						mobile.Switch(c, &h.pinPlainHTTP).Label(i18n.T("connect.allow_plain_http_pairing"))
+					})
+					addr := strings.TrimSpace(h.pinAddressDraft)
+					contBtn := components.PrimaryTouchButton(c, i18n.T("connect.pin_manual_continue"), busy || addr == "")
+					contBtn.FillWidth()
+					if contBtn.Clicked() {
+						components.HapticLight()
+						h.mu.Lock()
+						h.manualHostURL = addr
+						allowPlain := h.pinPlainHTTP
+						h.mu.Unlock()
+						h.openPINProbeWithManual(addr, addr, allowPlain, true)
+					}
+					return
+				}
+
 				ui.Text(c, i18n.T("connect.pin_sheet_title")).FontSize(18).Bold().TextColor(t.Text)
 				ui.Text(c, fmt.Sprintf("%s (%s)", hostName, targetURL)).FontSize(13).TextColor(t.TextMuted)
+				if manualMode {
+					chgBtn := components.SecondaryTouchButton(c, i18n.T("connect.pin_change_address"), probing || busy)
+					if chgBtn.Clicked() {
+						h.mu.Lock()
+						h.pinTargetURL = ""
+						h.pinTOFU = nil
+						h.pinError = ""
+						h.pinProbing = false
+						h.mu.Unlock()
+					}
+				}
 
 				if pinErr != "" {
 					components.ErrorInline(c, pinErr, func() {
-						h.openPINProbe(targetURL, hostName, plain)
+						h.openPINProbeWithManual(targetURL, hostName, plain, manualMode)
 					})
 				}
 
@@ -925,7 +1010,7 @@ func (h *Hub) viewPINSheet(c *ui.Context) {
 						ui.Text(c, i18n.T("connect.allow_plain_http_pairing")).FontSize(12).FontWeight(600).TextColor(t.Text).Grow(1).Basis(0)
 						sw := mobile.Switch(c, &optIn).Label(i18n.T("connect.allow_plain_http_pairing"))
 						if sw.Changed() && optIn {
-							h.openPINProbe(targetURL, hostName, true)
+							h.openPINProbeWithManual(targetURL, hostName, true, manualMode)
 						}
 					})
 				} else if tofu != nil && tofu.ShortCode != "" {
@@ -1092,20 +1177,47 @@ func (h *Hub) setInlineNotice(msg string) {
 
 func (h *Hub) triggerCameraScan() {
 	h.mu.Lock()
+	if h.busy {
+		h.mu.Unlock()
+		return
+	}
 	win := h.win
 	h.inlineError = ""
 	h.inlineNotice = ""
+	h.qrPairFailed = false
 	h.mu.Unlock()
 	components.HapticLight()
 	h.scanner.Open(win)
 }
 
+func (h *Hub) openManualPINSheet() {
+	h.mu.Lock()
+	h.pinSheetOpen = true
+	h.pinManualMode = true
+	h.pinTargetURL = ""
+	h.pinHostName = ""
+	if strings.TrimSpace(h.pinAddressDraft) == "" {
+		h.pinAddressDraft = strings.TrimSpace(h.manualHostURL)
+	}
+	h.pinPlainHTTP = false
+	h.pinCode = ""
+	h.pinTOFU = nil
+	h.pinError = ""
+	h.pinProbing = false
+	h.mu.Unlock()
+}
+
 func (h *Hub) openPINProbe(targetURL, hostName string, allowPlain bool) {
+	h.openPINProbeWithManual(targetURL, hostName, allowPlain, false)
+}
+
+func (h *Hub) openPINProbeWithManual(targetURL, hostName string, allowPlain, manualMode bool) {
 	isPlainHTTP := strings.HasPrefix(strings.ToLower(strings.TrimSpace(targetURL)), "http://")
 	shouldProbe := !isPlainHTTP || allowPlain
 
 	h.mu.Lock()
 	h.pinSheetOpen = true
+	h.pinManualMode = manualMode
 	h.pinTargetURL = targetURL
 	h.pinHostName = hostName
 	h.pinPlainHTTP = allowPlain
@@ -1171,10 +1283,33 @@ func (h *Hub) pairPINAsync(targetURL, pin, confirmedFP string, allowPlain bool) 
 }
 
 func (h *Hub) pairURIAsync(rawURI string, allowPlain bool) {
+	hostLabel := ""
+	if trimmed := strings.TrimSpace(rawURI); trimmed != "" {
+		if discovery.IsRelayPairingURI(trimmed) {
+			if p, err := discovery.ParseRelayPairingURI(trimmed); err == nil {
+				hostLabel = strings.TrimSpace(p.Name)
+			}
+		} else if p, err := discovery.ParsePairingURI(trimmed); err == nil {
+			hostLabel = strings.TrimSpace(p.Name)
+			if hostLabel == "" {
+				hostLabel = strings.TrimSpace(p.Host)
+			}
+		}
+	}
 	h.mu.Lock()
 	h.busy = true
+	if h.pairingHostName == "" {
+		if hostLabel != "" {
+			h.pairingHostName = hostLabel
+		} else {
+			h.pairingHostName = i18n.T("connect.qr_default_host")
+		}
+	}
+	fromQR := h.lastPairFromQR
 	h.inlineError = ""
+	h.qrPairFailed = false
 	h.mu.Unlock()
+	h.store.Notify()
 
 	go func() {
 		prof, err := h.store.PairWithURI(context.Background(), rawURI, allowPlain)
@@ -1183,12 +1318,16 @@ func (h *Hub) pairURIAsync(rawURI string, allowPlain bool) {
 			var toastMsg string
 			h.mu.Lock()
 			h.busy = false
+			h.pairingHostName = ""
+			h.lastPairFromQR = false
 			if err != nil {
 				h.inlineError = api.PresentError(err)
+				h.qrPairFailed = fromQR
 			} else {
 				h.pairURI = ""
 				h.segment = 0
 				h.inlineError = ""
+				h.qrPairFailed = false
 				toastMsg = i18n.Tf("connect.toast.paired", map[string]any{"name": prof.Name})
 				h.inlineNotice = toastMsg
 				onConn = h.onConnected

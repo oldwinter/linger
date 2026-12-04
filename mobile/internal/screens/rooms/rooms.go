@@ -30,6 +30,8 @@ type NavigationHooks struct {
 	OnOpenCompute       func(computerID, section string)
 	OnOpenVoice         func(roomID, roomName string)
 	OnOpenEdgeAssistant func()
+	OnOpenDocument      func(docID string)
+	OnOpenRoutine       func(routineID, roomID string)
 }
 
 // Controller manages Tab 1 Rooms state, sheets, inspector, run watch, and composer state.
@@ -112,6 +114,10 @@ type Controller struct {
 	inspRemoveMemberTarget api.RoomMember
 	inspRevokeShareOpen    bool
 	inspRevokeShareTarget  api.RoomHistoryShare
+	inspCreatedShareURL    string
+	inspShareCopied        bool
+	focusedPinByRoom       map[string]*api.Message
+	copyText               func(string)
 
 	// Live Run Watch, Run History & Background Tasks state
 	watchRoomID         string
@@ -165,6 +171,7 @@ func NewController(store *state.AppStore, nav NavigationHooks) *Controller {
 		expandedActivities: map[string]bool{},
 		chatScrolls:        map[string]*ui.ScrollState{},
 		scrollToBottom:     map[string]bool{},
+		focusedPinByRoom:   map[string]*api.Message{},
 	}
 }
 

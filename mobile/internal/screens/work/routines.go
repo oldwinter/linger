@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -31,9 +32,77 @@ var (
 	weekdayAPIValues   = []string{"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}
 )
 
+func detectLocalTimezone() string {
+	if name := strings.TrimSpace(time.Local.String()); name != "" && name != "Local" {
+		return name
+	}
+	if tz := strings.TrimSpace(os.Getenv("TZ")); tz != "" && !strings.HasPrefix(tz, ":") {
+		if _, err := time.LoadLocation(tz); err == nil {
+			return tz
+		}
+	}
+	if link, err := os.Readlink("/etc/localtime"); err == nil {
+		if idx := strings.Index(link, "zoneinfo/"); idx >= 0 {
+			candidate := strings.TrimSpace(link[idx+len("zoneinfo/"):])
+			if candidate != "" {
+				if _, err := time.LoadLocation(candidate); err == nil {
+					return candidate
+				}
+			}
+		}
+	}
+	return "UTC"
+}
+
+func defaultRoutineStartTime(now time.Time) time.Time {
+	localNow := now.In(time.Local)
+	target := localNow.Add(time.Hour)
+	roundedMin := (target.Minute() / 10) * 10
+	return time.Date(target.Year(), target.Month(), target.Day(), target.Hour(), roundedMin, 0, 0, localNow.Location())
+}
+
+func (s *Screen) ensureRoutineTZOptions(preferred string) {
+	opts := append([]string(nil), routineTZItems...)
+	addUnique := func(tz string) int {
+		tz = strings.TrimSpace(tz)
+		if tz == "" {
+			return -1
+		}
+		for i, existing := range opts {
+			if existing == tz {
+				return i
+			}
+		}
+		opts = append(opts, tz)
+		return len(opts) - 1
+	}
+	localTZ := detectLocalTimezone()
+	localIdx := addUnique(localTZ)
+	selectedIdx := localIdx
+	if idx := addUnique(preferred); idx >= 0 {
+		selectedIdx = idx
+	}
+	if selectedIdx < 0 || selectedIdx >= len(opts) {
+		selectedIdx = 0
+	}
+	s.routineFormTZOptions = opts
+	s.routineFormTZIdx = selectedIdx
+}
+
+func (s *Screen) routineTZOptions() []string {
+	if len(s.routineFormTZOptions) == 0 {
+		s.ensureRoutineTZOptions("")
+	}
+	return s.routineFormTZOptions
+}
+
 func (s *Screen) initRoutineDefaults() {
-	s.routineFormTime = uiRoutineTime{at: time.Date(2026, 11, 24, 9, 0, 0, 0, time.UTC)}
+	start := defaultRoutineStartTime(time.Now())
+	s.routineFormTime = uiRoutineTime{at: start}
+	s.routineFormHourIdx = start.Hour()
+	s.routineFormMinIdx = start.Minute() / 10
 	s.routineWeekdays[0] = true
+	s.ensureRoutineTZOptions("")
 }
 
 func (s *Screen) viewRoutinesSegment(c *ui.Context) {
@@ -158,9 +227,9 @@ func (s *Screen) viewRoutinesSegment(c *ui.Context) {
 								components.StatusDotPill(c, i18n.T("common.paused"), components.ToneNeutral)
 							}
 							if rt.NextRunAt != nil {
-								components.StatusPill(c, i18n.Tf("work.routines.next_run", map[string]any{"time": i18n.FormatDateTimeUTC(*rt.NextRunAt)}), components.ToneInfo)
+								components.StatusPill(c, i18n.Tf("work.routines.next_run", map[string]any{"time": i18n.FormatDateTime(*rt.NextRunAt)}), components.ToneInfo)
 							}
-							components.StatusPill(c, i18n.Tf("work.routines.updated_run", map[string]any{"time": rt.UpdatedAt.UTC().Format("15:04")}), components.ToneNeutral)
+							components.StatusPill(c, i18n.Tf("work.routines.updated_run", map[string]any{"time": rt.UpdatedAt.Local().Format("15:04")}), components.ToneNeutral)
 						})
 
 						ui.Row(c).FillWidth().Gap(8).Children(func() {
@@ -202,10 +271,7 @@ func (s *Screen) openNewRoutineSheet(rooms []api.RoomListItem) {
 	s.routineFormName = ""
 	s.routineFormInstr = ""
 	s.routineFormKind = 0
-	s.routineFormHourIdx = 9
-	s.routineFormMinIdx = 0
 	s.routineFormIntvIdx = 1
-	s.routineFormTZIdx = 0
 	s.initRoutineDefaults()
 	if s.routineRoomFilter != "" {
 		s.routineFormRoomID = s.routineRoomFilter
@@ -232,26 +298,22 @@ func (s *Screen) openEditRoutineSheet(rt api.Routine) {
 				break
 			}
 		}
+		today := time.Now().In(time.Local)
 		if cad.Hour != nil && *cad.Hour >= 0 && *cad.Hour < 24 {
 			s.routineFormHourIdx = *cad.Hour
-			s.routineFormTime.at = time.Date(2026, 11, 24, *cad.Hour, 0, 0, 0, time.UTC)
+			s.routineFormTime.at = time.Date(today.Year(), today.Month(), today.Day(), *cad.Hour, 0, 0, 0, today.Location())
 		}
 		if cad.Minute != nil {
 			idx := (*cad.Minute) / 10
 			if idx >= 0 && idx < len(routineMinItems) {
 				s.routineFormMinIdx = idx
 			}
-			s.routineFormTime.at = time.Date(2026, 11, 24, s.routineFormTime.at.Hour(), *cad.Minute, 0, 0, time.UTC)
+			s.routineFormTime.at = time.Date(today.Year(), today.Month(), today.Day(), s.routineFormTime.at.Hour(), *cad.Minute, 0, 0, today.Location())
 		}
 		if cad.RunAt != nil {
-			s.routineFormTime.at = *cad.RunAt
+			s.routineFormTime.at = cad.RunAt.In(time.Local)
 		}
-		for i, tz := range routineTZItems {
-			if tz == cad.Timezone {
-				s.routineFormTZIdx = i
-				break
-			}
-		}
+		s.ensureRoutineTZOptions(cad.Timezone)
 		s.routineWeekdays = [7]bool{}
 		for _, wd := range cad.Weekdays {
 			for i, v := range weekdayAPIValues {
@@ -260,6 +322,8 @@ func (s *Screen) openEditRoutineSheet(rt api.Routine) {
 				}
 			}
 		}
+	} else {
+		s.ensureRoutineTZOptions("")
 	}
 	s.routineSheetOpen = true
 }
@@ -384,7 +448,7 @@ func (s *Screen) viewRoutineFormSheet(c *ui.Context) {
 					}
 
 					ui.Text(c, i18n.T("work.routines.timezone")).FontSize(12).FontWeight(600).TextColor(t.TextMuted)
-					mobile.Wheel(c, &s.routineFormTZIdx, routineTZItems).Label(i18n.T("work.routines.timezone")).Disabled(s.routineSaving)
+					mobile.Wheel(c, &s.routineFormTZIdx, s.routineTZOptions()).Label(i18n.T("work.routines.timezone")).Disabled(s.routineSaving)
 				})
 			})
 			ui.Divider(c)
@@ -406,7 +470,8 @@ func (s *Screen) viewRoutineFormSheet(c *ui.Context) {
 
 func (s *Screen) buildRoutineCadenceFromForm() api.RoutineCadence {
 	kind := routineKindValues[s.routineFormKind%len(routineKindValues)]
-	tz := routineTZItems[s.routineFormTZIdx%len(routineTZItems)]
+	tzOpts := s.routineTZOptions()
+	tz := tzOpts[s.routineFormTZIdx%len(tzOpts)]
 	cad := api.RoutineCadence{
 		Kind:     kind,
 		Timezone: tz,
@@ -657,7 +722,7 @@ func formatRoutineCadence(rt api.Routine) string {
 		return i18n.T("work.routines.summary.minutes_interval")
 	case "once":
 		if cad.RunAt != nil {
-			return i18n.Tf("work.routines.summary.once_at", map[string]any{"time": i18n.FormatDateTimeUTC(*cad.RunAt)})
+			return i18n.Tf("work.routines.summary.once_at", map[string]any{"time": i18n.FormatDateTime(*cad.RunAt)})
 		}
 		return i18n.T("work.routines.summary.once")
 	default:

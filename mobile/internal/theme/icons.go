@@ -188,6 +188,21 @@ func IconIssueInProgress(p *ui.Painter, r ui.Rect, color ui.Color) {
 	p.Fill(ui.Rect{X: cx, Y: cy - inner/2, W: inner / 2, H: inner}, color, inner/4)
 }
 
+// IconIssueWaiting draws a crisp status ring with centered pause bars for waiting work items.
+func IconIssueWaiting(p *ui.Painter, r ui.Rect, color ui.Color) {
+	sw := iconStrokeWidth(r)
+	inset := r.W * 0.14
+	ring := ui.Rect{X: r.X + inset, Y: r.Y + inset, W: r.W - 2*inset, H: r.H - 2*inset}
+	p.Stroke(ring, color, ring.W/2, sw)
+	cx := r.X + r.W/2
+	cy := r.Y + r.H/2
+	barW := max(float32(1.3), ring.W*0.14)
+	barH := ring.H * 0.42
+	gap := ring.W * 0.14
+	p.Fill(ui.Rect{X: cx - gap - barW/2, Y: cy - barH/2, W: barW, H: barH}, color, barW/2)
+	p.Fill(ui.Rect{X: cx + gap - barW/2, Y: cy - barH/2, W: barW, H: barH}, color, barW/2)
+}
+
 // IconIssueDone draws Linear's crisp filled emerald check circle.
 func IconIssueDone(p *ui.Painter, r ui.Rect, color ui.Color) {
 	inset := r.W * 0.12

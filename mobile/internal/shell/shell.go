@@ -122,6 +122,8 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		},
 		OnOpenVoice:         s.OpenVoice,
 		OnOpenEdgeAssistant: s.OpenEdgeAssistant,
+		OnOpenDocument:      s.OpenLibraryDocument,
+		OnOpenRoutine:       s.OpenRoutine,
 	})
 	s.liveCtl = live.NewController(store, live.NavigationHooks{
 		OnOpenConnect: s.OpenConnect,
@@ -155,10 +157,13 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		OnNotify:   store.Notify,
 	})
 	s.libraryScr = library.New(library.Deps{
-		Store:      store,
-		OnOpenRoom: s.OpenRoom,
-		ShowToast:  s.ShowToast,
-		OnNotify:   store.Notify,
+		Store:            store,
+		OnOpenRoom:       s.OpenRoom,
+		OnOpenWorkItem:   s.OpenWorkItem,
+		OnOpenPocketNote: s.OpenPocketNote,
+		OnOpenRoutine:    s.OpenRoutine,
+		ShowToast:        s.ShowToast,
+		OnNotify:         store.Notify,
 	})
 	s.settingsScr = settings.New(settings.Deps{
 		Store:         store,
@@ -390,6 +395,58 @@ func (s *Shell) OpenRoom(roomID string) {
 	s.roomsCtl.OpenRoom(roomID)
 }
 
+// OpenWorkItem switches to Tab 3 Work > Issues and opens the work item detail sheet.
+func (s *Shell) OpenWorkItem(workItemID string) {
+	s.stopLiveTelemetry()
+	s.stopTerminalAttach()
+	s.store.SetActiveTab(state.TabWork)
+	if s.store.Routers[state.TabWork].Path() != "/work" {
+		s.store.Routers[state.TabWork].Replace("/work")
+	}
+	if s.workScr != nil {
+		s.workScr.OpenWorkItemByID(workItemID)
+	}
+}
+
+// OpenPocketNote switches to Tab 3 Work > Pocket Notes and focuses noteDate.
+func (s *Shell) OpenPocketNote(noteDate string) {
+	s.stopLiveTelemetry()
+	s.stopTerminalAttach()
+	s.store.SetActiveTab(state.TabWork)
+	if s.store.Routers[state.TabWork].Path() != "/work" {
+		s.store.Routers[state.TabWork].Replace("/work")
+	}
+	if s.workScr != nil {
+		s.workScr.OpenPocketNoteByDate(noteDate)
+	}
+}
+
+// OpenRoutine switches to Tab 3 Work > Routines and focuses/opens routineID.
+func (s *Shell) OpenRoutine(routineID, roomID string) {
+	s.stopLiveTelemetry()
+	s.stopTerminalAttach()
+	s.store.SetActiveTab(state.TabWork)
+	if s.store.Routers[state.TabWork].Path() != "/work" {
+		s.store.Routers[state.TabWork].Replace("/work")
+	}
+	if s.workScr != nil {
+		s.workScr.OpenRoutineByID(routineID, roomID)
+	}
+}
+
+// OpenLibraryDocument switches to Tab 4 Library > Docs and opens docID in the Document Reader.
+func (s *Shell) OpenLibraryDocument(docID string) {
+	s.stopLiveTelemetry()
+	s.stopTerminalAttach()
+	s.store.SetActiveTab(state.TabLibrary)
+	if s.store.Routers[state.TabLibrary].Path() != "/library" {
+		s.store.Routers[state.TabLibrary].Replace("/library")
+	}
+	if s.libraryScr != nil {
+		s.libraryScr.OpenDocumentByID(docID)
+	}
+}
+
 // OpenRunWatch switches to Tab 1 and opens the Live Run Watch view for (roomID, runID).
 func (s *Shell) OpenRunWatch(roomID, runID string) {
 	s.stopLiveTelemetry()
@@ -524,6 +581,8 @@ func (s *Shell) applySettingsDeepLink(target string) {
 		s.settingsScr.SelectSection(settings.SectionRules)
 	case strings.Contains(low, "profile"):
 		s.settingsScr.SelectSection(settings.SectionProfile)
+	case strings.Contains(low, "focus=updates"), strings.Contains(low, "focus=update"):
+		s.settingsScr.FocusUpdates()
 	case strings.Contains(low, "prefs"), strings.Contains(low, "preferences"), strings.Contains(low, "security"), strings.Contains(low, "update"):
 		s.settingsScr.SelectSection(settings.SectionPreferences)
 	}
@@ -709,6 +768,7 @@ type navTabSpec struct {
 	Icon       theme.IconFunc
 	ActiveIcon theme.IconFunc
 	Badge      string
+	BadgeDot   bool
 	BadgeColor ui.Color
 	BadgeText  ui.Color
 }
@@ -723,18 +783,27 @@ func (s *Shell) navTabSpecs(c *ui.Context, snap state.Snapshot) []navTabSpec {
 	}
 	roomsBadge := formatBadge(int(unreadTotal))
 
-	liveAttention := len(snap.PendingDecisions)
+	blockedTerms := len(snap.BlockedTerminals)
 	if s.terminalsScr != nil {
-		liveAttention += s.terminalsScr.BlockedCount()
-	}
-	if liveAttention == 0 {
-		for _, run := range snap.ActiveRuns {
-			if run.Status == "active" {
-				liveAttention++
-			}
+		if tc := s.terminalsScr.BlockedCount(); tc > blockedTerms {
+			blockedTerms = tc
 		}
 	}
-	liveBadge := formatBadge(liveAttention)
+	liveNeedsYou := len(snap.PendingDecisions) + blockedTerms
+	activeRunCount := 0
+	for _, run := range snap.ActiveRuns {
+		if run.Status == "active" {
+			activeRunCount++
+		}
+	}
+	liveBadge := formatBadge(liveNeedsYou)
+	liveDot := liveNeedsYou == 0 && activeRunCount > 0
+	liveBadgeColor := t.Danger
+	liveBadgeText := ex.OnDanger
+	if liveDot {
+		liveBadgeColor = ex.Brand
+		liveBadgeText = ex.OnBrand
+	}
 
 	workBadge := ""
 	if s.workScr != nil {
@@ -753,8 +822,8 @@ func (s *Shell) navTabSpecs(c *ui.Context, snap state.Snapshot) []navTabSpec {
 			Icon:       theme.IconRooms,
 			ActiveIcon: theme.IconRoomsActive,
 			Badge:      roomsBadge,
-			BadgeColor: t.Danger,
-			BadgeText:  ex.OnDanger,
+			BadgeColor: ex.Brand,
+			BadgeText:  ex.OnBrand,
 		},
 		{
 			Index:      state.TabLive,
@@ -762,8 +831,9 @@ func (s *Shell) navTabSpecs(c *ui.Context, snap state.Snapshot) []navTabSpec {
 			Icon:       theme.IconLive,
 			ActiveIcon: theme.IconLiveActive,
 			Badge:      liveBadge,
-			BadgeColor: ex.Brand,
-			BadgeText:  ex.OnBrand,
+			BadgeDot:   liveDot,
+			BadgeColor: liveBadgeColor,
+			BadgeText:  liveBadgeText,
 		},
 		{
 			Index:      state.TabWork,
@@ -909,6 +979,15 @@ func renderTabIcon(c *ui.Context, item navTabSpec, iconCol ui.Color, iconFn them
 			}
 			ty := by + (bh-th)/2
 			p.Text(tx, ty, badgeTxt, 8.5, badgeFg)
+		})
+	} else if item.BadgeDot {
+		dotCol := item.BadgeColor
+		iconWrap.DrawOver(func(p *ui.Painter, r ui.Rect) {
+			const dotSize = float32(7)
+			dx := r.X + r.W - dotSize - 2
+			dy := r.Y - 1
+			p.Fill(ui.Rect{X: dx - 1.5, Y: dy - 1.5, W: dotSize + 3, H: dotSize + 3}, haloSurf, (dotSize+3)/2)
+			p.Fill(ui.Rect{X: dx, Y: dy, W: dotSize, H: dotSize}, dotCol, dotSize/2)
 		})
 	}
 	iconWrap.Children(func() {
@@ -1066,8 +1145,8 @@ func (s *Shell) viewTopBar(c *ui.Context, snap state.Snapshot, tab int, router *
 		}
 		if tab == state.TabLive && s.terminalsScr != nil {
 			termBtn := components.TopBarIconButton(c, i18n.T("terminals.nav_a11y"), theme.IconTerminal, t.Text)
-			if s.terminalsScr.BlockedCount() > 0 {
-				dotCol := ex.Brand
+			if s.terminalsScr.BlockedCount() > 0 || len(snap.BlockedTerminals) > 0 {
+				dotCol := t.Danger
 				surf := t.Background
 				termBtn.DrawOver(func(p *ui.Painter, r ui.Rect) {
 					dx := r.X + r.W - 10

@@ -262,16 +262,23 @@ func (m *Manager) RefreshAppInfo(ctx context.Context) AppInfo {
 	return outInfo
 }
 
-// CheckBackground runs a silent startup update check when automatic checks are enabled
-// and the cooldown window since the last check has elapsed.
+// CheckBackground runs a silent startup update check on Android when automatic
+// checks are enabled and the cooldown window since the last check has elapsed.
+// On non-Android platforms (including iOS), it returns immediately without any network call.
 func (m *Manager) CheckBackground(ctx context.Context) Snapshot {
 	m.syncPrefsFromStore()
 	m.mu.Lock()
+	appLoaded := m.appInfoLoaded
+	canSelfInstall := m.canSelfInstall
 	autoOn := m.autoCheckEnabled
 	lastChecked := m.lastCheckedAt
 	m.mu.Unlock()
 
-	if !autoOn {
+	if !appLoaded {
+		info := m.RefreshAppInfo(ctx)
+		canSelfInstall = info.CanSelfInstall
+	}
+	if !canSelfInstall || !autoOn {
 		return m.Snapshot()
 	}
 	if !lastChecked.IsZero() && m.now().UTC().Sub(lastChecked) < m.cooldown {
@@ -280,9 +287,21 @@ func (m *Manager) CheckBackground(ctx context.Context) Snapshot {
 	return m.check(ctx, false)
 }
 
-// CheckNow runs a user-initiated update check, bypassing the background cooldown.
+// CheckNow runs a user-initiated update check on Android, bypassing the background cooldown.
+// On non-Android platforms (including iOS), it returns immediately without any network call.
 func (m *Manager) CheckNow(ctx context.Context) Snapshot {
 	m.syncPrefsFromStore()
+	m.mu.Lock()
+	appLoaded := m.appInfoLoaded
+	canSelfInstall := m.canSelfInstall
+	m.mu.Unlock()
+	if !appLoaded {
+		info := m.RefreshAppInfo(ctx)
+		canSelfInstall = info.CanSelfInstall
+	}
+	if !canSelfInstall {
+		return m.Snapshot()
+	}
 	return m.check(ctx, true)
 }
 
@@ -537,6 +556,7 @@ func (m *Manager) DownloadAndInstall(ctx context.Context) Snapshot {
 	myGen := m.opGen
 	m.downloadCancel = dlCancel
 	m.status = StatusDownloading
+	m.verifiedSHA256 = ""
 	m.errorCode = ErrCodeNone
 	m.errorMessage = ""
 	m.progress = DownloadProgress{
@@ -632,6 +652,8 @@ func (m *Manager) handleDownloadError(err error) Snapshot {
 		m.progress = DownloadProgress{}
 	} else {
 		m.status = StatusError
+		m.verifiedSHA256 = ""
+		m.downloadedAPKPath = ""
 		m.errorCode = CodeOf(err)
 		m.errorMessage = err.Error()
 	}

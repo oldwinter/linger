@@ -9,7 +9,7 @@ import (
 )
 
 func (s *Shell) viewUpdateBanner(c *ui.Context, snap state.Snapshot) {
-	if snap.Update.Release == nil {
+	if !snap.Update.CanSelfInstall || snap.Update.Release == nil {
 		return
 	}
 	t := c.Theme()

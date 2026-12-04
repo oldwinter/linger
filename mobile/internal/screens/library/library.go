@@ -50,18 +50,21 @@ type SearchHit struct {
 
 // Deps supplies host services, file/media pickers, and callbacks for Library.
 type Deps struct {
-	Store      *state.AppStore
-	Client     *api.Client
-	Cache      *cache.Store
-	TenantID   string
-	Window     *mygo.Window
-	OnOpenRoom func(roomID string)
-	ShowToast  func(msg string)
-	OnNotify   func()
-	Share      func(mygo.ShareOptions) error
-	OpenFile   func(mygo.OpenDialogOptions) ([]string, error)
-	SaveCopy   func(path, name string) (string, error)
-	PickImage  func(context.Context, imagepicker.Options) ([]string, error)
+	Store            *state.AppStore
+	Client           *api.Client
+	Cache            *cache.Store
+	TenantID         string
+	Window           *mygo.Window
+	OnOpenRoom       func(roomID string)
+	OnOpenWorkItem   func(workItemID string)
+	OnOpenPocketNote func(noteDate string)
+	OnOpenRoutine    func(routineID, roomID string)
+	ShowToast        func(msg string)
+	OnNotify         func()
+	Share            func(mygo.ShareOptions) error
+	OpenFile         func(mygo.OpenDialogOptions) ([]string, error)
+	SaveCopy         func(path, name string) (string, error)
+	PickImage        func(context.Context, imagepicker.Options) ([]string, error)
 }
 
 // Screen owns state and rendering for Tab 4 (Library).
@@ -214,6 +217,19 @@ func (s *Screen) SelectSegment(idx int) {
 	}
 	s.enqueueUI(func() {
 		s.segment = idx
+	})
+}
+
+// OpenDocumentByID switches to the Docs segment and opens the document reader for docID.
+func (s *Screen) OpenDocumentByID(docID string) {
+	docID = strings.TrimSpace(docID)
+	if docID == "" {
+		return
+	}
+	s.enqueueUI(func() {
+		s.segment = SegmentDocs
+		s.searchQuery = ""
+		s.openDocumentByID(docID)
 	})
 }
 
@@ -733,6 +749,25 @@ func (s *Screen) viewGlobalSearchResults(c *ui.Context) {
 							s.openCachedMemoryByID(hit.EntityID)
 						case "wiki":
 							s.openCachedWikiByID(hit.EntityID)
+						case "work_item":
+							if hit.EntityID != "" && s.deps.OnOpenWorkItem != nil {
+								s.deps.OnOpenWorkItem(hit.EntityID)
+							}
+						case "pocket_note":
+							if s.deps.OnOpenPocketNote != nil {
+								noteDate := strings.TrimSpace(hit.EntityID)
+								if _, after, ok := strings.Cut(noteDate, ":"); ok && strings.TrimSpace(after) != "" {
+									noteDate = strings.TrimSpace(after)
+								}
+								if noteDate == "" {
+									noteDate = strings.TrimSpace(hit.Title)
+								}
+								s.deps.OnOpenPocketNote(noteDate)
+							}
+						case "routine":
+							if s.deps.OnOpenRoutine != nil {
+								s.deps.OnOpenRoutine(hit.EntityID, hit.RoomID)
+							}
 						}
 					}
 				})

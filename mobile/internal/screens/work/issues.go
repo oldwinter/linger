@@ -18,6 +18,7 @@ var issueFilterKeys = []string{
 	"work.filter.mine",
 	"work.filter.open",
 	"work.filter.in_progress",
+	"work.filter.waiting",
 	"work.filter.resolved",
 	"work.filter.archived",
 }
@@ -90,7 +91,17 @@ func (s *Screen) viewIssuesSegment(c *ui.Context) {
 					if strings.TrimSpace(wi.Description) != "" {
 						ui.Text(c, wi.Description).FontSize(12.5).LineHeight(1.35).TextColor(t.TextMuted).MaxLines(2)
 					}
-					if len(wi.Assignees) > 0 || wi.ArchivedAt != nil {
+					if wi.State == "waiting" {
+						if wi.WaitReason != nil && strings.TrimSpace(*wi.WaitReason) != "" {
+							ui.Text(c, i18n.Tf("work.issues.wait_reason_line", map[string]any{"reason": strings.TrimSpace(*wi.WaitReason)})).
+								FontSize(12).LineHeight(1.35).TextColor(t.Warning).MaxLines(2)
+						}
+						if wi.WakeSource != nil && strings.TrimSpace(*wi.WakeSource) != "" {
+							ui.Text(c, i18n.Tf("work.issues.wake_source_line", map[string]any{"source": strings.TrimSpace(*wi.WakeSource)})).
+								FontSize(11.5).TextColor(ex.TextSubtle).MaxLines(1)
+						}
+					}
+					if len(wi.Assignees) > 0 || wi.ArchivedAt != nil || wi.State == "waiting" {
 						ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
 							if len(wi.Assignees) > 0 {
 								names := make([]string, 0, len(wi.Assignees))
@@ -208,6 +219,8 @@ func renderIssueStatusIcon(c *ui.Context, state string, archived bool) {
 		theme.IconBox(c, 14, ex.Brand, theme.IconIssueDone)
 	case "in_progress":
 		theme.IconBox(c, 14, t.Warning, theme.IconIssueInProgress)
+	case "waiting":
+		theme.IconBox(c, 14, t.Warning, theme.IconIssueWaiting)
 	default:
 		theme.IconBox(c, 14, ex.TextSubtle, theme.IconIssueOpen)
 	}
@@ -243,11 +256,15 @@ func (s *Screen) filterWorkItems(items []api.WorkItem) []api.WorkItem {
 			if isArchived || wi.State != "in_progress" {
 				continue
 			}
-		case 3: // Resolved
+		case 3: // Waiting
+			if isArchived || wi.State != "waiting" {
+				continue
+			}
+		case 4: // Resolved
 			if isArchived || wi.State != "resolved" {
 				continue
 			}
-		case 4: // Archived
+		case 5: // Archived
 			if !isArchived {
 				continue
 			}
@@ -509,10 +526,34 @@ func (s *Screen) viewWorkItemDetailSheet(c *ui.Context) {
 				if strings.TrimSpace(wi.Description) != "" {
 					ui.Text(c, wi.Description).FontSize(14).TextColor(t.TextMuted)
 				}
+				if wi.State == "waiting" {
+					ui.Column(c).FillWidth().Padding(10, 12).Radius(8).Background(theme.Extra(t).WarnTint).
+						Border(0.75, t.Warning.Alpha(0.32)).Gap(4).Children(func() {
+						ui.Text(c, i18n.T("work.issues.waiting_banner_title")).FontSize(12.5).FontWeight(600).TextColor(t.Warning)
+						if wi.WaitReason != nil && strings.TrimSpace(*wi.WaitReason) != "" {
+							ui.Text(c, i18n.Tf("work.issues.wait_reason_line", map[string]any{"reason": strings.TrimSpace(*wi.WaitReason)})).
+								FontSize(12.5).LineHeight(1.35).TextColor(t.Text)
+						}
+						if wi.WakeSource != nil && strings.TrimSpace(*wi.WakeSource) != "" {
+							ui.Text(c, i18n.Tf("work.issues.wake_source_line", map[string]any{"source": strings.TrimSpace(*wi.WakeSource)})).
+								FontSize(12).TextColor(t.TextMuted)
+						}
+					})
+				}
 
-				// Action bar (Transition, Edit, Archive/Unarchive, Jump to Work Room)
+				// Action bar (Resume when waiting, Transition, Edit, Archive/Unarchive, Jump to Work Room)
 				ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
+					if wi.State == "waiting" {
+						resumeBtn := components.PrimaryTouchButton(c, i18n.T("work.issues.resume_btn"), s.detailBusy)
+						if resumeBtn.Clicked() {
+							components.HapticLight()
+							s.transitionWorkItem(*wi, "in_progress", nil)
+						}
+					}
 					trBtn := components.PrimaryTouchButton(c, i18n.T("work.issues.transition_btn"), s.detailBusy)
+					if wi.State == "waiting" {
+						trBtn = components.SecondaryTouchButton(c, i18n.T("work.issues.transition_btn"), s.detailBusy)
+					}
 					if trBtn.Clicked() {
 						s.transitionSheet = true
 					}
@@ -569,7 +610,11 @@ func (s *Screen) viewWorkItemDetailSheet(c *ui.Context) {
 								})
 							})
 							if chip.Clicked() {
-								s.removeWorkItemAssignee(wi.ID, a.Actor.ID)
+								components.HapticLight()
+								s.assigneeDelWorkItemID = wi.ID
+								s.assigneeDelActorID = a.Actor.ID
+								s.assigneeDelActorName = a.Actor.DisplayName
+								s.assigneeDelOpen = true
 							}
 						}
 					})
@@ -766,6 +811,10 @@ func (s *Screen) viewTransitionActionSheet(c *ui.Context) {
 		{
 			Label: i18n.WorkStateLabel("in_progress"),
 			OnTap: func() { s.transitionWorkItem(*wi, "in_progress", nil) },
+		},
+		{
+			Label: i18n.WorkStateLabel("waiting"),
+			OnTap: func() { s.transitionWorkItem(*wi, "waiting", nil) },
 		},
 		{
 			Label: i18n.T("work.issues.res_completed"),
@@ -973,11 +1022,16 @@ func (s *Screen) viewAssigneeSheet(c *ui.Context) {
 					})
 					if row.Clicked() {
 						if assigned {
-							s.removeWorkItemAssignee(wi.ID, act.ID)
+							components.HapticLight()
+							s.assigneeSheet = false
+							s.assigneeDelWorkItemID = wi.ID
+							s.assigneeDelActorID = act.ID
+							s.assigneeDelActorName = act.DisplayName
+							s.assigneeDelOpen = true
 						} else {
 							s.addWorkItemAssignee(wi.ID, act.ID)
+							s.assigneeSheet = false
 						}
-						s.assigneeSheet = false
 					}
 				}
 			})
@@ -1093,6 +1147,31 @@ func (s *Screen) deleteCommentAsync(wiID, commentID string, ver int64) {
 			}
 		})
 	}()
+}
+
+func (s *Screen) viewRemoveAssigneeConfirm(c *ui.Context) {
+	if s.assigneeDelWorkItemID == "" || s.assigneeDelActorID == "" {
+		s.assigneeDelOpen = false
+		return
+	}
+	wiID := s.assigneeDelWorkItemID
+	actorID := s.assigneeDelActorID
+	actorName := s.assigneeDelActorName
+	if strings.TrimSpace(actorName) == "" {
+		actorName = actorID
+	}
+	components.ActionSheet(c, &s.assigneeDelOpen, mobile.ActionSheetOptions{
+		Title:   i18n.Tf("work.issues.remove_assignee_title", map[string]any{"name": actorName}),
+		Message: i18n.Tf("work.issues.remove_assignee_body", map[string]any{"name": actorName}),
+		Cancel:  i18n.T("common.cancel"),
+	}, mobile.Action{
+		Label:       i18n.T("work.issues.remove_assignee_confirm"),
+		Destructive: true,
+		OnTap: func() {
+			components.HapticWarning()
+			s.removeWorkItemAssignee(wiID, actorID)
+		},
+	})
 }
 
 func (s *Screen) viewDeleteCommentConfirm(c *ui.Context) {

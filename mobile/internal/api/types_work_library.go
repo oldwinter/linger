@@ -350,6 +350,9 @@ type WorkItem struct {
 	State           string                        `json:"state"`
 	Priority        string                        `json:"priority"`
 	Resolution      *string                       `json:"resolution,omitempty"`
+	WaitReason      *string                       `json:"wait_reason,omitempty"`
+	WakeSource      *string                       `json:"wake_source,omitempty"`
+	SnoozedUntil    *time.Time                    `json:"snoozed_until,omitempty"`
 	Version         int64                         `json:"version"`
 	OriginRoomID    *string                       `json:"origin_room_id,omitempty"`
 	OriginMessageID *string                       `json:"origin_message_id,omitempty"`

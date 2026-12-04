@@ -85,7 +85,7 @@ type Screen struct {
 	scroll  [3]ui.ScrollState
 
 	// Issues state & sheets.
-	issueFilter        int // 0: Mine, 1: Open, 2: In Progress, 3: Resolved, 4: Archived
+	issueFilter        int // 0: Mine, 1: Open, 2: In Progress, 3: Waiting, 4: Resolved, 5: Archived
 	createSheetOpen    bool
 	createBusy         bool
 	createError        string
@@ -95,54 +95,59 @@ type Screen struct {
 	createDesc         string
 	createOriginRoomID string
 
-	detailOpen           bool
-	detailItemID         string
-	detailItem           *api.WorkItem
-	detailComments       []api.WorkItemComment
-	detailTimeline       []api.WorkItemTimelineEntry
-	detailTaskExec       *api.TaskExecutionProjection
-	detailTaskConv       *api.TaskConversation
-	detailTaskRuns       *api.TaskRuntimePresentationRunPage
-	detailBusy           bool
-	detailError          string
-	transitionSheet      bool
-	assigneeSheet        bool
-	editSheetOpen        bool
-	editBusy             bool
-	editError            string
-	editTitle            string
-	editDesc             string
-	editPriority         int
-	commentDraft         string
-	editingCommentID     string
-	editingCommentVer    int64
-	editingCommentBody   string
-	commentDelOpen       bool
-	commentDelWorkItemID string
-	commentDelItem       *api.WorkItemComment
+	detailOpen            bool
+	detailItemID          string
+	detailItem            *api.WorkItem
+	detailComments        []api.WorkItemComment
+	detailTimeline        []api.WorkItemTimelineEntry
+	detailTaskExec        *api.TaskExecutionProjection
+	detailTaskConv        *api.TaskConversation
+	detailTaskRuns        *api.TaskRuntimePresentationRunPage
+	detailBusy            bool
+	detailError           string
+	transitionSheet       bool
+	assigneeSheet         bool
+	editSheetOpen         bool
+	editBusy              bool
+	editError             string
+	editTitle             string
+	editDesc              string
+	editPriority          int
+	commentDraft          string
+	editingCommentID      string
+	editingCommentVer     int64
+	editingCommentBody    string
+	commentDelOpen        bool
+	commentDelWorkItemID  string
+	commentDelItem        *api.WorkItemComment
+	assigneeDelOpen       bool
+	assigneeDelWorkItemID string
+	assigneeDelActorID    string
+	assigneeDelActorName  string
 
 	// Routines state & sheets.
-	routineRoomFilter  string // "" = All Rooms
-	routineBusyID      string
-	routineRunBusyID   string
-	routineError       string
-	routineSheetOpen   bool
-	routineEditingID   string
-	routineEditingRev  int64
-	routineSaving      bool
-	routineSaveErr     string
-	routineFormRoomID  string
-	routineFormName    string
-	routineFormInstr   string
-	routineFormKind    int // 0: daily, 1: weekly, 2: every_n_hours, 3: every_n_minutes, 4: once
-	routineFormHourIdx int
-	routineFormMinIdx  int
-	routineFormIntvIdx int
-	routineFormTZIdx   int
-	routineFormTime    uiRoutineTime
-	routineWeekdays    [7]bool
-	routineDeleteSheet bool
-	routineDeleteItem  *api.Routine
+	routineRoomFilter    string // "" = All Rooms
+	routineBusyID        string
+	routineRunBusyID     string
+	routineError         string
+	routineSheetOpen     bool
+	routineEditingID     string
+	routineEditingRev    int64
+	routineSaving        bool
+	routineSaveErr       string
+	routineFormRoomID    string
+	routineFormName      string
+	routineFormInstr     string
+	routineFormKind      int // 0: daily, 1: weekly, 2: every_n_hours, 3: every_n_minutes, 4: once
+	routineFormHourIdx   int
+	routineFormMinIdx    int
+	routineFormIntvIdx   int
+	routineFormTZIdx     int
+	routineFormTZOptions []string
+	routineFormTime      uiRoutineTime
+	routineWeekdays      [7]bool
+	routineDeleteSheet   bool
+	routineDeleteItem    *api.Routine
 
 	// Pocket Notes UI state.
 	pocketDraft         string
@@ -204,17 +209,112 @@ func (s *Screen) ActiveSegment() int {
 	return s.segment
 }
 
-// BadgeCount returns active open/in-progress work items plus pending offline pocket note writes.
+// BadgeCount returns active open/in-progress/waiting work items plus pending offline pocket note writes.
 func (s *Screen) BadgeCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := s.outboxPending + len(s.memOutbox)
 	for _, wi := range s.workItems {
-		if wi.ArchivedAt == nil && (wi.State == "open" || wi.State == "in_progress") {
+		if wi.ArchivedAt == nil && (wi.State == "open" || wi.State == "in_progress" || wi.State == "waiting") {
 			n++
 		}
 	}
 	return n
+}
+
+// OpenWorkItemByID switches to the Issues segment and opens the detail sheet for workItemID.
+func (s *Screen) OpenWorkItemByID(workItemID string) {
+	workItemID = strings.TrimSpace(workItemID)
+	s.enqueueUI(func() {
+		s.segment = SegmentIssues
+		if workItemID == "" {
+			return
+		}
+		s.syncStoreFallback()
+		s.mu.Lock()
+		items := append([]api.WorkItem(nil), s.workItems...)
+		s.mu.Unlock()
+		for _, wi := range items {
+			if wi.ID == workItemID {
+				s.openWorkItemDetail(wi)
+				return
+			}
+		}
+		if cs := s.cacheStore(); cs != nil {
+			if cached, err := cs.ListWorkItems(context.Background(), s.tenantID()); err == nil {
+				for _, wi := range cached {
+					if wi.ID == workItemID {
+						s.replaceWorkItem(wi)
+						s.openWorkItemDetail(wi)
+						return
+					}
+				}
+			}
+		}
+		if cl := s.client(); cl != nil {
+			go func() {
+				if wi, err := cl.GetWorkItem(context.Background(), workItemID); err == nil {
+					s.enqueueUI(func() {
+						s.replaceWorkItem(wi)
+						s.openWorkItemDetail(wi)
+					})
+				}
+			}()
+		}
+	})
+}
+
+// OpenPocketNoteByDate switches to the Pocket Notes segment and focuses noteDate.
+func (s *Screen) OpenPocketNoteByDate(noteDate string) {
+	noteDate = strings.TrimSpace(noteDate)
+	if _, after, ok := strings.Cut(noteDate, ":"); ok && strings.TrimSpace(after) != "" {
+		noteDate = strings.TrimSpace(after)
+	}
+	s.enqueueUI(func() {
+		s.segment = SegmentPocket
+		if noteDate != "" && noteDate != s.pocketToday {
+			s.pocketExpandedDate = noteDate
+		}
+	})
+}
+
+// OpenRoutineByID switches to the Routines segment, optionally filters by roomID,
+// and opens the matching routine editor when found.
+func (s *Screen) OpenRoutineByID(routineID, roomID string) {
+	routineID = strings.TrimSpace(routineID)
+	roomID = strings.TrimSpace(roomID)
+	s.enqueueUI(func() {
+		s.segment = SegmentRoutines
+		if roomID != "" {
+			s.routineRoomFilter = roomID
+		}
+		if routineID == "" {
+			return
+		}
+		s.syncStoreFallback()
+		s.mu.Lock()
+		routines := append([]api.Routine(nil), s.routines...)
+		s.mu.Unlock()
+		for _, rt := range routines {
+			if rt.ID == routineID {
+				s.openEditRoutineSheet(rt)
+				return
+			}
+		}
+		if cs := s.cacheStore(); cs != nil {
+			if cached, err := cs.ListRoutines(context.Background()); err == nil {
+				for _, rt := range cached {
+					if rt.ID == routineID {
+						s.mu.Lock()
+						s.routines = append([]api.Routine{rt}, s.routines...)
+						s.mu.Unlock()
+						s.openEditRoutineSheet(rt)
+						return
+					}
+				}
+			}
+		}
+	})
 }
 
 // Refresh syncs Work Items, Routines, Pocket Notes, Rooms, and Actors from TeamHub
@@ -470,6 +570,7 @@ func (s *Screen) View(c *ui.Context) {
 	// Modal bottom sheets & action sheets.
 	s.viewCreateWorkItemSheet(c)
 	s.viewWorkItemDetailSheet(c)
+	s.viewRemoveAssigneeConfirm(c)
 	s.viewDeleteCommentConfirm(c)
 	s.viewWorkItemEditSheet(c)
 	s.viewTransitionActionSheet(c)
@@ -742,8 +843,10 @@ func stateTone(st string) components.Tone {
 		return components.ToneSuccess
 	case "in_progress":
 		return components.ToneInfo
-	case "open":
+	case "waiting":
 		return components.ToneWarning
+	case "open":
+		return components.ToneNeutral
 	default:
 		return components.ToneNeutral
 	}

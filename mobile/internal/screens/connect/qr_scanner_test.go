@@ -2,6 +2,7 @@ package connect_test
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,10 +49,13 @@ type mockCameraSession struct {
 	torchOn   atomic.Bool
 }
 
-func (m *mockCameraSession) View() ui.NativeWebView                 { return nil }
-func (m *mockCameraSession) SetTorch(_ context.Context, on bool) error { m.torchOn.Store(on); return nil }
+func (m *mockCameraSession) View() ui.NativeWebView { return nil }
+func (m *mockCameraSession) SetTorch(_ context.Context, on bool) error {
+	m.torchOn.Store(on)
+	return nil
+}
 func (m *mockCameraSession) SetPaused(_ context.Context, _ bool) error { return nil }
-func (m *mockCameraSession) Destroy()                               { m.destroyed.Add(1) }
+func (m *mockCameraSession) Destroy()                                  { m.destroyed.Add(1) }
 
 type mockCameraBackend struct {
 	mu        sync.Mutex
@@ -266,7 +270,7 @@ func TestHubQRScannerEndToEndValidQRFrameAutoPairsAndReleasesCamera(t *testing.T
 	hostPort := strings.TrimPrefix(srv.URL, "https://")
 	host, portStr, _ := strings.Cut(hostPort, ":")
 	pairURI := "lingerx://pair?v=1&host=" + host + "&port=" + portStr + "&tls=1&fp=" + srv.Fingerprint + "&code=" + srv.PairCode + "&name=Studio+Mac"
-	validQR, err := qrscan.EncodeQRImage(pairURI, 360)
+	validQR, err := qrscan.EncodeQRImage(pairURI, 420)
 	if err != nil {
 		t.Fatalf("EncodeQRImage(valid): %v", err)
 	}
@@ -419,5 +423,228 @@ func TestHubQRScannerFallbackPINSegmentSwitchAndBilingualViewports(t *testing.T)
 	}
 	if !tt.HasText("Pair with 6-Digit PIN") {
 		t.Fatalf("expected PIN sheet open after fallback tap, texts=%v", tt.Texts())
+	}
+}
+
+func TestHubQRScannerFallbackPINOpensManualSheetWhenZeroDiscovered(t *testing.T) {
+	_, hub := newTestStoreAndHub(t)
+	t.Cleanup(hub.Close)
+	hub.SelectSegment(1)
+
+	perm := &mockScannerPerm{status: qrscan.PermissionGranted}
+	backend := &mockCameraBackend{supported: true}
+	hub.SetScannerPermissions(perm)
+	hub.SetScannerBackend(backend)
+
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ui.Column(c).Fill().Background(c.Theme().Background).Children(func() {
+			hub.View(c)
+		})
+	}, testutil.StandardMobileViewports[1])
+	tt.Frame()
+
+	if err := tt.Click("Scan QR Code"); err != nil {
+		t.Fatalf("click Scan QR Code: %v", err)
+	}
+	waitScannerPhase(t, tt, hub.Scanner(), qrscan.PhaseScanning)
+
+	// Zero discovered LAN hosts (e.g. Tailscale / isolated Wi-Fi): tapping Use 6-Digit PIN
+	// must open the direct manual address + 6-digit PIN modal instead of silently failing.
+	if err := tt.Click("Use 6-Digit PIN"); err != nil {
+		t.Fatalf("click Use 6-Digit PIN: %v", err)
+	}
+	tt.Frame()
+	if hub.Scanner().Snapshot().Open {
+		t.Fatal("expected scanner closed after tapping Use 6-Digit PIN")
+	}
+	if !tt.HasText("Enter Computer Address & 6-Digit PIN") || !tt.HasText("Computer Address") {
+		t.Fatalf("expected manual address + 6-digit PIN sheet, texts=%v", tt.Texts())
+	}
+}
+
+func TestHubQRScannerPlainHTTPConfirmSheetCancelAndTrustPair(t *testing.T) {
+	store, hub := newTestStoreAndHub(t)
+	t.Cleanup(hub.Close)
+	hub.SelectSegment(1)
+
+	// Plain-HTTP FakeServer (tls=false).
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer(plain): %v", err)
+	}
+	defer srv.Close()
+
+	var connectedMsg atomic.Value
+	hub.SetOnConnected(func(msg string) { connectedMsg.Store(msg) })
+
+	perm := &mockScannerPerm{status: qrscan.PermissionGranted}
+	backend := &mockCameraBackend{supported: true}
+	hub.SetScannerPermissions(perm)
+	hub.SetScannerBackend(backend)
+
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ui.Column(c).Fill().Background(c.Theme().Background).Children(func() {
+			hub.View(c)
+		})
+	}, testutil.StandardMobileViewports[1])
+	tt.Frame()
+
+	hostPort := strings.TrimPrefix(srv.URL, "http://")
+	host, portStr, _ := strings.Cut(hostPort, ":")
+	plainURI := "lingerx://pair?v=1&host=" + host + "&port=" + portStr + "&tls=0&code=" + srv.PairCode + "&name=Dev+Box"
+	plainQR, err := qrscan.EncodeQRImage(plainURI, 420)
+	if err != nil {
+		t.Fatalf("EncodeQRImage: %v", err)
+	}
+
+	// 1. Scan plain HTTP QR -> explicit warning confirmation sheet; tapping Cancel aborts without pairing.
+	if err := tt.Click("Scan QR Code"); err != nil {
+		t.Fatalf("click Scan QR Code: %v", err)
+	}
+	waitScannerPhase(t, tt, hub.Scanner(), qrscan.PhaseScanning)
+	if _, err := hub.InjectQRFrame(plainQR); err != nil {
+		t.Fatalf("InjectQRFrame: %v", err)
+	}
+	for range 5 {
+		tt.Frame()
+		tt.Advance(300 * time.Millisecond)
+		tt.Frame()
+	}
+	if !tt.HasText("Unencrypted HTTP Network") || !tt.HasText("Trust this network & pair") {
+		t.Fatalf("expected explicit plain HTTP warning confirmation sheet, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("Cancel"); err != nil {
+		t.Fatalf("click Cancel: %v", err)
+	}
+	for range 5 {
+		tt.Frame()
+		tt.Advance(300 * time.Millisecond)
+		tt.Frame()
+	}
+	if len(store.Snapshot().Hosts) != 0 {
+		t.Fatal("Cancel must not pair plain HTTP host")
+	}
+
+	// 2. Scan again and tap "Trust this network & pair" -> pairs cleanly.
+	if err := tt.Click("Scan QR Code"); err != nil {
+		t.Fatalf("click Scan QR Code (2): %v", err)
+	}
+	waitScannerPhase(t, tt, hub.Scanner(), qrscan.PhaseScanning)
+	if _, err := hub.InjectQRFrame(plainQR); err != nil {
+		t.Fatalf("InjectQRFrame (2): %v", err)
+	}
+	for range 5 {
+		tt.Frame()
+		tt.Advance(300 * time.Millisecond)
+		tt.Frame()
+	}
+	if err := tt.Click("Trust this network & pair"); err != nil {
+		t.Fatalf("click Trust this network & pair: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if v := connectedMsg.Load(); v != nil && v.(string) != "" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if len(store.Snapshot().Hosts) != 1 || !store.Snapshot().Hosts[0].AllowPlainHTTP {
+		t.Fatalf("expected plain HTTP host paired with AllowPlainHTTP=true after explicit trust confirmation, got %+v", store.Snapshot().Hosts)
+	}
+}
+
+func TestHubQRScannerPairingProgressAndScanAgainOnError(t *testing.T) {
+	_, hub := newTestStoreAndHub(t)
+	t.Cleanup(hub.Close)
+	hub.SelectSegment(1)
+
+	srv, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	defer srv.Close()
+
+	// Gate /companion/v1/pair so we can deterministically observe the Pairing progress spinner,
+	// then fail the request so we verify the one-tap "Scan Again" action button!
+	claimStarted := make(chan struct{})
+	releaseClaim := make(chan struct{})
+	var closeOnce sync.Once
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/companion/v1/pair" {
+			closeOnce.Do(func() { close(claimStarted) })
+			<-releaseClaim
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"code":"INVALID_CODE","message":"expired QR"}}`))
+			return true
+		}
+		return false
+	})
+
+	perm := &mockScannerPerm{status: qrscan.PermissionGranted}
+	backend := &mockCameraBackend{supported: true}
+	hub.SetScannerPermissions(perm)
+	hub.SetScannerBackend(backend)
+
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ui.Column(c).Fill().Background(c.Theme().Background).Children(func() {
+			hub.View(c)
+		})
+	}, testutil.StandardMobileViewports[1])
+	tt.Frame()
+
+	if err := tt.Click("Scan QR Code"); err != nil {
+		t.Fatalf("click Scan QR Code: %v", err)
+	}
+	waitScannerPhase(t, tt, hub.Scanner(), qrscan.PhaseScanning)
+
+	hostPort := strings.TrimPrefix(srv.URL, "https://")
+	host, portStr, _ := strings.Cut(hostPort, ":")
+	pairURI := "lingerx://pair?v=1&host=" + host + "&port=" + portStr + "&tls=1&fp=" + srv.Fingerprint + "&code=" + srv.PairCode + "&name=Studio+Mac"
+	validQR, err := qrscan.EncodeQRImage(pairURI, 420)
+	if err != nil {
+		t.Fatalf("EncodeQRImage: %v", err)
+	}
+	if _, err := hub.InjectQRFrame(validQR); err != nil {
+		t.Fatalf("InjectQRFrame: %v", err)
+	}
+
+	// Pump frames so Hub drains EnqueueUI from onQRPairingScanned and launches pairURIAsync.
+	waitDeadline := time.Now().Add(2 * time.Second)
+	started := false
+	for time.Now().Before(waitDeadline) && !started {
+		tt.Frame()
+		select {
+		case <-claimStarted:
+			started = true
+		default:
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if !started {
+		t.Fatal("timed out waiting for pair request to start")
+	}
+
+	tt.Frame()
+	if !tt.HasText("Pairing with Studio Mac\u2026") {
+		t.Fatalf("expected visible pairing-in-progress feedback after camera closes, texts=%v", tt.Texts())
+	}
+
+	close(releaseClaim)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("Scan Again") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("Scan Again") {
+		t.Fatalf("expected one-tap 'Scan Again' CTA on QR pairing failure banner, texts=%v", tt.Texts())
 	}
 }

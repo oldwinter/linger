@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/mobile"
 	"github.com/oldwinter/linger/mobile/internal/components"
 	"github.com/oldwinter/linger/mobile/internal/discovery"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
@@ -64,21 +65,95 @@ func (h *Hub) Close() {
 
 func (h *Hub) handleScannedPairingURI(rawURI string, payload discovery.PairingPayload) {
 	components.HapticSuccess()
+	hostLabel := strings.TrimSpace(payload.Name)
+	if hostLabel == "" {
+		hostLabel = strings.TrimSpace(payload.Host)
+	}
+	if hostLabel == "" {
+		hostLabel = i18n.T("connect.qr_default_host")
+	}
 	h.enqueueUI(func() {
 		h.mu.Lock()
 		h.pairURI = strings.TrimSpace(rawURI)
 		h.segment = 1
 		h.segmentChosen = true
 		h.inlineError = ""
+		h.inlineNotice = ""
+		h.qrPairFailed = false
 		allowPlain := h.pairPlainHTTP
 		if !payload.TLS && !allowPlain {
-			h.advancedOpen = true
-			h.inlineNotice = i18n.Tf("connect.qr_plain_http_confirm", map[string]any{"name": payload.Name})
+			h.plainHTTPConfirmURI = strings.TrimSpace(rawURI)
+			h.plainHTTPConfirmHost = hostLabel
+			h.plainHTTPConfirmURL = payload.PrimaryURL()
+			h.plainHTTPConfirmOpen = true
 			h.mu.Unlock()
 			return
 		}
+		h.pairingHostName = hostLabel
+		h.lastPairFromQR = true
 		h.mu.Unlock()
 		h.pairURIAsync(rawURI, allowPlain)
+	})
+}
+
+func (h *Hub) viewPlainHTTPConfirmSheet(c *ui.Context) {
+	t := c.Theme()
+	mobile.Sheet(c, &h.plainHTTPConfirmOpen, mobile.SheetOptions{
+		Detents: []float32{0.64, 0.80},
+		Label:   i18n.T("connect.qr_plain_http_title"),
+	}, func() {
+		h.mu.Lock()
+		hostName := h.plainHTTPConfirmHost
+		hostURL := h.plainHTTPConfirmURL
+		rawURI := h.plainHTTPConfirmURI
+		busy := h.busy
+		h.mu.Unlock()
+
+		ui.Scroll(c).FillWidth().Grow(1).Basis(0).Children(func() {
+			ui.Column(c).FillWidth().Padding(14, 16, 24, 16).Gap(12).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+					ui.Row(c).Size(36, 36).Radius(10).Background(theme.Extra(t).WarnTint).
+						Border(0.75, t.Warning.Alpha(0.35)).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
+						theme.IconBox(c, 18, t.Warning, theme.IconAlert)
+					})
+					ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+						ui.Text(c, i18n.T("connect.qr_plain_http_title")).FontSize(17).Bold().TextColor(t.Text)
+						if hostURL != "" {
+							ui.Text(c, hostName+" ("+hostURL+")").FontSize(12.5).TextColor(t.TextMuted).MaxLines(2)
+						} else {
+							ui.Text(c, hostName).FontSize(12.5).TextColor(t.TextMuted).MaxLines(1)
+						}
+					})
+				})
+
+				components.StatusBanner(c, components.ToneWarning,
+					i18n.Tf("connect.qr_plain_http_confirm", map[string]any{"name": hostName}), "", nil)
+
+				ui.Text(c, i18n.T("connect.qr_plain_http_risk_detail")).FontSize(13).LineHeight(1.42).TextColor(t.TextMuted)
+
+				trustBtn := components.PrimaryTouchButton(c, i18n.T("connect.qr_plain_http_trust_btn"), busy || rawURI == "")
+				trustBtn.FillWidth()
+				if trustBtn.Clicked() {
+					components.HapticWarning()
+					h.mu.Lock()
+					h.plainHTTPConfirmOpen = false
+					h.pairingHostName = hostName
+					h.lastPairFromQR = true
+					h.qrPairFailed = false
+					h.mu.Unlock()
+					h.pairURIAsync(rawURI, true)
+				}
+
+				cancelBtn := components.SecondaryTouchButton(c, i18n.T("common.cancel"), false)
+				cancelBtn.FillWidth()
+				if cancelBtn.Clicked() {
+					components.HapticLight()
+					h.mu.Lock()
+					h.plainHTTPConfirmOpen = false
+					h.mu.Unlock()
+				}
+			})
+		})
 	})
 }
 
@@ -99,9 +174,6 @@ func (h *Hub) openFallbackPIN(snap state.Snapshot) {
 	h.segment = 1
 	h.segmentChosen = true
 	h.inlineError = ""
-	if len(snap.Discovered) == 0 {
-		h.advancedOpen = true
-	}
 	h.mu.Unlock()
 
 	if len(snap.Discovered) > 0 {
@@ -114,6 +186,8 @@ func (h *Hub) openFallbackPIN(snap state.Snapshot) {
 		}
 		// Never auto-opt-in to plain HTTP from mDNS TXT; require explicit confirmation in PIN sheet.
 		h.openPINProbe(target.BaseURL(), target.Name, false)
+	} else {
+		h.openManualPINSheet()
 	}
 	h.store.Notify()
 }

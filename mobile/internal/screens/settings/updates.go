@@ -31,11 +31,20 @@ func (s *Screen) viewAppUpdatesCard(c *ui.Context, prefs config.AppPreferences) 
 	}
 
 	versionSub := i18n.Tf("updater.version_meta", map[string]any{"version": snap.CurrentVersion})
-	if strings.TrimSpace(snap.PrimaryABI) != "" {
+	if snap.CanSelfInstall && strings.TrimSpace(snap.PrimaryABI) != "" {
 		versionSub = i18n.Tf("updater.version_meta_abi", map[string]any{
 			"version": snap.CurrentVersion,
 			"abi":     snap.PrimaryABI,
 		})
+	}
+
+	// Non-Android platforms (including iOS) must never check for or expose external
+	// Android APK updates; render a clean version card only.
+	if !snap.CanSelfInstall {
+		components.SectionCard(c, i18n.T("updater.about_title"), versionSub, nil, func() {
+			ui.Text(c, i18n.T("updater.non_android_version_note")).FontSize(12.5).LineHeight(1.38).TextColor(t.TextMuted)
+		})
+		return
 	}
 
 	statusLbl, statusTone := updateStatusPill(snap)
@@ -109,7 +118,7 @@ func (s *Screen) viewReleaseDetailBox(c *ui.Context, snap updater.Snapshot) {
 			if rel.APKAsset != nil && rel.APKAsset.Size > 0 {
 				components.StatusPill(c, formatByteSize(rel.APKAsset.Size), components.ToneNeutral)
 			}
-			if snap.VerifiedSHA256 != "" {
+			if snap.Status == updater.StatusReadyToInstall && snap.VerifiedSHA256 != "" {
 				components.StatusPill(c, i18n.T("updater.sha256_verified_pill"), components.ToneSuccess)
 			} else if rel.ExpectedSHA256 != "" {
 				components.StatusPill(c, i18n.T("updater.sha256_available_pill"), components.ToneInfo)
@@ -262,6 +271,14 @@ func (s *Screen) viewUpdateActions(c *ui.Context, mgr *updater.Manager, snap upd
 		})
 
 	default:
+		if snap.Status == updater.StatusError && snap.Release != nil && snap.CanSelfInstall && snap.Release.APKAsset != nil {
+			retryBtn := components.PrimaryTouchButton(c, i18n.T("updater.btn.retry_download"), mgr == nil)
+			retryBtn.FillWidth()
+			if retryBtn.Clicked() && mgr != nil {
+				components.HapticLight()
+				go mgr.DownloadAndInstall(context.Background())
+			}
+		}
 		checking := snap.Status == updater.StatusChecking
 		checkLbl := i18n.T("updater.btn.check")
 		if checking {
@@ -273,7 +290,7 @@ func (s *Screen) viewUpdateActions(c *ui.Context, mgr *updater.Manager, snap upd
 			components.HapticLight()
 			go mgr.CheckNow(context.Background())
 		}
-		if snap.Status == updater.StatusError && snap.Release != nil {
+		if snap.Status == updater.StatusError && snap.Release != nil && snap.CanSelfInstall {
 			ghBtn := components.SecondaryTouchButton(c, i18n.T("updater.btn.open_github"), false)
 			ghBtn.FillWidth()
 			if ghBtn.Clicked() {

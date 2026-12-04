@@ -2,8 +2,10 @@ package rooms
 
 import (
 	"context"
+	"net/url"
 	"strings"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/egoist/mygo/ui/mobile"
@@ -23,6 +25,10 @@ func (ctl *Controller) openInspector(roomID string, snap state.Snapshot) {
 		}
 	}
 	ctl.mu.Lock()
+	if ctl.inspectorRoomID != roomID {
+		ctl.inspCreatedShareURL = ""
+		ctl.inspShareCopied = false
+	}
 	ctl.inspectorRoomID = roomID
 	ctl.inspEditName = name
 	ctl.inspEditDesc = desc
@@ -77,6 +83,8 @@ func (ctl *Controller) viewInspectorSheet(c *ui.Context, snap state.Snapshot) {
 		docs := append([]api.Document(nil), ctl.inspDocs...)
 		teamMd := ctl.inspTeamMd
 		shares := append([]api.RoomHistoryShare(nil), ctl.inspShares...)
+		createdShareURL := ctl.inspCreatedShareURL
+		shareCopied := ctl.inspShareCopied
 		busy := ctl.inspBusy
 		inspErr := ctl.inspError
 		ctl.mu.Unlock()
@@ -234,20 +242,72 @@ func (ctl *Controller) viewInspectorSheet(c *ui.Context, snap state.Snapshot) {
 					components.SectionCard(c, i18n.Tf("inspector.pins_title", map[string]any{"count": len(pins)}), "", nil, func() {
 						if len(pins) == 0 {
 							ui.Text(c, i18n.T("inspector.pins_empty")).FontSize(13).TextColor(t.TextMuted)
+							return
 						}
-						for _, p := range pins {
-							ui.Text(c.Key(p.ID), p.Author.DisplayName+": "+p.RawMessage).FontSize(13).TextColor(t.Text)
+						for idx, p := range pins {
+							p := p
+							if idx > 0 {
+								components.InsetDivider(c, 0)
+							}
+							pinRow := ui.Row(c.Key(p.ID)).FillWidth().MinHeight(theme.TouchTarget).Padding(8, 6).Radius(8).
+								AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).
+								Role(ui.RoleButton).Label(i18n.Tf("inspector.jump_pin_a11y", map[string]any{"author": p.Author.DisplayName}))
+							if pinRow.Pressed() {
+								pinRow.Background(t.SurfacePressed)
+							}
+							pinRow.Children(func() {
+								ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+									ui.Text(c, p.Author.DisplayName).FontSize(12).FontWeight(600).TextColor(t.TextMuted).MaxLines(1)
+									ui.Text(c, p.RawMessage).FontSize(13).TextColor(t.Text).MaxLines(2)
+								})
+								theme.IconBox(c, 15, theme.Extra(t).TextSubtle, theme.IconChevronRight)
+							})
+							if pinRow.Clicked() {
+								components.HapticLight()
+								cp := p
+								ctl.mu.Lock()
+								if ctl.focusedPinByRoom == nil {
+									ctl.focusedPinByRoom = map[string]*api.Message{}
+								}
+								ctl.focusedPinByRoom[roomID] = &cp
+								ctl.inspectorOpen = false
+								ctl.mu.Unlock()
+								ctl.store.Notify()
+							}
 						}
 					})
 					components.SectionCard(c, i18n.Tf("inspector.docs_title", map[string]any{"count": len(docs)}), "", nil, func() {
 						if len(docs) == 0 {
 							ui.Text(c, i18n.T("inspector.docs_empty")).FontSize(13).TextColor(t.TextMuted)
+							return
 						}
-						for _, d := range docs {
-							ui.Row(c.Key(d.ID)).FillWidth().Justify(ui.SpaceBetween).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, d.Title).FontSize(13).TextColor(t.Text).Grow(1).Basis(0).MaxLines(1)
-								components.StatusPill(c, i18n.DocKindLabel(d.Format), components.ToneNeutral)
+						for idx, d := range docs {
+							d := d
+							if idx > 0 {
+								components.InsetDivider(c, 0)
+							}
+							docRow := ui.Row(c.Key(d.ID)).FillWidth().MinHeight(theme.TouchTarget).Padding(8, 6).Radius(8).
+								Justify(ui.SpaceBetween).AlignItems(ui.Center).Gap(8).
+								Role(ui.RoleButton).Label(i18n.Tf("inspector.open_doc_a11y", map[string]any{"title": d.Title}))
+							if docRow.Pressed() {
+								docRow.Background(t.SurfacePressed)
+							}
+							docRow.Children(func() {
+								ui.Text(c, d.Title).FontSize(13).FontWeight(500).TextColor(t.Text).Grow(1).Basis(0).MaxLines(1)
+								ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
+									components.StatusPill(c, i18n.DocKindLabel(d.Format), components.ToneNeutral)
+									theme.IconBox(c, 15, theme.Extra(t).TextSubtle, theme.IconChevronRight)
+								})
 							})
+							if docRow.Clicked() {
+								components.HapticLight()
+								ctl.mu.Lock()
+								ctl.inspectorOpen = false
+								ctl.mu.Unlock()
+								if ctl.nav.OnOpenDocument != nil {
+									ctl.nav.OnOpenDocument(d.ID)
+								}
+							}
 						}
 					})
 					var roomRoutines []api.Routine
@@ -257,12 +317,81 @@ func (ctl *Controller) viewInspectorSheet(c *ui.Context, snap state.Snapshot) {
 						}
 					}
 					components.SectionCard(c, i18n.Tf("inspector.routines_title", map[string]any{"count": len(roomRoutines)}), "", nil, func() {
-						for _, rt := range roomRoutines {
-							ui.Text(c.Key(rt.ID), rt.Name).FontSize(13).TextColor(t.Text)
+						if len(roomRoutines) == 0 {
+							ui.Text(c, i18n.T("inspector.routines_empty")).FontSize(13).TextColor(t.TextMuted)
+							return
+						}
+						for idx, rt := range roomRoutines {
+							rt := rt
+							if idx > 0 {
+								components.InsetDivider(c, 0)
+							}
+							rtRow := ui.Row(c.Key(rt.ID)).FillWidth().MinHeight(theme.TouchTarget).Padding(8, 6).Radius(8).
+								Justify(ui.SpaceBetween).AlignItems(ui.Center).Gap(8).
+								Role(ui.RoleButton).Label(i18n.Tf("inspector.open_routine_a11y", map[string]any{"name": rt.Name}))
+							if rtRow.Pressed() {
+								rtRow.Background(t.SurfacePressed)
+							}
+							rtRow.Children(func() {
+								ui.Text(c, rt.Name).FontSize(13).FontWeight(500).TextColor(t.Text).Grow(1).Basis(0).MaxLines(1)
+								ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
+									if rt.Enabled {
+										components.StatusDotPill(c, i18n.T("common.enabled"), components.ToneSuccess)
+									} else {
+										components.StatusDotPill(c, i18n.T("common.paused"), components.ToneNeutral)
+									}
+									theme.IconBox(c, 15, theme.Extra(t).TextSubtle, theme.IconChevronRight)
+								})
+							})
+							if rtRow.Clicked() {
+								components.HapticLight()
+								ctl.mu.Lock()
+								ctl.inspectorOpen = false
+								ctl.mu.Unlock()
+								if ctl.nav.OnOpenRoutine != nil {
+									ctl.nav.OnOpenRoutine(rt.ID, roomID)
+								}
+							}
 						}
 					})
 
 				case 3:
+					if createdShareURL != "" {
+						ex := theme.Extra(t)
+						ui.Column(c.Key("created_share_card")).FillWidth().Padding(12, 14).Radius(16).
+							Background(ex.OKTint).Gap(8).Children(func() {
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+								ui.Text(c, i18n.T("inspector.share_created_title")).FontSize(13).FontWeight(600).TextColor(t.Success)
+								dismissBtn := components.CompactSecondaryButton(c, i18n.T("common.dismiss"), nil, false)
+								if dismissBtn.Clicked() {
+									ctl.mu.Lock()
+									ctl.inspCreatedShareURL = ""
+									ctl.inspShareCopied = false
+									ctl.mu.Unlock()
+								}
+							})
+							ui.Text(c, createdShareURL).Font("monospace").FontSize(11.5).LineHeight(1.35).TextColor(t.Text).MaxLines(3)
+							copyLbl := i18n.T("inspector.copy_share_link")
+							if shareCopied {
+								copyLbl = i18n.T("inspector.share_link_copied")
+							}
+							copyBtn := components.PrimaryTouchButton(c, copyLbl, false)
+							copyBtn.FillWidth()
+							if copyBtn.Clicked() {
+								components.HapticSuccess()
+								ctl.mu.Lock()
+								copyFn := ctl.copyText
+								ctl.inspShareCopied = true
+								ctl.mu.Unlock()
+								if copyFn != nil {
+									copyFn(createdShareURL)
+								} else {
+									go func(u string) { mygo.Clipboard.WriteText(u) }(createdShareURL)
+								}
+								ctl.store.SetStatusMessage(i18n.T("inspector.share_link_copied"))
+							}
+						})
+					}
 					components.SectionCard(c, i18n.T("inspector.charter_title"), "", nil, func() {
 						if teamMd == nil {
 							ui.Text(c, i18n.T("inspector.charter_empty")).FontSize(13).TextColor(t.TextMuted)
@@ -288,7 +417,8 @@ func (ctl *Controller) viewInspectorSheet(c *ui.Context, snap state.Snapshot) {
 									ctl.store.Notify()
 									return
 								}
-								if _, err := cl.CreateRoomHistoryShare(context.Background(), roomID, ""); err != nil {
+								sh, err := cl.CreateRoomHistoryShare(context.Background(), roomID, "")
+								if err != nil {
 									msg := api.PresentError(err)
 									ctl.mu.Lock()
 									ctl.inspError = msg
@@ -297,6 +427,14 @@ func (ctl *Controller) viewInspectorSheet(c *ui.Context, snap state.Snapshot) {
 									ctl.store.Notify()
 									return
 								}
+								shareLink := buildRoomHistoryShareURL(cl.BaseURL(), sh)
+								ctl.mu.Lock()
+								if ctl.inspectorRoomID == roomID && shareLink != "" {
+									ctl.inspCreatedShareURL = shareLink
+									ctl.inspShareCopied = false
+								}
+								ctl.mu.Unlock()
+								ctl.store.Notify()
 								ctl.refreshInspectorData(roomID)
 							}()
 						}
@@ -332,6 +470,26 @@ func (ctl *Controller) viewInspectorSheet(c *ui.Context, snap state.Snapshot) {
 	})
 
 	ctl.viewInspectorConfirmSheets(c)
+}
+
+func buildRoomHistoryShareURL(baseURL string, share api.RoomHistoryShare) string {
+	token := ""
+	if share.Token != nil {
+		token = strings.TrimSpace(*share.Token)
+	}
+	if token == "" {
+		return ""
+	}
+	base := strings.TrimSpace(baseURL)
+	if base != "" {
+		if u, err := url.Parse(base); err == nil && u.Scheme != "" && u.Host != "" {
+			u.Path = "/shared-room-history"
+			u.RawQuery = ""
+			u.Fragment = token
+			return u.String()
+		}
+	}
+	return "/shared-room-history#" + token
 }
 
 func (ctl *Controller) viewInspectorConfirmSheets(c *ui.Context) {
