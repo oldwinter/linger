@@ -199,7 +199,10 @@ describe("TeamHubClient", () => {
         ...inventory,
         items: inventory.items.map((computer) => ({
           ...computer,
-          runtimes: [{ type: "hermes", protocol: "acp" }, ...computer.runtimes],
+          runtimes: [
+            { type: "retired_acp", protocol: "acp" },
+            ...computer.runtimes,
+          ],
         })),
       }),
     );

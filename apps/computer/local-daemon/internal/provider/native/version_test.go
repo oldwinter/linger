@@ -32,7 +32,15 @@ func TestRequireVersion(t *testing.T) {
 		{"claude", "2.0.0", false, true},
 		{"claude", "2.1.282", true, false},
 		{"claude", "2.1.300 (Claude Code)", true, false},
-		{"hermes", "anything", true, false},
+		{"gemini", "0.1.0", true, false},
+		{"gemini", "0.0.9", false, true},
+		{"cursor", "2026.1.0", true, false},
+		{"cursor", "2024.12.0", false, true},
+		{"opencode", "1.0.0", true, false},
+		{"opencode", "0.9.0", false, true},
+		{"hermes", "0.10.0", true, false},
+		{"hermes", "0.9.0", false, true},
+		{"untracked", "anything", true, false},
 	}
 	for _, tc := range cases {
 		err := RequireVersion(tc.kind, tc.version)

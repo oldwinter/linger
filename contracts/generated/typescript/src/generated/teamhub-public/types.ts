@@ -5890,6 +5890,109 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/agents/{agentId}/mcp-servers": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List Per-Agent external MCP servers and shared inheritance status without returning plaintext secrets. */
+    get: operations["listAgentMcpServers"];
+    put?: never;
+    /** Register a new Per-Agent external HTTP/SSE or controlled Stdio MCP server. */
+    post: operations["createAgentMcpServer"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/mcp-servers/{mcpServerId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+        mcpServerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Delete a Per-Agent MCP server and immediately revoke active proxy routes and in-flight streams. */
+    delete: operations["deleteAgentMcpServer"];
+    options?: never;
+    head?: never;
+    /** Update a Per-Agent external MCP server; disabling it revokes active proxy routes immediately. */
+    patch: operations["updateAgentMcpServer"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/mcp-settings": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Toggle whether an Agent inherits Tenant-shared MCP servers. */
+    patch: operations["updateAgentMcpSettings"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/mcp-servers": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List Tenant-shared external MCP servers without returning plaintext secrets. */
+    get: operations["listTenantSharedMcpServers"];
+    put?: never;
+    /** Register a Tenant-shared MCP server available to Agents that opt in via inherit_shared_mcps. */
+    post: operations["createTenantSharedMcpServer"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/mcp-servers/{mcpServerId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        mcpServerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Delete a Tenant-shared MCP server and immediately revoke active proxy routes and in-flight streams. */
+    delete: operations["deleteTenantSharedMcpServer"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -6273,7 +6376,15 @@ export interface components {
     AgentType: "general" | "anotherme";
     AgentReasoningEffort: string;
     /** @enum {string} */
-    LocalRuntimeType: "codex" | "claude" | "pi" | "antigravity";
+    LocalRuntimeType:
+      | "codex"
+      | "claude"
+      | "pi"
+      | "antigravity"
+      | "gemini"
+      | "cursor"
+      | "opencode"
+      | "hermes";
     /** @description Agents run on one of the Sponsor's Local Computers. Placement requires computer_id, runtime_type, and workspace_grant_id; TeamHub validates that invariant before persistence. */
     AgentRuntimePlacement: {
       /** @enum {string} */
@@ -7563,7 +7674,15 @@ export interface components {
      * @description Agent runtime harness driving turns on the Computer.
      * @enum {string}
      */
-    ModelSourceRuntime: "claude" | "codex" | "pi";
+    ModelSourceRuntime:
+      | "claude"
+      | "codex"
+      | "pi"
+      | "antigravity"
+      | "gemini"
+      | "cursor"
+      | "opencode"
+      | "hermes";
     /**
      * @description Wire format of a BYOK upstream endpoint. The owner's client derives it from the end of the request address, else from the Runtime's own format; the Computer does not probe for it.
      * @enum {string}
@@ -12574,6 +12693,90 @@ export interface components {
     };
     JsonObjectPayload: {
       [key: string]: unknown;
+    };
+    /**
+     * @description Whether an MCP server belongs to one Agent or is shared across the Tenant.
+     * @enum {string}
+     */
+    AgentMcpServerScope: "agent" | "tenant_shared";
+    /**
+     * @description Transport protocol for an external Agent MCP server.
+     * @enum {string}
+     */
+    AgentMcpTransport: "streamable_http" | "sse" | "stdio";
+    /** @description Redacted summary of one stored secret header or environment variable. Plaintext secret values are never returned by public or Agent APIs. */
+    AgentMcpSecretPreview: {
+      key: string;
+      /** @enum {string} */
+      kind: "header" | "env";
+      masked_preview: string;
+    };
+    /** @description External MCP server configuration returned without plaintext secrets. */
+    AgentMcpServer: {
+      mcp_server_id: components["schemas"]["Id"];
+      scope: components["schemas"]["AgentMcpServerScope"];
+      agent_actor_id?: components["schemas"]["Id"];
+      name: string;
+      transport: components["schemas"]["AgentMcpTransport"];
+      url?: string;
+      command?: string;
+      args: string[];
+      allowed_tools: string[];
+      auth_configured: boolean;
+      secret_previews: components["schemas"]["AgentMcpSecretPreview"][];
+      enabled: boolean;
+      /** Format: date-time */
+      created_at: string;
+      /** Format: date-time */
+      updated_at: string;
+    };
+    AgentMcpServerListResponse: {
+      inherit_shared_mcps: boolean;
+      servers: components["schemas"]["AgentMcpServer"][];
+      shared_servers: components["schemas"]["AgentMcpServer"][];
+    };
+    /** @description Create an external HTTP/SSE or controlled Stdio MCP server. Secret headers and environment values are encrypted at rest and never read back. */
+    AgentMcpServerCreateRequest: {
+      name: string;
+      transport: components["schemas"]["AgentMcpTransport"];
+      url?: string;
+      headers?: {
+        [key: string]: string;
+      };
+      command?: string;
+      args?: string[];
+      env?: {
+        [key: string]: string;
+      };
+      allowed_tools?: string[];
+      enabled?: boolean;
+    };
+    AgentMcpServerUpdateRequest: {
+      name?: string;
+      url?: string;
+      /** @description Replaces stored secret headers when supplied; omit to keep existing secrets. */
+      headers?: {
+        [key: string]: string;
+      };
+      clear_headers?: boolean;
+      command?: string;
+      args?: string[];
+      /** @description Replaces stored secret environment variables when supplied; omit to keep existing secrets. */
+      env?: {
+        [key: string]: string;
+      };
+      clear_env?: boolean;
+      allowed_tools?: string[];
+      enabled?: boolean;
+    };
+    AgentMcpSettingsUpdateRequest: {
+      inherit_shared_mcps: boolean;
+    };
+    AgentMcpSettingsResponse: {
+      inherit_shared_mcps: boolean;
+    };
+    TenantSharedMcpServerListResponse: {
+      servers: components["schemas"]["AgentMcpServer"][];
     };
     /** @description WebRTC audio statistics the browser observed since its previous audio_stats report, as deltas rather than cumulative totals. Reply fields come from the reply track's inbound-rtp stats and packets_sent from the microphone's outbound-rtp stats; a field is absent when the browser does not report it, a replaced reply or microphone track counts from zero, and a counter that went down (packets_lost after late packets) reports 0. No audio or text. */
     VoiceLiveAudioStats: {
@@ -23127,6 +23330,233 @@ export interface operations {
       };
       401: components["responses"]["Unauthenticated"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listAgentMcpServers: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Redacted Per-Agent MCP server configuration. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMcpServerListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createAgentMcpServer: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMcpServerCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description Created MCP server metadata with redacted secret previews. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMcpServer"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  deleteAgentMcpServer: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+        mcpServerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description MCP server deleted and active proxy routes revoked. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateAgentMcpServer: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+        mcpServerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMcpServerUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated MCP server metadata with redacted secret previews. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMcpServer"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  updateAgentMcpSettings: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMcpSettingsUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Agent MCP inheritance settings. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMcpSettingsResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listTenantSharedMcpServers: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Redacted Tenant-shared MCP servers. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TenantSharedMcpServerListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createTenantSharedMcpServer: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMcpServerCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description Created shared MCP server metadata with redacted secret previews. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMcpServer"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  deleteTenantSharedMcpServer: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        mcpServerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Shared MCP server deleted and active proxy routes revoked. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
     };
   };
 }

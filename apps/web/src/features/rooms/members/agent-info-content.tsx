@@ -17,6 +17,7 @@ import {
   inlineNameInputClassName,
 } from "@/components/ui/inline-name";
 import { AgentConnectors } from "@/features/apps/agent-connectors";
+import { AgentMcpServersSection } from "@/features/apps/agent-mcp-servers-section";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
@@ -197,6 +198,7 @@ export function AgentInfoContent({
           aria-labelledby={`${tabId}-tab-connectors`}
         >
           <AgentConnectors agentActorId={actor.id} tenantId={tenantId} />
+          <AgentMcpServersSection agentId={actor.id} tenantId={tenantId} />
         </div>
       ) : null}
       {tab === "memory" ? (

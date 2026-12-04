@@ -1249,6 +1249,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/internal/v1/local-mcp-relay/revoke": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Immediately invalidate all active Local MCP Relay routes for an MCP server and abort in-flight upstream requests. */
+    post: operations["revokeLocalMcpRelay"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -2328,7 +2345,15 @@ export interface components {
      * @description Agent runtime harness driving turns on the Computer.
      * @enum {string}
      */
-    ModelSourceRuntime: "claude" | "codex" | "pi";
+    ModelSourceRuntime:
+      | "claude"
+      | "codex"
+      | "pi"
+      | "antigravity"
+      | "gemini"
+      | "cursor"
+      | "opencode"
+      | "hermes";
     AgentReasoningEffort: string;
     /**
      * @description Wire format of a BYOK upstream endpoint. The owner's client derives it from the end of the request address, else from the Runtime's own format; the Computer does not probe for it.
@@ -3291,6 +3316,12 @@ export interface components {
       updated_at: string;
     } & {
       [key: string]: unknown;
+    };
+    InternalRevokeLocalMcpRelayRequest: {
+      mcp_server_id: components["schemas"]["Id"];
+    };
+    InternalRevokeLocalMcpRelayResponse: {
+      revoked_count: number;
     };
     DocumentDurableHead: {
       document_id: components["schemas"]["DocumentInternalId"];
@@ -5463,6 +5494,48 @@ export interface operations {
         };
       };
       401: components["responses"]["Unauthenticated"];
+    };
+  };
+  revokeLocalMcpRelay: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["InternalRevokeLocalMcpRelayRequest"];
+      };
+    };
+    responses: {
+      /** @description Active relay authorities revoked. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["InternalRevokeLocalMcpRelayResponse"];
+        };
+      };
+      /** @description Request is invalid. */
+      400: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+      /** @description Service bearer is missing or invalid. */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
     };
   };
 }

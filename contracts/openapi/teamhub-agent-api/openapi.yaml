@@ -1492,6 +1492,8 @@ paths:
     $ref: "../paths/agent-cli-public-files.yaml#/assets"
   /api/agent/v1/files/{documentId}/assets/{assetId}/content:
     $ref: "../paths/agent-cli-public-files.yaml#/assetContent"
+  /api/agent/v1/mcp-servers:
+    $ref: "../paths/agent-mcp-servers.yaml#/list"
 components:
   schemas:
     AgentMessageCommitMetadata:

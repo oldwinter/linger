@@ -1,0 +1,216 @@
+import { Link } from "react-router";
+
+import { Button } from "@/components/ui/button";
+import { FormFeedback } from "@/components/ui/form-feedback";
+import {
+  appNames,
+  appStatus,
+  runtimeStatusLabels,
+} from "@/features/local-computer/computer-readiness";
+import { LocalRuntimeAuthenticationGuidance } from "@/features/local-computer/local-runtime-authentication-guidance";
+import { RuntimeLogo } from "@/features/local-computer/runtime-logo";
+import type {
+  TeamHubLocalComputerPage,
+  TeamHubLocalRuntimeType,
+} from "@/features/teamhub/teamhub-types";
+import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+
+import { modelSourceRuntimeLabels } from "./local-models-copy";
+import { localModelsMessages as m } from "./local-models.messages";
+import type { ModelSourceSwitcher } from "./model-source-panel";
+import type { ModelSourceStatus } from "./model-source-queries";
+
+type InventoryComputer = TeamHubLocalComputerPage["items"][number];
+
+const SUBSCRIPTION_RUNTIMES: readonly Exclude<TeamHubLocalRuntimeType, "pi">[] =
+  ["claude", "codex", "antigravity", "gemini", "cursor", "opencode", "hermes"];
+
+function statusBadgeTone(
+  status: InventoryComputer["runtimes"][number]["status"],
+) {
+  switch (status) {
+    case "ready":
+      return "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400";
+    case "authentication_required":
+      return "bg-amber-500/12 text-amber-800 dark:text-amber-300";
+    case "incompatible":
+    case "error":
+      return "bg-destructive/10 text-destructive";
+    default:
+      return "bg-muted text-muted-foreground";
+  }
+}
+
+export function SubscriptionPanel({
+  computer,
+  computerName,
+  disabled,
+  offline,
+  status,
+  switcher,
+  tenantId,
+}: {
+  computer?: InventoryComputer;
+  computerName: string;
+  disabled: boolean;
+  offline: boolean;
+  status: ModelSourceStatus;
+  switcher: ModelSourceSwitcher;
+  tenantId: string;
+}) {
+  const t = useT();
+  const computersHref = `/t/${encodeURIComponent(tenantId)}/settings/computers`;
+
+  // Always show Claude Code and Codex, plus any other subscription-capable
+  // runtime that is active, installed, signed out, or has a reported status.
+  const visibleRuntimes = SUBSCRIPTION_RUNTIMES.filter((runtimeType) => {
+    if (runtimeType === "claude" || runtimeType === "codex") return true;
+    if (status.mode === "subscription" && status.runtime === runtimeType) {
+      return true;
+    }
+    if (!computer) return false;
+    const entry = computer.runtimes.find((item) => item.type === runtimeType);
+    return Boolean(entry && entry.status !== "not_installed");
+  });
+
+  const activeRuntimeLabel = modelSourceRuntimeLabels[status.runtime];
+
+  return (
+    <section
+      aria-label={t(m.modeSubscription)}
+      className="mt-5 flex flex-col gap-4"
+    >
+      <div className="rounded-2xl bg-card p-5 shadow-outline">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="min-w-0 flex-1">
+            <h2 className="text-base font-medium text-foreground">
+              {t(m.subscriptionHeading)}
+            </h2>
+            <p className="mt-1 text-sm text-muted-foreground">
+              {t(m.subscriptionDescription, { computer: computerName })}
+            </p>
+          </div>
+          {status.mode === "subscription" ? (
+            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+              <span className="size-1.5 rounded-full bg-app-success" />
+              {t(m.sourceSubscription, { runtime: activeRuntimeLabel })}
+            </span>
+          ) : null}
+        </div>
+
+        <div className="mt-4 divide-y divide-border/55 overflow-hidden rounded-xl border border-border/60">
+          {visibleRuntimes.map((runtimeType) => {
+            const entry = computer?.runtimes.find(
+              (item) => item.type === runtimeType,
+            );
+            const runtimeStatus = computer
+              ? appStatus(computer, runtimeType)
+              : "ready";
+            const isCurrent =
+              status.mode === "subscription" && status.runtime === runtimeType;
+            const isPending =
+              switcher.pending?.mode === "subscription" &&
+              switcher.pending.runtime === runtimeType;
+            const isReady = runtimeStatus === "ready";
+            const canSwitch = !disabled && !offline && !isCurrent && isReady;
+
+            return (
+              <div
+                key={runtimeType}
+                className="flex flex-col gap-2.5 px-4 py-3.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex min-w-0 items-center gap-3">
+                    <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted/65">
+                      <RuntimeLogo size={18} type={runtimeType} />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-medium text-foreground">
+                          {appNames[runtimeType]}
+                        </span>
+                        {entry?.version ? (
+                          <span className="font-mono text-[11px] text-muted-foreground">
+                            {entry.version}
+                          </span>
+                        ) : null}
+                        <span
+                          className={cn(
+                            "rounded-full px-2 py-0.5 text-[11px] font-medium",
+                            statusBadgeTone(runtimeStatus),
+                          )}
+                        >
+                          {t(runtimeStatusLabels[runtimeStatus])}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-2">
+                    {isCurrent ? (
+                      <span className="inline-flex items-center gap-1.5 rounded-full bg-muted px-2.5 py-1 text-xs font-medium text-foreground">
+                        <span className="size-1.5 rounded-full bg-app-success" />
+                        {t(m.inUse)}
+                      </span>
+                    ) : isReady ? (
+                      <Button
+                        disabled={!canSwitch}
+                        loading={isPending}
+                        onClick={() =>
+                          switcher.request({
+                            mode: "subscription",
+                            runtime: runtimeType,
+                          })
+                        }
+                        size="compact"
+                        tone="primary"
+                      >
+                        {t(m.subscriptionSwitchTo, {
+                          runtime: appNames[runtimeType],
+                        })}
+                      </Button>
+                    ) : (
+                      <Link
+                        className="text-xs font-medium text-app-link underline-offset-2 hover:underline"
+                        to={computersHref}
+                      >
+                        {t(m.subscriptionOpenComputers)}
+                      </Link>
+                    )}
+                  </div>
+                </div>
+
+                {runtimeStatus === "authentication_required" ? (
+                  <div className="rounded-lg bg-muted/45 px-3 py-2.5 text-xs">
+                    <LocalRuntimeAuthenticationGuidance
+                      computer={computer}
+                      computerName={computerName}
+                      runtimeType={runtimeType}
+                    />
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="mt-4">
+          <FormFeedback tone="info">
+            {t(m.subscriptionStandbyHint)}
+          </FormFeedback>
+        </div>
+
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+          <span>{t(m.subscriptionManageHint)}</span>
+          <Link
+            className="font-medium text-app-link underline-offset-2 hover:underline"
+            to={computersHref}
+          >
+            {t(m.subscriptionOpenComputers)}
+          </Link>
+        </div>
+      </div>
+    </section>
+  );
+}

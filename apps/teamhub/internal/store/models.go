@@ -204,6 +204,26 @@ type AgentLocalRunInput struct {
 	CreatedAt  pgtype.Timestamptz `json:"created_at"`
 }
 
+type AgentMcpServer struct {
+	McpServerID        string             `json:"mcp_server_id"`
+	TenantID           string             `json:"tenant_id"`
+	Scope              string             `json:"scope"`
+	AgentActorID       pgtype.Text        `json:"agent_actor_id"`
+	Name               string             `json:"name"`
+	Transport          string             `json:"transport"`
+	Url                pgtype.Text        `json:"url"`
+	Command            pgtype.Text        `json:"command"`
+	ArgsJson           []byte             `json:"args_json"`
+	HeadersCiphertext  []byte             `json:"headers_ciphertext"`
+	EnvCiphertext      []byte             `json:"env_ciphertext"`
+	SecretMetadataJson []byte             `json:"secret_metadata_json"`
+	AllowedToolsJson   []byte             `json:"allowed_tools_json"`
+	Enabled            bool               `json:"enabled"`
+	CreatedByActorID   string             `json:"created_by_actor_id"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+}
+
 type AgentMemory struct {
 	AgentID  string `json:"agent_id"`
 	Revision int64  `json:"revision"`
@@ -284,6 +304,7 @@ type AgentRegistration struct {
 	AssignmentRevision           int64              `json:"assignment_revision"`
 	ReceivesAllMessages          bool               `json:"receives_all_messages"`
 	FollowsAnotherMeRuntime      bool               `json:"follows_another_me_runtime"`
+	InheritSharedMcps            bool               `json:"inherit_shared_mcps"`
 }
 
 type AgentRuntimeInput struct {

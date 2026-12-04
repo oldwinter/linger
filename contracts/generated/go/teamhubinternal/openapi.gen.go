@@ -155,6 +155,27 @@ func (e AgentLocalRunStatus) Valid() bool {
 	}
 }
 
+// Defines values for AgentMcpTransport.
+const (
+	AgentMcpTransportSse            AgentMcpTransport = "sse"
+	AgentMcpTransportStdio          AgentMcpTransport = "stdio"
+	AgentMcpTransportStreamableHttp AgentMcpTransport = "streamable_http"
+)
+
+// Valid indicates whether the value is a known member of the AgentMcpTransport enum.
+func (e AgentMcpTransport) Valid() bool {
+	switch e {
+	case AgentMcpTransportSse:
+		return true
+	case AgentMcpTransportStdio:
+		return true
+	case AgentMcpTransportStreamableHttp:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentMemoryDocumentPendingStage.
 const (
 	Consolidate AgentMemoryDocumentPendingStage = "consolidate"
@@ -412,6 +433,10 @@ const (
 	AgentRuntimeLocalComputerRuntimesAntigravity AgentRuntimeLocalComputerRuntimes = "antigravity"
 	AgentRuntimeLocalComputerRuntimesClaude      AgentRuntimeLocalComputerRuntimes = "claude"
 	AgentRuntimeLocalComputerRuntimesCodex       AgentRuntimeLocalComputerRuntimes = "codex"
+	AgentRuntimeLocalComputerRuntimesCursor      AgentRuntimeLocalComputerRuntimes = "cursor"
+	AgentRuntimeLocalComputerRuntimesGemini      AgentRuntimeLocalComputerRuntimes = "gemini"
+	AgentRuntimeLocalComputerRuntimesHermes      AgentRuntimeLocalComputerRuntimes = "hermes"
+	AgentRuntimeLocalComputerRuntimesOpencode    AgentRuntimeLocalComputerRuntimes = "opencode"
 	AgentRuntimeLocalComputerRuntimesPi          AgentRuntimeLocalComputerRuntimes = "pi"
 )
 
@@ -423,6 +448,14 @@ func (e AgentRuntimeLocalComputerRuntimes) Valid() bool {
 	case AgentRuntimeLocalComputerRuntimesClaude:
 		return true
 	case AgentRuntimeLocalComputerRuntimesCodex:
+		return true
+	case AgentRuntimeLocalComputerRuntimesCursor:
+		return true
+	case AgentRuntimeLocalComputerRuntimesGemini:
+		return true
+	case AgentRuntimeLocalComputerRuntimesHermes:
+		return true
+	case AgentRuntimeLocalComputerRuntimesOpencode:
 		return true
 	case AgentRuntimeLocalComputerRuntimesPi:
 		return true
@@ -494,6 +527,27 @@ func (e AgentRuntimePlanStepStatus) Valid() bool {
 	case AgentRuntimePlanStepStatusInProgress:
 		return true
 	case AgentRuntimePlanStepStatusPending:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentRuntimeResourceSnapshotMcpServersTransport.
+const (
+	Sse            AgentRuntimeResourceSnapshotMcpServersTransport = "sse"
+	Stdio          AgentRuntimeResourceSnapshotMcpServersTransport = "stdio"
+	StreamableHttp AgentRuntimeResourceSnapshotMcpServersTransport = "streamable_http"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeResourceSnapshotMcpServersTransport enum.
+func (e AgentRuntimeResourceSnapshotMcpServersTransport) Valid() bool {
+	switch e {
+	case Sse:
+		return true
+	case Stdio:
+		return true
+	case StreamableHttp:
 		return true
 	default:
 		return false
@@ -694,6 +748,10 @@ const (
 	ConnectAgentRuntimeLocalComputerRequestRuntimesAntigravity ConnectAgentRuntimeLocalComputerRequestRuntimes = "antigravity"
 	ConnectAgentRuntimeLocalComputerRequestRuntimesClaude      ConnectAgentRuntimeLocalComputerRequestRuntimes = "claude"
 	ConnectAgentRuntimeLocalComputerRequestRuntimesCodex       ConnectAgentRuntimeLocalComputerRequestRuntimes = "codex"
+	ConnectAgentRuntimeLocalComputerRequestRuntimesCursor      ConnectAgentRuntimeLocalComputerRequestRuntimes = "cursor"
+	ConnectAgentRuntimeLocalComputerRequestRuntimesGemini      ConnectAgentRuntimeLocalComputerRequestRuntimes = "gemini"
+	ConnectAgentRuntimeLocalComputerRequestRuntimesHermes      ConnectAgentRuntimeLocalComputerRequestRuntimes = "hermes"
+	ConnectAgentRuntimeLocalComputerRequestRuntimesOpencode    ConnectAgentRuntimeLocalComputerRequestRuntimes = "opencode"
 	ConnectAgentRuntimeLocalComputerRequestRuntimesPi          ConnectAgentRuntimeLocalComputerRequestRuntimes = "pi"
 )
 
@@ -705,6 +763,14 @@ func (e ConnectAgentRuntimeLocalComputerRequestRuntimes) Valid() bool {
 	case ConnectAgentRuntimeLocalComputerRequestRuntimesClaude:
 		return true
 	case ConnectAgentRuntimeLocalComputerRequestRuntimesCodex:
+		return true
+	case ConnectAgentRuntimeLocalComputerRequestRuntimesCursor:
+		return true
+	case ConnectAgentRuntimeLocalComputerRequestRuntimesGemini:
+		return true
+	case ConnectAgentRuntimeLocalComputerRequestRuntimesHermes:
+		return true
+	case ConnectAgentRuntimeLocalComputerRequestRuntimesOpencode:
 		return true
 	case ConnectAgentRuntimeLocalComputerRequestRuntimesPi:
 		return true
@@ -1432,6 +1498,10 @@ const (
 	LocalRuntimeTypeAntigravity LocalRuntimeType = "antigravity"
 	LocalRuntimeTypeClaude      LocalRuntimeType = "claude"
 	LocalRuntimeTypeCodex       LocalRuntimeType = "codex"
+	LocalRuntimeTypeCursor      LocalRuntimeType = "cursor"
+	LocalRuntimeTypeGemini      LocalRuntimeType = "gemini"
+	LocalRuntimeTypeHermes      LocalRuntimeType = "hermes"
+	LocalRuntimeTypeOpencode    LocalRuntimeType = "opencode"
 	LocalRuntimeTypePi          LocalRuntimeType = "pi"
 )
 
@@ -1443,6 +1513,14 @@ func (e LocalRuntimeType) Valid() bool {
 	case LocalRuntimeTypeClaude:
 		return true
 	case LocalRuntimeTypeCodex:
+		return true
+	case LocalRuntimeTypeCursor:
+		return true
+	case LocalRuntimeTypeGemini:
+		return true
+	case LocalRuntimeTypeHermes:
+		return true
+	case LocalRuntimeTypeOpencode:
 		return true
 	case LocalRuntimeTypePi:
 		return true
@@ -1975,6 +2053,10 @@ const (
 	RuntimePermissionActionRuntimeAntigravity RuntimePermissionActionRuntime = "antigravity"
 	RuntimePermissionActionRuntimeClaude      RuntimePermissionActionRuntime = "claude"
 	RuntimePermissionActionRuntimeCodex       RuntimePermissionActionRuntime = "codex"
+	RuntimePermissionActionRuntimeCursor      RuntimePermissionActionRuntime = "cursor"
+	RuntimePermissionActionRuntimeGemini      RuntimePermissionActionRuntime = "gemini"
+	RuntimePermissionActionRuntimeHermes      RuntimePermissionActionRuntime = "hermes"
+	RuntimePermissionActionRuntimeOpencode    RuntimePermissionActionRuntime = "opencode"
 	RuntimePermissionActionRuntimePi          RuntimePermissionActionRuntime = "pi"
 )
 
@@ -1986,6 +2068,14 @@ func (e RuntimePermissionActionRuntime) Valid() bool {
 	case RuntimePermissionActionRuntimeClaude:
 		return true
 	case RuntimePermissionActionRuntimeCodex:
+		return true
+	case RuntimePermissionActionRuntimeCursor:
+		return true
+	case RuntimePermissionActionRuntimeGemini:
+		return true
+	case RuntimePermissionActionRuntimeHermes:
+		return true
+	case RuntimePermissionActionRuntimeOpencode:
 		return true
 	case RuntimePermissionActionRuntimePi:
 		return true
@@ -2392,6 +2482,10 @@ const (
 	TouchAgentRuntimeLocalComputerRequestRuntimesAntigravity TouchAgentRuntimeLocalComputerRequestRuntimes = "antigravity"
 	TouchAgentRuntimeLocalComputerRequestRuntimesClaude      TouchAgentRuntimeLocalComputerRequestRuntimes = "claude"
 	TouchAgentRuntimeLocalComputerRequestRuntimesCodex       TouchAgentRuntimeLocalComputerRequestRuntimes = "codex"
+	TouchAgentRuntimeLocalComputerRequestRuntimesCursor      TouchAgentRuntimeLocalComputerRequestRuntimes = "cursor"
+	TouchAgentRuntimeLocalComputerRequestRuntimesGemini      TouchAgentRuntimeLocalComputerRequestRuntimes = "gemini"
+	TouchAgentRuntimeLocalComputerRequestRuntimesHermes      TouchAgentRuntimeLocalComputerRequestRuntimes = "hermes"
+	TouchAgentRuntimeLocalComputerRequestRuntimesOpencode    TouchAgentRuntimeLocalComputerRequestRuntimes = "opencode"
 	TouchAgentRuntimeLocalComputerRequestRuntimesPi          TouchAgentRuntimeLocalComputerRequestRuntimes = "pi"
 )
 
@@ -2403,6 +2497,14 @@ func (e TouchAgentRuntimeLocalComputerRequestRuntimes) Valid() bool {
 	case TouchAgentRuntimeLocalComputerRequestRuntimesClaude:
 		return true
 	case TouchAgentRuntimeLocalComputerRequestRuntimesCodex:
+		return true
+	case TouchAgentRuntimeLocalComputerRequestRuntimesCursor:
+		return true
+	case TouchAgentRuntimeLocalComputerRequestRuntimesGemini:
+		return true
+	case TouchAgentRuntimeLocalComputerRequestRuntimesHermes:
+		return true
+	case TouchAgentRuntimeLocalComputerRequestRuntimesOpencode:
 		return true
 	case TouchAgentRuntimeLocalComputerRequestRuntimesPi:
 		return true
@@ -3012,6 +3114,9 @@ type AgentLocalRunReplyStatus struct {
 	RepliedInboxIds *[]string `json:"replied_inbox_ids,omitempty"`
 }
 
+// AgentMcpTransport Transport protocol for an external Agent MCP server.
+type AgentMcpTransport string
+
 // AgentMemoryDocument defines model for AgentMemoryDocument.
 type AgentMemoryDocument struct {
 	Cursors map[string]struct {
@@ -3359,14 +3464,17 @@ type AgentRuntimeQueuedRunPreview struct {
 // AgentRuntimeResourceSnapshot defines model for AgentRuntimeResourceSnapshot.
 type AgentRuntimeResourceSnapshot struct {
 	McpServers []struct {
-		AllowedTools    []string `json:"allowed_tools"`
-		ManifestVersion string   `json:"manifest_version"`
+		AllowedTools    []string  `json:"allowed_tools"`
+		Args            *[]string `json:"args,omitempty"`
+		Command         *string   `json:"command,omitempty"`
+		HasCredentials  *bool     `json:"has_credentials,omitempty"`
+		ManifestVersion string    `json:"manifest_version"`
 
 		// McpId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-		McpId     Id     `json:"mcp_id"`
-		Name      string `json:"name"`
-		Transport string `json:"transport"`
-		Url       string `json:"url"`
+		McpId     Id                                              `json:"mcp_id"`
+		Name      string                                          `json:"name"`
+		Transport AgentRuntimeResourceSnapshotMcpServersTransport `json:"transport"`
+		Url       string                                          `json:"url"`
 	} `json:"mcp_servers"`
 	Skills []struct {
 		Config          map[string]interface{} `json:"config"`
@@ -3379,6 +3487,9 @@ type AgentRuntimeResourceSnapshot struct {
 		SkillId SkillIdentifier `json:"skill_id"`
 	} `json:"skills"`
 }
+
+// AgentRuntimeResourceSnapshotMcpServersTransport defines model for AgentRuntimeResourceSnapshot.McpServers.Transport.
+type AgentRuntimeResourceSnapshotMcpServersTransport string
 
 // AgentRuntimeRunnerPlacement An active Agent placed on the Computer; its Agent Runner should be ready there.
 type AgentRuntimeRunnerPlacement struct {
@@ -4056,6 +4167,28 @@ type Id = string
 
 // IdempotencyKey Client-generated key scoped to the authenticated principal and operation.
 type IdempotencyKey = string
+
+// InternalAgentMcpServerCredentials Service-only resolved upstream MCP server entry used exclusively by Agent Service's Local MCP Relay to inject real headers without ever exposing secrets to Agent processes or prompts.
+type InternalAgentMcpServerCredentials struct {
+	AllowedTools []string           `json:"allowed_tools"`
+	Args         *[]string          `json:"args,omitempty"`
+	Command      *string            `json:"command,omitempty"`
+	Env          *map[string]string `json:"env,omitempty"`
+	Headers      *map[string]string `json:"headers,omitempty"`
+
+	// McpServerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	McpServerId Id     `json:"mcp_server_id"`
+	Name        string `json:"name"`
+
+	// Transport Transport protocol for an external Agent MCP server.
+	Transport AgentMcpTransport `json:"transport"`
+	Url       *string           `json:"url,omitempty"`
+}
+
+// InternalResolveAgentMcpCredentialsResponse defines model for InternalResolveAgentMcpCredentialsResponse.
+type InternalResolveAgentMcpCredentialsResponse struct {
+	Servers []InternalAgentMcpServerCredentials `json:"servers"`
+}
 
 // ListRecentlyUsedAgentRuntimeContextsResult defines model for ListRecentlyUsedAgentRuntimeContextsResult.
 type ListRecentlyUsedAgentRuntimeContextsResult struct {

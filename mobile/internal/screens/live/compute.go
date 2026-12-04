@@ -214,6 +214,10 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 	layout.TwoPaneRow(c, m.GridColumns >= 2 && snap.CompanionStatus != nil, 12, renderDesktopHostCard, renderComputersCard)
 
 	// 3. Model Source & BYOK Switcher (GET/POST .../model-source)
+	ctl.mu.Lock()
+	msBusy := ctl.modelSourceBusy
+	msErr := ctl.modelSourceErr
+	ctl.mu.Unlock()
 	msMode := "local"
 	msModel := i18n.T("live.compute.not_configured")
 	if snap.ModelSource != nil && snap.ModelSource.Status != nil {
@@ -232,7 +236,7 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 				m := m
 				isCurrent := strings.EqualFold(msMode, m)
 				label := i18n.ModelSourceLabel(m)
-				disabled := activeCompID == ""
+				disabled := activeCompID == "" || msBusy
 				fg := t.TextMuted
 				if isCurrent {
 					fg = t.Text
@@ -282,21 +286,17 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 						ctl.mu.Lock()
 						ctl.subRuntime = rt
 						ctl.mu.Unlock()
-						go func() {
-							_, _ = ctl.store.SwitchModelSource(context.Background(), activeCompID, api.ModelSourceSwitchRequest{
-								Mode:    "subscription",
-								Runtime: &rt,
-							})
-						}()
+						ctl.switchModelSourceAsync(activeCompID, api.ModelSourceSwitchRequest{
+							Mode:    "subscription",
+							Runtime: &rt,
+						})
 					default:
 						components.HapticLight()
-						go func() {
-							rt := "pi"
-							_, _ = ctl.store.SwitchModelSource(context.Background(), activeCompID, api.ModelSourceSwitchRequest{
-								Mode:    "local",
-								Runtime: &rt,
-							})
-						}()
+						rt := "pi"
+						ctl.switchModelSourceAsync(activeCompID, api.ModelSourceSwitchRequest{
+							Mode:    "local",
+							Runtime: &rt,
+						})
 					}
 				}
 			}
@@ -321,13 +321,14 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 				ctl.subRuntime = nextRt
 				ctl.mu.Unlock()
 				components.HapticLight()
-				go func() {
-					_, _ = ctl.store.SwitchModelSource(context.Background(), activeCompID, api.ModelSourceSwitchRequest{
-						Mode:    "subscription",
-						Runtime: &nextRt,
-					})
-				}()
+				ctl.switchModelSourceAsync(activeCompID, api.ModelSourceSwitchRequest{
+					Mode:    "subscription",
+					Runtime: &nextRt,
+				})
 			}
+		}
+		if msErr != "" {
+			ui.Text(c, msErr).FontSize(12).TextColor(t.Danger)
 		}
 	})
 
@@ -1201,8 +1202,33 @@ func (ctl *Controller) disconnectBrowserAsync(tenantID, computerID string) {
 	}()
 }
 
+func (ctl *Controller) switchModelSourceAsync(compID string, req api.ModelSourceSwitchRequest) {
+	ctl.mu.Lock()
+	if ctl.modelSourceBusy {
+		ctl.mu.Unlock()
+		return
+	}
+	ctl.modelSourceBusy = true
+	ctl.modelSourceErr = ""
+	ctl.mu.Unlock()
+	go func() {
+		_, err := ctl.store.SwitchModelSource(context.Background(), compID, req)
+		ctl.mu.Lock()
+		ctl.modelSourceBusy = false
+		if err != nil {
+			ctl.modelSourceErr = err.Error()
+		}
+		ctl.mu.Unlock()
+	}()
+}
+
 func validModelSourceRuntime(rt string) bool {
-	return rt == "pi" || rt == "claude" || rt == "codex"
+	switch rt {
+	case "pi", "claude", "codex", "antigravity", "gemini", "cursor", "opencode", "hermes":
+		return true
+	default:
+		return false
+	}
 }
 
 func validByokProtocol(protocol string) bool {

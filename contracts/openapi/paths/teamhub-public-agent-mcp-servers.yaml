@@ -1,0 +1,230 @@
+agentMcpServers:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: agentId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Agents]
+    operationId: listAgentMcpServers
+    summary: List Per-Agent external MCP servers and shared inheritance status without returning plaintext secrets.
+    responses:
+      "200":
+        description: Redacted Per-Agent MCP server configuration.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-mcp-servers.yaml#/components/schemas/AgentMcpServerListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  post:
+    tags: [Agents]
+    operationId: createAgentMcpServer
+    summary: Register a new Per-Agent external HTTP/SSE or controlled Stdio MCP server.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-mcp-servers.yaml#/components/schemas/AgentMcpServerCreateRequest"
+    responses:
+      "201":
+        description: Created MCP server metadata with redacted secret previews.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-mcp-servers.yaml#/components/schemas/AgentMcpServer"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+agentMcpServerById:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: agentId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: mcpServerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  patch:
+    tags: [Agents]
+    operationId: updateAgentMcpServer
+    summary: Update a Per-Agent external MCP server; disabling it revokes active proxy routes immediately.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-mcp-servers.yaml#/components/schemas/AgentMcpServerUpdateRequest"
+    responses:
+      "200":
+        description: Updated MCP server metadata with redacted secret previews.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-mcp-servers.yaml#/components/schemas/AgentMcpServer"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+  delete:
+    tags: [Agents]
+    operationId: deleteAgentMcpServer
+    summary: Delete a Per-Agent MCP server and immediately revoke active proxy routes and in-flight streams.
+    responses:
+      "204":
+        description: MCP server deleted and active proxy routes revoked.
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+agentMcpSettings:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: agentId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  patch:
+    tags: [Agents]
+    operationId: updateAgentMcpSettings
+    summary: Toggle whether an Agent inherits Tenant-shared MCP servers.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-mcp-servers.yaml#/components/schemas/AgentMcpSettingsUpdateRequest"
+    responses:
+      "200":
+        description: Updated Agent MCP inheritance settings.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-mcp-servers.yaml#/components/schemas/AgentMcpSettingsResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+tenantSharedMcpServers:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Agents]
+    operationId: listTenantSharedMcpServers
+    summary: List Tenant-shared external MCP servers without returning plaintext secrets.
+    responses:
+      "200":
+        description: Redacted Tenant-shared MCP servers.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-mcp-servers.yaml#/components/schemas/TenantSharedMcpServerListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  post:
+    tags: [Agents]
+    operationId: createTenantSharedMcpServer
+    summary: Register a Tenant-shared MCP server available to Agents that opt in via inherit_shared_mcps.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-mcp-servers.yaml#/components/schemas/AgentMcpServerCreateRequest"
+    responses:
+      "201":
+        description: Created shared MCP server metadata with redacted secret previews.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-mcp-servers.yaml#/components/schemas/AgentMcpServer"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+tenantSharedMcpServerById:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: mcpServerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  delete:
+    tags: [Agents]
+    operationId: deleteTenantSharedMcpServer
+    summary: Delete a Tenant-shared MCP server and immediately revoke active proxy routes and in-flight streams.
+    responses:
+      "204":
+        description: Shared MCP server deleted and active proxy routes revoked.
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"

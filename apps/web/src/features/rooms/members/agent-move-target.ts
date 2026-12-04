@@ -24,6 +24,10 @@ export const runtimeLabels: Record<TeamHubLocalRuntimeType, string> = {
   codex: "Codex",
   pi: "Pi",
   antigravity: "Antigravity",
+  gemini: "Gemini CLI",
+  cursor: "Cursor CLI",
+  opencode: "OpenCode",
+  hermes: "Hermes",
 };
 
 /** The full placement plus model an Agent moves to on another Local Computer. */

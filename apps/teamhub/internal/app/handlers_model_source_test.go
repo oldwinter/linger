@@ -17,7 +17,7 @@ import (
 
 func TestValidModelSourceSwitchMatchesRuntimeAndInputsToMode(t *testing.T) {
 	claude, pi := httpapi.ModelSourceRuntimeClaude, httpapi.ModelSourceRuntimePi
-	unknown := httpapi.ModelSourceRuntime("gemini")
+	unknown := httpapi.ModelSourceRuntime("unknown-runtime")
 	model := "qwen3-4b:Q4_K_M"
 	badModel := "../qwen"
 	byok := &httpapi.ByokInput{

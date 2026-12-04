@@ -3,7 +3,11 @@ import type {
   AgentContextHost,
   StagedDocumentProjection,
 } from "./workspace.js";
-import type { SkillDescriptor, GhostResources } from "./ghost.js";
+import type {
+  SkillDescriptor,
+  McpDescriptor,
+  GhostResources,
+} from "./ghost.js";
 import {
   type ExecutionContextRef,
   encodeExecutionContextRef,
@@ -85,6 +89,7 @@ export interface ContextRuntimeBackendRequest<TRuntimeSettings> {
   readonly runtime: TRuntimeSettings;
   readonly resources: {
     readonly skills: readonly ContextRuntimeSkillDescriptor[];
+    readonly mcpServers?: readonly McpDescriptor[];
   };
   readonly signal: AbortSignal;
   readonly logger: AgentLogger;
@@ -761,7 +766,10 @@ const activationBackendRequest = <TRuntimeSettings>(
   agent: activation.agent,
   runtime: request.runtime,
   resources: activation.executionResources
-    ? Object.freeze({ skills: activation.executionResources.skills })
+    ? Object.freeze({
+        skills: activation.executionResources.skills,
+        mcpServers: request.resources.mcpServers,
+      })
     : request.resources,
   signal: activation.signal,
   logger: activation.logger,

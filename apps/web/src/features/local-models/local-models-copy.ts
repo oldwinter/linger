@@ -735,7 +735,16 @@ export const modelSourceModeLabels: Record<
 export const modelSourceRuntimeLabels: Record<
   Schemas["ModelSourceRuntime"],
   string
-> = { claude: "Claude Code", codex: "Codex", pi: "Pi" };
+> = {
+  claude: "Claude Code",
+  codex: "Codex",
+  pi: "Pi",
+  antigravity: "Antigravity",
+  gemini: "Gemini CLI",
+  cursor: "Cursor CLI",
+  opencode: "OpenCode",
+  hermes: "Hermes",
+};
 
 export const byokProtocolLabels: Record<Schemas["ByokProtocol"], string> = {
   anthropic: "Anthropic Messages",

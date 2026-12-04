@@ -793,7 +793,7 @@ export function VoiceSettingsPage() {
                 <Link
                   className="text-xs font-medium text-app-link underline-offset-2 hover:underline"
                   onClick={() => setManageSttOpen(false)}
-                  to={`/t/${tenantId}/settings/models`}
+                  to={`/t/${tenantId}/settings/models?tab=voice`}
                 >
                   {t(m.openModelsSettings)}
                 </Link>

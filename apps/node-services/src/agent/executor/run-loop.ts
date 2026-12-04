@@ -469,7 +469,11 @@ export class RunLoop {
       options.runtimeName === "codex" ||
       options.runtimeName === "claude" ||
       options.runtimeName === "pi" ||
-      options.runtimeName === "antigravity"
+      options.runtimeName === "antigravity" ||
+      options.runtimeName === "gemini" ||
+      options.runtimeName === "cursor" ||
+      options.runtimeName === "opencode" ||
+      options.runtimeName === "hermes"
         ? options.runtimeName
         : undefined;
     this.#runtimeSession = options.runtimeSession;

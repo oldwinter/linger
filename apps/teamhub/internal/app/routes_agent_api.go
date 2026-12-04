@@ -90,6 +90,7 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/webhooks/rotate-secret", nil, a.rotateAgentWebhookSecret),
 		route(http.MethodPost, "/api/agent/v1/webhooks/deletion", nil, a.deleteAgentWebhook),
 		route(http.MethodPost, "/api/agent/v1/webhooks/deliveries", nil, a.listAgentWebhookDeliveries),
+		route(http.MethodGet, "/api/agent/v1/mcp-servers", nil, a.listAgentCliMcpServers),
 	}
 }
 

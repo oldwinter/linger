@@ -1336,6 +1336,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/internal/agents/{agentId}/mcp-servers/resolve-credentials": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Stable Agent management identifier, not a TeamHub Actor identifier. */
+        agentId: components["parameters"]["McpAgentId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Service-only decryption of an Agent's enabled external MCP server headers for Local MCP Relay injection. */
+    post: operations["resolveAgentMcpServerCredentials"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/internal/v1/voice/observations": {
     parameters: {
       query?: never;
@@ -1844,7 +1864,15 @@ export interface components {
     };
     RuntimePermissionAction: {
       /** @enum {string} */
-      runtime: "claude" | "codex" | "antigravity" | "pi";
+      runtime:
+        | "claude"
+        | "codex"
+        | "antigravity"
+        | "pi"
+        | "gemini"
+        | "cursor"
+        | "opencode"
+        | "hermes";
       /** @enum {string} */
       surface:
         | "shell"
@@ -2011,7 +2039,15 @@ export interface components {
     AgentRuntimePositiveInt64: string;
     AgentReasoningEffort: string;
     /** @enum {string} */
-    LocalRuntimeType: "codex" | "claude" | "pi" | "antigravity";
+    LocalRuntimeType:
+      | "codex"
+      | "claude"
+      | "pi"
+      | "antigravity"
+      | "gemini"
+      | "cursor"
+      | "opencode"
+      | "hermes";
     AgentRuntimeSettingsSnapshot: {
       /** @constant */
       type: "local";
@@ -2043,10 +2079,12 @@ export interface components {
         mcp_id: components["schemas"]["Id"];
         manifest_version: string;
         name: string;
-        /** @constant */
-        transport: "streamable_http";
-        /** Format: uri */
+        /** @enum {string} */
+        transport: "streamable_http" | "sse" | "stdio";
         url: string;
+        command?: string;
+        args?: string[];
+        has_credentials?: boolean;
         allowed_tools: string[];
       }[];
     };
@@ -2672,7 +2710,16 @@ export interface components {
       credential_generation: components["schemas"]["AgentRuntimeInt64"];
       /** Format: date-time */
       last_seen_at?: string;
-      runtimes: ("codex" | "claude" | "pi" | "antigravity")[];
+      runtimes: (
+        | "codex"
+        | "claude"
+        | "pi"
+        | "antigravity"
+        | "gemini"
+        | "cursor"
+        | "opencode"
+        | "hermes"
+      )[];
       runtime_diagnostics: {
         [key: string]: unknown;
       }[];
@@ -2707,7 +2754,16 @@ export interface components {
        * @description Accepted from older Agent Services and ignored by TeamHub.
        */
       capacity?: number;
-      runtimes: ("codex" | "claude" | "pi" | "antigravity")[];
+      runtimes: (
+        | "codex"
+        | "claude"
+        | "pi"
+        | "antigravity"
+        | "gemini"
+        | "cursor"
+        | "opencode"
+        | "hermes"
+      )[];
       runtime_diagnostics: {
         [key: string]: unknown;
       }[];
@@ -2747,7 +2803,16 @@ export interface components {
       status: "online" | "offline" | "upgrade_required";
       /** Format: date-time */
       seen_at: string;
-      runtimes?: ("codex" | "claude" | "pi" | "antigravity")[];
+      runtimes?: (
+        | "codex"
+        | "claude"
+        | "pi"
+        | "antigravity"
+        | "gemini"
+        | "cursor"
+        | "opencode"
+        | "hermes"
+      )[];
       runtime_diagnostics?: {
         [key: string]: unknown;
       }[];
@@ -4095,6 +4160,30 @@ export interface components {
       agent_id: string;
       context: components["schemas"]["McpContextReference"];
       document_comment_runtime?: components["schemas"]["McpDocumentCommentRuntimeProjection"];
+    };
+    /**
+     * @description Transport protocol for an external Agent MCP server.
+     * @enum {string}
+     */
+    AgentMcpTransport: "streamable_http" | "sse" | "stdio";
+    /** @description Service-only resolved upstream MCP server entry used exclusively by Agent Service's Local MCP Relay to inject real headers without ever exposing secrets to Agent processes or prompts. */
+    InternalAgentMcpServerCredentials: {
+      mcp_server_id: components["schemas"]["Id"];
+      name: string;
+      transport: components["schemas"]["AgentMcpTransport"];
+      url?: string;
+      headers?: {
+        [key: string]: string;
+      };
+      command?: string;
+      args?: string[];
+      env?: {
+        [key: string]: string;
+      };
+      allowed_tools: string[];
+    };
+    InternalResolveAgentMcpCredentialsResponse: {
+      servers: components["schemas"]["InternalAgentMcpServerCredentials"][];
     };
     /** @description WebRTC audio statistics the browser observed since its previous audio_stats report, as deltas rather than cumulative totals. Reply fields come from the reply track's inbound-rtp stats and packets_sent from the microphone's outbound-rtp stats; a field is absent when the browser does not report it, a replaced reply or microphone track counts from zero, and a counter that went down (packets_lost after late packets) reports 0. No audio or text. */
     VoiceLiveAudioStats: {
@@ -6481,6 +6570,32 @@ export interface operations {
       404: components["responses"]["McpContextNotFound"];
       409: components["responses"]["McpContextConflict"];
       default: components["responses"]["McpContextInternalError"];
+    };
+  };
+  resolveAgentMcpServerCredentials: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description Stable Agent management identifier, not a TeamHub Actor identifier. */
+        agentId: components["parameters"]["McpAgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Decrypted upstream MCP server entries for volatile in-memory proxy registration only. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["InternalResolveAgentMcpCredentialsResponse"];
+        };
+      };
+      401: components["responses"]["McpContextUnauthenticated"];
+      404: components["responses"]["McpContextNotFound"];
+      503: components["responses"]["McpContextInternalError"];
     };
   };
   reportVoiceObservation: {

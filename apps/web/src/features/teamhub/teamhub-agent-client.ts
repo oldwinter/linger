@@ -22,7 +22,11 @@ export function createTeamHubAgentClient(api: TeamHubApi): TeamHubAgentClient {
               type === "codex" ||
               type === "claude" ||
               type === "pi" ||
-              type === "antigravity",
+              type === "antigravity" ||
+              type === "gemini" ||
+              type === "cursor" ||
+              type === "opencode" ||
+              type === "hermes",
           ),
         })),
       };

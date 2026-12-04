@@ -1,0 +1,613 @@
+import {
+  Delete02Icon,
+  PlugSocketIcon,
+  PlusSignIcon,
+  RefreshIcon,
+} from "@hugeicons/core-free-icons";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useId, useState, type FormEvent } from "react";
+import type { components } from "@linger/wire-contracts/teamhub-public/types";
+
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import {
+  SettingsGroup,
+  SettingsRow,
+  SettingsRowText,
+} from "@/components/ui/settings-group";
+import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { commonMessages } from "@/i18n/common.messages";
+import { useT } from "@/i18n/use-translation";
+
+import { agentMcpServerMessages as m } from "./agent-mcp-servers.messages";
+
+type AgentMcpServer = components["schemas"]["AgentMcpServer"];
+type AgentMcpTransport = components["schemas"]["AgentMcpTransport"];
+
+const ALLOWED_STDIO_COMMANDS = [
+  "npx",
+  "uvx",
+  "node",
+  "python3",
+  "python",
+  "deno",
+  "bun",
+  "docker",
+  "mcp-proxy",
+] as const;
+
+export function agentMcpServersQueryKey(tenantId: string, agentId: string) {
+  return ["agent-mcp-servers", tenantId, agentId] as const;
+}
+
+export function AgentMcpServersSection({
+  tenantId,
+  agentId,
+}: {
+  tenantId: string;
+  agentId: string;
+}) {
+  const { client } = useTeamHubRuntime();
+  const queryClient = useQueryClient();
+  const t = useT();
+  const formId = useId();
+  const [showAdd, setShowAdd] = useState(false);
+  const [name, setName] = useState("");
+  const [transport, setTransport] =
+    useState<AgentMcpTransport>("streamable_http");
+  const [url, setUrl] = useState("");
+  const [bearerToken, setBearerToken] = useState("");
+  const [headerName, setHeaderName] = useState("");
+  const [headerValue, setHeaderValue] = useState("");
+  const [command, setCommand] = useState<string>("uvx");
+  const [argsText, setArgsText] = useState("");
+  const [validationError, setValidationError] = useState<string | null>(null);
+
+  const queryKey = agentMcpServersQueryKey(tenantId, agentId);
+  const query = useQuery({
+    queryKey,
+    queryFn: () =>
+      teamHubData(
+        client.api.GET("/v0/tenants/{tenantId}/agents/{agentId}/mcp-servers", {
+          params: { path: { tenantId, agentId } },
+        }),
+      ),
+  });
+
+  const invalidate = () => queryClient.invalidateQueries({ queryKey });
+
+  const updateInherit = useMutation({
+    mutationFn: (inheritShared: boolean) =>
+      teamHubData(
+        client.api.PATCH(
+          "/v0/tenants/{tenantId}/agents/{agentId}/mcp-settings",
+          {
+            params: { path: { tenantId, agentId } },
+            body: { inherit_shared_mcps: inheritShared },
+          },
+        ),
+      ),
+    onSuccess: invalidate,
+  });
+
+  const createServer = useMutation({
+    mutationFn: (body: components["schemas"]["AgentMcpServerCreateRequest"]) =>
+      teamHubData(
+        client.api.POST("/v0/tenants/{tenantId}/agents/{agentId}/mcp-servers", {
+          params: { path: { tenantId, agentId } },
+          body,
+        }),
+      ),
+    onSuccess: async () => {
+      await invalidate();
+      setName("");
+      setUrl("");
+      setBearerToken("");
+      setHeaderName("");
+      setHeaderValue("");
+      setArgsText("");
+      setValidationError(null);
+      setShowAdd(false);
+    },
+  });
+
+  const toggleServer = useMutation({
+    mutationFn: ({
+      serverId,
+      enabled,
+    }: {
+      serverId: string;
+      enabled: boolean;
+    }) =>
+      teamHubData(
+        client.api.PATCH(
+          "/v0/tenants/{tenantId}/agents/{agentId}/mcp-servers/{mcpServerId}",
+          {
+            params: { path: { tenantId, agentId, mcpServerId: serverId } },
+            body: { enabled },
+          },
+        ),
+      ),
+    onSuccess: invalidate,
+  });
+
+  const deleteServer = useMutation({
+    mutationFn: (serverId: string) =>
+      teamHubData(
+        client.api.DELETE(
+          "/v0/tenants/{tenantId}/agents/{agentId}/mcp-servers/{mcpServerId}",
+          {
+            params: { path: { tenantId, agentId, mcpServerId: serverId } },
+          },
+        ),
+      ),
+    onSuccess: invalidate,
+  });
+
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      setValidationError(t(m.nameRequired));
+      return;
+    }
+    if (transport === "stdio") {
+      const trimmedCommand = command.trim();
+      if (!trimmedCommand) {
+        setValidationError(t(m.commandRequired));
+        return;
+      }
+      setValidationError(null);
+      const args = argsText
+        .trim()
+        .split(/\s+/u)
+        .filter((part) => part.length > 0);
+      createServer.mutate({
+        name: trimmedName,
+        transport: "stdio",
+        command: trimmedCommand,
+        args,
+        enabled: true,
+      });
+      return;
+    }
+
+    const trimmedUrl = url.trim();
+    if (!trimmedUrl) {
+      setValidationError(t(m.urlRequired));
+      return;
+    }
+    setValidationError(null);
+    const headers: Record<string, string> = {};
+    if (bearerToken.trim()) {
+      headers.Authorization = bearerToken.trim().startsWith("Bearer ")
+        ? bearerToken.trim()
+        : `Bearer ${bearerToken.trim()}`;
+    }
+    if (headerName.trim() && headerValue.trim()) {
+      headers[headerName.trim()] = headerValue.trim();
+    }
+    createServer.mutate({
+      name: trimmedName,
+      transport,
+      url: trimmedUrl,
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
+      enabled: true,
+    });
+  }
+
+  const sectionTitle = t(m.sectionTitle);
+
+  if (query.isPending) {
+    return (
+      <section aria-label={sectionTitle} className="mt-5 flex flex-col gap-2">
+        <h3 className="px-1 text-xs font-medium text-muted-foreground">
+          {sectionTitle}
+        </h3>
+        <SettingsGroup ariaLabel={sectionTitle}>
+          <SettingsRow icon={<Icon icon={PlugSocketIcon} size={16} />}>
+            <p
+              className="flex-1 text-[13px] text-muted-foreground"
+              role="status"
+            >
+              {t(m.loading)}
+            </p>
+          </SettingsRow>
+        </SettingsGroup>
+      </section>
+    );
+  }
+
+  if (query.error) {
+    return (
+      <section aria-label={sectionTitle} className="mt-5 flex flex-col gap-2">
+        <h3 className="px-1 text-xs font-medium text-muted-foreground">
+          {sectionTitle}
+        </h3>
+        <SettingsGroup ariaLabel={sectionTitle}>
+          <SettingsRow icon={<Icon icon={PlugSocketIcon} size={16} />}>
+            <p
+              className="min-w-0 flex-1 text-[13px] text-app-danger"
+              role="alert"
+            >
+              {query.error.message}
+            </p>
+            <Button size="compact" onClick={() => void query.refetch()}>
+              <Icon icon={RefreshIcon} size={14} />
+              {t(commonMessages.retry)}
+            </Button>
+          </SettingsRow>
+        </SettingsGroup>
+      </section>
+    );
+  }
+
+  const data = query.data;
+  const agentServers = data?.servers ?? [];
+  const inheritedServers = data?.inherit_shared_mcps
+    ? (data.shared_servers ?? [])
+    : [];
+  const mutationError =
+    validationError ??
+    createServer.error?.message ??
+    updateInherit.error?.message ??
+    toggleServer.error?.message ??
+    deleteServer.error?.message ??
+    null;
+
+  return (
+    <section aria-label={sectionTitle} className="mt-5 flex flex-col gap-2.5">
+      <div className="flex items-center justify-between gap-2 px-1">
+        <h3 className="text-xs font-medium text-muted-foreground">
+          {sectionTitle}
+        </h3>
+        <Button
+          size="compact"
+          tone={showAdd ? "ghost" : "secondary"}
+          onClick={() => {
+            setValidationError(null);
+            setShowAdd((open) => !open);
+          }}
+        >
+          {showAdd ? (
+            t(m.cancelAdd)
+          ) : (
+            <>
+              <Icon icon={PlusSignIcon} size={13} />
+              {t(m.addServer)}
+            </>
+          )}
+        </Button>
+      </div>
+
+      {mutationError ? (
+        <p className="px-1 text-xs text-app-danger" role="alert">
+          {mutationError}
+        </p>
+      ) : null}
+
+      {showAdd ? (
+        <form
+          onSubmit={handleSubmit}
+          className="flex flex-col gap-3 rounded-xl border border-border/80 bg-background/80 p-3.5 text-xs"
+        >
+          <div className="flex flex-col gap-1">
+            <label
+              htmlFor={`${formId}-name`}
+              className="font-medium text-foreground"
+            >
+              {t(m.nameLabel)}
+            </label>
+            <input
+              id={`${formId}-name`}
+              type="text"
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              placeholder={t(m.namePlaceholder)}
+              className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+            />
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <label
+              htmlFor={`${formId}-transport`}
+              className="font-medium text-foreground"
+            >
+              {t(m.transportLabel)}
+            </label>
+            <select
+              id={`${formId}-transport`}
+              value={transport}
+              onChange={(event) =>
+                setTransport(event.target.value as AgentMcpTransport)
+              }
+              className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+            >
+              <option value="streamable_http">
+                {t(m.transportStreamableHttp)}
+              </option>
+              <option value="sse">{t(m.transportSse)}</option>
+              <option value="stdio">{t(m.transportStdio)}</option>
+            </select>
+          </div>
+
+          {transport === "stdio" ? (
+            <>
+              <div className="flex flex-col gap-1">
+                <label
+                  htmlFor={`${formId}-command`}
+                  className="font-medium text-foreground"
+                >
+                  {t(m.commandLabel)}
+                </label>
+                <select
+                  id={`${formId}-command`}
+                  value={command}
+                  onChange={(event) => setCommand(event.target.value)}
+                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+                >
+                  {ALLOWED_STDIO_COMMANDS.map((cmd) => (
+                    <option key={cmd} value={cmd}>
+                      {cmd}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="flex flex-col gap-1">
+                <label
+                  htmlFor={`${formId}-args`}
+                  className="font-medium text-foreground"
+                >
+                  {t(m.argsLabel)}
+                </label>
+                <input
+                  id={`${formId}-args`}
+                  type="text"
+                  value={argsText}
+                  onChange={(event) => setArgsText(event.target.value)}
+                  placeholder={t(m.argsPlaceholder)}
+                  className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+                />
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="flex flex-col gap-1">
+                <label
+                  htmlFor={`${formId}-url`}
+                  className="font-medium text-foreground"
+                >
+                  {t(m.urlLabel)}
+                </label>
+                <input
+                  id={`${formId}-url`}
+                  type="url"
+                  value={url}
+                  onChange={(event) => setUrl(event.target.value)}
+                  placeholder={t(m.urlPlaceholder)}
+                  className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <label
+                  htmlFor={`${formId}-bearer`}
+                  className="font-medium text-foreground"
+                >
+                  {t(m.bearerTokenLabel)}
+                </label>
+                <input
+                  id={`${formId}-bearer`}
+                  type="password"
+                  autoComplete="new-password"
+                  value={bearerToken}
+                  onChange={(event) => setBearerToken(event.target.value)}
+                  placeholder={t(m.bearerTokenPlaceholder)}
+                  className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div className="flex flex-col gap-1">
+                  <label
+                    htmlFor={`${formId}-header-name`}
+                    className="font-medium text-foreground"
+                  >
+                    {t(m.headerNameLabel)}
+                  </label>
+                  <input
+                    id={`${formId}-header-name`}
+                    type="text"
+                    value={headerName}
+                    onChange={(event) => setHeaderName(event.target.value)}
+                    placeholder={t(m.headerNamePlaceholder)}
+                    className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+                  />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <label
+                    htmlFor={`${formId}-header-value`}
+                    className="font-medium text-foreground"
+                  >
+                    {t(m.headerValueLabel)}
+                  </label>
+                  <input
+                    id={`${formId}-header-value`}
+                    type="password"
+                    autoComplete="new-password"
+                    value={headerValue}
+                    onChange={(event) => setHeaderValue(event.target.value)}
+                    className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+                  />
+                </div>
+              </div>
+            </>
+          )}
+
+          <p className="text-[11px] leading-relaxed text-muted-foreground">
+            {t(m.secretNotice)}
+          </p>
+
+          <div className="flex justify-end gap-2">
+            <Button
+              size="compact"
+              tone="ghost"
+              type="button"
+              onClick={() => setShowAdd(false)}
+            >
+              {t(m.cancelAdd)}
+            </Button>
+            <Button
+              size="compact"
+              type="submit"
+              disabled={createServer.isPending}
+            >
+              {createServer.isPending ? t(m.savingServer) : t(m.saveServer)}
+            </Button>
+          </div>
+        </form>
+      ) : null}
+
+      <SettingsGroup ariaLabel={sectionTitle}>
+        <SettingsRow>
+          <SettingsRowText
+            title={t(m.inheritSharedLabel)}
+            description={t(m.inheritSharedHint)}
+          />
+          <input
+            type="checkbox"
+            aria-label={t(m.inheritSharedLabel)}
+            checked={Boolean(data?.inherit_shared_mcps)}
+            disabled={updateInherit.isPending}
+            onChange={(event) => updateInherit.mutate(event.target.checked)}
+            className="h-4 w-4 shrink-0 accent-foreground"
+          />
+        </SettingsRow>
+
+        {agentServers.length === 0 && inheritedServers.length === 0 ? (
+          <SettingsRow icon={<Icon icon={PlugSocketIcon} size={16} />}>
+            <SettingsRowText muted title={t(m.empty)} />
+          </SettingsRow>
+        ) : (
+          <>
+            {agentServers.map((server) => (
+              <McpServerRow
+                key={server.mcp_server_id}
+                server={server}
+                busy={toggleServer.isPending || deleteServer.isPending}
+                onToggle={(enabled) =>
+                  toggleServer.mutate({
+                    serverId: server.mcp_server_id,
+                    enabled,
+                  })
+                }
+                onDelete={() => deleteServer.mutate(server.mcp_server_id)}
+              />
+            ))}
+            {inheritedServers.map((server) => (
+              <McpServerRow
+                key={`shared-${server.mcp_server_id}`}
+                server={server}
+                shared
+                busy={false}
+              />
+            ))}
+          </>
+        )}
+      </SettingsGroup>
+    </section>
+  );
+}
+
+function McpServerRow({
+  server,
+  shared = false,
+  busy,
+  onToggle,
+  onDelete,
+}: {
+  server: AgentMcpServer;
+  shared?: boolean;
+  busy: boolean;
+  onToggle?: (enabled: boolean) => void;
+  onDelete?: () => void;
+}) {
+  const t = useT();
+  const target =
+    server.transport === "stdio"
+      ? [server.command, ...server.args].filter(Boolean).join(" ")
+      : (server.url ?? "");
+  const transportLabel =
+    server.transport === "streamable_http"
+      ? "HTTP"
+      : server.transport === "sse"
+        ? "SSE"
+        : "Stdio";
+
+  return (
+    <SettingsRow icon={<Icon icon={PlugSocketIcon} size={16} />}>
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="truncate text-[13px] font-medium text-foreground">
+            {server.name}
+          </span>
+          <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+            {transportLabel}
+          </span>
+          {shared ? (
+            <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+              {t(m.sharedBadge)}
+            </span>
+          ) : null}
+          {server.auth_configured ? (
+            <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+              {t(m.authConfigured)}
+            </span>
+          ) : null}
+        </div>
+        {target ? (
+          <p className="truncate font-mono text-[11px] text-muted-foreground">
+            {target}
+          </p>
+        ) : null}
+        {server.secret_previews.length > 0 ? (
+          <div className="mt-1 flex flex-wrap gap-1">
+            {server.secret_previews.map((preview) => (
+              <span
+                key={`${preview.kind}-${preview.key}`}
+                className="rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+              >
+                {preview.key}: {preview.masked_preview}
+              </span>
+            ))}
+          </div>
+        ) : null}
+      </div>
+
+      {!shared && onToggle && onDelete ? (
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Button
+            size="compact"
+            tone="ghost"
+            disabled={busy}
+            aria-label={t(server.enabled ? m.disableServer : m.enableServer, {
+              name: server.name,
+            })}
+            onClick={() => onToggle(!server.enabled)}
+          >
+            {server.enabled ? t(m.enabled) : t(m.disabled)}
+          </Button>
+          <Button
+            size="compact"
+            tone="ghost"
+            disabled={busy}
+            data-voice-risk="never"
+            aria-label={t(m.removeServer, { name: server.name })}
+            onClick={onDelete}
+          >
+            <Icon icon={Delete02Icon} size={14} />
+          </Button>
+        </div>
+      ) : null}
+    </SettingsRow>
+  );
+}

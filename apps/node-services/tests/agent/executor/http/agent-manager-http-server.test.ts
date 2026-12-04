@@ -595,7 +595,10 @@ describe("AgentManager HTTP adapter", () => {
       serviceToken,
 
       port: 0,
-      localMcpRelay: { handle: async () => new Response("run-control") },
+      localMcpRelay: {
+        handle: async () => new Response("run-control"),
+        revokeByMcpId: () => 0,
+      },
     });
     servers.push(server);
     const address = await server.start();
@@ -820,7 +823,7 @@ describe("AgentManager HTTP adapter", () => {
       serviceToken,
       port: 0,
       runnerGateway: gateway,
-      localMcpRelay: { handle: relayHandle },
+      localMcpRelay: { handle: relayHandle, revokeByMcpId: () => 0 },
       async beforeReady(address) {
         restorationProbe = Promise.all([
           fetch(
@@ -847,6 +850,36 @@ describe("AgentManager HTTP adapter", () => {
       expect.any(Request),
     );
     expect(relayHandle).toHaveBeenCalledWith("relay-1", expect.any(Request));
+  });
+
+  it("revokes active local MCP relays by mcp_server_id via internal endpoint", async () => {
+    const revokeByMcpId = vi.fn(() => 2);
+    const server = createAgentManagerHttpServer({
+      api: new RecordingApi(),
+      serviceToken,
+      port: 0,
+      localMcpRelay: {
+        handle: async () => new Response("ok"),
+        revokeByMcpId,
+      },
+    });
+    servers.push(server);
+    const address = await server.start();
+
+    const response = await fetch(
+      `${address.url}/internal/v1/local-mcp-relay/revoke`,
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${serviceToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ mcp_server_id: "mcp_srv_123" }),
+      },
+    );
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ revoked_count: 2 });
+    expect(revokeByMcpId).toHaveBeenCalledWith("mcp_srv_123");
   });
 
   it("applies a registration change: an active Agent is refreshed, a revoked one deleted", async () => {

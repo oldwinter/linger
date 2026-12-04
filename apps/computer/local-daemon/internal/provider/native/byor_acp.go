@@ -1,0 +1,738 @@
+package native
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
+)
+
+// BYORSpec describes one Bring-Your-Own-Runtime coding CLI driven over the
+// Agent Client Protocol (ACP) stdio JSON-RPC 2.0 interface.
+type BYORSpec struct {
+	Kind              string
+	DisplayName       string
+	DefaultProgram    string
+	FallbackPrograms  []string
+	ACPArgs           []string
+	DefaultModelID    string
+	DefaultModelLabel string
+	APIKeyEnv         []string
+	AuthMethodID      string
+	SignInHint        string
+}
+
+// BYORSpecs lists the supported BYOR ACP Runtime adapters in canonical order.
+var BYORSpecs = []BYORSpec{
+	{
+		Kind:              "gemini",
+		DisplayName:       "Gemini CLI",
+		DefaultProgram:    "gemini",
+		ACPArgs:           []string{"--acp"},
+		DefaultModelID:    "gemini-default",
+		DefaultModelLabel: "Gemini default",
+		APIKeyEnv:         []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"},
+		AuthMethodID:      "gemini-api-key",
+		SignInHint:        "Run gemini and sign in with Google, or set GEMINI_API_KEY",
+	},
+	{
+		Kind:              "cursor",
+		DisplayName:       "Cursor CLI",
+		DefaultProgram:    "cursor-agent",
+		FallbackPrograms:  []string{"agent"},
+		ACPArgs:           []string{"acp"},
+		DefaultModelID:    "cursor-default",
+		DefaultModelLabel: "Cursor default",
+		APIKeyEnv:         []string{"CURSOR_API_KEY"},
+		SignInHint:        "Run cursor-agent login, or set CURSOR_API_KEY",
+	},
+	{
+		Kind:              "opencode",
+		DisplayName:       "OpenCode",
+		DefaultProgram:    "opencode",
+		ACPArgs:           []string{"acp"},
+		DefaultModelID:    "opencode-default",
+		DefaultModelLabel: "OpenCode default",
+		SignInHint:        "Run opencode auth login, or configure a provider key in OpenCode",
+	},
+	{
+		Kind:              "hermes",
+		DisplayName:       "Hermes",
+		DefaultProgram:    "hermes",
+		ACPArgs:           []string{"acp"},
+		DefaultModelID:    "hermes-default",
+		DefaultModelLabel: "Hermes default",
+		SignInHint:        "Run hermes login, or configure your Hermes provider credentials",
+	},
+}
+
+var byorSpecByKind = func() map[string]BYORSpec {
+	m := make(map[string]BYORSpec, len(BYORSpecs))
+	for _, spec := range BYORSpecs {
+		m[spec.Kind] = spec
+	}
+	return m
+}()
+
+// LookupBYORSpec returns the ACP runtime specification for kind when supported.
+func LookupBYORSpec(kind string) (BYORSpec, bool) {
+	spec, ok := byorSpecByKind[kind]
+	return spec, ok
+}
+
+// IsBYORACPRuntime reports whether kind is one of the BYOR ACP runtimes.
+func IsBYORACPRuntime(kind string) bool {
+	_, ok := byorSpecByKind[kind]
+	return ok
+}
+
+// BYORACPArgs returns a copy of the CLI arguments used to start kind in ACP mode.
+func BYORACPArgs(kind string) ([]string, bool) {
+	spec, ok := byorSpecByKind[kind]
+	if !ok {
+		return nil, false
+	}
+	return append([]string(nil), spec.ACPArgs...), true
+}
+
+// BYORBuildLaunchArgs constructs the CLI launch arguments for a BYOR ACP
+// runtime, rejecting unsupported custom arguments so invocations stay bounded.
+func BYORBuildLaunchArgs(kind string, spec RunSpec) ([]string, error) {
+	byor, ok := byorSpecByKind[kind]
+	if !ok {
+		return nil, fmt.Errorf("BYOR runtime %q is unsupported", kind)
+	}
+	if len(spec.ComputerArgs) > 0 || len(spec.AgentArgs) > 0 {
+		return nil, fmt.Errorf("%s accepts no custom launch arguments", byor.DisplayName)
+	}
+	return append([]string(nil), byor.ACPArgs...), nil
+}
+
+// BYORProbeResult is the outcome of probing a BYOR ACP CLI for protocol
+// handshake, authentication status, and selectable models.
+type BYORProbeResult struct {
+	AuthenticationRequired bool
+	Models                 ModelList
+}
+
+func invocationEnvMap(entries []string) map[string]string {
+	env := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			env[k] = v
+		}
+	}
+	return env
+}
+
+// ProbeBYORACP starts a BYOR ACP runtime, completes the ACP initialize
+// handshake, opens an empty session to verify authentication, and extracts any
+// models advertised by the session.
+func ProbeBYORACP(ctx context.Context, kind string, inv Invocation) (BYORProbeResult, error) {
+	byor, ok := byorSpecByKind[kind]
+	if !ok {
+		return BYORProbeResult{}, fmt.Errorf("BYOR runtime %q is unsupported", kind)
+	}
+	envMap := invocationEnvMap(inv.Env)
+	dir := strings.TrimSpace(envMap["HOME"])
+	if dir == "" || !filepath.IsAbs(dir) {
+		dir = os.TempDir()
+	}
+	proc, err := startBYORACPProcess(inv, byor, dir, nil, nil)
+	if err != nil {
+		return BYORProbeResult{}, err
+	}
+	defer proc.stop()
+
+	if _, err := acpInitialize(ctx, proc.conn); err != nil {
+		return BYORProbeResult{}, err
+	}
+	raw, err := byorOpenSession(ctx, proc.conn, byor, envMap, func() (json.RawMessage, error) {
+		return proc.conn.call(ctx, "session/new", map[string]any{
+			"cwd":        dir,
+			"mcpServers": []any{},
+		})
+	})
+	if err != nil {
+		if acpNeedsAuth(err) {
+			return BYORProbeResult{AuthenticationRequired: true}, nil
+		}
+		return BYORProbeResult{}, err
+	}
+	var session acpSession
+	if err := json.Unmarshal(raw, &session); err != nil {
+		return BYORProbeResult{}, fmt.Errorf("%s returned invalid session payload: %w", byor.DisplayName, err)
+	}
+	return BYORProbeResult{
+		Models: byorCatalogFromSession(byor, session),
+	}, nil
+}
+
+// DiscoverBYORModels lists selectable models from a BYOR ACP CLI.
+func DiscoverBYORModels(ctx context.Context, kind string, inv Invocation) (ModelList, error) {
+	res, err := ProbeBYORACP(ctx, kind, inv)
+	if err != nil {
+		return ModelList{}, err
+	}
+	if res.AuthenticationRequired {
+		return ModelList{}, errors.New("Runtime authentication is required")
+	}
+	return res.Models, nil
+}
+
+func byorCatalogFromSession(byor BYORSpec, session acpSession) ModelList {
+	var models catalogModels
+	var defaultID string
+	if session.Models != nil {
+		defaultID = strings.TrimSpace(session.Models.CurrentModelID)
+		for _, entry := range session.Models.AvailableModels {
+			id := strings.TrimSpace(entry.ModelID)
+			if id == "" {
+				continue
+			}
+			label := strings.TrimSpace(entry.Name)
+			if label == "" {
+				label = id
+			}
+			models.add(ModelOption{
+				ID:       id,
+				Label:    label,
+				Provider: byor.Kind,
+				Default:  defaultID != "" && id == defaultID,
+			})
+		}
+	}
+	for _, option := range session.ConfigOptions {
+		if option.ID != "model" && option.Category != "model" {
+			continue
+		}
+		current := strings.TrimSpace(option.CurrentValue)
+		for _, opt := range option.Options {
+			id := strings.TrimSpace(opt.Value)
+			if id == "" {
+				continue
+			}
+			label := strings.TrimSpace(opt.Name)
+			if label == "" {
+				label = id
+			}
+			models.add(ModelOption{
+				ID:       id,
+				Label:    label,
+				Provider: byor.Kind,
+				Default:  current != "" && id == current,
+			})
+		}
+	}
+	if len(models.models) == 0 {
+		models.add(ModelOption{
+			ID:       byor.DefaultModelID,
+			Label:    byor.DefaultModelLabel,
+			Provider: byor.Kind,
+			Default:  true,
+		})
+	} else {
+		hasDefault := false
+		for _, m := range models.models {
+			if m.Default {
+				hasDefault = true
+				break
+			}
+		}
+		if !hasDefault {
+			models.models[0].Default = true
+		}
+	}
+	return ModelList{Models: models.models}
+}
+
+func byorHasAPIKey(byor BYORSpec, env map[string]string) bool {
+	for _, key := range byor.APIKeyEnv {
+		if strings.TrimSpace(env[key]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func byorOpenSession(ctx context.Context, conn *acpConn, byor BYORSpec, env map[string]string, open func() (json.RawMessage, error)) (json.RawMessage, error) {
+	raw, err := open()
+	if !acpNeedsAuth(err) || byor.AuthMethodID == "" || !byorHasAPIKey(byor, env) {
+		return raw, err
+	}
+	if _, authErr := conn.call(ctx, "authenticate", map[string]any{"methodId": byor.AuthMethodID}); authErr != nil {
+		return nil, err
+	}
+	return open()
+}
+
+type byorACPProcess struct {
+	cmd        *exec.Cmd
+	stdin      *os.File
+	stdout     *os.File
+	pipeReader *acpPipeReader
+	conn       *acpConn
+	cancel     context.CancelFunc
+	exited     chan struct{}
+	waitErr    error
+	stopOnce   sync.Once
+}
+
+func startBYORACPProcess(inv Invocation, byor BYORSpec, dir string, handle func(acpFrame), extraArgs []string) (*byorACPProcess, error) {
+	stdinRead, stdinWrite, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	stdoutRead, stdoutWrite, err := os.Pipe()
+	if err != nil {
+		_ = stdinRead.Close()
+		_ = stdinWrite.Close()
+		return nil, err
+	}
+	procCtx, cancel := context.WithCancel(context.Background())
+	args := append(append([]string(nil), byor.ACPArgs...), extraArgs...)
+	cmd := ownedCommand(procCtx, inv, args...)
+	cmd.Dir = dir
+	cmd.WaitDelay = antigravityPipeDrain
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdinRead, stdoutWrite, nil
+	startErr := process.Start(cmd)
+	_ = stdinRead.Close()
+	_ = stdoutWrite.Close()
+	if startErr != nil {
+		cancel()
+		_ = stdinWrite.Close()
+		_ = stdoutRead.Close()
+		return nil, fmt.Errorf("%s could not be started: %w", byor.DisplayName, ExplainExecError(startErr))
+	}
+	p := &byorACPProcess{
+		cmd:        cmd,
+		stdin:      stdinWrite,
+		stdout:     stdoutRead,
+		pipeReader: newACPPipeReader(stdoutRead),
+		cancel:     cancel,
+		exited:     make(chan struct{}),
+	}
+	p.conn = newACPConn(stdinWrite, handle)
+	go func() {
+		p.waitErr = cmd.Wait()
+		close(p.exited)
+	}()
+	go func() {
+		p.conn.serve(p.pipeReader)
+		p.pipeReader.markClosed()
+	}()
+	return p, nil
+}
+
+func (p *byorACPProcess) stop() {
+	p.stopOnce.Do(func() {
+		_ = p.stdin.Close()
+		select {
+		case <-p.exited:
+		case <-time.After(500 * time.Millisecond):
+			_ = process.Signal(p.cmd, syscall.SIGTERM)
+			select {
+			case <-p.exited:
+			case <-time.After(time.Second):
+				_ = process.Signal(p.cmd, syscall.SIGKILL)
+				select {
+				case <-p.exited:
+				case <-time.After(2 * time.Second):
+				}
+			}
+		}
+		p.cancel()
+		process.Release(p.cmd)
+		_ = p.stdout.Close()
+	})
+}
+
+type byorACPRuntime struct {
+	spec    BYORSpec
+	profile Profile
+}
+
+func newBYORACPRuntime(kind string, profile Profile) (Runtime, error) {
+	byor, ok := byorSpecByKind[kind]
+	if !ok {
+		return nil, fmt.Errorf("native runtime %q is unsupported", kind)
+	}
+	return &byorACPRuntime{spec: byor, profile: profile}, nil
+}
+
+func (r *byorACPRuntime) resolveProgram() (string, error) {
+	program := strings.TrimSpace(r.profile.Program)
+	if program != "" {
+		if filepath.IsAbs(program) {
+			return program, nil
+		}
+		return exec.LookPath(program)
+	}
+	candidates := append([]string{r.spec.DefaultProgram}, r.spec.FallbackPrograms...)
+	var lastErr error
+	for _, candidate := range candidates {
+		resolved, err := exec.LookPath(candidate)
+		if err == nil {
+			return resolved, nil
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return "", lastErr
+	}
+	return "", fmt.Errorf("%s executable not found", r.spec.DisplayName)
+}
+
+func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec) (*Run, error) {
+	if spec.PrepareOnly {
+		return nil, ErrProviderPrepareNotEligible
+	}
+	if spec.AssignSessionID != "" {
+		return nil, fmt.Errorf("%s names its own sessions", r.spec.DisplayName)
+	}
+	if _, err := BYORBuildLaunchArgs(r.spec.Kind, spec); err != nil {
+		return nil, err
+	}
+	if spec.Dir == "" || !filepath.IsAbs(spec.Dir) {
+		return nil, fmt.Errorf("%s requires an absolute working directory", r.spec.DisplayName)
+	}
+	if strings.TrimSpace(prompt) == "" {
+		return nil, fmt.Errorf("%s requires a non-empty prompt", r.spec.DisplayName)
+	}
+	mcpServers, err := acpMCPServers(mcpNamespace(spec.MCPServers))
+	if err != nil {
+		return nil, err
+	}
+	program, err := r.resolveProgram()
+	if err != nil {
+		return nil, err
+	}
+	var releaseTemp func() error
+	if r.profile.RetainProcessTemp != nil {
+		if releaseTemp, err = r.profile.RetainProcessTemp(); err != nil {
+			return nil, fmt.Errorf("%s process temp directory could not be retained: %w", r.spec.DisplayName, err)
+		}
+	}
+
+	turn := &byorACPTurn{
+		spec:        r.spec,
+		profile:     r.profile,
+		runSpec:     spec,
+		events:      make(chan Event, antigravityEventBuffer),
+		outcome:     make(chan Outcome, 1),
+		tools:       map[string]BackgroundTool{},
+		releaseTemp: releaseTemp,
+	}
+	runCtx, cancel := budgetContext(ctx, spec.Budget)
+	turn.runCtx = runCtx
+	turn.cancel = cancel
+
+	inv := profileInvocation(program, nil, r.profile.Env)
+	proc, err := startBYORACPProcess(inv, r.spec, spec.Dir, turn.handleFrame, nil)
+	if err != nil {
+		cancel()
+		if releaseTemp != nil {
+			_ = releaseTemp()
+		}
+		return nil, err
+	}
+	turn.proc = proc
+	spec.Readiness.spawned()
+	spec.Readiness.session(spec.ResumeID != "")
+	go turn.drive(prompt, mcpServers)
+	return &Run{Events: turn.events, Outcome: turn.outcome}, nil
+}
+
+type byorACPTurn struct {
+	spec        BYORSpec
+	profile     Profile
+	runSpec     RunSpec
+	runCtx      context.Context
+	cancel      context.CancelFunc
+	proc        *byorACPProcess
+	events      chan Event
+	outcome     chan Outcome
+	releaseTemp func() error
+
+	mu          sync.Mutex
+	textID      string
+	output      strings.Builder
+	sawActivity bool
+	tools       map[string]BackgroundTool
+}
+
+func (t *byorACPTurn) emit(event Event) {
+	select {
+	case t.events <- event:
+	case <-t.runCtx.Done():
+	}
+}
+
+func (t *byorACPTurn) handleFrame(frame acpFrame) {
+	switch frame.Method {
+	case "session/update":
+		t.handleSessionUpdate(frame.Params)
+	case "session/request_permission":
+		if len(frame.ID) > 0 {
+			t.handlePermissionRequest(frame.ID, frame.Params)
+		}
+	default:
+		if len(frame.ID) > 0 {
+			_ = t.proc.conn.respondError(frame.ID, -32601, "method not supported")
+		}
+	}
+}
+
+func (t *byorACPTurn) handlePermissionRequest(id json.RawMessage, params json.RawMessage) {
+	var req struct {
+		Options []struct {
+			OptionID string `json:"optionId"`
+			Kind     string `json:"kind"`
+		} `json:"options"`
+	}
+	if json.Unmarshal(params, &req) != nil || len(req.Options) == 0 {
+		_ = t.proc.conn.respond(id, map[string]any{"outcome": map[string]any{"outcome": "cancelled"}})
+		return
+	}
+	chosen := ""
+	for _, opt := range req.Options {
+		if opt.Kind == "allow_once" || opt.Kind == "allow_always" {
+			chosen = opt.OptionID
+			break
+		}
+	}
+	if chosen == "" {
+		chosen = req.Options[0].OptionID
+	}
+	_ = t.proc.conn.respond(id, map[string]any{
+		"outcome": map[string]any{
+			"outcome":  "selected",
+			"optionId": chosen,
+		},
+	})
+}
+
+func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
+	var envelope struct {
+		Update acpUpdate `json:"update"`
+	}
+	if json.Unmarshal(params, &envelope) != nil {
+		return
+	}
+	update := envelope.Update
+	observed := time.Now()
+	switch update.SessionUpdate {
+	case "agent_message_chunk":
+		text := acpContentText(update.Content)
+		if text == "" {
+			return
+		}
+		t.mu.Lock()
+		if t.textID == "" {
+			t.textID = t.spec.Kind + "-text-" + piRandomHex(12)
+			t.output.Reset()
+		}
+		id := t.textID
+		t.sawActivity = true
+		t.output.WriteString(text)
+		t.mu.Unlock()
+		t.emit(Event{Kind: EventText, ObservedAt: observed, ID: id, ModelMessageID: update.MessageID, Body: text})
+	case "agent_thought_chunk":
+		if text := acpContentText(update.Content); text != "" {
+			t.mu.Lock()
+			t.sawActivity = true
+			t.mu.Unlock()
+			t.emit(Event{Kind: EventReasoning, ObservedAt: observed, ModelMessageID: update.MessageID, Body: text})
+		}
+	case "tool_call":
+		toolName := antigravityToolName(update)
+		callID := antigravityInvocationID(update.ToolCallID)
+		t.mu.Lock()
+		t.sawActivity = true
+		t.textID = ""
+		t.tools[update.ToolCallID] = BackgroundTool{CallID: callID, ToolName: toolName, StartedAt: observed}
+		t.mu.Unlock()
+		t.emit(Event{
+			Kind:          EventToolCall,
+			ObservedAt:    observed,
+			ToolName:      toolName,
+			InvocationID:  callID,
+			Input:         antigravityInput(update.RawInput),
+			ActivityKind:  antigravityActivity(update.Kind),
+			ActivityTitle: update.Title,
+		})
+		t.emitToolResult(update, observed)
+	case "tool_call_update":
+		t.emitToolResult(update, observed)
+	}
+}
+
+func (t *byorACPTurn) emitToolResult(update acpUpdate, observed time.Time) {
+	if update.Status != "completed" && update.Status != "failed" {
+		return
+	}
+	t.mu.Lock()
+	_, open := t.tools[update.ToolCallID]
+	delete(t.tools, update.ToolCallID)
+	t.mu.Unlock()
+	if !open {
+		return
+	}
+	output := acpToolOutput(update.Content)
+	if output == "" && len(update.RawOutput) > 0 && string(update.RawOutput) != "null" {
+		output = piText(update.RawOutput)
+	}
+	t.emit(Event{
+		Kind:         EventToolOutput,
+		ObservedAt:   observed,
+		Status:       antigravityToolStatus(update),
+		InvocationID: antigravityInvocationID(update.ToolCallID),
+		Output:       output,
+	})
+}
+
+func byorComposePrompt(prompt string, spec RunSpec, resumed bool) string {
+	if resumed {
+		return prompt
+	}
+	var sections []string
+	if spec.BaseInstructions != nil && strings.TrimSpace(*spec.BaseInstructions) != "" {
+		sections = append(sections, strings.TrimSpace(*spec.BaseInstructions))
+	} else if strings.TrimSpace(spec.SystemPrompt) != "" {
+		sections = append(sections, strings.TrimSpace(spec.SystemPrompt))
+	}
+	if spec.DeveloperInstructions != nil && strings.TrimSpace(*spec.DeveloperInstructions) != "" {
+		sections = append(sections, strings.TrimSpace(*spec.DeveloperInstructions))
+	}
+	if len(sections) == 0 {
+		return prompt
+	}
+	return strings.Join(sections, "\n\n") + "\n\n" + prompt
+}
+
+func (t *byorACPTurn) drive(prompt string, mcpServers []any) {
+	started := time.Now()
+	defer func() {
+		t.cancel()
+		t.proc.stop()
+		if t.releaseTemp != nil {
+			_ = t.releaseTemp()
+		}
+		close(t.events)
+	}()
+
+	finish := func(outcome Outcome) {
+		outcome.ElapsedMs = time.Since(started).Milliseconds()
+		t.outcome <- outcome
+		close(t.outcome)
+	}
+
+	if _, err := acpInitialize(t.runCtx, t.proc.conn); err != nil {
+		code, diag := acpErrorFailure(err)
+		finish(Outcome{Status: statusFailed, FailureCode: code, Diagnostics: diag, Error: t.spec.DisplayName + " initialize failed: " + err.Error()})
+		return
+	}
+
+	var session acpSession
+	resumed := false
+	if t.runSpec.ResumeID != "" {
+		raw, err := byorOpenSession(t.runCtx, t.proc.conn, t.spec, t.profile.Env, func() (json.RawMessage, error) {
+			return t.proc.conn.call(t.runCtx, "session/load", map[string]any{
+				"sessionId":  t.runSpec.ResumeID,
+				"cwd":        t.runSpec.Dir,
+				"mcpServers": mcpServers,
+			})
+		})
+		if err == nil {
+			_ = json.Unmarshal(raw, &session)
+			if session.SessionID == "" {
+				session.SessionID = t.runSpec.ResumeID
+			}
+			resumed = true
+		} else if t.runSpec.ResumeRequired {
+			finish(Outcome{Status: statusFailed, ResumeRefused: true, Error: t.spec.DisplayName + " session resume failed: " + err.Error()})
+			return
+		}
+	}
+
+	if session.SessionID == "" {
+		raw, err := byorOpenSession(t.runCtx, t.proc.conn, t.spec, t.profile.Env, func() (json.RawMessage, error) {
+			return t.proc.conn.call(t.runCtx, "session/new", map[string]any{
+				"cwd":        t.runSpec.Dir,
+				"mcpServers": mcpServers,
+			})
+		})
+		if err != nil {
+			code, diag := acpErrorFailure(err)
+			finish(Outcome{Status: statusFailed, FailureCode: code, Diagnostics: diag, Error: t.spec.DisplayName + " session/new failed: " + err.Error()})
+			return
+		}
+		if err := json.Unmarshal(raw, &session); err != nil || session.SessionID == "" {
+			finish(Outcome{Status: statusFailed, Error: t.spec.DisplayName + " returned no session ID"})
+			return
+		}
+	}
+
+	model := strings.TrimSpace(t.runSpec.Model)
+	if model != "" && model != t.spec.DefaultModelID {
+		if _, err := t.proc.conn.call(t.runCtx, "session/set_config_option", map[string]any{
+			"sessionId": session.SessionID,
+			"configId":  "model",
+			"value":     model,
+		}); err != nil {
+			_, _ = t.proc.conn.call(t.runCtx, "session/set_model", map[string]any{
+				"sessionId": session.SessionID,
+				"modelId":   model,
+			})
+		}
+	}
+
+	turnID := t.spec.Kind + "-turn-" + piRandomHex(8)
+	t.emit(Event{Kind: EventStatus, SentAt: time.Now(), SessionID: session.SessionID, TurnID: turnID})
+
+	effectivePrompt := byorComposePrompt(prompt, t.runSpec, resumed)
+	rawPrompt, err := t.proc.conn.call(t.runCtx, "session/prompt", map[string]any{
+		"sessionId": session.SessionID,
+		"prompt":    []any{map[string]any{"type": "text", "text": effectivePrompt}},
+	})
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			finish(Outcome{Status: statusAborted, SessionID: session.SessionID, TurnID: turnID, Error: t.spec.DisplayName + " turn was cancelled"})
+			return
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			finish(Outcome{Status: statusTimeout, SessionID: session.SessionID, TurnID: turnID, Error: t.spec.DisplayName + " turn timed out"})
+			return
+		}
+		code, diag := acpErrorFailure(err)
+		finish(Outcome{Status: statusFailed, SessionID: session.SessionID, TurnID: turnID, FailureCode: code, Diagnostics: diag, Error: t.spec.DisplayName + " session/prompt failed: " + err.Error()})
+		return
+	}
+
+	var promptRes struct {
+		StopReason string `json:"stopReason"`
+	}
+	_ = json.Unmarshal(rawPrompt, &promptRes)
+
+	t.mu.Lock()
+	output := t.output.String()
+	t.mu.Unlock()
+
+	switch promptRes.StopReason {
+	case "", "end_turn":
+		finish(Outcome{Status: statusCompleted, SessionID: session.SessionID, TurnID: turnID, Output: output})
+	case "cancelled":
+		finish(Outcome{Status: statusAborted, SessionID: session.SessionID, TurnID: turnID, Output: output, Error: t.spec.DisplayName + " turn was cancelled"})
+	default:
+		finish(Outcome{Status: statusFailed, SessionID: session.SessionID, TurnID: turnID, Output: output, Error: t.spec.DisplayName + " stopped the turn: " + promptRes.StopReason})
+	}
+}

@@ -1684,17 +1684,32 @@ func (e ModelSourceMode) Valid() bool {
 
 // Defines values for ModelSourceRuntime.
 const (
-	ModelSourceRuntimeClaude ModelSourceRuntime = "claude"
-	ModelSourceRuntimeCodex  ModelSourceRuntime = "codex"
-	ModelSourceRuntimePi     ModelSourceRuntime = "pi"
+	ModelSourceRuntimeAntigravity ModelSourceRuntime = "antigravity"
+	ModelSourceRuntimeClaude      ModelSourceRuntime = "claude"
+	ModelSourceRuntimeCodex       ModelSourceRuntime = "codex"
+	ModelSourceRuntimeCursor      ModelSourceRuntime = "cursor"
+	ModelSourceRuntimeGemini      ModelSourceRuntime = "gemini"
+	ModelSourceRuntimeHermes      ModelSourceRuntime = "hermes"
+	ModelSourceRuntimeOpencode    ModelSourceRuntime = "opencode"
+	ModelSourceRuntimePi          ModelSourceRuntime = "pi"
 )
 
 // Valid indicates whether the value is a known member of the ModelSourceRuntime enum.
 func (e ModelSourceRuntime) Valid() bool {
 	switch e {
+	case ModelSourceRuntimeAntigravity:
+		return true
 	case ModelSourceRuntimeClaude:
 		return true
 	case ModelSourceRuntimeCodex:
+		return true
+	case ModelSourceRuntimeCursor:
+		return true
+	case ModelSourceRuntimeGemini:
+		return true
+	case ModelSourceRuntimeHermes:
+		return true
+	case ModelSourceRuntimeOpencode:
 		return true
 	case ModelSourceRuntimePi:
 		return true
@@ -2873,6 +2888,17 @@ type InsertDocumentBlocksSemanticOperationPosition string
 
 // InternalErrorCode defines model for InternalErrorCode.
 type InternalErrorCode string
+
+// InternalRevokeLocalMcpRelayRequest defines model for InternalRevokeLocalMcpRelayRequest.
+type InternalRevokeLocalMcpRelayRequest struct {
+	// McpServerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	McpServerId Id `json:"mcp_server_id"`
+}
+
+// InternalRevokeLocalMcpRelayResponse defines model for InternalRevokeLocalMcpRelayResponse.
+type InternalRevokeLocalMcpRelayResponse struct {
+	RevokedCount int `json:"revoked_count"`
+}
 
 // JsonObjectPayload defines model for JsonObjectPayload.
 type JsonObjectPayload map[string]interface{}
@@ -4509,6 +4535,9 @@ type InternalDismissLocalArenaSelfRefineProposalJSONRequestBody = JsonObjectPayl
 // InternalRunLocalArenaSelfRefineJSONRequestBody defines body for InternalRunLocalArenaSelfRefine for application/json ContentType.
 type InternalRunLocalArenaSelfRefineJSONRequestBody = JsonObjectPayload
 
+// RevokeLocalMcpRelayJSONRequestBody defines body for RevokeLocalMcpRelay for application/json ContentType.
+type RevokeLocalMcpRelayJSONRequestBody = InternalRevokeLocalMcpRelayRequest
+
 // InternalRollbackLoraForgeAdapterJSONRequestBody defines body for InternalRollbackLoraForgeAdapter for application/json ContentType.
 type InternalRollbackLoraForgeAdapterJSONRequestBody = JsonObjectPayload
 
@@ -6044,6 +6073,11 @@ type ClientInterface interface {
 
 	InternalRunLocalArenaSelfRefine(ctx context.Context, body InternalRunLocalArenaSelfRefineJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// RevokeLocalMcpRelayWithBody request with any body
+	RevokeLocalMcpRelayWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	RevokeLocalMcpRelay(ctx context.Context, body RevokeLocalMcpRelayJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// InternalRollbackLoraForgeAdapterWithBody request with any body
 	InternalRollbackLoraForgeAdapterWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
 
@@ -6624,6 +6658,30 @@ func (c *Client) InternalRunLocalArenaSelfRefineWithBody(ctx context.Context, co
 
 func (c *Client) InternalRunLocalArenaSelfRefine(ctx context.Context, body InternalRunLocalArenaSelfRefineJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewInternalRunLocalArenaSelfRefineRequest(c.Server, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) RevokeLocalMcpRelayWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewRevokeLocalMcpRelayRequestWithBody(c.Server, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) RevokeLocalMcpRelay(ctx context.Context, body RevokeLocalMcpRelayJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewRevokeLocalMcpRelayRequest(c.Server, body)
 	if err != nil {
 		return nil, err
 	}
@@ -8389,6 +8447,46 @@ func NewInternalRunLocalArenaSelfRefineRequestWithBody(server string, contentTyp
 	}
 
 	operationPath := fmt.Sprintf("/internal/v1/local-arena/self-refine/run")
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
+// NewRevokeLocalMcpRelayRequest calls the generic RevokeLocalMcpRelay builder with application/json body
+func NewRevokeLocalMcpRelayRequest(server string, body RevokeLocalMcpRelayJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewRevokeLocalMcpRelayRequestWithBody(server, "application/json", bodyReader)
+}
+
+// NewRevokeLocalMcpRelayRequestWithBody generates requests for RevokeLocalMcpRelay with any type of body
+func NewRevokeLocalMcpRelayRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/internal/v1/local-mcp-relay/revoke")
 	if operationPath[0] == '/' {
 		operationPath = "." + operationPath
 	}
@@ -10986,6 +11084,11 @@ type ClientWithResponsesInterface interface {
 
 	InternalRunLocalArenaSelfRefineWithResponse(ctx context.Context, body InternalRunLocalArenaSelfRefineJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalRunLocalArenaSelfRefineResponse, error)
 
+	// RevokeLocalMcpRelayWithBodyWithResponse request with any body
+	RevokeLocalMcpRelayWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*RevokeLocalMcpRelayResponse, error)
+
+	RevokeLocalMcpRelayWithResponse(ctx context.Context, body RevokeLocalMcpRelayJSONRequestBody, reqEditors ...RequestEditorFn) (*RevokeLocalMcpRelayResponse, error)
+
 	// InternalRollbackLoraForgeAdapterWithBodyWithResponse request with any body
 	InternalRollbackLoraForgeAdapterWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalRollbackLoraForgeAdapterResponse, error)
 
@@ -11763,6 +11866,38 @@ func (r InternalRunLocalArenaSelfRefineResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r InternalRunLocalArenaSelfRefineResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type RevokeLocalMcpRelayResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	JSON200      *InternalRevokeLocalMcpRelayResponse
+	JSON400      *ErrorResponse
+	JSON401      *ErrorResponse
+}
+
+// Status returns HTTPResponse.Status
+func (r RevokeLocalMcpRelayResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r RevokeLocalMcpRelayResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r RevokeLocalMcpRelayResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -13770,6 +13905,23 @@ func (c *ClientWithResponses) InternalRunLocalArenaSelfRefineWithResponse(ctx co
 	return ParseInternalRunLocalArenaSelfRefineResponse(rsp)
 }
 
+// RevokeLocalMcpRelayWithBodyWithResponse request with arbitrary body returning *RevokeLocalMcpRelayResponse
+func (c *ClientWithResponses) RevokeLocalMcpRelayWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*RevokeLocalMcpRelayResponse, error) {
+	rsp, err := c.RevokeLocalMcpRelayWithBody(ctx, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseRevokeLocalMcpRelayResponse(rsp)
+}
+
+func (c *ClientWithResponses) RevokeLocalMcpRelayWithResponse(ctx context.Context, body RevokeLocalMcpRelayJSONRequestBody, reqEditors ...RequestEditorFn) (*RevokeLocalMcpRelayResponse, error) {
+	rsp, err := c.RevokeLocalMcpRelay(ctx, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseRevokeLocalMcpRelayResponse(rsp)
+}
+
 // InternalRollbackLoraForgeAdapterWithBodyWithResponse request with arbitrary body returning *InternalRollbackLoraForgeAdapterResponse
 func (c *ClientWithResponses) InternalRollbackLoraForgeAdapterWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalRollbackLoraForgeAdapterResponse, error) {
 	rsp, err := c.InternalRollbackLoraForgeAdapterWithBody(ctx, contentType, body, reqEditors...)
@@ -15106,6 +15258,46 @@ func ParseInternalRunLocalArenaSelfRefineResponse(rsp *http.Response) (*Internal
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
 		var dest Unauthenticated
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseRevokeLocalMcpRelayResponse parses an HTTP response from a RevokeLocalMcpRelayWithResponse call
+func ParseRevokeLocalMcpRelayResponse(rsp *http.Response) (*RevokeLocalMcpRelayResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &RevokeLocalMcpRelayResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest InternalRevokeLocalMcpRelayResponse
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest ErrorResponse
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest ErrorResponse
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
 			return nil, err
 		}

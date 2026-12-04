@@ -72,7 +72,7 @@ export function AccountSettingsPage() {
   const [changeAccountOpen, setChangeAccountOpen] = useState(false);
   const [changePasswordOpen, setChangePasswordOpen] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const modelsHref = `/t/${encodeURIComponent(tenantId)}/settings/models`;
+  const modelsHref = `/t/${encodeURIComponent(tenantId)}/settings/models?tab=byok`;
 
   return (
     <div className="mx-auto flex w-full max-w-(--app-settings-width) flex-col gap-8 pb-4">

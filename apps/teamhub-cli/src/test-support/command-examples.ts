@@ -135,6 +135,7 @@ export const commandExamples: Record<string, string[]> = {
   web_open: ["https://example.com/page", "--backend", "tavily"],
   list_web_backends: ["--backend", "you"],
   connect_web_backend: ["tavily"],
+  list_mcp_servers: [],
   read_computer_permissions: [],
   request_computer_permission: ["--permissions", "screen_recording"],
   ask_herdr_pane: [

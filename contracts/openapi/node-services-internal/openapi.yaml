@@ -1723,6 +1723,35 @@ paths:
     $ref: "../paths/node-services-internal-local-ai-lab.yaml#/loraForgeSandboxRate"
   /v1/voice-companion/health:
     $ref: "../paths/node-services-internal-local-ai-lab.yaml#/voiceCompanionHealth"
+  /internal/v1/local-mcp-relay/revoke:
+    post:
+      operationId: revokeLocalMcpRelay
+      summary: Immediately invalidate all active Local MCP Relay routes for an MCP server and abort in-flight upstream requests.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-mcp-servers.yaml#/components/schemas/InternalRevokeLocalMcpRelayRequest"
+      responses:
+        "200":
+          description: Active relay authorities revoked.
+          content:
+            application/json:
+              schema:
+                $ref: "../components/agent-mcp-servers.yaml#/components/schemas/InternalRevokeLocalMcpRelayResponse"
+        "400":
+          description: Request is invalid.
+          content:
+            application/json:
+              schema:
+                $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+        "401":
+          description: Service bearer is missing or invalid.
+          content:
+            application/json:
+              schema:
+                $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
 components:
   securitySchemes:
     agentManagementBearer:

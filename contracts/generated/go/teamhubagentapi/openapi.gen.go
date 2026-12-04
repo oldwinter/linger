@@ -500,6 +500,63 @@ func (e AgentKnowledgeSearchRequestScope) Valid() bool {
 	}
 }
 
+// Defines values for AgentMcpSecretPreviewKind.
+const (
+	Env    AgentMcpSecretPreviewKind = "env"
+	Header AgentMcpSecretPreviewKind = "header"
+)
+
+// Valid indicates whether the value is a known member of the AgentMcpSecretPreviewKind enum.
+func (e AgentMcpSecretPreviewKind) Valid() bool {
+	switch e {
+	case Env:
+		return true
+	case Header:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentMcpServerScope.
+const (
+	AgentMcpServerScopeAgent        AgentMcpServerScope = "agent"
+	AgentMcpServerScopeTenantShared AgentMcpServerScope = "tenant_shared"
+)
+
+// Valid indicates whether the value is a known member of the AgentMcpServerScope enum.
+func (e AgentMcpServerScope) Valid() bool {
+	switch e {
+	case AgentMcpServerScopeAgent:
+		return true
+	case AgentMcpServerScopeTenantShared:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentMcpTransport.
+const (
+	AgentMcpTransportSse            AgentMcpTransport = "sse"
+	AgentMcpTransportStdio          AgentMcpTransport = "stdio"
+	AgentMcpTransportStreamableHttp AgentMcpTransport = "streamable_http"
+)
+
+// Valid indicates whether the value is a known member of the AgentMcpTransport enum.
+func (e AgentMcpTransport) Valid() bool {
+	switch e {
+	case AgentMcpTransportSse:
+		return true
+	case AgentMcpTransportStdio:
+		return true
+	case AgentMcpTransportStreamableHttp:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentMessageCommitResponseTargetType.
 const (
 	AgentMessageCommitResponseTargetTypeRoom   AgentMessageCommitResponseTargetType = "room"
@@ -2294,6 +2351,12 @@ type AgentCheckTaskResponse struct {
 	Tasks *[]AgentTaskSummary `json:"tasks,omitempty"`
 }
 
+// AgentCliMcpServerListResponse Masked MCP server summary visible to an Agent via the TeamHub CLI.
+type AgentCliMcpServerListResponse struct {
+	InheritSharedMcps bool             `json:"inherit_shared_mcps"`
+	Servers           []AgentMcpServer `json:"servers"`
+}
+
 // AgentConnectedApp defines model for AgentConnectedApp.
 type AgentConnectedApp struct {
 	AppKey        string `json:"app_key"`
@@ -2850,6 +2913,47 @@ type AgentListConnectedAppsResponse struct {
 type AgentListRoutinesResponse struct {
 	Routines []AgentRoutine `json:"routines"`
 }
+
+// AgentMcpSecretPreview Redacted summary of one stored secret header or environment variable. Plaintext secret values are never returned by public or Agent APIs.
+type AgentMcpSecretPreview struct {
+	Key           string                    `json:"key"`
+	Kind          AgentMcpSecretPreviewKind `json:"kind"`
+	MaskedPreview string                    `json:"masked_preview"`
+}
+
+// AgentMcpSecretPreviewKind defines model for AgentMcpSecretPreview.Kind.
+type AgentMcpSecretPreviewKind string
+
+// AgentMcpServer External MCP server configuration returned without plaintext secrets.
+type AgentMcpServer struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId   *Id       `json:"agent_actor_id,omitempty"`
+	AllowedTools   []string  `json:"allowed_tools"`
+	Args           []string  `json:"args"`
+	AuthConfigured bool      `json:"auth_configured"`
+	Command        *string   `json:"command,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+	Enabled        bool      `json:"enabled"`
+
+	// McpServerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	McpServerId Id     `json:"mcp_server_id"`
+	Name        string `json:"name"`
+
+	// Scope Whether an MCP server belongs to one Agent or is shared across the Tenant.
+	Scope          AgentMcpServerScope     `json:"scope"`
+	SecretPreviews []AgentMcpSecretPreview `json:"secret_previews"`
+
+	// Transport Transport protocol for an external Agent MCP server.
+	Transport AgentMcpTransport `json:"transport"`
+	UpdatedAt time.Time         `json:"updated_at"`
+	Url       *string           `json:"url,omitempty"`
+}
+
+// AgentMcpServerScope Whether an MCP server belongs to one Agent or is shared across the Tenant.
+type AgentMcpServerScope string
+
+// AgentMcpTransport Transport protocol for an external Agent MCP server.
+type AgentMcpTransport string
 
 // AgentMessageCommitMultipart defines model for AgentMessageCommitMultipart.
 type AgentMessageCommitMultipart struct {

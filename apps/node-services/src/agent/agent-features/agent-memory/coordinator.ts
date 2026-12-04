@@ -525,7 +525,15 @@ export class AgentMemoryCoordinator {
        */
       canReadHistory?: (
         computerId: string,
-        runtimeType: "codex" | "claude" | "pi" | "antigravity",
+        runtimeType:
+          | "codex"
+          | "claude"
+          | "pi"
+          | "antigravity"
+          | "gemini"
+          | "cursor"
+          | "opencode"
+          | "hermes",
       ) => boolean;
       now?: () => number;
     },

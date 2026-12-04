@@ -219,10 +219,19 @@ func validateRuntimeHomeIdentity(root string, identity RuntimeHomeIdentity) erro
 		return errors.New("Runtime home root must be absolute")
 	}
 	if identity.TenantID == "" || identity.OwnerActorID == "" || identity.AgentID == "" ||
-		identity.ScopeID == "" || (identity.ProviderType != "codex" && identity.ProviderType != "claude" && identity.ProviderType != "pi" && identity.ProviderType != "antigravity") {
+		identity.ScopeID == "" || !isSupportedProviderType(identity.ProviderType) {
 		return errors.New("Runtime home identity is incomplete")
 	}
 	return nil
+}
+
+func isSupportedProviderType(providerType string) bool {
+	switch providerType {
+	case "codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes":
+		return true
+	default:
+		return false
+	}
 }
 
 func runtimeHomeDigest(identity RuntimeHomeIdentity) (string, error) {

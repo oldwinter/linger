@@ -20,8 +20,11 @@ export interface McpDescriptor {
   readonly mcpId: string;
   readonly manifestVersion: string;
   readonly name: string;
-  readonly transport: "streamable_http";
+  readonly transport: "streamable_http" | "sse" | "stdio";
   readonly url: string;
+  readonly command?: string;
+  readonly args?: readonly string[];
+  readonly hasCredentials?: boolean;
   readonly allowedTools: readonly string[];
 }
 
@@ -176,23 +179,80 @@ const snapshotMcp = (
   assertPlainObject(value, field);
   assertExactKeys(
     value,
-    ["mcpId", "manifestVersion", "name", "transport", "url", "allowedTools"],
+    [
+      "mcpId",
+      "manifestVersion",
+      "name",
+      "transport",
+      "url",
+      "command",
+      "args",
+      "hasCredentials",
+      "allowedTools",
+    ],
     field,
-    true,
+    false,
   );
+  for (const requiredKey of [
+    "mcpId",
+    "manifestVersion",
+    "name",
+    "transport",
+    "url",
+    "allowedTools",
+  ] as const) {
+    if (!Object.hasOwn(value, requiredKey)) {
+      throw new TypeError(`${field}.${requiredKey} is required`);
+    }
+  }
   assertIdentifier(value.mcpId, `${field}.mcpId`);
   assertManifestVersion(value.manifestVersion, `${field}.manifestVersion`);
   assertName(value.name, `${field}.name`);
-  if (value.transport !== "streamable_http") {
-    throw new TypeError(`${field}.transport must be "streamable_http"`);
-  }
-  assertMcpUrl(value.url, `${field}.url`);
   if (
-    !Array.isArray(value.allowedTools) ||
-    value.allowedTools.length === 0 ||
-    value.allowedTools.length > 100
+    value.transport !== "streamable_http" &&
+    value.transport !== "sse" &&
+    value.transport !== "stdio"
   ) {
-    throw new TypeError(`${field}.allowedTools must contain 1 to 100 tools`);
+    throw new TypeError(
+      `${field}.transport must be "streamable_http", "sse", or "stdio"`,
+    );
+  }
+  if (value.transport === "stdio") {
+    if (typeof value.url !== "string") {
+      throw new TypeError(`${field}.url must be a string`);
+    }
+    if (
+      typeof value.command !== "string" ||
+      value.command.trim().length === 0 ||
+      value.command.length > 128
+    ) {
+      throw new TypeError(`${field}.command is required for stdio transport`);
+    }
+  } else {
+    assertMcpUrl(value.url, `${field}.url`);
+  }
+  let args: readonly string[] | undefined;
+  if (value.args !== undefined) {
+    if (!Array.isArray(value.args) || value.args.length > 32) {
+      throw new TypeError(`${field}.args must contain at most 32 strings`);
+    }
+    args = Object.freeze(
+      value.args.map((arg, index) => {
+        if (typeof arg !== "string" || arg.length > 1_024) {
+          throw new TypeError(`${field}.args[${index}] must be a string`);
+        }
+        return arg;
+      }),
+    );
+  }
+  if (
+    value.hasCredentials !== undefined &&
+    typeof value.hasCredentials !== "boolean"
+  ) {
+    throw new TypeError(`${field}.hasCredentials must be a boolean`);
+  }
+  if (!Array.isArray(value.allowedTools) || value.allowedTools.length > 100) {
+    throw new TypeError(`${field}.allowedTools must contain 0 to 100 tools`);
   }
   const allowedTools = value.allowedTools.map((tool, index) => {
     if (typeof tool !== "string" || tool.length === 0) {
@@ -210,8 +270,13 @@ const snapshotMcp = (
     mcpId: value.mcpId,
     manifestVersion: value.manifestVersion,
     name: value.name,
-    transport: "streamable_http",
+    transport: value.transport,
     url: value.url,
+    ...(value.command !== undefined ? { command: value.command } : {}),
+    ...(args !== undefined ? { args } : {}),
+    ...(value.hasCredentials !== undefined
+      ? { hasCredentials: value.hasCredentials }
+      : {}),
     allowedTools: Object.freeze(allowedTools),
   });
 };

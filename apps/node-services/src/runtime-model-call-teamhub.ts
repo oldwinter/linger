@@ -13,7 +13,15 @@ import {
 
 type AnotherMePlacement = components["schemas"]["AnotherMePlacement"];
 
-export type LocalRuntimeType = "codex" | "claude" | "pi" | "antigravity";
+export type LocalRuntimeType =
+  | "codex"
+  | "claude"
+  | "pi"
+  | "antigravity"
+  | "gemini"
+  | "cursor"
+  | "opencode"
+  | "hermes";
 
 export interface ModelOwner {
   readonly tenantId: string;
@@ -187,6 +195,10 @@ function isPlacementItem(item: unknown): item is AnotherMePlacement {
     (item.local_runtime_type === "codex" ||
       item.local_runtime_type === "claude" ||
       item.local_runtime_type === "pi" ||
-      item.local_runtime_type === "antigravity")
+      item.local_runtime_type === "antigravity" ||
+      item.local_runtime_type === "gemini" ||
+      item.local_runtime_type === "cursor" ||
+      item.local_runtime_type === "opencode" ||
+      item.local_runtime_type === "hermes")
   );
 }

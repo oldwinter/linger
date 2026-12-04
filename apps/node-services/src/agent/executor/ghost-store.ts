@@ -419,6 +419,11 @@ const projectSnapshot = (
         name: server.name,
         transport: server.transport,
         url: server.url,
+        ...(server.command !== undefined ? { command: server.command } : {}),
+        ...(server.args !== undefined ? { args: server.args } : {}),
+        ...(server.has_credentials !== undefined
+          ? { hasCredentials: server.has_credentials }
+          : {}),
         allowedTools: server.allowed_tools,
       })),
     }),

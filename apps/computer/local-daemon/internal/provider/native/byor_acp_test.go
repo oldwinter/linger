@@ -1,0 +1,287 @@
+package native
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+// TestBYORACPHelperProcess acts as a cross-platform fake ACP CLI binary when
+// invoked with GO_WANT_BYOR_ACP_HELPER=1 in unit tests.
+func TestBYORACPHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_BYOR_ACP_HELPER") != "1" {
+		return
+	}
+	mode := os.Getenv("BYOR_ACP_MODE")
+	args := os.Args
+	for i, arg := range args {
+		if arg == "--" {
+			args = args[i+1:]
+			break
+		}
+	}
+	wantArg := os.Getenv("BYOR_ACP_EXPECT_ARG")
+	if wantArg != "" && (len(args) == 0 || args[0] != wantArg) {
+		fmt.Fprintf(os.Stderr, "unexpected acp arg: %v want %q\n", args, wantArg)
+		os.Exit(2)
+	}
+
+	authenticated := mode != "auth_required"
+	scanner := bufio.NewScanner(os.Stdin)
+	encoder := json.NewEncoder(os.Stdout)
+	for scanner.Scan() {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if json.Unmarshal(scanner.Bytes(), &req) != nil {
+			continue
+		}
+		switch req.Method {
+		case "initialize":
+			_ = encoder.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"protocolVersion": 1,
+				},
+			})
+		case "authenticate":
+			if mode == "auth_required" && os.Getenv("GEMINI_API_KEY") != "" {
+				authenticated = true
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{},
+				})
+				continue
+			}
+			_ = encoder.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"error":   map[string]any{"code": -32000, "message": "auth failed"},
+			})
+		case "session/new":
+			if !authenticated {
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"error":   map[string]any{"code": -32000, "message": "authentication required"},
+				})
+				continue
+			}
+			result := map[string]any{"sessionId": "sess-byor-1"}
+			if mode != "no_models" {
+				result["models"] = map[string]any{
+					"currentModelId": "model-pro",
+					"availableModels": []any{
+						map[string]any{"modelId": "model-pro", "name": "Model Pro"},
+						map[string]any{"modelId": "model-fast", "name": "Model Fast"},
+					},
+				}
+			}
+			_ = encoder.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  result,
+			})
+		case "session/set_config_option", "session/set_model":
+			_ = encoder.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{},
+			})
+		case "session/prompt":
+			var p struct {
+				Prompt []struct {
+					Text string `json:"text"`
+				} `json:"prompt"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			promptText := ""
+			if len(p.Prompt) > 0 {
+				promptText = p.Prompt[0].Text
+			}
+			_ = encoder.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"update": map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "echo:" + promptText},
+					},
+				},
+			})
+			_ = encoder.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"stopReason": "end_turn"},
+			})
+		}
+	}
+	os.Exit(0)
+}
+
+func byorHelperInvocation(t *testing.T, extraEnv map[string]string) Invocation {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("resolve test executable: %v", err)
+	}
+	env := map[string]string{
+		"GO_WANT_BYOR_ACP_HELPER": "1",
+		"HOME":                    t.TempDir(),
+	}
+	for k, v := range extraEnv {
+		env[k] = v
+	}
+	return NewInvocation(exe, []string{"-test.run=^TestBYORACPHelperProcess$", "--"}).WithEnvironment(env)
+}
+
+func TestBYORLaunchArgsAndVersionPolicy(t *testing.T) {
+	cases := []struct {
+		kind        string
+		wantArg     string
+		goodVersion string
+		oldVersion  string
+	}{
+		{"gemini", "--acp", "0.24.0", "0.0.9"},
+		{"cursor", "acp", "2026.12.02-5c6ebdc", "2024.11.01"},
+		{"opencode", "acp", "2.4.3", "0.9.5"},
+		{"hermes", "acp", "0.23.6", "0.9.0"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.kind, func(t *testing.T) {
+			if !Supports(tc.kind) {
+				t.Fatalf("native.Supports(%q) = false", tc.kind)
+			}
+			args, err := BYORBuildLaunchArgs(tc.kind, RunSpec{})
+			if err != nil {
+				t.Fatalf("BYORBuildLaunchArgs: %v", err)
+			}
+			if len(args) != 1 || args[0] != tc.wantArg {
+				t.Fatalf("args = %v, want [%q]", args, tc.wantArg)
+			}
+			if _, err := BYORBuildLaunchArgs(tc.kind, RunSpec{AgentArgs: []string{"--bad"}}); err == nil {
+				t.Fatalf("expected custom agent args to be rejected for %s", tc.kind)
+			}
+			if err := RequireVersion(tc.kind, tc.goodVersion); err != nil {
+				t.Fatalf("RequireVersion(%q, %q) failed: %v", tc.kind, tc.goodVersion, err)
+			}
+			if err := RequireVersion(tc.kind, tc.oldVersion); err == nil {
+				t.Fatalf("RequireVersion(%q, %q) unexpectedly succeeded", tc.kind, tc.oldVersion)
+			}
+		})
+	}
+}
+
+func TestProbeBYORACPAuthAndCatalog(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Unauthenticated cursor returns AuthenticationRequired without faking ready.
+	unauth, err := ProbeBYORACP(ctx, "cursor", byorHelperInvocation(t, map[string]string{
+		"BYOR_ACP_MODE":       "auth_required",
+		"BYOR_ACP_EXPECT_ARG": "acp",
+	}))
+	if err != nil {
+		t.Fatalf("ProbeBYORACP unauth: %v", err)
+	}
+	if !unauth.AuthenticationRequired {
+		t.Fatalf("expected AuthenticationRequired=true")
+	}
+
+	// Gemini authenticates via GEMINI_API_KEY when session/new returns -32000.
+	geminiRes, err := ProbeBYORACP(ctx, "gemini", byorHelperInvocation(t, map[string]string{
+		"BYOR_ACP_MODE":       "auth_required",
+		"BYOR_ACP_EXPECT_ARG": "--acp",
+		"GEMINI_API_KEY":      "test-key",
+	}))
+	if err != nil {
+		t.Fatalf("ProbeBYORACP gemini api key: %v", err)
+	}
+	if geminiRes.AuthenticationRequired {
+		t.Fatalf("expected gemini with GEMINI_API_KEY to authenticate")
+	}
+	if len(geminiRes.Models.Models) != 2 || geminiRes.Models.Models[0].ID != "model-pro" || !geminiRes.Models.Models[0].Default {
+		t.Fatalf("unexpected gemini catalog: %+v", geminiRes.Models)
+	}
+
+	// Hermes with empty model list falls back to hermes-default after real session/new succeeds.
+	hermesRes, err := ProbeBYORACP(ctx, "hermes", byorHelperInvocation(t, map[string]string{
+		"BYOR_ACP_MODE":       "no_models",
+		"BYOR_ACP_EXPECT_ARG": "acp",
+	}))
+	if err != nil {
+		t.Fatalf("ProbeBYORACP hermes: %v", err)
+	}
+	if len(hermesRes.Models.Models) != 1 || hermesRes.Models.Models[0].ID != "hermes-default" {
+		t.Fatalf("unexpected hermes fallback catalog: %+v", hermesRes.Models)
+	}
+}
+
+func TestBYORACPRuntimeTurnExecution(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	inv := byorHelperInvocation(t, map[string]string{
+		"BYOR_ACP_EXPECT_ARG": "acp",
+	})
+	envMap := invocationEnvMap(inv.Env)
+	rt, err := Open("opencode", Profile{
+		Program: inv.Program,
+		Env:     envMap,
+	})
+	if err != nil {
+		t.Fatalf("Open(opencode): %v", err)
+	}
+	// Verify PrepareOnly gracefully signals ineligible instead of spawning.
+	if _, err := rt.Start(ctx, "", RunSpec{Dir: t.TempDir(), PrepareOnly: true}); !errors.Is(err, ErrProviderPrepareNotEligible) {
+		t.Fatalf("PrepareOnly err = %v, want ErrProviderPrepareNotEligible", err)
+	}
+
+	// Drive a real ACP turn through the low-level helper directly using inv.Args.
+	byor, _ := LookupBYORSpec("opencode")
+	workDir := t.TempDir()
+	proc, err := startBYORACPProcess(inv, byor, workDir, nil, nil)
+	if err != nil {
+		t.Fatalf("startBYORACPProcess: %v", err)
+	}
+	turn := &byorACPTurn{
+		spec:    byor,
+		profile: Profile{Env: envMap},
+		runSpec: RunSpec{Dir: workDir, Model: "model-fast"},
+		runCtx:  ctx,
+		cancel:  func() {},
+		proc:    proc,
+		events:  make(chan Event, 32),
+		outcome: make(chan Outcome, 1),
+		tools:   map[string]BackgroundTool{},
+	}
+	proc.conn.handle = turn.handleFrame
+	go turn.drive("hello opencode", []any{})
+
+	var text strings.Builder
+	for ev := range turn.events {
+		if ev.Kind == EventText {
+			text.WriteString(ev.Body)
+		}
+	}
+	outcome := <-turn.outcome
+	if outcome.Status != statusCompleted {
+		t.Fatalf("outcome = %+v, want completed", outcome)
+	}
+	if outcome.SessionID != "sess-byor-1" {
+		t.Fatalf("sessionID = %q, want sess-byor-1", outcome.SessionID)
+	}
+	if text.String() != "echo:hello opencode" || outcome.Output != "echo:hello opencode" {
+		t.Fatalf("output = %q / %q, want echo:hello opencode", text.String(), outcome.Output)
+	}
+}

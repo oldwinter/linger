@@ -85,7 +85,7 @@ export interface AgentManagerHttpServerOptions<TRuntimeSettings> {
   localComputerManagement?: LocalAgentRunnerManagement;
   runnerCredentialAuthority?: RunnerCredentialAuthenticator;
   runnerGateway?: RunnerGateway;
-  localMcpRelay?: Pick<LocalMcpRelay, "handle">;
+  localMcpRelay?: Pick<LocalMcpRelay, "handle" | "revokeByMcpId">;
   /** Judges TeamHub's outside events for proactive reminders. */
   proactiveEvents?: ProactiveEventJudgePort;
   /** Answers TeamHub's stateless model calls; absent without the gateway. */
@@ -247,6 +247,7 @@ export const createAgentManagerHttpServer = <TRuntimeSettings>(
         "/internal/v1/voice/local-asr/transcribe",
         "/internal/v1/voice/local-tts/synthesize",
         "/internal/v1/voice/local-tts/stream",
+        "/internal/v1/local-mcp-relay/revoke",
       ],
       fetch: (request) => app.fetch(request),
       readiness,
@@ -383,7 +384,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
   serviceToken: string,
   isReady: () => boolean,
   contextViewContent?: Pick<ContextViewContent, "handle">,
-  localMcpRelay?: Pick<LocalMcpRelay, "handle">,
+  localMcpRelay?: Pick<LocalMcpRelay, "handle" | "revokeByMcpId">,
   admission?: { isDraining(): boolean; enter(): () => void },
   proactiveEvents?: ProactiveEventJudgePort,
   modelCall?: ModelCall,
@@ -418,6 +419,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
   app.use("/internal/v1/voice/local-asr/transcribe", admissionGuard);
   app.use("/internal/v1/voice/local-tts/synthesize", admissionGuard);
   app.use("/internal/v1/voice/local-tts/stream", admissionGuard);
+  app.use("/internal/v1/local-mcp-relay/revoke", admissionGuard);
   const agentLifecycle = new AgentLifecycleCoordinator();
   if (contextViewContent) {
     app.all("/v1/context-content/:token/:kind/:id", (context) =>
@@ -457,6 +459,24 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
   app.use("/internal/v1/voice/local-asr/transcribe", bearerGuard);
   app.use("/internal/v1/voice/local-tts/synthesize", bearerGuard);
   app.use("/internal/v1/voice/local-tts/stream", bearerGuard);
+  app.use("/internal/v1/local-mcp-relay/revoke", bearerGuard);
+  app.post("/internal/v1/local-mcp-relay/revoke", async (context) => {
+    const body = await readJsonBody(context);
+    const mcpServerId =
+      isRecord(body) && typeof body.mcp_server_id === "string"
+        ? body.mcp_server_id.trim()
+        : "";
+    if (!mcpServerId) {
+      return writeProtocolError(
+        context,
+        400,
+        "invalid_request",
+        "mcp_server_id is required",
+      );
+    }
+    const revokedCount = localMcpRelay?.revokeByMcpId(mcpServerId) ?? 0;
+    return context.json({ revoked_count: revokedCount }, 200);
+  });
 
   const localComputerHandlers = createLocalComputerRouteHandlers({
     localComputerManagement,

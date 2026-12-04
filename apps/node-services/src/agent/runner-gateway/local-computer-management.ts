@@ -230,6 +230,34 @@ export const DEFAULT_LOCAL_RUNTIME_MODELS: LocalRuntimeModelCatalog = {
       allowedReasoningEffort: [],
     },
   ],
+  gemini: [
+    {
+      id: "gemini-default",
+      label: "Gemini default",
+      allowedReasoningEffort: [],
+    },
+  ],
+  cursor: [
+    {
+      id: "cursor-default",
+      label: "Cursor default",
+      allowedReasoningEffort: [],
+    },
+  ],
+  opencode: [
+    {
+      id: "opencode-default",
+      label: "OpenCode default",
+      allowedReasoningEffort: [],
+    },
+  ],
+  hermes: [
+    {
+      id: "hermes-default",
+      label: "Hermes default",
+      allowedReasoningEffort: [],
+    },
+  ],
 };
 
 export interface LocalPlacementRequirement {
@@ -835,7 +863,16 @@ export const runtimeModelCatalogForComputer = (
     LocalRuntimeType,
     readonly LocalRuntimeModelDefinition[]
   >;
-  for (const runtimeType of ["claude", "codex", "pi", "antigravity"] as const) {
+  for (const runtimeType of [
+    "claude",
+    "codex",
+    "pi",
+    "antigravity",
+    "gemini",
+    "cursor",
+    "opencode",
+    "hermes",
+  ] as const) {
     const diagnostic = hello.runtime_diagnostics.find(
       ({ type }) => type === runtimeType,
     );
@@ -904,7 +941,16 @@ export const validateRuntimeModelCatalog = (
     LocalRuntimeType,
     readonly LocalRuntimeModelDefinition[]
   >;
-  for (const runtimeType of ["claude", "codex", "pi", "antigravity"] as const) {
+  for (const runtimeType of [
+    "claude",
+    "codex",
+    "pi",
+    "antigravity",
+    "gemini",
+    "cursor",
+    "opencode",
+    "hermes",
+  ] as const) {
     const models = catalog[runtimeType];
     const ids = new Set<string>();
     if (!Array.isArray(models) || models.length > 100) {

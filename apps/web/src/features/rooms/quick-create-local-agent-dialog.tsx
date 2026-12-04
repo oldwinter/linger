@@ -71,6 +71,10 @@ const localRuntimeLabels: Record<TeamHubLocalRuntimeType, string> = {
   codex: "Codex",
   pi: "Pi",
   antigravity: "Antigravity",
+  gemini: "Gemini CLI",
+  cursor: "Cursor CLI",
+  opencode: "OpenCode",
+  hermes: "Hermes",
 };
 
 export function QuickCreateLocalAgentDialog({

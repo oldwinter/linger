@@ -27,6 +27,11 @@ var MinimumVersions = map[string]string{
 	// The first release whose ACP server was verified to offer model and
 	// thinking-level options and the system prompt append.
 	"antigravity": "1.5.12",
+	// BYOR ACP coding CLI minimum baselines verified for ACP stdio support.
+	"gemini":   "0.1.0",
+	"cursor":   "2025.0.0",
+	"opencode": "1.0.0",
+	"hermes":   "0.10.0",
 }
 
 var (

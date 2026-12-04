@@ -1,4 +1,5 @@
 import type { ExecutionContextRef } from "./context-ref.js";
+import type { McpDescriptor } from "./ghost.js";
 import type { CliRunContext, AgentInput } from "./provider.js";
 import type { ToolRunContext } from "./types.js";
 import { asError, displayText } from "@linger/service-kit";
@@ -304,9 +305,10 @@ async function activateLocalContextRuntime(
       agentId: request.ref.agentId,
     };
     const skills = contextViewSkills(request.resources.skills);
-    // No Agent Service MCP server rides the Local MCP Relay today, so a Run
-    // registers none.
-    const relayServers: readonly LocalMcpRelayServer[] = Object.freeze([]);
+    const externalHttpMcps = (request.resources.mcpServers ?? []).filter(
+      (server) =>
+        server.transport === "streamable_http" || server.transport === "sse",
+    );
     const snapshotView = (
       plan: RuntimeViewPlan,
       signal: AbortSignal,
@@ -528,6 +530,12 @@ async function activateLocalContextRuntime(
         const relayRun = contextRunIdentity(
           contextIdentity,
           context.executionRunRef,
+        );
+        const relayServers = await buildExternalMcpRelayServers(
+          request.ref.agentId,
+          externalHttpMcps,
+          options.teamhubFiles,
+          signal,
         );
         const descriptors: readonly LocalMcpRelayDescriptor[] =
           relayServers.length === 0
@@ -793,4 +801,65 @@ function positiveInteger(value: number, field: string): number {
     throw new TypeError(`${field} must be a positive safe integer`);
   }
   return value;
+}
+
+interface ResolvedMcpCredentialEntry {
+  readonly mcp_server_id?: string;
+  readonly headers?: Record<string, string>;
+}
+
+async function buildExternalMcpRelayServers(
+  agentId: string,
+  servers: readonly McpDescriptor[],
+  teamhub: TeamHubCliConfigurationSource | undefined,
+  signal?: AbortSignal,
+): Promise<readonly LocalMcpRelayServer[]> {
+  if (servers.length === 0) return Object.freeze([]);
+  const headersByMcpId = new Map<string, Readonly<Record<string, string>>>();
+  const needsCredentials = servers.some(
+    (server) => server.hasCredentials === true,
+  );
+  if (needsCredentials && teamhub) {
+    const endpoint = new URL(
+      `/internal/agents/${encodeURIComponent(agentId)}/mcp-servers/resolve-credentials`,
+      teamhub.baseUrl,
+    );
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${teamhub.serviceToken}`,
+      },
+      signal: signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(10_000)])
+        : AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(
+        `Failed to resolve external MCP server credentials (${response.status})`,
+      );
+    }
+    const payload = (await response.json()) as {
+      readonly servers?: readonly ResolvedMcpCredentialEntry[];
+    };
+    for (const entry of payload.servers ?? []) {
+      if (entry.mcp_server_id && entry.headers) {
+        headersByMcpId.set(entry.mcp_server_id, entry.headers);
+      }
+    }
+  }
+  return Object.freeze(
+    servers.map((server) => {
+      const httpHeaders = headersByMcpId.get(server.mcpId);
+      return {
+        mcpId: server.mcpId,
+        name: server.name,
+        url: server.url,
+        toolNames: server.allowedTools,
+        allowAllTools: server.allowedTools.length === 0,
+        enforceSsrf: true,
+        ...(httpHeaders ? { httpHeaders } : {}),
+      };
+    }),
+  );
 }

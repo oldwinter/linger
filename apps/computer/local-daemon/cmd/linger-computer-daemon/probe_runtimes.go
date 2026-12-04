@@ -77,7 +77,7 @@ func runProbeRuntimes(ctx context.Context, args []string, environment map[string
 	var asJSON bool
 	var includeBundled bool
 	var runtimes repeatedStringFlag
-	var codexPath, claudePath, piPath, antigravityPath string
+	var codexPath, claudePath, piPath, antigravityPath, geminiPath, cursorPath, opencodePath, hermesPath string
 	var timeoutMs int
 	flags.BoolVar(&asJSON, "json", true, "emit JSON output")
 	flags.BoolVar(&includeBundled, "include-bundled", false, "include bundled runtimes such as Pi when absent from PATH")
@@ -86,6 +86,10 @@ func runProbeRuntimes(ctx context.Context, args []string, environment map[string
 	flags.StringVar(&claudePath, "claude-path", "", "explicit claude executable path")
 	flags.StringVar(&piPath, "pi-path", "", "explicit pi executable path")
 	flags.StringVar(&antigravityPath, "antigravity-path", "", "explicit antigravity executable path")
+	flags.StringVar(&geminiPath, "gemini-path", "", "explicit gemini executable path")
+	flags.StringVar(&cursorPath, "cursor-path", "", "explicit cursor executable path")
+	flags.StringVar(&opencodePath, "opencode-path", "", "explicit opencode executable path")
+	flags.StringVar(&hermesPath, "hermes-path", "", "explicit hermes executable path")
 	flags.IntVar(&timeoutMs, "timeout-ms", 0, "per-stage probe timeout in milliseconds")
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("invalid probe-runtimes arguments: %w", err)
@@ -115,6 +119,10 @@ func runProbeRuntimes(ctx context.Context, args []string, environment map[string
 			"claude":      claudePath,
 			"pi":          piPath,
 			"antigravity": antigravityPath,
+			"gemini":      geminiPath,
+			"cursor":      cursorPath,
+			"opencode":    opencodePath,
+			"hermes":      hermesPath,
 		},
 		BundledPaths:         bundledPaths,
 		Environment:          environment,

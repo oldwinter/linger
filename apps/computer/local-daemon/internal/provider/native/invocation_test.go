@@ -41,7 +41,7 @@ func TestInvocationEnvironmentIsSortedAndLiteral(t *testing.T) {
 }
 
 func TestOpenSupportsExactlyThreeKinds(t *testing.T) {
-	for _, kind := range []string{"claude", "codex", "pi"} {
+	for _, kind := range []string{"claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes"} {
 		if !Supports(kind) {
 			t.Fatalf("Supports(%q) = false", kind)
 		}
@@ -50,7 +50,7 @@ func TestOpenSupportsExactlyThreeKinds(t *testing.T) {
 			t.Fatalf("Open(%q) = %v, %v", kind, runtime, err)
 		}
 	}
-	for _, kind := range []string{"hermes", "opencode", "unrecognized", "Claude"} {
+	for _, kind := range []string{"retired_acp", "unrecognized", "Claude"} {
 		if Supports(kind) {
 			t.Fatalf("Supports(%q) = true", kind)
 		}

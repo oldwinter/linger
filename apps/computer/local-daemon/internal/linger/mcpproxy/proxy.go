@@ -39,6 +39,7 @@ type OperationIdentity struct {
 }
 
 type Set struct {
+	mu      sync.Mutex
 	proxies []*proxy
 	local   []LocalBinding
 	config  json.RawMessage
@@ -94,7 +95,44 @@ func (s *Set) Config() json.RawMessage {
 	if s == nil {
 		return nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return append(json.RawMessage(nil), s.config...)
+}
+
+// Revoke immediately removes the named proxied MCP server from this Set,
+// closes its loopback listener, and cancels any in-flight HTTP or SSE requests
+// without disturbing sibling servers.
+func (s *Set) Revoke(name string) error {
+	if s == nil || name == "" {
+		return nil
+	}
+	s.mu.Lock()
+	var target *proxy
+	remaining := make([]*proxy, 0, len(s.proxies))
+	for _, item := range s.proxies {
+		if item.descriptor.Name == name && target == nil {
+			target = item
+			continue
+		}
+		remaining = append(remaining, item)
+	}
+	if target == nil {
+		s.mu.Unlock()
+		return nil
+	}
+	s.proxies = remaining
+	var doc struct {
+		Servers map[string]json.RawMessage `json:"mcpServers"`
+	}
+	if len(s.config) > 0 && json.Unmarshal(s.config, &doc) == nil && doc.Servers != nil {
+		delete(doc.Servers, name)
+		if encoded, err := json.Marshal(doc); err == nil {
+			s.config = encoded
+		}
+	}
+	s.mu.Unlock()
+	return target.close()
 }
 
 func (s *Set) Close() error {
@@ -103,6 +141,9 @@ func (s *Set) Close() error {
 	}
 	s.once.Do(func() {
 		s.closeToolReviewer()
+		s.mu.Lock()
+		proxies := append([]*proxy(nil), s.proxies...)
+		s.mu.Unlock()
 		var closeErrors []error
 		// The public tool owns callers of the drivers bound before it.
 		for i := len(s.local) - 1; i >= 0; i-- {
@@ -111,7 +152,7 @@ func (s *Set) Close() error {
 				closeErrors = append(closeErrors, err)
 			}
 		}
-		for _, item := range s.proxies {
+		for _, item := range proxies {
 			if err := item.close(); err != nil {
 				closeErrors = append(closeErrors, err)
 			}

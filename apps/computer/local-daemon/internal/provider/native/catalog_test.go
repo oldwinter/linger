@@ -61,7 +61,7 @@ func TestDiscoveryWithCancelledContextFailsFast(t *testing.T) {
 			t.Fatalf("%s discovery took %s", kind, elapsed)
 		}
 	}
-	if _, err := DiscoverModels(context.Background(), "hermes", Invocation{}); err == nil || !strings.Contains(err.Error(), "hermes") {
+	if _, err := DiscoverModels(context.Background(), "unknown-runtime", Invocation{}); err == nil || !strings.Contains(err.Error(), "unknown-runtime") {
 		t.Fatalf("unknown kind error = %v", err)
 	}
 }

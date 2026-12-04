@@ -101,13 +101,18 @@ type DiscoveryOptions struct {
 
 type runtimeDefinition struct {
 	Type, Command, Protocol string
+	FallbackCommands        []string
 }
 
 var runtimeDefinitions = []runtimeDefinition{
-	{"codex", "codex", "app-server"},
-	{"claude", "claude", "stream-json"},
-	{"pi", "pi", "rpc"},
-	{"antigravity", "agy", "acp"},
+	{Type: "codex", Command: "codex", Protocol: "app-server"},
+	{Type: "claude", Command: "claude", Protocol: "stream-json"},
+	{Type: "pi", Command: "pi", Protocol: "rpc"},
+	{Type: "antigravity", Command: "agy", Protocol: "acp"},
+	{Type: "gemini", Command: "gemini", Protocol: "acp"},
+	{Type: "cursor", Command: "cursor-agent", Protocol: "acp", FallbackCommands: []string{"agent"}},
+	{Type: "opencode", Command: "opencode", Protocol: "acp"},
+	{Type: "hermes", Command: "hermes", Protocol: "acp"},
 }
 
 // AllRuntimeTypes returns every supported Runtime type in canonical discovery order.
@@ -671,6 +676,16 @@ func resolveExecutableCandidates(_ context.Context, kind, name string, options D
 	}
 	for _, candidate := range executableCandidates(name, pathValue, env) {
 		add(candidate, "path")
+	}
+	for _, definition := range runtimeDefinitions {
+		if definition.Type == kind {
+			for _, fallback := range definition.FallbackCommands {
+				for _, candidate := range executableCandidates(fallback, pathValue, env) {
+					add(candidate, "path")
+				}
+			}
+			break
+		}
 	}
 	switch runtime.GOOS {
 	case "darwin":
