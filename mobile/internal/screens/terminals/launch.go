@@ -266,7 +266,7 @@ func (s *Screen) submitLaunch() {
 			s.launchCommand = ""
 			s.launchName = ""
 			if launched.Address != "" {
-				s.enterDetail(launched.Address)
+				s.requestOpenTerminal(launched.Address)
 			}
 		})
 		s.toast(i18n.Tf("terminals.toast.launched", map[string]any{"name": launched.DisplayName()}))

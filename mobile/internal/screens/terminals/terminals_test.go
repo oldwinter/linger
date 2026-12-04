@@ -344,6 +344,7 @@ func newTestTerminalsScreen(t *testing.T, fb *fakeHerdrBackend) (*terminals.Scre
 			{ComputerID: "comp_mac_1", DisplayName: "Studio Mac", Status: "online"},
 			{ComputerID: "comp_linux_2", DisplayName: "Build Box", Status: "offline"},
 		},
+		OnOpenConnect: func() {},
 		ShowToast: func(msg string) {
 			toastMu.Lock()
 			toasts = append(toasts, msg)
@@ -749,11 +750,10 @@ func TestTerminalsQuickLaunchSheetTemplateAndCustomCommand(t *testing.T) {
 	// Wait until Quick Launch sheet dismiss animation completes and detail view is interactive.
 	waitUntil(t, 2*time.Second, func() bool {
 		settle(tt)
-		return tt.HasText("All Terminals") && !tt.HasText("Quick Launch")
+		return tt.HasText("Interrupt") && !tt.HasText("Quick Launch")
 	})
-	if err := tt.Click("All Terminals"); err != nil {
-		t.Fatalf("click All Terminals: %v", err)
-	}
+	// Exit detail (in Shell, the single top-bar Back chevron pops /live/terminals/{address}).
+	scr.ExitDetail()
 	settle(tt)
 	if err := tt.Click("+ Launch"); err != nil {
 		t.Fatalf("reopen + Launch: %v", err)
@@ -805,21 +805,48 @@ func TestTerminalsGracefulUnavailableAndOfflineStates(t *testing.T) {
 		t.Fatalf("expected unpaired connect state, texts=%v", ttUnpaired.Texts())
 	}
 
-	// 2. Backend returning 503/404 renders herdr-core Unavailable gracefully.
+	// 2. Backend returning 503/404 renders Live Terminals Unavailable with Retry and Check Host Connection.
 	fb := newFakeHerdrBackend(t)
 	fb.mu.Lock()
 	fb.unavailable = true
 	fb.unavailableSt = http.StatusNotFound
 	fb.mu.Unlock()
 
-	scr, _ := newTestTerminalsScreen(t, fb)
+	openConnectCalled := false
+	clUnavail, err := herdr.NewClient(herdr.ClientConfig{
+		BaseURL:        fb.srv.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          "lmc_test",
+		AllowPlainHTTP: true,
+		ComputerID:     "comp_mac_1",
+	})
+	if err != nil {
+		t.Fatalf("herdr.NewClient: %v", err)
+	}
+	scr := terminals.New(terminals.Deps{
+		Client: clUnavail,
+		Computers: []api.LocalComputer{
+			{ComputerID: "comp_mac_1", DisplayName: "Studio Mac", Status: "online"},
+			{ComputerID: "comp_linux_2", DisplayName: "Build Box", Status: "offline"},
+		},
+		OnOpenConnect: func() { openConnectCalled = true },
+	})
+	t.Cleanup(scr.Close)
+	scr.Refresh(context.Background())
+
 	ttUnavail := testutil.NewPhoneTester(func(c *ui.Context) {
 		c.SetTheme(theme.TownDark())
 		scr.View(c)
 	}, testutil.StandardMobileViewports[1])
 	ttUnavail.Frame()
-	if !ttUnavail.HasText("herdr-core Unavailable") || !ttUnavail.HasText("Retry") {
-		t.Fatalf("expected graceful unavailable empty state, texts=%v", ttUnavail.Texts())
+	if !ttUnavail.HasText("Live Terminals Unavailable") || !ttUnavail.HasText("Retry") || !ttUnavail.HasText("Check Host Connection") {
+		t.Fatalf("expected friendly unavailable empty state with Check Host Connection, texts=%v", ttUnavail.Texts())
+	}
+	if err := ttUnavail.Click("Check Host Connection"); err != nil {
+		t.Fatalf("click Check Host Connection: %v", err)
+	}
+	if !openConnectCalled {
+		t.Fatal("expected Check Host Connection button to invoke OnOpenConnect")
 	}
 
 	// 3. Switching to offline computer renders offline explanation cleanly.
@@ -1347,5 +1374,103 @@ func TestTerminalsScreenCoreDisconnectedDoesNotMarkFinishedOrLeakAfterClose(t *t
 	}
 	if leakedDials := wsDials.Load() - dialsAtClose; leakedDials != 0 {
 		t.Fatalf("orphaned AttachClient leaked %d WS reconnect attempts after Screen.Close()", leakedDials)
+	}
+}
+
+func TestTerminalDetail390pxTouchTargetsAndNoClipping(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+
+	for _, lang := range []config.LanguagePreference{config.LanguageEN, config.LanguageZhHans} {
+		t.Run(string(lang), func(t *testing.T) {
+			i18n.SetPreference(lang)
+			fb := newFakeHerdrBackend(t)
+			cl, err := herdr.NewClient(herdr.ClientConfig{
+				BaseURL:        fb.srv.URL,
+				Mode:           api.AuthModeCompanion,
+				Token:          "lmc_test",
+				AllowPlainHTTP: true,
+				ComputerID:     "comp_mac_1",
+			})
+			if err != nil {
+				t.Fatalf("herdr.NewClient: %v", err)
+			}
+			scr := terminals.New(terminals.Deps{
+				Client:          cl,
+				Computers:       []api.LocalComputer{{ComputerID: "comp_mac_1", DisplayName: "Studio Mac", Status: "online"}},
+				OnOpenWorkspace: func(string) {},
+				OnOpenConnect:   func() {},
+			})
+			t.Cleanup(scr.Close)
+			scr.Refresh(context.Background())
+
+			vp := testutil.StandardMobileViewports[1] // 390x844
+			tt := testutil.NewPhoneTester(func(c *ui.Context) {
+				c.SetTheme(theme.TownDark())
+				scr.View(c)
+			}, vp)
+			tt.Frame()
+
+			// Open local terminal t1 (has cwd so Inspect Workspace icon renders in header).
+			scr.OpenTerminal("t1")
+			waitUntil(t, 2*time.Second, func() bool {
+				tt.Frame()
+				return tt.HasText(i18n.T("ws.share_btn"))
+			})
+			tt.Frame()
+
+			// 1. Plate toolbar pills must ALL be >=44pt touch target AND fully inside 390px.
+			toolbarLabels := []string{
+				i18n.Tf("terminals.detail.depth_lines", map[string]any{"count": herdr.DefaultReadLines}),
+				i18n.T("terminals.detail.search_btn"),
+				i18n.T("terminals.detail.wrap_off"),
+				i18n.T("terminals.detail.jump_bottom"),
+				i18n.T("ws.share_btn"),
+			}
+			for _, lbl := range toolbarLabels {
+				info, ok := tt.AccessByRole(ui.RoleButton, lbl)
+				if !ok {
+					t.Fatalf("missing toolbar button %q, texts=%v", lbl, tt.Texts())
+				}
+				if info.Bounds.H < theme.TouchTarget-0.5 || info.Bounds.W < theme.TouchTarget-0.5 {
+					t.Errorf("toolbar button %q target %.1fx%.1f < %.0fpt", lbl, info.Bounds.W, info.Bounds.H, theme.TouchTarget)
+				}
+				if info.Bounds.X+info.Bounds.W > float32(vp.Width)+0.5 {
+					t.Errorf("toolbar button %q clipped past %dpx right edge: x=%.1f w=%.1f", lbl, vp.Width, info.Bounds.X, info.Bounds.W)
+				}
+			}
+
+			// 2. All 7 core quick keys (Enter, Esc, y, n, Ctrl+C, Up, Down) must be >=44pt and unclipped on 390px.
+			coreKeys := []string{"Enter", "Esc", "y", "n", "Ctrl+C", "\u2191", "\u2193"}
+			for _, lbl := range coreKeys {
+				info, ok := tt.AccessByRole(ui.RoleButton, lbl)
+				if !ok {
+					t.Fatalf("missing quick key %q", lbl)
+				}
+				if info.Bounds.H < theme.TouchTarget-0.5 || info.Bounds.W < theme.TouchTarget-0.5 {
+					t.Errorf("quick key %q target %.1fx%.1f < %.0fpt", lbl, info.Bounds.W, info.Bounds.H, theme.TouchTarget)
+				}
+				if info.Bounds.X+info.Bounds.W > float32(vp.Width)+0.5 {
+					t.Errorf("quick key %q clipped past %dpx right edge: x=%.1f w=%.1f", lbl, vp.Width, info.Bounds.X, info.Bounds.W)
+				}
+			}
+
+			// 3. Header controls (Live, Workspace icon, Refresh) must fit cleanly inside 390px.
+			for _, lbl := range []string{
+				i18n.T("terminals.detail.attach_btn"),
+				i18n.T("ws.open_from_term"),
+				i18n.T("common.refresh"),
+			} {
+				info, ok := tt.AccessByRole(ui.RoleButton, lbl)
+				if !ok {
+					t.Fatalf("missing header control %q", lbl)
+				}
+				if info.Bounds.H < theme.TouchTarget-0.5 {
+					t.Errorf("header control %q height %.1f < %.0fpt", lbl, info.Bounds.H, theme.TouchTarget)
+				}
+				if info.Bounds.X+info.Bounds.W > float32(vp.Width)+0.5 {
+					t.Errorf("header control %q overflows %dpx: x=%.1f w=%.1f", lbl, vp.Width, info.Bounds.X, info.Bounds.W)
+				}
+			}
+		})
 	}
 }

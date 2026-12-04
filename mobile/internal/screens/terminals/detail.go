@@ -33,6 +33,8 @@ func (s *Screen) enterDetail(address string) {
 	s.rmConfirmOpen = false
 	s.detailScroll.X = 0
 	s.detailScroll.Y = 0
+	s.plateToolbarScroll.X = 0
+	s.detailKeysScroll.X = 0
 
 	s.mu.Lock()
 	s.detailReadLines = herdr.DefaultReadLines
@@ -300,11 +302,10 @@ func (s *Screen) findTerminal(address string) herdr.Terminal {
 	return herdr.Terminal{Address: address, State: "live"}
 }
 
-func (s *Screen) viewDetail(c *ui.Context) {
+func (s *Screen) viewDetailForAddress(c *ui.Context, addr string) {
 	t := c.Theme()
 	ex := theme.Extra(t)
 	m := layout.Of(c)
-	addr := s.detailAddress
 	term := s.findTerminal(addr)
 	st := term.EffectiveStatus()
 
@@ -331,45 +332,24 @@ func (s *Screen) viewDetail(c *ui.Context) {
 	lineCount := countTerminalLines(output)
 
 	ui.Column(c).Fill().Background(t.Background).Children(func() {
-		// Compact terminal identity & transport control header.
+		// Compact terminal identity & transport control header (no duplicate back button;
+		// Shell's top bar owns single-tap back navigation on /live/terminals/{address...}).
 		layout.ReadableWrap(c, m.ReadableMaxWidth, func() {
-			ui.Column(c).FillWidth().Padding(8, 14, 8, 14).Gap(7).Shrink(0).
+			ui.Column(c).FillWidth().Padding(8, 14, 8, 14).Gap(6).Shrink(0).
 				BorderWidth(0, 0, 0.75, 0).BorderColor(ex.Divider).Children(func() {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-					backBtn := components.CompactSecondaryButton(c, i18n.T("terminals.detail.back_list"), theme.IconBack, false)
-					backBtn.MinHeight(theme.TouchTarget)
-					if backBtn.Clicked() {
-						components.HapticLight()
-						s.exitDetail()
-						return
-					}
-					ui.Spacer(c)
-
-					// Jump to confined Workspace Inspector when terminal is local and Companion mode is active.
-					if s.deps.OnOpenWorkspace != nil && strings.TrimSpace(term.EffectiveCwd()) != "" &&
-						(term.EffectiveMachine() == "" || term.EffectiveMachine() == "local") {
-						clNow, _, _ := s.activeClient()
-						if clNow != nil && clNow.API() != nil && clNow.API().Mode() == api.AuthModeCompanion {
-							wsBg := ex.ElevatedBg
-							wsBtn := ui.Row(c.Key("detail_open_ws")).Size(theme.TouchTarget, theme.TouchTarget).
-								AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
-								Role(ui.RoleButton).Label(i18n.T("ws.open_from_term"))
-							if wsBtn.Pressed() {
-								wsBg = t.SurfacePressed
-							}
-							wsBtn.Children(func() {
-								ui.Row(c).Size(32, 32).Radius(7).Background(wsBg).Border(0.75, ex.SubtleBorder).
-									AlignItems(ui.Center).Justify(ui.Center).Children(func() {
-									theme.IconBox(c, 15, t.TextMuted, theme.IconFolder)
-								})
-							})
-							if wsBtn.Clicked() {
-								components.HapticLight()
-								s.deps.OnOpenWorkspace(term.EffectiveCwd())
-							}
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+					ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+						ui.Text(c, term.DisplayName()).FontSize(16.5).FontWeight(700).LetterSpacing(-0.2).TextColor(t.Text).MaxLines(1)
+						meta := term.EffectiveApp() + " · " + s.machineLabel(term.EffectiveMachine())
+						if cwd := term.EffectiveCwd(); cwd != "" {
+							meta += " · " + cwd
 						}
-					}
+						ui.Text(c, meta).FontSize(11.5).TextColor(t.TextMuted).MaxLines(1)
+					})
+					components.StatusDotPill(c, i18n.StatusLabel(st.State), statusTone(st.State))
+				})
 
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 					// Live Attach toggle button (shows luminous dot when actively streaming/polling).
 					streamLbl := i18n.T("terminals.detail.attach_btn")
 					if attActive {
@@ -384,7 +364,7 @@ func (s *Screen) viewDetail(c *ui.Context) {
 						liveBg = t.Accent
 						liveFg = t.AccentText
 					}
-					liveBtn := ui.Row(c.Key("detail_live_toggle")).MinHeight(theme.TouchTarget).Padding(6, 11).Radius(7).
+					liveBtn := ui.Row(c.Key("detail_live_toggle")).MinHeight(theme.TouchTarget).Padding(6, 12).Radius(7).
 						Background(liveBg).AlignItems(ui.Center).Justify(ui.Center).Gap(6).Shrink(0).
 						Role(ui.RoleButton).Label(streamLbl).Checked(attActive).Disabled(liveDisabled)
 					if !liveDisabled && !attActive {
@@ -414,24 +394,39 @@ func (s *Screen) viewDetail(c *ui.Context) {
 						}
 					}
 
+					ui.Spacer(c)
+
+					// Jump to confined Workspace Inspector when terminal is local and Companion mode is active.
+					if s.deps.OnOpenWorkspace != nil && strings.TrimSpace(term.EffectiveCwd()) != "" &&
+						(term.EffectiveMachine() == "" || term.EffectiveMachine() == "local") {
+						clNow, _, _ := s.activeClient()
+						if clNow != nil && clNow.API() != nil && clNow.API().Mode() == api.AuthModeCompanion {
+							wsBg := ex.ElevatedBg
+							wsBtn := ui.Row(c.Key("detail_open_ws")).Size(theme.TouchTarget, theme.TouchTarget).
+								AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+								Role(ui.RoleButton).Label(i18n.T("ws.open_from_term"))
+							if wsBtn.Pressed() {
+								wsBg = t.SurfacePressed
+							}
+							wsBtn.Children(func() {
+								ui.Row(c).Size(32, 32).Radius(7).Background(wsBg).Border(0.75, ex.SubtleBorder).
+									AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+									theme.IconBox(c, 15, t.TextMuted, theme.IconFolder)
+								})
+							})
+							if wsBtn.Clicked() {
+								components.HapticLight()
+								s.deps.OnOpenWorkspace(term.EffectiveCwd())
+							}
+						}
+					}
+
 					refBtn := components.CompactSecondaryButton(c, i18n.T("common.refresh"), theme.IconRefresh, detailBusy)
 					refBtn.MinHeight(theme.TouchTarget)
 					if refBtn.Clicked() {
 						components.HapticLight()
 						go s.refreshDetailSnapshot(context.Background(), addr)
 					}
-				})
-
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-					ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
-						ui.Text(c, term.DisplayName()).FontSize(16.5).FontWeight(700).LetterSpacing(-0.2).TextColor(t.Text).MaxLines(1)
-						meta := term.EffectiveApp() + " · " + s.machineLabel(term.EffectiveMachine())
-						if cwd := term.EffectiveCwd(); cwd != "" {
-							meta += " · " + cwd
-						}
-						ui.Text(c, meta).FontSize(11.5).TextColor(t.TextMuted).MaxLines(1)
-					})
-					components.StatusDotPill(c, i18n.StatusLabel(st.State), statusTone(st.State))
 				})
 
 				// Contextual OSC 7501 approval or working progress banner.
@@ -501,10 +496,11 @@ func (s *Screen) viewDetail(c *ui.Context) {
 				frame.MaxWidth(m.ReadableMaxWidth).AlignSelf(ui.Center)
 			}
 			frame.Children(func() {
-				// Slim dark plate toolbar (horizontally scrollable for narrow 320px viewports).
-				ui.ScrollHorizontal(c).FillWidth().Background(plateCol.HeaderBg).
+				// Dark plate header: slim stream status strip + >=44pt touch-target toolbar
+				// with right-edge horizontal scroll fade cue on narrow viewports.
+				ui.Column(c).FillWidth().Background(plateCol.HeaderBg).
 					BorderWidth(0, 0, 0.75, 0).BorderColor(plateCol.Border).Shrink(0).Children(func() {
-					ui.Row(c).Padding(6, 10).Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.Row(c).FillWidth().Padding(6, 10, 0, 10).Gap(6).AlignItems(ui.Center).Children(func() {
 						dotCol := plateCol.Muted
 						switch attMode {
 						case herdr.AttachModeWebSocket:
@@ -518,147 +514,111 @@ func (s *Screen) viewDetail(c *ui.Context) {
 							ui.Text(c, "· "+i18n.Tf("terminals.detail.lines_count", map[string]any{"count": lineCount})).
 								FontSize(11).TextColor(plateCol.Muted).NoWrap()
 						}
+					})
 
-						if attActive && attMode == herdr.AttachModeWebSocket {
-							modeLbl := i18n.T("terminals.detail.mode_interactive")
-							if attObserve {
-								modeLbl = i18n.T("terminals.detail.mode_observe")
-							}
-							modeBtn := ui.Row(c.Key("plate_mode_toggle")).MinHeight(26).Padding(3, 8).Radius(6).
-								Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
-								Role(ui.RoleButton).Label(modeLbl).Checked(attObserve)
-							if modeBtn.Pressed() {
-								modeBtn.Scale(0.96, 0.96)
-							}
-							modeBtn.Children(func() {
-								ui.Text(c, modeLbl).FontSize(11).FontWeight(600).TextColor(plateCol.Ink).NoWrap()
-							})
-							if modeBtn.Clicked() {
-								components.HapticLight()
-								nextObserve := !attObserve
-								go func() {
-									s.mu.Lock()
-									att := s.attach
-									s.mu.Unlock()
-									if att != nil {
-										if err := att.SetMode(context.Background(), nextObserve); err != nil {
-											s.mu.Lock()
-											if s.attachAddr == addr {
-												s.detailError = presentHerdrError(err)
+					toolbarScroll := ui.ScrollHorizontal(c.Key("plate_toolbar_" + addr)).FillWidth().TrackScroll(&s.plateToolbarScroll)
+					if s.plateToolbarScroll.MaxX > 2 && s.plateToolbarScroll.X < s.plateToolbarScroll.MaxX-2 {
+						hdrBg := plateCol.HeaderBg
+						toolbarScroll.DrawOver(func(p *ui.Painter, r ui.Rect) {
+							p.Fill(ui.Rect{X: r.X + r.W - 18, Y: r.Y, W: 18, H: r.H}, hdrBg.Alpha(0.65), 0)
+							p.Fill(ui.Rect{X: r.X + r.W - 8, Y: r.Y, W: 8, H: r.H}, hdrBg.Alpha(0.92), 0)
+						})
+					}
+					toolbarScroll.Children(func() {
+						ui.Row(c).Padding(0, 8).Gap(5).AlignItems(ui.Center).Children(func() {
+							if attActive && attMode == herdr.AttachModeWebSocket {
+								modeLbl := i18n.T("terminals.detail.mode_interactive")
+								if attObserve {
+									modeLbl = i18n.T("terminals.detail.mode_observe")
+								}
+								modeBtn := plateToolbarButton(c, "plate_mode_toggle", modeLbl, modeLbl, attObserve, plateCol)
+								if modeBtn.Clicked() {
+									components.HapticLight()
+									nextObserve := !attObserve
+									go func() {
+										s.mu.Lock()
+										att := s.attach
+										s.mu.Unlock()
+										if att != nil {
+											if err := att.SetMode(context.Background(), nextObserve); err != nil {
+												s.mu.Lock()
+												if s.attachAddr == addr {
+													s.detailError = presentHerdrError(err)
+												}
+												s.mu.Unlock()
 											}
-											s.mu.Unlock()
+											s.notify()
 										}
-										s.notify()
-									}
-								}()
+									}()
+								}
 							}
-						}
 
-						// Scrollback depth cycler (120L -> 500L -> 2000L).
-						curDepth := s.currentReadLines()
-						depthLbl := i18n.Tf("terminals.detail.depth_lines", map[string]any{"count": curDepth})
-						depthBtn := ui.Row(c.Key("plate_depth_cycle")).MinHeight(26).Padding(3, 8).Radius(6).
-							Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
-							Role(ui.RoleButton).Label(depthLbl)
-						if depthBtn.Pressed() {
-							depthBtn.Scale(0.96, 0.96)
-						}
-						depthBtn.Children(func() {
-							ui.Text(c, depthLbl).FontSize(11).FontWeight(600).TextColor(plateCol.Ink).NoWrap()
-						})
-						if depthBtn.Clicked() {
-							components.HapticLight()
-							nextDepth := nextScrollbackDepth(curDepth)
-							s.mu.Lock()
-							s.detailReadLines = nextDepth
-							s.mu.Unlock()
-							go s.refreshDetailSnapshotLines(context.Background(), addr, nextDepth)
-						}
-
-						// Output search toggle pill.
-						searchLbl := i18n.T("terminals.detail.search_btn")
-						searchBtn := ui.Row(c.Key("plate_search_toggle")).MinHeight(26).Padding(3, 8).Radius(6).
-							Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
-							Role(ui.RoleButton).Label(searchLbl).Checked(s.detailSearchOpen)
-						if searchBtn.Pressed() {
-							searchBtn.Scale(0.96, 0.96)
-						}
-						searchBtn.Children(func() {
-							ui.Text(c, searchLbl).FontSize(11).FontWeight(600).TextColor(plateCol.Ink).NoWrap()
-						})
-						if searchBtn.Clicked() {
-							components.HapticLight()
-							s.detailSearchOpen = !s.detailSearchOpen
-							if !s.detailSearchOpen {
-								s.detailSearchQuery = ""
-							}
-						}
-
-						// Wrap vs horizontal-pan toggle.
-						wrapLbl := i18n.T("terminals.detail.wrap_off")
-						if s.detailWrap {
-							wrapLbl = i18n.T("terminals.detail.wrap_on")
-						}
-						wrapBtn := ui.Row(c.Key("plate_wrap_toggle")).MinHeight(26).Padding(3, 8).Radius(6).
-							Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
-							Role(ui.RoleButton).Label(wrapLbl).Checked(s.detailWrap)
-						if wrapBtn.Pressed() {
-							wrapBtn.Scale(0.96, 0.96)
-						}
-						wrapBtn.Children(func() {
-							ui.Text(c, wrapLbl).FontSize(11).FontWeight(600).TextColor(plateCol.Ink).NoWrap()
-						})
-						if wrapBtn.Clicked() {
-							components.HapticLight()
-							s.detailWrap = !s.detailWrap
-							s.detailScroll.X = 0
-						}
-
-						// Quick jump-to-bottom pill.
-						bottomLbl := i18n.T("terminals.detail.jump_bottom")
-						botBtn := ui.Row(c.Key("plate_jump_bottom")).MinHeight(26).Padding(3, 8).Radius(6).
-							Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
-							Role(ui.RoleButton).Label(bottomLbl)
-						if botBtn.Pressed() {
-							botBtn.Scale(0.96, 0.96)
-						}
-						botBtn.Children(func() {
-							ui.Text(c, "\u2193 "+bottomLbl).FontSize(11).FontWeight(600).TextColor(plateCol.Ink).NoWrap()
-						})
-						if botBtn.Clicked() {
-							components.HapticLight()
-							s.detailScroll.Y = math.MaxFloat32
-							s.detailScroll.X = 0
-						}
-
-						// Share sanitized terminal output pill.
-						if strings.TrimSpace(output) != "" {
-							shareLbl := i18n.T("ws.share_btn")
-							shareBtn := ui.Row(c.Key("plate_share_output")).MinHeight(26).Padding(3, 8).Radius(6).
-								Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
-								Role(ui.RoleButton).Label(shareLbl)
-							if shareBtn.Pressed() {
-								shareBtn.Scale(0.96, 0.96)
-							}
-							shareBtn.Children(func() {
-								ui.Text(c, shareLbl).FontSize(11).FontWeight(600).TextColor(plateCol.Ink).NoWrap()
-							})
-							if shareBtn.Clicked() {
+							// Scrollback depth cycler (120L -> 500L -> 2000L).
+							curDepth := s.currentReadLines()
+							depthLbl := i18n.Tf("terminals.detail.depth_lines", map[string]any{"count": curDepth})
+							depthBtn := plateToolbarButton(c, "plate_depth_cycle", depthLbl, depthLbl, false, plateCol)
+							if depthBtn.Clicked() {
 								components.HapticLight()
-								snapOut := output
-								go func() {
-									if err := mygo.Share(mygo.ShareOptions{Text: snapOut}); err != nil {
-										if errors.Is(err, errors.ErrUnsupported) {
-											s.toast(i18n.T("connect.share_unavailable"))
-										} else {
-											s.toast(i18n.Tf("connect.share_failed", map[string]any{"err": err.Error()}))
-										}
-									} else {
-										s.toast(i18n.T("terminals.detail.output_shared"))
-									}
-								}()
+								nextDepth := nextScrollbackDepth(curDepth)
+								s.mu.Lock()
+								s.detailReadLines = nextDepth
+								s.mu.Unlock()
+								go s.refreshDetailSnapshotLines(context.Background(), addr, nextDepth)
 							}
-						}
+
+							// Output search toggle pill.
+							searchLbl := i18n.T("terminals.detail.search_btn")
+							searchBtn := plateToolbarButton(c, "plate_search_toggle", searchLbl, searchLbl, s.detailSearchOpen, plateCol)
+							if searchBtn.Clicked() {
+								components.HapticLight()
+								s.detailSearchOpen = !s.detailSearchOpen
+								if !s.detailSearchOpen {
+									s.detailSearchQuery = ""
+								}
+							}
+
+							// Wrap vs horizontal-pan toggle.
+							wrapLbl := i18n.T("terminals.detail.wrap_off")
+							if s.detailWrap {
+								wrapLbl = i18n.T("terminals.detail.wrap_on")
+							}
+							wrapBtn := plateToolbarButton(c, "plate_wrap_toggle", wrapLbl, wrapLbl, s.detailWrap, plateCol)
+							if wrapBtn.Clicked() {
+								components.HapticLight()
+								s.detailWrap = !s.detailWrap
+								s.detailScroll.X = 0
+							}
+
+							// Quick jump-to-bottom pill.
+							bottomLbl := i18n.T("terminals.detail.jump_bottom")
+							botBtn := plateToolbarButton(c, "plate_jump_bottom", "\u2193 "+bottomLbl, bottomLbl, false, plateCol)
+							if botBtn.Clicked() {
+								components.HapticLight()
+								s.detailScroll.Y = math.MaxFloat32
+								s.detailScroll.X = 0
+							}
+
+							// Share sanitized terminal output pill.
+							if strings.TrimSpace(output) != "" {
+								shareLbl := i18n.T("ws.share_btn")
+								shareBtn := plateToolbarButton(c, "plate_share_output", shareLbl, shareLbl, false, plateCol)
+								if shareBtn.Clicked() {
+									components.HapticLight()
+									snapOut := output
+									go func() {
+										if err := mygo.Share(mygo.ShareOptions{Text: snapOut}); err != nil {
+											if errors.Is(err, errors.ErrUnsupported) {
+												s.toast(i18n.T("connect.share_unavailable"))
+											} else {
+												s.toast(i18n.Tf("connect.share_failed", map[string]any{"err": err.Error()}))
+											}
+										} else {
+											s.toast(i18n.T("terminals.detail.output_shared"))
+										}
+									}()
+								}
+							}
+						})
 					})
 				})
 
@@ -720,7 +680,8 @@ func (s *Screen) viewDetail(c *ui.Context) {
 			BorderWidth(0.75, 0, 0, 0).BorderColor(ex.SubtleBorder).Children(func() {
 			layout.ReadableWrap(c, m.ReadableMaxWidth, func() {
 				ui.Column(c).FillWidth().Gap(8).Children(func() {
-					// Quick key row (>=44pt height & width; fits Enter, Esc, Ctrl+C, Up, Down, y, n on 390px).
+					// Quick key row (>=44pt height & width; fits Enter, Esc, y, n, Ctrl+C, Up, Down unclipped on 390px,
+					// with a subtle right-edge fade cue signaling Tab and More keys).
 					detailKeys := []struct {
 						label   string
 						key     string
@@ -728,15 +689,23 @@ func (s *Screen) viewDetail(c *ui.Context) {
 					}{
 						{"Enter", "enter", term.IsBlocked()},
 						{"Esc", "esc", false},
+						{"y", "y", false},
+						{"n", "n", false},
 						{"Ctrl+C", "ctrl+c", false},
 						{"\u2191", "up", false},
 						{"\u2193", "down", false},
-						{"y", "y", false},
-						{"n", "n", false},
 						{"Tab", "tab", false},
 					}
-					ui.ScrollHorizontal(c).FillWidth().Children(func() {
-						ui.Row(c).Gap(5).Padding(1, 1).Children(func() {
+					keysScroll := ui.ScrollHorizontal(c.Key("detail_quick_keys_" + addr)).FillWidth().TrackScroll(&s.detailKeysScroll)
+					if s.detailKeysScroll.MaxX > 2 && s.detailKeysScroll.X < s.detailKeysScroll.MaxX-2 {
+						dockBg := t.Surface
+						keysScroll.DrawOver(func(p *ui.Painter, r ui.Rect) {
+							p.Fill(ui.Rect{X: r.X + r.W - 10, Y: r.Y, W: 10, H: r.H}, dockBg.Alpha(0.55), 0)
+							p.Fill(ui.Rect{X: r.X + r.W - 4, Y: r.Y, W: 4, H: r.H}, dockBg.Alpha(0.88), 0)
+						})
+					}
+					keysScroll.Children(func() {
+						ui.Row(c).Gap(4).Padding(1, 1).Children(func() {
 							for _, dk := range detailKeys {
 								dk := dk
 								btn := quickKeyButton(c, "dk_"+dk.key, dk.label, dk.primary, actionBusy || term.IsFinished())
@@ -833,6 +802,26 @@ func (s *Screen) viewDetail(c *ui.Context) {
 			})
 		})
 	})
+}
+
+func plateToolbarButton(c *ui.Context, keyID, displayLabel, a11yLabel string, checked bool, plateCol theme.TerminalPalette) ui.Element {
+	btn := ui.Row(c.Key(keyID)).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
+		AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+		Role(ui.RoleButton).Label(a11yLabel).Checked(checked)
+	if btn.Pressed() {
+		btn.Scale(0.96, 0.96)
+	}
+	btn.Children(func() {
+		pill := ui.Row(c).Height(28).Padding(0, 8).Radius(6).Background(plateCol.PillBg).
+			AlignItems(ui.Center).Justify(ui.Center)
+		if checked {
+			pill.Border(0.75, plateCol.Ink.Alpha(0.35))
+		}
+		pill.Children(func() {
+			ui.Text(c, displayLabel).FontSize(11).FontWeight(600).TextColor(plateCol.Ink).NoWrap()
+		})
+	})
+	return btn
 }
 
 func streamModeLabel(mode herdr.AttachMode) string {
@@ -1063,6 +1052,9 @@ func (s *Screen) removeTerminalAsync(address, displayName string) {
 		s.toast(i18n.Tf("terminals.toast.removed", map[string]any{"name": displayName}))
 		s.enqueueUI(func() {
 			s.exitDetail()
+			if s.deps.OnCloseTerminal != nil {
+				s.deps.OnCloseTerminal()
+			}
 		})
 		s.Refresh(context.Background())
 	}()

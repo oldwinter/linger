@@ -234,3 +234,85 @@ func TestIsConflictMatchesPresentedConflictCopy(t *testing.T) {
 		}
 	}
 }
+
+func TestPresentErrorDistinguishesPairingErrorsFromExpiredSession(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+
+	pairingCases := []struct {
+		name    string
+		err     *api.APIError
+		wantKey string
+	}{
+		{
+			name:    "invalid_code_401",
+			err:     &api.APIError{StatusCode: http.StatusUnauthorized, Code: "INVALID_CODE", Message: "Invalid pairing code or PIN."},
+			wantKey: "err.pairing_invalid_code",
+		},
+		{
+			name:    "invalid_pin_401",
+			err:     &api.APIError{StatusCode: http.StatusUnauthorized, Code: "INVALID_PIN", Message: "Invalid PIN."},
+			wantKey: "err.pairing_invalid_code",
+		},
+		{
+			name:    "invalid_pairing_secret_401",
+			err:     &api.APIError{StatusCode: http.StatusUnauthorized, Code: "INVALID_PAIRING_SECRET", Message: "invalid pairing code or PIN"},
+			wantKey: "err.pairing_invalid_code",
+		},
+		{
+			name:    "generic_401_pairing_message",
+			err:     &api.APIError{StatusCode: http.StatusUnauthorized, Code: "Unauthorized", Message: "Invalid pairing code or PIN."},
+			wantKey: "err.pairing_invalid_code",
+		},
+		{
+			name:    "pairing_closed_403",
+			err:     &api.APIError{StatusCode: http.StatusForbidden, Code: "PAIRING_CLOSED", Message: "Pairing is currently closed on this desktop."},
+			wantKey: "err.pairing_closed",
+		},
+		{
+			name:    "pairing_locked_403",
+			err:     &api.APIError{StatusCode: http.StatusForbidden, Code: "PAIRING_LOCKED", Message: "Too many failed pairing attempts."},
+			wantKey: "err.pairing_locked",
+		},
+		{
+			name:    "session_unavailable_503",
+			err:     &api.APIError{StatusCode: http.StatusServiceUnavailable, Code: "SESSION_UNAVAILABLE", Message: "Sign in to Linger on this desktop."},
+			wantKey: "err.pairing_session_unavailable",
+		},
+	}
+
+	for _, loc := range []config.LanguagePreference{config.LanguageEN, config.LanguageZhHans} {
+		i18n.SetPreference(loc)
+		sessionExpired := i18n.T("err.session_expired")
+		for _, tc := range pairingCases {
+			if !tc.err.IsPairingError() {
+				t.Errorf("%s (%s): IsPairingError() = false, want true", tc.name, loc)
+			}
+			if tc.err.IsUnauthenticated() {
+				t.Errorf("%s (%s): IsUnauthenticated() = true, want false", tc.name, loc)
+			}
+			if errors.Is(tc.err, api.ErrUnauthorized) {
+				t.Errorf("%s (%s): errors.Is(ErrUnauthorized) = true, want false", tc.name, loc)
+			}
+			got := api.PresentError(tc.err)
+			want := i18n.T(tc.wantKey)
+			if got != want {
+				t.Errorf("%s (%s): PresentError = %q, want %q", tc.name, loc, got, want)
+			}
+			if got == sessionExpired {
+				t.Errorf("%s (%s): pairing error misclassified as session expired: %q", tc.name, loc, got)
+			}
+			if detail := api.PresentErrorDetail(tc.err); detail != "" {
+				t.Errorf("%s (%s): PresentErrorDetail = %q, want empty", tc.name, loc, detail)
+			}
+		}
+
+		// Genuine expired session 401 must remain classified as session expired.
+		expired := &api.APIError{StatusCode: http.StatusUnauthorized, Code: "SESSION_EXPIRED", Message: "expired"}
+		if !expired.IsUnauthenticated() || !errors.Is(expired, api.ErrUnauthorized) {
+			t.Errorf("genuine SESSION_EXPIRED (%s) lost unauthenticated classification", loc)
+		}
+		if got := api.PresentError(expired); got != sessionExpired {
+			t.Errorf("genuine SESSION_EXPIRED (%s) = %q, want %q", loc, got, sessionExpired)
+		}
+	}
+}

@@ -386,7 +386,7 @@ func (ctl *Controller) renderRichTelemetry(c *ui.Context, snap *api.SystemTeleme
 			if inf.Bottleneck.Severity == "high" || inf.Bottleneck.Severity == "critical" {
 				tone = components.ToneWarning
 			}
-			components.StatusPill(c, inf.Bottleneck.Kind, tone)
+			components.StatusPill(c, i18n.TelemetryBottleneckLabel(inf.Bottleneck.Kind), tone)
 		}
 	}, func() {
 		metricBox := func(label, value string, accent ui.Color) {

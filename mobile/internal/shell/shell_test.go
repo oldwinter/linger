@@ -8,6 +8,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/oldwinter/linger/mobile/internal/components"
 	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/screens/live"
 	"github.com/oldwinter/linger/mobile/internal/screens/settings"
 	"github.com/oldwinter/linger/mobile/internal/shell"
@@ -244,4 +245,117 @@ func TestShellToastAutoDismissAndRapidReplacement(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatal("timed out waiting for toast to auto-dismiss")
+}
+
+func TestShellTerminalDetailSingleBackNavigationCleansUpAttach(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+	i18n.SetPreference(config.LanguageEN)
+
+	srv, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	srv.SeedAllFixtures()
+	defer srv.Close()
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	store := state.NewAppStore(state.Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+	})
+	defer store.Disconnect()
+
+	if err := store.ConfigurePreviewHost(context.Background(), srv.URL, srv.ValidToken, srv.Fingerprint, false); err != nil {
+		t.Fatalf("ConfigurePreviewHost: %v", err)
+	}
+	appShell := shell.New(store, func() bool { return false })
+	defer appShell.Close()
+
+	appShell.Terminals().Refresh(context.Background())
+
+	tt := testutil.NewPhoneTester(appShell.View, testutil.StandardMobileViewports[1])
+	appShell.OpenTerminals("")
+	tt.Frame()
+	if got := store.Routers[state.TabLive].Path(); got != "/live/terminals" {
+		t.Fatalf("expected /live/terminals route, got %q", got)
+	}
+
+	// Open a terminal detail sub-route (supports remote slash addresses like vps/t7 or local t1).
+	appShell.OpenTerminalDetail("vps/t7")
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		tt.Advance(200 * time.Millisecond)
+		tt.Frame()
+		if tt.HasText("Live") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := store.Routers[state.TabLive].Path(); got != "/live/terminals/vps/t7" {
+		t.Fatalf("expected detail sub-route /live/terminals/vps/t7, got %q", got)
+	}
+	// Only Shell's top-bar Back chevron should exist; no duplicate inner "All Terminals" back button.
+	if tt.HasText("All Terminals") {
+		t.Fatalf("unexpected duplicate All Terminals back button inside Shell detail route: texts=%v", tt.Texts())
+	}
+
+	// Start Live attach (WS/polling) and verify active attach opens.
+	if err := tt.Click("Live"); err != nil {
+		t.Fatalf("click Live: %v (texts=%v)", err, tt.Texts())
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if appShell.Terminals().HasActiveAttach() {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !appShell.Terminals().HasActiveAttach() {
+		t.Fatal("expected active attach stream after tapping Live")
+	}
+
+	// Tap Shell's single top-bar Back chevron -> returns to /live/terminals AND tears down attach stream!
+	if err := tt.Click(i18n.T("nav.back")); err != nil {
+		t.Fatalf("click Shell Back: %v", err)
+	}
+	for range 4 {
+		tt.Frame()
+		tt.Advance(200 * time.Millisecond)
+		tt.Frame()
+	}
+	if got := store.Routers[state.TabLive].Path(); got != "/live/terminals" {
+		t.Fatalf("expected Back to pop to /live/terminals, got %q", got)
+	}
+	if appShell.Terminals().HasActiveAttach() {
+		t.Fatal("expected Shell Back navigation to immediately stop terminal attach stream")
+	}
+
+	// Switching away to another tab while attached must also stop the attach stream cleanly.
+	appShell.OpenTerminalDetail("vps/t7")
+	for range 4 {
+		tt.Frame()
+		tt.Advance(200 * time.Millisecond)
+		tt.Frame()
+	}
+	if err := tt.Click("Live"); err != nil {
+		t.Fatalf("re-click Live: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if appShell.Terminals().HasActiveAttach() {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !appShell.Terminals().HasActiveAttach() {
+		t.Fatal("expected active attach before tab switch")
+	}
+	store.SetActiveTab(state.TabRooms)
+	tt.Frame()
+	if appShell.Terminals().HasActiveAttach() {
+		t.Fatal("expected switching away from TabLive to stop background terminal attach stream")
+	}
 }

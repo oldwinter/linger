@@ -68,6 +68,7 @@ type Controller struct {
 	agentEditModel  string
 	agentBindings   []api.AgentSkillBinding
 	agentBusy       bool
+	agentError      string
 	deleteAgentOpen bool
 	createAgentOpen bool
 	newAgentName    string
@@ -116,17 +117,17 @@ type Controller struct {
 	modelSourceBusy bool
 	modelSourceErr  string
 	byokSheetOpen   bool
-	byokMode      string
-	byokRuntime   string
-	byokBaseURL   string
-	byokPath      string
-	byokEndpoint  string
-	byokProtocol  string
-	byokModelID   string
-	byokAPIKey    string
-	byokBusy      bool
-	byokTestMsg   string
-	byokModels    []api.ByokModel
+	byokMode        string
+	byokRuntime     string
+	byokBaseURL     string
+	byokPath        string
+	byokEndpoint    string
+	byokProtocol    string
+	byokModelID     string
+	byokAPIKey      string
+	byokBusy        bool
+	byokTestMsg     string
+	byokModels      []api.ByokModel
 
 	// Active Runs filter & search state (UI thread)
 	runFilter int // 0: All, 1: Active, 2: Completed, 3: Aborted

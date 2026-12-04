@@ -1028,22 +1028,28 @@ func (ctl *Controller) openMailCanvas(docID string) {
 	ctl.mailBusy = true
 	ctl.mailOpen = true
 	ctl.mu.Unlock()
+	ctl.store.Notify()
 	go func() {
+		defer ctl.store.Notify()
 		cl := ctl.store.Client()
 		if cl == nil {
 			ctl.mu.Lock()
-			ctl.mailBusy = false
-			ctl.mailError = i18n.T("state.err.not_connected")
+			if ctl.mailDocID == docID {
+				ctl.mailBusy = false
+				ctl.mailError = i18n.T("state.err.not_connected")
+			}
 			ctl.mu.Unlock()
 			return
 		}
 		st, err := cl.GetMailCanvas(context.Background(), docID)
 		ctl.mu.Lock()
-		ctl.mailBusy = false
-		if err != nil {
-			ctl.mailError = api.PresentError(err)
-		} else {
-			ctl.mailState = &st
+		if ctl.mailDocID == docID {
+			ctl.mailBusy = false
+			if err != nil {
+				ctl.mailError = api.PresentError(err)
+			} else {
+				ctl.mailState = &st
+			}
 		}
 		ctl.mu.Unlock()
 	}()
@@ -1078,9 +1084,21 @@ func (ctl *Controller) viewMailCanvasSheet(c *ui.Context) {
 						ctl.mailBusy = true
 						ctl.mailError = ""
 						ctl.mu.Unlock()
+						ctl.store.Notify()
 						go func() {
+							defer func() {
+								ctl.mu.Lock()
+								ctl.mailBusy = false
+								ctl.mu.Unlock()
+								ctl.store.Notify()
+							}()
 							cl := ctl.store.Client()
 							if cl == nil {
+								msg := i18n.T("state.err.not_connected")
+								ctl.mu.Lock()
+								ctl.mailError = msg
+								ctl.mu.Unlock()
+								ctl.store.SetTransientError(msg)
 								return
 							}
 							updated, err := cl.SendMailCanvas(context.Background(), id, api.SendMailCanvasRequest{
@@ -1088,7 +1106,6 @@ func (ctl *Controller) viewMailCanvasSheet(c *ui.Context) {
 								SourceDigest: st.SourceDigest,
 							})
 							ctl.mu.Lock()
-							ctl.mailBusy = false
 							if err != nil {
 								ctl.mailError = api.PresentError(err)
 							} else {
@@ -1100,15 +1117,27 @@ func (ctl *Controller) viewMailCanvasSheet(c *ui.Context) {
 					OnDecline: func(id string, _ api.MailCanvasState) {
 						ctl.mu.Lock()
 						ctl.mailBusy = true
+						ctl.mailError = ""
 						ctl.mu.Unlock()
+						ctl.store.Notify()
 						go func() {
+							defer func() {
+								ctl.mu.Lock()
+								ctl.mailBusy = false
+								ctl.mu.Unlock()
+								ctl.store.Notify()
+							}()
 							cl := ctl.store.Client()
 							if cl == nil {
+								msg := i18n.T("state.err.not_connected")
+								ctl.mu.Lock()
+								ctl.mailError = msg
+								ctl.mu.Unlock()
+								ctl.store.SetTransientError(msg)
 								return
 							}
 							updated, err := cl.DeclineMailCanvas(context.Background(), id)
 							ctl.mu.Lock()
-							ctl.mailBusy = false
 							if err != nil {
 								ctl.mailError = api.PresentError(err)
 							} else {
@@ -1232,10 +1261,16 @@ func (ctl *Controller) viewForwardSheet(c *ui.Context, snap state.Snapshot, from
 					return
 				}
 				go func() {
-					if cl := ctl.store.Client(); cl != nil {
-						_, _ = cl.ForwardRoomMessage(context.Background(), fromRoomID, target.ID, rm.ID, fmt.Sprintf("fwd_%d", time.Now().UnixNano()))
-						ctl.store.SetStatusMessage(i18n.Tf("chat.toast.forwarded", map[string]any{"name": rm.Name}))
+					cl := ctl.store.Client()
+					if cl == nil {
+						ctl.store.SetTransientError(i18n.T("state.err.not_connected"))
+						return
 					}
+					if _, err := cl.ForwardRoomMessage(context.Background(), fromRoomID, target.ID, rm.ID, fmt.Sprintf("fwd_%d", time.Now().UnixNano())); err != nil {
+						ctl.store.SetTransientError(api.PresentError(err))
+						return
+					}
+					ctl.store.SetStatusMessage(i18n.Tf("chat.toast.forwarded", map[string]any{"name": rm.Name}))
 				}()
 			},
 		})
@@ -1286,16 +1321,20 @@ func (ctl *Controller) pickFileAndUpload(roomID string) {
 func (ctl *Controller) uploadFilePath(roomID, path, mediaType string) {
 	cl := ctl.store.Client()
 	if cl == nil {
+		ctl.store.SetTransientError(i18n.T("state.err.not_connected"))
+		ctl.store.Notify()
 		return
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		ctl.store.SetTransientError(i18n.Tf("chat.err_read_attach", map[string]any{"err": err.Error()}))
+		ctl.store.Notify()
 		return
 	}
 	ctl.mu.Lock()
 	ctl.uploadingRooms[roomID]++
 	ctl.mu.Unlock()
+	ctl.store.Notify()
 	up, err := cl.UploadMessageAttachment(context.Background(), roomID, filepath.Base(path), mediaType, data, fmt.Sprintf("up_%d", time.Now().UnixNano()))
 	ctl.mu.Lock()
 	if ctl.uploadingRooms[roomID] <= 1 {
@@ -1310,6 +1349,7 @@ func (ctl *Controller) uploadFilePath(roomID, path, mediaType string) {
 	if err != nil {
 		ctl.store.SetTransientError(i18n.Tf("chat.err_upload_attach", map[string]any{"err": api.PresentError(err)}))
 	}
+	ctl.store.Notify()
 }
 
 func (ctl *Controller) removeUploadAsync(roomID, uploadID string) {
@@ -1323,6 +1363,7 @@ func (ctl *Controller) removeUploadAsync(roomID, uploadID string) {
 	}
 	ctl.pendingUploads[roomID] = next
 	ctl.mu.Unlock()
+	ctl.store.Notify()
 	go func() {
 		if cl := ctl.store.Client(); cl != nil {
 			_ = cl.CancelMessageAttachmentUpload(context.Background(), roomID, uploadID)

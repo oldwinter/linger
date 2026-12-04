@@ -76,7 +76,7 @@ func PresentErrorDetail(err error) string {
 	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
-		if apiErr.IsUnauthenticated() || apiErr.IsConflict() {
+		if apiErr.IsPairingError() || apiErr.IsUnauthenticated() || apiErr.IsConflict() {
 			return ""
 		}
 		return strings.TrimSpace(apiErr.Message)
@@ -128,10 +128,23 @@ func presentAPIErrorMessage(e *APIError) string {
 		}
 		return i18n.T("err.payload_too_large")
 	}
+	code := strings.ToUpper(strings.TrimSpace(e.Code))
+	switch code {
+	case "INVALID_CODE", "INVALID_PIN", "INVALID_PAIRING_SECRET":
+		return i18n.T("err.pairing_invalid_code")
+	case "PAIRING_CLOSED", "PAIRING_EXPIRED":
+		return i18n.T("err.pairing_closed")
+	case "PAIRING_LOCKED":
+		return i18n.T("err.pairing_locked")
+	case "SESSION_UNAVAILABLE":
+		return i18n.T("err.pairing_session_unavailable")
+	}
+	if isPairingInvalidCodeMessage(e) {
+		return i18n.T("err.pairing_invalid_code")
+	}
 	if e.IsUnauthenticated() {
 		return i18n.T("err.session_expired")
 	}
-	code := strings.ToUpper(strings.TrimSpace(e.Code))
 	switch {
 	case e.StatusCode == http.StatusForbidden || code == "FORBIDDEN":
 		return i18n.T("err.forbidden")

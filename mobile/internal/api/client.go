@@ -153,15 +153,46 @@ func (e *APIError) Unwrap() error {
 	return nil
 }
 
+// IsPairingError reports whether the APIError represents a pairing flow error
+// (wrong PIN or code, closed or locked pairing window, or desktop sign-in
+// required) rather than an expired device session.
+func (e *APIError) IsPairingError() bool {
+	if e == nil {
+		return false
+	}
+	code := strings.ToUpper(strings.TrimSpace(e.Code))
+	switch code {
+	case "INVALID_CODE", "INVALID_PIN", "INVALID_PAIRING_SECRET", "PAIRING_CLOSED", "PAIRING_LOCKED", "PAIRING_EXPIRED", "SESSION_UNAVAILABLE":
+		return true
+	}
+	return isPairingInvalidCodeMessage(e)
+}
+
+func isPairingInvalidCodeMessage(e *APIError) bool {
+	if e == nil || e.StatusCode != http.StatusUnauthorized {
+		return false
+	}
+	code := strings.ToUpper(strings.TrimSpace(e.Code))
+	if code != "" && code != "UNAUTHORIZED" && code != "HTTP 401" {
+		return false
+	}
+	msg := strings.ToLower(strings.TrimSpace(e.Message))
+	return strings.Contains(msg, "invalid pairing") ||
+		strings.Contains(msg, "invalid pin") ||
+		strings.Contains(msg, "wrong pin") ||
+		strings.Contains(msg, "incorrect pin") ||
+		strings.Contains(msg, "pairing code")
+}
+
 // IsUnauthenticated reports whether the error indicates an expired or revoked session/token.
 func (e *APIError) IsUnauthenticated() bool {
-	if e == nil {
+	if e == nil || e.IsPairingError() {
 		return false
 	}
 	if e.StatusCode == http.StatusUnauthorized {
 		return true
 	}
-	switch strings.ToUpper(e.Code) {
+	switch strings.ToUpper(strings.TrimSpace(e.Code)) {
 	case "UNAUTHENTICATED", "SESSION_EXPIRED", "DEVICE_REVOKED", "INVALID_TOKEN":
 		return true
 	default:

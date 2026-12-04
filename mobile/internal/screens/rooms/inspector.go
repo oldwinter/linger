@@ -26,6 +26,10 @@ func (ctl *Controller) openInspector(roomID string, snap state.Snapshot) {
 	ctl.inspectorRoomID = roomID
 	ctl.inspEditName = name
 	ctl.inspEditDesc = desc
+	ctl.inspError = ""
+	ctl.inspDeleteRoomOpen = false
+	ctl.inspRemoveMemberOpen = false
+	ctl.inspRevokeShareOpen = false
 	ctl.inspectorOpen = true
 	ctl.mu.Unlock()
 	ctl.refreshInspectorData(roomID)
@@ -74,6 +78,7 @@ func (ctl *Controller) viewInspectorSheet(c *ui.Context, snap state.Snapshot) {
 		teamMd := ctl.inspTeamMd
 		shares := append([]api.RoomHistoryShare(nil), ctl.inspShares...)
 		busy := ctl.inspBusy
+		inspErr := ctl.inspError
 		ctl.mu.Unlock()
 
 		ui.Scroll(c).FillWidth().Grow(1).Basis(0).Children(func() {
@@ -87,7 +92,11 @@ func (ctl *Controller) viewInspectorSheet(c *ui.Context, snap state.Snapshot) {
 				) {
 					ctl.mu.Lock()
 					ctl.inspectorTab = tab
+					ctl.inspError = ""
 					ctl.mu.Unlock()
+				}
+				if inspErr != "" {
+					components.ErrorInline(c, inspErr, nil)
 				}
 
 				switch tab {
@@ -101,34 +110,44 @@ func (ctl *Controller) viewInspectorSheet(c *ui.Context, snap state.Snapshot) {
 						desc := strings.TrimSpace(ctl.inspEditDesc)
 						ctl.mu.Lock()
 						ctl.inspBusy = true
+						ctl.inspError = ""
 						ctl.mu.Unlock()
+						ctl.store.Notify()
 						go func() {
-							if cl := ctl.store.Client(); cl != nil {
-								_, _ = cl.UpdateRoom(context.Background(), roomID, &name, &desc)
-								_ = ctl.store.RefreshActiveHost(context.Background())
+							defer func() {
+								ctl.mu.Lock()
+								ctl.inspBusy = false
+								ctl.mu.Unlock()
+								ctl.store.Notify()
+							}()
+							cl := ctl.store.Client()
+							if cl == nil {
+								msg := i18n.T("state.err.not_connected")
+								ctl.mu.Lock()
+								ctl.inspError = msg
+								ctl.mu.Unlock()
+								ctl.store.SetTransientError(msg)
+								return
 							}
-							ctl.mu.Lock()
-							ctl.inspBusy = false
-							ctl.mu.Unlock()
-							ctl.store.Notify()
+							if _, err := cl.UpdateRoom(context.Background(), roomID, &name, &desc); err != nil {
+								msg := api.PresentError(err)
+								ctl.mu.Lock()
+								ctl.inspError = msg
+								ctl.mu.Unlock()
+								ctl.store.SetTransientError(msg)
+								return
+							}
+							_ = ctl.store.RefreshActiveHost(context.Background())
 						}()
 					}
 					delBtn := components.DangerTouchButton(c, i18n.T("inspector.delete_btn"), busy)
 					delBtn.FillWidth()
 					if delBtn.Clicked() {
-						components.HapticWarning()
-						go func() {
-							if cl := ctl.store.Client(); cl != nil {
-								_ = cl.DeleteRoom(context.Background(), roomID)
-								_ = ctl.store.RefreshActiveHost(context.Background())
-							}
-							ctl.store.EnqueueUI(func() {
-								ctl.mu.Lock()
-								ctl.inspectorOpen = false
-								ctl.mu.Unlock()
-								ctl.store.Routers[state.TabRooms].Replace("/rooms")
-							})
-						}()
+						components.HapticLight()
+						ctl.mu.Lock()
+						ctl.inspDeleteRoomName = roomTitle(snap, roomID)
+						ctl.inspDeleteRoomOpen = true
+						ctl.mu.Unlock()
 					}
 
 				case 1:
@@ -145,15 +164,14 @@ func (ctl *Controller) viewInspectorSheet(c *ui.Context, snap state.Snapshot) {
 									ui.Text(c, i18n.ActorRoleLabel(m.Actor.Kind)+" · "+i18n.ActorRoleLabel(m.Role)).FontSize(11.5).TextColor(t.TextMuted)
 								})
 								if m.Role != "owner" {
-									rmBtn := components.DangerTouchButton(c, i18n.T("common.remove"), false)
+									rmBtn := components.DangerTouchButton(c, i18n.T("common.remove"), busy)
 									rmBtn.MinHeight(theme.TouchTarget)
 									if rmBtn.Clicked() {
-										go func() {
-											if cl := ctl.store.Client(); cl != nil {
-												_ = cl.DeleteRoomMember(context.Background(), roomID, m.Actor.ID)
-												ctl.refreshInspectorData(roomID)
-											}
-										}()
+										components.HapticLight()
+										ctl.mu.Lock()
+										ctl.inspRemoveMemberTarget = m
+										ctl.inspRemoveMemberOpen = true
+										ctl.mu.Unlock()
 									}
 								}
 							})
@@ -179,13 +197,32 @@ func (ctl *Controller) viewInspectorSheet(c *ui.Context, snap state.Snapshot) {
 								}
 								ui.Row(c.Key("add_" + act.ID)).FillWidth().MinHeight(44).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 									ui.Text(c, act.DisplayName+" ("+i18n.ActorRoleLabel(act.Kind)+")").FontSize(13.5).TextColor(t.Text)
-									addBtn := components.CompactSecondaryButton(c, i18n.T("common.add"), nil, false)
+									addBtn := components.CompactSecondaryButton(c, i18n.T("common.add"), nil, busy)
 									if addBtn.Clicked() {
+										ctl.mu.Lock()
+										ctl.inspError = ""
+										ctl.mu.Unlock()
 										go func() {
-											if cl := ctl.store.Client(); cl != nil {
-												_, _ = cl.PutRoomMember(context.Background(), roomID, act.ID, "member")
-												ctl.refreshInspectorData(roomID)
+											cl := ctl.store.Client()
+											if cl == nil {
+												msg := i18n.T("state.err.not_connected")
+												ctl.mu.Lock()
+												ctl.inspError = msg
+												ctl.mu.Unlock()
+												ctl.store.SetTransientError(msg)
+												ctl.store.Notify()
+												return
 											}
+											if _, err := cl.PutRoomMember(context.Background(), roomID, act.ID, "member"); err != nil {
+												msg := api.PresentError(err)
+												ctl.mu.Lock()
+												ctl.inspError = msg
+												ctl.mu.Unlock()
+												ctl.store.SetTransientError(msg)
+												ctl.store.Notify()
+												return
+											}
+											ctl.refreshInspectorData(roomID)
 										}()
 									}
 								})
@@ -213,11 +250,15 @@ func (ctl *Controller) viewInspectorSheet(c *ui.Context, snap state.Snapshot) {
 							})
 						}
 					})
-					components.SectionCard(c, i18n.Tf("inspector.routines_title", map[string]any{"count": len(snap.Routines)}), "", nil, func() {
-						for _, rt := range snap.Routines {
-							if rt.RoomID == roomID {
-								ui.Text(c.Key(rt.ID), rt.Name).FontSize(13).TextColor(t.Text)
-							}
+					var roomRoutines []api.Routine
+					for _, rt := range snap.Routines {
+						if rt.RoomID == roomID {
+							roomRoutines = append(roomRoutines, rt)
+						}
+					}
+					components.SectionCard(c, i18n.Tf("inspector.routines_title", map[string]any{"count": len(roomRoutines)}), "", nil, func() {
+						for _, rt := range roomRoutines {
+							ui.Text(c.Key(rt.ID), rt.Name).FontSize(13).TextColor(t.Text)
 						}
 					})
 
@@ -231,13 +272,32 @@ func (ctl *Controller) viewInspectorSheet(c *ui.Context, snap state.Snapshot) {
 						}
 					})
 					components.SectionCard(c, i18n.Tf("inspector.shares_title", map[string]any{"count": len(shares)}), "", func() {
-						btn := components.SecondaryTouchButton(c, i18n.T("inspector.create_share"), false)
+						btn := components.SecondaryTouchButton(c, i18n.T("inspector.create_share"), busy)
 						if btn.Clicked() {
+							ctl.mu.Lock()
+							ctl.inspError = ""
+							ctl.mu.Unlock()
 							go func() {
-								if cl := ctl.store.Client(); cl != nil {
-									_, _ = cl.CreateRoomHistoryShare(context.Background(), roomID, "")
-									ctl.refreshInspectorData(roomID)
+								cl := ctl.store.Client()
+								if cl == nil {
+									msg := i18n.T("state.err.not_connected")
+									ctl.mu.Lock()
+									ctl.inspError = msg
+									ctl.mu.Unlock()
+									ctl.store.SetTransientError(msg)
+									ctl.store.Notify()
+									return
 								}
+								if _, err := cl.CreateRoomHistoryShare(context.Background(), roomID, ""); err != nil {
+									msg := api.PresentError(err)
+									ctl.mu.Lock()
+									ctl.inspError = msg
+									ctl.mu.Unlock()
+									ctl.store.SetTransientError(msg)
+									ctl.store.Notify()
+									return
+								}
+								ctl.refreshInspectorData(roomID)
 							}()
 						}
 					}, func() {
@@ -255,14 +315,13 @@ func (ctl *Controller) viewInspectorSheet(c *ui.Context, snap state.Snapshot) {
 							}
 							ui.Row(c.Key(sh.ID)).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 								ui.Text(c, i18n.Tf("inspector.share_row", map[string]any{"title": label, "count": sh.MessageCount})).FontSize(13).TextColor(t.Text).Grow(1).Basis(0).MaxLines(1)
-								revBtn := components.DangerTouchButton(c, i18n.T("inspector.revoke"), sh.Revoked)
+								revBtn := components.DangerTouchButton(c, i18n.T("inspector.revoke"), sh.Revoked || busy)
 								if revBtn.Clicked() {
-									go func() {
-										if cl := ctl.store.Client(); cl != nil {
-											_ = cl.RevokeRoomHistoryShare(context.Background(), roomID, sh.ID)
-											ctl.refreshInspectorData(roomID)
-										}
-									}()
+									components.HapticLight()
+									ctl.mu.Lock()
+									ctl.inspRevokeShareTarget = sh
+									ctl.inspRevokeShareOpen = true
+									ctl.mu.Unlock()
 								}
 							})
 						}
@@ -271,4 +330,182 @@ func (ctl *Controller) viewInspectorSheet(c *ui.Context, snap state.Snapshot) {
 			})
 		})
 	})
+
+	ctl.viewInspectorConfirmSheets(c)
+}
+
+func (ctl *Controller) viewInspectorConfirmSheets(c *ui.Context) {
+	ctl.mu.Lock()
+	roomID := ctl.inspectorRoomID
+	delRoomName := ctl.inspDeleteRoomName
+	rmMember := ctl.inspRemoveMemberTarget
+	revShare := ctl.inspRevokeShareTarget
+	ctl.mu.Unlock()
+
+	if delRoomName == "" {
+		delRoomName = roomID
+	}
+	components.ActionSheet(c, &ctl.inspDeleteRoomOpen, mobile.ActionSheetOptions{
+		Title:   i18n.Tf("inspector.delete_title", map[string]any{"name": delRoomName}),
+		Message: i18n.T("inspector.delete_body"),
+		Cancel:  i18n.T("common.cancel"),
+	}, mobile.Action{
+		Label:       i18n.T("inspector.delete_btn"),
+		Destructive: true,
+		OnTap: func() {
+			components.HapticWarning()
+			ctl.deleteRoomAsync(roomID)
+		},
+	})
+
+	memberName := rmMember.Actor.DisplayName
+	if memberName == "" {
+		memberName = rmMember.Actor.ID
+	}
+	components.ActionSheet(c, &ctl.inspRemoveMemberOpen, mobile.ActionSheetOptions{
+		Title:   i18n.Tf("inspector.remove_member_title", map[string]any{"name": memberName}),
+		Message: i18n.Tf("inspector.remove_member_body", map[string]any{"name": memberName}),
+		Cancel:  i18n.T("common.cancel"),
+	}, mobile.Action{
+		Label:       i18n.T("inspector.remove_member_confirm"),
+		Destructive: true,
+		OnTap: func() {
+			if rmMember.Actor.ID == "" {
+				return
+			}
+			components.HapticWarning()
+			ctl.removeRoomMemberAsync(roomID, rmMember.Actor.ID)
+		},
+	})
+
+	shareTitle := revShare.RoomName
+	if shareTitle == "" {
+		shareTitle = revShare.ID
+	}
+	components.ActionSheet(c, &ctl.inspRevokeShareOpen, mobile.ActionSheetOptions{
+		Title:   i18n.T("inspector.revoke_share_title"),
+		Message: i18n.Tf("inspector.revoke_share_body", map[string]any{"title": shareTitle}),
+		Cancel:  i18n.T("common.cancel"),
+	}, mobile.Action{
+		Label:       i18n.T("inspector.revoke_share_confirm"),
+		Destructive: true,
+		OnTap: func() {
+			if revShare.ID == "" {
+				return
+			}
+			components.HapticWarning()
+			ctl.revokeRoomShareAsync(roomID, revShare.ID)
+		},
+	})
+}
+
+func (ctl *Controller) deleteRoomAsync(roomID string) {
+	ctl.mu.Lock()
+	ctl.inspBusy = true
+	ctl.inspError = ""
+	ctl.mu.Unlock()
+	ctl.store.Notify()
+
+	go func() {
+		cl := ctl.store.Client()
+		if cl == nil {
+			msg := i18n.T("state.err.not_connected")
+			ctl.mu.Lock()
+			ctl.inspBusy = false
+			ctl.inspError = msg
+			ctl.mu.Unlock()
+			ctl.store.SetTransientError(msg)
+			ctl.store.Notify()
+			return
+		}
+		if err := cl.DeleteRoom(context.Background(), roomID); err != nil {
+			msg := api.PresentError(err)
+			ctl.mu.Lock()
+			ctl.inspBusy = false
+			ctl.inspError = msg
+			ctl.mu.Unlock()
+			ctl.store.SetTransientError(msg)
+			ctl.store.Notify()
+			return
+		}
+		_ = ctl.store.RefreshActiveHost(context.Background())
+		ctl.store.EnqueueUI(func() {
+			ctl.mu.Lock()
+			ctl.inspBusy = false
+			ctl.inspError = ""
+			ctl.inspectorOpen = false
+			ctl.mu.Unlock()
+			ctl.store.Routers[state.TabRooms].Replace("/rooms")
+		})
+	}()
+}
+
+func (ctl *Controller) removeRoomMemberAsync(roomID, actorID string) {
+	ctl.mu.Lock()
+	ctl.inspBusy = true
+	ctl.inspError = ""
+	ctl.mu.Unlock()
+	ctl.store.Notify()
+
+	go func() {
+		defer func() {
+			ctl.mu.Lock()
+			ctl.inspBusy = false
+			ctl.mu.Unlock()
+			ctl.store.Notify()
+		}()
+		cl := ctl.store.Client()
+		if cl == nil {
+			msg := i18n.T("state.err.not_connected")
+			ctl.mu.Lock()
+			ctl.inspError = msg
+			ctl.mu.Unlock()
+			ctl.store.SetTransientError(msg)
+			return
+		}
+		if err := cl.DeleteRoomMember(context.Background(), roomID, actorID); err != nil {
+			msg := api.PresentError(err)
+			ctl.mu.Lock()
+			ctl.inspError = msg
+			ctl.mu.Unlock()
+			ctl.store.SetTransientError(msg)
+			return
+		}
+		ctl.refreshInspectorData(roomID)
+	}()
+}
+
+func (ctl *Controller) revokeRoomShareAsync(roomID, shareID string) {
+	ctl.mu.Lock()
+	ctl.inspBusy = true
+	ctl.inspError = ""
+	ctl.mu.Unlock()
+	ctl.store.Notify()
+
+	go func() {
+		defer func() {
+			ctl.mu.Lock()
+			ctl.inspBusy = false
+			ctl.mu.Unlock()
+			ctl.store.Notify()
+		}()
+		cl := ctl.store.Client()
+		if cl == nil {
+			msg := i18n.T("state.err.not_connected")
+			ctl.mu.Lock()
+			ctl.inspError = msg
+			ctl.mu.Unlock()
+			ctl.store.SetTransientError(msg)
+			return
+		}
+		if err := cl.RevokeRoomHistoryShare(context.Background(), roomID, shareID); err != nil {
+			msg := api.PresentError(err)
+			ctl.mu.Lock()
+			ctl.inspError = msg
+			ctl.mu.Unlock()
+			ctl.store.SetTransientError(msg)
+			return
+		}
+		ctl.refreshInspectorData(roomID)
+	}()
 }

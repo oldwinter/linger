@@ -738,6 +738,52 @@ func WeekdayLabel(day string) string {
 	}
 }
 
+// SystemPermissionLabel translates host OS permission identifiers (such as
+// "screen_recording" or "accessibility") into localized user-facing labels.
+func SystemPermissionLabel(id string) string {
+	switch strings.ToLower(strings.TrimSpace(id)) {
+	case "screen_recording":
+		return T("live.compute.perm.screen_recording")
+	case "accessibility":
+		return T("live.compute.perm.accessibility")
+	case "microphone":
+		return T("live.compute.perm.microphone")
+	case "camera":
+		return T("live.compute.perm.camera")
+	case "automation":
+		return T("live.compute.perm.automation")
+	case "full_disk_access":
+		return T("live.compute.perm.full_disk_access")
+	case "input_monitoring":
+		return T("live.compute.perm.input_monitoring")
+	default:
+		return id
+	}
+}
+
+// TelemetryBottleneckLabel translates local LLM inference bottleneck kind enums
+// into localized user-facing labels.
+func TelemetryBottleneckLabel(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "idle":
+		return T("live.telemetry.bottleneck.idle")
+	case "healthy":
+		return T("live.telemetry.bottleneck.healthy")
+	case "memory_bw_bound":
+		return T("live.telemetry.bottleneck.memory_bw_bound")
+	case "kv_cache_bound":
+		return T("live.telemetry.bottleneck.kv_cache_bound")
+	case "vram_pressure":
+		return T("live.telemetry.bottleneck.vram_pressure")
+	case "thermal_throttled":
+		return T("live.telemetry.bottleneck.thermal_throttled")
+	case "prefill_compute_bound":
+		return T("live.telemetry.bottleneck.prefill_compute_bound")
+	default:
+		return kind
+	}
+}
+
 // VoiceErrorLabel localizes a voice session error code. API codes reuse the
 // shared err.* copy so an expired session or revoked permission stays
 // actionable; unmapped codes render the generic failure message and leave the
