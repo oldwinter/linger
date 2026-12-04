@@ -19,6 +19,7 @@ import {
   assigneesMissingFromRoomText,
 } from "./assignee-not-in-room";
 import { loadNoteFromThatDay } from "./note-from-that-day";
+import { WorkItemSpecialistBadge } from "./work-item-delegated-specialist";
 import { tenantWorkItemTargetQueryOptions } from "./work-item-queries";
 import { dashboardWorkItemPath } from "./work-item-routes";
 import { workItemActivityText, workRoomPath } from "./work-item-story";
@@ -136,6 +137,7 @@ export function WorkItemStoryPage() {
                 })}
               </p>
               <h1 className="mt-1 text-xl text-foreground">{item.title}</h1>
+              <WorkItemSpecialistBadge className="mt-2" item={item} />
               {openedDuring ? (
                 <p className="mt-3 text-sm text-foreground">
                   {workOpenedDuringMeetingText(openedDuring)}{" "}

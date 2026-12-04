@@ -1507,4 +1507,79 @@ describe("actual CLI HTTP exchanges against TeamHub OpenAPI", () => {
       ),
     ).rejects.toThrow("required property");
   });
+  it("validates cross-agent Routine list, pause, enable, update, run, and delete exchanges with --target-agent-id", async () => {
+    const cases: Array<{ argv: string[]; expectedPaths: string[] }> = [
+      {
+        argv: ["routine", "list", "--target-agent-id", "actor_specialist_1"],
+        expectedPaths: ["/api/agent/v1/routines/query"],
+      },
+      {
+        argv: [
+          "routine",
+          "pause",
+          "routine_one",
+          "--target-agent-id",
+          "actor_specialist_1",
+        ],
+        expectedPaths: ["/api/agent/v1/routines/pause"],
+      },
+      {
+        argv: [
+          "routine",
+          "enable",
+          "routine_one",
+          "--target-agent-id",
+          "actor_specialist_1",
+        ],
+        expectedPaths: ["/api/agent/v1/routines/enable"],
+      },
+      {
+        argv: [
+          "routine",
+          "update",
+          "routine_one",
+          "--name",
+          "Updated patrol",
+          "--target-agent-id",
+          "actor_specialist_1",
+        ],
+        expectedPaths: [
+          "/api/agent/v1/routines/query",
+          "/api/agent/v1/routines/updates",
+        ],
+      },
+      {
+        argv: [
+          "routine",
+          "run",
+          "routine_one",
+          "--target-agent-id",
+          "actor_specialist_1",
+        ],
+        expectedPaths: ["/api/agent/v1/routines/run"],
+      },
+      {
+        argv: [
+          "routine",
+          "delete",
+          "routine_one",
+          "--target-agent-id",
+          "actor_specialist_1",
+        ],
+        expectedPaths: ["/api/agent/v1/routines/deletion"],
+      },
+    ];
+    for (const tc of cases) {
+      const f = await fixture();
+      await f.run(tc.argv);
+      expect(f.requests.map((req) => new URL(req.url).pathname)).toEqual(
+        tc.expectedPaths,
+      );
+      for (const req of f.requests) {
+        const body = (await req.clone().json()) as Record<string, unknown>;
+        expect(body.target_agent_id).toBe("actor_specialist_1");
+        await validateRequest(req.clone());
+      }
+    }
+  });
 });

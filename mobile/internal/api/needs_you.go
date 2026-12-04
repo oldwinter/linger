@@ -57,12 +57,22 @@ type NeedsYouInboxHerdrTerminalItem struct {
 	Snoozed        bool       `json:"snoozed"`
 }
 
+// NeedsYouInboxWorkItemEntry represents one waiting Work Item or approval-blocked
+// delegated Task surfaced in the Needs You inbox.
+type NeedsYouInboxWorkItemEntry struct {
+	WorkItem           WorkItem `json:"work_item"`
+	OriginRoomName     *string  `json:"origin_room_name,omitempty"`
+	NeedsApproval      bool     `json:"needs_approval"`
+	PendingDecisionIDs []string `json:"pending_decision_ids"`
+	Snoozed            bool     `json:"snoozed"`
+}
+
 // NeedsYouInboxResponse is returned by GET /v0/tenants/{tenantId}/inbox/needs-you.
 type NeedsYouInboxResponse struct {
 	GeneratedAt      time.Time                        `json:"generated_at"`
 	Counts           NeedsYouInboxCounts              `json:"counts"`
 	Decisions        []NeedsYouInboxDecisionItem      `json:"decisions"`
-	WaitingWorkItems []json.RawMessage                `json:"waiting_work_items"`
+	WaitingWorkItems []NeedsYouInboxWorkItemEntry     `json:"waiting_work_items"`
 	HerdrTerminals   []NeedsYouInboxHerdrTerminalItem `json:"herdr_terminals"`
 }
 

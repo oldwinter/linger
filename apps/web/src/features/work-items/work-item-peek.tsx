@@ -37,6 +37,7 @@ import {
   createWorkItemDashboardFilters,
   currentDashboardActorId,
 } from "./work-item-dashboard-filters";
+import { WorkItemSpecialistBadge } from "./work-item-delegated-specialist";
 import {
   WorkItemAssigneesSection,
   WorkItemCopyButton,
@@ -335,6 +336,7 @@ export function WorkItemPeek({
           >
             {workItemPriorityLabel(item.priority, t)}
           </span>
+          <WorkItemSpecialistBadge item={item} />
           <span className="text-app-muted">
             {t(m.updatedAt, {
               date: formatWorkItemDate(item.updated_at, locale),

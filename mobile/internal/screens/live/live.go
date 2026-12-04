@@ -419,6 +419,7 @@ func (ctl *Controller) viewActiveRuns(c *ui.Context, snap state.Snapshot) {
 	for _, rm := range snap.Rooms {
 		roomNames[rm.ID] = rm.Name
 	}
+	delegatedByRoom := delegatedTasksByWorkRoom(snap.WorkItems)
 
 	// Filter & search bar across active/completed/aborted runs.
 	ui.Column(c).FillWidth().Gap(8).Children(func() {
@@ -453,7 +454,14 @@ func (ctl *Controller) viewActiveRuns(c *ui.Context, snap state.Snapshot) {
 		}
 		if needle != "" {
 			rName := roomNames[run.RoomID]
-			hay := strings.ToLower(run.Agent.DisplayName + " " + rName + " " + run.RunID + " " + run.Status)
+			extra := ""
+			if wi, ok := delegatedByRoom[run.RoomID]; ok {
+				extra = " " + wi.Title + " " + wi.CreatedBy.DisplayName
+				if sp := wi.DelegatedSpecialist(); sp != nil {
+					extra += " " + sp.DisplayName
+				}
+			}
+			hay := strings.ToLower(run.Agent.DisplayName + " " + rName + " " + run.RunID + " " + run.Status + extra)
 			if !strings.Contains(hay, needle) {
 				continue
 			}
@@ -478,8 +486,13 @@ func (ctl *Controller) viewActiveRuns(c *ui.Context, snap state.Snapshot) {
 	layout.TwoColumnCards(c, cols, 10, len(filtered), func(i int) {
 		run := filtered[i]
 		rName := roomNames[run.RoomID]
+		delegatedTask, hasDelegated := delegatedByRoom[run.RoomID]
 		if rName == "" {
-			rName = run.RoomID
+			if hasDelegated {
+				rName = i18n.Tf("live.runs.delegated_task", map[string]any{"num": delegatedTask.Number, "title": delegatedTask.Title})
+			} else {
+				rName = run.RoomID
+			}
 		}
 		tone := components.ToneInfo
 		switch run.Status {
@@ -501,6 +514,11 @@ func (ctl *Controller) viewActiveRuns(c *ui.Context, snap state.Snapshot) {
 				})
 				components.StatusDotPill(c, i18n.StatusLabel(run.Status), tone)
 			})
+			if hasDelegated {
+				if specialist := delegatedTask.DelegatedSpecialist(); specialist != nil {
+					renderDelegatedTaskBadge(c, delegatedTask, *specialist)
+				}
+			}
 			ui.Text(c, i18n.Tf("live.run_ordinal", map[string]any{"ordinal": run.EventOrdinal, "id": run.RunID})).FontSize(12).TextColor(theme.Extra(t).TextSubtle)
 			ui.Row(c).FillWidth().Gap(8).Children(func() {
 				watchLabel := i18n.T("chat.view_run")
@@ -598,10 +616,53 @@ func (ctl *Controller) viewApprovalsInbox(c *ui.Context, snap state.Snapshot) {
 		}
 	}
 
+	delegatedByRoom := delegatedTasksByWorkRoom(snap.WorkItems)
 	for _, item := range snap.PendingDecisions {
 		item := item
+		if wi, ok := delegatedByRoom[item.RoomID]; ok {
+			if specialist := wi.DelegatedSpecialist(); specialist != nil {
+				ui.Column(c.Key("dec_wrap_" + item.Card.DecisionID)).FillWidth().Gap(4).Children(func() {
+					renderDelegatedTaskBadge(c, wi, *specialist)
+					components.DecisionCardView(c, item.RoomID, item.RoomName, item.Card, ctl.decisionStateFor(item.Card.DecisionID), cb)
+				})
+				continue
+			}
+		}
 		components.DecisionCardView(c, item.RoomID, item.RoomName, item.Card, ctl.decisionStateFor(item.Card.DecisionID), cb)
 	}
+}
+
+func delegatedTasksByWorkRoom(items []api.WorkItem) map[string]api.WorkItem {
+	out := make(map[string]api.WorkItem)
+	for _, wi := range items {
+		if wi.WorkRoomID == nil || *wi.WorkRoomID == "" || wi.DelegatedSpecialist() == nil {
+			continue
+		}
+		out[*wi.WorkRoomID] = wi
+	}
+	return out
+}
+
+func renderDelegatedTaskBadge(c *ui.Context, wi api.WorkItem, specialist api.ActorRef) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+	byLabel := i18n.Tf("live.runs.delegated_by", map[string]any{
+		"specialist":  specialist.DisplayName,
+		"coordinator": wi.CreatedBy.DisplayName,
+	})
+	taskLabel := i18n.Tf("live.runs.delegated_task", map[string]any{
+		"num":   wi.Number,
+		"title": wi.Title,
+	})
+	ui.Row(c).FillWidth().Padding(5, 8).Radius(6).
+		Background(ex.BrandTint).Border(0.75, ex.Brand.Alpha(0.24)).
+		AlignItems(ui.Center).Gap(7).Role(ui.RoleStatus).Label(byLabel).Children(func() {
+		components.AvatarBadge(c, specialist.DisplayName, 20)
+		ui.Column(c).Grow(1).Basis(0).Gap(1).Children(func() {
+			ui.Text(c, byLabel).FontSize(11.5).FontWeight(600).TextColor(ex.Brand).MaxLines(1)
+			ui.Text(c, taskLabel).FontSize(11).TextColor(t.TextMuted).MaxLines(1)
+		})
+	})
 }
 
 func (ctl *Controller) decisionStateFor(id string) *components.DecisionCardState {

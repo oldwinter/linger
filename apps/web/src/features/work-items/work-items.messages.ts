@@ -21,6 +21,9 @@ export const workItemsMessages = defineMessages("workItems", {
   expandClosed: "Expand closed",
   // {names} lists the people and Agents a Work Item is assigned to.
   assignedTo: "Assigned to {names}",
+  // Compact badge on cross-Agent delegated Tasks naming the executing specialist Agent.
+  executingAgent: "Executing Agent: {name}",
+  delegatedSpecialistTitle: "Delegated by {coordinator} to {specialist}",
   // The kind and number of a Work Item, such as "Task #17".
   issueNumber: "Issue #{number}",
   taskNumber: "Task #{number}",

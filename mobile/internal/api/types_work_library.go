@@ -331,6 +331,7 @@ type ModelSourceSwitchRequest struct {
 
 type WorkItemAssignment struct {
 	Actor      ActorRef  `json:"actor"`
+	AssignedBy *ActorRef `json:"assigned_by,omitempty"`
 	AssignedAt time.Time `json:"assigned_at"`
 }
 
@@ -360,6 +361,22 @@ type WorkItem struct {
 	ArchivedAt      *time.Time                    `json:"archived_at,omitempty"`
 	CreatedAt       time.Time                     `json:"created_at"`
 	UpdatedAt       time.Time                     `json:"updated_at"`
+}
+
+// DelegatedSpecialist returns the executing specialist Agent when a Task was
+// delegated by a Coordinator Agent to a different Agent assignee.
+func (w WorkItem) DelegatedSpecialist() *ActorRef {
+	if w.Kind != "task" || w.CreatedBy.Kind != "agent" {
+		return nil
+	}
+	for i := range w.Assignees {
+		actor := w.Assignees[i].Actor
+		if actor.Kind == "agent" && actor.ID != "" && actor.ID != w.CreatedBy.ID {
+			cp := actor
+			return &cp
+		}
+	}
+	return nil
 }
 
 type WorkItemPage struct {

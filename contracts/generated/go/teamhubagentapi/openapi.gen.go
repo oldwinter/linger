@@ -4117,7 +4117,13 @@ type AgentRoutine struct {
 type AgentRoutineLastFireStatus string
 
 // AgentRoutineCommandRequest defines model for AgentRoutineCommandRequest.
-type AgentRoutineCommandRequest = map[string]interface{}
+type AgentRoutineCommandRequest struct {
+	// InvocationId Stable SHA-256 operation identity derived by the CLI from the Agent identity, command, and caller operation ID. Credential rotation and Runtime restarts do not change it.
+	InvocationId *AgentInvocationId `json:"invocation_id,omitempty"`
+
+	// TargetAgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetAgentId *Id `json:"target_agent_id,omitempty"`
+}
 
 // AgentRoutineIdRequest defines model for AgentRoutineIdRequest.
 type AgentRoutineIdRequest struct {
@@ -4126,6 +4132,9 @@ type AgentRoutineIdRequest struct {
 
 	// RoutineId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	RoutineId Id `json:"routine_id"`
+
+	// TargetAgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetAgentId *Id `json:"target_agent_id,omitempty"`
 }
 
 // AgentRoutineListener defines model for AgentRoutineListener.
@@ -4567,6 +4576,9 @@ type AgentUpdateRoutineRequest struct {
 	// RoutineId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	RoutineId Id                    `json:"routine_id"`
 	Schedule  *AgentRoutineSchedule `json:"schedule,omitempty"`
+
+	// TargetAgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetAgentId *Id `json:"target_agent_id,omitempty"`
 }
 
 // AgentUpdateTaskRequest Update a delegated Task's waiting state metadata or structured external links.

@@ -11,6 +11,7 @@ import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { WorkItemCardMenu } from "./work-item-card-menu";
+import { WorkItemSpecialistBadge } from "./work-item-delegated-specialist";
 import { formatWorkItemDate } from "./work-item-format";
 import {
   workItemPriorityBadgeClassName,
@@ -163,6 +164,7 @@ export function WorkItemListView({
                     >
                       {item.title}
                     </Link>
+                    <WorkItemSpecialistBadge className="mt-1" item={item} />
                   </td>
                   <td className="whitespace-nowrap px-2 py-2.5 align-middle sm:px-3">
                     <ListStatusBadge status={status} />

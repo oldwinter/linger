@@ -84,6 +84,9 @@ func (s *Screen) viewIssuesSegment(c *ui.Context) {
 						})
 					})
 					ui.Text(c, wi.Title).FontSize(14.5).FontWeight(500).LetterSpacing(-0.15).LineHeight(1.32).TextColor(t.Text).MaxLines(2)
+					if specialist := wi.DelegatedSpecialist(); specialist != nil {
+						renderDelegatedSpecialistChip(c, wi, *specialist, false)
+					}
 					if strings.TrimSpace(wi.Description) != "" {
 						ui.Text(c, wi.Description).FontSize(12.5).LineHeight(1.35).TextColor(t.TextMuted).MaxLines(2)
 					}
@@ -155,6 +158,25 @@ func (s *Screen) viewIssuesSegment(c *ui.Context) {
 					})
 				}
 			})
+		})
+	})
+}
+
+func renderDelegatedSpecialistChip(c *ui.Context, wi api.WorkItem, specialist api.ActorRef, showCoordinator bool) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+	label := i18n.Tf("work.issues.executing_agent", map[string]any{"name": specialist.DisplayName})
+	ui.Row(c).FillWidth().Padding(4, 8).Radius(6).
+		Background(ex.BrandTint).Border(0.75, ex.Brand.Alpha(0.24)).
+		AlignItems(ui.Center).Gap(6).Role(ui.RoleStatus).Label(label).Children(func() {
+		components.AvatarBadge(c, specialist.DisplayName, 18)
+		ui.Column(c).Grow(1).Basis(0).Gap(1).Children(func() {
+			ui.Text(c, label).FontSize(11.5).FontWeight(600).TextColor(ex.Brand).MaxLines(1)
+			if showCoordinator && strings.TrimSpace(wi.CreatedBy.DisplayName) != "" {
+				ui.Text(c, i18n.Tf("work.issues.delegated_by", map[string]any{
+					"coordinator": wi.CreatedBy.DisplayName,
+				})).FontSize(11).TextColor(t.TextMuted).MaxLines(1)
+			}
 		})
 	})
 }
@@ -481,6 +503,9 @@ func (s *Screen) viewWorkItemDetailSheet(c *ui.Context) {
 					})
 				})
 				ui.Text(c, wi.Title).FontSize(19).Bold().TextColor(t.Text)
+				if specialist := wi.DelegatedSpecialist(); specialist != nil {
+					renderDelegatedSpecialistChip(c, *wi, *specialist, true)
+				}
 				if strings.TrimSpace(wi.Description) != "" {
 					ui.Text(c, wi.Description).FontSize(14).TextColor(t.TextMuted)
 				}
