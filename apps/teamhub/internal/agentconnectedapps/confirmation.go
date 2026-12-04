@@ -11,6 +11,7 @@ import (
 	"net/http"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/directgoogle"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 )
@@ -34,16 +35,22 @@ type Result struct {
 // confirmationAction is the stored call. DraftDigest pins the content of a
 // draft that a send-draft call sends, which TeamHub read to build the card.
 type confirmationAction struct {
-	ToolSlug           string         `json:"tool_slug,omitempty"`
-	ToolVersion        string         `json:"tool_version,omitempty"`
-	Arguments          map[string]any `json:"arguments,omitempty"`
-	DraftDigest        string         `json:"draft_digest,omitempty"`
-	CanvasSourceDigest string         `json:"canvas_source_digest,omitempty"`
+	ToolSlug           string          `json:"tool_slug,omitempty"`
+	ToolVersion        string          `json:"tool_version,omitempty"`
+	Arguments          map[string]any  `json:"arguments,omitempty"`
+	DraftDigest        string          `json:"draft_digest,omitempty"`
+	CanvasSourceDigest string          `json:"canvas_source_digest,omitempty"`
+	NativeAuthMode     string          `json:"native_auth_mode,omitempty"`
+	NativeConfirmation json.RawMessage `json:"native_confirmation,omitempty"`
 }
 
 // prepareConfirmation builds the stored call and its card from what will run
 // for an authorized call on an active connection.
 func (s *Service) prepareConfirmation(ctx context.Context, connection externalsource.AgentToolConnection, action confirmationAction, canRemember bool) (Result, error) {
+	selection, selErr := s.selectNativeToolkit(ctx, connection)
+	if selErr != nil {
+		return Result{}, mapToolError(selErr, "execute")
+	}
 	canvas, err := s.checkedCanvasSource(ctx, connection, action)
 	if err != nil {
 		return Result{}, err
@@ -57,14 +64,29 @@ func (s *Service) prepareConfirmation(ctx context.Context, connection externalso
 		return Result{}, &Error{Code: "invalid_input", Message: "The call is too large to show on a confirmation card",
 			Issues: []Issue{{Path: "arguments", Code: "too_large_to_confirm", Message: "The arguments must fit on the sponsor's confirmation card"}}}
 	}
+	var rawDraft map[string]any
 	if read := draftReadTool[action.ToolSlug]; read != "" {
-		message, err := s.readDraft(ctx, connection, action)
+		message, raw, err := s.readDraftWithRaw(ctx, connection, action)
 		if err != nil {
 			return Result{}, err
 		}
+		rawDraft = raw
 		card.Message = message
 		card.Title = mailTitle("Send an email", message.To)
 		action.DraftDigest = digestOf(message)
+	}
+	if selection != nil {
+		var draftSnap *directgoogle.DraftSnapshot
+		if action.ToolSlug == "GMAIL_SEND_DRAFT" && rawDraft != nil {
+			snap := directgoogle.ExtractDraftSnapshotFromGmailDraft(str(action.Arguments, "draft_id"), rawDraft)
+			draftSnap = &snap
+		}
+		nativeConf, err := selection.PrepareConfirmation(ctx, connection, action.ToolSlug, action.Arguments, draftSnap)
+		if err != nil {
+			return Result{}, mapToolError(err, "execute")
+		}
+		action.NativeAuthMode = selection.AuthMode()
+		action.NativeConfirmation = nativeConf
 	}
 	encoded, err := json.Marshal(action)
 	if err != nil {
@@ -81,22 +103,37 @@ func (s *Service) prepareConfirmation(ctx context.Context, connection externalso
 // have changed while the card waited. It reports "succeeded", "failed" (the
 // call did not take effect), or "unknown", with a short outcome.
 func (s *Service) ExecuteConfirmed(ctx context.Context, decisionID, tenantID, agentActorID, connectionID string, stored json.RawMessage) (status, outcome string, data any) {
-	var action confirmationAction
-	decoder := json.NewDecoder(bytes.NewReader(stored))
-	decoder.UseNumber()
-	if err := decoder.Decode(&action); err != nil {
-		return "failed", "TeamHub could not read the stored call.", nil
-	}
-	if s == nil || s.pool == nil || s.connections == nil || s.provider == nil {
+	if s == nil || s.pool == nil || s.connections == nil || (s.provider == nil && len(s.nativeSelectors) == 0) {
 		return "failed", "Connected app tools are unavailable.", nil
 	}
 	connection, err := s.grantedConnection(ctx, tenantID, agentActorID, connectionID)
 	if err != nil {
 		return "failed", "The Agent can no longer use this connected account.", nil
 	}
+	return s.executeConfirmedWithConnection(ctx, decisionID, tenantID, connection, stored)
+}
+
+func (s *Service) executeConfirmedWithConnection(ctx context.Context, decisionID, tenantID string, connection externalsource.AgentToolConnection, stored json.RawMessage) (status, outcome string, data any) {
+	var action confirmationAction
+	decoder := json.NewDecoder(bytes.NewReader(stored))
+	decoder.UseNumber()
+	if err := decoder.Decode(&action); err != nil {
+		return "failed", "TeamHub could not read the stored call.", nil
+	}
+	ctx = withRouteTenantID(ctx, tenantID)
 	defer func() {
 		s.logCall(ctx, "confirmation", connection, action.ToolSlug, action.ToolVersion, status, "decision_id", decisionID)
 	}()
+	selection, selErr := s.selectNativeToolkit(ctx, connection)
+	if selErr != nil {
+		return "failed", "TeamHub could not verify the connected app authentication mode, so the call was not run.", nil
+	}
+	if action.NativeAuthMode != "" && (selection == nil || selection.AuthMode() != action.NativeAuthMode) {
+		return "failed", "The connected app authentication mode changed after the card was posted, so the call was not run.", nil
+	}
+	if action.NativeAuthMode == "" && selection != nil {
+		return "failed", "The connected app authentication mode changed after the card was posted, so the call was not run.", nil
+	}
 	if err := s.checkConnectionActive(ctx, connection); err != nil {
 		return "failed", "The connected account is not active.", nil
 	}
@@ -111,27 +148,67 @@ func (s *Service) ExecuteConfirmed(ctx context.Context, decisionID, tenantID, ag
 		}
 		return "failed", "TeamHub could not reach the connected app, so the call was not run.", nil
 	}
+	var currentDraftSnap *directgoogle.DraftSnapshot
 	if action.DraftDigest != "" {
-		message, err := s.readDraft(ctx, connection, action)
+		message, rawDraft, err := s.readDraftWithRaw(ctx, connection, action)
 		if err != nil {
 			return "failed", "TeamHub could not read the draft to check it, so it was not sent.", nil
 		}
 		if digestOf(message) != action.DraftDigest {
 			return "failed", "The draft changed after the card was posted, so it was not sent.", nil
 		}
+		if action.ToolSlug == "GMAIL_SEND_DRAFT" && rawDraft != nil {
+			snap := directgoogle.ExtractDraftSnapshotFromGmailDraft(str(action.Arguments, "draft_id"), rawDraft)
+			currentDraftSnap = &snap
+		}
 	}
 	canvas, err := s.checkedCanvasSource(ctx, connection, action)
 	if err != nil {
 		return "failed", "The email canvas changed or could not be checked. Update the Gmail draft from the current canvas and request a new confirmation; nothing was sent.", nil
 	}
-	execution, err := s.provider.ExecuteTool(ctx, connection.UpstreamConnectionID, connection.UserID,
-		action.ToolSlug, action.ToolVersion, action.Arguments)
-	if err != nil {
-		status, outcome, value := failedOrUnknown(err)
-		if status == "unknown" {
-			s.recordCanvasSend(ctx, connection, canvas, "unknown", "The Agent's send was not confirmed. Check Sent in Gmail before sending again.")
+	var execution composio.ToolExecution
+	if selection != nil {
+		if len(action.NativeConfirmation) == 0 {
+			return "failed", "The confirmed action digest is missing, so the call was not run.", nil
 		}
-		return status, outcome, value
+		execution, err = selection.ExecuteConfirmedTool(ctx, connection, action.ToolSlug, action.Arguments, action.NativeConfirmation, currentDraftSnap)
+		if err != nil {
+			switch {
+			case errors.Is(err, directgoogle.ErrDraftChanged):
+				return "failed", "The draft changed after the card was posted, so it was not sent.", nil
+			case errors.Is(err, directgoogle.ErrDigestMismatch):
+				return "failed", "The confirmed action digest did not match, so the call was not run.", nil
+			case errors.Is(err, externalsource.ErrNotActive),
+				errors.Is(err, directgoogle.ErrNotConfigured),
+				errors.Is(err, directgoogle.ErrNotConnected),
+				errors.Is(err, directgoogle.ErrTokenRevoked):
+				return "failed", "Direct Google OAuth authorization is no longer valid, so the call was not run.", nil
+			case errors.Is(err, externalsource.ErrInvalid),
+				errors.Is(err, directgoogle.ErrInvalid),
+				errors.Is(err, directgoogle.ErrForbidden):
+				return "failed", "The confirmed action input was rejected, so the call was not run.", nil
+			case errors.Is(err, directgoogle.ErrBridgeUnavailable):
+				return "failed", "Direct Google OAuth RPC bridge is unavailable, so the call was not run.", nil
+			}
+			status, outcome, value := failedOrUnknown(err)
+			if status == "unknown" {
+				s.recordCanvasSend(ctx, connection, canvas, "unknown", "The Agent's send was not confirmed. Check Sent in Gmail before sending again.")
+			}
+			return status, outcome, value
+		}
+	} else {
+		if s.provider == nil {
+			return "failed", "Connected app tools are unavailable.", nil
+		}
+		execution, err = s.provider.ExecuteTool(ctx, connection.UpstreamConnectionID, connection.UserID,
+			action.ToolSlug, action.ToolVersion, action.Arguments)
+		if err != nil {
+			status, outcome, value := failedOrUnknown(err)
+			if status == "unknown" {
+				s.recordCanvasSend(ctx, connection, canvas, "unknown", "The Agent's send was not confirmed. Check Sent in Gmail before sending again.")
+			}
+			return status, outcome, value
+		}
 	}
 	if !execution.Successful {
 		outcome := "The connected application rejected the call."
@@ -153,10 +230,31 @@ func (s *Service) grantedConnection(ctx context.Context, tenantID, agentActorID,
 	}
 	defer tx.Rollback(ctx)
 	connection, err := s.connections.LockGrantedAgentToolConnectionInTx(ctx, tx, agentActorID, tenantID, connectionID)
-	if err != nil {
+	resolveVirtual := false
+	var sponsorAccountID string
+	if errors.Is(err, externalsource.ErrNotFound) && len(s.nativeSelectors) > 0 {
+		sponsorAccountID, err = s.lookupAgentSponsorAccountInTx(ctx, tx, tenantID, agentActorID)
+		if err != nil {
+			return externalsource.AgentToolConnection{}, err
+		}
+		resolveVirtual = sponsorAccountID != ""
+	} else if err != nil {
 		return externalsource.AgentToolConnection{}, err
 	}
-	return connection, tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return externalsource.AgentToolConnection{}, err
+	}
+	if resolveVirtual {
+		virtualConn, ok, virtErr := s.resolveVirtualNativeConnection(ctx, tenantID, sponsorAccountID, agentActorID, connectionID)
+		if virtErr != nil {
+			return externalsource.AgentToolConnection{}, virtErr
+		}
+		if !ok {
+			return externalsource.AgentToolConnection{}, externalsource.ErrNotFound
+		}
+		return virtualConn, nil
+	}
+	return connection, nil
 }
 
 // failedOrUnknown classifies a provider error. A request the provider refused
@@ -193,7 +291,20 @@ func (s *Service) checkConnectionActive(ctx context.Context, connection external
 
 // readTool runs a read-only provider tool and returns its data object.
 func (s *Service) readTool(ctx context.Context, connection externalsource.AgentToolConnection, slug, version string, arguments map[string]any) (map[string]any, error) {
-	execution, err := s.provider.ExecuteTool(ctx, connection.UpstreamConnectionID, connection.UserID, slug, version, arguments)
+	selection, selErr := s.selectNativeToolkit(ctx, connection)
+	if selErr != nil {
+		return nil, mapToolError(selErr, "read")
+	}
+	var execution composio.ToolExecution
+	var err error
+	if selection != nil {
+		execution, err = selection.ExecuteTool(ctx, connection.UpstreamConnectionID, slug, version, arguments)
+	} else {
+		if s.provider == nil {
+			return nil, unavailableError(nil)
+		}
+		execution, err = s.provider.ExecuteTool(ctx, connection.UpstreamConnectionID, connection.UserID, slug, version, arguments)
+	}
 	if err != nil {
 		return nil, mapToolError(err, "read")
 	}

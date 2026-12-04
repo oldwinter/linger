@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -221,4 +222,116 @@ func TestAppGoogleDirectRPCBridgeGuardrailsAndSync(t *testing.T) {
 	if _, err := application.SyncGoogleDirectTokenHealth(ctx, "tenant_abc", "acct_owner", ""); !errors.Is(err, directgoogle.ErrHostOffline) {
 		t.Fatalf("expected ErrHostOffline, got %v", err)
 	}
+}
+
+func TestAppReconnectTokenHealthSyncUpdatesStatusAndDegradesSafely(t *testing.T) {
+	ctx := context.Background()
+	fixedNow := time.Date(2026, 12, 4, 22, 30, 0, 0, time.UTC)
+
+	repo := directgoogle.NewMemoryRepository()
+	repo.GrantMember("tenant_abc", "acct_owner")
+
+	rawKey := make([]byte, 32)
+	for i := range rawKey {
+		rawKey[i] = byte(i + 19)
+	}
+	box, err := secretbox.New(base64.StdEncoding.EncodeToString(rawKey))
+	if err != nil {
+		t.Fatalf("secretbox.New: %v", err)
+	}
+	svc := directgoogle.NewWithRepository(repo, box, nil, slog.New(slog.DiscardHandler))
+	svc.SetClock(func() time.Time { return fixedNow })
+
+	syntheticSecret := strings.Join([]string{"app", "reconn", "sec", "77"}, "-")
+	if _, err := svc.SaveConfig(ctx, "tenant_abc", "acct_owner", httpapi.GoogleDirectOAuthConfigPutRequest{
+		ClientId:     "555666777888-reconn.apps.googleusercontent.com",
+		ClientSecret: &syntheticSecret,
+		Scopes:       []httpapi.GoogleDirectOAuthScope{httpapi.GoogleDirectOAuthScopeGmailReadonly},
+	}); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	internalTok := strings.Join([]string{"node", "reconn", "tok", "77"}, "-")
+	var statusProbes atomic.Int32
+	mockNode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+internalTok {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var reqBody struct {
+			Action string `json:"action"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil || reqBody.Action != directgoogle.ActionStatus {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		statusProbes.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{
+			"action": "status",
+			"result": {"connected": true},
+			"token_health": {
+				"configured": true,
+				"connected": true,
+				"token_healthy": true,
+				"needs_reauth": false,
+				"has_refresh_token": true,
+				"account_email": "reconnected@example.test",
+				"token_expires_at": "2026-12-04T23:45:00Z",
+				"observed_at": "2026-12-04T22:30:00Z"
+			}
+		}`)
+	}))
+	t.Cleanup(mockNode.Close)
+
+	transport := directgoogle.NewHTTPTransport(mockNode.URL, internalTok, mockNode.Client(), slog.New(slog.DiscardHandler))
+	resolver := staticDirectGoogleResolver{
+		target: directgoogle.ComputerTarget{TenantID: "tenant_abc", OwnerActorID: "actor_owner", ComputerID: "comp_1"},
+	}
+	svc.SetRPCBridge(directgoogle.NewRPCBridge(svc, resolver, transport, slog.New(slog.DiscardHandler)))
+
+	application := &App{
+		googleDirect: svc,
+		logger:       slog.New(slog.DiscardHandler),
+	}
+	application.googleDirectSyncer = directgoogle.NewReconnectSyncer(
+		ctx,
+		application.SyncGoogleDirectTokenHealth,
+		slog.New(slog.DiscardHandler),
+		directgoogle.WithReconnectSettleDelay(0),
+		directgoogle.WithReconnectProbeTimeout(2*time.Second),
+	)
+	t.Cleanup(application.googleDirectSyncer.Close)
+
+	// 1. Daemon < 0.76.0 skips probing safely.
+	if application.TriggerGoogleDirectReconnectHealthSync("tenant_abc", "acct_owner", "comp_1", "0.75.9") {
+		t.Fatal("expected daemon 0.75.9 to skip reconnect probe")
+	}
+	if statusProbes.Load() != 0 {
+		t.Fatalf("expected 0 probes for < 0.76.0, got %d", statusProbes.Load())
+	}
+
+	// 2. Daemon >= 0.76.0 asynchronously probes status and persists observed token health.
+	if !application.TriggerGoogleDirectReconnectHealthSync("tenant_abc", "acct_owner", "comp_1", "0.76.0") {
+		t.Fatal("expected daemon 0.76.0 reconnect probe to be scheduled")
+	}
+	application.googleDirectSyncer.Wait()
+
+	if statusProbes.Load() != 1 {
+		t.Fatalf("expected 1 status probe, got %d", statusProbes.Load())
+	}
+	view, err := svc.GetConfig(ctx, "tenant_abc", "acct_owner")
+	if err != nil {
+		t.Fatalf("GetConfig: %v", err)
+	}
+	if !view.Connected || !view.TokenHealthy || view.AccountEmail == nil || *view.AccountEmail != "reconnected@example.test" {
+		t.Fatalf("expected reconnected token health persisted, got %+v", view)
+	}
+
+	// 3. Offline Computer degrades safely without crash or leak.
+	svc.SetRPCBridge(directgoogle.NewRPCBridge(svc, staticDirectGoogleResolver{err: directgoogle.ErrHostOffline}, transport, slog.New(slog.DiscardHandler)))
+	if !application.TriggerGoogleDirectReconnectHealthSync("tenant_abc", "acct_owner", "comp_2", "0.76.1") {
+		t.Fatal("expected reconnect trigger for comp_2")
+	}
+	application.googleDirectSyncer.Wait()
 }

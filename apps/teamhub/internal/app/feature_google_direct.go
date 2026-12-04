@@ -11,6 +11,9 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentconnectedapps"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/directgoogle"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
@@ -37,6 +40,79 @@ func (a *App) registerGoogleDirect(cfg config.Config) error {
 		svc.SetRPCBridge(directgoogle.NewRPCBridge(svc, resolver, transport, a.logger))
 	}
 	a.googleDirect = svc
+	if a.agentConnectedApps != nil {
+		a.agentConnectedApps.RegisterNativeToolkitSelector(agentconnectedapps.NewDirectGoogleToolkitSelector(svc, a.logger))
+	}
+	a.googleDirectSyncer = directgoogle.NewReconnectSyncer(a.workerContext, a.SyncGoogleDirectTokenHealth, a.logger)
+	return nil
+}
+
+func (a *App) googleDirectBridgeConfigured() bool {
+	return a != nil && a.googleDirect != nil && a.googleDirect.RPCBridge() != nil
+}
+
+// TriggerGoogleDirectReconnectHealthSync schedules an asynchronous,
+// best-effort, bounded-timeout token health probe when a Local Computer
+// supporting google_direct (>= 0.76.0) connects or reconnects.
+func (a *App) TriggerGoogleDirectReconnectHealthSync(tenantID, accountID, computerID, daemonVersion string) bool {
+	if a == nil || a.googleDirectSyncer == nil || !a.googleDirectBridgeConfigured() {
+		return false
+	}
+	return a.googleDirectSyncer.Trigger(directgoogle.ReconnectSyncRequest{
+		TenantID:      tenantID,
+		AccountID:     accountID,
+		ComputerID:    computerID,
+		DaemonVersion: daemonVersion,
+	})
+}
+
+// onLocalComputerOnlineGoogleDirect subscribes to Local Computer online
+// observations. When a Computer supporting google_direct (>= 0.76.0) comes
+// online and its owner has direct_oauth configured, it triggers an asynchronous
+// token health probe via SyncGoogleDirectTokenHealth without ever blocking or
+// aborting the enclosing runtime state transaction.
+func (a *App) onLocalComputerOnlineGoogleDirect(ctx context.Context, tx pgx.Tx, computer agentruntimestate.LocalComputer) error {
+	if a == nil || tx == nil || a.googleDirectSyncer == nil || !a.googleDirectBridgeConfigured() {
+		return nil
+	}
+	if computer.Status != "online" || strings.TrimSpace(computer.ComputerID) == "" ||
+		strings.TrimSpace(computer.Owner.TenantID) == "" || strings.TrimSpace(computer.Owner.OwnerActorID) == "" {
+		return nil
+	}
+	var accountID, daemonVersion string
+	err := tx.QueryRow(ctx, `
+		SELECT a.account_id, COALESCE(lc.daemon_version, '')
+		FROM public.local_computers lc
+		JOIN public.actors a
+		  ON a.tenant_id = lc.owner_tenant_id
+		 AND a.id = lc.owner_actor_id
+		 AND a.kind = 'human'
+		JOIN public.google_direct_oauth_configs g
+		  ON g.tenant_id = lc.owner_tenant_id
+		 AND g.account_id = a.account_id
+		 AND g.auth_mode = 'direct_oauth'
+		 AND g.client_id <> ''
+		WHERE lc.computer_id = $1
+		  AND lc.owner_tenant_id = $2
+		  AND lc.owner_actor_id = $3
+		  AND lc.status = 'online'
+		  AND lc.removed_at IS NULL
+		LIMIT 1
+	`, computer.ComputerID, computer.Owner.TenantID, computer.Owner.OwnerActorID).Scan(&accountID, &daemonVersion)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		if a.logger != nil {
+			a.logger.WarnContext(ctx, "direct_google.reconnect_lookup_failed",
+				"tenant_id", computer.Owner.TenantID,
+				"computer_id", computer.ComputerID,
+				"error", err,
+			)
+		}
+		return nil
+	}
+	a.TriggerGoogleDirectReconnectHealthSync(computer.Owner.TenantID, accountID, computer.ComputerID, daemonVersion)
 	return nil
 }
 
