@@ -1969,16 +1969,33 @@ describe("setup page installing", () => {
     expect($("installing-actions").hidden).toBe(true);
   });
 
-  it("draws Linger's mark, its trace following the bar and stopping grey on a failure", async () => {
+  it("draws LingerX's mark on install progress and uses three distinct source icons", async () => {
     const { push } = await openPage(withLocal("installing", { progress: 0.4 }));
-    // Every mark is the favicon's wedge and dot, the same on every source.
+    // The brand mark wedge and dot remain on the install progress scene.
     expect($("logo-wedge").getAttribute("d")).toMatch(/^M316\.285,237\.609c/u);
     expect($("logo-dot").getAttribute("d")).toMatch(/^M642,366c/u);
-    const fills = [...document.querySelectorAll(".source-card .mk-fill")];
-    expect(fills).toHaveLength(3);
-    for (const fill of fills)
-      expect(fill.getAttribute("href")).toBe("#logo-wedge");
+    // Each AI source card carries its own distinct semantic vector icon.
+    const sourceIcons = [
+      ...document.querySelectorAll(".source-card .src-icon"),
+    ];
+    expect(sourceIcons).toHaveLength(3);
+    expect(
+      sourceIcons.map((icon) => icon.getAttribute("data-source-icon")),
+    ).toEqual(["local", "byok", "subscription"]);
+    expect(document.querySelectorAll(".source-card .mk-fill")).toHaveLength(0);
     expect(document.querySelectorAll(".orb")).toHaveLength(0);
+    // Installing shows 4 step milestones and tracks progress through them.
+    const milestones = [
+      ...document.querySelectorAll("#installing-milestones .sc-milestone"),
+    ];
+    expect(milestones).toHaveLength(4);
+    push(withLocal("installing", { step: "download", progress: 0.1 }));
+    expect(milestones[0]?.getAttribute("data-state")).toBe("active");
+    push(withLocal("installing", { step: "agents", progress: 0.7 }));
+    expect(milestones[0]?.getAttribute("data-state")).toBe("done");
+    expect(milestones[1]?.getAttribute("data-state")).toBe("done");
+    expect(milestones[2]?.getAttribute("data-state")).toBe("done");
+    expect(milestones[3]?.getAttribute("data-state")).toBe("active");
     const mark = $("sc-mark");
     // The page's own .scene (the old top-bar art) is hidden in the wizard;
     // the install mark must not share that class.
@@ -2000,6 +2017,20 @@ describe("setup page installing", () => {
     expect(mark.classList.contains("off")).toBe(true);
     expect(mark.classList.contains("breathe")).toBe(false);
     expect(traced()).toBe(bar());
+  });
+
+  it("reveals a View logs escape hatch after 18s while installing", async () => {
+    vi.useFakeTimers();
+    try {
+      const { run } = await openPage(withLocal("installing"));
+      expect($("installing-slow").hidden).toBe(true);
+      vi.advanceTimersByTime(18_000);
+      expect($("installing-slow").hidden).toBe(false);
+      $("installing-logs").click();
+      expect(run).toHaveBeenCalledWith({ op: "logs.open" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("folds a download into the same line, in its own words", async () => {

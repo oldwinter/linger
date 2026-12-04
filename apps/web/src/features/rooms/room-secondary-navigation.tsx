@@ -152,6 +152,7 @@ export function RoomSecondaryNavigation({
   onCloseMobile,
   onCollapse,
   onCreateRoom,
+  onOpenJump,
   onOpenSearch,
   rooms,
   failedRoomIds = [],
@@ -172,6 +173,7 @@ export function RoomSecondaryNavigation({
    */
   onCollapse?: () => void;
   onCreateRoom: () => void;
+  onOpenJump?: () => void;
   onOpenSearch?: () => void;
   rooms: TeamHubRoomListItem[];
   failedRoomIds?: readonly string[];
@@ -500,7 +502,21 @@ export function RoomSecondaryNavigation({
               aria-keyshortcuts="Control+j Meta+j"
               aria-label={t(roomListMessages.jumpAnywhere)}
               className="flex min-h-8 min-w-0 flex-auto items-center justify-center gap-1 rounded-md px-1 text-[11px] text-app-muted transition-colors hover:bg-app-surface hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring min-[360px]:px-1.5"
-              onClick={onCloseMobile}
+              onClick={(event) => {
+                onCloseMobile();
+                if (
+                  !onOpenJump ||
+                  event.button !== 0 ||
+                  event.metaKey ||
+                  event.ctrlKey ||
+                  event.shiftKey ||
+                  event.altKey
+                ) {
+                  return;
+                }
+                event.preventDefault();
+                onOpenJump();
+              }}
               title={t(roomListMessages.jumpAnywhereShortcut, {
                 shortcut: jumpShortcutLabel(),
               })}

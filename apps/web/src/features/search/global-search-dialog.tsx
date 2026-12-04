@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -8,7 +8,11 @@ import {
   resultKindOptions,
   settledResultKind,
 } from "./global-search-kind-filter";
-import { SCOPES, type GlobalSearchTab } from "./global-search-model";
+import {
+  SCOPES,
+  type GlobalSearchTab,
+  type ResultSection,
+} from "./global-search-model";
 import { searchMessages as m } from "./global-search.messages";
 import { removeGlobalSearchQuery } from "./global-search-recent";
 import type { SearchRoomScope } from "./room-search-scope";
@@ -34,11 +38,14 @@ import {
 } from "./use-global-search-results";
 
 export function GlobalSearchDialog({
+  initialMode = "search",
   initialQuery = "",
   onClose,
   room,
   tenantId,
 }: {
+  /** Jump mode (Cmd/Ctrl+J) surfaces Rooms, navigation places, and docs first. */
+  initialMode?: "search" | "jump";
   /** Opens with this text already searched, as a spoken search does. */
   initialQuery?: string;
   onClose: () => void;
@@ -102,6 +109,61 @@ export function GlobalSearchDialog({
       tab: activeTab,
       tenantId,
     });
+  const effectiveSections = useMemo<ResultSection[]>(() => {
+    if (
+      initialMode !== "jump" ||
+      roomScope !== undefined ||
+      activeTab !== "all"
+    ) {
+      return sections;
+    }
+    if (showingStart) {
+      const quickNav = sections.find((s) => s.key === "quick-navigation");
+      const rest = sections.filter((s) => s.key !== "quick-navigation");
+      const roomItems =
+        groups.find((group) => group.tab === "rooms")?.items.slice(0, 6) ?? [];
+      const jumpSections: ResultSection[] = [];
+      if (roomItems.length > 0) {
+        jumpSections.push({
+          items: roomItems,
+          key: "jump-rooms",
+          label: t(SCOPES.rooms.label),
+          layout: "rows",
+          seeAll: roomItems.length >= 6 ? "rooms" : undefined,
+        });
+      }
+      if (quickNav) jumpSections.push(quickNav);
+      jumpSections.push(...rest);
+      return jumpSections;
+    }
+    const jumpPriority: Record<string, number> = {
+      rooms: 0,
+      places: 1,
+      docs: 2,
+      people: 3,
+      messages: 4,
+    };
+    return [...sections].sort(
+      (left, right) =>
+        (jumpPriority[left.key] ?? 99) - (jumpPriority[right.key] ?? 99),
+    );
+  }, [activeTab, groups, initialMode, roomScope, sections, showingStart, t]);
+  const effectiveRows = useMemo(
+    () =>
+      effectiveSections === sections
+        ? rows
+        : effectiveSections.flatMap((section) => section.items),
+    [effectiveSections, rows, sections],
+  );
+  const effectiveRowsKey = useMemo(
+    () =>
+      effectiveSections === sections
+        ? rowsKey
+        : effectiveRows.map((row) => `${row.kind}:${row.id}`).join("\0"),
+    [effectiveRows, effectiveSections, rowsKey, sections],
+  );
+  const effectiveLayoutKey =
+    initialMode === "jump" ? `jump:${layoutKey}` : layoutKey;
   const { openError, openResult } = useOpenResult({
     client,
     debouncedRaw: debounced.raw,
@@ -115,20 +177,20 @@ export function GlobalSearchDialog({
     tenantId,
   });
   const activeRow = useActiveRow({
-    layoutKey,
+    layoutKey: effectiveLayoutKey,
     onClearScope: roomScope ? clearRoomScope : () => setTab("all"),
     onClose,
     onRemoveRecentQuery: forgetRecentQuery,
     openResult,
     query,
-    rows,
-    rowsKey,
+    rows: effectiveRows,
+    rowsKey: effectiveRowsKey,
     setTab,
     tab: activeTab,
   });
   useRecordRecentQuery({
     debouncedRaw: debounced.raw,
-    hasResults: rows.length > 0 && !showingStart,
+    hasResults: effectiveRows.length > 0 && !showingStart,
     pending,
     setStore,
     tenantId,
@@ -136,7 +198,7 @@ export function GlobalSearchDialog({
   useVoiceSearchBridge({
     onClose,
     openResult,
-    rows,
+    rows: effectiveRows,
     setQuery,
     setTab,
     targetContext,
@@ -185,7 +247,7 @@ export function GlobalSearchDialog({
         pending={pending}
         query={query}
         roomScope={roomScope}
-        rowCount={rows.length}
+        rowCount={effectiveRows.length}
         scope={scope}
         tab={activeTab}
       />
@@ -216,13 +278,13 @@ export function GlobalSearchDialog({
         openResult={openResult}
         roomScoped={roomScope !== undefined}
         scope={scope}
-        sections={sections}
+        sections={effectiveSections}
         tab={activeTab}
         targetContext={targetContext}
       />
       <GlobalSearchFooter
         openError={openError}
-        recentSelected={rows[activeRow.activeIndex]?.kind === "query"}
+        recentSelected={effectiveRows[activeRow.activeIndex]?.kind === "query"}
       />
     </ModalDialog>
   );

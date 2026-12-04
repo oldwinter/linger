@@ -13,4 +13,6 @@ export interface SearchRoomScope {
 export interface RoomShellOutletContext {
   /** Opens the global search dialog scoped to one Room. */
   openRoomSearch: (room: SearchRoomScope) => void;
+  /** Reports when a Room's right detail sidebar opens or closes so narrow viewports can reclaim left-list width. */
+  onRightPanelOpenChange?: (open: boolean) => void;
 }

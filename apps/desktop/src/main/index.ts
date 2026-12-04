@@ -912,6 +912,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       setMenu: (template) =>
         Menu.setApplicationMenu(Menu.buildFromTemplate(template)),
       quit: () => void requestQuit(),
+      focusApp: () => {
+        if (process.platform === "darwin") app.focus({ steal: true });
+      },
       sendDiagnostics: () =>
         void sendWithPrompts(
           diagnostics.sender,

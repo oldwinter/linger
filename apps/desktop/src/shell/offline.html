@@ -233,25 +233,24 @@
         background: var(--app-canvas);
       }
 
-      /* Top-left Linger wordmark */
+      /* Top-left LingerX wordmark */
       .brand-top {
         position: absolute;
         top: 20px;
         left: 24px;
         display: inline-flex;
         align-items: center;
-        gap: 0;
+        gap: 7px;
         user-select: none;
         z-index: 5;
       }
 
       .brand-top span {
-        font-size: 18px;
+        font-size: 16px;
         font-weight: 640;
-        letter-spacing: -0.04em;
+        letter-spacing: -0.03em;
         line-height: 1;
         color: var(--app-ink);
-        margin-left: -1px;
       }
 
       /* Subtle warm radial halo */
@@ -798,11 +797,14 @@
       }
 
       .mini-btn.danger {
-        color: var(--app-muted);
+        color: var(--app-danger);
+        border: 1px solid hsl(var(--town-destructive) / 0.34);
+        background: hsl(var(--town-destructive) / 0.08);
       }
 
       .mini-btn.danger:hover {
-        background: hsl(var(--town-destructive) / 0.08);
+        background: hsl(var(--town-destructive) / 0.16);
+        border-color: hsl(var(--town-destructive) / 0.56);
         color: var(--app-danger);
       }
 
@@ -1279,13 +1281,14 @@
       }
 
       .dlg-btn-danger {
-        background: var(--app-surface);
-        border-color: hsl(var(--town-destructive) / 0.4);
+        background: hsl(var(--town-destructive) / 0.1);
+        border-color: hsl(var(--town-destructive) / 0.45);
         color: var(--app-danger);
       }
 
       .dlg-btn-danger:hover {
-        background: hsl(var(--town-destructive) / 0.08);
+        background: hsl(var(--town-destructive) / 0.18);
+        border-color: hsl(var(--town-destructive) / 0.62);
       }
     </style>
   </head>
@@ -1307,7 +1310,7 @@
           />
           <circle cx="24" cy="13.5" r="5" fill="#F5A64B" />
         </svg>
-        <span>ingerX</span>
+        <span>LingerX</span>
       </div>
 
       <section class="centerpiece" id="centerpiece">
@@ -1391,6 +1394,13 @@
             <span id="retry-label" data-t="tryAgain"></span>
             <span class="keycap" id="retry-keycap" aria-hidden="true">↵</span>
           </button>
+          <button
+            class="cta-porcelain"
+            id="local-logs"
+            type="button"
+            data-t="showLogs"
+            hidden
+          ></button>
           <button
             class="cta-porcelain"
             id="edit"
@@ -1575,6 +1585,23 @@
         params.has(mode),
       );
 
+      const isLoopbackServer = (rawUrl) => {
+        if (!rawUrl) return false;
+        try {
+          const { hostname } = new URL(rawUrl);
+          return (
+            hostname === "127.0.0.1" ||
+            hostname === "localhost" ||
+            hostname === "::1" ||
+            hostname === "[::1]"
+          );
+        } catch {
+          return false;
+        }
+      };
+      const localUnreachable =
+        !local && Boolean(server) && isLoopbackServer(server);
+
       let shellProgressTimer;
       let toastTimer;
       let retrying = false;
@@ -1606,7 +1633,9 @@
         $("retry-keycap").hidden = active;
         $("retry-label").textContent = active
           ? t("retryingNow")
-          : t("tryAgain");
+          : localUnreachable
+            ? t("restartLocalService")
+            : t("tryAgain");
         $("send").hidden = active || !params.has("send");
       };
 
@@ -1781,7 +1810,15 @@
         try {
           host = new URL(server).host || server;
         } catch {}
-        $("reason").replaceChildren(...tSpans("unreachable", { host }));
+        if (localUnreachable) {
+          document.body.dataset.localHost = "true";
+          $("title").textContent = t("localUnreachableTitle");
+          $("reason").replaceChildren(...tSpans("localUnreachable", { host }));
+          $("retry-label").textContent = t("restartLocalService");
+          $("local-logs").hidden = false;
+        } else {
+          $("reason").replaceChildren(...tSpans("unreachable", { host }));
+        }
         $("code").textContent = error;
       }
       if (local === "starting" || local === "updating") {
@@ -1800,8 +1837,8 @@
 
       const triggerRetry = () => {
         if (retrying) return;
-        if (local === "failed") {
-          setDisclosureOpen(false);
+        if (local === "failed" || localUnreachable) {
+          if (local === "failed") setDisclosureOpen(false);
           setRetryingUi(true);
           markRetryStarted();
           location.href = "app://offline/restart";
@@ -1827,6 +1864,7 @@
       };
       $("logs").addEventListener("click", openLogs);
       $("starting-logs").addEventListener("click", openLogs);
+      $("local-logs").addEventListener("click", openLogs);
       $("diagnostics").addEventListener("click", () => {
         location.href = "app://offline/diagnostics";
       });

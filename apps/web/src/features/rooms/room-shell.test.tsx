@@ -16,10 +16,12 @@ import {
   createMemoryRouter,
   Link,
   RouterProvider,
+  useOutletContext,
   useParams,
 } from "react-router";
 import { afterEach, describe, expect, it, type Mock, vi } from "vitest";
 
+import type { RoomShellOutletContext } from "@/features/search/room-search-scope";
 import { SettingsLayout } from "@/features/settings/settings-page";
 import {
   acceptRoomCreation,
@@ -366,12 +368,67 @@ describe("Room shell Account menu", () => {
 
       richEditor.blur();
       fireEvent.keyDown(window, { key: "j", metaKey: true });
-      await waitFor(() =>
-        expect(router.state.location.pathname).toBe("/t/tenant-northstar/jump"),
+      expect(
+        await screen.findByRole("dialog", { name: "Search" }),
+      ).toBeVisible();
+      expect(router.state.location.pathname).toBe(
+        "/t/tenant-northstar/rooms/room-all/chat",
       );
     } finally {
       textarea.remove();
       richEditor.remove();
+    }
+  });
+
+  it("toggles Action Center with Cmd/Ctrl+. outside editable fields", async () => {
+    await renderAccountShell({
+      initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
+    });
+
+    const textarea = document.createElement("textarea");
+    document.body.append(textarea);
+    try {
+      textarea.focus();
+      fireEvent.keyDown(textarea, { key: ".", metaKey: true });
+      expect(screen.queryByTestId("action-center-drawer")).toBeNull();
+
+      textarea.blur();
+      fireEvent.keyDown(window, { key: ".", metaKey: true });
+      expect(await screen.findByTestId("action-center-drawer")).toBeVisible();
+
+      fireEvent.keyDown(window, { key: ".", metaKey: true });
+      await waitFor(() =>
+        expect(screen.queryByTestId("action-center-drawer")).toBeNull(),
+      );
+    } finally {
+      textarea.remove();
+    }
+  });
+
+  it("navigates to Settings when Desktop app menu sends window.onNavigate('/settings')", async () => {
+    let navListener: ((path: string) => void) | undefined;
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      window: {
+        onNavigate: (cb: (path: string) => void) => {
+          navListener = cb;
+          return () => {
+            navListener = undefined;
+          };
+        },
+      },
+    };
+    try {
+      const { router } = await renderAccountShell({
+        initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
+      });
+      act(() => navListener?.("/settings"));
+      await waitFor(() =>
+        expect(router.state.location.pathname).toBe(
+          "/t/tenant-northstar/settings/account",
+        ),
+      );
+    } finally {
+      delete (window as { lingerDesktop?: unknown }).lingerDesktop;
     }
   });
 
@@ -1016,6 +1073,97 @@ describe("Room shell Tenant transition", () => {
     await waitFor(() =>
       expect(markSpy).toHaveBeenCalledWith("room.shell_visible"),
     );
+  });
+
+  it("auto-collapses the Room list on compact 1280px laptop viewports when the right sidebar opens", async () => {
+    const originalWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      value: 1280,
+      writable: true,
+    });
+    try {
+      function PanelProbe() {
+        const shell = useOutletContext<RoomShellOutletContext>();
+        return (
+          <div>
+            <button
+              onClick={() => shell.onRightPanelOpenChange?.(true)}
+              type="button"
+            >
+              Open right panel
+            </button>
+            <button
+              onClick={() => shell.onRightPanelOpenChange?.(false)}
+              type="button"
+            >
+              Close right panel
+            </button>
+          </div>
+        );
+      }
+
+      const fixture = createTestTeamHubRuntime();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const router = createMemoryRouter(
+        [
+          {
+            children: [
+              {
+                element: <PanelProbe />,
+                path: "rooms/:roomId/chat",
+              },
+            ],
+            element: <RoomShell />,
+            path: "/t/:tenantId",
+          },
+        ],
+        { initialEntries: ["/t/tenant-northstar/rooms/room-all/chat"] },
+      );
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={fixture}>
+            <Suspense fallback={<p>Loading workspace</p>}>
+              <RouterProvider router={router} />
+            </Suspense>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      expect(await screen.findByRole("link", { name: "all" })).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Open right panel" }));
+      await waitFor(() =>
+        expect(screen.queryByRole("link", { name: "all" })).toBeNull(),
+      );
+      const showList = screen.getByRole("button", { name: "Show Chat list" });
+      expect(showList).toBeVisible();
+
+      // User can manually bring the Room list back while the right panel stays open.
+      fireEvent.click(showList);
+      expect(await screen.findByRole("link", { name: "all" })).toBeVisible();
+
+      // Closing and reopening on 1280px collapses again, then closing restores automatically.
+      fireEvent.click(
+        screen.getByRole("button", { name: "Close right panel" }),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Open right panel" }));
+      await waitFor(() =>
+        expect(screen.queryByRole("link", { name: "all" })).toBeNull(),
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Close right panel" }),
+      );
+      expect(await screen.findByRole("link", { name: "all" })).toBeVisible();
+    } finally {
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        value: originalWidth,
+        writable: true,
+      });
+    }
   });
 });
 

@@ -73,6 +73,28 @@ export interface DesktopSettings {
   readonly preventSleep: boolean;
 }
 
+export const DEFAULT_QUICK_NOTE_ACCELERATOR = "CommandOrControl+Alt+Shift+N";
+
+export interface DesktopQuickNoteShortcutState {
+  readonly enabled: boolean;
+  readonly accelerator: string;
+  readonly defaultAccelerator: string;
+  readonly registered: boolean;
+  readonly conflict: boolean;
+}
+
+export interface DesktopQuickNoteShortcutPatch {
+  readonly enabled?: boolean;
+  // Pass null to reset the accelerator back to the non-conflicting default.
+  readonly accelerator?: string | null;
+}
+
+export interface DesktopPocketNoteUpdateEvent {
+  readonly tenantId: string;
+  readonly date: string;
+  readonly updatedAt?: string;
+}
+
 // Signing in with the owner account of the Linger this app installed; the
 // password stays in the main process.
 export type LocalAccountSignIn =
@@ -256,6 +278,27 @@ export interface LingerDesktopApi {
   // The app icon's unread mention count; zero clears the badge.
   readonly notifications: {
     setBadgeCount(count: number): Promise<void>;
+  };
+  // Main-window wake & native menu navigation bridge.
+  readonly window?: {
+    showAndFocus(): Promise<void>;
+    onNavigate?(callback: (path: string) => void): () => void;
+  };
+  // Configurable global desktop shortcuts (such as Quick Note capture).
+  readonly shortcuts?: {
+    get(): Promise<DesktopQuickNoteShortcutState>;
+    set(
+      patch: DesktopQuickNoteShortcutPatch,
+    ): Promise<DesktopQuickNoteShortcutState>;
+    onChange(
+      callback: (state: DesktopQuickNoteShortcutState) => void,
+    ): () => void;
+  };
+  // Desktop Quick Note save notifications so the main window refreshes Pocket Notes.
+  readonly pocketNotes?: {
+    onUpdated(
+      callback: (event: DesktopPocketNoteUpdateEvent) => void,
+    ): () => void;
   };
   // The owner account of the Linger installed on this computer.
   readonly localAccount: {
@@ -525,6 +568,12 @@ export const IPC = {
   settingsGet: "settings.get",
   settingsSet: "settings.set",
   settingsEvent: "settings.event",
+  shortcutsGet: "shortcuts.get",
+  shortcutsSet: "shortcuts.set",
+  shortcutsEvent: "shortcuts.event",
+  windowShowAndFocus: "window.show-and-focus",
+  windowNavigate: "window.navigate",
+  pocketNoteUpdated: "pocket-note.updated",
   notificationsBadge: "notifications.badge",
   permissionAct: "permission.act",
   driverUpdateCapabilities: "driver-update.capabilities",

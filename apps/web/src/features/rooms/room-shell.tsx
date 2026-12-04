@@ -23,7 +23,11 @@ import {
 } from "react-router";
 
 import { DesktopBarSlot } from "@/app/desktop-frame";
-import { isDesktopShell } from "@/app/desktop-shell";
+import {
+  isDesktopShell,
+  subscribeDesktopPocketNoteUpdated,
+  subscribeDesktopWindowNavigate,
+} from "@/app/desktop-shell";
 import { AccountMenu } from "@/features/auth/account-menu";
 import { authMessages } from "@/features/auth/auth.messages";
 import { useLogout } from "@/features/auth/use-logout";
@@ -31,7 +35,6 @@ import { useLogout } from "@/features/auth/use-logout";
 import { Button } from "@/components/ui/button";
 import { useCarriedMeeting } from "@/features/memory/meeting-carry";
 import { useOpenMeetingAtStart } from "@/features/memory/use-open-meeting-at-start";
-import { jumpPath } from "@/features/jump/jump-path";
 import { useJumpShortcut } from "@/features/jump/jump-shortcut";
 import type {
   RoomShellOutletContext,
@@ -51,7 +54,11 @@ import {
   OpenMobileNavigationContext,
 } from "./mobile-navigation";
 import { routeLayoutKey } from "./route-layout-key";
+import { useActionCenterShortcut } from "./action-center-shortcut";
+import { useNeedsYouInbox } from "./action-center/use-needs-you-inbox";
+import { pocketNotesQueryKey } from "./pocket-notes/pocket-note-queries";
 import { requestPocketNoteClose } from "./pocket-notes/pocket-note-hold";
+import { shouldAutoCollapseRoomList } from "./task-sidebar/panel-width";
 import { VoiceControlProvider } from "./voice-control/voice-backend-provider";
 import { useOptionalVoiceControl } from "./voice-control/voice-control-context";
 import { useRecordingWindow } from "./voice-control/recording-window-store";
@@ -213,12 +220,36 @@ function RoomShellReady({
     anotherMeRoomId,
     rooms: roomsQuery.data?.items,
   });
+  const [actionCenterOpen, setActionCenterOpen] = useState(false);
+  const openActionCenter = useCallback(() => setActionCenterOpen(true), []);
+  const needsYouInbox = useNeedsYouInbox(tenantId, Boolean(tenantId));
   useRoomMentionNotifications({
     accountId: identity.account.id,
-    rooms: roomsQuery.data?.items,
-    roomId: activeRoomId,
+    needsYouInbox: needsYouInbox.data,
     open: openRoom,
+    openActionCenter,
+    roomId: activeRoomId,
+    rooms: roomsQuery.data?.items,
   });
+  useEffect(
+    () =>
+      subscribeDesktopPocketNoteUpdated((event) => {
+        if (event.tenantId !== tenantId) return;
+        void queryClient.invalidateQueries({
+          queryKey: pocketNotesQueryKey(tenantId),
+        });
+      }),
+    [queryClient, tenantId],
+  );
+  useEffect(
+    () =>
+      subscribeDesktopWindowNavigate((path) => {
+        if (path === "/settings") {
+          void navigate(`/t/${encodeURIComponent(tenantId)}/settings/account`);
+        }
+      }),
+    [navigate, tenantId],
+  );
   useRoomWindowTitle({
     baseTitle: t(navigationMessages.space, { name: spaceOwnerName }),
     rooms: roomsQuery.data?.items,
@@ -260,8 +291,10 @@ function RoomShellReady({
           </Suspense>
         ) : null}
         <RoomShellContent
+          actionCenterOpen={actionCenterOpen}
           inert={gateBlocking}
           logout={logout}
+          onActionCenterOpenChange={setActionCenterOpen}
           onConnectComputer={
             readOnlyBypass ? () => setBypassAccountId(null) : undefined
           }
@@ -357,8 +390,10 @@ function spaceOwnerNameFor(identity: TeamHubCurrentIdentity, tenantId: string) {
 }
 
 function RoomShellContent({
+  actionCenterOpen,
   inert,
   logout,
+  onActionCenterOpenChange,
   onConnectComputer,
   anotherMeActorId,
   anotherMeRoomId,
@@ -366,8 +401,10 @@ function RoomShellContent({
   rooms,
   tenantId,
 }: {
+  actionCenterOpen: boolean;
   inert: boolean;
   logout: ReturnType<typeof useLogout>;
+  onActionCenterOpenChange: (open: boolean) => void;
   onConnectComputer?: () => void;
   anotherMeActorId?: string;
   anotherMeRoomId?: string;
@@ -407,35 +444,74 @@ function RoomShellContent({
   );
   const [createRoomOpen, setCreateRoomOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [searchMode, setSearchMode] = useState<"search" | "jump">("search");
   // What a spoken search asked for; the shortcut opens an empty search.
   const [searchQuery, setSearchQuery] = useState("");
   // The Room header opens the same dialog narrowed to its Room. The shortcut
   // and voice stay Tenant-wide.
   const [searchRoom, setSearchRoom] = useState<SearchRoomScope>();
+  const [rightPanelOpen, setRightPanelOpen] = useState(false);
+  const [autoListCollapsed, setAutoListCollapsed] = useState(false);
+  const onRightPanelOpenChange = useCallback((open: boolean) => {
+    setRightPanelOpen(open);
+    if (!open) {
+      setAutoListCollapsed(false);
+      return;
+    }
+    if (
+      typeof window !== "undefined" &&
+      shouldAutoCollapseRoomList(window.innerWidth)
+    ) {
+      setAutoListCollapsed(true);
+    }
+  }, []);
+  useEffect(() => {
+    if (!rightPanelOpen && !autoListCollapsed) return;
+    function onResize() {
+      const compactLaptop = shouldAutoCollapseRoomList(window.innerWidth);
+      if (!compactLaptop) {
+        setAutoListCollapsed(false);
+      } else if (rightPanelOpen) {
+        setAutoListCollapsed(true);
+      }
+    }
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [autoListCollapsed, rightPanelOpen]);
   const closeGlobalSearch = useCallback(() => {
     setSearchOpen(false);
+    setSearchMode("search");
     setSearchQuery("");
     setSearchRoom(undefined);
   }, []);
-  const openSearchDialog = useCallback((initialQuery = "") => {
-    requestPocketNoteClose();
-    setSearchQuery(initialQuery);
-    setSearchRoom(undefined);
-    setSearchOpen(true);
-  }, []);
+  const openSearchDialog = useCallback(
+    (initialQuery = "", mode: "search" | "jump" = "search") => {
+      requestPocketNoteClose();
+      setSearchMode(mode);
+      setSearchQuery(initialQuery);
+      setSearchRoom(undefined);
+      setSearchOpen(true);
+    },
+    [],
+  );
   const openGlobalSearch = useCallback(
-    () => openSearchDialog(""),
+    () => openSearchDialog("", "search"),
+    [openSearchDialog],
+  );
+  const openJumpDialog = useCallback(
+    () => openSearchDialog("", "jump"),
     [openSearchDialog],
   );
   const openRoomSearch = useCallback((room: SearchRoomScope) => {
     requestPocketNoteClose();
+    setSearchMode("search");
     setSearchQuery("");
     setSearchRoom(room);
     setSearchOpen(true);
   }, []);
   const shellOutletContext: RoomShellOutletContext = useMemo(
-    () => ({ openRoomSearch }),
-    [openRoomSearch],
+    () => ({ onRightPanelOpenChange, openRoomSearch }),
+    [onRightPanelOpenChange, openRoomSearch],
   );
   const onShortcutsSettings =
     location.pathname === `/t/${tenantId}/settings/shortcuts`;
@@ -457,15 +533,46 @@ function RoomShellContent({
   );
   useJumpShortcut(
     () => {
-      closeGlobalSearch();
-      void navigate(jumpPath(tenantId));
+      if (searchOpen && searchMode === "jump") closeGlobalSearch();
+      else openJumpDialog();
     },
     {
-      canTrigger: (event) =>
-        !onShortcutsSettings &&
-        !isEditableEventTarget(event.target) &&
-        !isEditableEventTarget(document.activeElement) &&
-        !hasOpenModal(),
+      canTrigger: (event) => {
+        if (onShortcutsSettings) return false;
+        if (searchOpen) {
+          return searchMode === "jump" && !hasOtherOpenModal(".global-search");
+        }
+        return (
+          !isEditableEventTarget(event.target) &&
+          !isEditableEventTarget(document.activeElement) &&
+          !hasOpenModal()
+        );
+      },
+      enabled: !inert,
+    },
+  );
+  useActionCenterShortcut(
+    () => {
+      if (actionCenterOpen) {
+        onActionCenterOpenChange(false);
+      } else {
+        requestPocketNoteClose();
+        closeGlobalSearch();
+        onActionCenterOpenChange(true);
+      }
+    },
+    {
+      canTrigger: (event) => {
+        if (onShortcutsSettings) return false;
+        if (actionCenterOpen) {
+          return !hasOtherOpenModal('[data-testid="action-center-drawer"]');
+        }
+        return (
+          !isEditableEventTarget(event.target) &&
+          !isEditableEventTarget(document.activeElement) &&
+          !hasOpenModal()
+        );
+      },
       enabled: !inert,
     },
   );
@@ -514,6 +621,8 @@ function RoomShellContent({
         >
           <RoomNavigation
             accountId={identity.account.id}
+            actionCenterOpen={actionCenterOpen}
+            autoListCollapsed={autoListCollapsed}
             username={spaceOwnerNameFor(identity, tenantId)}
             accountMenu={
               <AccountMenu
@@ -529,8 +638,11 @@ function RoomShellContent({
               />
             }
             mobileOpen={mobileNavigationOpen}
+            onActionCenterOpenChange={onActionCenterOpenChange}
             onCloseMobile={() => setMobileNavigationOpen(false)}
             onCreateRoom={() => setCreateRoomOpen(true)}
+            onExpandAutoCollapsedList={() => setAutoListCollapsed(false)}
+            onOpenJump={openJumpDialog}
             onOpenSearch={openGlobalSearch}
             pendingPathname={navigation.location?.pathname}
             rooms={rooms}
@@ -647,7 +759,8 @@ function RoomShellContent({
           {searchOpen ? (
             <Suspense fallback={null}>
               <GlobalSearchDialog
-                key={searchRoom?.id ?? "global"}
+                key={`${searchRoom?.id ?? "global"}:${searchMode}`}
+                initialMode={searchMode}
                 initialQuery={searchQuery}
                 onClose={closeGlobalSearch}
                 room={searchRoom}

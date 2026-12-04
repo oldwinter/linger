@@ -63,6 +63,10 @@ const fixture = async (
       runCommand: (command: unknown) => Promise<unknown>;
       show: () => void;
     };
+    globalShortcut?: {
+      state: () => unknown;
+      update: (patch: unknown) => unknown;
+    };
   } = {},
 ) => {
   const permissionCalls: string[] = [];
@@ -232,6 +236,14 @@ const fixture = async (
       updater,
       ...(options.withV2Updaters
         ? [bundleUpdater as never, orchestrator as never]
+        : []),
+      ...(options.globalShortcut
+        ? [
+            {
+              ...stubModule("GlobalShortcut"),
+              ...options.globalShortcut,
+            } as never,
+          ]
         : []),
       local,
       new DesktopIpcModule({
@@ -1295,6 +1307,86 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
     // Oversized password sync payloads are silently ignored rather than forwarded.
     await f.invoke(IPC.localAccountSyncPassword, SERVER, "x".repeat(4097));
     expect(f.local.syncAccountPassword).not.toHaveBeenCalled();
+
+    await f.host.stop("quit");
+  });
+
+  it("raises and focuses the main window on IPC.windowShowAndFocus and refuses subframes", async () => {
+    focusApp.mockClear();
+    const f = await fixture();
+
+    await f.invoke(IPC.windowShowAndFocus);
+    expect(f.windows.show).toHaveBeenCalledOnce();
+    if (process.platform === "darwin") {
+      expect(focusApp).toHaveBeenCalledWith({ steal: true });
+    } else {
+      expect(focusApp).not.toHaveBeenCalled();
+    }
+
+    expect(() =>
+      f.invoke(IPC.windowShowAndFocus, "https://evil.example.com"),
+    ).toThrow("Not allowed");
+    expect(() => f.invokeSubframe(IPC.windowShowAndFocus, SERVER)).toThrow(
+      "Not allowed",
+    );
+
+    await f.host.stop("quit");
+  });
+
+  it("reads, updates, and pushes global shortcut state and forwards pocket-note.updated events", async () => {
+    let shortcutState = {
+      enabled: true,
+      accelerator: "CommandOrControl+Alt+Shift+N",
+      defaultAccelerator: "CommandOrControl+Alt+Shift+N",
+      registered: true,
+      conflict: false,
+    };
+    const globalShortcut = {
+      state: vi.fn(() => shortcutState),
+      update: vi.fn((raw: unknown) => {
+        const patch = raw as { enabled?: boolean; accelerator?: string | null };
+        shortcutState = {
+          ...shortcutState,
+          ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+          ...(patch.accelerator !== undefined
+            ? {
+                accelerator:
+                  patch.accelerator ?? shortcutState.defaultAccelerator,
+              }
+            : {}),
+        };
+        return shortcutState;
+      }),
+    };
+    const f = await fixture({}, { globalShortcut });
+
+    expect(await f.invoke(IPC.shortcutsGet)).toEqual(shortcutState);
+    const updated = await f.invoke(IPC.shortcutsSet, SERVER, {
+      enabled: false,
+    });
+    expect(updated).toMatchObject({ enabled: false });
+    expect(globalShortcut.update).toHaveBeenCalledWith({ enabled: false });
+
+    f.bus.emit("shortcuts.changed");
+    expect(f.send).toHaveBeenLastCalledWith(IPC.shortcutsEvent, shortcutState);
+
+    f.bus.emit("pocket-note.updated", {
+      tenantId: "tenant-1",
+      date: "2026-12-05",
+      updatedAt: "2026-12-05T09:00:00Z",
+    });
+    expect(f.send).toHaveBeenLastCalledWith(IPC.pocketNoteUpdated, {
+      tenantId: "tenant-1",
+      date: "2026-12-05",
+      updatedAt: "2026-12-05T09:00:00Z",
+    });
+
+    expect(() =>
+      f.invoke(IPC.shortcutsSet, "https://evil.example.com", { enabled: true }),
+    ).toThrow("Not allowed");
+    expect(() =>
+      f.invokeSubframe(IPC.shortcutsSet, SERVER, { enabled: true }),
+    ).toThrow("Not allowed");
 
     await f.host.stop("quit");
   });

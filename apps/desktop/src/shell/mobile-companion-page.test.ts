@@ -883,4 +883,24 @@ describe("mobile-companion.html UX, accessibility, security, and dark mode", () 
       document.getElementById("pair-disabled-hint")?.textContent,
     ).toContain("Turn on Mobile Companion above to start pairing.");
   });
+
+  it("keeps engineering connection details collapsed by default so pairing and devices stay above the fold", async () => {
+    await mountPage();
+
+    const details = document.getElementById(
+      "connection-details",
+    ) as HTMLDetailsElement;
+    expect(details).not.toBeNull();
+    expect(details.open).toBe(false);
+    expect(details.querySelector("#host-name")?.textContent).toBe("Studio Mac");
+    expect(details.querySelector("#addresses")?.textContent).toContain(
+      "192.168.1.42",
+    );
+    expect(details.querySelector("#fingerprint")?.textContent).toContain(
+      "A1B2-C3D4-E5F6-0718",
+    );
+    expect(document.getElementById("status-badge")?.textContent).toBe(
+      "Ready to pair",
+    );
+  });
 });

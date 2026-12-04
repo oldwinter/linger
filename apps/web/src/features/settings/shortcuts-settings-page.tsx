@@ -1,6 +1,14 @@
 import { Cancel01Icon, Search01Icon } from "@hugeicons/core-free-icons";
 import { useEffect, useState, type ReactNode } from "react";
 
+import {
+  desktopPlatform,
+  desktopShortcuts,
+  type DesktopQuickNoteShortcutPatch,
+  type DesktopQuickNoteShortcutState,
+  type DesktopShortcutsApi,
+} from "@/app/desktop-shell";
+import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
@@ -13,6 +21,8 @@ import {
 import { SettingsPageHeading } from "./settings-page-heading";
 import { playedShortcuts, type PlayedShortcut } from "./shortcut-rehearsal";
 import { shortcutsSettingsMessages as m } from "./shortcuts-settings.messages";
+
+const QUICK_NOTE_ACTION = "Open Quick Note from any app";
 
 const shortcutTextMessages: Readonly<Record<string, Message<string>>> = {
   Global: m.groupGlobalTitle,
@@ -34,6 +44,8 @@ const shortcutTextMessages: Readonly<Record<string, Message<string>>> = {
   "Open search": m.actionOpenSearch,
   "Jump to a room, meeting, or library place": m.actionJump,
   "Search in current room": m.actionSearchInRoom,
+  "Toggle Action Center": m.actionToggleActionCenter,
+  [QUICK_NOTE_ACTION]: m.actionOpenQuickNote,
   "Close the active sidebar tab, or collapse the sidebar": m.actionCloseSidebar,
   "Reopen the last closed sidebar tab": m.actionReopenSidebar,
   "Switch to the previous or next sidebar tab": m.actionSwitchSidebar,
@@ -62,20 +74,210 @@ const shortcutTextMessages: Readonly<Record<string, Message<string>>> = {
   "Seek backward or forward 5 seconds": m.actionSeekMeeting,
   "Desktop app only — browsers reserve this shortcut to reopen closed tabs.":
     m.noteDesktopOnlyReopenTab,
+  "Desktop app only — configurable in Desktop global shortcuts.":
+    m.noteDesktopOnlyQuickNote,
 };
+
+const BARE_MODIFIER_KEYS = new Set([
+  "Alt",
+  "AltGraph",
+  "CapsLock",
+  "Control",
+  "Meta",
+  "OS",
+  "Shift",
+]);
+
+const NAMED_CODE_KEYS: Readonly<Record<string, string>> = {
+  ArrowDown: "Down",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+  ArrowUp: "Up",
+  Backquote: "`",
+  Backslash: "\\",
+  Backspace: "Backspace",
+  BracketLeft: "[",
+  BracketRight: "]",
+  Comma: ",",
+  Delete: "Delete",
+  End: "End",
+  Enter: "Return",
+  Equal: "=",
+  Home: "Home",
+  Insert: "Insert",
+  Minus: "-",
+  PageDown: "PageDown",
+  PageUp: "PageUp",
+  Period: ".",
+  Quote: "'",
+  Semicolon: ";",
+  Slash: "/",
+  Space: "Space",
+};
+
+const NAMED_KEY_FALLBACKS: Readonly<Record<string, string>> = {
+  " ": "Space",
+  ArrowDown: "Down",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+  ArrowUp: "Up",
+  Backspace: "Backspace",
+  Delete: "Delete",
+  End: "End",
+  Enter: "Return",
+  Home: "Home",
+  Insert: "Insert",
+  PageDown: "PageDown",
+  PageUp: "PageUp",
+};
+
+/** Formats an Electron accelerator string into macOS and non-macOS key caps. */
+export function formatAcceleratorKeys(accelerator: string): {
+  mac: string;
+  other: string;
+} {
+  const parts = accelerator
+    .split("+")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const macParts: string[] = [];
+  const otherParts: string[] = [];
+  for (const part of parts) {
+    const lower = part.toLowerCase();
+    if (lower === "commandorcontrol" || lower === "cmdorctrl") {
+      macParts.push("⌘");
+      otherParts.push("Ctrl");
+    } else if (lower === "command" || lower === "cmd" || lower === "super") {
+      macParts.push("⌘");
+      otherParts.push("Super");
+    } else if (lower === "control" || lower === "ctrl") {
+      macParts.push("⌃");
+      otherParts.push("Ctrl");
+    } else if (lower === "alt" || lower === "option") {
+      macParts.push("⌥");
+      otherParts.push("Alt");
+    } else if (lower === "shift") {
+      macParts.push("⇧");
+      otherParts.push("Shift");
+    } else {
+      const displayKey = formatAcceleratorKeyToken(part);
+      macParts.push(displayKey);
+      otherParts.push(displayKey);
+    }
+  }
+  return {
+    mac: macParts.join(""),
+    other: otherParts.join(" "),
+  };
+}
+
+function formatAcceleratorKeyToken(token: string): string {
+  const lower = token.toLowerCase();
+  if (lower === "up") return "↑";
+  if (lower === "down") return "↓";
+  if (lower === "left") return "←";
+  if (lower === "right") return "→";
+  if (lower === "return") return "Enter";
+  if (token.length === 1) return token.toUpperCase();
+  return token;
+}
+
+/**
+ * Converts a keyboard event into a valid Electron global accelerator string.
+ * Returns null if the press has no primary modifier (Cmd/Ctrl/Alt) or no
+ * supported key token.
+ */
+export function keyboardEventToAccelerator(
+  event: Pick<
+    KeyboardEvent,
+    "altKey" | "code" | "ctrlKey" | "key" | "metaKey" | "shiftKey"
+  >,
+): string | null {
+  if (BARE_MODIFIER_KEYS.has(event.key)) return null;
+  if (event.key === "Escape" || event.key === "Tab") return null;
+  const keyToken = acceleratorKeyFromEvent(event);
+  if (!keyToken) return null;
+  const modifiers: string[] = [];
+  if (event.metaKey) {
+    modifiers.push("CommandOrControl");
+    if (event.ctrlKey) modifiers.push("Control");
+  } else if (event.ctrlKey) {
+    modifiers.push(
+      desktopPlatform() === "darwin" ? "Control" : "CommandOrControl",
+    );
+  }
+  if (event.altKey) modifiers.push("Alt");
+  if (event.shiftKey) modifiers.push("Shift");
+  const hasPrimaryModifier = modifiers.some(
+    (mod) => mod === "CommandOrControl" || mod === "Control" || mod === "Alt",
+  );
+  if (!hasPrimaryModifier) return null;
+  return [...modifiers, keyToken].join("+");
+}
+
+function acceleratorKeyFromEvent(
+  event: Pick<KeyboardEvent, "code" | "key">,
+): string | null {
+  if (event.code) {
+    if (/^Key[A-Z]$/u.test(event.code)) return event.code.slice(3);
+    if (/^Digit[0-9]$/u.test(event.code)) return event.code.slice(5);
+    if (/^F(?:[1-9]|1[0-9]|2[0-4])$/u.test(event.code)) return event.code;
+    const mappedCode = NAMED_CODE_KEYS[event.code];
+    if (mappedCode) return mappedCode;
+  }
+  const mappedKey = NAMED_KEY_FALLBACKS[event.key];
+  if (mappedKey) return mappedKey;
+  if (/^F(?:[1-9]|1[0-9]|2[0-4])$/iu.test(event.key)) {
+    return event.key.toUpperCase();
+  }
+  if (event.key.length === 1 && /^[a-z0-9.,/\-=[\]`\\;']$/iu.test(event.key)) {
+    return event.key.toUpperCase();
+  }
+  return null;
+}
 
 export function ShortcutsSettingsPage() {
   const t = useT();
+  const desktopBridge = desktopShortcuts();
+  const [desktopShortcutState, setDesktopShortcutState] =
+    useState<DesktopQuickNoteShortcutState | null>(null);
+  const [recordingQuickNote, setRecordingQuickNote] = useState(false);
+
+  useEffect(() => {
+    if (!desktopBridge) return;
+    let active = true;
+    void desktopBridge
+      .get()
+      .then((state) => {
+        if (active) setDesktopShortcutState(state);
+      })
+      .catch(() => undefined);
+    const unsubscribe = desktopBridge.onChange?.((state) => {
+      if (active) setDesktopShortcutState(state);
+    });
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, [desktopBridge]);
+
   const translateShortcutText = (text: string) => {
     const message = shortcutTextMessages[text];
     return message ? t(message) : text;
   };
+  const liveQuickNoteKeys = desktopShortcutState
+    ? formatAcceleratorKeys(desktopShortcutState.accelerator)
+    : undefined;
   const localizedGroups: readonly KeyboardShortcutGroup[] =
     keyboardShortcutGroups.map((group) => ({
       description: translateShortcutText(group.description),
       shortcuts: group.shortcuts.map((shortcut) => ({
         ...shortcut,
         action: translateShortcutText(shortcut.action),
+        keys:
+          shortcut.action === QUICK_NOTE_ACTION && liveQuickNoteKeys
+            ? liveQuickNoteKeys
+            : shortcut.keys,
         note: shortcut.note ? translateShortcutText(shortcut.note) : undefined,
       })),
       title: translateShortcutText(group.title),
@@ -83,7 +285,9 @@ export function ShortcutsSettingsPage() {
   const [query, setQuery] = useState("");
   const [played, setPlayed] = useState<PlayedShortcut[]>([]);
   const groups = filterKeyboardShortcutGroups(query, localizedGroups);
+
   useEffect(() => {
+    if (recordingQuickNote) return;
     function onKeyDown(event: KeyboardEvent) {
       if (event.repeat || event.isComposing || event.keyCode === 229) return;
       if (
@@ -112,7 +316,7 @@ export function ShortcutsSettingsPage() {
     }
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, []);
+  }, [recordingQuickNote]);
 
   return (
     <div className="mx-auto flex w-full max-w-(--app-settings-width) flex-col gap-8 pb-4">
@@ -149,6 +353,16 @@ export function ShortcutsSettingsPage() {
           </button>
         ) : null}
       </label>
+
+      {desktopBridge && desktopShortcutState ? (
+        <DesktopGlobalShortcutsSection
+          bridge={desktopBridge}
+          onRecordingChange={setRecordingQuickNote}
+          onStateChange={setDesktopShortcutState}
+          recording={recordingQuickNote}
+          state={desktopShortcutState}
+        />
+      ) : null}
 
       <ShortcutStage played={played} />
 
@@ -207,6 +421,186 @@ export function ShortcutsSettingsPage() {
         })
       )}
     </div>
+  );
+}
+
+function DesktopGlobalShortcutsSection({
+  bridge,
+  onRecordingChange,
+  onStateChange,
+  recording,
+  state,
+}: {
+  bridge: DesktopShortcutsApi;
+  onRecordingChange: (recording: boolean) => void;
+  onStateChange: (state: DesktopQuickNoteShortcutState) => void;
+  recording: boolean;
+  state: DesktopQuickNoteShortcutState;
+}) {
+  const t = useT();
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const platform = desktopPlatform();
+  const formatted = formatAcceleratorKeys(state.accelerator);
+  const currentCap = platform === "darwin" ? formatted.mac : formatted.other;
+  const isCustom =
+    !state.enabled || state.accelerator !== state.defaultAccelerator;
+
+  async function applyPatch(patch: DesktopQuickNoteShortcutPatch) {
+    setSaving(true);
+    setError(null);
+    try {
+      const next = await bridge.set(patch);
+      onStateChange(next);
+    } catch {
+      setError(t(m.desktopShortcutSaveFailed));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!recording) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.repeat || event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setError(null);
+        onRecordingChange(false);
+        return;
+      }
+      if (BARE_MODIFIER_KEYS.has(event.key)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const accelerator = keyboardEventToAccelerator(event);
+      if (!accelerator) {
+        setError(t(m.desktopShortcutRequiresModifier));
+        return;
+      }
+      onRecordingChange(false);
+      setSaving(true);
+      setError(null);
+      void bridge
+        .set({ accelerator, enabled: true })
+        .then((next) => {
+          onStateChange(next);
+        })
+        .catch(() => {
+          setError(t(m.desktopShortcutSaveFailed));
+        })
+        .finally(() => {
+          setSaving(false);
+        });
+    }
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [bridge, onRecordingChange, onStateChange, recording, t]);
+
+  return (
+    <section
+      aria-labelledby="desktop-global-shortcuts-heading"
+      className="rounded-2xl border border-border bg-background p-6"
+    >
+      <h2
+        className="text-sm font-medium text-foreground"
+        id="desktop-global-shortcuts-heading"
+      >
+        {t(m.desktopGlobalTitle)}
+      </h2>
+      <p className="mt-1 text-sm text-muted-foreground">
+        {t(m.desktopGlobalDescription)}
+      </p>
+
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
+        <div className="flex min-w-0 items-center gap-3">
+          <button
+            aria-checked={state.enabled}
+            aria-label={t(m.desktopQuickNoteToggle)}
+            className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${
+              state.enabled
+                ? "border-primary bg-primary"
+                : "border-border bg-muted"
+            }`}
+            disabled={saving}
+            onClick={() => {
+              onRecordingChange(false);
+              void applyPatch({ enabled: !state.enabled });
+            }}
+            role="switch"
+            type="button"
+          >
+            <span
+              aria-hidden="true"
+              className={`pointer-events-none block size-3.5 rounded-full bg-background shadow-xs transition-transform ${
+                state.enabled ? "translate-x-4" : "translate-x-0.5"
+              }`}
+            />
+          </button>
+          <span className="text-sm text-foreground">
+            {t(m.desktopQuickNoteLabel)}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {state.enabled ? (
+            <KeyCap>{currentCap}</KeyCap>
+          ) : (
+            <span className="text-xs text-muted-foreground">
+              {t(m.desktopShortcutDisabled)}
+            </span>
+          )}
+          <Button
+            disabled={saving}
+            onClick={() => {
+              setError(null);
+              onRecordingChange(!recording);
+            }}
+            size="compact"
+            tone="secondary"
+          >
+            {recording
+              ? t(m.desktopShortcutCancel)
+              : t(m.desktopShortcutChange)}
+          </Button>
+          {isCustom ? (
+            <Button
+              data-voice-risk="confirm"
+              disabled={saving}
+              onClick={() => {
+                onRecordingChange(false);
+                void applyPatch({ accelerator: null, enabled: true });
+              }}
+              size="compact"
+              tone="ghost"
+            >
+              {t(m.desktopShortcutReset)}
+            </Button>
+          ) : null}
+        </div>
+      </div>
+
+      {recording ? (
+        <p className="mt-3 text-xs text-muted-foreground" role="status">
+          {t(m.desktopShortcutRecordPrompt)}
+        </p>
+      ) : null}
+
+      {state.enabled && state.conflict ? (
+        <p
+          className="mt-3 rounded-lg border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-3 py-2 text-xs text-foreground"
+          role="alert"
+        >
+          {t(m.desktopShortcutConflict)}
+        </p>
+      ) : null}
+
+      {error ? (
+        <p className="mt-3 text-xs text-app-danger" role="alert">
+          {error}
+        </p>
+      ) : null}
+    </section>
   );
 }
 

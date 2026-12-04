@@ -56,7 +56,7 @@
   --app-ink: hsl(var(--town-foreground));
   --app-body: hsl(var(--town-foreground));
   --app-muted: hsl(var(--town-muted-foreground));
-  --app-placeholder: hsl(var(--town-foreground) / 0.4);
+  --app-placeholder: hsl(var(--town-foreground) / 0.62);
   --app-subtle: hsl(var(--town-muted-foreground));
   --app-border: hsl(var(--town-border));
   --app-border-strong: hsl(var(--town-border-hover));
@@ -253,7 +253,7 @@
   --town-accent: 60 5.6% 14.1%;
   --town-accent-foreground: 50 11.5% 89.8%;
   --town-destructive: 12 85% 60%;
-  --town-destructive-foreground: 0 0% 100%;
+  --town-destructive-foreground: 60 4.8% 8.2%;
   --town-info: 207 90% 62%;
   --town-success: 102 45% 54%;
   --town-warning: 39 95% 58%;
@@ -284,7 +284,7 @@
     0 4px 12px -4px rgba(0, 0, 0, 0.45);
   --town-shadow-button: 0 1px 2px rgba(0, 0, 0, 0.45);
 
-  --app-placeholder: hsl(var(--town-foreground) / 0.38);
+  --app-placeholder: hsl(var(--town-foreground) / 0.58);
   --app-overlay: rgba(0, 0, 0, 0.55);
   --app-voice-island-control: hsl(var(--town-foreground) / 0.08);
   --app-voice-island-control-hover: hsl(var(--town-foreground) / 0.14);

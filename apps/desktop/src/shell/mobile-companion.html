@@ -102,17 +102,17 @@
       main {
         max-width: 560px;
         margin: 0 auto;
-        padding: 20px;
+        padding: 16px;
         display: flex;
         flex-direction: column;
-        gap: 14px;
+        gap: 12px;
       }
 
       .card {
         background: var(--surface);
         border: 1px solid var(--border);
         border-radius: 12px;
-        padding: 16px;
+        padding: 14px 16px;
         box-shadow: var(--shadow);
       }
 
@@ -678,6 +678,54 @@
         border: 0;
       }
 
+      .status-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-top: 10px;
+      }
+
+      .connection-details {
+        margin-top: 10px;
+        padding-top: 8px;
+        border-top: 1px solid var(--border);
+      }
+
+      .connection-details summary {
+        list-style: none;
+        cursor: pointer;
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--muted);
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        user-select: none;
+      }
+
+      .connection-details summary::-webkit-details-marker {
+        display: none;
+      }
+
+      .connection-details summary::before {
+        content: "\25B8";
+        font-size: 10px;
+        transition: transform 0.15s ease;
+      }
+
+      .connection-details[open] summary::before {
+        transform: rotate(90deg);
+      }
+
+      .connection-details summary:hover {
+        color: var(--ink);
+      }
+
+      .connection-details .meta-grid {
+        margin-top: 8px;
+      }
+
       .hidden {
         display: none !important;
       }
@@ -725,48 +773,55 @@
 
         <div id="error-banner" class="banner hidden" role="alert"></div>
 
-        <dl class="meta-grid">
-          <dt data-t="statusLabel">Status</dt>
-          <dd class="meta-value-row">
+        <div class="status-bar">
+          <div class="row-inline">
             <span id="status-badge" class="badge" data-t="statusStopped"
               >Stopped</span
             >
-            <button
-              id="refresh-btn"
-              class="compact ghost"
-              type="button"
-              data-t="refreshStatus"
-            >
-              Refresh
-            </button>
-          </dd>
-          <dt data-t="hostLabel">Host</dt>
-          <dd id="host-name">—</dd>
-          <dt data-t="addressesLabel">Addresses</dt>
-          <dd class="meta-value-row">
-            <span id="addresses" class="mono">—</span>
-            <button
-              id="copy-address-btn"
-              class="compact hidden"
-              type="button"
-              data-t="copyAddress"
-            >
-              Copy Address
-            </button>
-          </dd>
-          <dt data-t="tlsPinLabel">TLS Pin</dt>
-          <dd class="meta-value-row">
-            <span id="fingerprint" class="mono">—</span>
-            <button
-              id="copy-tls-pin-btn"
-              class="compact hidden"
-              type="button"
-              data-t="copyTlsPin"
-            >
-              Copy TLS Pin
-            </button>
-          </dd>
-        </dl>
+          </div>
+          <button
+            id="refresh-btn"
+            class="compact ghost"
+            type="button"
+            data-t="refreshStatus"
+          >
+            Refresh
+          </button>
+        </div>
+
+        <details class="connection-details" id="connection-details">
+          <summary data-t="connectionDetails">Connection details</summary>
+          <dl class="meta-grid">
+            <dt data-t="endpointLabel">Endpoint</dt>
+            <dd id="endpoint-meta" class="mono">—</dd>
+            <dt data-t="hostLabel">Host</dt>
+            <dd id="host-name">—</dd>
+            <dt data-t="addressesLabel">Addresses</dt>
+            <dd class="meta-value-row">
+              <span id="addresses" class="mono">—</span>
+              <button
+                id="copy-address-btn"
+                class="compact hidden"
+                type="button"
+                data-t="copyAddress"
+              >
+                Copy Address
+              </button>
+            </dd>
+            <dt data-t="tlsPinLabel">TLS Pin</dt>
+            <dd class="meta-value-row">
+              <span id="fingerprint" class="mono">—</span>
+              <button
+                id="copy-tls-pin-btn"
+                class="compact hidden"
+                type="button"
+                data-t="copyTlsPin"
+              >
+                Copy TLS Pin
+              </button>
+            </dd>
+          </dl>
+        </details>
       </section>
 
       <section class="card">
@@ -1008,6 +1063,7 @@
       const toggleLabel = el("toggle-label");
       const errorBanner = el("error-banner");
       const statusBadge = el("status-badge");
+      const endpointMeta = el("endpoint-meta");
       const refreshBtn = el("refresh-btn");
       const hostName = el("host-name");
       const addressesEl = el("addresses");
@@ -1400,6 +1456,7 @@
         if (!state) {
           statusBadge.dataset.tone = "";
           statusBadge.textContent = t("statusStopped");
+          endpointMeta.textContent = "—";
           return;
         }
         if (state.running) {
@@ -1407,23 +1464,22 @@
           const dot = document.createElement("span");
           dot.className = "dot";
           statusBadge.appendChild(dot);
+          statusBadge.appendChild(document.createTextNode(t("statusReady")));
           const proto = state.config.tls ? t("protoHttps") : t("protoHttp");
           const mdns = state.mdnsActive ? t("mdnsSuffix") : "";
-          statusBadge.appendChild(
-            document.createTextNode(
-              t("statusRunning", {
-                port: String(state.listenPort),
-                proto,
-                mdns,
-              }),
-            ),
-          );
+          endpointMeta.textContent = t("statusRunning", {
+            port: String(state.listenPort),
+            proto,
+            mdns,
+          });
         } else if (state.error) {
           statusBadge.dataset.tone = "danger";
           statusBadge.textContent = t("statusError");
+          endpointMeta.textContent = "—";
         } else {
           statusBadge.dataset.tone = "";
           statusBadge.textContent = t("statusDisabled");
+          endpointMeta.textContent = "—";
         }
       }
 

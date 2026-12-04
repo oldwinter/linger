@@ -10,7 +10,10 @@ import {
   vi,
 } from "vitest";
 
-import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubNeedsYouInbox,
+  TeamHubRoomListItem,
+} from "@/features/teamhub/teamhub-types";
 
 import {
   clearDesktopNotificationPause,
@@ -490,5 +493,138 @@ describe("useRoomMentionNotifications", () => {
     rerender({ rooms: [room("a"), room("b"), room("c")] });
     expect(setBadgeCount).toHaveBeenLastCalledWith(0);
     expect(setBadgeCount).toHaveBeenCalledTimes(2);
+  });
+
+  it("raises a tray-hidden Desktop window via showAndFocus on notification click", () => {
+    const showAndFocus = vi.fn(async () => {});
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      window: { showAndFocus },
+    };
+    const open = vi.fn();
+    const focus = vi.spyOn(window, "focus").mockImplementation(() => {});
+    const { rerender } = renderNotifications(
+      [room("a", { message: { id: "msg_1", text: "hello" } })],
+      open,
+    );
+
+    rerender({
+      rooms: [
+        room("a", {
+          mentions: 1,
+          message: { id: "msg_2", text: "@Bo wake up" },
+        }),
+      ],
+    });
+
+    const [notification] = FakeNotification.shown;
+    act(() => notification?.onclick?.());
+    expect(showAndFocus).toHaveBeenCalledOnce();
+    expect(focus).toHaveBeenCalledOnce();
+    expect(open).toHaveBeenCalledWith("a", "msg_2");
+  });
+
+  it("includes Needs You counts in the Desktop badge and notifies on new pending decisions and blocked terminals while unfocused", () => {
+    const setBadgeCount = vi.fn(async () => {});
+    const showAndFocus = vi.fn(async () => {});
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      notifications: { setBadgeCount },
+      window: { showAndFocus },
+    };
+    const open = vi.fn();
+    const openActionCenter = vi.fn();
+    const emptyInbox: TeamHubNeedsYouInbox = {
+      counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+      decisions: [],
+      generated_at: "2026-11-15T10:00:00Z",
+      herdr_terminals: [],
+      waiting_work_items: [],
+    };
+    const { rerender } = renderHook(
+      (props: {
+        needsYouInbox: TeamHubNeedsYouInbox;
+        rooms: TeamHubRoomListItem[];
+      }) =>
+        useRoomMentionNotifications({
+          needsYouInbox: props.needsYouInbox,
+          open,
+          openActionCenter,
+          roomId: undefined,
+          rooms: props.rooms,
+        }),
+      {
+        initialProps: {
+          needsYouInbox: emptyInbox,
+          rooms: [room("a", { mentions: 1 })],
+        },
+      },
+    );
+
+    expect(setBadgeCount).toHaveBeenLastCalledWith(1);
+    expect(FakeNotification.shown).toEqual([]);
+
+    const populatedInbox: TeamHubNeedsYouInbox = {
+      counts: { needs_you: 2, snoozed: 0, waiting: 0 },
+      decisions: [
+        {
+          card: {
+            card_type: "personal_notice",
+            decision_id: "dec_1",
+            decision_owner: human,
+            intent: "decision_requested",
+            kind: "computer_permission",
+            requester: agent,
+            status: "pending",
+            title: "Approve production deploy?",
+            version: 1,
+          },
+          created_at: "2026-11-15T10:01:00Z",
+          decision_id: "dec_1",
+          message_id: "msg_dec_1",
+          room_id: "room_deploy",
+          room_kind: "room",
+          room_member_decision_allowed: false,
+          room_name: "Deployments",
+          snoozed: false,
+        },
+      ],
+      generated_at: "2026-11-15T10:01:00Z",
+      herdr_terminals: [
+        {
+          address: "main:0.0",
+          block_reason: "Waiting for SSH passphrase",
+          computer_id: "comp_1",
+          computer_name: "MacBook Pro",
+          computer_online: true,
+          id: "term_1",
+          name: "build-worker",
+          snoozed: false,
+          status_ms: 1000,
+          turn: 3,
+          updated_at: "2026-11-15T10:01:00Z",
+        },
+      ],
+      waiting_work_items: [],
+    };
+
+    rerender({
+      needsYouInbox: populatedInbox,
+      rooms: [room("a", { mentions: 1 })],
+    });
+
+    // Badge combines 1 mention + 2 Needs You items = 3.
+    expect(setBadgeCount).toHaveBeenLastCalledWith(3);
+    expect(FakeNotification.shown).toHaveLength(2);
+    expect(FakeNotification.shown[0]?.title).toBe("Deployments");
+    expect(FakeNotification.shown[0]?.body).toBe("Approve production deploy?");
+    expect(FakeNotification.shown[1]?.title).toBe("build-worker");
+    expect(FakeNotification.shown[1]?.body).toBe("Waiting for SSH passphrase");
+
+    act(() => FakeNotification.shown[0]?.onclick?.());
+    expect(showAndFocus).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenCalledWith("room_deploy", "msg_dec_1");
+
+    act(() => FakeNotification.shown[1]?.onclick?.());
+    expect(showAndFocus).toHaveBeenCalledTimes(2);
+    expect(openActionCenter).toHaveBeenCalledOnce();
   });
 });

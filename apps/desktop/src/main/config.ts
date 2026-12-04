@@ -126,6 +126,15 @@ const desktopConfig = z.object({
     })
     .optional(),
   mobileCompanion: mobileCompanionConfig.optional().catch(undefined),
+  // Global keyboard shortcut preferences; omitted on older configs so the
+  // non-conflicting default applies cleanly.
+  shortcuts: z
+    .object({
+      quickNoteEnabled: z.boolean().default(true),
+      quickNoteAccelerator: z.string().trim().min(1).max(64).optional(),
+    })
+    .optional()
+    .catch(undefined),
 });
 export type DesktopConfig = z.infer<typeof desktopConfig>;
 

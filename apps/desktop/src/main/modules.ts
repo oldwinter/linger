@@ -55,6 +55,14 @@ export interface BusEvents {
   // The window could not load the server it shows.
   "local-server.unreachable": [];
   "mobile-companion.changed": [];
+  // Desktop Quick Note appended to today's Pocket Note; main window refreshes.
+  "pocket-note.updated": [
+    payload: {
+      readonly tenantId: string;
+      readonly date: string;
+      readonly updatedAt?: string;
+    },
+  ];
   "power.changed": [];
   "runtime.activity": [running: number];
   "runtime.model_activity": [running: number];
@@ -63,6 +71,7 @@ export interface BusEvents {
   // The same server answers at another origin; enrollments follow it.
   "server.moved": [from: string, to: string];
   "setup.open": [];
+  "shortcuts.changed": [];
   "status.changed": [status: { tone: string; label: string }];
   "update.changed": [state: string];
   // V2 modular incremental update events.

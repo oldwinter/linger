@@ -29,8 +29,11 @@ vi.mock("electron", () => ({
   },
 }));
 
-const { GlobalShortcutModule, QUICK_NOTE_ACCELERATOR } =
-  await import("./global-shortcut.js");
+const {
+  GlobalShortcutModule,
+  QUICK_NOTE_ACCELERATOR,
+  isValidGlobalAccelerator,
+} = await import("./global-shortcut.js");
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -53,13 +56,15 @@ const setup = () => {
     stop: async () => {},
     show,
   };
+  const config = new ConfigStore(path.join(tempDirectory(), "config.json"));
+  const bus = new EventBus();
   const module = new GlobalShortcutModule();
   const host = new ModuleHost([quickNote, module], {
-    config: new ConfigStore(path.join(tempDirectory(), "config.json")),
+    config,
     log,
-    bus: new EventBus(),
+    bus,
   });
-  return { host, logs, module, show };
+  return { bus, config, host, logs, module, show };
 };
 
 describe("GlobalShortcut module", () => {
@@ -68,7 +73,7 @@ describe("GlobalShortcut module", () => {
 
     await host.start();
 
-    expect(QUICK_NOTE_ACCELERATOR).toBe("CommandOrControl+Shift+N");
+    expect(QUICK_NOTE_ACCELERATOR).toBe("CommandOrControl+Alt+Shift+N");
     expect(fake.register).toHaveBeenCalledWith(
       QUICK_NOTE_ACCELERATOR,
       expect.any(Function),
@@ -93,10 +98,17 @@ describe("GlobalShortcut module", () => {
 
   it("logs once and keeps running when registration is refused", async () => {
     fake.register.mockReturnValueOnce(false);
-    const { host, logs, show } = setup();
+    const { host, logs, module, show } = setup();
 
     await expect(host.start()).resolves.toBeUndefined();
 
+    expect(module.state()).toEqual({
+      enabled: true,
+      accelerator: QUICK_NOTE_ACCELERATOR,
+      defaultAccelerator: QUICK_NOTE_ACCELERATOR,
+      registered: false,
+      conflict: true,
+    });
     expect(logs).toEqual([
       {
         event: "global_shortcut.unavailable",
@@ -106,6 +118,73 @@ describe("GlobalShortcut module", () => {
     expect(show).not.toHaveBeenCalled();
     await expect(host.stop("quit")).resolves.toBeUndefined();
     expect(fake.unregister).not.toHaveBeenCalled();
+  });
+
+  it("supports disabling, remapping, resetting, and persisting the Quick Note shortcut", async () => {
+    const { bus, config, host, module, show } = setup();
+    const changed = vi.fn();
+    bus.on("shortcuts.changed", changed);
+    await host.start();
+
+    expect(module.state()).toEqual({
+      enabled: true,
+      accelerator: QUICK_NOTE_ACCELERATOR,
+      defaultAccelerator: QUICK_NOTE_ACCELERATOR,
+      registered: true,
+      conflict: false,
+    });
+
+    // Disable unregisters immediately and persists.
+    const disabled = module.update({ enabled: false });
+    expect(disabled).toEqual({
+      enabled: false,
+      accelerator: QUICK_NOTE_ACCELERATOR,
+      defaultAccelerator: QUICK_NOTE_ACCELERATOR,
+      registered: false,
+      conflict: false,
+    });
+    expect(fake.unregister).toHaveBeenCalledWith(QUICK_NOTE_ACCELERATOR);
+    expect(config.get().shortcuts?.quickNoteEnabled).toBe(false);
+    expect(changed).toHaveBeenCalledTimes(1);
+
+    // Remap and re-enable registers the new accelerator.
+    const remapped = module.update({
+      enabled: true,
+      accelerator: "CommandOrControl+Alt+K",
+    });
+    expect(remapped).toEqual({
+      enabled: true,
+      accelerator: "CommandOrControl+Alt+K",
+      defaultAccelerator: QUICK_NOTE_ACCELERATOR,
+      registered: true,
+      conflict: false,
+    });
+    expect(fake.register).toHaveBeenLastCalledWith(
+      "CommandOrControl+Alt+K",
+      expect.any(Function),
+    );
+    fake.callbacks.get("CommandOrControl+Alt+K")!();
+    expect(show).toHaveBeenCalledTimes(1);
+    expect(config.get().shortcuts).toEqual({
+      quickNoteEnabled: true,
+      quickNoteAccelerator: "CommandOrControl+Alt+K",
+    });
+
+    // Invalid accelerator is rejected without disturbing current registration.
+    expect(isValidGlobalAccelerator("N")).toBe(false);
+    expect(isValidGlobalAccelerator("Shift+N")).toBe(false);
+    expect(() => module.update({ accelerator: "N" })).toThrow();
+    expect(module.state().accelerator).toBe("CommandOrControl+Alt+K");
+
+    // Resetting with null restores the low-conflict default.
+    const reset = module.update({ accelerator: null });
+    expect(reset.accelerator).toBe(QUICK_NOTE_ACCELERATOR);
+    expect(fake.unregister).toHaveBeenCalledWith("CommandOrControl+Alt+K");
+    expect(config.get().shortcuts?.quickNoteAccelerator).toBe(
+      QUICK_NOTE_ACCELERATOR,
+    );
+
+    await host.stop("quit");
   });
 
   it("unregisters its shortcut, and stopping twice is safe", async () => {

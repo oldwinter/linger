@@ -203,4 +203,27 @@ describe("useAnotherMeNotifications", () => {
 
     expect(FakeNotification.shown).toEqual([]);
   });
+
+  it("raises the Desktop window via showAndFocus when an Another Me notification is clicked", () => {
+    const showAndFocus = vi.fn(async () => {});
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      window: { showAndFocus },
+    };
+    const open = vi.fn();
+    const focus = vi.spyOn(window, "focus").mockImplementation(() => {});
+    const { rerender } = renderAnotherMe(
+      [room({ id: "msg_1", raw_message: "hello" })],
+      open,
+    );
+
+    rerender({
+      rooms: [room({ id: "msg_2", raw_message: "Dinner in 30 minutes" })],
+    });
+
+    act(() => FakeNotification.shown[0]?.onclick?.());
+    expect(showAndFocus).toHaveBeenCalledOnce();
+    expect(focus).toHaveBeenCalledOnce();
+    expect(open).toHaveBeenCalledWith("room_1");
+    delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+  });
 });

@@ -4,10 +4,14 @@ import { defineGlobalProperty } from "@/test/global-properties";
 
 import {
   clampPanelSidebarWidth,
+  PANEL_SIDEBAR_AUTO_COLLAPSE_VIEWPORT,
   PANEL_SIDEBAR_DEFAULT_WIDTH,
-  panelSidebarMaxWidth,
+  PANEL_SIDEBAR_MIN_CHAT_WIDTH,
   PANEL_SIDEBAR_MIN_WIDTH,
+  PANEL_SIDEBAR_OVERLAY_BREAKPOINT,
+  panelSidebarMaxWidth,
   readPanelSidebarWidth,
+  shouldAutoCollapseRoomList,
   writePanelSidebarWidth,
 } from "./panel-width";
 
@@ -72,5 +76,24 @@ describe("panel sidebar width", () => {
     writePanelSidebarWidth(400, "account-a");
 
     expect(readPanelSidebarWidth("account-a")).toBe(400);
+  });
+
+  it("protects at least 380px of chat width when clamped against a container width", () => {
+    expect(PANEL_SIDEBAR_MIN_CHAT_WIDTH).toBe(380);
+    expect(panelSidebarMaxWidth(800)).toBe(420);
+    expect(clampPanelSidebarWidth(600, 800)).toBe(420);
+    expect(clampPanelSidebarWidth(600, 620)).toBe(PANEL_SIDEBAR_MIN_WIDTH);
+  });
+
+  it("auto-collapses the Room list only on compact docked laptop viewports (1120px to 1359px)", () => {
+    expect(PANEL_SIDEBAR_OVERLAY_BREAKPOINT).toBe(1120);
+    expect(PANEL_SIDEBAR_AUTO_COLLAPSE_VIEWPORT).toBe(1360);
+    expect(shouldAutoCollapseRoomList(1024)).toBe(false);
+    expect(shouldAutoCollapseRoomList(1119)).toBe(false);
+    expect(shouldAutoCollapseRoomList(1120)).toBe(true);
+    expect(shouldAutoCollapseRoomList(1280)).toBe(true);
+    expect(shouldAutoCollapseRoomList(1359)).toBe(true);
+    expect(shouldAutoCollapseRoomList(1360)).toBe(false);
+    expect(shouldAutoCollapseRoomList(1440)).toBe(false);
   });
 });
