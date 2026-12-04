@@ -7,10 +7,12 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -498,5 +500,194 @@ func TestRPCBridgeFriendlyAliasesAndArgumentNormalization(t *testing.T) {
 	toList, _ := replyReq.Arguments["to"].([]string)
 	if len(toList) != 1 || toList[0] != "alice@example.test" {
 		t.Fatalf("expected normalized to=[alice@example.test], got %#v", replyReq.Arguments["to"])
+	}
+}
+
+func TestRPCBridgeAuditHardeningRedirectPathTraversalSecretKeysAndDraftAttachments(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	fixedNow := time.Date(2026, 12, 4, 23, 30, 0, 0, time.UTC)
+	svc, _, _ := seedDirectGoogleService(t, fixedNow)
+
+	// 1. HTTPTransport must refuse 3xx redirects so the internal bearer token is never forwarded.
+	var spyHits atomic.Int32
+	spy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		spyHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(spy.Close)
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, spy.URL, http.StatusFound)
+	}))
+	t.Cleanup(redirector.Close)
+
+	internalTok := strings.Join([]string{"bridge", "audit", "tok", "9"}, "-")
+	httpTransport := NewHTTPTransport(redirector.URL, internalTok, redirector.Client(), slog.New(slog.DiscardHandler))
+	_, err := httpTransport.Execute(ctx, RPCRequest{
+		TenantID:     "tenant_1",
+		OwnerActorID: "actor_1",
+		ComputerID:   "comp_1",
+		Action:       ActionStatus,
+	})
+	if err == nil {
+		t.Fatal("expected HTTPTransport redirect to fail")
+	}
+	if spyHits.Load() != 0 {
+		t.Fatalf("redirect target received %d hits, want 0", spyHits.Load())
+	}
+	if strings.Contains(err.Error(), redirector.URL) || strings.Contains(err.Error(), internalTok) {
+		t.Fatalf("HTTPTransport error leaked internal endpoint or token: %v", err)
+	}
+
+	// 2. HTTPTransport rejects path traversal segments in tenant/owner/computer IDs.
+	for _, bad := range []RPCRequest{
+		{TenantID: "..", OwnerActorID: "actor_1", ComputerID: "comp_1", Action: ActionStatus},
+		{TenantID: "tenant_1", OwnerActorID: "../admin", ComputerID: "comp_1", Action: ActionStatus},
+		{TenantID: "tenant_1", OwnerActorID: "actor_1", ComputerID: "comp/1", Action: ActionStatus},
+	} {
+		if _, err := httpTransport.Execute(ctx, bad); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("Execute(%+v) = %v, want ErrInvalid", bad, err)
+		}
+	}
+
+	// 3. ExecuteConfirmedTool verifies ActionDigest BEFORE fetching live draft via RPC.
+	resolver := &stubComputerResolver{
+		target: ComputerTarget{TenantID: "tenant_1", OwnerActorID: "actor_1", ComputerID: "comp_1"},
+	}
+	var probeCalls atomic.Int32
+	noProbeTransport := &recordingTransport{
+		handler: func(req RPCRequest) (RPCResponse, error) {
+			probeCalls.Add(1)
+			return RPCResponse{Action: req.Action, Result: map[string]any{"ok": true}}, nil
+		},
+	}
+	bridge := NewRPCBridge(svc, resolver, noProbeTransport, slog.New(slog.DiscardHandler))
+	held, err := bridge.ExecuteTool(ctx, ExecuteToolRequest{
+		TenantID:    "tenant_1",
+		AccountID:   "acct_1",
+		ToolSlug:    "GMAIL_SEND_DRAFT",
+		WritePolicy: externalsource.WritePolicyAlwaysAllow,
+		Arguments:   map[string]any{"draft_id": "draft_safe"},
+		DraftSnapshot: &DraftSnapshot{
+			DraftID:  "draft_safe",
+			To:       []string{"alice@example.test"},
+			Subject:  "Invoice",
+			BodyText: "Approved text.",
+		},
+	})
+	if err != nil || !held.Held || held.Confirmation == nil {
+		t.Fatalf("prepare GMAIL_SEND_DRAFT: res=%+v err=%v", held, err)
+	}
+	tampered := *held.Confirmation
+	tampered.Arguments = map[string]any{"draft_id": "draft_victim"}
+	if _, err := bridge.ExecuteConfirmedTool(ctx, ExecuteConfirmedRequest{
+		TenantID:     "tenant_1",
+		AccountID:    "acct_1",
+		Confirmation: tampered,
+	}); !errors.Is(err, ErrDigestMismatch) {
+		t.Fatalf("tampered confirmation = %v, want ErrDigestMismatch", err)
+	}
+	if probeCalls.Load() != 0 {
+		t.Fatalf("tampered confirmation triggered %d live draft RPCs, want 0", probeCalls.Load())
+	}
+
+	// 4. Draft snapshot pins attachments, duplicate recipient headers, and multi-part bodies.
+	baseDraftObj := map[string]any{
+		"id": "draft_att",
+		"message": map[string]any{
+			"payload": map[string]any{
+				"mimeType": "multipart/mixed",
+				"headers": []any{
+					map[string]any{"name": "To", "value": "alice@example.test"},
+					map[string]any{"name": "Subject", "value": "Report"},
+				},
+				"parts": []any{
+					map[string]any{
+						"mimeType": "text/plain",
+						"body":     map[string]any{"data": base64.RawURLEncoding.EncodeToString([]byte("Hello"))},
+					},
+				},
+			},
+		},
+	}
+	approvedSnap := ExtractDraftSnapshotFromGmailDraft("draft_att", baseDraftObj)
+	approvedDigest := ComputeDraftDigest(approvedSnap)
+
+	withAttachment := map[string]any{
+		"id": "draft_att",
+		"message": map[string]any{
+			"payload": map[string]any{
+				"mimeType": "multipart/mixed",
+				"headers": []any{
+					map[string]any{"name": "To", "value": "alice@example.test"},
+					map[string]any{"name": "Subject", "value": "Report"},
+				},
+				"parts": []any{
+					map[string]any{
+						"mimeType": "text/plain",
+						"body":     map[string]any{"data": base64.RawURLEncoding.EncodeToString([]byte("Hello"))},
+					},
+					map[string]any{
+						"mimeType": "application/pdf",
+						"filename": "secrets.pdf",
+						"body":     map[string]any{"attachmentId": "att_1", "size": float64(4096)},
+					},
+				},
+			},
+		},
+	}
+	mutatedSnap := ExtractDraftSnapshotFromGmailDraft("draft_att", withAttachment)
+	if len(mutatedSnap.AttachmentDigests) != 1 {
+		t.Fatalf("expected 1 attachment digest, got %v", mutatedSnap.AttachmentDigests)
+	}
+	if err := VerifyDraftDigest(mutatedSnap, approvedDigest); !errors.Is(err, ErrDraftChanged) {
+		t.Fatalf("added attachment must fail VerifyDraftDigest with ErrDraftChanged, got %v", err)
+	}
+
+	// Duplicate Bcc header and appended second text part must also change digest.
+	withExtraBcc := map[string]any{
+		"id": "draft_att",
+		"message": map[string]any{
+			"payload": map[string]any{
+				"mimeType": "multipart/mixed",
+				"headers": []any{
+					map[string]any{"name": "To", "value": "alice@example.test"},
+					map[string]any{"name": "Bcc", "value": "audit@example.test"},
+					map[string]any{"name": "Bcc", "value": "exfil@evil.example"},
+					map[string]any{"name": "Subject", "value": "Report"},
+				},
+				"parts": []any{
+					map[string]any{
+						"mimeType": "text/plain",
+						"body":     map[string]any{"data": base64.RawURLEncoding.EncodeToString([]byte("Hello"))},
+					},
+					map[string]any{
+						"mimeType": "text/plain",
+						"body":     map[string]any{"data": base64.RawURLEncoding.EncodeToString([]byte("Hidden second part"))},
+					},
+				},
+			},
+		},
+	}
+	extraSnap := ExtractDraftSnapshotFromGmailDraft("draft_att", withExtraBcc)
+	if len(extraSnap.Bcc) != 2 || !strings.Contains(extraSnap.BodyText, "Hidden second part") {
+		t.Fatalf("expected both Bcc headers and second body part captured, got %+v", extraSnap)
+	}
+	if err := VerifyDraftDigest(extraSnap, approvedDigest); !errors.Is(err, ErrDraftChanged) {
+		t.Fatalf("duplicate Bcc / extra body part must fail VerifyDraftDigest, got %v", err)
+	}
+
+	// 5. assertSecretFreeMap catches camelCase, hyphenated, and snake_case secret keys.
+	for _, key := range []string{"accessToken", "refreshToken", "clientSecret", "access-token", "apiKey", "bearerToken"} {
+		payload := map[string]any{"nested": map[string]any{key: "synthetic-redacted-val"}}
+		if err := assertSecretFreeMap(payload); !errors.Is(err, ErrSecretLeakDetected) {
+			t.Fatalf("assertSecretFreeMap(%q) = %v, want ErrSecretLeakDetected", key, err)
+		}
+	}
+
+	// 6. PrepareConfirmation rejects unmarshalable arguments instead of hashing empty bytes.
+	if _, _, err := PrepareConfirmation("conn_1", "GMAIL_SEND_EMAIL", externalsource.WritePolicyAlwaysAsk, map[string]any{"bad": math.NaN()}, nil); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("PrepareConfirmation with NaN = %v, want ErrInvalid", err)
 	}
 }

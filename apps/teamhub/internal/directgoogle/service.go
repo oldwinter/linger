@@ -121,9 +121,22 @@ func NewWithRepository(repo Repository, box *secretbox.Box, composio ComposioCon
 
 // SetClock overrides time.Now for deterministic token health tests.
 func (s *Service) SetClock(now func() time.Time) {
-	if now != nil {
-		s.now = now
+	if s == nil || now == nil {
+		return
 	}
+	s.bridgeMu.Lock()
+	s.now = now
+	s.bridgeMu.Unlock()
+}
+
+func (s *Service) currentTime() time.Time {
+	s.bridgeMu.RLock()
+	fn := s.now
+	s.bridgeMu.RUnlock()
+	if fn == nil {
+		return time.Now()
+	}
+	return fn()
 }
 
 // SetRPCBridge attaches the live TeamHub -> Node Services -> Local Daemon RPC
@@ -156,7 +169,7 @@ func (s *Service) SyncTokenHealth(ctx context.Context, tenantID, accountID strin
 	if err := s.authorize(ctx, tenantID, accountID); err != nil {
 		return false, err
 	}
-	update := buildTelemetryUpdate(snapshot, s.now().UTC())
+	update := buildTelemetryUpdate(snapshot, s.currentTime().UTC())
 	if tr, ok := s.repo.(TelemetryRepository); ok {
 		updated, err := tr.UpdateTelemetry(ctx, tenantID, accountID, update)
 		if err != nil {
@@ -358,7 +371,7 @@ func (s *Service) SaveConfig(ctx context.Context, tenantID, accountID string, re
 		AccountEmail:           accountEmail,
 		TokenExpiresAt:         tokenExpiresAt,
 		LastError:              lastError,
-		UpdatedAt:              s.now().UTC(),
+		UpdatedAt:              s.currentTime().UTC(),
 	})
 	if err != nil {
 		return httpapi.GoogleDirectOAuthConfigView{}, err
@@ -460,15 +473,16 @@ func (s *Service) projectView(tenantID string, stored StoredConfig, found bool, 
 			msg := stored.LastError
 			lastErrPtr = &msg
 		}
+		now := s.currentTime()
 		if stored.TokenExpiresAt != nil && !stored.TokenExpiresAt.IsZero() {
 			exp := stored.TokenExpiresAt.UTC()
 			tokenExpPtr = &exp
-			if status == httpapi.GoogleDirectOAuthStatusConnected && s.now().After(exp) {
+			if status == httpapi.GoogleDirectOAuthStatusConnected && now.After(exp) {
 				status = httpapi.GoogleDirectOAuthStatusExpired
 			}
 		}
 		connected = configured && status == httpapi.GoogleDirectOAuthStatusConnected
-		tokenHealthy = connected && (tokenExpPtr == nil || s.now().Before(*tokenExpPtr))
+		tokenHealthy = connected && (tokenExpPtr == nil || now.Before(*tokenExpPtr))
 		if !stored.UpdatedAt.IsZero() {
 			u := stored.UpdatedAt.UTC()
 			updatedAtPtr = &u
@@ -641,7 +655,10 @@ func (m *MemoryRepository) Get(_ context.Context, tenantID, accountID string) (S
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	rec, ok := m.records[tenantID+":"+accountID]
-	return rec, ok, nil
+	if !ok {
+		return StoredConfig{}, false, nil
+	}
+	return cloneStoredConfig(rec), true, nil
 }
 
 // Upsert saves or updates one configuration record.
@@ -651,8 +668,24 @@ func (m *MemoryRepository) Upsert(_ context.Context, cfg StoredConfig) (StoredCo
 	if cfg.UpdatedAt.IsZero() {
 		cfg.UpdatedAt = time.Now().UTC()
 	}
-	m.records[cfg.TenantID+":"+cfg.AccountID] = cfg
-	return cfg, nil
+	stored := cloneStoredConfig(cfg)
+	m.records[cfg.TenantID+":"+cfg.AccountID] = stored
+	return cloneStoredConfig(stored), nil
+}
+
+func cloneStoredConfig(cfg StoredConfig) StoredConfig {
+	cloned := cfg
+	if cfg.ClientSecretCiphertext != nil {
+		cloned.ClientSecretCiphertext = append([]byte(nil), cfg.ClientSecretCiphertext...)
+	}
+	if cfg.Scopes != nil {
+		cloned.Scopes = append([]httpapi.GoogleDirectOAuthScope(nil), cfg.Scopes...)
+	}
+	if cfg.TokenExpiresAt != nil {
+		t := *cfg.TokenExpiresAt
+		cloned.TokenExpiresAt = &t
+	}
+	return cloned
 }
 
 // Delete removes a stored configuration record.

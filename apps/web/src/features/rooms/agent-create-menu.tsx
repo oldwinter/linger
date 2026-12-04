@@ -1,6 +1,7 @@
 import {
   BotIcon,
   PlusSignIcon,
+  Upload01Icon,
   UserGroupIcon,
 } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
@@ -17,15 +18,17 @@ export const navPlusButtonClass =
 export function AgentCreateMenu({
   onCreateAgent,
   onCreateRoom,
+  onImportAgentPackage,
 }: {
   onCreateAgent: () => void;
   onCreateRoom: () => void;
+  onImportAgentPackage?: () => void;
 }) {
   const t = useT();
   return (
     <ActionMenu
       label={t(roomListMessages.createChat)}
-      menuClassName="app-popover-card agent-create-menu fixed z-[100] w-[232px] p-1"
+      menuClassName="app-popover-card agent-create-menu fixed z-[100] min-w-[232px] max-w-[300px] p-1"
       placement="right-start"
       buttonClassName={navPlusButtonClass}
       trigger={<Icon icon={PlusSignIcon} size={16} />}
@@ -35,6 +38,15 @@ export function AgentCreateMenu({
           icon: <Icon icon={BotIcon} size={14} />,
           onSelect: onCreateAgent,
         },
+        ...(onImportAgentPackage
+          ? [
+              {
+                label: t(roomListMessages.importAgentPackage),
+                icon: <Icon icon={Upload01Icon} size={14} />,
+                onSelect: onImportAgentPackage,
+              },
+            ]
+          : []),
         {
           label: t(roomListMessages.createRoom),
           icon: <Icon icon={UserGroupIcon} size={14} />,

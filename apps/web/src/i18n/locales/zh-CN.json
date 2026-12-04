@@ -5059,6 +5059,7 @@
     "filterUnread": "未读",
     "finishVoiceInput": "请先完成语音输入",
     "hideChatList": "隐藏对话列表",
+    "importAgentPackage": "导入 Agent 包（.linger-agent.zip）",
     "jump": "跳转",
     "jumpAnywhere": "快速跳转",
     "jumpAnywhereShortcut": "快速跳转（{shortcut}）",
@@ -7283,6 +7284,7 @@
   "agentPackage": {
     "exportButton": "导出 Agent 包（.linger-agent.zip）",
     "importButton": "导入 Agent 包",
+    "importPackageButton": "导入 Agent 包（.linger-agent.zip）",
     "exportHeading": "导出 Agent 包（.linger-agent.zip）",
     "exportSubtitle": "导出前将扫描全部文件中的敏感凭据，检出密钥即阻断且不生成压缩包。",
     "importHeading": "导入 Agent 包（.linger-agent.zip）",

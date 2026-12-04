@@ -245,6 +245,25 @@ func TestConnectedAppAccountCheckerBypassesMissingComposioKeyForDirectGoogle(t *
 			t.Fatalf("%s with active Direct Google = %v, want nil", action, err)
 		}
 	}
+	// Explicit non-Google/non-Feishu app keys still require a Composio key even
+	// when Direct Google OAuth is active for this account.
+	callsBeforeNonGoogle := checkerCalls
+	for _, appKey := range []string{"slack", "linear", "notion", "github"} {
+		appCtx := WithConnectedAppKey(ctx, appKey)
+		if err := service.checkActionConfiguredForAccount(appCtx, "tenant_1", "acct_1", "search_app_tools"); !errors.Is(err, ErrProviderKeyRequired) {
+			t.Fatalf("search_app_tools(app_key=%q) with only Direct Google = %v, want ErrProviderKeyRequired", appKey, err)
+		}
+	}
+	if checkerCalls != callsBeforeNonGoogle {
+		t.Fatalf("non-Google app keys should fail fast with ErrProviderKeyRequired without calling account checker, got %d calls", checkerCalls-callsBeforeNonGoogle)
+	}
+	// Direct Google and Feishu Mail app keys pass the account-level check when Direct Google is active.
+	for _, appKey := range []string{"gmail", "google_calendar", "googledrive", "feishu_mail"} {
+		appCtx := WithConnectedAppKey(ctx, appKey)
+		if err := service.checkActionConfiguredForAccount(appCtx, "tenant_1", "acct_1", "search_app_tools"); err != nil {
+			t.Fatalf("search_app_tools(app_key=%q) with active Direct Google = %v, want nil", appKey, err)
+		}
+	}
 	if err := service.checkActionConfiguredForAccount(ctx, "tenant_1", "acct_1", "manage_auto_reminders"); !errors.Is(err, ErrProviderKeyRequired) {
 		t.Fatalf("manage_auto_reminders with only Direct Google = %v, want ErrProviderKeyRequired", err)
 	}

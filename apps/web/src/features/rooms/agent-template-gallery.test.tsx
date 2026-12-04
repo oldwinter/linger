@@ -201,4 +201,83 @@ describe("QuickCreateLocalAgentDialog with templates", () => {
       instructions: "Review pull requests carefully before approving.",
     });
   });
+
+  it("opens directly in .linger-agent.zip import mode and exposes package import when templates are empty", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/agent-templates", () => ({
+      items: [],
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [
+        {
+          computer_id: "comp-1",
+          display_name: "Mac Studio",
+          hostname: "mac-studio.local",
+          platform: "darwin",
+          status: "online",
+          workspace_grants: [
+            {
+              grant_id: "grant-1",
+              root_path: "/workspace",
+              writable: true,
+            },
+          ],
+          runtimes: [
+            {
+              type: "codex",
+              status: "ready",
+              models: [
+                {
+                  id: "gpt-5",
+                  display_name: "GPT-5",
+                  allowed_reasoning_effort: ["medium"],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      page: { has_more: false },
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <QuickCreateLocalAgentDialog
+              initialPackageMode="import"
+              onClose={vi.fn()}
+              tenantId="tenant-northstar"
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByTestId("agent-package-import-panel"),
+    ).toBeVisible();
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "Confirmed import uses your selected Computer, Runtime, and Model.",
+        ),
+      ).toBeVisible();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Back to templates" }));
+
+    const quickImportBtn = await screen.findByRole("button", {
+      name: "Import Package (.linger-agent.zip)",
+    });
+    expect(quickImportBtn).toBeVisible();
+    fireEvent.click(quickImportBtn);
+
+    expect(
+      await screen.findByTestId("agent-package-import-panel"),
+    ).toBeVisible();
+  });
 });

@@ -96,9 +96,13 @@ func (c apiClient) sendOnce(ctx context.Context, method, targetURL, bearerToken 
 	if len(reqBody) > 0 {
 		bodyReader = bytes.NewReader(reqBody)
 	}
+	bearerToken = strings.TrimSpace(bearerToken)
+	if bearerToken == "" || strings.ContainsAny(bearerToken, "\r\n\x00") {
+		return nil, 0, fmt.Errorf("%w: invalid bearer token", ErrNotConnected)
+	}
 	req, err := http.NewRequestWithContext(ctx, method, targetURL, bodyReader)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, unwrapURLError(err)
 	}
 	req.Header.Set("Authorization", "Bearer "+bearerToken)
 	req.Header.Set("Accept", "application/json")
@@ -107,7 +111,7 @@ func (c apiClient) sendOnce(ctx context.Context, method, targetURL, bearerToken 
 	}
 	resp, err := c.manager.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, fmt.Errorf("request google %s API: %w", c.service, err)
+		return nil, 0, fmt.Errorf("request google %s API: %w", c.service, unwrapURLError(err))
 	}
 	defer resp.Body.Close()
 

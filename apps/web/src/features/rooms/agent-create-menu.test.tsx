@@ -30,6 +30,30 @@ describe("AgentCreateMenu", () => {
     expect(onCreateAgent).toHaveBeenCalledOnce();
     expect(screen.queryByRole("dialog")).toBeNull();
   });
+
+  it("places Import Package (.linger-agent.zip) right next to Create Agent when provided", async () => {
+    const onCreateAgent = vi.fn();
+    const onImportAgentPackage = vi.fn();
+    renderMenu({ onCreateAgent, onImportAgentPackage });
+
+    fireEvent.click(screen.getByRole("button", { name: "Create chat" }));
+
+    const items = await screen.findAllByRole("menuitem");
+    expect(items.map((item) => item.textContent)).toEqual([
+      "Create Agent",
+      "Import Package (.linger-agent.zip)",
+      "Create Room",
+    ]);
+
+    fireEvent.click(
+      screen.getByRole("menuitem", {
+        name: "Import Package (.linger-agent.zip)",
+      }),
+    );
+
+    expect(onImportAgentPackage).toHaveBeenCalledOnce();
+    expect(onCreateAgent).not.toHaveBeenCalled();
+  });
 });
 
 function renderMenu(overrides: Partial<Parameters<typeof AgentCreateMenu>[0]>) {

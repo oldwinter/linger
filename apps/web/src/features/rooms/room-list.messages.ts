@@ -41,6 +41,7 @@ export const roomListMessages = defineMessages("roomList", {
   lastRunFailed: "Last run failed",
   createChat: "Create chat",
   createAgent: "Create Agent",
+  importAgentPackage: "Import Package (.linger-agent.zip)",
   createRoom: "Create Room",
   pocketNotes: "Pocket Notes",
   meetings: "Meetings",

@@ -401,6 +401,24 @@ func (s *Service) List(ctx context.Context, token string) ([]ConnectedApp, error
 	return result, nil
 }
 
+// ValidateSearchInput checks SearchInput field syntax and bounds without
+// touching persistence or external providers.
+func ValidateSearchInput(input SearchInput) error {
+	query := strings.TrimSpace(input.Query)
+	connectionID := strings.TrimSpace(input.ConnectionID)
+	appKey := strings.TrimSpace(input.AppKey)
+	limit := input.Limit
+	if limit == 0 {
+		limit = 20
+	}
+	if query == "" || utf8.RuneCountInString(query) > 200 || limit < 1 || limit > maxSearchLimit ||
+		(connectionID != "" && !connectionIDPattern.MatchString(connectionID)) ||
+		(appKey != "" && !composio.ValidAppKey(appKey)) {
+		return ErrInvalid
+	}
+	return nil
+}
+
 func (s *Service) Search(ctx context.Context, token string, input SearchInput) ([]AppTool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 55*time.Second)
 	defer cancel()
@@ -410,10 +428,8 @@ func (s *Service) Search(ctx context.Context, token string, input SearchInput) (
 	if input.Limit == 0 {
 		input.Limit = 20
 	}
-	if input.Query == "" || utf8.RuneCountInString(input.Query) > 200 || input.Limit < 1 || input.Limit > maxSearchLimit ||
-		(input.ConnectionID != "" && !connectionIDPattern.MatchString(input.ConnectionID)) ||
-		(input.AppKey != "" && !composio.ValidAppKey(input.AppKey)) {
-		return nil, ErrInvalid
+	if err := ValidateSearchInput(input); err != nil {
+		return nil, err
 	}
 	if s == nil || s.pool == nil || s.contexts == nil || s.connections == nil || (s.provider == nil && len(s.nativeSelectors) == 0) {
 		return nil, unavailableError(nil)
@@ -423,7 +439,8 @@ func (s *Service) Search(ctx context.Context, token string, input SearchInput) (
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
-	authorization, err := s.contexts.AuthorizeInTx(ctx, tx, token, "search_app_tools")
+	authCtx := agentauth.WithConnectedAppKey(ctx, input.AppKey)
+	authorization, err := s.contexts.AuthorizeInTx(authCtx, tx, token, "search_app_tools")
 	if err != nil {
 		return nil, err
 	}

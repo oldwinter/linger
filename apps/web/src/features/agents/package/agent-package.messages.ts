@@ -7,6 +7,7 @@ import { defineMessages } from "@/i18n/messages";
 export const agentPackageMessages = defineMessages("agentPackage", {
   exportButton: "Export Package (.linger-agent.zip)",
   importButton: "Import Package",
+  importPackageButton: "Import Package (.linger-agent.zip)",
   exportHeading: "Export Agent Package (.linger-agent.zip)",
   exportSubtitle:
     "Scans every exported file for credentials and refuses to emit an archive if any secret is detected.",

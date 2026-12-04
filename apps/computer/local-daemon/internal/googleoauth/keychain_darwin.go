@@ -19,7 +19,12 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 )
 
-const keychainCommandTimeout = 5 * time.Second
+const (
+	keychainCommandTimeout = 5 * time.Second
+	// security(1) exits 44 (errSecItemNotFound) when the requested generic
+	// password does not exist in the login Keychain.
+	keychainExitItemNotFound = 44
+)
 
 type darwinKeychainProvider struct {
 	dir      string
@@ -46,9 +51,44 @@ func (p *darwinKeychainProvider) serviceName() string {
 	return "LingerX-GoogleOAuth-" + hex.EncodeToString(digest[:6])
 }
 
-func (p *darwinKeychainProvider) LoadOrCreateKey(ctx context.Context) ([]byte, string, error) {
-	if key, ok := p.readKeychain(ctx); ok {
+func (p *darwinKeychainProvider) LoadExistingKey(ctx context.Context) ([]byte, string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+	}
+	key, found, readErr := p.readKeychain(ctx)
+	if found {
 		return key, keyBackendKeychn, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+	}
+	if existing, backend, err := p.readFallbackOnly(); err == nil {
+		return existing, backend, nil
+	}
+	if readErr != nil {
+		return nil, "", readErr
+	}
+	return nil, "", errors.New("local Google OAuth master key not found in Keychain or privatefs")
+}
+
+func (p *darwinKeychainProvider) LoadOrCreateKey(ctx context.Context) ([]byte, string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+	}
+	key, found, readErr := p.readKeychain(ctx)
+	if found {
+		return key, keyBackendKeychn, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
 	}
 	// If a privatefs fallback key already exists (e.g., created while Keychain
 	// was locked or in headless mode), keep using it so previously sealed
@@ -56,12 +96,20 @@ func (p *darwinKeychainProvider) LoadOrCreateKey(ctx context.Context) ([]byte, s
 	if existing, backend, err := p.readFallbackOnly(); err == nil {
 		return existing, backend, nil
 	}
-	key := make([]byte, masterKeySize)
-	if _, err := rand.Read(key); err != nil {
+	newKey := make([]byte, masterKeySize)
+	if _, err := rand.Read(newKey); err != nil {
 		return nil, "", err
 	}
-	if p.writeKeychain(ctx, key) == nil {
-		return key, keyBackendKeychn, nil
+	// Only write a new Keychain entry when Keychain explicitly reported the
+	// item was absent; never overwrite an existing Keychain key after a locked
+	// or transient read failure.
+	if readErr == nil && p.writeKeychain(ctx, newKey) == nil {
+		return newKey, keyBackendKeychn, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
 	}
 	return p.fallback.LoadOrCreateKey(ctx)
 }
@@ -98,23 +146,38 @@ func readExistingPrivateKey(path string) ([]byte, error) {
 	return key, nil
 }
 
-func (p *darwinKeychainProvider) readKeychain(ctx context.Context) ([]byte, bool) {
+// readKeychain returns (key, true, nil) when found, (nil, false, nil) when
+// Keychain explicitly reported errSecItemNotFound (exit 44), or
+// (nil, false, err) for locked/unavailable/cancelled Keychain access.
+func (p *darwinKeychainProvider) readKeychain(ctx context.Context) ([]byte, bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+	}
 	account, err := user.Current()
 	if err != nil || account.Username == "" {
-		return nil, false
+		return nil, false, errors.New("resolve current user for macOS Keychain")
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, keychainCommandTimeout)
 	defer cancel()
 	out, err := exec.CommandContext(cmdCtx, "security", "find-generic-password",
 		"-a", account.Username, "-s", p.serviceName(), "-w").Output()
 	if err != nil {
-		return nil, false
+		if cmdCtx.Err() != nil {
+			return nil, false, cmdCtx.Err()
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == keychainExitItemNotFound {
+			return nil, false, nil
+		}
+		return nil, false, errors.New("read local Google OAuth master key from macOS Keychain")
 	}
 	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(bytes.TrimSpace(out))))
 	if err != nil || len(decoded) != masterKeySize {
-		return nil, false
+		return nil, false, errors.New("corrupt local Google OAuth master key in macOS Keychain")
 	}
-	return decoded, true
+	return decoded, true, nil
 }
 
 func (p *darwinKeychainProvider) writeKeychain(ctx context.Context, key []byte) error {

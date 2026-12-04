@@ -259,13 +259,16 @@ func PrepareConfirmation(connectionID, toolSlug, writePolicy string, arguments m
 		}
 		draftDigest = ComputeDraftDigest(*draft)
 	}
-	actionDigest := digestJSON(map[string]any{
+	actionDigest, err := digestJSONStrict(map[string]any{
 		"connection_id": connectionID,
 		"auth_mode":     AuthModeDirectOAuth,
 		"tool_slug":     decision.ToolSlug,
 		"arguments":     arguments,
 		"draft_digest":  draftDigest,
 	})
+	if err != nil {
+		return PreparedConfirmation{}, decision, fmt.Errorf("%w: arguments cannot be serialized", ErrInvalid)
+	}
 	return PreparedConfirmation{
 		ConnectionID: connectionID,
 		AuthMode:     AuthModeDirectOAuth,
@@ -278,18 +281,25 @@ func PrepareConfirmation(connectionID, toolSlug, writePolicy string, arguments m
 	}, decision, nil
 }
 
-// VerifyConfirmedExecution re-verifies both the SHA-256 action digest and any
-// draft content digest immediately before executing a Sponsor-approved write.
-func VerifyConfirmedExecution(confirmed PreparedConfirmation, currentDraft *DraftSnapshot) error {
-	expectedAction := digestJSON(map[string]any{
+func verifyActionDigest(confirmed PreparedConfirmation) error {
+	expectedAction, err := digestJSONStrict(map[string]any{
 		"connection_id": confirmed.ConnectionID,
 		"auth_mode":     confirmed.AuthMode,
 		"tool_slug":     strings.ToUpper(strings.TrimSpace(confirmed.ToolSlug)),
 		"arguments":     confirmed.Arguments,
 		"draft_digest":  confirmed.DraftDigest,
 	})
-	if subtle.ConstantTimeCompare([]byte(expectedAction), []byte(confirmed.ActionDigest)) != 1 {
+	if err != nil || subtle.ConstantTimeCompare([]byte(expectedAction), []byte(confirmed.ActionDigest)) != 1 {
 		return ErrDigestMismatch
+	}
+	return nil
+}
+
+// VerifyConfirmedExecution re-verifies both the SHA-256 action digest and any
+// draft content digest immediately before executing a Sponsor-approved write.
+func VerifyConfirmedExecution(confirmed PreparedConfirmation, currentDraft *DraftSnapshot) error {
+	if err := verifyActionDigest(confirmed); err != nil {
+		return err
 	}
 	if confirmed.DraftDigest != "" || draftLockedSendTools[strings.ToUpper(strings.TrimSpace(confirmed.ToolSlug))] {
 		if currentDraft == nil {
@@ -303,9 +313,17 @@ func VerifyConfirmedExecution(confirmed PreparedConfirmation, currentDraft *Draf
 }
 
 func digestJSON(v any) string {
-	encoded, _ := json.Marshal(v)
+	digest, _ := digestJSONStrict(v)
+	return digest
+}
+
+func digestJSONStrict(v any) (string, error) {
+	encoded, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
 	sum := sha256.Sum256(encoded)
-	return "sha256:" + hex.EncodeToString(sum[:])
+	return "sha256:" + hex.EncodeToString(sum[:]), nil
 }
 
 func normalizeStringList(values []string) []string {

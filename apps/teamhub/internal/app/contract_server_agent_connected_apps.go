@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentconnectedapps"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
 
@@ -58,11 +60,44 @@ func (a *App) searchAgentConnectedAppTools(c *gin.Context) {
 	if request.Limit != nil {
 		input.Limit = int(*request.Limit)
 	}
-	result, err := a.agentConnectedApps.Search(c.Request.Context(), token, input)
-	if a.askForProviderKey(c, token, input.AppKey, err) || a.writeAgentConnectedAppsError(c, "search_app_tools", err) {
+	if err := agentconnectedapps.ValidateSearchInput(input); err != nil {
+		a.writeAgentConnectedAppsError(c, "search_app_tools", err)
+		return
+	}
+	trimmedAppKey := strings.TrimSpace(input.AppKey)
+	if a.searchAppRequiresProviderKey(c, token, trimmedAppKey) {
+		return
+	}
+	searchCtx := agentauth.WithConnectedAppKey(c.Request.Context(), trimmedAppKey)
+	result, err := a.agentConnectedApps.Search(searchCtx, token, input)
+	if a.askForProviderKey(c, token, trimmedAppKey, err) || a.writeAgentConnectedAppsError(c, "search_app_tools", err) {
 		return
 	}
 	c.JSON(http.StatusOK, agentSearchAppToolsResponse(result))
+}
+
+// searchAppRequiresProviderKey distinguishes non-Google/non-Feishu app keys
+// (and unscoped/inactive Google services) when Composio is unconfigured so
+// direct tool-search calls prompt for a Composio API key instead of returning
+// a misleading 409 app_not_connected error.
+func (a *App) searchAppRequiresProviderKey(c *gin.Context, token, appKey string) bool {
+	if appKey == "" || appKey == externalsource.FeishuMailAppKey {
+		return false
+	}
+	if a.externalSources == nil || a.externalSources.ProviderConfigured() {
+		return false
+	}
+	if isDirectGoogleAppKey(appKey) {
+		directActive, err := a.directGoogleActiveForToken(c.Request.Context(), token, appKey)
+		if a.writeAgentAuthError(c, "search_app_tools", err) {
+			return true
+		}
+		if directActive {
+			return false
+		}
+	}
+	a.requestProviderKey(c, token, appKey)
+	return true
 }
 
 func agentSearchAppToolsResponse(result []agentconnectedapps.AppTool) teamhubagentapi.AgentSearchAppToolsResponse {
