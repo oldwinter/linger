@@ -1918,5 +1918,18 @@
   "settings.push.token_saved": "设备令牌已存入钥匙串（{preview}）",
   "settings.push.register_os_btn": "注册系统推送",
   "settings.push.sync_btn": "保存并同步授权",
-  "settings.push.saved": "推送授权与通知偏好已同步。"
+  "settings.push.saved": "推送授权与通知偏好已同步。",
+  "settings.push.transport_label": "推送通道",
+  "settings.push.transport_apns": "APNs 直连",
+  "settings.push.transport_fcm": "FCM 直连",
+  "settings.push.transport_expo": "Expo 推送",
+  "settings.push.transport_none": "未注册",
+  "settings.push.enable_register_btn": "一键开启并注册系统推送",
+  "settings.push.err_backend_not_configured_apns": "当前推送服务未配置 APNs 直连（503）。请在自托管中继上启用 APNs，或在下方填写 Expo 推送令牌。",
+  "settings.push.err_backend_not_configured_fcm": "当前推送服务未配置 FCM 直连（503）。请在自托管中继上启用 FCM，或在下方填写 Expo 推送令牌。",
+  "settings.push.err_backend_not_configured_expo": "当前推送服务未配置 Expo 推送（503）。请点击“注册系统推送”改用 APNs 或 FCM 直连。",
+  "settings.push.err_backend_not_configured": "当前推送服务未配置所请求的推送通道（503）。请在中继上配置 APNs/FCM，或在下方填写 Expo 推送令牌。",
+  "settings.push.err_os_unsupported": "当前平台不支持系统原生推送注册。如需测试推送授权，请在下方填写 Expo 推送令牌。",
+  "settings.push.err_missing_host_id": "当前主机尚无中继主机 ID，请先通过中继完成配对或重连后再开启后台推送。",
+  "settings.push.err_invalid_token": "推送令牌格式无效。请注册系统推送，或输入有效的 Expo、APNs 或 FCM 令牌。"
 }

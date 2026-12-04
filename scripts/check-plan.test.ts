@@ -63,6 +63,14 @@ describe("CI outputs", () => {
       "Makefile",
       ".github/workflows/ci.yml",
     ],
+    relay: [
+      "apps/relay/cmd/relay/main.go",
+      "apps/relay/internal/push/push.go",
+      "contracts/mobile-session/example.json",
+      ".golangci.yml",
+      "Makefile",
+      ".github/workflows/ci.yml",
+    ],
     "computer-go": [
       "apps/computer/package.json",
       "pnpm-lock.yaml",
@@ -112,7 +120,13 @@ describe("CI outputs", () => {
 
   it("lists the CI output keys", () => {
     expect([...CI_KEYS].sort()).toEqual(
-      [...nodeKeys, "teamhub", "computer-go", "teamhub-migrations"].sort(),
+      [
+        ...nodeKeys,
+        "relay",
+        "teamhub",
+        "computer-go",
+        "teamhub-migrations",
+      ].sort(),
     );
   });
 
@@ -135,6 +149,18 @@ describe("CI outputs", () => {
     expect(Object.values(ci(["README.md"]))).toEqual(
       CI_KEYS.map(() => "false"),
     );
+  });
+
+  it("scopes Relay changes to check (relay) and check-relay", () => {
+    const outputs = ci(["apps/relay/internal/push/push.go"]);
+    expect(outputs.relay).toBe("true");
+    expect(outputs.teamhub).toBe("false");
+    expect(outputs.web).toBe("false");
+    expect(local(["apps/relay/internal/push/push.go"])).toEqual([
+      "check-repository",
+      "check-docs",
+      "check-relay",
+    ]);
   });
 
   it("skips the fresh migration job for other TeamHub changes", () => {

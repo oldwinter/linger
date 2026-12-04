@@ -73,6 +73,7 @@ export const TARGETS = [
   {
     target: "check-relay",
     lane: "fast",
+    ci: "relay",
     paths: ["apps/relay/", "contracts/mobile-session/"],
   },
   {

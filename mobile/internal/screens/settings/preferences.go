@@ -2,6 +2,7 @@ package settings
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/egoist/mygo/plugins/biometrics"
@@ -13,6 +14,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/edgemodel"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/layout"
+	"github.com/oldwinter/linger/mobile/internal/pushbridge"
 	"github.com/oldwinter/linger/mobile/internal/state"
 	"github.com/oldwinter/linger/mobile/internal/theme"
 )
@@ -682,7 +684,7 @@ func (s *Screen) viewRelayAndPushCard(c *ui.Context) {
 		decisionsOn := ah.PushDecisionsEnabled()
 		whenActiveOn := ah.PushWhenActive
 
-		ui.Row(c).FillWidth().MinHeight(44).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+		ui.Row(c).FillWidth().MinHeight(theme.TouchTarget).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 			ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
 				ui.Text(c, i18n.T("settings.push.enable_label")).FontSize(14).FontWeight(600).TextColor(t.Text)
 				ui.Text(c, i18n.T("settings.push.enable_sub")).FontSize(12).TextColor(t.TextMuted)
@@ -694,67 +696,118 @@ func (s *Screen) viewRelayAndPushCard(c *ui.Context) {
 			}
 		})
 
-		if pushOn {
+		transportLbl, transportTone := pushTransportDisplay(snap.PushStatus)
+		if pushOn || snap.PushStatus.EffectiveTransport() != pushbridge.TransportModeUnknown {
 			ui.Row(c).FillWidth().MinHeight(theme.TouchTarget).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-				ui.Text(c, i18n.T("settings.push.decisions_label")).FontSize(13).TextColor(t.Text).Grow(1).Basis(0)
-				sw := mobile.Switch(c, &decisionsOn).Label(i18n.T("settings.push.decisions_a11y"))
-				if sw.Changed() {
-					s.syncHostPushAsync(ah.ID, pushOn, repliesOn, decisionsOn, whenActiveOn, s.pushServiceDraft, "")
-				}
-			})
-			ui.Row(c).FillWidth().MinHeight(theme.TouchTarget).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-				ui.Text(c, i18n.T("settings.push.replies_label")).FontSize(13).TextColor(t.Text).Grow(1).Basis(0)
-				sw := mobile.Switch(c, &repliesOn).Label(i18n.T("settings.push.replies_a11y"))
-				if sw.Changed() {
-					s.syncHostPushAsync(ah.ID, pushOn, repliesOn, decisionsOn, whenActiveOn, s.pushServiceDraft, "")
-				}
-			})
-			ui.Row(c).FillWidth().MinHeight(theme.TouchTarget).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-				ui.Text(c, i18n.T("settings.push.when_active_label")).FontSize(13).TextColor(t.Text).Grow(1).Basis(0)
-				sw := mobile.Switch(c, &whenActiveOn).Label(i18n.T("settings.push.when_active_a11y"))
-				if sw.Changed() {
-					s.syncHostPushAsync(ah.ID, pushOn, repliesOn, decisionsOn, whenActiveOn, s.pushServiceDraft, "")
-				}
-			})
-
-			components.FormField(c, i18n.T("settings.push.service_url_label"), i18n.T("settings.push.service_url_placeholder"), &s.pushServiceDraft, false)
-			components.FormField(c, i18n.T("settings.push.token_label"), i18n.T("settings.push.token_placeholder"), &s.pushTokenDraft, true)
-			if snap.PushStatus.TokenPreview != "" {
-				ui.Text(c, i18n.Tf("settings.push.token_saved", map[string]any{"preview": snap.PushStatus.TokenPreview})).
-					FontSize(11.5).TextColor(t.TextMuted)
-			}
-
-			ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
-				regBtn := components.SecondaryTouchButton(c, i18n.T("settings.push.register_os_btn"), s.pushSyncBusy)
-				regBtn.Grow(1).Basis(0)
-				if regBtn.Clicked() {
-					components.HapticLight()
-					s.registerOSPushAsync()
-				}
-				syncBtn := components.PrimaryTouchButton(c, i18n.T("settings.push.sync_btn"), s.pushSyncBusy)
-				syncBtn.Grow(1).Basis(0)
-				if syncBtn.Clicked() {
-					components.HapticLight()
-					s.syncHostPushAsync(ah.ID, true, repliesOn, decisionsOn, whenActiveOn, s.pushServiceDraft, s.pushTokenDraft)
-				}
+				ui.Text(c, i18n.T("settings.push.transport_label")).FontSize(13).FontWeight(600).TextColor(t.TextMuted)
+				components.StatusPill(c, transportLbl, transportTone)
 			})
 		}
+
+		if !pushOn {
+			oneTapBtn := components.PrimaryTouchButton(c, i18n.T("settings.push.enable_register_btn"), s.pushSyncBusy)
+			oneTapBtn.FillWidth()
+			if oneTapBtn.Clicked() {
+				components.HapticLight()
+				s.syncHostPushAsync(ah.ID, true, repliesOn, decisionsOn, whenActiveOn, s.pushServiceDraft, "")
+			}
+			return
+		}
+
+		if hint := pushbridge.PresentStatusHint(snap.PushStatus); hint != "" {
+			ui.Text(c, hint).FontSize(12).TextColor(t.Warning)
+		}
+
+		ui.Row(c).FillWidth().MinHeight(theme.TouchTarget).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+			ui.Text(c, i18n.T("settings.push.decisions_label")).FontSize(13).TextColor(t.Text).Grow(1).Basis(0)
+			sw := mobile.Switch(c, &decisionsOn).Label(i18n.T("settings.push.decisions_a11y"))
+			if sw.Changed() {
+				s.syncHostPushAsync(ah.ID, pushOn, repliesOn, decisionsOn, whenActiveOn, s.pushServiceDraft, "")
+			}
+		})
+		ui.Row(c).FillWidth().MinHeight(theme.TouchTarget).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+			ui.Text(c, i18n.T("settings.push.replies_label")).FontSize(13).TextColor(t.Text).Grow(1).Basis(0)
+			sw := mobile.Switch(c, &repliesOn).Label(i18n.T("settings.push.replies_a11y"))
+			if sw.Changed() {
+				s.syncHostPushAsync(ah.ID, pushOn, repliesOn, decisionsOn, whenActiveOn, s.pushServiceDraft, "")
+			}
+		})
+		ui.Row(c).FillWidth().MinHeight(theme.TouchTarget).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+			ui.Text(c, i18n.T("settings.push.when_active_label")).FontSize(13).TextColor(t.Text).Grow(1).Basis(0)
+			sw := mobile.Switch(c, &whenActiveOn).Label(i18n.T("settings.push.when_active_a11y"))
+			if sw.Changed() {
+				s.syncHostPushAsync(ah.ID, pushOn, repliesOn, decisionsOn, whenActiveOn, s.pushServiceDraft, "")
+			}
+		})
+
+		components.FormField(c, i18n.T("settings.push.service_url_label"), i18n.T("settings.push.service_url_placeholder"), &s.pushServiceDraft, false)
+		components.FormField(c, i18n.T("settings.push.token_label"), i18n.T("settings.push.token_placeholder"), &s.pushTokenDraft, true)
+		if snap.PushStatus.TokenPreview != "" {
+			ui.Text(c, i18n.Tf("settings.push.token_saved", map[string]any{"preview": snap.PushStatus.TokenPreview})).
+				FontSize(11.5).TextColor(t.TextMuted)
+		}
+
+		ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
+			regBtn := components.SecondaryTouchButton(c, i18n.T("settings.push.register_os_btn"), s.pushSyncBusy)
+			regBtn.Grow(1).Basis(0)
+			if regBtn.Clicked() {
+				components.HapticLight()
+				s.registerOSPushAsync(ah.ID, repliesOn, decisionsOn, whenActiveOn, s.pushServiceDraft, ah.PushServiceURL)
+			}
+			syncBtn := components.PrimaryTouchButton(c, i18n.T("settings.push.sync_btn"), s.pushSyncBusy)
+			syncBtn.Grow(1).Basis(0)
+			if syncBtn.Clicked() {
+				components.HapticLight()
+				s.syncHostPushAsync(ah.ID, true, repliesOn, decisionsOn, whenActiveOn, s.pushServiceDraft, s.pushTokenDraft)
+			}
+		})
 	})
 }
 
-func (s *Screen) registerOSPushAsync() {
+func pushTransportDisplay(st pushbridge.Status) (string, components.Tone) {
+	switch st.EffectiveTransport() {
+	case pushbridge.TransportModeDirectAPNs:
+		if st.GrantActive {
+			return i18n.T("settings.push.transport_apns"), components.ToneSuccess
+		}
+		return i18n.T("settings.push.transport_apns"), components.ToneInfo
+	case pushbridge.TransportModeDirectFCM:
+		if st.GrantActive {
+			return i18n.T("settings.push.transport_fcm"), components.ToneSuccess
+		}
+		return i18n.T("settings.push.transport_fcm"), components.ToneInfo
+	case pushbridge.TransportModeExpo:
+		if st.GrantActive {
+			return i18n.T("settings.push.transport_expo"), components.ToneSuccess
+		}
+		return i18n.T("settings.push.transport_expo"), components.ToneInfo
+	default:
+		return i18n.T("settings.push.transport_none"), components.ToneNeutral
+	}
+}
+
+func (s *Screen) registerOSPushAsync(hostID string, replies, decisions, whenActive bool, draftServiceURL, currentServiceURL string) {
 	if s.deps.Store == nil || s.pushSyncBusy {
 		return
 	}
 	s.pushSyncBusy = true
 	go func() {
-		err := s.deps.Store.RegisterOSPush(context.Background(), nil)
+		ctx := context.Background()
+		err := s.deps.Store.RegisterOSPush(ctx, nil)
+		// If the user edited the Push Service URL before tapping Register Device Push,
+		// persist the updated service URL and re-sync the newly registered OS token.
+		normDraft := strings.TrimRight(strings.TrimSpace(draftServiceURL), "/")
+		normCurrent := strings.TrimRight(strings.TrimSpace(currentServiceURL), "/")
+		if normDraft != "" && normDraft != normCurrent && !errors.Is(err, errors.ErrUnsupported) {
+			_, err = s.deps.Store.ConfigureHostPush(ctx, hostID, true, replies, decisions, whenActive, normDraft, "")
+		}
 		s.enqueueUI(func() {
 			s.pushSyncBusy = false
 			if err != nil {
-				s.prefsError = api.PresentError(err)
+				s.prefsError = pushbridge.PresentError(err)
 				return
 			}
+			s.pushTokenDraft = ""
 			s.prefsError = ""
 			s.prefsNotice = i18n.T("settings.push.saved")
 		})
@@ -771,7 +824,7 @@ func (s *Screen) syncHostPushAsync(hostID string, enabled, replies, decisions, w
 		s.enqueueUI(func() {
 			s.pushSyncBusy = false
 			if err != nil {
-				s.prefsError = api.PresentError(err)
+				s.prefsError = pushbridge.PresentError(err)
 				return
 			}
 			s.pushTokenDraft = ""

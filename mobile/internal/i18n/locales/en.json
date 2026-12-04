@@ -1918,5 +1918,18 @@
   "settings.push.token_saved": "Device token stored in Keychain ({preview})",
   "settings.push.register_os_btn": "Register Device Push",
   "settings.push.sync_btn": "Save & Sync Grant",
-  "settings.push.saved": "Push grant and notification preferences synced."
+  "settings.push.saved": "Push grant and notification preferences synced.",
+  "settings.push.transport_label": "Push transport",
+  "settings.push.transport_apns": "Direct APNs",
+  "settings.push.transport_fcm": "Direct FCM",
+  "settings.push.transport_expo": "Expo Push",
+  "settings.push.transport_none": "Not registered",
+  "settings.push.enable_register_btn": "Enable & Register Device Push",
+  "settings.push.err_backend_not_configured_apns": "This Push Service does not have direct APNs configured (503). Enable APNs on your self-hosted Relay or enter an Expo Push Token below.",
+  "settings.push.err_backend_not_configured_fcm": "This Push Service does not have direct FCM configured (503). Enable FCM on your self-hosted Relay or enter an Expo Push Token below.",
+  "settings.push.err_backend_not_configured_expo": "This Push Service does not have Expo Push configured (503). Tap Register Device Push to use direct APNs or FCM instead.",
+  "settings.push.err_backend_not_configured": "This Push Service does not have the requested push backend configured (503). Configure APNs/FCM on your Relay or enter an Expo Push Token.",
+  "settings.push.err_os_unsupported": "Native OS push registration is unavailable on this platform. Enter an Expo Push Token below to test push grants.",
+  "settings.push.err_missing_host_id": "This host does not have a Relay Host ID yet. Pair or reconnect via Relay before enabling background push.",
+  "settings.push.err_invalid_token": "Unrecognized push token format. Register device push or enter a valid Expo, APNs, or FCM token."
 }
