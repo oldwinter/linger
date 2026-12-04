@@ -285,8 +285,8 @@ func (s *AttachSession) SendCredit(byteCount uint32) error {
 func (s *AttachSession) Close() error {
 	s.closeOnce.Do(func() {
 		close(s.closedChan)
-		_ = s.conn.SendClose(s.Result.Channel)
 		s.conn.unregisterChannel(s.Result.Channel)
+		_ = s.conn.SendClose(s.Result.Channel)
 		if s.ownsConn {
 			s.closeErr = s.conn.Close()
 		}

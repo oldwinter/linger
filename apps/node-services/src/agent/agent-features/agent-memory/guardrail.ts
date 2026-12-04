@@ -1,7 +1,39 @@
 import type { AgentLogger } from "../../observability/agent-log.js";
 
 const HEADING = /^## +(.*\S)\s*$/u;
-const FENCE = /^ {0,3}(`{3,}|~{3,})/u;
+const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})(.*)$/u;
+const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/u;
+
+/**
+ * Tracks CommonMark fenced code block state across lines. Closing fences must
+ * use the same fence character, be at least as long as the opening fence, and
+ * carry no trailing info string; backtick opening fences forbid backticks in
+ * their info string.
+ */
+export function nextFenceState(
+  line: string,
+  currentFence: string | undefined,
+): { readonly fence: string | undefined; readonly isFenceLine: boolean } {
+  if (currentFence !== undefined) {
+    const closeMarker = FENCE_CLOSE.exec(line)?.[1];
+    if (
+      closeMarker &&
+      closeMarker[0] === currentFence[0] &&
+      closeMarker.length >= currentFence.length
+    ) {
+      return { fence: undefined, isFenceLine: true };
+    }
+    return { fence: currentFence, isFenceLine: false };
+  }
+  const openMatch = FENCE_OPEN.exec(line);
+  if (!openMatch) return { fence: undefined, isFenceLine: false };
+  const marker = openMatch[1]!;
+  const info = openMatch[2] ?? "";
+  if (marker[0] === "`" && info.includes("`")) {
+    return { fence: undefined, isFenceLine: false };
+  }
+  return { fence: marker, isFenceLine: true };
+}
 
 interface ParsedSection {
   readonly heading: string;
@@ -19,6 +51,12 @@ export interface RestoredMemoryEntry {
   readonly line: string;
 }
 
+/** One section-scoped memory line explicitly authorized for deletion. */
+export interface ScopedForgottenLine {
+  readonly section: string;
+  readonly line: string;
+}
+
 /** Structured event emitted whenever the anti-silent-delete guardrail restores entries. */
 export interface SilentDeleteEvent {
   readonly agentId: string;
@@ -29,7 +67,12 @@ export interface SilentDeleteEvent {
 
 /** Targets explicitly authorized for deletion via a `forget` operation. */
 export interface ExplicitForgetOptions {
+  /** Global line targets authorized across any section when section scope is omitted. */
   readonly forgottenLines?: readonly string[] | ReadonlySet<string>;
+  /** Section-scoped line targets authorized only within their named section. */
+  readonly forgottenSectionLines?:
+    | readonly ScopedForgottenLine[]
+    | ReadonlyMap<string, ReadonlySet<string>>;
   readonly forgottenHeadings?: readonly string[] | ReadonlySet<string>;
 }
 
@@ -53,11 +96,10 @@ function parseDocument(markdown: string): ParsedDocument {
   const sections: { heading: string; lines: string[] }[] = [];
   let fence: string | undefined;
   for (const line of markdown.split("\n")) {
-    const marker = FENCE.exec(line)?.[1];
-    if (marker && (!fence || marker.startsWith(fence))) {
-      fence = fence ? undefined : marker;
-    }
-    const heading = fence || marker ? undefined : HEADING.exec(line)?.[1];
+    const state = nextFenceState(line, fence);
+    fence = state.fence;
+    const heading =
+      state.fence || state.isFenceLine ? undefined : HEADING.exec(line)?.[1];
     if (heading !== undefined) {
       sections.push({ heading: heading.trim(), lines: [line] });
     } else {
@@ -72,12 +114,18 @@ export function normalizeMemoryLine(line: string): string {
   return line.trim().replace(/\s+/gu, " ");
 }
 
+function normalizeSectionHeading(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^#+\s*/u, "")
+    .trim();
+}
+
 function isDurableContentLine(line: string, inFence: boolean): boolean {
   if (inFence) return false;
   const trimmed = line.trim();
   if (!trimmed) return false;
   if (HEADING.test(line)) return false;
-  if (FENCE.test(line)) return false;
   // Document title line (`# Agent memory`) is structural, not a fact entry.
   if (/^# +\S/u.test(line)) return false;
   return true;
@@ -87,11 +135,9 @@ function collectDurableLines(lines: readonly string[]): string[] {
   const durable: string[] = [];
   let fence: string | undefined;
   for (const line of lines) {
-    const marker = FENCE.exec(line)?.[1];
-    if (marker && (!fence || marker.startsWith(fence))) {
-      fence = fence ? undefined : marker;
-      continue;
-    }
+    const state = nextFenceState(line, fence);
+    fence = state.fence;
+    if (state.isFenceLine) continue;
     if (isDurableContentLine(line, fence !== undefined)) {
       durable.push(line);
     }
@@ -117,13 +163,43 @@ function toHeadingSet(
   const set = new Set<string>();
   if (!values) return set;
   for (const raw of values) {
-    const norm = raw
-      .trim()
-      .replace(/^#+\s*/u, "")
-      .trim();
+    const norm = normalizeSectionHeading(raw);
     if (norm) set.add(norm);
   }
   return set;
+}
+
+function toScopedLineMap(
+  values:
+    | readonly ScopedForgottenLine[]
+    | ReadonlyMap<string, ReadonlySet<string>>
+    | undefined,
+): Map<string, Set<string>> {
+  const scoped = new Map<string, Set<string>>();
+  if (!values) return scoped;
+  const add = (rawSection: string, rawLine: string): void => {
+    const section = normalizeSectionHeading(rawSection);
+    const line = normalizeMemoryLine(rawLine);
+    if (!line) return;
+    let bucket = scoped.get(section);
+    if (!bucket) {
+      bucket = new Set<string>();
+      scoped.set(section, bucket);
+    }
+    bucket.add(line);
+  };
+  if (Array.isArray(values)) {
+    for (const entry of values) {
+      add(entry.section, entry.line);
+    }
+  } else {
+    for (const [section, lines] of (
+      values as ReadonlyMap<string, ReadonlySet<string>>
+    ).entries()) {
+      for (const line of lines) add(section, line);
+    }
+  }
+  return scoped;
 }
 
 function insertLineIntoLines(lines: string[], entry: string): void {
@@ -153,22 +229,68 @@ export function reconcileSilentMemoryDeletions(
     };
   }
   const forgottenLines = toNormalizedSet(options?.forgottenLines);
+  const forgottenSectionLines = toScopedLineMap(options?.forgottenSectionLines);
   const forgottenHeadings = toHeadingSet(options?.forgottenHeadings);
 
   const baseline = parseDocument(baselineMarkdown);
   const candidate = parseDocument(candidateMarkdown);
 
-  // Build frequency map of all durable lines remaining anywhere in candidate.
-  const remainingCounts = new Map<string, number>();
-  const countLines = (lines: readonly string[]): void => {
+  // Build per-section frequency maps of durable lines remaining in candidate so
+  // same-section lines match before considering cross-section moves.
+  const sectionRemainingCounts = new Map<string, Map<string, number>>();
+  const countLinesInSection = (
+    sectionHeading: string,
+    lines: readonly string[],
+  ): void => {
+    let bucket = sectionRemainingCounts.get(sectionHeading);
+    if (!bucket) {
+      bucket = new Map<string, number>();
+      sectionRemainingCounts.set(sectionHeading, bucket);
+    }
     for (const line of collectDurableLines(lines)) {
       const key = normalizeMemoryLine(line);
-      remainingCounts.set(key, (remainingCounts.get(key) ?? 0) + 1);
+      bucket.set(key, (bucket.get(key) ?? 0) + 1);
     }
   };
-  countLines(candidate.preamble);
+  countLinesInSection("", candidate.preamble);
   for (const section of candidate.sections) {
-    countLines(section.lines.slice(1));
+    countLinesInSection(section.heading, section.lines.slice(1));
+  }
+
+  // Pass 1: consume exact same-section matches first so a section-scoped forget
+  // in Section A cannot steal a remaining copy from Section B.
+  const unmatchedBaseline: {
+    readonly sectionHeading: string;
+    readonly rawLine: string;
+    readonly key: string;
+  }[] = [];
+  const checkSameSection = (sectionHeading: string, rawLine: string): void => {
+    const key = normalizeMemoryLine(rawLine);
+    const bucket = sectionRemainingCounts.get(sectionHeading);
+    const remaining = bucket?.get(key) ?? 0;
+    if (remaining > 0) {
+      bucket!.set(key, remaining - 1);
+      return;
+    }
+    unmatchedBaseline.push({ sectionHeading, rawLine, key });
+  };
+  for (const line of collectDurableLines(baseline.preamble)) {
+    checkSameSection("", line);
+  }
+  for (const section of baseline.sections) {
+    for (const line of collectDurableLines(section.lines.slice(1))) {
+      checkSameSection(section.heading, line);
+    }
+  }
+
+  // Pool any still-unconsumed candidate lines to allow legitimate cross-section moves.
+  const crossSectionPool = new Map<string, number>();
+  for (const bucket of sectionRemainingCounts.values()) {
+    for (const [key, count] of bucket.entries()) {
+      if (count > 0) {
+        crossSectionPool.set(key, (crossSectionPool.get(key) ?? 0) + count);
+      }
+    }
   }
 
   const preamble = candidateMarkdown ? [...candidate.preamble] : [];
@@ -180,27 +302,29 @@ export function reconcileSilentMemoryDeletions(
   const restoredEntries: RestoredMemoryEntry[] = [];
   const restoredHeadingSet = new Set<string>();
 
-  const consumeOrRestore = (sectionHeading: string, rawLine: string): void => {
-    const key = normalizeMemoryLine(rawLine);
-    const remaining = remainingCounts.get(key) ?? 0;
-    if (remaining > 0) {
-      remainingCounts.set(key, remaining - 1);
-      return;
+  // Pass 2: for lines missing from their original section, allow cross-section
+  // moves or explicit section-scoped/global/heading forgets; restore everything else.
+  for (const { sectionHeading, rawLine, key } of unmatchedBaseline) {
+    const movedRemaining = crossSectionPool.get(key) ?? 0;
+    if (movedRemaining > 0) {
+      crossSectionPool.set(key, movedRemaining - 1);
+      continue;
     }
-    if (forgottenLines.has(key)) return;
-    if (sectionHeading && forgottenHeadings.has(sectionHeading)) return;
+    if (forgottenLines.has(key)) continue;
+    if (forgottenSectionLines.get(sectionHeading)?.has(key)) continue;
+    if (sectionHeading && forgottenHeadings.has(sectionHeading)) continue;
 
     restoredEntries.push({ section: sectionHeading, line: rawLine });
     if (!sectionHeading) {
       insertLineIntoLines(preamble, rawLine);
-      return;
+      continue;
     }
     const existing = sections.find(
       (section) => section.heading === sectionHeading,
     );
     if (existing) {
       insertLineIntoLines(existing.lines, rawLine);
-      return;
+      continue;
     }
     restoredHeadingSet.add(sectionHeading);
     const lastLine = (sections.at(-1)?.lines ?? preamble).at(-1);
@@ -212,15 +336,6 @@ export function reconcileSilentMemoryDeletions(
           ? ["", ...createdLines]
           : createdLines,
     });
-  };
-
-  for (const line of collectDurableLines(baseline.preamble)) {
-    consumeOrRestore("", line);
-  }
-  for (const section of baseline.sections) {
-    for (const line of collectDurableLines(section.lines.slice(1))) {
-      consumeOrRestore(section.heading, line);
-    }
   }
 
   if (restoredEntries.length === 0) {
@@ -252,8 +367,13 @@ export function applyExplicitForget(
   targets: ExplicitForgetOptions,
 ): ExplicitForgetResult {
   const forgottenLines = toNormalizedSet(targets.forgottenLines);
+  const forgottenSectionLines = toScopedLineMap(targets.forgottenSectionLines);
   const forgottenHeadings = toHeadingSet(targets.forgottenHeadings);
-  if (forgottenLines.size === 0 && forgottenHeadings.size === 0) {
+  if (
+    forgottenLines.size === 0 &&
+    forgottenSectionLines.size === 0 &&
+    forgottenHeadings.size === 0
+  ) {
     return { markdown, removedEntries: [], removedHeadings: [] };
   }
   const parsed = parseDocument(markdown);
@@ -264,18 +384,20 @@ export function applyExplicitForget(
     sectionHeading: string,
     lines: readonly string[],
   ): string[] => {
+    const sectionTargets = forgottenSectionLines.get(sectionHeading);
     const kept: string[] = [];
     let fence: string | undefined;
     for (const line of lines) {
-      const marker = FENCE.exec(line)?.[1];
-      if (marker && (!fence || marker.startsWith(fence))) {
-        fence = fence ? undefined : marker;
+      const state = nextFenceState(line, fence);
+      fence = state.fence;
+      if (state.isFenceLine) {
         kept.push(line);
         continue;
       }
+      const norm = normalizeMemoryLine(line);
       if (
         isDurableContentLine(line, fence !== undefined) &&
-        forgottenLines.has(normalizeMemoryLine(line))
+        (forgottenLines.has(norm) || sectionTargets?.has(norm) === true)
       ) {
         removedEntries.push({ section: sectionHeading, line });
         continue;
@@ -322,7 +444,11 @@ export class MemoryTurnGuard {
   readonly #baselines = new Map<string, string>();
   readonly #explicitForgets = new Map<
     string,
-    { lines: Set<string>; headings: Set<string> }
+    {
+      lines: Set<string>;
+      sectionLines: Map<string, Set<string>>;
+      headings: Set<string>;
+    }
   >();
 
   constructor(
@@ -351,6 +477,12 @@ export class MemoryTurnGuard {
     this.#explicitForgets.delete(agentId);
   }
 
+  /** Clears all tracked baseline and explicit-forget state on service teardown. */
+  clear(): void {
+    this.#baselines.clear();
+    this.#explicitForgets.clear();
+  }
+
   /** Returns the current baseline tracked for an Agent, if captured. */
   getBaseline(agentId: string): string | undefined {
     return this.#baselines.get(agentId);
@@ -360,11 +492,27 @@ export class MemoryTurnGuard {
   recordExplicitForget(agentId: string, targets: ExplicitForgetOptions): void {
     let bucket = this.#explicitForgets.get(agentId);
     if (!bucket) {
-      bucket = { lines: new Set(), headings: new Set() };
+      bucket = {
+        lines: new Set(),
+        sectionLines: new Map(),
+        headings: new Set(),
+      };
       this.#explicitForgets.set(agentId, bucket);
     }
     for (const line of toNormalizedSet(targets.forgottenLines)) {
       bucket.lines.add(line);
+    }
+    for (const [section, lines] of toScopedLineMap(
+      targets.forgottenSectionLines,
+    ).entries()) {
+      let sectionSet = bucket.sectionLines.get(section);
+      if (!sectionSet) {
+        sectionSet = new Set<string>();
+        bucket.sectionLines.set(section, sectionSet);
+      }
+      for (const line of lines) {
+        sectionSet.add(line);
+      }
     }
     for (const heading of toHeadingSet(targets.forgottenHeadings)) {
       bucket.headings.add(heading);
@@ -386,6 +534,7 @@ export class MemoryTurnGuard {
 
     const result = reconcileSilentMemoryDeletions(baseline, currentMarkdown, {
       forgottenLines: approved?.lines,
+      forgottenSectionLines: approved?.sectionLines,
       forgottenHeadings: approved?.headings,
     });
     this.#baselines.set(agentId, result.markdown);

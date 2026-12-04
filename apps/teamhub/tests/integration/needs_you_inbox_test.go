@@ -469,3 +469,160 @@ func TestWorkItemWaitingStateExternalLinksAndNeedsYouInbox(t *testing.T) {
 		t.Fatalf("unexpected checkAgentTask waiting metadata: %+v", checked.Task)
 	}
 }
+
+func TestNeedsYouInboxPerHumanWorkItemSnoozeAndPreLimitFiltering(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env, alice, _, roomID := newAgentCLIIdentity(t)
+	bob := seedPeerHuman(t, env)
+
+	// Add Bob to Alice's Room so both Humans share visibility of the same waiting Work Items.
+	status, _, body := env.request(alice, http.MethodPut, "/v0/rooms/"+roomID+"/members/actor_acme_bob", map[string]any{
+		"role": "member",
+	}, "needs-you-add-bob")
+	if status != http.StatusOK && status != http.StatusCreated {
+		t.Fatalf("add Bob to shared room status=%d body=%s", status, body)
+	}
+
+	// Create 3 waiting Work Items in the shared Room with staggered updated_at timestamps.
+	wiIDs := make([]string, 3)
+	for i := range 3 {
+		cStatus, _, cBody := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/work-items", map[string]any{
+			"kind":           "issue",
+			"title":          "Shared waiting item " + string(rune('A'+i)),
+			"origin_room_id": roomID,
+		}, "needs-you-shared-wi-create-"+string(rune('a'+i)))
+		if cStatus != http.StatusCreated {
+			t.Fatalf("create shared work item %d status=%d body=%s", i, cStatus, cBody)
+		}
+		var created struct {
+			ID      string `json:"id"`
+			Version int64  `json:"version"`
+		}
+		decode(t, cBody, &created)
+		wiIDs[i] = created.ID
+		tStatus, _, tBody := env.request(alice, http.MethodPost, "/v0/work-items/"+created.ID+"/transitions", map[string]any{
+			"expected_version": created.Version,
+			"state":            "waiting",
+			"wait_reason":      "Waiting on external review",
+		}, "needs-you-shared-wi-wait-"+string(rune('a'+i)))
+		if tStatus != http.StatusOK {
+			t.Fatalf("transition shared work item %d status=%d body=%s", i, tStatus, tBody)
+		}
+		// Ensure deterministic ordering: wiIDs[2] newest, wiIDs[1] middle, wiIDs[0] oldest.
+		if _, err := env.pool.Exec(
+			t.Context(),
+			`UPDATE work_items SET updated_at = now() + ($1 * interval '1 minute') WHERE id = $2`,
+			i, created.ID,
+		); err != nil {
+			t.Fatalf("stagger updated_at for %s: %v", created.ID, err)
+		}
+	}
+
+	// Alice snoozes the 2 newest Work Items (wiIDs[1] and wiIDs[2]).
+	snoozeTarget := time.Now().UTC().Add(3 * time.Hour).Format(time.RFC3339)
+	for _, id := range []string{wiIDs[1], wiIDs[2]} {
+		sStatus, _, sBody := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/inbox/needs-you/snooze", map[string]any{
+			"item_kind":     "work_item",
+			"item_id":       id,
+			"snoozed_until": snoozeTarget,
+		}, "")
+		if sStatus != http.StatusOK {
+			t.Fatalf("Alice snooze %s status=%d body=%s", id, sStatus, sBody)
+		}
+	}
+
+	// 1. Shared work_items.snoozed_until must NEVER be mutated by inbox snoozes.
+	var sharedSnoozedCount int
+	if err := env.pool.QueryRow(t.Context(), `SELECT count(*) FROM work_items WHERE id = ANY($1) AND snoozed_until IS NOT NULL`, wiIDs).Scan(&sharedSnoozedCount); err != nil {
+		t.Fatalf("query shared work_items.snoozed_until: %v", err)
+	}
+	if sharedSnoozedCount != 0 {
+		t.Fatalf("expected work_items.snoozed_until to remain NULL, got %d mutated rows", sharedSnoozedCount)
+	}
+
+	// 2. Bob (peer Human in the same Room) still sees all 3 Work Items as active and unsnoozed.
+	status, _, body = env.request(bob, http.MethodGet, "/v0/tenants/"+acmeTenant+"/inbox/needs-you", nil, "")
+	if status != http.StatusOK {
+		t.Fatalf("Bob inbox status=%d body=%s", status, body)
+	}
+	var bobInbox needsYouInboxTestResponse
+	decode(t, body, &bobInbox)
+	if bobInbox.Counts.Waiting != 3 || bobInbox.Counts.Snoozed != 0 || len(bobInbox.WaitingWorkItems) != 3 {
+		t.Fatalf("Alice's snooze leaked to Bob: counts=%+v items=%d", bobInbox.Counts, len(bobInbox.WaitingWorkItems))
+	}
+
+	// 3. Pre-LIMIT snooze filtering: Alice requesting limit=1 must receive the 1 active
+	// oldest Work Item (wiIDs[0]), NOT be starved by the 2 newer snoozed items.
+	status, _, body = env.request(alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/inbox/needs-you?limit=1", nil, "")
+	if status != http.StatusOK {
+		t.Fatalf("Alice limit=1 inbox status=%d body=%s", status, body)
+	}
+	var aliceInbox needsYouInboxTestResponse
+	decode(t, body, &aliceInbox)
+	if aliceInbox.Counts.Waiting != 1 || aliceInbox.Counts.Snoozed != 2 {
+		t.Fatalf("Alice counts=%+v, want waiting=1 snoozed=2", aliceInbox.Counts)
+	}
+	if len(aliceInbox.WaitingWorkItems) != 1 || aliceInbox.WaitingWorkItems[0].WorkItem.ID != wiIDs[0] || aliceInbox.WaitingWorkItems[0].Snoozed {
+		t.Fatalf("expected pre-LIMIT filtering to return active item %s, got %+v", wiIDs[0], aliceInbox.WaitingWorkItems)
+	}
+
+	// 4. Bob snoozes wiIDs[1] independently; Alice unsnoozing wiIDs[1] must NOT affect Bob's snooze.
+	status, _, body = env.request(bob, http.MethodPost, "/v0/tenants/"+acmeTenant+"/inbox/needs-you/snooze", map[string]any{
+		"item_kind":     "work_item",
+		"item_id":       wiIDs[1],
+		"snoozed_until": snoozeTarget,
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("Bob snooze wiIDs[1] status=%d body=%s", status, body)
+	}
+	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/inbox/needs-you/unsnooze", map[string]any{
+		"item_kind": "work_item",
+		"item_id":   wiIDs[1],
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("Alice unsnooze wiIDs[1] status=%d body=%s", status, body)
+	}
+	status, _, body = env.request(bob, http.MethodGet, "/v0/tenants/"+acmeTenant+"/inbox/needs-you", nil, "")
+	if status != http.StatusOK {
+		t.Fatalf("Bob post-Alice-unsnooze inbox status=%d body=%s", status, body)
+	}
+	decode(t, body, &bobInbox)
+	if bobInbox.Counts.Waiting != 2 || bobInbox.Counts.Snoozed != 1 || len(bobInbox.WaitingWorkItems) != 2 {
+		t.Fatalf("Alice unsnooze affected Bob's per-Human snooze: counts=%+v items=%d", bobInbox.Counts, len(bobInbox.WaitingWorkItems))
+	}
+
+	// 5. Sargable (computer_id, address) lookup handles remote addresses containing slashes (e.g. vps/t7).
+	var computerID string
+	if err := env.pool.QueryRow(t.Context(), `SELECT computer_id FROM agent_registrations WHERE actor_id='actor_acme_official'`).Scan(&computerID); err != nil {
+		t.Fatalf("read computer_id: %v", err)
+	}
+	proactiveSvc := proactive.New(env.pool, nil, nil)
+	if err := proactiveSvc.EnqueueHerdrCoreEvent(t.Context(), proactive.HerdrCoreReport{
+		ComputerID: computerID,
+		Kind:       proactive.HerdrCoreAgentBlocked,
+		Address:    "vps/t7",
+		Machine:    "vps",
+		Turn:       2,
+		StatusMs:   1700000005000,
+		Status:     &proactive.HerdrCoreStatus{State: "blocked", Kind: "permission", App: "codex", Msg: "Approve?"},
+	}); err != nil {
+		t.Fatalf("EnqueueHerdrCoreEvent(vps/t7): %v", err)
+	}
+	slashItemID := computerID + "/vps/t7"
+	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/inbox/needs-you/snooze", map[string]any{
+		"item_kind":     "herdr_terminal",
+		"item_id":       slashItemID,
+		"snoozed_until": snoozeTarget,
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("snooze slash terminal address status=%d body=%s", status, body)
+	}
+	status, _, body = env.request(alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/inbox/needs-you", nil, "")
+	if status != http.StatusOK {
+		t.Fatalf("Alice inbox after slash terminal snooze status=%d body=%s", status, body)
+	}
+	decode(t, body, &aliceInbox)
+	if len(aliceInbox.HerdrTerminals) != 0 {
+		t.Fatalf("expected snoozed slash terminal hidden, got %+v", aliceInbox.HerdrTerminals)
+	}
+}

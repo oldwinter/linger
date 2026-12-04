@@ -2,6 +2,7 @@ import {
   encodeExecutionContextRef,
   type ExecutionContextKey,
 } from "../../executor/context-ref.js";
+import type { AgentLogger } from "../../observability/agent-log.js";
 import { defineFeature, type FeatureDeclaration } from "../contracts.js";
 import type { AgentMemoryCoordinator } from "./coordinator.js";
 import type { MemoryTurnGuard } from "./guardrail.js";
@@ -13,6 +14,12 @@ import {
 import type { InstructionTier } from "../../prompt/instruction-tier.js";
 
 export const AGENT_MEMORY_FEATURE_ID = "agent-memory";
+
+/** Hook reading and writing a mutable workspace MEMORY.md file for turn-level reconciliation. */
+export interface AgentMemoryFileStore {
+  read(agentId: string): Promise<string | undefined>;
+  write(agentId: string, markdown: string): Promise<void>;
+}
 
 /**
  * Narrow assembly dependencies bound once by the composition root: the
@@ -27,10 +34,11 @@ export interface AgentMemoryFeatureDeps {
   /** Optional turn-convergence guard that restores silently deleted memory lines. */
   readonly memoryTurnGuard?: MemoryTurnGuard;
   /** Optional hook reading and writing a mutable workspace MEMORY.md file for turn-level reconciliation. */
-  readonly memoryFileStore?: {
-    read(agentId: string): Promise<string | undefined>;
-    write(agentId: string, markdown: string): Promise<void>;
-  };
+  readonly memoryFileStore?: AgentMemoryFileStore;
+  /** Optional structured logger for turn-guard reconciliation failures. */
+  readonly logger?: Pick<AgentLogger, "log">;
+  /** Optional service-level tracker so close() drains in-flight turn-guard reconciliations. */
+  readonly trackBackground?: (task: Promise<unknown>) => void;
 }
 
 /** When one Context instance's conversation gets the memory summary. */
@@ -67,38 +75,106 @@ export const createAgentMemoryFeature = (
     );
   // Bound Context instances by ref; an activation reports into its Context.
   const notes = new Map<ExecutionContextKey, MemoryNoteState>();
+  // Active Context count per Agent so MemoryTurnGuard drops baselines once the
+  // last Context for an Agent tears down.
+  const activeContextsByAgent = new Map<string, number>();
+  // Per-Agent serialized turn-guard reconciliation promises so concurrent run
+  // terminals never interleave read/write and teardown drains cleanly.
+  const pendingReconciles = new Map<string, Promise<void>>();
+
+  const trackTask = (task: Promise<void>): Promise<void> => {
+    deps.trackBackground?.(task);
+    return task;
+  };
+
+  const enqueueReconcile = (agentId: string): Promise<void> | undefined => {
+    const guard = deps.memoryTurnGuard;
+    const store = deps.memoryFileStore;
+    if (!guard || !store) return undefined;
+    const prior = pendingReconciles.get(agentId) ?? Promise.resolve();
+    const task = prior
+      .catch(() => {})
+      .then(async () => {
+        const current = await store.read(agentId);
+        if (current === undefined) return;
+        const reconciled = guard.reconcileTurn(agentId, current);
+        if (reconciled.restored) {
+          await store.write(agentId, reconciled.markdown);
+        }
+      })
+      .catch((error: unknown) => {
+        deps.logger?.log("warn", "agent_memory.turn_guard_reconcile_failed", {
+          agentId,
+          error: String(error),
+        });
+      })
+      .finally(() => {
+        if (pendingReconciles.get(agentId) === task) {
+          pendingReconciles.delete(agentId);
+        }
+      });
+    pendingReconciles.set(agentId, task);
+    return trackTask(task);
+  };
+
   return defineFeature({
     id: AGENT_MEMORY_FEATURE_ID,
     context: {
-      ports: { onRunTerminal: {}, onMaintenance: {}, prepareInput: {} },
+      ports: {
+        onContextBound: {},
+        onRunTerminal: {},
+        onMaintenance: {},
+        prepareInput: {},
+      },
       create: (bound) => {
         const key = encodeExecutionContextRef(bound.ref);
+        const agentId = bound.ref.agentId;
         const note: MemoryNoteState = { due: false };
         notes.set(key, note);
+        activeContextsByAgent.set(
+          agentId,
+          (activeContextsByAgent.get(agentId) ?? 0) + 1,
+        );
+        let released = false;
+        const releaseContext = (): Promise<void> => {
+          if (released) {
+            return pendingReconciles.get(agentId) ?? Promise.resolve();
+          }
+          released = true;
+          if (notes.get(key) === note) notes.delete(key);
+          const remaining = (activeContextsByAgent.get(agentId) ?? 1) - 1;
+          if (remaining > 0) {
+            activeContextsByAgent.set(agentId, remaining);
+            return pendingReconciles.get(agentId) ?? Promise.resolve();
+          }
+          activeContextsByAgent.delete(agentId);
+          const pending = pendingReconciles.get(agentId);
+          if (!pending) {
+            deps.memoryTurnGuard?.forgetAgent(agentId);
+            return Promise.resolve();
+          }
+          return trackTask(
+            pending.finally(() => {
+              if (!activeContextsByAgent.has(agentId)) {
+                deps.memoryTurnGuard?.forgetAgent(agentId);
+              }
+            }),
+          );
+        };
         bound.signal.addEventListener(
           "abort",
           () => {
-            if (notes.get(key) === note) notes.delete(key);
+            void releaseContext();
           },
           { once: true },
         );
         return {
+          onContextBound: () => ({
+            flush: () => pendingReconciles.get(agentId) ?? Promise.resolve(),
+            stop: () => releaseContext(),
+          }),
           onRunTerminal: (context, event) => {
-            if (deps.memoryTurnGuard && deps.memoryFileStore) {
-              const guard = deps.memoryTurnGuard;
-              const store = deps.memoryFileStore;
-              void (async () => {
-                const current = await store.read(context.ref.agentId);
-                if (current === undefined) return;
-                const reconciled = guard.reconcileTurn(
-                  context.ref.agentId,
-                  current,
-                );
-                if (reconciled.restored) {
-                  await store.write(context.ref.agentId, reconciled.markdown);
-                }
-              })();
-            }
+            void enqueueReconcile(context.ref.agentId);
             // Maintenance reads only Meta Context history.
             if (
               event.terminal.type === "succeeded" &&

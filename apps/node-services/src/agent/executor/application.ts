@@ -52,7 +52,9 @@ import type {
 import {
   createAgentMemoryServices,
   createMemoryClient,
+  type AgentMemoryFileStore,
   type AgentMemoryMaintenance,
+  type MemoryTurnGuard,
 } from "../agent-features/agent-memory/index.js";
 import { createUserMemoryTracker } from "../agent-features/user-memory/index.js";
 import type { Flashback } from "../../flashback.js";
@@ -314,12 +316,18 @@ export interface AgentManagerApplicationOptions {
   readonly replyRhythm?: BuiltinFeatureServices["replyRhythm"];
   /** Agent Memory maintenance through stateless model calls; off when absent. */
   readonly agentMemoryMaintenance?: AgentMemoryMaintenance;
+  /** Optional turn-level memory guardrail override; created automatically when Agent Memory is active. */
+  readonly agentMemoryTurnGuard?: MemoryTurnGuard;
+  /** Optional mutable workspace MEMORY.md store reconciled on each run terminal. */
+  readonly agentMemoryFileStore?: AgentMemoryFileStore;
 }
 
 export interface ContextAgentManagerApplication {
   readonly agentManager: AgentManagerContract<LocalRuntimeSettings>;
   /** Routes TeamHub's queued-input hints; present with TeamHub state. */
   readonly runWakes?: RunWakeDispatcher;
+  /** Active turn-level Agent Memory guardrail when Agent Memory services are enabled. */
+  readonly agentMemoryTurnGuard?: MemoryTurnGuard;
   closeRuntimeHosts(): Promise<void>;
   refreshRuntimeState(): Promise<void>;
   /**
@@ -554,6 +562,12 @@ export const createAgentManagerApplication = (
           logger: createAgentLogger({ component: "agent-memory" }),
           ...(options.agentMemoryMaintenance
             ? { maintenance: options.agentMemoryMaintenance }
+            : {}),
+          ...(options.agentMemoryTurnGuard
+            ? { memoryTurnGuard: options.agentMemoryTurnGuard }
+            : {}),
+          ...(options.agentMemoryFileStore
+            ? { memoryFileStore: options.agentMemoryFileStore }
             : {}),
           ...(options.runnerGateway?.canReadDetachedHistory
             ? {
@@ -859,5 +873,8 @@ export const createAgentManagerApplication = (
         runWakes?.wake(contextKey, "queued");
     },
     ...(runWakes ? { runWakes } : {}),
+    ...(agentMemoryServices
+      ? { agentMemoryTurnGuard: agentMemoryServices.memoryTurnGuard }
+      : {}),
   };
 };

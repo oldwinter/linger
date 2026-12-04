@@ -12,29 +12,41 @@ import (
 )
 
 const checkInboxHerdrTerminalAccess = `-- name: CheckInboxHerdrTerminalAccess :one
-SELECT (alert.computer_id || '/' || alert.address)::text AS item_id
+SELECT alert.computer_id, alert.address
 FROM herdr_core_terminal_alerts alert
 JOIN local_computers computer
   ON computer.computer_id = alert.computer_id
  AND computer.removed_at IS NULL
  AND computer.owner_tenant_id = alert.tenant_id
  AND computer.owner_actor_id = alert.owner_actor_id
-WHERE alert.tenant_id = $1::text
-  AND alert.owner_actor_id = $2::text
-  AND (alert.computer_id || '/' || alert.address) = $3::text
+WHERE alert.computer_id = $1::text
+  AND alert.address = $2::text
+  AND alert.tenant_id = $3::text
+  AND alert.owner_actor_id = $4::text
 `
 
 type CheckInboxHerdrTerminalAccessParams struct {
+	ComputerID    string `json:"computer_id"`
+	Address       string `json:"address"`
 	TenantID      string `json:"tenant_id"`
 	CallerActorID string `json:"caller_actor_id"`
-	ItemID        string `json:"item_id"`
 }
 
-func (q *Queries) CheckInboxHerdrTerminalAccess(ctx context.Context, arg CheckInboxHerdrTerminalAccessParams) (string, error) {
-	row := q.db.QueryRow(ctx, checkInboxHerdrTerminalAccess, arg.TenantID, arg.CallerActorID, arg.ItemID)
-	var item_id string
-	err := row.Scan(&item_id)
-	return item_id, err
+type CheckInboxHerdrTerminalAccessRow struct {
+	ComputerID string `json:"computer_id"`
+	Address    string `json:"address"`
+}
+
+func (q *Queries) CheckInboxHerdrTerminalAccess(ctx context.Context, arg CheckInboxHerdrTerminalAccessParams) (CheckInboxHerdrTerminalAccessRow, error) {
+	row := q.db.QueryRow(ctx, checkInboxHerdrTerminalAccess,
+		arg.ComputerID,
+		arg.Address,
+		arg.TenantID,
+		arg.CallerActorID,
+	)
+	var i CheckInboxHerdrTerminalAccessRow
+	err := row.Scan(&i.ComputerID, &i.Address)
+	return i, err
 }
 
 const checkInboxWorkItemAccess = `-- name: CheckInboxWorkItemAccess :one
@@ -92,6 +104,269 @@ func (q *Queries) CheckInboxWorkItemAccess(ctx context.Context, arg CheckInboxWo
 	var id string
 	err := row.Scan(&id)
 	return id, err
+}
+
+const countNeedsYouInboxForHuman = `-- name: CountNeedsYouInboxForHuman :one
+SELECT
+    (
+        SELECT count(*)::bigint
+        FROM decisions decision
+        JOIN message_cards mc
+          ON mc.message_id = decision.message_id
+         AND mc.tenant_id = decision.tenant_id
+         AND mc.intent = 'decision_requested'
+        JOIN rooms room
+          ON room.id = decision.room_id
+         AND room.tenant_id = decision.tenant_id
+         AND room.deleted_at IS NULL
+         AND room.deletion_started_at IS NULL
+        JOIN active_room_members membership
+          ON membership.room_id = collaboration_membership_room_id(decision.room_id)
+         AND membership.actor_id = $1::text
+        LEFT JOIN agent_registrations registration
+          ON registration.actor_id = decision.requested_by_actor_id
+         AND registration.tenant_id = decision.tenant_id
+        LEFT JOIN needs_you_inbox_snoozes snooze
+          ON snooze.tenant_id = decision.tenant_id
+         AND snooze.actor_id = $1::text
+         AND snooze.item_kind = 'decision'
+         AND snooze.item_id = decision.id
+        WHERE decision.tenant_id = $2::text
+          AND (decision.status = 'pending' OR (decision.kind = 'connection_auth' AND decision.status = 'authorizing'))
+          AND (decision.expires_at IS NULL OR decision.expires_at > $3::timestamptz)
+          AND decision.kind = ANY (ARRAY[
+              'connector_write'::text,
+              'agent_change'::text,
+              'question'::text,
+              'runtime_permission'::text,
+              'profile_setup_apps'::text,
+              'profile_setup_sources'::text,
+              'connection_auth'::text,
+              'provider_key'::text,
+              'browser_connection'::text,
+              'room_creation'::text,
+              'computer_permission'::text,
+              'search_key'::text
+          ])
+          AND (
+              decision.decider_actor_id = $1::text
+              OR (decision.kind = 'room_creation' AND coalesce(registration.visibility_scope, '') = 'workspace')
+          )
+          AND (snooze.snoozed_until IS NULL OR snooze.snoozed_until <= $3::timestamptz)
+    ) AS active_decisions,
+    (
+        SELECT count(*)::bigint
+        FROM decisions decision
+        JOIN message_cards mc
+          ON mc.message_id = decision.message_id
+         AND mc.tenant_id = decision.tenant_id
+         AND mc.intent = 'decision_requested'
+        JOIN rooms room
+          ON room.id = decision.room_id
+         AND room.tenant_id = decision.tenant_id
+         AND room.deleted_at IS NULL
+         AND room.deletion_started_at IS NULL
+        JOIN active_room_members membership
+          ON membership.room_id = collaboration_membership_room_id(decision.room_id)
+         AND membership.actor_id = $1::text
+        LEFT JOIN agent_registrations registration
+          ON registration.actor_id = decision.requested_by_actor_id
+         AND registration.tenant_id = decision.tenant_id
+        JOIN needs_you_inbox_snoozes snooze
+          ON snooze.tenant_id = decision.tenant_id
+         AND snooze.actor_id = $1::text
+         AND snooze.item_kind = 'decision'
+         AND snooze.item_id = decision.id
+        WHERE decision.tenant_id = $2::text
+          AND (decision.status = 'pending' OR (decision.kind = 'connection_auth' AND decision.status = 'authorizing'))
+          AND (decision.expires_at IS NULL OR decision.expires_at > $3::timestamptz)
+          AND decision.kind = ANY (ARRAY[
+              'connector_write'::text,
+              'agent_change'::text,
+              'question'::text,
+              'runtime_permission'::text,
+              'profile_setup_apps'::text,
+              'profile_setup_sources'::text,
+              'connection_auth'::text,
+              'provider_key'::text,
+              'browser_connection'::text,
+              'room_creation'::text,
+              'computer_permission'::text,
+              'search_key'::text
+          ])
+          AND (
+              decision.decider_actor_id = $1::text
+              OR (decision.kind = 'room_creation' AND coalesce(registration.visibility_scope, '') = 'workspace')
+          )
+          AND snooze.snoozed_until > $3::timestamptz
+    ) AS snoozed_decisions,
+    (
+        SELECT count(*)::bigint
+        FROM work_items wi
+        LEFT JOIN needs_you_inbox_snoozes snooze
+          ON snooze.tenant_id = wi.tenant_id
+         AND snooze.actor_id = $1::text
+         AND snooze.item_kind = 'work_item'
+         AND snooze.item_id = wi.id
+        WHERE wi.tenant_id = $2::text
+          AND wi.archived_at IS NULL
+          AND wi.state <> 'resolved'
+          AND (wi.state = 'waiting' OR wi.task_execution_status = 'waiting_for_approval')
+          AND (
+              wi.created_by_actor_id = $1::text
+              OR EXISTS (
+                  SELECT 1 FROM work_item_assignments assignment
+                  WHERE assignment.work_item_id = wi.id
+                    AND assignment.actor_id = $1::text
+              )
+              OR EXISTS (
+                  SELECT 1
+                  FROM work_item_assignments sponsored_assignment
+                  JOIN agent_registrations registration
+                    ON registration.actor_id = sponsored_assignment.actor_id
+                   AND registration.tenant_id = wi.tenant_id
+                  WHERE sponsored_assignment.work_item_id = wi.id
+                    AND registration.created_by_actor_id = $1::text
+              )
+              OR EXISTS (
+                  SELECT 1 FROM message_cards card
+                  WHERE card.work_item_id = wi.id
+                    AND card.decision_owner_actor_id = $1::text
+              )
+              OR EXISTS (
+                  SELECT 1
+                  FROM work_item_room_links origin_link
+                  JOIN active_room_members membership
+                    ON membership.room_id = collaboration_membership_room_id(origin_link.room_id)
+                   AND membership.actor_id = $1::text
+                  WHERE origin_link.work_item_id = wi.id
+                    AND origin_link.link_type = 'origin'
+              )
+              OR NOT EXISTS (
+                  SELECT 1 FROM work_item_room_links origin_link
+                  WHERE origin_link.work_item_id = wi.id
+                    AND origin_link.link_type = 'origin'
+              )
+          )
+          AND (snooze.snoozed_until IS NULL OR snooze.snoozed_until <= $3::timestamptz)
+    ) AS active_work_items,
+    (
+        SELECT count(*)::bigint
+        FROM work_items wi
+        JOIN needs_you_inbox_snoozes snooze
+          ON snooze.tenant_id = wi.tenant_id
+         AND snooze.actor_id = $1::text
+         AND snooze.item_kind = 'work_item'
+         AND snooze.item_id = wi.id
+        WHERE wi.tenant_id = $2::text
+          AND wi.archived_at IS NULL
+          AND wi.state <> 'resolved'
+          AND (wi.state = 'waiting' OR wi.task_execution_status = 'waiting_for_approval')
+          AND (
+              wi.created_by_actor_id = $1::text
+              OR EXISTS (
+                  SELECT 1 FROM work_item_assignments assignment
+                  WHERE assignment.work_item_id = wi.id
+                    AND assignment.actor_id = $1::text
+              )
+              OR EXISTS (
+                  SELECT 1
+                  FROM work_item_assignments sponsored_assignment
+                  JOIN agent_registrations registration
+                    ON registration.actor_id = sponsored_assignment.actor_id
+                   AND registration.tenant_id = wi.tenant_id
+                  WHERE sponsored_assignment.work_item_id = wi.id
+                    AND registration.created_by_actor_id = $1::text
+              )
+              OR EXISTS (
+                  SELECT 1 FROM message_cards card
+                  WHERE card.work_item_id = wi.id
+                    AND card.decision_owner_actor_id = $1::text
+              )
+              OR EXISTS (
+                  SELECT 1
+                  FROM work_item_room_links origin_link
+                  JOIN active_room_members membership
+                    ON membership.room_id = collaboration_membership_room_id(origin_link.room_id)
+                   AND membership.actor_id = $1::text
+                  WHERE origin_link.work_item_id = wi.id
+                    AND origin_link.link_type = 'origin'
+              )
+              OR NOT EXISTS (
+                  SELECT 1 FROM work_item_room_links origin_link
+                  WHERE origin_link.work_item_id = wi.id
+                    AND origin_link.link_type = 'origin'
+              )
+          )
+          AND snooze.snoozed_until > $3::timestamptz
+    ) AS snoozed_work_items,
+    (
+        SELECT count(*)::bigint
+        FROM herdr_core_terminal_alerts alert
+        JOIN local_computers computer
+          ON computer.computer_id = alert.computer_id
+         AND computer.removed_at IS NULL
+         AND computer.owner_tenant_id = alert.tenant_id
+         AND computer.owner_actor_id = alert.owner_actor_id
+        LEFT JOIN needs_you_inbox_snoozes snooze
+          ON snooze.tenant_id = alert.tenant_id
+         AND snooze.actor_id = $1::text
+         AND snooze.item_kind = 'herdr_terminal'
+         AND snooze.computer_id = alert.computer_id
+         AND snooze.address = alert.address
+        WHERE alert.tenant_id = $2::text
+          AND alert.owner_actor_id = $1::text
+          AND (snooze.snoozed_until IS NULL OR snooze.snoozed_until <= $3::timestamptz)
+    ) AS active_terminals,
+    (
+        SELECT count(*)::bigint
+        FROM herdr_core_terminal_alerts alert
+        JOIN local_computers computer
+          ON computer.computer_id = alert.computer_id
+         AND computer.removed_at IS NULL
+         AND computer.owner_tenant_id = alert.tenant_id
+         AND computer.owner_actor_id = alert.owner_actor_id
+        JOIN needs_you_inbox_snoozes snooze
+          ON snooze.tenant_id = alert.tenant_id
+         AND snooze.actor_id = $1::text
+         AND snooze.item_kind = 'herdr_terminal'
+         AND snooze.computer_id = alert.computer_id
+         AND snooze.address = alert.address
+        WHERE alert.tenant_id = $2::text
+          AND alert.owner_actor_id = $1::text
+          AND snooze.snoozed_until > $3::timestamptz
+    ) AS snoozed_terminals
+`
+
+type CountNeedsYouInboxForHumanParams struct {
+	CallerActorID string             `json:"caller_actor_id"`
+	TenantID      string             `json:"tenant_id"`
+	Now           pgtype.Timestamptz `json:"now"`
+}
+
+type CountNeedsYouInboxForHumanRow struct {
+	ActiveDecisions  int64 `json:"active_decisions"`
+	SnoozedDecisions int64 `json:"snoozed_decisions"`
+	ActiveWorkItems  int64 `json:"active_work_items"`
+	SnoozedWorkItems int64 `json:"snoozed_work_items"`
+	ActiveTerminals  int64 `json:"active_terminals"`
+	SnoozedTerminals int64 `json:"snoozed_terminals"`
+}
+
+// Counts active and snoozed inbox items for one Human in one Tenant without
+// truncating counts at the SQL page limit.
+func (q *Queries) CountNeedsYouInboxForHuman(ctx context.Context, arg CountNeedsYouInboxForHumanParams) (CountNeedsYouInboxForHumanRow, error) {
+	row := q.db.QueryRow(ctx, countNeedsYouInboxForHuman, arg.CallerActorID, arg.TenantID, arg.Now)
+	var i CountNeedsYouInboxForHumanRow
+	err := row.Scan(
+		&i.ActiveDecisions,
+		&i.SnoozedDecisions,
+		&i.ActiveWorkItems,
+		&i.SnoozedWorkItems,
+		&i.ActiveTerminals,
+		&i.SnoozedTerminals,
+	)
+	return i, err
 }
 
 const deleteHerdrCoreTerminalAlert = `-- name: DeleteHerdrCoreTerminalAlert :exec
@@ -209,17 +484,25 @@ LEFT JOIN needs_you_inbox_snoozes snooze
   ON snooze.tenant_id = alert.tenant_id
  AND snooze.actor_id = $1::text
  AND snooze.item_kind = 'herdr_terminal'
- AND snooze.item_id = (alert.computer_id || '/' || alert.address)
+ AND snooze.computer_id = alert.computer_id
+ AND snooze.address = alert.address
 WHERE alert.tenant_id = $2::text
   AND alert.owner_actor_id = $1::text
+  AND (
+      $3::boolean
+      OR snooze.snoozed_until IS NULL
+      OR snooze.snoozed_until <= $4::timestamptz
+  )
 ORDER BY alert.updated_at DESC, alert.computer_id, alert.address
-LIMIT $3::int
+LIMIT $5::int
 `
 
 type ListHerdrCoreTerminalAlertsForHumanParams struct {
-	CallerActorID string `json:"caller_actor_id"`
-	TenantID      string `json:"tenant_id"`
-	PageLimit     int32  `json:"page_limit"`
+	CallerActorID  string             `json:"caller_actor_id"`
+	TenantID       string             `json:"tenant_id"`
+	IncludeSnoozed bool               `json:"include_snoozed"`
+	Now            pgtype.Timestamptz `json:"now"`
+	PageLimit      int32              `json:"page_limit"`
 }
 
 type ListHerdrCoreTerminalAlertsForHumanRow struct {
@@ -245,7 +528,13 @@ type ListHerdrCoreTerminalAlertsForHumanRow struct {
 }
 
 func (q *Queries) ListHerdrCoreTerminalAlertsForHuman(ctx context.Context, arg ListHerdrCoreTerminalAlertsForHumanParams) ([]ListHerdrCoreTerminalAlertsForHumanRow, error) {
-	rows, err := q.db.Query(ctx, listHerdrCoreTerminalAlertsForHuman, arg.CallerActorID, arg.TenantID, arg.PageLimit)
+	rows, err := q.db.Query(ctx, listHerdrCoreTerminalAlertsForHuman,
+		arg.CallerActorID,
+		arg.TenantID,
+		arg.IncludeSnoozed,
+		arg.Now,
+		arg.PageLimit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -461,7 +750,7 @@ LEFT JOIN needs_you_inbox_snoozes snooze
  AND snooze.item_id = decision.id
 WHERE decision.tenant_id = $2::text
   AND (decision.status = 'pending' OR (decision.kind = 'connection_auth' AND decision.status = 'authorizing'))
-  AND (decision.expires_at IS NULL OR decision.expires_at > clock_timestamp())
+  AND (decision.expires_at IS NULL OR decision.expires_at > $3::timestamptz)
   AND decision.kind = ANY (ARRAY[
       'connector_write'::text,
       'agent_change'::text,
@@ -480,14 +769,21 @@ WHERE decision.tenant_id = $2::text
       decision.decider_actor_id = $1::text
       OR (decision.kind = 'room_creation' AND coalesce(registration.visibility_scope, '') = 'workspace')
   )
+  AND (
+      $4::boolean
+      OR snooze.snoozed_until IS NULL
+      OR snooze.snoozed_until <= $3::timestamptz
+  )
 ORDER BY decision.created_at DESC, decision.id DESC
-LIMIT $3::int
+LIMIT $5::int
 `
 
 type ListOpenInboxDecisionsForHumanParams struct {
-	CallerActorID string `json:"caller_actor_id"`
-	TenantID      string `json:"tenant_id"`
-	PageLimit     int32  `json:"page_limit"`
+	CallerActorID  string             `json:"caller_actor_id"`
+	TenantID       string             `json:"tenant_id"`
+	Now            pgtype.Timestamptz `json:"now"`
+	IncludeSnoozed bool               `json:"include_snoozed"`
+	PageLimit      int32              `json:"page_limit"`
 }
 
 type ListOpenInboxDecisionsForHumanRow struct {
@@ -507,7 +803,13 @@ type ListOpenInboxDecisionsForHumanRow struct {
 // Lists open Typed Card decisions the signed-in Human is authorized to decide
 // in this Tenant, together with Room context and per-Human snooze state.
 func (q *Queries) ListOpenInboxDecisionsForHuman(ctx context.Context, arg ListOpenInboxDecisionsForHumanParams) ([]ListOpenInboxDecisionsForHumanRow, error) {
-	rows, err := q.db.Query(ctx, listOpenInboxDecisionsForHuman, arg.CallerActorID, arg.TenantID, arg.PageLimit)
+	rows, err := q.db.Query(ctx, listOpenInboxDecisionsForHuman,
+		arg.CallerActorID,
+		arg.TenantID,
+		arg.Now,
+		arg.IncludeSnoozed,
+		arg.PageLimit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -549,18 +851,23 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links
+       wi.wait_reason, wi.wake_source, snooze.snoozed_until AS snoozed_until, wi.external_links
 FROM work_items wi
-WHERE wi.tenant_id = $1::text
+LEFT JOIN needs_you_inbox_snoozes snooze
+  ON snooze.tenant_id = wi.tenant_id
+ AND snooze.actor_id = $1::text
+ AND snooze.item_kind = 'work_item'
+ AND snooze.item_id = wi.id
+WHERE wi.tenant_id = $2::text
   AND wi.archived_at IS NULL
   AND wi.state <> 'resolved'
   AND (wi.state = 'waiting' OR wi.task_execution_status = 'waiting_for_approval')
   AND (
-      wi.created_by_actor_id = $2::text
+      wi.created_by_actor_id = $1::text
       OR EXISTS (
           SELECT 1 FROM work_item_assignments assignment
           WHERE assignment.work_item_id = wi.id
-            AND assignment.actor_id = $2::text
+            AND assignment.actor_id = $1::text
       )
       OR EXISTS (
           SELECT 1
@@ -569,19 +876,19 @@ WHERE wi.tenant_id = $1::text
             ON registration.actor_id = sponsored_assignment.actor_id
            AND registration.tenant_id = wi.tenant_id
           WHERE sponsored_assignment.work_item_id = wi.id
-            AND registration.created_by_actor_id = $2::text
+            AND registration.created_by_actor_id = $1::text
       )
       OR EXISTS (
           SELECT 1 FROM message_cards card
           WHERE card.work_item_id = wi.id
-            AND card.decision_owner_actor_id = $2::text
+            AND card.decision_owner_actor_id = $1::text
       )
       OR EXISTS (
           SELECT 1
           FROM work_item_room_links origin_link
           JOIN active_room_members membership
             ON membership.room_id = collaboration_membership_room_id(origin_link.room_id)
-           AND membership.actor_id = $2::text
+           AND membership.actor_id = $1::text
           WHERE origin_link.work_item_id = wi.id
             AND origin_link.link_type = 'origin'
       )
@@ -591,27 +898,84 @@ WHERE wi.tenant_id = $1::text
             AND origin_link.link_type = 'origin'
       )
   )
+  AND (
+      $3::boolean
+      OR snooze.snoozed_until IS NULL
+      OR snooze.snoozed_until <= $4::timestamptz
+  )
 ORDER BY wi.updated_at DESC, wi.id DESC
-LIMIT $3::int
+LIMIT $5::int
 `
 
 type ListWaitingWorkItemsForHumanParams struct {
-	TenantID      string `json:"tenant_id"`
-	CallerActorID string `json:"caller_actor_id"`
-	PageLimit     int32  `json:"page_limit"`
+	CallerActorID  string             `json:"caller_actor_id"`
+	TenantID       string             `json:"tenant_id"`
+	IncludeSnoozed bool               `json:"include_snoozed"`
+	Now            pgtype.Timestamptz `json:"now"`
+	PageLimit      int32              `json:"page_limit"`
+}
+
+type ListWaitingWorkItemsForHumanRow struct {
+	ID                            string             `json:"id"`
+	TenantID                      string             `json:"tenant_id"`
+	Number                        int64              `json:"number"`
+	Kind                          string             `json:"kind"`
+	Title                         string             `json:"title"`
+	Description                   string             `json:"description"`
+	Priority                      string             `json:"priority"`
+	State                         string             `json:"state"`
+	Resolution                    pgtype.Text        `json:"resolution"`
+	Version                       int64              `json:"version"`
+	CreatedByActorID              string             `json:"created_by_actor_id"`
+	UpdatedByActorID              string             `json:"updated_by_actor_id"`
+	ArchivedAt                    pgtype.Timestamptz `json:"archived_at"`
+	CreatedAt                     pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                     pgtype.Timestamptz `json:"updated_at"`
+	TaskSourceKey                 pgtype.Text        `json:"task_source_key"`
+	TaskExecutionGeneration       pgtype.Int8        `json:"task_execution_generation"`
+	TaskExecutionStatus           pgtype.Text        `json:"task_execution_status"`
+	TaskExecutionRevision         pgtype.Int8        `json:"task_execution_revision"`
+	TaskExecutionReasonCode       pgtype.Text        `json:"task_execution_reason_code"`
+	TaskDesiredControl            pgtype.Text        `json:"task_desired_control"`
+	TaskControlRevision           pgtype.Int8        `json:"task_control_revision"`
+	TaskControlSettledRevision    pgtype.Int8        `json:"task_control_settled_revision"`
+	TaskControlOutcome            pgtype.Text        `json:"task_control_outcome"`
+	TaskControlSourceKind         pgtype.Text        `json:"task_control_source_kind"`
+	TaskControlSourceID           pgtype.Text        `json:"task_control_source_id"`
+	TaskControlRequestedByActorID pgtype.Text        `json:"task_control_requested_by_actor_id"`
+	TaskControlRequestedAt        pgtype.Timestamptz `json:"task_control_requested_at"`
+	TaskControlPayload            []byte             `json:"task_control_payload"`
+	TaskExecutionUpdatedAt        pgtype.Timestamptz `json:"task_execution_updated_at"`
+	TaskNextReconcileAt           pgtype.Timestamptz `json:"task_next_reconcile_at"`
+	TaskWorkerID                  pgtype.Text        `json:"task_worker_id"`
+	TaskLeaseTokenHash            []byte             `json:"task_lease_token_hash"`
+	TaskLeaseGeneration           pgtype.Int8        `json:"task_lease_generation"`
+	TaskLeaseExpiresAt            pgtype.Timestamptz `json:"task_lease_expires_at"`
+	Quiet                         bool               `json:"quiet"`
+	WaitReason                    pgtype.Text        `json:"wait_reason"`
+	WakeSource                    pgtype.Text        `json:"wake_source"`
+	SnoozedUntil                  pgtype.Timestamptz `json:"snoozed_until"`
+	ExternalLinks                 []byte             `json:"external_links"`
 }
 
 // Lists non-archived Work Items in waiting state or delegated Tasks waiting for
-// approval, restricted to items visible to the signed-in Human in this Tenant.
-func (q *Queries) ListWaitingWorkItemsForHuman(ctx context.Context, arg ListWaitingWorkItemsForHumanParams) ([]WorkItem, error) {
-	rows, err := q.db.Query(ctx, listWaitingWorkItemsForHuman, arg.TenantID, arg.CallerActorID, arg.PageLimit)
+// approval, restricted to items visible to the signed-in Human in this Tenant,
+// joined with per-Human snooze state so snoozes never leak across Humans.
+func (q *Queries) ListWaitingWorkItemsForHuman(ctx context.Context, arg ListWaitingWorkItemsForHumanParams) ([]ListWaitingWorkItemsForHumanRow, error) {
+	rows, err := q.db.Query(ctx, listWaitingWorkItemsForHuman,
+		arg.CallerActorID,
+		arg.TenantID,
+		arg.IncludeSnoozed,
+		arg.Now,
+		arg.PageLimit,
+	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []WorkItem{}
+	items := []ListWaitingWorkItemsForHumanRow{}
 	for rows.Next() {
-		var i WorkItem
+		var i ListWaitingWorkItemsForHumanRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,

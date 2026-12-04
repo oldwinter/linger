@@ -25,6 +25,9 @@ const (
 	framedChannelQueueSize = 64
 	maxEarlyFramesPerChan  = 256
 	maxEarlyChannels       = 64
+	maxEarlyFrameBytes     = 4 << 20
+	maxClosedChannels      = 1024
+	sendCloseWriteTimeout  = 2 * time.Second
 )
 
 // Client calls a herdr-core server over its Unix socket or `hc connect` stdio
@@ -96,6 +99,10 @@ func (c *Client) dial(ctx context.Context) (io.ReadWriteCloser, error) {
 		var dialer net.Dialer
 		conn, err := dialer.DialContext(ctx, "unix", c.Socket)
 		if err != nil {
+			return nil, err
+		}
+		if err := verifyUnixPeerUID(conn); err != nil {
+			_ = conn.Close()
 			return nil, err
 		}
 		if deadline, ok := ctx.Deadline(); ok {
@@ -180,6 +187,10 @@ func (s *stdioConn) Read(p []byte) (int, error) {
 
 func (s *stdioConn) Write(p []byte) (int, error) {
 	return s.inWrite.Write(p)
+}
+
+func (s *stdioConn) SetWriteDeadline(t time.Time) error {
+	return s.inWrite.SetWriteDeadline(t)
 }
 
 func (s *stdioConn) Close() error {
@@ -770,8 +781,8 @@ func (es *EventStream) Close() error {
 			close(es.closedChan)
 		}
 		if es.framed != nil {
-			_ = es.framed.SendClose(es.channel)
 			es.framed.unregisterChannel(es.channel)
+			_ = es.framed.SendClose(es.channel)
 			return
 		}
 		if es.conn != nil {
@@ -807,14 +818,17 @@ type FramedConn struct {
 	nextID  atomic.Uint64
 	writeMu sync.Mutex
 
-	mu             sync.Mutex
-	pending        map[uint64]chan rpcResult
-	channels       map[uint32]*framedChannel
-	earlyFrames    map[uint32][]Frame
-	closedChannels map[uint32]bool
-	readErr        error
-	closed         chan struct{}
-	closeOnce      sync.Once
+	mu                 sync.Mutex
+	pending            map[uint64]chan rpcResult
+	channels           map[uint32]*framedChannel
+	earlyFrames        map[uint32][]Frame
+	earlyFrameBytes    int
+	closedChannels     map[uint32]bool
+	closedChannelOrder []uint32
+	closeWriteTimeout  time.Duration
+	readErr            error
+	closed             chan struct{}
+	closeOnce          sync.Once
 }
 
 type rpcResult struct {
@@ -973,9 +987,20 @@ func (f *FramedConn) SendCredit(channel, byteCount uint32) error {
 	return f.WriteFrame(Frame{Channel: channel, Kind: FrameCredit, Payload: EncodeCredit(byteCount)})
 }
 
-// SendClose sends a clean close frame for channel.
+// SendClose sends a clean close frame for channel under a short write deadline
+// so a stalled peer cannot block teardown indefinitely.
 func (f *FramedConn) SendClose(channel uint32) error {
-	return f.WriteFrame(Frame{Channel: channel, Kind: FrameClose})
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+	timeout := f.closeWriteTimeout
+	if timeout <= 0 {
+		timeout = sendCloseWriteTimeout
+	}
+	if deadliner, ok := f.conn.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		_ = deadliner.SetWriteDeadline(time.Now().Add(timeout))
+		defer func() { _ = deadliner.SetWriteDeadline(time.Time{}) }()
+	}
+	return WriteFrame(f.conn, Frame{Channel: channel, Kind: FrameClose})
 }
 
 // EventsSubscribe opens a multiplexed `events.subscribe` channel on this framed connection.
@@ -1013,6 +1038,12 @@ func (f *FramedConn) registerChannel(channelID uint32) *framedChannel {
 	defer f.mu.Unlock()
 	delete(f.closedChannels, channelID)
 	early := f.earlyFrames[channelID]
+	if len(early) > 0 {
+		f.earlyFrameBytes -= earlyFramesByteCount(early)
+		if f.earlyFrameBytes < 0 {
+			f.earlyFrameBytes = 0
+		}
+	}
 	delete(f.earlyFrames, channelID)
 	size := framedChannelQueueSize
 	if len(early) > size {
@@ -1045,14 +1076,50 @@ func (f *FramedConn) unregisterChannel(channelID uint32) {
 		delete(f.channels, channelID)
 		entry.close()
 	}
+	if dropped := f.earlyFrames[channelID]; len(dropped) > 0 {
+		f.earlyFrameBytes -= earlyFramesByteCount(dropped)
+		if f.earlyFrameBytes < 0 {
+			f.earlyFrameBytes = 0
+		}
+	}
 	delete(f.earlyFrames, channelID)
 	select {
 	case <-f.closed:
 	default:
 		if ok && !entry.remoteClosed {
-			f.closedChannels[channelID] = true
+			f.markChannelClosedLocked(channelID)
 		}
 	}
+}
+
+func (f *FramedConn) markChannelClosedLocked(channelID uint32) {
+	if f.closedChannels[channelID] {
+		return
+	}
+	for len(f.closedChannels) >= maxClosedChannels && len(f.closedChannelOrder) > 0 {
+		oldest := f.closedChannelOrder[0]
+		f.closedChannelOrder = f.closedChannelOrder[1:]
+		delete(f.closedChannels, oldest)
+	}
+	if len(f.closedChannelOrder) > maxClosedChannels*2 {
+		compacted := make([]uint32, 0, len(f.closedChannels))
+		for _, id := range f.closedChannelOrder {
+			if f.closedChannels[id] {
+				compacted = append(compacted, id)
+			}
+		}
+		f.closedChannelOrder = compacted
+	}
+	f.closedChannels[channelID] = true
+	f.closedChannelOrder = append(f.closedChannelOrder, channelID)
+}
+
+func earlyFramesByteCount(frames []Frame) int {
+	total := 0
+	for _, frame := range frames {
+		total += len(frame.Payload)
+	}
+	return total
 }
 
 func (f *FramedConn) readError() error {
@@ -1084,7 +1151,9 @@ func (f *FramedConn) shutdown(err error) {
 			delete(f.channels, channelID)
 		}
 		clear(f.earlyFrames)
+		f.earlyFrameBytes = 0
 		clear(f.closedChannels)
+		f.closedChannelOrder = nil
 	}
 	f.mu.Unlock()
 }
@@ -1164,8 +1233,12 @@ func (f *FramedConn) dispatchChannel(frame Frame) {
 			return
 		}
 		existing, hasChan := f.earlyFrames[frame.Channel]
-		if (hasChan || len(f.earlyFrames) < maxEarlyChannels) && len(existing) < maxEarlyFramesPerChan {
+		frameLen := len(frame.Payload)
+		if (hasChan || len(f.earlyFrames) < maxEarlyChannels) &&
+			len(existing) < maxEarlyFramesPerChan &&
+			f.earlyFrameBytes+frameLen <= maxEarlyFrameBytes {
 			f.earlyFrames[frame.Channel] = append(existing, frame)
+			f.earlyFrameBytes += frameLen
 		}
 		f.mu.Unlock()
 		return

@@ -17,15 +17,18 @@ export {
   AGENT_MEMORY_FEATURE_ID,
   createAgentMemoryFeature,
   type AgentMemoryFeatureDeps,
+  type AgentMemoryFileStore,
 } from "./feature.js";
 export {
   applyExplicitForget,
   MemoryTurnGuard,
+  nextFenceState,
   normalizeMemoryLine,
   reconcileSilentMemoryDeletions,
   type ExplicitForgetOptions,
   type ExplicitForgetResult,
   type RestoredMemoryEntry,
+  type ScopedForgottenLine,
   type SilentDeleteEvent,
   type SilentDeleteReconcileResult,
 } from "./guardrail.js";

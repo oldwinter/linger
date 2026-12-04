@@ -218,12 +218,6 @@ RETURNING id, tenant_id, number, kind, title, description, priority, state, reso
           task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet,
           wait_reason, wake_source, snoozed_until, external_links;
 
--- name: SetWorkItemSnoozedUntil :execrows
-UPDATE work_items
-SET snoozed_until=sqlc.narg(snoozed_until),
-    updated_at=now()
-WHERE id=sqlc.arg(id)::text AND tenant_id=sqlc.arg(tenant_id)::text;
-
 -- name: UpdateDelegatedTaskStateAndLinks :one
 UPDATE work_items
 SET state=sqlc.arg(state)::text,

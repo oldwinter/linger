@@ -62,3 +62,29 @@ func TestServiceValidationWithoutPool(t *testing.T) {
 		t.Fatalf("Unsnooze(nil pool) err = %v, want ErrUnavailable", err)
 	}
 }
+
+func TestParseHerdrTerminalItemID(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		raw      string
+		wantComp string
+		wantAddr string
+		wantOK   bool
+	}{
+		{"comp_1/t1", "comp_1", "t1", true},
+		{"comp_1/vps/t7", "comp_1", "vps/t7", true},
+		{"", "", "", false},
+		{"comp_1", "", "", false},
+		{"/t1", "", "", false},
+		{"comp_1/", "", "", false},
+		{" comp_1/t1", "", "", false},
+		{"comp_1/t1 ", "", "", false},
+	} {
+		comp, addr, ok := parseHerdrTerminalItemID(tc.raw)
+		if ok != tc.wantOK || comp != tc.wantComp || addr != tc.wantAddr {
+			t.Errorf("parseHerdrTerminalItemID(%q) = (%q, %q, %v), want (%q, %q, %v)",
+				tc.raw, comp, addr, ok, tc.wantComp, tc.wantAddr, tc.wantOK)
+		}
+	}
+}

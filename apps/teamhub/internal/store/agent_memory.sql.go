@@ -186,6 +186,7 @@ SELECT id, agent_id, work_item_id, month_key, entry_line, occurred_at, created_a
 FROM agent_memory_journal_entries
 WHERE agent_id = $1::text
 ORDER BY month_key DESC, occurred_at ASC, id ASC
+LIMIT 1000
 `
 
 func (q *Queries) ListAgentMemoryJournalEntries(ctx context.Context, agentID string) ([]AgentMemoryJournalEntry, error) {
@@ -282,6 +283,7 @@ FROM agent_memory_revisions
 WHERE agent_id = $1::text
   AND revision > $2::bigint
 ORDER BY revision ASC, created_at ASC, id ASC
+LIMIT 500
 `
 
 type ListAgentMemoryRevisionsAfterParams struct {

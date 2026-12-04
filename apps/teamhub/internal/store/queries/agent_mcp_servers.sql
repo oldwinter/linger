@@ -8,7 +8,12 @@ WHERE registration.actor_id = sqlc.arg(agent_actor_id)::text
   AND registration.status = 'active'
   AND registration.agent_type IN ('general', 'anotherme')
   AND caller.account_id = sqlc.arg(account_id)::text
-  AND caller.kind = 'human';
+  AND caller.kind = 'human'
+  AND (
+      registration.created_by_actor_id = caller.id
+      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR (registration.agent_type = 'general' AND registration.visibility_scope = 'workspace')
+  );
 
 -- name: AuthorizeAgentMCPServerWrite :one
 SELECT registration.actor_id, registration.tenant_id, registration.agent_management_id,
@@ -21,7 +26,16 @@ WHERE registration.actor_id = sqlc.arg(agent_actor_id)::text
   AND registration.agent_type IN ('general', 'anotherme')
   AND caller.account_id = sqlc.arg(account_id)::text
   AND caller.kind = 'human'
-  AND registration.created_by_actor_id = caller.id;
+  AND (
+      registration.created_by_actor_id = caller.id
+      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+  )
+FOR UPDATE OF registration;
+
+-- name: LockMCPServerScope :exec
+SELECT pg_advisory_xact_lock(
+    hashtextextended('mcp-server-scope:' || sqlc.arg(tenant_id)::text || ':' || sqlc.arg(scope_key)::text, 0)
+);
 
 -- name: AuthorizeTenantSharedMCPServerAccess :one
 SELECT caller.id AS caller_actor_id, caller.tenant_id
@@ -85,6 +99,15 @@ SELECT mcp_server_id, tenant_id, scope, agent_actor_id, name, transport, url, co
 FROM agent_mcp_servers
 WHERE mcp_server_id = sqlc.arg(mcp_server_id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text;
+
+-- name: GetAgentMCPServerByIDForUpdate :one
+SELECT mcp_server_id, tenant_id, scope, agent_actor_id, name, transport, url, command,
+       args_json, headers_ciphertext, env_ciphertext, secret_metadata_json,
+       allowed_tools_json, enabled, created_by_actor_id, created_at, updated_at
+FROM agent_mcp_servers
+WHERE mcp_server_id = sqlc.arg(mcp_server_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+FOR UPDATE;
 
 -- name: InsertAgentMCPServer :one
 INSERT INTO agent_mcp_servers (

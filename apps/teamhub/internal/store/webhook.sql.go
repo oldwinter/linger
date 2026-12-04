@@ -460,6 +460,17 @@ func (q *Queries) LockWebhookEndpointForOwner(ctx context.Context, arg LockWebho
 	return i, err
 }
 
+const lockWebhookReceive = `-- name: LockWebhookReceive :exec
+SELECT pg_advisory_xact_lock(
+    hashtextextended('webhook-receive:' || $1::text, 0)
+)
+`
+
+func (q *Queries) LockWebhookReceive(ctx context.Context, webhookID string) error {
+	_, err := q.db.Exec(ctx, lockWebhookReceive, webhookID)
+	return err
+}
+
 const resolveWebhookHumanAuthority = `-- name: ResolveWebhookHumanAuthority :one
 SELECT actor.tenant_id, actor.id AS actor_id
 FROM actors actor
@@ -529,6 +540,31 @@ func (q *Queries) RotateWebhookEndpointSecret(ctx context.Context, arg RotateWeb
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const updateWebhookDeliveryOutcome = `-- name: UpdateWebhookDeliveryOutcome :exec
+UPDATE webhook_deliveries
+SET status = $1::text,
+    http_status = $2::integer,
+    error_code = $3::text
+WHERE id = $4::text
+`
+
+type UpdateWebhookDeliveryOutcomeParams struct {
+	Status     string `json:"status"`
+	HttpStatus int32  `json:"http_status"`
+	ErrorCode  string `json:"error_code"`
+	ID         string `json:"id"`
+}
+
+func (q *Queries) UpdateWebhookDeliveryOutcome(ctx context.Context, arg UpdateWebhookDeliveryOutcomeParams) error {
+	_, err := q.db.Exec(ctx, updateWebhookDeliveryOutcome,
+		arg.Status,
+		arg.HttpStatus,
+		arg.ErrorCode,
+		arg.ID,
+	)
+	return err
 }
 
 const updateWebhookEndpoint = `-- name: UpdateWebhookEndpoint :one

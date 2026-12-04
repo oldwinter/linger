@@ -23,7 +23,9 @@ import {
   memorySectionHeadings,
 } from "./sections.js";
 import {
+  nextFenceState,
   reconcileSilentMemoryDeletions,
+  type MemoryTurnGuard,
   type SilentDeleteReconcileResult,
 } from "./guardrail.js";
 import { isRecord } from "@linger/service-kit";
@@ -232,7 +234,6 @@ function clipJsonStringToBytes(value: string, maxJsonBytes: number): string {
 }
 
 const MEMORY_SECTION_HEADING = /^## +(.*\S)\s*$/u;
-const MEMORY_FENCE = /^ {0,3}(`{3,}|~{3,})/u;
 const MEMORY_OMITTED_MARKER =
   "[earlier memory sections omitted to fit context budget]\n\n";
 
@@ -246,10 +247,10 @@ function clipMemoryToJsonBytes(memory: string, maxJsonBytes: number): string {
   const sections: string[][] = [];
   let fence: string | undefined;
   for (const line of memory.split("\n")) {
-    const marker = MEMORY_FENCE.exec(line)?.[1];
-    if (marker && (!fence || marker.startsWith(fence)))
-      fence = fence ? undefined : marker;
-    const isHeading = !fence && !marker && MEMORY_SECTION_HEADING.test(line);
+    const state = nextFenceState(line, fence);
+    fence = state.fence;
+    const isHeading =
+      !state.fence && !state.isFenceLine && MEMORY_SECTION_HEADING.test(line);
     if (isHeading) sections.push([line]);
     else if (sections.length > 0) sections.at(-1)!.push(line);
   }
@@ -557,6 +558,7 @@ export class AgentMemoryCoordinator {
           | "opencode"
           | "hermes",
       ) => boolean;
+      readonly memoryTurnGuard?: MemoryTurnGuard;
       now?: () => number;
     },
   ) {
@@ -1513,6 +1515,7 @@ export class AgentMemoryCoordinator {
           },
           signal,
         );
+        this.options.memoryTurnGuard?.captureBaseline(agentId, document.memory);
       }
     }
   }

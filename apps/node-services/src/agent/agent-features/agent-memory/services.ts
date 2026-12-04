@@ -3,7 +3,11 @@ import type { AgentLogger } from "../../observability/agent-log.js";
 import type { TeamHubRuntimeStateClient } from "../../executor/teamhub-runtime-state-client.js";
 import type { MemoryClient } from "./client.js";
 import { AgentMemoryCoordinator, type AgentMemoryHost } from "./coordinator.js";
-import type { AgentMemoryFeatureDeps } from "./feature.js";
+import type {
+  AgentMemoryFeatureDeps,
+  AgentMemoryFileStore,
+} from "./feature.js";
+import { MemoryTurnGuard } from "./guardrail.js";
 import { createMemoryProjection } from "./projection.js";
 
 /** Stateless model calls that extract and consolidate memory. */
@@ -42,6 +46,10 @@ export interface AgentMemoryServicesOptions {
       | "hermes",
   ) => boolean;
   readonly now?: () => number;
+  /** Optional pre-configured turn-level memory guardrail; created automatically when omitted. */
+  readonly memoryTurnGuard?: MemoryTurnGuard;
+  /** Optional mutable workspace MEMORY.md store reconciled on each run terminal. */
+  readonly memoryFileStore?: AgentMemoryFileStore;
 }
 
 /**
@@ -57,6 +65,8 @@ export interface AgentMemoryServicesOptions {
 export interface AgentMemoryServices {
   /** Narrow deps for createAgentMemoryFeature; safe to bind immediately. */
   readonly featureDeps: AgentMemoryFeatureDeps;
+  /** Shared turn-level memory guardrail wired into the feature and coordinator. */
+  readonly memoryTurnGuard: MemoryTurnGuard;
   /** Bind the host and begin shared maintenance; throws on a second call. */
   start(host: AgentMemoryHost): void;
   /** Stop shared maintenance and drain in-flight work; concurrent calls share one completion. */
@@ -67,6 +77,15 @@ export const createAgentMemoryServices = (
   options: AgentMemoryServicesOptions,
 ): AgentMemoryServices => {
   const projection = createMemoryProjection(options.memory);
+  const memoryTurnGuard =
+    options.memoryTurnGuard ?? new MemoryTurnGuard({ logger: options.logger });
+  const pendingBackground = new Set<Promise<unknown>>();
+  const trackBackground = (task: Promise<unknown>): void => {
+    pendingBackground.add(task);
+    void task.finally(() => {
+      pendingBackground.delete(task);
+    });
+  };
   let coordinator: AgentMemoryCoordinator | undefined;
   let started = false;
   let closed = false;
@@ -83,6 +102,7 @@ export const createAgentMemoryServices = (
     return coordinator ? action(coordinator) : Promise.resolve();
   };
   return {
+    memoryTurnGuard,
     featureDeps: {
       agentMemory: {
         recordRun: (agentId) =>
@@ -91,6 +111,12 @@ export const createAgentMemoryServices = (
           withCoordinator((maintenance) => maintenance.wake(agentId)),
       },
       agentMemoryProjection: projection,
+      memoryTurnGuard,
+      logger: options.logger,
+      trackBackground,
+      ...(options.memoryFileStore
+        ? { memoryFileStore: options.memoryFileStore }
+        : {}),
     },
     start(host) {
       if (closed) throw new Error("agent memory services are closed");
@@ -108,6 +134,7 @@ export const createAgentMemoryServices = (
         memory: options.memory,
         modelCall: options.maintenance.modelCall,
         logger: options.logger,
+        memoryTurnGuard,
         ...(options.canReadHistory
           ? { canReadHistory: options.canReadHistory }
           : {}),
@@ -118,6 +145,10 @@ export const createAgentMemoryServices = (
       (closePromise ??= (async () => {
         closed = true;
         await coordinator?.close();
+        if (pendingBackground.size > 0) {
+          await Promise.allSettled([...pendingBackground]);
+        }
+        memoryTurnGuard.clear();
       })()),
   };
 };

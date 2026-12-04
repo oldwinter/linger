@@ -165,6 +165,18 @@ WHERE d.webhook_id = sqlc.arg(webhook_id)::text
 ORDER BY d.received_at DESC, d.id DESC
 LIMIT sqlc.arg(list_limit)::integer;
 
+-- name: LockWebhookReceive :exec
+SELECT pg_advisory_xact_lock(
+    hashtextextended('webhook-receive:' || sqlc.arg(webhook_id)::text, 0)
+);
+
+-- name: UpdateWebhookDeliveryOutcome :exec
+UPDATE webhook_deliveries
+SET status = sqlc.arg(status)::text,
+    http_status = sqlc.arg(http_status)::integer,
+    error_code = sqlc.arg(error_code)::text
+WHERE id = sqlc.arg(id)::text;
+
 -- name: HasRecentWebhookDeliveryByDedupeKey :one
 SELECT EXISTS (
     SELECT 1
