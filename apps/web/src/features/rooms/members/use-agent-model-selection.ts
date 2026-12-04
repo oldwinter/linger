@@ -65,6 +65,20 @@ export function reasoningEffortLabel(
 
 export { normalizeLocalPiModel };
 
+/**
+ * Compares two local Pi model selectors after normalization, returning false
+ * whenever either side is empty or missing so absent `pi_model` entries never
+ * match an empty or non-Pi selector.
+ */
+export function isSameLocalPiModel(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): boolean {
+  const left = normalizeLocalPiModel(a);
+  const right = normalizeLocalPiModel(b);
+  return Boolean(left && right) && left === right;
+}
+
 /** Clean base title for a local Pi model so narrow triggers do not clip mid-quant. */
 export function localPiBaseName(
   model: Pick<
@@ -174,15 +188,16 @@ export function useResolvedAgentModelDisplay(
     ...localModelsQueryOptions(client, tenantId, computerId ?? ""),
     enabled: isLocalLibraryPiModel,
   });
-  const localModel = localModels.data?.available
-    ? localModels.data.models.find(
-        (item) =>
-          normalizeLocalPiModel(item.model.pi_model) === resolvedPiModel,
-      )?.model
-    : undefined;
-  const engineBadge = resolvedPiModel
-    ? localModelEngineBadges(localModels.data).get(resolvedPiModel)
-    : undefined;
+  const localModel =
+    isLocalLibraryPiModel && resolvedPiModel && localModels.data?.available
+      ? localModels.data.models.find((item) =>
+          isSameLocalPiModel(item.model.pi_model, resolvedPiModel),
+        )?.model
+      : undefined;
+  const engineBadge =
+    isLocalLibraryPiModel && resolvedPiModel && localModels.data
+      ? localModelEngineBadges(localModels.data).get(resolvedPiModel)
+      : undefined;
   const rawLabel =
     catalogLabel ??
     localModel?.name ??

@@ -54,6 +54,7 @@ import {
 } from "./runtime-setting-rows";
 import { useAgentMoveTarget } from "./use-agent-move-target";
 import {
+  isSameLocalPiModel,
   normalizeLocalPiModel,
   reasoningEffortLabel,
 } from "./use-agent-model-selection";
@@ -127,11 +128,9 @@ export function EditAgentRuntimeDialog({
       : undefined;
   const showStandardEngine = hasMultipleLocalPiEngines(localPiModels);
   const unavailableModelLabel =
-    (localModels.data?.available
-      ? localModels.data.models.find(
-          (item) =>
-            normalizeLocalPiModel(item.model.pi_model) ===
-            normalizeLocalPiModel(model),
+    (selection.runtimeType === "pi" && localModels.data?.available
+      ? localModels.data.models.find((item) =>
+          isSameLocalPiModel(item.model.pi_model, model),
         )?.model.name
       : undefined) ?? model;
   const loading = computers.isPending;

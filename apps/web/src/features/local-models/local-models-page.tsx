@@ -146,7 +146,7 @@ import {
   useModelSourceSwitch,
 } from "./model-source-panel";
 import { SubscriptionPanel } from "./subscription-panel";
-import { normalizeLocalPiModel } from "@/features/rooms/members/use-agent-model-selection";
+import { isSameLocalPiModel } from "@/features/rooms/members/use-agent-model-selection";
 import {
   modelSourceQueryKey,
   modelSourceQueryOptions,
@@ -1459,9 +1459,7 @@ function Library({
               );
               const matches =
                 onThisComputerPi &&
-                Boolean(item.model.pi_model) &&
-                normalizeLocalPiModel(item.model.pi_model) ===
-                  normalizeLocalPiModel(updated.runtime.model);
+                isSameLocalPiModel(item.model.pi_model, updated.runtime.model);
               return {
                 ...item,
                 used_by: matches
@@ -1781,8 +1779,7 @@ function Library({
     (entry.status === "loaded" || entry.status === "idle") &&
     Boolean(
       status.runtime_model &&
-      (normalizeLocalPiModel(entry.model.pi_model) ===
-        normalizeLocalPiModel(status.runtime_model) ||
+      (isSameLocalPiModel(entry.model.pi_model, status.runtime_model) ||
         entry.model.id === status.runtime_model),
     );
 

@@ -11,6 +11,7 @@ import { MemoryRouter } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 
 import { localComputersQueryKey } from "@/features/local-computer/local-computer-queries";
+import { localModelsQueryKey } from "@/features/local-models/local-models-queries";
 import type {
   TeamHubLocalComputerPage,
   TeamHubTenantAgent,
@@ -1700,6 +1701,87 @@ describe("EditAgentRuntimeDialog", () => {
     expect(
       llamaOption.querySelector('[data-model-state="idle"]'),
     ).not.toBeNull();
+  });
+
+  it("does not match cached uninstalled local models when displaying an unavailable non-Pi model", async () => {
+    const computer = localComputer("computer-old", "Old Mac", "online");
+    computer.runtimes = [
+      ...computer.runtimes,
+      {
+        error_code: "RUNTIME_AUTHENTICATION_REQUIRED",
+        message: "Pi login required",
+        models: [],
+        status: "authentication_required",
+        type: "pi",
+      },
+      {
+        models: [{ id: "neon", label: "Neon" }],
+        status: "ready",
+        type: "antigravity",
+      },
+    ];
+    const registration = localCodexAgent();
+    registration.runtime = {
+      model: "removed-neon",
+      placement: {
+        computer_id: "computer-old",
+        runtime_type: "antigravity",
+        type: "local",
+        workspace_grant_id: "grant-workspace",
+      },
+    };
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(
+      localModelsQueryKey("tenant-northstar", "computer-old"),
+      {
+        available: true,
+        computer: {
+          computer_id: "computer-old",
+          display_name: "Old Mac",
+          status: "online",
+        },
+        models: [
+          {
+            model: {
+              availability: { downloadable: true },
+              display_name: "Inkling 2 Mini",
+              id: "inkling-2-mini:UD-Q4_K_M",
+              name: "Inkling 2 Mini (UD-Q4_K_M)",
+              pi_model: undefined,
+              state: "absent",
+            },
+            used_by: [],
+          },
+          {
+            model: {
+              availability: { downloadable: true },
+              display_name: "Blank Selector Model",
+              id: "blank:Q4_K_M",
+              name: "Blank Selector Model",
+              pi_model: "",
+              state: "absent",
+            },
+            used_by: [],
+          },
+        ],
+        pools: [],
+        viewer_is_owner: true,
+      },
+    );
+
+    renderDialog({
+      computersOverride: { items: [computer] },
+      onSave: vi.fn(),
+      queryClient,
+      registration,
+    });
+
+    await waitFor(() =>
+      expect(setting("Model")).toHaveTextContent("removed-neon · Unavailable"),
+    );
+    expect(setting("Model")).not.toHaveTextContent("Inkling 2 Mini");
   });
 });
 
