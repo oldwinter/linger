@@ -122,7 +122,7 @@ func (a *App) listTenantAgentMemoryHistory(c *gin.Context) {
 	}
 	limit := int32(30)
 	if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
-		parsed, err := strconv.Atoi(raw)
+		parsed, err := strconv.ParseInt(raw, 10, 32)
 		if err != nil || parsed < 1 || parsed > 100 {
 			a.writeError(c, http.StatusBadRequest, "INVALID_PAGE", "invalid pagination parameters")
 			return
