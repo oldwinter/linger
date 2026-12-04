@@ -22,8 +22,8 @@ import (
 // TestProactiveHerdrEventsAreJudgedLikeAppEventsUnderTheirComputer checks that
 // a herdr pane state reported by the Human's own Local Computer is admitted by
 // that Computer instead of an app grant, then judged like a mail: once per
-// pane state a day, only recorded in quiet hours or past the daily limit, and
-// dropped once the Computer is removed.
+// pane state a day, deferred to tracking during quiet hours (with no daily
+// reminder limit outside quiet hours), and dropped once the Computer is removed.
 func TestProactiveHerdrEventsAreJudgedLikeAppEventsUnderTheirComputer(t *testing.T) {
 	allowParallelIntegrationTest(t)
 	env, pool := newConnectedAnotherMeEnv(t, nil)
@@ -39,7 +39,7 @@ func TestProactiveHerdrEventsAreJudgedLikeAppEventsUnderTheirComputer(t *testing
 		return "[Proactive event: decide yourself]", nil
 	}
 	at := func(hour int) func() time.Time {
-		return func() time.Time { return time.Date(2026, 11, 13, hour-8, 0, 0, 0, time.UTC) } // Beijing hour
+		return func() time.Time { return time.Date(2026, 11, 13, hour, 0, 0, 0, time.Local) }
 	}
 	day := proactive.New(pool, judge, nil).WithClock(at(10))
 	night := proactive.New(pool, judge, nil).WithClock(at(1))
@@ -59,9 +59,9 @@ func TestProactiveHerdrEventsAreJudgedLikeAppEventsUnderTheirComputer(t *testing
 	if outcome, err := day.HandleEvent(t.Context(), blocked(5)); err != nil || outcome.Skipped != "already_judged" || wakes("true") != 1 {
 		t.Fatalf("same pane state=%+v err=%v", outcome, err)
 	}
-	// 01:00: the next question is recorded for the morning, not told.
+	// 01:00: the next question is recorded for the morning (deferred until 08:00), not told.
 	if outcome, err := night.HandleEvent(t.Context(), blocked(6)); err != nil || outcome.Skipped != "gated_to_tracking" ||
-		wakes(`body LIKE '%do not tell them now%--state 6 %'`) != 1 {
+		wakes(`body LIKE '%do not tell them now%--state 6 %' AND deliver_at IS NOT NULL AND NOT urgent`) != 1 {
 		t.Fatalf("quiet hours=%+v err=%v", outcome, err)
 	}
 	// A card is how AnotherMe tells the Human about a blocked pane, so TeamHub
@@ -88,18 +88,17 @@ func TestProactiveHerdrEventsAreJudgedLikeAppEventsUnderTheirComputer(t *testing
 	if got := askable(day, 99); got != proactive.HerdrAskUnreported {
 		t.Fatalf("unreported pane state=%v", got)
 	}
-	// Five reminders a day: the four after the first are told, the sixth only recorded.
-	for seq := int64(7); seq <= 10; seq++ {
+	// Outside quiet hours there is no daily reminder limit: additional daytime
+	// pane states (including past the former 5/day threshold) remain allowed.
+	for seq := int64(7); seq <= 11; seq++ {
 		if outcome, err := day.HandleEvent(t.Context(), blocked(seq)); err != nil || outcome.Skipped != "" {
 			t.Fatalf("reminder %d=%+v err=%v", seq, outcome, err)
 		}
 	}
-	if outcome, err := day.HandleEvent(t.Context(), blocked(11)); err != nil || outcome.Skipped != "gated_to_tracking" {
-		t.Fatalf("daily limit=%+v err=%v", outcome, err)
-	}
-	// The daily limit holds for the rest of the day, quiet hours or not.
-	if got, held, told := askable(day, 11), askable(day, 6), askable(day, 7); got != proactive.HerdrAskGated || held != proactive.HerdrAskGated || told != proactive.HerdrAskAllowed {
-		t.Fatalf("past the daily limit: gated=%v earlier gated=%v reminded=%v", got, held, told)
+	// Daytime questions remain askable (including once quiet hours lift for state 6),
+	// while a quiet-hours-only state stays gated while quiet hours still hold.
+	if got, heldDay, heldNight, told := askable(day, 11), askable(day, 6), askable(night, 6), askable(night, 11); got != proactive.HerdrAskAllowed || heldDay != proactive.HerdrAskAllowed || heldNight != proactive.HerdrAskGated || told != proactive.HerdrAskAllowed {
+		t.Fatalf("post-reminder askable: day11=%v day6=%v night6=%v night11=%v", got, heldDay, heldNight, told)
 	}
 
 	// A report is queued for the Computer's owner from TeamHub's record.

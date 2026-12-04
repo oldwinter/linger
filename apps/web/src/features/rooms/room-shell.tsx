@@ -69,7 +69,6 @@ import {
 } from "./route-loading-surface";
 import { TeamHubEventSync } from "./event-sync";
 import { useAnotherMeArrival } from "./another-me-arrived";
-import { AnotherMeArrivedBanner } from "./another-me-arrived-banner";
 import { useAnotherMeNotifications } from "./another-me-notifications";
 import { useRoomMentionNotifications } from "./room-mention-notifications";
 import { useRoomWindowTitle } from "./room-unread-title";
@@ -112,6 +111,9 @@ const RoomAddMembersDialog = lazy(async () => ({
 const MeetingCarryBar = lazy(async () => ({
   default: (await import("@/features/memory/meeting-carry-bar"))
     .MeetingCarryBar,
+}));
+const AnotherMeArrivedBanner = lazy(async () => ({
+  default: (await import("./another-me-arrived-banner")).AnotherMeArrivedBanner,
 }));
 
 const EMPTY_ROOMS: TeamHubRoomListItem[] = [];
@@ -288,11 +290,15 @@ function RoomShellReady({
           tenantId={tenantId}
         />
         {arrived.arrival && anotherMeRoomId ? (
-          <AnotherMeArrivedBanner
-            arrival={arrived.arrival}
-            onDismiss={arrived.dismiss}
-            onOpen={() => openRoom(anotherMeRoomId, arrived.arrival?.messageId)}
-          />
+          <Suspense fallback={null}>
+            <AnotherMeArrivedBanner
+              arrival={arrived.arrival}
+              onDismiss={arrived.dismiss}
+              onOpen={() =>
+                openRoom(anotherMeRoomId, arrived.arrival?.messageId)
+              }
+            />
+          </Suspense>
         ) : null}
       </VoiceModeSessionProvider>
     </VoiceControlProvider>

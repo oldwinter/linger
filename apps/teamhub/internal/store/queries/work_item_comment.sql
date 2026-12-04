@@ -209,3 +209,17 @@ SELECT id, work_item_id, tenant_id, kind, actor_id, from_state, to_state,
        target_actor_id, comment_id, room_id, details, occurred_at
 FROM work_item_activities
 WHERE id=$1 AND work_item_id=$2;
+
+-- name: ListWorkItemCommentsByIDs :many
+SELECT id, work_item_id, tenant_id, author_actor_id, body, segments,
+       version, deleted_at, created_at, updated_at
+FROM work_item_comments
+WHERE work_item_id=sqlc.arg(work_item_id)::text
+  AND id = ANY(sqlc.arg(comment_ids)::text[]);
+
+-- name: ListWorkItemActivitiesByIDs :many
+SELECT id, work_item_id, tenant_id, kind, actor_id, from_state, to_state,
+       target_actor_id, comment_id, room_id, occurred_at, details
+FROM work_item_activities
+WHERE work_item_id=sqlc.arg(work_item_id)::text
+  AND id = ANY(sqlc.arg(activity_ids)::text[]);

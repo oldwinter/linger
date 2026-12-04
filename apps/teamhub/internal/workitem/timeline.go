@@ -13,88 +13,29 @@ import (
 
 type timelineBatchLoader interface {
 	ListCommentsByIDs(ctx context.Context, workItemID string, ids []string) ([]store.WorkItemComment, error)
-	ListActivitiesByIDs(ctx context.Context, workItemID string, ids []string) ([]store.GetWorkItemActivityRow, error)
+	ListActivitiesByIDs(ctx context.Context, workItemID string, ids []string) ([]store.WorkItemActivity, error)
 	ListActorsByIDs(ctx context.Context, tenantID string, actorIDs []string) ([]store.Actor, error)
 }
 
-type poolTimelineBatchLoader struct {
-	pool    store.DBTX
+type storeTimelineBatchLoader struct {
 	queries *store.Queries
 }
 
-func (l poolTimelineBatchLoader) ListCommentsByIDs(ctx context.Context, workItemID string, ids []string) ([]store.WorkItemComment, error) {
-	const query = `
-SELECT id, work_item_id, tenant_id, author_actor_id, body, segments,
-       version, deleted_at, created_at, updated_at
-FROM work_item_comments
-WHERE work_item_id = $1::text
-  AND id = ANY($2::text[])
-`
-	rows, err := l.pool.Query(ctx, query, workItemID, ids)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	comments := make([]store.WorkItemComment, 0, len(ids))
-	for rows.Next() {
-		var record store.WorkItemComment
-		if err := rows.Scan(
-			&record.ID,
-			&record.WorkItemID,
-			&record.TenantID,
-			&record.AuthorActorID,
-			&record.Body,
-			&record.Segments,
-			&record.Version,
-			&record.DeletedAt,
-			&record.CreatedAt,
-			&record.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		comments = append(comments, record)
-	}
-	return comments, rows.Err()
+func (l storeTimelineBatchLoader) ListCommentsByIDs(ctx context.Context, workItemID string, ids []string) ([]store.WorkItemComment, error) {
+	return l.queries.ListWorkItemCommentsByIDs(ctx, store.ListWorkItemCommentsByIDsParams{
+		WorkItemID: workItemID,
+		CommentIds: ids,
+	})
 }
 
-func (l poolTimelineBatchLoader) ListActivitiesByIDs(ctx context.Context, workItemID string, ids []string) ([]store.GetWorkItemActivityRow, error) {
-	const query = `
-SELECT id, work_item_id, tenant_id, kind, actor_id, from_state, to_state,
-       target_actor_id, comment_id, room_id, details, occurred_at
-FROM work_item_activities
-WHERE work_item_id = $1::text
-  AND id = ANY($2::text[])
-`
-	rows, err := l.pool.Query(ctx, query, workItemID, ids)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	activities := make([]store.GetWorkItemActivityRow, 0, len(ids))
-	for rows.Next() {
-		var record store.GetWorkItemActivityRow
-		if err := rows.Scan(
-			&record.ID,
-			&record.WorkItemID,
-			&record.TenantID,
-			&record.Kind,
-			&record.ActorID,
-			&record.FromState,
-			&record.ToState,
-			&record.TargetActorID,
-			&record.CommentID,
-			&record.RoomID,
-			&record.Details,
-			&record.OccurredAt,
-		); err != nil {
-			return nil, err
-		}
-		activities = append(activities, record)
-	}
-	return activities, rows.Err()
+func (l storeTimelineBatchLoader) ListActivitiesByIDs(ctx context.Context, workItemID string, ids []string) ([]store.WorkItemActivity, error) {
+	return l.queries.ListWorkItemActivitiesByIDs(ctx, store.ListWorkItemActivitiesByIDsParams{
+		WorkItemID:  workItemID,
+		ActivityIds: ids,
+	})
 }
 
-func (l poolTimelineBatchLoader) ListActorsByIDs(ctx context.Context, tenantID string, actorIDs []string) ([]store.Actor, error) {
+func (l storeTimelineBatchLoader) ListActorsByIDs(ctx context.Context, tenantID string, actorIDs []string) ([]store.Actor, error) {
 	return l.queries.ListActorsByTenantIDs(ctx, store.ListActorsByTenantIDsParams{
 		TenantID: tenantID,
 		ActorIds: actorIDs,
@@ -131,7 +72,7 @@ func (s *Service) ListTimelineForHuman(ctx context.Context, accountID, workItemI
 	if hasMore {
 		references = references[:limit]
 	}
-	entries, err := assembleTimelineEntries(ctx, poolTimelineBatchLoader{pool: s.pool, queries: queries}, item.TenantID, workItemID, references)
+	entries, err := assembleTimelineEntries(ctx, storeTimelineBatchLoader{queries: queries}, item.TenantID, workItemID, references)
 	if err != nil {
 		return TimelinePage{}, err
 	}
@@ -178,7 +119,7 @@ func assembleTimelineEntries(
 		}
 	}
 
-	activitiesByID := make(map[string]store.GetWorkItemActivityRow, len(activityIDs))
+	activitiesByID := make(map[string]store.WorkItemActivity, len(activityIDs))
 	if len(activityIDs) > 0 {
 		records, err := loader.ListActivitiesByIDs(ctx, workItemID, activityIDs)
 		if err != nil {
@@ -256,7 +197,7 @@ func commentValue(record store.WorkItemComment, author Actor) (Comment, error) {
 	return comment, nil
 }
 
-func activityValue(record store.GetWorkItemActivityRow, actor Actor) (Activity, error) {
+func activityValue(record store.WorkItemActivity, actor Actor) (Activity, error) {
 	details := make(map[string]any)
 	if len(record.Details) > 0 {
 		if err := json.Unmarshal(record.Details, &details); err != nil {

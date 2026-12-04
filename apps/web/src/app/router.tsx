@@ -32,13 +32,16 @@ import {
 } from "@/features/rooms/room-queries";
 import { pickLandingRoom, readLastRoom } from "@/features/rooms/last-room";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
-import { RoomShell } from "@/features/rooms/room-shell";
+import {
+  loadRoomShellRoute,
+  preloadRoomShell,
+} from "@/features/rooms/room-shell-loader";
 import {
   LazyRoomChat,
   preloadRoomChat,
 } from "@/features/rooms/room-chat-loader";
 import { routeLayoutKey } from "@/features/rooms/route-layout-key";
-import { RoomChatLoading } from "@/features/rooms/route-loading-surface";
+import { RoomChatLoading } from "@/features/rooms/room-chat-loading";
 import { shellExtrasMessages } from "@/features/rooms/shell-extras.messages";
 import {
   TeamHubError,
@@ -122,6 +125,7 @@ export function createAppRoutes(
             );
           }
 
+          void preloadRoomShell();
           void preloadRoomChat();
           const roomId = await landingRoomId(
             queryClient,
@@ -243,6 +247,7 @@ export function createAppRoutes(
           ErrorBoundary: PanelRouteErrorSurface,
           loader: withAuthenticationDeadline(async ({ params, request }) => {
             const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
+            void preloadRoomShell();
             void preloadRoomChat();
             const roomId = await landingRoomId(queryClient, client, tenantId);
 
@@ -283,6 +288,7 @@ export function createAppRoutes(
           loader: ({ params }) => {
             const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
             const roomId = requireRoomRouteParam(params.roomId, "Room");
+            void preloadRoomShell();
             void preloadRoomChat();
             // Direct-room composers need this directory. Start it alongside
             // the authoritative Room requests without making it a route gate.
@@ -492,7 +498,7 @@ export function createAppRoutes(
           path: "*",
         },
       ],
-      element: <RoomShell />,
+      lazy: loadRoomShellRoute,
       ErrorBoundary: FullPageRouteErrorSurface,
       HydrateFallback: InitialAppLoading,
       loader: withAuthenticationDeadline(async ({ params, request }) => {

@@ -15,8 +15,9 @@ import (
 	"time"
 )
 
-func shellInvocation(script string) Invocation {
-	return NewInvocation("/bin/sh", []string{"-c", script}).WithEnvironment(map[string]string{"PATH": "/usr/bin:/bin"})
+func shellInvocation(script string, args ...string) Invocation {
+	argv := append([]string{"-c", script}, args...)
+	return NewInvocation("/bin/sh", argv).WithEnvironment(map[string]string{"PATH": "/usr/bin:/bin"})
 }
 
 func TestHelperOutputAndCombinedModes(t *testing.T) {
@@ -36,11 +37,15 @@ func TestHelperOutputAndCombinedModes(t *testing.T) {
 }
 
 func TestHelperCancellationKillsWholeTree(t *testing.T) {
-	receipt := filepath.Join(t.TempDir(), "pids")
+	receiptDir := filepath.Join(t.TempDir(), "dir with spaces")
+	if err := os.MkdirAll(receiptDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	receipt := filepath.Join(receiptDir, "pids")
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		_, err := runOutput(ctx, ownedCommand(ctx, shellInvocation(`sleep 40 & echo "$$ $!" > `+receipt+`; wait`)))
+		_, err := runOutput(ctx, ownedCommand(ctx, shellInvocation(`sleep 40 & echo "$$ $!" > "$1"; wait`, "sh", receipt)))
 		done <- err
 	}()
 	pids := waitForPIDs(t, receipt, 2)
