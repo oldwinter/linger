@@ -138,7 +138,10 @@ func (p *piProcess) writeFrame(frame map[string]any) {
 
 // review judges one call the managed extension asked about. A turn without
 // a reviewer allows every call, as Pi then runs with the Agent's full local
-// authority.
+// authority. Native write/edit calls stay inside ordinary workspace files (or
+// the verified shared Task link) without prompting under default policy mode;
+// any out-of-workspace, protected-path, symlink, or read-only-sweep mutation,
+// as well as shell commands and MCP tools/resources, goes through Reviewer.
 func (t *piTurn) review(payload string) piVerdict {
 	if t.reviewer == nil {
 		return piVerdict{Allow: true}
@@ -150,7 +153,24 @@ func (t *piTurn) review(payload string) piVerdict {
 	if json.Unmarshal([]byte(payload), &call) != nil || call.ToolName == "" {
 		return piVerdict{Message: "The tool call could not be read for permission review"}
 	}
+	if call.ToolName == "write" || call.ToolName == "edit" {
+		if t.reviewer.PolicyMode() != permission.PolicyModeReadOnlySweep &&
+			piWorkspaceFileMutationAllowed(call.Input, t.dir, t.sharedTaskLink) {
+			return piVerdict{Allow: true}
+		}
+		reviewToolName := "Write"
+		if call.ToolName == "edit" {
+			reviewToolName = "Edit"
+		}
+		prepared := prepareToolReview("pi", acpUpdate{}, reviewToolName, false, call.Input, t.dir, t.reviewer, nil)
+		verdict := t.reviewer.Review(t.runCtx, prepared.request)
+		return piVerdict{Allow: verdict.Decision == permission.Allow, Message: verdict.Message}
+	}
 	isCommand := call.ToolName == "bash" || call.ToolName == "powershell"
-	verdict := t.reviewer.Review(t.runCtx, toolReview("pi", call.ToolName, isCommand, call.Input, t.dir))
+	prepared := prepareToolReview("pi", acpUpdate{}, call.ToolName, isCommand, call.Input, t.dir, t.reviewer, nil)
+	if prepared.localDeny {
+		return piVerdict{Allow: false, Message: prepared.denyMsg}
+	}
+	verdict := t.reviewer.Review(t.runCtx, prepared.request)
 	return piVerdict{Allow: verdict.Decision == permission.Allow, Message: verdict.Message}
 }

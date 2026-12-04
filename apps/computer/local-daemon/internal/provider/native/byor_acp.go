@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
@@ -468,6 +469,13 @@ type byorACPTurn struct {
 	output      strings.Builder
 	sawActivity bool
 	tools       map[string]BackgroundTool
+	transcript  acpTranscriptBuffer
+}
+
+func (t *byorACPTurn) transcriptSnapshot() []permission.TranscriptEntry {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.transcript.snapshot()
 }
 
 func (t *byorACPTurn) emit(event Event) {
@@ -483,7 +491,7 @@ func (t *byorACPTurn) handleFrame(frame acpFrame) {
 		t.handleSessionUpdate(frame.Params)
 	case "session/request_permission":
 		if len(frame.ID) > 0 {
-			t.handlePermissionRequest(frame.ID, frame.Params)
+			go t.handlePermissionRequest(frame.ID, frame.Params)
 		}
 	default:
 		if len(frame.ID) > 0 {
@@ -494,31 +502,34 @@ func (t *byorACPTurn) handleFrame(frame acpFrame) {
 
 func (t *byorACPTurn) handlePermissionRequest(id json.RawMessage, params json.RawMessage) {
 	var req struct {
-		Options []struct {
-			OptionID string `json:"optionId"`
-			Kind     string `json:"kind"`
-		} `json:"options"`
+		ToolCall acpUpdate             `json:"toolCall"`
+		Options  []acpPermissionOption `json:"options"`
 	}
 	if json.Unmarshal(params, &req) != nil || len(req.Options) == 0 {
-		_ = t.proc.conn.respond(id, map[string]any{"outcome": map[string]any{"outcome": "cancelled"}})
+		_ = t.proc.conn.respond(id, acpPermissionOutcome(nil, false))
 		return
 	}
-	chosen := ""
-	for _, opt := range req.Options {
-		if opt.Kind == "allow_once" || opt.Kind == "allow_always" {
-			chosen = opt.OptionID
-			break
+	allow := false
+	if reviewer := t.runSpec.PermissionReviewer; reviewer != nil {
+		toolName := antigravityToolName(req.ToolCall)
+		input := normalizeToolInput(antigravityInput(req.ToolCall.RawInput))
+		isCmd := isACPCommandCall(req.ToolCall, toolName, input)
+		prepared := prepareToolReview(
+			t.spec.Kind,
+			req.ToolCall,
+			toolName,
+			isCmd,
+			input,
+			t.runSpec.Dir,
+			reviewer,
+			t.transcriptSnapshot(),
+		)
+		if !prepared.localDeny {
+			verdict := reviewer.Review(t.runCtx, prepared.request)
+			allow = verdict.Decision == permission.Allow
 		}
 	}
-	if chosen == "" {
-		chosen = req.Options[0].OptionID
-	}
-	_ = t.proc.conn.respond(id, map[string]any{
-		"outcome": map[string]any{
-			"outcome":  "selected",
-			"optionId": chosen,
-		},
-	})
+	_ = t.proc.conn.respond(id, acpPermissionOutcome(req.Options, allow))
 }
 
 func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
@@ -544,6 +555,7 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 		id := t.textID
 		t.sawActivity = true
 		t.output.WriteString(text)
+		t.transcript.appendAssistantChunk(text)
 		t.mu.Unlock()
 		t.emit(Event{Kind: EventText, ObservedAt: observed, ID: id, ModelMessageID: update.MessageID, Body: text})
 	case "agent_thought_chunk":
@@ -560,6 +572,7 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 		t.sawActivity = true
 		t.textID = ""
 		t.tools[update.ToolCallID] = BackgroundTool{CallID: callID, ToolName: toolName, StartedAt: observed}
+		t.transcript.appendToolCall(toolName, update.RawInput)
 		t.mu.Unlock()
 		t.emit(Event{
 			Kind:          EventToolCall,
@@ -581,7 +594,7 @@ func (t *byorACPTurn) emitToolResult(update acpUpdate, observed time.Time) {
 		return
 	}
 	t.mu.Lock()
-	_, open := t.tools[update.ToolCallID]
+	bgTool, open := t.tools[update.ToolCallID]
 	delete(t.tools, update.ToolCallID)
 	t.mu.Unlock()
 	if !open {
@@ -591,6 +604,9 @@ func (t *byorACPTurn) emitToolResult(update acpUpdate, observed time.Time) {
 	if output == "" && len(update.RawOutput) > 0 && string(update.RawOutput) != "null" {
 		output = piText(update.RawOutput)
 	}
+	t.mu.Lock()
+	t.transcript.appendToolResult(bgTool.ToolName, output)
+	t.mu.Unlock()
 	t.emit(Event{
 		Kind:         EventToolOutput,
 		ObservedAt:   observed,

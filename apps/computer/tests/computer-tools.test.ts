@@ -151,8 +151,15 @@ it("asks the Daemon about Pi commands and MCP calls and blocks unless allowed", 
 
   expect(reviewedTool("bash")).toBe(true);
   expect(reviewedTool("powershell")).toBe(true);
+  expect(reviewedTool("write")).toBe(true);
+  expect(reviewedTool("edit")).toBe(true);
   expect(reviewedTool("mcp__computer__click")).toBe(true);
+  expect(reviewedTool("list_mcp_resources")).toBe(true);
+  expect(reviewedTool("read_mcp_resource")).toBe(true);
   expect(reviewedTool("read")).toBe(false);
+  expect(reviewedTool("grep")).toBe(false);
+  expect(reviewedTool("find")).toBe(false);
+  expect(reviewedTool("ls")).toBe(false);
 
   expect(
     await reviewToolCall({ toolName: "read", input: {} }, ui("")),
@@ -168,6 +175,36 @@ it("asks the Daemon about Pi commands and MCP calls and blocks unless allowed", 
     { title: PERMISSION_REVIEW, call: bash },
     { title: PERMISSION_REVIEW, call: powershell },
   ]);
+  expect(
+    await reviewToolCall(
+      {
+        toolName: "write",
+        input: { path: "~/.ssh/authorized_keys", content: "ssh-ed25519 AAAA" },
+      },
+      ui(JSON.stringify({ allow: false, message: "outside workspace" })),
+    ),
+  ).toEqual({ block: true, reason: "outside workspace" });
+  expect(
+    await reviewToolCall(
+      {
+        toolName: "edit",
+        input: { path: "../outside.txt", oldText: "a", newText: "b" },
+      },
+      ui(undefined),
+    ),
+  ).toEqual({ block: true, reason: "edit was not approved" });
+  expect(
+    await reviewToolCall(
+      { toolName: "list_mcp_resources", input: { server: "docs" } },
+      ui(JSON.stringify({ allow: false, message: "resource list denied" })),
+    ),
+  ).toEqual({ block: true, reason: "resource list denied" });
+  expect(
+    await reviewToolCall(
+      { toolName: "read_mcp_resource", input: { uri: "secret://item" } },
+      ui(undefined),
+    ),
+  ).toEqual({ block: true, reason: "read_mcp_resource was not approved" });
   expect(
     await reviewToolCall(
       powershell,

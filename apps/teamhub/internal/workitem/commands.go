@@ -195,6 +195,9 @@ func (s *Service) TransitionForHuman(ctx context.Context, accountID, workItemID,
 	} else if found {
 		return replay, commitResult(ctx, command.tx, replay)
 	}
+	if err := lockDeliveryScope(ctx, command.tx, command.queries, command.item); err != nil {
+		return Result[Item]{}, err
+	}
 	if command.item.Kind == "task" && command.item.TaskExecutionGeneration.Valid {
 		return Result[Item]{}, ErrConflict
 	}

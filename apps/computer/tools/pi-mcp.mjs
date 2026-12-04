@@ -603,12 +603,15 @@ export const MCP_SYNC_COMMAND = "linger-sync-mcp";
 export const MCP_SYNC_DIALOG = "linger.mcp_sync";
 
 // reviewedTool reports whether a call goes to the Daemon's permission review:
-// shell commands and MCP tools.
+// shell commands, native file mutations, MCP tools, and MCP resource tools.
 export function reviewedTool(toolName) {
+  if (typeof toolName !== "string") return false;
   return (
     toolName === "bash" ||
     toolName === "powershell" ||
-    toolName.startsWith("mcp__")
+    toolName === "write" ||
+    toolName === "edit" ||
+    isMcpToolName(toolName)
   );
 }
 
