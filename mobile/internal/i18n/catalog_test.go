@@ -387,6 +387,16 @@ func TestLabelHelpersAndWindowTitle(t *testing.T) {
 		{"SearchSourceLabel", SearchSourceLabel("work_item"), "work_item"},
 		{"StatusLabel.browser_unavailable", StatusLabel("browser_unavailable"), "browser_unavailable"},
 		{"StatusLabel.loading_local_model", StatusLabel("loading_local_model"), "loading_local_model"},
+		{"SystemPermissionLabel.screen_recording", SystemPermissionLabel("screen_recording"), "screen_recording"},
+		{"SystemPermissionLabel.accessibility", SystemPermissionLabel("accessibility"), "accessibility"},
+		{"SystemPermissionLabel.microphone", SystemPermissionLabel("microphone"), "microphone"},
+		{"TelemetryBottleneckLabel.memory_bw_bound", TelemetryBottleneckLabel("memory_bw_bound"), "memory_bw_bound"},
+		{"TelemetryBottleneckLabel.kv_cache_bound", TelemetryBottleneckLabel("kv_cache_bound"), "kv_cache_bound"},
+		{"TelemetryBottleneckLabel.vram_pressure", TelemetryBottleneckLabel("vram_pressure"), "vram_pressure"},
+		{"TelemetryBottleneckLabel.thermal_throttled", TelemetryBottleneckLabel("thermal_throttled"), "thermal_throttled"},
+		{"TelemetryBottleneckLabel.prefill_compute_bound", TelemetryBottleneckLabel("prefill_compute_bound"), "prefill_compute_bound"},
+		{"TelemetryBottleneckLabel.healthy", TelemetryBottleneckLabel("healthy"), "healthy"},
+		{"TelemetryBottleneckLabel.idle", TelemetryBottleneckLabel("idle"), "idle"},
 	}
 	for _, tc := range checks {
 		if tc.got == "" || tc.got == tc.raw {
@@ -403,6 +413,7 @@ func TestCatalogLingerXBrandingInvariant(t *testing.T) {
 		"Linger Mobile",
 		"Linger Desktop",
 		"Linger Host",
+		"Linger Chrome",
 		"Linger \u79fb\u52a8\u7aef",
 		"Linger \u684c\u9762\u7aef",
 		"Linger \u4e3b\u673a",
@@ -418,6 +429,24 @@ func TestCatalogLingerXBrandingInvariant(t *testing.T) {
 				if strings.Contains(v, bad) {
 					t.Errorf("%s.json key %q contains legacy pre-rebrand string %q: %q", loc, k, bad, v)
 				}
+			}
+		}
+	}
+
+	zhForbidden := []string{
+		"TLS \u5df2\u56fa\u5b9a",
+		"\u4fbf\u7b3a",
+		"\u60a8",
+		"\u6253\u5f00\u914d\u5bf9",
+	}
+	zhMap := loadRawCatalog(t, LocaleZhHans)
+	for k, v := range zhMap {
+		if k == "@@locale" {
+			continue
+		}
+		for _, bad := range zhForbidden {
+			if strings.Contains(v, bad) {
+				t.Errorf("zh-Hans.json key %q contains disallowed legacy/jargon term %q: %q", k, bad, v)
 			}
 		}
 	}

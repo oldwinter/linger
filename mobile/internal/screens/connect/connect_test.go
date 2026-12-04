@@ -9,6 +9,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/discovery"
+	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/screens/connect"
 	"github.com/oldwinter/linger/mobile/internal/state"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
@@ -278,4 +279,132 @@ func TestConnectionHubGoldenSnapshots(t *testing.T) {
 	}
 	ttDark := testutil.NewPhoneTester(darkView, testutil.StandardMobileViewports[1])
 	testutil.MatchGolden(t, ttDark, "testdata/connect_pair_dark_390x844.png")
+}
+
+func TestPINPairingNormalizesSpacesAndDistinguishesWrongPINError(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+	i18n.SetPreference(config.LanguageEN)
+
+	// 1. Unit check PIN normalization and validation.
+	for _, tc := range []struct {
+		raw   string
+		norm  string
+		valid bool
+	}{
+		{"482 910", "482910", true},
+		{"  482-910 ", "482910", true},
+		{"482\u00a0910", "482910", true},
+		{"482910", "482910", true},
+		{"482 91", "48291", false},
+		{"482 91a", "48291a", false},
+		{"482 910 1", "4829101", false},
+	} {
+		if got := state.NormalizePairingPIN(tc.raw); got != tc.norm {
+			t.Errorf("NormalizePairingPIN(%q) = %q, want %q", tc.raw, got, tc.norm)
+		}
+		if got := state.IsValidPairingPIN(tc.raw); got != tc.valid {
+			t.Errorf("IsValidPairingPIN(%q) = %v, want %v", tc.raw, got, tc.valid)
+		}
+	}
+
+	// 2. End-to-end UI flow: wrong spaced PIN shows wrong-PIN copy (never "Session expired");
+	//    correct spaced PIN ("482 910") enables Confirm & Pair and completes pairing!
+	store, hub := newTestStoreAndHub(t)
+	srv, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	defer srv.Close()
+
+	hostPort := strings.TrimPrefix(srv.URL, "https://")
+	host, portStr, _ := strings.Cut(hostPort, ":")
+	var port int
+	for _, ch := range portStr {
+		port = port*10 + int(ch-'0')
+	}
+	store.InjectDiscoveredHosts([]discovery.DiscoveredHost{
+		{
+			InstanceName:   "studio-mac._linger._tcp.local.",
+			HostID:         srv.HostID,
+			Name:           "Studio Mac",
+			Host:           host,
+			Port:           port,
+			TLS:            true,
+			TLSFingerprint: srv.Fingerprint,
+			PairingOpen:    true,
+			LastSeen:       time.Now(),
+		},
+	})
+	hub.SelectSegment(1)
+
+	view := func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ui.Column(c).Fill().Background(c.Theme().Background).Children(func() {
+			hub.View(c)
+		})
+	}
+	tt := testutil.NewPhoneTester(view, testutil.StandardMobileViewports[1])
+	tt.Frame()
+
+	// Tap "PIN Pair" on discovered Studio Mac host.
+	if err := tt.Click(i18n.T("connect.pin_pair")); err != nil {
+		t.Fatalf("click PIN Pair: %v (texts=%v)", err, tt.Texts())
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		tt.Advance(200 * time.Millisecond)
+		tt.Frame()
+		if tt.HasText(srv.ShortCode) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText(srv.ShortCode) {
+		t.Fatalf("expected TOFU short fingerprint %q in PIN sheet, texts=%v", srv.ShortCode, tt.Texts())
+	}
+
+	// Type a WRONG 6-digit PIN formatted with a middle space ("000 000").
+	pinField, ok := tt.AccessByRole(ui.RoleTextField, i18n.T("connect.pin_input_label"))
+	if !ok {
+		t.Fatalf("missing PIN input field, texts=%v", tt.Texts())
+	}
+	tt.ClickAt(pinField.Bounds.X+pinField.Bounds.W/2, pinField.Bounds.Y+pinField.Bounds.H/2)
+	tt.Type("000 000")
+	tt.Frame()
+
+	// Confirm & Pair MUST be enabled for spaced 6-digit PIN "000 000".
+	confirmBtn, ok := tt.AccessByRole(ui.RoleButton, i18n.T("connect.confirm_pair"))
+	if !ok || confirmBtn.Disabled {
+		t.Fatalf("expected Confirm & Pair enabled for spaced 6-digit PIN, found=%v disabled=%v", ok, confirmBtn.Disabled)
+	}
+	if err := tt.Click(i18n.T("connect.confirm_pair")); err != nil {
+		t.Fatalf("click Confirm & Pair (wrong PIN): %v", err)
+	}
+	wrongMsg := i18n.T("err.pairing_invalid_code")
+	expiredMsg := i18n.T("err.session_expired")
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText(wrongMsg) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText(wrongMsg) {
+		t.Fatalf("expected wrong-PIN error %q, texts=%v", wrongMsg, tt.Texts())
+	}
+	if tt.HasText(expiredMsg) {
+		t.Fatalf("wrong PIN must NEVER show Session expired %q, texts=%v", expiredMsg, tt.Texts())
+	}
+
+	// Now pair via Store with Desktop's spaced format ("482 910") and confirm pairing succeeds.
+	spacedValidPIN := srv.PairPIN[:3] + " " + srv.PairPIN[3:]
+	prof, err := store.PairWithPIN(context.Background(), srv.URL, spacedValidPIN, srv.Fingerprint, false)
+	if err != nil {
+		t.Fatalf("PairWithPIN(%q) failed: %v", spacedValidPIN, err)
+	}
+	if prof.ID != srv.HostID {
+		t.Fatalf("unexpected paired profile: %+v", prof)
+	}
 }

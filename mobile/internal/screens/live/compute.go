@@ -843,7 +843,7 @@ func (ctl *Controller) viewPermissionsSheet(c *ui.Context, snap state.Snapshot) 
 								tone = components.ToneSuccess
 							}
 							ui.Row(c.Key(p.ID)).FillWidth().MinHeight(44).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-								ui.Text(c, p.ID).FontSize(13).TextColor(t.Text).Grow(1).Basis(0)
+								ui.Text(c, i18n.SystemPermissionLabel(p.ID)).FontSize(13).TextColor(t.Text).Grow(1).Basis(0)
 								components.StatusPill(c, i18n.StatusLabel(p.State), tone)
 								if p.State != "granted" {
 									action := "open_settings"

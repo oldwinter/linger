@@ -858,7 +858,7 @@ func (h *Hub) viewPINSheet(c *ui.Context) {
 						i18n.T("connect.plain_http_mode_hint"), "", nil)
 				}
 
-				components.FormField(c, i18n.T("connect.pin_input_label"), "123456", &h.pinCode, false)
+				components.FormField(c, i18n.T("connect.pin_input_label"), "123 456", &h.pinCode, false)
 
 				confirmedFP := ""
 				tofuReady := false
@@ -870,11 +870,12 @@ func (h *Hub) viewPINSheet(c *ui.Context) {
 				} else {
 					tofuReady = plain && tofu != nil
 				}
-				canPair := !busy && tofuReady && len(strings.TrimSpace(h.pinCode)) == 6
+				normalizedPIN := state.NormalizePairingPIN(h.pinCode)
+				canPair := !busy && tofuReady && state.IsValidPairingPIN(normalizedPIN)
 				btn := components.PrimaryTouchButton(c, i18n.T("connect.confirm_pair"), !canPair)
 				btn.FillWidth()
 				if btn.Clicked() {
-					h.pairPINAsync(targetURL, h.pinCode, confirmedFP, plain)
+					h.pairPINAsync(targetURL, normalizedPIN, confirmedFP, plain)
 				}
 			})
 		})

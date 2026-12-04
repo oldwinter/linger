@@ -94,17 +94,24 @@ type Controller struct {
 	mailError string
 
 	// Room Inspector sheet
-	inspectorOpen   bool
-	inspectorTab    int // 0: Info, 1: Members, 2: Pins & Docs, 3: team.md & Shares
-	inspectorRoomID string
-	inspMembers     []api.RoomMember
-	inspPins        []api.Message
-	inspDocs        []api.Document
-	inspTeamMd      *api.TeamMdDocument
-	inspShares      []api.RoomHistoryShare
-	inspEditName    string
-	inspEditDesc    string
-	inspBusy        bool
+	inspectorOpen          bool
+	inspectorTab           int // 0: Info, 1: Members, 2: Pins & Docs, 3: team.md & Shares
+	inspectorRoomID        string
+	inspMembers            []api.RoomMember
+	inspPins               []api.Message
+	inspDocs               []api.Document
+	inspTeamMd             *api.TeamMdDocument
+	inspShares             []api.RoomHistoryShare
+	inspEditName           string
+	inspEditDesc           string
+	inspBusy               bool
+	inspError              string
+	inspDeleteRoomOpen     bool
+	inspDeleteRoomName     string
+	inspRemoveMemberOpen   bool
+	inspRemoveMemberTarget api.RoomMember
+	inspRevokeShareOpen    bool
+	inspRevokeShareTarget  api.RoomHistoryShare
 
 	// Live Run Watch, Run History & Background Tasks state
 	watchRoomID         string

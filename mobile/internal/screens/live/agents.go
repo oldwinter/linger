@@ -115,6 +115,7 @@ func (ctl *Controller) openAgentDetail(ag api.TenantAgent, tenantID string) {
 	ctl.agentEditInstr = ag.Instructions
 	ctl.agentEditModel = ag.Runtime.Model
 	ctl.agentBindings = nil
+	ctl.agentError = ""
 	ctl.agentSheetOpen = true
 	ctl.mu.Unlock()
 
@@ -125,8 +126,11 @@ func (ctl *Controller) openAgentDetail(ag api.TenantAgent, tenantID string) {
 		}
 		if bindings, err := cl.ListAgentSkillBindings(context.Background(), tenantID, ag.Actor.ID); err == nil {
 			ctl.mu.Lock()
-			ctl.agentBindings = bindings
+			if ctl.selectedAgent != nil && ctl.selectedAgent.Actor.ID == ag.Actor.ID {
+				ctl.agentBindings = bindings
+			}
 			ctl.mu.Unlock()
+			ctl.store.Notify()
 		}
 	}()
 }
@@ -141,6 +145,7 @@ func (ctl *Controller) viewAgentDetailSheet(c *ui.Context, snap state.Snapshot) 
 		ag := ctl.selectedAgent
 		bindings := append([]api.AgentSkillBinding(nil), ctl.agentBindings...)
 		busy := ctl.agentBusy
+		agentErr := ctl.agentError
 		ctl.mu.Unlock()
 		if ag == nil {
 			return
@@ -168,6 +173,9 @@ func (ctl *Controller) viewAgentDetailSheet(c *ui.Context, snap state.Snapshot) 
 						ctl.openDirectAgentChat(ag.Actor.ID)
 					}
 				})
+				if agentErr != "" {
+					components.ErrorInline(c, agentErr, nil)
+				}
 
 				components.FormField(c, i18n.T("live.agents.name_label"), i18n.T("live.agents.name_placeholder"), &ctl.agentEditName, false)
 				components.FormField(c, i18n.T("live.agents.desc_label"), i18n.T("live.agents.desc_placeholder"), &ctl.agentEditDesc, false)
@@ -274,13 +282,38 @@ func (ctl *Controller) viewDeleteAgentConfirm(c *ui.Context) {
 			}
 			components.HapticWarning()
 			tenantID := ctl.store.Snapshot().TenantID
+			ctl.mu.Lock()
+			ctl.agentBusy = true
+			ctl.agentError = ""
+			ctl.mu.Unlock()
+			ctl.store.Notify()
 			go func() {
-				if cl := ctl.store.Client(); cl != nil && tenantID != "" {
-					_ = cl.DeleteTenantAgent(context.Background(), tenantID, ag.Actor.ID)
-					_ = ctl.store.RefreshActiveHost(context.Background())
+				cl := ctl.store.Client()
+				if cl == nil || tenantID == "" {
+					msg := i18n.T("state.err.not_connected")
+					ctl.mu.Lock()
+					ctl.agentBusy = false
+					ctl.agentError = msg
+					ctl.mu.Unlock()
+					ctl.store.SetTransientError(msg)
+					ctl.store.Notify()
+					return
 				}
+				if err := cl.DeleteTenantAgent(context.Background(), tenantID, ag.Actor.ID); err != nil {
+					msg := api.PresentError(err)
+					ctl.mu.Lock()
+					ctl.agentBusy = false
+					ctl.agentError = msg
+					ctl.mu.Unlock()
+					ctl.store.SetTransientError(msg)
+					ctl.store.Notify()
+					return
+				}
+				_ = ctl.store.RefreshActiveHost(context.Background())
 				ctl.store.EnqueueUI(func() {
 					ctl.mu.Lock()
+					ctl.agentBusy = false
+					ctl.agentError = ""
 					ctl.agentSheetOpen = false
 					ctl.selectedAgent = nil
 					ctl.mu.Unlock()
@@ -306,39 +339,55 @@ func (ctl *Controller) openDirectAgentChat(actorID string) {
 func (ctl *Controller) saveAgentChangesAsync(tenantID string, ag api.TenantAgent) {
 	ctl.mu.Lock()
 	ctl.agentBusy = true
+	ctl.agentError = ""
 	name := strings.TrimSpace(ctl.agentEditName)
 	desc := strings.TrimSpace(ctl.agentEditDesc)
 	instr := ctl.agentEditInstr
 	model := strings.TrimSpace(ctl.agentEditModel)
 	ctl.mu.Unlock()
+	ctl.store.Notify()
 
 	go func() {
+		defer func() {
+			ctl.mu.Lock()
+			ctl.agentBusy = false
+			ctl.mu.Unlock()
+			ctl.store.Notify()
+		}()
 		cl := ctl.store.Client()
-		if cl != nil && tenantID != "" {
-			body := map[string]any{
-				"expected_configuration_revision": ag.ConfigurationRevision,
-				"name":                            name,
-				"description":                     desc,
-				"instructions":                    instr,
-			}
-			if model != "" {
-				body["runtime"] = map[string]any{"model": model}
-			}
-			updated, err := cl.UpdateTenantAgent(context.Background(), tenantID, ag.Actor.ID, body)
-			if err == nil {
-				_ = ctl.store.RefreshActiveHost(context.Background())
-				ctl.mu.Lock()
-				cp := updated
-				ctl.selectedAgent = &cp
-				ctl.mu.Unlock()
-				ctl.setNotice(i18n.Tf("live.agents.toast.saved", map[string]any{"name": name}))
-			} else {
-				ctl.store.SetTransientError(api.PresentError(err))
-			}
+		if cl == nil || tenantID == "" {
+			msg := i18n.T("state.err.not_connected")
+			ctl.mu.Lock()
+			ctl.agentError = msg
+			ctl.mu.Unlock()
+			ctl.store.SetTransientError(msg)
+			return
 		}
-		ctl.mu.Lock()
-		ctl.agentBusy = false
-		ctl.mu.Unlock()
+		body := map[string]any{
+			"expected_configuration_revision": ag.ConfigurationRevision,
+			"name":                            name,
+			"description":                     desc,
+			"instructions":                    instr,
+		}
+		if model != "" {
+			body["runtime"] = map[string]any{"model": model}
+		}
+		updated, err := cl.UpdateTenantAgent(context.Background(), tenantID, ag.Actor.ID, body)
+		if err == nil {
+			_ = ctl.store.RefreshActiveHost(context.Background())
+			ctl.mu.Lock()
+			cp := updated
+			ctl.selectedAgent = &cp
+			ctl.agentError = ""
+			ctl.mu.Unlock()
+			ctl.setNotice(i18n.Tf("live.agents.toast.saved", map[string]any{"name": name}))
+		} else {
+			msg := api.PresentError(err)
+			ctl.mu.Lock()
+			ctl.agentError = msg
+			ctl.mu.Unlock()
+			ctl.store.SetTransientError(msg)
+		}
 	}()
 }
 
@@ -354,10 +403,13 @@ func (ctl *Controller) createAgentAsync(tenantID string) {
 		body["runtime"] = map[string]any{"model": m}
 	}
 	ctl.mu.Unlock()
+	ctl.store.Notify()
 
 	go func() {
 		cl := ctl.store.Client()
-		if cl != nil && tenantID != "" {
+		if cl == nil || tenantID == "" {
+			ctl.store.SetTransientError(i18n.T("state.err.not_connected"))
+		} else {
 			ag, err := cl.CreateTenantAgent(context.Background(), tenantID, body)
 			if err == nil {
 				_ = ctl.store.RefreshActiveHost(context.Background())
@@ -390,28 +442,44 @@ func (ctl *Controller) toggleAgentSkillAsync(tenantID, agentID string, sk api.Sk
 			break
 		}
 	}
+	ctl.agentError = ""
 	ctl.mu.Unlock()
 
 	go func() {
+		defer ctl.store.Notify()
 		cl := ctl.store.Client()
 		if cl == nil || tenantID == "" {
+			msg := i18n.T("state.err.not_connected")
+			ctl.mu.Lock()
+			ctl.agentError = msg
+			ctl.mu.Unlock()
+			ctl.store.SetTransientError(msg)
 			return
 		}
+		var opErr error
 		if enable {
-			_, _ = cl.PutAgentSkillBinding(context.Background(), tenantID, agentID, sk.SkillID, api.AgentSkillBindingPutRequest{
+			_, opErr = cl.PutAgentSkillBinding(context.Background(), tenantID, agentID, sk.SkillID, api.AgentSkillBindingPutRequest{
 				Config:                 map[string]any{},
 				Enabled:                true,
 				ExpectedBindingVersion: bindingVer,
 				ManifestVersion:        sk.ManifestVersion,
 			})
 		} else {
-			_ = cl.DeleteAgentSkillBinding(context.Background(), tenantID, agentID, sk.SkillID, bindingVer)
+			opErr = cl.DeleteAgentSkillBinding(context.Background(), tenantID, agentID, sk.SkillID, bindingVer)
+		}
+		if opErr != nil {
+			msg := api.PresentError(opErr)
+			ctl.mu.Lock()
+			ctl.agentError = msg
+			ctl.mu.Unlock()
+			ctl.store.SetTransientError(msg)
 		}
 		if bindings, err := cl.ListAgentSkillBindings(context.Background(), tenantID, agentID); err == nil {
 			ctl.mu.Lock()
-			ctl.agentBindings = bindings
+			if ctl.selectedAgent != nil && ctl.selectedAgent.Actor.ID == agentID {
+				ctl.agentBindings = bindings
+			}
 			ctl.mu.Unlock()
-			ctl.store.Notify()
 		}
 	}()
 }

@@ -775,7 +775,7 @@ func renderComputerPermissionCard(
 			StatusPill(c, v.Subject, ToneInfo)
 		}
 		for _, perm := range v.Permissions {
-			StatusPill(c, perm, ToneWarning)
+			StatusPill(c, i18n.SystemPermissionLabel(perm), ToneWarning)
 		}
 	})
 	if v.Reason != nil && *v.Reason != "" {

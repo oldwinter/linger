@@ -40,6 +40,8 @@ type Deps struct {
 	Computers       []api.LocalComputer
 	OnOpenConnect   func()
 	OnOpenWorkspace func(cwd string)
+	OnOpenTerminal  func(address string)
+	OnCloseTerminal func()
 	ShowToast       func(msg string)
 	OnNotify        func()
 }
@@ -93,6 +95,8 @@ type Screen struct {
 	overviewQuery      string
 	listScroll         ui.ScrollState
 	detailScroll       ui.ScrollState
+	plateToolbarScroll ui.ScrollState
+	detailKeysScroll   ui.ScrollState
 	refreshState       ui.RefreshState
 	blockedDrafts      map[string]*string
 
@@ -184,8 +188,51 @@ func (s *Screen) OpenTerminal(address string) {
 		return
 	}
 	s.enqueueUI(func() {
-		s.enterDetail(address)
+		s.requestOpenTerminal(address)
 	})
+}
+
+// StopAttach closes any active live WebSocket or polling attach stream without
+// altering router history. Safe to call repeatedly from lifecycle or tab guards.
+func (s *Screen) StopAttach() {
+	s.stopAttach()
+}
+
+// ExitDetail stops any active attach stream and clears terminal detail state.
+func (s *Screen) ExitDetail() {
+	s.exitDetail()
+}
+
+// HasActiveAttach reports whether a live WebSocket or polling attach stream is open.
+func (s *Screen) HasActiveAttach() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.attach != nil
+}
+
+// TerminalTitle returns the user-facing display title for a terminal address.
+func (s *Screen) TerminalTitle(address string) string {
+	address = strings.TrimSpace(address)
+	if address == "" {
+		return i18n.T("terminals.title")
+	}
+	title := strings.TrimSpace(s.findTerminal(address).DisplayName())
+	if title == "" {
+		return i18n.T("terminals.title")
+	}
+	return title
+}
+
+func (s *Screen) requestOpenTerminal(address string) {
+	address = strings.TrimSpace(address)
+	if address == "" {
+		return
+	}
+	if s.deps.OnOpenTerminal != nil {
+		s.deps.OnOpenTerminal(address)
+		return
+	}
+	s.enterDetail(address)
 }
 
 // BlockedCount returns the current number of blocked terminals waiting for approval.
@@ -325,21 +372,52 @@ func (s *Screen) Refresh(ctx context.Context) {
 // View renders the Pocket Command Center overview, terminal detail view, and launch sheets.
 func (s *Screen) View(c *ui.Context) {
 	s.drainPending()
+	if s.detailAddress != "" {
+		s.viewDetailOverlay(c, s.detailAddress)
+		return
+	}
+	s.viewOverviewBody(c)
+}
+
+// ViewOverview renders the Terminals overview route inside Shell's navigation stack.
+// When active is true, any lingering detail attach stream is torn down cleanly.
+func (s *Screen) ViewOverview(c *ui.Context, active bool) {
+	s.drainPending()
+	if active && (s.detailAddress != "" || s.HasActiveAttach()) {
+		s.exitDetail()
+	}
+	s.viewOverviewBody(c)
+}
+
+// ViewDetail renders the Terminal detail sub-route (/live/terminals/{address...})
+// inside Shell's navigation stack without duplicating the top-bar back button.
+func (s *Screen) ViewDetail(c *ui.Context, address string, active bool) {
+	s.drainPending()
+	address = strings.TrimSpace(address)
+	if active && address != "" && s.detailAddress != address {
+		s.enterDetail(address)
+	}
+	s.viewDetailOverlay(c, address)
+}
+
+func (s *Screen) viewDetailOverlay(c *ui.Context, address string) {
+	s.mu.Lock()
+	machines := append([]herdr.MachineView(nil), s.machines...)
+	s.mu.Unlock()
+	s.viewDetailForAddress(c, address)
+	s.viewInterruptConfirmSheet(c)
+	s.viewKillConfirmSheet(c)
+	s.viewRemoveConfirmSheet(c)
+	s.viewLaunchSheet(c, machines)
+}
+
+func (s *Screen) viewOverviewBody(c *ui.Context) {
 	t := c.Theme()
 	m := layout.Of(c)
 
 	s.mu.Lock()
 	machines := append([]herdr.MachineView(nil), s.machines...)
 	s.mu.Unlock()
-
-	if s.detailAddress != "" {
-		s.viewDetail(c)
-		s.viewInterruptConfirmSheet(c)
-		s.viewKillConfirmSheet(c)
-		s.viewRemoveConfirmSheet(c)
-		s.viewLaunchSheet(c, machines)
-		return
-	}
 
 	computers := s.computers()
 	cl, activeCompID, _ := s.activeClient()
@@ -453,6 +531,16 @@ func (s *Screen) View(c *ui.Context) {
 								components.HapticLight()
 								go s.Refresh(context.Background())
 							})
+						if s.deps.OnOpenConnect != nil {
+							ui.Row(c).FillWidth().Justify(ui.Center).Children(func() {
+								checkBtn := components.SecondaryTouchButton(c, i18n.T("terminals.empty.check_connection"), false)
+								checkBtn.MinWidth(180)
+								if checkBtn.Clicked() {
+									components.HapticLight()
+									s.deps.OnOpenConnect()
+								}
+							})
+						}
 						return
 					}
 
@@ -850,7 +938,7 @@ func (s *Screen) viewBlockedInbox(c *ui.Context, blocked []herdr.Terminal, m lay
 					inspBtn.MinHeight(theme.TouchTarget).Padding(7, 12)
 					if inspBtn.Clicked() {
 						components.HapticLight()
-						s.enterDetail(term.Address)
+						s.requestOpenTerminal(term.Address)
 					}
 				})
 
@@ -1022,7 +1110,7 @@ func (s *Screen) viewTerminalCard(c *ui.Context, term herdr.Terminal, isChild bo
 		})
 		if card.Clicked() {
 			components.HapticLight()
-			s.enterDetail(term.Address)
+			s.requestOpenTerminal(term.Address)
 		}
 	})
 }
@@ -1055,15 +1143,15 @@ func quickKeyButton(c *ui.Context, keyID, label string, primary, disabled bool) 
 		}
 	}
 	btn.Children(func() {
-		cap := ui.Row(c).Height(32).MinWidth(38).Padding(0, 10).Radius(6).Background(bg).
+		keyCap := ui.Row(c).Height(32).MinWidth(38).Padding(0, 8).Radius(6).Background(bg).
 			Border(0.75, borderCol).AlignItems(ui.Center).Justify(ui.Center)
 		if primary && !disabled {
 			hi := ex.AccentHighlight
-			cap.DrawOver(func(p *ui.Painter, r ui.Rect) {
+			keyCap.DrawOver(func(p *ui.Painter, r ui.Rect) {
 				p.Fill(ui.Rect{X: r.X + 4, Y: r.Y + 0.5, W: r.W - 8, H: 1}, hi, 0.5)
 			})
 		}
-		cap.Children(func() {
+		keyCap.Children(func() {
 			ui.Text(c, label).Font("monospace").FontSize(12).FontWeight(600).TextColor(fg).NoWrap()
 		})
 	})

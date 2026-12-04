@@ -137,6 +137,8 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		Store:           store,
 		OnOpenConnect:   s.OpenConnect,
 		OnOpenWorkspace: s.OpenWorkspaces,
+		OnOpenTerminal:  s.OpenTerminalDetail,
+		OnCloseTerminal: s.CloseTerminalDetail,
 		ShowToast:       s.ShowToast,
 		OnNotify:        store.Notify,
 	})
@@ -363,9 +365,18 @@ func (s *Shell) stopLiveTelemetry() {
 	}
 }
 
+func (s *Shell) stopTerminalAttach() {
+	if s.terminalsScr != nil {
+		s.terminalsScr.StopAttach()
+	}
+}
+
 func (s *Shell) resetScreensForHostChange() {
 	if s.liveCtl != nil {
 		s.liveCtl.ResetForHostChange()
+	}
+	if s.terminalsScr != nil {
+		s.terminalsScr.ExitDetail()
 	}
 	if s.workspaceScr != nil {
 		s.workspaceScr.Reset()
@@ -375,18 +386,21 @@ func (s *Shell) resetScreensForHostChange() {
 // OpenRoom switches to Tab 1 and opens roomID.
 func (s *Shell) OpenRoom(roomID string) {
 	s.stopLiveTelemetry()
+	s.stopTerminalAttach()
 	s.roomsCtl.OpenRoom(roomID)
 }
 
 // OpenRunWatch switches to Tab 1 and opens the Live Run Watch view for (roomID, runID).
 func (s *Shell) OpenRunWatch(roomID, runID string) {
 	s.stopLiveTelemetry()
+	s.stopTerminalAttach()
 	s.roomsCtl.OpenRunWatch(roomID, runID)
 }
 
 // OpenConnect switches to Tab 5 More and pushes the Connection Hub.
 func (s *Shell) OpenConnect() {
 	s.stopLiveTelemetry()
+	s.stopTerminalAttach()
 	s.store.SetActiveTab(state.TabMore)
 	if s.store.Routers[state.TabMore].Path() != "/more/connect" {
 		s.store.Routers[state.TabMore].Push("/more/connect")
@@ -396,6 +410,7 @@ func (s *Shell) OpenConnect() {
 // OpenMoreRoute switches to Tab 5 More and navigates to a target section or sub-route.
 func (s *Shell) OpenMoreRoute(target string) {
 	s.stopLiveTelemetry()
+	s.stopTerminalAttach()
 	s.store.SetActiveTab(state.TabMore)
 	if strings.HasPrefix(target, "/more/connect") {
 		if s.store.Routers[state.TabMore].Path() != "/more/connect" {
@@ -411,6 +426,7 @@ func (s *Shell) OpenMoreRoute(target string) {
 
 // OpenLiveCompute switches to Tab 2 Compute segment and optionally opens permissions or browser sheet.
 func (s *Shell) OpenLiveCompute(computerID, section string) {
+	s.stopTerminalAttach()
 	s.store.SetActiveTab(state.TabLive)
 	if s.store.Routers[state.TabLive].Path() != "/live" {
 		s.store.Routers[state.TabLive].Replace("/live")
@@ -421,11 +437,20 @@ func (s *Shell) OpenLiveCompute(computerID, section string) {
 // OpenTerminals switches to Tab 2 and opens the herdr-core Pocket Command Center.
 func (s *Shell) OpenTerminals(computerID string) {
 	s.stopLiveTelemetry()
-	if s.terminalsScr != nil && strings.TrimSpace(computerID) != "" {
-		s.terminalsScr.SelectComputer(computerID)
+	if s.terminalsScr != nil {
+		s.terminalsScr.ExitDetail()
+		if strings.TrimSpace(computerID) != "" {
+			s.terminalsScr.SelectComputer(computerID)
+		}
 	}
 	s.store.SetActiveTab(state.TabLive)
-	if s.store.Routers[state.TabLive].Path() != "/live/terminals" {
+	cur := s.store.Routers[state.TabLive].Path()
+	switch {
+	case cur == "/live/terminals":
+		// Already on Terminals overview.
+	case strings.HasPrefix(cur, "/live/terminals/"):
+		s.store.Routers[state.TabLive].Replace("/live/terminals")
+	default:
 		s.store.Routers[state.TabLive].Push("/live/terminals")
 	}
 	if s.terminalsScr != nil {
@@ -433,9 +458,46 @@ func (s *Shell) OpenTerminals(computerID string) {
 	}
 }
 
+// OpenTerminalDetail pushes /live/terminals/<address> on Tab 2's router stack so
+// Shell's top-bar back chevron pops cleanly back to /live/terminals.
+func (s *Shell) OpenTerminalDetail(address string) {
+	address = strings.TrimSpace(address)
+	if address == "" {
+		return
+	}
+	s.stopLiveTelemetry()
+	s.store.SetActiveTab(state.TabLive)
+	router := s.store.Routers[state.TabLive]
+	target := "/live/terminals/" + address
+	cur := router.Path()
+	if cur == target {
+		return
+	}
+	if cur != "/live/terminals" && !strings.HasPrefix(cur, "/live/terminals/") {
+		router.Push("/live/terminals")
+	}
+	router.Push(target)
+}
+
+// CloseTerminalDetail returns from a terminal detail sub-route to the Terminals list.
+func (s *Shell) CloseTerminalDetail() {
+	if s.terminalsScr != nil {
+		s.terminalsScr.ExitDetail()
+	}
+	router := s.store.Routers[state.TabLive]
+	if strings.HasPrefix(router.Path(), "/live/terminals/") {
+		if router.CanGoBack() {
+			router.Back()
+			return
+		}
+		router.Replace("/live/terminals")
+	}
+}
+
 // OpenWorkspaces switches to Tab 2 and opens the confined Desktop Workspace & Git Diff Inspector.
 func (s *Shell) OpenWorkspaces(preferredCwd string) {
 	s.stopLiveTelemetry()
+	s.stopTerminalAttach()
 	s.store.SetActiveTab(state.TabLive)
 	if s.store.Routers[state.TabLive].Path() != "/live/workspaces" {
 		s.store.Routers[state.TabLive].Push("/live/workspaces")
@@ -508,8 +570,18 @@ func (s *Shell) View(c *ui.Context) {
 	s.store.DrainUI()
 	snap := s.store.Snapshot()
 	s.maybeSyncTabsForConnection(snap)
-	if snap.ActiveTab != state.TabLive || s.store.Routers[state.TabLive].Path() != "/live" {
+	livePath := s.store.Routers[state.TabLive].Path()
+	if snap.ActiveTab != state.TabLive || livePath != "/live" {
 		s.stopLiveTelemetry()
+	}
+	inTerminalDetail := snap.ActiveTab == state.TabLive &&
+		strings.HasPrefix(livePath, "/live/terminals/") &&
+		strings.TrimPrefix(livePath, "/live/terminals/") != ""
+	if !inTerminalDetail {
+		s.stopTerminalAttach()
+	}
+	if !strings.HasPrefix(livePath, "/live/terminals/") && s.terminalsScr != nil {
+		s.terminalsScr.ExitDetail()
 	}
 	if snap.ActiveTab != state.TabMore || !strings.HasPrefix(s.store.Routers[state.TabMore].Path(), "/more/connect") {
 		if s.connectHub != nil {
@@ -725,6 +797,7 @@ func (s *Shell) activateNavTab(snap state.Snapshot, idx int, active bool) {
 		components.HapticLight()
 		if idx != state.TabLive {
 			s.stopLiveTelemetry()
+			s.stopTerminalAttach()
 		}
 		s.store.SetActiveTab(idx)
 	} else if idx == state.TabMore && snap.Phase == state.PhaseConnected &&
@@ -1032,6 +1105,19 @@ func (s *Shell) topBarTitle(tab int, router *ui.Router) string {
 			return i18n.T("rooms.title.thread")
 		}
 	}
+	if tab == state.TabLive {
+		if strings.HasPrefix(path, "/live/terminals/") {
+			if addr := strings.TrimPrefix(path, "/live/terminals/"); addr != "" && s.terminalsScr != nil {
+				return s.terminalsScr.TerminalTitle(addr)
+			}
+		}
+		if path == "/live/terminals" {
+			return i18n.T("terminals.title")
+		}
+		if path == "/live/workspaces" {
+			return i18n.T("ws.title")
+		}
+	}
 	if title := router.Title(); title != "" {
 		return title
 	}
@@ -1053,12 +1139,23 @@ func (s *Shell) topBarTitle(tab int, router *ui.Router) string {
 }
 
 func (s *Shell) routeLive(c *ui.Context, r *ui.Route, snap state.Snapshot) {
+	curPath := s.store.Routers[state.TabLive].Path()
+	active := curPath == r.Path()
 	if r.Match("/live/terminals") {
 		r.Title(i18n.T("terminals.title"))
 		if s.terminalsScr != nil {
-			s.terminalsScr.View(c)
+			s.terminalsScr.ViewOverview(c, active)
 		}
 		return
+	}
+	if r.Match("/live/terminals/{address...}") {
+		if addr := strings.TrimSpace(r.Param("address")); addr != "" {
+			if s.terminalsScr != nil {
+				r.Title(s.terminalsScr.TerminalTitle(addr))
+				s.terminalsScr.ViewDetail(c, addr, active)
+			}
+			return
+		}
 	}
 	if r.Match("/live/workspaces") {
 		r.Title(i18n.T("ws.title"))

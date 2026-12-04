@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/netimage"
@@ -842,10 +843,38 @@ func (s *AppStore) ProbePINHost(ctx context.Context, baseURL string, allowPlainH
 	return res, nil
 }
 
+// NormalizePairingPIN strips whitespace and hyphens from a user-entered
+// pairing PIN (such as "482 915" or "482-915") before validation or submission.
+func NormalizePairingPIN(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if unicode.IsSpace(r) || r == '-' || r == '\u2010' || r == '\u2013' || r == '\u2014' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// IsValidPairingPIN reports whether raw normalizes to exactly 6 ASCII digits.
+func IsValidPairingPIN(raw string) bool {
+	pin := NormalizePairingPIN(raw)
+	if len(pin) != 6 {
+		return false
+	}
+	for i := 0; i < len(pin); i++ {
+		if pin[i] < '0' || pin[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // PairWithPIN completes PIN pairing after the user confirms the host fingerprint.
 func (s *AppStore) PairWithPIN(ctx context.Context, baseURL, pin, confirmedFP string, allowPlainHTTP bool) (config.HostProfile, error) {
-	pin = strings.TrimSpace(pin)
-	if len(pin) != 6 {
+	pin = NormalizePairingPIN(pin)
+	if !IsValidPairingPIN(pin) {
 		err := errors.New(i18n.T("state.err.pin_six_digits"))
 		s.SetTransientError(api.PresentError(err))
 		return config.HostProfile{}, err
