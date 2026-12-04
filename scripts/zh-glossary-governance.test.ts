@@ -1,0 +1,203 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { describe, expect, it } from "vitest";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+type NestedCatalog = Record<
+  string,
+  Record<string, string | Record<string, string>>
+>;
+type FlatCatalog = Record<string, string>;
+
+function readJson<T>(relativePath: string): T {
+  return JSON.parse(readFileSync(path.join(ROOT, relativePath), "utf8")) as T;
+}
+
+function flattenNested(catalog: NestedCatalog): [string, string][] {
+  const entries: [string, string][] = [];
+  for (const [namespace, messages] of Object.entries(catalog)) {
+    for (const [name, value] of Object.entries(messages)) {
+      if (typeof value === "string") {
+        entries.push([`${namespace}.${name}`, value]);
+      } else {
+        for (const [form, text] of Object.entries(value)) {
+          entries.push([`${namespace}.${name}[${form}]`, text]);
+        }
+      }
+    }
+  }
+  return entries;
+}
+
+function flattenMobile(catalog: FlatCatalog): [string, string][] {
+  return Object.entries(catalog).filter(([key]) => key !== "@@locale");
+}
+
+// Universal cross-platform brand & Simplified Chinese rules shared across
+// Web (zh-CN), Desktop (zh-CN), and Mobile (zh-Hans).
+const UNIVERSAL_BRAND_DISALLOWED: readonly [string, RegExp][] = [
+  ["bare legacy Linger brand", /\bLinger\b/u],
+  ["Anotherme typo", /\bAnotherme\b/iu],
+  ["legacy linger://pair URI", /linger:\/\/pair/iu],
+];
+
+const UNIVERSAL_ZH_DISALLOWED: readonly [string, RegExp][] = [
+  ...UNIVERSAL_BRAND_DISALLOWED,
+  ["untranslated Quick Note", /\bQuick\s+Note\b/iu],
+  ["untranslated Pocket Notes", /\bPocket\s+Notes?\b/iu],
+  [
+    "legacy Pocket Notes variant",
+    /\u4fbf\u7b3a|\u4eca\u5929\u7684\u7b14\u8bb0/u,
+  ],
+  ["untranslated Daily/Weekly report", /\b(?:Daily|Weekly)\s+report\b/iu],
+  ["untranslated Voice Mode", /\bVoice\s+Mode\b/iu],
+  ["untranslated Quick Install", /\bQuick\s+Install\b/iu],
+  ["untranslated API key", /\b(?:API\s+[Kk]ey|xAI\s+Key)\b/u],
+  ["polite second-person pronoun", /\u60a8/u],
+  ["non-standard Revoke translation", /\u540a\u9500/u],
+  ["non-standard Mobile Companion label", /\u624b\u673a\u4f34\u4fa3/u],
+  ["non-standard Open Pairing label", /\u6253\u5f00\u914d\u5bf9/u],
+  ["raw TLS pinning badge", /TLS\s*\u5df2\u56fa\u5b9a/u],
+  ["non-standard Computer Use label", /\u684c\u9762\u64cd\u4f5c/u],
+];
+
+const WEB_DESKTOP_ZH_DOMAIN_DISALLOWED: readonly [string, RegExp][] = [
+  [
+    "non-standard Agent translation in Web/Desktop zh-CN",
+    /\u667a\u80fd\u4f53/u,
+  ],
+  ["non-standard Room translation in Web/Desktop zh-CN", /\u623f\u95f4/u],
+];
+
+const MOBILE_ZH_DOMAIN_DISALLOWED: readonly [string, RegExp][] = [
+  ["mixed English Agent in Mobile zh-Hans", /\bAgents?\b/u],
+  ["mixed English Room in Mobile zh-Hans", /\bRooms?\b/u],
+];
+
+function collectViolations(
+  entries: readonly [string, string][],
+  rules: readonly [string, RegExp][],
+  pocketNamespaceMatcher?: (key: string) => boolean,
+): string[] {
+  const offenders: string[] = [];
+  for (const [id, text] of entries) {
+    for (const [rule, pattern] of rules) {
+      if (pattern.test(text)) {
+        offenders.push(`${id} (${rule}): ${text}`);
+      }
+    }
+    if (pocketNamespaceMatcher?.(id) && /\u7b14\u8bb0/u.test(text)) {
+      offenders.push(`${id} (bare note in Pocket Notes copy): ${text}`);
+    }
+  }
+  return offenders;
+}
+
+describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
+  const glossaryDoc = readFileSync(
+    path.join(ROOT, "apps/web/src/i18n/locales/zh-CN.glossary.md"),
+    "utf8",
+  );
+  const webZh = readJson<NestedCatalog>("apps/web/src/i18n/locales/zh-CN.json");
+  const desktopZh = readJson<NestedCatalog>(
+    "apps/desktop/src/i18n/locales/zh-CN.json",
+  );
+  const mobileZh = readJson<FlatCatalog>(
+    "mobile/internal/i18n/locales/zh-Hans.json",
+  );
+  const mobileEn = readJson<FlatCatalog>(
+    "mobile/internal/i18n/locales/en.json",
+  );
+
+  it("documents canonical cross-platform and platform-specific rules in zh-CN.glossary.md", () => {
+    const requiredDocTokens = [
+      "LingerX",
+      "Another Me",
+      "\u968f\u624b\u8bb0",
+      "\u79fb\u52a8\u7aef\u4f34\u4fa3",
+      "\u5f00\u542f\u914d\u5bf9",
+      "\u64a4\u9500",
+      "\u6267\u884c Agent",
+      "\u6267\u884c\u667a\u80fd\u4f53",
+      "\u667a\u80fd\u4f53",
+      "\u623f\u95f4",
+      "mobile/internal/i18n/locales/zh-Hans.json",
+    ];
+    for (const token of requiredDocTokens) {
+      expect(glossaryDoc).toContain(token);
+    }
+  });
+
+  it("enforces universal and Web/Desktop domain rules across Web zh-CN.json", () => {
+    const entries = flattenNested(webZh);
+    expect(entries.length).toBeGreaterThan(0);
+    const offenders = collectViolations(
+      entries,
+      [...UNIVERSAL_ZH_DISALLOWED, ...WEB_DESKTOP_ZH_DOMAIN_DISALLOWED],
+      (key) => key.startsWith("pocketNotes."),
+    );
+    expect(offenders).toEqual([]);
+    expect(webZh.workItems?.executingAgent).toBe(
+      "\u6267\u884c Agent\uff1a{name}",
+    );
+  });
+
+  it("enforces universal and Web/Desktop domain rules across Desktop zh-CN.json", () => {
+    const entries = flattenNested(desktopZh);
+    expect(entries.length).toBeGreaterThan(0);
+    const offenders = collectViolations(
+      entries,
+      [...UNIVERSAL_ZH_DISALLOWED, ...WEB_DESKTOP_ZH_DOMAIN_DISALLOWED],
+      (key) => key.startsWith("quickNote."),
+    );
+    expect(offenders).toEqual([]);
+    expect(desktopZh.mobileCompanion?.title).toBe(
+      "\u79fb\u52a8\u7aef\u4f34\u4fa3",
+    );
+    expect(desktopZh.mobileCompanion?.openPairing).toBe(
+      "\u5f00\u542f\u914d\u5bf9",
+    );
+    expect(desktopZh.mobileCompanion?.revoke).toBe("\u64a4\u9500");
+    expect(desktopZh.quickNote?.pageTitle).toContain("\u968f\u624b\u8bb0");
+  });
+
+  it("enforces universal and Mobile domain rules across Mobile zh-Hans.json and en.json", () => {
+    const zhEntries = flattenMobile(mobileZh);
+    const enEntries = flattenMobile(mobileEn);
+    expect(zhEntries.length).toBeGreaterThan(0);
+    expect(enEntries.length).toBe(zhEntries.length);
+
+    expect(collectViolations(enEntries, UNIVERSAL_BRAND_DISALLOWED)).toEqual(
+      [],
+    );
+    expect(
+      collectViolations(
+        zhEntries,
+        [...UNIVERSAL_ZH_DISALLOWED, ...MOBILE_ZH_DOMAIN_DISALLOWED],
+        (key) => key.startsWith("work.pocket."),
+      ),
+    ).toEqual([]);
+
+    expect(mobileZh["tab.rooms"]).toBe("\u623f\u95f4");
+    expect(mobileZh["live.tab.agents"]).toBe("\u667a\u80fd\u4f53");
+    expect(mobileZh["work.tab.pocket"]).toBe("\u968f\u624b\u8bb0");
+    expect(mobileZh["work.pocket.send_another_me"]).toContain("Another Me");
+    expect(mobileZh["connect.zero_config_hint"]).toContain(
+      "\u79fb\u52a8\u7aef\u4f34\u4fa3",
+    );
+    expect(mobileZh["connect.zero_config_hint"]).toContain(
+      "\u5f00\u542f\u914d\u5bf9",
+    );
+    expect(mobileZh["live.runs.delegated_by"]).toContain(
+      "\u6267\u884c\u667a\u80fd\u4f53",
+    );
+    expect(mobileZh["work.issues.executing_agent"]).toContain(
+      "\u6267\u884c\u667a\u80fd\u4f53",
+    );
+    expect(mobileZh["switcher.revoke_btn"]).toBe("\u64a4\u9500");
+    expect(mobileZh["status.revoked"]).toBe("\u5df2\u64a4\u9500");
+  });
+});

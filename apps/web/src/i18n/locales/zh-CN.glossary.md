@@ -8,19 +8,19 @@ Product names and the concepts people see in commands, logs and documentation
 keep their English form, so the interface matches what a Human types and reads
 elsewhere.
 
-| Term                                 | Note                                               |
-| ------------------------------------ | -------------------------------------------------- |
-| LingerX, TeamHub                     | Product names (never legacy `Linger` in UI copy).  |
-| Agent, Room, Runtime, Skill, Routine | Product concepts.                                  |
-| Another Me, Wiki                     | Feature names.                                     |
-| CLI, PowerShell, npm, Node.js        | Tools.                                             |
-| Claude Code, Codex, Pi, Antigravity  | App names.                                         |
-| API, URL, BYOK, PDF, Markdown        | Abbreviations and formats.                         |
-| Base URL, tokens, Dense, MoE         | Model terms people meet in provider documentation. |
-| Local Computer                       | Only when it names the background program.         |
-| Read All, Write All                  | Permission names in Composio's dashboard.          |
-| Lark, lark-cli                       | Names in the Lark and Feishu developer tools.      |
-| Issue                                | Linear's word for a work item.                     |
+| Term                                 | Note                                                                                       |
+| ------------------------------------ | ------------------------------------------------------------------------------------------ |
+| LingerX, TeamHub                     | Product names (never legacy `Linger` in UI copy or `linger://pair` in pairing URIs).       |
+| Agent, Room, Runtime, Skill, Routine | Product concepts (Web & Desktop keep `Agent`/`Room` in English; see Cross-Platform Rules). |
+| Another Me, Wiki                     | Feature names.                                                                             |
+| CLI, PowerShell, npm, Node.js        | Tools.                                                                                     |
+| Claude Code, Codex, Pi, Antigravity  | App names.                                                                                 |
+| API, URL, BYOK, PDF, Markdown        | Abbreviations and formats.                                                                 |
+| Base URL, tokens, Dense, MoE         | Model terms people meet in provider documentation.                                         |
+| Local Computer                       | Only when it names the background program.                                                 |
+| Read All, Write All                  | Permission names in Composio's dashboard.                                                  |
+| Lark, lark-cli                       | Names in the Lark and Feishu developer tools.                                              |
+| Issue                                | Linear's word for a work item.                                                             |
 
 ## Translated
 
@@ -144,7 +144,8 @@ elsewhere.
 | Organization                  | 组织                       |                                                                                                          |
 | Repository / Channel          | 仓库 / 频道                |                                                                                                          |
 | AI app                        | AI 应用                    | Claude Code, Codex and the like.                                                                         |
-| Coding agent                  | 编程 Agent                 |                                                                                                          |
+| Coding agent                  | 编程 Agent / 编程智能体    | `编程 Agent` on Web/Desktop (`zh-CN`); `编程智能体` on Mobile (`zh-Hans`).                               |
+| Executing Agent               | 执行 Agent / 执行智能体    | `执行 Agent` on Web/Desktop (`zh-CN`); `执行智能体` on Mobile (`zh-Hans`).                               |
 | Extension                     | 扩展程序                   | A browser extension.                                                                                     |
 | Ready                         | 就绪                       |                                                                                                          |
 | Cloud Computer                | 云端电脑                   |                                                                                                          |
@@ -272,3 +273,36 @@ elsewhere.
   marks or as a path: `“消息”`, `设置 › 模型`.
 - Keep every `{placeholder}` and `<tag>` of the English source; move them to
   where the Chinese sentence needs them.
+
+## Cross-Platform Governance (`zh-CN` vs `zh-Hans`)
+
+Web (`apps/web/src/i18n/locales/zh-CN.json`), Desktop (`apps/desktop/src/i18n/locales/zh-CN.json`),
+and Mobile (`mobile/internal/i18n/locales/zh-Hans.json`) share one authoritative governance policy
+enforced automatically in CI by `apps/web/src/i18n/catalog.test.ts`,
+`apps/desktop/src/i18n/catalog.test.ts`, `mobile/internal/i18n/catalog_test.go`, and
+`scripts/zh-glossary-governance.test.ts`:
+
+### Universal Cross-Platform Invariants (Web, Desktop, and Mobile)
+
+- **Brand & Feature Names**: Always `LingerX` (never legacy bare `Linger` or `linger://pair`) and
+  `Another Me` (never `Anotherme`).
+- **Canonical Shared Terms**:
+  - `Pocket Notes` -> `随手记` (never `便笺`, `Quick Note`, `Pocket Notes`, or bare `笔记` in Pocket Notes copy)
+  - `Mobile Companion` -> `移动端伴侣` (never `手机伴侣`)
+  - `Open Pairing` -> `开启配对` (never `打开配对`)
+  - `Revoke` -> `撤销` (never `吊销`)
+  - `API key` -> `API 密钥` (never untranslated `API key` / `xAI Key`)
+  - `Computer use` -> `电脑操作` (never `桌面操作`)
+  - Second-person pronoun -> `你` (never `您`)
+  - Never expose raw `TLS 已固定` or untranslated `Voice Mode`, `Quick Install`, `Daily report`, or `Weekly report`.
+
+### Intentional Platform Domain Terms (`Agent` / `Room`)
+
+Web/Desktop and Mobile intentionally follow distinct, strictly enforced conventions for `Agent` and `Room`
+so neither surface drifts into mixed phrasing:
+
+| Concept         | Web & Desktop (`zh-CN`) | Mobile (`zh-Hans`) | Automated Enforcement                                                                                               |
+| --------------- | ----------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------- |
+| Agent           | `Agent`                 | `智能体`           | Web/Desktop forbid `智能体`; Mobile forbids bare English `Agent` / `Agents`.                                        |
+| Executing Agent | `执行 Agent`            | `执行智能体`       | Anchored in `workItems.executingAgent` (Web) and `work.issues.executing_agent` / `live.runs.delegated_by` (Mobile). |
+| Room            | `Room`                  | `房间`             | Web/Desktop forbid `房间`; Mobile forbids bare English `Room` / `Rooms`.                                            |

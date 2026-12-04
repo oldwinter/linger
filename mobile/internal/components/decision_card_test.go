@@ -665,3 +665,70 @@ func TestExternalAccessRequestDecisionCardRenderActionsSanitizationAndError(t *t
 		t.Fatalf("unsafe javascript ExternalURL must not render Open source thread button, texts=%v", ttUnsafe.Texts())
 	}
 }
+
+func TestDecisionCardSourceRoomChipTouchTargetAndLongNameClamping(t *testing.T) {
+	t.Cleanup(func() {
+		i18n.SetPreference(config.LanguageEN)
+	})
+	i18n.SetPreference(config.LanguageEN)
+
+	card := api.DecisionRequestedMessageCard{
+		DecisionID: "dec_touch_1",
+		Kind:       "connector_write",
+		Status:     "pending",
+		Title:      "Send release update email",
+		Version:    1,
+	}
+
+	viewports := []testutil.MobileViewport{
+		testutil.StandardMobileViewports[0], // 320x640
+		testutil.StandardMobileViewports[1], // 390x844
+		testutil.FoldableViewports[1],       // 720x840
+	}
+	roomNames := []string{
+		"Release Ops",
+		"Quarterly Cross-Functional Release Coordination Room",
+	}
+
+	for _, vp := range viewports {
+		for _, roomName := range roomNames {
+			t.Run(vp.Name+"/"+roomName, func(t *testing.T) {
+				var jumpedRoom string
+				st := &components.DecisionCardState{}
+				tt := testutil.NewPhoneTester(func(c *ui.Context) {
+					c.SetTheme(theme.TownLight())
+					ui.Column(c).Fill().Background(c.Theme().Background).Padding(10, 10).Children(func() {
+						components.DecisionCardView(c, "room_ops", roomName, card, st, components.DecisionCardCallbacks{
+							ShowSourceRoomChip: true,
+							OnJumpToRoom: func(roomID string) {
+								jumpedRoom = roomID
+							},
+						})
+					})
+				}, vp)
+				tt.Frame()
+
+				a11yLabel := i18n.Tf("decision.open_room", map[string]any{"name": roomName})
+				info, ok := tt.AccessByRole(ui.RoleButton, a11yLabel)
+				if !ok {
+					t.Fatalf("missing source-room jump button %q; texts=%v", a11yLabel, tt.Texts())
+				}
+				if info.Bounds.H < theme.TouchTarget {
+					t.Fatalf("source-room chip height = %.1fpt, want >= %.1fpt", info.Bounds.H, theme.TouchTarget)
+				}
+				if info.Bounds.W < theme.TouchTarget {
+					t.Fatalf("source-room chip width = %.1fpt, want >= %.1fpt", info.Bounds.W, theme.TouchTarget)
+				}
+				if info.Bounds.X < 0 || info.Bounds.X+info.Bounds.W > float32(vp.Width)+0.5 {
+					t.Fatalf("source-room chip clipped outside %dpx viewport: bounds=%+v", vp.Width, info.Bounds)
+				}
+
+				tt.ClickAt(info.Bounds.X+info.Bounds.W/2, info.Bounds.Y+info.Bounds.H/2)
+				tt.Frame()
+				if jumpedRoom != "room_ops" {
+					t.Fatalf("OnJumpToRoom = %q, want %q", jumpedRoom, "room_ops")
+				}
+			})
+		}
+	}
+}
