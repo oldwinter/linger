@@ -1,0 +1,618 @@
+package relaytransport
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/flynn/noise"
+	"github.com/gorilla/websocket"
+)
+
+// mockGatewayServer implements the responder side of linger-mobile/1 over
+// WebSockets for fast in-process unit testing of Session and Transport.
+type mockGatewayServer struct {
+	key             KeyPair
+	pendingOnPair   bool
+	refuseCode      string
+	approveAfter    time.Duration
+	welcomeLAN      []string
+	welcomeRelays   []RelayEndpoint
+	handler         http.Handler
+	mu              sync.Mutex
+	wireTraffic     [][]byte
+	resetsReceived  []uint32
+	pingsReceived   atomic.Int32
+	activeHostCalls atomic.Int32
+}
+
+func (m *mockGatewayServer) recordWire(msg []byte) {
+	m.mu.Lock()
+	m.wireTraffic = append(m.wireTraffic, append([]byte(nil), msg...))
+	m.mu.Unlock()
+}
+
+func (m *mockGatewayServer) recordReset(streamID uint32) {
+	m.mu.Lock()
+	m.resetsReceived = append(m.resetsReceived, streamID)
+	m.mu.Unlock()
+}
+
+func (m *mockGatewayServer) resetCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.resetsReceived)
+}
+
+func (m *mockGatewayServer) start(t *testing.T) *httptest.Server {
+	t.Helper()
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/connect/", func(w http.ResponseWriter, r *http.Request) {
+		m.activeHostCalls.Add(1)
+		wantPath := "/v1/connect/" + HostIDOf(m.key.Public)
+		if r.URL.Path != wantPath {
+			http.NotFound(w, r)
+			return
+		}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		m.serveConn(r.Context(), conn)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func (m *mockGatewayServer) serveConn(ctx context.Context, conn *websocket.Conn) {
+	w := NewWSWire(conn)
+	defer w.Close(CloseNormal, "")
+
+	hs, err := noise.NewHandshakeState(noise.Config{
+		CipherSuite: CipherSuite,
+		Pattern:     noise.HandshakeXK,
+		Initiator:   false,
+		Prologue:    Prologue(m.key.Public),
+		StaticKeypair: noise.DHKey{
+			Private: m.key.Private,
+			Public:  m.key.Public,
+		},
+	})
+	if err != nil {
+		return
+	}
+	first, err := w.Read(ctx)
+	if err != nil {
+		return
+	}
+	m.recordWire(first)
+	if payload, _, _, err := hs.ReadMessage(nil, first); err != nil || len(payload) != 0 {
+		w.Close(CloseProtocol, "handshake")
+		return
+	}
+	second, _, _, err := hs.WriteMessage(nil, nil)
+	if err != nil {
+		return
+	}
+	m.recordWire(second)
+	if err := w.Write(ctx, second); err != nil {
+		return
+	}
+	third, err := w.Read(ctx)
+	if err != nil {
+		return
+	}
+	m.recordWire(third)
+	helloRaw, recvCipher, sendCipher, err := hs.ReadMessage(nil, third)
+	if err != nil {
+		w.Close(CloseProtocol, "handshake")
+		return
+	}
+	var hello HelloPayload
+	_ = json.Unmarshal(helloRaw, &hello)
+
+	welcome := WelcomePayload{
+		Type:    "welcome",
+		PhoneID: "phone_unit_1",
+		Name:    "Unit Host",
+		LAN:     m.welcomeLAN,
+		Relays:  m.welcomeRelays,
+	}
+	pending := false
+	if m.refuseCode != "" {
+		welcome = WelcomePayload{Type: "error", Code: m.refuseCode}
+	} else if m.pendingOnPair && hello.Type == "pair" {
+		pending = true
+		welcome.Type = "pending"
+		welcome.Code = "654321"
+	}
+	welcomeBytes, _ := json.Marshal(welcome)
+	welcomeCT, err := sendCipher.Encrypt(nil, nil, welcomeBytes)
+	if err != nil {
+		return
+	}
+	m.recordWire(welcomeCT)
+	if err := w.Write(ctx, welcomeCT); err != nil {
+		return
+	}
+	if m.refuseCode != "" {
+		w.Close(CloseRefused, m.refuseCode)
+		return
+	}
+
+	var sendMu sync.Mutex
+	sendFrame := func(kind FrameType, stream uint32, payload []byte) error {
+		encoded, err := EncodeFrame(kind, stream, payload)
+		if err != nil {
+			return err
+		}
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		ct, err := sendCipher.Encrypt(nil, nil, encoded)
+		if err != nil {
+			return err
+		}
+		m.recordWire(ct)
+		return w.Write(ctx, ct)
+	}
+
+	var pendingMu sync.Mutex
+	isPending := func() bool {
+		pendingMu.Lock()
+		defer pendingMu.Unlock()
+		return pending
+	}
+	if pending && m.approveAfter > 0 {
+		go func() {
+			time.Sleep(m.approveAfter)
+			pendingMu.Lock()
+			pending = false
+			pendingMu.Unlock()
+			raw, _ := json.Marshal(ControlMessage{Type: "approved"})
+			_ = sendFrame(FrameControl, ControlStream, raw)
+		}()
+	}
+
+	type streamPipe struct {
+		pr     *io.PipeReader
+		pw     *io.PipeWriter
+		cancel context.CancelFunc
+	}
+	var streamsMu sync.Mutex
+	streams := map[uint32]*streamPipe{}
+
+	for {
+		ct, err := w.Read(ctx)
+		if err != nil {
+			return
+		}
+		m.recordWire(ct)
+		plain, err := recvCipher.Decrypt(nil, nil, ct)
+		if err != nil {
+			return
+		}
+		f, err := DecodeFrame(plain)
+		if err != nil {
+			return
+		}
+		if f.Stream == ControlStream {
+			var cm ControlMessage
+			_ = json.Unmarshal(f.Payload, &cm)
+			if cm.Type == "ping" {
+				m.pingsReceived.Add(1)
+				pong, _ := json.Marshal(ControlMessage{Type: "pong"})
+				_ = sendFrame(FrameControl, ControlStream, pong)
+			}
+			continue
+		}
+		if isPending() && f.Kind == FrameRequest {
+			raw, _ := json.Marshal(ResetPayload{Code: "PAIRING_PENDING"})
+			_ = sendFrame(FrameReset, f.Stream, raw)
+			continue
+		}
+		switch f.Kind {
+		case FrameRequest:
+			var head RequestHead
+			if err := json.Unmarshal(f.Payload, &head); err != nil {
+				continue
+			}
+			pr, pw := io.Pipe()
+			reqCtx, reqCancel := context.WithCancel(ctx)
+			sp := &streamPipe{pr: pr, pw: pw, cancel: reqCancel}
+			streamsMu.Lock()
+			streams[f.Stream] = sp
+			streamsMu.Unlock()
+
+			go func(streamID uint32, h RequestHead, sp *streamPipe, rCtx context.Context) {
+				defer func() {
+					_ = sp.pr.Close()
+					streamsMu.Lock()
+					delete(streams, streamID)
+					streamsMu.Unlock()
+				}()
+				req, err := http.NewRequestWithContext(rCtx, h.Method, "http://mobile.invalid"+h.Path, sp.pr)
+				if err != nil {
+					return
+				}
+				for name, vals := range h.Headers {
+					for _, v := range vals {
+						req.Header.Add(name, v)
+					}
+				}
+				rw := &mockRespWriter{
+					streamID:  streamID,
+					header:    http.Header{},
+					sendFrame: sendFrame,
+				}
+				if m.handler != nil {
+					m.handler.ServeHTTP(rw, req)
+				}
+				rw.finish()
+			}(f.Stream, head, sp, reqCtx)
+		case FrameData:
+			streamsMu.Lock()
+			sp := streams[f.Stream]
+			streamsMu.Unlock()
+			if sp != nil {
+				_, _ = sp.pw.Write(f.Payload)
+				_ = sendFrame(FrameWindow, f.Stream, WindowPayload(uint32(len(f.Payload))))
+			}
+		case FrameEnd:
+			streamsMu.Lock()
+			sp := streams[f.Stream]
+			streamsMu.Unlock()
+			if sp != nil {
+				_ = sp.pw.Close()
+			}
+		case FrameReset:
+			m.recordReset(f.Stream)
+			streamsMu.Lock()
+			sp := streams[f.Stream]
+			streamsMu.Unlock()
+			if sp != nil {
+				sp.cancel()
+				_ = sp.pw.CloseWithError(errors.New("reset"))
+			}
+		}
+	}
+}
+
+type mockRespWriter struct {
+	streamID    uint32
+	header      http.Header
+	wroteHeader bool
+	sendFrame   func(FrameType, uint32, []byte) error
+}
+
+func (w *mockRespWriter) Header() http.Header { return w.header }
+
+func (w *mockRespWriter) WriteHeader(status int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	raw, _ := json.Marshal(ResponseHead{Status: status, Headers: w.header})
+	_ = w.sendFrame(FrameResponse, w.streamID, raw)
+}
+
+func (w *mockRespWriter) Write(p []byte) (int, error) {
+	w.WriteHeader(http.StatusOK)
+	written := 0
+	for len(p) > 0 {
+		chunk := p
+		if len(chunk) > DataChunk {
+			chunk = chunk[:DataChunk]
+		}
+		if err := w.sendFrame(FrameData, w.streamID, chunk); err != nil {
+			return written, err
+		}
+		written += len(chunk)
+		p = p[len(chunk):]
+	}
+	return written, nil
+}
+
+func (w *mockRespWriter) Flush() {}
+
+func (w *mockRespWriter) finish() {
+	w.WriteHeader(http.StatusOK)
+	_ = w.sendFrame(FrameEnd, w.streamID, nil)
+}
+
+func TestSessionRoundTripWindowedUploadSSEAndOpacity(t *testing.T) {
+	hostKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const secretMarker = "TOP_SECRET_E2EE_PAYLOAD_MARKER_99123"
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v0/me", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"marker":%q}`, secretMarker)
+	})
+	mux.HandleFunc("POST /v0/rooms/room_1/message-attachment-uploads", func(w http.ResponseWriter, r *http.Request) {
+		n, err := io.Copy(io.Discard, r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"bytes":%d}`, n)
+	})
+	mux.HandleFunc("GET /v0/events", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		for i := range 3 {
+			_, _ = fmt.Fprintf(w, "event: tick\ndata: %d\n\n", i)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+		}
+		<-r.Context().Done()
+	})
+
+	gw := &mockGatewayServer{key: hostKey, handler: mux}
+	srv := gw.start(t)
+
+	sess, err := Dial(context.Background(), DialConfig{
+		EndpointURL:       srv.URL,
+		HostPublicKey:     hostKey.Public,
+		PhoneKey:          phoneKey,
+		KeepaliveInterval: 50 * time.Millisecond,
+		RouteLabel:        RouteRelay,
+	})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	client := &http.Client{Transport: sess}
+
+	// 1. Basic JSON GET + opacity check.
+	resp, err := client.Get("http://mobile.invalid/v0/me")
+	if err != nil {
+		t.Fatalf("GET /v0/me: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || !strings.Contains(string(body), secretMarker) {
+		t.Fatalf("unexpected /v0/me response: status=%d body=%q err=%v", resp.StatusCode, body, err)
+	}
+
+	// 2. Large upload exceeding 256 KiB StreamWindow (768 KiB) proves FrameWindow accounting.
+	payload := bytes.Repeat([]byte("A"), 768*1024)
+	upResp, err := client.Post("http://mobile.invalid/v0/rooms/room_1/message-attachment-uploads", "application/octet-stream", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("POST upload: %v", err)
+	}
+	upBody, _ := io.ReadAll(upResp.Body)
+	_ = upResp.Body.Close()
+	wantUpload := fmt.Sprintf(`{"bytes":%d}`, len(payload))
+	if string(upBody) != wantUpload {
+		t.Fatalf("upload body = %q, want %q", upBody, wantUpload)
+	}
+
+	// 3. SSE streaming + early body close triggers FrameReset to gateway.
+	sseResp, err := client.Get("http://mobile.invalid/v0/events")
+	if err != nil {
+		t.Fatalf("GET /v0/events: %v", err)
+	}
+	buf := make([]byte, 64)
+	n, err := sseResp.Body.Read(buf)
+	if err != nil || !strings.Contains(string(buf[:n]), "event: tick") {
+		t.Fatalf("read SSE chunk: n=%d data=%q err=%v", n, buf[:n], err)
+	}
+	_ = sseResp.Body.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && gw.resetCount() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if gw.resetCount() == 0 {
+		t.Fatalf("expected FrameReset on early SSE close")
+	}
+
+	// 4. Verify keepalive pings arrived.
+	if gw.pingsReceived.Load() == 0 {
+		time.Sleep(80 * time.Millisecond)
+	}
+	if gw.pingsReceived.Load() == 0 {
+		t.Fatalf("expected at least one keepalive ping")
+	}
+
+	// 5. Verify zero plaintext ever appeared on the wire.
+	gw.mu.Lock()
+	for idx, raw := range gw.wireTraffic {
+		if bytes.Contains(raw, []byte(secretMarker)) || bytes.Contains(raw, []byte("/v0/me")) {
+			t.Fatalf("wire message %d leaked plaintext!", idx)
+		}
+	}
+	gw.mu.Unlock()
+}
+
+func TestSessionWrongPinnedKeyRejected(t *testing.T) {
+	realHost, _ := GenerateKeyPair()
+	wrongHost, _ := GenerateKeyPair()
+	phoneKey, _ := GenerateKeyPair()
+
+	// Serve realHost under wrongHost's HostID path to simulate MITM/relay misrouting.
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	gw := &mockGatewayServer{key: realHost}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		gw.serveConn(r.Context(), conn)
+	}))
+	defer srv.Close()
+
+	_, err := Dial(context.Background(), DialConfig{
+		EndpointURL:      srv.URL,
+		HostPublicKey:    wrongHost.Public,
+		PhoneKey:         phoneKey,
+		HandshakeTimeout: 2 * time.Second,
+	})
+	if err == nil {
+		t.Fatalf("expected handshake to fail against wrong pinned host key")
+	}
+}
+
+func TestSessionPendingThenApproved(t *testing.T) {
+	hostKey, _ := GenerateKeyPair()
+	phoneKey, _ := GenerateKeyPair()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v0/me", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	gw := &mockGatewayServer{
+		key:           hostKey,
+		pendingOnPair: true,
+		approveAfter:  120 * time.Millisecond,
+		handler:       mux,
+	}
+	srv := gw.start(t)
+
+	approvedFired := make(chan struct{}, 1)
+	sess, err := Dial(context.Background(), DialConfig{
+		EndpointURL:       srv.URL,
+		HostPublicKey:     hostKey.Public,
+		PhoneKey:          phoneKey,
+		Hello:             HelloPayload{Type: "pair", Invite: "inv_1", Name: "Test Phone", Platform: "ios"},
+		KeepaliveInterval: -1,
+		OnApproved:        func() { approvedFired <- struct{}{} },
+	})
+	if err != nil {
+		t.Fatalf("Dial pair: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	if !sess.Pending() || sess.ConfirmationCode() != "654321" {
+		t.Fatalf("expected pending with code 654321, got pending=%v code=%q", sess.Pending(), sess.ConfirmationCode())
+	}
+
+	// Requests while pending must receive PAIRING_PENDING reset.
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://mobile.invalid/v0/me", nil)
+	if _, err := sess.RoundTrip(req); err == nil {
+		t.Fatalf("expected PAIRING_PENDING error before approval")
+	} else {
+		var resetErr *StreamResetError
+		if !errors.As(err, &resetErr) || resetErr.Code != "PAIRING_PENDING" {
+			t.Fatalf("expected StreamResetError PAIRING_PENDING, got %v", err)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := sess.WaitApproved(ctx); err != nil {
+		t.Fatalf("WaitApproved: %v", err)
+	}
+	if sess.Pending() {
+		t.Fatalf("session should no longer be pending after approval")
+	}
+	select {
+	case <-approvedFired:
+	case <-time.After(time.Second):
+		t.Fatalf("OnApproved callback did not fire")
+	}
+
+	resp, err := sess.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip after approval: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+}
+
+func TestTransportThreeTierFailoverAndRefusalFastFail(t *testing.T) {
+	hostKey, _ := GenerateKeyPair()
+	phoneKey, _ := GenerateKeyPair()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v0/me", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"via":"relay"}`))
+	})
+	gw := &mockGatewayServer{key: hostKey, handler: mux}
+	srv := gw.start(t)
+
+	// Tier 1 (LAN) and Tier 2 (Tailscale) are closed loopback ports; Tier 3 (Relay) is live.
+	tr, err := NewTransport(TransportConfig{
+		HostPublicKey:      hostKey.Public,
+		PhoneKey:           phoneKey,
+		LANEndpoints:       []string{"ws://127.0.0.1:1"},
+		TailscaleEndpoints: []string{"ws://127.0.0.1:2"},
+		RelayEndpoints:     []string{srv.URL},
+		DialTimeout:        500 * time.Millisecond,
+		KeepaliveInterval:  -1,
+	})
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	defer func() { _ = tr.Close() }()
+
+	client := &http.Client{Transport: tr}
+	resp, err := client.Get("http://mobile.invalid/v0/me")
+	if err != nil {
+		t.Fatalf("failover GET: %v", err)
+	}
+	_ = resp.Body.Close()
+	if tier, ep := tr.ActiveRoute(); tier != RouteRelay || ep != srv.URL {
+		t.Fatalf("ActiveRoute = (%q, %q), want (%q, %q)", tier, ep, RouteRelay, srv.URL)
+	}
+
+	// Refusal error must fail fast without trying remaining candidates.
+	refuseGW := &mockGatewayServer{key: hostKey, refuseCode: "PHONE_REMOVED"}
+	refuseSrv := refuseGW.start(t)
+	tr2, err := NewTransport(TransportConfig{
+		HostPublicKey:     hostKey.Public,
+		PhoneKey:          phoneKey,
+		LANEndpoints:      []string{refuseSrv.URL},
+		RelayEndpoints:    []string{srv.URL},
+		DialTimeout:       500 * time.Millisecond,
+		KeepaliveInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tr2.Close() }()
+
+	_, err = tr2.EnsureConnected(context.Background())
+	var refused *RefusedError
+	if !errors.As(err, &refused) || refused.Code != "PHONE_REMOVED" {
+		t.Fatalf("expected RefusedError(PHONE_REMOVED), got %v", err)
+	}
+}
+
+func TestParseAndEncodeKey(t *testing.T) {
+	kp, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b64 := EncodeKey(kp.Public)
+	got, err := ParseKey(b64)
+	if err != nil || !bytes.Equal(got, kp.Public) {
+		t.Fatalf("ParseKey(base64url) failed: err=%v", err)
+	}
+	hexStr := fmt.Sprintf("%x", kp.Public)
+	gotHex, err := ParseKey(hexStr)
+	if err != nil || !bytes.Equal(gotHex, kp.Public) {
+		t.Fatalf("ParseKey(hex) failed: err=%v", err)
+	}
+}

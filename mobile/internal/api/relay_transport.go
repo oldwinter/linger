@@ -1,0 +1,383 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/oldwinter/linger/mobile/internal/discovery"
+	"github.com/oldwinter/linger/mobile/internal/relaytransport"
+)
+
+func buildRelayTransport(cfg ClientConfig) (*relaytransport.Transport, string, error) {
+	pubRaw := strings.TrimSpace(cfg.HostPublicKey)
+	allRelays := mergeRelayURLs(cfg.RelayURL, cfg.RelayURLs)
+	lanNoise, tsNoise := splitNoiseDirectURLs(cfg.LANNoiseURLs)
+
+	if pubRaw == "" || len(cfg.PhonePrivateKey) == 0 || (len(allRelays) == 0 && len(lanNoise) == 0 && len(tsNoise) == 0) {
+		return nil, "", nil
+	}
+	hostPub, err := relaytransport.ParseKey(pubRaw)
+	if err != nil {
+		return nil, "", fmt.Errorf("api: invalid host public key: %w", err)
+	}
+	phoneKey, err := relaytransport.KeyPairFromPrivate(cfg.PhonePrivateKey)
+	if err != nil {
+		return nil, "", fmt.Errorf("api: invalid phone private key: %w", err)
+	}
+	tr, err := relaytransport.NewTransport(relaytransport.TransportConfig{
+		HostPublicKey:      hostPub,
+		PhoneKey:           phoneKey,
+		LANEndpoints:       lanNoise,
+		TailscaleEndpoints: tsNoise,
+		RelayEndpoints:     allRelays,
+		PreferredRoute:     cfg.PreferredRoute,
+		OnWelcome:          cfg.OnRelayWelcome,
+		OnApproved:         cfg.OnRelayApproved,
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	primaryRelay := ""
+	if len(allRelays) > 0 {
+		primaryRelay = allRelays[0]
+	} else if len(lanNoise) > 0 {
+		primaryRelay = lanNoise[0]
+	} else if len(tsNoise) > 0 {
+		primaryRelay = tsNoise[0]
+	}
+	return tr, primaryRelay, nil
+}
+
+func mergeRelayURLs(primary string, extra []string) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	add := func(raw string) {
+		trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if trimmed == "" {
+			return
+		}
+		if _, dup := seen[trimmed]; dup {
+			return
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	add(primary)
+	for _, u := range extra {
+		add(u)
+	}
+	return out
+}
+
+func splitNoiseDirectURLs(urls []string) (lan, ts []string) {
+	for _, raw := range urls {
+		trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if trimmed == "" {
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		if strings.Contains(lower, ".ts.net") || strings.Contains(lower, "://100.") {
+			ts = append(ts, trimmed)
+		} else {
+			lan = append(lan, trimmed)
+		}
+	}
+	return lan, ts
+}
+
+type clientRoundTripper struct {
+	client *Client
+}
+
+func (rt *clientRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	rt.client.mu.RLock()
+	useRelay := rt.client.useRelayTransportLocked()
+	relayTr := rt.client.relayTransport
+	baseTr := rt.client.transport
+	rt.client.mu.RUnlock()
+
+	if useRelay && relayTr != nil {
+		cloned := req.Clone(req.Context())
+		cloned.Header.Del("Authorization")
+		cloned.Header.Del("Cookie")
+		return relayTr.RoundTrip(cloned)
+	}
+	return baseTr.RoundTrip(req)
+}
+
+func (c *Client) useRelayTransportLocked() bool {
+	if c.relayTransport == nil {
+		return false
+	}
+	return c.mode == AuthModeRelay || c.activeVia == "relay"
+}
+
+// HasRelayTransport reports whether this client is equipped with a Noise_XK
+// Relay transport (either primary or Tier-3 failover).
+func (c *Client) HasRelayTransport() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.relayTransport != nil
+}
+
+// RelayTransport returns the underlying Noise_XK Transport, or nil.
+func (c *Client) RelayTransport() *relaytransport.Transport {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.relayTransport
+}
+
+// IsRelayEncrypted reports whether traffic currently travels inside a Noise_XK
+// end-to-end encrypted session.
+func (c *Client) IsRelayEncrypted() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.useRelayTransportLocked()
+}
+
+// ActiveRouteTier returns the canonical 3-tier label currently active:
+// "lan", "tailscale", or "relay".
+func (c *Client) ActiveRouteTier() string {
+	c.mu.RLock()
+	via := c.activeVia
+	mode := c.mode
+	relayTr := c.relayTransport
+	c.mu.RUnlock()
+
+	if (mode == AuthModeRelay || via == "relay") && relayTr != nil {
+		if tier, _ := relayTr.ActiveRoute(); tier != "" {
+			return tier
+		}
+		return relaytransport.RouteRelay
+	}
+	switch via {
+	case "fallback", "tailscale":
+		return relaytransport.RouteTailscale
+	case "relay":
+		return relaytransport.RouteRelay
+	default:
+		return relaytransport.RouteLAN
+	}
+}
+
+// ActiveEndpoint returns the active endpoint URL (LAN, Tailscale, or Relay).
+func (c *Client) ActiveEndpoint() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.useRelayTransportLocked() && c.relayTransport != nil {
+		if _, ep := c.relayTransport.ActiveRoute(); ep != "" {
+			return ep
+		}
+	}
+	if c.activeEndpoint != "" {
+		return c.activeEndpoint
+	}
+	return c.baseURL
+}
+
+// RelayPendingCode returns the 6-digit confirmation code if the Noise_XK
+// session is awaiting approval on Desktop.
+func (c *Client) RelayPendingCode() string {
+	c.mu.RLock()
+	tr := c.relayTransport
+	c.mu.RUnlock()
+	if tr == nil {
+		return ""
+	}
+	return tr.PendingCode()
+}
+
+// SetPreferredRoute updates the 3-tier route preference ("auto", "lan",
+// "tailscale", or "relay").
+func (c *Client) SetPreferredRoute(route string) {
+	norm := relaytransport.NormalizePreferredRoute(route)
+	c.mu.Lock()
+	c.preferredRoute = norm
+	tr := c.relayTransport
+	c.mu.Unlock()
+	if tr != nil {
+		tr.SetPreferredRoute(norm)
+	}
+}
+
+// PairViaRelay runs the Noise_XK pairing handshake using invite and returns
+// the resulting Session and WelcomePayload.
+func (c *Client) PairViaRelay(ctx context.Context, invite, deviceName, platform string) (*relaytransport.Session, relaytransport.WelcomePayload, error) {
+	c.mu.RLock()
+	tr := c.relayTransport
+	c.mu.RUnlock()
+	if tr == nil {
+		return nil, relaytransport.WelcomePayload{}, errors.New("api: relay transport is not configured")
+	}
+	start := time.Now()
+	sess, welcome, err := tr.Pair(ctx, invite, deviceName, platform)
+	if err != nil {
+		return nil, relaytransport.WelcomePayload{}, err
+	}
+	rtt := time.Since(start)
+	c.mu.Lock()
+	c.activeVia = "relay"
+	c.activeEndpoint = sess.Endpoint()
+	if c.baseURL == "" {
+		c.baseURL = "https://mobile.invalid"
+	}
+	c.lastRTT = rtt
+	cb := c.onRouteChanged
+	c.mu.Unlock()
+	if cb != nil {
+		cb("relay", sess.Endpoint())
+	}
+	return sess, welcome, nil
+}
+
+func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (discovery.ReachableResult, error) {
+	c.mu.RLock()
+	primary := c.primaryURL
+	fallback := c.fallbackURL
+	relayURL := c.relayURL
+	fp := c.tlsFingerprint
+	allowHTTP := c.allowPlainHTTP
+	mode := c.mode
+	pref := c.preferredRoute
+	relayTr := c.relayTransport
+	onRouteChanged := c.onRouteChanged
+	c.mu.RUnlock()
+
+	// Pure Noise_XK Relay host delegates 3-tier LAN Noise -> Tailscale Noise -> Relay
+	// directly to relayTransport.
+	if mode == AuthModeRelay && primary == "" {
+		if relayTr == nil {
+			return discovery.ReachableResult{}, errors.New("api: relay transport is not configured")
+		}
+		start := time.Now()
+		tier, ep, err := relayTr.ProbeAndSelect(ctx)
+		if err != nil {
+			return discovery.ReachableResult{}, err
+		}
+		rtt := time.Since(start)
+		c.mu.Lock()
+		c.activeVia = "relay"
+		c.activeEndpoint = ep
+		c.lastRTT = rtt
+		c.mu.Unlock()
+		if onRouteChanged != nil {
+			onRouteChanged(tier, ep)
+		}
+		return discovery.ReachableResult{
+			Target: discovery.EndpointTarget{URL: ep, Via: "relay"},
+			RTT:    rtt,
+		}, nil
+	}
+
+	var lanTarget *discovery.EndpointTarget
+	if primary != "" {
+		lanTarget = &discovery.EndpointTarget{
+			URL:            primary,
+			TLS:            strings.HasPrefix(primary, "https://"),
+			TLSFingerprint: fp,
+			AllowPlainHTTP: allowHTTP,
+			Via:            "primary",
+		}
+	}
+	var tsTarget *discovery.EndpointTarget
+	if fallback != "" {
+		tsTarget = &discovery.EndpointTarget{
+			URL:            fallback,
+			TLS:            strings.HasPrefix(fallback, "https://"),
+			TLSFingerprint: fp,
+			AllowPlainHTTP: allowHTTP,
+			Via:            "fallback",
+		}
+	}
+	var relayTarget *discovery.EndpointTarget
+	if relayTr != nil {
+		targetURL := relayURL
+		if targetURL == "" {
+			targetURL = "wss://relay.invalid"
+		}
+		relayTarget = &discovery.EndpointTarget{
+			URL: targetURL,
+			TLS: true,
+			Via: "relay",
+		}
+	}
+
+	probePath := "/companion/v1/info"
+	if mode == AuthModeDirect {
+		probePath = "/v0/session"
+	}
+
+	directHTTP := &http.Client{Transport: c.transport, Timeout: c.http.Timeout, CheckRedirect: disallowRedirects}
+
+	res, err := discovery.ResolveThreeTierEndpoint(
+		ctx,
+		lanTarget,
+		tsTarget,
+		relayTarget,
+		pref,
+		func(pCtx context.Context, target discovery.EndpointTarget) error {
+			if target.Via == "relay" {
+				if relayTr == nil {
+					return errors.New("relay transport unavailable")
+				}
+				_, ep, err := relayTr.ProbeAndSelect(pCtx)
+				if err != nil {
+					return err
+				}
+				if ep != "" {
+					c.mu.Lock()
+					c.activeEndpoint = ep
+					c.mu.Unlock()
+				}
+				return nil
+			}
+			req, err := c.buildRequest(pCtx, http.MethodGet, target.URL+probePath, nil, nil)
+			if err != nil {
+				return err
+			}
+			resp, err := directHTTP.Do(req)
+			if err != nil {
+				return err
+			}
+			defer resp.Body.Close()
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+			// Any valid HTTP response (even 401 on /v0/session) proves reachability + TLS pin match.
+			if resp.StatusCode >= 500 {
+				return fmt.Errorf("probe status %d", resp.StatusCode)
+			}
+			return nil
+		},
+		lanTimeout,
+		discovery.DefaultTailscaleProbeTimeout,
+	)
+	if err != nil {
+		return discovery.ReachableResult{}, err
+	}
+
+	c.mu.Lock()
+	if res.Target.Via == "relay" {
+		if c.baseURL == "" {
+			c.baseURL = "https://mobile.invalid"
+		}
+		if _, ep := relayTr.ActiveRoute(); ep != "" {
+			res.Target.URL = ep
+			c.activeEndpoint = ep
+		}
+	} else {
+		c.baseURL = res.Target.URL
+		c.activeEndpoint = res.Target.URL
+	}
+	c.activeVia = res.Target.Via
+	c.lastRTT = res.RTT
+	c.mu.Unlock()
+
+	if onRouteChanged != nil {
+		onRouteChanged(res.Target.Via, res.Target.URL)
+	}
+	return res, nil
+}

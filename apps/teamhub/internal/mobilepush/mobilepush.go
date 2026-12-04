@@ -44,9 +44,65 @@ func (Args) InsertOpts() river.InsertOpts { return river.InsertOpts{Queue: Queue
 
 // Kinds of push a phone may receive; docs/mobile.md lists their alert text.
 const (
-	KindMessage  = "message"
-	KindDecision = "decision"
+	KindMessage         = "message"
+	KindDecision        = "decision"
+	KindTerminalBlocked = "terminal_blocked"
 )
+
+// Store supplies the database queries used by Worker and TerminalBlockedWorker.
+type Store interface {
+	GetMobilePushMessage(ctx context.Context, eventID string) (store.GetMobilePushMessageRow, error)
+	ListPushTargetsForRoom(ctx context.Context, arg store.ListPushTargetsForRoomParams) ([]store.ListPushTargetsForRoomRow, error)
+	ClearPairedPhonePushGrant(ctx context.Context, arg store.ClearPairedPhonePushGrantParams) error
+}
+
+// BlockedTerminalEvent describes a herdr-core coding terminal waiting on Human input.
+type BlockedTerminalEvent struct {
+	TenantID   string `json:"tenant_id"`
+	RoomID     string `json:"room_id,omitempty"`
+	TerminalID string `json:"terminal_id"`
+	EventID    string `json:"event_id,omitempty"`
+	Turn       string `json:"turn,omitempty"`
+}
+
+// TerminalBlockedArgs is the River job payload for a blocked herdr-core terminal alert.
+type TerminalBlockedArgs struct {
+	TenantID   string `json:"tenant_id"`
+	RoomID     string `json:"room_id,omitempty"`
+	TerminalID string `json:"terminal_id"`
+	EventID    string `json:"event_id,omitempty"`
+	Turn       string `json:"turn,omitempty"`
+}
+
+// Kind identifies the River job kind for blocked terminal alerts.
+func (TerminalBlockedArgs) Kind() string { return "mobile.push.terminal_blocked" }
+
+// InsertOpts places blocked terminal push jobs onto the mobile push queue.
+func (TerminalBlockedArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: Queue, MaxAttempts: 5}
+}
+
+// TerminalBlockedWorker dispatches push alerts for blocked herdr-core terminals.
+type TerminalBlockedWorker struct {
+	river.WorkerDefaults[TerminalBlockedArgs]
+	parent *Worker
+}
+
+// Timeout bounds one blocked-terminal delivery round.
+func (*TerminalBlockedWorker) Timeout(*river.Job[TerminalBlockedArgs]) time.Duration {
+	return 30 * time.Second
+}
+
+// Work delivers a blocked-terminal alert to every phone with an active push grant.
+func (tw *TerminalBlockedWorker) Work(ctx context.Context, job *river.Job[TerminalBlockedArgs]) error {
+	return tw.parent.NotifyBlockedTerminal(ctx, BlockedTerminalEvent{
+		TenantID:   job.Args.TenantID,
+		RoomID:     job.Args.RoomID,
+		TerminalID: job.Args.TerminalID,
+		EventID:    job.Args.EventID,
+		Turn:       job.Args.Turn,
+	})
+}
 
 // Handle tells the phone what to open; it names no content.
 type Handle struct {
@@ -77,7 +133,7 @@ type Presence func(accountID, roomID string) bool
 // Worker works push jobs.
 type Worker struct {
 	river.WorkerDefaults[Args]
-	queries *store.Queries
+	queries Store
 	hostID  string
 	client  *http.Client
 	logger  *slog.Logger
@@ -88,16 +144,29 @@ type Worker struct {
 // NewWorker builds the worker. hostID names this computer to the phone;
 // present may be nil, which counts nobody as present.
 func NewWorker(pool *pgxpool.Pool, hostID string, client *http.Client, logger *slog.Logger, present Presence) *Worker {
+	return NewWorkerWithStore(store.New(pool), hostID, client, logger, present)
+}
+
+// NewWorkerWithStore builds the worker backed by a custom Store implementation.
+func NewWorkerWithStore(queries Store, hostID string, client *http.Client, logger *slog.Logger, present Presence) *Worker {
 	if present == nil {
 		present = func(string, string) bool { return false }
 	}
-	return &Worker{queries: store.New(pool), hostID: hostID, client: client, logger: logger, present: present, now: time.Now}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	return &Worker{queries: queries, hostID: hostID, client: client, logger: logger, present: present, now: time.Now}
 }
 
-// AddWorker registers the push job and its queue.
+// AddWorker registers the message/decision push job, blocked-terminal push job,
+// and their shared queue.
 func AddWorker(workers *river.Workers, queues map[string]river.QueueConfig, worker *Worker) {
 	queues[Queue] = river.QueueConfig{MaxWorkers: 2}
 	river.AddWorker(workers, worker)
+	river.AddWorker(workers, &TerminalBlockedWorker{parent: worker})
 }
 
 // Timeout bounds one delivery round to every phone.
@@ -158,6 +227,110 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[Args]) error {
 		}
 	}
 	return failed
+}
+
+// NotifyBlockedTerminal dispatches a push notification to every approved phone
+// in ev.TenantID whose push grant is active and decision alerts are enabled.
+// When an older Push Service rejects KindTerminalBlocked with HTTP 400, it
+// transparently falls back to KindDecision so the Human is still notified.
+func (w *Worker) NotifyBlockedTerminal(ctx context.Context, ev BlockedTerminalEvent) error {
+	if strings.TrimSpace(ev.TenantID) == "" {
+		return nil
+	}
+	targets, err := w.queries.ListPushTargetsForRoom(ctx, store.ListPushTargetsForRoomParams{
+		TenantID: ev.TenantID,
+		RoomID:   ev.RoomID,
+	})
+	if err != nil {
+		return fmt.Errorf("list push targets for blocked terminal: %w", err)
+	}
+	roomHandle := SanitizeHandleID(ev.RoomID, "needs_you")
+	rawEvent := strings.TrimSpace(ev.EventID)
+	if rawEvent == "" {
+		rawEvent = strings.TrimSpace(ev.TerminalID)
+	}
+	eventHandle := SanitizeHandleID(rawEvent, "terminal")
+
+	var failed error
+	for _, target := range targets {
+		kind := ClassifyBlockedTerminal(ev, target)
+		if kind == "" {
+			continue
+		}
+		if ev.RoomID != "" && !target.PushWhenActive && w.present(target.AccountID, ev.RoomID) {
+			continue
+		}
+		request := sendRequest{
+			Grant: target.PushGrant,
+			Kind:  kind,
+			Handle: Handle{
+				HostID:  w.hostID,
+				RoomID:  roomHandle,
+				EventID: eventHandle,
+			},
+		}
+		status, err := w.send(ctx, target.PushServiceUrl, request)
+		if err == nil && status == http.StatusBadRequest && request.Kind == KindTerminalBlocked {
+			// Fall back to KindDecision for older Push Service deployments.
+			request.Kind = KindDecision
+			status, err = w.send(ctx, target.PushServiceUrl, request)
+		}
+		switch {
+		case err != nil:
+			failed = errors.Join(failed, err)
+		case status == http.StatusGone || status == http.StatusUnauthorized:
+			if clearErr := w.queries.ClearPairedPhonePushGrant(ctx, store.ClearPairedPhonePushGrantParams{
+				ID:        target.ID,
+				PushGrant: pgtype.Text{String: target.PushGrant, Valid: true},
+			}); clearErr != nil {
+				failed = errors.Join(failed, clearErr)
+			}
+			w.logger.Info("mobile.push_grant_dropped", "phone_id", target.ID, "status", status)
+		case status == http.StatusTooManyRequests:
+			w.logger.Info("mobile.push_rate_limited", "phone_id", target.ID)
+		case status >= 300:
+			failed = errors.Join(failed, fmt.Errorf("push service answered %d", status))
+		}
+	}
+	return failed
+}
+
+// ClassifyBlockedTerminal returns KindTerminalBlocked when target has an active
+// push grant, decision/approval alerts enabled, and the terminal is blocked.
+func ClassifyBlockedTerminal(ev BlockedTerminalEvent, target store.ListPushTargetsForRoomRow) string {
+	if !target.PushDecisions || strings.TrimSpace(target.PushGrant) == "" || strings.TrimSpace(target.PushServiceUrl) == "" {
+		return ""
+	}
+	turn := strings.ToLower(strings.TrimSpace(ev.Turn))
+	if turn != "" && turn != "blocked" && turn != "waiting" && turn != "needs_input" {
+		return ""
+	}
+	return KindTerminalBlocked
+}
+
+// SanitizeHandleID maps an arbitrary identifier onto the Push Service's strict
+// [A-Za-z0-9_-]{1,128} handle format, returning fallback if empty.
+func SanitizeHandleID(raw, fallback string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fallback
+	}
+	var b strings.Builder
+	b.Grow(min(len(trimmed), 128))
+	for i := 0; i < len(trimmed) && b.Len() < 128; i++ {
+		ch := trimmed[i]
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if isAlphaNum || ch == '_' || ch == '-' {
+			b.WriteByte(ch)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := b.String()
+	if out == "" {
+		return fallback
+	}
+	return out
 }
 
 // Classify decides which alert, if any, one phone gets for a Message: a

@@ -667,7 +667,29 @@ func (c *Controller) handleQRForGen(gen uint64, raw string) {
 		return
 	}
 
-	payload, parseErr := discovery.ParsePairingURI(trimmed)
+	var (
+		payload  discovery.PairingPayload
+		parseErr error
+	)
+	if discovery.IsRelayPairingURI(trimmed) {
+		var relayPayload discovery.RelayPairingPayload
+		relayPayload, parseErr = discovery.ParseRelayPairingURI(trimmed)
+		if parseErr == nil {
+			relayURL := ""
+			if relays := relayPayload.RelayURLs(); len(relays) > 0 {
+				relayURL = relays[0]
+			}
+			payload = discovery.PairingPayload{
+				Version:  relayPayload.Version,
+				Name:     relayPayload.Name,
+				TLS:      true,
+				RelayURL: relayURL,
+				HostKey:  relayPayload.HostKey,
+			}
+		}
+	} else {
+		payload, parseErr = discovery.ParsePairingURI(trimmed)
+	}
 
 	c.mu.Lock()
 	if c.gen != gen || !c.open || c.detected || (c.phase != PhaseScanning && c.phase != PhaseStarting) {

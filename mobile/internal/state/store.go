@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -26,7 +27,9 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/discovery"
 	"github.com/oldwinter/linger/mobile/internal/edgemodel"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
+	"github.com/oldwinter/linger/mobile/internal/pushbridge"
 	"github.com/oldwinter/linger/mobile/internal/realtime"
+	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 	"github.com/oldwinter/linger/mobile/internal/updater"
 )
 
@@ -63,6 +66,13 @@ type Snapshot struct {
 	BiometricLocked     bool
 	RTTMs               int
 	ActiveVia           string
+	ActiveRouteTier     string
+	ActiveEndpoint      string
+	RelayEncrypted      bool
+	RelayPendingCode    string
+	PushStatus          pushbridge.Status
+	NeedsYouCounts      api.NeedsYouInboxCounts
+	BlockedTerminals    []api.NeedsYouInboxHerdrTerminalItem
 	LastHeartbeat       time.Time
 	StatusMessage       string
 	TransientError      string
@@ -107,6 +117,9 @@ type Options struct {
 	ThemeOverride    *config.ThemePreference
 	LanguageOverride *config.LanguagePreference
 	Updater          *updater.Manager
+	PushProvider     pushbridge.Provider
+	PushHTTPClient   *http.Client
+	PushExchanger    pushbridge.TokenExchanger
 }
 
 // AppStore owns all runtime services and thread-safe application state.
@@ -139,6 +152,13 @@ type AppStore struct {
 	rttMs             int
 	rttPinned         bool
 	activeVia         string
+	activeRouteTier   string
+	activeEndpoint    string
+	relayEncrypted    bool
+	relayPendingCode  string
+	pushStatus        pushbridge.Status
+	needsYouCounts    api.NeedsYouInboxCounts
+	blockedTerminals  []api.NeedsYouInboxHerdrTerminalItem
 	lastHB            time.Time
 	statusMessage     string
 	transientError    string
@@ -186,6 +206,7 @@ type AppStore struct {
 	pendingHandoffs     int
 	memHandoffs         []edgeHandoffJob
 	updaterMgr          *updater.Manager
+	pushMgr             *pushbridge.Manager
 }
 
 // NewAppStore initializes an AppStore with 5 independent per-tab routers.
@@ -231,6 +252,12 @@ func NewAppStore(opts Options) *AppStore {
 		workingRoomIDs:    map[string]bool{},
 		hostProbes:        map[string]HostProbeResult{},
 		edgeModel:         edgemodel.New(prefs.EdgeAI),
+		pushMgr: pushbridge.NewManager(pushbridge.Options{
+			ConfigStore: cfgStore,
+			Provider:    opts.PushProvider,
+			HTTPClient:  opts.PushHTTPClient,
+			Exchanger:   opts.PushExchanger,
+		}),
 		Routers: [5]*ui.Router{
 			ui.NewRouter("/rooms"),
 			ui.NewRouter("/live"),
@@ -429,6 +456,13 @@ func (s *AppStore) Snapshot() Snapshot {
 		BiometricLocked:     s.biometricLocked,
 		RTTMs:               s.rttMs,
 		ActiveVia:           s.activeVia,
+		ActiveRouteTier:     s.activeRouteTier,
+		ActiveEndpoint:      s.activeEndpoint,
+		RelayEncrypted:      s.relayEncrypted,
+		RelayPendingCode:    s.relayPendingCode,
+		PushStatus:          s.pushStatus,
+		NeedsYouCounts:      s.needsYouCounts,
+		BlockedTerminals:    append([]api.NeedsYouInboxHerdrTerminalItem(nil), s.blockedTerminals...),
 		LastHeartbeat:       s.lastHB,
 		StatusMessage:       s.statusMessage,
 		TransientError:      s.transientError,
@@ -661,6 +695,13 @@ func (s *AppStore) UpdatePreferences(prefs config.AppPreferences) error {
 	if langChanged || i18n.ActivePreference() != prefs.Language {
 		i18n.SetPreference(prefs.Language)
 	}
+	if langChanged {
+		if ah, ok := s.cfg.ActiveHost(); ok && ah.PushEnabled && s.Client() != nil {
+			go func() {
+				_, _ = s.SyncPushGrant(context.Background())
+			}()
+		}
+	}
 	if s.edgeModel != nil {
 		s.edgeModel.Configure(prefs.EdgeAI)
 	}
@@ -715,6 +756,7 @@ func (s *AppStore) SetOnline(online bool) {
 	}
 	if online && client != nil {
 		go func() {
+			s.TryLANUpgrade(context.Background())
 			_, _ = s.DrainMessageOutbox(context.Background())
 			_, _ = s.DrainEdgeHandoffOutbox(context.Background())
 		}()
@@ -727,12 +769,16 @@ func (s *AppStore) SetSuspended(suspended bool) {
 	s.mu.Lock()
 	s.suspended = suspended
 	stream := s.stream
+	client := s.client
 	if suspended && s.cfg.Preferences().BiometricLock {
 		s.biometricLocked = true
 	}
 	s.mu.Unlock()
 	if stream != nil {
 		stream.SetSuspended(suspended)
+	}
+	if !suspended && client != nil {
+		go s.TryLANUpgrade(context.Background())
 	}
 	s.notify()
 }
@@ -773,9 +819,13 @@ func (s *AppStore) InjectDiscoveredHosts(hosts []discovery.DiscoveredHost) {
 	s.notify()
 }
 
-// PairWithURI parses a linger://pair?... URI, connects with strict SPKI TLS
-// pinning, completes POST /companion/v1/pair, saves profile & secret, and connects.
+// PairWithURI parses either a TeamHub Noise_XK pairing URI (`linger://pair?d=...`)
+// or a Companion Gateway pairing URI (`lingerx://pair?v=1&...`), saves profile &
+// keychain secrets, and connects.
 func (s *AppStore) PairWithURI(ctx context.Context, rawURI string, allowPlainHTTP bool) (config.HostProfile, error) {
+	if discovery.IsRelayPairingURI(rawURI) {
+		return s.PairWithRelayURI(ctx, rawURI)
+	}
 	payload, err := discovery.ParsePairingURI(rawURI)
 	if err != nil {
 		s.SetTransientError(api.PresentError(err))
@@ -811,12 +861,23 @@ func (s *AppStore) PairWithURI(ctx context.Context, rawURI string, allowPlainHTT
 		return config.HostProfile{}, err
 	}
 
+	relayHostID := ""
+	if payload.HostKey != "" {
+		if pub, kErr := relaytransport.ParseKey(payload.HostKey); kErr == nil {
+			relayHostID = relaytransport.HostIDOf(pub)
+		}
+	}
 	profile := config.HostProfile{
 		ID:             pairResp.HostID,
 		Name:           firstNonEmpty(pairResp.HostName, payload.Name),
 		Mode:           config.HostModeCompanion,
 		PrimaryURL:     payload.PrimaryURL(),
 		TailscaleURL:   payload.TailscaleURL(),
+		RelayURL:       payload.RelayURL,
+		HostPublicKey:  payload.HostKey,
+		RelayHostID:    relayHostID,
+		PreferredRoute: config.RoutePreferenceAuto,
+		PushServiceURL: derivePushServiceURL(payload.RelayURL),
 		TLS:            payload.TLS,
 		TLSFingerprint: firstNonEmpty(payload.TLSFingerprint, pairResp.TLSFingerprint),
 		AllowPlainHTTP: !payload.TLS && allowPlainHTTP,
@@ -824,6 +885,13 @@ func (s *AppStore) PairWithURI(ctx context.Context, rawURI string, allowPlainHTT
 		TenantID:       pairResp.TenantID,
 		SessionMode:    pairResp.SessionMode,
 		AddedAt:        time.Now().UTC(),
+	}
+	if profile.HasRelayConfig() {
+		if _, kErr := s.cfg.LoadNoisePrivateKey(profile.ID); kErr != nil {
+			if kp, genErr := relaytransport.GenerateKeyPair(); genErr == nil {
+				_ = s.cfg.SaveNoisePrivateKey(profile.ID, kp.Private)
+			}
+		}
 	}
 	if err := s.saveAndActivateHost(ctx, profile, pairResp.Token); err != nil {
 		return config.HostProfile{}, err
@@ -1036,10 +1104,19 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 	if !ok {
 		return errors.New(i18n.Tf("state.err.host_not_found", map[string]any{"id": hostID}))
 	}
-	token, err := s.cfg.LoadSecret(hostID)
-	if err != nil {
+	token, tokenErr := s.cfg.LoadSecret(hostID)
+	noisePriv, noiseErr := s.cfg.LoadNoisePrivateKey(hostID)
+	if profile.Mode == config.HostModeRelay {
+		if noiseErr != nil || len(noisePriv) != 32 {
+			s.SetTransientError(i18n.Tf("state.err.missing_credentials", map[string]any{"name": profile.Name}))
+			if noiseErr == nil {
+				noiseErr = config.ErrSecretNotFound
+			}
+			return noiseErr
+		}
+	} else if tokenErr != nil && (noiseErr != nil || !profile.HasRelayConfig()) {
 		s.SetTransientError(i18n.Tf("state.err.missing_credentials", map[string]any{"name": profile.Name}))
-		return err
+		return tokenErr
 	}
 
 	connCtx, connCancel := context.WithCancel(ctx)
@@ -1077,7 +1154,7 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 		prevStreamCancel()
 	}
 	if prevClient != nil {
-		prevClient.CloseIdleConnections()
+		_ = prevClient.Close()
 	}
 	if prevCache != nil {
 		_ = prevCache.Close()
@@ -1108,18 +1185,33 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 	}
 
 	mode := api.AuthModeCompanion
-	if profile.Mode == config.HostModeDirect {
+	switch profile.Mode {
+	case config.HostModeDirect:
 		mode = api.AuthModeDirect
+	case config.HostModeRelay:
+		mode = api.AuthModeRelay
 	}
 	client, err := api.NewClient(api.ClientConfig{
-		BaseURL:        profile.PrimaryURL,
-		FallbackURL:    profile.TailscaleURL,
-		Mode:           mode,
-		Token:          token,
-		TLSFingerprint: profile.TLSFingerprint,
-		AllowPlainHTTP: profile.AllowPlainHTTP,
+		BaseURL:         profile.PrimaryURL,
+		FallbackURL:     profile.TailscaleURL,
+		RelayURL:        profile.RelayURL,
+		RelayURLs:       profile.RelayURLs,
+		LANNoiseURLs:    profile.LANNoiseURLs,
+		HostPublicKey:   profile.HostPublicKey,
+		PhonePrivateKey: noisePriv,
+		PreferredRoute:  profile.EffectivePreferredRoute(),
+		Mode:            mode,
+		Token:           token,
+		TLSFingerprint:  profile.TLSFingerprint,
+		AllowPlainHTTP:  profile.AllowPlainHTTP,
 		OnTokenChanged: func(newToken string) {
 			_ = s.cfg.SaveSecret(hostID, newToken)
+		},
+		OnRouteChanged: func(via, ep string) {
+			s.handleRouteChanged(myGen, via, ep)
+		},
+		OnRelayWelcome: func(w relaytransport.WelcomePayload) {
+			s.mergeRelayWelcome(hostID, w)
 		},
 	})
 	if err != nil {
@@ -1139,12 +1231,16 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 		return err
 	}
 
-	// Probe LAN -> Tailscale failover when fallback exists.
-	if profile.TailscaleURL != "" {
+	// Probe 3-tier failover (LAN -> Tailscale -> Noise_XK E2EE Relay) whenever
+	// Tailscale, Relay, or pure Noise_XK Relay mode is configured.
+	if profile.TailscaleURL != "" || profile.HasRelayConfig() || profile.Mode == config.HostModeRelay {
 		if res, probeErr := client.ProbeAndSelectEndpoint(connCtx, discovery.DefaultLANProbeTimeout); probeErr == nil {
 			s.mu.Lock()
 			if s.connGen == myGen {
-				s.activeVia = res.Target.Via
+				s.activeVia = client.ActiveVia()
+				s.activeRouteTier = client.ActiveRouteTier()
+				s.activeEndpoint = client.ActiveEndpoint()
+				s.relayEncrypted = client.IsRelayEncrypted()
 				if !s.rttPinned {
 					s.rttMs = int(res.RTT.Milliseconds())
 				}
@@ -1156,11 +1252,15 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 	s.mu.Lock()
 	if s.connGen != myGen {
 		s.mu.Unlock()
-		client.CloseIdleConnections()
+		_ = client.Close()
 		connCancel()
 		return context.Canceled
 	}
 	s.client = client
+	s.activeVia = client.ActiveVia()
+	s.activeRouteTier = client.ActiveRouteTier()
+	s.activeEndpoint = client.ActiveEndpoint()
+	s.relayEncrypted = client.IsRelayEncrypted()
 	s.mu.Unlock()
 	netimage.SetClient(client.AuthenticatedHTTPClient())
 
@@ -1204,6 +1304,9 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 	go func() {
 		_, _ = s.DrainMessageOutbox(context.Background())
 		_, _ = s.DrainEdgeHandoffOutbox(context.Background())
+		if profile.PushEnabled {
+			_, _ = s.SyncPushGrant(sessCtx)
+		}
 	}()
 
 	profile.LastConnectedAt = time.Now().UTC()
@@ -1221,6 +1324,9 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 			s.rttMs = profile.LastRTTMs
 		}
 		s.activeVia = client.ActiveVia()
+		s.activeRouteTier = client.ActiveRouteTier()
+		s.activeEndpoint = client.ActiveEndpoint()
+		s.relayEncrypted = client.IsRelayEncrypted()
 		s.transientError = ""
 	}
 	s.mu.Unlock()
@@ -1249,6 +1355,8 @@ func (s *AppStore) Disconnect() {
 	s.sseState = realtime.StateDisconnected
 	s.companionHealth = nil
 	s.companionDevices = nil
+	s.relayEncrypted = false
+	s.relayPendingCode = ""
 	s.mu.Unlock()
 
 	if connectCancel != nil {
@@ -1261,7 +1369,7 @@ func (s *AppStore) Disconnect() {
 		cancel()
 	}
 	if client != nil {
-		client.CloseIdleConnections()
+		_ = client.Close()
 	}
 	if cs != nil {
 		_ = cs.Close()
@@ -1311,8 +1419,14 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 	var agents []api.TenantAgent
 	var avail []api.TenantAgentAvailabilitySnapshot
 	var skills []api.SkillManifest
+	var needsYouCounts api.NeedsYouInboxCounts
+	var blockedTerminals []api.NeedsYouInboxHerdrTerminalItem
 
 	if tenantID != "" {
+		if ny, nyErr := client.GetNeedsYouInbox(ctx, tenantID, false, 100); nyErr == nil {
+			needsYouCounts = ny.Counts
+			blockedTerminals = ny.HerdrTerminals
+		}
 		if rp, rErr := client.ListRooms(ctx, tenantID, 50, ""); rErr == nil {
 			rooms = rp.Items
 		}
@@ -1393,6 +1507,8 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 		s.agentAvailability[av.ActorID] = av
 	}
 	s.skillManifests = skills
+	s.needsYouCounts = needsYouCounts
+	s.blockedTerminals = blockedTerminals
 	s.workItems = append([]api.WorkItem(nil), workItems...)
 	s.routines = append([]api.Routine(nil), routines...)
 	s.pocketNotes = append([]api.PocketNote(nil), notes...)
@@ -1484,6 +1600,8 @@ func (s *AppStore) UnpairHost(ctx context.Context, hostID string) error {
 		if client := s.Client(); client != nil {
 			if host.Mode == config.HostModeCompanion {
 				_, _ = client.UnpairCompanion(ctx)
+			} else if host.Mode == config.HostModeRelay {
+				_ = client.DeletePhonePushGrant(ctx)
 			} else {
 				_ = client.Logout(ctx)
 			}
@@ -1522,6 +1640,18 @@ func (s *AppStore) DiagnosticsText() string {
 		if snap.ActiveHost.TailscaleURL != "" {
 			b.WriteString(i18n.Tf("state.diag.tailscale_url", map[string]any{"url": snap.ActiveHost.TailscaleURL}) + "\n")
 		}
+		if snap.ActiveHost.RelayURL != "" {
+			b.WriteString(i18n.Tf("state.diag.relay_url", map[string]any{
+				"url":   snap.ActiveHost.RelayURL,
+				"route": snap.ActiveHost.EffectivePreferredRoute(),
+				"e2ee":  fmt.Sprintf("%v", snap.RelayEncrypted),
+			}) + "\n")
+		}
+		b.WriteString(i18n.Tf("state.diag.push", map[string]any{
+			"enabled": fmt.Sprintf("%v", snap.ActiveHost.PushEnabled),
+			"active":  fmt.Sprintf("%v", snap.PushStatus.GrantActive),
+			"kind":    string(snap.PushStatus.TokenKind),
+		}) + "\n")
 		b.WriteString(i18n.Tf("state.diag.transport", map[string]any{
 			"tls":   fmt.Sprintf("%v", snap.ActiveHost.TLS),
 			"plain": fmt.Sprintf("%v", snap.ActiveHost.AllowPlainHTTP),

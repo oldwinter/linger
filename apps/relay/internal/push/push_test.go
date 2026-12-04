@@ -193,3 +193,27 @@ func TestGrantRequestsAreValidated(t *testing.T) {
 		}
 	}
 }
+
+func TestTerminalBlockedAlertDeliversTimeSensitiveNotification(t *testing.T) {
+	now := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
+	_, expo, server := newService(t, &now)
+	for _, tc := range []struct {
+		language string
+		wantBody string
+	}{
+		{"en", "A coding terminal is waiting for input"},
+		{"zh-CN", "\u6709\u7f16\u7801\u7ec8\u7aef\u6b63\u5728\u7b49\u5f85\u4f60\u7684\u8f93\u5165"},
+	} {
+		status, body := post(t, server, "/v1/push/grants", map[string]string{"expo_token": token, "host_id": host, "language": tc.language})
+		if status != http.StatusOK {
+			t.Fatalf("grant status %d %v", status, body)
+		}
+		if status, _ := send(t, server, body["grant"].(string), "terminal_blocked", host); status != http.StatusAccepted {
+			t.Fatalf("send terminal_blocked status %d", status)
+		}
+		got := expo.requests[len(expo.requests)-1]
+		if got["body"] != tc.wantBody || got["interruptionLevel"] != "time-sensitive" {
+			t.Fatalf("language %q: unexpected terminal_blocked alert %v", tc.language, got)
+		}
+	}
+}

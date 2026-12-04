@@ -143,6 +143,10 @@ type Screen struct {
 	edgeBridgeInit     bool
 	edgeProbeBusy      bool
 	edgeReindexBusy    bool
+	pushServiceDraft   string
+	pushTokenDraft     string
+	pushDraftHostID    string
+	pushSyncBusy       bool
 }
 
 // New constructs a Settings screen controller and checks biometric availability.
@@ -407,7 +411,18 @@ func (s *Screen) viewOverviewSection(c *ui.Context, loading bool) {
 				if snap.ActiveHost != nil {
 					hostName = snap.ActiveHost.Name
 					hostSub = snap.ActiveHost.PrimaryURL
+					if hostSub == "" {
+						hostSub = snap.ActiveHost.RelayURL
+					}
 					switch {
+					case snap.ActiveVia == "relay" || snap.ActiveHost.Mode == config.HostModeRelay:
+						transportLabel = i18n.T("settings.host.relay_e2ee")
+						transportTone = components.ToneSuccess
+						if snap.ActiveEndpoint != "" {
+							hostSub = snap.ActiveEndpoint
+						} else if snap.ActiveHost.RelayURL != "" {
+							hostSub = snap.ActiveHost.RelayURL
+						}
 					case snap.ActiveVia == "fallback" && snap.ActiveHost.TailscaleURL != "":
 						transportLabel = i18n.T("settings.host.tailscale")
 						transportTone = components.ToneInfo

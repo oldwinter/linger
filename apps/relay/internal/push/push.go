@@ -63,6 +63,10 @@ var alerts = map[string]struct {
 		"en":    "Linger needs your decision",
 		"zh-CN": "Linger \u9700\u8981\u4f60\u505a\u51b3\u5b9a",
 	}},
+	"terminal_blocked": {"time-sensitive", map[string]string{
+		"en":    "A coding terminal is waiting for input",
+		"zh-CN": "\u6709\u7f16\u7801\u7ec8\u7aef\u6b63\u5728\u7b49\u5f85\u4f60\u7684\u8f93\u5165",
+	}},
 }
 
 const alertTitle = "Linger"
