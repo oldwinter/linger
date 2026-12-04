@@ -1786,7 +1786,7 @@
     },
     "receivesFrom": "接收上游",
     "roleHeading": "team.md 中的职责",
-    "roomAgent": "Room Agent",
+    "roomAgent": "Room 成员 Agent",
     "scrollOverflowHint": "横向滚动查看更多",
     "selectNeighborNode": "查看 {name}",
     "selectNodePrompt": "点击任意成员或 Agent 节点，查看实时状态、委派任务与 Worktree。",
