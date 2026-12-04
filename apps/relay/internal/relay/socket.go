@@ -31,9 +31,14 @@ type socket struct {
 	writeMu   sync.Mutex
 	closeOnce sync.Once
 	closing   chan struct{}
+	pingDone  chan struct{}
 	// closeCode is the code this socket was closed with; zero means it ended
 	// without a close handshake.
 	closeCode atomic.Int32
+
+	timerMu    sync.Mutex
+	closeTimer *time.Timer
+	finished   bool
 }
 
 func (s *Server) newSocket(conn *websocket.Conn, limit int) *socket {
@@ -43,8 +48,17 @@ func (s *Server) newSocket(conn *websocket.Conn, limit int) *socket {
 		limit:    limit,
 		messages: make(chan message),
 		closing:  make(chan struct{}),
+		pingDone: make(chan struct{}),
 	}
-	s.track(k)
+	if !s.track(k) {
+		grace := s.closeGrace
+		if grace <= 0 || grace > writeTimeout {
+			grace = writeTimeout
+		}
+		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, ""), time.Now().Add(grace))
+		_ = conn.Close()
+		return nil
+	}
 	k.alive()
 	conn.SetPongHandler(func(string) error {
 		k.alive()
@@ -63,7 +77,10 @@ func (s *Server) newSocket(conn *websocket.Conn, limit int) *socket {
 		return nil
 	})
 	go k.readLoop()
-	go k.pingLoop()
+	go func() {
+		defer close(k.pingDone)
+		k.pingLoop()
+	}()
 	return k
 }
 
@@ -127,38 +144,91 @@ func (k *socket) pingLoop() {
 }
 
 func (k *socket) writeBinary(data []byte) error {
+	select {
+	case <-k.closing:
+		return websocket.ErrCloseSent
+	default:
+	}
 	k.writeMu.Lock()
 	defer k.writeMu.Unlock()
+	select {
+	case <-k.closing:
+		return websocket.ErrCloseSent
+	default:
+	}
 	_ = k.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	return k.conn.WriteMessage(websocket.BinaryMessage, data)
 }
 
 func (k *socket) writeJSON(value any) error {
+	select {
+	case <-k.closing:
+		return websocket.ErrCloseSent
+	default:
+	}
 	data, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
 	k.writeMu.Lock()
 	defer k.writeMu.Unlock()
+	select {
+	case <-k.closing:
+		return websocket.ErrCloseSent
+	default:
+	}
 	_ = k.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	return k.conn.WriteMessage(websocket.TextMessage, data)
 }
 
 // close starts the close handshake with code. The TCP connection closes when
-// the peer replies or after closeGrace, whichever comes first.
+// the peer replies or after closeGrace, whichever comes first. Network I/O
+// runs outside closeOnce so finish() never stalls behind a slow peer.
 func (k *socket) close(code int) {
+	started := false
 	k.closeOnce.Do(func() {
 		k.closeCode.Store(int32(code))
 		close(k.closing)
-		_ = k.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, ""), time.Now().Add(writeTimeout))
-		time.AfterFunc(k.server.closeGrace, func() { _ = k.conn.Close() })
+		started = true
 	})
+	if !started {
+		return
+	}
+	grace := k.server.closeGrace
+	if grace <= 0 || grace > writeTimeout {
+		grace = writeTimeout
+	}
+	if err := k.conn.WriteControl(
+		websocket.CloseMessage,
+		websocket.FormatCloseMessage(code, ""),
+		time.Now().Add(grace),
+	); err != nil {
+		_ = k.conn.Close()
+		return
+	}
+	k.timerMu.Lock()
+	if k.finished {
+		k.timerMu.Unlock()
+		_ = k.conn.Close()
+		return
+	}
+	k.closeTimer = time.AfterFunc(grace, func() { _ = k.conn.Close() })
+	k.timerMu.Unlock()
 }
 
 // finish runs once the reader has stopped: the connection is unusable.
 func (k *socket) finish() {
 	k.closeOnce.Do(func() { close(k.closing) })
+	k.timerMu.Lock()
+	k.finished = true
+	timer := k.closeTimer
+	k.closeTimer = nil
+	k.timerMu.Unlock()
+	if timer != nil {
+		timer.Stop()
+	}
 	_ = k.conn.Close()
+	<-k.pingDone
 	close(k.messages)
 	k.server.untrack(k)
 }

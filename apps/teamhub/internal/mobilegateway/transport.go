@@ -38,13 +38,20 @@ func newWSWire(conn *websocket.Conn) *wsWire {
 }
 
 func (w *wsWire) Read(ctx context.Context) ([]byte, error) {
-	if d, ok := ctx.Deadline(); ok {
-		_ = w.conn.SetReadDeadline(d)
-	} else {
-		_ = w.conn.SetReadDeadline(time.Time{})
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
 	}
-	stop := context.AfterFunc(ctx, func() { _ = w.conn.SetReadDeadline(time.Now()) })
-	defer stop()
+	_ = w.conn.SetReadDeadline(time.Time{})
+	afterDone := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(afterDone)
+		_ = w.conn.SetReadDeadline(time.Now())
+	})
+	defer func() {
+		if !stop() {
+			<-afterDone
+		}
+	}()
 	for {
 		kind, message, err := w.conn.ReadMessage()
 		if err != nil {
@@ -60,19 +67,48 @@ func (w *wsWire) Read(ctx context.Context) ([]byte, error) {
 }
 
 func (w *wsWire) Write(ctx context.Context, message []byte) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
 	w.writeMu.Lock()
 	defer w.writeMu.Unlock()
-	if d, ok := ctx.Deadline(); ok {
-		_ = w.conn.SetWriteDeadline(d)
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
 	}
-	return w.conn.WriteMessage(websocket.BinaryMessage, message)
+	d, hasDeadline := ctx.Deadline()
+	if hasDeadline {
+		_ = w.conn.SetWriteDeadline(d)
+	} else {
+		_ = w.conn.SetWriteDeadline(deadline(writeTimeout))
+	}
+	afterDone := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(afterDone)
+		if nc := w.conn.NetConn(); nc != nil {
+			_ = nc.SetWriteDeadline(time.Now())
+		}
+	})
+	defer func() {
+		if !stop() {
+			<-afterDone
+		}
+	}()
+	if err := w.conn.WriteMessage(websocket.BinaryMessage, message); err != nil {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		var netErr net.Error
+		if hasDeadline && errors.As(err, &netErr) && netErr.Timeout() {
+			return context.DeadlineExceeded
+		}
+		return err
+	}
+	return nil
 }
 
 func (w *wsWire) Close(code int, reason string) {
 	w.closeOnce.Do(func() {
-		w.writeMu.Lock()
 		_ = w.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), deadline(time.Second))
-		w.writeMu.Unlock()
 		_ = w.conn.Close()
 	})
 }
@@ -115,6 +151,16 @@ func (g *Gateway) serveLAN(ctx context.Context) {
 
 // ServeLAN answers GET /v1/connect/<host_id> on listener until ctx ends.
 func (g *Gateway) ServeLAN(ctx context.Context, listener net.Listener) {
+	if ctx.Err() != nil {
+		_ = listener.Close()
+		return
+	}
+	serveCtx, serveCancel := context.WithCancel(ctx)
+	var (
+		serveMu     sync.Mutex
+		serveClosed bool
+		serveWG     sync.WaitGroup
+	)
 	mux := http.NewServeMux()
 	limits := newLANLimits()
 	mux.HandleFunc("GET /v1/connect/{host}", func(w http.ResponseWriter, r *http.Request) {
@@ -122,6 +168,15 @@ func (g *Gateway) ServeLAN(ctx context.Context, listener net.Listener) {
 			http.NotFound(w, r)
 			return
 		}
+		serveMu.Lock()
+		if serveClosed || serveCtx.Err() != nil {
+			serveMu.Unlock()
+			http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		serveWG.Add(1)
+		serveMu.Unlock()
+		defer serveWG.Done()
 		// Limits apply before the upgrade, so a flood of handshakes costs no
 		// WebSocket or key agreement.
 		release, ok := limits.admit(r.RemoteAddr)
@@ -134,11 +189,24 @@ func (g *Gateway) ServeLAN(ctx context.Context, listener net.Listener) {
 		if err != nil {
 			return
 		}
-		g.serve(ctx, newWSWire(conn), "lan")
+		g.serve(serveCtx, newWSWire(conn), "lan")
 	})
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	stop := context.AfterFunc(ctx, func() { _ = server.Close() })
-	defer stop()
+	afterDone := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(afterDone)
+		_ = server.Close()
+	})
+	defer func() {
+		if !stop() {
+			<-afterDone
+		}
+		serveMu.Lock()
+		serveClosed = true
+		serveMu.Unlock()
+		serveCancel()
+		serveWG.Wait()
+	}()
 	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		g.logger.Error("mobile.lan_serve_failed", "error", err)
 	}
@@ -284,10 +352,12 @@ func (g *Gateway) runRelayLink(ctx context.Context, link *relayLink) {
 		wait := ceiling/2 + rand.N(ceiling/2+1) //nolint:gosec // retry jitter needs no secrecy
 		attempt++
 		g.logger.Warn("mobile.relay_disconnected", "relay", link.url, "error", err, "retry_in", wait.String())
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(wait):
+		case <-timer.C:
 		}
 	}
 }
@@ -319,27 +389,40 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
-	conn.SetReadLimit(4096)
 	// Data sockets belong to this control connection: when it ends, spares
 	// waiting on it close and no announced phone is still dialed.
+	var dataWG sync.WaitGroup
+	defer dataWG.Wait()
+	defer conn.Close()
+	conn.SetReadLimit(4096)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
+	afterDone := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(afterDone)
+		_ = conn.Close()
+	})
+	defer func() {
+		if !stop() {
+			<-afterDone
+		}
+	}()
 	var spareHeld atomic.Bool
 	dataSlots := make(chan struct{}, maxRelayDataSockets)
-	withSlot := func(run func()) {
+	withSlot := func(run func()) bool {
 		select {
 		case dataSlots <- struct{}{}:
 		default:
 			g.logger.Warn("mobile.relay_data_refused", "relay", base, "reason", "too_many_sockets")
-			return
+			return false
 		}
+		dataWG.Add(1)
 		go func() {
+			defer dataWG.Done()
 			defer func() { <-dataSlots }()
 			run()
 		}()
+		return true
 	}
 	alive := func() { _ = conn.SetReadDeadline(deadline(60 * time.Second)) }
 	alive()
@@ -383,13 +466,15 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 			link.ready.Store(true)
 			g.logger.Info("mobile.relay_connected", "relay", base, "host_id", g.HostID())
 		case "open":
-			withSlot(func() { g.dialRelayData(ctx, base, link.publicOnly, message.Conn, message.Ticket) })
+			_ = withSlot(func() { g.dialRelayData(ctx, base, link.publicOnly, message.Conn, message.Ticket) })
 		case "spare":
 			// One spare at a time; a Relay asking for more is ignored.
 			if !spareHeld.CompareAndSwap(false, true) {
 				continue
 			}
-			withSlot(func() { g.holdRelaySpare(ctx, base, link.publicOnly, message.Conn, message.Ticket, &spareHeld) })
+			if !withSlot(func() { g.holdRelaySpare(ctx, base, link.publicOnly, message.Conn, message.Ticket, &spareHeld) }) {
+				spareHeld.Store(false)
+			}
 		case "error":
 			return fmt.Errorf("relay refused the host: %s", message.Code)
 		}
