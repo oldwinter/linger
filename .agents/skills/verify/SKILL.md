@@ -26,10 +26,10 @@ mkdir -p "$EVIDENCE_DIR"
 
 Options for `up`:
 
-- `--live-provider`: use the local Codex binary directly instead of the default `codex-app-server-fixture` stand-in.
+- `--live-provider`: use the local Codex binary directly instead of the default `codex-app-server-fixture` stand-in (note: omit only when Runner Gateway `RuntimeDiagnostics` supports all discovered runtimes; fixture mode scopes `enabled_runtimes: ["codex"]`).
 - `--browser-backend <auto|agent-browser|playwright>`: choose the browser driver (default `auto`: uses `agent-browser` when on `PATH`, otherwise falls back to [playwright-browser-session.mjs](scripts/playwright-browser-session.mjs) backed by the workspace's `@playwright/test`).
-- Stand-in boundary: default mode runs the Vite dev server instead of the production static-host container and substitutes `codex-app-server-fixture` (which ends its turn with `"fixture complete"` without running `teamhub message send` into the Room timeline, so `room-reply-guard` terminates Room runs with `agent_local_runs.status = 'failed'` and `terminal.failure.code = 'reply_not_sent'`, rendering `"Couldn't finish. It finished without replying. Ask again."`). Pass `--live-provider` when testing real agent replies or live model behavior.
-- No-backend Web shell smoke: for offline/unreachable TeamHub retry (`"Can't reach Linger"` / `"Try again"`), pre-auth language switching, and revoked `/shared-documents` error rendering without booting PostgreSQL or TeamHub, run `pnpm test:e2e:smoke` (`e2e.config.ts` / `tests/web-smoke.e2e.ts`).
+- Stand-in boundary: default mode runs the Vite dev server instead of the production static-host container and substitutes `codex-app-server-fixture` (scoped to `enabled_runtimes: ["codex"]`, which ends its turn with `"fixture complete"` without running `teamhub message send` into the Room timeline, so `room-reply-guard` terminates Room runs with `agent_local_runs.status = 'failed'` and `terminal.failure.code = 'reply_not_sent'`, rendering an inline timeline pill `.room-notice-row[role="alert"]` reading `"<Agent>: Couldn't finish. It finished without replying. Ask again. Details"` while unmounting `[data-testid="agent-streaming-status-dock"]`). Pass `--live-provider` when testing real agent replies or live model behavior.
+- No-backend Web shell smoke: unreachable TeamHub recovery (`"Can't reach LingerX"`, loopback `"Local service isn't responding"`, auto-retry countdown, and `Connection diagnostics`) cannot be reached while the isolated stack's TeamHub is healthy; verify those states via `apps/web/src/app/route-error-surfaces.test.tsx` (`pnpm --filter @linger/web test -- src/app/route-error-surfaces.test.tsx`). (`tests/web-smoke.e2e.ts` / `pnpm test:e2e:smoke` covers pre-auth `/login` smoke without a backend, though its `"Linger"` / `/shared-documents` assertions lag behind the `LingerX` rebrand and removal of public document link sharing.)
 
 ## Doctor
 
@@ -73,7 +73,7 @@ Follow the feature map starting at [features/README.md](features/README.md) for 
 - [Documents and library](features/documents-and-library.md)
 - [Work items and hand-off](features/work-items-dashboard.md)
 - [Navigation, search, and settings](features/navigation-search-and-settings.md)
-- [Proactive rules and mandates](features/proactive-rules.md)
+- [Proactive rules, mandates, and Look Around](features/proactive-rules.md)
 
 ## Evidence
 
@@ -99,14 +99,14 @@ Always tear down the stack when verification finishes or aborts:
 
 ## Helpers
 
-| Command                                                                                 | Purpose                                                     | Notes                                                                                 |
-| --------------------------------------------------------------------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| [verify-linger.mjs](scripts/verify-linger.mjs) `up`                                     | Launch isolated stack and wait for `Another Me`             | Optional `--run-id`, `--evidence-dir`, `--live-provider`, `--browser-backend`         |
-| [verify-linger.mjs](scripts/verify-linger.mjs) `doctor`                                 | Check PIDs, ports, `/healthz`, owner login, gateway, driver | Exits non-zero on any failed check                                                    |
-| [verify-linger.mjs](scripts/verify-linger.mjs) `sign-in`                                | Log owner into `/login` inside run browser session          | Optional `--return-to /connect-computer?<query>`; restores English UI if needed       |
-| [verify-linger.mjs](scripts/verify-linger.mjs) `browser`                                | Run browser action scoped to this run's session             | Pass command args after `--`                                                          |
-| [verify-linger.mjs](scripts/verify-linger.mjs) `api`                                    | Execute read-only `GET /v0/...` as run owner                | Rejects non-`GET` methods                                                             |
-| [verify-linger.mjs](scripts/verify-linger.mjs) `sql`                                    | Run PostgreSQL query with read-only transaction             | Forces `SET default_transaction_read_only = on`                                       |
-| [verify-linger.mjs](scripts/verify-linger.mjs) `computer`                               | Run `linger-computer` against isolated config               | Appends `--config <run-dir>/computer/config.json`                                     |
-| [verify-linger.mjs](scripts/verify-linger.mjs) `down`                                   | Stop run processes and delete `run_dir`                     | Preserves `--evidence-dir`                                                            |
-| [playwright-browser-session.mjs](scripts/playwright-browser-session.mjs) `exec`/`serve` | Built-in Playwright browser daemon fallback                 | Invoked automatically by `verify-linger.mjs` when `--browser-backend playwright`/auto |
+| Command                                                                                 | Purpose                                                     | Notes                                                                                                            |
+| --------------------------------------------------------------------------------------- | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| [verify-linger.mjs](scripts/verify-linger.mjs) `up`                                     | Launch isolated stack and wait for `Another Me`             | Optional `--run-id`, `--evidence-dir`, `--live-provider`, `--browser-backend`                                    |
+| [verify-linger.mjs](scripts/verify-linger.mjs) `doctor`                                 | Check PIDs, ports, `/healthz`, owner login, gateway, driver | Exits non-zero on any failed check                                                                               |
+| [verify-linger.mjs](scripts/verify-linger.mjs) `sign-in`                                | Log owner into `/login` inside run browser session          | Optional `--return-to /connect-computer?<query>`; waits for form or auth redirect; restores English UI if needed |
+| [verify-linger.mjs](scripts/verify-linger.mjs) `browser`                                | Run browser action scoped to this run's session             | Pass command args after `--`                                                                                     |
+| [verify-linger.mjs](scripts/verify-linger.mjs) `api`                                    | Execute read-only `GET /v0/...` as run owner                | Rejects non-`GET` methods                                                                                        |
+| [verify-linger.mjs](scripts/verify-linger.mjs) `sql`                                    | Run PostgreSQL query with read-only transaction             | Forces `SET default_transaction_read_only = on`                                                                  |
+| [verify-linger.mjs](scripts/verify-linger.mjs) `computer`                               | Run `linger-computer` against isolated config               | Appends `--config <run-dir>/computer/config.json`                                                                |
+| [verify-linger.mjs](scripts/verify-linger.mjs) `down`                                   | Stop run processes and delete `run_dir`                     | Preserves `--evidence-dir`                                                                                       |
+| [playwright-browser-session.mjs](scripts/playwright-browser-session.mjs) `exec`/`serve` | Built-in Playwright browser daemon fallback                 | Invoked automatically by `verify-linger.mjs` when `--browser-backend playwright`/auto                            |

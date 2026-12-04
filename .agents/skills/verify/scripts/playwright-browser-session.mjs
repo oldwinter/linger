@@ -159,6 +159,7 @@ async function runSnapshot(page, interactiveOnly) {
       "listbox",
       "menu",
       "group",
+      "radiogroup",
       "toolbar",
       "main",
     ]);

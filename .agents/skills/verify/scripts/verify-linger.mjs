@@ -1199,6 +1199,7 @@ async function cmdUp(flags) {
         ].join("\n"),
         0o700,
       );
+      computerConfig.enabled_runtimes = ["codex"];
       computerConfig.runtime_paths = { codex: codexWrapper };
       computerConfig.codex = { auth_file: codexAuthFile };
     }
@@ -1582,11 +1583,24 @@ async function cmdSignIn(flags) {
     ? `${state.web_url}/login?return_to=${encodeURIComponent(returnTo)}`
     : `${state.web_url}/login`;
 
+  const expectedPrefix = returnTo ? returnTo.split("?")[0] : "/t/";
   const openRes = runBrowserCommand(state, ["open", loginUrl]);
   if (openRes.status !== 0) {
     fail(openRes.stderr || openRes.stdout || "browser open failed");
   }
   runBrowserCommand(state, ["wait", "--load", "load"]);
+  // Wait for React Router's /login loader to either mount the login form or
+  // finish redirecting an already-authenticated session to its destination.
+  const waitSettled = runBrowserCommand(state, [
+    "wait",
+    "--fn",
+    `(window.location.pathname === "/login" && Boolean(document.querySelector('input[autocomplete="current-password"]'))) || window.location.pathname.startsWith(${JSON.stringify(expectedPrefix)})`,
+  ]);
+  if (waitSettled.status !== 0) {
+    fail(
+      `sign-in initial route settle timed out: ${waitSettled.stderr || waitSettled.stdout}`,
+    );
+  }
   const currentAfterOpen = runBrowserCommand(state, [
     "get",
     "url",
@@ -1614,7 +1628,6 @@ async function cmdSignIn(flags) {
         );
       }
     }
-    const expectedPrefix = returnTo ? returnTo.split("?")[0] : "/t/";
     const waitNav = runBrowserCommand(state, [
       "wait",
       "--fn",
