@@ -332,10 +332,30 @@ or failures. A single delivered reply only proves the entry path. Drive every
 step on a deployment that ships the adapter under test, and repeat each prompt
 on a Claude Code Agent on the same Computer as the baseline.
 
+**Protocol, contract, and placement parity floor (automated, required first):**
+
+```bash
+# 1. Wire-contract schema bounds & enum parity (RuntimeDiagnostics.maxItems, LocalComputer.runtimes.maxItems, LocalRuntimeType)
+pnpm contracts:verify
+pnpm exec vitest run --config contracts/vitest.config.ts contracts/tests/runtime-diagnostics.contract.test.ts
+
+# 2. Gateway WebSocket all-runtime runner.runtime_diagnostics + reconnect runner.hello acceptance (zero 1002 protocol violations)
+pnpm --filter @linger/node-services exec vitest run tests/agent/runner-gateway/runner-gateway-websocket.test.ts
+
+# 3. TeamHub runtime placement validation (generated enum parity + agent_registrations_placement_check migration)
+cd apps/teamhub && go test ./internal/agentregistry -run 'TestValidAgentRuntimeConfig' -count=1
+
+# 4. Daemon GatewayDiagnostics projection (optional not_installed runtimes pruned; installed runtimes admitted)
+cd apps/computer/local-daemon && go test ./internal/provider -run 'TestGatewayDiagnostics' -count=1
+```
+
 **Setup:** Install the Runtime's CLI on the Computer and sign it in. Confirm
 the Computer reports the target release's `app-sha256` and the Runtime as
-ready. Create one Agent on the new Runtime and one on Claude Code, each in its
-own Room. Record `TEAMHUB_PERMISSION_REVIEW` as in
+ready, and remains **Online** after full background runtime discovery backfill
+completes (with zero `runner.frame.invalid` or `1002 Runner protocol violation`
+entries in `node-services.log` and `computer-daemon.log`). Create one Agent on
+the new Runtime and one on Claude Code, each in its own Room. Record
+`TEAMHUB_PERMISSION_REVIEW` as in
 [Runtime permission decisions](tasks.md#runtime-permission-decisions).
 
 **Journey:** Send each prompt below to both Agents, waiting for each Run to end.
@@ -412,5 +432,5 @@ When a change adds a business state, error code, recovery or compatibility path,
 ### Claude Code gateway catalog and execution
 
 On a dedicated Computer using Claude Code user settings for a gateway, compare the reported model picker with that gateway's catalog. Claude model labels are formatted strictly from structured fields (`displayName`, `id`, `resolvedModel`; reuse `TestClaudeCatalogFormatsStructuredLabelsAndDisambiguatesDuplicates`). Select a gateway-only model and send a real Room request. Correlate the selected ID, Run, actual provider model and reply. Redact credentials. Checking command flags only proves how discovery launches; it does not prove the gateway handled the selected model. Keep ordinary Windows Room execution separate from the restricted background Wiki invocation.
-For BYOK endpoint wire-format validation (`openai-chat`, `openai-responses`, `anthropic`, Computer `≥ 0.56.0`, `TestHandleModelSourceCommandRejectsMissingOrUnknownByokProtocol`), local models, and Pi background calls (`≥ 0.55.0`), see [Local Models and BYOK](local-models-and-byok.md). Antigravity (`agy acp`) is also supported as a fourth Runtime where installed.
+For BYOK endpoint wire-format validation (`openai-chat`, `openai-responses`, `anthropic`, Computer `≥ 0.56.0`, `TestHandleModelSourceCommandRejectsMissingOrUnknownByokProtocol`), local models, and Pi background calls (`≥ 0.55.0`), see [Local Models and BYOK](local-models-and-byok.md). Antigravity (`agy acp`) and BYOR ACP runtimes (`gemini`, `cursor`, `opencode`, `hermes`) are also supported where installed; keep contract `maxItems`, TeamHub placement constraints, and `GatewayDiagnostics` pruning aligned via the [New Runtime acceptance](#new-runtime-acceptance) automated floor.
 For Pi compaction admission & overflow failure handoff (`context_too_long` / `linger.compaction_failure`) reuse `TestPiCompactionFailureStatusHandoff` and `TestPiEventsCompactionAndFailureClassification`; for superseded-session snapshot export into `./playground/.previous-context/<idx>.md` (`previous_session`, Computer `≥ 0.63.0`) reuse `TestExportPreviousContext*` (`internal/provider/previous_context_test.go`).
