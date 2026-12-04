@@ -234,8 +234,14 @@ func DecisionCardView(
 		accentRail = ex.Info
 	}
 
+	showSourceRoomChip := cb.ShowSourceRoomChip && roomName != "" && cb.OnJumpToRoom != nil
+	topPad := float32(12)
+	if showSourceRoomChip {
+		topPad = 6
+	}
+
 	outer := ui.Column(c.Key(card.DecisionID)).FillWidth().Background(t.Surface).Radius(10).Clip().
-		Padding(12, 14, 12, 16).Gap(9).
+		Padding(topPad, 14, 12, 16).Gap(9).
 		Role(ui.RoleGroup).Label(i18n.Tf("decision.a11y_header", map[string]any{"kind": i18n.DecisionKindLabel(card.Kind), "title": card.Title}))
 	ApplyCardElevation(outer, t)
 	outer.DrawOver(func(p *ui.Painter, r ui.Rect) {
@@ -254,14 +260,21 @@ func DecisionCardView(
 					LetterSpacing(0.35).TextColor(ex.TextSubtle).NoWrap()
 				StatusDotPill(c, i18n.StatusLabel(card.Status), statusTone)
 			})
-			if cb.ShowSourceRoomChip && roomName != "" && cb.OnJumpToRoom != nil {
-				jump := ui.Row(c).MinHeight(28).Padding(3, 8).Radius(6).Background(ex.MutedBg).
-					Border(0.75, ex.SubtleBorder).
-					AlignItems(ui.Center).Gap(3).Shrink(0).
+			if showSourceRoomChip {
+				jump := ui.Row(c).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
+					AlignItems(ui.Center).Justify(ui.End).Shrink(0).
 					Role(ui.RoleButton).Label(i18n.Tf("decision.open_room", map[string]any{"name": roomName}))
 				jump.Children(func() {
-					ui.Text(c, roomName).FontSize(11.5).FontWeight(500).TextColor(t.Text).NoWrap()
-					theme.IconBox(c, 11, t.TextMuted, theme.IconChevronRight)
+					bg := ex.MutedBg
+					if jump.Pressed() {
+						bg = t.SurfacePressed
+					}
+					ui.Row(c).Height(28).MaxWidth(156).Padding(0, 8).Radius(6).Background(bg).
+						Border(0.75, ex.SubtleBorder).AlignItems(ui.Center).Gap(3).Children(func() {
+						ui.Text(c, roomName).FontSize(11.5).FontWeight(500).TextColor(t.Text).
+							MaxLines(1).Shrink(1)
+						theme.IconBox(c, 11, t.TextMuted, theme.IconChevronRight)
+					})
 				})
 				if jump.Clicked() {
 					cb.OnJumpToRoom(roomID)

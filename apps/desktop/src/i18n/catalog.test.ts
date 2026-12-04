@@ -76,10 +76,20 @@ describe("desktop message catalogs", () => {
     );
   });
 
-  it("uses the canonical LingerX brand name across all desktop messages", () => {
+  it("uses the canonical LingerX brand name and Another Me spelling across all desktop messages", () => {
     const legacyBrand = /\bLinger\b/u;
+    const anotherMeTypo = /\bAnotherme\b/iu;
+    const legacyPairUri = /linger:\/\/pair/iu;
+
     const englishOffenders = [...source.entries()]
-      .filter(([, text]) => forms(text).some((form) => legacyBrand.test(form)))
+      .filter(([, text]) =>
+        forms(text).some(
+          (form) =>
+            legacyBrand.test(form) ||
+            anotherMeTypo.test(form) ||
+            legacyPairUri.test(form),
+        ),
+      )
       .map(([id]) => id);
     expect(englishOffenders).toEqual([]);
 
@@ -91,7 +101,12 @@ describe("desktop message catalogs", () => {
           ),
         )
         .filter(([, text]) =>
-          forms(text).some((form) => legacyBrand.test(form)),
+          forms(text).some(
+            (form) =>
+              legacyBrand.test(form) ||
+              anotherMeTypo.test(form) ||
+              legacyPairUri.test(form),
+          ),
         )
         .map(([id]) => id);
       expect(translatedOffenders).toEqual([]);
@@ -104,11 +119,17 @@ describe("desktop message catalogs", () => {
       ["Quick Note", /\bQuick\s+Note\b/iu],
       ["Pocket Notes", /\bPocket\s+Notes?\b/iu],
       ["legacy Pocket Notes variant", /\u4fbf\u7b3a|\u7b14\u8bb0/u],
+      ["untranslated Daily/Weekly report", /\b(?:Daily|Weekly)\s+report\b/iu],
+      ["untranslated Voice Mode", /\bVoice\s+Mode\b/iu],
+      ["untranslated Quick Install", /\bQuick\s+Install\b/iu],
+      ["untranslated API key", /\b(?:API\s+[Kk]ey|xAI\s+Key)\b/u],
+      ["non-standard Room translation", /\u623f\u95f4/u],
+      ["non-standard Agent translation", /\u667a\u80fd\u4f53/u],
       ["polite second-person pronoun", /\u60a8/u],
       ["non-standard Revoke translation", /\u540a\u9500/u],
       ["non-standard Mobile Companion label", /\u624b\u673a\u4f34\u4fa3/u],
       ["non-standard Open Pairing label", /\u6253\u5f00\u914d\u5bf9/u],
-      ["untranslated API key", /\bAPI\s+[Kk]ey\b/u],
+      ["raw TLS pinning badge", /TLS\s*\u5df2\u56fa\u5b9a/u],
       ["non-standard Computer Use label", /\u684c\u9762\u64cd\u4f5c/u],
       ["non-standard Account label", /\u8d26\u6237/u],
     ];

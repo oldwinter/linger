@@ -423,7 +423,7 @@ func (ctl *Controller) viewActiveRuns(c *ui.Context, snap state.Snapshot) {
 
 	// Filter & search bar across active/completed/aborted runs.
 	ui.Column(c).FillWidth().Gap(8).Children(func() {
-		ui.TextInput(c.Key("live_runs_search"), &ctl.runSearch).FillWidth().MinHeight(42).
+		ui.TextInput(c.Key("live_runs_search"), &ctl.runSearch).FillWidth().MinHeight(theme.TouchTarget).
 			Placeholder(i18n.T("live.runs.search_placeholder")).
 			Label(i18n.T("live.runs.search_a11y"))
 		if components.SegmentedControl(c, &ctl.runFilter,

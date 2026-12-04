@@ -177,6 +177,7 @@ describe("message catalogs", () => {
 
   it("enforces cross-platform zh-CN glossary terminology and blocks English copy leaks", () => {
     const disallowedZhPatterns: readonly [string, RegExp][] = [
+      ["legacy pairing scheme", /linger:\/\/pair/iu],
       ["Quick Note", /\bQuick\s+Note\b/iu],
       ["Pocket Notes", /\bPocket\s+Notes?\b/iu],
       [
@@ -195,6 +196,7 @@ describe("message catalogs", () => {
       ["non-standard Mobile Companion label", /\u624b\u673a\u4f34\u4fa3/u],
       ["non-standard Open Pairing label", /\u6253\u5f00\u914d\u5bf9/u],
       ["raw TLS pinning badge", /TLS\s*\u5df2\u56fa\u5b9a/u],
+      ["non-standard Computer Use label", /\u684c\u9762\u64cd\u4f5c/u],
     ];
 
     const offenders: string[] = [];
@@ -214,5 +216,14 @@ describe("message catalogs", () => {
       }
     }
     expect(offenders).toEqual([]);
+
+    // Anchor canonical cross-platform and Web zh-CN domain terms.
+    expect(zhCN.workItems.executingAgent).toContain("\u6267\u884c Agent");
+    expect(zhCN.phones.companionOpenPairing).toContain(
+      "\u5f00\u542f\u914d\u5bf9",
+    );
+    expect(zhCN.phones.companionGatewayToggle).toContain(
+      "\u79fb\u52a8\u7aef\u4f34\u4fa3",
+    );
   });
 });

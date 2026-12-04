@@ -8,6 +8,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/screens/live"
 	"github.com/oldwinter/linger/mobile/internal/state"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
@@ -33,7 +34,9 @@ func setupLiveHarness(t *testing.T) (*testutil.FakeServer, *state.AppStore, *liv
 	if err := store.ConfigurePreviewHost(context.Background(), srv.URL, srv.ValidToken, srv.Fingerprint, false); err != nil {
 		t.Fatalf("ConfigurePreviewHost: %v", err)
 	}
-	ctl := live.NewController(store, live.NavigationHooks{})
+	ctl := live.NewController(store, live.NavigationHooks{
+		OnOpenRoom: func(string) {},
+	})
 	return srv, store, ctl
 }
 
@@ -519,5 +522,70 @@ func TestLiveComputeElasticModelsBrowserPairingAndAppGrants(t *testing.T) {
 	}
 	if !tt.HasText("Retry Load") {
 		t.Fatalf("expected Retry Load button for failed model, texts=%v", tt.Texts())
+	}
+}
+
+func TestLiveApprovalsSourceRoomChipAndRunsSearchTouchTargets(t *testing.T) {
+	t.Cleanup(func() {
+		i18n.SetPreference(config.LanguageEN)
+	})
+	i18n.SetPreference(config.LanguageEN)
+
+	_, store, _ := setupLiveHarness(t)
+	snap := store.Snapshot()
+
+	viewports := []testutil.MobileViewport{
+		testutil.StandardMobileViewports[1], // 390x844
+		testutil.FoldableViewports[1],       // 720x840
+	}
+	for _, vp := range viewports {
+		t.Run(vp.Name, func(t *testing.T) {
+			var jumpedRoom string
+			ctl := live.NewController(store, live.NavigationHooks{
+				OnOpenRoom: func(roomID string) {
+					jumpedRoom = roomID
+				},
+			})
+			tt := testutil.NewPhoneTester(func(c *ui.Context) {
+				c.SetTheme(theme.TownLight())
+				ui.Column(c).Fill().Background(c.Theme().Background).Children(func() {
+					ctl.View(c, snap)
+				})
+			}, vp)
+
+			// Verify Approvals source-room jump chips meet >= 44pt touch targets without clipping.
+			ctl.SelectSegment(live.SegmentApprovals)
+			tt.Frame()
+			for _, label := range []string{"Open room Release Ops", "Open room Product Launch"} {
+				info, ok := tt.AccessByRole(ui.RoleButton, label)
+				if !ok {
+					t.Fatalf("missing source-room jump chip %q at %s; texts=%v", label, vp.Name, tt.Texts())
+				}
+				if info.Bounds.H < theme.TouchTarget || info.Bounds.W < theme.TouchTarget {
+					t.Fatalf("source-room chip %q bounds %.1fx%.1f below %.1fpt touch target", label, info.Bounds.W, info.Bounds.H, theme.TouchTarget)
+				}
+				if info.Bounds.X < 0 || info.Bounds.X+info.Bounds.W > float32(vp.Width)+0.5 {
+					t.Fatalf("source-room chip %q clipped outside %dpx viewport: bounds=%+v", label, vp.Width, info.Bounds)
+				}
+			}
+
+			opsChip, _ := tt.AccessByRole(ui.RoleButton, "Open room Release Ops")
+			tt.ClickAt(opsChip.Bounds.X+opsChip.Bounds.W/2, opsChip.Bounds.Y+opsChip.Bounds.H/2)
+			tt.Frame()
+			if jumpedRoom != "room_ops" {
+				t.Fatalf("tapping Release Ops source-room chip jumped to %q, want %q", jumpedRoom, "room_ops")
+			}
+
+			// Verify Runs search input meets >= 44pt touch target.
+			ctl.SelectSegment(live.SegmentRuns)
+			tt.Frame()
+			searchField, ok := tt.AccessByRole(ui.RoleTextField, i18n.T("live.runs.search_a11y"))
+			if !ok {
+				t.Fatalf("missing live runs search field at %s", vp.Name)
+			}
+			if searchField.Bounds.H < theme.TouchTarget {
+				t.Fatalf("live runs search input height = %.1fpt, want >= %.1fpt", searchField.Bounds.H, theme.TouchTarget)
+			}
+		})
 	}
 }

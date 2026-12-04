@@ -413,6 +413,8 @@ func TestLabelHelpersAndWindowTitle(t *testing.T) {
 }
 
 func TestCatalogLingerXBrandingInvariant(t *testing.T) {
+	legacyBrandRe := regexp.MustCompile(`\bLinger\b`)
+	anotherMeTypoRe := regexp.MustCompile(`(?i)\bAnotherme\b`)
 	forbidden := []string{
 		"Linger Mobile",
 		"Linger Desktop",
@@ -429,6 +431,12 @@ func TestCatalogLingerXBrandingInvariant(t *testing.T) {
 			if k == "@@locale" {
 				continue
 			}
+			if legacyBrandRe.MatchString(v) {
+				t.Errorf("%s.json key %q contains bare legacy brand Linger: %q", loc, k, v)
+			}
+			if anotherMeTypoRe.MatchString(v) {
+				t.Errorf("%s.json key %q contains misspelled Anotherme (want Another Me): %q", loc, k, v)
+			}
 			for _, bad := range forbidden {
 				if strings.Contains(v, bad) {
 					t.Errorf("%s.json key %q contains legacy pre-rebrand string %q: %q", loc, k, bad, v)
@@ -436,22 +444,70 @@ func TestCatalogLingerXBrandingInvariant(t *testing.T) {
 			}
 		}
 	}
+}
 
-	zhForbidden := []string{
-		"TLS \u5df2\u56fa\u5b9a",
-		"\u4fbf\u7b3a",
-		"\u60a8",
-		"\u6253\u5f00\u914d\u5bf9",
+func TestCatalogZhHansGlossaryGovernance(t *testing.T) {
+	// Enforces the shared zh-CN/zh-Hans glossary rules (apps/web/src/i18n/locales/zh-CN.glossary.md)
+	// plus Mobile's intentional zh-Hans localization policy for Agent and Room.
+	disallowed := []struct {
+		rule string
+		re   *regexp.Regexp
+	}{
+		{"untranslated Quick Note", regexp.MustCompile(`(?i)\bQuick\s+Note\b`)},
+		{"untranslated Pocket Notes", regexp.MustCompile(`(?i)\bPocket\s+Notes?\b`)},
+		{"legacy Pocket Notes variant", regexp.MustCompile("\u4fbf\u7b3a|\u4eca\u5929\u7684\u7b14\u8bb0")},
+		{"untranslated Daily/Weekly report", regexp.MustCompile(`(?i)\b(?:Daily|Weekly)\s+report\b`)},
+		{"untranslated Voice Mode", regexp.MustCompile(`(?i)\bVoice\s+Mode\b`)},
+		{"untranslated Quick Install", regexp.MustCompile(`(?i)\bQuick\s+Install\b`)},
+		{"untranslated API key", regexp.MustCompile(`\b(?:API\s+[Kk]ey|xAI\s+Key)\b`)},
+		{"polite second-person pronoun", regexp.MustCompile("\u60a8")},
+		{"non-standard Revoke translation", regexp.MustCompile("\u540a\u9500")},
+		{"non-standard Mobile Companion label", regexp.MustCompile("\u624b\u673a\u4f34\u4fa3")},
+		{"non-standard Open Pairing label", regexp.MustCompile("\u6253\u5f00\u914d\u5bf9")},
+		{"raw TLS pinning badge", regexp.MustCompile("TLS\\s*\u5df2\u56fa\u5b9a")},
+		{"non-standard Computer Use label", regexp.MustCompile("\u684c\u9762\u64cd\u4f5c")},
+		// Mobile zh-Hans consistently localizes Agent and Room to avoid mixed English/Chinese drift.
+		{"mixed English Agent in zh-Hans", regexp.MustCompile(`\bAgents?\b`)},
+		{"mixed English Room in zh-Hans", regexp.MustCompile(`\bRooms?\b`)},
 	}
+
+	bareNoteRe := regexp.MustCompile("\u7b14\u8bb0")
 	zhMap := loadRawCatalog(t, LocaleZhHans)
 	for k, v := range zhMap {
 		if k == "@@locale" {
 			continue
 		}
-		for _, bad := range zhForbidden {
-			if strings.Contains(v, bad) {
-				t.Errorf("zh-Hans.json key %q contains disallowed legacy/jargon term %q: %q", k, bad, v)
+		for _, pat := range disallowed {
+			if pat.re.MatchString(v) {
+				t.Errorf("zh-Hans.json key %q violates glossary rule %q: %q", k, pat.rule, v)
 			}
+		}
+		if strings.HasPrefix(k, "work.pocket.") && bareNoteRe.MatchString(v) {
+			t.Errorf("zh-Hans.json key %q uses bare note instead of canonical Pocket Notes term: %q", k, v)
+		}
+	}
+
+	// Anchor canonical terms across key Mobile surfaces so glossary regressions fail immediately.
+	anchors := []struct {
+		key      string
+		contains string
+	}{
+		{"app.title", "LingerX"},
+		{"tab.rooms", "\u623f\u95f4"},
+		{"live.tab.agents", "\u667a\u80fd\u4f53"},
+		{"work.tab.pocket", "\u968f\u624b\u8bb0"},
+		{"work.pocket.send_another_me", "Another Me"},
+		{"connect.zero_config_hint", "\u79fb\u52a8\u7aef\u4f34\u4fa3"},
+		{"connect.zero_config_hint", "\u5f00\u542f\u914d\u5bf9"},
+		{"live.runs.delegated_by", "\u6267\u884c\u667a\u80fd\u4f53"},
+		{"work.issues.executing_agent", "\u6267\u884c\u667a\u80fd\u4f53"},
+		{"switcher.revoke_btn", "\u64a4\u9500"},
+		{"status.revoked", "\u5df2\u64a4\u9500"},
+	}
+	for _, a := range anchors {
+		got := zhMap[a.key]
+		if !strings.Contains(got, a.contains) {
+			t.Errorf("zh-Hans.json key %q = %q, expected canonical glossary term %q", a.key, got, a.contains)
 		}
 	}
 }
