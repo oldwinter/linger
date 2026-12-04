@@ -33,15 +33,17 @@ const URI_CREDENTIALS_RE =
 
 const COOKIE_HEADER_RE = /(\b(?:set-cookie|cookie)\b\s*[:=]\s*)[^\r\n]+/gi;
 const AUTH_SCHEME_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}/gi;
+const AUTH_HEADER_SCHEME_RE =
+  /(\b(?:proxy-)?authorization\s*[:=]\s*(?:Bearer|Basic|Token|ApiKey|Digest|NTLM|Negotiate|AWS4-HMAC-SHA256)\s+)[^\r\n"',}]+/gi;
 
 const JSON_SECRET_KEY_RE =
-  /("[\w.-]*(?:password|passwd|pass|secret|token|cookie|credential|api[_-]?key|private[_-]?key|access[_-]?key|encryption[_-]?key|identity[_-]?key|signing[_-]?key|auth[_-]?key|pgpassword|authorization)[\w.-]*"\s*:\s*)("(?:[^"\\\n]|\\.)*"|[^\s,}\]]+)/gi;
+  /("[\w.-]*(?:password|passwd|passphrase|pass|secret|token|cookie|credential|api[_-]?key|private[_-]?key|access[_-]?key|encryption[_-]?key|identity[_-]?key|signing[_-]?key|auth[_-]?key|master[_-]?key|pgpassword|authorization)[\w.-]*"\s*:\s*)("(?:[^"\\\n]|\\.)*"|[^\s,}\]]+)/gi;
 
 const ENV_OR_KV_SECRET_RE =
-  /((?:\b(?:[A-Za-z0-9_.-]*[_-])?(?:password|passwd|pass|secret(?:[_-]?seed)?|token|api[_-]?key|apikey|private[_-]?key|access[_-]?key|encryption[_-]?key|identity[_-]?key|signing[_-]?key|auth[_-]?key|credential|pgpassword|authorization)|\b[A-Z][A-Z0-9_]*_KEY)\b["']?\s*[:=]\s*)(?:(?:Bearer|Basic)\s+[^\s"']+|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\s,;}]+)/gi;
+  /((?:\b(?:[A-Za-z0-9_.-]*[_-])?(?:password|passwd|passphrase|pass|secret(?:[_-]?seed)?|token|api[_-]?key|apikey|private[_-]?key|access[_-]?key|encryption[_-]?key|identity[_-]?key|signing[_-]?key|auth[_-]?key|master[_-]?key|credential|pgpassword|authorization)|\b[A-Z][A-Z0-9_]*_KEY)\b["']?\s*[:=]\s*)(?:(?:Bearer|Basic|Token|ApiKey)\s+[^\s"']+|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\s,;}]+)/gi;
 
 const KNOWN_TOKEN_PREFIX_RE =
-  /\b(?:sk[-_][A-Za-z0-9_-]{8,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/g;
+  /\b(?:sk[-_][A-Za-z0-9_-]{8,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|GOCSPX-[A-Za-z0-9_-]{10,}|AIza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{10,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,})\b/g;
 
 const JWT_RE =
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
@@ -57,6 +59,7 @@ export function redactServiceLogText(text: string): string {
     .replace(PEM_TRUNCATED_TAIL_RE, "[REDACTED_PRIVATE_KEY]")
     .replace(URI_CREDENTIALS_RE, "$1$2:[REDACTED]@")
     .replace(COOKIE_HEADER_RE, "$1[REDACTED]")
+    .replace(AUTH_HEADER_SCHEME_RE, "$1[REDACTED]")
     .replace(AUTH_SCHEME_RE, "$1 [REDACTED]")
     .replace(JSON_SECRET_KEY_RE, '$1"[REDACTED]"')
     .replace(ENV_OR_KV_SECRET_RE, "$1[REDACTED]")

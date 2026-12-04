@@ -21,6 +21,26 @@ import { TabGroupManager } from "./tab-group-manager.js";
 import { TabRegistry } from "./tab-registry.js";
 
 const NATIVE_DISCOVERY_STALE_MS = 5_000;
+const MAX_ID_LENGTH = 512;
+const MAX_TICKET_LENGTH = 2_048;
+const MAX_RELAY_URL_LENGTH = 4_096;
+
+function readSafeMessageString(
+  value: unknown,
+  maxLength = MAX_ID_LENGTH,
+): string {
+  if (typeof value !== "string") return "";
+  if (value.length > maxLength) {
+    throw new Error("Message field exceeds maximum allowed length");
+  }
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      throw new Error("Message field contains invalid control characters");
+    }
+  }
+  return value;
+}
 
 /**
  * MV3 service worker controller for the Linger Chrome extension.
@@ -387,8 +407,11 @@ export class LingerExtensionController {
     sender: ChromeMessageSender,
     allowedPages: readonly string[],
   ): void {
-    if (sender.id !== undefined && sender.id !== this.#api.runtime.id) {
+    if (sender.id !== this.#api.runtime.id) {
       throw new Error("Untrusted message sender");
+    }
+    if (sender.frameId !== undefined && sender.frameId !== 0) {
+      throw new Error("Subframe message senders are not allowed");
     }
     if (
       sender.tab?.id !== undefined &&
@@ -424,8 +447,7 @@ export class LingerExtensionController {
     switch (type) {
       case "inspectPairing": {
         this.#assertTrustedSender(sender, ["pair.html"]);
-        const requestId =
-          typeof message["requestId"] === "string" ? message["requestId"] : "";
+        const requestId = readSafeMessageString(message["requestId"]);
         if (!requestId) {
           throw new Error("Missing pairing request id");
         }
@@ -448,8 +470,7 @@ export class LingerExtensionController {
 
       case "cancelPairing": {
         this.#assertTrustedSender(sender, ["pair.html"]);
-        const requestId =
-          typeof message["requestId"] === "string" ? message["requestId"] : "";
+        const requestId = readSafeMessageString(message["requestId"]);
         if (!requestId) {
           return { cancelled: false };
         }
@@ -467,10 +488,8 @@ export class LingerExtensionController {
 
       case "getPairingStatus": {
         this.#assertTrustedSender(sender, ["pair.html"]);
-        const requestId =
-          typeof message["requestId"] === "string" ? message["requestId"] : "";
-        const grantId =
-          typeof message["grantId"] === "string" ? message["grantId"] : "";
+        const requestId = readSafeMessageString(message["requestId"]);
+        const grantId = readSafeMessageString(message["grantId"]);
         if (!requestId) {
           throw new Error("Missing pairing request id");
         }
@@ -498,17 +517,21 @@ export class LingerExtensionController {
 
       case "approvePairing": {
         this.#assertTrustedSender(sender, ["pair.html"]);
-        const requestId =
-          typeof message["requestId"] === "string" ? message["requestId"] : "";
+        const requestId = readSafeMessageString(message["requestId"]);
         if (!requestId) {
           throw new Error("Missing pairing request id");
         }
         const installationId = await this.#store.getOrCreateInstallationId();
         const fileAccess = await this.#fileAccessAllowed();
         let releaseApproval: (() => void) | undefined;
-        this.#approvalInFlight = new Promise<void>((resolve) => {
+        const currentApproval = new Promise<void>((resolve) => {
           releaseApproval = resolve;
         });
+        const previousApproval = this.#approvalInFlight;
+        this.#approvalInFlight = Promise.all([
+          previousApproval,
+          currentApproval,
+        ]).then(() => {});
         try {
           const response =
             await this.#native.sendRequest<NativeApprovePairingResponse>({
@@ -554,19 +577,22 @@ export class LingerExtensionController {
         if (tabId === undefined) {
           throw new Error("Ticket connection requires a tab context");
         }
-        const relayUrl =
-          typeof message["relayUrl"] === "string" ? message["relayUrl"] : "";
-        const ticket =
-          typeof message["ticket"] === "string" ? message["ticket"] : "";
+        const relayUrl = readSafeMessageString(
+          message["relayUrl"],
+          MAX_RELAY_URL_LENGTH,
+        );
+        const ticket = readSafeMessageString(
+          message["ticket"],
+          MAX_TICKET_LENGTH,
+        );
         const clientName =
-          typeof message["clientName"] === "string"
-            ? message["clientName"]
-            : "Linger Agent";
+          readSafeMessageString(message["clientName"], 256) || "Linger Agent";
         const background = message["background"] === true;
-        const tabGroupTitle =
-          typeof message["tabGroupTitle"] === "string"
-            ? message["tabGroupTitle"]
-            : undefined;
+        const rawTabGroupTitle = readSafeMessageString(
+          message["tabGroupTitle"],
+          256,
+        );
+        const tabGroupTitle = rawTabGroupTitle || undefined;
         if (!ticket) {
           throw new Error("Missing session ticket");
         }
@@ -657,8 +683,7 @@ export class LingerExtensionController {
 
       case "revokeGrant": {
         this.#assertTrustedSender(sender, ["manage.html"]);
-        const grantId =
-          typeof message["grantId"] === "string" ? message["grantId"] : "";
+        const grantId = readSafeMessageString(message["grantId"]);
         if (!grantId) {
           throw new Error("Missing grant id");
         }
@@ -690,12 +715,9 @@ export class LingerExtensionController {
 
       case "disconnectSession": {
         this.#assertTrustedSender(sender, ["manage.html", "popup.html"]);
-        const sessionId =
-          typeof message["sessionId"] === "string" ? message["sessionId"] : "";
-        const grantId =
-          typeof message["grantId"] === "string"
-            ? message["grantId"]
-            : undefined;
+        const sessionId = readSafeMessageString(message["sessionId"]);
+        const rawGrantId = readSafeMessageString(message["grantId"]);
+        const grantId = rawGrantId || undefined;
         const disconnected = sessionId
           ? this.#broker.disconnectSession(
               sessionId,
@@ -728,8 +750,7 @@ export class LingerExtensionController {
 
       case "openPairingPage": {
         this.#assertTrustedSender(sender, ["manage.html", "popup.html"]);
-        const requestId =
-          typeof message["requestId"] === "string" ? message["requestId"] : "";
+        const requestId = readSafeMessageString(message["requestId"]);
         if (requestId) {
           await this.#openPairingTab(requestId);
         }

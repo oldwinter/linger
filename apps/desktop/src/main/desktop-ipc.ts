@@ -256,6 +256,8 @@ export class DesktopIpcModule implements Module {
       const origin = ctx.config.get().serverUrl;
       if (
         !contents ||
+        contents.isDestroyed?.() ||
+        !contents.mainFrame ||
         !origin ||
         event.sender !== contents ||
         event.senderFrame !== contents.mainFrame ||
@@ -305,7 +307,17 @@ export class DesktopIpcModule implements Module {
       ipcMain.handle(channel, (event: IpcMainInvokeEvent, ...args) => {
         const serverUrl = ctx.config.get().serverUrl;
         const origin = event.senderFrame?.origin;
-        if (!serverUrl || !origin || !sameOrigin(origin, serverUrl)) {
+        const contents = windows.webContents();
+        if (
+          !serverUrl ||
+          !origin ||
+          !sameOrigin(origin, serverUrl) ||
+          !contents ||
+          contents.isDestroyed?.() ||
+          !contents.mainFrame ||
+          event.sender !== contents ||
+          event.senderFrame !== contents.mainFrame
+        ) {
           ctx.log.warn("ipc.rejected_origin", { channel });
           throw new Error("Not allowed");
         }
@@ -387,7 +399,13 @@ export class DesktopIpcModule implements Module {
     handle(
       IPC.localAccountSyncPassword,
       async (password: unknown): Promise<void> => {
-        if (!localServer || typeof password !== "string" || !password) return;
+        if (
+          !localServer ||
+          typeof password !== "string" ||
+          !password ||
+          password.length > 4096
+        )
+          return;
         try {
           await localServer.syncAccountPassword(password);
         } catch (error) {
@@ -519,30 +537,7 @@ export class DesktopIpcModule implements Module {
       });
     }
 
-    const handleMainFrame = (
-      channel: string,
-      handler: (...args: unknown[]) => unknown,
-    ): void => {
-      ipcMain.handle(channel, (event: IpcMainInvokeEvent, ...args) => {
-        const serverUrl = ctx.config.get().serverUrl;
-        const origin = event.senderFrame?.origin;
-        const contents = windows.webContents();
-        if (
-          !serverUrl ||
-          !origin ||
-          !sameOrigin(origin, serverUrl) ||
-          !contents ||
-          !contents.mainFrame ||
-          event.sender !== contents ||
-          event.senderFrame !== contents.mainFrame
-        ) {
-          ctx.log.warn("ipc.rejected_origin", { channel });
-          throw new Error("Not allowed");
-        }
-        return handler(...args);
-      });
-      this.#unsubscribe.push(() => ipcMain.removeHandler(channel));
-    };
+    const handleMainFrame = handle;
 
     const herdrCoreBridge = this.#herdrCoreBridge;
     if (herdrCoreBridge) {

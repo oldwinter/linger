@@ -45,12 +45,27 @@ export function savedProviderKeys(
   return keys;
 }
 
+const SECRET_ENV_NAME_RE =
+  /(?:^|_)(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|PRIVATE_?KEY|ACCESS_?KEY|SIGNING_?KEY|AUTH_?KEY)$/i;
+
 // Every key value user.env in `home` holds, for redaction.
 export function savedSecretValues(home: string, instance: string): string[] {
   const saved = readUserEnvironment(home, instance);
-  return [...Object.values(PROVIDER_KEYS), ...HAND_EDITED_KEYS]
-    .map((name) => saved[name]?.trim())
-    .filter((value): value is string => !!value);
+  const explicitKeys = new Set<string>([
+    ...Object.values(PROVIDER_KEYS),
+    ...HAND_EDITED_KEYS,
+  ]);
+  const values = new Set<string>();
+  for (const [name, raw] of Object.entries(saved)) {
+    const trimmed = raw?.trim();
+    if (!trimmed) continue;
+    if (explicitKeys.has(name)) {
+      values.add(trimmed);
+    } else if (trimmed.length >= 4 && SECRET_ENV_NAME_RE.test(name)) {
+      values.add(trimmed);
+    }
+  }
+  return [...values];
 }
 
 // The installer's own input for the same edits.

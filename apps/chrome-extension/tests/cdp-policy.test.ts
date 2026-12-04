@@ -147,6 +147,35 @@ describe("cdp-policy", () => {
     expect(validateLoopbackRelayUrl("ws://example.com:45123/ext")).toMatch(
       /loopback/u,
     );
+    expect(
+      validateLoopbackRelayUrl("ws://user:pass@127.0.0.1:45123/ext"),
+    ).toMatch(/credentials/u);
+    expect(validateLoopbackRelayUrl("ws://127.0.0.1:45123/ext\r\n")).toMatch(
+      /control characters/u,
+    );
+    expect(
+      validateLoopbackRelayUrl(`ws://127.0.0.1:45123/${"a".repeat(4100)}`),
+    ).toMatch(/maximum length/u);
+  });
+
+  it("rejects control characters in navigation URLs and malformed or padded CDP methods", () => {
+    expect(() =>
+      assertAllowedNavigationUrl("https://example.com/\r\ninjected"),
+    ).toThrow(/control characters/u);
+    expect(() => assertAllowedNavigationUrl("https://example.com/\0")).toThrow(
+      /control characters/u,
+    );
+
+    for (const badMethod of [
+      " Storage.getCookies",
+      "Storage.getCookies ",
+      "Page.navigate\n",
+      "",
+      "NotADomainMethod",
+      123 as unknown as string,
+    ]) {
+      expect(() => assertAllowedCdpMethod(badMethod)).toThrow(/not allowed/u);
+    }
   });
 
   it("pins a manifest public key whose deterministic Chrome extension ID matches LINGER_DEV_EXTENSION_ID", () => {

@@ -1,4 +1,5 @@
-import { createWriteStream } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { constants as fsConstants, createWriteStream } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -75,6 +76,14 @@ const EXCLUDED_NAMES = new Set([
   "devices.json",
   "device-sessions.json",
   "tls-key.pem",
+  "id_rsa",
+  "id_ed25519",
+  "id_ecdsa",
+  "id_dsa",
+  ".netrc",
+  ".npmrc",
+  ".pypirc",
+  ".git-credentials",
 ]);
 
 export const excludedFromDiagnostics = (file: string): boolean => {
@@ -86,7 +95,9 @@ export const excludedFromDiagnostics = (file: string): boolean => {
     name.endsWith(".env") ||
     // Installer job inputs carry model API keys.
     name.endsWith(".input.json") ||
-    /\.(key|pem|p12|sqlite|sqlite-wal|sqlite-shm|db|dump)$/.test(name) ||
+    /\.(key|pem|p12|pfx|jks|kdbx|sqlite|sqlite-wal|sqlite-shm|db|dump)$/.test(
+      name,
+    ) ||
     name.includes("credential") ||
     name.includes("secret")
   );
@@ -135,6 +146,8 @@ export const homeRedactor = (home: string): ((text: string) => string) => {
 
 // Logs keep their newest part; the bundle stays small enough to send.
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
+export const MAX_TOTAL_DIAGNOSTICS_BYTES = 48 * 1024 * 1024;
+export const MAX_DIAGNOSTICS_FILES = 200;
 // Localmodels stack run records, deployment records, and engine logs are
 // capped tighter by both count and byte length so repeated retries never bloat
 // the bundle.
@@ -142,17 +155,25 @@ export const MAX_LOCALMODELS_FILES = 5;
 export const MAX_LOCALMODELS_BYTES = 256 * 1024;
 export const MAX_V2_ROLLBACK_HISTORY_BYTES = 256 * 1024;
 
+const readOnlyNoFollowFlags = (): number =>
+  fsConstants.O_RDONLY |
+  (process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0));
+
 const readTail = async (
   file: string,
   maxBytes: number = MAX_FILE_BYTES,
 ): Promise<string> => {
-  const handle = await open(file, "r");
+  const handle = await open(file, readOnlyNoFollowFlags());
   try {
-    const { size } = await handle.stat();
+    const info = await handle.stat();
+    if (!info.isFile()) {
+      throw new Error("Diagnostics entry is not a regular file");
+    }
+    const { size } = info;
     const start = Math.max(0, size - maxBytes);
     const buffer = Buffer.alloc(size - start);
-    await handle.read(buffer, 0, buffer.length, start);
-    const text = buffer.toString("utf8");
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
+    const text = buffer.subarray(0, bytesRead).toString("utf8");
     return start > 0
       ? `[first ${start} bytes left out]\n${text.slice(text.indexOf("\n") + 1)}`
       : text;
@@ -162,8 +183,8 @@ const readTail = async (
 };
 
 const isFile = async (file: string): Promise<boolean> =>
-  stat(file).then(
-    (info) => info.isFile(),
+  lstat(file).then(
+    (info) => !info.isSymbolicLink() && info.isFile(),
     () => false,
   );
 
@@ -295,11 +316,16 @@ const listFiles = async (
   keep: (file: string) => boolean,
   skip: ReadonlySet<string> = new Set(),
 ): Promise<string[]> => {
+  const dirInfo = await lstat(directory).catch(() => undefined);
+  if (!dirInfo || dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) {
+    return [];
+  }
   const entries = await readdir(directory, { withFileTypes: true }).catch(
     () => [],
   );
   const files: string[] = [];
   for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
     const file = path.join(directory, entry.name);
     if (entry.isDirectory()) {
       if (depth > 0 && !skip.has(entry.name))
@@ -359,20 +385,31 @@ export const installationFiles = async (
     add(file);
   files.push(...(await localmodelsFiles(home, prefix)));
   const instances = path.join(home, "instances");
-  for (const name of await readdir(instances).catch(() => [] as string[]))
-    for (const file of await listFiles(
-      path.join(instances, name),
-      3,
-      (file) => /\.(json|log)$/.test(file),
-      new Set([
-        "backups",
-        "data",
-        "postgres-data",
-        "node_modules",
-        "processes",
-      ]),
-    ))
-      add(file);
+  const instancesInfo = await lstat(instances).catch(() => undefined);
+  if (
+    instancesInfo &&
+    !instancesInfo.isSymbolicLink() &&
+    instancesInfo.isDirectory()
+  ) {
+    for (const entry of await readdir(instances, {
+      withFileTypes: true,
+    }).catch(() => [])) {
+      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+      for (const file of await listFiles(
+        path.join(instances, entry.name),
+        3,
+        (file) => /\.(json|log)$/.test(file),
+        new Set([
+          "backups",
+          "data",
+          "postgres-data",
+          "node_modules",
+          "processes",
+        ]),
+      ))
+        add(file);
+    }
+  }
   return files.filter((item) => !excludedFromDiagnostics(item.file));
 };
 
@@ -425,7 +462,8 @@ export const collectDiagnostics = async (
   const zip = new ZipFile();
   const added = new Set<string>();
   const homes = [...new Set(options.homes.map((home) => path.resolve(home)))];
-  // The saved keys themselves, wherever a service printed them.
+  // The saved keys themselves, wherever a service printed them. Sort longest
+  // first so a shorter key never shadows a longer key containing it.
   const keys = [
     ...new Set([
       ...homes.flatMap((home) => savedSecretValues(home, LOCAL_INSTANCE)),
@@ -433,19 +471,27 @@ export const collectDiagnostics = async (
         await Promise.all(homes.map((home) => localmodelsSecretValues(home)))
       ).flat(),
     ]),
-  ];
+  ].sort((a, b) => b.length - a.length);
   const withoutHome = homeRedactor(options.userHome ?? os.homedir());
-  const addText = (entry: string, text: string) => {
-    if (added.has(entry)) return;
-    added.add(entry);
+  let remainingTotalBytes = MAX_TOTAL_DIAGNOSTICS_BYTES;
+  const addText = (
+    entry: string,
+    text: string,
+    options?: { readonly enforceBudget?: boolean },
+  ): boolean => {
+    if (added.has(entry)) return false;
     for (const key of keys) text = text.replaceAll(key, "[REDACTED]");
-    zip.addBuffer(
-      Buffer.from(
-        withoutHome(redactServiceLogText(redactDiagnostics(text))),
-        "utf8",
-      ),
-      entry,
+    const redacted = Buffer.from(
+      withoutHome(redactServiceLogText(redactDiagnostics(text))),
+      "utf8",
     );
+    if (options?.enforceBudget) {
+      if (redacted.byteLength > remainingTotalBytes) return false;
+      remainingTotalBytes -= redacted.byteLength;
+    }
+    added.add(entry);
+    zip.addBuffer(redacted, entry);
+    return true;
   };
   const files = [...(await desktopFiles(options.userData))];
   let v2UpdateSummary: Record<string, unknown> | undefined;
@@ -489,6 +535,8 @@ export const collectDiagnostics = async (
       }
     }
   }
+  const cappedFiles = files.slice(0, MAX_DIAGNOSTICS_FILES);
+  const skippedByCount = files.length - cappedFiles.length;
   addText(
     "summary.json",
     JSON.stringify(
@@ -497,17 +545,27 @@ export const collectDiagnostics = async (
         ...(v2UpdateSummary ? { v2Update: v2UpdateSummary } : {}),
         os: `${os.type()} ${os.release()} ${os.arch()}`,
         homes,
-        files: files.map((item) => item.entry),
+        files: cappedFiles.map((item) => item.entry),
+        ...(skippedByCount > 0 ? { omittedFiles: skippedByCount } : {}),
       },
       null,
       2,
     ),
   );
-  for (const item of files) {
+  for (const item of cappedFiles) {
+    if (remainingTotalBytes <= 0) break;
     try {
-      addText(item.entry, await readTail(item.file, item.maxBytes));
+      const cap = Math.min(
+        item.maxBytes ?? MAX_FILE_BYTES,
+        remainingTotalBytes,
+      );
+      addText(item.entry, await readTail(item.file, cap), {
+        enforceBudget: true,
+      });
     } catch (error) {
-      addText(`${item.entry}.error.txt`, String(error));
+      addText(`${item.entry}.error.txt`, String(error), {
+        enforceBudget: true,
+      });
     }
   }
   zip.end();
@@ -517,12 +575,12 @@ export const collectDiagnostics = async (
     .replaceAll(/[-:]/g, "")
     .replace("T", "-");
   const target = path.join(options.output, `linger-diagnostics-${stamp}.zip`);
-  const partial = `${target}.partial`;
+  const partial = `${target}.${randomBytes(4).toString("hex")}.partial`;
   await mkdir(options.output, { recursive: true });
   try {
     await pipeline(
       zip.outputStream,
-      createWriteStream(partial, { mode: 0o600 }),
+      createWriteStream(partial, { flags: "wx", mode: 0o600 }),
     );
     await rename(partial, target);
   } finally {

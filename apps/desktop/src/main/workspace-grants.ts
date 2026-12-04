@@ -1,9 +1,38 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, realpath, stat } from "node:fs/promises";
+import { lstat, mkdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 
 import type { WorkspaceGrant } from "./config.js";
+import {
+  isPathWithinRoot,
+  normalizePlatformPath,
+} from "./local-models-storage.js";
 import type { Module, ModuleContext } from "./modules.js";
+
+/**
+ * Reports whether canonical `targetReal` lies at or beneath canonical
+ * `grantRootReal` without prefix-sibling false positives (`/foo/bar-evil` vs
+ * `/foo/bar`), handling Windows drive casing and extended-length prefixes.
+ */
+export function isWithinWorkspaceGrant(
+  grantRootReal: string,
+  targetReal: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return isPathWithinRoot(grantRootReal, targetReal, platform);
+}
+
+function sameWorkspaceGrantPath(
+  left: string,
+  right: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const normalizedLeft = normalizePlatformPath(left, platform);
+  const normalizedRight = normalizePlatformPath(right, platform);
+  return platform === "win32"
+    ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
+    : normalizedLeft === normalizedRight;
+}
 
 export interface WorkspaceGrantsOptions {
   // System folder picker. Paths never come from the renderer.
@@ -59,10 +88,18 @@ export class WorkspaceGrantsModule implements Module {
 
   async add(directory: string): Promise<WorkspaceGrant> {
     const ctx = this.#ctx!;
-    const resolved = await realpath(directory);
+    if (!directory || directory.includes("\0")) {
+      throw new Error("Workspace path is invalid");
+    }
+    const resolved = normalizePlatformPath(
+      await realpath(directory),
+      process.platform,
+    );
     if (!(await stat(resolved)).isDirectory())
       throw new Error("Workspace must be a directory");
-    const existing = this.list().find((g) => g.path === resolved);
+    const existing = this.list().find((g) =>
+      sameWorkspaceGrantPath(g.path, resolved),
+    );
     if (existing) {
       this.#defaultFailure = undefined;
       return existing;
@@ -99,7 +136,15 @@ export class WorkspaceGrantsModule implements Module {
       return;
     }
     try {
+      const existingInfo = await lstat(directory).catch(() => undefined);
+      if (existingInfo?.isSymbolicLink()) {
+        throw new Error("Default workspace path must not be a symlink");
+      }
       await mkdir(directory, { recursive: true, mode: 0o755 });
+      const postInfo = await lstat(directory);
+      if (postInfo.isSymbolicLink() || !postInfo.isDirectory()) {
+        throw new Error("Default workspace path must be a regular directory");
+      }
       await this.add(directory);
       this.#defaultFailure = undefined;
     } catch (error) {

@@ -355,6 +355,53 @@ describe("LingerExtensionController & popup", () => {
     });
     expect(queryReply["ok"]).toBe(true);
 
+    // Missing sender.id and non-top-level subframe senders are refused.
+    const missingIdReply = await new Promise<Record<string, unknown>>(
+      (resolve) => {
+        onMessage.emit(
+          { type: "getManageState" },
+          { url: api.runtime.getURL("popup.html") },
+          (reply) => resolve(reply as Record<string, unknown>),
+        );
+      },
+    );
+    expect(missingIdReply["ok"]).toBe(false);
+    expect(String(missingIdReply["error"])).toMatch(
+      /Untrusted message sender/u,
+    );
+
+    const subframeReply = await new Promise<Record<string, unknown>>(
+      (resolve) => {
+        onMessage.emit(
+          { type: "getManageState" },
+          {
+            id: api.runtime.id,
+            url: api.runtime.getURL("popup.html"),
+            frameId: 2,
+          },
+          (reply) => resolve(reply as Record<string, unknown>),
+        );
+      },
+    );
+    expect(subframeReply["ok"]).toBe(false);
+    expect(String(subframeReply["error"])).toMatch(/Subframe/u);
+
+    const controlCharReply = await new Promise<Record<string, unknown>>(
+      (resolve) => {
+        onMessage.emit(
+          { type: "disconnectSession", sessionId: "bad\r\nid" },
+          {
+            id: api.runtime.id,
+            url: api.runtime.getURL("popup.html"),
+            frameId: 0,
+          },
+          (reply) => resolve(reply as Record<string, unknown>),
+        );
+      },
+    );
+    expect(controlCharReply["ok"]).toBe(false);
+    expect(String(controlCharReply["error"])).toMatch(/control characters/u);
+
     // Clean up active session timer.
     await sendPopupMessage({ type: "disconnectAllSessions" });
     port.disconnect();
@@ -634,6 +681,185 @@ describe("LingerExtensionController & popup", () => {
           req["reason"] === "relay_connect_failed",
       ),
     ).toBe(true);
+    port.disconnect();
+  });
+
+  it("chains overlapping approvePairing calls so attach_relay waits for all in-flight approvals", async () => {
+    const onMessage = new TestEvent<
+      [unknown, ChromeMessageSender, (response?: unknown) => void]
+    >();
+    const portOnMessage = new TestEvent<[unknown]>();
+    const port: ChromePort = {
+      name: "com.heylinger.computer",
+      postMessage: vi.fn(),
+      disconnect: vi.fn(),
+      onMessage: portOnMessage,
+      onDisconnect: new TestEvent<[ChromePort]>(),
+    };
+    const localData = new Map<string, unknown>([
+      ["lingerInstallationId", "inst-overlap"],
+    ]);
+    const approvalCallbacks = new Map<string, (reply: unknown) => void>();
+    const openChannel = vi.fn(async () => new StubChannel());
+    const nativeRequests: Array<Record<string, unknown>> = [];
+
+    const api: ChromeApi = {
+      runtime: {
+        id: "dlcekmdooeiimphejbclfcgfcgdamaee",
+        getURL: (p) =>
+          `chrome-extension://dlcekmdooeiimphejbclfcgfcgdamaee/${p}`,
+        getManifest: () => ({ version: "0.1.0", name: "Linger" }),
+        getPlatformInfo: async () => ({ os: "mac" }),
+        sendMessage: async () => ({}),
+        sendNativeMessage: (_app, message, callback) => {
+          const req = message as Record<string, unknown>;
+          nativeRequests.push(req);
+          if (req["type"] === "approve_pairing") {
+            approvalCallbacks.set(String(req["request_id"]), callback);
+            return;
+          }
+          callback({ ok: true });
+        },
+        connectNative: () => port,
+        onInstalled: new TestEvent<[{ reason: string }]>(),
+        onStartup: new TestEvent<[]>(),
+        onMessage,
+      },
+      extension: { isAllowedFileSchemeAccess: async () => true },
+      action: {
+        setIcon: async () => {},
+        setBadgeText: async () => {},
+        setBadgeBackgroundColor: async () => {},
+        setTitle: async () => {},
+        onClicked: new TestEvent<[ChromeTab]>(),
+      },
+      tabs: {
+        create: async (props) => ({
+          id: 91,
+          windowId: 1,
+          url: props.url ?? "about:blank",
+          active: false,
+        }),
+        get: async (id) => ({ id, windowId: 1, url: "about:blank" }),
+        query: async () => [],
+        update: async (id, props) => ({ id, windowId: 1, ...props }),
+        remove: async () => {},
+        group: async () => 1,
+        ungroup: async () => {},
+        onCreated: new TestEvent<[ChromeTab]>(),
+        onRemoved: new TestEvent(),
+        onUpdated: new TestEvent(),
+      },
+      tabGroups: {
+        query: async () => [],
+        update: async (id) => ({ id, color: "purple", windowId: 1 }),
+        onRemoved: new TestEvent(),
+      },
+      windows: {
+        get: async (id) => ({ id, type: "normal", state: "normal" }),
+        getCurrent: async () => ({ id: 1, type: "normal", state: "normal" }),
+        getLastFocused: async () => ({
+          id: 1,
+          type: "normal",
+          state: "normal",
+        }),
+        getAll: async () => [{ id: 1, type: "normal", state: "normal" }],
+        update: async (id) => ({ id, type: "normal", state: "normal" }),
+      },
+      debugger: {
+        attach: async () => {},
+        detach: async () => {},
+        sendCommand: async () => ({}),
+        getTargets: async () => [],
+        onEvent: new TestEvent(),
+        onDetach: new TestEvent(),
+      },
+      storage: {
+        local: {
+          get: async (key) =>
+            typeof key === "string" ? { [key]: localData.get(key) } : {},
+          set: async (items) => {
+            for (const [k, v] of Object.entries(items)) localData.set(k, v);
+          },
+          remove: async () => {},
+        },
+        session: {
+          get: async () => ({}),
+          set: async () => {},
+          remove: async () => {},
+        },
+      },
+      alarms: {
+        create: async () => {},
+        clear: async () => true,
+        onAlarm: new TestEvent<[{ name: string }]>(),
+      },
+    };
+
+    new LingerExtensionController(api, openChannel);
+    const sendPair = (requestId: string) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        onMessage.emit(
+          { type: "approvePairing", requestId },
+          { id: api.runtime.id, url: api.runtime.getURL("pair.html") },
+          (res) => resolve(res as Record<string, unknown>),
+        );
+      });
+
+    const firstApproval = sendPair("req-first");
+    await vi.waitFor(() =>
+      expect(approvalCallbacks.has("req-first")).toBe(true),
+    );
+    const secondApproval = sendPair("req-second");
+    await vi.waitFor(() =>
+      expect(approvalCallbacks.has("req-second")).toBe(true),
+    );
+
+    // Second approval completes quickly while first is still saving grant-first.
+    approvalCallbacks.get("req-second")!({
+      ok: true,
+      grant_id: "grant-second",
+      computer_id: "comp-2",
+      computer_name: "Second",
+    });
+    await secondApproval;
+
+    // Push attach_relay for grant-first BEFORE first approval resolves; it must wait!
+    portOnMessage.emit({
+      event: "attach_relay",
+      computer_id: "comp-1",
+      grant_id: "grant-first",
+      ticket: "tkt-first",
+      relay_url: "ws://127.0.0.1:45556/extension/first",
+      client_name: "Agent First",
+      background: true,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(nativeRequests.some((req) => req["type"] === "reject_ticket")).toBe(
+      false,
+    );
+
+    // Now finish first approval -> attach_relay unblocks and connects cleanly!
+    approvalCallbacks.get("req-first")!({
+      ok: true,
+      grant_id: "grant-first",
+      computer_id: "comp-1",
+      computer_name: "First",
+    });
+    await firstApproval;
+
+    await vi.waitFor(() => {
+      expect(openChannel).toHaveBeenCalledWith(
+        "ws://127.0.0.1:45556/extension/first",
+      );
+    });
+    await new Promise<void>((resolve) => {
+      onMessage.emit(
+        { type: "disconnectAllSessions" },
+        { id: api.runtime.id, url: api.runtime.getURL("popup.html") },
+        () => resolve(),
+      );
+    });
     port.disconnect();
   });
 });

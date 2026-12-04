@@ -465,6 +465,130 @@ describe("DiagnosticsSender", () => {
     await instance.start();
     expect(instance.state()).toMatchObject({ phase: "failed", retry: false });
   });
+
+  it("deduplicates concurrent start() calls without leaking duplicate bundles", async () => {
+    let resolvePrepare: ((value: PreparedDiagnostics) => void) | undefined;
+    const prepare = vi.fn(
+      () =>
+        new Promise<PreparedDiagnostics>((resolve) => {
+          resolvePrepare = resolve;
+        }),
+    );
+    const { instance } = sender(async () => "LD-8", { prepare });
+    const first = instance.start();
+    const second = instance.start();
+    await vi.waitFor(() => expect(resolvePrepare).toBeDefined());
+    resolvePrepare!(bundle());
+    await Promise.all([first, second]);
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(instance.state().phase).toBe("confirm");
+  });
+
+  it("blocks HTTPS->HTTP loopback upload ticket downgrade, oversized ticket JSON, and strips unsafe CRLF headers", async () => {
+    const file = path.join(tempDirectory(), "diag.zip");
+    writeFileSync(file, "zip-bytes");
+    const baseOpts = {
+      file,
+      bytes: 9,
+      client: { version: "0.16.27", platform: "darwin" },
+    };
+
+    // 1. HTTPS endpoint returning HTTP loopback upload URL is rejected (SSRF/downgrade).
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              schema: DIAGNOSTICS_UPLOAD_SCHEMA,
+              reportId: "LD-SSRF",
+              upload: {
+                method: "PUT",
+                url: "http://127.0.0.1:8080/internal-admin",
+                headers: {},
+              },
+            }),
+            { status: 200 },
+          ),
+      ),
+    );
+    try {
+      await expect(
+        uploadDiagnostics({
+          ...baseOpts,
+          endpoint: "https://diagnostics.example.com/v1/reports",
+        }),
+      ).rejects.toThrow(/doesn't understand/i);
+
+      // 2. Oversized ticket response (> 64 KB) is rejected.
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response("x".repeat(100_000), {
+              status: 200,
+              headers: { "content-length": "100000" },
+            }),
+        ),
+      );
+      await expect(
+        uploadDiagnostics({
+          ...baseOpts,
+          endpoint: "https://diagnostics.example.com/v1/reports",
+        }),
+      ).rejects.toThrow(/doesn't understand/i);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    // 3. Unsafe CRLF header values from ticket are stripped before sending PUT.
+    let receivedHeaders: http.IncomingHttpHeaders = {};
+    const server = http.createServer((req, res) => {
+      if (req.method === "POST") {
+        const port = (server.address() as AddressInfo).port;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            schema: DIAGNOSTICS_UPLOAD_SCHEMA,
+            reportId: "LD-CRLF",
+            upload: {
+              method: "PUT",
+              url: `http://127.0.0.1:${port}/put`,
+              headers: {
+                "x-safe": "ok",
+                "x-evil": "bad\r\nx-injected: 1",
+                "bad header": "value",
+              },
+            },
+          }),
+        );
+        return;
+      }
+      receivedHeaders = req.headers;
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200);
+        res.end();
+      });
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    try {
+      const port = (server.address() as AddressInfo).port;
+      const reportId = await uploadDiagnostics({
+        ...baseOpts,
+        endpoint: `http://127.0.0.1:${port}/v1/reports`,
+      });
+      expect(reportId).toBe("LD-CRLF");
+      expect(receivedHeaders["x-safe"]).toBe("ok");
+      expect(receivedHeaders["x-evil"]).toBeUndefined();
+      expect(receivedHeaders["x-injected"]).toBeUndefined();
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
 });
 
 const prompts = (answers: { consent: boolean; retry?: boolean }) => {

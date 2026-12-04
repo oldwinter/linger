@@ -349,4 +349,80 @@ describe("PreviewViews", () => {
     expect(state.views.every((view) => view.webContents.destroyed)).toBe(true);
     expect(state.handlers.size).toBe(0);
   });
+
+  it("hardens preview popups, subframe navigation, control chars, and destroyed view cleanup", async () => {
+    expect(previewUrl("https://github.com/\r\n")).toBeUndefined();
+    expect(previewUrl("https://github.com/\0")).toBeUndefined();
+
+    const { call, page, mainFrame } = setup();
+    // Missing mainFrame is rejected.
+    const savedMainFrame = (page as { mainFrame?: unknown }).mainFrame;
+    (page as { mainFrame?: unknown }).mainFrame = undefined;
+    expect(() =>
+      state.handlers.get(IPC.previewOpen)!(
+        { sender: page, senderFrame: undefined },
+        "bad",
+        "https://github.com/",
+      ),
+    ).toThrow("Not allowed");
+    (page as { mainFrame?: unknown }).mainFrame = savedMainFrame;
+    expect(savedMainFrame).toBe(mainFrame);
+
+    await call(IPC.previewOpen, "a", "https://github.com/");
+    const contents = state.views[0]!.webContents;
+
+    // Subframe navigation to file:// or app:// is blocked; https:// and about:blank are allowed.
+    const blockedFile = { preventDefault: vi.fn() };
+    contents.emit("will-frame-navigate", {
+      ...blockedFile,
+      url: "file:///etc/passwd",
+      isMainFrame: false,
+    });
+    expect(blockedFile.preventDefault).toHaveBeenCalledOnce();
+
+    const blockedApp = { preventDefault: vi.fn() };
+    contents.emit("will-frame-navigate", {
+      ...blockedApp,
+      url: "app://offline/reset",
+      isMainFrame: false,
+    });
+    expect(blockedApp.preventDefault).toHaveBeenCalledOnce();
+
+    const allowedWeb = { preventDefault: vi.fn() };
+    contents.emit("will-frame-navigate", {
+      ...allowedWeb,
+      url: "https://cdn.github.com/frame",
+      isMainFrame: false,
+    });
+    expect(allowedWeb.preventDefault).not.toHaveBeenCalled();
+
+    // Script popups receive explicitly hardened webPreferences.
+    expect(
+      contents.openHandler!({
+        url: "https://accounts.google.com/o/oauth2",
+        disposition: "new-window",
+      }),
+    ).toMatchObject({
+      action: "allow",
+      overrideBrowserWindowOptions: {
+        webPreferences: {
+          sandbox: true,
+          contextIsolation: true,
+          nodeIntegration: false,
+          webSecurity: true,
+        },
+      },
+    });
+
+    // External destruction frees the preview slot and closes late orphaned popups.
+    contents.destroyed = true;
+    contents.emit("destroyed");
+    const latePopup = new state.MockPopup();
+    contents.emit("did-create-window", latePopup);
+    expect(latePopup.close).toHaveBeenCalledOnce();
+
+    // Reopening the same id creates a fresh view cleanly.
+    await call(IPC.previewOpen, "a", "https://example.com/");
+    expect(state.views).toHaveLength(2);
+  });
 });

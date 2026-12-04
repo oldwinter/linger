@@ -34,6 +34,7 @@ import {
   appBundleOf,
   parseCodesignDetails,
   updateInstallFor,
+  validateTarListing,
   verifyMacAppBundleSignature,
 } from "./updater.js";
 
@@ -3053,6 +3054,75 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
     } finally {
       await host2.stop("quit");
     }
+  });
+
+  it("validates BSD and GNU tar listings against path traversal, escaping links, and unsupported entry types", () => {
+    const dest = path.join(tempDirectory(), "stage");
+    // Valid BSD tar and GNU tar listings (including an in-root relative symlink).
+    expect(() =>
+      validateTarListing(
+        [
+          "drwxr-xr-x@ 0 user staff 0 Dec 5 04:00 LingerX.app/",
+          "-rw-r--r--  0 user staff 42 Dec 5 04:00 LingerX.app/Contents/Info.plist",
+          "lrwxr-xr-x  0 user staff 0 Dec 5 04:00 LingerX.app/Contents/Current -> Info.plist",
+        ].join("\n"),
+        dest,
+      ),
+    ).not.toThrow();
+    expect(() =>
+      validateTarListing(
+        [
+          "drwxr-xr-x root/root 0 2026-12-05 04:00 LingerX.app/",
+          "-rw-r--r-- root/root 42 2026-12-05 04:00 LingerX.app/Contents/Info.plist",
+          "lrwxrwxrwx root/root 0 2026-12-05 04:00 LingerX.app/Contents/Current -> Info.plist",
+        ].join("\n"),
+        dest,
+      ),
+    ).not.toThrow();
+
+    // Unsafe tar entries are rejected across both BSD and GNU formats.
+    for (const badLine of [
+      "-rw-r--r-- 0 user staff 10 Dec 5 04:00 /etc/passwd",
+      "-rw-r--r-- root/root 10 2026-12-05 04:00 ../outside.txt",
+      "lrwxr-xr-x 0 user staff 0 Dec 5 04:00 LingerX.app/evil -> ../../../etc/passwd",
+      "lrwxrwxrwx root/root 0 2026-12-05 04:00 LingerX.app/abs -> /etc/passwd",
+      "hrw-r--r-- 0 user staff 0 Dec 5 04:00 LingerX.app/hard link to ../escape",
+      "crw-r--r-- 0 root wheel 1, 3 Dec 5 04:00 LingerX.app/null",
+      "-unparseable-listing-line",
+    ]) {
+      expect(() => validateTarListing(badLine, dest)).toThrow();
+    }
+  });
+
+  it("caps manifest/signature response sizes and validates openDownloadPage inputs", async () => {
+    const oversizedFeed = release("0.17.0");
+    const { updater, host } = await setup(oversizedFeed, {
+      fetch: (async (url: URL) => {
+        if (url.pathname.endsWith("/manifest.json")) {
+          return new Response("x".repeat(2 * 1024 * 1024), {
+            status: 200,
+            headers: { "content-length": String(2 * 1024 * 1024) },
+          });
+        }
+        return oversizedFeed.fetch(url);
+      }) as unknown as typeof globalThis.fetch,
+    });
+    await updater.check();
+    expect(updater.state()).toMatchObject({
+      kind: "failed",
+      error: expect.stringMatching(/exceeds maximum allowed size/),
+    });
+
+    await expect(updater.openDownloadPage("../evil")).rejects.toThrow(
+      "Invalid minimum shell version",
+    );
+    host.ctx.config.update({
+      updateFeedUrl: "http://untrusted.example.com/releases",
+    });
+    await expect(updater.openDownloadPage("0.18.0")).rejects.toThrow(
+      "The update feed must use https",
+    );
+    await host.stop("quit");
   });
 });
 

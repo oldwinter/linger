@@ -48,11 +48,14 @@ import {
   type WindowLoadReason,
   type WindowLoadState,
   framableHeaders,
+  isOfflineOrigin,
+  isSafeSubframeUrl,
   navigationDecision,
   parseServerUrl,
   permissionAllowed,
   refusesFraming,
   sameOrigin,
+  sanitizeExternalHttpUrl,
   serverSwitch,
   windowLoadDecision,
   isVoiceIslandFrameName,
@@ -1150,9 +1153,19 @@ export class WindowManagerModule implements Module {
       this.#guard(event, url, contents.getURL()),
     );
     // Redirects inside frames, such as a site in the link preview panel, stay
-    // in their frame.
+    // in their frame only when targeting a safe web URL (never app:// or file://).
     contents.on("will-redirect", (event) => {
-      if (event.isMainFrame) this.#guard(event, event.url, contents.getURL());
+      if (event.isMainFrame) {
+        this.#guard(event, event.url, contents.getURL());
+      } else if (!isSafeSubframeUrl(event.url)) {
+        event.preventDefault();
+      }
+    });
+    // Guard subframe navigations against privileged app:// or file:// schemes.
+    contents.on("will-frame-navigate", (event) => {
+      if (!event.isMainFrame && !isSafeSubframeUrl(event.url)) {
+        event.preventDefault();
+      }
     });
     // The one window the page may open: the floating voice window, which it
     // fills itself so the call stays in this page.
@@ -1344,9 +1357,14 @@ export class WindowManagerModule implements Module {
   // A link the system browser cannot take otherwise fails silently, so the
   // failure is logged with the link's origin.
   #openExternal(url: string): void {
-    shell.openExternal(url).catch((error: unknown) => {
+    const safeUrl = sanitizeExternalHttpUrl(url);
+    if (!safeUrl) {
+      this.#ctx?.log.warn("window.open_external_blocked", {});
+      return;
+    }
+    shell.openExternal(safeUrl).catch((error: unknown) => {
       this.#ctx?.log.warn("window.open_external_failed", {
-        origin: new URL(url).origin,
+        origin: new URL(safeUrl).origin,
         error: error instanceof Error ? error.message : String(error),
       });
     });
@@ -1486,6 +1504,30 @@ export class WindowManagerModule implements Module {
     };
   }
 
+  #isTrustedOfflineAction(request: Request): boolean {
+    if (request.method !== "GET") return false;
+    if (this.#showingShellPage === "none") return false;
+    const contents = this.#content?.webContents;
+    if (contents && !contents.isDestroyed?.()) {
+      const currentUrl = contents.getURL();
+      if (!isOfflineOrigin(currentUrl)) return false;
+    }
+    const fetchDest = request.headers.get("sec-fetch-dest");
+    if (fetchDest && fetchDest !== "document") return false;
+    const fetchMode = request.headers.get("sec-fetch-mode");
+    if (fetchMode && fetchMode !== "navigate") return false;
+    const originHeader = request.headers.get("origin");
+    if (
+      originHeader &&
+      originHeader !== "null" &&
+      !isOfflineOrigin(originHeader)
+    )
+      return false;
+    const referrer = request.headers.get("referer") || request.referrer;
+    if (referrer && !isOfflineOrigin(referrer)) return false;
+    return true;
+  }
+
   #serveApp(request: Request): Response {
     const url = new URL(request.url);
     if (url.host === "shell" && url.pathname === "/titlebar")
@@ -1499,6 +1541,20 @@ export class WindowManagerModule implements Module {
       return new Response(Buffer.from(geistWoff2), {
         headers: { "content-type": "font/woff2" },
       });
+    const isOfflineAction =
+      url.pathname === "/logs" ||
+      url.pathname === "/diagnostics" ||
+      url.pathname === "/send" ||
+      url.pathname === "/restart" ||
+      url.pathname === "/setup" ||
+      url.pathname === "/reset" ||
+      url.pathname === "/connect";
+    if (isOfflineAction && !this.#isTrustedOfflineAction(request)) {
+      this.#ctx?.log.warn("window.offline_action_rejected", {
+        pathname: url.pathname,
+      });
+      return new Response(null, { status: 403 });
+    }
     // The start failure page's Show Logs and Save Diagnostics.
     if (url.pathname === "/logs" || url.pathname === "/diagnostics") {
       const diagnostics = this.#ctx!.get<DiagnosticsModule>("Diagnostics");

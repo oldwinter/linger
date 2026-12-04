@@ -8,6 +8,12 @@ import type { OwnedTab, OwnedTabSession } from "./owned-tab.js";
 import type { TabGroupOptions } from "./tab-group-manager.js";
 import type { TabRegistry } from "./tab-registry.js";
 
+const MAX_TABS_REMOVE_BATCH = 64;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export interface ClientSessionOptions {
   readonly grantId: string;
   readonly clientName: string;
@@ -84,31 +90,53 @@ export class ClientSession implements OwnedTabSession {
   async #handleCommand(method: string, params: unknown[]): Promise<unknown> {
     switch (method) {
       case "chrome.debugger.attach": {
-        const [target, requiredVersion] = params as [ChromeDebuggee, string];
-        return await this.#ownedTab(target).attach(requiredVersion);
+        const [rawTarget, requiredVersion] = params;
+        if (
+          typeof requiredVersion !== "string" ||
+          requiredVersion.trim() === ""
+        ) {
+          throw new Error("Invalid debugger protocol version");
+        }
+        return await this.#ownedTab(rawTarget).attach(requiredVersion);
       }
       case "chrome.debugger.detach": {
-        const [target] = params as [ChromeDebuggee];
-        return await this.#ownedTab(target).detach();
+        const [rawTarget] = params;
+        return await this.#ownedTab(rawTarget).detach();
       }
       case "chrome.debugger.sendCommand": {
-        const [target, cdpMethod, cdpParams] = params as [
-          ChromeDebuggee,
-          string,
-          Record<string, unknown> | undefined,
-        ];
-        assertAllowedCdpMethod(cdpMethod, cdpParams);
-        return await this.#ownedTab(target).sendCommand(
-          target.sessionId,
-          cdpMethod,
-          cdpParams,
-        );
+        const [rawTarget, cdpMethod, rawCdpParams] = params;
+        if (typeof cdpMethod !== "string") {
+          throw new Error("CDP method must be a string");
+        }
+        if (rawCdpParams !== undefined && !isPlainRecord(rawCdpParams)) {
+          throw new Error("CDP params must be a JSON object");
+        }
+        const owned = this.#ownedTab(rawTarget);
+        const sessionId = (rawTarget as ChromeDebuggee).sessionId;
+        if (sessionId !== undefined && typeof sessionId !== "string") {
+          throw new Error("CDP sessionId must be a string");
+        }
+        assertAllowedCdpMethod(cdpMethod, rawCdpParams);
+        return await owned.sendCommand(sessionId, cdpMethod, rawCdpParams);
       }
       case "chrome.tabs.create": {
-        const [input] = params as [{ url?: string; active?: boolean }?];
+        const [rawInput] = params;
+        if (rawInput !== undefined && !isPlainRecord(rawInput)) {
+          throw new Error("tabs.create input must be an object");
+        }
+        const input = rawInput as
+          | { url?: unknown; active?: unknown }
+          | undefined;
         assertAllowedNavigationUrl(input?.url);
+        if (input?.active !== undefined && typeof input.active !== "boolean") {
+          throw new Error("tabs.create active option must be a boolean");
+        }
+        const url =
+          typeof input?.url === "string" && input.url.trim() !== ""
+            ? input.url
+            : "about:blank";
         const createProps = {
-          url: input?.url ?? "about:blank",
+          url,
           active: this.options.background ? false : input?.active,
         };
         const existingWindowId = this.#preferredWindowId();
@@ -133,10 +161,18 @@ export class ClientSession implements OwnedTabSession {
         return tab;
       }
       case "chrome.tabs.remove": {
-        const raw = params[0] as number | number[];
-        const tabIds = Array.isArray(raw) ? raw : [raw];
-        for (const tabId of tabIds) {
-          this.#ownedTab({ tabId });
+        const raw = params[0];
+        const rawIds = Array.isArray(raw) ? raw : [raw];
+        if (rawIds.length === 0 || rawIds.length > MAX_TABS_REMOVE_BATCH) {
+          throw new Error("Invalid tab id list for tabs.remove");
+        }
+        const tabIds: number[] = [];
+        for (const item of rawIds) {
+          if (typeof item !== "number" || !Number.isInteger(item) || item < 0) {
+            throw new Error("Tab id must be a non-negative integer");
+          }
+          this.#ownedTab({ tabId: item });
+          tabIds.push(item);
         }
         return await this.#api.tabs.remove(tabIds);
       }
@@ -153,16 +189,23 @@ export class ClientSession implements OwnedTabSession {
     return undefined;
   }
 
-  #ownedTab(target: ChromeDebuggee | undefined): OwnedTab {
+  #ownedTab(rawTarget: unknown): OwnedTab {
+    const target = isPlainRecord(rawTarget)
+      ? (rawTarget as ChromeDebuggee)
+      : undefined;
+    const tabId =
+      typeof target?.tabId === "number" && Number.isInteger(target.tabId)
+        ? target.tabId
+        : undefined;
     const tab =
-      target?.tabId !== undefined &&
+      tabId !== undefined &&
+      target !== undefined &&
       target.targetId === undefined &&
       target.extensionId === undefined
-        ? this.#registry.ownedTab(target.tabId)
+        ? this.#registry.ownedTab(tabId)
         : undefined;
     if (tab?.session !== this) {
-      const label =
-        target?.tabId !== undefined ? String(target.tabId) : "unknown";
+      const label = tabId !== undefined ? String(tabId) : "unknown";
       throw new Error(`Tab ${label} is not owned by this client`);
     }
     return tab;

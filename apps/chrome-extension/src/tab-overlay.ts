@@ -1837,21 +1837,21 @@ export class TabOverlay {
     this.#installEpoch += 1;
     this.#screenshotHideDepth = 0;
     this.#clearHeartbeatTimer();
+    this.#scriptIdentifier = undefined;
+    this.#mainFrameId = undefined;
+    this.#activeContextId = undefined;
+    this.#worldContextIds.clear();
   }
 
   async uninstall(): Promise<void> {
-    this.stopHeartbeat();
     const target = { tabId: this.#tabId };
     const identifier = this.#scriptIdentifier;
     const contextId = this.#activeContextId;
     const dialogOpen = this.#dialogOpen;
-    this.#scriptIdentifier = undefined;
-    this.#mainFrameId = undefined;
-    this.#activeContextId = undefined;
+    this.stopHeartbeat();
     this.#lastCursor = undefined;
     this.#lastObserveAt = 0;
     this.#dialogOpen = false;
-    this.#worldContextIds.clear();
     if (identifier) {
       await this.#api.debugger
         .sendCommand(target, "Page.removeScriptToEvaluateOnNewDocument", {

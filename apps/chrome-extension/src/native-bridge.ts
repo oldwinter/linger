@@ -245,6 +245,7 @@ export class NativeBridge {
     }
     this.#port = port;
     port.onMessage.addListener((raw) => {
+      if (this.#port !== port) return;
       this.#handlePortMessage(raw);
     });
     port.onDisconnect.addListener(() => {
@@ -262,15 +263,9 @@ export class NativeBridge {
   }
 
   #handlePortMessage(raw: unknown): void {
-    if (typeof raw !== "object" || raw === null) return;
-    const message = raw as Record<string, unknown>;
-    const eventName = message["event"];
-    if (
-      eventName === "open_pairing" ||
-      eventName === "attach_relay" ||
-      eventName === "disconnect_grant"
-    ) {
-      this.#callbacks.onPushEvent(message as unknown as NativePushEvent);
+    const event = parseNativePushEvent(raw);
+    if (event) {
+      this.#callbacks.onPushEvent(event);
     }
   }
 
@@ -307,4 +302,118 @@ export class NativeBridge {
   #setConnected(connected: boolean): void {
     this.#connected = connected;
   }
+}
+
+const MAX_NATIVE_FIELD_LENGTH = 4_096;
+
+function isSafeString(
+  value: unknown,
+  maxLength = MAX_NATIVE_FIELD_LENGTH,
+): value is string {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > maxLength
+  ) {
+    return false;
+  }
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return false;
+  }
+  return true;
+}
+
+function optionalSafeString(
+  value: unknown,
+  maxLength = MAX_NATIVE_FIELD_LENGTH,
+): string | undefined | null {
+  if (value === undefined) return undefined;
+  return isSafeString(value, maxLength) ? value : null;
+}
+
+function parseNativePushEvent(raw: unknown): NativePushEvent | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return undefined;
+  }
+  const message = raw as Record<string, unknown>;
+  const eventName = message["event"];
+  const computerId = optionalSafeString(message["computer_id"], 512);
+  if (computerId === null) return undefined;
+
+  if (eventName === "open_pairing") {
+    const rawPairing = message["pairing"];
+    if (
+      typeof rawPairing !== "object" ||
+      rawPairing === null ||
+      Array.isArray(rawPairing)
+    ) {
+      return undefined;
+    }
+    const p = rawPairing as Record<string, unknown>;
+    if (
+      !isSafeString(p["request_id"], 512) ||
+      !isSafeString(p["code"], 128) ||
+      !isSafeString(p["computer_id"], 512) ||
+      !isSafeString(p["computer_name"], 512) ||
+      !isSafeString(p["expires_at"], 128)
+    ) {
+      return undefined;
+    }
+    return {
+      event: "open_pairing",
+      ...(computerId !== undefined ? { computer_id: computerId } : {}),
+      pairing: {
+        request_id: p["request_id"],
+        code: p["code"],
+        computer_id: p["computer_id"],
+        computer_name: p["computer_name"],
+        expires_at: p["expires_at"],
+      },
+    };
+  }
+
+  if (eventName === "attach_relay") {
+    const tabGroupTitle = optionalSafeString(message["tab_group_title"], 256);
+    const tabGroupColor = optionalSafeString(message["tab_group_color"], 32);
+    if (
+      tabGroupTitle === null ||
+      tabGroupColor === null ||
+      !isSafeString(message["grant_id"], 512) ||
+      !isSafeString(message["ticket"], 2_048) ||
+      !isSafeString(message["relay_url"], 4_096) ||
+      !isSafeString(message["client_name"], 256) ||
+      typeof message["background"] !== "boolean"
+    ) {
+      return undefined;
+    }
+    return {
+      event: "attach_relay",
+      ...(computerId !== undefined ? { computer_id: computerId } : {}),
+      grant_id: message["grant_id"],
+      ticket: message["ticket"],
+      relay_url: message["relay_url"],
+      client_name: message["client_name"],
+      background: message["background"],
+      ...(tabGroupTitle !== undefined
+        ? { tab_group_title: tabGroupTitle }
+        : {}),
+      ...(tabGroupColor !== undefined
+        ? { tab_group_color: tabGroupColor as ChromeTabGroupColor }
+        : {}),
+    };
+  }
+
+  if (eventName === "disconnect_grant") {
+    if (!isSafeString(message["grant_id"], 512)) {
+      return undefined;
+    }
+    return {
+      event: "disconnect_grant",
+      ...(computerId !== undefined ? { computer_id: computerId } : {}),
+      grant_id: message["grant_id"],
+    };
+  }
+
+  return undefined;
 }
