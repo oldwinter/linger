@@ -61,11 +61,13 @@ import {
   WORK_ITEM_DASHBOARD_ASSIGNMENTS,
   WORK_ITEM_DASHBOARD_EXECUTION_STATUSES,
   WORK_ITEM_DASHBOARD_PRIORITIES,
+  WORK_ITEM_DASHBOARD_STATES,
   workItemDashboardFiltersSearch,
   type WorkItemDashboardAssignment,
   type WorkItemDashboardExecutionStatus,
   type WorkItemDashboardFilters,
   type WorkItemDashboardPriority,
+  type WorkItemDashboardState,
 } from "./work-item-dashboard-filters";
 import { workItemBoardCsv } from "./work-item-board-csv";
 import { WorkItemBoardExportMenu } from "./work-item-board-export-menu";
@@ -134,9 +136,17 @@ interface DashboardColumn {
 const dashboardColumns: readonly DashboardColumn[] = [
   { id: "todo", label: m.columnTodo },
   { id: "in-progress", label: m.columnInProgress },
+  { id: "waiting", label: m.columnWaiting },
   { id: "done", label: m.columnDone },
   { id: "closed", label: m.columnClosed },
 ];
+
+const stateFilterMessages: Record<WorkItemDashboardState, Message<string>> = {
+  open: m.columnTodo,
+  in_progress: m.columnInProgress,
+  waiting: m.columnWaiting,
+  resolved: m.stateResolved,
+};
 
 /** One column's cards in the order the board shows them. */
 interface BoardSection {
@@ -422,6 +432,7 @@ function WorkItemsLoadedView({
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const activeSecondaryFilterCount =
     Number(Boolean(filters.room)) +
+    Number(Boolean(filters.state)) +
     Number(Boolean(filters.priority)) +
     Number(filters.assignment !== "all") +
     Number(Boolean(filters.execution)) +
@@ -432,6 +443,7 @@ function WorkItemsLoadedView({
     (item) =>
       matchesWorkItemText(item, filters.text) &&
       roomFilter.matches(item, filters.room) &&
+      (!filters.state || item.state === filters.state) &&
       (filters.assignment !== "unassigned" || item.assignees.length === 0),
   );
   const orderedItems = sortWorkItems(filteredItems, sort);
@@ -613,6 +625,24 @@ function WorkItemsLoadedView({
                 {roomFilter.options.map((option) => (
                   <SelectItem key={option.id} value={option.id}>
                     {option.label}
+                  </SelectItem>
+                ))}
+              </Select>
+              <Select
+                aria-label={t(vm.statusLabel)}
+                onValueChange={(state) =>
+                  onUpdateFilters({
+                    ...filters,
+                    state: state as WorkItemDashboardState | "",
+                  })
+                }
+                value={filters.state}
+                variant="pill"
+              >
+                <SelectItem value="">{t(m.allStatuses)}</SelectItem>
+                {WORK_ITEM_DASHBOARD_STATES.map((state) => (
+                  <SelectItem key={state} value={state}>
+                    {t(stateFilterMessages[state])}
                   </SelectItem>
                 ))}
               </Select>
@@ -1118,7 +1148,7 @@ function WorkItemBoard({
         })}
       </div>
       <div className="work-items-board workspace-scrollbar min-h-0 flex-1 overflow-x-auto overflow-y-hidden p-4 sm:p-5">
-        <div className="grid h-full grid-cols-1 gap-3 md:min-w-[960px] md:grid-cols-4">
+        <div className="grid h-full grid-cols-1 gap-3 md:min-w-[1180px] md:grid-cols-5">
           {sections.map(({ column, items }) => (
             <WorkItemColumn
               canAcceptDrop={canDropInColumn(column.id)}
@@ -1305,6 +1335,13 @@ function activeFilterLabels(
         name:
           roomOptions.find((option) => option.id === filters.room)?.label ??
           filters.room,
+      }),
+    );
+  }
+  if (filters.state) {
+    labels.push(
+      t(m.filterStateSummary, {
+        label: t(stateFilterMessages[filters.state]),
       }),
     );
   }
@@ -1591,6 +1628,11 @@ function WorkItemColumn({
                   ) : null}
                 </span>
                 <WorkItemSpecialistBadge className="mt-2" item={item} />
+                {item.state === "waiting" && item.wait_reason ? (
+                  <span className="mt-2 line-clamp-2 block text-[12px] leading-4 text-app-muted [overflow-wrap:anywhere]">
+                    {item.wait_reason}
+                  </span>
+                ) : null}
                 {item.mandate ? (
                   <WorkItemMandateNote mandate={item.mandate} />
                 ) : null}
@@ -1678,7 +1720,13 @@ function WorkItemStatus({ status }: { status: DashboardColumn["id"] }) {
   const column = dashboardColumns.find((candidate) => candidate.id === status)!;
 
   return (
-    <span className="work-item-status" data-status={status}>
+    <span
+      className={cn(
+        "work-item-status",
+        status === "waiting" && "town-badge-warning",
+      )}
+      data-status={status}
+    >
       <span>{t(column.label)}</span>
     </span>
   );

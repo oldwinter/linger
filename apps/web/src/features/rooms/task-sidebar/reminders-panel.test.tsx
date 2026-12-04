@@ -1306,4 +1306,157 @@ describe("minute-interval routines", () => {
       vi.useRealTimers();
     }
   });
+
+  it("groups once_wait routines under Waiting for event instead of Recurring and expands event trigger details", async () => {
+    const deadline = inDays(2, 15);
+    const onceWaitRoutine: TeamHubRoutine = {
+      ...reminder,
+      id: "routine_wait_pr",
+      name: "Watch PR #402 CI",
+      instruction: "Summarize CI results and merge when green.",
+      cadence: {
+        kind: "once_wait",
+        timezone: "UTC",
+        wait_event_source: "github",
+        wait_event_key: "oldwinter/linger#402",
+        wait_event_kinds: ["checks_completed", "merged"],
+        run_at: deadline,
+      },
+      precheck_command: "gh pr checks 402",
+      enabled: true,
+      revision: 2,
+      next_run_at: deadline,
+    };
+    const updateRoutine = vi.fn<TestRouteHandler>(() => ({
+      ...onceWaitRoutine,
+      enabled: false,
+      revision: 3,
+    }));
+
+    renderPanel({
+      listRoomRoutines: list([reminder, onceWaitRoutine]),
+      updateRoutine,
+    });
+
+    const waitingSection = await screen.findByRole("region", {
+      name: "Waiting for event",
+    });
+    const recurringSection = screen.getByRole("region", { name: "Recurring" });
+
+    expect(within(waitingSection).getByText("Watch PR #402 CI")).toBeVisible();
+    expect(within(waitingSection).getByText("Event wait")).toBeVisible();
+    expect(within(recurringSection).queryByText("Watch PR #402 CI")).toBeNull();
+    expect(within(recurringSection).getByText("Daily brief")).toBeVisible();
+
+    // Clicking the once_wait row expands inline trigger, filter, quiet precheck, and instruction details.
+    const toggleRow = within(waitingSection).getByRole("button", {
+      name: /Watch PR #402 CI/,
+    });
+    expect(toggleRow).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggleRow);
+    expect(toggleRow).toHaveAttribute("aria-expanded", "true");
+    expect(within(waitingSection).getByText("GitHub")).toBeVisible();
+    expect(
+      within(waitingSection).getByText("oldwinter/linger#402"),
+    ).toBeVisible();
+    expect(within(waitingSection).getByText("checks_completed")).toBeVisible();
+    expect(within(waitingSection).getByText("merged")).toBeVisible();
+    expect(within(waitingSection).getByText("Quiet precheck")).toBeVisible();
+    expect(within(waitingSection).getByText("gh pr checks 402")).toBeVisible();
+    expect(
+      within(waitingSection).getByText(
+        "Summarize CI results and merge when green.",
+      ),
+    ).toBeVisible();
+
+    // Enable/disable switch remains directly accessible on the row.
+    fireEvent.click(
+      within(waitingSection).getByRole("switch", { name: "Pause routine" }),
+    );
+    await waitFor(() => expect(updateRoutine).toHaveBeenCalledOnce());
+  });
+
+  it("expands cron routines into an inspectable disclosure panel with readable schedule and copyable expression", async () => {
+    const previousClipboard = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+      writable: true,
+    });
+
+    try {
+      const cronRoutine: TeamHubRoutine = {
+        ...reminder,
+        id: "routine_cron_1",
+        name: "Weekday release triage",
+        instruction: "Check release blockers before standup.",
+        cadence: {
+          kind: "cron",
+          timezone: "America/New_York",
+          cron_expression: "30 9 * * 1-5",
+        },
+        model_override: "sonnet",
+        last_fire_status: "skipped_precheck",
+        enabled: true,
+        revision: 4,
+        next_run_at: inDays(1, 9),
+      };
+
+      renderPanel({
+        listRoomRoutines: list([cronRoutine]),
+      });
+
+      const recurringSection = await screen.findByRole("region", {
+        name: "Recurring",
+      });
+      expect(
+        within(recurringSection).getByText("Weekday release triage"),
+      ).toBeVisible();
+      expect(within(recurringSection).getByText("Cron")).toBeVisible();
+
+      const rowButton = within(recurringSection).getByRole("button", {
+        name: /Weekday release triage/,
+      });
+      expect(rowButton).toHaveAttribute("aria-expanded", "false");
+      fireEvent.click(rowButton);
+      expect(rowButton).toHaveAttribute("aria-expanded", "true");
+
+      expect(within(recurringSection).getByText("30 9 * * 1-5")).toBeVisible();
+      expect(
+        within(recurringSection).getByText(/Mon–Fri · 9:30/),
+      ).toBeVisible();
+      expect(
+        within(recurringSection).getByText("America/New_York"),
+      ).toBeVisible();
+      expect(within(recurringSection).getByText("sonnet")).toBeVisible();
+      expect(
+        within(recurringSection).getByText("Skipped (precheck)"),
+      ).toBeVisible();
+      expect(
+        within(recurringSection).getByText(
+          "Check release blockers before standup.",
+        ),
+      ).toBeVisible();
+
+      fireEvent.click(
+        within(recurringSection).getByRole("button", {
+          name: "Copy cron expression",
+        }),
+      );
+      await waitFor(() =>
+        expect(writeText).toHaveBeenCalledWith("30 9 * * 1-5"),
+      );
+      expect(await within(recurringSection).findByText("Copied")).toBeVisible();
+    } finally {
+      if (previousClipboard) {
+        Object.defineProperty(navigator, "clipboard", previousClipboard);
+      } else {
+        delete (navigator as { clipboard?: unknown }).clipboard;
+      }
+    }
+  });
 });

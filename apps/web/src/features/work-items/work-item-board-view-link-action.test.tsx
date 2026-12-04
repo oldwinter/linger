@@ -76,6 +76,7 @@ describe("Copy the Work Items board's view link", () => {
       execution: "",
       priority: "high",
       room: "",
+      state: "",
       text: "release plan",
     });
     expect(createWorkItemDashboardSort(params.get("sort"))).toBe("priority");

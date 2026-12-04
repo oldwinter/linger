@@ -39,6 +39,7 @@ describe("workItemBoardViewUrl", () => {
     const first: WorkItemDashboardFilters = {
       room: "room-gtm-launch",
       text: "release PLAN",
+      state: "waiting",
       priority: "high",
       assignment: "mine",
       execution: "running",
@@ -49,12 +50,13 @@ describe("workItemBoardViewUrl", () => {
       execution: "running",
       assignment: "mine",
       priority: "high",
+      state: "waiting",
       text: "release PLAN",
       room: "room-gtm-launch",
     };
 
     expect(viewUrl(first, "priority")).toBe(
-      `${boardUrl}?room=room-gtm-launch&q=release+PLAN&priority=high&assignment=mine&execution=running&archived=true&sort=priority`,
+      `${boardUrl}?room=room-gtm-launch&q=release+PLAN&state=waiting&priority=high&assignment=mine&execution=running&archived=true&sort=priority`,
     );
     expect(viewUrl(second, "priority")).toBe(viewUrl(first, "priority"));
   });
@@ -84,6 +86,7 @@ describe("workItemBoardViewUrl", () => {
       execution: "waiting_for_approval",
       priority: "urgent",
       room: "room-gtm-launch",
+      state: "waiting",
       text: "\u8a2d\u8a08 review",
     };
 

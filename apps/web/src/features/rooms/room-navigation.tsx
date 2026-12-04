@@ -154,9 +154,24 @@ export function RoomNavigation({
     },
   );
   const needsYouInbox = useNeedsYouInbox(tenant.id, Boolean(tenant.id));
+  const inboxRoomIds = new Set<string>();
+  for (const decision of needsYouInbox.data.decisions) {
+    if (!decision.snoozed && decision.room_id) {
+      inboxRoomIds.add(decision.room_id);
+    }
+  }
+  for (const terminal of needsYouInbox.data.herdr_terminals) {
+    if (!terminal.snoozed && terminal.room_id) {
+      inboxRoomIds.add(terminal.room_id);
+    }
+  }
   const liveOpsCount =
-    countLiveOpsRooms(rooms, runningRoomIds, failedRoomIds) +
+    countLiveOpsRooms(rooms, runningRoomIds, failedRoomIds, inboxRoomIds) +
     needsYouInbox.data.counts.needs_you;
+  const hasUrgentAttention =
+    needsYouInbox.data.counts.needs_you > 0 ||
+    failedRoomIds.length > 0 ||
+    rooms.some((room) => room.unread_mention_count > 0);
   return (
     <NavigationDrawer
       ariaLabel={t(navigationMessages.roomNavigation)}
@@ -293,10 +308,7 @@ export function RoomNavigation({
               active={actionCenterOpen}
               count={liveOpsCount}
               expanded={railExpanded}
-              hasRunning={
-                runningRoomIds.length > 0 &&
-                needsYouInbox.data.counts.needs_you === 0
-              }
+              hasRunning={runningRoomIds.length > 0 && !hasUrgentAttention}
               onClick={() => setActionCenterOpen((open) => !open)}
               ref={actionCenterButtonRef}
             />
@@ -311,6 +323,7 @@ export function RoomNavigation({
           {actionCenterOpen ? (
             <Suspense fallback={null}>
               <ActionCenterDrawer
+                accountId={accountId}
                 currentActorId={actorId}
                 failedRoomIds={failedRoomIds}
                 onClose={() => setActionCenterOpen(false)}
@@ -460,11 +473,13 @@ function countLiveOpsRooms(
   rooms: readonly TeamHubRoomListItem[],
   runningRoomIds: readonly string[],
   failedRoomIds: readonly string[],
+  excludedRoomIds: ReadonlySet<string> = new Set(),
 ) {
   const runningSet = new Set(runningRoomIds);
   const failedSet = new Set(failedRoomIds);
   const flagged = new Set<string>();
   for (const room of rooms) {
+    if (excludedRoomIds.has(room.id)) continue;
     if (
       runningSet.has(room.id) ||
       failedSet.has(room.id) ||

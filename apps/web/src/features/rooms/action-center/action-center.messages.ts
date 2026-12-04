@@ -26,11 +26,23 @@ export const actionCenterMessages = defineMessages("actionCenter", {
   openRoom: "Open",
   openRoomAria: "Open {name}",
   openInRoom: "Open in room",
+  openTerminal: "Open terminal",
+  openTerminalAria: "Open terminal {name}",
+  openComputer: "Open computer",
+  openComputerAria: "Open computer {name}",
   openWorkItem: "Open item",
   noLatestMessage: "No messages yet",
+  loadingInbox: "Loading inbox…",
+  decisionSubmitted: "Response sent.",
   emptyTitle: "All quiet — no active runs or alerts",
   emptyDescription:
     "Pending decisions, blocked terminals, active runs, and unread mentions across your workspace will appear here.",
+  emptyNeedsYouTitle: "Nothing needs you right now",
+  emptyNeedsYouRunningDescription: {
+    one: "{count} active run is working in the Running tab.",
+    other: "{count} active runs are working in the Running tab.",
+  },
+  viewRunningTab: "View Running",
   emptyWaitingTitle: "Nothing waiting right now",
   emptyWaitingDescription:
     "Work Items paused on external dependencies or Tasks waiting for approval will appear here.",

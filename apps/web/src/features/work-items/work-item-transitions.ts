@@ -16,7 +16,12 @@ import {
 } from "./work-item-queries";
 import { workItemsViewMessages as vm } from "./work-items-view.messages";
 
-export type DashboardColumnId = "todo" | "in-progress" | "done" | "closed";
+export type DashboardColumnId =
+  | "todo"
+  | "in-progress"
+  | "waiting"
+  | "done"
+  | "closed";
 
 export interface WorkItemTransitionSpec {
   resolution?: NonNullable<TeamHubWorkItem["resolution"]>;
@@ -33,9 +38,8 @@ export interface DrawerStatusOption {
 /** Maps a Work Item's state and resolution to its Dashboard column. */
 export function dashboardColumnFor(item: TeamHubWorkItem): DashboardColumnId {
   if (item.state === "open") return "todo";
-  if (item.state === "in_progress" || item.state === "waiting") {
-    return "in-progress";
-  }
+  if (item.state === "in_progress") return "in-progress";
+  if (item.state === "waiting") return "waiting";
   return item.resolution === "completed" ? "done" : "closed";
 }
 
@@ -58,6 +62,8 @@ export function workItemTransitionForColumn(
       return { state: "open" };
     case "in-progress":
       return { state: "in_progress" };
+    case "waiting":
+      return { state: "waiting" };
     case "done":
       return { resolution: "completed", state: "resolved" };
     case "closed":
@@ -218,6 +224,10 @@ export function useBoardWorkItemTransition(tenantId: string) {
                   ? variables.resolution
                   : undefined,
               state: variables.state,
+              wait_reason:
+                variables.state === "waiting" ? item.wait_reason : undefined,
+              wake_source:
+                variables.state === "waiting" ? item.wake_source : undefined,
             }
           : item;
       for (const [queryKey, page] of previousDashboards) {

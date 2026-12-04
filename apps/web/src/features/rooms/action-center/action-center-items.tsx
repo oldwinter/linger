@@ -1,7 +1,6 @@
 import {
   AlarmClockIcon,
   ArrowRight01Icon,
-  ArrowUpRight01Icon,
   BellOffIcon,
   Clock01Icon,
   ComputerTerminal01Icon,
@@ -25,9 +24,12 @@ import type {
   TeamHubNeedsYouHerdrTerminalItem,
   TeamHubNeedsYouWorkItemEntry,
   TeamHubRoomListItem,
-  TeamHubWorkItemExternalLink,
 } from "@/features/teamhub/teamhub-types";
 import { WorkItemSpecialistBadge } from "@/features/work-items/work-item-delegated-specialist";
+import {
+  ExternalLinkChips,
+  formatWakeSource,
+} from "@/features/work-items/work-item-external-links";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
@@ -41,6 +43,8 @@ import {
   needsYouInboxQueryKey,
   type SnoozePresetId,
 } from "./use-needs-you-inbox";
+
+export { ExternalLinkChips };
 
 const SNOOZE_PRESETS: readonly SnoozePresetId[] = [
   "1h",
@@ -89,126 +93,6 @@ function formatTerminalBlockKind(
     default:
       return humanizeToken(blockKind);
   }
-}
-
-/** Localizes structured external link status tokens (`checks_pending`, `merged`, etc.). */
-function formatExternalLinkStatus(
-  status: string,
-  t: ReturnType<typeof useTranslation>["t"],
-): string {
-  switch (status.trim().toLowerCase()) {
-    case "checks_pending":
-      return t(m.linkStatusChecksPending);
-    case "checks_passed":
-    case "passed":
-    case "passing":
-      return t(m.linkStatusChecksPassed);
-    case "checks_failed":
-    case "failed":
-    case "failing":
-      return t(m.linkStatusChecksFailed);
-    case "open":
-      return t(m.linkStatusOpen);
-    case "closed":
-      return t(m.linkStatusClosed);
-    case "merged":
-      return t(m.linkStatusMerged);
-    case "draft":
-      return t(m.linkStatusDraft);
-    case "blocked":
-      return t(m.linkStatusBlocked);
-    case "running":
-      return t(m.linkStatusRunning);
-    case "pending":
-      return t(m.linkStatusPending);
-    case "in_progress":
-      return t(m.linkStatusInProgress);
-    case "ready":
-      return t(m.linkStatusReady);
-    case "waiting":
-      return t(m.linkStatusWaiting);
-    case "approved":
-      return t(m.linkStatusApproved);
-    case "changes_requested":
-      return t(m.linkStatusChangesRequested);
-    default:
-      return humanizeToken(status);
-  }
-}
-
-function formatWakeSourceRef(
-  rawRef: string,
-  t: ReturnType<typeof useTranslation>["t"],
-): string {
-  const trimmed = rawRef.trim();
-  const prMatch = /^pr[#/](.+)$/iu.exec(trimmed);
-  if (prMatch) return `${t(m.linkKindPr)} #${prMatch[1]}`;
-  const issueMatch = /^issue[#/](.+)$/iu.exec(trimmed);
-  if (issueMatch) return `${t(m.linkKindIssue)} #${issueMatch[1]}`;
-  return trimmed;
-}
-
-/** Localizes structured Work Item wake sources (e.g. `quota_reset`, `github:pr#402`). */
-function formatWakeSource(
-  source: string,
-  t: ReturnType<typeof useTranslation>["t"],
-): string {
-  const trimmed = source.trim();
-  if (!trimmed) return "";
-
-  const normalized = trimmed.toLowerCase();
-  const providerLabel = (token: string): string | undefined => {
-    switch (token) {
-      case "quota_reset":
-        return t(m.wakeSourceQuotaReset);
-      case "approval":
-      case "decision":
-        return t(m.wakeSourceApproval);
-      case "manual":
-        return t(m.wakeSourceManual);
-      case "schedule":
-      case "timer":
-      case "routine":
-        return t(m.wakeSourceSchedule);
-      case "webhook":
-        return t(m.wakeSourceWebhook);
-      case "email":
-      case "mail":
-        return t(m.wakeSourceEmail);
-      case "terminal":
-      case "herdr":
-      case "herdr_core":
-      case "herdr_terminal":
-        return t(m.wakeSourceTerminal);
-      case "github":
-        return "GitHub";
-      case "linear":
-        return "Linear";
-      case "slack":
-        return "Slack";
-      case "gmail":
-        return "Gmail";
-      default:
-        return undefined;
-    }
-  };
-
-  const direct = providerLabel(normalized);
-  if (direct) return direct;
-
-  const colonIndex = trimmed.indexOf(":");
-  if (colonIndex > 0) {
-    const prefix = trimmed.slice(0, colonIndex).trim().toLowerCase();
-    const rest = trimmed.slice(colonIndex + 1).trim();
-    const provider = providerLabel(prefix) ?? humanizeToken(prefix);
-    if (!rest) return provider;
-    return t(m.wakeSourceProviderRef, {
-      provider,
-      ref: formatWakeSourceRef(rest, t),
-    });
-  }
-
-  return humanizeToken(trimmed);
 }
 
 export function SnoozePresetBar({
@@ -332,101 +216,10 @@ export function SnoozePresetBar({
   );
 }
 
-function safeExternalHttpUrl(raw?: string): string | undefined {
-  if (!raw) return undefined;
-  const trimmed = raw.trim();
-  if (!/^https?:\/\/[^/\s]\S*$/iu.test(trimmed)) return undefined;
-  try {
-    const parsed = new URL(trimmed);
-    return (parsed.protocol === "http:" || parsed.protocol === "https:") &&
-      parsed.hostname
-      ? trimmed
-      : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-export function ExternalLinkChips({
-  links,
-}: {
-  links?: readonly TeamHubWorkItemExternalLink[];
-}) {
-  const { t } = useTranslation();
-  if (!links?.length) return null;
-
-  const kindLabel = (kind: TeamHubWorkItemExternalLink["kind"]) => {
-    switch (kind) {
-      case "pr":
-        return t(m.linkKindPr);
-      case "issue":
-        return t(m.linkKindIssue);
-      case "worktree":
-        return t(m.linkKindWorktree);
-      case "herdr_terminal":
-        return t(m.linkKindTerminal);
-      case "url":
-        return t(m.linkKindUrl);
-    }
-  };
-
-  return (
-    <ul className="mt-2 flex flex-wrap gap-1.5">
-      {links.map((link, index) => {
-        const key = `${link.kind}:${link.ref ?? link.url ?? link.label}:${index}`;
-        const safeUrl = safeExternalHttpUrl(link.url);
-        const content = (
-          <>
-            <span className="font-semibold uppercase text-app-subtle">
-              {kindLabel(link.kind)}
-            </span>
-            <span className="truncate font-medium text-foreground">
-              {link.label}
-            </span>
-            {link.status ? (
-              <span className="rounded bg-app-surface-soft px-1 py-0.5 text-[10px] text-app-muted">
-                {formatExternalLinkStatus(link.status, t)}
-              </span>
-            ) : null}
-            {safeUrl ? (
-              <Icon
-                className="shrink-0 text-app-muted"
-                icon={ArrowUpRight01Icon}
-                size={11}
-              />
-            ) : null}
-          </>
-        );
-        return (
-          <li className="max-w-full" key={key}>
-            {safeUrl ? (
-              <a
-                className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-card px-2 py-0.5 text-2xs transition-colors hover:border-border-hover hover:bg-app-hover"
-                href={safeUrl}
-                rel="noopener noreferrer"
-                target="_blank"
-                title={link.summary ?? link.ref ?? link.label}
-              >
-                {content}
-              </a>
-            ) : (
-              <span
-                className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-card px-2 py-0.5 text-2xs"
-                title={link.summary ?? link.ref ?? link.label}
-              >
-                {content}
-              </span>
-            )}
-          </li>
-        );
-      })}
-    </ul>
-  );
-}
-
 export function InboxDecisionCardRow({
   currentActorId,
   item,
+  onDecisionSubmitted,
   onNavigate,
   onSnooze,
   onUnsnooze,
@@ -436,6 +229,7 @@ export function InboxDecisionCardRow({
 }: {
   currentActorId?: string;
   item: TeamHubNeedsYouDecisionItem;
+  onDecisionSubmitted?: () => void;
   onNavigate: () => void;
   onSnooze?: (preset: SnoozePresetId) => Promise<void>;
   onUnsnooze?: () => Promise<void>;
@@ -474,6 +268,7 @@ export function InboxDecisionCardRow({
   const handleDecision = async (action: RoomCardDecision) => {
     if (!controller) return;
     await controller.decide(action);
+    onDecisionSubmitted?.();
   };
 
   const targetRoom = roomsById?.get(item.room_id);
@@ -541,6 +336,8 @@ export function InboxDecisionCardRow({
 export function InboxHerdrTerminalRow({
   item,
   onNavigate,
+  onOpenRoomTerminals,
+  onOpenTerminal,
   onReply,
   onSnooze,
   onUnsnooze,
@@ -549,6 +346,8 @@ export function InboxHerdrTerminalRow({
 }: {
   item: TeamHubNeedsYouHerdrTerminalItem;
   onNavigate: () => void;
+  onOpenRoomTerminals?: () => void;
+  onOpenTerminal?: () => void;
   onReply: (text: string) => Promise<void>;
   onSnooze?: (preset: SnoozePresetId) => Promise<void>;
   onUnsnooze?: () => Promise<void>;
@@ -618,19 +417,46 @@ export function InboxHerdrTerminalRow({
           ) : onSnooze ? (
             <SnoozePresetBar disabled={pending} onSnooze={onSnooze} />
           ) : null}
+          {onOpenTerminal ? (
+            <button
+              aria-label={t(m.openTerminalAria, { name: displayTitle })}
+              className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50`}
+              disabled={pending}
+              onClick={onOpenTerminal}
+              type="button"
+            >
+              <Icon icon={ComputerTerminal01Icon} size={12} />
+              <span>{t(m.openTerminal)}</span>
+            </button>
+          ) : null}
           {item.room_id ? (
             <Link
               aria-label={t(m.openRoomAria, {
                 name: item.room_name ?? item.room_id,
               })}
               className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover`}
-              onClick={onNavigate}
-              to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(item.room_id)}/chat`}
+              onClick={() => {
+                onOpenRoomTerminals?.();
+                onNavigate();
+              }}
+              to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(item.room_id)}/chat?panel=terminals`}
             >
-              <span>{t(m.openRoom)}</span>
+              <span>{onOpenTerminal ? t(m.openRoom) : t(m.openTerminal)}</span>
               <Icon icon={ArrowRight01Icon} size={12} />
             </Link>
-          ) : null}
+          ) : (
+            <Link
+              aria-label={t(m.openComputerAria, { name: item.computer_name })}
+              className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover`}
+              onClick={onNavigate}
+              to={`/t/${encodeURIComponent(tenantId)}/settings/computers?computer=${encodeURIComponent(item.computer_id)}&terminals=open`}
+            >
+              <span>
+                {onOpenTerminal ? t(m.openComputer) : t(m.openTerminal)}
+              </span>
+              <Icon icon={ArrowRight01Icon} size={12} />
+            </Link>
+          )}
         </div>
       </div>
 

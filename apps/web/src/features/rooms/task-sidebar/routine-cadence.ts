@@ -58,6 +58,165 @@ export function isEditableRoutine(routine: TeamHubScheduledRoutine): boolean {
   );
 }
 
+/** Whether a non-inline-editable Routine expands into an inline detail view. */
+export function isInspectableRoutine(
+  routine: TeamHubScheduledRoutine,
+): boolean {
+  return (
+    routine.cadence.kind === "cron" || routine.cadence.kind === "once_wait"
+  );
+}
+
+/** Localized display name for a `once_wait` event trigger source. */
+export function waitEventSourceLabel(
+  source: TeamHubRoutineCadence["wait_event_source"],
+  t: Translate = translate,
+): string {
+  switch (source) {
+    case "github":
+      return t(m.eventSourceGithub);
+    case "linear":
+      return t(m.eventSourceLinear);
+    case "quota_reset":
+      return t(m.eventSourceQuotaReset);
+    case "webhook":
+    default:
+      return t(m.eventSourceWebhook);
+  }
+}
+
+const CRON_DOW_BY_TOKEN: Record<string, (typeof WEEKDAYS)[number]> = {
+  "0": "sunday",
+  "1": "monday",
+  "2": "tuesday",
+  "3": "wednesday",
+  "4": "thursday",
+  "5": "friday",
+  "6": "saturday",
+  "7": "sunday",
+  mon: "monday",
+  tue: "tuesday",
+  wed: "wednesday",
+  thu: "thursday",
+  fri: "friday",
+  sat: "saturday",
+  sun: "sunday",
+};
+
+function parseCronInt(
+  token: string,
+  min: number,
+  max: number,
+): number | undefined {
+  if (!/^\d{1,2}$/u.test(token)) return undefined;
+  const value = Number(token);
+  return Number.isInteger(value) && value >= min && value <= max
+    ? value
+    : undefined;
+}
+
+function parseCronWeekdays(
+  dowField: string,
+): (typeof WEEKDAYS)[number][] | undefined {
+  const days = new Set<(typeof WEEKDAYS)[number]>();
+  for (const part of dowField.toLowerCase().split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed) return undefined;
+    if (trimmed.includes("-")) {
+      const [startRaw, endRaw] = trimmed.split("-");
+      if (!startRaw || !endRaw || trimmed.split("-").length !== 2) {
+        return undefined;
+      }
+      const startDay = CRON_DOW_BY_TOKEN[startRaw];
+      const endDay = CRON_DOW_BY_TOKEN[endRaw];
+      if (!startDay || !endDay) return undefined;
+      const startIdx = WEEKDAYS.indexOf(startDay);
+      const endIdx = WEEKDAYS.indexOf(endDay);
+      if (startIdx > endIdx) return undefined;
+      for (let i = startIdx; i <= endIdx; i++) {
+        days.add(WEEKDAYS[i]!);
+      }
+    } else {
+      const day = CRON_DOW_BY_TOKEN[trimmed];
+      if (!day) return undefined;
+      days.add(day);
+    }
+  }
+  return days.size > 0 ? WEEKDAYS.filter((day) => days.has(day)) : undefined;
+}
+
+/**
+ * Translates common 5-field cron expressions (`minute hour dom month dow`)
+ * into a localized human-readable summary; returns `null` for complex expressions.
+ */
+export function describeCronExpression(
+  expression: string | undefined,
+  t: Translate = translate,
+): string | null {
+  if (!expression) return null;
+  const parts = expression.trim().split(/\s+/u);
+  if (parts.length !== 5) return null;
+  const [minuteField, hourField, domField, monthField, dowField] = parts as [
+    string,
+    string,
+    string,
+    string,
+    string,
+  ];
+  if (monthField !== "*") return null;
+
+  const everyMinMatch = /^\*\/(\d+)$/u.exec(minuteField);
+  if (
+    everyMinMatch &&
+    hourField === "*" &&
+    domField === "*" &&
+    dowField === "*"
+  ) {
+    const interval = Number(everyMinMatch[1]);
+    if (interval > 0) return t(m.everyMinutes, { count: interval });
+  }
+
+  const everyHourMatch = /^\*\/(\d+)$/u.exec(hourField);
+  if (
+    minuteField === "0" &&
+    everyHourMatch &&
+    domField === "*" &&
+    dowField === "*"
+  ) {
+    const interval = Number(everyHourMatch[1]);
+    if (interval > 0) return t(m.everyHours, { count: interval });
+  }
+
+  const minute = parseCronInt(minuteField, 0, 59);
+  const hour = parseCronInt(hourField, 0, 23);
+  if (minute === undefined || hour === undefined) return null;
+  const time = formatClock(hour, minute);
+
+  if (domField === "*" && dowField === "*") {
+    return t(m.dailyAt, { time });
+  }
+  if (domField === "*" && dowField !== "*") {
+    const ordered = parseCronWeekdays(dowField);
+    if (!ordered) return null;
+    if (ordered.length === 7) return t(m.everyDayAt, { time });
+    if (ordered.join(",") === WEEKDAYS.slice(0, 5).join(",")) {
+      return t(m.mondayToFridayAt, { time });
+    }
+    const width = ordered.length === 1 ? "long" : "short";
+    return t(m.weekdaysAt, {
+      days: ordered
+        .map((day) => weekdayName(day, width))
+        .join(t(m.weekdaySeparator)),
+      time,
+    });
+  }
+  const dayOfMonth = parseCronInt(domField, 1, 31);
+  if (dayOfMonth !== undefined && dowField === "*") {
+    return t(m.monthlyAt, { day: dayOfMonth, time });
+  }
+  return null;
+}
+
 export function draftFromRoutine(
   routine: TeamHubScheduledRoutine,
 ): RoutineDraft {
@@ -148,11 +307,16 @@ export function cadenceLabel(
     });
   }
   if (cadence.kind === "once_wait") {
-    const source = cadence.wait_event_source ?? "webhook";
-    const key = cadence.wait_event_key ?? "";
-    return cadence.run_at
-      ? t(m.onceWaitBy, { source, key, when: formatWhen(cadence.run_at) })
-      : t(m.onceWait, { source, key });
+    const source = waitEventSourceLabel(cadence.wait_event_source, t);
+    const key = cadence.wait_event_key?.trim() ?? "";
+    if (cadence.run_at) {
+      return key
+        ? t(m.onceWaitBy, { source, key, when: formatWhen(cadence.run_at) })
+        : t(m.onceWaitSourceBy, { source, when: formatWhen(cadence.run_at) });
+    }
+    return key
+      ? t(m.onceWait, { source, key })
+      : t(m.onceWaitSource, { source });
   }
   const time = formatClock(cadence.hour ?? 0, cadence.minute ?? 0);
   if (cadence.kind === "daily") return t(m.dailyAt, { time });

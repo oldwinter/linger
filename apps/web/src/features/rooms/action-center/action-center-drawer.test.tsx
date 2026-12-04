@@ -299,6 +299,22 @@ describe("ActionCenterDrawer", () => {
       </MemoryRouter>,
     );
 
+    // Needs you tab shows only Needs attention (strictly separated from Active runs).
+    expect(
+      screen.queryByRole("region", { name: "Active runs" }),
+    ).not.toBeInTheDocument();
+
+    const attentionSection = screen.getByRole("region", {
+      name: "Needs attention",
+    });
+    expect(within(attentionSection).getByText("Release Ops")).toBeVisible();
+    expect(within(attentionSection).getByText("Run failed")).toBeVisible();
+    expect(within(attentionSection).getByText("2 mentions")).toBeVisible();
+    expect(within(attentionSection).getByText("Design Crit")).toBeVisible();
+    expect(within(attentionSection).getByText("1 mention")).toBeVisible();
+
+    // Active runs live strictly in the Running tab.
+    fireEvent.click(screen.getByRole("tab", { name: /Running/ }));
     const activeSection = screen.getByRole("region", { name: "Active runs" });
     expect(within(activeSection).getByText("Codex")).toBeVisible();
     expect(within(activeSection).getByText("Working")).toBeVisible();
@@ -312,15 +328,6 @@ describe("ActionCenterDrawer", () => {
       "href",
       "/t/tenant-northstar/rooms/room-working/chat",
     );
-
-    const attentionSection = screen.getByRole("region", {
-      name: "Needs attention",
-    });
-    expect(within(attentionSection).getByText("Release Ops")).toBeVisible();
-    expect(within(attentionSection).getByText("Run failed")).toBeVisible();
-    expect(within(attentionSection).getByText("2 mentions")).toBeVisible();
-    expect(within(attentionSection).getByText("Design Crit")).toBeVisible();
-    expect(within(attentionSection).getByText("1 mention")).toBeVisible();
 
     fireEvent.click(openCodex);
     expect(onClose).toHaveBeenCalledTimes(1);
@@ -727,12 +734,12 @@ describe("ActionCenterDrawer", () => {
       </QueryClientProvider>,
     );
 
-    const activeSection = await screen.findByRole("region", {
-      name: "Active runs",
-    });
     const decisionsSection = await screen.findByRole("region", {
       name: "Decisions waiting on you",
     });
+    expect(
+      screen.queryByRole("region", { name: "Active runs" }),
+    ).not.toBeInTheDocument();
     expect(
       within(decisionsSection).getByRole("link", {
         name: "Open Deploy checklist",
@@ -740,25 +747,6 @@ describe("ActionCenterDrawer", () => {
     ).toHaveAttribute(
       "href",
       `/t/${tenantId}/rooms/room-eng/chat?thread=msg-root-deploy&message=msg-dec-thread`,
-    );
-    expect(within(activeSection).getByText("Engineering")).toBeVisible();
-    const threadRunLink = within(activeSection).getByRole("link", {
-      name: "Open Deploy checklist",
-    });
-    expect(threadRunLink).toHaveAttribute(
-      "href",
-      `/t/${tenantId}/rooms/room-eng/chat?thread=msg-root-deploy`,
-    );
-
-    fireEvent.click(
-      within(activeSection).getByRole("button", {
-        name: "Stop run in Deploy checklist",
-      }),
-    );
-    await waitFor(() =>
-      expect(cancelCalls).toEqual([
-        { roomId: "thread-deploy", runId: "run-thread-deploy" },
-      ]),
     );
 
     const attentionSection = screen.getByRole("region", {
@@ -782,6 +770,31 @@ describe("ActionCenterDrawer", () => {
     await waitFor(() =>
       expect(readStateCalls).toEqual([
         { roomId: "thread-review", throughRoomSeq: 9 },
+      ]),
+    );
+
+    // Running tab aggregates active thread runs under their parent Room.
+    fireEvent.click(screen.getByRole("tab", { name: /Running/ }));
+    const activeSection = await screen.findByRole("region", {
+      name: "Active runs",
+    });
+    expect(within(activeSection).getByText("Engineering")).toBeVisible();
+    const threadRunLink = within(activeSection).getByRole("link", {
+      name: "Open Deploy checklist",
+    });
+    expect(threadRunLink).toHaveAttribute(
+      "href",
+      `/t/${tenantId}/rooms/room-eng/chat?thread=msg-root-deploy`,
+    );
+
+    fireEvent.click(
+      within(activeSection).getByRole("button", {
+        name: "Stop run in Deploy checklist",
+      }),
+    );
+    await waitFor(() =>
+      expect(cancelCalls).toEqual([
+        { roomId: "thread-deploy", runId: "run-thread-deploy" },
       ]),
     );
   });
@@ -1115,5 +1128,315 @@ describe("ActionCenterDrawer", () => {
     } finally {
       await setLanguage("en");
     }
+  });
+
+  it("keeps Needs you strictly separated from Running and offers a jump to Running when only active runs exist", () => {
+    const runningRoom = makeRoom("room-working", { name: "Release Runner" });
+    render(
+      <MemoryRouter>
+        <ActionCenterDrawer
+          failedRoomIds={[]}
+          onClose={vi.fn()}
+          rooms={[runningRoom]}
+          runningRoomIds={["room-working"]}
+          tenantId="tenant-northstar"
+        />
+      </MemoryRouter>,
+    );
+
+    expect(
+      screen.queryByRole("region", { name: "Active runs" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("Nothing needs you right now")).toBeVisible();
+    expect(
+      screen.getByText("1 active run is working in the Running tab."),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "View Running" }));
+    const activeSection = screen.getByRole("region", { name: "Active runs" });
+    expect(within(activeSection).getByText("Release Runner")).toBeVisible();
+  });
+
+  it("renders an accessible loading skeleton on Needs you, Waiting, and Snoozed instead of flashing calm empty state while loading", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let resolveInbox!: (payload: TeamHubNeedsYouInbox) => void;
+    const inboxPromise = new Promise<TeamHubNeedsYouInbox>((resolve) => {
+      resolveInbox = resolve;
+    });
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/inbox/needs-you",
+      () => inboxPromise,
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <ActionCenterDrawer
+              failedRoomIds={[]}
+              onClose={vi.fn()}
+              rooms={[]}
+              runningRoomIds={[]}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // Needs you tab shows loading skeleton, never the green checkmark empty state.
+    const needsYouSkeleton = screen.getByTestId("action-center-loading");
+    expect(needsYouSkeleton).toHaveAttribute("role", "status");
+    expect(needsYouSkeleton).toHaveAttribute("aria-busy", "true");
+    expect(
+      screen.queryByText("All quiet — no active runs or alerts"),
+    ).not.toBeInTheDocument();
+
+    // Waiting tab also shows loading skeleton while fetching.
+    fireEvent.click(screen.getByRole("tab", { name: /Waiting/ }));
+    expect(screen.getByTestId("action-center-loading")).toHaveAttribute(
+      "aria-busy",
+      "true",
+    );
+    expect(
+      screen.queryByText("Nothing waiting right now"),
+    ).not.toBeInTheDocument();
+
+    // Snoozed tab also shows loading skeleton while fetching.
+    fireEvent.click(screen.getByRole("tab", { name: /Snoozed/ }));
+    expect(screen.getByTestId("action-center-loading")).toHaveAttribute(
+      "aria-busy",
+      "true",
+    );
+    expect(screen.queryByText("No snoozed items")).not.toBeInTheDocument();
+
+    // Resolving with empty inbox transitions cleanly to the calm empty state.
+    resolveInbox({
+      counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+      decisions: [],
+      generated_at: "2026-12-04T10:00:00Z",
+      herdr_terminals: [],
+      waiting_work_items: [],
+    });
+    expect(await screen.findByText("No snoozed items")).toBeVisible();
+    expect(screen.queryByTestId("action-center-loading")).toBeNull();
+  });
+
+  it("provides direct Open terminal actions and navigation links for both room-bound and unbound blocked terminals", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const ownerActorId = runtime.seed.identity.actors[0]!.id;
+    const seeded = makeSeededInbox(tenantId, ownerActorId);
+    seeded.decisions = [];
+    seeded.herdr_terminals = [
+      seeded.herdr_terminals[0]!,
+      {
+        address: "term-unbound",
+        app: "claude",
+        block_kind: "question",
+        block_reason: "Choose deploy target",
+        computer_id: "comp-build-2",
+        computer_name: "Linux Build Box",
+        computer_online: true,
+        cwd: "/srv/app",
+        id: "comp-build-2/term-unbound",
+        name: "deploy-cli",
+        snoozed: false,
+        status_ms: 1700000010,
+        title: "Unbound deploy shell",
+        turn: 1,
+        updated_at: "2026-12-04T10:05:00Z",
+      },
+    ];
+    seeded.counts.needs_you = 2;
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+      ...seeded,
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <ActionCenterDrawer
+              currentActorId={ownerActorId}
+              failedRoomIds={[]}
+              onClose={vi.fn()}
+              rooms={[]}
+              runningRoomIds={[]}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const terminalRegion = await screen.findByRole("region", {
+      name: "Blocked terminals",
+    });
+
+    // Room-bound terminal provides Open terminal button + Room Terminals tab link.
+    expect(
+      within(terminalRegion).getByRole("button", {
+        name: "Open terminal Codex migration",
+      }),
+    ).toBeVisible();
+    expect(
+      within(terminalRegion).getByRole("link", { name: "Open Release Ops" }),
+    ).toHaveAttribute(
+      "href",
+      `/t/${tenantId}/rooms/room-ops/chat?panel=terminals`,
+    );
+
+    // Unbound terminal provides Open terminal button + Computer Terminals link (never a dead row).
+    expect(
+      within(terminalRegion).getByRole("button", {
+        name: "Open terminal Unbound deploy shell",
+      }),
+    ).toBeVisible();
+    expect(
+      within(terminalRegion).getByRole("link", {
+        name: "Open computer Linux Build Box",
+      }),
+    ).toHaveAttribute(
+      "href",
+      `/t/${tenantId}/settings/computers?computer=comp-build-2&terminals=open`,
+    );
+  });
+
+  it("requires explicit Send on QuestionDecision inside ActionCenterDrawer and announces status after submission", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const ownerActorId = runtime.seed.identity.actors[0]!.id;
+    const submittedAnswers: unknown[] = [];
+    let inboxState: TeamHubNeedsYouInbox = {
+      counts: { needs_you: 1, snoozed: 0, waiting: 0 },
+      decisions: [
+        {
+          card: {
+            card_type: "personal_notice",
+            decision_id: "dec-q-1",
+            decision_owner: {
+              display_name: "Jenny",
+              id: ownerActorId,
+              kind: "human",
+            },
+            intent: "decision_requested",
+            kind: "question",
+            question: {
+              questions: [
+                {
+                  id: "env",
+                  input: "radio",
+                  options: [
+                    { id: "staging", label: "Staging" },
+                    { id: "prod", label: "Production" },
+                  ],
+                  prompt: "Deploy to which environment?",
+                },
+              ],
+            },
+            requester: {
+              display_name: "Codex",
+              id: "actor-codex",
+              kind: "agent",
+            },
+            status: "pending",
+            title: "Deploy target",
+            version: 1,
+          },
+          created_at: "2026-12-04T10:00:00Z",
+          decision_id: "dec-q-1",
+          message_id: "msg-q-1",
+          room_id: "room-ops",
+          room_kind: "room",
+          room_member_decision_allowed: false,
+          room_name: "Release Ops",
+          snoozed: false,
+        },
+      ],
+      generated_at: "2026-12-04T10:05:00Z",
+      herdr_terminals: [],
+      waiting_work_items: [],
+    };
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        ...inboxState,
+      }))
+      .on("POST", "/v0/decisions/{decisionId}", ({ body }) => {
+        submittedAnswers.push(body);
+        const matched = inboxState.decisions[0]!;
+        inboxState = {
+          ...inboxState,
+          counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+          decisions: [],
+        };
+        return {
+          author: {
+            display_name: "Codex",
+            id: "actor-codex",
+            kind: "agent",
+            tenant_id: tenantId,
+          },
+          card: {
+            ...matched.card,
+            status: "answered",
+            version: 2,
+          },
+          created_at: matched.created_at,
+          id: matched.message_id,
+          mentions: [],
+          message_kind: "card",
+          raw_message: "",
+          room_id: matched.room_id,
+          room_seq: 11,
+          segments: [],
+          tenant_id: tenantId,
+        };
+      });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <ActionCenterDrawer
+              currentActorId={ownerActorId}
+              failedRoomIds={[]}
+              onClose={vi.fn()}
+              rooms={[]}
+              runningRoomIds={[]}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const stagingButton = await screen.findByRole("button", {
+      name: "Staging",
+    });
+    fireEvent.click(stagingButton);
+    expect(stagingButton).toHaveAttribute("aria-pressed", "true");
+    // Must not auto-submit on click.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(submittedAnswers).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(submittedAnswers).toHaveLength(1));
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Response sent.",
+    );
   });
 });

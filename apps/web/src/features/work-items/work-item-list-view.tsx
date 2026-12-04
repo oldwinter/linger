@@ -273,11 +273,19 @@ function ListStatusBadge({ status }: { status: DashboardColumnId }) {
       ? t(m.columnTodo)
       : status === "in-progress"
         ? t(m.columnInProgress)
-        : status === "done"
-          ? t(m.columnDone)
-          : t(m.columnClosed);
+        : status === "waiting"
+          ? t(m.columnWaiting)
+          : status === "done"
+            ? t(m.columnDone)
+            : t(m.columnClosed);
   return (
-    <span className="work-item-status" data-status={status}>
+    <span
+      className={cn(
+        "work-item-status",
+        status === "waiting" && "town-badge-warning",
+      )}
+      data-status={status}
+    >
       <span>{label}</span>
     </span>
   );
