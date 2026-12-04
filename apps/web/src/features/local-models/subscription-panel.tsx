@@ -27,6 +27,48 @@ type InventoryComputer = TeamHubLocalComputerPage["items"][number];
 const SUBSCRIPTION_RUNTIMES: readonly Exclude<TeamHubLocalRuntimeType, "pi">[] =
   ["claude", "codex", "antigravity", "gemini", "cursor", "opencode", "hermes"];
 
+export interface ResolvedSubscriptionStatus {
+  activeRuntime: ModelSourceStatus["runtime"] | undefined;
+  activeRuntimeReady: boolean;
+  status: ModelSourceStatus;
+}
+
+/**
+ * Resolves the effective active subscription runtime against the Computer's
+ * live runtime inventory. An unconfigured daemon fallback (`runtime_model: ""`)
+ * pointing at an uninstalled runtime maps to the ready subscription runtime so
+ * Codex-only or BYOR-only hosts never show an uninstalled CLI as "In use".
+ */
+export function resolveSubscriptionStatus(
+  status: ModelSourceStatus,
+  computer?: InventoryComputer,
+): ResolvedSubscriptionStatus {
+  if (status.mode !== "subscription") {
+    return { activeRuntime: undefined, activeRuntimeReady: true, status };
+  }
+  if (!computer || computer.runtimes.length === 0) {
+    return { activeRuntime: status.runtime, activeRuntimeReady: true, status };
+  }
+  const reportedReady =
+    status.runtime !== "pi" && appStatus(computer, status.runtime) === "ready";
+  if (reportedReady) {
+    return { activeRuntime: status.runtime, activeRuntimeReady: true, status };
+  }
+  if (!(status.runtime_model ?? "").trim()) {
+    const readyFallback = SUBSCRIPTION_RUNTIMES.find(
+      (runtimeType) => appStatus(computer, runtimeType) === "ready",
+    );
+    if (readyFallback) {
+      return {
+        activeRuntime: readyFallback,
+        activeRuntimeReady: true,
+        status: { ...status, runtime: readyFallback },
+      };
+    }
+  }
+  return { activeRuntime: undefined, activeRuntimeReady: false, status };
+}
+
 function statusBadgeTone(
   status: InventoryComputer["runtimes"][number]["status"],
 ) {
@@ -62,12 +104,14 @@ export function SubscriptionPanel({
 }) {
   const t = useT();
   const computersHref = `/t/${encodeURIComponent(tenantId)}/settings/computers`;
+  const resolved = resolveSubscriptionStatus(status, computer);
+  const effectiveStatus = resolved.status;
 
   // Always show Claude Code and Codex, plus any other subscription-capable
   // runtime that is active, installed, signed out, or has a reported status.
   const visibleRuntimes = SUBSCRIPTION_RUNTIMES.filter((runtimeType) => {
     if (runtimeType === "claude" || runtimeType === "codex") return true;
-    if (status.mode === "subscription" && status.runtime === runtimeType) {
+    if (resolved.activeRuntime === runtimeType) {
       return true;
     }
     if (!computer) return false;
@@ -75,7 +119,7 @@ export function SubscriptionPanel({
     return Boolean(entry && entry.status !== "not_installed");
   });
 
-  const activeRuntimeLabel = modelSourceRuntimeLabels[status.runtime];
+  const activeRuntimeLabel = modelSourceRuntimeLabels[effectiveStatus.runtime];
 
   return (
     <section
@@ -92,7 +136,8 @@ export function SubscriptionPanel({
               {t(m.subscriptionDescription, { computer: computerName })}
             </p>
           </div>
-          {status.mode === "subscription" ? (
+          {effectiveStatus.mode === "subscription" &&
+          resolved.activeRuntimeReady ? (
             <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
               <span className="size-1.5 rounded-full bg-app-success" />
               {t(m.sourceSubscription, { runtime: activeRuntimeLabel })}
@@ -108,12 +153,11 @@ export function SubscriptionPanel({
             const runtimeStatus = computer
               ? appStatus(computer, runtimeType)
               : "ready";
-            const isCurrent =
-              status.mode === "subscription" && status.runtime === runtimeType;
+            const isReady = runtimeStatus === "ready";
+            const isCurrent = isReady && resolved.activeRuntime === runtimeType;
             const isPending =
               switcher.pending?.mode === "subscription" &&
               switcher.pending.runtime === runtimeType;
-            const isReady = runtimeStatus === "ready";
             const canSwitch = !disabled && !offline && !isCurrent && isReady;
 
             return (
