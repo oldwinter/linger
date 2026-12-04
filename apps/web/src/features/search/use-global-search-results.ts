@@ -27,6 +27,7 @@ import {
   BACKEND_PAGE_LIMIT,
   buildSearchCommands,
   buildSearchPlaces,
+  buildStartViewQuickCommands,
   byName,
   GROUP_ORDER,
   matchRank,
@@ -338,6 +339,7 @@ export function useResultSections({
   groups,
   kind,
   messagesLoading,
+  roomScoped = false,
   setStore,
   store,
   tab,
@@ -348,6 +350,7 @@ export function useResultSections({
   groups: ResultGroup[];
   kind: GlobalSearchTab;
   messagesLoading: boolean;
+  roomScoped?: boolean;
   setStore: Dispatch<SetStateAction<GlobalSearchStore>>;
   store: GlobalSearchStore;
   tab: GlobalSearchTab;
@@ -390,6 +393,38 @@ export function useResultSections({
           layout: "rows",
         });
       }
+      if (!roomScoped) {
+        const { actions, navigation } = buildStartViewQuickCommands(
+          tenantId,
+          t,
+        );
+        startSections.push({
+          items: navigation.map(
+            (command): SearchResult => ({
+              command,
+              id: `start-nav:${command.id}`,
+              kind: "command",
+              startView: true,
+            }),
+          ),
+          key: "quick-navigation",
+          label: t(m.quickNavigation),
+          layout: "chips",
+        });
+        startSections.push({
+          items: actions.map(
+            (command): SearchResult => ({
+              command,
+              id: `start-action:${command.id}`,
+              kind: "command",
+              startView: true,
+            }),
+          ),
+          key: "quick-actions",
+          label: t(m.quickActions),
+          layout: "rows",
+        });
+      }
       return startSections;
     }
     return resultKindSections({
@@ -407,6 +442,7 @@ export function useResultSections({
     groups,
     kind,
     messagesLoading,
+    roomScoped,
     setStore,
     showingStart,
     store,

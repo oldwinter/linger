@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useSearchParams } from "react-router";
 
 import type {
   TeamHubActorRef,
@@ -26,9 +27,17 @@ export function ThreadPanelTab({
   rootMentions?: TeamHubActorRef[];
   tenantId: string;
 }) {
+  const [searchParams] = useSearchParams();
   const [threadRoomId, setThreadRoomId] = useState(
     anchorMessage.thread?.room_id,
   );
+  const activeThreadLink = searchParams.get("thread") === anchorMessage.id;
+  const linkedMessageId = activeThreadLink
+    ? searchParams.get("message") || null
+    : null;
+  const linkedMessageHighlight = activeThreadLink
+    ? searchParams.get("highlight") || null
+    : null;
   // Activity observes this conversation's Run Status Query, including while its tab
   // is hidden. Keep only that source mounted so its existing SSE stays alive.
   const keepMounted = Boolean(
@@ -48,6 +57,8 @@ export function ThreadPanelTab({
       {hidden && !keepMounted ? null : (
         <ThreadPanel
           accountId={accountId}
+          linkedMessageHighlight={linkedMessageHighlight}
+          linkedMessageId={linkedMessageId}
           mentionOptions={mentionOptions}
           onOpenProfile={onOpenProfile}
           onRoomResolved={setThreadRoomId}

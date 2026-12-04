@@ -12,7 +12,7 @@ import {
   within,
 } from "@testing-library/react";
 import { act, useEffect } from "react";
-import { createMemoryRouter, Outlet } from "react-router";
+import { createMemoryRouter, Outlet, useLocation } from "react-router";
 import { RouterProvider } from "react-router/dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -1748,6 +1748,36 @@ describe("RoomSurface command availability", () => {
       }),
     ).toBeVisible();
     expect(within(sidebar).getByRole("tab", { name: /Files/ })).toBeVisible();
+  });
+
+  it("opens the Thread panel from ?thread= deep links and clears the query when collapsed", async () => {
+    function SearchProbe() {
+      const location = useLocation();
+      return <span data-testid="room-search">{location.search}</span>;
+    }
+    const runtime = surfaceRuntime();
+    await renderRoomSurface(
+      "room-all",
+      "?thread=message-2&message=reply-target&highlight=checklist",
+      runtime,
+      <SearchProbe />,
+    );
+
+    const sidebar = await screen.findByRole("complementary", {
+      name: "Panel sidebar",
+    });
+    expect(sidebar).toHaveAttribute("data-open", "true");
+    expect(
+      await within(sidebar).findByTestId("panel-tab-thread-message-2"),
+    ).toBeVisible();
+
+    fireEvent.click(
+      within(sidebar).getByRole("button", { name: "Hide sidebar" }),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("room-search")).toHaveTextContent(""),
+    );
+    expect(sidebar).toHaveAttribute("data-open", "false");
   });
 });
 

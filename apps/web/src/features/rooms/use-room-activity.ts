@@ -7,8 +7,13 @@ import { tenantRoomActivityQueryKey } from "./room-queries";
 
 const emptyRoomIds: readonly string[] = [];
 
-export function useRoomActivity(tenantId: string, enabled: boolean) {
+export function useRoomActivity(
+  tenantId: string,
+  enabled: boolean,
+  options?: { intervalMs?: number },
+) {
   const { client } = useTeamHubRuntime();
+  const intervalMs = options?.intervalMs ?? 5_000;
   const activity = useQuery({
     queryKey: tenantRoomActivityQueryKey(tenantId),
     queryFn: ({ signal }) =>
@@ -20,7 +25,7 @@ export function useRoomActivity(tenantId: string, enabled: boolean) {
       ),
     enabled,
     staleTime: 5_000,
-    refetchInterval: 5_000,
+    refetchInterval: intervalMs,
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: "always",
     retry: false,

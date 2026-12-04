@@ -96,6 +96,7 @@ export function GlobalSearchDialog({
       groups,
       kind: activeKind,
       messagesLoading,
+      roomScoped: roomScope !== undefined,
       setStore,
       store,
       tab: activeTab,
@@ -216,7 +217,6 @@ export function GlobalSearchDialog({
         roomScoped={roomScope !== undefined}
         scope={scope}
         sections={sections}
-        showingStart={showingStart}
         tab={activeTab}
         targetContext={targetContext}
       />

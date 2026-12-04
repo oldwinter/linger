@@ -1574,6 +1574,89 @@ describe("ThreadPanel", () => {
     );
     expect(await screen.findByText("trace.txt")).toBeVisible();
   });
+
+  it("scrolls to and highlights a deep-linked reply inside the Thread", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const scrollIntoView = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scrollIntoView;
+    class FakeHighlight {
+      ranges: Range[];
+      constructor(...ranges: Range[]) {
+        this.ranges = ranges;
+      }
+    }
+    const registry = new Map<string, FakeHighlight>();
+    const scope = globalThis as unknown as {
+      CSS?: {
+        escape?: (value: string) => string;
+        highlights?: Map<string, FakeHighlight>;
+      };
+      Highlight?: typeof FakeHighlight;
+    };
+    const previousCSS = scope.CSS;
+    const previousHighlight = scope.Highlight;
+    scope.CSS = {
+      ...previousCSS,
+      escape: previousCSS?.escape ?? ((value: string) => value),
+      highlights: registry,
+    };
+    scope.Highlight = FakeHighlight;
+    try {
+      const threadRoomId = "room-thread-linked";
+      const root: TeamHubMessage = {
+        ...message("message-root-linked", "Root discussion"),
+        thread: { reply_count: 2, room_id: threadRoomId },
+      };
+      const firstReply = reply(threadRoomId, "reply-1", "Initial reply", 1);
+      const matchedReply = reply(
+        threadRoomId,
+        "reply-2",
+        "The rollout checklist is ready.",
+        2,
+      );
+      runtime.server.on("GET", "/v0/rooms/{roomId}/messages", ({ params }) => {
+        if (params.roomId !== threadRoomId) {
+          return { items: [root], page: { has_more: false } };
+        }
+        return { items: [matchedReply, firstReply], page: { has_more: false } };
+      });
+
+      render(
+        wrap(
+          runtime,
+          <ThreadPanel
+            accountId="account-jenny"
+            linkedMessageHighlight="rollout"
+            linkedMessageId="reply-2"
+            mentionOptions={[codex]}
+            rootMessage={root}
+            tenantId="tenant-northstar"
+          />,
+        ),
+      );
+
+      const replyBody = await screen.findByText(
+        "The rollout checklist is ready.",
+      );
+      const article = replyBody.closest<HTMLElement>(
+        "[data-message-id='reply-2']",
+      );
+      expect(article).not.toBeNull();
+      expect(article).toHaveAttribute("data-focused-message", "true");
+      await waitFor(() => expect(scrollIntoView).toHaveBeenCalled());
+      await waitFor(() => {
+        const highlight = registry.get("search-term");
+        expect(highlight?.ranges.map((range) => range.toString())).toEqual([
+          "rollout",
+        ]);
+      });
+    } finally {
+      if (previousCSS === undefined) delete scope.CSS;
+      else scope.CSS = previousCSS;
+      if (previousHighlight === undefined) delete scope.Highlight;
+      else scope.Highlight = previousHighlight;
+    }
+  });
 });
 
 const codex: TeamHubActorRef = {

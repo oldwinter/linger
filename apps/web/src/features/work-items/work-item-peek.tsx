@@ -1,14 +1,8 @@
-import {
-  Cancel01Icon,
-  Copy01Icon,
-  Note01Icon,
-  Tick02Icon,
-} from "@hugeicons/core-free-icons";
+import { Copy01Icon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import {
   useEffect,
   useId,
-  useLayoutEffect,
   useRef,
   useState,
   type FormEvent,
@@ -17,35 +11,40 @@ import {
 import { Link, useNavigate } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
-import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { teamHubIdentityQueryOptions } from "@/features/rooms/room-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
+  TeamHubRoomListItem,
   TeamHubWorkItem,
   TeamHubWorkItemComment,
   TeamHubWorkItemPriority,
-  TeamHubWorkItemTimelineEntry,
 } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale, type Translate } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import { WorkItemAssigneePicker } from "./work-item-assignee-picker";
 import {
   WorkItemCommentComposer,
   type WorkItemDraftStatus,
 } from "./work-item-comment-composer";
 import { workItemCommentsMarkdown } from "./work-item-comments-markdown";
-import { WorkItemCopyStatus } from "./work-item-copy-status";
 import { WORK_ITEM_TITLE_LIMIT } from "./work-item-create-draft";
 import {
   createWorkItemDashboardFilters,
   currentDashboardActorId,
 } from "./work-item-dashboard-filters";
+import {
+  WorkItemAssigneesSection,
+  WorkItemCopyButton,
+  WorkItemCopyLinkButton,
+  WorkItemCopyMarkdownButton,
+  WorkItemExpandListToggle,
+  WorkItemTimelineSection,
+} from "./work-item-detail-sections";
 import { updateFailureMessage } from "./work-item-failure";
 import { formatWorkItemDate } from "./work-item-format";
 import {
@@ -58,24 +57,17 @@ import { workItemsMessages as m } from "./work-items.messages";
 import {
   tenantWorkItemCommentsQueryOptions,
   tenantWorkItemTargetQueryOptions,
-  tenantWorkItemTimelineQueryOptions,
   useArchiveWorkItem,
-  useAssignWorkItem,
-  useUnassignWorkItem,
   useUnarchiveWorkItem,
   useUpdateWorkItem,
   useWorkItemTransition,
 } from "./work-item-queries";
 import { WorkItemShareAction } from "./work-item-share-action";
 import { workItemStoryPath, workRoomPath } from "./work-item-story";
-import {
-  useWorkItemClipboardCopy,
-  useWorkItemCopy,
-  type WorkItemCopyState,
-} from "./use-work-item-copy";
+import { WorkItemSubscriptionsSection } from "./work-item-subscriptions";
+import { useWorkItemClipboardCopy } from "./use-work-item-copy";
 
 const commentLimit = 3;
-const timelineLimit = 8;
 
 interface PeekTransition {
   label: string;
@@ -85,7 +77,12 @@ interface PeekTransition {
   voiceClose?: boolean;
 }
 
-type PeekDismissal = "close" | "full-page" | "work-room" | "cancel-edit";
+type PeekDismissal =
+  | "close"
+  | "full-page"
+  | "origin-room"
+  | "work-room"
+  | "cancel-edit";
 
 /**
  * The board's peek: the Work Item's own facts, its recent conversation and
@@ -94,11 +91,15 @@ type PeekDismissal = "close" | "full-page" | "work-room" | "cancel-edit";
  */
 export function WorkItemPeek({
   onClose,
+  originRoomLabel,
+  rooms,
   search,
   tenantId,
   workItem,
 }: {
   onClose: () => void;
+  originRoomLabel?: string;
+  rooms?: readonly TeamHubRoomListItem[];
   /** The board's filters, kept on the full-page link. */
   search: string;
   tenantId: string;
@@ -114,12 +115,7 @@ export function WorkItemPeek({
   const comments = useQuery(
     tenantWorkItemCommentsQueryOptions(client, tenantId, workItem.id),
   );
-  const timeline = useQuery(
-    tenantWorkItemTimelineQueryOptions(client, tenantId, workItem.id),
-  );
   const transition = useWorkItemTransition(tenantId, workItem.id);
-  const assign = useAssignWorkItem(tenantId, workItem.id);
-  const unassign = useUnassignWorkItem(tenantId, workItem.id);
   const archive = useArchiveWorkItem(tenantId, workItem.id);
   const unarchive = useUnarchiveWorkItem(tenantId, workItem.id);
   const identity = useQuery(teamHubIdentityQueryOptions(client));
@@ -127,6 +123,9 @@ export function WorkItemPeek({
     ? currentDashboardActorId(identity.data, tenantId)
     : undefined;
   const item = target.data ?? workItem;
+  const originRoom = item.origin_room_id
+    ? rooms?.find((room) => room.id === item.origin_room_id)
+    : undefined;
   const [editing, setEditing] = useState(false);
   const editButtonId = useId();
   const [editStatus, setEditStatus] = useState<WorkItemDraftStatus>("clean");
@@ -155,6 +154,10 @@ export function WorkItemPeek({
         pathname: workItemStoryPath(tenantId, item.id),
         search,
       });
+    } else if (action === "origin-room" && originRoom) {
+      void navigate(
+        `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(originRoom.id)}/chat`,
+      );
     } else if (action === "work-room" && item.work_room_id) {
       void navigate(workRoomPath(tenantId, item.work_room_id));
     }
@@ -183,32 +186,10 @@ export function WorkItemPeek({
     requestAnimationFrame(() => dismissalFocus.current?.focus());
   }
 
-  // Both lists open short; expanding is a view of what is already loaded, so it
+  // Comments open short; expanding is a view of what is already loaded, so it
   // sends no request and stays with this peek's lifetime.
   const [allComments, setAllComments] = useState(false);
-  const [allTimeline, setAllTimeline] = useState(false);
   const commentsCopy = useWorkItemClipboardCopy();
-  // The row and the control read the same list, so they cannot disagree about
-  // whether this Actor is an assignee.
-  const assignedToMe =
-    currentActorId !== undefined &&
-    item.assignees.some(({ actor }) => actor.id === currentActorId);
-  const assignmentPending = assign.isPending || unassign.isPending;
-  const assignmentError = assign.error ?? unassign.error;
-  function unassignActor(actorId: string) {
-    if (assignmentPending) return;
-    assign.reset();
-    unassign.mutate(actorId);
-  }
-  function toggleAssignment() {
-    if (!currentActorId || assignmentPending) return;
-    if (assignedToMe) {
-      unassignActor(currentActorId);
-    } else {
-      unassign.reset();
-      assign.mutate({ actorId: currentActorId });
-    }
-  }
   const archived = Boolean(item.archived_at);
   const archivePending = archive.isPending || unarchive.isPending;
   const archiveError = archive.error ?? unarchive.error;
@@ -241,10 +222,6 @@ export function WorkItemPeek({
   const shownComments = allComments
     ? [...visibleComments].reverse()
     : visibleComments.slice(-commentLimit).reverse();
-  const timelineEntries = timeline.data ?? [];
-  const shownTimeline = allTimeline
-    ? timelineEntries
-    : timelineEntries.slice(-timelineLimit);
   const transitions = allowedTransitions(item, t);
   // The note carries the whole loaded discussion, whatever the short view shows.
   function copyComments() {
@@ -335,8 +312,8 @@ export function WorkItemPeek({
       }
       headerActions={
         <>
-          <PeekCopyMarkdown tenantId={tenantId} workItem={item} />
-          <PeekCopyLink tenantId={tenantId} workItem={item} />
+          <WorkItemCopyMarkdownButton tenantId={tenantId} workItem={item} />
+          <WorkItemCopyLinkButton tenantId={tenantId} workItem={item} />
           <WorkItemShareAction item={item} tenantId={tenantId} />
         </>
       }
@@ -363,6 +340,26 @@ export function WorkItemPeek({
               date: formatWorkItemDate(item.updated_at, locale),
             })}
           </span>
+          {originRoom ? (
+            <Link
+              className="text-xs font-medium text-app-link underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={(event) => {
+                if (
+                  event.button === 0 &&
+                  !event.metaKey &&
+                  !event.ctrlKey &&
+                  !event.shiftKey &&
+                  !event.altKey
+                ) {
+                  event.preventDefault();
+                  requestDismissal("origin-room");
+                }
+              }}
+              to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(originRoom.id)}/chat`}
+            >
+              {originRoomLabel ?? `#${originRoom.name}`}
+            </Link>
+          ) : null}
           {item.work_room_id ? (
             <Link
               className="ml-auto text-xs font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -420,77 +417,24 @@ export function WorkItemPeek({
           </div>
         )}
 
-        <section aria-label={t(m.assignees)} className="space-y-2">
-          <h3 className="text-xs font-medium text-app-muted">
-            {t(m.assignees)}
-          </h3>
-          {item.assignees.length ? (
-            <ul className="space-y-1.5">
-              {item.assignees.map(({ actor }) => (
-                <li className="flex items-center gap-2 text-sm" key={actor.id}>
-                  <ActorAvatar
-                    actorId={actor.id}
-                    kind={actor.kind}
-                    name={actor.display_name}
-                    size="micro"
-                  />
-                  <span className="min-w-0 flex-1 truncate text-app-ink">
-                    {actor.display_name}
-                  </span>
-                  <Button
-                    aria-busy={
-                      (unassign.isPending && unassign.variables === actor.id) ||
-                      undefined
-                    }
-                    aria-label={t(m.unassignNamed, {
-                      name: actor.display_name,
-                    })}
-                    disabled={assignmentPending}
-                    onClick={() => unassignActor(actor.id)}
-                    size="compactIcon"
-                    title={t(m.unassignNamed, { name: actor.display_name })}
-                    tone="ghost"
-                  >
-                    <Icon icon={Cancel01Icon} size={14} />
-                  </Button>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className="text-sm text-app-muted">{t(m.unassigned)}</p>
-          )}
-          <div className="flex flex-wrap items-center gap-2">
-            {currentActorId ? (
-              <Button
-                aria-busy={assignmentPending || undefined}
-                disabled={assignmentPending}
-                onClick={toggleAssignment}
-                size="compact"
-                tone="secondary"
-              >
-                {assignedToMe ? t(m.unassignMe) : t(m.assignToMe)}
-              </Button>
-            ) : null}
-            <WorkItemAssigneePicker
-              assignedActorIds={item.assignees.map(({ actor }) => actor.id)}
-              disabled={assignmentPending}
-              tenantId={tenantId}
-              workItemId={workItem.id}
-            />
-          </div>
-          {assignmentError ? (
-            <p className="text-xs text-app-danger" role="alert">
-              {updateFailureMessage(assignmentError)}
-            </p>
-          ) : null}
-        </section>
+        <WorkItemAssigneesSection
+          currentActorId={currentActorId}
+          item={item}
+          tenantId={tenantId}
+        />
+
+        <WorkItemSubscriptionsSection
+          kind={item.kind}
+          tenantId={tenantId}
+          workItemId={item.id}
+        />
 
         <section aria-label={t(m.recentComments)} className="space-y-2">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-xs font-medium text-app-muted">
               {t(m.recentComments)}
             </h3>
-            <PeekCopyButton
+            <WorkItemCopyButton
               copiedLabel={commentsCopy.copiedLabel}
               disabled={!visibleComments.length}
               icon={Copy01Icon}
@@ -516,7 +460,7 @@ export function WorkItemPeek({
             ))}
           </ul>
           {visibleComments.length > commentLimit ? (
-            <PeekListToggle
+            <WorkItemExpandListToggle
               expanded={allComments}
               noun="comment"
               onToggle={setAllComments}
@@ -531,48 +475,7 @@ export function WorkItemPeek({
           workItemId={workItem.id}
         />
 
-        <section aria-label={t(m.timeline)} className="space-y-2">
-          <h3 className="text-xs font-medium text-app-muted">
-            {t(m.timeline)}
-          </h3>
-          {timeline.isPending ? (
-            <p className="text-xs text-app-muted">{t(m.loadingTimeline)}</p>
-          ) : null}
-          {timeline.isError ? (
-            <p className="text-xs text-app-danger" role="alert">
-              {t(m.timelineCouldNotBeLoaded)}
-            </p>
-          ) : null}
-          {timeline.isSuccess && !shownTimeline.length ? (
-            <p className="text-sm text-app-muted">{t(m.noActivityYet)}</p>
-          ) : null}
-          <ol className="space-y-2">
-            {shownTimeline.map((entry) => (
-              <li
-                className="flex items-baseline gap-2 text-xs text-app-muted"
-                key={timelineEntryKey(entry)}
-              >
-                <time
-                  className="shrink-0 tabular-nums"
-                  dateTime={timelineEntryTime(entry)}
-                >
-                  {formatWorkItemDate(timelineEntryTime(entry), locale)}
-                </time>
-                <span className="text-app-body">
-                  {timelineEntryLabel(entry, t)}
-                </span>
-              </li>
-            ))}
-          </ol>
-          {timelineEntries.length > timelineLimit ? (
-            <PeekListToggle
-              expanded={allTimeline}
-              noun="event"
-              onToggle={setAllTimeline}
-              total={timelineEntries.length}
-            />
-          ) : null}
-        </section>
+        <WorkItemTimelineSection tenantId={tenantId} workItemId={workItem.id} />
 
         {target.isError ? (
           <p className="text-xs text-app-danger" role="alert">
@@ -620,7 +523,7 @@ export function WorkItemPeek({
                   ? t(m.discardEdits)
                   : dismissal === "full-page"
                     ? t(m.discardAndOpenPage)
-                    : dismissal === "work-room"
+                    : dismissal === "work-room" || dismissal === "origin-room"
                       ? t(m.discardAndOpenRoom)
                       : t(m.discardAndClose)}
               </Button>
@@ -634,93 +537,6 @@ export function WorkItemPeek({
         </ModalDialog>
       ) : null}
     </>
-  );
-}
-
-/** Copies the same board link the card menu copies, with the same feedback. */
-function PeekCopyLink({
-  tenantId,
-  workItem,
-}: {
-  tenantId: string;
-  workItem: TeamHubWorkItem;
-}) {
-  const t = useT();
-  const { copiedLabel, copyLink, state } = useWorkItemCopy(tenantId, workItem);
-  return (
-    <PeekCopyButton
-      copiedLabel={copiedLabel}
-      icon={Copy01Icon}
-      label={t(m.copyLink)}
-      onCopy={copyLink}
-      state={state}
-    />
-  );
-}
-
-/** Copies the Item as Markdown, the same text the card menu copies. */
-function PeekCopyMarkdown({
-  tenantId,
-  workItem,
-}: {
-  tenantId: string;
-  workItem: TeamHubWorkItem;
-}) {
-  const t = useT();
-  const { copiedLabel, copyMarkdown, state } = useWorkItemCopy(
-    tenantId,
-    workItem,
-  );
-  return (
-    <PeekCopyButton
-      copiedLabel={copiedLabel}
-      icon={Note01Icon}
-      label={t(m.copyAsMarkdown)}
-      onCopy={copyMarkdown}
-      state={state}
-    />
-  );
-}
-
-/** One header copy control: its own icon, its own feedback line. */
-function PeekCopyButton({
-  copiedLabel,
-  disabled = false,
-  icon,
-  label,
-  onCopy,
-  state,
-}: {
-  copiedLabel?: string;
-  /** Blocks the action until it has something to copy. */
-  disabled?: boolean;
-  icon: IconSvgElement;
-  label: string;
-  onCopy: () => void;
-  state: WorkItemCopyState;
-}) {
-  return (
-    <span className="relative inline-flex">
-      <button
-        aria-label={label}
-        className="app-dialog-close disabled:opacity-50"
-        disabled={disabled}
-        onClick={onCopy}
-        type="button"
-      >
-        <Icon
-          icon={
-            state === "copied"
-              ? Tick02Icon
-              : state === "failed"
-                ? Cancel01Icon
-                : icon
-          }
-          size={16}
-        />
-      </button>
-      <WorkItemCopyStatus copiedLabel={copiedLabel} state={state} />
-    </span>
   );
 }
 
@@ -745,66 +561,6 @@ function CommentEntry({ comment }: { comment: TeamHubWorkItemComment }) {
         {comment.body}
       </p>
     </li>
-  );
-}
-
-/**
- * Expands or collapses one peek list in place. The pressed control holds its
- * screen position across the change by shifting the drawer's scroll by the same
- * amount, so a person who was reading near the control stays there while the
- * list grows or shrinks around it.
- */
-function PeekListToggle({
-  expanded,
-  noun,
-  onToggle,
-  total,
-}: {
-  expanded: boolean;
-  /** The list's word, pluralized on the control; a count above the limit is two or more. */
-  noun: "comment" | "event";
-  onToggle: (expanded: boolean) => void;
-  /** Every entry already loaded for this peek. */
-  total: number;
-}) {
-  const t = useT();
-  const buttonRef = useRef<HTMLButtonElement>(null);
-  // Captured on click, consumed by the render that shows the new height, so an
-  // unrelated render in between cannot move the scroll.
-  const pending = useRef<{ top: number; to: boolean } | undefined>(undefined);
-  useLayoutEffect(() => {
-    const request = pending.current;
-    if (!request || request.to !== expanded) return;
-    pending.current = undefined;
-    const button = buttonRef.current;
-    if (!button) return;
-    const shift = button.getBoundingClientRect().top - request.top;
-    if (!shift) return;
-    const scroller = button.closest<HTMLElement>(".app-dialog-body");
-    if (scroller) scroller.scrollTop += shift;
-  }, [expanded]);
-  return (
-    <button
-      className={buttonClassName({ size: "compact", tone: "ghost" })}
-      onClick={() => {
-        const button = buttonRef.current;
-        if (button) {
-          pending.current = {
-            to: !expanded,
-            top: button.getBoundingClientRect().top,
-          };
-        }
-        onToggle(!expanded);
-      }}
-      ref={buttonRef}
-      type="button"
-    >
-      {expanded
-        ? t(m.showFewer)
-        : t(noun === "comment" ? m.showAllComments : m.showAllEvents, {
-            count: total,
-          })}
-    </button>
   );
 }
 
@@ -1037,73 +793,5 @@ function allowedTransitions(
       ];
     case "resolved":
       return [{ label: t(m.actionReopen), state: "open" }];
-  }
-}
-
-function timelineEntryKey(entry: TeamHubWorkItemTimelineEntry) {
-  return entry.type === "comment"
-    ? `comment:${entry.comment.id}`
-    : `activity:${entry.activity.id}`;
-}
-
-function timelineEntryTime(entry: TeamHubWorkItemTimelineEntry) {
-  return entry.type === "comment"
-    ? entry.comment.created_at
-    : entry.activity.occurred_at;
-}
-
-function timelineEntryLabel(entry: TeamHubWorkItemTimelineEntry, t: Translate) {
-  if (entry.type === "comment") {
-    return t(m.timelineCommented, { name: entry.comment.author.display_name });
-  }
-  const { activity } = entry;
-  return t(m.timelineActorAction, {
-    action: activityAction(activity, t),
-    name: activity.actor.display_name,
-  });
-}
-
-function activityAction(
-  activity: Extract<
-    TeamHubWorkItemTimelineEntry,
-    { type: "activity" }
-  >["activity"],
-  t: Translate,
-) {
-  switch (activity.kind) {
-    case "created":
-      return t(m.timelineCreated);
-    case "metadata_updated":
-      return t(m.timelineUpdated);
-    case "state_transitioned":
-      return activity.to_state
-        ? t(m.timelineMovedTo, {
-            state: workItemStateLabel({ state: activity.to_state }, t),
-          })
-        : t(m.timelineChangedState);
-    case "archived":
-      return t(m.timelineArchived);
-    case "unarchived":
-      return t(m.timelineUnarchived);
-    case "assignment_added":
-      return t(m.timelineAssigneeAdded);
-    case "assignment_removed":
-      return t(m.timelineAssigneeRemoved);
-    case "access_grant_added":
-      return t(m.timelineAccessGranted);
-    case "access_grant_removed":
-      return t(m.timelineAccessRevoked);
-    case "comment_edited":
-      return t(m.timelineCommentEdited);
-    case "comment_deleted":
-      return t(m.timelineCommentDeleted);
-    case "work_room_created":
-      return t(m.timelineWorkRoomCreated);
-    case "execution_control_requested":
-      return t(m.timelineExecutionChangeRequested);
-    case "task_recovery_decision":
-      return t(m.timelineRecoveryDecision);
-    case "mandate_recorded":
-      return t(m.timelineMandateRecorded);
   }
 }

@@ -6,15 +6,30 @@ import {
   Cancel01Icon,
   Clock01Icon,
   ComputerTerminal01Icon,
+  StopIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
+import {
+  useContext,
+  useEffect,
+  useEffectEvent,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import { createPortal } from "react-dom";
 import { Link } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
+import { isRunWorking } from "@/features/teamhub/run-status";
+import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
+import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 
@@ -22,6 +37,12 @@ import { ActorAvatar } from "../members/actor-avatar";
 import { RoomAvatar } from "../members/room-avatar";
 import { spokenRoomFace } from "../members/room-spoken-face";
 import { requestPocketNoteClose } from "../pocket-notes/pocket-note-hold";
+import { markRoomReadRequest, roomMarkReadCursor } from "../room-mark-read";
+import {
+  roomRunStatusesQueryKey,
+  tenantRoomActivityQueryKey,
+  tenantRoomsQueryKey,
+} from "../room-queries";
 import { useWorkingClock, workingDuration } from "../working-duration";
 import {
   InboxDecisionCardRow,
@@ -39,15 +60,84 @@ export interface ActionCenterDrawerProps {
   initialTab?: ActionCenterTab;
   onClose: () => void;
   onNavigate?: () => void;
+  /** Fallback trigger element to restore focus to when the drawer closes. */
+  returnFocusTo?: RefObject<HTMLElement | null>;
   rooms: readonly TeamHubRoomListItem[];
   runningRoomIds: readonly string[];
   tenantId: string;
 }
 
+const FOCUSABLE_SELECTOR = [
+  "button:not([disabled])",
+  "[href]",
+  'input:not([disabled]):not([type="hidden"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
+
+function isFocusableElement(
+  element: HTMLElement | null,
+): element is HTMLElement {
+  return Boolean(
+    element &&
+    element.isConnected &&
+    !element.hidden &&
+    !element.closest("[inert]") &&
+    !element.hasAttribute("disabled") &&
+    element.getAttribute("aria-disabled") !== "true",
+  );
+}
+
+function getFocusableElements(root: HTMLElement): HTMLElement[] {
+  return [...root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(
+    (element) => isFocusableElement(element),
+  );
+}
+
+interface ActiveRoomEntry {
+  room: TeamHubRoomListItem;
+  roomRunning: boolean;
+  threads: TeamHubRoomListItem[];
+}
+
+interface AttentionThreadEntry {
+  failed: boolean;
+  mentions: number;
+  room: TeamHubRoomListItem;
+}
+
+interface AttentionRoomEntry {
+  failed: boolean;
+  mentions: number;
+  room: TeamHubRoomListItem;
+  threads: AttentionThreadEntry[];
+}
+
+function roomChatHref(tenantId: string, room: TeamHubRoomListItem): string {
+  if (room.kind === "thread" && room.parent_room_id && room.root_message_id) {
+    return `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(room.parent_room_id)}/chat?thread=${encodeURIComponent(room.root_message_id)}`;
+  }
+  return `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(room.id)}/chat`;
+}
+
+function markReadCursorForRoom(room: TeamHubRoomListItem): number | undefined {
+  const cursor = roomMarkReadCursor(room);
+  if (cursor !== undefined) return cursor;
+  if (
+    room.unread_mention_count > 0 &&
+    Number.isSafeInteger(room.latest_room_seq) &&
+    room.latest_room_seq > room.read_through_room_seq
+  ) {
+    return room.latest_room_seq;
+  }
+  return undefined;
+}
+
 /**
  * Global orchestration inbox drawer aggregating pending decisions, blocked
- * herdr-core terminals, waiting Work Items, snoozed items, active Agent runs,
- * and Rooms needing attention across the current workspace.
+ * herdr-core terminals, waiting Work Items, snoozed items, active Agent runs
+ * (including nested Thread runs), and Rooms/Threads needing attention.
  */
 export function ActionCenterDrawer({
   currentActorId,
@@ -55,59 +145,230 @@ export function ActionCenterDrawer({
   initialTab = "needs-you",
   onClose,
   onNavigate,
+  returnFocusTo,
   rooms,
   runningRoomIds,
   tenantId,
 }: ActionCenterDrawerProps) {
   const t = useT();
   const titleId = useId();
+  const dialogRef = useRef<HTMLElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const runtime = useOptionalTeamHubRuntime();
+  const queryClient = useContext(QueryClientContext);
   const [activeTab, setActiveTab] = useState<ActionCenterTab>(initialTab);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [stoppingRoomIds, setStoppingRoomIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [markingReadRoomIds, setMarkingReadRoomIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  // Capture opener before commit so focus returns to it on close.
+  const [initialOpener] = useState<HTMLElement | null>(() =>
+    typeof document !== "undefined" &&
+    document.activeElement instanceof HTMLElement &&
+    document.activeElement !== document.body
+      ? document.activeElement
+      : null,
+  );
+  const resolveReturnFocus = useEffectEvent(
+    () => returnFocusTo?.current ?? null,
+  );
+  const handleClose = useEffectEvent(() => onClose());
   const workingClock = useWorkingClock(runningRoomIds);
   const inbox = useNeedsYouInbox(tenantId, true);
 
   useEffect(() => {
+    const dialog = dialogRef.current;
+    const opener =
+      initialOpener && (!dialog || !dialog.contains(initialOpener))
+        ? initialOpener
+        : document.activeElement instanceof HTMLElement &&
+            document.activeElement !== document.body &&
+            (!dialog || !dialog.contains(document.activeElement))
+          ? document.activeElement
+          : null;
+
     requestPocketNoteClose();
     closeButtonRef.current?.focus();
+
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      onClose();
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Escape") {
+        if (document.querySelector("dialog[open]")) return;
+        event.preventDefault();
+        handleClose();
+        return;
+      }
+      if (event.key === "Tab" && dialog) {
+        const focusables = getFocusableElements(dialog);
+        if (focusables.length === 0) {
+          event.preventDefault();
+          dialog.focus();
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement;
+        if (event.shiftKey) {
+          if (active === first || !dialog.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !dialog.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
     };
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onClose]);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      const focusWasInside =
+        !dialog ||
+        document.activeElement === null ||
+        document.activeElement === document.body ||
+        dialog.contains(document.activeElement);
+      if (focusWasInside) {
+        const fallback = resolveReturnFocus();
+        queueMicrotask(() => {
+          if (dialog?.isConnected) return;
+          const active = document.activeElement;
+          if (
+            active !== null &&
+            active !== document.body &&
+            active !== document.documentElement
+          ) {
+            return;
+          }
+          const target = isFocusableElement(opener)
+            ? opener
+            : isFocusableElement(fallback)
+              ? fallback
+              : null;
+          target?.focus();
+        });
+      }
+    };
+  }, [initialOpener]);
 
-  const { activeRooms, attentionRooms } = useMemo(() => {
+  const roomsById = useMemo(
+    () => new Map(rooms.map((room) => [room.id, room] as const)),
+    [rooms],
+  );
+
+  const {
+    activeEntries,
+    activeRunCount,
+    attentionEntries,
+    attentionItemCount,
+  } = useMemo(() => {
     const runningSet = new Set(runningRoomIds);
     const failedSet = new Set(failedRoomIds);
     const topLevelRooms = rooms.filter((room) => room.kind !== "thread");
+    const topLevelById = new Map(
+      topLevelRooms.map((room) => [room.id, room] as const),
+    );
+    const threadRooms = rooms.filter((room) => room.kind === "thread");
 
-    const active = topLevelRooms.filter((room) => runningSet.has(room.id));
-    const attention = topLevelRooms
-      .filter((room) => failedSet.has(room.id) || room.unread_mention_count > 0)
-      .map((room) => ({
-        failed: failedSet.has(room.id),
-        mentions: room.unread_mention_count,
-        room,
-      }))
-      .sort((left, right) => {
-        if (left.failed !== right.failed) return left.failed ? -1 : 1;
-        if (left.mentions !== right.mentions) {
-          return right.mentions - left.mentions;
+    const runningThreadsByParent = new Map<string, TeamHubRoomListItem[]>();
+    const orphanRunningThreads: TeamHubRoomListItem[] = [];
+    const attentionThreadsByParent = new Map<string, AttentionThreadEntry[]>();
+    const orphanAttentionThreads: AttentionThreadEntry[] = [];
+
+    for (const thread of threadRooms) {
+      const parentId = thread.parent_room_id;
+      const hasParent = Boolean(parentId && topLevelById.has(parentId));
+      if (runningSet.has(thread.id)) {
+        if (hasParent && parentId) {
+          const list = runningThreadsByParent.get(parentId) ?? [];
+          list.push(thread);
+          runningThreadsByParent.set(parentId, list);
+        } else {
+          orphanRunningThreads.push(thread);
         }
-        return (
-          Date.parse(
-            right.room.latest_message?.created_at ?? right.room.updated_at,
-          ) -
-          Date.parse(
-            left.room.latest_message?.created_at ?? left.room.updated_at,
-          )
-        );
-      });
+      }
+      const failed = failedSet.has(thread.id);
+      const mentions = thread.unread_mention_count;
+      if (failed || mentions > 0) {
+        const entry: AttentionThreadEntry = { failed, mentions, room: thread };
+        if (hasParent && parentId) {
+          const list = attentionThreadsByParent.get(parentId) ?? [];
+          list.push(entry);
+          attentionThreadsByParent.set(parentId, list);
+        } else {
+          orphanAttentionThreads.push(entry);
+        }
+      }
+    }
 
-    return { activeRooms: active, attentionRooms: attention };
+    const active: ActiveRoomEntry[] = [];
+    let runCount = 0;
+    for (const room of topLevelRooms) {
+      const roomRunning = runningSet.has(room.id);
+      const childThreads = runningThreadsByParent.get(room.id) ?? [];
+      if (roomRunning || childThreads.length > 0) {
+        active.push({ room, roomRunning, threads: childThreads });
+        runCount += (roomRunning ? 1 : 0) + childThreads.length;
+      }
+    }
+    for (const thread of orphanRunningThreads) {
+      active.push({ room: thread, roomRunning: true, threads: [] });
+      runCount += 1;
+    }
+
+    const attention: AttentionRoomEntry[] = [];
+    let attentionCount = 0;
+    for (const room of topLevelRooms) {
+      const failed = failedSet.has(room.id);
+      const mentions = room.unread_mention_count;
+      const childThreads = attentionThreadsByParent.get(room.id) ?? [];
+      if (failed || mentions > 0 || childThreads.length > 0) {
+        attention.push({ failed, mentions, room, threads: childThreads });
+        attentionCount +=
+          (failed || mentions > 0 ? 1 : 0) + childThreads.length;
+      }
+    }
+    for (const threadEntry of orphanAttentionThreads) {
+      attention.push({
+        failed: threadEntry.failed,
+        mentions: threadEntry.mentions,
+        room: threadEntry.room,
+        threads: [],
+      });
+      attentionCount += 1;
+    }
+
+    attention.sort((left, right) => {
+      const leftFailed =
+        left.failed || left.threads.some((child) => child.failed);
+      const rightFailed =
+        right.failed || right.threads.some((child) => child.failed);
+      if (leftFailed !== rightFailed) return leftFailed ? -1 : 1;
+      const leftMentions =
+        left.mentions +
+        left.threads.reduce((sum, child) => sum + child.mentions, 0);
+      const rightMentions =
+        right.mentions +
+        right.threads.reduce((sum, child) => sum + child.mentions, 0);
+      if (leftMentions !== rightMentions) {
+        return rightMentions - leftMentions;
+      }
+      return (
+        Date.parse(
+          right.room.latest_message?.created_at ?? right.room.updated_at,
+        ) -
+        Date.parse(left.room.latest_message?.created_at ?? left.room.updated_at)
+      );
+    });
+
+    return {
+      activeEntries: active,
+      activeRunCount: runCount,
+      attentionEntries: attention,
+      attentionItemCount: attentionCount,
+    };
   }, [failedRoomIds, rooms, runningRoomIds]);
 
   const {
@@ -138,9 +399,9 @@ export function ActionCenterDrawer({
   );
 
   const needsYouCount =
-    activeDecisions.length + activeTerminals.length + attentionRooms.length;
+    activeDecisions.length + activeTerminals.length + attentionItemCount;
   const waitingCount = activeWaitingItems.length;
-  const runningCount = activeRooms.length;
+  const runningCount = activeRunCount;
   const snoozedCount =
     snoozedDecisions.length +
     snoozedWaitingItems.length +
@@ -163,6 +424,84 @@ export function ActionCenterDrawer({
       await action();
     } catch {
       setActionError(t(m.actionFailed));
+    }
+  };
+
+  const handleStopRoomRuns = async (roomId: string) => {
+    if (!runtime || stoppingRoomIds.has(roomId)) return;
+    setActionError(null);
+    setStoppingRoomIds((current) => {
+      const next = new Set(current);
+      next.add(roomId);
+      return next;
+    });
+    try {
+      const statuses = await teamHubData(
+        runtime.client.api.GET("/v0/rooms/{roomId}/run-statuses", {
+          params: { path: { roomId } },
+        }),
+      );
+      const working = (statuses.items ?? []).filter(isRunWorking);
+      await Promise.all(
+        working.map((run) =>
+          teamHubData(
+            runtime.client.api.POST("/v0/rooms/{roomId}/runs/{runId}/cancel", {
+              params: { path: { roomId, runId: run.run_id } },
+              body: { request_id: createTeamHubIdempotencyKey() },
+            }),
+          ),
+        ),
+      );
+      if (queryClient) {
+        await Promise.all([
+          queryClient.invalidateQueries({
+            queryKey: tenantRoomActivityQueryKey(tenantId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: roomRunStatusesQueryKey(tenantId, roomId),
+          }),
+        ]);
+      }
+    } catch {
+      setActionError(t(m.stopRunFailed));
+    } finally {
+      setStoppingRoomIds((current) => {
+        const next = new Set(current);
+        next.delete(roomId);
+        return next;
+      });
+    }
+  };
+
+  const handleMarkRoomRead = async (room: TeamHubRoomListItem) => {
+    const cursor = markReadCursorForRoom(room);
+    if (!runtime || cursor === undefined || markingReadRoomIds.has(room.id)) {
+      return;
+    }
+    setActionError(null);
+    setMarkingReadRoomIds((current) => {
+      const next = new Set(current);
+      next.add(room.id);
+      return next;
+    });
+    try {
+      await markRoomReadRequest(runtime.client, {
+        roomId: room.id,
+        throughRoomSeq: cursor,
+      });
+      if (queryClient) {
+        await queryClient.invalidateQueries({
+          queryKey: tenantRoomsQueryKey(tenantId),
+        });
+      }
+    } catch {
+      setActionError(t(m.markAsReadFailed));
+    } finally {
+      setMarkingReadRoomIds((current) => {
+        const next = new Set(current);
+        next.delete(room.id);
+        return next;
+      });
     }
   };
 
@@ -190,7 +529,7 @@ export function ActionCenterDrawer({
   ];
 
   const activeRunsSection =
-    activeRooms.length > 0 ? (
+    activeEntries.length > 0 ? (
       <section aria-label={t(m.activeRunsTitle)}>
         <div className="mb-2 flex items-center justify-between">
           <h3 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-muted-foreground uppercase">
@@ -201,19 +540,19 @@ export function ActionCenterDrawer({
             {t(m.activeRunsTitle)}
           </h3>
           <span className="text-2xs font-medium text-app-subtle tabular-nums">
-            {activeRooms.length}
+            {runningCount}
           </span>
         </div>
         <ul className="space-y-2">
-          {activeRooms.map((room) => {
+          {activeEntries.map(({ room, roomRunning, threads }) => {
             const name = roomDisplayName(room);
-            const duration = workingDuration(
-              workingClock.since[room.id],
-              workingClock.now,
-            );
+            const duration = roomRunning
+              ? workingDuration(workingClock.since[room.id], workingClock.now)
+              : undefined;
             const preview = room.latest_message
               ? markdownPlainText(room.latest_message.raw_message)
               : t(m.noLatestMessage);
+            const stopping = stoppingRoomIds.has(room.id);
             return (
               <li
                 className="rounded-xl border border-border bg-app-surface-soft/50 p-2.5 transition-colors hover:border-border-hover"
@@ -222,32 +561,130 @@ export function ActionCenterDrawer({
                 <div className="flex items-start gap-2.5">
                   <DrawerRoomAvatar room={room} />
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <span className="truncate text-sm font-medium text-foreground">
                         {name}
                       </span>
-                      <StatusPill tone="info">
-                        {duration
-                          ? t(m.workingFor, {
-                              duration: duration.short,
-                            })
-                          : t(m.workingNow)}
-                      </StatusPill>
+                      {room.kind === "thread" ? (
+                        <StatusPill tone="neutral">
+                          {t(m.threadBadge)}
+                        </StatusPill>
+                      ) : null}
+                      {roomRunning ? (
+                        <StatusPill tone="info">
+                          {duration
+                            ? t(m.workingFor, {
+                                duration: duration.short,
+                              })
+                            : t(m.workingNow)}
+                        </StatusPill>
+                      ) : (
+                        <StatusPill tone="info">
+                          {t(m.threadActiveBadge)}
+                        </StatusPill>
+                      )}
                     </div>
                     <p className="mt-0.5 truncate text-xs text-muted-foreground">
                       {preview}
                     </p>
                   </div>
-                  <Link
-                    aria-label={t(m.openRoomAria, { name })}
-                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    onClick={handleRoomJump}
-                    to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(room.id)}/chat`}
-                  >
-                    <span>{t(m.openRoom)}</span>
-                    <Icon icon={ArrowRight01Icon} size={12} />
-                  </Link>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {roomRunning && runtime ? (
+                      <button
+                        aria-label={t(m.stopRunAria, { name })}
+                        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border bg-card px-2 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                        data-voice-risk="confirm"
+                        disabled={stopping}
+                        onClick={() => void handleStopRoomRuns(room.id)}
+                        type="button"
+                      >
+                        <Icon icon={StopIcon} size={12} />
+                        <span>
+                          {stopping ? t(m.stoppingRun) : t(m.stopRun)}
+                        </span>
+                      </button>
+                    ) : null}
+                    <Link
+                      aria-label={t(m.openRoomAria, { name })}
+                      className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={handleRoomJump}
+                      to={roomChatHref(tenantId, room)}
+                    >
+                      <span>{t(m.openRoom)}</span>
+                      <Icon icon={ArrowRight01Icon} size={12} />
+                    </Link>
+                  </div>
                 </div>
+                {threads.length > 0 ? (
+                  <ul className="mt-2 space-y-1.5 border-t border-border/60 pt-2 pl-4">
+                    {threads.map((thread) => {
+                      const threadName = roomDisplayName(thread);
+                      const threadDuration = workingDuration(
+                        workingClock.since[thread.id],
+                        workingClock.now,
+                      );
+                      const threadStopping = stoppingRoomIds.has(thread.id);
+                      return (
+                        <li
+                          className="flex items-center justify-between gap-2 rounded-lg bg-card/80 px-2.5 py-1.5"
+                          key={thread.id}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <StatusPill tone="neutral">
+                                {t(m.threadBadge)}
+                              </StatusPill>
+                              <span className="truncate text-xs font-medium text-foreground">
+                                {threadName}
+                              </span>
+                              <StatusPill tone="info">
+                                {threadDuration
+                                  ? t(m.workingFor, {
+                                      duration: threadDuration.short,
+                                    })
+                                  : t(m.workingNow)}
+                              </StatusPill>
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {runtime ? (
+                              <button
+                                aria-label={t(m.stopRunAria, {
+                                  name: threadName,
+                                })}
+                                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                                data-voice-risk="confirm"
+                                disabled={threadStopping}
+                                onClick={() =>
+                                  void handleStopRoomRuns(thread.id)
+                                }
+                                type="button"
+                              >
+                                <Icon icon={StopIcon} size={12} />
+                                <span>
+                                  {threadStopping
+                                    ? t(m.stoppingRun)
+                                    : t(m.stopRun)}
+                                </span>
+                              </button>
+                            ) : null}
+                            <Link
+                              aria-label={t(m.openRoomAria, {
+                                name: threadName,
+                              })}
+                              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                              onClick={handleRoomJump}
+                              to={roomChatHref(tenantId, thread)}
+                            >
+                              <span>{t(m.openRoom)}</span>
+                              <Icon icon={ArrowRight01Icon} size={12} />
+                            </Link>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : null}
               </li>
             );
           })}
@@ -268,9 +705,11 @@ export function ActionCenterDrawer({
       <section
         aria-labelledby={titleId}
         aria-modal="true"
-        className="relative z-10 flex h-full w-full max-w-lg flex-col border-l border-border bg-card shadow-xl"
+        className="relative z-10 flex h-full w-full max-w-lg flex-col border-l border-border bg-card shadow-xl outline-none"
         data-testid="action-center-drawer"
+        ref={dialogRef}
         role="dialog"
+        tabIndex={-1}
       >
         <header className="flex items-start justify-between gap-3 border-b border-border px-4 py-3.5">
           <div className="min-w-0 flex-1">
@@ -297,7 +736,7 @@ export function ActionCenterDrawer({
                       waiting: waitingCount,
                     })
                   : t(m.summaryCounts, {
-                      attention: attentionRooms.length,
+                      attention: attentionItemCount,
                       running: runningCount,
                     })}
             </p>
@@ -398,6 +837,7 @@ export function ActionCenterDrawer({
                           pending={inbox.pendingKeys.has(
                             `snooze:decision:${item.decision_id}`,
                           )}
+                          roomsById={roomsById}
                           tenantId={tenantId}
                         />
                       ))}
@@ -452,10 +892,10 @@ export function ActionCenterDrawer({
 
                 {activeRunsSection}
 
-                {attentionRooms.length > 0 ? (
+                {attentionEntries.length > 0 ? (
                   <section aria-label={t(m.needsAttentionTitle)}>
                     <SectionHeading
-                      count={attentionRooms.length}
+                      count={attentionItemCount}
                       icon={
                         <Icon
                           className="text-app-danger"
@@ -466,51 +906,166 @@ export function ActionCenterDrawer({
                       title={t(m.needsAttentionTitle)}
                     />
                     <ul className="space-y-2">
-                      {attentionRooms.map(({ failed, mentions, room }) => {
-                        const name = roomDisplayName(room);
-                        const preview = room.latest_message
-                          ? markdownPlainText(room.latest_message.raw_message)
-                          : t(m.noLatestMessage);
-                        return (
-                          <li
-                            className="rounded-xl border border-border bg-card p-2.5 transition-colors hover:border-border-hover"
-                            key={room.id}
-                          >
-                            <div className="flex items-start gap-2.5">
-                              <DrawerRoomAvatar room={room} />
-                              <div className="min-w-0 flex-1">
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <span className="truncate text-sm font-medium text-foreground">
-                                    {name}
-                                  </span>
-                                  {failed ? (
-                                    <StatusPill tone="danger">
-                                      {t(m.runFailed)}
-                                    </StatusPill>
-                                  ) : null}
-                                  {mentions > 0 ? (
-                                    <StatusPill tone="warning">
-                                      {t(m.unreadMentions, { count: mentions })}
-                                    </StatusPill>
-                                  ) : null}
+                      {attentionEntries.map(
+                        ({ failed, mentions, room, threads }) => {
+                          const name = roomDisplayName(room);
+                          const preview = room.latest_message
+                            ? markdownPlainText(room.latest_message.raw_message)
+                            : t(m.noLatestMessage);
+                          const canMarkRead =
+                            Boolean(runtime) &&
+                            mentions > 0 &&
+                            markReadCursorForRoom(room) !== undefined;
+                          const markingRead = markingReadRoomIds.has(room.id);
+                          return (
+                            <li
+                              className="rounded-xl border border-border bg-card p-2.5 transition-colors hover:border-border-hover"
+                              key={room.id}
+                            >
+                              <div className="flex items-start gap-2.5">
+                                <DrawerRoomAvatar room={room} />
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="truncate text-sm font-medium text-foreground">
+                                      {name}
+                                    </span>
+                                    {room.kind === "thread" ? (
+                                      <StatusPill tone="neutral">
+                                        {t(m.threadBadge)}
+                                      </StatusPill>
+                                    ) : null}
+                                    {failed ? (
+                                      <StatusPill tone="danger">
+                                        {t(m.runFailed)}
+                                      </StatusPill>
+                                    ) : null}
+                                    {mentions > 0 ? (
+                                      <StatusPill tone="warning">
+                                        {t(m.unreadMentions, {
+                                          count: mentions,
+                                        })}
+                                      </StatusPill>
+                                    ) : null}
+                                  </div>
+                                  <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                                    {preview}
+                                  </p>
                                 </div>
-                                <p className="mt-0.5 truncate text-xs text-muted-foreground">
-                                  {preview}
-                                </p>
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                  {canMarkRead ? (
+                                    <button
+                                      aria-label={t(m.markAsReadAria, { name })}
+                                      className="inline-flex h-7 shrink-0 items-center rounded-lg border border-border bg-card px-2 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                                      disabled={markingRead}
+                                      onClick={() =>
+                                        void handleMarkRoomRead(room)
+                                      }
+                                      type="button"
+                                    >
+                                      {markingRead
+                                        ? t(m.markingAsRead)
+                                        : t(m.markAsRead)}
+                                    </button>
+                                  ) : null}
+                                  <Link
+                                    aria-label={t(m.openRoomAria, { name })}
+                                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                    onClick={handleRoomJump}
+                                    to={roomChatHref(tenantId, room)}
+                                  >
+                                    <span>{t(m.openRoom)}</span>
+                                    <Icon icon={ArrowRight01Icon} size={12} />
+                                  </Link>
+                                </div>
                               </div>
-                              <Link
-                                aria-label={t(m.openRoomAria, { name })}
-                                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                                onClick={handleRoomJump}
-                                to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(room.id)}/chat`}
-                              >
-                                <span>{t(m.openRoom)}</span>
-                                <Icon icon={ArrowRight01Icon} size={12} />
-                              </Link>
-                            </div>
-                          </li>
-                        );
-                      })}
+                              {threads.length > 0 ? (
+                                <ul className="mt-2 space-y-1.5 border-t border-border/60 pt-2 pl-4">
+                                  {threads.map((child) => {
+                                    const childName = roomDisplayName(
+                                      child.room,
+                                    );
+                                    const childCanMarkRead =
+                                      Boolean(runtime) &&
+                                      child.mentions > 0 &&
+                                      markReadCursorForRoom(child.room) !==
+                                        undefined;
+                                    const childMarking = markingReadRoomIds.has(
+                                      child.room.id,
+                                    );
+                                    return (
+                                      <li
+                                        className="flex items-center justify-between gap-2 rounded-lg bg-app-surface-soft/50 px-2.5 py-1.5"
+                                        key={child.room.id}
+                                      >
+                                        <div className="min-w-0 flex-1">
+                                          <div className="flex flex-wrap items-center gap-1.5">
+                                            <StatusPill tone="neutral">
+                                              {t(m.threadBadge)}
+                                            </StatusPill>
+                                            <span className="truncate text-xs font-medium text-foreground">
+                                              {childName}
+                                            </span>
+                                            {child.failed ? (
+                                              <StatusPill tone="danger">
+                                                {t(m.runFailed)}
+                                              </StatusPill>
+                                            ) : null}
+                                            {child.mentions > 0 ? (
+                                              <StatusPill tone="warning">
+                                                {t(m.unreadMentions, {
+                                                  count: child.mentions,
+                                                })}
+                                              </StatusPill>
+                                            ) : null}
+                                          </div>
+                                        </div>
+                                        <div className="flex shrink-0 items-center gap-1.5">
+                                          {childCanMarkRead ? (
+                                            <button
+                                              aria-label={t(m.markAsReadAria, {
+                                                name: childName,
+                                              })}
+                                              className="inline-flex h-7 shrink-0 items-center rounded-lg border border-border bg-card px-2 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                                              disabled={childMarking}
+                                              onClick={() =>
+                                                void handleMarkRoomRead(
+                                                  child.room,
+                                                )
+                                              }
+                                              type="button"
+                                            >
+                                              {childMarking
+                                                ? t(m.markingAsRead)
+                                                : t(m.markAsRead)}
+                                            </button>
+                                          ) : null}
+                                          <Link
+                                            aria-label={t(m.openRoomAria, {
+                                              name: childName,
+                                            })}
+                                            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border bg-card px-2 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                            onClick={handleRoomJump}
+                                            to={roomChatHref(
+                                              tenantId,
+                                              child.room,
+                                            )}
+                                          >
+                                            <span>{t(m.openRoom)}</span>
+                                            <Icon
+                                              icon={ArrowRight01Icon}
+                                              size={12}
+                                            />
+                                          </Link>
+                                        </div>
+                                      </li>
+                                    );
+                                  })}
+                                </ul>
+                              ) : null}
+                            </li>
+                          );
+                        },
+                      )}
                     </ul>
                   </section>
                 ) : null}
@@ -612,6 +1167,7 @@ export function ActionCenterDrawer({
                       pending={inbox.pendingKeys.has(
                         `unsnooze:decision:${item.decision_id}`,
                       )}
+                      roomsById={roomsById}
                       tenantId={tenantId}
                     />
                   ))}

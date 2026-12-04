@@ -620,4 +620,211 @@ describe("ActionCenterDrawer", () => {
       ]),
     );
   });
+
+  it("aggregates running, failed, and mentioned Threads under their parent Room with deep links and in-place Stop and Mark read actions", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const cancelCalls: Array<{ roomId: string; runId: string }> = [];
+    const readStateCalls: Array<{ roomId: string; throughRoomSeq: number }> =
+      [];
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 1, snoozed: 0, waiting: 0 },
+        decisions: [
+          {
+            ...makeSeededInbox(tenantId, runtime.seed.identity.actors[0]!.id)
+              .decisions[0]!,
+            decision_id: "dec-thread-1",
+            message_id: "msg-dec-thread",
+            room_id: "thread-deploy",
+            room_kind: "thread",
+            room_name: "Deploy checklist",
+          },
+        ],
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }))
+      .on("GET", "/v0/rooms/{roomId}/run-statuses", ({ params }) => ({
+        items: [
+          {
+            agent: {
+              display_name: "Codex",
+              id: "actor-codex",
+              kind: "agent",
+            },
+            created_at: "2026-11-26T10:00:00Z",
+            id: `rs-${params.roomId}`,
+            replied: false,
+            revision: 1,
+            room_id: params.roomId,
+            run_id: `run-${params.roomId}`,
+            status: "active",
+            updated_at: "2026-11-26T10:01:00Z",
+          },
+        ],
+      }))
+      .on("POST", "/v0/rooms/{roomId}/runs/{runId}/cancel", ({ params }) => {
+        cancelCalls.push({
+          roomId: params.roomId ?? "",
+          runId: params.runId ?? "",
+        });
+        return { status: "canceling" };
+      })
+      .on("PUT", "/v0/rooms/{roomId}/read-state", ({ body, params }) => {
+        const input = body as { through_room_seq: number };
+        readStateCalls.push({
+          roomId: params.roomId ?? "",
+          throughRoomSeq: input.through_room_seq,
+        });
+        return {
+          read_through_room_seq: input.through_room_seq,
+          room_id: params.roomId,
+        };
+      });
+
+    const parentRoom = makeRoom("room-eng", {
+      latest_room_seq: 12,
+      name: "Engineering",
+      read_through_room_seq: 12,
+    });
+    const runningThread = makeRoom("thread-deploy", {
+      kind: "thread",
+      name: "Deploy checklist",
+      parent_room_id: "room-eng",
+      root_message_id: "msg-root-deploy",
+    });
+    const mentionedThread = makeRoom("thread-review", {
+      kind: "thread",
+      latest_room_seq: 9,
+      name: "API review",
+      parent_room_id: "room-eng",
+      read_through_room_seq: 5,
+      root_message_id: "msg-root-review",
+      unread_mention_count: 2,
+      unread_message_count: 4,
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <ActionCenterDrawer
+              failedRoomIds={["thread-review"]}
+              onClose={vi.fn()}
+              rooms={[parentRoom, runningThread, mentionedThread]}
+              runningRoomIds={["thread-deploy"]}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const activeSection = await screen.findByRole("region", {
+      name: "Active runs",
+    });
+    const decisionsSection = await screen.findByRole("region", {
+      name: "Decisions waiting on you",
+    });
+    expect(
+      within(decisionsSection).getByRole("link", {
+        name: "Open Deploy checklist",
+      }),
+    ).toHaveAttribute(
+      "href",
+      `/t/${tenantId}/rooms/room-eng/chat?thread=msg-root-deploy&message=msg-dec-thread`,
+    );
+    expect(within(activeSection).getByText("Engineering")).toBeVisible();
+    const threadRunLink = within(activeSection).getByRole("link", {
+      name: "Open Deploy checklist",
+    });
+    expect(threadRunLink).toHaveAttribute(
+      "href",
+      `/t/${tenantId}/rooms/room-eng/chat?thread=msg-root-deploy`,
+    );
+
+    fireEvent.click(
+      within(activeSection).getByRole("button", {
+        name: "Stop run in Deploy checklist",
+      }),
+    );
+    await waitFor(() =>
+      expect(cancelCalls).toEqual([
+        { roomId: "thread-deploy", runId: "run-thread-deploy" },
+      ]),
+    );
+
+    const attentionSection = screen.getByRole("region", {
+      name: "Needs attention",
+    });
+    const threadMentionLink = within(attentionSection).getByRole("link", {
+      name: "Open API review",
+    });
+    expect(threadMentionLink).toHaveAttribute(
+      "href",
+      `/t/${tenantId}/rooms/room-eng/chat?thread=msg-root-review`,
+    );
+    expect(within(attentionSection).getByText("Run failed")).toBeVisible();
+    expect(within(attentionSection).getByText("2 mentions")).toBeVisible();
+
+    fireEvent.click(
+      within(attentionSection).getByRole("button", {
+        name: "Mark API review as read",
+      }),
+    );
+    await waitFor(() =>
+      expect(readStateCalls).toEqual([
+        { roomId: "thread-review", throughRoomSeq: 9 },
+      ]),
+    );
+  });
+
+  it("traps Tab and Shift+Tab inside the drawer and restores focus to the trigger on close", async () => {
+    const trigger = document.createElement("button");
+    trigger.textContent = "Open Action Center";
+    document.body.appendChild(trigger);
+    trigger.focus();
+
+    try {
+      const onClose = vi.fn();
+      const { unmount } = render(
+        <MemoryRouter>
+          <ActionCenterDrawer
+            failedRoomIds={[]}
+            onClose={onClose}
+            rooms={[makeRoom("room-quiet")]}
+            runningRoomIds={[]}
+            tenantId="tenant-northstar"
+          />
+        </MemoryRouter>,
+      );
+
+      const dialog = screen.getByRole("dialog", { name: "Action center" });
+      const closeButton = within(dialog).getByRole("button", {
+        name: "Close action center",
+      });
+      const snoozedTab = within(dialog).getByRole("tab", { name: "Snoozed" });
+
+      expect(closeButton).toHaveFocus();
+
+      // Shift+Tab on the first focusable element wraps to the last focusable element.
+      fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
+      expect(snoozedTab).toHaveFocus();
+
+      // Tab on the last focusable element wraps back to the first focusable element.
+      fireEvent.keyDown(window, { key: "Tab" });
+      expect(closeButton).toHaveFocus();
+
+      // Closing and unmounting restores focus to the trigger button.
+      unmount();
+      await waitFor(() => expect(trigger).toHaveFocus());
+    } finally {
+      trigger.remove();
+    }
+  });
 });

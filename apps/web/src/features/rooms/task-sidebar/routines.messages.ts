@@ -106,4 +106,10 @@ export const routinesMessages = defineMessages("routines", {
   saveChangesBeforeRunningNow: "Save changes before running now",
   saveChangesBeforeRunningNowHint: "Save changes before running now.",
   updateFailed: "Could not update routine.",
+  sameMinuteMergeNotice:
+    "{count} routines share the same schedule at {time}. Merge them or keep them separate.",
+  mergeRoutines: "Merge",
+  mergingRoutines: "Merging…",
+  mergeFailed: "Could not merge routines.",
+  dismissMergeNotice: "Keep separate",
 });

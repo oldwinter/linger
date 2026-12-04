@@ -103,6 +103,10 @@ const ignoreProfile = () => undefined;
 
 interface ThreadPanelProps {
   accountId: string;
+  /** Keyword matched by global search to highlight in the linked reply. */
+  linkedMessageHighlight?: string | null;
+  /** Reply ID targeted by a `?thread=...&message=...` deep link. */
+  linkedMessageId?: string | null;
   mentionOptions?: TeamHubActorRef[];
   onOpenProfile?: (actorId: string) => void;
   onRoomResolved?: (roomId: string | undefined) => void;
@@ -118,6 +122,8 @@ export function ThreadPanel(props: ThreadPanelProps) {
 
 function ThreadPanelContent({
   accountId,
+  linkedMessageHighlight = null,
+  linkedMessageId = null,
   mentionOptions = emptyActors,
   onOpenProfile = ignoreProfile,
   onRoomResolved,
@@ -290,9 +296,26 @@ function ThreadPanelContent({
       ),
     [documentMetadata],
   );
+  const linkedInThread = Boolean(
+    linkedMessageId &&
+    (linkedMessageId === rootMessage.id ||
+      replies.some((message) => message.id === linkedMessageId)),
+  );
+  useEffect(() => {
+    if (
+      linkedMessageId &&
+      !linkedInThread &&
+      messagesQuery.hasNextPage &&
+      !messagesQuery.isFetchingNextPage &&
+      !messagesQuery.isFetchNextPageError
+    ) {
+      void messagesQuery.fetchNextPage();
+    }
+  }, [linkedInThread, linkedMessageId, messagesQuery]);
   const timeline = useRoomTimelineScroll({
     firstMessageId: replies[0]?.id,
-    linkedMessageId: null,
+    linkedMessageId,
+    linkedMessageReady: linkedInThread,
     messageCount: threadMessages.length,
     pendingMessageCount: conversation.pendingMessages.length,
   });
@@ -342,6 +365,12 @@ function ThreadPanelContent({
           currentActorId={currentActorId}
           documentMetadata={documentMetadata}
           documentTitles={documentTitles}
+          focused={Boolean(linkedMessageId && message.id === linkedMessageId)}
+          focusHighlight={
+            linkedMessageId && message.id === linkedMessageId
+              ? linkedMessageHighlight
+              : undefined
+          }
           isAuthorMember={rowContext.memberIds.has(message.author.id)}
           message={message}
           onCardDecision={decideCard}

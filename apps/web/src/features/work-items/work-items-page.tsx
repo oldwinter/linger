@@ -186,6 +186,16 @@ export function WorkItemsPage() {
     [focusedWorkItemId],
   );
   const [peekWorkItem, setPeekWorkItem] = useState<TeamHubWorkItem>();
+  const [prevFocusedWorkItemId, setPrevFocusedWorkItemId] =
+    useState(focusedWorkItemId);
+  // Navigating to a route-driven Work Item (e.g. right after creating an issue)
+  // closes any open Peek so both detail surfaces never overlap.
+  if (prevFocusedWorkItemId !== focusedWorkItemId) {
+    setPrevFocusedWorkItemId(focusedWorkItemId);
+    if (focusedWorkItemId && peekWorkItem) {
+      setPeekWorkItem(undefined);
+    }
+  }
   // The card menu's Duplicate opens the create dialog on a copy of that Item.
   const [duplicateItem, setDuplicateItem] = useState<TeamHubWorkItem>();
   const peekTrigger = useRef<HTMLAnchorElement | null>(null);
@@ -201,10 +211,6 @@ export function WorkItemsPage() {
       trigger?.focus();
     };
   }, [peekWorkItem]);
-  function openPeek(item: TeamHubWorkItem, card: HTMLAnchorElement) {
-    peekTrigger.current = card;
-    setPeekWorkItem(item);
-  }
   const [searchParams, setSearchParams] = useSearchParams();
   const filters = createWorkItemDashboardFilters(searchParams);
   const sort = createWorkItemDashboardSort(searchParams.get("sort"));
@@ -219,6 +225,16 @@ export function WorkItemsPage() {
       search: dashboardSearch,
     });
   }, [dashboardSearch, navigate, tenantId]);
+  function openPeek(item: TeamHubWorkItem, card: HTMLAnchorElement) {
+    peekTrigger.current = card;
+    setPeekWorkItem(item);
+    if (focusedWorkItemId) {
+      void navigate(
+        { pathname: dashboardPath(tenantId), search: dashboardSearch },
+        { replace: true },
+      );
+    }
+  }
   const day = useLocalDay();
   const identityQuery = useQuery(teamHubIdentityQueryOptions(client));
   const currentActorId = identityQuery.data
@@ -793,12 +809,14 @@ function WorkItemsLoadedView({
             </section>
           )}
         </div>
-        {focusedWorkItem ? (
+        {focusedWorkItem && !peekWorkItem ? (
           <WorkItemDetailDrawer
+            currentActorId={currentActorId}
             item={focusedWorkItem}
             onClose={onCloseDetail}
             originRoomLabel={roomFilter.originLabel(focusedWorkItem)}
             rooms={rooms}
+            search={dashboardSearch}
             statusBadge={
               <WorkItemStatus status={dashboardColumnFor(focusedWorkItem)} />
             }
@@ -811,6 +829,8 @@ function WorkItemsLoadedView({
         <WorkItemPeek
           key={peekWorkItem.id}
           onClose={onClosePeek}
+          originRoomLabel={roomFilter.originLabel(peekWorkItem)}
+          rooms={rooms}
           search={dashboardSearch}
           tenantId={tenantId}
           workItem={peekWorkItem}

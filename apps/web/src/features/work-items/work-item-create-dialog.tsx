@@ -1,6 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
-import { useNavigate } from "react-router";
+import { useLocation, useNavigate } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
@@ -27,7 +27,7 @@ import {
   tenantWorkItemsDashboardQueryPrefix,
   tenantWorkItemTargetQueryKey,
 } from "./work-item-queries";
-import { dashboardWorkItemPath } from "./work-item-routes";
+import { dashboardPath, dashboardWorkItemPath } from "./work-item-routes";
 import { workItemsMessages as m } from "./work-items.messages";
 
 /** The Rooms the dialog offers as an origin; a Thread is a reply surface. */
@@ -82,6 +82,7 @@ export function WorkItemCreateDialog({
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const location = useLocation();
   const navigate = useNavigate();
   const formId = useId();
   const titleInputRef = useRef<HTMLInputElement>(null);
@@ -118,7 +119,15 @@ export function WorkItemCreateDialog({
         }),
       ]);
       onClose();
-      await navigate(dashboardWorkItemPath(tenantId, item.id));
+      const preserveSearch = location.pathname.startsWith(
+        dashboardPath(tenantId),
+      )
+        ? location.search
+        : "";
+      await navigate({
+        pathname: dashboardWorkItemPath(tenantId, item.id),
+        search: preserveSearch,
+      });
     },
     onSettled: () => {
       submitting.current = false;

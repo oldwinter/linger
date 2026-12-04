@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { Link, useParams } from "react-router";
+import { Link, useLocation, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { collectTeamHubCursorPages } from "@/features/teamhub/teamhub-cursor-pages";
@@ -35,6 +35,7 @@ import {
 export function WorkItemStoryPage() {
   const t = useT();
   const { client } = useTeamHubRuntime();
+  const location = useLocation();
   const params = useParams();
   const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
   const workItemId = requireRoomRouteParam(params.workItemId, "Work Item");
@@ -235,7 +236,10 @@ export function WorkItemStoryPage() {
         )}
         <Link
           className="text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          to={dashboardWorkItemPath(tenantId, workItemId)}
+          to={{
+            pathname: dashboardWorkItemPath(tenantId, workItemId),
+            search: location.search,
+          }}
         >
           {t(m.backToDashboard)}
         </Link>

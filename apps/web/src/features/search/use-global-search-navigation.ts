@@ -139,18 +139,19 @@ export function useActiveRow({
     const list = listRef.current;
     const indicator = indicatorRef.current;
     if (!list || !indicator) return;
-    const row = list.querySelector<HTMLElement>(
-      `#global-search-result-${activeIndex}[data-row]`,
+    const activeEl = list.querySelector<HTMLElement>(
+      `#global-search-result-${activeIndex}`,
     );
+    const row = activeEl?.hasAttribute("data-row") ? activeEl : null;
     if (!row || !highlightShown) {
       indicator.style.opacity = "0";
-      return;
+    } else {
+      indicator.style.opacity = "1";
+      indicator.style.height = `${row.offsetHeight}px`;
+      indicator.style.transform = `translateY(${row.offsetTop}px)`;
     }
-    indicator.style.opacity = "1";
-    indicator.style.height = `${row.offsetHeight}px`;
-    indicator.style.transform = `translateY(${row.offsetTop}px)`;
-    if (scrollFromKeyboard.current) {
-      row.scrollIntoView({ block: "nearest" });
+    if (activeEl && scrollFromKeyboard.current) {
+      activeEl.scrollIntoView({ block: "nearest" });
       scrollFromKeyboard.current = false;
     }
   }, [activeIndex, highlightShown, rowsKey, layoutKey]);
