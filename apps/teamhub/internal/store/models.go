@@ -1580,6 +1580,14 @@ type PersonalInsight struct {
 	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
 }
 
+type PersonalProfileActivitySyncState struct {
+	TenantID            string             `json:"tenant_id"`
+	OwnerActorID        string             `json:"owner_actor_id"`
+	SyncedMemoryVersion int32              `json:"synced_memory_version"`
+	SyncedStyleAt       pgtype.Timestamptz `json:"synced_style_at"`
+	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
+}
+
 type PersonalProfileBuild struct {
 	TenantID     string             `json:"tenant_id"`
 	OwnerActorID string             `json:"owner_actor_id"`

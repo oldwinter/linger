@@ -85,6 +85,10 @@ func main() {
 	if len(os.Args) >= 2 && os.Args[1] == "model-source" {
 		os.Exit(runModelSourceCLI(context.Background(), os.Args[2:], computerconfig.ProcessEnvironment(), os.Stdin, os.Stdout))
 	}
+	// Stateless localmodels lifecycle CLI used by Desktop quit and installer --stop.
+	if len(os.Args) >= 2 && os.Args[1] == "localmodels" {
+		os.Exit(runLocalModelsCLI(context.Background(), os.Args[2:], computerconfig.ProcessEnvironment(), os.Stdout))
+	}
 	if handoff := recoverPendingUpgrade(os.Args[1:]); handoff != nil {
 		if execErr := handoff.Exec(); execErr != nil {
 			_, _ = fmt.Fprintln(os.Stderr, execErr)
@@ -560,6 +564,10 @@ func run(args []string) (resultErr error) {
 	})
 	antigravityModelSessions := &provider.AntigravitySessions{Root: filepath.Join(computer.StateDirectory, "model-invoke", "antigravity-sessions")}
 	antigravityHome, _ := localworkspace.AntigravitySourceHome(providerEnvironment)
+	downloadSourceFile := ""
+	if localModelsTool != nil {
+		downloadSourceFile = localmodels.RegionFile(localModelsTool.StateDirectory)
+	}
 	localDaemon, err = daemon.New(daemon.Options{
 		ComputerID: computer.ComputerID, DisplayName: computer.DisplayName,
 		Runtimes:           runtimes,
@@ -592,6 +600,8 @@ func run(args []string) (resultErr error) {
 		HerdrPanes:          herdrPanes,
 		HerdrCore:           herdrCore,
 		LocalModels:         localModels,
+		DownloadSourceFile:  downloadSourceFile,
+		DownloadSourceEnv:   baseProviderEnvironment,
 		LocalSpeech:         localSpeech,
 		LocalTts:            localTts,
 		ModelSource:         modelSource,
@@ -644,6 +654,8 @@ func run(args []string) (resultErr error) {
 		daemon: localDaemon, assignments: assignmentStore, diagnostics: discovered.Diagnostics,
 		services: managedServices, computerID: computer.ComputerID,
 		launchNonce: os.Getenv("LINGER_DAEMON_LAUNCH_NONCE"), cancel: cancel,
+		localModels: localModels, localSpeech: localSpeech, localTts: localTts,
+		localModelsStateDir: localModelsStateDir,
 	}
 	controlServer, err := lingercontrol.New(computer.StateDirectory, controller)
 	if err != nil {
@@ -688,6 +700,7 @@ func run(args []string) (resultErr error) {
 			)
 		}()
 	}
+	localModels.StartStartupRestore(ctx, localmodels.RestoreOptions{ModelSource: modelSource})
 	monitorDone := make(chan error, 1)
 	go func() {
 		monitorDone <- provider.MonitorRuntimeDiagnostics(ctx, provider.RuntimeMonitorOptions{
@@ -721,6 +734,35 @@ func run(args []string) (resultErr error) {
 	daemonErr := localDaemon.Run(ctx)
 	localDaemon.Drain()
 	localDaemon.WaitForOperations()
+	if controller.stopLocalModels.Load() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), localmodels.DefaultStopAllTimeout)
+		stopOpts := localmodels.StopOptions{
+			Timeout:        localmodels.DefaultStopAllTimeout,
+			StateDirectory: localModelsStateDir,
+			Speech:         localSpeech,
+			Tts:            localTts,
+		}
+		var (
+			res     localmodels.StopResult
+			stopErr error
+		)
+		if localModels.HasInstalledTool() {
+			res, stopErr = localModels.StopAll(stopCtx, stopOpts)
+		} else if localModelsStateDir != "" {
+			if unlock, lockErr := localmodels.AcquireOfflineLifecycleLock(stopCtx, localModelsStateDir); lockErr != nil {
+				stopErr = lockErr
+			} else {
+				res, stopErr = localmodels.StopAllOffline(stopCtx, nil, environment, stopOpts)
+				unlock()
+			}
+		} else {
+			res = localmodels.StopResult{OK: true}
+		}
+		if stopErr != nil || !res.OK {
+			slog.Warn("local_models.shutdown_stop_failed", "error", stopErr, "errors", res.Errors)
+		}
+		stopCancel()
+	}
 	cancel()
 	monitorErr := <-monitorDone
 	if errors.Is(monitorErr, context.Canceled) {
@@ -744,14 +786,19 @@ func herdrCoreProcessEnv(terminalEnv map[string]string) []string {
 }
 
 type controlController struct {
-	daemon        *daemon.Daemon
-	assignments   assignment.Store
-	services      *localprocess.ManagedServiceRegistry
-	diagnostics   []provider.RuntimeDiagnostic
-	diagnosticsMu sync.RWMutex
-	computerID    string
-	launchNonce   string
-	cancel        context.CancelFunc
+	daemon              *daemon.Daemon
+	assignments         assignment.Store
+	services            *localprocess.ManagedServiceRegistry
+	diagnostics         []provider.RuntimeDiagnostic
+	diagnosticsMu       sync.RWMutex
+	computerID          string
+	launchNonce         string
+	cancel              context.CancelFunc
+	localModels         *localmodels.Library
+	localSpeech         *localmodels.SpeechLibrary
+	localTts            *localmodels.TtsLibrary
+	localModelsStateDir string
+	stopLocalModels     atomic.Bool
 }
 
 func (c *controlController) Status(ctx context.Context) (map[string]any, error) {
@@ -857,8 +904,37 @@ func (c *controlController) ShutdownWithReason(reason string) {
 	c.cancel()
 }
 
+func (c *controlController) ShutdownWithOptions(opts lingercontrol.ShutdownOptions) {
+	if opts.StopLocalModels {
+		c.stopLocalModels.Store(true)
+	}
+	c.Shutdown()
+}
+
 func (c *controlController) ShutdownIfIdle() int {
 	return c.daemon.DrainIfIdle()
+}
+
+func (c *controlController) StopLocalModels(ctx context.Context, opts lingercontrol.LocalModelsStopOptions) (any, error) {
+	if target := strings.TrimSpace(opts.StateDir); target != "" {
+		if c.localModelsStateDir == "" || !sameCleanPath(target, c.localModelsStateDir) || !c.localModels.HasInstalledTool() {
+			return nil, lingercontrol.ErrLocalModelsStateMismatch
+		}
+	} else if !c.localModels.HasInstalledTool() {
+		return nil, lingercontrol.ErrLocalModelsStateMismatch
+	}
+	timeout := localmodels.DefaultStopAllTimeout
+	if opts.TimeoutMs > 0 {
+		timeout = time.Duration(opts.TimeoutMs) * time.Millisecond
+	}
+	return c.localModels.StopAll(ctx, localmodels.StopOptions{
+		Timeout:         timeout,
+		KeepController:  opts.KeepController,
+		FoundationsRoot: strings.TrimSpace(opts.FoundationsRoot),
+		StateDirectory:  c.localModelsStateDir,
+		Speech:          c.localSpeech,
+		Tts:             c.localTts,
+	})
 }
 
 // runtimeRefreshAllowed stops periodic CLI probes once the daemon is parked in

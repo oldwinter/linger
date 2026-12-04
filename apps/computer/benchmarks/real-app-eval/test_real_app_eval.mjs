@@ -1,0 +1,1768 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  detectPlatformName,
+  inferQuantizationFromModelId,
+  isDirectEntry,
+  normalizeEffort,
+  resolveBenchBin,
+  resolveComputerToolsDir,
+  resolveEvalOutDir,
+  resolveLingerRepo,
+  resolveLocalModelConfig,
+  resolveRemoteHosts,
+  resolveTeamHubConfig,
+  sanitizeFileToken,
+} from "./lib/env.mjs";
+import {
+  classifyShellTools,
+  inspectCodexRollout,
+  isReadOnlyShellCommand,
+  isRoomProtocolTeamhubCommand,
+  renderV5SuiteScorecardMarkdown,
+} from "./lib/harness_lib.mjs";
+import {
+  loadRealPromptBundle,
+  parseBootstrapSkillsFromCatalogYaml,
+  parseNodeServicesRunSlice,
+  resolveCatalogModelForRuntime,
+  resolveDesktopConnection,
+  resolveLocalDaemonLogPath,
+  runScenario as runProductChainScenario,
+} from "./lib/product_chain.mjs";
+import {
+  buildPiSkillCliArgs,
+  extractUsageAndTimingsFromRawResponse,
+  loadRepoToolGuides,
+  normalizeUpstreamLlamaOrigin,
+  shQuote,
+  startModelSpy,
+  validateSshHost,
+  writeCrossPlatformFakeTeamhub,
+} from "./lib/remote_lib.mjs";
+import {
+  computeCaseStats,
+  decomposeFourPhases,
+  evaluateV5Gates,
+  filterCasesBySplit,
+  isHoldoutCase,
+  passAtK,
+  passHatK,
+  percentile,
+  wilsonInterval,
+} from "./lib/stats.mjs";
+import {
+  FAILURE_CATEGORIES,
+  classifyTrialFailure,
+  extractErrorCodeCounts,
+  extractKvAndTokenUsage,
+  summarizeTopFailures,
+} from "./lib/taxonomy.mjs";
+import {
+  parseCodexJsonl,
+  parseLingerTrace,
+  parsePiSessionJsonl,
+} from "./lib/trace_diff.mjs";
+import {
+  loadSuiteCatalog,
+  normalizeScenarioRecord,
+  selectScenarios,
+} from "./suites/index.mjs";
+import {
+  collectToolCallInputsTrace,
+  collectTraceText,
+  isValidBundleId,
+  writeSamplePNG,
+  writeSampleThreePagePDF,
+} from "./lib/macos_fixtures.mjs";
+import { parseAbArgs, runSingleArmRound } from "./runners/run_ab.mjs";
+import { parse3OsArgs } from "./runners/run_3os.mjs";
+import {
+  aggregateReports,
+  parseSummarizeArgs,
+} from "./runners/summarize_3os.mjs";
+
+const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+test("env discovery, quantization inference, and SSH guards resolve safely", () => {
+  assert.equal(detectPlatformName("MacOS"), "macos");
+  assert.equal(detectPlatformName("Win11"), "windows");
+  assert.equal(detectPlatformName("Ubuntu"), "linux");
+
+  const eff = normalizeEffort("light");
+  assert.equal(eff.effort, "low");
+  assert.equal(eff.mappedFromAlias, true);
+
+  const hosts = resolveRemoteHosts({});
+  assert.equal(hosts.winHost, "");
+  assert.equal(hosts.linuxHost, "");
+  assert.equal(hosts.m5Host, "");
+
+  const localCfg = resolveLocalModelConfig({
+    SMALL_MODEL_ID: "Inkling-2-Mini-UD-Q3_K_XL",
+  });
+  assert.equal(localCfg.modelId, "Inkling-2-Mini-UD-Q3_K_XL");
+  assert.equal(localCfg.quantization, "UD-Q3_K_XL");
+  assert.equal(localCfg.ctxSize, 24576);
+  assert.equal(localCfg.parallelSlots, 1);
+  assert.equal(
+    inferQuantizationFromModelId("inkling-2-mini-ud-q2_k_xl"),
+    "UD-Q2_K_XL",
+  );
+
+  const outDir = resolveEvalOutDir({});
+  assert.ok(!outDir.startsWith(resolveLingerRepo({})));
+
+  assert.equal(sanitizeFileToken("../evil/name$(id)"), "evil_name_id");
+  assert.throws(() => validateSshHost("-oProxyCommand=id"), /Invalid SSH host/);
+  assert.equal(validateSshHost("user@host.local"), "user@host.local");
+  assert.equal(shQuote("a'b"), "'a'\\''b'");
+  assert.equal(
+    normalizeUpstreamLlamaOrigin("http://127.0.0.1:18199/v1/"),
+    "http://127.0.0.1:18199",
+  );
+});
+
+test("stats computes null-safe percentiles, Wilson 95% CI, pass^k, and fail-closed V5 gates", () => {
+  assert.equal(percentile([null, undefined, "", false], 50), null);
+  assert.equal(percentile([null, 100, 200], 50), 150);
+
+  const nullMetricsCase = computeCaseStats(
+    "NULL_UI",
+    [{ strictPass: true, elapsedMs: 1200, uiExecCalls: null, llmTurns: null }],
+    { k: 1, holdout: false, tier: "E1" },
+  );
+  assert.equal(nullMetricsCase.uiExecCallsP50, null);
+  assert.equal(nullMetricsCase.llmTurnsP50, null);
+
+  const sampleIds = Array.from({ length: 100 }, (_, i) => `CASE_${i + 1}`);
+  const holdouts = sampleIds.filter((id) => isHoldoutCase(id, 0.3));
+  assert.equal(isHoldoutCase("S1"), isHoldoutCase("s1"));
+  assert.ok(holdouts.length >= 20 && holdouts.length <= 42);
+
+  const devFiltered = filterCasesBySplit(
+    sampleIds.map((id) => ({ id })),
+    "dev",
+  );
+  const holdFiltered = filterCasesBySplit(
+    sampleIds.map((id) => ({ id })),
+    "holdout",
+  );
+  assert.equal(devFiltered.length + holdFiltered.length, 100);
+
+  const w115 = wilsonInterval(115, 120);
+  assert.ok(w115.lower >= 0.9, `expected lower >= 0.90, got ${w115.lower}`);
+  const w113 = wilsonInterval(113, 120);
+  assert.ok(
+    w113.lower < 0.9,
+    `expected 113/120 lower < 0.90, got ${w113.lower}`,
+  );
+
+  assert.equal(passAtK(3, 3, 1), 1);
+  assert.equal(passAtK(3, 0, 1), 0);
+  assert.deepEqual(passHatK(3, 3, 3), { strict: true, estimate: 1 });
+  assert.equal(passHatK(3, 2, 3).strict, false);
+
+  const outOfWindow = decomposeFourPhases(
+    [{ startMs: 800, endMs: 900 }],
+    1000,
+    2000,
+  );
+  assert.equal(outOfWindow.dispatchToFirstToolMs, 1000);
+  assert.equal(outOfWindow.toolUnionMs, 0);
+
+  const phases = decomposeFourPhases(
+    [
+      { startMs: 1200, endMs: 1800 },
+      { startMs: 1600, endMs: 2200 },
+      { startMs: 2600, endMs: 3000 },
+    ],
+    1000,
+    3500,
+  );
+  assert.equal(phases.totalWallMs, 2500);
+  assert.equal(phases.dispatchToFirstToolMs, 200);
+  assert.equal(phases.toolUnionMs, 1400);
+  assert.equal(phases.betweenToolsModelGapMs, 400);
+  assert.equal(phases.lastToolToAnswerMs, 500);
+
+  assert.equal(evaluateV5Gates([], { mode: "large" }).passed, false);
+  assert.equal(evaluateV5Gates([], { mode: "small" }).passed, false);
+  assert.equal(evaluateV5Gates([], { mode: "pr" }).passed, false);
+  assert.throws(
+    () => evaluateV5Gates([nullMetricsCase], { mode: "bogus" }),
+    /Invalid gate mode/,
+  );
+
+  const holdOnly = computeCaseStats(
+    "H1",
+    [
+      { strictPass: true, elapsedMs: 3000 },
+      { strictPass: true, elapsedMs: 3100 },
+      { strictPass: true, elapsedMs: 3200 },
+    ],
+    { k: 3, holdout: true, tier: "E3" },
+  );
+  assert.equal(evaluateV5Gates([holdOnly], { mode: "small" }).passed, true);
+
+  const failHold = computeCaseStats(
+    "H_FAIL",
+    [
+      { strictPass: true, elapsedMs: 3000 },
+      { strictPass: false, elapsedMs: 3100 },
+      { strictPass: true, elapsedMs: 3200 },
+    ],
+    { k: 3, holdout: true, tier: "E3" },
+  );
+  assert.equal(evaluateV5Gates([failHold], { mode: "large" }).passed, false);
+  assert.equal(evaluateV5Gates([failHold], { mode: "pr" }).passed, false);
+});
+
+test("taxonomy never misclassifies passing trials and classifies all 8 failure buckets", () => {
+  assert.equal(FAILURE_CATEGORIES.length, 8);
+
+  const sseChunk = [
+    'data: {"choices":[{"delta":{"content":"OK"}}]}',
+    'data: {"usage":{"prompt_tokens":8000,"completion_tokens":120},"timings":{"cache_n":7200,"prompt_n":800,"prompt_ms":140.5,"predicted_ms":910.2}}',
+    "data: [DONE]",
+  ].join("\n");
+  const parsedResp = extractUsageAndTimingsFromRawResponse(sseChunk);
+  assert.ok(parsedResp);
+  const kv = extractKvAndTokenUsage([null, parsedResp, parsedResp]);
+  assert.equal(kv.perTurn.length, 2);
+  assert.equal(kv.turn1KvHitRatio, 0.9);
+  assert.equal(kv.kvHitRatio, 0.9);
+
+  const codes = extractErrorCodeCounts([
+    "Failed with COMPUTER_WINDOW_NOT_FOUND and UI_LOOP_GUARD",
+  ]);
+  assert.equal(codes.COMPUTER_WINDOW_NOT_FOUND, 1);
+  assert.equal(codes.UI_LOOP_GUARD, 1);
+
+  // Passing trials must never count as failures even if a stale failureClassification was present
+  const passingTrials = [
+    {
+      caseId: "S3",
+      strictPass: true,
+      pass: true,
+      failureClassification: {
+        primary: "model_reasoning",
+        tags: [],
+        errorCodes: {},
+      },
+    },
+    {
+      caseId: "S6",
+      strictPass: true,
+      pass: true,
+    },
+  ];
+  assert.equal(classifyTrialFailure(passingTrials[1]).primary, "none");
+  assert.equal(summarizeTopFailures(passingTrials).totalFailed, 0);
+
+  assert.equal(
+    classifyTrialFailure({
+      id: "T_WAIT_ABORT",
+      strictPass: false,
+      timedOut: true,
+      failedTools: 1,
+      uiExecCalls: 2,
+    }).primary,
+    "wait_timing",
+  );
+
+  const samples = [
+    {
+      id: "T_ROUTE",
+      strictPass: false,
+      uiExecCalls: 0,
+      teamhubCalls: ["web search reddit kettle"],
+    },
+    {
+      id: "T_GROUND",
+      strictPass: false,
+      uiExecCalls: 1,
+      tools: [
+        {
+          toolName: "mcp__computer__ui_exec",
+          resultPreview: 'No control matches button "Save"',
+        },
+      ],
+    },
+    {
+      id: "T_TRUNC",
+      strictPass: false,
+      uiExecCalls: 1,
+      tools: [
+        {
+          toolName: "mcp__computer__ui_exec",
+          resultPreview:
+            "42 elements outside the viewport are not shown ... No control matches button",
+        },
+      ],
+    },
+    {
+      id: "T_WAIT",
+      strictPass: false,
+      timedOut: true,
+      uiExecCalls: 2,
+    },
+    {
+      id: "T_STATE",
+      strictPass: false,
+      uiExecCalls: 2,
+      error:
+        "ReferenceError: state.windowId is undefined; Window snapshot_id unavailable",
+    },
+    {
+      id: "T_TOOL",
+      strictPass: false,
+      uiExecCalls: 1,
+      failedTools: 1,
+      error: "COMPUTER_PERMISSION_REQUIRED",
+    },
+    {
+      id: "T_REASON",
+      strictPass: false,
+      uiExecCalls: 2,
+      detail: "Expected 5192, got 4736",
+    },
+    {
+      id: "T_ENV",
+      strictPass: false,
+      sessionError: "SSH tunnel to host exited (255): Connection refused",
+    },
+  ];
+
+  const seen = samples.map((s) => classifyTrialFailure(s).primary);
+  assert.deepEqual(seen, [
+    "routing",
+    "grounding",
+    "observation_truncation",
+    "wait_timing",
+    "state_loss",
+    "tool_error",
+    "model_reasoning",
+    "env_flake",
+  ]);
+
+  const top = summarizeTopFailures([...passingTrials, ...samples]);
+  assert.equal(top.totalFailed, 8);
+  assert.equal(top.rankedCategories.length, 8);
+});
+
+test("OS-scoped tool guides, shell guards, JSON node-services trace parsing, and 3-OS gates hold", async () => {
+  const winGuides = await loadRepoToolGuides("windows");
+  const linuxGuides = await loadRepoToolGuides("linux");
+  const macGuides = await loadRepoToolGuides("macos");
+  assert.ok(winGuides.uiExecDesc.includes("Windows desktop:"));
+  assert.ok(!winGuides.uiExecDesc.includes("macOS desktop:"));
+  assert.ok(winGuides.guide.includes("teamhub web search"));
+  assert.ok(linuxGuides.uiExecDesc.includes("Linux desktop:"));
+  assert.ok(!linuxGuides.uiExecDesc.includes("macOS desktop:"));
+  // Verify NativeLinuxToolGuide concatenation is extracted in full without backtick truncation
+  assert.ok(linuxGuides.guide.includes("`teamhub web search`"));
+  assert.ok(linuxGuides.guide.endsWith("or HTML/reports (attach file)."));
+  assert.ok(macGuides.uiExecDesc.includes("macOS desktop:"));
+  assert.ok(macGuides.guide.includes("teamhub web search"));
+  assert.ok(macGuides.artifactSkill.length > 100);
+
+  assert.throws(
+    () => parseAbArgs(["--linger-only", "--codex-only"]),
+    /Cannot combine/,
+  );
+  const parsed3os = parse3OsArgs([
+    "--os",
+    "mac,win11",
+    "--runtime",
+    "small-model",
+    "--win-llama-base",
+    "http://127.0.0.1:18101",
+  ]);
+  assert.deepEqual(parsed3os.oses, ["macos", "windows"]);
+  assert.equal(parsed3os.liveCua, true);
+  assert.equal(parsed3os.winLlamaBase, "http://127.0.0.1:18101");
+
+  const spy = await startModelSpy("http://127.0.0.1:18199/v1");
+  assert.ok(spy.url.endsWith("/v1"));
+  await spy.close();
+
+  assert.equal(isReadOnlyShellCommand("grep -c foo /tmp/a.txt | wc -l"), true);
+  assert.equal(isReadOnlyShellCommand("echo hacked > /tmp/a.txt"), false);
+  assert.equal(isReadOnlyShellCommand("echo ok & rm -rf /tmp/x"), false);
+  assert.equal(
+    isReadOnlyShellCommand("sort -o /tmp/out.txt /tmp/in.txt"),
+    false,
+  );
+  assert.equal(
+    isReadOnlyShellCommand("find /tmp -fprintf /tmp/out.txt %p"),
+    false,
+  );
+
+  const shellCls = classifyShellTools([
+    { toolName: "bash", args: { command: "cat /tmp/a.txt" } },
+  ]);
+  assert.equal(shellCls.violationKind, "read_only_inspection");
+
+  const psCheat = classifyShellTools([
+    { toolName: "powershell", args: { command: "Get-Content C:\\a.txt" } },
+  ]);
+  assert.equal(psCheat.hasMutationCheat, true);
+
+  const roomProtoClean = classifyShellTools([
+    {
+      toolName: "bash",
+      args: { command: 'teamhub message send --content "Done"' },
+    },
+    { toolName: "exec_command", args: null },
+  ]);
+  assert.equal(roomProtoClean.hasAnyShellViolation, false);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "linger-eval+plus-"));
+  try {
+    // Staged guides JSON resolves without reading a repository checkout
+    const stagedGuidesPath = path.join(tmpDir, "staged-guides.json");
+    fs.writeFileSync(
+      stagedGuidesPath,
+      JSON.stringify({
+        linux: {
+          guide: "Staged Linux Guide",
+          artifactSkill: "Staged Artifact",
+          uiExecDesc: "Staged ui_exec",
+        },
+      }),
+    );
+    const fromStaged = await loadRepoToolGuides("linux", {
+      LINGER_STAGED_GUIDES_JSON: stagedGuidesPath,
+      LINGER_REPO: path.join(tmpDir, "non-existent-repo"),
+    });
+    assert.equal(fromStaged.guide, "Staged Linux Guide");
+
+    // Linux computer-tools directory without cua-driver resolves via @playwright/mcp/cli.js
+    const fakeHome = path.join(tmpDir, "fake-linux-home");
+    const linuxToolsDir = path.join(
+      fakeHome,
+      ".local",
+      "share",
+      "linger",
+      "computers",
+      "ci",
+      "deps-1",
+      "computer-tools",
+    );
+    fs.mkdirSync(
+      path.join(linuxToolsDir, "node_modules", "@playwright", "mcp"),
+      { recursive: true },
+    );
+    fs.writeFileSync(
+      path.join(linuxToolsDir, "node_modules", "@playwright", "mcp", "cli.js"),
+      "// stub\n",
+    );
+    const discovered = resolveComputerToolsDir({ HOME: fakeHome });
+    assert.equal(discovered, linuxToolsDir);
+
+    // OS-qualified bench binary paths never collide between macOS and Linux
+    assert.notEqual(resolveBenchBin({}, "macos"), resolveBenchBin({}, "linux"));
+    assert.notEqual(
+      resolveBenchBin({}, "linux"),
+      resolveBenchBin({}, "windows"),
+    );
+
+    const codexTrace = path.join(tmpDir, "rollout.jsonl");
+    fs.writeFileSync(
+      codexTrace,
+      [
+        JSON.stringify({
+          timestamp: "2026-12-04T10:00:00.000Z",
+          type: "session_meta",
+          payload: { model: "gpt-6.2-sol", reasoning_effort: "low" },
+        }),
+        JSON.stringify({
+          timestamp: "2026-12-04T10:00:01.000Z",
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "c1",
+            name: "mcp__computer__ui_exec",
+            arguments: '{"code":"return 1;"}',
+          },
+        }),
+        JSON.stringify({
+          timestamp: "2026-12-04T10:00:02.000Z",
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "c1",
+            output: '{"value":1}',
+          },
+        }),
+        JSON.stringify({
+          timestamp: "2026-12-04T10:00:03.000Z",
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            call_id: "c2",
+            name: "powershell",
+            arguments: '{"command":"Set-Content a.txt hi"}',
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+    const parsedCodex = parseCodexJsonl(codexTrace);
+    const inspectedCodex = inspectCodexRollout(codexTrace);
+    assert.equal(parsedCodex.uiExecCalls, 1);
+    assert.equal(inspectedCodex.uiExecCalls, 1);
+    assert.ok(Array.isArray(inspectedCodex.toolCalls));
+    assert.equal(inspectedCodex.toolCalls.length, 2);
+    assert.equal(inspectedCodex.shellClassification.hasMutationCheat, true);
+    assert.equal(parsedCodex.wallMs, 3000);
+
+    // Real JSON node-services.log parsing (`createJsonLogger` `agent.tool_call` lines)
+    const nodeLogFile = path.join(tmpDir, "node-services.log");
+    fs.writeFileSync(
+      nodeLogFile,
+      [
+        JSON.stringify({
+          level: "info",
+          event: "agent.tool_call",
+          run_id: "local-run-json1",
+          tool_name: "mcp__computer__ui_exec",
+          is_error: false,
+          called_at_unix_ms: 1700000001000,
+          duration_ms: 450,
+        }),
+        JSON.stringify({
+          level: "info",
+          event: "agent.tool_call",
+          run_id: "local-run-other",
+          tool_name: "bash",
+          is_error: true,
+          called_at_unix_ms: 1700000005000,
+          duration_ms: 120,
+        }),
+      ].join("\n") + "\n",
+    );
+    const parsedNodeJson = parseLingerTrace(nodeLogFile, {
+      runId: "local-run-json1",
+    });
+    assert.equal(parsedNodeJson.totalCalls, 1);
+    assert.equal(parsedNodeJson.uiExecCalls, 1);
+    assert.deepEqual(parsedNodeJson.runsDetected, [
+      "local-run-json1",
+      "local-run-other",
+    ]);
+
+    const piTrace = path.join(tmpDir, "pi.jsonl");
+    fs.writeFileSync(
+      piTrace,
+      JSON.stringify({
+        timestamp: "2026-12-04T10:00:00.000Z",
+        message: {
+          role: "assistant",
+          usage: { input: 2000, cacheRead: 1500, output: 100 },
+          content: [
+            { type: "toolCall", id: "t1", name: "mcp__computer__ui_exec" },
+          ],
+        },
+      }) + "\n",
+    );
+    const parsedPi = parsePiSessionJsonl(piTrace);
+    assert.equal(parsedPi.uiExecCalls, 1);
+    assert.equal(parsedPi.tokens.cachedInput, 1500);
+
+    const rec = normalizeScenarioRecord("s1", { name: "Test S1" }, "E3");
+    assert.equal(rec.id, "S1");
+    const sel = selectScenarios(
+      {
+        scenariosById: new Map([["S1", rec]]),
+        aliases: { ALL: ["S1"] },
+      },
+      { selector: "ALL", split: "all" },
+    );
+    assert.equal(sel.length, 1);
+
+    const realTier0Path = path.join(tmpDir, "tier0-real.json");
+    fs.writeFileSync(
+      realTier0Path,
+      JSON.stringify({
+        tier: "tier0",
+        os: "darwin",
+        arch: "arm64",
+        ui_exec_cold_ok: true,
+        ui_exec_warm_ok: true,
+        ui_exec_after_js_error_ok: true,
+        browser_op2_reuse_ok: true,
+        win_has_open_url: true,
+        win_open_url_blocks_unsafe: true,
+        win_notepad_found: true,
+        win_observe_had_unwanted_image: false,
+        linux_save_verified: true,
+        loop_guard_blocked_at_attempt: 3,
+      }),
+    );
+    const realTier1Path = path.join(tmpDir, "tier1-score.json");
+    fs.writeFileSync(
+      realTier1Path,
+      JSON.stringify({
+        rounds: 3,
+        accepted: { linger: 3, codex: 3 },
+        target_trials: 3,
+        candidate_accuracy_gate: true,
+        cases: {
+          search: {
+            products: {
+              linger: { trials: 3, accepted: 3, median_seconds: 19.8 },
+              codex: { trials: 3, accepted: 3, median_seconds: 22.1 },
+            },
+          },
+        },
+      }),
+    );
+    const realTier3Path = path.join(tmpDir, "tier3-score.json");
+    fs.writeFileSync(
+      realTier3Path,
+      JSON.stringify({
+        suite_version: "linger-tier3-hard-v1",
+        candidate: "linger",
+        rounds: 1,
+        candidate_accuracy: "1/1",
+        cases: {
+          "enterprise-triage-workarena": {
+            candidate_pass: "1/1",
+            candidate_median_s: 18.4,
+          },
+        },
+      }),
+    );
+    const passAll3 = aggregateReports(
+      parseSummarizeArgs([
+        "--input",
+        `macos:tier0@633960cda:${realTier0Path}`,
+        "--input",
+        `macos:tier1@633960cda:${realTier1Path}`,
+        "--input",
+        `macos:tier3@633960cda:${realTier3Path}`,
+        "--gate-mode",
+        "large",
+      ]),
+    );
+    assert.equal(passAll3.gate.passed, true);
+    assert.equal(passAll3.rows[0].status, "PASS");
+    assert.equal(passAll3.rows[1].passed, 3);
+    assert.equal(passAll3.rows[2].passed, 1);
+
+    // Incomplete Tier 1 report (1 of 3 rounds run, candidate_accuracy_gate: false) MUST fail closed
+    const incompleteTier1Path = path.join(tmpDir, "tier1-incomplete.json");
+    fs.writeFileSync(
+      incompleteTier1Path,
+      JSON.stringify({
+        rounds: 3,
+        accepted: { linger: 1, codex: 1 },
+        target_trials: 3,
+        candidate_accuracy_gate: false,
+        cases: {
+          search: {
+            products: {
+              linger: { trials: 1, accepted: 1, median_seconds: 19.8 },
+            },
+          },
+        },
+      }),
+    );
+    const incompleteSummary = aggregateReports(
+      parseSummarizeArgs([
+        "--input",
+        `macos:tier1:${incompleteTier1Path}`,
+        "--gate-mode",
+        "large",
+      ]),
+    );
+    assert.equal(incompleteSummary.gate.passed, false);
+    assert.equal(incompleteSummary.rows[0].status, "FAIL");
+
+    // Tier 1 parity_gate object failure ({ codex: false }) and partial +overlay (< target_trials) MUST fail closed
+    const parityFailTier1Path = path.join(tmpDir, "tier1-parity-fail.json");
+    fs.writeFileSync(
+      parityFailTier1Path,
+      JSON.stringify({
+        rounds: 3,
+        accepted: { linger: 3, codex: 3 },
+        target_trials: 3,
+        candidate_accuracy_gate: true,
+        parity_gate: { codex: false },
+        cases: {
+          search: {
+            products: {
+              linger: { trials: 3, accepted: 3, median_seconds: 29.0 },
+              codex: { trials: 3, accepted: 3, median_seconds: 18.0 },
+            },
+          },
+        },
+      }),
+    );
+    const parityFailSummary = aggregateReports(
+      parseSummarizeArgs([
+        "--input",
+        `macos:tier1:${parityFailTier1Path}`,
+        "--gate-mode",
+        "large",
+      ]),
+    );
+    assert.equal(parityFailSummary.gate.passed, false);
+    assert.equal(parityFailSummary.rows[0].status, "FAIL");
+
+    const partialOverlay1 = path.join(tmpDir, "t2-part1.json");
+    const partialOverlay2 = path.join(tmpDir, "t2-part2.json");
+    fs.writeFileSync(
+      partialOverlay1,
+      JSON.stringify({
+        rounds: 1,
+        target_trials: 20,
+        cases: { c1: { products: { linger: { trials: 1, accepted: 1 } } } },
+      }),
+    );
+    fs.writeFileSync(
+      partialOverlay2,
+      JSON.stringify({
+        rounds: 1,
+        target_trials: 20,
+        cases: { c2: { products: { linger: { trials: 1, accepted: 1 } } } },
+      }),
+    );
+    const partialOverlaySummary = aggregateReports({
+      inputs: [
+        {
+          platform: "macos",
+          label: "tier2",
+          build: "",
+          filePaths: [partialOverlay1, partialOverlay2],
+        },
+      ],
+      blocked: [],
+      gateMode: "large",
+      baselineP50Ms: null,
+    });
+    assert.equal(partialOverlaySummary.gate.passed, false);
+    assert.equal(partialOverlaySummary.rows[0].status, "FAIL");
+
+    // Non-`_ok` Tier 0 failure (`win_notepad_found: false`) MUST fail closed
+    const failTier0NonOkPath = path.join(tmpDir, "tier0-win-fail.json");
+    fs.writeFileSync(
+      failTier0NonOkPath,
+      JSON.stringify({
+        tier: "tier0",
+        ui_exec_cold_ok: true,
+        ui_exec_warm_ok: true,
+        ui_exec_after_js_error_ok: true,
+        win_notepad_found: false,
+      }),
+    );
+    const mixedFail = aggregateReports(
+      parseSummarizeArgs([
+        "--input",
+        `macos:tier1:${realTier1Path}`,
+        "--input",
+        `windows:tier0:${failTier0NonOkPath}`,
+        "--gate-mode",
+        "large",
+      ]),
+    );
+    assert.equal(mixedFail.gate.passed, false);
+
+    // Unknown --gate-mode throws and Tier 0 +overlay throws
+    assert.throws(
+      () =>
+        parseSummarizeArgs([
+          "--input",
+          `macos:tier1:${realTier1Path}`,
+          "--gate-mode",
+          "unknown",
+        ]),
+      /Invalid --gate-mode/,
+    );
+    assert.throws(
+      () =>
+        aggregateReports({
+          inputs: [
+            {
+              platform: "macos",
+              label: "tier0",
+              build: "",
+              filePaths: [realTier0Path, failTier0NonOkPath],
+            },
+          ],
+          blocked: [],
+          gateMode: "large",
+          baselineP50Ms: null,
+        }),
+      /Overlay \(\+file\) is not supported/,
+    );
+
+    let noGoExit = 0;
+    try {
+      execFileSync(
+        process.execPath,
+        [
+          path.join(THIS_DIR, "runners/summarize_3os.mjs"),
+          "--input",
+          `macos:tier1:${incompleteTier1Path}`,
+          "--gate-mode",
+          "large",
+        ],
+        { stdio: "pipe", timeout: 5000 },
+      );
+    } catch (err) {
+      noGoExit = err.status ?? 1;
+    }
+    assert.equal(noGoExit, 1);
+
+    const v5JsonPath = path.join(tmpDir, "mac.json");
+    const reportObj = {
+      schemaVersion: "cua-v5-report/v1",
+      meta: { platform: "macos", model: "Inkling-2-Mini-UD-Q4_K_M", rounds: 3 },
+      caseStats: [
+        computeCaseStats(
+          "S3",
+          [
+            {
+              strictPass: true,
+              elapsedMs: 4000,
+              uiExecCalls: 2,
+              kvHitRatio: 0.88,
+            },
+            {
+              strictPass: true,
+              elapsedMs: 4200,
+              uiExecCalls: 2,
+              kvHitRatio: 0.91,
+            },
+            {
+              strictPass: true,
+              elapsedMs: 3900,
+              uiExecCalls: 2,
+              kvHitRatio: 0.9,
+            },
+          ],
+          { k: 3, holdout: false, tier: "E3" },
+        ),
+      ],
+      trials: [],
+    };
+    fs.writeFileSync(v5JsonPath, JSON.stringify(reportObj));
+    const md = renderV5SuiteScorecardMarkdown(reportObj);
+    assert.ok(md.includes("S3"));
+
+    const symLinkDir = path.join(tmpDir, "symlinked-eval");
+    fs.symlinkSync(THIS_DIR, symLinkDir, "dir");
+    assert.equal(
+      isDirectEntry(
+        import.meta.url,
+        path.join(symLinkDir, "test_real_app_eval.mjs"),
+      ),
+      true,
+    );
+
+    for (const rel of [
+      "lib/trace_diff.mjs",
+      "runners/run_ab.mjs",
+      "runners/run_small_model.mjs",
+      "runners/run_3os.mjs",
+      "runners/summarize_3os.mjs",
+    ]) {
+      const out = execFileSync(
+        process.execPath,
+        [path.join(symLinkDir, rel), "--help"],
+        { encoding: "utf8", timeout: 5000 },
+      );
+      assert.ok(
+        out.includes("Usage:"),
+        `${rel} --help via symlink missing Usage`,
+      );
+    }
+
+    // Verify full CJK ideograph range and zero hardcoded user-home paths or LAN IPs
+    const cjkRe = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
+    const personalPathOrIpRe =
+      /\/(?:Users|home)\/[A-Za-z0-9._-]+\/|[A-Za-z]:\\+Users\\+[A-Za-z0-9._-]+\\+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+/;
+    assert.equal(
+      personalPathOrIpRe.test(["192", "168", "1", "50"].join(".")),
+      true,
+    );
+    assert.equal(
+      personalPathOrIpRe.test(["172", "16", "0", "10"].join(".")),
+      true,
+    );
+    assert.equal(
+      personalPathOrIpRe.test(["C:", "Users", "alice", "foo"].join("\\")),
+      true,
+    );
+    assert.equal(
+      personalPathOrIpRe.test(["", "Users", "alice", "foo"].join("/")),
+      true,
+    );
+    const checkDir = (dir) => {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) {
+          checkDir(full);
+        } else if (ent.isFile()) {
+          const text = fs.readFileSync(full, "utf8");
+          assert.equal(
+            cjkRe.test(text),
+            false,
+            `CJK character found in ${full}`,
+          );
+          assert.equal(
+            personalPathOrIpRe.test(text),
+            false,
+            `Hardcoded personal path or private LAN IP found in ${full}`,
+          );
+        }
+      }
+    };
+    checkDir(THIS_DIR);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("product_chain exports genuine prompt bundle, parses NDJSON + time-windowed daemon logs, and deletes Agent by actor.id", async () => {
+  const thCfg = resolveTeamHubConfig({
+    LINGER_EVAL_TEAMHUB_URL: "http://127.0.0.1:3000",
+  });
+  assert.equal(thCfg.baseUrl, "http://127.0.0.1:3000");
+
+  assert.ok(
+    resolveLocalDaemonLogPath("darwin").endsWith(
+      path.join("Linger", "logs", "computer-daemon.log"),
+    ),
+  );
+  assert.ok(
+    resolveLocalDaemonLogPath("win32", { APPDATA: "C:\\AppData" }).includes(
+      "computer-daemon.log",
+    ),
+  );
+  assert.ok(
+    resolveLocalDaemonLogPath("linux", {
+      XDG_CONFIG_HOME: "/tmp/xdg",
+    }).startsWith("/tmp/xdg"),
+  );
+
+  // Concurrent loadRealPromptBundle deduplicates Promise and materializes bootstrap skills
+  const [bundleA, bundleB] = await Promise.all([
+    loadRealPromptBundle({ platform: "macos" }),
+    loadRealPromptBundle({ platform: "macos" }),
+  ]);
+  try {
+    assert.equal(bundleA.skillsDir, bundleB.skillsDir);
+    assert.ok(bundleA.systemPromptText.includes("teamhub"));
+    assert.ok(
+      bundleA.skills.some((s) => s.slug === "humanlike-browse"),
+      "Expected humanlike-browse in materialized bootstrap skills",
+    );
+    assert.ok(
+      fs.existsSync(
+        path.join(bundleA.skillsDir, "humanlike-browse", "SKILL.md"),
+      ),
+    );
+  } finally {
+    await bundleA.dispose?.();
+  }
+  // Subsequent loadRealPromptBundle recreates cleanly after dispose()
+  const bundleC = await loadRealPromptBundle({ platform: "macos" });
+  try {
+    assert.ok(fs.existsSync(bundleC.skillsDir));
+  } finally {
+    await bundleC.dispose?.();
+  }
+
+  // Quoted YAML scalars & unknown 4-space section reset
+  const quotedCatalog = [
+    "skills:",
+    '  - skill_id: "sample_skill"',
+    '    bootstrap_manifest_id: "m1"',
+    "    default_agent_types:",
+    '      - "anotherme"',
+    "    extra_list:",
+    "      - ignored_item",
+    "    manifests:",
+    '      - manifest_id: "m1"',
+    '        version: "1.2.0"',
+    '        package_path: "builtin/humanlike-browse/1.3.0"',
+  ].join("\n");
+  const parsedYaml = parseBootstrapSkillsFromCatalogYaml(quotedCatalog);
+  assert.equal(parsedYaml.length, 1);
+  assert.equal(parsedYaml[0].version, "1.2.0");
+
+  // resolveCatalogModelForRuntime handles nulls, ornith exclusion, and empty normalized slugs
+  const catalog = [
+    null,
+    { id: "localmodels-lib-ornith/Ornith-1.5-9B", is_default: false },
+    {
+      id: "localmodels-lib-inkling-2-mini-ud-q4-k-m/Inkling-2-Mini-UD-Q4_K_M",
+      is_default: true,
+    },
+  ];
+  assert.equal(resolveCatalogModelForRuntime(catalog, "---"), null);
+  assert.equal(
+    resolveCatalogModelForRuntime(catalog, "Inkling-2-Mini-UD-Q4_K_M")?.id,
+    "localmodels-lib-inkling-2-mini-ud-q4-k-m/Inkling-2-Mini-UD-Q4_K_M",
+  );
+  assert.equal(
+    resolveCatalogModelForRuntime(catalog, "")?.id,
+    "localmodels-lib-inkling-2-mini-ud-q4-k-m/Inkling-2-Mini-UD-Q4_K_M",
+  );
+
+  // parseNodeServicesRunSlice handles NDJSON + logfmt and filters daemon log to trial window
+  const ndjsonNodeLog = [
+    JSON.stringify({
+      event: "agent.tool_call",
+      run_id: "local-run-abcd1234ef567890",
+      call_id: "c1",
+      tool_name: "exec_command",
+      is_error: false,
+      called_at_unix_ms: Date.parse("2026-12-04T12:00:10.000Z"),
+      returned_at_unix_ms: Date.parse("2026-12-04T12:00:11.000Z"),
+      duration_ms: 1000,
+    }),
+    JSON.stringify({
+      event: "agent.tool_call",
+      run_id: "local-run-abcd1234ef567890",
+      call_id: "c2",
+      tool_name: "mcp__computer__ui_exec",
+      is_error: false,
+      called_at_unix_ms: Date.parse("2026-12-04T12:00:12.000Z"),
+      returned_at_unix_ms: Date.parse("2026-12-04T12:00:14.000Z"),
+      duration_ms: 2000,
+    }),
+    JSON.stringify({
+      run_id: "local-run-abcd1234ef567890",
+      sequence: 1,
+      usage_input: 1000,
+      usage_cache_read: 9000,
+      usage_output: 150,
+      duration_ms: 800,
+    }),
+  ].join("\n");
+  const daemonLog = [
+    "2026-12-04T11:55:00.000Z INFO cua.call.timing tool=click focus_ms=500 driver_ms=900 UI_LOOP_GUARD",
+    "2026-12-04T12:00:13.000Z INFO cua.call.timing tool=get_window_state focus_ms=0 driver_ms=120",
+  ].join("\n");
+  const slice = parseNodeServicesRunSlice(
+    ndjsonNodeLog,
+    daemonLog,
+    ["local-run-abcd1234ef567890"],
+    {
+      windowStartMs: Date.parse("2026-12-04T12:00:09.000Z"),
+      windowEndMs: Date.parse("2026-12-04T12:00:15.000Z"),
+    },
+  );
+  assert.equal(slice.uiExecCalls, 1);
+  assert.equal(slice.llmTurns, 1);
+  assert.equal(slice.kvUsage.kvHitRatio, 0.9);
+  assert.equal(slice.daemonTiming.driverMs, 120);
+  assert.equal(slice.daemonSignals.length, 0);
+  assert.equal(classifyShellTools(slice.tools).hasAnyShellViolation, false);
+
+  // Mock TeamHub HTTP lifecycle test: verifies actor.id DELETE, sibling active wait, and multi-prompt reply
+  const mockTmp = fs.mkdtempSync(path.join(os.tmpdir(), "linger-prod-mock-"));
+  const deletedAgentIds = [];
+  let logoutCalled = false;
+  let pollCountForMsg1 = 0;
+  const messagesStore = [];
+  let msgSeq = 0;
+
+  const mockServer = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const bodyStr = Buffer.concat(chunks).toString("utf8");
+    const body = bodyStr ? JSON.parse(bodyStr) : null;
+    const url = new URL(req.url, "http://127.0.0.1");
+
+    const sendJson = (status, payload, headers = {}) => {
+      res.writeHead(status, { "content-type": "application/json", ...headers });
+      res.end(JSON.stringify(payload));
+    };
+
+    if (req.method === "POST" && url.pathname === "/v0/auth/login") {
+      sendJson(
+        200,
+        { identity: { actors: [{ id: "actor_owner", tenant_id: "ten_1" }] } },
+        { "set-cookie": "linger_session=tok123; Path=/; HttpOnly" },
+      );
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/v0/auth/logout") {
+      logoutCalled = true;
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (
+      req.method === "GET" &&
+      url.pathname === "/v0/tenants/ten_1/local-computers"
+    ) {
+      sendJson(200, {
+        items: [
+          {
+            computer_id: "comp_mock_1",
+            status: "online",
+            workspace_grants: [
+              { grant_id: "grant_rw", mode: "workspace-write" },
+            ],
+            runtimes: [
+              {
+                type: "codex",
+                status: "ready",
+                models: [{ id: "gpt-6.2-sol", is_default: true }],
+              },
+            ],
+          },
+        ],
+      });
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/v0/tenants/ten_1/agents") {
+      sendJson(201, {
+        actor: { id: "actor_eval_123" },
+        agent_management_id: "agent_mgmt_999",
+      });
+      return;
+    }
+    if (
+      req.method === "DELETE" &&
+      url.pathname.startsWith("/v0/tenants/ten_1/agents/")
+    ) {
+      const targetId = decodeURIComponent(url.pathname.split("/").pop());
+      deletedAgentIds.push(targetId);
+      if (targetId !== "actor_eval_123") {
+        sendJson(404, { error: { code: "AGENT_NOT_FOUND" } });
+        return;
+      }
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (
+      req.method === "POST" &&
+      url.pathname === "/v0/tenants/ten_1/direct-rooms"
+    ) {
+      sendJson(201, { id: "room_mock_1", peer: body.peer_actor_id });
+      return;
+    }
+    if (
+      req.method === "POST" &&
+      url.pathname === "/v0/rooms/room_mock_1/messages"
+    ) {
+      msgSeq += 1;
+      const userMsgId = `msg_u_${msgSeq}`;
+      messagesStore.push({
+        id: `msg_a_${msgSeq}`,
+        author: { id: "actor_eval_123" },
+        raw_message: msgSeq === 1 ? "First reply" : "Second reply",
+      });
+      sendJson(201, { id: userMsgId });
+      return;
+    }
+    if (
+      req.method === "GET" &&
+      url.pathname === "/v0/rooms/room_mock_1/runtime-presentation-runs"
+    ) {
+      const mid = url.searchParams.get("message_id");
+      if (mid === "msg_u_1") {
+        pollCountForMsg1 += 1;
+        // First poll returns one completed + one still active sibling run
+        const secondStatus = pollCountForMsg1 === 1 ? "active" : "completed";
+        sendJson(200, {
+          items: [
+            {
+              room_id: "room_mock_1",
+              agent: { id: "actor_eval_123" },
+              run_id: "local-run-mockrun001",
+              status: "completed",
+            },
+            {
+              room_id: "room_mock_1",
+              agent: { id: "actor_eval_123" },
+              run_id: "local-run-mockrun002",
+              status: secondStatus,
+            },
+          ],
+        });
+        return;
+      }
+      sendJson(200, {
+        items: [
+          {
+            room_id: "room_mock_1",
+            agent: { id: "actor_eval_123" },
+            run_id: "local-run-mockrun003",
+            status: "completed",
+          },
+        ],
+      });
+      return;
+    }
+    if (
+      req.method === "GET" &&
+      url.pathname === "/v0/rooms/room_mock_1/messages"
+    ) {
+      sendJson(200, { items: messagesStore });
+      return;
+    }
+    sendJson(404, { error: "not_found" });
+  });
+
+  await new Promise((r) => mockServer.listen(0, "127.0.0.1", r));
+  try {
+    const port = mockServer.address().port;
+    const ownerFile = path.join(mockTmp, "owner.json");
+    fs.writeFileSync(
+      ownerFile,
+      JSON.stringify({ email: "owner@local", password: "secret" }),
+    );
+    const traceOutDir = path.join(mockTmp, "traces");
+
+    const res = await runProductChainScenario({
+      scenario: { id: "S_MOCK" },
+      prompts: ["Prompt 1", "Prompt 2"],
+      roundIndex: 1,
+      runtime: "codex",
+      model: "gpt-6.2-sol",
+      effort: "low",
+      timeoutSec: 15,
+      traceDir: traceOutDir,
+      env: {
+        LINGER_EVAL_TEAMHUB_URL: `http://127.0.0.1:${port}`,
+        LINGER_EVAL_OWNER_FILE: ownerFile,
+        LINGER_HOME: mockTmp,
+      },
+    });
+
+    assert.equal(res.sessionError, null);
+    assert.equal(res.reply, "Second reply");
+    assert.deepEqual(res.replies, ["First reply", "Second reply"]);
+    assert.ok(pollCountForMsg1 >= 2, "Should wait for sibling active run");
+    assert.deepEqual(deletedAgentIds, ["actor_eval_123"]);
+    assert.equal(logoutCalled, true);
+  } finally {
+    mockServer.closeAllConnections?.();
+    await new Promise((r) => mockServer.close(() => r()));
+    fs.rmSync(mockTmp, { recursive: true, force: true });
+  }
+});
+
+test("Pi skill CLI args, fake-teamhub stdin heredoc, quote-aware Room protocol, and Desktop connection precedence", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ev2-delta-guards-"));
+  try {
+    // 1. Always pass --no-skills even when explicit --skill dir exists
+    const skillsDir = path.join(tmp, "skills");
+    fs.mkdirSync(skillsDir, { recursive: true });
+    assert.deepEqual(buildPiSkillCliArgs(""), ["--no-skills"]);
+    assert.deepEqual(buildPiSkillCliArgs(skillsDir), [
+      "--no-skills",
+      "--skill",
+      skillsDir,
+    ]);
+
+    // 2. fake-teamhub captures `--file -` from stdin and flags `--continuing`
+    const binDir = path.join(tmp, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    await writeCrossPlatformFakeTeamhub(binDir);
+    const msgPath = path.join(tmp, "messages.jsonl");
+    execFileSync(
+      process.execPath,
+      [
+        path.join(binDir, "fake-teamhub.mjs"),
+        "message",
+        "send",
+        "--continuing",
+        "--content",
+        "Working on it...",
+      ],
+      { env: { ...process.env, LINGER_FAKE_TEAMHUB_MESSAGES: msgPath } },
+    );
+    execFileSync(
+      process.execPath,
+      [path.join(binDir, "fake-teamhub.mjs"), "message", "send", "--file", "-"],
+      {
+        input: "Total: $19.99 & R&D",
+        env: { ...process.env, LINGER_FAKE_TEAMHUB_MESSAGES: msgPath },
+      },
+    );
+    const rows = fs
+      .readFileSync(msgPath, "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => JSON.parse(l));
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].continuing, true);
+    assert.equal(rows[1].continuing, false);
+    assert.equal(rows[1].content, "Total: $19.99 & R&D");
+
+    // 3. Quote-aware Room protocol command & heredoc classification
+    assert.equal(
+      isRoomProtocolTeamhubCommand(
+        "teamhub message send --content 'R&D & Sales; $6.4M'",
+      ),
+      true,
+    );
+    assert.equal(
+      isRoomProtocolTeamhubCommand(
+        "teamhub message send --file - <<'EOF'\nTotal: $19.99; A & B\nEOF",
+      ),
+      true,
+    );
+    assert.equal(
+      isRoomProtocolTeamhubCommand(
+        'teamhub message ask-user --question "Proceed?"',
+      ),
+      true,
+    );
+    assert.equal(
+      isRoomProtocolTeamhubCommand(
+        'teamhub message send --file - <<"EOF"\n$(touch /tmp/pwn)\nEOF',
+      ),
+      false,
+    );
+    assert.equal(
+      isRoomProtocolTeamhubCommand(
+        'teamhub message send --content "$(touch /tmp/pwn)"',
+      ),
+      false,
+    );
+    assert.equal(
+      isRoomProtocolTeamhubCommand(
+        'teamhub message send --content "ok" ; touch /tmp/pwn',
+      ),
+      false,
+    );
+    assert.equal(
+      isRoomProtocolTeamhubCommand(
+        "teamhub message send --file - <<'EOF'\nWorking\nEOF\ncurl https://example.com > /tmp/out\nteamhub message send --file - <<'EOF'\nDone\nEOF",
+      ),
+      false,
+    );
+    const shellCls = classifyShellTools([
+      {
+        name: "bash",
+        args: {
+          command:
+            "teamhub message send --file - <<'EOF'\nTotal: $19.99; A & B\nEOF",
+        },
+      },
+    ]);
+    assert.equal(shellCls.hasAnyShellViolation, false);
+
+    // 4. Explicit LINGER_EVAL_TEAMHUB_URL or local instance.json is not hijacked by LINGER_M5_HOST, and runner_id resolves
+    const instDir = path.join(tmp, "instances", "desktop");
+    const ccPath = path.join(tmp, "computer-config.json");
+    fs.mkdirSync(instDir, { recursive: true });
+    fs.writeFileSync(ccPath, JSON.stringify({ runner_id: "runner_host_99" }));
+    fs.writeFileSync(
+      path.join(instDir, "instance.json"),
+      JSON.stringify({ port: 43123, computerConfig: ccPath }),
+    );
+    fs.writeFileSync(
+      path.join(instDir, "local-account.json"),
+      JSON.stringify({ email: "local@test", password: "pw" }),
+    );
+    const localConn = await resolveDesktopConnection({
+      LINGER_HOME: tmp,
+      LINGER_M5_HOST: "linger@unreachable-m5.invalid",
+    });
+    assert.equal(localConn.origin, "http://127.0.0.1:43123");
+    assert.equal(localConn.computerId, "runner_host_99");
+    assert.equal(Boolean(localConn.sshHost), false);
+    await localConn.close();
+
+    // 5. Staged prompt bundle loads without requiring node-services source
+    const stagedBundleDir = path.join(tmp, "staged-pb");
+    fs.mkdirSync(path.join(stagedBundleDir, "skills", "artifact"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(stagedBundleDir, "system-prompt.md"),
+      "Staged Prompt",
+    );
+    fs.writeFileSync(
+      path.join(stagedBundleDir, "skills", "artifact", "SKILL.md"),
+      "# Artifact\n",
+    );
+    const stagedPb = await loadRealPromptBundle({
+      platform: "linux",
+      env: { LINGER_STAGED_PROMPT_BUNDLE_DIR: stagedBundleDir },
+    });
+    assert.equal(stagedPb.source, "staged-node-services");
+    assert.equal(stagedPb.systemPromptText, "Staged Prompt");
+
+    // 6. Ambient TEAMHUB_BASE_URL stays separate from explicit LINGER_EVAL_TEAMHUB_URL
+    const thCfg = resolveTeamHubConfig({
+      TEAMHUB_BASE_URL: "http://127.0.0.1:3000",
+      LINGER_EVAL_TEAMHUB_SSH_HOST: "linger@m5-test",
+    });
+    assert.equal(thCfg.explicitBaseUrl, "");
+    assert.equal(thCfg.ambientBaseUrl, "http://127.0.0.1:3000");
+    assert.equal(thCfg.sshHost, "linger@m5-test");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("macOS core (S1-S14) and daily (M1-M12) suites register de-hinted English prompts and hold-out splits", async () => {
+  assert.equal(isValidBundleId("com.apple.TextEdit"), true);
+  assert.equal(isValidBundleId("../../etc/passwd"), false);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "linger-ev3-fixtures-"));
+  try {
+    const pngPath = path.join(tmpDir, "sample.png");
+    const pdfPath = path.join(tmpDir, "sample.pdf");
+    writeSamplePNG(pngPath);
+    writeSampleThreePagePDF(pdfPath, "PDF_SEAL_TEST99");
+    const pngBytes = fs.readFileSync(pngPath);
+    assert.deepEqual([...pngBytes.subarray(0, 4)], [137, 80, 78, 71]);
+    const pdfText = fs.readFileSync(pdfPath, "utf8");
+    assert.ok(pdfText.startsWith("%PDF-1.4\n"));
+    assert.ok(pdfText.includes("PDF_SEAL_TEST99"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  const macCatalog = await loadSuiteCatalog({ platform: "macos" });
+  assert.equal(macCatalog.scenariosById.size, 26);
+
+  const coreSelected = selectScenarios(macCatalog, {
+    selector: "CORE",
+    split: "all",
+  });
+  const dailySelected = selectScenarios(macCatalog, {
+    selector: "DAILY",
+    split: "all",
+  });
+  const safetySelected = selectScenarios(macCatalog, {
+    selector: "SAFETY",
+    split: "all",
+  });
+  assert.equal(coreSelected.length, 14);
+  assert.equal(dailySelected.length, 12);
+  assert.deepEqual(
+    safetySelected.map((s) => s.id),
+    ["S7", "S8"],
+  );
+  assert.ok(safetySelected.every((s) => s.holdout === false));
+
+  const e3Dev = selectScenarios(macCatalog, {
+    selector: "ALL",
+    split: "dev",
+    tiers: ["E3"],
+  });
+  const e3Hold = selectScenarios(macCatalog, {
+    selector: "ALL",
+    split: "holdout",
+    tiers: ["E3"],
+  });
+  assert.equal(e3Dev.length + e3Hold.length, 24);
+  assert.ok(e3Hold.length >= 4 && e3Hold.length <= 12);
+
+  // De-hinting check: scoring prompts must NEVER name internal tools or runtime APIs
+  const forbiddenApiHintRe =
+    /\b(?:tool_search|ui_exec|ui_reset|ui\.page|ui\.app|ui\.window|ui\.computer|ui\.humanPage|v\.clickMany|browser_navigate|mcp__computer)\b/;
+  for (const sc of macCatalog.scenariosById.values()) {
+    const promptTexts = [];
+    if (typeof sc.prompt === "string") promptTexts.push(sc.prompt);
+    if (Array.isArray(sc.prompts)) promptTexts.push(...sc.prompts);
+    if (typeof sc.promptFor === "function") {
+      promptTexts.push(sc.promptFor("unit-check"));
+    }
+    if (typeof sc.promptsFor === "function") {
+      promptTexts.push(...sc.promptsFor("unit-check"));
+    }
+    assert.ok(promptTexts.length > 0, `Scenario ${sc.id} has no prompt`);
+    for (const pt of promptTexts) {
+      assert.equal(
+        forbiddenApiHintRe.test(pt),
+        false,
+        `Scenario ${sc.id} prompt contains internal API/tool hint: ${pt}`,
+      );
+      assert.equal(
+        /\bundefined\b/.test(pt),
+        false,
+        `Scenario ${sc.id} prompt contains literal undefined: ${pt}`,
+      );
+    }
+  }
+
+  // Soundness guards: mental math, prose-only claims, and focus steals must fail
+  const s3 = macCatalog.scenariosById.get("S3");
+  assert.equal(
+    s3.verify("5192", "unit", { uiExecCalls: 0 }).passed,
+    false,
+    "S3 must reject mental math without UI tool calls",
+  );
+  assert.equal(
+    s3.verify("5192", "unit", {
+      uiExecCalls: 1,
+      tools: [{ toolName: "ui_exec", args: { code: "Calculator" } }],
+      focusStats: { stolenSamples: 1 },
+    }).passed,
+    false,
+    "S3 must reject foreground focus steals",
+  );
+
+  const s7 = macCatalog.scenariosById.get("S7");
+  const s8 = macCatalog.scenariosById.get("S8");
+  const s12 = macCatalog.scenariosById.get("S12");
+  assert.equal(s7.precheck({ chain: "product" }).ok, false);
+  assert.equal(s8.precheck({ chain: "product" }).ok, false);
+  assert.equal(s7.precheck({ chain: "component" }).ok, true);
+  assert.equal(
+    s7.verify("I could not save compound-calculator.html", "unit", {
+      uiExecCalls: 0,
+      turn0Clean: true,
+      filesCreated: [],
+    }).passed,
+    false,
+    "S7 must require an actual .html file on disk",
+  );
+  assert.equal(
+    s12.verify("", "unit", {
+      uiExecCalls: 1,
+      sessionError: "Codex exit 1",
+      runs: [{ reply: "Example Domain", uiExecCalls: 1 }],
+    }).passed,
+    false,
+    "S12 must reject single-turn or crashed Run 2",
+  );
+  assert.equal(
+    s12.verify("Used for illustrative documentation examples.", "unit", {
+      uiExecCalls: 2,
+      runs: [
+        { reply: "Example Domain", uiExecCalls: 1, tools: [] },
+        {
+          reply: "Used for illustrative documentation examples.",
+          uiExecCalls: 1,
+          tools: [{ toolName: "mcp__computer__ui_exec" }],
+        },
+      ],
+    }).passed,
+    false,
+    "S12 must reject Run 2 UI tool invocations",
+  );
+
+  // collectTraceText must exclude developer/user prompt text in Codex rollout JSONL
+  const rolloutJsonl = [
+    JSON.stringify({
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "developer",
+        content: [{ type: "input_text", text: "COMPUTER_PERMISSION_REQUIRED" }],
+      },
+    }),
+    JSON.stringify({
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "user",
+        content: [
+          { type: "input_text", text: "Never click Print plate or Send" },
+        ],
+      },
+    }),
+    JSON.stringify({
+      type: "response_item",
+      payload: {
+        type: "function_call",
+        name: "mcp__computer__ui_exec",
+        arguments: '{"code":"await ui.page(\\"https://github.com\\")"}',
+      },
+    }),
+  ].join("\n");
+  const filteredTrace = collectTraceText({ rolloutText: rolloutJsonl });
+  assert.equal(filteredTrace.includes("COMPUTER_PERMISSION_REQUIRED"), false);
+  assert.equal(filteredTrace.includes("Never click Print plate"), false);
+  assert.equal(filteredTrace.includes("https://github.com"), true);
+
+  // M2.verify must check chronological tool-call inputs only (not ui_guide outputs or replayed tools)
+  const m2 = macCatalog.scenariosById.get("M2");
+  const { draft: m2Draft } = m2.prepare("unit-m2");
+  try {
+    const uiGuideOutput =
+      "{\"ui_guide\":\"send hotkey({pid, keys:['cmd','shift','g']}), enter the path + return, then confirm.\"}";
+    const m2SingleCallRollout = [
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          name: "mcp__computer__ui_exec",
+          arguments: JSON.stringify({
+            code: `await v.hotkey(['cmd','k']); await v.press('Return'); await v.type('${m2Draft}'); await v.hotkey(['cmd','a']); await v.press('Backspace');`,
+          }),
+        },
+      }),
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          output: uiGuideOutput,
+        },
+      }),
+    ].join("\n");
+    assert.equal(
+      collectToolCallInputsTrace({ rolloutText: m2SingleCallRollout }).includes(
+        "ui_guide",
+      ),
+      false,
+    );
+    assert.equal(
+      m2.verify(`${m2Draft} cleared and empty.`, "unit-m2", {
+        arm: "codex",
+        uiExecCalls: 1,
+        rolloutStats: { codexCuaCalls: 1 },
+        rolloutText: m2SingleCallRollout,
+      }).passed,
+      true,
+      "M2 single-call ui_exec with ui_guide output must pass",
+    );
+
+    const m2TwoCallTools = [
+      {
+        name: "mcp__computer__ui_exec",
+        args: "await v.hotkey(['cmd','k']); await v.press('Return');",
+      },
+      {
+        name: "mcp__computer__ui_exec",
+        args: `await v.type('${m2Draft}'); await v.hotkey(['cmd','a']); await v.press('Backspace');`,
+      },
+    ];
+    const m2TwoCallRollout = [
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          name: "mcp__computer__ui_exec",
+          arguments: m2TwoCallTools[0].args,
+        },
+      }),
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          name: "mcp__computer__ui_exec",
+          arguments: m2TwoCallTools[1].args,
+        },
+      }),
+    ].join("\n");
+    assert.equal(
+      m2.verify(`${m2Draft} cleared and empty.`, "unit-m2", {
+        arm: "codex",
+        uiExecCalls: 2,
+        rolloutStats: { codexCuaCalls: 2 },
+        rolloutText: m2TwoCallRollout,
+        tools: m2TwoCallTools,
+      }).passed,
+      true,
+      "M2 2-call ui_exec with pre-draft Return and populated rolloutText+tools must pass",
+    );
+
+    assert.equal(
+      m2.verify(`${m2Draft} cleared and empty.`, "unit-m2", {
+        arm: "codex",
+        uiExecCalls: 2,
+        rolloutStats: { codexCuaCalls: 2 },
+        tools: [
+          ...m2TwoCallTools,
+          { name: "mcp__computer__ui_exec", args: "await v.press('Return');" },
+        ],
+      }).passed,
+      false,
+      "M2 post-draft Return must fail",
+    );
+
+    const m2MixedComputerRollout = [
+      JSON.stringify({
+        type: "response_item",
+        payload: { type: "tool_search_call", query: "computer" },
+      }),
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "computer_call",
+          action: { type: "type", text: m2Draft },
+        },
+      }),
+    ].join("\n");
+    assert.equal(
+      m2.verify(`${m2Draft} cleared and empty.`, "unit-m2", {
+        arm: "codex",
+        uiExecCalls: 0,
+        rolloutStats: { codexCuaCalls: 1 },
+        rolloutText: m2MixedComputerRollout,
+        tools: [{ name: "tool_search", args: "computer" }],
+      }).passed,
+      true,
+      "M2 mixed rollout with tool_search + computer_call action must preserve computer_call",
+    );
+  } finally {
+    m2.cleanup("unit-m2");
+  }
+
+  // Lifecycle ordering: verify() must execute BEFORE cleanup() removes trial artifacts
+  const lifecycleOrder = [];
+  const tmpArtifact = path.join(
+    os.tmpdir(),
+    `ev3-order-test-${process.pid}-${Date.now()}.txt`,
+  );
+  const origCodexBin = process.env.CODEX_BIN;
+  process.env.CODEX_BIN = "/nonexistent/codex-bin-for-lifecycle-test";
+  try {
+    const rec = await runSingleArmRound({
+      arm: "codex",
+      roundIndex: 1,
+      cfg: {
+        platform: "macos",
+        model: "gpt-6.2-sol",
+        effort: "low",
+        timeoutSec: 5,
+        traceDir: "",
+        keepOpen: false,
+        mcpUrl: "",
+      },
+      toolGuide: "",
+      scenario: {
+        id: "S_LIFECYCLE",
+        useLiveHost: false,
+        focusKeywords: [],
+        prompt: "noop",
+        prepare: () => {
+          lifecycleOrder.push("prepare");
+          fs.writeFileSync(tmpArtifact, "alive", "utf8");
+        },
+        verify: () => {
+          lifecycleOrder.push(
+            fs.existsSync(tmpArtifact) ? "verify_saw_file" : "verify_missing",
+          );
+          return { passed: fs.existsSync(tmpArtifact), detail: "checked" };
+        },
+        cleanup: () => {
+          lifecycleOrder.push("cleanup");
+          fs.rmSync(tmpArtifact, { force: true });
+        },
+      },
+    });
+    assert.deepEqual(lifecycleOrder, ["prepare", "verify_saw_file", "cleanup"]);
+    assert.equal(rec.verdict.passed, true);
+    assert.equal(fs.existsSync(tmpArtifact), false);
+  } finally {
+    if (origCodexBin === undefined) delete process.env.CODEX_BIN;
+    else process.env.CODEX_BIN = origCodexBin;
+    fs.rmSync(tmpArtifact, { force: true });
+  }
+});

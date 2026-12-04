@@ -19,7 +19,8 @@ import (
 
 const (
 	regionSchema       = "simplex.region/v1"
-	regionCacheTTL     = 24 * time.Hour
+	probeRegionTTL     = 6 * time.Hour
+	fallbackRegionTTL  = time.Hour
 	maxRegionFileBytes = 64 << 10
 )
 
@@ -148,6 +149,7 @@ func (t Tool) commandArgs(environment map[string]string, args []string) *exec.Cm
 		case "PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT", "PYTHONPATH",
 			"PYTHONUTF8", "PYTHONIOENCODING",
 			"LOCALMODELS_STATE", "LOCALMODELS_TOOLS_DIR",
+			"LOCALMODELS_BIFROST_DIR", "LOCALMODELS_BIFROST_ADDR",
 			"SIMPLEX_REGION", "SIMPLEX_REGION_FILE":
 			continue
 		}
@@ -184,8 +186,10 @@ func resolveRegionEnv(environment map[string]string, regionFile string, now time
 			return explicit
 		}
 	}
-	if cached := readCachedRegion(regionFile, now); cached != "" {
-		return cached
+	// A probe or fallback cache must not become a forced override. localmodels
+	// still reads SIMPLEX_REGION_FILE and can reuse or heal that record.
+	if record, ok := readRegionRecord(regionFile); ok && record.Method == "user" {
+		return record.Region
 	}
 	return "auto"
 }
@@ -222,40 +226,50 @@ func parseExplicitRegion(raw string) string {
 	}
 }
 
-func readCachedRegion(path string, now time.Time) string {
+func readRegionRecord(path string) (regionRecord, bool) {
 	if path == "" {
-		return ""
+		return regionRecord{}, false
 	}
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > maxRegionFileBytes {
-		return ""
+		return regionRecord{}, false
 	}
 	raw, err := readBounded(path, maxRegionFileBytes)
 	if err != nil {
-		return ""
+		return regionRecord{}, false
 	}
 	var rec regionRecord
 	if err := json.Unmarshal(raw, &rec); err != nil {
-		return ""
+		return regionRecord{}, false
 	}
-	if rec.Schema != regionSchema {
-		return ""
+	if rec.Schema != regionSchema || (rec.Region != "cn" && rec.Region != "global") {
+		return regionRecord{}, false
 	}
-	if rec.Region != "cn" && rec.Region != "global" {
-		return ""
+	switch rec.Method {
+	case "env", "user", "probe", "fallback":
+	default:
+		return regionRecord{}, false
 	}
-	if rec.Method != "env" && rec.Method != "probe" && rec.Method != "fallback" {
-		return ""
+	if _, err := time.Parse(time.RFC3339Nano, rec.ResolvedAt); err != nil {
+		return regionRecord{}, false
+	}
+	return rec, true
+}
+
+func regionRecordFresh(rec regionRecord, now time.Time) bool {
+	if rec.Method == "user" || rec.Method == "env" {
+		return true
 	}
 	resolvedAt, err := time.Parse(time.RFC3339Nano, rec.ResolvedAt)
 	if err != nil {
-		return ""
+		return false
 	}
 	age := now.Sub(resolvedAt)
-	if age < 0 || age >= regionCacheTTL {
-		return ""
+	limit := probeRegionTTL
+	if rec.Method == "fallback" {
+		limit = fallbackRegionTTL
 	}
-	return rec.Region
+	return age >= 0 && age < limit
 }
 
 func dirExists(path string) bool {
@@ -295,6 +309,9 @@ func (t Tool) runBufferedWith(
 	stdin []byte,
 	customize func(*exec.Cmd),
 ) (stdoutBytes, stderrBytes []byte, exitCode int, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, -1, context.Cause(ctx)
+	}
 	if tempDir != "" {
 		if mkErr := os.MkdirAll(tempDir, 0o700); mkErr != nil {
 			return nil, nil, -1, mkErr

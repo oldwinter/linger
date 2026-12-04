@@ -26,6 +26,7 @@ import {
   type LocalBrowserConnectionStatus,
   type LocalComputerPermissionCommand,
   type LocalComputerPermissionStatus,
+  type LocalDownloadSourceCommand,
   type LocalGoogleDirectCommand,
   type LocalGoogleDirectResult,
   type LocalModelSourceCommand,
@@ -548,6 +549,10 @@ export class RunnerGateway
 
   async modelSource(command: LocalModelSourceCommand) {
     return this.#capabilities.modelSource(command);
+  }
+
+  async downloadSource(command: LocalDownloadSourceCommand) {
+    return this.#capabilities.downloadSource(command);
   }
 
   async systemTelemetry(command: LocalSystemTelemetryCommand) {

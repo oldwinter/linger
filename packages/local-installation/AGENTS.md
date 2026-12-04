@@ -347,11 +347,14 @@ The model source is applied only on an explicit setup choice (`setupChoice`,
 from the saved choice keeps the saved source (`local`, `subscription`, or
 `byok`) without re-running subscription apply or switching away from `byok` /
 `subscription`. The installer reads `model-source.json` (`readByokEnvironment`)
-and delegates writes to the Daemon CLI. `prepareLocalModels` (`local-models.ts`)
-plans directly from `localmodels library status` (honoring an explicit setup
+and delegates all writes (including `--<runtime>-path` and `--bundled-pi-path`
+filtering) solely to the Go Daemon CLI (`linger-computer-daemon model-source
+apply`), with zero TypeScript post-write. `prepareLocalModels`
+(`local-models.ts`) plans directly from `localmodels library status` on explicit
+setup/approval/replan (not cold resume), honoring an explicit setup
 `localModel` selection when given, saving `linger.local-model-plan/v1` in
 `<home>/runtime/localmodels/plan.json`, and requiring approval via
-`LOCAL_MODELS_APPROVAL_REQUIRED`), then downloads (`library download --jsonl`) or
+`LOCAL_MODELS_APPROVAL_REQUIRED`, then downloads (`library download --jsonl`) or
 loads (`library load --jsonl`) the approved model directly without `stack` or
 `setup binding`; structured failures carry their `causeCode` in
 `details.causeCode` (a `stack-error/v1` without one gives its `code`, and its
@@ -370,43 +373,22 @@ without `event`). An unreadable saved plan returns
 `localModelsEnvironment` derives `PI_CODING_AGENT_DIR` and
 `LINGER_LOCAL_MODELS_REVISION` directly from `model-source.json` whenever its
 mode is `local` (leaving bundled Pi discovery to the daemon rather than pinning
-a volatile app-bundle `LINGER_PI_PATH`). Quit-time and upgrade `stopLocalmodels`
-(`localmodels-tool.ts`) records all active library models (`loaded`, `loading`,
-and recoverable `failed` — excluding stopped-download and retired `INVALID_STATE`
-rows) into private
-`<home>/runtime/localmodels/resume-models.json` (`linger.localmodels-resume/v1`)
-before cancelling loads and unloading models into `idle`, merging with any
-remaining pending list from an interrupted restore, preserving a pending
-non-empty list across chained stops (such as Windows setup `--stop` after
-quit), and recording an empty list when downloaded models are all intentionally
-idle. `stopLocalmodels` also cancels active speech/TTS jobs and stops live
-speech and TTS sidecars when `<state>/speech` exists or `<state>/tts` holds
-active runtime/job state (`runtime.json`, `server.pid`, or `jobs/*.json|pid`),
-treating an unsupported `tts` subcommand on older kits as a non-fatal no-op.
+a volatile app-bundle `LINGER_PI_PATH`).
+`stopLocalmodelsWithDaemon` (`daemon-localmodels.ts`) is the primary stop entry
+point for Desktop quit and installer `--stop`: it verifies any installed pinned
+kit first (`LOCALMODELS_KIT_VERIFICATION_FAILED` on tamper) and delegates to
+`linger-computer-daemon localmodels stop`, which routes to the live Daemon's
+owner-only `POST /localmodels/stop` or runs Go's offline `StopAllOffline` under
+a lightweight file lock without acquiring `operation.sqlite` (falling back to
+legacy `stopLocalmodels` only when no compatible daemon binary is available).
+Cold and warm resumes (`native-source.ts`, `resume.ts`) do not run
+TypeScript `prepareLocalModels` or local-model restoration on resume; the Go
+Computer Daemon owns startup restore from `<home>/runtime/localmodels/resume-models.json`
+and on-disk `loaded` records across every model source mode.
 Model ID validation across `localmodels-tool.ts`, `local-models.ts`,
 `setup-models.ts`, and Desktop setup commands shares
 `@linger/service-kit/local-model-id` (aligned with Go `ValidModelID`).
-`restoreLocalModels` (`local-models.ts`) brings back previously loaded
-library models on warm resume, cold resume, and app updates across every model
-source mode (`local`, `subscription`, `byok`, or unset) from `resume-models.json`
-and any on-disk `state: "loaded"` library records under
-`<state>/library/models/*.json` (for crash/reboot recovery), without switching
-a `subscription` or `byok` `model-source.json` back to `local`, while
-respecting an explicit empty `resume-models.json` and falling back to a saved
-local `runtime_model` (`localmodels-lib-*`, or legacy `localmodels/` and
-`localmodels-library/`) or saved `plan.json` model ID only when no post-stop
-record exists without guessing an arbitrary idle model. Each model settles
-independently under the per-home lock (preserving remaining pending models on
-abort and continuing past partial failures), resets recoverable
-`failed` records via `library unload` before loading (skipping unload/load for
-stopped downloads and retired `INVALID_STATE` models), reports restored models
-through `onRestored` (surfaced as `details.localModelsRestored` and
-`details.restoredLocalModels`), and returns any failure outcome for resume
-callers to surface in `details.localModelsDegraded` so startup stays usable and
-the person can still reach the Models page. The first start after an app update
-onto a new checkout passes `degradeLocalModels` without `resume` (it installs
-newer runtimes in full) and degrades the same way, so a stopped model never
-locks the person out. On cold resume, a saved `local` source preserves local
+On cold resume, a saved `local` source preserves local
 mode and prepares its runtime instead of letting an older `setup-choice.json`
 overwrite `model-source.json` back to `subscription`.
 `linked-runtimes.json` (`setup-selection.ts`) lists the subscription runtimes
@@ -452,10 +434,10 @@ refusal if that retry returns `STACK_PLAN_FAILED` or no structured code), into a
 temporary file: whether it fits, else the kit's refusal code (such as
 `MEMORY_INSUFFICIENT` or `DISK_INSUFFICIENT`), `PLAN_FAILED` when it names none,
 or `MODEL_SUBSTITUTED` when the plan picked another model; and its memory,
-download and disk needs. Downloads, restores, and the quit-time stop share one
-lock per home (`withLocalModelsLock`); restore waits up to 180 s for it, past
-the stop's 150 s hard exit, then reports `LOCAL_MODELS_RECOVERY_REQUIRED` (or
-`LOCAL_MODELS_BUSY`). `restoreByokSource` (`local-models.ts`) returns
+download and disk needs. Local model setup downloads, foundation controller
+setup, and legacy BYOK migration share one lock per home
+(`withLocalModelsLock`); `restoreByokSource` waits up to 180 s for it before
+reporting `LOCAL_MODELS_BUSY`. `restoreByokSource` (`local-models.ts`) returns
 immediately with zero subprocesses for direct-Pi BYOK state (`gateway_url: null,
 runtime: "pi"`). Only legacy Bifrost or non-Pi BYOK state acquires the lock for
 a one-time migration to direct Pi via the Daemon; any failure
@@ -622,13 +604,15 @@ expected and actual size or SHA-256 when compared.
 Every download offered by both a global host and a mainland-China mirror
 goes through `downloadInRegion` (`region.ts`), which tries the home's
 download region first and never drops a source; the region is
-`SIMPLEX_REGION`, else `<home>/runtime/region.json` (24 hours), else a
+`SIMPLEX_REGION`, else `<home>/runtime/region.json` (a user choice does not
+expire; a probe lasts 6 hours and a fallback 1 hour), else a
 best-of-three npm registry probe (up to 1 MiB per round, fastest wins; a
 full-window first round short-circuits only on a 4x margin, when the other
 registry delivered nothing, or on a 2x margin at >= 160 KiB/s, so slow
 cold-start handshakes still run confirmation rounds). When
-the preferred region fails or transfers slowly while a mirror in the other
+the preferred region fails to connect or transfers slowly while a mirror in the other
 region proves faster, the transfer resumes there and rewrites the file;
+an HTTP 404 does not. A `method: "user"` record is not overwritten;
 `downloadVerified` keeps `minRemainingMs` while another mirror remains so a
 faster alternate mirror finishing soon completes instead of aborting, and
 keeps slow-mirror comparison enabled until a round measures host throughput.
@@ -646,10 +630,11 @@ install completion or rollback) without blocking `release`, database prep, or
 migrations, then finalizes `SIMPLEX_REGION` for native services right before
 spawning them (adopting the background probe or a fresh `region.json` if ready,
 else `"global"` without waiting). Every `localmodels` child receives
-`SIMPLEX_REGION` (`cachedRegion` or `"auto"`) and `SIMPLEX_REGION_FILE`
+`SIMPLEX_REGION` (`cn` or `global` only for an explicit env or `method: "user"`,
+otherwise `"auto"`) and `SIMPLEX_REGION_FILE`
 pointing to `<home>/runtime/region.json` (stripping inherited values), so
-offline `localmodels` commands never block on an npm probe while downloads still
-share the home's region cache. The contract is in `scripts/installs/README.md`.
+offline `localmodels` commands never block on an npm probe and a probe or
+fallback cache cannot bypass the child's own probing. The contract is in `scripts/installs/README.md`.
 
 Verified downloads stop reading on explicit cancellation even when a response
 body ignores the fetch signal. They retain the caller's abort reason, cancel

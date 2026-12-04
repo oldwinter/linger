@@ -129,7 +129,7 @@ func (c *cli) execute(ctx context.Context, parsed command) (int, error) {
 		return c.executeRuntimeLogin(ctx, parsed)
 	case "daemon-start", "daemon-restart":
 		if parsed.name == "daemon-restart" {
-			if _, err := c.stopDaemon(ctx, parsed.configPath, false); err != nil {
+			if _, err := c.stopDaemon(ctx, parsed.configPath, false, false); err != nil {
 				return 0, err
 			}
 		}
@@ -143,7 +143,7 @@ func (c *cli) execute(ctx context.Context, parsed command) (int, error) {
 		}
 		return c.reportConnection(ctx, parsed.configPath)
 	case "daemon-stop":
-		stopped, err := c.stopDaemon(ctx, parsed.configPath, parsed.ifIdle)
+		stopped, err := c.stopDaemon(ctx, parsed.configPath, parsed.ifIdle, parsed.stopModels)
 		if err != nil {
 			return 0, err
 		}
@@ -644,7 +644,7 @@ func readTerminalLine(reader io.ByteReader) ([]byte, error) {
 	}
 }
 
-func (c *cli) stopDaemon(ctx context.Context, configPath string, ifIdle bool) (bool, error) {
+func (c *cli) stopDaemon(ctx context.Context, configPath string, ifIdle, stopModels bool) (bool, error) {
 	client, err := c.configuredClient(configPath)
 	if err != nil {
 		if unavailable(err) {
@@ -673,15 +673,22 @@ func (c *cli) stopDaemon(ctx context.Context, configPath string, ifIdle bool) (b
 	if err != nil {
 		return false, err
 	}
+	opts := control.ShutdownOptions{StopLocalModels: stopModels}
 	if ifIdle {
-		_, err = client.ShutdownIfIdle(ctx)
+		_, err = client.ShutdownIfIdleWithOptions(ctx, opts)
 	} else {
-		_, err = client.Shutdown(ctx)
+		_, err = client.ShutdownWithOptions(ctx, opts)
 	}
 	if err != nil {
 		return false, err
 	}
-	if err := c.deps.waitForDaemonStop(ctx, client, pid); err != nil {
+	waitCtx := ctx
+	var waitCancel context.CancelFunc
+	if stopModels {
+		waitCtx, waitCancel = context.WithTimeout(ctx, 25*time.Second)
+		defer waitCancel()
+	}
+	if err := c.deps.waitForDaemonStop(waitCtx, client, pid); err != nil {
 		recovered, recoveryErr := c.deps.stopUnreachableDaemon(ctx, configPath)
 		if recoveryErr != nil {
 			return false, wrapError(categoryDaemonLifecycle, "Computer daemon did not stop and identity recovery failed: "+recoveryErr.Error(), errors.Join(err, recoveryErr))

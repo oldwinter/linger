@@ -83,6 +83,7 @@ import {
 } from "./featured-model-spotlight";
 import { AdvancedDialog } from "./local-model-details";
 import { ModelRow } from "./local-model-row";
+import { DownloadSourceControl } from "./download-source-control";
 import { ModelStorageSummaryRow } from "./model-storage-location";
 import {
   MakeRoomDialog,
@@ -786,6 +787,15 @@ function ComputerModels({
   }
 
   const showHeaderUtilities = Boolean(view?.available) && shownTab === "local";
+  const showDownloadSource = Boolean(
+    shownTab === "local" &&
+    view?.available &&
+    view.models.length > 0 &&
+    view.viewer_is_owner &&
+    !offline,
+  );
+  const showTabsSkeleton =
+    !status && hasOwnedSource && !offline && source.isPending;
 
   const unsavedDialogOpen =
     byokNavigationBlocker.state === "blocked" || pendingComputerAction !== null;
@@ -876,26 +886,41 @@ function ComputerModels({
         ) : null}
       </header>
 
-      {status ? (
-        <ModelSourceTabs
-          active={status.mode}
-          activeSummary={activeSourceLabel(status, t)}
-          onChange={changeTab}
-          showVoiceTab={localSpeechEnabled}
-          value={shownTab}
-          voiceLabel={t(voiceSettingsMessages.modelsTabVoice)}
-          voiceStatus={voiceStatus}
-        />
-      ) : hasOwnedSource && !offline && source.isPending ? (
+      {status || showTabsSkeleton || showDownloadSource ? (
         <div
-          aria-hidden
-          className="mt-5 flex"
-          data-model-source-tabs-loading=""
+          className="mt-5 flex flex-wrap items-start justify-between gap-x-3 gap-y-2"
+          data-models-toolbar=""
         >
-          <div className="inline-flex h-10 items-center gap-0.5 rounded-xl bg-muted/75 p-1 shadow-[inset_0_1px_1px_rgba(0,0,0,0.04)]">
-            <Skeleton className="h-8 w-[88px] rounded-lg" />
-            <Skeleton className="h-8 w-[58px] rounded-lg opacity-50" />
+          <div className="flex min-h-8.5 items-center">
+            {status ? (
+              <ModelSourceTabs
+                active={status.mode}
+                activeSummary={activeSourceLabel(status, t)}
+                onChange={changeTab}
+                showVoiceTab={localSpeechEnabled}
+                value={shownTab}
+                voiceLabel={t(voiceSettingsMessages.modelsTabVoice)}
+                voiceStatus={voiceStatus}
+              />
+            ) : showTabsSkeleton ? (
+              <div
+                aria-hidden
+                className="flex"
+                data-model-source-tabs-loading=""
+              >
+                <div className="inline-flex h-8 items-center gap-0.5 rounded-lg bg-muted p-0.5">
+                  <Skeleton className="h-7 w-[88px] rounded-md" />
+                  <Skeleton className="h-7 w-[58px] rounded-md opacity-50" />
+                </div>
+              </div>
+            ) : null}
           </div>
+          {showDownloadSource ? (
+            <DownloadSourceControl
+              computerId={computerId}
+              tenantId={tenantId}
+            />
+          ) : null}
         </div>
       ) : null}
       {source.isError && !switcher.failure && !offline ? (

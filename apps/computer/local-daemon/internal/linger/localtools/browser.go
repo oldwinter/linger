@@ -82,7 +82,7 @@ func (op *operation) nativeBrowserCall(ctx context.Context, name string, args js
 	if requestedURL != "" {
 		if site := siteOf(requestedURL); site != "" {
 			if rec, ok := op.manager.domainRouteRecordFor(op.spec.TenantID, op.spec.OwnerActorID, requestedURL); ok && domainRouteShouldShortCircuitForChannel(rec, chrome != nil) {
-				return nil, fmt.Errorf("COMPUTER_ROUTE_HUMANLIKE: %s is remembered for the zero-CDP humanlike-browse channel; do not use browser tools on this domain. Open its home page directly with await ui.humanPage(%q) (or ui.computer.launch_app({agent_browser: true, urls: [%q]})): %w", site, homeURLFor(requestedURL), homeURLFor(requestedURL), errNotSent)
+				return nil, fmt.Errorf("%w: %s is remembered for the zero-CDP humanlike-browse channel; do not use browser tools on this domain. Open its home page directly with await ui.humanPage(%q) (or ui.computer.launch_app({agent_browser: true, urls: [%q]})): %w", errBrowserRouteHumanlike, site, homeURLFor(requestedURL), homeURLFor(requestedURL), errNotSent)
 			}
 		}
 	}
@@ -500,9 +500,12 @@ func (op *operation) releaseChromeProfile() {
 
 var errUserChromeRejected = errors.New("BROWSER_CONNECTION_INVALID: the saved connection to the user's Chrome no longer works. Run `teamhub browser connect` to ask them to reconnect through a chat card, then end your turn. Do not use another browser or tool instead, and never ask for the token in a message")
 
+var errBrowserRouteHumanlike = errors.New("COMPUTER_ROUTE_HUMANLIKE")
+
 // BrowserCallNotRun names a browser call that never ran because the owner's
 // Chrome is not connected, was disconnected, its saved connection no longer
 // works, the extension did not connect in time, another task or call holds it,
+// the target domain is routed to zero-CDP humanlike browsing or in cooldown,
 // or the Computer has no browser to drive; "" for any other failure or when
 // the action's outcome is unknown.
 func BrowserCallNotRun(err error) string {
@@ -524,6 +527,10 @@ func BrowserCallNotRun(err error) string {
 		return "browser_disconnected"
 	case errors.Is(err, errUserChromeTransient):
 		return "browser_connection_failed"
+	case errors.Is(err, errBrowserRouteHumanlike):
+		return "browser_route_humanlike"
+	case errors.Is(err, errBrowserSiteCooldown):
+		return "browser_site_cooldown"
 	case errors.Is(err, errNoManagedBrowser):
 		return "browser_unavailable"
 	}
@@ -1180,7 +1187,7 @@ func (op *operation) annotateBotWall(result json.RawMessage, channel, requestedU
 		return result
 	}
 	lastURL := op.getLastBrowserURL()
-	annotated, signal, observedURL, recordURL, isErr := annotateBotWallForChannel(result, channel, requestedURL, lastURL)
+	annotated, signal, observedURL, recordURL, isErr := annotateBotWallForChannelMode(result, channel, requestedURL, lastURL, op != nil && op.live)
 	if isErr {
 		return result
 	}
@@ -1202,7 +1209,13 @@ func (op *operation) annotateBotWall(result json.RawMessage, channel, requestedU
 	return annotated
 }
 
+const liveBotWallFallbackHint = "COMPUTER_BOT_WALL: this page hit an anti-bot or verification check. Stop interacting with this page, tell the user, and wait for them to take over on their desktop; do not retry, replay, or start a background task."
+
 func annotateBotWallForChannel(result json.RawMessage, channel, requestedURL, lastURL string) (json.RawMessage, *botWallSignal, string, string, bool) {
+	return annotateBotWallForChannelMode(result, channel, requestedURL, lastURL, false)
+}
+
+func annotateBotWallForChannelMode(result json.RawMessage, channel, requestedURL, lastURL string, live bool) (json.RawMessage, *botWallSignal, string, string, bool) {
 	var reply map[string]any
 	if json.Unmarshal(result, &reply) != nil {
 		return result, nil, "", "", false
@@ -1246,7 +1259,12 @@ func annotateBotWallForChannel(result json.RawMessage, channel, requestedURL, la
 	meta["bot_wall"] = signal
 	reply["_meta"] = meta
 	var hint string
-	if channel == botWallChannelUserChrome {
+	if live {
+		// Older TeamHub builds ignore _meta.bot_wall and read only content text,
+		// so Live calls still receive a short stop-and-wait-for-user fallback
+		// without ui_exec scripts, URLs, or background-task instructions.
+		hint = liveBotWallFallbackHint
+	} else if channel == botWallChannelUserChrome {
 		if observedURL != "" {
 			hint = fmt.Sprintf("COMPUTER_BOT_WALL: detected %s challenge in the user's connected Chrome (%s). Prefer calling ui.computer.report_blocker({kind: \"captcha\", url: %q}) so the user can pass this check in place in their current Chrome tab, or offer to upgrade this domain to the zero-CDP anti-bot browser with %s (ui.computer.launch_app({agent_browser: true, urls: %s}), which remembers the domain for future visits).", signal.Family, observedURL, observedURL, homeURLCall, launchURLsArg)
 		} else {

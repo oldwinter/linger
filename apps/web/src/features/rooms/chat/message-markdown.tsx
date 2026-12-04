@@ -46,6 +46,7 @@ import { useAgentMentionStyle } from "./agent-mention-style";
 import { chatMessages } from "./chat.messages";
 import { followChatExternalLink } from "./chat-external-link";
 import type { CodeToken } from "./code-block-highlight";
+import { remarkAutolinkCjkBoundary } from "./remark-autolink-cjk-boundary";
 
 const InlineMermaidBlock = lazy(async () => ({
   default: (await import("./inline-mermaid-block")).InlineMermaidBlock,
@@ -200,7 +201,9 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
             // CommonMark ignores ** next to CJK punctuation, such as a fullwidth colon
             // (U+FF1A) right before the closing ** that CJK text follows directly.
             remarkCjkFriendly,
-            ...(authorKind === "agent" ? [remarkGfmPlugin] : []),
+            ...(authorKind === "agent"
+              ? [remarkGfmPlugin, remarkAutolinkCjkBoundary]
+              : []),
             ...(authorKind === "agent"
               ? [
                   unavailableCitationPlugin(

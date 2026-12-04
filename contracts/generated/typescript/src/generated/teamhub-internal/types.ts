@@ -3046,6 +3046,8 @@ export interface components {
       total_bytes: number;
       /** Format: int64 */
       bytes_per_second?: number;
+      /** @description Download source the kit is using, such as modelscope, huggingface, or custom. */
+      source?: string;
     };
     LocalModelEndpoint: {
       base_url: string;

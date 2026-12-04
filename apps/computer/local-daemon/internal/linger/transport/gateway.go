@@ -194,6 +194,7 @@ var agentShapes = map[string]func() wire.Shape{
 	"CapabilityLocalTtsSynthesizeExecute": func() wire.Shape { return &wire.CapabilityLocalTtsSynthesizeExecute{} },
 	"CapabilityLocalTtsStreamExecute":     func() wire.Shape { return &wire.CapabilityLocalTtsStreamExecute{} },
 	"CapabilityModelSource":               func() wire.Shape { return &wire.CapabilityModelSource{} },
+	"CapabilityDownloadSource":            func() wire.Shape { return &wire.CapabilityDownloadSource{} },
 	"CapabilitySystemTelemetry":           func() wire.Shape { return &wire.CapabilitySystemTelemetry{} },
 	"CapabilityLocalAiControl":            func() wire.Shape { return &wire.CapabilityLocalAiControl{} },
 	"CapabilitySubscriptionPoolSync":      func() wire.Shape { return &wire.CapabilitySubscriptionPoolSync{} },
@@ -337,9 +338,9 @@ func decodeGatewayCommand(encoded []byte) (protocol.Command, error) {
 		protocol.CommandCapabilityLocalSpeechAction, protocol.CommandCapabilityLocalAsrTranscribe,
 		protocol.CommandCapabilityLocalTtsAction, protocol.CommandCapabilityLocalTtsSynthesize,
 		protocol.CommandCapabilityLocalTtsStream,
-		protocol.CommandCapabilityModelSource, protocol.CommandCapabilitySystemTelemetry,
-		protocol.CommandCapabilityLocalAiControl, protocol.CommandCapabilitySubscriptionPoolSync,
-		protocol.CommandCapabilityGoogleDirect:
+		protocol.CommandCapabilityModelSource, protocol.CommandCapabilityDownloadSource,
+		protocol.CommandCapabilitySystemTelemetry, protocol.CommandCapabilityLocalAiControl,
+		protocol.CommandCapabilitySubscriptionPoolSync, protocol.CommandCapabilityGoogleDirect:
 		// Their handlers decode the generated shape from the frame itself.
 		command.Payload = append(json.RawMessage(nil), encoded...)
 	}
@@ -519,6 +520,7 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 		event.Type == protocol.EventCapabilityLocalTtsSynthesizeSucceeded || event.Type == protocol.EventCapabilityLocalTtsSynthesizeFailed ||
 		event.Type == protocol.EventCapabilityLocalTtsStreamChunk || event.Type == protocol.EventCapabilityLocalTtsStreamSucceeded || event.Type == protocol.EventCapabilityLocalTtsStreamFailed ||
 		event.Type == protocol.EventCapabilityModelSourceSucceeded || event.Type == protocol.EventCapabilityModelSourceFailed ||
+		event.Type == protocol.EventCapabilityDownloadSourceSucceeded || event.Type == protocol.EventCapabilityDownloadSourceFailed ||
 		event.Type == protocol.EventCapabilitySystemTelemetrySucceeded || event.Type == protocol.EventCapabilitySystemTelemetryFailed ||
 		event.Type == protocol.EventCapabilityLocalAiControlSucceeded || event.Type == protocol.EventCapabilityLocalAiControlFailed ||
 		event.Type == protocol.EventCapabilitySubscriptionPoolSyncSucceeded || event.Type == protocol.EventCapabilitySubscriptionPoolSyncFailed ||

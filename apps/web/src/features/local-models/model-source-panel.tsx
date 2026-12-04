@@ -354,7 +354,7 @@ export function ModelSourceTabs({
     : modes;
 
   return (
-    <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
+    <div className="flex flex-wrap items-center gap-3">
       <SegmentedTabs
         items={visibleTabs.map((mode) => {
           const voiceFailed = mode === "voice" && voiceStatus === "failed";

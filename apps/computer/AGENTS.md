@@ -18,10 +18,34 @@
   orchestration, model selection, or Room callback behavior.
 - It executes the local-model library actions a Computer owner chose
   (download, cancel, load, unload, remove, refresh) through the installer's
-  `localmodels` tool, but it never chooses a model: on its own it loads only
-  the downloaded model a Run names, never downloads a model, and never
-  unloads another one to make room. Fit, placement and recommendation come
-  from `localmodels`.
+  `localmodels` tool, and is the sole owner of localmodels stop and startup
+  restore (`internal/localmodels/lifecycle_stop.go`,
+  `internal/localmodels/lifecycle_restore.go`):
+  - On stop (`Library.StopAll`, exposed via owner-only `POST /localmodels/stop`,
+    optional `{"stop_localmodels": true}` on `POST /shutdown`, and stateless
+    `linger-computer-daemon localmodels stop`), the Daemon records active LLM
+    models into `<home>/runtime/localmodels/resume-models.json` atomically,
+    stops Speech and TTS sidecars via direct loopback HTTP `POST /v1/{speech,tts}/shutdown`
+    when runtime metadata exists, prefers `stack down --all --json` /
+    `library unload --all --json` with automatic fallback on older kits, and
+    clears in-memory snapshots.
+  - Headless `linger-computer daemon stop` and self-updates default to
+    `stop_localmodels: false` (keeping loaded models warm); pass `--stop-models`
+    to unload them. Desktop `before-quit` explicitly stops local models before
+    terminating the Daemon.
+  - On startup (`Library.StartStartupRestore`), the Daemon waits read-only for
+    any existing legacy `operation.sqlite` (`installer_lock.go`, never creating
+    it), reuses already-healthy engines without reloading, restores models from
+    `resume-models.json` or stale on-disk `loaded` records while respecting an
+    explicit empty `resume-models.json` (Standby), clears `resume-models.json`
+    atomically, and republishes snapshots and Pi catalog in-place with zero
+    Daemon restart.
+  - `linger-computer-daemon model-source apply` is the sole atomic writer of
+    `model-source.json`, accepting `--claude-path`, `--codex-path`, `--pi-path`,
+    and `--bundled-pi-path` to filter and persist non-harness `runtime_paths`.
+  - Otherwise it never chooses a model on its own: it loads only the downloaded
+    model a Run names, never downloads a model, and never unloads another one to
+    make room. Fit, placement and recommendation come from `localmodels`.
 - When `runner.welcome`'s `service_features` includes `local_voice_asr` (the
   Agent Service names it only while `LINGER_LOCAL_SPEECH` is on), it
   runs the parallel `localmodels speech` catalog and sidecar bridge
@@ -34,13 +58,29 @@
   its JSONL event file directly into the cached snapshot (throttled updates
   with zero mid-flight `status` polls, followed by one final reconciliation
   `Refresh` on process exit). `Tool` invocations also propagate
-  `SIMPLEX_REGION` (explicit override, fresh `<home>/runtime/region.json`, or
-  `"auto"`) and `SIMPLEX_REGION_FILE` so Daemon downloads match the installer's
-  resolved mirror region. `SpeechLibrary` serializes `load`, `unload`,
+  `SIMPLEX_REGION` (`cn` or `global` only for an explicit env or `region.json`
+  `method: "user"`, otherwise `"auto"`) and `SIMPLEX_REGION_FILE` so a probe or
+  fallback cache cannot bypass localmodels probing. `user` does not expire;
+  `probe` lasts 6 hours and `fallback` 1 hour. Unknown `region.json` fields
+  such as `host_net_fp` are ignored. `SpeechLibrary` serializes `load`, `unload`,
   `configure`, and sidecar startup (`ensureSidecar`), terminates any superseded
   in-flight `load` subprocess, and unloads a previously loaded distinct model
   before loading the next one so switching speech models does not spawn
-  duplicate sidecars.
+  duplicate sidecars. When a live Speech or TTS sidecar is reachable over direct
+  loopback HTTP (`sidecar_http.go`, discovered from
+  `$LOCALMODELS_STATE/runtime-index.json` with fallback to
+  `<state>/{speech,tts}/runtime.json` and owner-only `api-key`, enforcing
+  fail-closed loopback-only URL validation, `Proxy: nil`, redirect refusal, and
+  Bearer auth), `configure`, `unload`, `ShutdownSidecar`, live runtime
+  refreshes, and adopted `loading` polls talk directly to the sidecar's
+  `/health` and `/v1/{speech,tts}/{status,config,unload,shutdown}` endpoints
+  with zero Python forks while preserving full catalog rows and TTS
+  `voicesCache`, falling back transparently to the Python CLI when the sidecar
+  is stopped, unreachable, or returns an unsupported status code
+  (`404`/`405`/`501`/non-JSON). Adopted Speech and TTS downloads read
+  `$LOCALMODELS_STATE/{speech,tts}/jobs/*.json` with OS PID identity
+  verification (`job_disk.go`) at zero Python forks until the job finishes or
+  exits, then run one authoritative `Refresh`.
   A runtime in state `error` has its detail (the kit's `runtime.error`, else a
   generic `RUNTIME_ERROR`) copied onto the active or configured model's
   `error` without changing that model's state, and the first sidecar

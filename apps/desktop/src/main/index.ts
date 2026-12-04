@@ -1029,10 +1029,17 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
           error: String(error),
         });
       });
+      // Stop local models through the live Go Computer Daemon before
+      // ModuleHost.stop("quit") terminates the Daemon, falling back to
+      // stateless `linger-computer-daemon localmodels stop` when unreachable.
+      if (reason === "quit") {
+        await localServer.stopLocalModelsOnQuit(daemon.stateDirectory());
+      }
       await host.stop(reason);
-      // Run the bounded local-service teardown after ModuleHost.stop() so
-      // ComputerDaemon and WindowManager are already stopped and the 20 s
-      // bounded wait is not cut off by ModuleHost's 5 s per-module timeout.
+      // Run the bounded local-service teardown (`--stop --skip-localmodels`)
+      // after ModuleHost.stop() so ComputerDaemon and WindowManager are
+      // already stopped and the 20 s wait is not cut off by ModuleHost's 5 s
+      // per-module timeout.
       if (reason === "quit") {
         await localServer.stopLocalServicesOnQuit();
       }

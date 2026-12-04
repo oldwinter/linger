@@ -76,43 +76,49 @@ function pointsMarkdown(points: TeamHubPersonalProfileModule["points"]) {
 }
 
 // The infobox already titles the page with the account name, so the article
-// starts at the five modules as level-2 sections; each point is one
+// renders each non-empty module as a level-2 section; each point is one
 // "**Title**: text" bullet with its items nested under it. Background shows
-// its overview first, then its Timeline and points.
+// its overview first, then its Timeline and points. Empty modules are omitted
+// so incremental chat-grown profiles stay clean without placeholder headings.
 function profileArticleParts(
   profile: TeamHubPersonalProfileDocument,
   t: Translate,
 ): ProfilePart[] {
   const { background } = profile;
-  const parts: ProfilePart[] = [
-    {
+  const parts: ProfilePart[] = [];
+  const hasBackground =
+    Boolean(background.overview.trim()) ||
+    background.timeline.length > 0 ||
+    background.points.length > 0;
+  if (hasBackground) {
+    parts.push({
       key: "background-heading",
       kind: "markdown",
       markdown: `## ${plainMarkdown(t(m.background))}`,
       section: "Background",
-    },
-  ];
-  if (background.overview.trim())
-    parts.push({
-      key: "background-overview",
-      kind: "markdown",
-      markdown: plainMarkdown(background.overview),
-      section: "Background",
     });
-  if (background.timeline.length)
-    parts.push({
-      key: "background-timeline",
-      kind: "timeline",
-      groups: timelineGroups(background.timeline, t),
-      section: "Background",
-    });
-  if (background.points.length)
-    parts.push({
-      key: "background-points",
-      kind: "markdown",
-      markdown: pointsMarkdown(background.points).join("\n"),
-      section: "Background",
-    });
+    if (background.overview.trim())
+      parts.push({
+        key: "background-overview",
+        kind: "markdown",
+        markdown: plainMarkdown(background.overview),
+        section: "Background",
+      });
+    if (background.timeline.length)
+      parts.push({
+        key: "background-timeline",
+        kind: "timeline",
+        groups: timelineGroups(background.timeline, t),
+        section: "Background",
+      });
+    if (background.points.length)
+      parts.push({
+        key: "background-points",
+        kind: "markdown",
+        markdown: pointsMarkdown(background.points).join("\n"),
+        section: "Background",
+      });
+  }
   for (const [key, section, label, module] of [
     [
       "communication-style",
@@ -135,6 +141,7 @@ function profileArticleParts(
     ],
   ] as const) {
     const overview = module.overview.trim();
+    if (!overview && module.points.length === 0) continue;
     parts.push({
       key,
       kind: "markdown",

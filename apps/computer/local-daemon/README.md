@@ -371,11 +371,17 @@ before a Run, the downloaded model that Run's Agent names.
   `library cancel <model>`; the Daemon never signals a job. Calls that print
   one document also write to files and a timeout kills only the tool process:
   a call may start or restart a local model server, which must survive.
-- Restart. `localmodels` keeps job records on disk, so a restarted Daemon
-  trusts `library status` and rereads it every 2 seconds while a download or
-  load it did not start is running. A failed status read (including the first
-  one after connecting) is retried with backoff up to one minute until a read
-  succeeds, so a transient failure never ends the watch.
+- Restart. `localmodels` keeps job records on disk
+  (`$LOCALMODELS_STATE/{library,speech,tts}/jobs/<model>.json` with companion
+  `.pid` and `.pid.identity.json` receipts). While an adopted download or load
+  job is active on disk with a verified live OS process identity (`job_disk.go`,
+  rejecting symlinks, path traversal, and reused PIDs), the 2-second poll loop
+  reads progress directly from disk and publishes throttled snapshots with zero
+  Python forks; once the job finishes, disappears, records an error, or its OS
+  PID exits (or when on-disk job state is absent or malformed), the Daemon runs
+  one authoritative `Refresh` to reconcile terminal state. A failed status read
+  (including the first one after connecting) is retried with backoff up to one
+  minute until a read succeeds, so a transient failure never ends the watch.
 - Snapshots. `runner.local_models` carries `library-status/v1` mapped to
   `LocalModelsSnapshot` (pools gain `kind` and `gpu_index`, and keep the
   tool's `external_holders`, the closeable desktop apps it found holding that
@@ -520,6 +526,12 @@ before a Run, the downloaded model that Run's Agent names.
   env vars. Each model's `pi_model`
   (`localmodels-lib-<slug>/<model_id>`) is passed through as `localmodels`
   reports it; the endpoint keeps only the loaded engine's `base_url`.
+  `SyncLocalPiProfile` also maps `"none"` in `pi_spec.efforts` to
+  `thinkingLevelMap["off"] = "none"` (so models whose templates treat an
+  omitted `reasoning_effort` as `high` still receive top-level
+  `"reasoning_effort": "none"`) and records each loaded model's resolved
+  default effort in `settings.json` (`defaultThinkingLevel` and per-model
+  `modelThinkingLevels`), clamping equal-distance effort ties downward.
 
 ## Model source
 
@@ -1513,7 +1525,13 @@ touching CDP or starting Playwright for remembered `bot_wall:*` or post-bot-wall
 post-bot-wall `user_authorized` domains on connected Chrome
 (`user_chrome_extension`, so an earlier local CDP `bot_wall:*` entry never
 blocks a newly connected signed-in Chrome; ordinary exploratory `launch_app`
-records remain hints and do not block `browser_navigate` on any channel). With
+records remain hints and do not block `browser_navigate` on any channel). Live
+browser calls receive `_meta.bot_wall` alongside a short stop-and-wait-for-user
+`COMPUTER_BOT_WALL` fallback text block (without `ui_exec` scripts, URLs, or
+background-task instructions, so older TeamHub releases still surface a stop
+signal while newer TeamHub strips the block and reads `_meta.bot_wall`), and
+classify `COMPUTER_ROUTE_HUMANLIKE` as `browser_route_humanlike` and
+`COMPUTER_SITE_COOLDOWN` as `browser_site_cooldown` before anything runs. With
 neither browser installed, a browser call fails with `BROWSER_UNAVAILABLE`
 before anything runs, which Live reports as `browser_unavailable`. Cua can
 observe the native Chrome window that Playwright connects to.

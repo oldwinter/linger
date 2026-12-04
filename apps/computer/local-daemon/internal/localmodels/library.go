@@ -217,6 +217,23 @@ type Library struct {
 	bgRefreshDelay time.Duration
 	// backgroundRefresh overrides RefreshAsync in tests. Nil uses RefreshAsync.
 	backgroundRefresh func()
+	// lifecycleMu serializes full stop and startup restore operations.
+	lifecycleMu sync.Mutex
+	// restoreCancels tracks cancel functions for in-flight startup restores so
+	// StopAll or Close preempts every restore (whether async or direct) before
+	// cancelling pre-launch loads. Guarded by mu.
+	restoreCancels map[uint64]context.CancelFunc
+	nextRestoreID  uint64
+	// stopGen, stoppingCount, launchCtx/launchCancel, and activePreLaunch/preLaunchZero
+	// (all guarded by mu) fence pre-launch startLoad / startJob goroutines
+	// against StopAll so a preempted load or download cannot spawn a detached
+	// localmodels child after StopAll begins.
+	stopGen         uint64
+	stoppingCount   int
+	launchCtx       context.Context
+	launchCancel    context.CancelFunc
+	activePreLaunch int
+	preLaunchZero   chan struct{}
 }
 
 type cachedHealthEndpoint struct {
@@ -236,6 +253,7 @@ type job struct {
 // New returns a Library. Close stops its supervision; jobs keep running.
 func New(options Options) *Library {
 	ctx, stop := context.WithCancel(context.Background())
+	launchCtx, launchCancel := context.WithCancel(ctx)
 	idleUnloadTTL := defaultIdleUnloadTTL
 	switch {
 	case options.IdleUnloadTTL < 0:
@@ -268,6 +286,8 @@ func New(options Options) *Library {
 		activity: make(map[string]*modelActivity), unloading: make(map[string]struct{}),
 		healthURLs:     make(map[string]cachedHealthEndpoint),
 		bgRefreshDelay: 250 * time.Millisecond,
+		launchCtx:      launchCtx,
+		launchCancel:   launchCancel,
 	}
 	probeCacheDir := options.ProbeCacheDirectory
 	if probeCacheDir == "" && options.JobDirectory != "" {
@@ -327,6 +347,11 @@ func (l *Library) Close() {
 		l.progressTimer.Stop()
 	}
 	l.cancelAllPrefixWarmupsLocked()
+	l.cancelStartupRestoreLocked()
+	if l.launchCancel != nil {
+		l.launchCancel()
+		l.launchCancel = nil
+	}
 	l.mu.Unlock()
 	l.wg.Wait()
 }
@@ -346,11 +371,138 @@ func (l *Library) track(n int) bool {
 // closedRefusal answers an action that arrives after Close.
 var closedRefusal = wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "local model supervision has stopped"}
 
+// stoppingRefusal answers a load or download fenced by an in-flight StopAll.
+var stoppingRefusal = wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "local models are stopping"}
+
+func (l *Library) launchRefusalLocked(gen uint64) *wire.LocalModelActionRefusal {
+	if l.closed {
+		refusal := closedRefusal
+		return &refusal
+	}
+	if l.stoppingCount > 0 || l.stopGen != gen {
+		refusal := stoppingRefusal
+		return &refusal
+	}
+	return nil
+}
+
+func (l *Library) checkLaunchAllowed(gen uint64) *wire.LocalModelActionRefusal {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.launchRefusalLocked(gen)
+}
+
+func (l *Library) enterPreLaunch() (context.Context, uint64, *wire.LocalModelActionRefusal) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		refusal := closedRefusal
+		return nil, 0, &refusal
+	}
+	if l.stoppingCount > 0 {
+		refusal := stoppingRefusal
+		return nil, 0, &refusal
+	}
+	l.wg.Add(1)
+	if l.activePreLaunch == 0 {
+		l.preLaunchZero = make(chan struct{})
+	}
+	l.activePreLaunch++
+	return l.launchCtx, l.stopGen, nil
+}
+
+func (l *Library) leavePreLaunch() {
+	l.mu.Lock()
+	l.activePreLaunch--
+	if l.activePreLaunch == 0 && l.preLaunchZero != nil {
+		close(l.preLaunchZero)
+		l.preLaunchZero = nil
+	}
+	l.mu.Unlock()
+}
+
+func (l *Library) reserveLaunch(gen uint64) *wire.LocalModelActionRefusal {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if refusal := l.launchRefusalLocked(gen); refusal != nil {
+		return refusal
+	}
+	l.wg.Add(2)
+	return nil
+}
+
+// beginStopAll cancels any in-flight startup restore and fences all in-flight
+// and incoming pre-launch startLoad / startJob goroutines so none can spawn a
+// detached localmodels child after StopAll starts. Cancelling restore contexts
+// before launchCancel ensures a preempted RestoreOnStartup observes
+// context.Canceled rather than treating stoppingRefusal as a load error and
+// clearing resume-models.json. The returned release function must be called
+// when StopAll returns.
+func (l *Library) beginStopAll() func() {
+	l.mu.Lock()
+	l.cancelStartupRestoreLocked()
+	l.stoppingCount++
+	l.stopGen++
+	if l.launchCancel != nil {
+		l.launchCancel()
+		l.launchCancel = nil
+	}
+	if !l.closed {
+		l.launchCtx, l.launchCancel = context.WithCancel(l.ctx)
+	}
+	l.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			l.mu.Lock()
+			if l.stoppingCount > 0 {
+				l.stoppingCount--
+			}
+			l.mu.Unlock()
+		})
+	}
+}
+
+// waitPreLaunch waits until all pre-launch startLoad / startJob goroutines
+// that entered before StopAll have exited or ctx expires.
+func (l *Library) waitPreLaunch(ctx context.Context) {
+	for {
+		l.mu.Lock()
+		ch := l.preLaunchZero
+		l.mu.Unlock()
+		if ch == nil {
+			return
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
 // Specs returns the last observed direct-mode Pi specs for loaded local models.
 func (l *Library) Specs() []DirectPiModelSpec {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return slices.Clone(l.specs)
+}
+
+// PiSpecForModel returns the cached DirectPiModelSpec for a loaded local model
+// matching piModel, if any.
+func (l *Library) PiSpecForModel(piModel string) (DirectPiModelSpec, bool) {
+	if l == nil || strings.TrimSpace(piModel) == "" {
+		return DirectPiModelSpec{}, false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, spec := range l.specs {
+		if sameLocalPiModel(spec.PiModel, piModel) {
+			return spec, true
+		}
+	}
+	return DirectPiModelSpec{}, false
 }
 
 // RefreshAsync schedules a coalesced background Refresh off the caller's
@@ -803,6 +955,15 @@ func (l *Library) FastLoadedSpecsForApply(ctx context.Context, localModelID stri
 // profile, publishes the snapshot, and returns it.
 func (l *Library) Refresh(ctx context.Context) wire.LocalModelsSnapshot {
 	l.refreshMu.Lock()
+	l.mu.Lock()
+	if l.stoppingCount > 0 {
+		current := l.currentSnapshotLocked()
+		l.mu.Unlock()
+		l.refreshMu.Unlock()
+		return current
+	}
+	startStopGen := l.stopGen
+	l.mu.Unlock()
 	readAfterSettle := l.settled()
 	snapshot, parsedSpecs := l.read(ctx)
 	if ctx.Err() != nil {
@@ -810,6 +971,14 @@ func (l *Library) Refresh(ctx context.Context) wire.LocalModelsSnapshot {
 		l.refreshMu.Unlock()
 		return snapshot
 	}
+	l.mu.Lock()
+	if l.stoppingCount > 0 || l.stopGen != startStopGen {
+		current := l.currentSnapshotLocked()
+		l.mu.Unlock()
+		l.refreshMu.Unlock()
+		return current
+	}
+	l.mu.Unlock()
 	var effectiveSpecs []DirectPiModelSpec
 	if snapshot.Available {
 		l.reconcileProbes(&snapshot)
@@ -1342,7 +1511,13 @@ func (l *Library) Act(ctx context.Context, action Action, deadline time.Time) (r
 	switch action.Name {
 	case ActionRefresh:
 		if snapshot := l.Refresh(ctx); !snapshot.Available {
-			return &wire.LocalModelActionRefusal{Code: snapshot.Reason.Code, Detail: snapshot.Reason.Detail}, true
+			code := CodeToolFailed
+			detail := ""
+			if snapshot.Reason != nil {
+				code = snapshot.Reason.Code
+				detail = snapshot.Reason.Detail
+			}
+			return &wire.LocalModelActionRefusal{Code: code, Detail: detail}, true
 		}
 		return nil, true
 	case ActionDownload:
@@ -1407,7 +1582,10 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 		// Publish the refreshed snapshot before answering a successful action so
 		// the gateway receives the updated state ahead of the reply.
 		if refusal == nil {
-			l.Refresh(l.ctx)
+			snap := l.Refresh(l.ctx)
+			if action.Name == ActionUnload || action.Name == ActionRemove {
+				l.persistStandbyResumeIfIdle(snap)
+			}
 			answer.give(nil)
 			if action.Name != ActionCancel {
 				l.runtimeChanged()
@@ -1484,18 +1662,23 @@ func (p *pendingAnswer) await(ctx context.Context, deadline time.Time) (*wire.Lo
 // and resolved the model from on-disk state, avoiding a redundant pre-load
 // `library status` Python fork.
 func (l *Library) startLoad(ctx context.Context, action Action, deadline time.Time, skipPreloadRefresh bool) (*wire.LocalModelActionRefusal, bool) {
-	if !l.track(1) {
-		refusal := closedRefusal
-		return &refusal, true
+	launchCtx, gen, refusal := l.enterPreLaunch()
+	if refusal != nil {
+		return refusal, true
 	}
 	answer := newPendingAnswer()
 	go func() {
 		defer l.wg.Done()
+		defer l.leavePreLaunch()
 		settledBefore := l.settled()
 		if !settledBefore {
-			if err := l.awaitSettled(l.ctx); err != nil {
-				refusal := closedRefusal
-				answer.give(&refusal)
+			if err := l.awaitSettled(launchCtx); err != nil {
+				if fenced := l.checkLaunchAllowed(gen); fenced != nil {
+					answer.give(fenced)
+				} else {
+					refusal := closedRefusal
+					answer.give(&refusal)
+				}
 				return
 			}
 		}
@@ -1508,20 +1691,23 @@ func (l *Library) startLoad(ctx context.Context, action Action, deadline time.Ti
 			hadBusySettle := !snapshotTrusted || (!settledBefore && settleWaited)
 			if hadBusySettle && !action.Force && len(action.UnloadFirst) == 0 && l.tool != nil {
 				if scan, rec, found := findDiskModelByID(l.tool.StateDirectory, action.Model); found {
-					if l.tryDiskLoadedFastPath(l.ctx, scan, rec, diskLoadedFastPathOptions{
+					if l.tryDiskLoadedFastPath(launchCtx, scan, rec, diskLoadedFastPathOptions{
 						touchActivity:   true,
 						scheduleRefresh: true,
 					}) {
+						if fenced := l.checkLaunchAllowed(gen); fenced != nil {
+							answer.give(fenced)
+							return
+						}
 						answer.give(nil)
 						return
 					}
 				}
 			}
 			if !known || !snapshotTrusted {
-				l.Refresh(l.ctx)
-				if l.ctx.Err() != nil {
-					refusal := closedRefusal
-					answer.give(&refusal)
+				l.Refresh(launchCtx)
+				if fenced := l.checkLaunchAllowed(gen); fenced != nil {
+					answer.give(fenced)
 					return
 				}
 			}
@@ -1535,59 +1721,66 @@ func (l *Library) startLoad(ctx context.Context, action Action, deadline time.Ti
 				}
 				l.mu.Unlock()
 				if row != nil {
-					if !unloading && copied.State == "loaded" && l.cachedLoadedHealthy(l.ctx, copied) && l.touchActivityIfNotUnloading(copied.ID) {
+					if !unloading && copied.State == "loaded" && l.cachedLoadedHealthy(launchCtx, copied) && l.touchActivityIfNotUnloading(copied.ID) {
+						if fenced := l.checkLaunchAllowed(gen); fenced != nil {
+							answer.give(fenced)
+							return
+						}
 						answer.give(nil)
 						return
 					}
 					if copied.State == "loading" {
+						if fenced := l.checkLaunchAllowed(gen); fenced != nil {
+							answer.give(fenced)
+							return
+						}
 						answer.give(nil)
 						return
 					}
 				}
 			}
 		}
-		if l.ctx.Err() != nil {
-			refusal := closedRefusal
-			answer.give(&refusal)
+		if fenced := l.checkLaunchAllowed(gen); fenced != nil {
+			answer.give(fenced)
 			return
 		}
 		refreshOnRefusal := false
-		if l.needsUnloadBeforeLoad(l.ctx, action.Model) {
-			unloadCtx, cancel := context.WithTimeout(l.ctx, l.actionTimeout)
+		if l.needsUnloadBeforeLoad(launchCtx, action.Model) {
+			unloadCtx, cancel := context.WithTimeout(launchCtx, l.actionTimeout)
 			stdout, exitCode, err := l.runOnce(unloadCtx, Action{Name: ActionUnload, Model: action.Model})
 			cancel()
+			if fenced := l.checkLaunchAllowed(gen); fenced != nil {
+				answer.give(fenced)
+				return
+			}
 			refusal := documentRefusal(stdout, exitCode, err)
 			slog.Info("local_models.action_finished", "action", ActionUnload, "model", action.Model,
 				"exit_code", exitCode, "refused", refusal != nil, "reason", "reset_before_load")
 			if refusal != nil {
 				answer.give(refusal)
-				if answer.missed() {
-					l.Refresh(l.ctx)
+				if answer.missed() && launchCtx.Err() == nil {
+					l.Refresh(launchCtx)
 				}
-				return
-			}
-			if l.ctx.Err() != nil {
-				refusal := closedRefusal
-				answer.give(&refusal)
 				return
 			}
 			refreshOnRefusal = true
 		}
-		l.launchJob(action, answer, refreshOnRefusal)
+		l.launchJob(launchCtx, action, answer, refreshOnRefusal, gen)
 	}()
 	return answer.await(ctx, deadline)
 }
 
 // startJob starts a download or load and answers from its first event.
 func (l *Library) startJob(ctx context.Context, action Action, deadline time.Time) (*wire.LocalModelActionRefusal, bool) {
-	if !l.track(1) {
-		refusal := closedRefusal
-		return &refusal, true
+	launchCtx, gen, refusal := l.enterPreLaunch()
+	if refusal != nil {
+		return refusal, true
 	}
 	answer := newPendingAnswer()
 	go func() {
 		defer l.wg.Done()
-		l.launchJob(action, answer, false)
+		defer l.leavePreLaunch()
+		l.launchJob(launchCtx, action, answer, false, gen)
 	}()
 	return answer.await(ctx, deadline)
 }
@@ -1596,25 +1789,29 @@ func (l *Library) startJob(ctx context.Context, action Action, deadline time.Tim
 // the first refusal or acceptance to answer. When refreshOnRefusal is true (a
 // reset-unload already changed state on disk), any refusal refreshes the
 // snapshot and signals runtimeChanged so the idle state is published.
-func (l *Library) launchJob(action Action, answer *pendingAnswer, refreshOnRefusal bool) {
-	// tail and superviseJob are reserved before the job starts, so no job
-	// starts unsupervised after Close.
-	if !l.track(2) {
-		refusal := closedRefusal
-		answer.give(&refusal)
+func (l *Library) launchJob(launchCtx context.Context, action Action, answer *pendingAnswer, refreshOnRefusal bool, gen uint64) {
+	if fenced := l.checkLaunchAllowed(gen); fenced != nil {
+		answer.give(fenced)
 		return
 	}
 	output, err := l.jobOutput()
 	if err != nil {
-		l.wg.Add(-2)
 		slog.Warn("local_models.job_output_failed", "error", err)
 		answer.give(&wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "the Computer could not start localmodels"})
-		if (refreshOnRefusal || answer.missed()) && l.ctx.Err() == nil {
-			l.Refresh(l.ctx)
+		if (refreshOnRefusal || answer.missed()) && launchCtx.Err() == nil {
+			l.Refresh(launchCtx)
 			if refreshOnRefusal {
 				l.runtimeChanged()
 			}
 		}
+		return
+	}
+	// tail and superviseJob are reserved before the job starts, so no job
+	// starts unsupervised after Close or after StopAll begins.
+	if fenced := l.reserveLaunch(gen); fenced != nil {
+		_ = output.Close()
+		_ = os.Remove(output.Name())
+		answer.give(fenced)
 		return
 	}
 	cmd := l.tool.command(l.environment, action)
@@ -1628,8 +1825,8 @@ func (l *Library) launchJob(action Action, answer *pendingAnswer, refreshOnRefus
 		_ = os.Remove(output.Name())
 		slog.Warn("local_models.job_start_failed", "action", action.Name, "error", err)
 		answer.give(&wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "the Computer could not start localmodels"})
-		if (refreshOnRefusal || answer.missed()) && l.ctx.Err() == nil {
-			l.Refresh(l.ctx)
+		if (refreshOnRefusal || answer.missed()) && launchCtx.Err() == nil {
+			l.Refresh(launchCtx)
 			if refreshOnRefusal {
 				l.runtimeChanged()
 			}
@@ -1637,6 +1834,22 @@ func (l *Library) launchJob(action Action, answer *pendingAnswer, refreshOnRefus
 		return
 	}
 	_ = output.Close()
+	// If StopAll began during cmd.Start, terminate the just-spawned child
+	// before leaving preLaunch so it cannot outlive StopAll and leak a loaded
+	// engine. Normal Close (without StopAll) intentionally leaves started jobs
+	// running across Daemon restarts.
+	l.mu.Lock()
+	fencedByStop := l.stoppingCount > 0 || l.stopGen != gen
+	l.mu.Unlock()
+	if fencedByStop {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		_ = os.Remove(output.Name())
+		l.wg.Add(-2)
+		refusal := stoppingRefusal
+		answer.give(&refusal)
+		return
+	}
 	slog.Info("local_models.job_started", "action", action.Name, "model", action.Model, "pid", cmd.Process.Pid)
 	exited := make(chan int, 1)
 	go func() {
@@ -1815,6 +2028,13 @@ func (l *Library) superviseJob(action Action, events <-chan libraryEvent, ended 
 		}
 	}
 	l.mu.Unlock()
+	if action.Name == ActionLoad && final != nil && final.Event == "result" && l.tool != nil {
+		if models, exists := ReadResumeLocalModels(l.tool.StateDirectory); exists && len(models) == 0 {
+			if err := ClearResumeLocalModels(l.tool.StateDirectory); err != nil {
+				slog.Warn("local_models.standby_resume_clear_failed", "error", err)
+			}
+		}
+	}
 	l.Refresh(l.ctx)
 	if action.Name == ActionLoad {
 		l.runtimeChanged()
@@ -1946,6 +2166,9 @@ func applyProgress(snapshot *wire.LocalModelsSnapshot, event libraryEvent) bool 
 			if event.Phase == "download" {
 				rate := bytesValue(event.BytesPerSecond)
 				progress.BytesPerSecond = &rate
+				if source := clip(strings.TrimSpace(event.Source), 200); source != "" {
+					progress.Source = source
+				}
 			}
 			model.State, model.Download, model.Endpoint, model.ConcurrencyProbing, model.Error, model.Note = "downloading", progress, nil, nil, nil, nil
 		case "load", "warm":
@@ -1970,11 +2193,10 @@ func cloneSnapshot(snapshot wire.LocalModelsSnapshot) wire.LocalModelsSnapshot {
 	return clone
 }
 
-// reconcile rereads the library while the last read cannot be trusted to
-// be followed by a report of its own: a download or load this Daemon is not
-// supervising (one a previous Daemon started) runs, or the read failed. A
-// failed read is retried with backoff instead of ending the watch; the loop
-// ends only after a successful read with nothing to follow, or on Close.
+// reconcile watches adopted downloads/loads from disk job files while their OS
+// PIDs are alive (publishing throttled updates with zero Python forks) and runs
+// an authoritative Refresh once a job finishes, disappears, exits, or cannot be
+// read from disk, or when the last read failed (retrying with backoff).
 func (l *Library) reconcile(snapshot wire.LocalModelsSnapshot) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -1983,30 +2205,200 @@ func (l *Library) reconcile(snapshot wire.LocalModelsSnapshot) {
 	}
 	l.polling = true
 	l.wg.Add(1)
-	go func() {
-		defer l.wg.Done()
-		delay := l.progressInterval
-		for {
-			select {
-			case <-l.ctx.Done():
-				return
-			case <-time.After(delay):
-			}
-			next := l.Refresh(l.ctx)
-			l.mu.Lock()
-			if !l.needsRereadLocked(next) {
+	go l.pollAdopted(!snapshot.Available)
+}
+
+func (l *Library) pollAdopted(retryFailedRead bool) {
+	defer l.wg.Done()
+	delay := l.progressInterval
+	for {
+		select {
+		case <-l.ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		l.mu.Lock()
+		if l.closed {
+			l.polling = false
+			l.mu.Unlock()
+			return
+		}
+		available := !retryFailedRead && l.current != nil && l.current.Available
+		var adoptedIDs []string
+		if available {
+			adoptedIDs = l.adoptedJobIDsLocked(*l.current)
+			if len(adoptedIDs) == 0 {
 				l.polling = false
 				l.mu.Unlock()
 				return
 			}
-			l.mu.Unlock()
-			if next.Available {
+		}
+		stateDir := ""
+		if l.tool != nil {
+			stateDir = l.tool.StateDirectory
+		}
+		l.mu.Unlock()
+
+		if available {
+			activeJobs := make([]diskLibraryJob, 0, len(adoptedIDs))
+			allActive := true
+			for _, id := range adoptedIDs {
+				job, st := readDiskLibraryJob(stateDir, id)
+				if st != diskJobActive {
+					allActive = false
+					break
+				}
+				activeJobs = append(activeJobs, job)
+			}
+			if allActive {
+				l.applyDiskAdoptedJobs(activeJobs)
 				delay = l.progressInterval
-			} else {
-				delay = min(2*delay, maxRereadInterval)
+				continue
 			}
 		}
-	}()
+
+		next := l.Refresh(l.ctx)
+		retryFailedRead = !next.Available
+		l.mu.Lock()
+		if l.closed || !l.needsRereadLocked(next) {
+			l.polling = false
+			l.mu.Unlock()
+			return
+		}
+		l.mu.Unlock()
+		if next.Available {
+			delay = l.progressInterval
+		} else {
+			delay = min(2*delay, maxRereadInterval)
+		}
+	}
+}
+
+func (l *Library) adoptedJobIDsLocked(snapshot wire.LocalModelsSnapshot) []string {
+	var ids []string
+	for _, model := range snapshot.Models {
+		if model.State != "downloading" && model.State != "loading" {
+			continue
+		}
+		if _, probing := l.probes[model.ID]; probing {
+			continue
+		}
+		if _, supervised := l.jobs[model.ID]; !supervised {
+			ids = append(ids, model.ID)
+		}
+	}
+	return ids
+}
+
+func (l *Library) applyDiskAdoptedJobs(jobs []diskLibraryJob) {
+	if len(jobs) == 0 {
+		return
+	}
+	l.publishMu.Lock()
+	defer l.publishMu.Unlock()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed || l.current == nil || !l.current.Available {
+		return
+	}
+	changed := false
+	immediate := false
+	for _, job := range jobs {
+		if _, supervised := l.jobs[job.Model]; supervised {
+			continue
+		}
+		if _, probing := l.probes[job.Model]; probing {
+			continue
+		}
+		rowChanged, rowImmediate := applyDiskLibraryJob(l.current, job)
+		if rowChanged {
+			changed = true
+		}
+		if rowImmediate {
+			immediate = true
+		}
+	}
+	if !changed {
+		return
+	}
+	l.current.ObservedAt = l.now().UTC().Format(time.RFC3339Nano)
+	l.signalLocked()
+	if immediate {
+		l.publishProgressLocked()
+		return
+	}
+	l.publishThrottledLocked()
+}
+
+func applyDiskLibraryJob(snapshot *wire.LocalModelsSnapshot, job diskLibraryJob) (changed, immediate bool) {
+	if snapshot == nil || !snapshot.Available {
+		return false, false
+	}
+	for index := range snapshot.Models {
+		model := &snapshot.Models[index]
+		if model.ID != job.Model {
+			continue
+		}
+		// Never revert a model that already transitioned to a terminal state
+		// (idle, loaded, failed, absent) while reading disk job files.
+		if model.State != "downloading" && model.State != "loading" {
+			return false, false
+		}
+		switch job.Kind {
+		case "download":
+			step := "download"
+			if job.Phase == "verify" {
+				step = "verify"
+			}
+			var ratePtr *uint64
+			if step == "download" {
+				rate := job.BytesPerSecond
+				ratePtr = &rate
+			}
+			prevState := model.State
+			prevStep := ""
+			if model.Download != nil {
+				prevStep = model.Download.Step
+			}
+			if model.State == "downloading" && model.Download != nil &&
+				model.Download.Step == step &&
+				model.Download.DoneBytes == job.Done &&
+				model.Download.TotalBytes == job.Total &&
+				equalUint64Ptr(model.Download.BytesPerSecond, ratePtr) &&
+				model.Endpoint == nil && model.ConcurrencyProbing == nil &&
+				model.Error == nil && model.Note == nil {
+				return false, false
+			}
+			model.State = "downloading"
+			model.Download = &wire.LocalModelDownloadProgress{
+				Step:           step,
+				DoneBytes:      job.Done,
+				TotalBytes:     job.Total,
+				BytesPerSecond: ratePtr,
+			}
+			model.Endpoint = nil
+			model.ConcurrencyProbing = nil
+			model.Error = nil
+			model.Note = nil
+			return true, prevState != "downloading" || prevStep != step
+		case "load":
+			if model.State == "loading" && model.Download == nil &&
+				model.Endpoint == nil && model.ConcurrencyProbing == nil &&
+				model.Error == nil && model.Note == nil {
+				return false, false
+			}
+			model.State = "loading"
+			model.Download = nil
+			model.Endpoint = nil
+			model.ConcurrencyProbing = nil
+			model.Error = nil
+			model.Note = nil
+			return true, true
+		default:
+			return false, false
+		}
+	}
+	return false, false
 }
 
 func (l *Library) needsRereadLocked(snapshot wire.LocalModelsSnapshot) bool {
@@ -2471,6 +2863,14 @@ func hasAnyPiModel(snapshot wire.LocalModelsSnapshot) bool {
 	return false
 }
 
+// currentSnapshotLocked copies the last published snapshot. The caller holds l.mu.
+func (l *Library) currentSnapshotLocked() wire.LocalModelsSnapshot {
+	if l.current == nil {
+		return unavailable(stoppingRefusal.Code, stoppingRefusal.Detail, l.now())
+	}
+	return cloneSnapshot(*l.current)
+}
+
 // Snapshot returns a copy of the last library snapshot, or nil before the
 // first read.
 func (l *Library) Snapshot() *wire.LocalModelsSnapshot {
@@ -2877,7 +3277,22 @@ func (l *Library) idleUnloadOne(id string, ensure *ensureLoad) {
 		l.Refresh(l.ctx)
 		return
 	}
-	l.Refresh(l.ctx)
+	snap := l.Refresh(l.ctx)
+	l.persistStandbyResumeIfIdle(snap)
 	l.runtimeChanged()
 	slog.Info("local_models.idle_unloaded", "model", id, "idle_seconds", int64(idleFor.Seconds()))
+}
+
+func (l *Library) persistStandbyResumeIfIdle(snapshot wire.LocalModelsSnapshot) {
+	if l == nil || l.tool == nil || strings.TrimSpace(l.tool.StateDirectory) == "" || !snapshot.Available {
+		return
+	}
+	for _, row := range snapshot.Models {
+		if row.State == "loaded" || row.State == "loading" {
+			return
+		}
+	}
+	if err := persistResumeModels(l.tool.StateDirectory, nil, true); err != nil {
+		slog.Warn("local_models.standby_resume_write_failed", "error", err)
+	}
 }
