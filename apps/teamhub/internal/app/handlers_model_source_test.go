@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -236,5 +237,74 @@ func TestWriteModelSourceFailureClassifiesTimeoutsCancelsAndRedactsAllowedMessag
 	}
 	if !strings.Contains(body.Error.Message, "'/bin/ps'") {
 		t.Fatalf("BYOK_GATEWAY_FAILED redacted benign binary path '/bin/ps' in %q", body.Error.Message)
+	}
+}
+
+func TestResolveDefaultSubscriptionRuntimeUsesReadyHostRuntime(t *testing.T) {
+	defaultClaude := httpapi.ModelSourceStatus{
+		Mode:         httpapi.ModelSourceModeSubscription,
+		Runtime:      httpapi.ModelSourceRuntimeClaude,
+		RuntimeModel: "",
+	}
+	codexOnly := agentruntimestate.LocalComputer{
+		Runtimes: json.RawMessage(`["codex"]`),
+		RuntimeDiagnostics: json.RawMessage(`[
+			{"type":"claude","status":"not_installed"},
+			{"type":"codex","status":"ready"}
+		]`),
+	}
+	if got := resolveDefaultSubscriptionRuntime(defaultClaude, codexOnly); got.Runtime != httpapi.ModelSourceRuntimeCodex {
+		t.Fatalf("codex-only fallback runtime = %q, want %q", got.Runtime, httpapi.ModelSourceRuntimeCodex)
+	}
+
+	preferredGemini := agentruntimestate.LocalComputer{
+		Runtimes: json.RawMessage(`["codex","gemini"]`),
+		RuntimeDiagnostics: json.RawMessage(`[
+			{"type":"claude","status":"not_installed"},
+			{"type":"codex","status":"ready"},
+			{"type":"gemini","status":"ready","preferred":true}
+		]`),
+	}
+	if got := resolveDefaultSubscriptionRuntime(defaultClaude, preferredGemini); got.Runtime != httpapi.ModelSourceRuntimeGemini {
+		t.Fatalf("preferred ready BYOR runtime = %q, want %q", got.Runtime, httpapi.ModelSourceRuntimeGemini)
+	}
+
+	explicitModel := httpapi.ModelSourceStatus{
+		Mode:         httpapi.ModelSourceModeSubscription,
+		Runtime:      httpapi.ModelSourceRuntimeClaude,
+		RuntimeModel: "claude-sonnet",
+	}
+	if got := resolveDefaultSubscriptionRuntime(explicitModel, codexOnly); got.Runtime != httpapi.ModelSourceRuntimeClaude {
+		t.Fatalf("explicit subscription model runtime = %q, want %q", got.Runtime, httpapi.ModelSourceRuntimeClaude)
+	}
+
+	bothReady := agentruntimestate.LocalComputer{
+		Runtimes: json.RawMessage(`["claude","codex"]`),
+		RuntimeDiagnostics: json.RawMessage(`[
+			{"type":"claude","status":"ready"},
+			{"type":"codex","status":"ready","preferred":true}
+		]`),
+	}
+	if got := resolveDefaultSubscriptionRuntime(defaultClaude, bothReady); got.Runtime != httpapi.ModelSourceRuntimeClaude {
+		t.Fatalf("ready reported runtime = %q, want %q", got.Runtime, httpapi.ModelSourceRuntimeClaude)
+	}
+
+	piOnly := agentruntimestate.LocalComputer{
+		Runtimes: json.RawMessage(`["pi"]`),
+		RuntimeDiagnostics: json.RawMessage(`[
+			{"type":"claude","status":"not_installed"},
+			{"type":"pi","status":"ready"}
+		]`),
+	}
+	if got := resolveDefaultSubscriptionRuntime(defaultClaude, piOnly); got.Runtime != httpapi.ModelSourceRuntimeClaude {
+		t.Fatalf("pi-only computer must not substitute pi for subscription: got %q", got.Runtime)
+	}
+
+	byokStatus := httpapi.ModelSourceStatus{
+		Mode:    httpapi.ModelSourceModeByok,
+		Runtime: httpapi.ModelSourceRuntimePi,
+	}
+	if got := resolveDefaultSubscriptionRuntime(byokStatus, codexOnly); got.Runtime != httpapi.ModelSourceRuntimePi {
+		t.Fatalf("non-subscription status modified: got %q", got.Runtime)
 	}
 }
