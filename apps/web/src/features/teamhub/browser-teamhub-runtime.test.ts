@@ -149,3 +149,37 @@ it("does not open a lazy voice subscription after cleanup and aborts the active 
   expect(signal?.aborted).toBe(true);
   vi.unstubAllGlobals();
 });
+
+it("does not open lazy event or run-status subscriptions after cleanup", async () => {
+  const eventsRead = vi.fn(() => new Promise<Response>(() => {}));
+  const runStatusRead = vi.fn(() => ({ items: [] }));
+  const server = new TeamHubTestServer()
+    .on("GET", "/v0/events", eventsRead)
+    .on("GET", "/v0/rooms/{roomId}/run-statuses", runStatusRead);
+  vi.stubGlobal("fetch", server.fetch);
+  try {
+    const runtime = createBrowserTeamHubRuntime();
+    const cancelSignal = runtime.events.subscribeSignals(vi.fn());
+    cancelSignal();
+    const cancelRunStatus = runtime.runStatuses.subscribe({
+      onCollection: vi.fn(),
+      onSessionExpired: vi.fn(),
+      roomId: "room-1",
+    });
+    cancelRunStatus();
+    await vi.dynamicImportSettled();
+    await Promise.resolve();
+    expect(eventsRead).not.toHaveBeenCalled();
+    expect(runStatusRead).not.toHaveBeenCalled();
+
+    const activeRunStatus = runtime.runStatuses.subscribe({
+      onCollection: vi.fn(),
+      onSessionExpired: vi.fn(),
+      roomId: "room-1",
+    });
+    await vi.waitFor(() => expect(runStatusRead).toHaveBeenCalledOnce());
+    activeRunStatus();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

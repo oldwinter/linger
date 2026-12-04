@@ -23,7 +23,7 @@ type spyTimelineBatchLoader struct {
 	actorCalls    atomic.Int64
 
 	comments   map[string]store.WorkItemComment
-	activities map[string]store.GetWorkItemActivityRow
+	activities map[string]store.WorkItemActivity
 	actors     map[string]store.Actor
 }
 
@@ -38,9 +38,9 @@ func (s *spyTimelineBatchLoader) ListCommentsByIDs(_ context.Context, _ string, 
 	return out, nil
 }
 
-func (s *spyTimelineBatchLoader) ListActivitiesByIDs(_ context.Context, _ string, ids []string) ([]store.GetWorkItemActivityRow, error) {
+func (s *spyTimelineBatchLoader) ListActivitiesByIDs(_ context.Context, _ string, ids []string) ([]store.WorkItemActivity, error) {
 	s.activityCalls.Add(1)
-	out := make([]store.GetWorkItemActivityRow, 0, len(ids))
+	out := make([]store.WorkItemActivity, 0, len(ids))
 	for _, id := range ids {
 		if rec, ok := s.activities[id]; ok {
 			out = append(out, rec)
@@ -74,7 +74,7 @@ func TestAssembleTimelineEntriesBatchesInConstantQueries(t *testing.T) {
 	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
 	loader := &spyTimelineBatchLoader{
 		comments:   map[string]store.WorkItemComment{},
-		activities: map[string]store.GetWorkItemActivityRow{},
+		activities: map[string]store.WorkItemActivity{},
 		actors:     map[string]store.Actor{},
 	}
 	for i := 0; i < 6; i++ {
@@ -100,7 +100,7 @@ func TestAssembleTimelineEntriesBatchesInConstantQueries(t *testing.T) {
 			refs = append(refs, store.ListWorkItemTimelineRefsRow{EntryType: "comment", EntryID: id, OccurredAt: ts})
 		} else {
 			id := fmt.Sprintf("activity_%02d", i)
-			loader.activities[id] = store.GetWorkItemActivityRow{
+			loader.activities[id] = store.WorkItemActivity{
 				ID: id, WorkItemID: "wi_1", TenantID: "tenant_1", Kind: "metadata_updated",
 				ActorID: actorID, Details: []byte(`{"step":1}`), OccurredAt: ts,
 			}
@@ -163,7 +163,7 @@ func TestAssembleTimelineEntriesBatchesInConstantQueries(t *testing.T) {
 func TestAssembleTimelineEntriesSkipsUnusedBatchesAndValidatesErrors(t *testing.T) {
 	loader := &spyTimelineBatchLoader{
 		comments:   map[string]store.WorkItemComment{},
-		activities: map[string]store.GetWorkItemActivityRow{},
+		activities: map[string]store.WorkItemActivity{},
 		actors:     map[string]store.Actor{},
 	}
 	empty, err := assembleTimelineEntries(context.Background(), loader, "tenant_1", "wi_1", nil)

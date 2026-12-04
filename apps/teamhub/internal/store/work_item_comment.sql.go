@@ -472,6 +472,52 @@ func (q *Queries) IsWorkItemAssignedToActor(ctx context.Context, arg IsWorkItemA
 	return exists, err
 }
 
+const listWorkItemActivitiesByIDs = `-- name: ListWorkItemActivitiesByIDs :many
+SELECT id, work_item_id, tenant_id, kind, actor_id, from_state, to_state,
+       target_actor_id, comment_id, room_id, occurred_at, details
+FROM work_item_activities
+WHERE work_item_id=$1::text
+  AND id = ANY($2::text[])
+`
+
+type ListWorkItemActivitiesByIDsParams struct {
+	WorkItemID  string   `json:"work_item_id"`
+	ActivityIds []string `json:"activity_ids"`
+}
+
+func (q *Queries) ListWorkItemActivitiesByIDs(ctx context.Context, arg ListWorkItemActivitiesByIDsParams) ([]WorkItemActivity, error) {
+	rows, err := q.db.Query(ctx, listWorkItemActivitiesByIDs, arg.WorkItemID, arg.ActivityIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []WorkItemActivity{}
+	for rows.Next() {
+		var i WorkItemActivity
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkItemID,
+			&i.TenantID,
+			&i.Kind,
+			&i.ActorID,
+			&i.FromState,
+			&i.ToState,
+			&i.TargetActorID,
+			&i.CommentID,
+			&i.RoomID,
+			&i.OccurredAt,
+			&i.Details,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listWorkItemCommentReferenceActorIDs = `-- name: ListWorkItemCommentReferenceActorIDs :many
 SELECT actor_id
 FROM work_item_comment_references
@@ -528,6 +574,50 @@ func (q *Queries) ListWorkItemComments(ctx context.Context, arg ListWorkItemComm
 		arg.CursorID,
 		arg.PageLimit,
 	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []WorkItemComment{}
+	for rows.Next() {
+		var i WorkItemComment
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkItemID,
+			&i.TenantID,
+			&i.AuthorActorID,
+			&i.Body,
+			&i.Segments,
+			&i.Version,
+			&i.DeletedAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWorkItemCommentsByIDs = `-- name: ListWorkItemCommentsByIDs :many
+SELECT id, work_item_id, tenant_id, author_actor_id, body, segments,
+       version, deleted_at, created_at, updated_at
+FROM work_item_comments
+WHERE work_item_id=$1::text
+  AND id = ANY($2::text[])
+`
+
+type ListWorkItemCommentsByIDsParams struct {
+	WorkItemID string   `json:"work_item_id"`
+	CommentIds []string `json:"comment_ids"`
+}
+
+func (q *Queries) ListWorkItemCommentsByIDs(ctx context.Context, arg ListWorkItemCommentsByIDsParams) ([]WorkItemComment, error) {
+	rows, err := q.db.Query(ctx, listWorkItemCommentsByIDs, arg.WorkItemID, arg.CommentIds)
 	if err != nil {
 		return nil, err
 	}

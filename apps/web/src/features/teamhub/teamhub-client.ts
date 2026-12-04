@@ -1,7 +1,4 @@
-import {
-  createTeamHubAgentClient,
-  type TeamHubAgentClient,
-} from "./teamhub-agent-client";
+import type { TeamHubAgentClient } from "./teamhub-agent-client";
 import { createTeamHubApi, type TeamHubApi } from "./teamhub-api";
 import {
   reportTeamHubAuthenticationRequired,
@@ -15,14 +12,8 @@ import {
 import type { TeamHubExternalSourceClient } from "./teamhub-external-source-client";
 import type { TeamHubPersonalProfileClient } from "./teamhub-personal-profile-client";
 import type { TeamHubPersonalWikiClient } from "./teamhub-personal-wiki-client";
-import {
-  createTeamHubRoomHistory,
-  type TeamHubRoomHistory,
-} from "./teamhub-room-history";
-import {
-  createTeamHubRunStatusClient,
-  type TeamHubRunStatusClient,
-} from "./teamhub-run-status-client";
+import type { TeamHubRoomHistory } from "./teamhub-room-history";
+import type { TeamHubRunStatusClient } from "./teamhub-run-status-client";
 
 export { TeamHubError, TeamHubTransportError } from "./teamhub-error";
 
@@ -79,15 +70,44 @@ export function createHttpTeamHubClient(
       await import("./teamhub-personal-wiki-client");
     return createTeamHubPersonalWikiClient(api);
   });
+  const roomHistory = createLazyClient(roomHistoryMethods, async () => {
+    const { createTeamHubRoomHistory } = await import("./teamhub-room-history");
+    return createTeamHubRoomHistory(api);
+  });
+  const agentClient = createLazyClient(agentClientMethods, async () => {
+    const { createTeamHubAgentClient } = await import("./teamhub-agent-client");
+    return createTeamHubAgentClient(api);
+  });
+  let runStatusClientPromise: Promise<TeamHubRunStatusClient> | undefined;
+  const loadRunStatusClient = () =>
+    (runStatusClientPromise ??= import("./teamhub-run-status-client").then(
+      ({ createTeamHubRunStatusClient }) => createTeamHubRunStatusClient(api),
+    ));
+  const runStatuses: TeamHubRunStatusClient = {
+    listRoomRunStatuses: (roomId) =>
+      loadRunStatusClient().then((resolved) =>
+        resolved.listRoomRunStatuses(roomId),
+      ),
+    listRoomRuntimePresentationRuns: (roomId, messageIds, runId) =>
+      loadRunStatusClient().then((resolved) =>
+        resolved.listRoomRuntimePresentationRuns(roomId, messageIds, runId),
+      ),
+    workItems: {
+      listActivities: (taskId, page, requestOptions) =>
+        loadRunStatusClient().then((resolved) =>
+          resolved.workItems.listActivities(taskId, page, requestOptions),
+        ),
+    },
+  };
 
   return {
     api,
-    roomHistory: createTeamHubRoomHistory(api),
+    roomHistory,
     ...externalSources,
     ...personalProfile,
     ...personalWiki,
-    ...createTeamHubAgentClient(api),
-    ...createTeamHubRunStatusClient(api),
+    ...agentClient,
+    ...runStatuses,
     ...createTeamHubDocumentTransferClient({
       api,
       baseUrl,
@@ -130,6 +150,19 @@ const personalWikiClientMethods = [
 ] as const satisfies ReadonlyArray<
   keyof Pick<TeamHubClient, "getPersonalKnowledgeGraphVisualization">
 >;
+
+const roomHistoryMethods = [
+  "list",
+  "create",
+  "link",
+  "revoke",
+  "read",
+  "image",
+] as const satisfies ReadonlyArray<keyof TeamHubRoomHistory>;
+
+const agentClientMethods = [
+  "listTenantLocalComputers",
+] as const satisfies ReadonlyArray<keyof TeamHubAgentClient>;
 
 function createLazyClient<Client extends object>(
   methods: ReadonlyArray<keyof Client>,

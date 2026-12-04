@@ -1,7 +1,7 @@
-import { createRunStatusTransport } from "./run-status-transport";
 import type { PageActivity } from "./event-stream";
-import { createTeamHubEventTransport } from "./event-transport";
-import { createHttpTeamHubClient } from "./teamhub-client";
+import type { TeamHubEventTransport } from "./event-transport";
+import type { RunStatusTransport } from "./run-status-transport";
+import { createHttpTeamHubClient, type TeamHubClient } from "./teamhub-client";
 import type { TeamHubRuntime } from "./teamhub-runtime";
 import type { VoiceEventFeed } from "./voice-event-transport";
 
@@ -11,9 +11,7 @@ export function createBrowserTeamHubRuntime(): TeamHubRuntime {
   const documentRuntimeUrl = resolveDocumentRuntimeUrl();
   const client = createHttpTeamHubClient();
   const realtimeActivity = createBrowserRealtimeActivity();
-  const events = createTeamHubEventTransport({
-    pageActivity: realtimeActivity,
-  });
+  const events = createLazyEventTransport(realtimeActivity);
 
   return {
     client,
@@ -68,9 +66,134 @@ export function createBrowserTeamHubRuntime(): TeamHubRuntime {
         );
       },
     },
-    runStatuses: createRunStatusTransport({ client, events }),
+    runStatuses: createLazyRunStatusTransport({ client, events }),
     pageActivity: realtimeActivity,
     events,
+  };
+}
+
+function createLazyEventTransport(
+  pageActivity: PageActivity,
+): TeamHubEventTransport {
+  let transportPromise: Promise<TeamHubEventTransport> | undefined;
+  const loadTransport = () => {
+    if (!transportPromise) {
+      transportPromise = import("./event-transport")
+        .then(({ createTeamHubEventTransport }) =>
+          createTeamHubEventTransport({ pageActivity }),
+        )
+        .catch((error: unknown) => {
+          transportPromise = undefined;
+          throw error;
+        });
+    }
+    return transportPromise;
+  };
+
+  return {
+    subscribeRoom(input) {
+      let disposed = false;
+      let unsubscribe: (() => void) | undefined;
+      let retry: ReturnType<typeof setTimeout> | undefined;
+      const load = () => {
+        void loadTransport().then(
+          (transport) => {
+            if (disposed) return;
+            unsubscribe = transport.subscribeRoom(input);
+          },
+          (error: unknown) => {
+            if (disposed) return;
+            input.onStatusChange?.("reconnecting");
+            input.onError?.(
+              error instanceof Error ? error : new Error(String(error)),
+            );
+            retry = setTimeout(load, 1_000);
+          },
+        );
+      };
+      load();
+      return () => {
+        disposed = true;
+        clearTimeout(retry);
+        unsubscribe?.();
+      };
+    },
+    subscribeSignals(listener) {
+      let disposed = false;
+      let unsubscribe: (() => void) | undefined;
+      let retry: ReturnType<typeof setTimeout> | undefined;
+      const load = () => {
+        void loadTransport().then(
+          (transport) => {
+            if (disposed) return;
+            unsubscribe = transport.subscribeSignals(listener);
+          },
+          () => {
+            if (!disposed) {
+              retry = setTimeout(load, 1_000);
+            }
+          },
+        );
+      };
+      load();
+      return () => {
+        disposed = true;
+        clearTimeout(retry);
+        unsubscribe?.();
+      };
+    },
+  };
+}
+
+function createLazyRunStatusTransport({
+  client,
+  events,
+}: {
+  client: Pick<TeamHubClient, "listRoomRunStatuses">;
+  events: Pick<TeamHubEventTransport, "subscribeSignals">;
+}): RunStatusTransport {
+  let transportPromise: Promise<RunStatusTransport> | undefined;
+  const loadTransport = () => {
+    if (!transportPromise) {
+      transportPromise = import("./run-status-transport")
+        .then(({ createRunStatusTransport }) =>
+          createRunStatusTransport({ client, events }),
+        )
+        .catch((error: unknown) => {
+          transportPromise = undefined;
+          throw error;
+        });
+    }
+    return transportPromise;
+  };
+
+  return {
+    subscribe(input) {
+      let disposed = false;
+      let unsubscribe: (() => void) | undefined;
+      let retry: ReturnType<typeof setTimeout> | undefined;
+      const load = () => {
+        void loadTransport().then(
+          (transport) => {
+            if (disposed) return;
+            unsubscribe = transport.subscribe(input);
+          },
+          (error: unknown) => {
+            if (disposed) return;
+            input.onError?.(
+              error instanceof Error ? error : new Error(String(error)),
+            );
+            retry = setTimeout(load, 1_000);
+          },
+        );
+      };
+      load();
+      return () => {
+        disposed = true;
+        clearTimeout(retry);
+        unsubscribe?.();
+      };
+    },
   };
 }
 

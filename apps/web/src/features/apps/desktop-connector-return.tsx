@@ -2,8 +2,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect } from "react";
 
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-
-import { isExternalSourceAccountQuery } from "./connected-apps-queries";
 import { desktopConnectorOAuth } from "@/lib/desktop-connector-oauth";
 
 export function DesktopConnectorReturn() {
@@ -15,12 +13,14 @@ export function DesktopConnectorReturn() {
         void client
           .completeExternalConnectionAuthorization(connectedAccountId)
           .catch(() => undefined)
-          .then(() =>
-            queryClient.invalidateQueries({
+          .then(async () => {
+            const { isExternalSourceAccountQuery } =
+              await import("./connected-apps-queries");
+            await queryClient.invalidateQueries({
               predicate: ({ queryKey }) =>
                 isExternalSourceAccountQuery(queryKey),
-            }),
-          );
+            });
+          });
       }),
     [client, queryClient],
   );
