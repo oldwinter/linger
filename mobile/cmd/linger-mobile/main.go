@@ -200,8 +200,9 @@ func main() {
 		if upd := appStore.Updater(); upd != nil {
 			go func() {
 				ctx := context.Background()
-				upd.RefreshAppInfo(ctx)
-				upd.CheckBackground(ctx)
+				if info := upd.RefreshAppInfo(ctx); info.CanSelfInstall {
+					upd.CheckBackground(ctx)
+				}
 			}()
 		}
 

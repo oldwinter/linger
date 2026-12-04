@@ -294,6 +294,8 @@ func WorkStateLabel(state string) string {
 	switch strings.ToLower(strings.TrimSpace(state)) {
 	case "in_progress":
 		return T("work.state.in_progress")
+	case "waiting":
+		return T("work.state.waiting")
 	case "resolved":
 		return T("work.state.resolved")
 	case "archived":

@@ -114,6 +114,11 @@ func (s *Screen) viewProfileSection(c *ui.Context) {
 				// Personal Insights
 				components.SectionCard(c, i18n.Tf("settings.profile.insights_title", map[string]any{"count": len(insights)}),
 					i18n.T("settings.profile.insights_sub"), nil, func() {
+						if s.insightErr != "" {
+							components.StatusBanner(c, components.ToneDanger, s.insightErr, i18n.T("common.dismiss"), func() {
+								s.insightErr = ""
+							})
+						}
 						if len(insights) == 0 {
 							ui.Text(c, i18n.T("settings.profile.insights_empty")).FontSize(13).TextColor(t.TextMuted)
 							return
@@ -229,7 +234,11 @@ func (s *Screen) deleteInsightAsync(insightID string) {
 	}
 	go func() {
 		if err := client.DeletePersonalInsight(context.Background(), tenantID, insightID); err != nil {
-			s.enqueueUI(func() { s.acctErr = api.PresentError(err) })
+			presented := api.PresentError(err)
+			s.enqueueUI(func() {
+				s.insightErr = presented
+				s.errorToast(presented)
+			})
 			return
 		}
 		s.enqueueUI(func() {
@@ -242,6 +251,7 @@ func (s *Screen) deleteInsightAsync(insightID string) {
 			}
 			s.insights = filtered
 			s.mu.Unlock()
+			s.insightErr = ""
 			s.insightDelItem = nil
 			s.toast(i18n.T("settings.profile.toast.pruned"))
 		})

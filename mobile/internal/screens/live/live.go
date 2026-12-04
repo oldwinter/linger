@@ -15,7 +15,6 @@ import (
 	"github.com/egoist/mygo/ui/netimage"
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/components"
-	"github.com/oldwinter/linger/mobile/internal/edgemodel"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/layout"
 	"github.com/oldwinter/linger/mobile/internal/state"
@@ -26,8 +25,17 @@ import (
 const (
 	SegmentRuns      = 0
 	SegmentApprovals = 1
+	SegmentInbox     = SegmentApprovals
 	SegmentAgents    = 2
 	SegmentCompute   = 3
+)
+
+// InboxFilter indices for the unified Needs You / Waiting / Running / Snoozed inbox.
+const (
+	InboxFilterNeedsYou = 0
+	InboxFilterWaiting  = 1
+	InboxFilterRunning  = 2
+	InboxFilterSnoozed  = 3
 )
 
 // NavigationHooks connects Tab 2 Live actions cleanly to Rooms, Terminals, Workspaces, and Settings.
@@ -133,6 +141,11 @@ type Controller struct {
 	runFilter int // 0: All, 1: Active, 2: Completed, 3: Aborted
 	runSearch string
 
+	// Unified Needs You / Waiting / Running / Snoozed inbox state.
+	inboxFilter     int
+	inboxBusyKeys   map[string]bool
+	termReplyDrafts map[string]*string
+
 	// Live System Telemetry SSE sheet state
 	telemetrySheetOpen bool
 	telemetryLive      bool
@@ -191,6 +204,8 @@ func (ctl *Controller) ResetForHostChange() {
 	ctl.browserStatus = nil
 	ctl.browserErr = ""
 	ctl.browserNotice = ""
+	ctl.inboxBusyKeys = map[string]bool{}
+	ctl.termReplyDrafts = map[string]*string{}
 	ctl.mu.Unlock()
 	ctl.store.EnqueueUI(func() {
 		ctl.telemetrySheetOpen = false
@@ -235,6 +250,8 @@ func (ctl *Controller) syncClientChanged(cl *api.Client) bool {
 	ctl.browserStatus = nil
 	ctl.browserErr = ""
 	ctl.browserNotice = ""
+	ctl.inboxBusyKeys = map[string]bool{}
+	ctl.termReplyDrafts = map[string]*string{}
 	ctl.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -245,24 +262,35 @@ func (ctl *Controller) syncClientChanged(cl *api.Client) bool {
 // NewController constructs a Tab 2 Live Ops controller.
 func NewController(store *state.AppStore, nav NavigationHooks) *Controller {
 	return &Controller{
-		store:          store,
-		nav:            nav,
-		decisionStates: map[string]*components.DecisionCardState{},
-		swipeStates:    map[string]*mobile.SwipeState{},
-		modelBusy:      map[string]string{},
-		byokMode:       "local",
-		byokRuntime:    "pi",
-		byokProtocol:   "openai-chat",
-		byokPath:       "/v1",
-		byokEndpoint:   "/chat/completions",
+		store:           store,
+		nav:             nav,
+		decisionStates:  map[string]*components.DecisionCardState{},
+		swipeStates:     map[string]*mobile.SwipeState{},
+		modelBusy:       map[string]string{},
+		inboxBusyKeys:   map[string]bool{},
+		termReplyDrafts: map[string]*string{},
+		byokMode:        "local",
+		byokRuntime:     "pi",
+		byokProtocol:    "openai-chat",
+		byokPath:        "/v1",
+		byokEndpoint:    "/chat/completions",
 	}
 }
 
-// SelectSegment switches between Runs (0), Approvals (1), Agents (2), and Compute (3).
+// SelectSegment switches between Runs (0), Approvals/Inbox (1), Agents (2), and Compute (3).
 func (ctl *Controller) SelectSegment(idx int) {
 	if idx >= SegmentRuns && idx <= SegmentCompute {
 		ctl.mu.Lock()
 		ctl.segment = idx
+		ctl.mu.Unlock()
+	}
+}
+
+// SelectInboxFilter switches between Needs You (0), Waiting (1), Running (2), and Snoozed (3).
+func (ctl *Controller) SelectInboxFilter(idx int) {
+	if idx >= InboxFilterNeedsYou && idx <= InboxFilterSnoozed {
+		ctl.mu.Lock()
+		ctl.inboxFilter = idx
 		ctl.mu.Unlock()
 	}
 }
@@ -319,8 +347,9 @@ func (ctl *Controller) View(c *ui.Context, snap state.Snapshot) {
 		runsLbl = i18n.Tf("live.tab.runs_count", map[string]any{"count": activeCount})
 	}
 	appLbl := i18n.T("live.tab.approvals")
-	if len(snap.PendingDecisions) > 0 {
-		appLbl = i18n.Tf("live.tab.approvals_count", map[string]any{"count": len(snap.PendingDecisions)})
+	needsYouTotal := len(snap.PendingDecisions) + len(snap.BlockedTerminals)
+	if needsYouTotal > 0 {
+		appLbl = i18n.Tf("live.tab.approvals_count", map[string]any{"count": needsYouTotal})
 	}
 
 	m := layout.Of(c)
@@ -349,7 +378,10 @@ func (ctl *Controller) View(c *ui.Context, snap state.Snapshot) {
 			})
 		})
 
-		if snap.ActiveHost == nil && len(snap.ActiveRuns) == 0 && len(snap.PendingDecisions) == 0 && len(snap.Agents) == 0 {
+		if snap.ActiveHost == nil && len(snap.ActiveRuns) == 0 && len(snap.PendingDecisions) == 0 &&
+			len(snap.BlockedTerminals) == 0 && len(snap.WaitingWorkItems) == 0 &&
+			len(snap.SnoozedDecisions) == 0 && len(snap.SnoozedWorkItems) == 0 &&
+			len(snap.SnoozedTerminals) == 0 && len(snap.Agents) == 0 {
 			components.EmptyState(c, theme.IconLive, i18n.T("live.empty_title"),
 				i18n.T("live.empty_body"),
 				i18n.T("rooms.open_hub"), func() {
@@ -405,7 +437,6 @@ func (ctl *Controller) View(c *ui.Context, snap state.Snapshot) {
 }
 
 func (ctl *Controller) viewActiveRuns(c *ui.Context, snap state.Snapshot) {
-	t := c.Theme()
 	if len(snap.ActiveRuns) == 0 {
 		components.EmptyState(c, theme.IconLive, i18n.T("live.runs_idle_title"),
 			i18n.T("live.runs_idle_body"),
@@ -484,63 +515,67 @@ func (ctl *Controller) viewActiveRuns(c *ui.Context, snap state.Snapshot) {
 		cols = 2
 	}
 	layout.TwoColumnCards(c, cols, 10, len(filtered), func(i int) {
-		run := filtered[i]
-		rName := roomNames[run.RoomID]
-		delegatedTask, hasDelegated := delegatedByRoom[run.RoomID]
-		if rName == "" {
-			if hasDelegated {
-				rName = i18n.Tf("live.runs.delegated_task", map[string]any{"num": delegatedTask.Number, "title": delegatedTask.Title})
-			} else {
-				rName = run.RoomID
-			}
-		}
-		tone := components.ToneInfo
-		switch run.Status {
-		case "completed":
-			tone = components.ToneSuccess
-		case "aborted":
-			tone = components.ToneDanger
-		}
-		elapsed := formatElapsedSince(run.CreatedAt)
+		ctl.renderRunCard(c, filtered[i], roomNames, delegatedByRoom)
+	})
+}
 
-		card := ui.Column(c.Key(run.RunID)).FillWidth().Background(t.Surface).Radius(18).Padding(16, 16).Gap(10)
-		components.ApplyCardElevation(card, t)
-		card.Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(11).Children(func() {
-				components.AvatarBadge(c, run.Agent.DisplayName, 40)
-				ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
-					ui.Text(c, run.Agent.DisplayName).FontSize(15.5).FontWeight(600).LetterSpacing(-0.15).TextColor(t.Text).MaxLines(1)
-					ui.Text(c, i18n.Tf("live.run_meta", map[string]any{"room": rName, "elapsed": elapsed})).FontSize(12).TextColor(t.TextMuted).MaxLines(1)
-				})
-				components.StatusDotPill(c, i18n.StatusLabel(run.Status), tone)
+func (ctl *Controller) renderRunCard(c *ui.Context, run api.RoomRunStatus, roomNames map[string]string, delegatedByRoom map[string]api.WorkItem) {
+	t := c.Theme()
+	rName := roomNames[run.RoomID]
+	delegatedTask, hasDelegated := delegatedByRoom[run.RoomID]
+	if rName == "" {
+		if hasDelegated {
+			rName = i18n.Tf("live.runs.delegated_task", map[string]any{"num": delegatedTask.Number, "title": delegatedTask.Title})
+		} else {
+			rName = run.RoomID
+		}
+	}
+	tone := components.ToneInfo
+	switch run.Status {
+	case "completed":
+		tone = components.ToneSuccess
+	case "aborted", "failed", "error":
+		tone = components.ToneDanger
+	}
+	elapsed := formatElapsedSince(run.CreatedAt)
+
+	card := ui.Column(c.Key(run.RunID)).FillWidth().Background(t.Surface).Radius(18).Padding(16, 16).Gap(10)
+	components.ApplyCardElevation(card, t)
+	card.Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(11).Children(func() {
+			components.AvatarBadge(c, run.Agent.DisplayName, 40)
+			ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+				ui.Text(c, run.Agent.DisplayName).FontSize(15.5).FontWeight(600).LetterSpacing(-0.15).TextColor(t.Text).MaxLines(1)
+				ui.Text(c, i18n.Tf("live.run_meta", map[string]any{"room": rName, "elapsed": elapsed})).FontSize(12).TextColor(t.TextMuted).MaxLines(1)
 			})
-			if hasDelegated {
-				if specialist := delegatedTask.DelegatedSpecialist(); specialist != nil {
-					renderDelegatedTaskBadge(c, delegatedTask, *specialist)
+			components.StatusDotPill(c, i18n.StatusLabel(run.Status), tone)
+		})
+		if hasDelegated {
+			if specialist := delegatedTask.DelegatedSpecialist(); specialist != nil {
+				renderDelegatedTaskBadge(c, delegatedTask, *specialist)
+			}
+		}
+		ui.Text(c, i18n.Tf("live.run_ordinal", map[string]any{"ordinal": run.EventOrdinal, "id": run.RunID})).FontSize(12).TextColor(theme.Extra(t).TextSubtle)
+		ui.Row(c).FillWidth().Gap(8).Children(func() {
+			watchLabel := i18n.T("chat.view_run")
+			if run.Status == "active" {
+				watchLabel = i18n.T("chat.watch_live")
+			}
+			watchBtn := components.PrimaryTouchButton(c, watchLabel, false)
+			watchBtn.Grow(1).Basis(0)
+			if watchBtn.Clicked() && ctl.nav.OnWatchRun != nil {
+				ctl.nav.OnWatchRun(run.RoomID, run.RunID)
+			}
+			if run.Status == "active" {
+				stopBtn := components.DangerTouchButton(c, i18n.T("live.stop_btn"), false)
+				if stopBtn.Clicked() {
+					ctl.mu.Lock()
+					ctl.stopRunTarget = run
+					ctl.stopRunRoomName = rName
+					ctl.stopRunConfirmOpen = true
+					ctl.mu.Unlock()
 				}
 			}
-			ui.Text(c, i18n.Tf("live.run_ordinal", map[string]any{"ordinal": run.EventOrdinal, "id": run.RunID})).FontSize(12).TextColor(theme.Extra(t).TextSubtle)
-			ui.Row(c).FillWidth().Gap(8).Children(func() {
-				watchLabel := i18n.T("chat.view_run")
-				if run.Status == "active" {
-					watchLabel = i18n.T("chat.watch_live")
-				}
-				watchBtn := components.PrimaryTouchButton(c, watchLabel, false)
-				watchBtn.Grow(1).Basis(0)
-				if watchBtn.Clicked() && ctl.nav.OnWatchRun != nil {
-					ctl.nav.OnWatchRun(run.RoomID, run.RunID)
-				}
-				if run.Status == "active" {
-					stopBtn := components.DangerTouchButton(c, i18n.T("live.stop_btn"), false)
-					if stopBtn.Clicked() {
-						ctl.mu.Lock()
-						ctl.stopRunTarget = run
-						ctl.stopRunRoomName = rName
-						ctl.stopRunConfirmOpen = true
-						ctl.mu.Unlock()
-					}
-				}
-			})
 		})
 	})
 }
@@ -566,70 +601,6 @@ func (ctl *Controller) viewStopRunConfirm(c *ui.Context) {
 			go func() { _ = ctl.store.CancelRun(context.Background(), run.RoomID, run.RunID) }()
 		},
 	})
-}
-
-func (ctl *Controller) viewApprovalsInbox(c *ui.Context, snap state.Snapshot) {
-	if len(snap.PendingDecisions) == 0 {
-		components.EmptyState(c, theme.IconCheck, i18n.T("live.approvals_empty_title"),
-			i18n.T("live.approvals_empty_body"),
-			i18n.T("common.refresh"), func() {
-				go func() { _ = ctl.store.RefreshActiveHost(context.Background()) }()
-			})
-		return
-	}
-
-	cb := components.DecisionCardCallbacks{
-		ShowSourceRoomChip: true,
-		ResolveURL: func(path string) string {
-			if cl := ctl.store.Client(); cl != nil {
-				return cl.ResolveEndpointURL(path)
-			}
-			return path
-		},
-		OnDecide: func(roomID, decisionID string, req api.DecisionRequest) {
-			st := ctl.decisionStateFor(decisionID)
-			ctl.store.Notify()
-			go func() {
-				_, err := ctl.store.DecideCard(context.Background(), roomID, decisionID, req)
-				st.SetBusy("")
-				if err != nil {
-					st.SetError(api.PresentError(err))
-				} else {
-					st.SetError("")
-				}
-				ctl.store.Notify()
-			}()
-		},
-		OnOpenSettingsKey: ctl.nav.OnOpenSettingsKey,
-		OnOpenCompute:     ctl.OpenComputeSection,
-		OnZoomImage:       ctl.openZoom,
-		OnJumpToRoom:      ctl.nav.OnOpenRoom,
-	}
-	if snap.Prefs.EdgeAI.DecisionTriageEnabled() && ctl.store.EdgeModel() != nil {
-		em := ctl.store.EdgeModel()
-		cb.TriageCard = func(card api.DecisionRequestedMessageCard) *edgemodel.DecisionTriageResult {
-			res, err := em.TriageTeamHubDecision(context.Background(), card)
-			if err != nil {
-				return nil
-			}
-			return &res
-		}
-	}
-
-	delegatedByRoom := delegatedTasksByWorkRoom(snap.WorkItems)
-	for _, item := range snap.PendingDecisions {
-		item := item
-		if wi, ok := delegatedByRoom[item.RoomID]; ok {
-			if specialist := wi.DelegatedSpecialist(); specialist != nil {
-				ui.Column(c.Key("dec_wrap_" + item.Card.DecisionID)).FillWidth().Gap(4).Children(func() {
-					renderDelegatedTaskBadge(c, wi, *specialist)
-					components.DecisionCardView(c, item.RoomID, item.RoomName, item.Card, ctl.decisionStateFor(item.Card.DecisionID), cb)
-				})
-				continue
-			}
-		}
-		components.DecisionCardView(c, item.RoomID, item.RoomName, item.Card, ctl.decisionStateFor(item.Card.DecisionID), cb)
-	}
 }
 
 func delegatedTasksByWorkRoom(items []api.WorkItem) map[string]api.WorkItem {

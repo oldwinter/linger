@@ -205,11 +205,11 @@ func TestMobileE2EAndroidAutoUpdateSHA256AndSkipPersistence(t *testing.T) {
 	}, testutil.StandardMobileViewports[1])
 	tt.Frame()
 
-	// 1. Check for Updates -> pre-download SHA-256 checksum status.
+	// 1. Check for Updates -> honest pre-download SHA-256 protected status (never verified before download).
 	e2eClickOrScroll(t, tt, "Check for Updates")
 	e2eWaitUntil(t, 5*time.Second, func() bool {
 		e2eSettle(tt)
-		return tt.HasText("LingerX v0.5.0") && tt.HasText("SHA-256 checksum") && !tt.HasText("SHA-256 verified")
+		return tt.HasText("LingerX v0.5.0") && tt.HasText("SHA-256 protected") && !tt.HasText("SHA-256 verified")
 	})
 
 	// 2. Skip release -> persists in config.Store and survives fresh updater.Manager restart.

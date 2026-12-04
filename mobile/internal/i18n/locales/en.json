@@ -1,19 +1,15 @@
 {
   "@@locale": "en",
-
   "app.title": "LingerX Mobile",
   "app.title_with_host": "{app} ({host})",
-
   "tab.rooms": "Rooms",
   "tab.live": "Live",
   "tab.work": "Work",
   "tab.library": "Library",
   "tab.more": "More",
-
   "nav.back": "Back",
   "nav.connect": "Connect",
   "nav.navigation": "Navigation",
-
   "common.ok": "OK",
   "common.cancel": "Cancel",
   "common.dismiss": "Dismiss",
@@ -38,7 +34,6 @@
   "common.paused": "Paused",
   "common.creating": "Creating...",
   "common.default": "Default",
-
   "time.just_now": "now",
   "time.minutes_short": "{count}m",
   "time.hours_short": "{count}h",
@@ -49,7 +44,6 @@
   "size.kb": "{value} KB",
   "size.mb": "{value} MB",
   "size.gb": "{value} GB",
-
   "appearance.title": "Appearance & Language",
   "appearance.subtitle": "Theme, language, and layout density",
   "appearance.quick_subtitle": "Switch theme and language anytime, even offline",
@@ -59,21 +53,18 @@
   "appearance.density_comfortable": "Comfortable",
   "appearance.density_compact": "Compact",
   "appearance.all_prefs": "All Prefs",
-
   "theme.system": "System",
   "theme.light": "Light",
   "theme.dark": "Dark",
   "theme.pill_auto": "Auto",
   "theme.pill_light": "Light",
   "theme.pill_dark": "Dark",
-
   "lang.system": "System",
   "lang.en": "English",
   "lang.zh_hans": "简体中文",
   "lang.pill_auto": "Auto",
   "lang.pill_en": "EN",
   "lang.pill_zh": "中文",
-
   "auth.biometric_title": "Biometric App Lock",
   "auth.locked_title": "LingerX Mobile is Locked",
   "auth.locked_subtitle": "Authenticate to access your paired LingerX Desktop hosts.",
@@ -83,7 +74,6 @@
   "auth.biometrics_unavailable": "Biometric authentication is unavailable on this device. Confirm below to disable Biometric Lock.",
   "auth.canceled": "Authentication canceled. Tap Unlock to try again.",
   "auth.failed": "Authentication failed: {err}",
-
   "err.payload_too_large_limit": "File exceeds the {limit} size limit.",
   "err.payload_too_large": "File is too large to upload.",
   "err.pairing_invalid_code": "Incorrect pairing code or PIN. Check the 6-digit PIN on LingerX Desktop and try again.",
@@ -104,12 +94,10 @@
   "err.detail_suffix": " — Details: {detail}",
   "err.request_failed": "The server rejected this request ({code}).",
   "err.unexpected": "Something went wrong. Try again.",
-
   "role.owner": "Owner",
   "role.member": "Member",
   "role.agent": "Agent",
   "role.human": "Human",
-
   "status.ready": "Ready",
   "status.active": "Active",
   "status.doc_active": "Active",
@@ -175,7 +163,6 @@
   "status.browser_unavailable": "Browser Unavailable",
   "status.extension_unavailable": "Extension Unavailable",
   "status.unsupported": "Unsupported",
-
   "conn.badge.disconnected": "Disconnected",
   "conn.badge.tls_pinned": "TLS Pinned",
   "conn.badge.plain_http": "Plain HTTP",
@@ -184,7 +171,6 @@
   "conn.badge.with_rtt": "{label} · {ms}ms",
   "conn.badge.a11y": "Connection status: {label}",
   "conn.badge.sse_status": "SSE {status}",
-
   "state.err.plain_http_required": "plain HTTP pairing requires explicit opt-in",
   "state.err.pin_six_digits": "pairing PIN must be 6 digits",
   "state.err.no_session_cookie": "server did not return a teamhub_session cookie",
@@ -218,7 +204,6 @@
   "state.diag.desktop": "Desktop: v{version} runtime={runtime} daemon={daemon} ops={ops} devices={devices}",
   "state.diag.sse_cursors": "SSE Cursors: {count} tracked rooms",
   "state.diag.sqlite_cache": "SQLite Cache: rooms={rooms} messages={messages} work_items={work} docs={docs} outbox={outbox}",
-
   "connect.tab.saved": "Saved Hosts",
   "connect.tab.pair": "Pair Desktop",
   "connect.tab.direct": "Direct Login",
@@ -313,7 +298,6 @@
   "connect.toast.connected": "Connected",
   "connect.toast.token_rotated": "Device token rotated",
   "connect.toast.host_removed": "Host removed",
-
   "decision.a11y_header": "{kind} decision: {title}",
   "decision.open_room": "Open room {name}",
   "decision.requested_by": "Requested by {actor}",
@@ -381,7 +365,6 @@
   "decision.external_access.preview_label": "Message preview",
   "decision.external_access.open_source": "Open source thread",
   "decision.external_access.security_note": "Granting adds this requester to {agent}'s LingerX Who can ask list. Outbound writes still require your approval.",
-
   "decision.kind.runtime_permission": "Permission",
   "decision.kind.connector_write": "External Send",
   "decision.kind.question": "Question",
@@ -395,7 +378,6 @@
   "decision.kind.profile_setup_apps": "Profile Apps",
   "decision.kind.profile_setup_sources": "Profile Sources",
   "decision.kind.external_access_request": "External Access",
-
   "mail.title": "Mail Canvas: {subject}",
   "mail.draft_fallback": "Email Draft",
   "mail.to": "To: {list}",
@@ -404,7 +386,6 @@
   "mail.send_again": "Send Again",
   "mail.sending": "Sending...",
   "mail.dont_send": "Don't send",
-
   "rooms.title.live_run": "Live Run",
   "rooms.title.thread": "Thread",
   "rooms.title.inspector": "Room Inspector",
@@ -456,7 +437,6 @@
   "rooms.dm_select_hint": "Select an Agent or Member to open a Direct Room",
   "rooms.dm_a11y": "Direct message {name}",
   "rooms.direct_chat_title": "Direct Chat",
-
   "chat.thread_in": "Thread in {name}",
   "chat.reply_count_bar": "{count, plural, one {# message} other {# messages}}",
   "chat.inspector": "Inspector",
@@ -520,7 +500,6 @@
   "chat.err_read_attach": "Cannot read attachment: {err}",
   "chat.err_upload_attach": "Attachment upload failed: {err}",
   "chat.err_download": "Download failed: {err}",
-
   "inspector.tab.settings": "Settings",
   "inspector.tab.members": "Members",
   "inspector.tab.pins_docs": "Pins & Docs",
@@ -552,7 +531,6 @@
   "inspector.revoke_share_title": "Revoke Share Link?",
   "inspector.revoke_share_body": "Revokes \"{title}\" so anyone with the link can no longer view the snapshot.",
   "inspector.revoke_share_confirm": "Revoke Share",
-
   "run.title": "Agent Run",
   "run.live_pill": "Live",
   "run.header": "Run {id} · {status}",
@@ -578,7 +556,6 @@
   "run.bg_cancel_body": "Stop \"{title}\" now? Any unfinished background work will be interrupted.",
   "run.bg_keep_running": "Keep Running",
   "run.bg_cancel_confirm": "Cancel Task",
-
   "live.title": "Live Control",
   "live.tab.runs": "Runs",
   "live.tab.runs_count": "Runs ({count})",
@@ -600,7 +577,6 @@
   "live.approvals_empty_title": "No pending approvals",
   "live.approvals_empty_body": "When an Agent asks permission to run a command, send a message, or asks a question, it appears here.",
   "live.screenshot_title": "Screenshot Viewer",
-
   "live.agents.title": "Tenant Agents ({count})",
   "live.agents.create_btn": "Create Agent",
   "live.agents.empty_title": "No Agents configured",
@@ -632,7 +608,6 @@
   "live.agents.toast.deleted": "Deleted agent {name}",
   "live.agents.toast.saved": "Saved {name}",
   "live.agents.toast.created": "Created agent {name}",
-
   "live.compute.desktop_title": "Desktop Companion Host",
   "live.compute.not_configured": "Not configured",
   "live.compute.rtt_ms": "{ms}ms RTT",
@@ -763,12 +738,10 @@
   "live.compute.toast.loaded_models": "Loaded {count, plural, one {# model} other {# models}} from provider",
   "live.compute.toast.skill_scan_failed": "Skill scan failed: {err}",
   "live.compute.toast.skill_scan_ok": "Skill scan complete.",
-
   "work.workspace_fallback": "Workspace",
   "work.tab.issues": "Issues",
   "work.tab.routines": "Routines",
   "work.tab.pocket": "Pocket",
-
   "work.filter.mine": "Mine",
   "work.filter.open": "Open",
   "work.filter.in_progress": "In Progress",
@@ -784,7 +757,6 @@
   "work.priority.urgent": "Urgent",
   "work.kind.issue": "Issue",
   "work.kind.task": "Task",
-
   "work.issues.header": "{filter} · {count, plural, one {# item} other {# items}}",
   "work.issues.new_short": "+ New",
   "work.issues.empty_title": "No Work Items",
@@ -875,7 +847,6 @@
   "work.issues.no_actors": "No tenant actors loaded yet.",
   "work.issues.assign_a11y": "Assign {name}",
   "work.issues.assigned_badge": "Assigned",
-
   "work.routines.all_rooms": "All Rooms",
   "work.routines.new_short": "+ Routine",
   "work.routines.empty_title": "No Routines",
@@ -939,7 +910,6 @@
   "work.routines.summary.once_at": "Once at {time}",
   "work.routines.summary.once": "One-time",
   "work.routines.summary.scheduled": "Scheduled",
-
   "work.pocket.today_title": "Today's Pocket Note",
   "work.pocket.conflict_banner": "Today's Pocket Note was updated on another device. Reload the latest version or overwrite with your edits.",
   "work.pocket.reload_latest": "Reload Latest",
@@ -968,7 +938,6 @@
   "work.pocket.delete_body": "Hide note from {date}?",
   "work.pocket.delete_btn": "Delete Note",
   "work.pocket.toast.deleted": "Deleted note {date}",
-
   "library.tab.docs": "Docs",
   "library.tab.wiki": "Wiki",
   "library.tab.memory": "Memory",
@@ -991,7 +960,6 @@
   "library.search.empty_offline": "No offline matches found. Tap Search Live or press Search to query TeamHub.",
   "library.search.clear_btn": "Clear Search",
   "library.search.count": "{count, plural, one {# result} other {# results}} for {query}",
-
   "library.docs.view_my": "My Docs",
   "library.docs.view_shared": "Shared",
   "library.docs.view_room": "Room Docs",
@@ -1082,7 +1050,6 @@
   "library.docs.kind_code": "Code",
   "library.docs.kind_file": "File",
   "library.docs.kind_document": "Document",
-
   "library.wiki.title": "Personal Knowledge Wiki",
   "library.wiki.meta_summary": "{status} · {count, plural, one {# page} other {# pages}}",
   "library.wiki.refresh_btn": "Refresh Wiki",
@@ -1112,7 +1079,6 @@
   "library.wiki.jump_a11y": "Jump to {title}",
   "library.wiki.body_empty": "No body content captured for this node yet.",
   "library.wiki.toast.refreshed": "Wiki refresh requested",
-
   "library.memory.filter_all": "All",
   "library.memory.filter_daily": "Daily",
   "library.memory.filter_weekly": "Weekly",
@@ -1163,7 +1129,6 @@
   "library.memory.status_paused": "Paused",
   "library.memory.status_playing": "Playing",
   "library.memory.status_stopped": "Stopped",
-
   "settings.tab.rules": "My Rules",
   "settings.tab.profile": "Profile",
   "settings.tab.connectors": "Connectors",
@@ -1202,7 +1167,6 @@
   "settings.signout.body": "Revokes credentials for this host on this device.",
   "settings.signout.confirm": "Unpair & Sign Out",
   "settings.toast.signed_out": "Signed out",
-
   "settings.prefs.security_title": "Security",
   "settings.prefs.security_subtitle": "Protect paired host credentials on this device",
   "settings.prefs.biometric_hint": "Require Face ID / Touch ID on resume",
@@ -1235,7 +1199,6 @@
   "settings.prefs.clear_confirm": "Clear Cache",
   "settings.prefs.toast.cleared": "Local cache cleared",
   "settings.prefs.toast.cleared_preserved": "Local cache cleared ({count, plural, one {# unsynced item preserved} other {# unsynced items preserved}})",
-
   "settings.rules.shadow_title": "Shadow Review ({count})",
   "settings.rules.shadow_sub": "Learned rules awaiting promotion",
   "settings.rules.review_badge": "Review",
@@ -1275,7 +1238,6 @@
   "settings.rules.mandate_delegate": "Create & Delegate Task",
   "settings.rules.delete_title": "Delete Rule?",
   "settings.rules.delete_btn": "Delete Rule",
-
   "settings.profile.account_title": "Account Profile",
   "settings.profile.display_name": "Display Name",
   "settings.profile.display_name_ph": "Your name",
@@ -1298,7 +1260,6 @@
   "settings.profile.prune_title": "Prune Insight?",
   "settings.profile.prune_btn": "Delete Insight",
   "settings.profile.toast.pruned": "Insight pruned",
-
   "settings.integrations.ext_title": "External Connections ({count})",
   "settings.integrations.ext_sub": "{count} catalog apps available",
   "settings.integrations.ext_empty": "No external connections authorized yet.",
@@ -1347,7 +1308,6 @@
   "settings.integrations.toast.saved_key": "Saved API key for {name}",
   "settings.integrations.toast.removed_key": "Removed API key for {name}",
   "settings.integrations.toast.validated_voice": "Validated and saved {name} key",
-
   "terminals.title": "Terminals",
   "terminals.nav_a11y": "Open Terminals",
   "terminals.live_entry_btn": "Terminals",
@@ -1454,7 +1414,6 @@
   "terminals.toast.interrupted": "Interrupted {name}",
   "terminals.toast.killed": "Killed {name}",
   "terminals.toast.removed": "Removed {name}",
-
   "chat.voice_btn": "Voice",
   "voice.sheet_a11y": "Live Voice Session",
   "voice.title": "Live Voice",
@@ -1522,7 +1481,6 @@
   "voice.transcript.interrupted": "(interrupted)",
   "voice.toast.draft_inserted": "Inserted voice transcript into draft",
   "voice.toast.settings_failed": "Open System Settings to enable Microphone access for LingerX.",
-
   "connect.action.edit_host": "Edit Host Name & Tailscale",
   "connect.edit_host_title": "Edit Saved Host",
   "connect.edit_host_subtitle": "Customize the display name or configure an HTTPS Tailscale failover address.",
@@ -1531,7 +1489,6 @@
   "connect.edit_host_tailscale_label": "Tailscale Failover URL (Optional)",
   "connect.edit_host_tailscale_placeholder": "https://100.64.0.10:39443",
   "connect.toast.host_updated": "Host settings saved",
-
   "live.compute.monitor_btn": "System Monitor",
   "live.compute.speech_btn": "Local Speech",
   "live.runs.filter_all": "All",
@@ -1543,7 +1500,6 @@
   "live.runs.filter_empty_title": "No Matching Runs",
   "live.runs.filter_empty_body": "No agent runs match the current status filter or keyword.",
   "live.runs.filter_reset": "Reset Filter",
-
   "live.speech.sheet_a11y": "Local Speech Runtime Control",
   "live.speech.title": "Local Speech Runtime",
   "live.speech.unavailable_title": "Local Speech Unavailable",
@@ -1565,7 +1521,6 @@
   "live.speech.remove_body": "This deletes the local speech model weights from your desktop disk.",
   "live.speech.toast.configured": "Local speech settings updated",
   "live.speech.toast.action_ok": "{name}: {action} accepted",
-
   "live.telemetry.sheet_a11y": "Live System Telemetry Monitor",
   "live.telemetry.title": "System Monitor",
   "live.telemetry.streaming": "Live Stream",
@@ -1603,7 +1558,6 @@
   "live.telemetry.bottleneck.vram_pressure": "VRAM Pressure",
   "live.telemetry.bottleneck.thermal_throttled": "Thermal Throttled",
   "live.telemetry.bottleneck.prefill_compute_bound": "Prefill Compute Bound",
-
   "run.history_btn": "Run History",
   "run.history_title": "Room Run History",
   "run.history_subtitle": "Switch to any live or completed agent run in this Room.",
@@ -1617,12 +1571,10 @@
   "run.filter.running": "Running",
   "run.filter.failed": "Failed",
   "run.filter.commands": "Tools",
-
   "state.diag.gateway_health": "Gateway Health: {total} conns ({sse} SSE, {ws} WS), {workspaces} workspaces, uptime {uptime}",
   "state.err.companion_only": "This capability requires a paired LingerX Companion host.",
   "state.err.host_name_required": "Enter a host display name.",
   "state.err.invalid_fallback_url": "Enter a valid Tailscale URL starting with https://.",
-
   "switcher.sheet_a11y": "Host Switcher and Connection Controls",
   "switcher.title": "Hosts & Connection",
   "switcher.subtitle": "Inspect LAN health, switch desktops, or manage paired devices.",
@@ -1645,7 +1597,6 @@
   "switcher.toast.switched": "Switched to {name}",
   "switcher.toast.reconnected": "Reconnected to active host",
   "switcher.toast.revoked": "Revoked {name}",
-
   "terminals.search_placeholder": "Search terminals by name, app, path, or status...",
   "terminals.search_a11y": "Search terminals",
   "terminals.detail.depth_lines": "{count}L",
@@ -1653,7 +1604,6 @@
   "terminals.detail.search_placeholder": "Filter terminal output lines...",
   "terminals.detail.more_keys_btn": "More",
   "terminals.detail.output_shared": "Terminal output shared",
-
   "ws.title": "Workspaces",
   "ws.nav_a11y": "Open Workspace Inspector",
   "ws.live_entry_btn": "Workspaces",
@@ -1711,7 +1661,6 @@
   "ws.file.filter_a11y": "Filter lines in file",
   "ws.file.filter_matches": "{count} matching lines",
   "ws.file.filter_no_matches": "No lines match the current filter.",
-
   "work.pocket.edge_structure_btn": "Structure Note",
   "work.pocket.edge_structuring": "Structuring...",
   "work.pocket.edge_preview_badge": "On-Device Structured",
@@ -1719,19 +1668,16 @@
   "work.pocket.edge_todos_title": "Extracted Action Items ({count})",
   "work.pocket.edge_apply_save": "Apply & Save Offline",
   "work.pocket.edge_applied_toast": "Structured note saved to offline outbox",
-
   "library.search.hybrid_badge": "Hybrid FTS5 + Vector RRF",
   "library.search.source_memory": "Memory",
   "library.search.source_wiki": "Wiki",
   "library.search.source_hybrid": "Hybrid",
   "library.search.source_semantic": "Semantic",
-
   "edge.triage.safe": "SAFE",
   "edge.triage.review": "REVIEW",
   "edge.triage.high": "HIGH RISK",
   "edge.triage.meta": "On-Device · {ms}ms",
   "edge.triage.a11y": "On-device risk triage {risk}",
-
   "chat.edge_polish_btn": "Polish",
   "chat.edge_polish_undo": "Undo Polish",
   "chat.edge_polish_clean": "Draft already looks clean",
@@ -1742,7 +1688,6 @@
   "chat.edge_redact_btn": "Redact Secrets",
   "chat.edge_send_anyway_btn": "Send Anyway",
   "chat.edge_redacted_toast": "Sensitive tokens redacted locally",
-
   "edge.prefs.title": "On-Device Small Models (Edge AI)",
   "edge.prefs.subtitle": "Private zero-cloud mobile intelligence with local guardrails",
   "edge.prefs.status_off": "Off",
@@ -1796,7 +1741,6 @@
   "edge.prefs.toast.bridge_ready": "Local bridge connected ({backend})",
   "edge.prefs.toast.bridge_fallback": "No local bridge detected — built-in engine stays ready",
   "edge.prefs.toast.reindexed": "Reindexed {count, plural, one {# vector} other {# vectors}} locally",
-
   "edge.assist.sheet_a11y": "Mini Emergency Another Me Offline Assistant",
   "edge.assist.title": "Mini Another Me",
   "edge.assist.subtitle": "On-device offline assistant grounded in local SQLite cache",
@@ -1829,7 +1773,6 @@
   "edge.assist.handoff_relayed_pill": "Relayed to Another Me",
   "edge.assist.toast.queued": "Handoff queued for Another Me on reconnect",
   "edge.assist.toast.relayed": "Handoff relayed to Another Me",
-
   "updater.title": "App Updates",
   "updater.version_meta": "Current version v{version}",
   "updater.version_meta_abi": "Current version v{version} · {abi}",
@@ -1849,7 +1792,7 @@
   "updater.status.installing": "Installing",
   "updater.status.error": "Update failed",
   "updater.release_heading": "LingerX v{version}",
-  "updater.sha256_available_pill": "SHA-256 checksum",
+  "updater.sha256_available_pill": "SHA-256 protected",
   "updater.sha256_verified_pill": "SHA-256 verified",
   "updater.progress_known": "Downloading {downloaded} / {total} ({percent}%)",
   "updater.progress_unknown": "Downloading {downloaded}...",
@@ -1931,5 +1874,70 @@
   "settings.push.err_backend_not_configured": "This Push Service does not have the requested push backend configured (503). Configure APNs/FCM on your Relay or enter an Expo Push Token.",
   "settings.push.err_os_unsupported": "Native OS push registration is unavailable on this platform. Enter an Expo Push Token below to test push grants.",
   "settings.push.err_missing_host_id": "This host does not have a Relay Host ID yet. Pair or reconnect via Relay before enabling background push.",
-  "settings.push.err_invalid_token": "Unrecognized push token format. Register device push or enter a valid Expo, APNs, or FCM token."
+  "settings.push.err_invalid_token": "Unrecognized push token format. Register device push or enter a valid Expo, APNs, or FCM token.",
+  "chat.pinned_focus_banner": "Pinned by {author}: {message}",
+  "inspector.jump_pin_a11y": "Jump to pinned message from {author}",
+  "inspector.open_doc_a11y": "Open document {title}",
+  "inspector.open_routine_a11y": "Open routine {name}",
+  "inspector.routines_empty": "No routines configured for this Room.",
+  "inspector.share_created_title": "Share link ready",
+  "inspector.copy_share_link": "Copy Link",
+  "inspector.share_link_copied": "Link Copied",
+  "connect.qr_default_host": "LingerX Desktop",
+  "connect.qr_pairing_progress": "Pairing with {name}…",
+  "connect.qr_pairing_progress_sub": "Completing secure handshake and loading your workspace.",
+  "connect.qr_pairing_spinner_a11y": "Pairing in progress",
+  "connect.qr_scan_again": "Scan Again",
+  "connect.qr_plain_http_title": "Unencrypted HTTP Network",
+  "connect.qr_plain_http_risk_detail": "This pairing link uses plain HTTP without TLS encryption. Only continue if you trust this local network.",
+  "connect.qr_plain_http_trust_btn": "Trust this network & pair",
+  "connect.pin_manual_title": "Enter Computer Address & 6-Digit PIN",
+  "connect.pin_manual_subtitle": "No computers were found on local Wi-Fi. Enter your computer's LAN or Tailscale address to pair with a 6-digit PIN.",
+  "connect.pin_manual_continue": "Check Computer & Continue",
+  "connect.pin_change_address": "Change Address",
+  "live.inbox.needs_you": "Needs You",
+  "live.inbox.needs_you_count": "Needs You ({count})",
+  "live.inbox.waiting": "Waiting",
+  "live.inbox.waiting_count": "Waiting ({count})",
+  "live.inbox.running": "Running",
+  "live.inbox.running_count": "Running ({count})",
+  "live.inbox.snoozed": "Snoozed",
+  "live.inbox.snoozed_count": "Snoozed ({count})",
+  "live.inbox.waiting_empty_title": "Nothing waiting",
+  "live.inbox.waiting_empty_body": "Work Items paused for external replies, approvals, or scheduled wakeups appear here.",
+  "live.inbox.snoozed_empty_title": "No snoozed items",
+  "live.inbox.snoozed_empty_body": "Snoozed approvals, terminals, and waiting Work Items stay synced across your devices here.",
+  "live.inbox.needs_approval_pill": "Needs approval",
+  "live.inbox.resume_btn": "Resume",
+  "live.inbox.resuming_btn": "Resuming…",
+  "live.inbox.open_room_btn": "Open Room",
+  "live.inbox.open_terminal_btn": "Open Terminal",
+  "live.inbox.terminal_reply_ph": "Reply to blocked terminal…",
+  "live.inbox.terminal_reply_a11y": "Terminal reply",
+  "live.inbox.terminal_reply_btn": "Send",
+  "live.inbox.snooze_label": "Snooze:",
+  "live.inbox.snooze_1h": "1h",
+  "live.inbox.snooze_later": "Later today",
+  "live.inbox.snooze_tomorrow": "Tomorrow",
+  "live.inbox.snooze_preset_a11y": "Snooze {preset}",
+  "live.inbox.snoozed_until": "Until {time}",
+  "live.inbox.unsnooze_btn": "Unsnooze",
+  "live.inbox.toast_snoozed": "Snoozed across your devices.",
+  "live.inbox.toast_unsnoozed": "Moved back to active inbox.",
+  "live.inbox.toast_resumed": "Work Item resumed.",
+  "live.inbox.toast_terminal_replied": "Reply sent to terminal.",
+  "work.filter.waiting": "Waiting",
+  "work.state.waiting": "Waiting",
+  "work.issues.waiting_banner_title": "Waiting for wakeup",
+  "work.issues.wait_reason_line": "Waiting on: {reason}",
+  "work.issues.wake_source_line": "Wake source: {source}",
+  "work.issues.resume_btn": "Resume",
+  "work.issues.remove_assignee_title": "Remove {name}?",
+  "work.issues.remove_assignee_body": "{name} will be unassigned from this Work Item.",
+  "work.issues.remove_assignee_confirm": "Remove Assignee",
+  "settings.integrations.remove_key_title": "Remove {name} API Key?",
+  "settings.integrations.remove_key_body": "This deletes the saved API key for {name}. You can save a new key anytime.",
+  "updater.about_title": "App Version",
+  "updater.non_android_version_note": "Updates are delivered through your device's app store.",
+  "updater.btn.retry_download": "Retry Download"
 }

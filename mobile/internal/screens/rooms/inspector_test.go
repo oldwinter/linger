@@ -484,3 +484,151 @@ func TestMailCanvasAndAttachmentUploadNotifyAndReleaseMailBusy(t *testing.T) {
 		}
 	}
 }
+
+func TestInspectorInteractivePinsDocsRoutinesAndShareURLCopy(t *testing.T) {
+	i18n.SetPreference(config.LanguageEN)
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+
+	srv, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	srv.SeedAllFixtures()
+	defer srv.Close()
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	store := state.NewAppStore(state.Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+	})
+	defer store.Disconnect()
+	if err := store.ConfigurePreviewHost(context.Background(), srv.URL, srv.ValidToken, srv.Fingerprint, false); err != nil {
+		t.Fatalf("ConfigurePreviewHost: %v", err)
+	}
+
+	var openedDocID, openedRoutineID, openedRoutineRoomID, copiedShareURL string
+	ctl := NewController(store, NavigationHooks{
+		OnOpenDocument: func(docID string) { openedDocID = docID },
+		OnOpenRoutine:  func(routineID, roomID string) { openedRoutineID, openedRoutineRoomID = routineID, roomID },
+	})
+	ctl.copyText = func(s string) { copiedShareURL = s }
+
+	// Seed a room routine on FakeServer so RefreshActiveHost populates snap.Routines.
+	srv.RoutinesByRoom["room_general"] = append(srv.RoutinesByRoom["room_general"], api.Routine{
+		ID:      "rt_insp_1",
+		RoomID:  "room_general",
+		Name:    "Daily Health Check",
+		Enabled: true,
+	})
+	if err := store.RefreshActiveHost(context.Background()); err != nil {
+		t.Fatalf("RefreshActiveHost: %v", err)
+	}
+
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ctl.viewInspectorSheet(c, store.Snapshot())
+	}, testutil.StandardMobileViewports[1])
+
+	ctl.openInspector("room_general", store.Snapshot())
+	settleInspector(tt)
+
+	// Wait for inspector data (pins, shares) to populate.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		ctl.mu.Lock()
+		ready := len(ctl.inspPins) > 0 && len(ctl.inspShares) > 0
+		ctl.mu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Inject a room document so Pins, Docs, and Routines can all be exercised in tab 2.
+	ctl.mu.Lock()
+	ctl.inspDocs = []api.Document{{ID: "doc_insp_1", Title: "Launch Runbook"}}
+	ctl.inspectorTab = 2 // Pins & Docs
+	ctl.mu.Unlock()
+	settleInspector(tt)
+
+	// 1. Tapping a Document row fires OnOpenDocument and dismisses Inspector.
+	if err := tt.Click("Launch Runbook"); err != nil {
+		t.Fatalf("click doc row: %v (texts=%v)", err, tt.Texts())
+	}
+	if openedDocID != "doc_insp_1" {
+		t.Fatalf("openedDocID = %q, want doc_insp_1", openedDocID)
+	}
+
+	// Re-open Inspector to Pins & Docs and tap a Routine row -> fires OnOpenRoutine.
+	ctl.mu.Lock()
+	ctl.inspectorOpen = true
+	ctl.inspectorTab = 2
+	ctl.mu.Unlock()
+	settleInspector(tt)
+	tt.Scroll(200, 420, 0, 260)
+	tt.Frame()
+	if err := tt.Click("Morning Standup Digest"); err != nil {
+		t.Fatalf("click routine row: %v (texts=%v)", err, tt.Texts())
+	}
+	if openedRoutineID == "" || openedRoutineRoomID != "room_general" {
+		t.Fatalf("openedRoutine = (%q, %q), want non-empty ID in room_general", openedRoutineID, openedRoutineRoomID)
+	}
+
+	// Re-open Inspector to Pins & Docs and tap Pinned Message row -> sets focusedPinByRoom and closes inspector.
+	ctl.mu.Lock()
+	ctl.inspectorOpen = true
+	ctl.inspectorTab = 2
+	ctl.mu.Unlock()
+	settleInspector(tt)
+	if err := tt.Click("Jump to pinned message from Alex Rivera"); err != nil {
+		t.Fatalf("click pin row: %v (texts=%v)", err, tt.Texts())
+	}
+	ctl.mu.Lock()
+	focusedPin := ctl.focusedPinByRoom["room_general"]
+	ctl.mu.Unlock()
+	if focusedPin == nil {
+		t.Fatal("tapping pinned message row in Inspector must focus that pin in Room Chat")
+	}
+
+	// 2. Re-open Inspector to Shares section -> tap Create Share -> displays generated URL + Copy Link.
+	ctl.mu.Lock()
+	ctl.inspectorOpen = true
+	ctl.inspectorTab = 3 // Shares
+	ctl.mu.Unlock()
+	settleInspector(tt)
+	if err := tt.Click("Create Share"); err != nil {
+		t.Fatalf("click Create Share: %v (texts=%v)", err, tt.Texts())
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		ctl.mu.Lock()
+		u := ctl.inspCreatedShareURL
+		ctl.mu.Unlock()
+		if u != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	ctl.mu.Lock()
+	gotURL := ctl.inspCreatedShareURL
+	ctl.mu.Unlock()
+	if !strings.Contains(gotURL, "/shared-room-history#share_tok_1") {
+		t.Fatalf("expected share URL containing /shared-room-history#share_tok_1, got %q", gotURL)
+	}
+	tt.Frame()
+	if !tt.HasText("Copy Link") {
+		t.Fatalf("expected Copy Link button immediately visible after Create Share, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("Copy Link"); err != nil {
+		t.Fatalf("click Copy Link: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("Link Copied") {
+		t.Fatalf("expected Link Copied state after Copy Link, texts=%v", tt.Texts())
+	}
+	if copiedShareURL != gotURL {
+		t.Fatalf("copiedShareURL = %q, want %q", copiedShareURL, gotURL)
+	}
+}

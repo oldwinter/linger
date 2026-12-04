@@ -147,25 +147,26 @@ func TestSettingsAppUpdatesCardFullAndroidLifecycle(t *testing.T) {
 	}, testutil.StandardMobileViewports[1])
 	tt.Frame()
 
-	// 1. Tap "Check for Updates" -> discovers v0.3.9 with pre-download SHA-256 checksum badge and release notes.
+	// 1. Tap "Check for Updates" -> discovers v0.3.9 with pre-download SHA-256 protected badge and release notes.
 	clickOrScroll(t, tt, "Check for Updates")
 	waitUntil(t, 5*time.Second, func() bool {
 		settle(tt)
-		return tt.HasText("LingerX v0.3.9") && tt.HasText("Download & Install") && tt.HasText("SHA-256 checksum") && !tt.HasText("SHA-256 verified")
+		return tt.HasText("LingerX v0.3.9") && tt.HasText("Download & Install") && tt.HasText("SHA-256 protected") && !tt.HasText("SHA-256 verified")
 	})
 
-	// 2. Tap "Download & Install" -> downloads, verifies SHA-256, prompts for Android install permission.
+	// 2. Tap "Download & Install" -> downloads, verifies SHA-256, prompts for Android install permission
+	// while keeping green "SHA-256 verified" strictly reserved for StatusReadyToInstall.
 	clickOrScroll(t, tt, "Download & Install")
 	waitUntil(t, 5*time.Second, func() bool {
 		settle(tt)
-		return tt.HasText("Allow in Settings") && tt.HasText("Permission needed") && tt.HasText("SHA-256 verified")
+		return tt.HasText("Allow in Settings") && tt.HasText("Permission needed") && !tt.HasText("SHA-256 verified")
 	})
 
-	// 3. Tap "Allow in Settings" -> grants permission and auto-launches installer, returning to Ready to install.
+	// 3. Tap "Allow in Settings" -> grants permission and auto-launches installer, showing green "SHA-256 verified" on Ready to install.
 	clickOrScroll(t, tt, "Allow in Settings")
 	waitUntil(t, 5*time.Second, func() bool {
 		settle(tt)
-		return tt.HasText("Install v0.3.9") && tt.HasText("Ready to install")
+		return tt.HasText("Install v0.3.9") && tt.HasText("Ready to install") && tt.HasText("SHA-256 verified")
 	})
 	plat.mu.Lock()
 	installedCount := len(plat.installedPaths)
@@ -190,11 +191,13 @@ func TestSettingsAppUpdatesCardFullAndroidLifecycle(t *testing.T) {
 	clickOrScroll(t, ttZhDark, "\u5b89\u88c5 v0.3.9")
 }
 
-func TestSettingsAppUpdatesNonAndroidOpensGitHubRelease(t *testing.T) {
+func TestSettingsAppUpdatesNonAndroidHidesExternalUpdaterUI(t *testing.T) {
 	i18n.SetPreference(config.LanguageEN)
 	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
 
+	var httpHits int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpHits++
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"tag_name": "v0.4.0",
 			"name":     "LingerX 0.4.0",
@@ -217,7 +220,12 @@ func TestSettingsAppUpdatesNonAndroidOpensGitHubRelease(t *testing.T) {
 		AllowInsecureHTTP: true,
 		CacheDir:          t.TempDir(),
 	})
+	mgr.RefreshAppInfo(context.Background())
+	mgr.CheckBackground(context.Background())
 	mgr.CheckNow(context.Background())
+	if httpHits != 0 {
+		t.Fatalf("non-Android/iOS updater must never query GitHub APK releases, got %d requests", httpHits)
+	}
 	h.store.SetUpdater(mgr)
 	h.screen.SelectSection(settings.SectionPreferences)
 
@@ -227,18 +235,20 @@ func TestSettingsAppUpdatesNonAndroidOpensGitHubRelease(t *testing.T) {
 	}, testutil.StandardMobileViewports[1])
 	tt.Frame()
 
-	clickOrScroll(t, tt, "Open GitHub Release")
-	plat.mu.Lock()
-	urls := append([]string(nil), plat.openedURLs...)
-	plat.mu.Unlock()
-	if len(urls) != 1 || urls[0] != "https://github.com/oldwinter/linger/releases/tag/v0.4.0" {
-		t.Fatalf("unexpected opened release URLs: %v", urls)
+	// Scroll to App Version card and confirm only clean version display renders (zero APK / GitHub links).
+	for range 16 {
+		if tt.HasText("App Version") {
+			break
+		}
+		tt.Scroll(200, 400, 0, 220)
+		tt.Frame()
 	}
-
-	// Skip This Version marks release as Skipped.
-	clickOrScroll(t, tt, "Skip This Version")
-	waitUntil(t, 3*time.Second, func() bool {
-		settle(tt)
-		return tt.HasText("Skipped")
-	})
+	if !tt.HasText("App Version") || !tt.HasText("Current version v0.3.1") {
+		t.Fatalf("expected clean App Version card on non-Android/iOS, texts=%v", tt.Texts())
+	}
+	for _, forbidden := range []string{"Open GitHub Release", "Check for Updates", "Download & Install", "Automatic Update Checks", "v0.4.0"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("non-Android/iOS Preferences must not expose %q, texts=%v", forbidden, tt.Texts())
+		}
+	}
 }

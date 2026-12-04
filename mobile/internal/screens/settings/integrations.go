@@ -151,7 +151,10 @@ func (s *Screen) viewIntegrationsSection(c *ui.Context) {
 										if b.KeyState == "saved" {
 											rmBtn := components.DangerTouchButton(c, i18n.T("settings.integrations.remove_key"), false)
 											if rmBtn.Clicked() {
-												s.deleteWebSearchKeyAsync(b.ID)
+												components.HapticLight()
+												s.searchKeyDelBackendID = b.ID
+												s.searchKeyDelBackendName = b.Name
+												s.searchKeyDelSheet = true
 											}
 										}
 									})
@@ -473,6 +476,30 @@ func (s *Screen) saveWebSearchKeyAsync(backendID, apiKey string) {
 			})
 		}
 	}()
+}
+
+func (s *Screen) viewDeleteSearchKeyConfirmSheet(c *ui.Context) {
+	if s.searchKeyDelBackendID == "" {
+		s.searchKeyDelSheet = false
+		return
+	}
+	id := s.searchKeyDelBackendID
+	name := s.searchKeyDelBackendName
+	if strings.TrimSpace(name) == "" {
+		name = id
+	}
+	components.ActionSheet(c, &s.searchKeyDelSheet, mobile.ActionSheetOptions{
+		Title:   i18n.Tf("settings.integrations.remove_key_title", map[string]any{"name": name}),
+		Message: i18n.Tf("settings.integrations.remove_key_body", map[string]any{"name": name}),
+		Cancel:  i18n.T("common.cancel"),
+	}, mobile.Action{
+		Label:       i18n.T("settings.integrations.remove_key"),
+		Destructive: true,
+		OnTap: func() {
+			components.HapticWarning()
+			s.deleteWebSearchKeyAsync(id)
+		},
+	})
 }
 
 func (s *Screen) deleteWebSearchKeyAsync(backendID string) {

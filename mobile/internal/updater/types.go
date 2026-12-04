@@ -202,9 +202,10 @@ func (s Snapshot) IsReleaseSkipped() bool {
 	return NormalizeVersion(s.Release.Version) == NormalizeVersion(s.SkippedVersion)
 }
 
-// HasPendingUpdate reports whether an unskipped newer release is known and actionable.
+// HasPendingUpdate reports whether an unskipped newer release is known and actionable
+// on a platform that supports in-app self-installation (Android).
 func (s Snapshot) HasPendingUpdate() bool {
-	if s.Release == nil || s.IsReleaseSkipped() {
+	if !s.CanSelfInstall || s.Release == nil || s.IsReleaseSkipped() {
 		return false
 	}
 	switch s.Status {
@@ -217,7 +218,7 @@ func (s Snapshot) HasPendingUpdate() bool {
 
 // HasBannerUpdate reports whether the non-intrusive top update bar should be displayed.
 func (s Snapshot) HasBannerUpdate() bool {
-	if !s.HasPendingUpdate() || s.BannerDismissed {
+	if !s.CanSelfInstall || !s.HasPendingUpdate() || s.BannerDismissed {
 		return false
 	}
 	switch s.Status {

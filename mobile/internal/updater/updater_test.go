@@ -634,34 +634,60 @@ func TestNoDowngradeSkipVersionAutoCheckToggleAndSignatureConflict(t *testing.T)
 	}
 }
 
-func TestRateLimitAndNonAndroidFallback(t *testing.T) {
+func TestRateLimitAndNonAndroidGate(t *testing.T) {
+	var hits atomic.Int32
 	rateSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
 		w.Header().Set("X-RateLimit-Remaining", "0")
 		w.WriteHeader(http.StatusForbidden)
 	}))
 	defer rateSrv.Close()
 
-	plat := &fakePlatform{
+	// 1. Non-Android / iOS (CanSelfInstall=false) must never issue update HTTP requests.
+	nonAndroidPlat := &fakePlatform{
 		appInfo: AppInfo{
 			VersionName:    "0.3.1",
 			CanSelfInstall: false,
 		},
 	}
-	mgr := NewManager(Options{
-		Platform:          plat,
+	nonAndroidMgr := NewManager(Options{
+		Platform:          nonAndroidPlat,
+		EndpointURL:       rateSrv.URL,
+		AllowInsecureHTTP: true,
+		CacheDir:          t.TempDir(),
+	})
+	if bg := nonAndroidMgr.CheckBackground(context.Background()); bg.Status != StatusIdle || bg.HasPendingUpdate() || bg.HasBannerUpdate() {
+		t.Fatalf("non-Android CheckBackground should stay idle with no update flags, got %+v", bg)
+	}
+	if man := nonAndroidMgr.CheckNow(context.Background()); man.Status != StatusIdle || man.HasPendingUpdate() || man.HasBannerUpdate() {
+		t.Fatalf("non-Android CheckNow should stay idle with no update flags, got %+v", man)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 HTTP requests on non-Android/iOS platform, got %d", hits.Load())
+	}
+
+	// 2. Android (CanSelfInstall=true) rate-limit behavior: silent background, explicit manual error.
+	androidPlat := &fakePlatform{
+		appInfo: AppInfo{
+			VersionName:    "0.3.1",
+			PrimaryABI:     "arm64-v8a",
+			SupportedABIs:  []string{"arm64-v8a"},
+			CanSelfInstall: true,
+		},
+	}
+	androidMgr := NewManager(Options{
+		Platform:          androidPlat,
 		EndpointURL:       rateSrv.URL,
 		AllowInsecureHTTP: true,
 		CacheDir:          t.TempDir(),
 	})
 
-	// Background rate limit stays silent.
-	bg := mgr.CheckBackground(context.Background())
+	bg := androidMgr.CheckBackground(context.Background())
 	if bg.Status != StatusIdle {
 		t.Fatalf("expected silent StatusIdle on background rate limit, got %q", bg.Status)
 	}
 
-	// Manual check reports ErrCodeRateLimited.
-	man := mgr.CheckNow(context.Background())
+	man := androidMgr.CheckNow(context.Background())
 	if man.Status != StatusError || man.ErrorCode != ErrCodeRateLimited {
 		t.Fatalf("expected rate_limited on manual check, got status=%q code=%q", man.Status, man.ErrorCode)
 	}

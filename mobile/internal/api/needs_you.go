@@ -6,8 +6,47 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
+
+// Needs You inbox item kinds accepted by TeamHub snooze/unsnooze endpoints.
+const (
+	NeedsYouItemKindDecision      = "decision"
+	NeedsYouItemKindWorkItem      = "work_item"
+	NeedsYouItemKindHerdrTerminal = "herdr_terminal"
+)
+
+// Snooze preset identifiers shared with LingerX Web/Desktop Action Center.
+const (
+	SnoozePreset1h         = "1h"
+	SnoozePresetLaterToday = "later_today"
+	SnoozePresetTomorrow   = "tomorrow"
+)
+
+// ComputeSnoozeUntil computes the target wake time for one-tap snooze presets
+// matching LingerX Web/Desktop Action Center semantics.
+func ComputeSnoozeUntil(preset string, now time.Time) time.Time {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	switch preset {
+	case SnoozePreset1h:
+		return now.Add(time.Hour)
+	case SnoozePresetLaterToday:
+		return now.Add(3 * time.Hour)
+	case SnoozePresetTomorrow:
+		local := now.In(now.Location())
+		nextDay := local.AddDate(0, 0, 1)
+		target := time.Date(nextDay.Year(), nextDay.Month(), nextDay.Day(), 9, 0, 0, 0, local.Location())
+		if !target.After(now) {
+			return now.Add(24 * time.Hour)
+		}
+		return target
+	default:
+		return now.Add(time.Hour)
+	}
+}
 
 // NeedsYouInboxCounts summarizes pending decisions, waiting items, and snoozed items.
 type NeedsYouInboxCounts struct {
@@ -32,6 +71,42 @@ type NeedsYouInboxDecisionItem struct {
 	Card                      json.RawMessage `json:"card"`
 }
 
+// FlexTurn unmarshals a herdr-core terminal turn field whether encoded as a
+// JSON integer (TeamHub public API) or a JSON string (legacy test fixtures).
+type FlexTurn string
+
+// UnmarshalJSON accepts either a JSON number or a JSON string.
+func (f *FlexTurn) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*f = ""
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "\"") {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		*f = FlexTurn(s)
+		return nil
+	}
+	var num json.Number
+	if err := json.Unmarshal(data, &num); err != nil {
+		return err
+	}
+	*f = FlexTurn(num.String())
+	return nil
+}
+
+// Int returns the parsed integer turn number when present and numeric.
+func (f FlexTurn) Int() (int, bool) {
+	n, err := strconv.Atoi(strings.TrimSpace(string(f)))
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
 // NeedsYouInboxHerdrTerminalItem represents one blocked herdr-core terminal in the Needs You inbox.
 type NeedsYouInboxHerdrTerminalItem struct {
 	ID             string     `json:"id"`
@@ -40,7 +115,7 @@ type NeedsYouInboxHerdrTerminalItem struct {
 	ComputerOnline bool       `json:"computer_online"`
 	Address        string     `json:"address"`
 	Machine        *string    `json:"machine,omitempty"`
-	Turn           string     `json:"turn"`
+	Turn           FlexTurn   `json:"turn"`
 	StatusMs       int64      `json:"status_ms"`
 	App            *string    `json:"app,omitempty"`
 	Name           *string    `json:"name,omitempty"`
