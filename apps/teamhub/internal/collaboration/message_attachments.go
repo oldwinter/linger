@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -326,13 +327,19 @@ func (s *Service) prepareMessageAttachments(ctx context.Context, tx pgx.Tx, quer
 		uploads = append(uploads, upload)
 	}
 	// An upload attaches once: its Document ID derives from its object key,
-	// and a cancelled or expired upload has no stored object. The lock orders
-	// the send before a cancellation or the upload's expiry job.
-	for _, upload := range uploads {
-		if err := lockMessageAttachmentObject(ctx, tx, upload.ObjectKey); err != nil {
+	// and a cancelled or expired upload has no stored object. Lock upload
+	// object keys in canonical ascending order so concurrent sends sharing
+	// uploads in opposite order cannot AB-BA deadlock, and reject duplicate
+	// object keys within the same message.
+	lockKeys, err := sortedUniqueUploadObjectKeys(uploads)
+	if err != nil {
+		return MessageContent{}, nil, err
+	}
+	for _, objectKey := range lockKeys {
+		if err := lockMessageAttachmentObject(ctx, tx, objectKey); err != nil {
 			return MessageContent{}, nil, err
 		}
-		available, err := s.messageAttachmentAvailable(ctx, tx, upload.TenantID, upload.ObjectKey)
+		available, err := s.messageAttachmentAvailable(ctx, tx, room.TenantID, objectKey)
 		if err != nil {
 			return MessageContent{}, nil, err
 		}
@@ -453,6 +460,25 @@ func (s *Service) WriteOnboardingHandoff(ctx context.Context, tx pgx.Tx, queries
 		ID: messageID, TenantID: handoff.TenantID, RoomID: room.ID, Author: handoff.Human,
 		CardContextMessageID: handoff.CardMessageID, Attachments: attachments, HumanWaiting: true,
 	}, handoff.Agent, " "+handoff.Text)
+}
+
+// sortedUniqueUploadObjectKeys validates that uploads name distinct non-empty
+// object keys and returns them in canonical ascending order for lock acquisition.
+func sortedUniqueUploadObjectKeys(uploads []messageAttachmentCredential) ([]string, error) {
+	keys := make([]string, 0, len(uploads))
+	seen := make(map[string]struct{}, len(uploads))
+	for _, upload := range uploads {
+		if upload.ObjectKey == "" {
+			return nil, ErrAttachmentUploadUnavailable
+		}
+		if _, dup := seen[upload.ObjectKey]; dup {
+			return nil, ErrAttachmentUploadUnavailable
+		}
+		seen[upload.ObjectKey] = struct{}{}
+		keys = append(keys, upload.ObjectKey)
+	}
+	slices.Sort(keys)
+	return keys, nil
 }
 
 func messageAttachmentRepresentationFormat(filename, mediaType string) string {

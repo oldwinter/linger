@@ -127,6 +127,8 @@ func normalizeQuestionAnswers(questions []DecisionQuestion, raw map[string]any) 
 	return answers, nil
 }
 
+const maxCheckboxAnswerItems = 50
+
 // normalizeQuestionAnswer accepts option ids for radio and checkbox questions.
 // Any other value is the Human's own written answer ("Other…"), which every
 // option question takes; readers show it as written.
@@ -141,7 +143,7 @@ func normalizeQuestionAnswer(question DecisionQuestion, value any) (any, error) 
 		return text, nil
 	case "checkbox":
 		values, ok := stringSlice(value)
-		if !ok || len(values) == 0 {
+		if !ok || len(values) == 0 || len(values) > maxCheckboxAnswerItems {
 			return nil, ErrInvalid
 		}
 		seen := map[string]struct{}{}
@@ -202,6 +204,7 @@ func questionNoticeText(decisionID string, view questionView, answer decisionAns
 			for _, option := range question.Options {
 				if option.ID == value {
 					value = option.Label
+					break
 				}
 			}
 			shown = append(shown, value)

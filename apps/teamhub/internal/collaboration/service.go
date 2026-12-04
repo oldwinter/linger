@@ -5,6 +5,7 @@
 package collaboration
 
 import (
+	"bytes"
 	"log/slog"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -29,9 +30,12 @@ type Service struct {
 // New builds the Service. signingKey signs Message attachment upload
 // credentials.
 func New(pool *pgxpool.Pool, artifacts artifactstore.ObjectStore, documents *document.Service, typedCards *typedcard.Service, signingKey []byte, logger *slog.Logger) *Service {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	return &Service{
 		pool: pool, queries: store.New(pool), artifacts: artifacts,
-		documents: documents, typedCards: typedCards, signingKey: signingKey, logger: logger,
+		documents: documents, typedCards: typedCards, signingKey: bytes.Clone(signingKey), logger: logger,
 	}
 }
 

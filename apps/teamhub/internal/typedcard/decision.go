@@ -23,7 +23,7 @@ type decisionOutcome struct {
 // Messages are published last, so clients see the changed card before the
 // result.
 func (s *Service) decideCard(ctx context.Context, step *decisionAnswerStep) (CreateResult, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.beginTx(ctx)
 	if err != nil {
 		return CreateResult{}, err
 	}

@@ -83,7 +83,13 @@ func resolveAndAdmitMessageMentions(ctx context.Context, queries *store.Queries,
 			registration, registrationErr := queries.GetActiveAgentRegistrationForAdmission(ctx, store.GetActiveAgentRegistrationForAdmissionParams{
 				ActorID: target.ID, TenantID: tenantID,
 			})
-			if registrationErr != nil || registration.VisibilityScope != "workspace" && registration.CreatedByActorID != caller.ID {
+			if errors.Is(registrationErr, pgx.ErrNoRows) {
+				return nil, ErrInvalidMention
+			}
+			if registrationErr != nil {
+				return nil, registrationErr
+			}
+			if registration.VisibilityScope != "workspace" && registration.CreatedByActorID != caller.ID {
 				return nil, ErrInvalidMention
 			}
 		}

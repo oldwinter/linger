@@ -2,6 +2,7 @@ package collaboration
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 
 	"github.com/jackc/pgx/v5"
@@ -175,10 +176,18 @@ type MessageReadStages interface {
 	Set(name string, value any)
 }
 
+type noopMessageReadStages struct{}
+
+func (noopMessageReadStages) Stage(string)    {}
+func (noopMessageReadStages) Set(string, any) {}
+
 // ListMessages reads one page of the Room's Message history with cards,
 // attachments, contexts, reactions, thread summaries and Routine names.
 // It reports pgx.ErrNoRows when the Account cannot see the Room.
 func (s *Service) ListMessages(ctx context.Context, accountID, roomID string, page Page, stages MessageReadStages) (httpapi.MessagePage, error) {
+	if stages == nil {
+		stages = noopMessageReadStages{}
+	}
 	authority, err := s.queries.GetRoomForAccount(ctx, store.GetRoomForAccountParams{ID: roomID, AccountID: textValue(accountID)})
 	stages.Stage("authorize")
 	if err != nil {
@@ -206,7 +215,10 @@ func (s *Service) ListMessages(ctx context.Context, accountID, roomID string, pa
 			cardMessageIDs = append(cardMessageIDs, item.ID)
 		}
 	}
-	cards, err := s.typedCards.HydrateCards(ctx, cardMessageIDs)
+	var cards map[string]json.RawMessage
+	if len(cardMessageIDs) > 0 {
+		cards, err = s.typedCards.HydrateCards(ctx, cardMessageIDs)
+	}
 	stages.Stage("cards")
 	if err != nil {
 		return httpapi.MessagePage{}, internal("hydrate message cards", err)

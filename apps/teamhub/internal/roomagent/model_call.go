@@ -26,6 +26,9 @@ const (
 	// transportGrace lets the Agent Service report its own timeout or pending
 	// answer before TeamHub gives up on the request.
 	transportGrace = 5 * time.Second
+	// maxModelCallResponseBytes caps one model-call HTTP body so oversized
+	// upstream payloads fail explicitly instead of silently truncating.
+	maxModelCallResponseBytes = 4 << 20
 )
 
 // ModelCallWait is the longest one model call keeps its caller waiting,
@@ -241,9 +244,12 @@ func (c *ModelCallClient) post(ctx context.Context, budget time.Duration, payloa
 		return nil, fmt.Errorf("model call transport failed: %w", err)
 	}
 	defer response.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(response.Body, 4<<20))
+	raw, err := io.ReadAll(io.LimitReader(response.Body, maxModelCallResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("model call transport failed: %w", err)
+	}
+	if len(raw) > maxModelCallResponseBytes {
+		return nil, fmt.Errorf("model call response exceeded %d bytes", maxModelCallResponseBytes)
 	}
 	if response.StatusCode != http.StatusOK {
 		failure := &ModelCallStatusError{Status: response.StatusCode}

@@ -79,35 +79,34 @@ func (s *Service) DeleteRoomInTx(ctx context.Context, tx pgx.Tx, accountID, room
 	if err != nil {
 		return err
 	}
+	// Take every Agent authority lock in canonical Actor order before any
+	// room_members row lock so Room deletion obeys the global lock hierarchy
+	// (room-membership -> agent-authority -> room_members -> contexts -> rooms).
+	agentIDs := make([]string, 0, len(roomMembers))
+	for _, candidate := range roomMembers {
+		if candidate.ActorKind == "agent" {
+			agentIDs = append(agentIDs, candidate.ActorID)
+		}
+	}
+	if err := tenantmembership.LockAgents(ctx, queries, agentIDs...); err != nil {
+		return err
+	}
 	members := make([]store.GetRoomMemberForUpdateRow, 0, len(roomMembers))
 	for _, candidate := range roomMembers {
-		var member store.GetRoomMemberForUpdateRow
-		lockAndValidate := func() error {
-			var lockErr error
-			member, lockErr = queries.GetRoomMemberForUpdate(ctx, store.GetRoomMemberForUpdateParams{
-				RoomID: roomID, ActorID: candidate.ActorID,
-			})
-			if lockErr != nil {
-				return lockErr
-			}
-			hasPendingDecision, pendingErr := queries.HasPendingTypedCardDecisionForMember(ctx, store.HasPendingTypedCardDecisionForMemberParams{
-				RoomID: roomID, ActorID: candidate.ActorID,
-			})
-			if pendingErr != nil {
-				return pendingErr
-			}
-			if hasPendingDecision {
-				return ErrPendingCardDecision
-			}
-			return nil
+		member, lockErr := queries.GetRoomMemberForUpdate(ctx, store.GetRoomMemberForUpdateParams{
+			RoomID: roomID, ActorID: candidate.ActorID,
+		})
+		if lockErr != nil {
+			return lockErr
 		}
-		if candidate.ActorKind == "agent" {
-			if err := tenantmembership.LockAgent(ctx, queries, candidate.ActorID); err != nil {
-				return err
-			}
+		hasPendingDecision, pendingErr := queries.HasPendingTypedCardDecisionForMember(ctx, store.HasPendingTypedCardDecisionForMemberParams{
+			RoomID: roomID, ActorID: candidate.ActorID,
+		})
+		if pendingErr != nil {
+			return pendingErr
 		}
-		if err := lockAndValidate(); err != nil {
-			return err
+		if hasPendingDecision {
+			return ErrPendingCardDecision
 		}
 		members = append(members, member)
 	}

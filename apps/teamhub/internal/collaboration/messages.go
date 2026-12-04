@@ -278,6 +278,16 @@ func (s *Service) ForwardMessage(ctx context.Context, accountID, roomID, message
 	targetRoomID := request.Target.Id
 	switch request.Target.Kind {
 	case httpapi.MessageForwardTargetKindRoom:
+		targetRoom, err := s.AuthorizedRoom(ctx, accountID, targetRoomID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return Forwarded{}, ErrForwardTargetNotFound
+			}
+			return Forwarded{}, internal("resolve Forward target Room", err)
+		}
+		if targetRoom.TenantID != source.TenantID {
+			return Forwarded{}, ErrForwardTargetNotFound
+		}
 	case httpapi.MessageForwardTargetKindAgent:
 		direct, err := s.OpenDirectRoom(ctx, accountID, source.TenantID, targetRoomID)
 		if err != nil {

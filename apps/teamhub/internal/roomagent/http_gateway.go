@@ -100,8 +100,11 @@ func NewAgentManagementClient(baseURL, token string, client *http.Client) (*agen
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil || (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return nil, errors.New("invalid AgentManagement base URL")
 	}
-	if token == "" {
+	if strings.TrimSpace(token) == "" || strings.ContainsAny(token, "\r\n") {
 		return nil, errors.New("AgentManagement service token is required")
+	}
+	if client == nil {
+		client = &http.Client{Timeout: agentManagementRequestTimeout}
 	}
 	authorize := agentapi.WithRequestEditorFn(func(_ context.Context, request *http.Request) error {
 		request.Header.Set("Authorization", "Bearer "+token)
@@ -262,6 +265,9 @@ func (g *HTTPGateway) RemoveLocalComputer(ctx context.Context, tenantID, ownerAc
 
 // ScanLocalSkills asks the owner-scoped Computer to inspect its local Runtime catalog.
 func (g *HTTPGateway) ScanLocalSkills(ctx context.Context, command LocalSkillScanCommand) (LocalSkillScan, error) {
+	if !opaqueIDPattern.MatchString(command.TenantID) || !opaqueIDPattern.MatchString(command.OwnerActorID) || !opaqueIDPattern.MatchString(command.ComputerID) {
+		return LocalSkillScan{}, ErrLocalComputerNotFound
+	}
 	request := agentapi.LocalSkillScanCommandRequest{
 		RequestId: command.CommandID, ScanId: command.ScanID,
 		RuntimeType: agentapi.LocalSkillScanCommandRequestRuntimeType(command.RuntimeType),
@@ -332,9 +338,12 @@ func localSkillGatewayError(status int, body []byte) error {
 
 // CancelRun idempotently asks Agent Service to stop one admitted Run.
 func (g *HTTPGateway) CancelRun(ctx context.Context, command RunCancelCommand) (RunCancelResult, error) {
+	if !opaqueIDPattern.MatchString(command.RunID) {
+		return RunCancelResult{}, errors.New("invalid Run cancel Run ID")
+	}
 	request := agentapi.CancelAgentRunRequest{RequestId: command.RequestID, RunId: command.RunID}
-	if command.AgentID != "" {
-		if command.RoomID == "" {
+	if command.AgentID != "" || command.RoomID != "" {
+		if !opaqueIDPattern.MatchString(command.AgentID) || !opaqueIDPattern.MatchString(command.RoomID) {
 			return RunCancelResult{}, errors.New("invalid Run cancel Context")
 		}
 		var ref agentapi.AgentRuntimeContextRef

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -35,7 +36,13 @@ type CreateResult struct {
 }
 
 type Service struct {
-	pool           *pgxpool.Pool
+	pool *pgxpool.Pool
+	// txBeginner overrides pool.Begin in unit tests; nil in production.
+	txBeginner func(context.Context) (pgx.Tx, error)
+
+	// mu guards all runtime-installed hook fields below so startup wiring or
+	// test reconfiguration cannot race with concurrent requests and workers.
+	mu             sync.RWMutex
 	connections    ConnectionAuthorizer
 	browserSkipper BrowserConnectionSkipper
 	// onboardingHandoff and onboardingConnections tell AnotherMe what its
@@ -52,6 +59,56 @@ type Service struct {
 
 func New(pool *pgxpool.Pool) *Service {
 	return &Service{pool: pool}
+}
+
+func (s *Service) beginTx(ctx context.Context) (pgx.Tx, error) {
+	if s.txBeginner != nil {
+		return s.txBeginner(ctx)
+	}
+	return s.pool.Begin(ctx)
+}
+
+func (s *Service) connectionAuthorizer() ConnectionAuthorizer {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.connections
+}
+
+func (s *Service) browserConnectionSkipper() BrowserConnectionSkipper {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.browserSkipper
+}
+
+func (s *Service) onboardingHandoffWriter() OnboardingHandoffWriter {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.onboardingHandoff
+}
+
+func (s *Service) onboardingConnectionsReader() OnboardingConnections {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.onboardingConnections
+}
+
+func (s *Service) decisionExecutor(kind string) (DecisionExecutor, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	executor, found := s.executors[kind]
+	return executor, found
+}
+
+func (s *Service) herdrAnswerDeliverer() HerdrDeliverer {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.herdrDeliverer
+}
+
+func (s *Service) herdrCoreAnswerDeliverer() HerdrCoreDeliverer {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.herdrCoreDeliverer
 }
 
 func (s *Service) HydrateCard(ctx context.Context, messageID string) (json.RawMessage, bool, error) {

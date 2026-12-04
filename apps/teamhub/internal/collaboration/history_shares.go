@@ -179,6 +179,9 @@ type HistoryAsset struct {
 // ReadRoomHistory reads the page of a shared history after position after.
 // It reports pgx.ErrNoRows for an unknown, revoked or orphaned token.
 func (s *Service) ReadRoomHistory(ctx context.Context, token string, after int64) (HistoryPage, error) {
+	if after < 0 {
+		after = 0
+	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return HistoryPage{}, err
@@ -198,7 +201,7 @@ func (s *Service) ReadRoomHistory(ctx context.Context, token string, after int64
 		items = append(items, json.RawMessage(row))
 	}
 	next := int64(0)
-	if after+int64(len(items)) < int64(share.MessageCount) {
+	if len(items) > 0 && after+int64(len(items)) < int64(share.MessageCount) {
 		next = after + int64(len(items))
 	}
 	return HistoryPage{Share: share, Items: items, NextAfter: next}, nil

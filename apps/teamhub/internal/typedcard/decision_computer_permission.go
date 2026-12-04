@@ -109,7 +109,8 @@ type GrantedComputerPermissions func(subject string, permissions []string) bool
 // card settles while the owner is still at their Mac.
 func (s *Service) SettleComputerPermissions(ctx context.Context, tenantID, ownerActorID, computerID string, granted GrantedComputerPermissions) error {
 	rows, err := s.pool.Query(ctx, `SELECT id,view FROM decisions
- WHERE tenant_id=$1 AND decider_actor_id=$2 AND kind='computer_permission' AND view->>'computer_id'=$3 AND status='pending'`,
+ WHERE tenant_id=$1 AND decider_actor_id=$2 AND kind='computer_permission' AND view->>'computer_id'=$3 AND status='pending'
+ ORDER BY id`,
 		tenantID, ownerActorID, computerID)
 	if err != nil {
 		return err
@@ -138,7 +139,7 @@ func (s *Service) SettleComputerPermissions(ctx context.Context, tenantID, owner
 }
 
 func (s *Service) settleComputerPermission(ctx context.Context, id string) error {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.beginTx(ctx)
 	if err != nil {
 		return err
 	}

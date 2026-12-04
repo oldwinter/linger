@@ -121,11 +121,14 @@ func runtimePermissionCardView(decisionID string, raw []byte) (json.RawMessage, 
 // RuntimePermissionScreenshot reads a permission card's screenshot for its
 // decider. Anyone else, and a card without one, gets ErrNotFound.
 func (s *Service) RuntimePermissionScreenshot(ctx context.Context, accountID, decisionID string) (string, []byte, error) {
+	if strings.TrimSpace(accountID) == "" || strings.TrimSpace(decisionID) == "" {
+		return "", nil, ErrNotFound
+	}
 	var mediaType string
 	var image []byte
 	err := s.pool.QueryRow(ctx, `SELECT decision.screenshot_media_type, decision.screenshot
  FROM decisions decision
- JOIN actors owner ON owner.id=decision.decider_actor_id AND owner.tenant_id=decision.tenant_id
+ JOIN actors owner ON owner.id=decision.decider_actor_id AND owner.tenant_id=decision.tenant_id AND owner.kind='human'
  WHERE decision.id=$1 AND owner.account_id=$2 AND decision.screenshot IS NOT NULL`, decisionID, accountID).Scan(&mediaType, &image)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil, ErrNotFound
