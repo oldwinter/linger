@@ -26,13 +26,14 @@ func (s *Service) BindTools(ctx context.Context, token string, input BindToolsIn
 		}
 		seen[slug] = true
 	}
-	if s == nil || s.pool == nil || s.provider == nil || s.contexts == nil || s.connections == nil {
+	if s == nil || s.pool == nil || (s.provider == nil && len(s.nativeSelectors) == 0) || s.contexts == nil || s.connections == nil {
 		return nil, unavailableError(nil)
 	}
-	connection, err := s.authorizeExecution(ctx, token, input.ConnectionID)
+	connection, _, tenantID, err := s.authorizeExecutionWithDetails(ctx, token, input.ConnectionID)
 	if err != nil {
 		return nil, err
 	}
+	ctx = withRouteTenantID(ctx, tenantID)
 	status, err := s.liveConnectionStatus(ctx, connection)
 	if err != nil {
 		return nil, mapToolError(&providerOperationError{phase: "connection_status", err: err}, "search")

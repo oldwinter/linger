@@ -405,3 +405,98 @@ func TestRPCBridgeHTTPTransportTelemetrySyncAndErrorHandling(t *testing.T) {
 		t.Fatalf("expected ErrForbidden for non-member, got %v", err)
 	}
 }
+
+func TestRPCBridgeFriendlyAliasesAndArgumentNormalization(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	fixedNow := time.Date(2026, 12, 4, 22, 10, 0, 0, time.UTC)
+	svc, _, _ := seedDirectGoogleService(t, fixedNow)
+
+	resolver := &stubComputerResolver{
+		target: ComputerTarget{TenantID: "tenant_1", OwnerActorID: "actor_1", ComputerID: "comp_1"},
+	}
+	transport := &recordingTransport{
+		handler: func(req RPCRequest) (RPCResponse, error) {
+			return RPCResponse{
+				Action: req.Action,
+				Result: map[string]any{"ok": true, "args": req.Arguments},
+			}, nil
+		},
+	}
+	bridge := NewRPCBridge(svc, resolver, transport, slog.New(slog.DiscardHandler))
+
+	// Read-only friendly aliases execute directly with normalized arguments.
+	originalDriveArgs := map[string]any{"fileId": "file_abc"}
+	res, err := bridge.ExecuteTool(ctx, ExecuteToolRequest{
+		TenantID:  "tenant_1",
+		AccountID: "acct_1",
+		ToolSlug:  "GOOGLEDRIVE_GET_FILE",
+		Arguments: originalDriveArgs,
+	})
+	if err != nil || !res.Executed {
+		t.Fatalf("GOOGLEDRIVE_GET_FILE failed: res=%+v err=%v", res, err)
+	}
+	if _, mutated := originalDriveArgs["file_id"]; mutated {
+		t.Fatal("argument normalization must not mutate caller argument map")
+	}
+	lastReq := transport.requests[len(transport.requests)-1]
+	if lastReq.Action != ActionDriveGetFile || lastReq.Arguments["file_id"] != "file_abc" {
+		t.Fatalf("expected normalized drive_get_file args, got %+v", lastReq)
+	}
+
+	for _, tc := range []struct {
+		slug       string
+		args       map[string]any
+		wantAction string
+		checkKey   string
+		checkVal   any
+	}{
+		{slug: "GMAIL_LIST_MESSAGES", args: map[string]any{"maxResults": 10}, wantAction: ActionGmailList, checkKey: "max_results", checkVal: 10},
+		{slug: "GMAIL_SEARCH", args: map[string]any{"query": "label:inbox"}, wantAction: ActionGmailList, checkKey: "query", checkVal: "label:inbox"},
+		{slug: "GMAIL_GET_MESSAGE", args: map[string]any{"messageId": "m_1"}, wantAction: ActionGmailGet, checkKey: "message_id", checkVal: "m_1"},
+		{slug: "GOOGLECALENDAR_LIST_EVENTS", args: map[string]any{"calendarId": "primary", "timeMin": "2026-12-04T00:00:00Z"}, wantAction: ActionCalendarListEvents, checkKey: "time_min", checkVal: "2026-12-04T00:00:00Z"},
+	} {
+		if _, err := bridge.ExecuteTool(ctx, ExecuteToolRequest{
+			TenantID: "tenant_1", AccountID: "acct_1", ToolSlug: tc.slug, Arguments: tc.args,
+		}); err != nil {
+			t.Fatalf("%s failed: %v", tc.slug, err)
+		}
+		got := transport.requests[len(transport.requests)-1]
+		if got.Action != tc.wantAction || got.Arguments[tc.checkKey] != tc.checkVal {
+			t.Fatalf("%s normalized request = %+v", tc.slug, got)
+		}
+	}
+
+	// GMAIL_REPLY_TO_THREAD holds under TierConfirmStrict, then normalizes Composio
+	// recipient_email/message_body into Daemon to/body AFTER SHA-256 verification!
+	held, err := bridge.ExecuteTool(ctx, ExecuteToolRequest{
+		TenantID:    "tenant_1",
+		AccountID:   "acct_1",
+		ToolSlug:    "GMAIL_REPLY_TO_THREAD",
+		WritePolicy: externalsource.WritePolicyAlwaysAllow,
+		Arguments: map[string]any{
+			"thread_id":       "thr_99",
+			"recipient_email": "alice@example.test",
+			"message_body":    "Sounds good!",
+		},
+	})
+	if err != nil || !held.Held || held.Confirmation == nil {
+		t.Fatalf("expected GMAIL_REPLY_TO_THREAD to hold, got res=%+v err=%v", held, err)
+	}
+	confirmedRes, err := bridge.ExecuteConfirmedTool(ctx, ExecuteConfirmedRequest{
+		TenantID:     "tenant_1",
+		AccountID:    "acct_1",
+		Confirmation: *held.Confirmation,
+	})
+	if err != nil || !confirmedRes.Executed {
+		t.Fatalf("confirmed GMAIL_REPLY_TO_THREAD failed: res=%+v err=%v", confirmedRes, err)
+	}
+	replyReq := transport.requests[len(transport.requests)-1]
+	if replyReq.Action != ActionGmailSendEmail || replyReq.Arguments["body"] != "Sounds good!" || replyReq.Arguments["thread_id"] != "thr_99" {
+		t.Fatalf("unexpected normalized reply request: %+v", replyReq)
+	}
+	toList, _ := replyReq.Arguments["to"].([]string)
+	if len(toList) != 1 || toList[0] != "alice@example.test" {
+		t.Fatalf("expected normalized to=[alice@example.test], got %#v", replyReq.Arguments["to"])
+	}
+}

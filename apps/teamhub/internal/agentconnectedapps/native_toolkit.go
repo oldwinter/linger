@@ -2,9 +2,12 @@ package agentconnectedapps
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/directgoogle"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 )
 
 // NativeToolkit serves the tools of a toolkit TeamHub runs itself rather than
@@ -18,6 +21,50 @@ type NativeToolkit interface {
 	GetTool(ctx context.Context, slug, version string) (composio.Tool, error)
 	ExecuteTool(ctx context.Context, upstreamID, slug, version string, arguments map[string]any) (composio.ToolExecution, error)
 	ConnectionStatus(ctx context.Context, upstreamID string) (composio.ConnectionStatus, error)
+}
+
+// NativeToolkitSelection is one dynamically selected native toolkit bound to a
+// specific (tenant, account, app) execution route (for example Direct Google
+// OAuth when effective_auth_mode is "direct_oauth").
+type NativeToolkitSelection interface {
+	NativeToolkit
+	// AuthMode names the active authentication mode (for example "direct_oauth").
+	AuthMode() string
+	// IsVirtualConnection reports whether connectionID is synthesized by this
+	// native selector rather than backed by an external_connections row.
+	IsVirtualConnection(connectionID string) bool
+	// SearchTools discovers tools exposed by this native toolkit without
+	// calling Composio.
+	SearchTools(ctx context.Context, query string, limit int) ([]composio.Tool, error)
+	// ClassifyTool returns the native toolkit's minimum required risk tier for
+	// slug. The service takes the stricter of its own classification and this
+	// tier so a native route never downgrades security guardrails.
+	ClassifyTool(slug string, arguments map[string]any) toolTier
+	// PrepareConfirmation builds the tamper-evident confirmation payload
+	// persisted with the Sponsor approval card for a held native write.
+	PrepareConfirmation(ctx context.Context, connection externalsource.AgentToolConnection, slug string, arguments map[string]any, draft *directgoogle.DraftSnapshot) (json.RawMessage, error)
+	// ExecuteConfirmedTool re-verifies the persisted SHA-256 action and draft
+	// locks and dispatches the Sponsor-approved mutation through the native
+	// backend.
+	ExecuteConfirmedTool(ctx context.Context, connection externalsource.AgentToolConnection, slug string, expectedArgs map[string]any, stored json.RawMessage, currentDraft *directgoogle.DraftSnapshot) (composio.ToolExecution, error)
+}
+
+// NativeToolkitSelector dynamically resolves whether a (tenant, account, app)
+// call should route through a native backend instead of Composio, and exposes
+// virtual connections for accounts that use native auth without Composio rows.
+type NativeToolkitSelector interface {
+	// Select returns a bound NativeToolkitSelection when (tenantID, accountID,
+	// appKey, connectionID) routes natively. Returning (nil, false, nil) leaves
+	// routing to the default provider (Composio).
+	Select(ctx context.Context, tenantID, accountID, appKey, connectionID string) (NativeToolkitSelection, bool, error)
+	// ListConnections returns virtual connections available natively for
+	// (tenantID, accountID, agentActorID) matching optional connectionID/appKey
+	// filters.
+	ListConnections(ctx context.Context, tenantID, accountID, agentActorID, connectionID, appKey string) ([]externalsource.AgentToolConnection, error)
+	// ResolveConnection resolves a virtual native connection by ID for
+	// (tenantID, accountID, agentActorID). Returning (zero, false, nil) means
+	// connectionID does not belong to this selector.
+	ResolveConnection(ctx context.Context, tenantID, accountID, agentActorID, connectionID string) (externalsource.AgentToolConnection, bool, error)
 }
 
 // WithNativeToolkit routes native's tools and connections to it and every

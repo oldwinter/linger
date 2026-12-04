@@ -60,15 +60,21 @@ const (
 var toolSlugToDaemonAction = map[string]string{
 	"GMAIL_GET_PROFILE":                 ActionGmailProfile,
 	"GMAIL_FETCH_EMAILS":                ActionGmailList,
+	"GMAIL_LIST_MESSAGES":               ActionGmailList,
+	"GMAIL_SEARCH":                      ActionGmailList,
 	"GMAIL_FETCH_MESSAGE_BY_MESSAGE_ID": ActionGmailGet,
+	"GMAIL_GET_MESSAGE":                 ActionGmailGet,
 	"GMAIL_GET_DRAFT":                   ActionGmailGetDraft,
 	"GMAIL_CREATE_EMAIL_DRAFT":          ActionGmailCreateDraft,
 	"GMAIL_UPDATE_DRAFT":                ActionGmailUpdateDraft,
 	"GMAIL_SEND_DRAFT":                  ActionGmailSendDraft,
 	"GMAIL_SEND_EMAIL":                  ActionGmailSendEmail,
+	"GMAIL_REPLY_TO_THREAD":             ActionGmailSendEmail,
 	"GOOGLECALENDAR_LIST_CALENDARS":     ActionCalendarListCalendars,
 	"GOOGLECALENDAR_EVENTS_LIST":        ActionCalendarListEvents,
+	"GOOGLECALENDAR_LIST_EVENTS":        ActionCalendarListEvents,
 	"GOOGLECALENDAR_EVENTS_GET":         ActionCalendarGetEvent,
+	"GOOGLECALENDAR_GET_EVENT":          ActionCalendarGetEvent,
 	"GOOGLECALENDAR_CREATE_EVENT":       ActionCalendarCreateEvent,
 	"GOOGLECALENDAR_PATCH_EVENT":        ActionCalendarUpdateEvent,
 	"GOOGLECALENDAR_UPDATE_EVENT":       ActionCalendarUpdateEvent,
@@ -76,6 +82,7 @@ var toolSlugToDaemonAction = map[string]string{
 	"GOOGLEDRIVE_LIST_FILES":            ActionDriveListFiles,
 	"GOOGLEDRIVE_FIND_FILE":             ActionDriveListFiles,
 	"GOOGLEDRIVE_GET_FILE_METADATA":     ActionDriveGetFile,
+	"GOOGLEDRIVE_GET_FILE":              ActionDriveGetFile,
 }
 
 var forbiddenSecretResponseKeys = map[string]bool{
@@ -410,7 +417,7 @@ func (b *RPCBridge) invokeAndSync(
 		OwnerActorID: target.OwnerActorID,
 		ComputerID:   target.ComputerID,
 		Action:       action,
-		Arguments:    arguments,
+		Arguments:    normalizeArgumentsForDaemonAction(action, arguments),
 	})
 
 	health := resp.TokenHealth
@@ -523,6 +530,113 @@ func extractStringArg(args map[string]any, keys ...string) string {
 		}
 	}
 	return ""
+}
+
+// normalizeArgumentsForDaemonAction translates Composio/CLI camelCase and
+// legacy alias field names into the canonical snake_case fields expected by the
+// Local Computer Daemon without mutating the caller's argument map. It runs
+// strictly after SHA-256 confirmation verification so action digests remain
+// bound to the exact Sponsor-reviewed arguments.
+func normalizeArgumentsForDaemonAction(action string, args map[string]any) map[string]any {
+	if len(args) == 0 {
+		return args
+	}
+	out := make(map[string]any, len(args)+4)
+	for k, v := range args {
+		out[k] = v
+	}
+	copyAlias := func(target string, aliases ...string) {
+		if _, exists := out[target]; exists {
+			return
+		}
+		for _, alias := range aliases {
+			if val, ok := out[alias]; ok && val != nil {
+				out[target] = val
+				return
+			}
+		}
+	}
+
+	switch action {
+	case ActionGmailList:
+		copyAlias("label_ids", "labelIds")
+		copyAlias("max_results", "maxResults")
+		copyAlias("page_token", "pageToken")
+	case ActionGmailGet:
+		copyAlias("message_id", "messageId")
+	case ActionGmailGetDraft, ActionGmailSendDraft:
+		copyAlias("draft_id", "draftId")
+	case ActionGmailCreateDraft, ActionGmailUpdateDraft, ActionGmailSendEmail:
+		if action == ActionGmailUpdateDraft {
+			copyAlias("draft_id", "draftId")
+		}
+		if _, hasTo := out["to"]; !hasTo {
+			recipients := collectStringValues(out["recipient_email"], out["extra_recipients"])
+			if len(recipients) > 0 {
+				out["to"] = recipients
+			}
+		}
+		if _, hasBodyText := out["body_text"]; !hasBodyText {
+			copyAlias("body", "message_body")
+		}
+		copyAlias("thread_id", "threadId")
+	case ActionCalendarListCalendars:
+		copyAlias("max_results", "maxResults")
+		copyAlias("page_token", "pageToken")
+	case ActionCalendarListEvents:
+		copyAlias("calendar_id", "calendarId")
+		copyAlias("time_min", "timeMin")
+		copyAlias("time_max", "timeMax")
+		copyAlias("single_events", "singleEvents")
+		copyAlias("order_by", "orderBy")
+		copyAlias("max_results", "maxResults")
+		copyAlias("page_token", "pageToken")
+	case ActionCalendarGetEvent, ActionCalendarDeleteEvent:
+		copyAlias("calendar_id", "calendarId")
+		copyAlias("event_id", "eventId")
+		if action == ActionCalendarDeleteEvent {
+			copyAlias("send_updates", "sendUpdates")
+		}
+	case ActionCalendarCreateEvent, ActionCalendarUpdateEvent:
+		copyAlias("calendar_id", "calendarId")
+		copyAlias("event_id", "eventId")
+		copyAlias("send_updates", "sendUpdates")
+	case ActionDriveListFiles:
+		copyAlias("page_size", "pageSize")
+		copyAlias("page_token", "pageToken")
+		copyAlias("order_by", "orderBy")
+		copyAlias("include_items_from_all_drives", "includeItemsFromAllDrives")
+	case ActionDriveGetFile:
+		copyAlias("file_id", "fileId")
+	}
+	return out
+}
+
+func collectStringValues(values ...any) []string {
+	var out []string
+	for _, raw := range values {
+		switch typed := raw.(type) {
+		case string:
+			if trimmed := strings.TrimSpace(typed); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		case []string:
+			for _, item := range typed {
+				if trimmed := strings.TrimSpace(item); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		case []any:
+			for _, item := range typed {
+				if text, ok := item.(string); ok {
+					if trimmed := strings.TrimSpace(text); trimmed != "" {
+						out = append(out, trimmed)
+					}
+				}
+			}
+		}
+	}
+	return out
 }
 
 func extractTokenHealth(err error) *TokenHealthSnapshot {

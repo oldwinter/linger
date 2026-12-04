@@ -207,6 +207,7 @@ type App struct {
 	documentComments       *document.CommentService
 	externalSources        *externalsource.Service
 	googleDirect           *directgoogle.Service
+	googleDirectSyncer     *directgoogle.ReconnectSyncer
 	composioClient         *composio.Client
 	personalInsights       *personalinsight.Service
 	personalProfile        *personalprofile.Service
@@ -600,7 +601,9 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 
 func (a *App) registerAgentAuthorization() *agentauth.Service {
 	agentAuthorization := agentauth.New(a.pool)
-	agentAuthorization.SetConnectedApps(a.connectionProvidersConfigured)
+	agentAuthorization.SetConnectedApps(func() bool {
+		return a.connectionProvidersConfigured() || a.googleDirectBridgeConfigured()
+	})
 	a.agentAuth = agentAuthorization
 	return agentAuthorization
 }
@@ -699,6 +702,7 @@ func (a *App) registerCollaboration(runtimeState *agentruntimestate.Service) {
 	a.agents = agentregistry.New(a.pool, a.artifacts, a.collaboration, a.agentManagement, a.logger)
 	a.registerAgentPackages()
 	runtimeState.OnLocalComputerOnline(a.agents.EnsureAnotherMe)
+	runtimeState.OnLocalComputerOnline(a.onLocalComputerOnlineGoogleDirect)
 	a.typedCards.SetConnectionAuthorizer(a.externalSources)
 	if a.localComputers != nil {
 		a.typedCards.SetBrowserConnectionSkipper(localBrowserConnectionSkipper{app: a})
@@ -777,6 +781,9 @@ func (a *App) retentionRules() []retention.Rule {
 func (a *App) closeBuilt() {
 	a.StopStreams()
 	a.stopWorkers()
+	if a.googleDirectSyncer != nil {
+		a.googleDirectSyncer.Close()
+	}
 	a.pool.Close()
 }
 
@@ -1079,6 +1086,9 @@ func (a *App) CloseContext(ctx context.Context) error {
 		go func() {
 			defer close(a.closeDone)
 			a.stopRiverJobs()
+			if a.googleDirectSyncer != nil {
+				a.googleDirectSyncer.Close()
+			}
 			a.workerWG.Wait()
 			if a.realtimeListener != nil {
 				a.realtimeListener.Close()

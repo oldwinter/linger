@@ -42,9 +42,12 @@ func describeConfirmation(connection externalsource.AgentToolConnection, action 
 	switch action.ToolSlug {
 	case "GMAIL_SEND_EMAIL", "GMAIL_REPLY_TO_THREAD":
 		to := append(strs(args, "recipient_email"), strs(args, "extra_recipients")...)
+		if len(to) == 0 {
+			to = strs(args, "to")
+		}
 		message := &typedcard.ConnectorWriteMessage{
 			To: to, Cc: strs(args, "cc"), Bcc: strs(args, "bcc"), Subject: str(args, "subject"),
-			Body: truncate(firstString(args, "body", "message_body"), maxCardBody), Format: htmlOrText(args["is_html"]),
+			Body: truncate(firstString(args, "body", "message_body", "body_text"), maxCardBody), Format: htmlOrText(args["is_html"]),
 			Attachments: fileNames(args["attachment"]),
 		}
 		card.Title = mailTitle("Send an email", to)
@@ -63,6 +66,47 @@ func describeConfirmation(connection externalsource.AgentToolConnection, action 
 	case "GMAIL_SEND_DRAFT", "OUTLOOK_SEND_DRAFT", "FEISHU_MAIL_SEND_DRAFT":
 		// The draft's content is read and filled in by the caller.
 		card.Kind, card.Title = "message", "Send an email"
+	case "GOOGLECALENDAR_CREATE_EVENT":
+		summary := str(args, "summary")
+		if summary != "" {
+			card.Title = "Create calendar event: " + summary
+		} else {
+			card.Title = "Create a calendar event"
+		}
+		card.Fields = fields(
+			"Calendar", firstString(args, "calendar_id", "calendarId"),
+			"Summary", summary,
+			"Location", str(args, "location"),
+			"Description", str(args, "description"),
+		)
+	case "GOOGLECALENDAR_PATCH_EVENT", "GOOGLECALENDAR_UPDATE_EVENT":
+		summary := str(args, "summary")
+		eventID := firstString(args, "event_id", "eventId", "id")
+		if summary != "" {
+			card.Title = "Update calendar event: " + summary
+		} else if eventID != "" {
+			card.Title = "Update calendar event " + eventID
+		} else {
+			card.Title = "Update a calendar event"
+		}
+		card.Fields = fields(
+			"Calendar", firstString(args, "calendar_id", "calendarId"),
+			"Event", eventID,
+			"Summary", summary,
+			"Location", str(args, "location"),
+			"Description", str(args, "description"),
+		)
+	case "GOOGLECALENDAR_DELETE_EVENT":
+		eventID := firstString(args, "event_id", "eventId", "id")
+		if eventID != "" {
+			card.Title = "Delete calendar event " + eventID
+		} else {
+			card.Title = "Delete a calendar event"
+		}
+		card.Fields = fields(
+			"Calendar", firstString(args, "calendar_id", "calendarId"),
+			"Event", eventID,
+		)
 	case "SLACK_SEND_MESSAGE":
 		card.Kind, card.Title = "message", "Send a Slack message"
 		card.Message = &typedcard.ConnectorWriteMessage{
@@ -140,46 +184,51 @@ func describeConfirmation(connection externalsource.AgentToolConnection, action 
 	return card
 }
 
-// readDraft reads the draft a send-draft call sends, in the shape the card shows.
-func (s *Service) readDraft(ctx context.Context, connection externalsource.AgentToolConnection, action confirmationAction) (*typedcard.ConnectorWriteMessage, error) {
+// readDraftWithRaw reads the draft a send-draft call sends in the shape the
+// card shows, along with the raw provider object for native digest verification.
+func (s *Service) readDraftWithRaw(ctx context.Context, connection externalsource.AgentToolConnection, action confirmationAction) (*typedcard.ConnectorWriteMessage, map[string]any, error) {
 	read := draftReadTool[action.ToolSlug]
 	if action.ToolSlug == "FEISHU_MAIL_SEND_DRAFT" {
 		data, err := s.readTool(ctx, connection, read, action.ToolVersion, map[string]any{"draft_id": str(action.Arguments, "draft_id")})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		message, ok := data["message"].(map[string]any)
 		if !ok {
-			return nil, errDraftUnreadable
+			return nil, nil, errDraftUnreadable
 		}
-		return feishuDraftMessage(message), nil
+		return feishuDraftMessage(message), data, nil
 	}
 	if action.ToolSlug == "GMAIL_SEND_DRAFT" {
 		data, err := s.readTool(ctx, connection, read, action.ToolVersion, map[string]any{"draft_id": str(action.Arguments, "draft_id"), "format": "full"})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		message, ok := data["message"].(map[string]any)
 		if !ok {
-			return nil, errDraftUnreadable
+			return nil, nil, errDraftUnreadable
 		}
-		return gmailDraftMessage(message)
+		parsed, err := gmailDraftMessage(message)
+		if err != nil {
+			return nil, nil, err
+		}
+		return parsed, data, nil
 	}
 	id := str(action.Arguments, "message_id")
 	data, err := s.readTool(ctx, connection, read, action.ToolVersion, map[string]any{"message_id": id})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	message := outlookDraftMessage(data)
 	attachments, err := s.readTool(ctx, connection, "OUTLOOK_LIST_OUTLOOK_ATTACHMENTS", action.ToolVersion,
 		map[string]any{"message_id": id, "response_detail": "minimal", "top": 1000})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if items, ok := attachments["value"].([]any); ok {
 		message.Attachments = fileNames(items)
 	}
-	return message, nil
+	return message, data, nil
 }
 
 // feishuDraftMessage reads a Feishu draft, which TeamHub's own tool already
