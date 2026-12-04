@@ -197,6 +197,75 @@ func (c *GmailClient) GetDraft(ctx context.Context, draftID string) (GmailDraft,
 	return out, nil
 }
 
+// UpdateDraft replaces the contents of an existing private Gmail draft without
+// sending it. Header fields are strictly checked against CR/LF/NUL injection.
+func (c *GmailClient) UpdateDraft(ctx context.Context, draftID string, input GmailDraftInput) (GmailDraft, error) {
+	escapedID, err := validatePathSegment("draft_id", draftID)
+	if err != nil {
+		return GmailDraft{}, err
+	}
+	rawMessage, err := buildRFC2822Draft(input)
+	if err != nil {
+		return GmailDraft{}, err
+	}
+	msgPayload := map[string]any{
+		"raw": base64.RawURLEncoding.EncodeToString([]byte(rawMessage)),
+	}
+	if tid := strings.TrimSpace(input.ThreadID); tid != "" {
+		if _, err := validatePathSegment("thread_id", tid); err != nil {
+			return GmailDraft{}, err
+		}
+		msgPayload["threadId"] = tid
+	}
+	body := map[string]any{
+		"id":      strings.TrimSpace(draftID),
+		"message": msgPayload,
+	}
+	var out GmailDraft
+	if err := c.api.doJSON(ctx, http.MethodPut, "/gmail/v1/users/me/drafts/"+escapedID, nil, body, &out); err != nil {
+		return GmailDraft{}, err
+	}
+	return out, nil
+}
+
+// SendDraft sends an existing Gmail draft. Callers MUST enforce server-side
+// TierConfirmStrict Sponsor confirmation and SHA-256 draft digest verification
+// immediately prior to invoking this method.
+func (c *GmailClient) SendDraft(ctx context.Context, draftID string) (GmailMessage, error) {
+	if _, err := validatePathSegment("draft_id", draftID); err != nil {
+		return GmailMessage{}, err
+	}
+	body := map[string]any{"id": strings.TrimSpace(draftID)}
+	var out GmailMessage
+	if err := c.api.doJSON(ctx, http.MethodPost, "/gmail/v1/users/me/drafts/send", nil, body, &out); err != nil {
+		return GmailMessage{}, err
+	}
+	return out, nil
+}
+
+// SendMessage sends an outbound Gmail message. Callers MUST enforce server-side
+// TierConfirmStrict Sponsor confirmation prior to invoking this method.
+func (c *GmailClient) SendMessage(ctx context.Context, input GmailDraftInput) (GmailMessage, error) {
+	rawMessage, err := buildRFC2822Draft(input)
+	if err != nil {
+		return GmailMessage{}, err
+	}
+	body := map[string]any{
+		"raw": base64.RawURLEncoding.EncodeToString([]byte(rawMessage)),
+	}
+	if tid := strings.TrimSpace(input.ThreadID); tid != "" {
+		if _, err := validatePathSegment("thread_id", tid); err != nil {
+			return GmailMessage{}, err
+		}
+		body["threadId"] = tid
+	}
+	var out GmailMessage
+	if err := c.api.doJSON(ctx, http.MethodPost, "/gmail/v1/users/me/messages/send", nil, body, &out); err != nil {
+		return GmailMessage{}, err
+	}
+	return out, nil
+}
+
 func buildRFC2822Draft(input GmailDraftInput) (string, error) {
 	toList, err := sanitizeHeaderAddresses("to", input.To)
 	if err != nil {

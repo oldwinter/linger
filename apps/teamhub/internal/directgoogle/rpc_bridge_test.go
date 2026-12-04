@@ -1,0 +1,407 @@
+package directgoogle
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
+	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
+)
+
+type stubComputerResolver struct {
+	target ComputerTarget
+	err    error
+	calls  int
+}
+
+func (r *stubComputerResolver) ResolveOnlineComputer(_ context.Context, tenantID, _ string, computerID string) (ComputerTarget, error) {
+	r.calls++
+	if r.err != nil {
+		return ComputerTarget{}, r.err
+	}
+	if computerID != "" && computerID != r.target.ComputerID {
+		return ComputerTarget{}, ErrHostOffline
+	}
+	if r.target.TenantID != "" && r.target.TenantID != tenantID {
+		return ComputerTarget{}, ErrForbidden
+	}
+	return r.target, nil
+}
+
+type recordingTransport struct {
+	mu       sync.Mutex
+	requests []RPCRequest
+	handler  func(req RPCRequest) (RPCResponse, error)
+}
+
+func (t *recordingTransport) Execute(_ context.Context, req RPCRequest) (RPCResponse, error) {
+	t.mu.Lock()
+	t.requests = append(t.requests, req)
+	t.mu.Unlock()
+	return t.handler(req)
+}
+
+func (t *recordingTransport) count() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.requests)
+}
+
+func seedDirectGoogleService(t *testing.T, now time.Time) (*Service, *MemoryRepository, string) {
+	t.Helper()
+	repo := NewMemoryRepository()
+	repo.GrantMember("tenant_1", "acct_1")
+	box := testSecretBox(t)
+	svc := NewWithRepository(repo, box, nil, slog.New(slog.DiscardHandler))
+	svc.SetClock(func() time.Time { return now })
+
+	secret := strings.Join([]string{"teamhub", "byo", "sec", "001"}, "-")
+	_, err := svc.SaveConfig(context.Background(), "tenant_1", "acct_1", httpapi.GoogleDirectOAuthConfigPutRequest{
+		ClientId:     "777888999000-bridge.apps.googleusercontent.com",
+		ClientSecret: &secret,
+		Scopes: []httpapi.GoogleDirectOAuthScope{
+			httpapi.GoogleDirectOAuthScopeGmailReadonly,
+			httpapi.GoogleDirectOAuthScopeGmailCompose,
+			httpapi.GoogleDirectOAuthScopeCalendarEvents,
+			httpapi.GoogleDirectOAuthScopeDriveReadonly,
+		},
+	})
+	if err != nil {
+		t.Fatalf("seed SaveConfig: %v", err)
+	}
+	return svc, repo, secret
+}
+
+func TestRPCBridgeEnforcesGuardrailsBeforeDispatchAndVerifiesDraftLock(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	fixedNow := time.Date(2026, 12, 4, 21, 30, 0, 0, time.UTC)
+	svc, _, _ := seedDirectGoogleService(t, fixedNow)
+
+	resolver := &stubComputerResolver{
+		target: ComputerTarget{TenantID: "tenant_1", OwnerActorID: "actor_1", ComputerID: "comp_1"},
+	}
+	transport := &recordingTransport{
+		handler: func(req RPCRequest) (RPCResponse, error) {
+			exp := fixedNow.Add(time.Hour)
+			return RPCResponse{
+				Action: req.Action,
+				Result: map[string]any{"ok": true, "action": req.Action},
+				TokenHealth: &TokenHealthSnapshot{
+					Configured:      true,
+					Connected:       true,
+					TokenHealthy:    true,
+					HasRefreshToken: true,
+					AccountEmail:    "owner@example.test",
+					TokenExpiresAt:  &exp,
+					ObservedAt:      &fixedNow,
+				},
+			}, nil
+		},
+	}
+	bridge := NewRPCBridge(svc, resolver, transport, slog.New(slog.DiscardHandler))
+
+	// 1. Every TierConfirmStrict send/mutation holds with ZERO RPC calls, even when write_policy=always_allow!
+	strictCases := []struct {
+		slug  string
+		args  map[string]any
+		draft *DraftSnapshot
+	}{
+		{slug: "GMAIL_SEND_EMAIL", args: map[string]any{"to": []string{"a@example.test"}, "subject": "Hi"}},
+		{
+			slug: "GMAIL_SEND_DRAFT",
+			args: map[string]any{"draft_id": "draft_1"},
+			draft: &DraftSnapshot{
+				DraftID:  "draft_1",
+				To:       []string{"a@example.test"},
+				Subject:  "Board Update",
+				BodyText: "Original approved body",
+			},
+		},
+		{slug: "GOOGLECALENDAR_CREATE_EVENT", args: map[string]any{"summary": "Sync"}},
+		{slug: "GOOGLECALENDAR_UPDATE_EVENT", args: map[string]any{"event_id": "evt_1", "summary": "Updated"}},
+		{slug: "GOOGLECALENDAR_DELETE_EVENT", args: map[string]any{"event_id": "evt_1"}},
+		{slug: "GOOGLEDRIVE_UNKNOWN_MUTATION", args: map[string]any{"file_id": "f1"}},
+	}
+	for _, tc := range strictCases {
+		res, err := bridge.ExecuteTool(ctx, ExecuteToolRequest{
+			TenantID:      "tenant_1",
+			AccountID:     "acct_1",
+			ToolSlug:      tc.slug,
+			WritePolicy:   externalsource.WritePolicyAlwaysAllow,
+			Arguments:     tc.args,
+			DraftSnapshot: tc.draft,
+		})
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.slug, err)
+		}
+		if res.Executed || !res.Held || res.Decision.Tier != TierConfirmStrict || res.Decision.CanRemember || res.Confirmation == nil {
+			t.Fatalf("%s: expected strict hold without execution, got %+v", tc.slug, res)
+		}
+	}
+	if transport.count() != 0 || resolver.calls != 0 {
+		t.Fatalf("expected 0 RPC/resolver calls for held strict actions, got rpc=%d resolver=%d", transport.count(), resolver.calls)
+	}
+
+	// 2. Confirmed GMAIL_SEND_DRAFT aborts BEFORE sending if the live Gmail draft changed!
+	originalDraft := DraftSnapshot{
+		DraftID:  "draft_9",
+		To:       []string{"ceo@example.test"},
+		Subject:  "Wire Transfer",
+		BodyText: "Approve $100.",
+	}
+	held, err := bridge.ExecuteTool(ctx, ExecuteToolRequest{
+		TenantID:      "tenant_1",
+		AccountID:     "acct_1",
+		ToolSlug:      "GMAIL_SEND_DRAFT",
+		WritePolicy:   externalsource.WritePolicyAlwaysAllow,
+		Arguments:     map[string]any{"draft_id": "draft_9"},
+		DraftSnapshot: &originalDraft,
+	})
+	if err != nil || !held.Held || held.Confirmation == nil {
+		t.Fatalf("prepare GMAIL_SEND_DRAFT: res=%+v err=%v", held, err)
+	}
+
+	liveDraftCalls := 0
+	sendDraftCalls := 0
+	liveTransport := &recordingTransport{
+		handler: func(req RPCRequest) (RPCResponse, error) {
+			exp := fixedNow.Add(time.Hour)
+			health := &TokenHealthSnapshot{Configured: true, Connected: true, TokenHealthy: true, HasRefreshToken: true, TokenExpiresAt: &exp, ObservedAt: &fixedNow}
+			if req.Action == ActionGmailGetDraft {
+				liveDraftCalls++
+				// Return a tampered body on call 1, and matching body on call 2.
+				body := "Approve $999,000."
+				if liveDraftCalls >= 2 {
+					body = originalDraft.BodyText
+				}
+				return RPCResponse{
+					Action: ActionGmailGetDraft,
+					Result: map[string]any{
+						"id": "draft_9",
+						"message": map[string]any{
+							"payload": map[string]any{
+								"mimeType": "text/plain",
+								"headers": []any{
+									map[string]any{"name": "To", "value": "ceo@example.test"},
+									map[string]any{"name": "Subject", "value": "Wire Transfer"},
+								},
+								"body": map[string]any{
+									"data": base64.RawURLEncoding.EncodeToString([]byte(body)),
+								},
+							},
+						},
+					},
+					TokenHealth: health,
+				}, nil
+			}
+			if req.Action == ActionGmailSendDraft {
+				sendDraftCalls++
+				return RPCResponse{Action: ActionGmailSendDraft, Result: map[string]any{"id": "sent_9"}, TokenHealth: health}, nil
+			}
+			return RPCResponse{}, errors.New("unexpected action " + req.Action)
+		},
+	}
+	liveBridge := NewRPCBridge(svc, resolver, liveTransport, slog.New(slog.DiscardHandler))
+
+	// First attempt sees tampered live draft -> MUST abort with ErrDraftChanged and ZERO gmail_send_draft RPCs!
+	if _, err := liveBridge.ExecuteConfirmedTool(ctx, ExecuteConfirmedRequest{
+		TenantID:     "tenant_1",
+		AccountID:    "acct_1",
+		Confirmation: *held.Confirmation,
+	}); !errors.Is(err, ErrDraftChanged) {
+		t.Fatalf("expected ErrDraftChanged on tampered live draft, got %v", err)
+	}
+	if sendDraftCalls != 0 {
+		t.Fatalf("expected 0 gmail_send_draft calls after tamper detection, got %d", sendDraftCalls)
+	}
+
+	// Mutated confirmation arguments MUST abort with ErrDigestMismatch and ZERO send RPCs!
+	tamperedConfirmation := *held.Confirmation
+	tamperedConfirmation.Arguments = map[string]any{"draft_id": "draft_other"}
+	if _, err := liveBridge.ExecuteConfirmedTool(ctx, ExecuteConfirmedRequest{
+		TenantID:     "tenant_1",
+		AccountID:    "acct_1",
+		Confirmation: tamperedConfirmation,
+		CurrentDraft: &originalDraft,
+	}); !errors.Is(err, ErrDigestMismatch) {
+		t.Fatalf("expected ErrDigestMismatch on mutated confirmation args, got %v", err)
+	}
+
+	// Second attempt with intact live draft -> executes gmail_send_draft cleanly!
+	sentRes, err := liveBridge.ExecuteConfirmedTool(ctx, ExecuteConfirmedRequest{
+		TenantID:     "tenant_1",
+		AccountID:    "acct_1",
+		Confirmation: *held.Confirmation,
+	})
+	if err != nil || !sentRes.Executed || sendDraftCalls != 1 {
+		t.Fatalf("expected confirmed send to succeed once, res=%+v err=%v calls=%d", sentRes, err, sendDraftCalls)
+	}
+}
+
+func TestRPCBridgeHTTPTransportTelemetrySyncAndErrorHandling(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	fixedNow := time.Date(2026, 12, 4, 21, 30, 0, 0, time.UTC)
+	svc, repo, secret := seedDirectGoogleService(t, fixedNow)
+
+	internalTok := strings.Join([]string{"internal", "svc", "tok", "test"}, "-")
+	var mode string
+	mockNodeServices := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+internalTok {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path != "/v1/tenants/tenant_1/owners/actor_1/local-computers/comp_1/google-direct:execute" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch mode {
+		case "ok":
+			_, _ = io.WriteString(w, `{
+				"action": "gmail_list",
+				"result": {"messages": [{"id": "m1", "threadId": "t1"}]},
+				"token_health": {
+					"configured": true,
+					"connected": true,
+					"token_healthy": true,
+					"needs_reauth": false,
+					"has_refresh_token": true,
+					"account_email": "synced@example.test",
+					"token_expires_at": "2026-12-04T22:45:00Z",
+					"observed_at": "2026-12-04T21:30:00Z"
+				}
+			}`)
+		case "revoked":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{
+				"error": {"code": "GOOGLE_DIRECT_TOKEN_REVOKED", "message": "Token revoked", "retryable": false},
+				"token_health": {
+					"configured": true,
+					"connected": true,
+					"token_healthy": false,
+					"needs_reauth": true,
+					"has_refresh_token": true,
+					"last_error": "Google OAuth refresh token was revoked",
+					"observed_at": "2026-12-04T21:35:00Z"
+				}
+			}`)
+		case "unsupported":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"error": {"code": "GOOGLE_DIRECT_UNSUPPORTED", "message": "Upgrade Daemon"}}`)
+		case "secret_leak":
+			_, _ = io.WriteString(w, `{
+				"action": "gmail_list",
+				"result": {"access_token": "should-never-pass"},
+				"token_health": {"configured": true, "connected": true, "token_healthy": true, "needs_reauth": false, "has_refresh_token": true, "observed_at": "2026-12-04T21:30:00Z"}
+			}`)
+		default:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error": {"code": "LOCAL_COMPUTER_OFFLINE", "message": "Offline"}}`)
+		}
+	}))
+	t.Cleanup(mockNodeServices.Close)
+
+	resolver := &stubComputerResolver{
+		target: ComputerTarget{TenantID: "tenant_1", OwnerActorID: "actor_1", ComputerID: "comp_1"},
+	}
+	httpTransport := NewHTTPTransport(mockNodeServices.URL, internalTok, mockNodeServices.Client(), slog.New(slog.DiscardHandler))
+	bridge := NewRPCBridge(svc, resolver, httpTransport, slog.New(slog.DiscardHandler))
+
+	// 1. Successful read-only Gmail call syncs token health & expiry WITHOUT overwriting user config!
+	mode = "ok"
+	res, err := bridge.ExecuteTool(ctx, ExecuteToolRequest{
+		TenantID:  "tenant_1",
+		AccountID: "acct_1",
+		ToolSlug:  "GMAIL_FETCH_EMAILS",
+		Arguments: map[string]any{"query": "is:unread"},
+	})
+	if err != nil || !res.Executed || res.TokenHealth == nil || !res.TokenHealth.TokenHealthy {
+		t.Fatalf("ExecuteTool gmail_list: res=%+v err=%v", res, err)
+	}
+	view, err := svc.GetConfig(ctx, "tenant_1", "acct_1")
+	if err != nil {
+		t.Fatalf("GetConfig after sync: %v", err)
+	}
+	if !view.Connected || !view.TokenHealthy || view.AccountEmail == nil || *view.AccountEmail != "synced@example.test" {
+		t.Fatalf("expected synced connected view, got %+v", view)
+	}
+	if view.ClientId == nil || *view.ClientId != "777888999000-bridge.apps.googleusercontent.com" || !view.ClientSecretConfigured || len(view.Scopes) != 4 {
+		t.Fatalf("telemetry sync unexpectedly modified user config: %+v", view)
+	}
+	stored, found, _ := repo.Get(ctx, "tenant_1", "acct_1")
+	if !found || len(stored.ClientSecretCiphertext) == 0 {
+		t.Fatal("expected sealed client_secret ciphertext to remain intact")
+	}
+	rawView, _ := json.Marshal(view)
+	if strings.Contains(string(rawView), secret) {
+		t.Fatal("config view leaked client secret")
+	}
+
+	// 2. Revoked token error automatically syncs status=expired & last_error without touching client_id/secret!
+	mode = "revoked"
+	_, err = bridge.ExecuteTool(ctx, ExecuteToolRequest{
+		TenantID:  "tenant_1",
+		AccountID: "acct_1",
+		ToolSlug:  "GOOGLEDRIVE_LIST_FILES",
+	})
+	if !errors.Is(err, ErrTokenRevoked) {
+		t.Fatalf("expected ErrTokenRevoked, got %v", err)
+	}
+	expiredView, err := svc.GetConfig(ctx, "tenant_1", "acct_1")
+	if err != nil {
+		t.Fatalf("GetConfig after revoked: %v", err)
+	}
+	if expiredView.Status != httpapi.GoogleDirectOAuthStatusExpired || expiredView.TokenHealthy || expiredView.LastError == nil {
+		t.Fatalf("expected expired status after revoked token, got %+v", expiredView)
+	}
+	if expiredView.ClientId == nil || *expiredView.ClientId != "777888999000-bridge.apps.googleusercontent.com" || !expiredView.ClientSecretConfigured {
+		t.Fatalf("revoked telemetry sync modified user config: %+v", expiredView)
+	}
+
+	// 3. Older Daemon degrades cleanly with ErrDaemonUnsupported.
+	mode = "unsupported"
+	if _, err := bridge.ProbeTokenHealth(ctx, "tenant_1", "acct_1", ""); !errors.Is(err, ErrDaemonUnsupported) {
+		t.Fatalf("expected ErrDaemonUnsupported, got %v", err)
+	}
+
+	// 4. Secret keys in RPC payload fail closed with ErrSecretLeakDetected.
+	mode = "secret_leak"
+	if _, err := bridge.ExecuteTool(ctx, ExecuteToolRequest{
+		TenantID:  "tenant_1",
+		AccountID: "acct_1",
+		ToolSlug:  "GMAIL_FETCH_EMAILS",
+	}); !errors.Is(err, ErrSecretLeakDetected) {
+		t.Fatalf("expected ErrSecretLeakDetected, got %v", err)
+	}
+
+	// 5. Offline host returns ErrHostOffline.
+	mode = "offline"
+	if _, err := bridge.ExecuteTool(ctx, ExecuteToolRequest{
+		TenantID:  "tenant_1",
+		AccountID: "acct_1",
+		ToolSlug:  "GMAIL_FETCH_EMAILS",
+	}); !errors.Is(err, ErrHostOffline) {
+		t.Fatalf("expected ErrHostOffline, got %v", err)
+	}
+
+	// 6. Unauthorized account rejected with ErrForbidden before any host lookup.
+	if _, err := bridge.ExecuteTool(ctx, ExecuteToolRequest{
+		TenantID:  "tenant_1",
+		AccountID: "acct_intruder",
+		ToolSlug:  "GMAIL_FETCH_EMAILS",
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for non-member, got %v", err)
+	}
+}

@@ -76,6 +76,9 @@ export const runnerGatewayEnvelopeSchema = {
           $ref: "#/$defs/CapabilitySubscriptionPoolSync",
         },
         {
+          $ref: "#/$defs/CapabilityGoogleDirect",
+        },
+        {
           $ref: "#/$defs/OperationPrepare",
         },
         {
@@ -242,6 +245,12 @@ export const runnerGatewayEnvelopeSchema = {
           $ref: "#/$defs/CapabilitySubscriptionPoolSyncFailed",
         },
         {
+          $ref: "#/$defs/CapabilityGoogleDirectSucceeded",
+        },
+        {
+          $ref: "#/$defs/CapabilityGoogleDirectFailed",
+        },
+        {
           $ref: "#/$defs/OperationPrepared",
         },
         {
@@ -329,6 +338,7 @@ export const runnerGatewayEnvelopeSchema = {
         "local_models_catalog_v2",
         "quota_limit_metadata",
         "subscription_pool_sync",
+        "google_direct",
       ],
     },
     ReasoningEffort: {
@@ -3421,6 +3431,200 @@ export const runnerGatewayEnvelopeSchema = {
           },
         },
       },
+    },
+    GoogleDirectAction: {
+      description:
+        "Direct Google OAuth action executed locally by the Daemon on the owner's Computer.",
+      enum: [
+        "status",
+        "gmail_profile",
+        "gmail_list",
+        "gmail_get",
+        "gmail_get_draft",
+        "gmail_create_draft",
+        "gmail_update_draft",
+        "gmail_send_draft",
+        "gmail_send_email",
+        "calendar_list_calendars",
+        "calendar_list_events",
+        "calendar_get_event",
+        "calendar_create_event",
+        "calendar_update_event",
+        "calendar_delete_event",
+        "drive_list_files",
+        "drive_get_file",
+      ],
+    },
+    GoogleDirectTokenHealth: {
+      description:
+        "Secret-free Direct Google OAuth token health and expiry snapshot observed on the owner's Local Computer.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "configured",
+        "connected",
+        "token_healthy",
+        "needs_reauth",
+        "has_refresh_token",
+        "observed_at",
+      ],
+      properties: {
+        configured: {
+          type: "boolean",
+        },
+        connected: {
+          type: "boolean",
+        },
+        token_healthy: {
+          type: "boolean",
+        },
+        needs_reauth: {
+          type: "boolean",
+        },
+        has_refresh_token: {
+          type: "boolean",
+        },
+        account_email: {
+          type: "string",
+          maxLength: 320,
+        },
+        scopes: {
+          type: "array",
+          maxItems: 32,
+          items: {
+            type: "string",
+            minLength: 1,
+            maxLength: 64,
+          },
+        },
+        services: {
+          type: "array",
+          maxItems: 32,
+          items: {
+            type: "string",
+            minLength: 1,
+            maxLength: 64,
+          },
+        },
+        token_expires_at: {
+          $ref: "#/$defs/Timestamp",
+        },
+        observed_at: {
+          $ref: "#/$defs/Timestamp",
+        },
+        last_error: {
+          type: "string",
+          maxLength: 500,
+        },
+      },
+    },
+    CapabilityGoogleDirect: {
+      description:
+        "Runs one authorized Direct Google OAuth read or post-confirmation write action on the owner's Local Computer using locally encrypted credentials.",
+      type: "object",
+      unevaluatedProperties: false,
+      allOf: [
+        {
+          $ref: "#/$defs/LocalSkillCommandIdentity",
+        },
+        {
+          type: "object",
+          required: ["type", "kind", "action"],
+          properties: {
+            type: {
+              const: "execute",
+            },
+            kind: {
+              const: "google_direct",
+            },
+            action: {
+              $ref: "#/$defs/GoogleDirectAction",
+            },
+            arguments: {
+              type: "object",
+              additionalProperties: true,
+            },
+          },
+        },
+      ],
+    },
+    CapabilityGoogleDirectSucceeded: {
+      description:
+        "Returns the secret-free Direct Google OAuth execution result and observed token health snapshot.",
+      type: "object",
+      unevaluatedProperties: false,
+      allOf: [
+        {
+          $ref: "#/$defs/LocalSkillCommandIdentity",
+        },
+        {
+          type: "object",
+          required: [
+            "type",
+            "kind",
+            "action",
+            "outcome",
+            "result",
+            "token_health",
+          ],
+          properties: {
+            type: {
+              const: "executed",
+            },
+            kind: {
+              const: "google_direct",
+            },
+            action: {
+              $ref: "#/$defs/GoogleDirectAction",
+            },
+            outcome: {
+              const: "succeeded",
+            },
+            result: {
+              type: "object",
+              additionalProperties: true,
+            },
+            token_health: {
+              $ref: "#/$defs/GoogleDirectTokenHealth",
+            },
+          },
+        },
+      ],
+    },
+    CapabilityGoogleDirectFailed: {
+      description:
+        "Reports why the Daemon could not execute a Direct Google OAuth action, with optional secret-free token health telemetry.",
+      type: "object",
+      unevaluatedProperties: false,
+      allOf: [
+        {
+          $ref: "#/$defs/LocalSkillCommandIdentity",
+        },
+        {
+          type: "object",
+          required: ["type", "kind", "action", "outcome", "error"],
+          properties: {
+            type: {
+              const: "executed",
+            },
+            kind: {
+              const: "google_direct",
+            },
+            action: {
+              $ref: "#/$defs/GoogleDirectAction",
+            },
+            outcome: {
+              const: "failed",
+            },
+            error: {
+              $ref: "#/$defs/AgentRunnerError",
+            },
+            token_health: {
+              $ref: "#/$defs/GoogleDirectTokenHealth",
+            },
+          },
+        },
+      ],
     },
     ComputerPermissionStatus: {
       description:

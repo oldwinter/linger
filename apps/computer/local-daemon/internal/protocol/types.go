@@ -134,6 +134,7 @@ const (
 	CommandCapabilitySystemTelemetry      = wire.TypeExecute + ":" + wire.KindSystemTelemetry
 	CommandCapabilityLocalAiControl       = wire.TypeExecute + ":" + wire.KindLocalAiControl
 	CommandCapabilitySubscriptionPoolSync = wire.TypeExecute + ":" + wire.KindSubscriptionPoolSync
+	CommandCapabilityGoogleDirect         = wire.TypeExecute + ":" + wire.KindGoogleDirect
 	CommandSessionCompact                 = wire.TypeExecute + ":" + wire.KindSessionCompact
 	CommandModelInvoke                    = wire.TypeExecute + ":" + wire.KindModelInvoke
 	CommandComputerToolCall               = wire.TypeExecute + ":" + wire.KindComputerTool
@@ -192,6 +193,8 @@ const (
 	EventCapabilityLocalAiControlFailed          = wire.TypeExecuted + ":" + wire.KindLocalAiControl + ":" + wire.OutcomeFailed
 	EventCapabilitySubscriptionPoolSyncSucceeded = wire.TypeExecuted + ":" + wire.KindSubscriptionPoolSync + ":" + wire.OutcomeSucceeded
 	EventCapabilitySubscriptionPoolSyncFailed    = wire.TypeExecuted + ":" + wire.KindSubscriptionPoolSync + ":" + wire.OutcomeFailed
+	EventCapabilityGoogleDirectSucceeded         = wire.TypeExecuted + ":" + wire.KindGoogleDirect + ":" + wire.OutcomeSucceeded
+	EventCapabilityGoogleDirectFailed            = wire.TypeExecuted + ":" + wire.KindGoogleDirect + ":" + wire.OutcomeFailed
 	EventSessionCompacted                        = wire.TypeExecuted + ":" + wire.KindSessionCompact
 	EventModelInvoked                            = wire.TypeExecuted + ":" + wire.KindModelInvoke
 	EventComputerToolResult                      = wire.TypeExecuted + ":" + wire.KindComputerTool

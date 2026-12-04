@@ -118,7 +118,7 @@ func TestRunnerWireContractFixtures(t *testing.T) {
 		for _, kind := range []string{protocol.CommandRunnerWelcome, protocol.CommandRunnerReconciled, protocol.CommandRegistrationSnapshot,
 			protocol.CommandAgentRunnerEnsure, protocol.CommandAgentRunnerRemove, protocol.CommandAgentCLICredentialPut,
 			protocol.CommandDebugInspect, protocol.CommandCapabilitySkillsScan, protocol.CommandCapabilityBrowserConnect,
-			protocol.CommandCapabilityComputerPermission, protocol.CommandCapabilityLocalModels, protocol.CommandCapabilityLocalSpeechAction, protocol.CommandCapabilityLocalAsrTranscribe, protocol.CommandCapabilityLocalTtsAction, protocol.CommandCapabilityLocalTtsSynthesize, protocol.CommandCapabilityLocalTtsStream, protocol.CommandLocalTtsStreamCancel, protocol.CommandCapabilityModelSource, protocol.CommandCapabilitySystemTelemetry, protocol.CommandCapabilityLocalAiControl, protocol.CommandCapabilitySubscriptionPoolSync, protocol.CommandOperationPrepare, protocol.CommandOperationStart, protocol.CommandOperationInput,
+			protocol.CommandCapabilityComputerPermission, protocol.CommandCapabilityLocalModels, protocol.CommandCapabilityLocalSpeechAction, protocol.CommandCapabilityLocalAsrTranscribe, protocol.CommandCapabilityLocalTtsAction, protocol.CommandCapabilityLocalTtsSynthesize, protocol.CommandCapabilityLocalTtsStream, protocol.CommandLocalTtsStreamCancel, protocol.CommandCapabilityModelSource, protocol.CommandCapabilitySystemTelemetry, protocol.CommandCapabilityLocalAiControl, protocol.CommandCapabilitySubscriptionPoolSync, protocol.CommandCapabilityGoogleDirect, protocol.CommandOperationPrepare, protocol.CommandOperationStart, protocol.CommandOperationInput,
 			protocol.CommandOperationCancel, protocol.CommandOperationAck, protocol.CommandProviderPrepare,
 			protocol.CommandSessionCompact, protocol.CommandModelInvoke, protocol.CommandModelInvokeCancel,
 			protocol.CommandComputerToolCall} {
@@ -300,6 +300,20 @@ func runnerWireDaemonEvents(t *testing.T) []protocol.Event {
 	}
 	capability(protocol.EventCapabilitySubscriptionPoolSyncSucceeded, "subscription_pool_sync", "succeeded", map[string]any{"profiles": []any{subscriptionProfileRuntime}})
 	capability(protocol.EventCapabilitySubscriptionPoolSyncFailed, "subscription_pool_sync", "failed", map[string]any{"error": failure})
+	googleDirectHealth := map[string]any{
+		"configured":        true,
+		"connected":         true,
+		"token_healthy":     true,
+		"needs_reauth":      false,
+		"has_refresh_token": true,
+		"account_email":     "owner@example.test",
+		"scopes":            []string{"gmail.readonly"},
+		"services":          []string{"gmail"},
+		"token_expires_at":  "2026-11-01T01:00:00Z",
+		"observed_at":       "2026-11-01T00:00:00Z",
+	}
+	capability(protocol.EventCapabilityGoogleDirectSucceeded, "google_direct", "succeeded", map[string]any{"action": "status", "result": map[string]any{"connected": true}, "token_health": googleDirectHealth})
+	capability(protocol.EventCapabilityGoogleDirectFailed, "google_direct", "failed", map[string]any{"action": "status", "error": failure, "token_health": googleDirectHealth})
 	appendEvent(protocol.EventLocalModels, map[string]any{"type": "runner.local_models", "protocol_version": "2", "runner_id": "computer-1", "sent_at": "2026-10-28T00:00:00Z", "revision": 1, "local_models": map[string]any{"available": false, "reason": map[string]any{"code": "TOOL_NOT_INSTALLED"}, "observed_at": "2026-10-28T00:00:00Z", "pools": []any{}, "models": []any{}}})
 	appendEvent(protocol.EventLocalSpeech, map[string]any{"type": "runner.local_speech", "protocol_version": "2", "runner_id": "computer-1", "sent_at": "2026-10-28T00:00:00Z", "revision": 1, "local_speech": map[string]any{"available": false, "reason": map[string]any{"code": "SPEECH_UNSUPPORTED"}, "observed_at": "2026-10-28T00:00:00Z", "models": []any{}}})
 	appendEvent(protocol.EventLocalTts, map[string]any{"type": "runner.local_tts", "protocol_version": "2", "runner_id": "computer-1", "sent_at": "2026-10-28T00:00:00Z", "revision": 1, "local_tts": map[string]any{"available": false, "reason": map[string]any{"code": "TTS_UNSUPPORTED"}, "observed_at": "2026-10-28T00:00:00Z", "models": []any{}}})

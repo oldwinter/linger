@@ -47,10 +47,20 @@ import {
   type LocalSubscriptionPoolSyncCommand,
   type LocalSubscriptionPoolSyncResult,
 } from "./runner-subscription-pool.js";
+import {
+  LocalGoogleDirectError,
+  type LocalGoogleDirectAction,
+  type LocalGoogleDirectCommand,
+  type LocalGoogleDirectResult,
+} from "./runner-google-direct.js";
 
 export {
+  LocalGoogleDirectError,
   LocalLookAroundSweepError,
   LocalSubscriptionPoolSyncError,
+  type LocalGoogleDirectAction,
+  type LocalGoogleDirectCommand,
+  type LocalGoogleDirectResult,
   type LocalLookAroundSweepCommand,
   type LocalLookAroundSweepResult,
   type LocalSubscriptionPoolSyncCommand,
@@ -181,6 +191,10 @@ export const FIRST_LOCAL_TTS_STREAM_COMPUTER_VERSION = "0.74.0";
 // feature, handles `execute:subscription_pool_sync`, and reports runtime
 // subscription pool health/usage over `runner.subscription_pool`.
 export const FIRST_SUBSCRIPTION_POOL_SYNC_COMPUTER_VERSION = "0.75.0";
+
+// The first release that understands the `google_direct` welcome feature and
+// handles `execute:google_direct` RPCs with secret-free token health telemetry.
+export const FIRST_GOOGLE_DIRECT_COMPUTER_VERSION = "0.76.0";
 
 const COMPUTER_RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
@@ -355,6 +369,10 @@ export interface LocalComputerManagement {
   syncSubscriptionPool?(
     command: LocalSubscriptionPoolSyncCommand,
   ): Promise<LocalSubscriptionPoolSyncResult>;
+
+  executeGoogleDirect?(
+    command: LocalGoogleDirectCommand,
+  ): Promise<LocalGoogleDirectResult>;
 
   runLookAroundSweep?(
     command: LocalLookAroundSweepCommand,

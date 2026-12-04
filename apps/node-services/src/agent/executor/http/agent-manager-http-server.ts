@@ -45,6 +45,7 @@ import {
   registerLocalComputerPermissionRoutes,
   registerLocalComputerSpeechRoutes,
   registerLocalComputerAiControlRoutes,
+  registerLocalComputerGoogleDirectRoutes,
   registerLocalComputerLookAroundRoutes,
   registerLocalComputerSubscriptionPoolRoutes,
   registerLocalComputerSystemTelemetryRoutes,
@@ -846,6 +847,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
   registerLocalComputerSystemTelemetryRoutes(app, handlers);
   registerLocalComputerAiControlRoutes(app, handlers);
   registerLocalComputerSubscriptionPoolRoutes(app, handlers);
+  registerLocalComputerGoogleDirectRoutes(app, handlers);
   registerLocalComputerLookAroundRoutes(app, handlers);
 
   app.notFound((context) =>

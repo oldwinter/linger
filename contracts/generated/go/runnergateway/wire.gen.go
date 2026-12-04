@@ -71,6 +71,7 @@ const (
 	KindSystemTelemetry      = "system_telemetry"
 	KindLocalAiControl       = "local_ai_control"
 	KindSubscriptionPoolSync = "subscription_pool_sync"
+	KindGoogleDirect         = "google_direct"
 	TargetOperation          = "operation"
 	TargetProvider           = "provider"
 	KindSessionCompact       = "session_compact"
@@ -119,6 +120,7 @@ var AgentToDaemonMessages = []Message{
 	{Name: "CapabilitySystemTelemetry", Type: "execute", Match: map[string]string{"kind": "system_telemetry"}},
 	{Name: "CapabilityLocalAiControl", Type: "execute", Match: map[string]string{"kind": "local_ai_control"}},
 	{Name: "CapabilitySubscriptionPoolSync", Type: "execute", Match: map[string]string{"kind": "subscription_pool_sync"}},
+	{Name: "CapabilityGoogleDirect", Type: "execute", Match: map[string]string{"kind": "google_direct"}},
 	{Name: "OperationPrepare", Type: "prepare", Match: map[string]string{"target": "operation"}},
 	{Name: "ProviderPrepare", Type: "prepare", Match: map[string]string{"target": "provider"}},
 	{Name: "SessionCompact", Type: "execute", Match: map[string]string{"kind": "session_compact"}},
@@ -177,6 +179,8 @@ var DaemonToAgentMessages = []Message{
 	{Name: "CapabilityLocalAiControlFailed", Type: "executed", Match: map[string]string{"kind": "local_ai_control", "outcome": "failed"}},
 	{Name: "CapabilitySubscriptionPoolSyncSucceeded", Type: "executed", Match: map[string]string{"kind": "subscription_pool_sync", "outcome": "succeeded"}},
 	{Name: "CapabilitySubscriptionPoolSyncFailed", Type: "executed", Match: map[string]string{"kind": "subscription_pool_sync", "outcome": "failed"}},
+	{Name: "CapabilityGoogleDirectSucceeded", Type: "executed", Match: map[string]string{"kind": "google_direct", "outcome": "succeeded"}},
+	{Name: "CapabilityGoogleDirectFailed", Type: "executed", Match: map[string]string{"kind": "google_direct", "outcome": "failed"}},
 	{Name: "OperationPrepared", Type: "prepared", Match: map[string]string{"target": "operation"}},
 	{Name: "ProviderPrepared", Type: "prepared", Match: map[string]string{"target": "provider"}},
 	{Name: "SessionCompacted", Type: "executed", Match: map[string]string{"kind": "session_compact"}},
@@ -1731,6 +1735,108 @@ func (RunnerSubscriptionPool) FixedFields() map[string]string {
 // RequiredFields lists the keys a RunnerSubscriptionPool must carry.
 func (RunnerSubscriptionPool) RequiredFields() []string {
 	return []string{"type", "protocol_version", "runner_id", "sent_at", "revision", "profiles"}
+}
+
+// GoogleDirectTokenHealth mirrors the GoogleDirectTokenHealth schema shape.
+type GoogleDirectTokenHealth struct {
+	Configured      bool     `json:"configured"`
+	Connected       bool     `json:"connected"`
+	TokenHealthy    bool     `json:"token_healthy"`
+	NeedsReauth     bool     `json:"needs_reauth"`
+	HasRefreshToken bool     `json:"has_refresh_token"`
+	AccountEmail    string   `json:"account_email,omitempty"`
+	Scopes          []string `json:"scopes,omitempty"`
+	Services        []string `json:"services,omitempty"`
+	TokenExpiresAt  string   `json:"token_expires_at,omitempty"`
+	ObservedAt      string   `json:"observed_at"`
+	LastError       string   `json:"last_error,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a GoogleDirectTokenHealth.
+func (GoogleDirectTokenHealth) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a GoogleDirectTokenHealth must carry.
+func (GoogleDirectTokenHealth) RequiredFields() []string {
+	return []string{"configured", "connected", "token_healthy", "needs_reauth", "has_refresh_token", "observed_at"}
+}
+
+// CapabilityGoogleDirect mirrors the CapabilityGoogleDirect schema shape.
+type CapabilityGoogleDirect struct {
+	ProtocolVersion string          `json:"protocol_version"`
+	CommandID       string          `json:"command_id"`
+	RunnerID        string          `json:"runner_id"`
+	TenantID        string          `json:"tenant_id"`
+	OwnerActorID    string          `json:"owner_actor_id"`
+	ConnectionEpoch uint64          `json:"connection_epoch"`
+	ExpiresAt       string          `json:"expires_at"`
+	Type            string          `json:"type"`
+	Kind            string          `json:"kind"`
+	Action          string          `json:"action"`
+	Arguments       json.RawMessage `json:"arguments,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a CapabilityGoogleDirect.
+func (CapabilityGoogleDirect) FixedFields() map[string]string {
+	return map[string]string{"protocol_version": "2", "type": "execute", "kind": "google_direct"}
+}
+
+// RequiredFields lists the keys a CapabilityGoogleDirect must carry.
+func (CapabilityGoogleDirect) RequiredFields() []string {
+	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "action"}
+}
+
+// CapabilityGoogleDirectSucceeded mirrors the CapabilityGoogleDirectSucceeded schema shape.
+type CapabilityGoogleDirectSucceeded struct {
+	ProtocolVersion string                  `json:"protocol_version"`
+	CommandID       string                  `json:"command_id"`
+	RunnerID        string                  `json:"runner_id"`
+	TenantID        string                  `json:"tenant_id"`
+	OwnerActorID    string                  `json:"owner_actor_id"`
+	ConnectionEpoch uint64                  `json:"connection_epoch"`
+	ExpiresAt       string                  `json:"expires_at"`
+	Type            string                  `json:"type"`
+	Kind            string                  `json:"kind"`
+	Action          string                  `json:"action"`
+	Outcome         string                  `json:"outcome"`
+	Result          json.RawMessage         `json:"result"`
+	TokenHealth     GoogleDirectTokenHealth `json:"token_health"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a CapabilityGoogleDirectSucceeded.
+func (CapabilityGoogleDirectSucceeded) FixedFields() map[string]string {
+	return map[string]string{"protocol_version": "2", "type": "executed", "kind": "google_direct", "outcome": "succeeded"}
+}
+
+// RequiredFields lists the keys a CapabilityGoogleDirectSucceeded must carry.
+func (CapabilityGoogleDirectSucceeded) RequiredFields() []string {
+	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "action", "outcome", "result", "token_health"}
+}
+
+// CapabilityGoogleDirectFailed mirrors the CapabilityGoogleDirectFailed schema shape.
+type CapabilityGoogleDirectFailed struct {
+	ProtocolVersion string                   `json:"protocol_version"`
+	CommandID       string                   `json:"command_id"`
+	RunnerID        string                   `json:"runner_id"`
+	TenantID        string                   `json:"tenant_id"`
+	OwnerActorID    string                   `json:"owner_actor_id"`
+	ConnectionEpoch uint64                   `json:"connection_epoch"`
+	ExpiresAt       string                   `json:"expires_at"`
+	Type            string                   `json:"type"`
+	Kind            string                   `json:"kind"`
+	Action          string                   `json:"action"`
+	Outcome         string                   `json:"outcome"`
+	Error           AgentRunnerError         `json:"error"`
+	TokenHealth     *GoogleDirectTokenHealth `json:"token_health,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a CapabilityGoogleDirectFailed.
+func (CapabilityGoogleDirectFailed) FixedFields() map[string]string {
+	return map[string]string{"protocol_version": "2", "type": "executed", "kind": "google_direct", "outcome": "failed"}
+}
+
+// RequiredFields lists the keys a CapabilityGoogleDirectFailed must carry.
+func (CapabilityGoogleDirectFailed) RequiredFields() []string {
+	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "action", "outcome", "error"}
 }
 
 // ComputerPermissionStatusSubjectsItemPermissionsItem mirrors the ComputerPermissionStatusSubjectsItemPermissionsItem schema shape.

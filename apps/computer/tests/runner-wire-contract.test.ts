@@ -252,6 +252,13 @@ const agentFrames = [
     reset_profile_ids: ["sub-1"],
   },
   {
+    type: "execute",
+    kind: "google_direct",
+    ...localCapability,
+    action: "status",
+    arguments: {},
+  },
+  {
     type: "prepare",
     target: "operation",
     ...operation,
