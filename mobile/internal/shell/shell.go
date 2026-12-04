@@ -831,15 +831,15 @@ func (s *Shell) viewNavRail(c *ui.Context, snap state.Snapshot, activeTab int, m
 	}
 
 	rail.Children(func() {
-		// Minimal Linear brand mark at the top of the rail.
-		brandWrap := ui.Row(c).Size(34, 34).Radius(9).Background(t.Surface).
-			Border(0.75, ex.SubtleBorder).
+		// Minimal brand mark at the top of the rail.
+		brandWrap := ui.Row(c).Size(38, 38).Radius(12).Background(t.Surface).
 			AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
+		components.ApplyCardElevation(brandWrap, t)
 		brandWrap.Children(func() {
-			theme.IconBox(c, 22, t.Text, theme.IconBrandMark)
+			theme.IconBox(c, 24, t.Text, theme.IconBrandMark)
 		})
 
-		ui.Box(c).FillWidth().Height(4).Shrink(0)
+		ui.Box(c).FillWidth().Height(6).Shrink(0)
 
 		for _, item := range tabs {
 			item := item
@@ -852,25 +852,18 @@ func (s *Shell) viewNavRail(c *ui.Context, snap state.Snapshot, activeTab int, m
 				iconCol = t.Text
 				lblCol = t.Text
 				iconFn = item.ActiveIcon
-				itemBg = ex.ElevatedBg
+				itemBg = ex.DockActivePill
 			}
 
-			tabBtn := ui.Column(c.Key(item.Index)).FillWidth().MinHeight(50).Padding(4, 2).Gap(3).
-				Radius(8).Background(itemBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+			tabBtn := ui.Column(c.Key(item.Index)).FillWidth().MinHeight(52).Padding(6, 4).Gap(3).
+				Radius(14).Background(itemBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 				Role(ui.RoleTab).Label(item.Label).Checked(active)
-			if active {
-				tabBtn.Border(0.75, ex.SubtleBorder)
-				indicatorCol := ex.Brand
-				tabBtn.DrawOver(func(p *ui.Painter, r ui.Rect) {
-					p.Fill(ui.Rect{X: r.X + 1, Y: r.Y + 12, W: 2.5, H: r.H - 24}, indicatorCol, 1.25)
-				})
-			}
 			if tabBtn.Pressed() {
 				tabBtn.Scale(0.96, 0.96)
 			}
 			tabBtn.Children(func() {
-				renderTabIcon(c, item, iconCol, iconFn, ex.SidebarBg)
-				txt := ui.Text(c, item.Label).FontSize(10).TextColor(lblCol).NoWrap().MaxLines(1)
+				renderTabIcon(c, item, iconCol, iconFn, ex.SidebarBg, false)
+				txt := ui.Text(c, item.Label).FontSize(10.5).TextColor(lblCol).NoWrap().MaxLines(1)
 				if active {
 					txt.FontWeight(600)
 				} else {
@@ -884,23 +877,28 @@ func (s *Shell) viewNavRail(c *ui.Context, snap state.Snapshot, activeTab int, m
 	})
 }
 
-func renderTabIcon(c *ui.Context, item navTabSpec, iconCol ui.Color, iconFn theme.IconFunc, haloSurf ui.Color) {
-	iconWrap := ui.Row(c).Size(36, 24).AlignItems(ui.Center).Justify(ui.Center)
+func renderTabIcon(c *ui.Context, item navTabSpec, iconCol ui.Color, iconFn theme.IconFunc, haloSurf ui.Color, activePill bool) {
+	ex := theme.Extra(c.Theme())
+	pillBg := ui.Transparent
+	if activePill {
+		pillBg = ex.DockActivePill
+	}
+	iconWrap := ui.Row(c).Size(48, 28).Radius(14).Background(pillBg).AlignItems(ui.Center).Justify(ui.Center)
 	if item.Badge != "" {
 		badgeTxt := item.Badge
 		badgeBg := item.BadgeColor
 		badgeFg := item.BadgeText
 		iconWrap.DrawOver(func(p *ui.Painter, r ui.Rect) {
-			bw := float32(14)
+			bw := float32(15)
 			if len(badgeTxt) >= 2 {
-				bw = 19
+				bw = 20
 			}
 			if len(badgeTxt) >= 3 {
-				bw = 24
+				bw = 25
 			}
-			bh := float32(14)
-			bx := r.X + r.W - bw + 2
-			by := r.Y - 3
+			bh := float32(15)
+			bx := r.X + r.W - bw - 2
+			by := r.Y - 2
 			outer := ui.Rect{X: bx - 1.5, Y: by - 1.5, W: bw + 3, H: bh + 3}
 			p.Fill(outer, haloSurf, (bh+3)/2)
 			p.Fill(ui.Rect{X: bx, Y: by, W: bw, H: bh}, badgeBg, bh/2)
@@ -914,7 +912,7 @@ func renderTabIcon(c *ui.Context, item navTabSpec, iconCol ui.Color, iconFn them
 		})
 	}
 	iconWrap.Children(func() {
-		theme.IconBox(c, 19, iconCol, iconFn)
+		theme.IconBox(c, 19.5, iconCol, iconFn)
 	})
 }
 
@@ -929,21 +927,21 @@ func (s *Shell) viewBottomBar(c *ui.Context, snap state.Snapshot, activeTab int,
 		return
 	}
 
-	padTop := float32(4)
-	padBottom := 6 + safeBottom
-	btnMinH := float32(46)
+	padTop := float32(6)
+	padBottom := 8 + safeBottom
+	btnMinH := float32(48)
 	if m.ShortHeight {
 		// Compact vertical chrome on short displays such as iPhone Duo cover (466x678).
-		padTop = 3
-		padBottom = 4 + safeBottom
+		padTop = 4
+		padBottom = 5 + safeBottom
 		btnMinH = 44
 	}
 
-	dock := ui.Row(c).Background(t.Surface).
-		Padding(padTop, 6+m.SafeRight, padBottom, 6+m.SafeLeft).
+	dock := ui.Row(c).Background(ex.DockBg).
+		Padding(padTop, 8+m.SafeRight, padBottom, 8+m.SafeLeft).
 		Margin(0, -m.SafeRight, -safeBottom, -m.SafeLeft).
 		Gap(2).Shrink(0).
-		BorderWidth(0.75, 0, 0, 0).BorderColor(ex.SubtleBorder).
+		BorderWidth(0.5, 0, 0, 0).BorderColor(ex.Divider).
 		Role(ui.RoleTabList).Label(i18n.T("nav.navigation"))
 	if (m.SafeLeft > 0 || m.SafeRight > 0) && m.Width > 0 {
 		// Bleed edge-to-edge under horizontal safe-area insets (e.g. iPhone Duo cover
@@ -965,22 +963,15 @@ func (s *Shell) viewBottomBar(c *ui.Context, snap state.Snapshot, activeTab int,
 				iconFn = item.ActiveIcon
 			}
 
-			tabBtn := ui.Column(c.Key(item.Index)).Grow(1).Basis(0).MinHeight(btnMinH).Padding(4, 2, 2, 2).Gap(3).
-				Radius(8).AlignItems(ui.Center).Justify(ui.Center).
+			tabBtn := ui.Column(c.Key(item.Index)).Grow(1).Basis(0).MinHeight(btnMinH).Padding(2, 2, 2, 2).Gap(3).
+				Radius(12).AlignItems(ui.Center).Justify(ui.Center).
 				Role(ui.RoleTab).Label(item.Label).Checked(active)
-			if active {
-				indicatorCol := ex.Brand
-				tabBtn.DrawOver(func(p *ui.Painter, r ui.Rect) {
-					w := float32(20)
-					p.Fill(ui.Rect{X: r.X + (r.W-w)/2, Y: r.Y - padTop, W: w, H: 2}, indicatorCol, 1)
-				})
-			}
 			if tabBtn.Pressed() {
 				tabBtn.Scale(0.96, 0.96)
 			}
 			tabBtn.Children(func() {
-				renderTabIcon(c, item, iconCol, iconFn, t.Surface)
-				txt := ui.Text(c, item.Label).FontSize(10).TextColor(lblCol).NoWrap().MaxLines(1)
+				renderTabIcon(c, item, iconCol, iconFn, ex.DockBg, active)
+				txt := ui.Text(c, item.Label).FontSize(10.5).TextColor(lblCol).NoWrap().MaxLines(1)
 				if active {
 					txt.FontWeight(600)
 				} else {
@@ -1033,39 +1024,38 @@ func (s *Shell) viewTopBar(c *ui.Context, snap state.Snapshot, tab int, router *
 	}
 
 	if router.CanGoBack() && !suppressSplitBack {
-		// Compact pushed sub-screen bar with back chevron and hairline separator.
-		minH := float32(48)
+		// Clean pushed sub-screen bar with back chevron and whisper bottom hairline.
+		minH := float32(50)
 		if m.ShortHeight {
-			minH = 42
+			minH = 44
 		}
-		ui.Row(c).FillWidth().MinHeight(minH).Padding(4, 14, 6, 6).Gap(6).Background(t.Background).
-			AlignItems(ui.Center).BorderWidth(0, 0, 0.75, 0).BorderColor(ex.Divider).Shrink(0).Children(func() {
+		ui.Row(c).FillWidth().MinHeight(minH).Padding(4, 16, 6, 8).Gap(6).Background(t.Background).
+			AlignItems(ui.Center).BorderWidth(0, 0, 0.5, 0).BorderColor(ex.Divider).Shrink(0).Children(func() {
 			if components.TopBarIconButton(c, i18n.T("nav.back"), theme.IconBack, t.Text).Clicked() {
 				router.Back()
 			}
-			ui.Text(c, title).FontSize(16.5).FontWeight(600).LetterSpacing(-0.2).TextColor(t.Text).
+			ui.Text(c, title).FontSize(17).FontWeight(600).LetterSpacing(-0.25).TextColor(t.Text).
 				Grow(1).Basis(0).MaxLines(1)
 			components.ConnectionHealthChip(c, hostName, connected, tlsPinned, plainHTTP, snap.RTTMs, s.OpenHostSwitcher)
 		})
 		return
 	}
 
-	// Compact Linear root-tab header with crisp 0.75px bottom hairline.
-	minH := float32(46)
-	padTop := float32(4)
+	// Seamless chrome-free root-tab header blending directly into the warm canvas.
+	minH := float32(52)
+	padTop := float32(6)
 	padBottom := float32(4)
-	titleSize := float32(19)
+	titleSize := float32(22)
 	if m.ShortHeight {
-		minH = 42
-		padTop = 2
+		minH = 44
+		padTop = 3
 		padBottom = 2
-		titleSize = 17.5
+		titleSize = 19
 	}
-	bar := ui.Row(c).FillWidth().MinHeight(minH).Padding(padTop, 14, padBottom, 16).Gap(8).Background(t.Background).
-		AlignItems(ui.Center).Justify(ui.SpaceBetween).
-		BorderWidth(0, 0, 0.75, 0).BorderColor(ex.Divider).Shrink(0)
+	bar := ui.Row(c).FillWidth().MinHeight(minH).Padding(padTop, 16, padBottom, 18).Gap(8).Background(t.Background).
+		AlignItems(ui.Center).Justify(ui.SpaceBetween).Shrink(0)
 	bar.Children(func() {
-		ui.Text(c, title).FontSize(titleSize).FontWeight(600).LetterSpacing(-0.35).TextColor(t.Text).
+		ui.Text(c, title).FontSize(titleSize).FontWeight(700).LetterSpacing(-0.45).TextColor(t.Text).
 			Grow(1).Basis(0).MaxLines(1)
 		if tab == state.TabLive && s.workspaceScr != nil {
 			wsBtn := components.TopBarIconButton(c, i18n.T("ws.nav_a11y"), theme.IconFolder, t.Text)
@@ -1224,21 +1214,21 @@ func (s *Shell) viewBiometricLockGate(c *ui.Context, m layout.Metrics) {
 	unsupported := s.biometricUnsupported
 	s.mu.Unlock()
 
-	ui.Column(c).Fill().AlignItems(ui.Center).Justify(ui.Center).Padding(24, 24).Gap(18).
+	ui.Column(c).Fill().AlignItems(ui.Center).Justify(ui.Center).Padding(24, 24).Gap(20).
 		Role(ui.RoleDialog).Label(i18n.T("auth.biometric_title")).Children(func() {
-		card := ui.Column(c).FillWidth().Background(t.Surface).Radius(12).Padding(26, 20).
-			AlignItems(ui.Center).Gap(14)
+		card := ui.Column(c).FillWidth().Background(t.Surface).Radius(24).Padding(30, 24).
+			AlignItems(ui.Center).Gap(16)
 		if m.SheetMaxWidth > 0 {
 			card.MaxWidth(440)
 		}
 		components.ApplyCardElevation(card, t)
 		card.Children(func() {
-			theme.IconBox(c, 58, t.Text, theme.IconBrandMark)
+			theme.IconBox(c, 64, t.Text, theme.IconBrandMark)
 			ui.Column(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-				ui.Text(c, i18n.T("auth.locked_title")).FontSize(20).FontWeight(700).LetterSpacing(-0.3).
+				ui.Text(c, i18n.T("auth.locked_title")).FontSize(22).FontWeight(700).LetterSpacing(-0.35).
 					TextColor(t.Text).TextAlign(ui.Center)
 				ui.Text(c, i18n.T("auth.locked_subtitle")).
-					FontSize(13.5).LineHeight(1.4).TextColor(t.TextMuted).TextAlign(ui.Center)
+					FontSize(14).LineHeight(1.45).TextColor(t.TextMuted).TextAlign(ui.Center)
 			})
 			if unlockErr != "" {
 				components.StatusBanner(c, components.ToneWarning, unlockErr, "", nil)

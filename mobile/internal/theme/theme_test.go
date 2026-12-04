@@ -35,14 +35,14 @@ func TestResolveAndAppearanceTokens(t *testing.T) {
 		t.Fatalf("unexpected dark OnAvatar token: %+v", darkExtra.OnAvatar)
 	}
 
-	if got := BackgroundHex(config.ThemeLight, true); got != "#F7F8FA" {
-		t.Fatalf("BackgroundHex light = %q, want #F7F8FA", got)
+	if got := BackgroundHex(config.ThemeLight, true); got != "#F5F4F0" {
+		t.Fatalf("BackgroundHex light = %q, want #F5F4F0", got)
 	}
-	if got := BackgroundHex(config.ThemeDark, false); got != "#08090A" {
-		t.Fatalf("BackgroundHex dark = %q, want #08090A", got)
+	if got := BackgroundHex(config.ThemeDark, false); got != "#10100F" {
+		t.Fatalf("BackgroundHex dark = %q, want #10100F", got)
 	}
-	if got := BackgroundHex(config.ThemeSystem, true); got != "#08090A" {
-		t.Fatalf("BackgroundHex system dark = %q, want #08090A", got)
+	if got := BackgroundHex(config.ThemeSystem, true); got != "#10100F" {
+		t.Fatalf("BackgroundHex system dark = %q, want #10100F", got)
 	}
 }
 

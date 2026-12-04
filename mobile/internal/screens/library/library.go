@@ -358,7 +358,7 @@ func (s *Screen) View(c *ui.Context) {
 		layout.ReadableWrap(c, m.ReadableMaxWidth, func() {
 			ui.Column(c).FillWidth().Padding(8, 14, 6, 14).Gap(8).Shrink(0).Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-					sf := ui.SearchField(c, &s.searchQuery).Grow(1).Basis(0).
+					sf := ui.SearchField(c, &s.searchQuery).Grow(1).Basis(0).Radius(999).
 						Placeholder(i18n.T("library.search.placeholder")).
 						Label(i18n.T("library.search.a11y"))
 					if sf.Changed() {

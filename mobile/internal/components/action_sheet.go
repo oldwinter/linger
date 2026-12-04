@@ -67,24 +67,28 @@ func ActionSheet(c *ui.Context, open *bool, o mobile.ActionSheetOptions, actions
 		Background: &bg,
 		Label:      sheetLabel,
 	}, func() {
-		outer := ui.Column(c).FillWidth().Grow(1).Padding(0, 10, 10, 10).Gap(8).Justify(ui.End)
-		if winW > cardMaxW+20 {
+		outer := ui.Column(c).FillWidth().Grow(1).Padding(0, 12, 12, 12).Gap(10).Justify(ui.End)
+		if winW > cardMaxW+24 {
 			outer.MaxWidth(cardMaxW).AlignSelf(ui.Center)
 		}
 		outer.Children(func() {
-			card := ui.Column(c).FillWidth().Background(theme.Extra(t).ElevatedBg).Radius(12).Clip()
+			card := ui.Column(c).FillWidth().Background(theme.Extra(t).ElevatedBg).Radius(22).Clip()
 			ApplyCardElevation(card, t)
 			if scrollable {
 				card.Grow(1).Basis(0)
 			}
 			card.Children(func() {
+				// Subtle centered grabber handle inside the floating sheet surface.
+				ui.Row(c).FillWidth().Padding(8, 0, 2, 0).Justify(ui.Center).Shrink(0).Children(func() {
+					ui.Box(c).Size(36, 4).Radius(2).Background(theme.Extra(t).TextSubtle.Alpha(0.35))
+				})
 				if title != "" || message != "" {
-					ui.Column(c).FillWidth().Padding(14, 16).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
+					ui.Column(c).FillWidth().Padding(10, 18, 14, 18).AlignItems(ui.Center).Gap(5).Shrink(0).Children(func() {
 						if title != "" {
-							ui.Text(c, title).FontSize(14.5).FontWeight(600).LineHeight(1.3).TextColor(t.Text).TextAlign(ui.Center)
+							ui.Text(c, title).FontSize(15.5).FontWeight(600).LineHeight(1.3).TextColor(t.Text).TextAlign(ui.Center)
 						}
 						if message != "" {
-							ui.Text(c, message).FontSize(13).LineHeight(1.38).TextColor(t.TextMuted).TextAlign(ui.Center)
+							ui.Text(c, message).FontSize(13.5).LineHeight(1.42).TextColor(t.TextMuted).TextAlign(ui.Center)
 						}
 					})
 					InsetDivider(c, 0)
@@ -108,7 +112,7 @@ func ActionSheet(c *ui.Context, open *bool, o mobile.ActionSheetOptions, actions
 				}
 			})
 
-			cancelCard := ui.Row(c).FillWidth().MinHeight(cancelH).Padding(8, 16).Radius(12).
+			cancelCard := ui.Row(c).FillWidth().MinHeight(cancelH).Padding(10, 18).Radius(22).
 				Background(theme.Extra(t).ElevatedBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 				Role(ui.RoleButton).Label(cancelLabel)
 			ApplyCardElevation(cancelCard, t)
@@ -118,7 +122,7 @@ func ActionSheet(c *ui.Context, open *bool, o mobile.ActionSheetOptions, actions
 				cancelCard.Background(t.SurfacePressed)
 			}
 			cancelCard.Children(func() {
-				ui.Text(c, cancelLabel).FontSize(14.5).FontWeight(600).TextColor(t.Text).NoWrap()
+				ui.Text(c, cancelLabel).FontSize(15).FontWeight(600).TextColor(t.Text).NoWrap()
 			})
 			if cancelCard.Clicked() {
 				*open = false

@@ -139,15 +139,12 @@ func (s *Shell) viewHostSwitcherSheet(c *ui.Context, snap state.Snapshot) {
 								isActive := snap.ActiveHost != nil && snap.ActiveHost.ID == host.ID
 								probe, hasProbe := snap.HostProbes[host.ID]
 
-								borderCol := ex.SubtleBorder
-								borderW := float32(0.75)
+								row := ui.Row(c.Key("sw_host_"+host.ID)).FillWidth().MinHeight(58).Padding(12, 14).Gap(12).
+									Radius(14).Background(ex.MutedBg).AlignItems(ui.Center)
 								if isActive {
-									borderCol = t.Accent
-									borderW = 1.25
+									row.Border(1.25, ex.Brand.Alpha(0.65))
 								}
-
-								ui.Row(c.Key("sw_host_"+host.ID)).FillWidth().MinHeight(56).Padding(10, 12).Gap(10).
-									Radius(8).Background(ex.MutedBg).Border(borderW, borderCol).AlignItems(ui.Center).Children(func() {
+								row.Children(func() {
 									components.AvatarBadge(c, host.Name, 36)
 									ui.Column(c).Grow(1).Basis(0).Gap(3).Children(func() {
 										ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
@@ -193,8 +190,8 @@ func (s *Shell) viewHostSwitcherSheet(c *ui.Context, snap state.Snapshot) {
 						ui.Column(c).FillWidth().Gap(8).Children(func() {
 							for _, dev := range snap.CompanionDevices {
 								dev := dev
-								ui.Row(c.Key("sw_dev_"+dev.DeviceID)).FillWidth().MinHeight(54).Padding(10, 12).Gap(10).
-									Radius(12).Background(ex.MutedBg).Border(0.75, ex.SubtleBorder).AlignItems(ui.Center).Children(func() {
+								ui.Row(c.Key("sw_dev_"+dev.DeviceID)).FillWidth().MinHeight(56).Padding(12, 14).Gap(12).
+									Radius(14).Background(ex.MutedBg).AlignItems(ui.Center).Children(func() {
 									theme.IconBox(c, 18, t.TextMuted, theme.IconDevices)
 									ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
 										ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {

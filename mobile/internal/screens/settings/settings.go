@@ -314,16 +314,15 @@ func (s *Screen) View(c *ui.Context) {
 						}
 						secTitle := secTitles[s.section%len(secTitles)]
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-							backBtn := ui.Row(c).MinHeight(44).Padding(6, 10).Radius(7).Background(t.Surface).
+							backBtn := ui.Row(c).MinHeight(44).Padding(6, 13).Radius(999).Background(theme.Extra(t).MutedBg).
 								AlignItems(ui.Center).Gap(5).Shrink(0).
 								Role(ui.RoleButton).Label(i18n.T("tab.more"))
-							components.ApplyCardElevation(backBtn, t)
 							if backBtn.Pressed() {
 								backBtn.Background(t.SurfacePressed)
 							}
 							backBtn.Children(func() {
 								theme.IconBox(c, 16, t.Text, theme.IconBack)
-								ui.Text(c, i18n.T("tab.more")).FontSize(13).FontWeight(600).TextColor(t.Text).NoWrap()
+								ui.Text(c, i18n.T("tab.more")).FontSize(13.5).FontWeight(600).TextColor(t.Text).NoWrap()
 							})
 							if backBtn.Clicked() {
 								s.section = SectionOverview
@@ -444,20 +443,19 @@ func (s *Screen) viewOverviewSection(c *ui.Context, loading bool) {
 					transportTone = components.ToneSuccess
 				}
 
-				ex := theme.Extra(t)
 				renderHostCard := func() {
-					hostCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(10).Padding(14, 14).Gap(10)
+					hostCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(20).Padding(16, 16).Gap(12)
 					components.ApplyCardElevation(hostCard, t)
 					hostCard.Children(func() {
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(11).Children(func() {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
 							if snap.ActiveHost == nil && s.client() == nil {
-								theme.IconBox(c, 38, t.Accent, theme.IconBrandMark)
+								theme.IconBox(c, 42, t.Accent, theme.IconBrandMark)
 							} else {
-								components.AvatarBadge(c, hostName, 38)
+								components.AvatarBadge(c, hostName, 44)
 							}
 							ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
-								ui.Text(c, hostName).FontSize(15.5).FontWeight(600).LetterSpacing(-0.2).TextColor(t.Text).MaxLines(1)
-								ui.Text(c, hostSub).FontSize(12).TextColor(t.TextMuted).MaxLines(1)
+								ui.Text(c, hostName).FontSize(16.5).FontWeight(600).LetterSpacing(-0.25).TextColor(t.Text).MaxLines(1)
+								ui.Text(c, hostSub).FontSize(12.5).TextColor(t.TextMuted).MaxLines(1)
 							})
 						})
 
@@ -506,17 +504,8 @@ func (s *Screen) viewOverviewSection(c *ui.Context, loading bool) {
 						})
 
 						if snap.ActiveHost != nil || s.client() != nil {
-							components.InsetDivider(c, 0)
-							signOutBtn := ui.Row(c).FillWidth().MinHeight(theme.TouchTarget).Padding(8, 12).Radius(8).
-								Background(ex.DangerTint).Border(0.75, t.Danger.Alpha(0.24)).
-								AlignItems(ui.Center).Justify(ui.Center).
-								Role(ui.RoleButton).Label(i18n.T("settings.host.unpair_signout")).Disabled(s.hostBusy)
-							if !s.hostBusy && signOutBtn.Pressed() {
-								signOutBtn.Background(t.Danger.Alpha(0.18)).Scale(0.985, 0.985)
-							}
-							signOutBtn.Children(func() {
-								ui.Text(c, i18n.T("settings.host.unpair_signout")).FontSize(13).FontWeight(600).TextColor(t.Danger).NoWrap()
-							})
+							signOutBtn := components.DangerTouchButton(c, i18n.T("settings.host.unpair_signout"), s.hostBusy)
+							signOutBtn.FillWidth()
 							if signOutBtn.Clicked() {
 								s.unpairConfirm = true
 							}
@@ -594,24 +583,24 @@ func (s *Screen) viewOverviewSection(c *ui.Context, loading bool) {
 	})
 }
 
-func (s *Screen) hubRow(c *ui.Context, icon theme.IconFunc, _ ui.Color, title, sub string, onTap func()) {
+func (s *Screen) hubRow(c *ui.Context, icon theme.IconFunc, accent ui.Color, title, sub string, onTap func()) {
 	t := c.Theme()
 	ex := theme.Extra(t)
-	row := ui.Row(c).FillWidth().MinHeight(54).Padding(10, 14).Gap(11).
+	row := ui.Row(c).FillWidth().MinHeight(60).Padding(13, 16).Gap(13).
 		Background(t.Surface).AlignItems(ui.Center).
 		Role(ui.RoleButton).Label(title)
 	if row.Pressed() {
 		row.Background(t.SurfacePressed)
 	}
 	row.Children(func() {
-		ui.Row(c).Size(30, 30).Radius(7).Background(ex.MutedBg).Border(0.75, ex.SubtleBorder).
+		ui.Row(c).Size(36, 36).Radius(18).Background(accent.Alpha(0.14)).
 			AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
-			theme.IconBox(c, 15, t.TextMuted, icon)
+			theme.IconBox(c, 16.5, accent, icon)
 		})
 		ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
-			ui.Text(c, title).FontSize(14).FontWeight(500).TextColor(t.Text).MaxLines(1)
+			ui.Text(c, title).FontSize(15).FontWeight(600).LetterSpacing(-0.15).TextColor(t.Text).MaxLines(1)
 			if sub != "" {
-				ui.Text(c, sub).FontSize(12).TextColor(t.TextMuted).MaxLines(1)
+				ui.Text(c, sub).FontSize(12.5).TextColor(t.TextMuted).MaxLines(1)
 			}
 		})
 		theme.IconBox(c, 15, ex.TextSubtle, theme.IconChevronRight)

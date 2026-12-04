@@ -454,49 +454,44 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 				return
 			}
 
-			// Editorial action strip: warm Catch-Up highlight + sleek New Room pill.
+			// Refined pill action strip: soft brand-tinted Catch-Up pill + monochrome New Room pill.
 			unreadCount := countUnreadRooms(snap.Rooms)
 			ex := theme.Extra(t)
 			actionGap := float32(8)
-			catchPadH := float32(13)
+			catchPadH := float32(15)
 			catchGap := float32(7)
-			catchFont := float32(13)
+			catchFont := float32(13.5)
 			if inSplitPane {
 				actionGap = 6
-				catchPadH = 9
+				catchPadH = 11
 				catchGap = 5
-				catchFont = 12
+				catchFont = 12.5
 			}
 			ui.Row(c).FillWidth().Gap(actionGap).AlignItems(ui.Center).Children(func() {
 				catchLabel := i18n.T("rooms.catch_up")
 				if unreadCount > 0 {
 					catchLabel = i18n.Tf("rooms.catch_up_count", map[string]any{"count": unreadCount})
 				}
-				catchBg := t.Surface
+				catchBg := ex.MutedBg
 				catchFg := t.Text
 				catchIconCol := t.TextMuted
-				catchBorder := ex.SubtleBorder
 				if unreadCount > 0 {
 					catchBg = ex.BrandTint
 					catchFg = ex.BrandText
-					catchIconCol = ex.Brand
-					catchBorder = ex.Brand.Alpha(0.28)
+					catchIconCol = ex.BrandText
 				}
-				catchBtn := ui.Row(c).Grow(1).Basis(0).MinHeight(theme.TouchTarget).Padding(7, catchPadH).Radius(8).
-					Background(catchBg).Border(0.75, catchBorder).
+				catchBtn := ui.Row(c).Grow(1).Basis(0).MinHeight(theme.TouchTarget).Padding(8, catchPadH).Radius(22).
+					Background(catchBg).
 					AlignItems(ui.Center).Justify(ui.Start).Gap(catchGap).
 					Role(ui.RoleButton).Label(catchLabel)
 				if inSplitPane {
 					catchBtn.Clip()
 				}
-				if unreadCount == 0 {
-					components.ApplyCardElevation(catchBtn, t)
-				}
 				if catchBtn.Pressed() {
 					catchBtn.Scale(0.985, 0.985)
 				}
 				catchBtn.Children(func() {
-					theme.IconBox(c, 15, catchIconCol, theme.IconSparkle)
+					theme.IconBox(c, 16, catchIconCol, theme.IconSparkle)
 					txt := ui.Text(c, catchLabel).FontSize(catchFont).FontWeight(600).TextColor(catchFg).NoWrap().MaxLines(1)
 					if inSplitPane {
 						txt.Grow(1).Basis(0)
@@ -511,7 +506,7 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 				newBtn := components.CompactPrimaryButton(c, i18n.T("rooms.new_room"), theme.IconPlus, snap.ActiveHost == nil)
 				newBtn.MinHeight(theme.TouchTarget)
 				if inSplitPane {
-					newBtn.Padding(6, 10)
+					newBtn.Padding(6, 12)
 				}
 				if newBtn.Clicked() {
 					ctl.mu.Lock()
@@ -540,8 +535,8 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 				return
 			}
 
-			components.GroupedCard(c, func() {
-				ui.Box(c).FillWidth().Height(4)
+			// Borderless editorial room list sitting directly on the warm canvas (no outer box cage).
+			ui.Column(c).FillWidth().Padding(2, 0).Children(func() {
 				for idx, rm := range filtered {
 					rm := rm
 					if idx > 0 {
@@ -591,59 +586,53 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 						},
 					}, func() {
 						selected := inSplitPane && selectedRoomID != "" && rm.ID == selectedRoomID
-						rowBg := t.Surface
+						rowBg := t.Background
 						if selected {
 							rowBg = ex.BrandTint
 						}
-						rowPadH := float32(14)
+						rowPadH := float32(6)
 						if inSplitPane {
-							rowPadH = 11
+							rowPadH = 8
 						}
-						row := ui.Row(c).FillWidth().MinHeight(64).Padding(10, rowPadH).Gap(11).
-							Background(rowBg).AlignItems(ui.Center).
+						row := ui.Row(c).FillWidth().MinHeight(70).Padding(12, rowPadH).Gap(13).
+							Radius(14).Background(rowBg).AlignItems(ui.Center).
 							Role(ui.RoleButton).Label(i18n.Tf("rooms.a11y_row", map[string]any{"name": rm.Name, "unread": rm.UnreadMessageCount}))
-						if selected {
-							brandAccent := ex.Brand
-							row.DrawOver(func(p *ui.Painter, r ui.Rect) {
-								p.Fill(ui.Rect{X: r.X, Y: r.Y + 8, W: 2.5, H: r.H - 16}, brandAccent, 1.25)
-							})
-						}
 						if row.Pressed() {
-							row.Background(t.SurfacePressed)
+							row.Background(t.SurfaceHover)
 						}
 						row.Children(func() {
-							renderRoomAvatarMosaic(c, rm, working)
-							ui.Column(c).Grow(1).Basis(0).Gap(3).Children(func() {
+							renderRoomAvatarMosaic(c, rm, working, rowBg)
+							ui.Column(c).Grow(1).Basis(0).Gap(4).Children(func() {
 								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 									ui.Row(c).Grow(1).Basis(0).AlignItems(ui.Center).Gap(5).Children(func() {
-										ui.Text(c, rm.Name).FontSize(14.5).FontWeight(600).LetterSpacing(-0.15).
+										ui.Text(c, rm.Name).FontSize(15.5).FontWeight(600).LetterSpacing(-0.2).
 											TextColor(t.Text).MaxLines(1)
 										if pinned {
-											theme.IconBox(c, 11.5, ex.Brand, theme.IconPin)
+											theme.IconBox(c, 12, ex.BrandText, theme.IconPin)
 										}
 									})
 									ts := i18n.FormatRoomTime(rm.UpdatedAt)
 									if rm.LatestMessage != nil {
 										ts = i18n.FormatRoomTime(rm.LatestMessage.CreatedAt)
 									}
-									ui.Text(c, ts).FontSize(11).TextColor(ex.TextSubtle).NoWrap()
+									ui.Text(c, ts).FontSize(12).TextColor(ex.TextSubtle).NoWrap()
 								})
 								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 									preview := i18n.T("rooms.no_messages")
 									if rm.LatestMessage != nil && strings.TrimSpace(rm.LatestMessage.RawMessage) != "" {
 										preview = rm.LatestMessage.Author.DisplayName + ": " + rm.LatestMessage.RawMessage
 									}
-									ui.Text(c, preview).FontSize(12.5).LineHeight(1.3).TextColor(t.TextMuted).Grow(1).Basis(0).MaxLines(1)
+									ui.Text(c, preview).FontSize(13.5).LineHeight(1.32).TextColor(t.TextMuted).Grow(1).Basis(0).MaxLines(1)
 									if rm.UnreadMessageCount > 0 {
-										ui.Row(c).MinWidth(18).Height(18).Padding(0, 5).Radius(5).
-											Background(t.Accent).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+										ui.Row(c).MinWidth(21).Height(21).Padding(0, 6).Radius(10.5).
+											Background(ex.Brand).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 											Role(ui.RoleStatus).Label(i18n.Tf("rooms.unread_count", map[string]any{"count": rm.UnreadMessageCount})).Children(func() {
-											ui.Text(c, fmt.Sprintf("%d", rm.UnreadMessageCount)).FontSize(10.5).FontWeight(700).TextColor(t.AccentText).NoWrap()
+											ui.Text(c, fmt.Sprintf("%d", rm.UnreadMessageCount)).FontSize(11).FontWeight(700).TextColor(ex.OnBrand).NoWrap()
 										})
 									}
 								})
 								if working || left {
-									ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(6).Children(func() {
+									ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(6).Padding(1, 0, 0, 0).Children(func() {
 										if working {
 											workLbl := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(i18n.T("rooms.working_dot")), "●"))
 											components.StatusDotPill(c, workLbl, components.ToneBrand)
@@ -660,59 +649,60 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 						}
 					})
 				}
-				ui.Box(c).FillWidth().Height(4)
 			})
 		})
 	})
 }
 
-func renderRoomAvatarMosaic(c *ui.Context, rm api.RoomListItem, working bool) {
+func renderRoomAvatarMosaic(c *ui.Context, rm api.RoomListItem, working bool, haloBg ui.Color) {
 	t := c.Theme()
 	ex := theme.Extra(t)
-	wrap := ui.Box(c).Size(40, 40).Shrink(0)
+	wrap := ui.Box(c).Size(46, 46).Shrink(0)
 	if working {
 		wrap.DrawOver(func(p *ui.Painter, r ui.Rect) {
-			dot := float32(8.5)
-			cx := r.X + r.W - 3
-			cy := r.Y + r.H - 3
-			p.Fill(ui.Rect{X: cx - dot/2 - 2, Y: cy - dot/2 - 2, W: dot + 4, H: dot + 4}, t.Surface, (dot+4)/2)
+			dot := float32(9.5)
+			cx := r.X + r.W - 4
+			cy := r.Y + r.H - 4
+			p.Fill(ui.Rect{X: cx - dot/2 - 2.2, Y: cy - dot/2 - 2.2, W: dot + 4.4, H: dot + 4.4}, haloBg, (dot+4.4)/2)
 			p.Fill(ui.Rect{X: cx - dot/2, Y: cy - dot/2, W: dot, H: dot}, ex.Brand, dot/2)
 		})
 	}
 	wrap.Children(func() {
-		switch len(rm.MemberPreview) {
-		case 0, 1:
-			components.AvatarBadge(c, rm.Name, 40)
-		case 2:
-			ui.Row(c).Size(40, 40).Radius(9).Background(ex.MutedBg).Border(0.75, ex.SubtleBorder).Padding(2.5, 2.5).Justify(ui.SpaceBetween).Children(func() {
-				ui.Column(c).FillHeight().Justify(ui.Start).Children(func() {
-					components.AvatarBadge(c, rm.MemberPreview[0].DisplayName, 18)
-				})
-				ui.Column(c).FillHeight().Justify(ui.End).Children(func() {
-					components.AvatarBadge(c, rm.MemberPreview[1].DisplayName, 18)
-				})
-			})
-		case 3:
-			ui.Column(c).Size(40, 40).Radius(9).Background(ex.MutedBg).Border(0.75, ex.SubtleBorder).Padding(2, 2).Gap(1.5).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
-				components.AvatarBadge(c, rm.MemberPreview[0].DisplayName, 17)
-				ui.Row(c).Gap(1.5).Justify(ui.Center).Children(func() {
-					components.AvatarBadge(c, rm.MemberPreview[1].DisplayName, 17)
-					components.AvatarBadge(c, rm.MemberPreview[2].DisplayName, 17)
-				})
-			})
-		default:
-			ui.Column(c).Size(40, 40).Radius(9).Background(ex.MutedBg).Border(0.75, ex.SubtleBorder).Padding(2, 2).Gap(1.5).Children(func() {
-				ui.Row(c).Gap(1.5).Children(func() {
-					components.AvatarBadge(c, rm.MemberPreview[0].DisplayName, 17)
-					components.AvatarBadge(c, rm.MemberPreview[1].DisplayName, 17)
-				})
-				ui.Row(c).Gap(1.5).Children(func() {
-					components.AvatarBadge(c, rm.MemberPreview[2].DisplayName, 17)
-					components.AvatarBadge(c, rm.MemberPreview[3].DisplayName, 17)
-				})
-			})
+		if rm.Kind == "direct" || len(rm.MemberPreview) <= 1 {
+			name := rm.Name
+			if rm.Kind != "direct" && len(rm.MemberPreview) == 1 && strings.TrimSpace(rm.MemberPreview[0].DisplayName) != "" {
+				name = rm.MemberPreview[0].DisplayName
+			}
+			components.AvatarBadge(c, name, 46)
+			return
 		}
+		// Overlapping circular duo-avatar cluster using crisp single-letter initials
+		// and a canvas cutout ring so overlapping circles never clip multi-letter text.
+		firstInitial := singleAvatarRune(rm.MemberPreview[0].DisplayName)
+		secondInitial := singleAvatarRune(rm.MemberPreview[1].DisplayName)
+		ui.Box(c).Size(46, 46).Children(func() {
+			ui.Row(c).Absolute().Left(0).Top(0).Size(30, 30).Radius(15).
+				Background(theme.AvatarColor(rm.MemberPreview[0].DisplayName)).
+				AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+				ui.Text(c, firstInitial).FontSize(12).FontWeight(600).TextColor(ex.OnAvatar).NoWrap()
+			})
+			ui.Row(c).Absolute().Right(0).Bottom(0).Size(32, 32).Radius(16).Background(haloBg).
+				Padding(2, 2).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+				ui.Row(c).Size(28, 28).Radius(14).
+					Background(theme.AvatarColor(rm.MemberPreview[1].DisplayName)).
+					AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+					ui.Text(c, secondInitial).FontSize(11.5).FontWeight(600).TextColor(ex.OnAvatar).NoWrap()
+				})
+			})
+		})
 	})
+}
+
+func singleAvatarRune(name string) string {
+	for _, r := range strings.TrimSpace(name) {
+		return strings.ToUpper(string(r))
+	}
+	return "?"
 }
 
 func (ctl *Controller) viewCatchUpSheet(c *ui.Context, snap state.Snapshot) {

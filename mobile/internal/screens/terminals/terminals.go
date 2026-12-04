@@ -94,6 +94,7 @@ type Screen struct {
 	overviewSearchOpen bool
 	overviewQuery      string
 	listScroll         ui.ScrollState
+	compScroll         ui.ScrollState
 	detailScroll       ui.ScrollState
 	plateToolbarScroll ui.ScrollState
 	detailKeysScroll   ui.ScrollState
@@ -648,8 +649,21 @@ func (s *Screen) viewTopActionRow(c *ui.Context, computers []api.LocalComputer, 
 	ex := theme.Extra(t)
 
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-		// Computer selector chips (scrollable for 3+ computers or 320px viewports).
-		ui.ScrollHorizontal(c).Grow(1).Basis(0).Children(func() {
+		// Computer selector chips (scrollable for 3+ computers or 320px viewports) with soft right-edge fade.
+		compScroll := ui.ScrollHorizontal(c).Grow(1).Basis(0).TrackScroll(&s.compScroll)
+		if s.compScroll.MaxX > 2 && s.compScroll.X < s.compScroll.MaxX-2 {
+			canvasBg := t.Background
+			compScroll.DrawOver(func(p *ui.Painter, r ui.Rect) {
+				p.FillGradient(ui.Rect{X: r.X + r.W - 22, Y: r.Y, W: 22, H: r.H}, ui.LinearGradient{
+					Angle: 90,
+					Stops: []ui.GradientStop{
+						{Color: canvasBg.Alpha(0), At: 0},
+						{Color: canvasBg, At: 1},
+					},
+				}, 0)
+			})
+		}
+		compScroll.Children(func() {
 			ui.Row(c).Gap(6).Padding(1, 1).AlignItems(ui.Center).Children(func() {
 				if len(computers) == 0 && activeCompID != "" {
 					components.StatusDotPill(c, activeCompID, components.ToneInfo)
@@ -659,13 +673,11 @@ func (s *Screen) viewTopActionRow(c *ui.Context, computers []api.LocalComputer, 
 					comp := comp
 					active := comp.ComputerID == activeCompID
 					online := strings.EqualFold(comp.Status, "online")
-					bg := t.Surface
+					bg := ex.MutedBg
 					fg := t.TextMuted
-					borderCol := ex.SubtleBorder
 					if active {
-						bg = ex.ElevatedBg
-						fg = t.Text
-						borderCol = t.Border
+						bg = t.Accent
+						fg = t.AccentText
 					}
 					dotCol := t.Success
 					if !online {
@@ -678,10 +690,10 @@ func (s *Screen) viewTopActionRow(c *ui.Context, computers []api.LocalComputer, 
 						bg = t.SurfacePressed
 					}
 					chip.Children(func() {
-						ui.Row(c).Height(30).Padding(0, 9).Radius(6).Background(bg).Border(0.75, borderCol).
-							AlignItems(ui.Center).Gap(5).Children(func() {
+						ui.Row(c).Height(32).Padding(0, 12).Radius(999).Background(bg).
+							AlignItems(ui.Center).Gap(6).Children(func() {
 							ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
-							ui.Text(c, comp.DisplayName).FontSize(12).FontWeight(500).TextColor(fg).NoWrap()
+							ui.Text(c, comp.DisplayName).FontSize(12.5).FontWeight(600).TextColor(fg).NoWrap()
 						})
 					})
 					if chip.Clicked() && !active {
@@ -701,12 +713,10 @@ func (s *Screen) viewTopActionRow(c *ui.Context, computers []api.LocalComputer, 
 			}
 
 			searchActive := s.overviewSearchOpen || strings.TrimSpace(s.overviewQuery) != ""
-			searchBg := ex.ElevatedBg
-			searchBorder := ex.SubtleBorder
+			searchBg := ex.MutedBg
 			searchFg := t.TextMuted
 			if searchActive {
 				searchBg = ex.BrandTint
-				searchBorder = ex.Brand.Alpha(0.35)
 				searchFg = ex.BrandText
 			}
 			searchBtn := ui.Row(c.Key("terminals_search_toggle")).Size(theme.TouchTarget, theme.TouchTarget).
@@ -716,7 +726,7 @@ func (s *Screen) viewTopActionRow(c *ui.Context, computers []api.LocalComputer, 
 				searchBg = t.SurfacePressed
 			}
 			searchBtn.Children(func() {
-				ui.Row(c).Size(32, 32).Radius(7).Background(searchBg).Border(0.75, searchBorder).
+				ui.Row(c).Size(34, 34).Radius(17).Background(searchBg).
 					AlignItems(ui.Center).Justify(ui.Center).Children(func() {
 					theme.IconBox(c, 15, searchFg, theme.IconSearch)
 				})
@@ -730,16 +740,15 @@ func (s *Screen) viewTopActionRow(c *ui.Context, computers []api.LocalComputer, 
 			}
 		}
 
-		// Compact Linear hairline sync button keeps computer chips unclipped on 390px viewports.
+		// Circular icon sync button keeps computer pills unclipped on 390px viewports.
 		syncLbl := i18n.T("common.sync")
 		if loading {
 			syncLbl = i18n.T("common.syncing")
 		}
-		refBg := ex.ElevatedBg
+		refBg := ex.MutedBg
 		refFg := t.TextMuted
-		refBorder := ex.SubtleBorder
 		if loading {
-			refBg, refFg, refBorder = DisabledButtonColors(t)
+			refBg, refFg, _ = DisabledButtonColors(t)
 		}
 		refBtn := ui.Row(c.Key("terminals_sync_btn")).Size(theme.TouchTarget, theme.TouchTarget).
 			AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
@@ -748,7 +757,7 @@ func (s *Screen) viewTopActionRow(c *ui.Context, computers []api.LocalComputer, 
 			refBg = t.SurfacePressed
 		}
 		refBtn.Children(func() {
-			ui.Row(c).Size(32, 32).Radius(7).Background(refBg).Border(0.75, refBorder).
+			ui.Row(c).Size(34, 34).Radius(17).Background(refBg).
 				AlignItems(ui.Center).Justify(ui.Center).Children(func() {
 				theme.IconBox(c, 15, refFg, theme.IconRefresh)
 			})
@@ -795,8 +804,8 @@ func (s *Screen) viewCoreSummaryStrip(c *ui.Context, st herdr.CoreStatus, terms 
 			"working": workingCount,
 		})
 	}
-	ui.Row(c).FillWidth().Padding(5, 10).Radius(7).Background(ex.MutedBg).Border(0.75, ex.SubtleBorder).
-		AlignItems(ui.Center).Gap(7).Children(func() {
+	ui.Row(c).FillWidth().Padding(8, 12).Radius(12).Background(ex.MutedBg).
+		AlignItems(ui.Center).Gap(8).Children(func() {
 		dotCol := t.Success
 		if blockedCount > 0 {
 			dotCol = t.Warning
@@ -844,11 +853,12 @@ func (s *Screen) viewMachineChips(c *ui.Context, machines []herdr.MachineView, t
 				active := s.machineFilter == opt.id
 				bg := ui.Transparent
 				fg := t.TextMuted
-				borderCol := ui.Transparent
 				if active {
 					bg = ex.ElevatedBg
+					if !t.Dark {
+						bg = t.Surface
+					}
 					fg = t.Text
-					borderCol = t.Border
 				}
 				chip := ui.Row(c.Key("mach_" + opt.id)).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
 					AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
@@ -857,9 +867,9 @@ func (s *Screen) viewMachineChips(c *ui.Context, machines []herdr.MachineView, t
 					bg = t.SurfacePressed
 				}
 				chip.Children(func() {
-					pill := ui.Row(c).Height(28).Padding(0, 9).Radius(6).Background(bg).AlignItems(ui.Center).Gap(5)
-					if active {
-						pill.Border(0.75, borderCol)
+					pill := ui.Row(c).Height(30).Padding(0, 12).Radius(999).Background(bg).AlignItems(ui.Center).Gap(5)
+					if active && !t.Dark {
+						pill.Shadow(0, 1, 3, 0, ex.CardShadow)
 					}
 					pill.Children(func() {
 						if opt.remote {
@@ -911,12 +921,9 @@ func (s *Screen) viewBlockedInbox(c *ui.Context, blocked []herdr.Terminal, m lay
 			draft := s.blockedDraftFor(term.Address)
 			busy := s.isBusy(term.Address)
 
-			card := ui.Column(c.Key("blocked_"+term.Address)).FillWidth().Background(t.Surface).Radius(10).Clip().
-				Padding(13, 14, 13, 15).Gap(9)
+			card := ui.Column(c.Key("blocked_"+term.Address)).FillWidth().Background(t.Surface).Radius(20).Clip().
+				Padding(16, 16, 16, 16).Gap(11)
 			components.ApplyCardElevation(card, t)
-			card.DrawOver(func(p *ui.Painter, r ui.Rect) {
-				p.Fill(ui.Rect{X: r.X, Y: r.Y + 8, W: 2, H: r.H - 16}, ex.Brand, 1)
-			})
 			card.Children(func() {
 				// Identity header: name/address + app + machine + Inspect button.
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
@@ -946,7 +953,7 @@ func (s *Screen) viewBlockedInbox(c *ui.Context, blocked []herdr.Terminal, m lay
 				s.viewTerminalBadges(c, term)
 
 				// OSC 7501 approval message, optional detail, & cwd.
-				ui.Column(c).FillWidth().Padding(9, 11).Radius(7).Background(ex.MutedBg).Border(0.75, ex.SubtleBorder).Gap(4).Children(func() {
+				ui.Column(c).FillWidth().Padding(12, 14).Radius(14).Background(ex.MutedBg).Gap(4).Children(func() {
 					ui.Text(c, msg).FontSize(13).FontWeight(600).LineHeight(1.36).TextColor(t.Text)
 					if det := strings.TrimSpace(st.Detail); det != "" {
 						ui.Text(c, det).FontSize(12).LineHeight(1.35).TextColor(t.TextMuted).MaxLines(2)
@@ -1056,7 +1063,7 @@ func (s *Screen) viewTerminalCard(c *ui.Context, term herdr.Terminal, isChild bo
 		if isChild {
 			ui.Box(c).Width(2).Background(ex.SubtleBorder).Radius(1).Shrink(0)
 		}
-		card := ui.Column(c).Grow(1).Basis(0).Background(t.Surface).Radius(10).Padding(12, 14).Gap(7).
+		card := ui.Column(c).Grow(1).Basis(0).Background(t.Surface).Radius(18).Padding(14, 16).Gap(8).
 			Role(ui.RoleButton).Label(i18n.Tf("terminals.list.row_a11y", map[string]any{
 			"name":   term.DisplayName(),
 			"status": i18n.StatusLabel(st.State),
@@ -1118,18 +1125,20 @@ func (s *Screen) viewTerminalCard(c *ui.Context, term herdr.Terminal, isChild bo
 func quickKeyButton(c *ui.Context, keyID, label string, primary, disabled bool) ui.Element {
 	t := c.Theme()
 	ex := theme.Extra(t)
-	var bg, fg, borderCol ui.Color
+	var bg, fg ui.Color
 	switch {
 	case disabled:
-		bg, fg, borderCol = DisabledButtonColors(t)
+		bg, fg, _ = DisabledButtonColors(t)
 	case primary:
 		bg = t.Accent
 		fg = t.AccentText
-		borderCol = t.Accent
 	default:
-		bg = ex.ElevatedBg
+		if t.Dark {
+			bg = ex.ElevatedBg
+		} else {
+			bg = ex.MutedBg
+		}
 		fg = t.Text
-		borderCol = t.Border
 	}
 
 	btn := ui.Row(c.Key(keyID)).MinHeight(44).MinWidth(44).
@@ -1143,15 +1152,8 @@ func quickKeyButton(c *ui.Context, keyID, label string, primary, disabled bool) 
 		}
 	}
 	btn.Children(func() {
-		keyCap := ui.Row(c).Height(32).MinWidth(38).Padding(0, 8).Radius(6).Background(bg).
-			Border(0.75, borderCol).AlignItems(ui.Center).Justify(ui.Center)
-		if primary && !disabled {
-			hi := ex.AccentHighlight
-			keyCap.DrawOver(func(p *ui.Painter, r ui.Rect) {
-				p.Fill(ui.Rect{X: r.X + 4, Y: r.Y + 0.5, W: r.W - 8, H: 1}, hi, 0.5)
-			})
-		}
-		keyCap.Children(func() {
+		ui.Row(c).Height(34).MinWidth(38).Padding(0, 8).Radius(10).Background(bg).
+			AlignItems(ui.Center).Justify(ui.Center).Children(func() {
 			ui.Text(c, label).Font("monospace").FontSize(12).FontWeight(600).TextColor(fg).NoWrap()
 		})
 	})
@@ -1160,26 +1162,18 @@ func quickKeyButton(c *ui.Context, keyID, label string, primary, disabled bool) 
 
 func sendTouchButton(c *ui.Context, keyID, label string, disabled bool) ui.Element {
 	t := c.Theme()
-	ex := theme.Extra(t)
-	var bg, fg, borderCol ui.Color
+	var bg, fg ui.Color
 	if disabled {
-		bg, fg, borderCol = DisabledButtonColors(t)
+		bg, fg, _ = DisabledButtonColors(t)
 	} else {
 		bg = t.Accent
 		fg = t.AccentText
-		borderCol = t.Accent
 	}
-	btn := ui.Row(c.Key(keyID)).MinHeight(44).MinWidth(60).Padding(9, 13).Radius(7).Background(bg).
-		Border(0.75, borderCol).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+	btn := ui.Row(c.Key(keyID)).MinHeight(44).MinWidth(64).Padding(10, 16).Radius(999).Background(bg).
+		AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 		Role(ui.RoleButton).Label(label).Disabled(disabled)
-	if !disabled {
-		hi := ex.AccentHighlight
-		btn.DrawOver(func(p *ui.Painter, r ui.Rect) {
-			p.Fill(ui.Rect{X: r.X + 6, Y: r.Y + 0.5, W: r.W - 12, H: 1}, hi, 0.5)
-		})
-		if btn.Pressed() {
-			btn.Background(t.AccentPressed).Scale(0.985, 0.985)
-		}
+	if !disabled && btn.Pressed() {
+		btn.Background(t.AccentPressed).Scale(0.985, 0.985)
 	}
 	btn.Children(func() {
 		ui.Text(c, label).FontSize(13).FontWeight(600).TextColor(fg).NoWrap()

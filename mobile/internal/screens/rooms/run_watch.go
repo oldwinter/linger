@@ -129,21 +129,21 @@ func (ctl *Controller) ViewRunWatch(c *ui.Context, snap state.Snapshot, roomID, 
 	isLive := runMeta == nil || runMeta.Status == "active"
 
 	ui.Scroll(c).FillWidth().Grow(1).Basis(0).Children(func() {
-		ui.Column(c).FillWidth().Padding(12, 14, 24, 14).Gap(12).Children(func() {
-			// Run Hero Card & Balanced Remote Controls
-			hero := ui.Column(c).FillWidth().Background(t.Surface).Radius(10).Padding(14, 14).Gap(10)
+		ui.Column(c).FillWidth().Padding(14, 16, 28, 16).Gap(14).Children(func() {
+			// Run Hero Card & Balanced 2-Column Pill Controls
+			hero := ui.Column(c).FillWidth().Background(t.Surface).Radius(20).Padding(16, 16).Gap(12)
 			components.ApplyCardElevation(hero, t)
 			hero.Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
-					components.AvatarBadge(c, agentName, 40)
+					components.AvatarBadge(c, agentName, 44)
 					ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
-						ui.Text(c, agentName).FontSize(16.5).FontWeight(600).LetterSpacing(-0.2).TextColor(t.Text).MaxLines(1)
-						ui.Text(c, i18n.Tf("run.header", map[string]any{"id": runID, "status": elapsed})).FontSize(12).TextColor(t.TextMuted).MaxLines(1)
+						ui.Text(c, agentName).FontSize(17.5).FontWeight(600).LetterSpacing(-0.25).TextColor(t.Text).MaxLines(1)
+						ui.Text(c, i18n.Tf("run.header", map[string]any{"id": runID, "status": elapsed})).FontSize(12.5).TextColor(t.TextMuted).MaxLines(1)
 					})
 					components.StatusDotPill(c, i18n.StatusLabel(statusLabel), statusTone)
 				})
 				if statusDetail != "" {
-					ui.Text(c, statusDetail).FontSize(13).LineHeight(1.35).TextColor(t.TextMuted)
+					ui.Text(c, statusDetail).FontSize(13.5).LineHeight(1.4).TextColor(t.TextMuted)
 				}
 				if failureCode != "" {
 					components.ErrorInline(c, i18n.Tf("run.failure_prefix", map[string]any{"err": failureCode}), nil)
@@ -160,21 +160,23 @@ func (ctl *Controller) ViewRunWatch(c *ui.Context, snap state.Snapshot, roomID, 
 						ctl.openBackgroundTasks(roomID)
 					}
 				})
-				histBtn := components.SecondaryTouchButton(c, i18n.T("run.history_btn"), false)
-				histBtn.FillWidth().MinHeight(theme.TouchTarget)
-				if histBtn.Clicked() {
-					components.HapticLight()
-					ctl.openRunHistory(roomID)
-				}
-				stopBtn := components.DangerTouchButton(c, i18n.T("run.stop_run"), runMeta != nil && runMeta.Status != "active")
-				stopBtn.FillWidth().MinHeight(theme.TouchTarget)
-				if stopBtn.Clicked() {
-					ctl.mu.Lock()
-					ctl.watchRoomID = roomID
-					ctl.watchRunID = runID
-					ctl.cancelConfirmOpen = true
-					ctl.mu.Unlock()
-				}
+				ui.Row(c).FillWidth().Gap(8).Children(func() {
+					histBtn := components.SecondaryTouchButton(c, i18n.T("run.history_btn"), false)
+					histBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget)
+					if histBtn.Clicked() {
+						components.HapticLight()
+						ctl.openRunHistory(roomID)
+					}
+					stopBtn := components.DangerTouchButton(c, i18n.T("run.stop_run"), runMeta != nil && runMeta.Status != "active")
+					stopBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget)
+					if stopBtn.Clicked() {
+						ctl.mu.Lock()
+						ctl.watchRoomID = roomID
+						ctl.watchRunID = runID
+						ctl.cancelConfirmOpen = true
+						ctl.mu.Unlock()
+					}
+				})
 				if unconfirmedCount > 0 || (runMeta != nil && runMeta.Status != "active") {
 					redeliverBtn := components.SecondaryTouchButton(c, i18n.T("run.redeliver_inputs"), false)
 					redeliverBtn.FillWidth().MinHeight(theme.TouchTarget)

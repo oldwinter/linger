@@ -335,8 +335,8 @@ func (s *Screen) viewDetailForAddress(c *ui.Context, addr string) {
 		// Compact terminal identity & transport control header (no duplicate back button;
 		// Shell's top bar owns single-tap back navigation on /live/terminals/{address...}).
 		layout.ReadableWrap(c, m.ReadableMaxWidth, func() {
-			ui.Column(c).FillWidth().Padding(8, 14, 8, 14).Gap(6).Shrink(0).
-				BorderWidth(0, 0, 0.75, 0).BorderColor(ex.Divider).Children(func() {
+			ui.Column(c).FillWidth().Padding(10, 16, 10, 16).Gap(8).Shrink(0).
+				BorderWidth(0, 0, 0.5, 0).BorderColor(ex.Divider).Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 					ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
 						ui.Text(c, term.DisplayName()).FontSize(16.5).FontWeight(700).LetterSpacing(-0.2).TextColor(t.Text).MaxLines(1)
@@ -356,7 +356,7 @@ func (s *Screen) viewDetailForAddress(c *ui.Context, addr string) {
 						streamLbl = i18n.T("terminals.detail.detach_btn")
 					}
 					liveDisabled := term.IsFinished()
-					liveBg := ex.ElevatedBg
+					liveBg := ex.MutedBg
 					liveFg := t.Text
 					if liveDisabled {
 						liveBg, liveFg, _ = DisabledButtonColors(t)
@@ -364,14 +364,9 @@ func (s *Screen) viewDetailForAddress(c *ui.Context, addr string) {
 						liveBg = t.Accent
 						liveFg = t.AccentText
 					}
-					liveBtn := ui.Row(c.Key("detail_live_toggle")).MinHeight(theme.TouchTarget).Padding(6, 12).Radius(7).
+					liveBtn := ui.Row(c.Key("detail_live_toggle")).MinHeight(theme.TouchTarget).Padding(6, 14).Radius(999).
 						Background(liveBg).AlignItems(ui.Center).Justify(ui.Center).Gap(6).Shrink(0).
 						Role(ui.RoleButton).Label(streamLbl).Checked(attActive).Disabled(liveDisabled)
-					if !liveDisabled && !attActive {
-						components.ApplyCardElevation(liveBtn, t)
-					} else if liveDisabled {
-						liveBtn.Border(0.75, ex.SubtleBorder)
-					}
 					if !liveDisabled && liveBtn.Pressed() {
 						liveBtn.Scale(0.97, 0.97)
 					}
@@ -401,7 +396,7 @@ func (s *Screen) viewDetailForAddress(c *ui.Context, addr string) {
 						(term.EffectiveMachine() == "" || term.EffectiveMachine() == "local") {
 						clNow, _, _ := s.activeClient()
 						if clNow != nil && clNow.API() != nil && clNow.API().Mode() == api.AuthModeCompanion {
-							wsBg := ex.ElevatedBg
+							wsBg := ex.MutedBg
 							wsBtn := ui.Row(c.Key("detail_open_ws")).Size(theme.TouchTarget, theme.TouchTarget).
 								AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 								Role(ui.RoleButton).Label(i18n.T("ws.open_from_term"))
@@ -409,7 +404,7 @@ func (s *Screen) viewDetailForAddress(c *ui.Context, addr string) {
 								wsBg = t.SurfacePressed
 							}
 							wsBtn.Children(func() {
-								ui.Row(c).Size(32, 32).Radius(7).Background(wsBg).Border(0.75, ex.SubtleBorder).
+								ui.Row(c).Size(34, 34).Radius(17).Background(wsBg).
 									AlignItems(ui.Center).Justify(ui.Center).Children(func() {
 									theme.IconBox(c, 15, t.TextMuted, theme.IconFolder)
 								})
@@ -435,8 +430,7 @@ func (s *Screen) viewDetailForAddress(c *ui.Context, addr string) {
 					if msg == "" {
 						msg = i18n.T("terminals.blocked.prompt_fallback")
 					}
-					ui.Column(c).FillWidth().Padding(9, 11).Radius(8).Background(ex.MutedBg).
-						Border(0.75, ex.SubtleBorder).Gap(2).Children(func() {
+					ui.Column(c).FillWidth().Padding(11, 13).Radius(14).Background(ex.MutedBg).Gap(3).Children(func() {
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 							ui.Text(c, i18n.T("terminals.detail.blocked_label")).FontSize(11).FontWeight(600).TextColor(ex.BrandText)
 							if kind := strings.TrimSpace(st.Kind); kind != "" {
@@ -456,8 +450,7 @@ func (s *Screen) viewDetailForAddress(c *ui.Context, addr string) {
 						}
 					}
 				} else if pct, hasProg := st.ProgressPercent(); hasProg && !term.IsFinished() {
-					ui.Column(c).FillWidth().Padding(8, 10).Radius(8).Background(ex.MutedBg).
-						Border(0.75, ex.SubtleBorder).Gap(5).Children(func() {
+					ui.Column(c).FillWidth().Padding(10, 12).Radius(14).Background(ex.MutedBg).Gap(6).Children(func() {
 						if msg := strings.TrimSpace(st.Msg); msg != "" {
 							ui.Text(c, msg).FontSize(12).FontWeight(500).TextColor(t.Text).MaxLines(1)
 						}
@@ -490,8 +483,8 @@ func (s *Screen) viewDetailForAddress(c *ui.Context, addr string) {
 		})
 
 		// Monospace screen & scrollback plate with integrated toolbar (stream beacon, wrap/scroll, jump-to-bottom).
-		ui.Box(c).FillWidth().Grow(1).Basis(0).Padding(8, 12, 8, 12).Children(func() {
-			frame := ui.Column(c).Fill().Background(plateCol.Bg).Radius(10).Border(0.75, plateCol.Border).Clip()
+		ui.Box(c).FillWidth().Grow(1).Basis(0).Padding(10, 14, 10, 14).Children(func() {
+			frame := ui.Column(c).Fill().Background(plateCol.Bg).Radius(18).Border(0.5, plateCol.Border).Clip()
 			if m.ReadableMaxWidth > 0 {
 				frame.MaxWidth(m.ReadableMaxWidth).AlignSelf(ui.Center)
 			}
@@ -676,8 +669,8 @@ func (s *Screen) viewDetailForAddress(c *ui.Context, addr string) {
 		})
 
 		// Bottom live control dock: >=44pt quick keys + prompt composer + confirmed Interrupt / Kill / Remove.
-		ui.Column(c).FillWidth().Background(t.Surface).Padding(8, 12, 10, 12).Gap(8).Shrink(0).
-			BorderWidth(0.75, 0, 0, 0).BorderColor(ex.SubtleBorder).Children(func() {
+		ui.Column(c).FillWidth().Background(t.Surface).Padding(9, 12, 11, 12).Gap(8).Shrink(0).
+			BorderWidth(0.5, 0, 0, 0).BorderColor(ex.Divider).Children(func() {
 			layout.ReadableWrap(c, m.ReadableMaxWidth, func() {
 				ui.Column(c).FillWidth().Gap(8).Children(func() {
 					// Quick key row (>=44pt height & width; fits Enter, Esc, y, n, Ctrl+C, Up, Down unclipped on 390px,
@@ -812,7 +805,7 @@ func plateToolbarButton(c *ui.Context, keyID, displayLabel, a11yLabel string, ch
 		btn.Scale(0.96, 0.96)
 	}
 	btn.Children(func() {
-		pill := ui.Row(c).Height(28).Padding(0, 8).Radius(6).Background(plateCol.PillBg).
+		pill := ui.Row(c).Height(28).Padding(0, 11).Radius(999).Background(plateCol.PillBg).
 			AlignItems(ui.Center).Justify(ui.Center)
 		if checked {
 			pill.Border(0.75, plateCol.Ink.Alpha(0.35))

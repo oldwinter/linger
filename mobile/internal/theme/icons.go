@@ -16,13 +16,18 @@ func iconStrokeWidth(r ui.Rect) float32 {
 	return w
 }
 
-// IconBrandMark draws the signature LingerX Linear-obsidian squircle, crisp curve, and indigo orb.
+// IconBrandMark draws the signature LingerX obsidian squircle, crisp curve, and luminous cobalt orb.
 func IconBrandMark(p *ui.Painter, r ui.Rect, _ ui.Color) {
-	rad := r.W * 0.24
-	p.Fill(r, ui.Hex("#111318"), rad)
-	p.Stroke(r, ui.RGBA(255, 255, 255, 0.14), rad, 1)
+	rad := r.W * 0.26
+	p.FillGradient(r, ui.LinearGradient{
+		From:  ui.Hex("#1E1D1C"),
+		To:    ui.Hex("#0E0E0D"),
+		Angle: 155,
+		Oklab: true,
+	}, rad)
+	p.Stroke(r, ui.RGBA(255, 253, 248, 0.14), rad, 1)
 
-	// Sculpted white L-curve matching mobile/resources/icon.png.
+	// Sculpted warm-ivory L-curve matching mobile/resources/icon.png.
 	var curve ui.Path
 	x0 := r.X + r.W*0.23
 	y0 := r.Y + r.H*0.23
@@ -40,13 +45,18 @@ func IconBrandMark(p *ui.Painter, r ui.Rect, _ ui.Color) {
 		LineTo(x0+cr, y1).
 		QuadTo(x0, y1, x0, y1-cr).
 		Close()
-	p.FillPath(&curve, ui.Hex("#F7F8F8"))
+	p.FillPath(&curve, ui.Hex("#F5F4F0"))
 
-	// Luminous Linear indigo orb.
-	orbD := r.W * 0.22
+	// Luminous cobalt orb.
+	orbD := r.W * 0.23
 	orbX := r.X + r.W*0.58 - orbD/2
 	orbY := r.Y + r.H*0.42 - orbD/2
-	p.Fill(ui.Rect{X: orbX, Y: orbY, W: orbD, H: orbD}, ui.Hex("#5E6AD2"), orbD/2)
+	p.FillGradient(ui.Rect{X: orbX, Y: orbY, W: orbD, H: orbD}, ui.LinearGradient{
+		From:  ui.Hex("#5B94FF"),
+		To:    ui.Hex("#2563EB"),
+		Angle: 145,
+		Oklab: true,
+	}, orbD/2)
 }
 
 // IconRooms draws an editorial rounded chat bubble icon for the Rooms tab.
@@ -86,12 +96,11 @@ func IconLive(p *ui.Painter, r ui.Rect, color ui.Color) {
 	p.StrokePath(&path, sw, color)
 }
 
-// IconLiveActive draws a highlighted pulse waveform with an indigo beacon dot for the active Live tab.
+// IconLiveActive draws a highlighted pulse waveform with a crisp active beacon dot for the Live tab.
 func IconLiveActive(p *ui.Painter, r ui.Rect, color ui.Color) {
-	p.Fill(ui.Rect{X: r.X + r.W*0.12, Y: r.Y + r.H*0.16, W: r.W * 0.76, H: r.H * 0.68}, color.Alpha(0.12), r.W*0.22)
 	IconLive(p, r, color)
-	dot := r.W * 0.16
-	p.Fill(ui.Rect{X: r.X + r.W*0.82 - dot/2, Y: r.Y + r.H*0.24 - dot/2, W: dot, H: dot}, ui.Hex("#5E6AD2"), dot/2)
+	dot := r.W * 0.18
+	p.Fill(ui.Rect{X: r.X + r.W*0.82 - dot/2, Y: r.Y + r.H*0.24 - dot/2, W: dot, H: dot}, ui.Hex("#3B82F6"), dot/2)
 }
 
 // IconWork draws a refined rounded checklist card icon for the Work tab.
@@ -144,18 +153,18 @@ func IconMore(p *ui.Painter, r ui.Rect, color ui.Color) {
 	p.Stroke(ui.Rect{X: x0 + s + gap, Y: y0 + s + gap, W: s, H: s}, color, rad, sw)
 }
 
-// IconMoreActive draws a duotone four-squircle icon with an indigo accent for the active More tab.
+// IconMoreActive draws a duotone four-squircle icon with a crisp cobalt accent for the active More tab.
 func IconMoreActive(p *ui.Painter, r ui.Rect, color ui.Color) {
 	s := r.W * 0.28
 	gap := r.W * 0.14
 	x0 := r.X + (r.W-2*s-gap)/2
 	y0 := r.Y + (r.H-2*s-gap)/2
-	rad := s * 0.34
+	rad := s * 0.36
 	p.Fill(ui.Rect{X: x0, Y: y0, W: s, H: s}, color.Alpha(0.18), rad)
 	p.Fill(ui.Rect{X: x0, Y: y0 + s + gap, W: s, H: s}, color.Alpha(0.18), rad)
 	p.Fill(ui.Rect{X: x0 + s + gap, Y: y0 + s + gap, W: s, H: s}, color.Alpha(0.18), rad)
 	IconMore(p, r, color)
-	p.Fill(ui.Rect{X: x0 + s + gap, Y: y0, W: s, H: s}, ui.Hex("#5E6AD2"), rad)
+	p.Fill(ui.Rect{X: x0 + s + gap, Y: y0, W: s, H: s}, ui.Hex("#3B82F6"), rad)
 }
 
 // IconIssueOpen draws Linear's crisp hollow todo status ring.
@@ -597,6 +606,19 @@ func IconShare(p *ui.Painter, r ui.Rect, color ui.Color) {
 		LineTo(r.X+r.W*0.78, r.Y+r.H*0.82).
 		LineTo(r.X+r.W*0.78, r.Y+r.H*0.52)
 	p.StrokePath(&tray, sw, color)
+}
+
+// IconPhoneOff draws a crisp downward hang-up handset icon for live voice call termination.
+func IconPhoneOff(p *ui.Painter, r ui.Rect, color ui.Color) {
+	sw := iconStrokeWidth(r) * 1.15
+	var arch ui.Path
+	arch.Cap(ui.RoundCap).Join(ui.RoundJoin)
+	arch.MoveTo(r.X+r.W*0.14, r.Y+r.H*0.58).
+		QuadTo(r.X+r.W*0.50, r.Y+r.H*0.30, r.X+r.W*0.86, r.Y+r.H*0.58)
+	p.StrokePath(&arch, sw*1.2, color)
+	// Rounded handset tips
+	p.Line(r.X+r.W*0.14, r.Y+r.H*0.58, r.X+r.W*0.24, r.Y+r.H*0.66, sw*1.15, color)
+	p.Line(r.X+r.W*0.86, r.Y+r.H*0.58, r.X+r.W*0.76, r.Y+r.H*0.66, sw*1.15, color)
 }
 
 // IconBox renders a sized icon inside a layout box.

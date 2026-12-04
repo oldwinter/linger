@@ -21,13 +21,16 @@ import (
 )
 
 type fakeADBRunner struct {
-	mu          sync.Mutex
-	cameraGrant bool
-	screen      string // connect, permission, deeplink, rooms, live, work, library, more
-	deepLinkURI string
-	validPNG    []byte
-	gw          *Gateway
-	commands    []string
+	mu                     sync.Mutex
+	cameraGrant            bool
+	screen                 string // connect, permission, recovery_requesting, recovery_denied, deeplink, rooms, live, work, library, more
+	deepLinkURI            string
+	validPNG               []byte
+	gw                     *Gateway
+	commands               []string
+	showRecoveryAfterDeny  bool
+	recoveryCloseTapsLeft  int
+	recoveryDumpsBeforeEnd int
 }
 
 func newFakeADBRunner(t *testing.T, gw *Gateway) *fakeADBRunner {
@@ -144,6 +147,13 @@ func (f *fakeADBRunner) handleShell(ctx context.Context, cmd string) ([]byte, er
 	case strings.HasPrefix(cmd, "uiautomator dump"):
 		return []byte("UI hierchary dumped to: /sdcard/linger_e2e_dump.xml\n"), nil
 	case strings.HasPrefix(cmd, "cat /sdcard/linger_e2e_dump.xml"):
+		// Simulate async PhaseRequestingPermission -> PhasePermissionDenied layout shift.
+		if f.screen == "recovery_requesting" {
+			f.recoveryDumpsBeforeEnd--
+			if f.recoveryDumpsBeforeEnd <= 0 {
+				f.screen = "recovery_denied"
+			}
+		}
 		return []byte(f.currentXML()), nil
 	case strings.HasPrefix(cmd, "input tap"):
 		f.handleTapLocked(ctx, cmd)
@@ -185,7 +195,22 @@ func (f *fakeADBRunner) handleTapLocked(ctx context.Context, cmd string) {
 			f.screen = "permission"
 		}
 	case "permission":
-		f.screen = "connect"
+		if f.showRecoveryAfterDeny {
+			f.screen = "recovery_requesting"
+			f.recoveryDumpsBeforeEnd = 1
+		} else {
+			f.screen = "connect"
+		}
+	case "recovery_requesting":
+		// Tapping stale requesting-phase coordinates while modal transitions does not dismiss.
+	case "recovery_denied":
+		// Close button sits at [780,460][980,580]; require hitting it and tolerate dropped first tap.
+		if x >= 780 && x <= 980 && y >= 460 && y <= 580 {
+			f.recoveryCloseTapsLeft--
+			if f.recoveryCloseTapsLeft <= 0 {
+				f.screen = "connect"
+			}
+		}
 	case "deeplink":
 		// Simulate the app completing real TLS 1.3 pairing against the live local Gateway!
 		gw := f.gw
@@ -246,6 +271,15 @@ func (f *fakeADBRunner) currentXML() string {
   <node text="Allow LingerX to take pictures?" package="com.android.permissioncontroller" class="android.widget.TextView" bounds="[80,900][1000,1040]" />
   <node text="Don't allow" resource-id="com.android.permissioncontroller:id/permission_deny_button" package="com.android.permissioncontroller" class="android.widget.Button" clickable="true" enabled="true" bounds="[120,1260][960,1380]" />
 </hierarchy>`
+	case "recovery_requesting":
+		body = `
+    <node text="QR Code Scanner" class="android.view.View" package="dev.oldwinter.lingerx.mobile" bounds="[80,720][700,800]" />
+    <node text="Close" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="[780,720][980,840]" />`
+	case "recovery_denied":
+		body = `
+    <node text="QR Code Scanner" class="android.view.View" package="dev.oldwinter.lingerx.mobile" bounds="[80,460][700,540]" />
+    <node text="Camera Access Needed" class="android.view.View" package="dev.oldwinter.lingerx.mobile" bounds="[80,560][960,640]" />
+    <node text="Close" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="[780,460][980,580]" />`
 	case "deeplink":
 		body = fmt.Sprintf(`
     <node text="%s" class="android.view.View" package="%s" bounds="[60,400][1000,480]" />
@@ -415,6 +449,36 @@ func TestRunnerFailsOnFatalLogcatCrash(t *testing.T) {
 	}
 	if rep.Passed || len(rep.FatalFindings) == 0 {
 		t.Fatalf("expected Passed=false and FatalFindings populated, got %+v", rep)
+	}
+}
+
+func TestRunnerRetriesDismissingShiftingCameraRecoveryModal(t *testing.T) {
+	fakeADB := newFakeADBRunner(t, nil)
+	fakeADB.showRecoveryAfterDeny = true
+	fakeADB.recoveryCloseTapsLeft = 2 // First tap dropped/missed; retry loop must succeed.
+
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts-recovery")
+	var logBuf bytes.Buffer
+	r := NewRunner(Config{
+		ArtifactsDir:      artifactsDir,
+		StepTimeout:       5 * time.Second,
+		DisableAnimations: true,
+		SkipInstall:       true,
+		SkipPairing:       true,
+		SkipTabs:          true,
+	}, fakeADB, &logBuf)
+	r.PollInterval = 10 * time.Millisecond
+	r.SettleDelay = 10 * time.Millisecond
+
+	rep, err := r.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Runner.Run failed on shifting recovery modal: %v\nlog:\n%s", err, logBuf.String())
+	}
+	if !rep.Passed {
+		t.Fatalf("expected Passed=true, got %+v", rep)
+	}
+	if _, err := os.Stat(filepath.Join(artifactsDir, "02a-camera-recovery-modal.png")); err != nil {
+		t.Fatalf("expected 02a-camera-recovery-modal.png artifact: %v", err)
 	}
 }
 

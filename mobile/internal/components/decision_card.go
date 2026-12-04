@@ -176,13 +176,13 @@ func EdgeTriageStrip(c *ui.Context, res edgemodel.DecisionTriageResult) {
 		tone = ToneWarning
 		badgeLbl = i18n.T("edge.triage.review")
 	}
-	bg, fg := toneColors(t, tone)
+	bg, _ := toneColors(t, tone)
 	ms := res.LatencyMs
 	if ms < 1 {
 		ms = 1
 	}
-	ui.Column(c).FillWidth().Padding(8, 10).Radius(8).Background(bg).
-		Border(0.75, fg.Alpha(0.24)).Gap(4).
+	ui.Column(c).FillWidth().Padding(10, 12).Radius(14).Background(bg).
+		Gap(5).
 		Role(ui.RoleStatus).Label(i18n.Tf("edge.triage.a11y", map[string]any{"risk": badgeLbl})).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
 			StatusDotPill(c, badgeLbl, tone)
@@ -219,46 +219,37 @@ func DecisionCardView(
 	busy := busyAction != ""
 
 	statusTone := ToneNeutral
-	accentRail := ex.SubtleBorder
 	switch strings.ToLower(card.Status) {
 	case "pending", "open", "waiting", "requested":
 		statusTone = ToneBrand
-		accentRail = ex.Brand
 	case "approved", "succeeded", "answered", "consumed", "connected", "configured", "granted":
 		statusTone = ToneSuccess
-		accentRail = t.Success
 	case "denied", "failed", "expired":
 		statusTone = ToneDanger
-		accentRail = t.Danger
 	case "executing", "authorizing":
 		statusTone = ToneInfo
-		accentRail = ex.Info
 	}
 
 	showSourceRoomChip := cb.ShowSourceRoomChip && roomName != "" && cb.OnJumpToRoom != nil
-	topPad := float32(12)
+	topPad := float32(16)
 	if showSourceRoomChip {
-		topPad = 6
+		topPad = 10
 	}
 
-	outer := ui.Column(c.Key(card.DecisionID)).FillWidth().Background(t.Surface).Radius(10).Clip().
-		Padding(topPad, 14, 12, 16).Gap(9).
+	outer := ui.Column(c.Key(card.DecisionID)).FillWidth().Background(t.Surface).Radius(18).Clip().
+		Padding(topPad, 16, 16, 16).Gap(11).
 		Role(ui.RoleGroup).Label(i18n.Tf("decision.a11y_header", map[string]any{"kind": i18n.DecisionKindLabel(card.Kind), "title": card.Title}))
 	ApplyCardElevation(outer, t)
-	outer.DrawOver(func(p *ui.Painter, r ui.Rect) {
-		alpha := float32(0.85)
-		if !pending {
-			alpha = 0.45
-		}
-		p.Fill(ui.Rect{X: r.X, Y: r.Y + 10, W: 2, H: r.H - 20}, accentRail.Alpha(alpha), 1)
-	})
 
 	return outer.Children(func() {
-		// Header row: kind eyebrow + status dot pill + optional jump-to-room link
+		// Header row: requester avatar + kind eyebrow + borderless status pill + optional room jump pill
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-			ui.Row(c).Wrap().AlignItems(ui.Center).Gap(6).Grow(1).Basis(0).Children(func() {
-				ui.Text(c, i18n.DecisionKindLabel(card.Kind)).FontSize(11).FontWeight(600).
-					LetterSpacing(0.35).TextColor(ex.TextSubtle).NoWrap()
+			ui.Row(c).Wrap().AlignItems(ui.Center).Gap(7).Grow(1).Basis(0).Children(func() {
+				if card.Requester.DisplayName != "" {
+					AvatarBadge(c, card.Requester.DisplayName, 22)
+				}
+				ui.Text(c, i18n.DecisionKindLabel(card.Kind)).FontSize(12).FontWeight(600).
+					LetterSpacing(0.15).TextColor(ex.TextSubtle).NoWrap()
 				StatusDotPill(c, i18n.StatusLabel(card.Status), statusTone)
 			})
 			if showSourceRoomChip {
@@ -270,9 +261,9 @@ func DecisionCardView(
 					if jump.Pressed() {
 						bg = t.SurfacePressed
 					}
-					ui.Row(c).Height(28).MaxWidth(156).Padding(0, 8).Radius(6).Background(bg).
-						Border(0.75, ex.SubtleBorder).AlignItems(ui.Center).Gap(3).Children(func() {
-						ui.Text(c, roomName).FontSize(11.5).FontWeight(500).TextColor(t.Text).
+					ui.Row(c).Height(28).MaxWidth(156).Padding(0, 10).Radius(999).Background(bg).
+						AlignItems(ui.Center).Gap(3.5).Children(func() {
+						ui.Text(c, roomName).FontSize(12).FontWeight(600).TextColor(t.Text).
 							MaxLines(1).Shrink(1)
 						theme.IconBox(c, 11, t.TextMuted, theme.IconChevronRight)
 					})
@@ -283,15 +274,15 @@ func DecisionCardView(
 			}
 		})
 
-		// Card title & requester
-		ui.Column(c).FillWidth().Gap(3).Children(func() {
-			ui.Text(c, card.Title).FontSize(14.5).FontWeight(600).LetterSpacing(-0.18).TextColor(t.Text)
+		// Card title & requester intent
+		ui.Column(c).FillWidth().Gap(4).Children(func() {
+			ui.Text(c, card.Title).FontSize(16).FontWeight(600).LetterSpacing(-0.22).LineHeight(1.3).TextColor(t.Text)
 			if card.Requester.DisplayName != "" {
 				meta := i18n.Tf("decision.requested_by", map[string]any{"actor": card.Requester.DisplayName})
 				if card.Intent != "" && card.Intent != card.Title {
 					meta += " · " + card.Intent
 				}
-				ui.Text(c, meta).FontSize(12).LineHeight(1.35).TextColor(t.TextMuted)
+				ui.Text(c, meta).FontSize(12.5).LineHeight(1.38).TextColor(t.TextMuted)
 			}
 		})
 
@@ -337,9 +328,9 @@ func DecisionCardView(
 		// Inline submission error feedback (never swallows submit errors).
 		if errMsg := st.Error(); errMsg != "" {
 			errBg, errFg := toneColors(t, ToneDanger)
-			ui.Column(c).FillWidth().Padding(8, 10).Radius(8).Background(errBg).
-				Border(0.75, errFg.Alpha(0.28)).Role(ui.RoleAlert).Children(func() {
-				ui.Text(c, errMsg).FontSize(12).LineHeight(1.35).TextColor(errFg)
+			ui.Column(c).FillWidth().Padding(10, 12).Radius(14).Background(errBg).
+				Role(ui.RoleAlert).Children(func() {
+				ui.Text(c, errMsg).FontSize(12.5).LineHeight(1.38).TextColor(errFg)
 			})
 		}
 
@@ -390,12 +381,12 @@ func renderRuntimePermissionCard(
 		ui.Text(c, i18n.Tf("decision.target", map[string]any{"path": target})).FontSize(12).TextColor(t.TextMuted)
 	}
 	if v.Input != "" {
-		ui.Column(c).FillWidth().Padding(9, 11).Radius(10).Background(ex.MutedBg).Children(func() {
-			ui.Text(c, v.Input).FontSize(12).TextColor(t.Text)
+		ui.Column(c).FillWidth().Padding(11, 13).Radius(14).Background(ex.MutedBg).Children(func() {
+			ui.Text(c, v.Input).Font("monospace").FontSize(12).LineHeight(1.4).TextColor(t.Text)
 		})
 	}
 	if v.Patch != nil && strings.TrimSpace(*v.Patch) != "" {
-		ui.Column(c).FillWidth().Radius(10).Clip().Border(0.75, ex.SubtleBorder).MaxHeight(220).Children(func() {
+		ui.Column(c).FillWidth().Radius(14).Clip().Border(0.5, ex.SubtleBorder).MaxHeight(220).Children(func() {
 			editor.DiffView(c, st.diffForPatch(*v.Patch)).FillWidth()
 		})
 	}
@@ -404,7 +395,7 @@ func renderRuntimePermissionCard(
 		if cb.ResolveURL != nil {
 			imgURL = cb.ResolveURL(imgURL)
 		}
-		shot := ui.Box(c).FillWidth().Height(140).Radius(10).Clip().Border(0.75, ex.SubtleBorder).
+		shot := ui.Box(c).FillWidth().Height(140).Radius(14).Clip().Border(0.5, ex.SubtleBorder).
 			Role(ui.RoleButton).Label(i18n.T("decision.inspect_screenshot"))
 		shot.Children(func() {
 			netimage.Image(c, imgURL, netimage.Options{Fit: ui.Contain, MaxSide: 900, NoFade: true}).Fill()
@@ -473,7 +464,7 @@ func renderConnectorWriteCard(
 		})
 	}
 	if v.Message != nil {
-		ui.Column(c).FillWidth().Padding(10, 12).Radius(12).Background(ex.MutedBg).Gap(5).Children(func() {
+		ui.Column(c).FillWidth().Padding(12, 14).Radius(14).Background(ex.MutedBg).Gap(6).Children(func() {
 			if len(v.Message.To) > 0 {
 				ui.Text(c, i18n.Tf("decision.email.to", map[string]any{"list": strings.Join(v.Message.To, ", ")})).FontSize(12).TextColor(t.TextMuted)
 			}
@@ -545,7 +536,7 @@ func renderQuestionCard(
 			ui.Text(c, q.Prompt).FontSize(13.5).FontWeight(600).TextColor(t.Text)
 			if len(q.Options) > 0 {
 				isMulti := strings.Contains(strings.ToLower(q.Input), "multi") || strings.Contains(strings.ToLower(q.Input), "check")
-				ui.Column(c).FillWidth().Background(ex.MutedBg).Radius(12).Padding(4, 10).Gap(2).Children(func() {
+				ui.Column(c).FillWidth().Background(ex.MutedBg).Radius(14).Padding(6, 12).Gap(2).Children(func() {
 					if isMulti {
 						if st.multiChoice[q.ID] == nil {
 							st.multiChoice[q.ID] = map[string]bool{}
@@ -570,7 +561,7 @@ func renderQuestionCard(
 			}
 			if pending {
 				txt := st.textAnswer[q.ID]
-				in := ui.TextInput(c.Key("txt_"+q.ID), &txt).FillWidth().MinHeight(theme.TouchTarget).
+				in := ui.TextInput(c.Key("txt_"+q.ID), &txt).FillWidth().MinHeight(theme.TouchTarget).Radius(12).
 					Placeholder(i18n.T("decision.question.placeholder")).Label(i18n.Tf("decision.question.a11y", map[string]any{"title": q.Prompt})).Disabled(busy)
 				if in.Changed() {
 					st.textAnswer[q.ID] = txt
