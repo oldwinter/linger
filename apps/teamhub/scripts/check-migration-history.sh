@@ -74,11 +74,42 @@ def versions(files):
     return result
 
 
+# A concurrent merge race can leave two files with the same Goose version on
+# target; Goose refuses to boot until the colliding unpublished file moves to
+# the next forward version with identical SQL bytes.
+renumbered_collision_migrations = {
+    f"{migration_directory}/00933_allow_byor_local_runtimes.sql": (
+        f"{migration_directory}/00934_allow_byor_local_runtimes.sql",
+        "73917fe3c274b8b36771e90455341ca1f0da88bc",
+    ),
+}
+
+
+def strip_renumbered_collisions(files):
+    stripped = dict(files)
+    for old_file, (_new_file, expected_digest) in renumbered_collision_migrations.items():
+        if stripped.get(old_file) != expected_digest:
+            continue
+        old_match = re.fullmatch(r"([0-9]+)_.+\.sql", Path(old_file).name)
+        if not old_match:
+            continue
+        old_version = int(old_match.group(1))
+        has_sibling = any(
+            other != old_file
+            and (match := re.fullmatch(r"([0-9]+)_.+\.sql", Path(other).name)) is not None
+            and int(match.group(1)) == old_version
+            for other in stripped
+        )
+        if has_sibling:
+            del stripped[old_file]
+    return stripped
+
+
 target_files = tree_migrations(target_ref)
 if not target_files:
     raise SystemExit(f"no target migrations found: {target_ref}")
 candidate_files = tree_migrations(candidate_ref) if candidate_ref else working_migrations()
-target_versions = versions(target_files)
+target_versions = versions(strip_renumbered_collisions(target_files))
 versions(candidate_files)
 # Missing files compare the fork point, not the moving target tip.
 # A pull request's merge result already contains every SQL that landed on the
@@ -135,11 +166,21 @@ def corrected(filename, digest):
     return digest in (corrected_migrations[filename], published_files.get(filename))
 
 
+def renumbered_collision(filename, digest):
+    entry = renumbered_collision_migrations.get(filename)
+    if not entry:
+        return False
+    replacement, expected_digest = entry
+    return digest == expected_digest and candidate_files.get(replacement) == expected_digest
+
+
 baseline_file = f"{migration_directory}/00852_baseline.sql"
 retired_maximum = 852
 for filename, digest in published_files.items():
     if filename not in candidate_files:
         if baseline_file in candidate_files and next(iter(versions([filename]))) <= retired_maximum:
+            continue
+        if renumbered_collision(filename, digest):
             continue
         raise SystemExit(f"missing published migration: {filename}; restore the file as it exists at merge-base {published_ref}")
     if candidate_files[filename] != digest and not corrected(filename, candidate_files[filename]):
