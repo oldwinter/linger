@@ -227,6 +227,10 @@ const mentionSchema = teamHubIdSchema.describe(
   'Omit to post plain text. Use "self" to wake yourself. Otherwise pass the actor id of an Agent still in this room.',
 );
 
+const targetAgentIdSchema = teamHubIdSchema.describe(
+  "Optional active General Agent Actor ID owned by your Sponsor; targets Routines in that Agent's Direct Room.",
+);
+
 export const routineSchema = z
   .object({
     id: teamHubIdSchema.describe("Stable Routine id."),
@@ -353,6 +357,7 @@ export const updateRoutineInputSchema = z
       .describe(
         "Revision from list_routines. Resolved automatically when omitted; a stale value is a conflict.",
       ),
+    target_agent_id: targetAgentIdSchema.optional(),
     name: z.string().min(1).max(120).optional().describe("New Routine name."),
     instruction: z
       .string()
@@ -412,16 +417,21 @@ export const updateRoutineInputSchema = z
 const routineIdInputSchema = z
   .object({
     routine_id: teamHubIdSchema.describe(
-      "Id of a Routine in this room, from list_routines or create_routine.",
+      "Id of a Routine in this room, or in target_agent_id's Direct Room, from list_routines or create_routine.",
     ),
+    target_agent_id: targetAgentIdSchema.optional(),
   })
   .strict()
   .describe("The Routine to change.");
 
 export const listRoutinesInputSchema = z
-  .object({})
+  .object({
+    target_agent_id: targetAgentIdSchema.optional(),
+  })
   .strict()
-  .describe("Lists every Routine in the current room. No arguments.");
+  .describe(
+    "Lists every Routine in the current room, or in target_agent_id's Direct Room when provided.",
+  );
 
 export const listRoutinesOutputSchema = z
   .object({

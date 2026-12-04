@@ -1893,7 +1893,11 @@ const routines = ["create", "list", "pause", "enable", "run", "delete"].map(
                 "What this Routine checks or reminds for its Tracking Item.",
               ),
             }
-          : {}),
+          : {
+              "--target-agent-id": flag(
+                "Optional active General Agent Actor ID owned by your Sponsor; targets Routines in that Agent's Direct Room.",
+              ),
+            }),
       },
       async (args, reader) => {
         assertPositionals(
@@ -1923,8 +1927,19 @@ const routines = ["create", "list", "pause", "enable", "run", "delete"].map(
                 ...optional("tracking_purpose", option(args, "--purpose")),
               }
             : action === "list"
-              ? {}
-              : { routine_id: args.positionals[0] };
+              ? {
+                  ...optional(
+                    "target_agent_id",
+                    option(args, "--target-agent-id"),
+                  ),
+                }
+              : {
+                  routine_id: args.positionals[0],
+                  ...optional(
+                    "target_agent_id",
+                    option(args, "--target-agent-id"),
+                  ),
+                };
         if (
           action === "create" &&
           (!(input.name as string).trim() ||
@@ -2020,6 +2035,9 @@ const routineUpdate = definition(
     "--expected-revision": flag(
       "Revision from teamhub routine list; resolved automatically when omitted.",
     ),
+    "--target-agent-id": flag(
+      "Optional active General Agent Actor ID owned by your Sponsor; targets Routines in that Agent's Direct Room.",
+    ),
   },
   async (args, reader) => {
     assertPositionals(args, 1);
@@ -2050,8 +2068,7 @@ const routineUpdate = definition(
       clearPrecheck = option(args, "--no-precheck") !== undefined;
     if (precheck !== undefined && clearPrecheck)
       throw conflictingFlags(["--precheck", "--no-precheck"]);
-    const input: Json = {
-      routine_id: args.positionals[0],
+    const patch: Json = {
       ...optional("name", option(args, "--name")),
       ...optional("instruction", await markdownBodySource(args, reader, false)),
       ...optional("schedule", await schedulePatch(args, reader)),
@@ -2065,12 +2082,8 @@ const routineUpdate = definition(
         ? { precheck_command: null }
         : optional("precheck_command", precheck)),
       ...optional("enabled", on !== off ? on : undefined),
-      ...optional(
-        "expected_revision",
-        integer(option(args, "--expected-revision"), "--expected-revision", 1),
-      ),
     };
-    if (Object.keys(input).length === 1)
+    if (Object.keys(patch).length === 0)
       throw invalidInput(
         "Provide --name, --content, a schedule flag, a mention flag, --model, --precheck, --on or --off.",
         [
@@ -2081,6 +2094,15 @@ const routineUpdate = definition(
           ),
         ],
       );
+    const input: Json = {
+      routine_id: args.positionals[0],
+      ...patch,
+      ...optional(
+        "expected_revision",
+        integer(option(args, "--expected-revision"), "--expected-revision", 1),
+      ),
+      ...optional("target_agent_id", option(args, "--target-agent-id")),
+    };
     return { input: await validate("update_routine", input) };
   },
   {
@@ -2090,7 +2112,10 @@ const routineUpdate = definition(
       if (input.expected_revision !== undefined) return input;
       const page = await teamHubData(
         context.client.api.POST("/api/agent/v1/routines/query", {
-          body: {},
+          body:
+            typeof input.target_agent_id === "string"
+              ? { target_agent_id: input.target_agent_id }
+              : {},
         }),
       );
       const found = page.routines.find((item) => item.id === input.routine_id);

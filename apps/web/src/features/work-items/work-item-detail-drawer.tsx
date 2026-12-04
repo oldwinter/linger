@@ -32,6 +32,7 @@ import { useT, useTranslation } from "@/i18n/use-translation";
 import type { WorkItemDraftStatus } from "./work-item-comment-composer";
 import { WORK_ITEM_TITLE_LIMIT } from "./work-item-create-draft";
 import { createWorkItemDashboardFilters } from "./work-item-dashboard-filters";
+import { WorkItemSpecialistBadge } from "./work-item-delegated-specialist";
 import {
   WorkItemAssigneesSection,
   WorkItemCopyLinkButton,
@@ -265,45 +266,48 @@ export function WorkItemDetailDrawer({
         className="absolute inset-0 z-20 flex min-h-0 w-full flex-col overflow-hidden bg-app-surface lg:static lg:inset-auto lg:z-auto lg:w-[400px] lg:shrink-0 lg:border-l lg:border-app-border"
         data-voice-closable
       >
-        <header className="flex shrink-0 items-center justify-between gap-2 px-5 py-3">
-          <div className="flex min-w-0 items-center gap-2">
-            <span className="text-xs font-medium text-muted-foreground">
-              {t(item.kind === "issue" ? m.issueNumber : m.taskNumber, {
-                number: String(item.number),
-              })}
-            </span>
-            {statusBadge}
-          </div>
-          <div className="flex shrink-0 items-center gap-1">
-            {!editing ? (
+        <header className="shrink-0 space-y-1.5 px-5 py-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="text-xs font-medium text-muted-foreground">
+                {t(item.kind === "issue" ? m.issueNumber : m.taskNumber, {
+                  number: String(item.number),
+                })}
+              </span>
+              {statusBadge}
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              {!editing ? (
+                <Button
+                  aria-label={t(vm.editWorkItem)}
+                  onClick={() => {
+                    setCloseBlocked(false);
+                    setEditingItemId(item.id);
+                  }}
+                  size="compact"
+                  title={t(vm.editWorkItem)}
+                  tone="ghost"
+                >
+                  <Icon icon={PencilEdit02Icon} size={14} />
+                  <span>{t(commonMessages.edit)}</span>
+                </Button>
+              ) : null}
+              <WorkItemCopyMarkdownButton tenantId={tenantId} workItem={item} />
+              <WorkItemCopyLinkButton tenantId={tenantId} workItem={item} />
+              <WorkItemShareAction item={item} tenantId={tenantId} />
               <Button
-                aria-label={t(vm.editWorkItem)}
-                onClick={() => {
-                  setCloseBlocked(false);
-                  setEditingItemId(item.id);
-                }}
-                size="compact"
-                title={t(vm.editWorkItem)}
+                aria-label={t(m.closeDetail)}
+                data-voice-close
+                onClick={() => requestDismissal("close")}
+                size="compactIcon"
+                title={t(m.closeDetail)}
                 tone="ghost"
               >
-                <Icon icon={PencilEdit02Icon} size={14} />
-                <span>{t(commonMessages.edit)}</span>
+                <Icon icon={Cancel01Icon} size={14} />
               </Button>
-            ) : null}
-            <WorkItemCopyMarkdownButton tenantId={tenantId} workItem={item} />
-            <WorkItemCopyLinkButton tenantId={tenantId} workItem={item} />
-            <WorkItemShareAction item={item} tenantId={tenantId} />
-            <Button
-              aria-label={t(m.closeDetail)}
-              data-voice-close
-              onClick={() => requestDismissal("close")}
-              size="compactIcon"
-              title={t(m.closeDetail)}
-              tone="ghost"
-            >
-              <Icon icon={Cancel01Icon} size={14} />
-            </Button>
+            </div>
           </div>
+          <WorkItemSpecialistBadge item={item} />
         </header>
 
         <div className="workspace-scrollbar min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4">

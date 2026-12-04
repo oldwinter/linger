@@ -22,24 +22,15 @@ func (a *App) createAgentRoutine(c *gin.Context) {
 	if !ok {
 		return
 	}
-	token, ok := a.agentCommandBearer(c)
+	authority, ok := a.authorizeAgentRoutineContext(c, "create_routine")
 	if !ok {
-		return
-	}
-	authority, err := a.agentAuth.Authorize(c.Request.Context(), token, "create_routine")
-	if a.writeAgentRoutineError(c, err) {
-		return
-	}
-	if authority.RoomID == "" {
-		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Routines are only available in the current room")
 		return
 	}
 	schedule, err := reminder.ParseSchedule(reminderSchedule(request.Schedule))
 	if a.writeAgentRoutineError(c, err) {
 		return
 	}
-	targetAgentID := strings.TrimSpace(valueOrEmpty(request.TargetAgentId))
-	if targetAgentID != "" && targetAgentID != "self" && targetAgentID != authority.AgentActorID {
+	if targetAgentID, crossAgent := crossAgentRoutineTarget(authority, request.TargetAgentId); crossAgent {
 		result, err := a.reminders.CreateForTargetAgent(c.Request.Context(), authority, targetAgentID, agentauth.IdempotencyKey("create_routine", request.InvocationId), hashRoutineBody(raw), reminder.CreateInput{
 			Name: request.Name, Instruction: request.Instruction, MentionActorID: request.MentionActorId, Cadence: schedule,
 			ModelOverride: request.ModelOverride, PrecheckCommand: request.PrecheckCommand,
@@ -51,11 +42,10 @@ func (a *App) createAgentRoutine(c *gin.Context) {
 		a.finishAgentRoutine(c, result)
 		return
 	}
-	room, err := a.reminders.AgentRoomAuthority(c.Request.Context(), authority.AgentActorID, authority.AgentID, authority.RoomID)
-	if a.writeAgentRoutineError(c, err) {
+	room, ok := a.resolveAgentRoutineRoom(c, authority)
+	if !ok {
 		return
 	}
-	room.Principal = authority.Principal
 	mention := request.MentionActorId
 	if mention != nil && *mention == "self" {
 		actorID := room.ActorID
@@ -73,15 +63,27 @@ func (a *App) createAgentRoutine(c *gin.Context) {
 }
 
 func (a *App) listAgentRoutines(c *gin.Context) {
-	_, _, ok := decodeAgentRoutineBody[teamhubagentapi.AgentRoutineCommandRequest](c)
+	_, request, ok := decodeAgentRoutineBody[teamhubagentapi.AgentRoutineCommandRequest](c)
 	if !ok {
 		return
 	}
-	room, ok := a.authorizeAgentRoutine(c, "list_routines")
+	authority, ok := a.authorizeAgentRoutineContext(c, "list_routines")
 	if !ok {
 		return
 	}
-	page, err := a.reminders.List(c.Request.Context(), room, "", reminderMaxList)
+	var (
+		page reminder.Page
+		err  error
+	)
+	if targetAgentID, crossAgent := crossAgentRoutineTarget(authority, request.TargetAgentId); crossAgent {
+		page, err = a.reminders.ListForTargetAgent(c.Request.Context(), authority, targetAgentID, "", reminderMaxList)
+	} else {
+		room, roomOK := a.resolveAgentRoutineRoom(c, authority)
+		if !roomOK {
+			return
+		}
+		page, err = a.reminders.List(c.Request.Context(), room, "", reminderMaxList)
+	}
 	if a.writeAgentRoutineError(c, err) {
 		return
 	}
@@ -107,7 +109,19 @@ func (a *App) setAgentRoutineEnabled(c *gin.Context, tool string, enabled bool) 
 	if !ok {
 		return
 	}
-	room, ok := a.authorizeAgentRoutine(c, tool)
+	authority, ok := a.authorizeAgentRoutineContext(c, tool)
+	if !ok {
+		return
+	}
+	if targetAgentID, crossAgent := crossAgentRoutineTarget(authority, request.TargetAgentId); crossAgent {
+		result, err := a.reminders.UpdateForTargetAgent(c.Request.Context(), authority, targetAgentID, request.RoutineId, agentauth.IdempotencyKey(tool, request.InvocationId), hashRoutineBody(raw), reminder.UpdateInput{Enabled: &enabled})
+		if a.writeAgentRoutineError(c, err) {
+			return
+		}
+		a.finishAgentRoutine(c, result)
+		return
+	}
+	room, ok := a.resolveAgentRoutineRoom(c, authority)
 	if !ok {
 		return
 	}
@@ -123,12 +137,28 @@ func (a *App) updateAgentRoutine(c *gin.Context) {
 	if !ok {
 		return
 	}
-	room, ok := a.authorizeAgentRoutine(c, "update_routine")
+	authority, ok := a.authorizeAgentRoutineContext(c, "update_routine")
 	if !ok {
 		return
 	}
 	if request.ExpectedRevision < 1 {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Routine input is invalid")
+		return
+	}
+	if targetAgentID, crossAgent := crossAgentRoutineTarget(authority, request.TargetAgentId); crossAgent {
+		input, err := agentRoutineUpdateInput(request, targetAgentID, raw)
+		if a.writeAgentRoutineError(c, err) {
+			return
+		}
+		result, err := a.reminders.UpdateForTargetAgent(c.Request.Context(), authority, targetAgentID, request.RoutineId, agentauth.IdempotencyKey("update_routine", request.InvocationId), hashRoutineBody(raw), input)
+		if a.writeAgentRoutineError(c, err) {
+			return
+		}
+		a.finishAgentRoutine(c, result)
+		return
+	}
+	room, ok := a.resolveAgentRoutineRoom(c, authority)
+	if !ok {
 		return
 	}
 	input, err := agentRoutineUpdateInput(request, room.ActorID, raw)
@@ -180,7 +210,19 @@ func (a *App) runAgentRoutine(c *gin.Context) {
 	if !ok {
 		return
 	}
-	room, ok := a.authorizeAgentRoutine(c, "run_routine")
+	authority, ok := a.authorizeAgentRoutineContext(c, "run_routine")
+	if !ok {
+		return
+	}
+	if targetAgentID, crossAgent := crossAgentRoutineTarget(authority, request.TargetAgentId); crossAgent {
+		result, err := a.reminders.RunNowForTargetAgent(c.Request.Context(), authority, targetAgentID, request.RoutineId, agentauth.IdempotencyKey("run_routine", request.InvocationId), hashRoutineBody(raw))
+		if a.writeAgentRoutineError(c, err) {
+			return
+		}
+		a.finishAgentRoutine(c, result)
+		return
+	}
+	room, ok := a.resolveAgentRoutineRoom(c, authority)
 	if !ok {
 		return
 	}
@@ -196,7 +238,21 @@ func (a *App) deleteAgentRoutine(c *gin.Context) {
 	if !ok {
 		return
 	}
-	room, ok := a.authorizeAgentRoutine(c, "delete_routine")
+	authority, ok := a.authorizeAgentRoutineContext(c, "delete_routine")
+	if !ok {
+		return
+	}
+	if targetAgentID, crossAgent := crossAgentRoutineTarget(authority, request.TargetAgentId); crossAgent {
+		result, err := a.reminders.DeleteForTargetAgent(c.Request.Context(), authority, targetAgentID, request.RoutineId, agentauth.IdempotencyKey("delete_routine", request.InvocationId), hashRoutineBody(raw), 0)
+		if a.writeAgentRoutineError(c, err) {
+			return
+		}
+		c.JSON(http.StatusOK, teamhubagentapi.AgentDeleteRoutineResponse{
+			Deleted: true, RoutineId: result.Value.ID,
+		})
+		return
+	}
+	room, ok := a.resolveAgentRoutineRoom(c, authority)
 	if !ok {
 		return
 	}
@@ -211,28 +267,43 @@ func (a *App) deleteAgentRoutine(c *gin.Context) {
 
 const reminderMaxList int32 = 50
 
-func (a *App) authorizeAgentRoutine(
+func (a *App) authorizeAgentRoutineContext(
 	c *gin.Context,
 	tool string,
-) (reminder.Authority, bool) {
+) (agentauth.Authorization, bool) {
 	token, ok := a.agentCommandBearer(c)
 	if !ok {
-		return reminder.Authority{}, false
+		return agentauth.Authorization{}, false
 	}
 	authority, err := a.agentAuth.Authorize(c.Request.Context(), token, tool)
 	if a.writeAgentRoutineError(c, err) {
-		return reminder.Authority{}, false
+		return agentauth.Authorization{}, false
 	}
 	if authority.RoomID == "" {
 		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Routines are only available in the current room")
-		return reminder.Authority{}, false
+		return agentauth.Authorization{}, false
 	}
+	return authority, true
+}
+
+func (a *App) resolveAgentRoutineRoom(
+	c *gin.Context,
+	authority agentauth.Authorization,
+) (reminder.Authority, bool) {
 	room, err := a.reminders.AgentRoomAuthority(c.Request.Context(), authority.AgentActorID, authority.AgentID, authority.RoomID)
 	if a.writeAgentRoutineError(c, err) {
 		return reminder.Authority{}, false
 	}
 	room.Principal = authority.Principal
 	return room, true
+}
+
+func crossAgentRoutineTarget(authority agentauth.Authorization, target *string) (string, bool) {
+	targetAgentID := strings.TrimSpace(valueOrEmpty(target))
+	if targetAgentID == "" || targetAgentID == "self" || targetAgentID == authority.AgentActorID {
+		return "", false
+	}
+	return targetAgentID, true
 }
 
 func (a *App) finishAgentRoutine(c *gin.Context, result reminder.Result) {

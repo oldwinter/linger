@@ -627,8 +627,46 @@ func TestCrossAgentRoutineAndLookAroundProvisioning(t *testing.T) {
 	decode(t, body, &seededTask)
 	taskCtxHeaders := http.Header{"X-TeamHub-Context-Kind": {"task"}, "X-TeamHub-Context-Id": {seededTask.TaskID}}
 
-	// 1. Pillar 3.1: Cross-Agent Routine Provisioning (--target-agent-id).
-	t.Run("routine create with target_agent_id provisions in specialist Direct Room", func(t *testing.T) {
+	// 1. Pillar 3.1: Cross-Agent Routine Provisioning & Lifecycle (--target-agent-id).
+	t.Run("routine list, create, pause, enable, update, run, and delete with target_agent_id", func(t *testing.T) {
+		// Before any Direct Room exists for specialist, list returns an empty list
+		// and does NOT create a Direct Room.
+		code, resp := doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/routines/query", coordinator.token, map[string]any{
+			"target_agent_id": specialist.actorID,
+		}, roomHeaders)
+		if code != http.StatusOK {
+			t.Fatalf("cross-agent routine list before direct room=%d %s", code, resp)
+		}
+		var initialList struct {
+			Routines []struct {
+				ID string `json:"id"`
+			} `json:"routines"`
+		}
+		decode(t, resp, &initialList)
+		if len(initialList.Routines) != 0 {
+			t.Fatalf("expected 0 specialist routines before create, got %+v", initialList.Routines)
+		}
+		if got := countRows(t, env, `SELECT count(*) FROM rooms WHERE tenant_id=$1 AND direct_human_actor_id='actor_acme_alice' AND direct_agent_actor_id=$2`, acmeTenant, specialist.actorID); got != 0 {
+			t.Fatalf("read-only list must not create direct room, got %d", got)
+		}
+
+		// Seed a routine in Coordinator's own room to verify strict room isolation.
+		code, coordRoutineResp := doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/routines", coordinator.token, map[string]any{
+			"invocation_id": agentInvocation("coord-own-routine-1"),
+			"name":          "Coordinator own check",
+			"instruction":   "Local room check.",
+			"schedule":      map[string]any{"kind": "daily", "time": "08:00", "timezone": "UTC"},
+		}, roomHeaders)
+		if code != http.StatusOK {
+			t.Fatalf("coordinator own routine create=%d %s", code, coordRoutineResp)
+		}
+		var coordRoutine struct {
+			Routine struct {
+				ID string `json:"id"`
+			} `json:"routine"`
+		}
+		decode(t, coordRoutineResp, &coordRoutine)
+
 		routinePayload := map[string]any{
 			"invocation_id":   agentInvocation("cross-routine-1"),
 			"name":            "Morning CI patrol",
@@ -640,7 +678,7 @@ func TestCrossAgentRoutineAndLookAroundProvisioning(t *testing.T) {
 				"timezone": "UTC",
 			},
 		}
-		code, resp := doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/routines", coordinator.token, routinePayload, roomHeaders)
+		code, resp = doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/routines", coordinator.token, routinePayload, roomHeaders)
 		if code != http.StatusOK {
 			t.Fatalf("cross-agent routine create=%d %s", code, resp)
 		}
@@ -648,6 +686,9 @@ func TestCrossAgentRoutineAndLookAroundProvisioning(t *testing.T) {
 			Routine struct {
 				ID             string  `json:"id"`
 				RoomID         string  `json:"room_id"`
+				Name           string  `json:"name"`
+				Enabled        bool    `json:"enabled"`
+				Revision       int64   `json:"revision"`
 				MentionActorID *string `json:"mention_actor_id"`
 			} `json:"routine"`
 		}
@@ -675,7 +716,103 @@ func TestCrossAgentRoutineAndLookAroundProvisioning(t *testing.T) {
 			t.Fatalf("routine replay=%d %s", code, resp)
 		}
 
-		// Security boundaries -> 403.
+		// List with target_agent_id returns ONLY specialist's Direct Room routines.
+		code, resp = doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/routines/query", coordinator.token, map[string]any{
+			"target_agent_id": specialist.actorID,
+		}, roomHeaders)
+		if code != http.StatusOK {
+			t.Fatalf("cross-agent routine list=%d %s", code, resp)
+		}
+		var listed struct {
+			Routines []struct {
+				ID     string `json:"id"`
+				RoomID string `json:"room_id"`
+			} `json:"routines"`
+		}
+		decode(t, resp, &listed)
+		if len(listed.Routines) != 1 || listed.Routines[0].ID != out.Routine.ID || listed.Routines[0].RoomID != out.Routine.RoomID {
+			t.Fatalf("unexpected specialist routine list: %+v", listed.Routines)
+		}
+
+		// Room isolation: cannot pause Coordinator's own routine when targeting specialist.
+		if c, r := doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/routines/pause", coordinator.token, map[string]any{
+			"invocation_id":   agentInvocation("cross-routine-wrong-room"),
+			"routine_id":      coordRoutine.Routine.ID,
+			"target_agent_id": specialist.actorID,
+		}, roomHeaders); c != http.StatusNotFound {
+			t.Fatalf("cross-room routine pause status=%d %s want 404", c, r)
+		}
+
+		// Pause specialist routine + replay idempotency.
+		pausePayload := map[string]any{
+			"invocation_id":   agentInvocation("cross-routine-pause-1"),
+			"routine_id":      out.Routine.ID,
+			"target_agent_id": specialist.actorID,
+		}
+		code, resp = doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/routines/pause", coordinator.token, pausePayload, roomHeaders)
+		if code != http.StatusOK {
+			t.Fatalf("cross-agent routine pause=%d %s", code, resp)
+		}
+		decode(t, resp, &out)
+		if out.Routine.Enabled || out.Routine.Revision != 2 {
+			t.Fatalf("expected paused routine at rev 2, got %+v", out.Routine)
+		}
+		code, resp = doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/routines/pause", coordinator.token, pausePayload, roomHeaders)
+		if code != http.StatusOK {
+			t.Fatalf("cross-agent routine pause replay=%d %s", code, resp)
+		}
+
+		// Enable specialist routine.
+		code, resp = doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/routines/enable", coordinator.token, map[string]any{
+			"invocation_id":   agentInvocation("cross-routine-enable-1"),
+			"routine_id":      out.Routine.ID,
+			"target_agent_id": specialist.actorID,
+		}, roomHeaders)
+		if code != http.StatusOK {
+			t.Fatalf("cross-agent routine enable=%d %s", code, resp)
+		}
+		decode(t, resp, &out)
+		if !out.Routine.Enabled || out.Routine.Revision != 3 {
+			t.Fatalf("expected enabled routine at rev 3, got %+v", out.Routine)
+		}
+
+		// Update specialist routine (stale revision -> 409, valid revision + mention "self" -> specialist actor).
+		if c, r := doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/routines/updates", coordinator.token, map[string]any{
+			"invocation_id":     agentInvocation("cross-routine-update-stale"),
+			"routine_id":        out.Routine.ID,
+			"expected_revision": 1,
+			"target_agent_id":   specialist.actorID,
+			"name":              "Stale update",
+		}, roomHeaders); c != http.StatusConflict {
+			t.Fatalf("stale cross-agent routine update status=%d %s want 409", c, r)
+		}
+		code, resp = doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/routines/updates", coordinator.token, map[string]any{
+			"invocation_id":     agentInvocation("cross-routine-update-1"),
+			"routine_id":        out.Routine.ID,
+			"expected_revision": out.Routine.Revision,
+			"target_agent_id":   specialist.actorID,
+			"name":              "Evening CI patrol",
+			"mention_actor_id":  "self",
+		}, roomHeaders)
+		if code != http.StatusOK {
+			t.Fatalf("cross-agent routine update=%d %s", code, resp)
+		}
+		decode(t, resp, &out)
+		if out.Routine.Name != "Evening CI patrol" || out.Routine.Revision != 4 || out.Routine.MentionActorID == nil || *out.Routine.MentionActorID != specialist.actorID {
+			t.Fatalf("unexpected updated specialist routine: %+v", out.Routine)
+		}
+
+		// Run specialist routine on demand.
+		code, resp = doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/routines/run", coordinator.token, map[string]any{
+			"invocation_id":   agentInvocation("cross-routine-run-1"),
+			"routine_id":      out.Routine.ID,
+			"target_agent_id": specialist.actorID,
+		}, roomHeaders)
+		if code != http.StatusOK {
+			t.Fatalf("cross-agent routine run=%d %s", code, resp)
+		}
+
+		// Security boundaries -> 403 across create, list, pause, enable, update, run, delete.
 		for name, tc := range map[string]struct {
 			token   string
 			target  string
@@ -686,16 +823,72 @@ func TestCrossAgentRoutineAndLookAroundProvisioning(t *testing.T) {
 			"no-sponsor-room": {coordinator.token, specialist.actorID, noSponsorHeaders},
 			"task-context":    {specialist.token, coordinator.actorID, taskCtxHeaders},
 		} {
-			badPayload := map[string]any{
-				"invocation_id":   agentInvocation("cross-routine-forbid-" + name),
+			badCreate := map[string]any{
+				"invocation_id":   agentInvocation("cross-routine-forbid-create-" + name),
 				"name":            "Forbidden",
 				"instruction":     "Should fail.",
 				"target_agent_id": tc.target,
 				"schedule":        map[string]any{"kind": "daily", "time": "09:00", "timezone": "UTC"},
 			}
-			if c, r := doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/routines", tc.token, badPayload, tc.headers); c != http.StatusForbidden {
-				t.Fatalf("routine %s status=%d %s want 403", name, c, r)
+			if c, r := doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/routines", tc.token, badCreate, tc.headers); c != http.StatusForbidden {
+				t.Fatalf("routine create %s status=%d %s want 403", name, c, r)
 			}
+			if c, r := doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/routines/query", tc.token, map[string]any{
+				"target_agent_id": tc.target,
+			}, tc.headers); c != http.StatusForbidden {
+				t.Fatalf("routine list %s status=%d %s want 403", name, c, r)
+			}
+			for _, ep := range []string{"pause", "enable", "run", "deletion"} {
+				if c, r := doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/routines/"+ep, tc.token, map[string]any{
+					"invocation_id":   agentInvocation("cross-routine-forbid-" + ep + "-" + name),
+					"routine_id":      out.Routine.ID,
+					"target_agent_id": tc.target,
+				}, tc.headers); c != http.StatusForbidden {
+					t.Fatalf("routine %s %s status=%d %s want 403", ep, name, c, r)
+				}
+			}
+			if c, r := doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/routines/updates", tc.token, map[string]any{
+				"invocation_id":     agentInvocation("cross-routine-forbid-update-" + name),
+				"routine_id":        out.Routine.ID,
+				"expected_revision": out.Routine.Revision,
+				"target_agent_id":   tc.target,
+				"name":              "Forbidden update",
+			}, tc.headers); c != http.StatusForbidden {
+				t.Fatalf("routine update %s status=%d %s want 403", name, c, r)
+			}
+		}
+
+		// Delete specialist routine + replay idempotency, then verify list is empty.
+		deletePayload := map[string]any{
+			"invocation_id":   agentInvocation("cross-routine-delete-1"),
+			"routine_id":      out.Routine.ID,
+			"target_agent_id": specialist.actorID,
+		}
+		code, resp = doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/routines/deletion", coordinator.token, deletePayload, roomHeaders)
+		if code != http.StatusOK {
+			t.Fatalf("cross-agent routine delete=%d %s", code, resp)
+		}
+		var delOut struct {
+			Deleted   bool   `json:"deleted"`
+			RoutineID string `json:"routine_id"`
+		}
+		decode(t, resp, &delOut)
+		if !delOut.Deleted || delOut.RoutineID != out.Routine.ID {
+			t.Fatalf("unexpected delete response: %+v", delOut)
+		}
+		code, resp = doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/routines/deletion", coordinator.token, deletePayload, roomHeaders)
+		if code != http.StatusOK {
+			t.Fatalf("cross-agent routine delete replay=%d %s", code, resp)
+		}
+		code, resp = doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/routines/query", coordinator.token, map[string]any{
+			"target_agent_id": specialist.actorID,
+		}, roomHeaders)
+		if code != http.StatusOK {
+			t.Fatalf("cross-agent routine list after delete=%d %s", code, resp)
+		}
+		decode(t, resp, &listed)
+		if len(listed.Routines) != 0 {
+			t.Fatalf("expected 0 specialist routines after delete, got %+v", listed.Routines)
 		}
 	})
 

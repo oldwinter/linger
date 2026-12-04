@@ -3477,6 +3477,8 @@ export interface components {
        * @description Revision from list_routines; a stale value is a conflict.
        */
       expected_revision: number;
+      /** @description Optional active General Agent actor ID owned by the same Sponsor. When set (and different from the calling Agent), updates the Routine in that Specialist Agent's Direct Room with the Sponsor. */
+      target_agent_id?: components["schemas"]["Id"];
       name?: string;
       instruction?: string;
       /** @description Omit to keep the mention. self wakes the calling Agent, any other value must be an Agent actor still in this room, and null clears it. */
@@ -3488,13 +3490,19 @@ export interface components {
       precheck_command?: string | null;
       enabled?: boolean;
     };
-    AgentRoutineCommandRequest: Record<string, never>;
+    AgentRoutineCommandRequest: {
+      invocation_id?: components["schemas"]["AgentInvocationId"];
+      /** @description Optional active General Agent actor ID owned by the same Sponsor. When set (and different from the calling Agent), lists Routines in that Specialist Agent's Direct Room with the Sponsor. */
+      target_agent_id?: components["schemas"]["Id"];
+    };
     AgentListRoutinesResponse: {
       routines: components["schemas"]["AgentRoutine"][];
     };
     AgentRoutineIdRequest: {
       invocation_id: components["schemas"]["AgentInvocationId"];
       routine_id: components["schemas"]["Id"];
+      /** @description Optional active General Agent actor ID owned by the same Sponsor. When set (and different from the calling Agent), targets the Routine in that Specialist Agent's Direct Room with the Sponsor. */
+      target_agent_id?: components["schemas"]["Id"];
     };
     AgentDeleteRoutineResponse: {
       /** @constant */

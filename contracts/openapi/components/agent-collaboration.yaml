@@ -1800,7 +1800,14 @@ components:
     AgentRoutineCommandRequest:
       type: object
       additionalProperties: false
-      properties: {}
+      properties:
+        invocation_id:
+          $ref: "#/components/schemas/AgentInvocationId"
+        target_agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: >-
+            Optional active General Agent actor ID owned by the same Sponsor. When set (and different
+            from the calling Agent), lists Routines in that Specialist Agent's Direct Room with the Sponsor.
     AgentCreateRoutineRequest:
       type: object
       additionalProperties: false
@@ -1867,6 +1874,11 @@ components:
           format: int64
           minimum: 1
           description: Revision from list_routines; a stale value is a conflict.
+        target_agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: >-
+            Optional active General Agent actor ID owned by the same Sponsor. When set (and different
+            from the calling Agent), updates the Routine in that Specialist Agent's Direct Room with the Sponsor.
         name:
           type: string
           minLength: 1
@@ -1909,6 +1921,11 @@ components:
           $ref: "#/components/schemas/AgentInvocationId"
         routine_id:
           $ref: "./common.yaml#/components/schemas/Id"
+        target_agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: >-
+            Optional active General Agent actor ID owned by the same Sponsor. When set (and different
+            from the calling Agent), targets the Routine in that Specialist Agent's Direct Room with the Sponsor.
     AgentRoutineResponse:
       type: object
       additionalProperties: false

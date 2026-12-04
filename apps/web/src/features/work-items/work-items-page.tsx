@@ -79,6 +79,7 @@ import {
 } from "./work-item-board-keyboard";
 import { workItemBoardMarkdown } from "./work-item-board-markdown";
 import { WorkItemCardMenu } from "./work-item-card-menu";
+import { WorkItemSpecialistBadge } from "./work-item-delegated-specialist";
 import {
   WorkItemCreateAction,
   WorkItemCreateDialog,
@@ -1589,6 +1590,7 @@ function WorkItemColumn({
                     </span>
                   ) : null}
                 </span>
+                <WorkItemSpecialistBadge className="mt-2" item={item} />
                 {item.mandate ? (
                   <WorkItemMandateNote mandate={item.mandate} />
                 ) : null}

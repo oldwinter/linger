@@ -2,6 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   routineSchema,
   createRoutineInputSchema,
+  listRoutinesInputSchema,
+  pauseRoutineInputSchema,
+  enableRoutineInputSchema,
+  runRoutineInputSchema,
+  updateRoutineInputSchema,
+  deleteRoutineInputSchema,
 } from "./collaboration/tools/routines.js";
 
 import {
@@ -202,5 +208,60 @@ describe("TeamHub Collaboration routines", () => {
       result,
     );
     expect(routineSchema.safeParse(result).success).toBe(true);
+  });
+  it("accepts optional target_agent_id across routine list and lifecycle commands", async () => {
+    expect(listRoutinesInputSchema.safeParse({}).success).toBe(true);
+    expect(
+      listRoutinesInputSchema.safeParse({
+        target_agent_id: "actor_specialist_1",
+      }).success,
+    ).toBe(true);
+    expect(
+      listRoutinesInputSchema.safeParse({ target_agent_id: "" }).success,
+    ).toBe(false);
+
+    for (const schema of [
+      pauseRoutineInputSchema,
+      enableRoutineInputSchema,
+      runRoutineInputSchema,
+      deleteRoutineInputSchema,
+    ]) {
+      expect(
+        schema.safeParse({
+          routine_id: "routine_1",
+          target_agent_id: "actor_specialist_1",
+        }).success,
+      ).toBe(true);
+    }
+
+    expect(
+      updateRoutineInputSchema.safeParse({
+        routine_id: "routine_1",
+        target_agent_id: "actor_specialist_1",
+        name: "Updated name",
+      }).success,
+    ).toBe(true);
+    expect(
+      updateRoutineInputSchema.safeParse({
+        routine_id: "routine_1",
+        target_agent_id: "actor_specialist_1",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      await encodeAgentCommandBody("list_routines", {
+        target_agent_id: "actor_specialist_1",
+      }),
+    ).toEqual({ target_agent_id: "actor_specialist_1" });
+    expect(
+      await encodeAgentCommandBody(
+        "pause_routine",
+        { routine_id: "routine_1", target_agent_id: "actor_specialist_1" },
+        "op-pause-1",
+      ),
+    ).toMatchObject({
+      routine_id: "routine_1",
+      target_agent_id: "actor_specialist_1",
+    });
   });
 });

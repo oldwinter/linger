@@ -81,6 +81,10 @@ func (s *Service) AgentRoomAuthority(ctx context.Context, actorID, agentManageme
 }
 
 func (s *Service) List(ctx context.Context, authority Authority, cursor string, limit int32) (Page, error) {
+	return s.listRoomReminders(ctx, store.New(s.pool), authority.TenantID, authority.RoomID, cursor, limit)
+}
+
+func (s *Service) listRoomReminders(ctx context.Context, queries *store.Queries, tenantID, roomID, cursor string, limit int32) (Page, error) {
 	if limit <= 0 {
 		limit = defaultListLimit
 	}
@@ -88,7 +92,7 @@ func (s *Service) List(ctx context.Context, authority Authority, cursor string, 
 		limit = maxListLimit
 	}
 	params := store.ListRoomRemindersParams{
-		RoomID: authority.RoomID, TenantID: authority.TenantID, ListLimit: limit + 1,
+		RoomID: roomID, TenantID: tenantID, ListLimit: limit + 1,
 	}
 	if cursor != "" {
 		createdAt, id, err := decodeCursor(cursor)
@@ -98,7 +102,7 @@ func (s *Service) List(ctx context.Context, authority Authority, cursor string, 
 		params.CursorCreatedAt = pgtype.Timestamptz{Time: createdAt.UTC(), Valid: true}
 		params.CursorID = pgtype.Text{String: id, Valid: true}
 	}
-	records, err := store.New(s.pool).ListRoomReminders(ctx, params)
+	records, err := queries.ListRoomReminders(ctx, params)
 	if err != nil {
 		return Page{}, err
 	}
@@ -224,128 +228,155 @@ func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string,
 	})
 }
 
+type normalizedUpdateInput struct {
+	name            string
+	instruction     string
+	cadence         Cadence
+	modelOverride   *string
+	precheckCommand *string
+}
+
+func (s *Service) normalizeUpdateInput(input UpdateInput) (normalizedUpdateInput, error) {
+	if input.ExpectedRevision < 0 {
+		return normalizedUpdateInput{}, ErrInvalid
+	}
+	var out normalizedUpdateInput
+	var err error
+	if input.Name != nil {
+		if out.name, err = normalizeName(*input.Name); err != nil {
+			return normalizedUpdateInput{}, err
+		}
+	}
+	if input.Instruction != nil {
+		if out.instruction, err = normalizePrompt(*input.Instruction); err != nil {
+			return normalizedUpdateInput{}, err
+		}
+	}
+	if input.Cadence != nil {
+		cadenceInput := *input.Cadence
+		if cadenceInput.Kind == "once_wait" && cadenceInput.RunAt == nil {
+			deadline := s.currentTime().Add(DefaultOnceWaitTTL).Truncate(time.Second)
+			cadenceInput.RunAt = &deadline
+		}
+		if out.cadence, err = validateCadence(cadenceInput); err != nil {
+			return normalizedUpdateInput{}, err
+		}
+	}
+	if input.ModelOverride != nil {
+		if out.modelOverride, err = normalizeModelOverride(*input.ModelOverride); err != nil {
+			return normalizedUpdateInput{}, err
+		}
+	}
+	if input.PrecheckCommand != nil {
+		if out.precheckCommand, err = normalizePrecheckCommand(*input.PrecheckCommand); err != nil {
+			return normalizedUpdateInput{}, err
+		}
+	}
+	return out, nil
+}
+
 // Update patches a Routine. The row is locked before its revision is
 // compared, so a concurrent fire's schedule is never written back stale.
 // ExpectedRevision 0 takes the current revision, as Agents pause and resume.
 func (s *Service) Update(ctx context.Context, caller Caller, routineID, key string, requestHash []byte, input UpdateInput) (Result, error) {
-	if input.ExpectedRevision < 0 {
-		return Result{}, ErrInvalid
-	}
-	var name, instruction string
-	var cadence Cadence
-	var err error
-	if input.Name != nil {
-		if name, err = normalizeName(*input.Name); err != nil {
-			return Result{}, err
-		}
-	}
-	if input.Instruction != nil {
-		if instruction, err = normalizePrompt(*input.Instruction); err != nil {
-			return Result{}, err
-		}
-	}
-	var modelOverride *string
-	var precheckCommand *string
-	if input.Cadence != nil {
-		if input.Cadence.Kind == "once_wait" && input.Cadence.RunAt == nil {
-			deadline := s.currentTime().Add(DefaultOnceWaitTTL).Truncate(time.Second)
-			input.Cadence.RunAt = &deadline
-		}
-		if cadence, err = validateCadence(*input.Cadence); err != nil {
-			return Result{}, err
-		}
-	}
-	if input.ModelOverride != nil {
-		if modelOverride, err = normalizeModelOverride(*input.ModelOverride); err != nil {
-			return Result{}, err
-		}
-	}
-	if input.PrecheckCommand != nil {
-		if precheckCommand, err = normalizePrecheckCommand(*input.PrecheckCommand); err != nil {
-			return Result{}, err
-		}
+	normalized, err := s.normalizeUpdateInput(input)
+	if err != nil {
+		return Result{}, err
 	}
 	return s.routineWrite(ctx, caller, "updateRoutine:"+routineID, routineID, key, requestHash, func(ctx context.Context, tx pgx.Tx, queries *store.Queries, authority Authority, current store.RoomReminder) (Result, error) {
-		if input.ExpectedRevision != 0 && current.Revision != input.ExpectedRevision {
-			return Result{}, ErrConflict
-		}
-		listener := len(current.Trigger) > 0
-		if listener && (input.Name != nil || input.Instruction != nil || input.Cadence != nil || input.MentionActorID != nil || input.ModelOverride != nil || input.PrecheckCommand != nil) {
-			return Result{}, ErrAppListener
-		}
-		value := reminderFromRecord(current)
-		if input.Name != nil {
-			value.Name = name
-		}
-		if input.Instruction != nil {
-			value.Instruction = instruction
-		}
-		if input.Cadence != nil {
-			value.Cadence = cadence
-		}
-		if input.ModelOverride != nil {
-			value.ModelOverride = modelOverride
-		}
-		if input.PrecheckCommand != nil {
-			value.PrecheckCommand = precheckCommand
-		}
-		if input.Enabled != nil {
-			value.Enabled = *input.Enabled
-		}
-		// An unchanged mention is not rechecked: a fire drops one that left.
-		if input.MentionActorID != nil {
-			value.MentionActorID = *input.MentionActorID
-			if err := lockMention(ctx, queries, authority.RoomID, value.MentionActorID); err != nil {
-				return Result{}, err
-			}
-		}
-		if value.Enabled {
-			if err := requireTemplateAgentActive(ctx, queries, current); err != nil {
-				return Result{}, err
-			}
-		}
-		if err := checkLimits(ctx, queries, authority, &current, value.Cadence.Kind, value.Enabled); err != nil {
-			return Result{}, err
-		}
-		next := value.NextRunAt
-		if listener || !value.Enabled {
-			next = nil
-		} else if input.Cadence != nil || input.Enabled != nil || next == nil {
-			if next, err = upcomingRun(value.Cadence, true, s.currentTime()); err != nil {
-				return Result{}, err
-			}
-		}
-		record, err := queries.UpdateRoomReminder(ctx, store.UpdateRoomReminderParams{
-			Name: value.Name, Instruction: value.Instruction, MentionActorID: optionalText(value.MentionActorID),
-			CadenceKind: optionalText(&value.Cadence.Kind), Timezone: value.Cadence.Timezone,
-			Hour: optionalInt4(value.Cadence.Hour), Minute: optionalInt4(value.Cadence.Minute),
-			Weekdays: value.Cadence.Weekdays, IntervalMinutes: optionalInt4(value.Cadence.IntervalMinutes), RunAt: optionalTimestamptz(value.Cadence.RunAt),
-			CronExpression:  optionalNonEmptyText(value.Cadence.CronExpression),
-			ModelOverride:   optionalText(value.ModelOverride),
-			PrecheckCommand: optionalText(value.PrecheckCommand),
-			WaitEventSource: optionalNonEmptyText(value.Cadence.WaitEventSource),
-			WaitEventKey:    optionalNonEmptyText(value.Cadence.WaitEventKey),
-			WaitEventKinds:  value.Cadence.WaitEventKinds,
-			Enabled:         value.Enabled, NextRunAt: optionalTimestamptz(next),
-			ID: routineID, TenantID: authority.TenantID, RoomID: authority.RoomID,
-			ExpectedRevision: current.Revision,
-		})
-		if errors.Is(err, pgx.ErrNoRows) {
-			return Result{}, ErrConflict
-		}
-		if err != nil {
-			return Result{}, err
-		}
-		if err := scheduleTx(ctx, tx, record.ID, next); err != nil {
-			return Result{}, err
-		}
-		if listener && value.Enabled && input.Enabled != nil {
-			if err := resumeListenerBindingsTx(ctx, tx, queries, authority.TenantID, record.ID); err != nil {
-				return Result{}, err
-			}
-		}
-		return changed(ctx, queries, authority, record, "updated", http.StatusOK)
+		return s.applyUpdateTx(ctx, tx, queries, authority, current, input, normalized)
 	})
+}
+
+func (s *Service) applyUpdateTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	queries *store.Queries,
+	authority Authority,
+	current store.RoomReminder,
+	input UpdateInput,
+	normalized normalizedUpdateInput,
+) (Result, error) {
+	if input.ExpectedRevision != 0 && current.Revision != input.ExpectedRevision {
+		return Result{}, ErrConflict
+	}
+	listener := len(current.Trigger) > 0
+	if listener && (input.Name != nil || input.Instruction != nil || input.Cadence != nil || input.MentionActorID != nil || input.ModelOverride != nil || input.PrecheckCommand != nil) {
+		return Result{}, ErrAppListener
+	}
+	value := reminderFromRecord(current)
+	if input.Name != nil {
+		value.Name = normalized.name
+	}
+	if input.Instruction != nil {
+		value.Instruction = normalized.instruction
+	}
+	if input.Cadence != nil {
+		value.Cadence = normalized.cadence
+	}
+	if input.ModelOverride != nil {
+		value.ModelOverride = normalized.modelOverride
+	}
+	if input.PrecheckCommand != nil {
+		value.PrecheckCommand = normalized.precheckCommand
+	}
+	if input.Enabled != nil {
+		value.Enabled = *input.Enabled
+	}
+	// An unchanged mention is not rechecked: a fire drops one that left.
+	if input.MentionActorID != nil {
+		value.MentionActorID = *input.MentionActorID
+		if err := lockMention(ctx, queries, authority.RoomID, value.MentionActorID); err != nil {
+			return Result{}, err
+		}
+	}
+	if value.Enabled {
+		if err := requireTemplateAgentActive(ctx, queries, current); err != nil {
+			return Result{}, err
+		}
+	}
+	if err := checkLimits(ctx, queries, authority, &current, value.Cadence.Kind, value.Enabled); err != nil {
+		return Result{}, err
+	}
+	next := value.NextRunAt
+	var err error
+	if listener || !value.Enabled {
+		next = nil
+	} else if input.Cadence != nil || input.Enabled != nil || next == nil {
+		if next, err = upcomingRun(value.Cadence, true, s.currentTime()); err != nil {
+			return Result{}, err
+		}
+	}
+	record, err := queries.UpdateRoomReminder(ctx, store.UpdateRoomReminderParams{
+		Name: value.Name, Instruction: value.Instruction, MentionActorID: optionalText(value.MentionActorID),
+		CadenceKind: optionalText(&value.Cadence.Kind), Timezone: value.Cadence.Timezone,
+		Hour: optionalInt4(value.Cadence.Hour), Minute: optionalInt4(value.Cadence.Minute),
+		Weekdays: value.Cadence.Weekdays, IntervalMinutes: optionalInt4(value.Cadence.IntervalMinutes), RunAt: optionalTimestamptz(value.Cadence.RunAt),
+		CronExpression:  optionalNonEmptyText(value.Cadence.CronExpression),
+		ModelOverride:   optionalText(value.ModelOverride),
+		PrecheckCommand: optionalText(value.PrecheckCommand),
+		WaitEventSource: optionalNonEmptyText(value.Cadence.WaitEventSource),
+		WaitEventKey:    optionalNonEmptyText(value.Cadence.WaitEventKey),
+		WaitEventKinds:  value.Cadence.WaitEventKinds,
+		Enabled:         value.Enabled, NextRunAt: optionalTimestamptz(next),
+		ID: current.ID, TenantID: authority.TenantID, RoomID: authority.RoomID,
+		ExpectedRevision: current.Revision,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Result{}, ErrConflict
+	}
+	if err != nil {
+		return Result{}, err
+	}
+	if err := scheduleTx(ctx, tx, record.ID, next); err != nil {
+		return Result{}, err
+	}
+	if listener && value.Enabled && input.Enabled != nil {
+		if err := resumeListenerBindingsTx(ctx, tx, queries, authority.TenantID, record.ID); err != nil {
+			return Result{}, err
+		}
+	}
+	return changed(ctx, queries, authority, record, "updated", http.StatusOK)
 }
 
 // Delete removes a Routine. expectedRevision 0 takes the current revision.
@@ -353,37 +384,51 @@ func (s *Service) Delete(ctx context.Context, caller Caller, routineID, key stri
 	if expectedRevision < 0 {
 		return Result{}, ErrInvalid
 	}
-	return s.routineWrite(ctx, caller, "deleteRoutine:"+routineID, routineID, key, requestHash, func(ctx context.Context, tx pgx.Tx, queries *store.Queries, authority Authority, current store.RoomReminder) (Result, error) {
-		if expectedRevision != 0 && current.Revision != expectedRevision {
-			return Result{}, ErrConflict
-		}
-		if len(current.Trigger) > 0 {
-			return Result{}, ErrAppListener
-		}
-		deleted, err := queries.DeleteRoomReminder(ctx, store.DeleteRoomReminderParams{
-			ID: routineID, TenantID: authority.TenantID, RoomID: authority.RoomID, ExpectedRevision: current.Revision,
-		})
-		if err != nil {
-			return Result{}, notFound(err)
-		}
-		return changed(ctx, queries, authority, deleted, "deleted", http.StatusNoContent)
+	return s.routineWrite(ctx, caller, "deleteRoutine:"+routineID, routineID, key, requestHash, func(ctx context.Context, _ pgx.Tx, queries *store.Queries, authority Authority, current store.RoomReminder) (Result, error) {
+		return s.applyDeleteTx(ctx, queries, authority, current, expectedRevision)
 	})
+}
+
+func (s *Service) applyDeleteTx(
+	ctx context.Context,
+	queries *store.Queries,
+	authority Authority,
+	current store.RoomReminder,
+	expectedRevision int64,
+) (Result, error) {
+	if expectedRevision != 0 && current.Revision != expectedRevision {
+		return Result{}, ErrConflict
+	}
+	if len(current.Trigger) > 0 {
+		return Result{}, ErrAppListener
+	}
+	deleted, err := queries.DeleteRoomReminder(ctx, store.DeleteRoomReminderParams{
+		ID: current.ID, TenantID: authority.TenantID, RoomID: authority.RoomID, ExpectedRevision: current.Revision,
+	})
+	if err != nil {
+		return Result{}, notFound(err)
+	}
+	return changed(ctx, queries, authority, deleted, "deleted", http.StatusNoContent)
 }
 
 // RunNow fires a Routine once at once, outside its schedule.
 func (s *Service) RunNow(ctx context.Context, caller Caller, routineID, key string, requestHash []byte) (Result, error) {
-	return s.routineWrite(ctx, caller, "runRoutine:"+routineID, routineID, key, requestHash, func(ctx context.Context, tx pgx.Tx, queries *store.Queries, authority Authority, record store.RoomReminder) (Result, error) {
-		if len(record.Trigger) > 0 {
-			return Result{}, ErrAppListener
-		}
-		if err := requireTemplateAgentActive(ctx, queries, record); err != nil {
-			return Result{}, err
-		}
-		if _, _, _, err := deliverReminder(ctx, tx, queries, record, false); err != nil {
-			return Result{}, err
-		}
-		return Result{Value: reminderFromRecord(record), Status: http.StatusOK}, nil
+	return s.routineWrite(ctx, caller, "runRoutine:"+routineID, routineID, key, requestHash, func(ctx context.Context, tx pgx.Tx, queries *store.Queries, _ Authority, record store.RoomReminder) (Result, error) {
+		return s.applyRunNowTx(ctx, tx, queries, record)
 	})
+}
+
+func (s *Service) applyRunNowTx(ctx context.Context, tx pgx.Tx, queries *store.Queries, record store.RoomReminder) (Result, error) {
+	if len(record.Trigger) > 0 {
+		return Result{}, ErrAppListener
+	}
+	if err := requireTemplateAgentActive(ctx, queries, record); err != nil {
+		return Result{}, err
+	}
+	if _, _, _, err := deliverReminder(ctx, tx, queries, record, false); err != nil {
+		return Result{}, err
+	}
+	return Result{Value: reminderFromRecord(record), Status: http.StatusOK}, nil
 }
 
 // DeleteTrackingItemRoutinesTx deletes the Routines serving Tracking Items

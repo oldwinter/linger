@@ -1,0 +1,65 @@
+import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
+import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
+import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+
+import { workItemsMessages as m } from "./work-items.messages";
+
+type WorkItemActor = TeamHubWorkItem["created_by"];
+
+/**
+ * Returns the executing specialist Agent when a Task was delegated by a
+ * Coordinator Agent to a different Agent assignee. Returns undefined for
+ * issues, human-created tasks, or self-delegated tasks so cards stay quiet.
+ */
+export function delegatedSpecialistAgent(
+  item: Pick<TeamHubWorkItem, "assignees" | "created_by" | "kind">,
+): WorkItemActor | undefined {
+  if (item.kind !== "task" || item.created_by.kind !== "agent") {
+    return undefined;
+  }
+  return item.assignees.find(
+    ({ actor }) => actor.kind === "agent" && actor.id !== item.created_by.id,
+  )?.actor;
+}
+
+/**
+ * Compact avatar chip identifying the executing specialist Agent on a
+ * cross-Agent delegated Task. Renders pure phrasing content so it stays
+ * valid inside anchor cards, table cells, and drawer headers.
+ */
+export function WorkItemSpecialistBadge({
+  className,
+  item,
+}: {
+  className?: string;
+  item: Pick<TeamHubWorkItem, "assignees" | "created_by" | "kind">;
+}) {
+  const t = useT();
+  const specialist = delegatedSpecialistAgent(item);
+  if (!specialist) return null;
+
+  return (
+    <span
+      className={cn(
+        "inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-full border border-(--app-mention-surface) bg-(--app-mention-surface) px-2 py-0.5 text-xs font-medium leading-4 text-(--app-mention-text)",
+        className,
+      )}
+      data-delegated-specialist={specialist.id}
+      title={t(m.delegatedSpecialistTitle, {
+        coordinator: item.created_by.display_name,
+        specialist: specialist.display_name,
+      })}
+    >
+      <ActorAvatar
+        actorId={specialist.id}
+        kind={specialist.kind}
+        name={specialist.display_name}
+        size="micro"
+      />
+      <span className="truncate">
+        {t(m.executingAgent, { name: specialist.display_name })}
+      </span>
+    </span>
+  );
+}
