@@ -21,6 +21,7 @@ import { localModelsMessages as m } from "./local-models.messages";
 import type { ModelSourceSwitcher } from "./model-source-panel";
 import type { ModelSourceStatus } from "./model-source-queries";
 import { SubscriptionAccountsPanel } from "./subscription-accounts-panel";
+import type { SubscriptionAccountRuntime } from "./subscription-accounts-queries";
 
 type InventoryComputer = TeamHubLocalComputerPage["items"][number];
 
@@ -120,6 +121,15 @@ export function SubscriptionPanel({
   });
 
   const activeRuntimeLabel = modelSourceRuntimeLabels[effectiveStatus.runtime];
+  const readySubscriptionRuntime = computer
+    ? SUBSCRIPTION_RUNTIMES.find(
+        (runtimeType) => appStatus(computer, runtimeType) === "ready",
+      )
+    : undefined;
+  const defaultPoolRuntime: SubscriptionAccountRuntime =
+    resolved.activeRuntime && resolved.activeRuntime !== "pi"
+      ? resolved.activeRuntime
+      : (readySubscriptionRuntime ?? "claude");
 
   return (
     <section
@@ -259,6 +269,7 @@ export function SubscriptionPanel({
 
       <SubscriptionAccountsPanel
         computerId={computer?.computer_id}
+        defaultRuntime={defaultPoolRuntime}
         disabled={disabled}
         tenantId={tenantId}
       />

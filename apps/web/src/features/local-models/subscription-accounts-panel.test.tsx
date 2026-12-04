@@ -10,6 +10,8 @@ import {
 import { afterEach, describe, expect, it } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import {
@@ -106,7 +108,10 @@ function sampleAccount(
   };
 }
 
-function renderPanel(runtime: ReturnType<typeof createTestTeamHubRuntime>) {
+function renderPanel(
+  runtime: ReturnType<typeof createTestTeamHubRuntime>,
+  defaultRuntime?: SubscriptionAccount["runtime"],
+) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -115,6 +120,7 @@ function renderPanel(runtime: ReturnType<typeof createTestTeamHubRuntime>) {
       <TeamHubRuntimeProvider runtime={runtime}>
         <SubscriptionAccountsPanel
           computerId={computerId}
+          defaultRuntime={defaultRuntime}
           disabled={false}
           tenantId={tenantId}
         />
@@ -124,6 +130,7 @@ function renderPanel(runtime: ReturnType<typeof createTestTeamHubRuntime>) {
 }
 
 afterEach(() => {
+  resetLanguageForTest();
   cleanup();
 });
 
@@ -135,6 +142,27 @@ describe("formatCountdown", () => {
     expect(formatCountdown("2026-12-04T18:00:45Z", now)).toBe("45s");
     expect(formatCountdown("2026-12-04T17:59:00Z", now)).toBeNull();
     expect(formatCountdown("not-a-date", now)).toBeNull();
+  });
+
+  it("localizes cooldown units in zh-CN", async () => {
+    await setLanguage("zh-CN");
+    const now = Date.parse("2026-12-04T18:00:00Z");
+    expect(formatCountdown("2026-12-04T20:15:00Z", now)).toBe(
+      zhCN.localModels.subscriptionPoolCountdownHoursMinutes
+        .replace("{hours}", "2")
+        .replace("{minutes}", "15"),
+    );
+    expect(formatCountdown("2026-12-04T18:05:30Z", now)).toBe(
+      zhCN.localModels.subscriptionPoolCountdownMinutesSeconds
+        .replace("{minutes}", "5")
+        .replace("{seconds}", "30"),
+    );
+    expect(formatCountdown("2026-12-04T18:00:45Z", now)).toBe(
+      zhCN.localModels.subscriptionPoolCountdownSeconds.replace(
+        "{seconds}",
+        "45",
+      ),
+    );
   });
 });
 
@@ -387,8 +415,23 @@ describe("SubscriptionAccountsPanel", () => {
     const addBtn = screen.getByRole("button", { name: "Add account" });
     expect(addBtn).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(addBtn);
+    const cancelButtons = screen.getAllByRole("button", { name: "Cancel" });
+    expect(cancelButtons).toHaveLength(1);
+    expect(cancelButtons[0]).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("defaults the add-account runtime selector to the ready host runtime without duplicate Cancel controls", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", collectionPath, () => buildPoolView([], true));
+
+    renderPanel(runtime, "codex");
+
     expect(
-      screen.getAllByRole("button", { name: "Cancel" })[0],
-    ).toHaveAttribute("aria-expanded", "true");
+      await screen.findByText(/No extra subscription profiles yet/i),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add account" }));
+    expect(screen.getAllByRole("button", { name: "Cancel" })).toHaveLength(1);
+    expect(screen.getByLabelText("Runtime")).toHaveValue("codex");
   });
 });
