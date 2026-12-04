@@ -1676,3 +1676,96 @@ func TestModelSourceApplyPersistsAndFiltersRuntimePaths(t *testing.T) {
 		t.Fatalf("expected runtime_paths omitted when empty, got %s", string(raw))
 	}
 }
+
+func TestReadOverlayAndStatusRoundTripBYORSubscriptionRuntimes(t *testing.T) {
+	byorRuntimes := []string{"antigravity", "gemini", "cursor", "opencode", "hermes"}
+	for _, rt := range byorRuntimes {
+		t.Run(rt, func(t *testing.T) {
+			stateDir := t.TempDir()
+			catalogModel := rt + "-pro"
+			ms := NewModelSource(ModelSourceOptions{
+				StateDirectory: stateDir,
+				OnApplied: func(context.Context) map[string][]RuntimeModelOption {
+					return map[string][]RuntimeModelOption{
+						rt: {{ID: catalogModel, IsDefault: true}},
+					}
+				},
+			})
+			defer ms.Close()
+
+			applied, err := ms.Apply(t.Context(), ModelSourceApply{Mode: "subscription", Runtime: rt})
+			if err != nil {
+				t.Fatalf("Apply subscription(%s) error: %v", rt, err)
+			}
+			if applied.Mode != "subscription" || applied.Runtime != rt || applied.RuntimeModel != catalogModel {
+				t.Fatalf("Apply subscription(%s) = %+v, want mode=subscription runtime=%s model=%s", rt, applied, rt, catalogModel)
+			}
+
+			overlay := ReadOverlay(stateDir)
+			if overlay == nil {
+				t.Fatalf("ReadOverlay(%s) returned nil after Apply", rt)
+			}
+			if overlay.Mode != "subscription" || overlay.Runtime != rt || overlay.NeedsCleanup {
+				t.Fatalf("ReadOverlay(%s) = %+v, want mode=subscription runtime=%s needsCleanup=false", rt, overlay, rt)
+			}
+
+			// Simulate a fresh daemon startup reading persisted model-source.json.
+			restarted := NewModelSource(ModelSourceOptions{StateDirectory: stateDir})
+			defer restarted.Close()
+			status, err := restarted.Status(t.Context())
+			if err != nil {
+				t.Fatalf("restarted Status(%s) error: %v", rt, err)
+			}
+			if status.Mode != "subscription" || status.Runtime != rt {
+				t.Fatalf("restarted Status(%s) = %+v, want mode=subscription runtime=%s", rt, status, rt)
+			}
+
+			// OverlayEnvironment strips managed PI_CODING_AGENT_DIR while preserving user env.
+			env := OverlayEnvironment(map[string]string{
+				"HOME":                "/Users/test",
+				"PI_CODING_AGENT_DIR": ManagedPiDir(stateDir),
+				"CUSTOM_BYOR_ENV":     "keep",
+			}, stateDir)
+			if _, ok := env["PI_CODING_AGENT_DIR"]; ok {
+				t.Fatalf("OverlayEnvironment(%s) kept managed PI_CODING_AGENT_DIR: %v", rt, env)
+			}
+			if env["CUSTOM_BYOR_ENV"] != "keep" {
+				t.Fatalf("OverlayEnvironment(%s) lost user env: %v", rt, env)
+			}
+
+			// Re-applying subscription mode without an explicit runtime preserves the persisted BYOR runtime.
+			preserved, err := restarted.Apply(t.Context(), ModelSourceApply{Mode: "subscription"})
+			if err != nil {
+				t.Fatalf("Apply subscription with empty runtime after %s error: %v", rt, err)
+			}
+			if preserved.Mode != "subscription" || preserved.Runtime != rt {
+				t.Fatalf("Apply subscription with empty runtime = %+v, want runtime=%s", preserved, rt)
+			}
+		})
+	}
+}
+
+func TestReadOverlayRejectsUnknownRuntimes(t *testing.T) {
+	for _, invalid := range []string{"", "unknown", "claude-code", "gpt", "../pi"} {
+		stateDir := t.TempDir()
+		writeModelSourceJSON(t, stateDir, map[string]any{
+			"schema":        modelSourceSchema,
+			"mode":          "subscription",
+			"runtime":       invalid,
+			"runtime_model": "",
+			"gateway_url":   nil,
+			"environment":   map[string]string{},
+		})
+		if overlay := ReadOverlay(stateDir); overlay != nil {
+			t.Fatalf("ReadOverlay accepted invalid runtime %q: %+v", invalid, overlay)
+		}
+	}
+
+	ms := NewModelSource(ModelSourceOptions{StateDirectory: t.TempDir()})
+	defer ms.Close()
+	_, err := ms.Apply(t.Context(), ModelSourceApply{Mode: "subscription", Runtime: "unknown"})
+	var msErr *ModelSourceError
+	if !errors.As(err, &msErr) || msErr.Code != "MODEL_SOURCE_INVALID" {
+		t.Fatalf("Apply(unknown) err = %v, want MODEL_SOURCE_INVALID", err)
+	}
+}
