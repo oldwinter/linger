@@ -64,7 +64,10 @@ export interface DecodedMdnsPacket {
 export interface MdnsResponderOptions {
   readonly log?: Logger;
   readonly socketFactory?: () => Socket;
+  readonly stopTimeoutMs?: number;
 }
+
+const DEFAULT_STOP_TIMEOUT_MS = 500;
 
 function sanitizeLabel(raw: string, fallback: string): string {
   const cleaned = raw
@@ -404,16 +407,19 @@ export function decodeMdnsPacket(buffer: Buffer): DecodedMdnsPacket {
 export class MdnsResponder {
   readonly #log?: Logger;
   readonly #socketFactory: () => Socket;
+  readonly #stopTimeoutMs: number;
   #socket: Socket | undefined;
   #announcement: MdnsAnnouncement | undefined;
   #repeatTimer: NodeJS.Timeout | undefined;
   #active = false;
+  #generation = 0;
 
   constructor(options: MdnsResponderOptions = {}) {
     this.#log = options.log;
     this.#socketFactory =
       options.socketFactory ??
       (() => dgram.createSocket({ type: "udp4", reuseAddr: true }));
+    this.#stopTimeoutMs = options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
   }
 
   active(): boolean {
@@ -427,6 +433,7 @@ export class MdnsResponder {
       return this.#active;
     }
 
+    const generation = ++this.#generation;
     const socket = this.#socketFactory();
     const started = await new Promise<boolean>((resolve) => {
       let settled = false;
@@ -454,6 +461,16 @@ export class MdnsResponder {
 
       try {
         socket.bind(MDNS_PORT, () => {
+          if (generation !== this.#generation) {
+            try {
+              socket.removeAllListeners();
+              socket.close();
+            } catch {
+              // Ignore close errors when stopped mid-bind.
+            }
+            finish(false);
+            return;
+          }
           try {
             socket.addMembership(MDNS_ADDRESS);
             socket.setMulticastTTL(255);
@@ -468,7 +485,8 @@ export class MdnsResponder {
           this.#send(false);
           this.#repeatTimer = setTimeout(() => {
             this.#repeatTimer = undefined;
-            if (this.#active) this.#send(false);
+            if (this.#active && generation === this.#generation)
+              this.#send(false);
           }, 1_000);
           this.#repeatTimer.unref();
           finish(true);
@@ -495,6 +513,7 @@ export class MdnsResponder {
   }
 
   async stop(): Promise<void> {
+    this.#generation += 1;
     if (this.#repeatTimer) {
       clearTimeout(this.#repeatTimer);
       this.#repeatTimer = undefined;
@@ -509,10 +528,26 @@ export class MdnsResponder {
       await this.#sendAsync(true, socket);
     }
     await new Promise<void>((resolve) => {
-      try {
-        socket.close(() => resolve());
-      } catch {
+      let settled = false;
+      let timer: NodeJS.Timeout | undefined;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        socket.removeAllListeners();
         resolve();
+      };
+      if (this.#stopTimeoutMs > 0 && Number.isFinite(this.#stopTimeoutMs)) {
+        timer = setTimeout(finish, this.#stopTimeoutMs);
+        timer.unref?.();
+      }
+      try {
+        socket.close(finish);
+      } catch {
+        finish();
       }
     });
   }
@@ -578,10 +613,25 @@ export class MdnsResponder {
     if (!current) return Promise.resolve();
     const payload = encodeMdnsResponse(current, { goodbye });
     return new Promise((resolve) => {
-      try {
-        socket.send(payload, MDNS_PORT, MDNS_ADDRESS, () => resolve());
-      } catch {
+      let settled = false;
+      let timer: NodeJS.Timeout | undefined;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
         resolve();
+      };
+      if (this.#stopTimeoutMs > 0 && Number.isFinite(this.#stopTimeoutMs)) {
+        timer = setTimeout(finish, this.#stopTimeoutMs);
+        timer.unref?.();
+      }
+      try {
+        socket.send(payload, MDNS_PORT, MDNS_ADDRESS, finish);
+      } catch {
+        finish();
       }
     });
   }

@@ -822,11 +822,16 @@ export class LocalServerModule implements Module {
     // may be in a location the person chose; that home converts too, and
     // only its own instance holds the app back.
     const inUse = record?.home ?? this.#options.home;
-    let migrationFailure: string | undefined;
-    for (const home of new Set([this.#options.home, inUse])) {
-      const failure = await this.#migrateLegacyHome(ctx, home);
-      if (home === inUse) migrationFailure = failure;
-    }
+    const homesToMigrate = [...new Set([this.#options.home, inUse])];
+    const migrationResults = await Promise.all(
+      homesToMigrate.map(async (home) => ({
+        home,
+        failure: await this.#migrateLegacyHome(ctx, home),
+      })),
+    );
+    const migrationFailure = migrationResults.find(
+      (entry) => entry.home === inUse,
+    )?.failure;
     if (record) this.#home = record.home;
     const config = ctx.config.get();
     const resumes =
@@ -941,13 +946,21 @@ export class LocalServerModule implements Module {
 
   async stop(_reason: StopReason): Promise<void> {
     this.#offRetry?.();
+    this.#offRetry = undefined;
     this.#offUnreachable?.();
+    this.#offUnreachable = undefined;
     clearInterval(this.#watch);
+    this.#watch = undefined;
     this.#offReset?.();
+    this.#offReset = undefined;
     this.#offServerChanged?.();
+    this.#offServerChanged = undefined;
     this.#offDaemon?.();
+    this.#offDaemon = undefined;
     this.#offDaemonConnection?.();
+    this.#offDaemonConnection = undefined;
     this.#offComputerChanged?.();
+    this.#offComputerChanged = undefined;
     // Stop in-process work right away (setup runtime installs/sign-ins,
     // prestage, background model downloads, and any in-flight resume/reconcile).
     // On explicit Quit, `index.ts` calls `stopLocalServicesOnQuit()` after

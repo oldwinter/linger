@@ -228,6 +228,31 @@ describe("TrayModule tooltip", () => {
     expect(f.toolTip()).toBe("LingerX · Running 2 Tasks · 3 unread mentions");
     await f.host.stop("quit");
   });
+
+  it("clears busy animation timers on stop and restarts cleanly", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "linux" });
+    vi.useFakeTimers();
+    try {
+      const f = await startTooltipTray();
+      f.status.tone = "busy" as unknown as typeof f.status.tone;
+      f.status.label = "Running 1 Task";
+      f.bus.emit("status.changed", { tone: "busy", label: f.status.label });
+      expect(vi.getTimerCount()).toBe(1);
+
+      await f.host.stop("quit");
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Re-starting while still busy re-arms the animation timer cleanly.
+      await f.tray.start(f.host.ctx);
+      expect(vi.getTimerCount()).toBe(1);
+      await f.tray.stop();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      Object.defineProperty(process, "platform", platform);
+    }
+  });
 });
 
 describe("TrayModule availability", () => {

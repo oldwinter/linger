@@ -61,6 +61,7 @@ export interface CompanionGatewayOptions {
   readonly maxSsePerDevice?: number;
   readonly maxSseTotal?: number;
   readonly upstreamHeaderTimeoutMs?: number;
+  readonly stopTimeoutMs?: number;
 }
 
 interface ActiveConnection {
@@ -77,6 +78,7 @@ const DEFAULT_PAIR_RATE_LIMIT_WINDOW_MS = 60_000;
 const DEFAULT_MAX_SSE_PER_DEVICE = 4;
 const DEFAULT_MAX_SSE_TOTAL = 16;
 const DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS = 15_000;
+const DEFAULT_STOP_TIMEOUT_MS = 2_000;
 
 const STRIPPED_UPSTREAM_HEADERS = new Set([
   "authorization",
@@ -486,7 +488,9 @@ export class CompanionGateway {
     const server = this.#server;
     this.#server = undefined;
     this.#listenPort = undefined;
+    this.#pairRateBuckets.clear();
 
+    const hadConnections = this.#connections.size > 0;
     for (const conn of [...this.#connections.values()]) {
       this.#connections.delete(conn.id);
       try {
@@ -495,11 +499,39 @@ export class CompanionGateway {
         // Ignore teardown errors.
       }
     }
-    this.#options.onConnectionsChanged?.();
+    if (hadConnections) {
+      this.#options.onConnectionsChanged?.();
+    }
 
     if (!server) return;
+    const stopTimeoutMs =
+      this.#options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
     await new Promise<void>((resolve) => {
-      server.close(() => resolve());
+      let settled = false;
+      let timer: NodeJS.Timeout | undefined;
+      const finish = (timedOut: boolean): void => {
+        if (settled) return;
+        settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        if (timedOut) {
+          this.#options.log?.warn("companion.gateway_stop_timeout", {
+            timeout_ms: stopTimeoutMs,
+          });
+        }
+        resolve();
+      };
+      if (stopTimeoutMs > 0 && Number.isFinite(stopTimeoutMs)) {
+        timer = setTimeout(() => finish(true), stopTimeoutMs);
+        timer.unref?.();
+      }
+      try {
+        server.close(() => finish(false));
+      } catch {
+        finish(false);
+      }
       if (typeof server.closeAllConnections === "function") {
         server.closeAllConnections();
       }

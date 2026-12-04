@@ -99,6 +99,7 @@ export function openEventStream(
   let source: EventSourceLike | undefined;
   let reconnectTimer: unknown;
   let stopWaitingForOnline: (() => void) | undefined;
+  let stopObservingPageActivity: (() => void) | undefined;
   let reconnectAttempt = 0;
   let generation = 0;
   let pageActive = pageActivity.isActive();
@@ -106,6 +107,10 @@ export function openEventStream(
   const closeSource = () => {
     source?.close();
     source = undefined;
+  };
+  const detachPageActivity = () => {
+    stopObservingPageActivity?.();
+    stopObservingPageActivity = undefined;
   };
   const clearWait = () => {
     if (reconnectTimer !== undefined) {
@@ -131,6 +136,9 @@ export function openEventStream(
         closeSource();
         const waiting = ++generation;
         handlers.onError?.(error);
+        if (disposed || expired || waiting !== generation) {
+          return;
+        }
         const reconnect = () => {
           clearWait();
           if (!disposed && !expired && waiting === generation) {
@@ -141,9 +149,16 @@ export function openEventStream(
           handlers.onWaiting?.("reconnecting");
         } else {
           handlers.onWaiting?.("offline");
+          if (disposed || expired || waiting !== generation) {
+            return;
+          }
           stopWaitingForOnline = network.subscribeOnline(() => {
             if (network.isOnline()) reconnect();
           });
+        }
+        if (disposed || expired || waiting !== generation) {
+          clearWait();
+          return;
         }
         const delay = reconnectDelay({
           attempt: reconnectAttempt,
@@ -164,6 +179,7 @@ export function openEventStream(
         if (!isCurrent()) return;
         expired = true;
         generation += 1;
+        detachPageActivity();
         clearWait();
         closeSource();
       },
@@ -214,7 +230,7 @@ export function openEventStream(
     }
   };
 
-  const stopObservingPageActivity = pageActivity.subscribe((active) => {
+  stopObservingPageActivity = pageActivity.subscribe((active) => {
     if (disposed || expired || active === pageActive) return;
     pageActive = active;
     if (!active) {
@@ -231,7 +247,7 @@ export function openEventStream(
   return () => {
     disposed = true;
     generation += 1;
-    stopObservingPageActivity();
+    detachPageActivity();
     clearWait();
     closeSource();
   };

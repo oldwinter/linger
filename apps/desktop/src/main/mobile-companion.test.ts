@@ -693,4 +693,145 @@ describe("MobileCompanionModule", () => {
       await f.host.stop("quit");
     }
   });
+
+  it("stops gateway even when mdns.stop() rejects, suppresses pairing side-effects during stop, and bounds hung teardown", async () => {
+    const gatewayStop = vi.fn(async () => {});
+    const mdnsStop = vi.fn(async () => {
+      throw new Error("mdns socket error");
+    });
+    const userData = tempDirectory();
+    const language = new LanguageModule({ systemLanguages: () => ["en-US"] });
+    const module = new MobileCompanionModule({
+      preload: "/preload/mobile-companion.cjs",
+      userData,
+      version: "0.16.20",
+      defaultHostName: "Dev Mac",
+      sessionCookie: async () => "teamhub_session=web_cookie_123",
+      discoverAddresses: () => ({
+        lan: ["192.168.1.50"],
+        tailscale: [],
+        allIps: ["192.168.1.50"],
+      }),
+      stopTimeoutMs: 50,
+      gatewayFactory: () =>
+        ({
+          start: vi.fn(async () => 48210),
+          stop: gatewayStop,
+          running: () => true,
+          port: () => 48210,
+          activeConnectionsForDevice: () => ({ sse: 0, total: 0 }),
+          revokeDeviceConnections: () => {},
+        }) as unknown as CompanionGateway,
+      mdnsFactory: () =>
+        ({
+          active: vi.fn(() => true),
+          start: vi.fn(async () => true),
+          update: vi.fn(),
+          stop: mdnsStop,
+        }) as unknown as MdnsResponder,
+    });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        language,
+        Object.assign(stubModule("LocalServer"), {
+          status: () => ({
+            phase: "idle",
+            location: { path: tempDirectory(), custom: false },
+          }),
+        }),
+        stubModule("Status"),
+        stubModule("ComputerDaemon"),
+        stubModule("PowerGuard"),
+        module,
+      ],
+      {
+        serverUrl: "http://127.0.0.1:3000",
+        mobileCompanion: {
+          enabled: true,
+          port: 48210,
+          advertiseMdns: true,
+          tls: false,
+        },
+      },
+    );
+    await host.start();
+    module.show();
+    await module.runCommand({ op: "pairing.open" });
+
+    const emittedAfterStop: string[] = [];
+    host.ctx.bus.on("mobile-companion.changed", () => {
+      emittedAfterStop.push("changed");
+    });
+
+    await host.stop("quit");
+
+    expect(mdnsStop).toHaveBeenCalledOnce();
+    expect(gatewayStop).toHaveBeenCalledOnce();
+    expect(emittedAfterStop).toEqual([]);
+    expect(fake.theme.listenerCount("updated")).toBe(0);
+    expect(fake.handlers.size).toBe(0);
+    expect(fake.windows.at(-1)?.destroy).toHaveBeenCalledOnce();
+  });
+
+  it("bounds teardown when gateway.stop() hangs and still cleans up window and theme listeners", async () => {
+    const userData = tempDirectory();
+    const language = new LanguageModule({ systemLanguages: () => ["en-US"] });
+    const module = new MobileCompanionModule({
+      preload: "/preload/mobile-companion.cjs",
+      userData,
+      version: "0.16.20",
+      defaultHostName: "Dev Mac",
+      sessionCookie: async () => "teamhub_session=web_cookie_123",
+      stopTimeoutMs: 25,
+      gatewayFactory: () =>
+        ({
+          start: vi.fn(async () => 48211),
+          stop: vi.fn(() => new Promise<void>(() => {})),
+          running: () => true,
+          port: () => 48211,
+          activeConnectionsForDevice: () => ({ sse: 0, total: 0 }),
+          revokeDeviceConnections: () => {},
+        }) as unknown as CompanionGateway,
+      mdnsFactory: () =>
+        ({
+          active: vi.fn(() => false),
+          start: vi.fn(async () => false),
+          update: vi.fn(),
+          stop: vi.fn(async () => {}),
+        }) as unknown as MdnsResponder,
+    });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        language,
+        Object.assign(stubModule("LocalServer"), {
+          status: () => ({
+            phase: "idle",
+            location: { path: tempDirectory(), custom: false },
+          }),
+        }),
+        stubModule("Status"),
+        stubModule("ComputerDaemon"),
+        stubModule("PowerGuard"),
+        module,
+      ],
+      {
+        serverUrl: "http://127.0.0.1:3000",
+        mobileCompanion: {
+          enabled: true,
+          port: 48211,
+          advertiseMdns: false,
+          tls: false,
+        },
+      },
+    );
+    await host.start();
+    module.show();
+
+    await host.stop("quit");
+
+    expect(fake.theme.listenerCount("updated")).toBe(0);
+    expect(fake.windows.at(-1)?.destroy).toHaveBeenCalledOnce();
+  });
 });

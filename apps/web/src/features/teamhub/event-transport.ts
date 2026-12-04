@@ -105,8 +105,9 @@ export function createTeamHubEventTransport(
   let current: StreamHandle | undefined;
   let waiting: "offline" | "reconnecting" | undefined;
   let reconcileScheduled = false;
-  // A new Room subscriber replays from its own cursor on a fresh connection.
-  let replayNeeded = false;
+  // Active Room subscribers that joined since the last reconcile and still need
+  // replay from their own cursor; removed if they unsubscribe before reconcile.
+  const pendingReplayEntries = new Set<RoomEntry>();
   let queue = Promise.resolve();
 
   const signal = (next: TeamHubEventSignal) => {
@@ -285,8 +286,12 @@ export function createTeamHubEventTransport(
     const handle = current;
     current = undefined;
     waiting = undefined;
-    handle?.covering?.close();
-    handle?.close();
+    pendingReplayEntries.clear();
+    if (!handle) return;
+    const covering = handle.covering;
+    handle.covering = undefined;
+    covering?.close();
+    handle.close();
   };
 
   const reconcile = () => {
@@ -296,10 +301,11 @@ export function createTeamHubEventTransport(
       return;
     }
     const roomIds = new Set([...rooms.keys()].slice(-MAXIMUM_ROOM_CURSORS));
-    if (!replayNeeded && current && sameMembers(current.roomIds, roomIds)) {
+    const needsReplay = pendingReplayEntries.size > 0;
+    if (!needsReplay && current && sameMembers(current.roomIds, roomIds)) {
       return;
     }
-    replayNeeded = false;
+    pendingReplayEntries.clear();
     open(roomIds);
   };
 
@@ -316,10 +322,11 @@ export function createTeamHubEventTransport(
       const entries = rooms.get(input.roomId) ?? new Set();
       entries.add(entry);
       rooms.set(input.roomId, entries);
+      pendingReplayEntries.add(entry);
       publishStatus();
-      replayNeeded = true;
       scheduleReconcile();
       return () => {
+        pendingReplayEntries.delete(entry);
         entries.delete(entry);
         if (entries.size === 0 && rooms.get(input.roomId) === entries) {
           rooms.delete(input.roomId);

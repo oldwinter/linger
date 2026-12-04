@@ -12,7 +12,16 @@ export interface QuitGuardOptions {
   readonly requestAppQuit: () => void;
   readonly relaunchIfNeeded: () => void | Promise<void>;
   readonly exitApp: () => void;
+  // Maximum time to wait for graceful teardown before exiting anyway so a
+  // wedged shutdown step cannot leave a zombie Desktop process.
+  readonly shutdownTimeoutMs?: number;
+  readonly onShutdownError?: (
+    stage: "stop_tasks" | "stop_host" | "relaunch" | "timeout",
+    error: unknown,
+  ) => void;
 }
+
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 35_000;
 
 export interface QuitGuard {
   requestQuit(): Promise<void>;
@@ -72,20 +81,49 @@ export function createQuitGuard(options: QuitGuardOptions): QuitGuard {
     stopTasksOnQuit = false;
     event.preventDefault();
     options.prepareQuit();
-    const shutdown =
-      shouldStopTasks && options.stopTasksBeforeQuit
-        ? Promise.resolve()
-            .then(() => options.stopTasksBeforeQuit!())
-            .catch(() => {})
-            .then(() => options.stopHost("quit"))
-        : options.stopHost(automatic ? "update" : "quit");
-    void shutdown.finally(async () => {
+    const runShutdown = async (): Promise<void> => {
+      if (shouldStopTasks && options.stopTasksBeforeQuit) {
+        try {
+          await options.stopTasksBeforeQuit();
+        } catch (error) {
+          options.onShutdownError?.("stop_tasks", error);
+        }
+      }
+      try {
+        await options.stopHost(automatic ? "update" : "quit");
+      } catch (error) {
+        options.onShutdownError?.("stop_host", error);
+      }
       try {
         await options.relaunchIfNeeded();
-      } finally {
-        options.exitApp();
+      } catch (error) {
+        options.onShutdownError?.("relaunch", error);
       }
-    });
+    };
+    const timeoutMs = options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
+    let exited = false;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    const finishExit = (): void => {
+      if (exited) return;
+      exited = true;
+      if (timeoutTimer !== undefined) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = undefined;
+      }
+      options.exitApp();
+    };
+    if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+      timeoutTimer = setTimeout(() => {
+        timeoutTimer = undefined;
+        options.onShutdownError?.(
+          "timeout",
+          new Error(`Quit teardown timed out after ${timeoutMs}ms`),
+        );
+        finishExit();
+      }, timeoutMs);
+      timeoutTimer.unref?.();
+    }
+    void runShutdown().finally(finishExit);
   };
 
   return { requestQuit, handleBeforeQuit };

@@ -186,11 +186,7 @@ export class BundleStoreModule implements Module {
 
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
-    await mkdir(this.stateDir, { recursive: true, mode: 0o700 });
-    await mkdir(this.releasesDir, { recursive: true, mode: 0o700 });
-    await mkdir(this.storeDir, { recursive: true, mode: 0o700 });
-    await mkdir(this.infraDir, { recursive: true, mode: 0o700 });
-    await mkdir(this.downloadsDir, { recursive: true, mode: 0o700 });
+    await this.#ensureDirectories();
 
     // Crash recovery: preserve both `pending.json` and `upgrade-write-fence`
     // whenever a valid `pending.json` exists on startup so ReleaseOrchestrator
@@ -257,14 +253,22 @@ export class BundleStoreModule implements Module {
       return false;
     }
 
-    await mkdir(this.stateDir, { recursive: true, mode: 0o700 });
-    await mkdir(this.releasesDir, { recursive: true, mode: 0o700 });
-    await mkdir(this.storeDir, { recursive: true, mode: 0o700 });
-    await mkdir(this.infraDir, { recursive: true, mode: 0o700 });
-    await mkdir(this.downloadsDir, { recursive: true, mode: 0o700 });
+    await this.#ensureDirectories();
 
     await this.importSeed(this.#options.seedDirectory);
     return true;
+  }
+
+  async #ensureDirectories(): Promise<void> {
+    await Promise.all(
+      [
+        this.stateDir,
+        this.releasesDir,
+        this.storeDir,
+        this.infraDir,
+        this.downloadsDir,
+      ].map((dir) => mkdir(dir, { recursive: true, mode: 0o700 })),
+    );
   }
 
   async stop(): Promise<void> {}

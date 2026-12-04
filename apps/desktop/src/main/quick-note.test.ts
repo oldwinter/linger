@@ -413,4 +413,31 @@ describe("QuickNoteModule", () => {
     );
     expect(rawHtml).toContain("overflow-wrap: anywhere;");
   });
+
+  it("does not arm a delayed close timer when an in-flight submit settles after stop", async () => {
+    vi.useFakeTimers();
+    let resolveGet!: (response: Response) => void;
+    let callCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveGet = resolve;
+          });
+        }
+        return pageResponse("");
+      }),
+    );
+    const f = await fixture();
+
+    const submitting = f.invoke("Late note");
+    await f.host.stop("quit");
+    resolveGet(pageResponse(""));
+    await submitting;
+
+    expect(vi.getTimerCount()).toBe(0);
+    expect(f.window.close).not.toHaveBeenCalled();
+  });
 });

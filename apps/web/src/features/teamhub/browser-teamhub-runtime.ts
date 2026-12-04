@@ -21,6 +21,7 @@ export function createBrowserTeamHubRuntime(): TeamHubRuntime {
         let disposed = false;
         let feed: VoiceEventFeed | undefined;
         let retry: ReturnType<typeof setTimeout> | undefined;
+        const controller = new AbortController();
         let loaded!: (feed: VoiceEventFeed) => void;
         const ready = new Promise<VoiceEventFeed>((resolve) => {
           loaded = resolve;
@@ -33,9 +34,13 @@ export function createBrowserTeamHubRuntime(): TeamHubRuntime {
               loaded(feed);
             },
             () => {
+              if (disposed) return;
+              input.onMode("recovering");
               if (!disposed) {
-                input.onMode("recovering");
-                retry = setTimeout(load, 1_000);
+                retry = setTimeout(() => {
+                  retry = undefined;
+                  load();
+                }, 1_000);
               }
             },
           );
@@ -43,23 +48,30 @@ export function createBrowserTeamHubRuntime(): TeamHubRuntime {
         load();
         return Object.assign(
           () => {
+            if (disposed) return;
             disposed = true;
+            controller.abort();
             clearTimeout(retry);
+            retry = undefined;
             feed?.();
+            feed = undefined;
           },
           {
             async catchUp(signal: AbortSignal) {
               signal.throwIfAborted();
-              const active = await Promise.race([
-                ready,
-                new Promise<never>((_, reject) => {
-                  signal.addEventListener(
-                    "abort",
-                    () => reject(signal.reason as unknown),
-                    { once: true },
-                  );
-                }),
-              ]);
+              controller.signal.throwIfAborted();
+              const combined = AbortSignal.any([controller.signal, signal]);
+              let onAbort: (() => void) | undefined;
+              const aborted = new Promise<never>((_, reject) => {
+                onAbort = () => reject(combined.reason as unknown);
+                combined.addEventListener("abort", onAbort, { once: true });
+              });
+              let active: VoiceEventFeed;
+              try {
+                active = await Promise.race([ready, aborted]);
+              } finally {
+                if (onAbort) combined.removeEventListener("abort", onAbort);
+              }
               await active.catchUp(signal);
             },
           },
@@ -104,18 +116,27 @@ function createLazyEventTransport(
           (error: unknown) => {
             if (disposed) return;
             input.onStatusChange?.("reconnecting");
+            if (disposed) return;
             input.onError?.(
               error instanceof Error ? error : new Error(String(error)),
             );
-            retry = setTimeout(load, 1_000);
+            if (!disposed) {
+              retry = setTimeout(() => {
+                retry = undefined;
+                load();
+              }, 1_000);
+            }
           },
         );
       };
       load();
       return () => {
+        if (disposed) return;
         disposed = true;
         clearTimeout(retry);
+        retry = undefined;
         unsubscribe?.();
+        unsubscribe = undefined;
       };
     },
     subscribeSignals(listener) {
@@ -130,16 +151,22 @@ function createLazyEventTransport(
           },
           () => {
             if (!disposed) {
-              retry = setTimeout(load, 1_000);
+              retry = setTimeout(() => {
+                retry = undefined;
+                load();
+              }, 1_000);
             }
           },
         );
       };
       load();
       return () => {
+        if (disposed) return;
         disposed = true;
         clearTimeout(retry);
+        retry = undefined;
         unsubscribe?.();
+        unsubscribe = undefined;
       };
     },
   };
@@ -183,15 +210,23 @@ function createLazyRunStatusTransport({
             input.onError?.(
               error instanceof Error ? error : new Error(String(error)),
             );
-            retry = setTimeout(load, 1_000);
+            if (!disposed) {
+              retry = setTimeout(() => {
+                retry = undefined;
+                load();
+              }, 1_000);
+            }
           },
         );
       };
       load();
       return () => {
+        if (disposed) return;
         disposed = true;
         clearTimeout(retry);
+        retry = undefined;
         unsubscribe?.();
+        unsubscribe = undefined;
       };
     },
   };
@@ -228,7 +263,7 @@ export function createBrowserRealtimeActivity({
   const setActive = (next: boolean) => {
     if (next === active) return;
     active = next;
-    for (const listener of listeners) listener(active);
+    for (const listener of [...listeners]) listener(active);
   };
   const release = () => {
     generation += 1;

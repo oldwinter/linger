@@ -192,6 +192,87 @@ describe("TeamHub event transport", () => {
       ).toHaveLength(2),
     );
   });
+
+  it("does not churn an open stream when a Room subscribes and unsubscribes before reconcile", async () => {
+    const { sources, transport } = setup();
+    const stopSignals = transport.subscribeSignals(() => undefined);
+    await vi.waitFor(() => expect(sources).toHaveLength(1));
+    sources[0]!.dispatch("stream.resync", { reason: "connected" });
+
+    const room = roomSubscriber("room-ephemeral", 0);
+    const stopRoom = transport.subscribeRoom(room.input);
+    stopRoom();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(sources).toHaveLength(1);
+    expect(sources[0]!.close).not.toHaveBeenCalled();
+    stopSignals();
+    await vi.waitFor(() => expect(sources[0]!.close).toHaveBeenCalledOnce());
+  });
+
+  it("does not leak reconnect timers or online listeners when disposed inside onError", async () => {
+    const onlineListeners = new Set<() => void>();
+    const pendingTimers = new Set<number>();
+    let nextTimerId = 1;
+    const sources: FakeEventSource[] = [];
+    const transport = createTeamHubEventTransport({
+      baseUrl: "https://teamhub.example.test/",
+      clock: {
+        clearTimeout: (timer) => {
+          pendingTimers.delete(timer as number);
+        },
+        setTimeout: () => {
+          const id = nextTimerId++;
+          pendingTimers.add(id);
+          return id;
+        },
+      },
+      eventSourceFactory: (url) => {
+        const source = new FakeEventSource(url);
+        sources.push(source);
+        return source;
+      },
+      network: {
+        isOnline: () => false,
+        subscribeOnline: (listener) => {
+          onlineListeners.add(listener);
+          return () => onlineListeners.delete(listener);
+        },
+      },
+      onSessionExpired: vi.fn(),
+      random: () => 0,
+      reconnectDelayMs: 50,
+    });
+
+    const stopRoomRef: { current?: () => void } = {};
+    stopRoomRef.current = transport.subscribeRoom({
+      applyEvent: () => undefined,
+      getLastAppliedRoomSeq: () => 0,
+      onError: () => stopRoomRef.current?.(),
+      onRoomInvalidated: vi.fn(),
+      roomId: "room-1",
+    });
+    await vi.waitFor(() => expect(sources).toHaveLength(1));
+
+    sources[0]!.dispatch("error", {});
+    await Promise.resolve();
+
+    expect(sources[0]!.close).toHaveBeenCalledOnce();
+    expect(pendingTimers.size).toBe(0);
+    expect(onlineListeners.size).toBe(0);
+  });
+
+  it("detaches pageActivity listeners immediately when the Session expires", async () => {
+    const pageActivity = new FakePageActivity(true);
+    const { sources, transport } = setup({ pageActivity });
+    transport.subscribeSignals(() => undefined);
+    await vi.waitFor(() => expect(sources).toHaveLength(1));
+    expect(pageActivity.listenerCount()).toBe(1);
+
+    sources[0]!.dispatch("session.expired", {});
+    expect(pageActivity.listenerCount()).toBe(0);
+  });
 });
 
 function setup(
@@ -296,4 +377,6 @@ class FakePageActivity {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   };
+
+  listenerCount = () => this.listeners.size;
 }

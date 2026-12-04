@@ -149,6 +149,7 @@ describe("TeamHubClient", () => {
       "web-upload-version-12345678",
     );
 
+    await request.whenSent();
     request.complete(201, {
       ...documentVersionFixture(),
       id: "version-2",
@@ -319,6 +320,7 @@ describe("TeamHubClient", () => {
       { onProgress: progress },
     );
 
+    await request.whenSent();
     request.reportProgress(6, 12);
     request.complete(201, unifiedDocumentFixture());
 
@@ -344,6 +346,7 @@ describe("TeamHubClient", () => {
       new File(["a"], "a.txt", { type: "text/plain" }),
       "message-upload-12345678",
     );
+    await request.whenSent();
     request.complete(201, {
       created_at: "2026-08-03T10:00:00Z",
       expires_at: "2026-08-04T10:00:00Z",
@@ -381,6 +384,7 @@ describe("TeamHubClient", () => {
       { signal: controller.signal, timeoutMs: 1_234 },
     );
 
+    await request.whenSent();
     expect(request.timeout).toBe(1_234);
     controller.abort();
 
@@ -405,6 +409,7 @@ describe("TeamHubClient", () => {
       "web-upload-timeout",
     );
 
+    await request.whenSent();
     request.timeOut();
 
     await expect(upload).rejects.toThrow(/timed out/);
@@ -469,6 +474,7 @@ describe("TeamHubClient", () => {
       { onProgress: progress },
     );
 
+    await request.whenSent();
     request.reportProgress(5, 10);
     request.complete(201, document);
 
@@ -523,6 +529,7 @@ describe("TeamHubClient", () => {
       "web-upload-document-version-12345678",
     );
 
+    await request.whenSent();
     request.complete(201, version);
 
     await expect(upload).resolves.toEqual(version);

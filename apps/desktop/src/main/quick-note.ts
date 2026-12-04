@@ -48,6 +48,7 @@ export class QuickNoteModule implements Module {
   readonly #options: QuickNoteOptions;
   #ctx: ModuleContext | undefined;
   #window: BrowserWindow | undefined;
+  #stopping = false;
   #closeTimer: NodeJS.Timeout | undefined;
   #submitQueue: Promise<unknown> = Promise.resolve();
   readonly #unsubscribe: (() => void)[] = [];
@@ -58,6 +59,7 @@ export class QuickNoteModule implements Module {
 
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
+    this.#stopping = false;
     const pages = this.#session();
     pages.protocol.handle("app", (request) => this.#serve(request));
     const fromCapture = (event: IpcMainEvent | IpcMainInvokeEvent): boolean =>
@@ -93,6 +95,7 @@ export class QuickNoteModule implements Module {
   }
 
   async stop(): Promise<void> {
+    this.#stopping = true;
     for (const off of this.#unsubscribe.splice(0)) off();
     this.#clearCloseTimer();
     this.#window?.destroy();
@@ -100,6 +103,7 @@ export class QuickNoteModule implements Module {
   }
 
   show(): void {
+    if (!this.#ctx || this.#stopping) return;
     this.#clearCloseTimer();
     if (this.#window && !this.#window.isDestroyed()) {
       this.#window.show();
@@ -218,10 +222,13 @@ export class QuickNoteModule implements Module {
 
   #closeSoon(): void {
     this.#clearCloseTimer();
+    if (this.#stopping || !this.#window || this.#window.isDestroyed()) return;
     this.#closeTimer = setTimeout(() => {
       this.#closeTimer = undefined;
+      if (this.#stopping) return;
       this.#window?.close();
     }, CLOSE_DELAY_MS);
+    this.#closeTimer.unref?.();
   }
 
   #clearCloseTimer(): void {
