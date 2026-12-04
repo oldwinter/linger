@@ -989,6 +989,21 @@ type GmailCanvasDraftLease struct {
 	ExpiresAt    pgtype.Timestamptz `json:"expires_at"`
 }
 
+type GoogleDirectOauthConfig struct {
+	TenantID               string             `json:"tenant_id"`
+	AccountID              string             `json:"account_id"`
+	AuthMode               string             `json:"auth_mode"`
+	ClientID               string             `json:"client_id"`
+	ClientSecretCiphertext []byte             `json:"client_secret_ciphertext"`
+	ScopesJson             []byte             `json:"scopes_json"`
+	Status                 string             `json:"status"`
+	AccountEmail           string             `json:"account_email"`
+	TokenExpiresAt         pgtype.Timestamptz `json:"token_expires_at"`
+	LastError              string             `json:"last_error"`
+	CreatedAt              pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+}
+
 type HerdrCoreTerminalAlert struct {
 	ComputerID   string             `json:"computer_id"`
 	Address      string             `json:"address"`

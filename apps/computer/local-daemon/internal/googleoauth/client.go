@@ -1,0 +1,127 @@
+package googleoauth
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+)
+
+type apiClient struct {
+	manager  *Manager
+	service  string
+	baseURL  string
+	maxBytes int64
+}
+
+func newAPIClient(manager *Manager, service, baseURL string, maxBytes int64) apiClient {
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxJSONBytes
+	}
+	return apiClient{
+		manager:  manager,
+		service:  service,
+		baseURL:  strings.TrimRight(baseURL, "/"),
+		maxBytes: maxBytes,
+	}
+}
+
+func (c apiClient) doJSON(ctx context.Context, method, relPath string, query url.Values, reqBody any, out any) error {
+	var encoded []byte
+	if reqBody != nil {
+		var err error
+		encoded, err = json.Marshal(reqBody)
+		if err != nil {
+			return fmt.Errorf("encode %s request body: %w", c.service, err)
+		}
+	}
+	raw, err := c.doRaw(ctx, method, relPath, query, encoded, "application/json", c.maxBytes)
+	if err != nil {
+		return err
+	}
+	if out == nil || len(raw) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		return fmt.Errorf("decode %s API response: %w", c.service, err)
+	}
+	return nil
+}
+
+func (c apiClient) doRaw(ctx context.Context, method, relPath string, query url.Values, reqBody []byte, contentType string, maxBytes int64) ([]byte, error) {
+	if c.manager == nil {
+		return nil, ErrNotConfigured
+	}
+	if maxBytes <= 0 {
+		maxBytes = c.maxBytes
+	}
+	targetURL := c.baseURL + relPath
+	if len(query) > 0 {
+		targetURL += "?" + query.Encode()
+	}
+	if err := validateEndpointURL(targetURL, c.manager.endpoints.allowLoopbackTest); err != nil {
+		return nil, err
+	}
+
+	token, err := c.manager.AccessToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	data, status, err := c.sendOnce(ctx, method, targetURL, token, reqBody, contentType, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	if status == http.StatusUnauthorized {
+		refreshed, refreshErr := c.manager.ForceRefresh(ctx, token)
+		if refreshErr != nil {
+			return nil, refreshErr
+		}
+		data, status, err = c.sendOnce(ctx, method, targetURL, refreshed, reqBody, contentType, maxBytes)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if status < 200 || status >= 300 {
+		return nil, parseGoogleAPIError(c.service, status, data)
+	}
+	return data, nil
+}
+
+func (c apiClient) sendOnce(ctx context.Context, method, targetURL, bearerToken string, reqBody []byte, contentType string, maxBytes int64) ([]byte, int, error) {
+	var bodyReader io.Reader
+	if len(reqBody) > 0 {
+		bodyReader = bytes.NewReader(reqBody)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, targetURL, bodyReader)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+bearerToken)
+	req.Header.Set("Accept", "application/json")
+	if contentType != "" && len(reqBody) > 0 {
+		req.Header.Set("Content-Type", contentType)
+	}
+	resp, err := c.manager.httpClient.Do(req)
+	if err != nil {
+		return nil, 0, fmt.Errorf("request google %s API: %w", c.service, err)
+	}
+	defer resp.Body.Close()
+
+	data, err := readBoundedBody(resp.Body, maxBytes)
+	if err != nil {
+		return nil, resp.StatusCode, err
+	}
+	return data, resp.StatusCode, nil
+}
+
+func validatePathSegment(name, value string) (string, error) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" || len(trimmed) > 256 || strings.ContainsAny(trimmed, "/\\?#%\r\n\x00") || trimmed == "." || trimmed == ".." {
+		return "", fmt.Errorf("%w: invalid %s", ErrInvalidInput, name)
+	}
+	return url.PathEscape(trimmed), nil
+}

@@ -61,6 +61,15 @@ type command struct {
 	serviceDryRun    bool
 	serviceForce     bool
 	serviceKeepAwake bool
+
+	// google status|connect|disconnect|scopes
+	googleClientID          string
+	googleClientSecretStdin bool
+	googleScopes            []string
+	googleNoBrowser         bool
+	googleSaveOnly          bool
+	googleNoRevoke          bool
+	googleTimeoutSeconds    int
 }
 
 type parseOptions struct {
@@ -72,7 +81,7 @@ type parseOptions struct {
 	commandName      string
 }
 
-var groups = map[string]bool{"auth": true, "bot-import": true, "daemon": true, "runtime": true, "service": true}
+var groups = map[string]bool{"auth": true, "bot-import": true, "daemon": true, "google": true, "runtime": true, "service": true}
 
 func isHelpFlag(value string) bool { return value == "help" || value == "--help" || value == "-h" }
 
@@ -391,6 +400,63 @@ func parseArguments(rawArgs []string, options parseOptions) (command, error) {
 		}
 		parsed.name = "service-restart"
 		return parsed, requireEmpty()
+	case "google status":
+		if parsed.json, err = removeFlag(&args, "--json"); err != nil {
+			return command{}, err
+		}
+		parsed.name = "google-status"
+		return parsed, requireEmpty()
+	case "google scopes":
+		if parsed.json, err = removeFlag(&args, "--json"); err != nil {
+			return command{}, err
+		}
+		parsed.name = "google-scopes"
+		return parsed, requireEmpty()
+	case "google disconnect":
+		if parsed.json, err = removeFlag(&args, "--json"); err != nil {
+			return command{}, err
+		}
+		if parsed.googleNoRevoke, err = removeFlag(&args, "--no-revoke"); err != nil {
+			return command{}, err
+		}
+		parsed.name = "google-disconnect"
+		return parsed, requireEmpty()
+	case "google connect":
+		if parsed.json, err = removeFlag(&args, "--json"); err != nil {
+			return command{}, err
+		}
+		if parsed.googleClientID, err = removeOption(&args, "--client-id"); err != nil {
+			return command{}, err
+		}
+		if parsed.googleClientSecretStdin, err = removeFlag(&args, "--client-secret-stdin"); err != nil {
+			return command{}, err
+		}
+		if parsed.googleNoBrowser, err = removeFlag(&args, "--no-browser"); err != nil {
+			return command{}, err
+		}
+		if parsed.googleSaveOnly, err = removeFlag(&args, "--save-only"); err != nil {
+			return command{}, err
+		}
+		if scopesRaw, optErr := removeOption(&args, "--scopes"); optErr != nil {
+			return command{}, optErr
+		} else if scopesRaw != "" {
+			for _, part := range strings.Split(scopesRaw, ",") {
+				if trimmed := strings.TrimSpace(part); trimmed != "" {
+					parsed.googleScopes = append(parsed.googleScopes, trimmed)
+				}
+			}
+		}
+		if timeoutRaw, optErr := removeOption(&args, "--timeout"); optErr != nil {
+			return command{}, optErr
+		} else if timeoutRaw != "" {
+			secs, parseErr := strconv.Atoi(timeoutRaw)
+			if parseErr != nil || secs < 5 || secs > 900 {
+				return command{}, newError(categoryUsage, "--timeout must be an integer between 5 and 900 seconds")
+			}
+			parsed.googleTimeoutSeconds = secs
+		}
+		parsed.name = "google-connect"
+		return parsed, requireEmpty()
 	}
 	return command{}, unknown()
 }
@@ -581,6 +647,9 @@ func rejectSecretInArguments(args []string, _ string) error {
 	for _, value := range args {
 		if value == "--token" || strings.HasPrefix(value, "--token=") {
 			return newError(categoryUsage, "Secrets are not accepted in command arguments; use --token-stdin")
+		}
+		if value == "--client-secret" || strings.HasPrefix(value, "--client-secret=") {
+			return newError(categoryUsage, "Secrets are not accepted in command arguments; use --client-secret-stdin")
 		}
 	}
 	return nil

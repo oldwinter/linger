@@ -37,6 +37,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/benchmark"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/directgoogle"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/documenttext"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalchannel"
@@ -202,6 +203,7 @@ type App struct {
 	tracking               *reminder.TrackingService
 	documentComments       *document.CommentService
 	externalSources        *externalsource.Service
+	googleDirect           *directgoogle.Service
 	composioClient         *composio.Client
 	personalInsights       *personalinsight.Service
 	personalProfile        *personalprofile.Service
@@ -561,6 +563,9 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	}
 	agentAuthorization := a.registerAgentAuthorization()
 	if err := a.registerExternalApps(ctx, cfg.ExternalApps, deps.Composio, agentAuthorization); err != nil {
+		return err
+	}
+	if err := a.registerGoogleDirect(cfg); err != nil {
 		return err
 	}
 	// Feishu Mail listeners read their inbox through the connection service.

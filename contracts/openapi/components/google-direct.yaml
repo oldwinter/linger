@@ -1,0 +1,218 @@
+components:
+  schemas:
+    GoogleAuthMode:
+      type: string
+      enum: [direct_oauth, composio]
+      x-enum-varnames:
+        - GoogleAuthModeDirectOAuth
+        - GoogleAuthModeComposio
+      description: Connector authentication mode distinguishing local BYO Google Cloud OAuth from Composio-managed accounts.
+    GoogleServiceAuthMode:
+      type: string
+      enum: [direct_oauth, composio, none]
+      x-enum-varnames:
+        - GoogleServiceAuthModeDirectOAuth
+        - GoogleServiceAuthModeComposio
+        - GoogleServiceAuthModeNone
+      description: Effective authentication mode active for one Google service.
+    GoogleDirectOAuthScope:
+      type: string
+      enum:
+        - gmail.readonly
+        - gmail.compose
+        - calendar.readonly
+        - calendar.events
+        - drive.readonly
+        - drive.file
+      x-enum-varnames:
+        - GoogleDirectOAuthScopeGmailReadonly
+        - GoogleDirectOAuthScopeGmailCompose
+        - GoogleDirectOAuthScopeCalendarReadonly
+        - GoogleDirectOAuthScopeCalendarEvents
+        - GoogleDirectOAuthScopeDriveReadonly
+        - GoogleDirectOAuthScopeDriveFile
+      description: Minimal least-privilege Google OAuth scope key selectable by the user.
+    GoogleDirectOAuthConnectionStatus:
+      type: string
+      enum: [not_configured, configured, connected, expired, error]
+      x-enum-varnames:
+        - GoogleDirectOAuthStatusNotConfigured
+        - GoogleDirectOAuthStatusConfigured
+        - GoogleDirectOAuthStatusConnected
+        - GoogleDirectOAuthStatusExpired
+        - GoogleDirectOAuthStatusError
+      description: Lifecycle and token health status for Direct Google OAuth mode.
+    GoogleDirectServiceKey:
+      type: string
+      enum: [gmail, google_calendar, googledrive]
+      x-enum-varnames:
+        - GoogleDirectServiceKeyGmail
+        - GoogleDirectServiceKeyGoogleCalendar
+        - GoogleDirectServiceKeyGoogleDrive
+      description: Google Workspace service identifier aligned with the TeamHub external app catalog.
+    GoogleDirectScopeAccess:
+      type: string
+      enum: [read, write]
+      x-enum-varnames:
+        - GoogleDirectScopeAccessRead
+        - GoogleDirectScopeAccessWrite
+    GoogleDirectScopeDescriptor:
+      type: object
+      additionalProperties: false
+      required: [key, uri, service, access, description]
+      properties:
+        key:
+          $ref: "#/components/schemas/GoogleDirectOAuthScope"
+        uri:
+          type: string
+          format: uri
+        service:
+          $ref: "#/components/schemas/GoogleDirectServiceKey"
+        access:
+          $ref: "#/components/schemas/GoogleDirectScopeAccess"
+        description:
+          type: string
+          maxLength: 240
+    GoogleDirectServiceStatus:
+      type: object
+      additionalProperties: false
+      required:
+        - service
+        - composio_connected
+        - direct_oauth_enabled
+        - effective_auth_mode
+        - scopes
+      properties:
+        service:
+          $ref: "#/components/schemas/GoogleDirectServiceKey"
+        composio_connected:
+          type: boolean
+        direct_oauth_enabled:
+          type: boolean
+        effective_auth_mode:
+          $ref: "#/components/schemas/GoogleServiceAuthMode"
+        scopes:
+          type: array
+          items:
+            $ref: "#/components/schemas/GoogleDirectOAuthScope"
+    GoogleDirectGuardrailSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - send_email_tier
+        - calendar_mutation_tier
+        - drive_share_tier
+        - draft_sha256_lock_required
+        - always_allow_permitted
+      properties:
+        send_email_tier:
+          type: string
+          enum: [confirm_strict]
+        calendar_mutation_tier:
+          type: string
+          enum: [confirm_strict]
+        drive_share_tier:
+          type: string
+          enum: [confirm_strict]
+        draft_sha256_lock_required:
+          type: boolean
+        always_allow_permitted:
+          type: boolean
+    GoogleDirectOAuthConfigView:
+      type: object
+      additionalProperties: false
+      required:
+        - tenant_id
+        - auth_mode
+        - configured
+        - connected
+        - status
+        - client_secret_configured
+        - scopes
+        - available_scopes
+        - token_healthy
+        - storage_available
+        - loopback_redirect_pattern
+        - services
+        - guardrails
+      description: Redacted status and configuration view for local Direct Google OAuth mode. Client secrets and OAuth tokens are never returned.
+      properties:
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        auth_mode:
+          $ref: "#/components/schemas/GoogleAuthMode"
+        configured:
+          type: boolean
+        connected:
+          type: boolean
+        status:
+          $ref: "#/components/schemas/GoogleDirectOAuthConnectionStatus"
+        client_id:
+          type: string
+          maxLength: 512
+        client_secret_configured:
+          type: boolean
+        scopes:
+          type: array
+          items:
+            $ref: "#/components/schemas/GoogleDirectOAuthScope"
+        available_scopes:
+          type: array
+          items:
+            $ref: "#/components/schemas/GoogleDirectScopeDescriptor"
+        account_email:
+          type: string
+          maxLength: 320
+        token_expires_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        token_healthy:
+          type: boolean
+        last_error:
+          type: string
+          maxLength: 500
+        storage_available:
+          type: boolean
+        loopback_redirect_pattern:
+          type: string
+          maxLength: 120
+        services:
+          type: array
+          items:
+            $ref: "#/components/schemas/GoogleDirectServiceStatus"
+        guardrails:
+          $ref: "#/components/schemas/GoogleDirectGuardrailSummary"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    GoogleDirectOAuthConfigPutRequest:
+      type: object
+      additionalProperties: false
+      required: [client_id, scopes]
+      properties:
+        auth_mode:
+          $ref: "#/components/schemas/GoogleAuthMode"
+        client_id:
+          type: string
+          minLength: 1
+          maxLength: 512
+        client_secret:
+          type: string
+          writeOnly: true
+          maxLength: 512
+          description: Write-only Google Cloud OAuth client secret sealed at rest. Omit or leave empty to preserve an existing secret.
+        scopes:
+          type: array
+          minItems: 1
+          maxItems: 6
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/GoogleDirectOAuthScope"
+        status:
+          $ref: "#/components/schemas/GoogleDirectOAuthConnectionStatus"
+        account_email:
+          type: string
+          maxLength: 320
+        token_expires_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        last_error:
+          type: string
+          maxLength: 500

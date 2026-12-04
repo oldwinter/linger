@@ -216,6 +216,40 @@ Options:
   --json                       Print machine-readable results
   --label <id>                 Target a custom service identifier
 ` + configOption + "\n",
+	"google": `Usage:
+  linger-computer google <command> [options]
+
+Manage local Direct Google OAuth credentials (Gmail, Calendar, Drive without Composio).
+
+Commands:
+  status                       Show local Direct Google OAuth connection and token health
+  connect                      Authorize a Google account via local PKCE loopback OAuth
+  disconnect                   Revoke and remove stored local Google OAuth credentials
+  scopes                       List selectable minimal least-privilege Google scopes
+`,
+	"google status": `Usage:
+  linger-computer google status [--json] [--config <path>]
+
+Show redacted local Direct Google OAuth configuration, granted scopes, and token health.
+`,
+	"google scopes": `Usage:
+  linger-computer google scopes [--json] [--config <path>]
+
+List the supported least-privilege Google scopes and highlight which ones are currently granted.
+`,
+	"google connect": `Usage:
+  linger-computer google connect [--client-id <id>] [--client-secret-stdin] [--scopes <csv>] [--no-browser] [--save-only] [--timeout <sec>] [--json] [--config <path>]
+
+Authorize Gmail, Google Calendar, or Google Drive locally using RFC 7636 PKCE and
+an ephemeral 127.0.0.1 loopback callback. Client secrets are accepted only via
+--client-secret-stdin and stored encrypted on disk.
+`,
+	"google disconnect": `Usage:
+  linger-computer google disconnect [--no-revoke] [--json] [--config <path>]
+
+Revoke the stored Google OAuth token (unless --no-revoke is passed) and delete the
+local encrypted credential file.
+`,
 	"version": `Usage:
   linger-computer version
 `,
@@ -236,6 +270,7 @@ Commands:
   runtime check [name]         Check Codex, Claude Code, Pi, and Antigravity
   runtime login <name>         Open a runtime here to sign in to it
   bot-import preview|apply     Safely preview and import OpenClaw/Hermes/Orca bots
+  google status|connect|scopes Manage local Direct Google OAuth (Gmail/Calendar/Drive)
   doctor                       Check installation, connection, and runtimes
   version                      Show the CLI version
 

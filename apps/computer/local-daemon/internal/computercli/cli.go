@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/googleoauth"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/control"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/serviceinstall"
@@ -67,6 +68,10 @@ type deps struct {
 	confirmDaemonStopped  func(ctx context.Context, configPath string) (bool, error)
 	stopUnreachableDaemon func(ctx context.Context, configPath string) (bool, error)
 	waitForDaemonStop     func(ctx context.Context, client controlClient, pid int) error
+	// googleOAuthManager constructs the local Direct Google OAuth manager; tests inject loopback endpoints.
+	googleOAuthManager func(storeDir string) (*googleoauth.Manager, error)
+	// openGoogleBrowser opens a Google OAuth URL in the user's browser; nil in automated tests.
+	openGoogleBrowser func(url string) error
 }
 
 type cli struct {
@@ -200,6 +205,8 @@ func (c *cli) execute(ctx context.Context, parsed command) (int, error) {
 		return c.executeOSService(ctx, parsed)
 	case "bot-import-preview", "bot-import-apply":
 		return c.executeBotImport(parsed)
+	case "google-status", "google-scopes", "google-connect", "google-disconnect":
+		return c.executeGoogle(ctx, parsed)
 	}
 	return c.executeRunner(ctx, parsed)
 }
