@@ -10,7 +10,10 @@ import {
   Wifi01Icon,
 } from "@hugeicons/core-free-icons";
 
-import { Button } from "@/components/ui/button";
+import { Link } from "react-router";
+
+import { Button, buttonClassName } from "@/components/ui/button";
+import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
 import { StatusPill } from "@/components/ui/status-pill";
@@ -33,6 +36,9 @@ export interface ComputeMeshPanelProps {
   readonly mesh?: ComputeMeshSnapshot;
   readonly loading?: boolean;
   readonly error?: string | null;
+  readonly gameModeError?: string | null;
+  readonly noComputer?: boolean;
+  readonly computersHref?: string;
   readonly togglingGameMode?: boolean;
   readonly onToggleGameMode?: (enabled: boolean) => void;
   readonly onRefresh?: () => void;
@@ -124,9 +130,12 @@ function gameModeActionCopy(gm: GameModeYieldStatus, t: Translate): string {
 }
 
 export function ComputeMeshPanel({
+  computersHref,
   error,
+  gameModeError,
   loading = false,
   mesh,
+  noComputer = false,
   onRefresh,
   onToggleGameMode,
   togglingGameMode = false,
@@ -136,10 +145,15 @@ export function ComputeMeshPanel({
   if (error) {
     return (
       <div
-        className="rounded-xl border border-border bg-card p-6 text-center text-xs text-app-danger"
+        className="flex flex-col items-center gap-3 rounded-xl border border-border bg-card p-6 text-center text-xs text-app-danger"
         role="alert"
       >
-        {error || t(m.meshLoadError)}
+        <span>{error || t(m.meshLoadError)}</span>
+        {onRefresh ? (
+          <Button onClick={onRefresh} size="compact" tone="secondary">
+            {t(m.retryButton)}
+          </Button>
+        ) : null}
       </div>
     );
   }
@@ -149,6 +163,35 @@ export function ComputeMeshPanel({
       <div className="flex items-center justify-center rounded-xl border border-border bg-card py-12">
         <Spinner size={20} />
       </div>
+    );
+  }
+
+  if (noComputer && !mesh) {
+    return (
+      <section
+        className="rounded-xl border border-border bg-card p-8 text-center"
+        data-mesh-no-computer="true"
+      >
+        <h3 className="text-sm font-semibold text-foreground">
+          {t(m.meshNoComputerTitle)}
+        </h3>
+        <p className="mx-auto mt-1.5 max-w-md text-xs text-muted-foreground">
+          {t(m.meshNoComputerHint)}
+        </p>
+        {computersHref ? (
+          <div className="mt-4">
+            <Link
+              className={buttonClassName({
+                size: "compact",
+                tone: "secondary",
+              })}
+              to={computersHref}
+            >
+              {t(m.meshOpenComputers)}
+            </Link>
+          </div>
+        ) : null}
+      </section>
     );
   }
 
@@ -310,6 +353,11 @@ export function ComputeMeshPanel({
             </button>
           </div>
         </div>
+        {gameModeError ? (
+          <div className="mt-3">
+            <FormFeedback tone="danger">{gameModeError}</FormFeedback>
+          </div>
+        ) : null}
       </section>
 
       {/* 3. Peer Health / VRAM / RTT Rows */}

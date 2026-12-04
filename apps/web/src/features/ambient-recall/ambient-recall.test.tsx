@@ -6,9 +6,12 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest } from "@/i18n/language";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { AmbientRecallPage } from "./ambient-recall-page";
 import type { AmbientRecallApi } from "./api";
@@ -640,6 +643,79 @@ describe("AmbientRecallPage", () => {
 
     await waitFor(() => {
       expect(getRecallState().config.rawFrameRetentionHours).toBe(0);
+    });
+  });
+
+  it("wires default Sentinel quick actions to Pocket Notes and Another Me and refuses silent no-ops on failure", async () => {
+    // 1. Without runtime or callback, clicking quick action shows error and leaves trigger Pending.
+    const { api: standaloneApi, getSentinelState: getStandaloneState } =
+      createFakeAmbientRecallApi({ sentinelEnabled: true });
+    const firstRender = renderPage({ api: standaloneApi });
+    await screen.findByText("New invoice downloaded: acme-nov-invoice.pdf");
+    fireEvent.click(
+      screen.getByRole("button", { name: /Save to Quick Note/i }),
+    );
+    expect(
+      await screen.findByText(
+        "Quick action is unavailable outside a connected workspace session.",
+      ),
+    ).toBeVisible();
+    expect(getStandaloneState().recentTriggers[0]?.status).toBe("pending");
+    firstRender.unmount();
+
+    // 2. With TeamHub runtime, Save to Quick Note writes today's Pocket Note and marks trigger accepted.
+    const runtime = createTestTeamHubRuntime();
+    const putPocketNote = vi.fn(({ body }: { body: unknown }) => ({
+      date: "2026-12-01",
+      text:
+        typeof body === "object" &&
+        body !== null &&
+        "text" in body &&
+        typeof (body as { text?: unknown }).text === "string"
+          ? (body as { text: string }).text
+          : "",
+      updated_at: "2026-12-01T15:00:00Z",
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/me/pocket-notes", () => ({
+      items: [],
+      page: { has_more: false },
+      today: "2026-12-01",
+    }));
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/me/pocket-notes/today",
+      putPocketNote,
+    );
+
+    const { api: connectedApi, getSentinelState: getConnectedState } =
+      createFakeAmbientRecallApi({ sentinelEnabled: true });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter
+            initialEntries={["/t/tenant-northstar/settings/ambient-recall"]}
+          >
+            <Routes>
+              <Route
+                element={<AmbientRecallPage api={connectedApi} />}
+                path="/t/:tenantId/settings/ambient-recall"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByText("New invoice downloaded: acme-nov-invoice.pdf");
+    fireEvent.click(
+      screen.getByRole("button", { name: /Save to Quick Note/i }),
+    );
+    await waitFor(() => {
+      expect(putPocketNote).toHaveBeenCalledOnce();
+      expect(getConnectedState().recentTriggers[0]?.status).toBe("accepted");
     });
   });
 });

@@ -90,6 +90,9 @@ export const ambientRecallStrings = defineMessages("ambientRecall", {
   triggerAccepted: "Acted on",
   triggerDismissed: "Dismissed",
   triggerPending: "Pending",
+  triggerActionUnavailable:
+    "Quick action is unavailable outside a connected workspace session.",
+  triggerActionFailed: "Could not complete the quick action.",
 
   // Screen Recall section
   recallTitle: "100% Local Screen Recall",

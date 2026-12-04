@@ -9,6 +9,11 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
   tabPrivacy: "Privacy airlock",
   loadErrorTitle: "Unable to load privacy router telemetry.",
   retryAction: "Try again",
+  noComputerTitle: "No local computer connected",
+  noComputerDescription:
+    "Connect a local computer in Settings → Computers to inspect its Privacy Airlock and hybrid routing controls.",
+  openComputersAction: "Open Computers",
+  computersLoadError: "Unable to load local computers.",
 
   // Privacy Shield Popover
   shieldBadgeLabel: "Privacy Shield",

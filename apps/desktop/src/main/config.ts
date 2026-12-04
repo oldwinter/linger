@@ -8,6 +8,9 @@ import { LANGUAGES } from "../i18n/language.js";
 import { isUploadUrl } from "./diagnostics-upload.js";
 import type { Logger } from "./log.js";
 
+export const THEME_PREFERENCES = ["system", "light", "dark"] as const;
+export type ThemePreference = (typeof THEME_PREFERENCES)[number];
+
 const workspaceGrant = z.object({
   grantId: z.string().min(1),
   path: z.string().min(1),
@@ -56,6 +59,9 @@ const desktopConfig = z.object({
   // follows; unset until the person chooses one (language.ts). A value
   // this version does not offer is dropped, not the whole file.
   language: z.enum(LANGUAGES).optional().catch(undefined),
+  // The appearance preference synced from the Web client, driving Electron's
+  // nativeTheme.themeSource across titlebars and auxiliary shell windows.
+  theme: z.enum(THEME_PREFERENCES).optional().catch(undefined),
   // Always-on mode: keep the system awake even when idle.
   preventSleep: z.boolean().default(false),
   // macOS permissions whose system prompt was shown once.

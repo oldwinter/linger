@@ -49,6 +49,8 @@ const excluded: Readonly<Record<string, string>> = {
     "The task sidebar's width, layout state.",
   "features/rooms/voice-control/voice-control-storage.ts":
     "Voice control's device and session keys, owned by the microphone session and its own disconnect.",
+  "features/settings/local-ai-lab-toggle.ts":
+    "Settings sidebar disclosure state for experimental Local AI Lab tabs (`linger.settings.local_ai_lab`), toggled inline in Settings navigation.",
   "features/wiki/wiki-display-state.ts":
     "Per-page wiki display choices, layout state owned by the wiki view.",
   "i18n/language.ts":

@@ -1,8 +1,9 @@
 import { RefreshIcon } from "@hugeicons/core-free-icons";
+import { errorMessage } from "@linger/service-kit";
 import { useMemo, useState } from "react";
-import { useParams, useSearchParams } from "react-router";
+import { Link, useSearchParams } from "react-router";
 
-import { Button } from "@/components/ui/button";
+import { Button, buttonClassName } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import {
@@ -10,12 +11,18 @@ import {
   type SegmentedTab,
 } from "@/components/ui/segmented-tabs";
 import { Skeleton } from "@/components/ui/skeleton";
+import { ComputerPicker } from "@/features/local-models/computer-picker";
+import { useActiveComputer } from "@/features/settings/use-active-computer";
 import { useT } from "@/i18n/use-translation";
 
 import {
   createPrivacyRouterClient,
+  type DecisionChoice,
+  type GlossaryEntry,
   type HybridTaskKind,
+  type PrivacyPolicyMode,
   type PrivacyRouterClient,
+  type TaskRoutingPolicyPatch,
 } from "./api";
 import { HybridRoutingMatrix } from "./hybrid-routing-matrix";
 import { privacyRouterStrings as m } from "./privacy-router.messages";
@@ -40,7 +47,7 @@ export interface PrivacyRouterPageProps {
   readonly tenantId?: string;
   readonly computerId?: string;
   readonly baseUrl?: string;
-  /** Optional typed client override for Wave-2 wiring or unit tests. */
+  /** Optional typed client override for embedded hosts or unit tests. */
   readonly client?: PrivacyRouterClient;
 }
 
@@ -56,57 +63,84 @@ export function PrivacyRouterPage({
   tenantId: tenantIdProp,
 }: PrivacyRouterPageProps = {}) {
   const t = useT();
-  const params = useParams();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [activeTab, setActiveTab] = useState<PrivacyRouterTab>("routing");
   const [pendingTaskKind, setPendingTaskKind] = useState<HybridTaskKind | null>(
     null,
   );
+  const [mutationError, setMutationError] = useState<string | null>(null);
 
-  const tenantId = tenantIdProp ?? params.tenantId ?? "default";
-  const computerId = computerIdProp ?? searchParams.get("computer") ?? "local";
+  const queryComputerId = searchParams.get("computer")?.trim() || undefined;
+  const activeComputer = useActiveComputer({
+    tenantIdOverride: tenantIdProp,
+    computerIdOverride: computerIdProp,
+    queryComputerId,
+    onSelectQueryComputer: (nextId) => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.set("computer", nextId);
+          return next;
+        },
+        { replace: true },
+      );
+    },
+  });
+
+  const tenantId = activeComputer.tenantId ?? "default";
+  // Never fall back to a fabricated `"local"` computer ID against TeamHub.
+  // An injected test client without an explicit computer ID still uses a
+  // synthetic cache scope so standalone tests can exercise the page.
+  const computerId =
+    activeComputer.computerId ?? (clientOverride ? "injected" : undefined);
+  const queryComputerScope = computerId ?? "";
 
   const client = useMemo(
     () =>
       clientOverride ??
       createPrivacyRouterClient({
         tenantId,
-        computerId,
+        computerId: queryComputerScope,
         baseUrl,
       }),
-    [baseUrl, clientOverride, computerId, tenantId],
+    [baseUrl, clientOverride, queryComputerScope, tenantId],
   );
 
-  const overviewQuery = usePrivacyRouterOverview(client, tenantId, computerId);
+  const overviewQuery = usePrivacyRouterOverview(
+    client,
+    tenantId,
+    queryComputerScope,
+    Boolean(computerId),
+  );
   const updatePolicy = useUpdatePrivacyPolicyMutation(
     client,
     tenantId,
-    computerId,
+    queryComputerScope,
   );
   const updateGlossary = useUpdateGlossaryMutation(
     client,
     tenantId,
-    computerId,
+    queryComputerScope,
   );
   const purgeSession = usePurgePrivacySessionMutation(
     client,
     tenantId,
-    computerId,
+    queryComputerScope,
   );
   const submitDecision = useSubmitAirlockDecisionMutation(
     client,
     tenantId,
-    computerId,
+    queryComputerScope,
   );
   const updateRouting = useUpdateRoutingPolicyMutation(
     client,
     tenantId,
-    computerId,
+    queryComputerScope,
   );
   const setReferenceModel = useSetReferenceModelMutation(
     client,
     tenantId,
-    computerId,
+    queryComputerScope,
   );
 
   const tabs: readonly SegmentedTab<PrivacyRouterTab>[] = [
@@ -115,6 +149,56 @@ export function PrivacyRouterPage({
   ];
 
   const overview = overviewQuery.data;
+  const computersHref = activeComputer.tenantId
+    ? `/t/${activeComputer.tenantId}/settings/computers`
+    : "/settings/computers";
+
+  function reportMutationError(error: unknown) {
+    setMutationError(errorMessage(error));
+  }
+
+  function handlePolicyModeChange(mode: PrivacyPolicyMode) {
+    setMutationError(null);
+    updatePolicy.mutate({ mode }, { onError: reportMutationError });
+  }
+
+  function handlePurgeSession(sessionId: string) {
+    setMutationError(null);
+    purgeSession.mutate(sessionId, { onError: reportMutationError });
+  }
+
+  function handleSubmitDecision(decisionId: string, choice: DecisionChoice) {
+    setMutationError(null);
+    submitDecision.mutate(
+      { decisionId, choice },
+      { onError: reportMutationError },
+    );
+  }
+
+  function handleUpdateGlossary(entries: readonly GlossaryEntry[]) {
+    setMutationError(null);
+    updateGlossary.mutate(entries, { onError: reportMutationError });
+  }
+
+  function handleUpdateRouting(
+    taskKind: HybridTaskKind,
+    patch: TaskRoutingPolicyPatch,
+  ) {
+    setMutationError(null);
+    setPendingTaskKind(taskKind);
+    updateRouting.mutate(
+      { taskKind, patch },
+      {
+        onError: reportMutationError,
+        onSettled: () => setPendingTaskKind(null),
+      },
+    );
+  }
+
+  function handleSelectReferenceModel(modelId: string) {
+    setMutationError(null);
+    setReferenceModel.mutate(modelId, { onError: reportMutationError });
+  }
 
   return (
     <div
@@ -130,6 +214,17 @@ export function PrivacyRouterPage({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {activeComputer.pickerOptions.length > 0 && computerId ? (
+            <ComputerPicker
+              onSelect={(nextId) => {
+                setMutationError(null);
+                activeComputer.selectComputer(nextId);
+              }}
+              options={activeComputer.pickerOptions}
+              value={computerId}
+            />
+          ) : null}
+
           {overview ? (
             <PrivacyShieldPopover
               glossary={overview.glossary}
@@ -137,12 +232,10 @@ export function PrivacyRouterPage({
               isSubmittingDecision={submitDecision.isPending}
               isUpdatingGlossary={updateGlossary.isPending}
               isUpdatingPolicy={updatePolicy.isPending}
-              onPolicyModeChange={(mode) => updatePolicy.mutate({ mode })}
-              onPurgeSession={(sessionId) => purgeSession.mutate(sessionId)}
-              onSubmitDecision={(decisionId, choice) =>
-                submitDecision.mutate({ decisionId, choice })
-              }
-              onUpdateGlossary={(entries) => updateGlossary.mutate(entries)}
+              onPolicyModeChange={handlePolicyModeChange}
+              onPurgeSession={handlePurgeSession}
+              onSubmitDecision={handleSubmitDecision}
+              onUpdateGlossary={handleUpdateGlossary}
               pendingDecisions={overview.pending_decisions}
               policy={overview.policy}
               sessionAudit={overview.session_audit}
@@ -150,8 +243,12 @@ export function PrivacyRouterPage({
           ) : null}
 
           <Button
+            disabled={!computerId}
             loading={overviewQuery.isFetching}
-            onClick={() => void overviewQuery.refetch()}
+            onClick={() => {
+              setMutationError(null);
+              void overviewQuery.refetch();
+            }}
             size="compact"
             tone="secondary"
           >
@@ -161,11 +258,53 @@ export function PrivacyRouterPage({
         </div>
       </header>
 
-      {overviewQuery.isLoading ? (
+      {mutationError ? (
+        <FormFeedback tone="danger">{mutationError}</FormFeedback>
+      ) : null}
+
+      {activeComputer.isLoading || (computerId && overviewQuery.isLoading) ? (
         <div className="flex flex-col gap-4" data-privacy-router-loading="true">
           <Skeleton className="h-52 w-full rounded-2xl" />
           <Skeleton className="h-72 w-full rounded-2xl" />
         </div>
+      ) : activeComputer.isError && !computerId ? (
+        <div className="flex flex-col gap-3">
+          <FormFeedback tone="danger">
+            {errorMessage(activeComputer.error) || t(m.computersLoadError)}
+          </FormFeedback>
+          <div>
+            <Button
+              onClick={activeComputer.refetch}
+              size="compact"
+              tone="secondary"
+            >
+              {t(m.retryAction)}
+            </Button>
+          </div>
+        </div>
+      ) : !computerId ? (
+        <section
+          className="rounded-xl border border-border bg-card p-6 text-center"
+          data-privacy-router-no-computer="true"
+        >
+          <h2 className="text-base font-medium text-foreground">
+            {t(m.noComputerTitle)}
+          </h2>
+          <p className="mx-auto mt-1.5 max-w-md text-sm text-muted-foreground">
+            {t(m.noComputerDescription)}
+          </p>
+          <div className="mt-4">
+            <Link
+              className={buttonClassName({
+                size: "compact",
+                tone: "secondary",
+              })}
+              to={computersHref}
+            >
+              {t(m.openComputersAction)}
+            </Link>
+          </div>
+        </section>
       ) : overviewQuery.isError || !overview ? (
         <div className="flex flex-col gap-3">
           <FormFeedback tone="danger">
@@ -187,9 +326,7 @@ export function PrivacyRouterPage({
         <>
           <SavingsCockpitCard
             isUpdatingReferenceModel={setReferenceModel.isPending}
-            onSelectReferenceModel={(modelId) =>
-              setReferenceModel.mutate(modelId)
-            }
+            onSelectReferenceModel={handleSelectReferenceModel}
             pricingModels={overview.pricing_models}
             snapshot={overview.savings}
           />
@@ -204,13 +341,7 @@ export function PrivacyRouterPage({
 
             {activeTab === "routing" ? (
               <HybridRoutingMatrix
-                onUpdatePolicy={(taskKind, patch) => {
-                  setPendingTaskKind(taskKind);
-                  updateRouting.mutate(
-                    { taskKind, patch },
-                    { onSettled: () => setPendingTaskKind(null) },
-                  );
-                }}
+                onUpdatePolicy={handleUpdateRouting}
                 pendingTaskKind={pendingTaskKind}
                 policies={overview.routing_policies}
               />
@@ -221,12 +352,10 @@ export function PrivacyRouterPage({
                 isSubmittingDecision={submitDecision.isPending}
                 isUpdatingGlossary={updateGlossary.isPending}
                 isUpdatingPolicy={updatePolicy.isPending}
-                onPolicyModeChange={(mode) => updatePolicy.mutate({ mode })}
-                onPurgeSession={(sessionId) => purgeSession.mutate(sessionId)}
-                onSubmitDecision={(decisionId, choice) =>
-                  submitDecision.mutate({ decisionId, choice })
-                }
-                onUpdateGlossary={(entries) => updateGlossary.mutate(entries)}
+                onPolicyModeChange={handlePolicyModeChange}
+                onPurgeSession={handlePurgeSession}
+                onSubmitDecision={handleSubmitDecision}
+                onUpdateGlossary={handleUpdateGlossary}
                 pendingDecisions={overview.pending_decisions}
                 policy={overview.policy}
                 sessionAudit={overview.session_audit}

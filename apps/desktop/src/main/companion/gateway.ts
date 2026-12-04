@@ -128,8 +128,14 @@ function writeError(
   code: string,
   message: string,
   extraHeaders: OutgoingHttpHeaders = {},
+  details?: object,
 ): void {
-  writeJson(res, status, { error: { code, message } }, extraHeaders);
+  writeJson(
+    res,
+    status,
+    { error: { code, message, ...(details ? { details } : {}) } },
+    extraHeaders,
+  );
 }
 
 function rejectUpgrade(socket: Duplex, status: number, reason: string): void {
@@ -803,7 +809,14 @@ export class CompanionGateway {
       }
       const outcome = await this.#options.pairing.pair(bodyResult.data);
       if (!outcome.ok) {
-        writeError(res, outcome.status, outcome.code, outcome.message);
+        writeError(
+          res,
+          outcome.status,
+          outcome.code,
+          outcome.message,
+          {},
+          outcome.details,
+        );
         return;
       }
       writeJson(res, 200, outcome.payload);

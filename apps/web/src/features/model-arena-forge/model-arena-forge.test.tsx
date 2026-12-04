@@ -691,4 +691,58 @@ describe("ModelArenaForgePage", () => {
       expect(client.rollbackAdapter).toHaveBeenCalledWith("qwen3-8b-local");
     });
   });
+
+  it("never fabricates fake local models when none are installed and distinguishes API errors from Gate Blocked or empty lists", async () => {
+    const failingClient = createFakeClient({
+      getScoreboard: vi
+        .fn()
+        .mockRejectedValue(new Error("Scoreboard backend unreachable")),
+      listSelfRefineProposals: vi
+        .fn()
+        .mockRejectedValue(new Error("Self-refine backend unreachable")),
+      getLoraForgeOverview: vi
+        .fn()
+        .mockRejectedValue(new Error("LoRA Forge backend unreachable")),
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ModelArenaForgePage client={failingClient} initialTab="cyber_debate" />
+      </QueryClientProvider>,
+    );
+
+    // No fake hardcoded models appear in selects, and launch button is disabled.
+    expect(screen.queryByText("qwen3-8b-local")).toBeNull();
+    expect(screen.queryByText("gemma3-12b-local")).toBeNull();
+    expect(screen.queryByText("llama3.3-8b-local")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Start Cyber Debate" }),
+    ).toBeDisabled();
+
+    // Blind Battle shows real error + Retry instead of fake empty scoreboard.
+    fireEvent.click(screen.getByRole("tab", { name: "Blind Battle" }));
+    expect(
+      await screen.findByText("Scoreboard backend unreachable"),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(/No voted battles in this category yet/i),
+    ).toBeNull();
+
+    // Self-Refine shows real error + Retry instead of fake empty queue.
+    fireEvent.click(screen.getByRole("tab", { name: "Self-Refine Queue" }));
+    expect(
+      await screen.findByText("Self-refine backend unreachable"),
+    ).toBeVisible();
+    expect(screen.queryByText(/No pending self-refine proposals/i)).toBeNull();
+
+    // LoRA Forge shows real error + Retry instead of false amber "Gate Blocked".
+    fireEvent.click(screen.getByRole("tab", { name: "LoRA Forge" }));
+    expect(
+      await screen.findByText("LoRA Forge backend unreachable"),
+    ).toBeVisible();
+    expect(screen.queryByText("Gate Blocked")).toBeNull();
+  });
 });

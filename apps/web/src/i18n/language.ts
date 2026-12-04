@@ -70,6 +70,63 @@ export function isLanguage(value: unknown): value is Language {
   return LANGUAGES.some((language) => language.tag === value);
 }
 
+/**
+ * Matches a BCP-47 preference list to an offered UI language by language and
+ * maximized script (so `zh`, `zh-CN`, `zh-SG`, and `zh-Hans-CN` pick `zh-CN`),
+ * falling back to English when none matches.
+ */
+export function matchBrowserLanguage(preferred: readonly string[]): Language {
+  const localeKey = (tag: string): string | undefined => {
+    try {
+      const locale = new Intl.Locale(tag).maximize();
+      return `${locale.language}-${locale.script}`;
+    } catch {
+      const normalized = tag.trim().toLowerCase();
+      if (/^zh(?:-hans|-cn|-sg)?(?:$|-)/u.test(normalized)) {
+        return "zh-Hans";
+      }
+      if (/^en(?:$|-)/u.test(normalized)) {
+        return "en-Latn";
+      }
+      return undefined;
+    }
+  };
+  const offered = LANGUAGES.map(
+    (entry) => [localeKey(entry.tag), entry.tag] as const,
+  );
+  for (const tag of preferred) {
+    const wanted = localeKey(tag);
+    if (!wanted) continue;
+    const match = offered.find(([offeredKey]) => offeredKey === wanted);
+    if (match) return match[1];
+  }
+  return SOURCE_LANGUAGE;
+}
+
+function browserLanguages(): readonly string[] {
+  if (typeof navigator === "undefined") return [];
+  if (Array.isArray(navigator.languages) && navigator.languages.length > 0) {
+    return navigator.languages;
+  }
+  return navigator.language ? [navigator.language] : [];
+}
+
+async function readDesktopShellLanguage(): Promise<Language | undefined> {
+  if (typeof window === "undefined") return undefined;
+  const getter = (
+    window as {
+      lingerDesktop?: { language?: { get?: () => Promise<string> } };
+    }
+  ).lingerDesktop?.language?.get;
+  if (typeof getter !== "function") return undefined;
+  try {
+    const tag = await getter();
+    return isLanguage(tag) ? tag : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function getTranslation(): Translation {
   return translation;
 }
@@ -136,8 +193,9 @@ export async function setLanguage(language: Language) {
 let followingOtherTabs = false;
 
 /**
- * Shows the remembered language before the first paint. A catalog that cannot
- * be loaded leaves the interface in English instead of blocking the start.
+ * Shows the remembered language (or the Desktop shell / browser locale on first
+ * run) before the first paint without writing a default to storage. A catalog
+ * that cannot be loaded leaves the interface in English instead of blocking.
  */
 export async function restoreLanguage() {
   if (typeof window !== "undefined" && !followingOtherTabs) {
@@ -145,11 +203,17 @@ export async function restoreLanguage() {
     // Another tab of this browser changed the language: follow it.
     window.addEventListener("storage", (event) => {
       if (event.key !== LANGUAGE_STORAGE_KEY) return;
-      void showLanguage(storedLanguage() ?? SOURCE_LANGUAGE).catch(() => {});
+      void showLanguage(
+        storedLanguage() ?? matchBrowserLanguage(browserLanguages()),
+      ).catch(() => {});
     });
   }
-  const language = storedLanguage();
-  if (!language || language === translation.language) return;
+  const stored = storedLanguage();
+  const language =
+    stored ??
+    (await readDesktopShellLanguage()) ??
+    matchBrowserLanguage(browserLanguages());
+  if (language === translation.language) return;
   await showLanguage(language).catch(() => {});
 }
 

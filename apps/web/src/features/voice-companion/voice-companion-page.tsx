@@ -4,7 +4,9 @@ import {
   Mic01Icon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { useCallback, useMemo, useState } from "react";
+import { useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -14,6 +16,12 @@ import {
   type SegmentedTab,
 } from "@/components/ui/segmented-tabs";
 import { Skeleton } from "@/components/ui/skeleton";
+import { StatusPill } from "@/components/ui/status-pill";
+import { idempotencyHeader, teamHubData } from "@/features/teamhub/teamhub-api";
+import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
+import { createTeamHubMessageContent } from "@/features/teamhub/teamhub-message-content";
+import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubPocketNotePage } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 
 import { createVoiceCompanionClient, type VoiceCompanionClient } from "./api";
@@ -46,11 +54,11 @@ import { voiceCompanionStrings as m } from "./voice-companion.messages";
 type PrimaryWorkspaceTab = "briefing" | "studio";
 
 export interface VoiceCompanionPageProps {
-  /** Injectable client override for Wave-2 wiring or unit tests. */
+  /** Injectable client override for embedded hosts or unit tests. */
   readonly client?: VoiceCompanionClient;
   /** Optional TanStack Query cache scope (e.g. tenant or computer ID). */
   readonly scope?: string;
-  /** Structured briefing source items provided by Wave-2 workspace context. */
+  /** Structured briefing source items provided by workspace context. */
   readonly briefingInput?: BriefingInput;
   /** Callback fired when the listener interrupts playback to ask Another Me. */
   readonly onBargeInHandoff?: (handoff: BargeInHandoffPayload) => void;
@@ -89,17 +97,105 @@ function formatError(error: unknown): string | null {
  * Coach Sidebar.
  */
 export function VoiceCompanionPage({
-  briefingInput = DEFAULT_BRIEFING_INPUT,
+  briefingInput: briefingInputProp,
   client: clientProp,
   onBargeInHandoff,
-  scope = "local",
+  scope: scopeProp,
 }: VoiceCompanionPageProps = {}) {
   const t = useT();
+  const runtime = useOptionalTeamHubRuntime();
+  const params = useParams();
+  const tenantId = params.tenantId;
+  const scope = scopeProp ?? tenantId ?? "local";
   const client = useMemo(
     () => clientProp ?? createVoiceCompanionClient(),
     [clientProp],
   );
   const [activeTab, setActiveTab] = useState<PrimaryWorkspaceTab>("briefing");
+  const [handoffError, setHandoffError] = useState<string | null>(null);
+
+  const shouldLoadPocketNotes = Boolean(
+    !briefingInputProp && runtime && tenantId,
+  );
+  const pocketNotesQuery = useQuery({
+    queryKey: [
+      "teamhub",
+      tenantId ?? "none",
+      "voice-companion-pocket-notes",
+    ] as const,
+    queryFn: async (): Promise<TeamHubPocketNotePage | null> => {
+      if (!runtime || !tenantId) return null;
+      return teamHubData(
+        runtime.client.api.GET("/v0/tenants/{tenantId}/me/pocket-notes", {
+          params: { path: { tenantId }, query: { limit: 7 } },
+        }),
+      );
+    },
+    enabled: shouldLoadPocketNotes,
+    refetchOnWindowFocus: false,
+    retry: false,
+  });
+
+  const briefingInput = useMemo<BriefingInput>(() => {
+    if (briefingInputProp) return briefingInputProp;
+    const page = pocketNotesQuery.data;
+    if (!page) return DEFAULT_BRIEFING_INPUT;
+    return {
+      ...DEFAULT_BRIEFING_INPUT,
+      dateLabel: page.today || DEFAULT_BRIEFING_INPUT.dateLabel,
+      pocketNotes: page.items
+        .filter((item) => item.text.trim().length > 0)
+        .slice(0, 5)
+        .map((item) => ({
+          id: item.date,
+          title: item.date,
+          content: item.text.trim(),
+          createdAt: item.updated_at,
+        })),
+    };
+  }, [briefingInputProp, pocketNotesQuery.data]);
+
+  const handleDefaultBargeInHandoff = useCallback(
+    async (handoff: BargeInHandoffPayload) => {
+      if (!runtime || !tenantId) return;
+      setHandoffError(null);
+      try {
+        const anotherMe = await teamHubData(
+          runtime.client.api.GET("/v0/tenants/{tenantId}/another-me", {
+            params: { path: { tenantId } },
+          }),
+        );
+        if (!anotherMe.room_id) {
+          throw new Error("Another Me room is unavailable in this workspace.");
+        }
+        const content = createTeamHubMessageContent({
+          files: [],
+          mentions: [],
+          text: `[Voice Briefing · ${handoff.chapterTitle}] ${handoff.userUtterance}`,
+        });
+        await teamHubData(
+          runtime.client.api.POST("/v0/rooms/{roomId}/messages", {
+            body: content,
+            params: {
+              header: idempotencyHeader(createTeamHubIdempotencyKey()),
+              path: { roomId: anotherMe.room_id },
+            },
+          }),
+        );
+      } catch (error) {
+        setHandoffError(errorMessage(error));
+      }
+    },
+    [runtime, tenantId],
+  );
+
+  const resolvedBargeInHandoff =
+    onBargeInHandoff ??
+    (runtime && tenantId
+      ? (handoff: BargeInHandoffPayload) => {
+          void handleDefaultBargeInHandoff(handoff);
+        }
+      : undefined);
 
   const voicesQuery = useVoiceRegistry(client, scope);
   const briefingQuery = useLatestBriefing(client, scope);
@@ -142,6 +238,10 @@ export function VoiceCompanionPage({
     voicesQuery.isLoading && briefingQuery.isLoading && coachQuery.isLoading;
   const allErrored =
     voicesQuery.isError && briefingQuery.isError && coachQuery.isError;
+  const primaryLoadError =
+    formatError(voicesQuery.error) ??
+    formatError(briefingQuery.error) ??
+    formatError(coachQuery.error);
 
   async function handleRegisterVoice(request: RegisterVoiceProfileRequest) {
     await registerVoice.mutateAsync(request);
@@ -192,13 +292,17 @@ export function VoiceCompanionPage({
           </h1>
           <p className="mt-1 text-sm text-app-muted">{t(m.pageSubtitle)}</p>
         </div>
-        <div className="inline-flex items-center gap-1.5 rounded-full border border-(--app-status-success-border) bg-(--app-status-success-surface) px-3 py-1 text-xs font-medium text-(--app-status-success-text)">
-          <Icon icon={Shield01Icon} size={14} />
-          <span>{t(m.localPrivacyBadge)}</span>
-          <span className="opacity-75">
-            {t(m.localPrivacyDetail, { host: privacyHost })}
-          </span>
-        </div>
+        {allErrored ? (
+          <StatusPill tone="danger">{t(m.serviceUnavailableBadge)}</StatusPill>
+        ) : (
+          <div className="inline-flex items-center gap-1.5 rounded-full border border-(--app-status-success-border) bg-(--app-status-success-surface) px-3 py-1 text-xs font-medium text-(--app-status-success-text)">
+            <Icon icon={Shield01Icon} size={14} />
+            <span>{t(m.localPrivacyBadge)}</span>
+            <span className="opacity-75">
+              {t(m.localPrivacyDetail, { host: privacyHost })}
+            </span>
+          </div>
+        )}
       </header>
 
       {isLoadingInitial ? (
@@ -208,7 +312,9 @@ export function VoiceCompanionPage({
         </div>
       ) : allErrored ? (
         <div className="flex flex-col items-start gap-3">
-          <FormFeedback tone="danger">{t(m.errorLoadingState)}</FormFeedback>
+          <FormFeedback tone="danger">
+            {primaryLoadError || t(m.errorLoadingState)}
+          </FormFeedback>
           <Button
             onClick={() => {
               void voicesQuery.refetch();
@@ -234,13 +340,14 @@ export function VoiceCompanionPage({
             {activeTab === "briefing" ? (
               <CommutePodcastPlayer
                 errorMessage={
+                  handoffError ??
                   formatError(generateBriefing.error) ??
                   formatError(controlPlayback.error) ??
                   formatError(briefingQuery.error)
                 }
                 isControlling={controlPlayback.isPending}
                 isGenerating={generateBriefing.isPending}
-                onBargeInHandoff={onBargeInHandoff}
+                onBargeInHandoff={resolvedBargeInHandoff}
                 onControlPlayback={handleControlPlayback}
                 onGenerateBriefing={handleGenerateBriefing}
                 session={briefingQuery.data?.briefing ?? null}

@@ -108,5 +108,6 @@ export const voiceCompanionStrings = defineMessages("voiceCompanion", {
     "Jargon glosses, key figures, commitments, and follow-up questions will appear here as local speech arrives.",
   followUpLabel: "Suggested question",
   errorLoadingState: "Unable to connect to the local Voice Companion service.",
+  serviceUnavailableBadge: "Service unavailable",
   retryButton: "Retry",
 });

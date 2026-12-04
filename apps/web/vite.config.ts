@@ -45,6 +45,13 @@ export function resolveDevelopmentProxy(
       ws: true,
       xfwd: true,
     },
+    // Offline Local Voice Companion HTTP endpoints are served by TeamHub on
+    // the same origin.
+    "/v1/voice-companion": {
+      changeOrigin: true,
+      target: teamHubBaseUrl,
+      xfwd: true,
+    },
     "/document-collaboration": {
       changeOrigin: true,
       target: documentRuntimeUrl,

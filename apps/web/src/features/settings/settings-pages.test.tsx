@@ -200,11 +200,6 @@ describe("Settings surfaces", () => {
       "Voice",
       "System",
       "Language",
-      "Silicon Arena & Mesh",
-      "Privacy & Router",
-      "Ambient & Recall",
-      "Offline Voice",
-      "Arena & LoRA Forge",
     ]);
     const profile = await accountProfile(runtime);
     expect(
@@ -429,11 +424,6 @@ describe("Settings surfaces", () => {
       "Voice",
       "System",
       "Language",
-      "Silicon Arena & Mesh",
-      "Privacy & Router",
-      "Ambient & Recall",
-      "Offline Voice",
-      "Arena & LoRA Forge",
     ]);
     for (const link of links) {
       expect(link).toHaveClass("shrink-0");
@@ -655,6 +645,46 @@ describe("Voice API keys", () => {
       within(byokCard).getByRole("link", { name: "Open Models settings" }),
     ).toHaveAttribute("href", "/t/tenant-northstar/settings/models?tab=byok");
   });
+
+  it("hides experimental Local AI Lab tabs by default, reveals them on toggle, and auto-expands on a direct lab route", async () => {
+    const runtime = await testRuntime();
+    const { unmount } = renderSettings(runtime);
+
+    const nav = await screen.findByRole("navigation", {
+      name: "Settings sections",
+    });
+    expect(
+      within(nav).queryByRole("link", { name: "Privacy & Router" }),
+    ).toBeNull();
+    expect(
+      within(nav).queryByRole("link", { name: "Arena & LoRA Forge" }),
+    ).toBeNull();
+
+    const toggle = within(nav).getByRole("button", {
+      name: /Local AI Lab/i,
+    });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(
+      within(nav).getByRole("link", { name: "Privacy & Router" }),
+    ).toBeVisible();
+    expect(
+      within(nav).getByRole("link", { name: "Arena & LoRA Forge" }),
+    ).toBeVisible();
+    unmount();
+
+    // Direct navigation to a Local AI Lab route auto-expands even when cleared.
+    window.localStorage.clear();
+    renderSettings(runtime, "/t/tenant-northstar/settings/privacy-router");
+    expect(await screen.findByText("Privacy router page")).toBeVisible();
+    const expandedNav = screen.getByRole("navigation", {
+      name: "Settings sections",
+    });
+    expect(
+      within(expandedNav).getByRole("link", { name: "Privacy & Router" }),
+    ).toBeVisible();
+  });
 });
 
 async function testRuntime() {
@@ -682,6 +712,10 @@ function renderSettings(
                   { element: <AccountSettingsPage />, path: "account" },
                   { element: <ShortcutsSettingsPage />, path: "shortcuts" },
                   { element: <p>Language page</p>, path: "language" },
+                  {
+                    element: <p>Privacy router page</p>,
+                    path: "privacy-router",
+                  },
                 ],
                 element: (
                   <>

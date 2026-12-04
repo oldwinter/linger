@@ -12,6 +12,7 @@ import {
   Shield01Icon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
+import { errorMessage } from "@linger/service-kit";
 import { useState, type FormEvent } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -53,7 +54,7 @@ export interface AmbientSentinelPanelProps {
   readonly onQuickAction?: (
     trigger: SentinelTriggerRecord,
     action: SentinelDecisionAction,
-  ) => void;
+  ) => void | Promise<void>;
 }
 
 interface SwitchControlProps {
@@ -151,6 +152,10 @@ export function AmbientSentinelPanel({
   const [preferredAction, setPreferredAction] =
     useState<SentinelDecisionAction>("quick_note_prompt");
   const [formError, setFormError] = useState<string | null>(null);
+  const [triggerActionError, setTriggerActionError] = useState<string | null>(
+    null,
+  );
+  const [pendingTriggerId, setPendingTriggerId] = useState<string | null>(null);
 
   const { config, stats, rules, recentTriggers, paused, running } = snapshot;
 
@@ -217,12 +222,29 @@ export function AmbientSentinelPanel({
     );
   }
 
-  function handleTriggerAction(
+  async function handleTriggerAction(
     trigger: SentinelTriggerRecord,
     action: SentinelDecisionAction,
   ) {
-    onQuickAction?.(trigger, action);
-    updateTriggerStatus.mutate({ triggerId: trigger.id, status: "accepted" });
+    setTriggerActionError(null);
+    if (!onQuickAction) {
+      setTriggerActionError(t(m.triggerActionUnavailable));
+      return;
+    }
+    setPendingTriggerId(trigger.id);
+    try {
+      await onQuickAction(trigger, action);
+      await updateTriggerStatus.mutateAsync({
+        triggerId: trigger.id,
+        status: "accepted",
+      });
+    } catch (error) {
+      setTriggerActionError(errorMessage(error) || t(m.triggerActionFailed));
+    } finally {
+      setPendingTriggerId((current) =>
+        current === trigger.id ? null : current,
+      );
+    }
   }
 
   return (
@@ -553,6 +575,10 @@ export function AmbientSentinelPanel({
           </span>
         </div>
 
+        {triggerActionError ? (
+          <FormFeedback tone="danger">{triggerActionError}</FormFeedback>
+        ) : null}
+
         {recentTriggers.length === 0 ? (
           <p className="rounded-lg bg-muted/50 px-3 py-5 text-center text-xs text-muted-foreground">
             {t(m.triggersEmpty)}
@@ -608,9 +634,14 @@ export function AmbientSentinelPanel({
                 {trigger.status === "pending" ? (
                   <div className="mt-3 flex flex-wrap items-center gap-2">
                     <Button
-                      onClick={() =>
-                        handleTriggerAction(trigger, "quick_note_prompt")
+                      disabled={
+                        pendingTriggerId === trigger.id ||
+                        updateTriggerStatus.isPending
                       }
+                      loading={pendingTriggerId === trigger.id}
+                      onClick={() => {
+                        void handleTriggerAction(trigger, "quick_note_prompt");
+                      }}
                       size="compact"
                       tone="subtle"
                     >
@@ -618,9 +649,14 @@ export function AmbientSentinelPanel({
                       {t(m.triggerSaveQuickNote)}
                     </Button>
                     <Button
-                      onClick={() =>
-                        handleTriggerAction(trigger, "wake_another_me")
+                      disabled={
+                        pendingTriggerId === trigger.id ||
+                        updateTriggerStatus.isPending
                       }
+                      loading={pendingTriggerId === trigger.id}
+                      onClick={() => {
+                        void handleTriggerAction(trigger, "wake_another_me");
+                      }}
                       size="compact"
                       tone="secondary"
                     >
@@ -629,12 +665,17 @@ export function AmbientSentinelPanel({
                     </Button>
                     <Button
                       data-voice-close
-                      onClick={() =>
+                      disabled={
+                        pendingTriggerId === trigger.id ||
+                        updateTriggerStatus.isPending
+                      }
+                      onClick={() => {
+                        setTriggerActionError(null);
                         updateTriggerStatus.mutate({
                           triggerId: trigger.id,
                           status: "dismissed",
-                        })
-                      }
+                        });
+                      }}
                       size="compact"
                       tone="ghost"
                     >

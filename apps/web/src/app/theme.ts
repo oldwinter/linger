@@ -57,20 +57,38 @@ function readEnvironmentState(): ThemeState {
   return { preference, resolved: resolveTheme(preference) };
 }
 
+function syncThemeToDesktop(preference: ThemePreference): void {
+  if (typeof window === "undefined") return;
+  const setter = (
+    window as {
+      lingerDesktop?: {
+        theme?: { set?: (value: ThemePreference) => Promise<void> };
+      };
+    }
+  ).lingerDesktop?.theme?.set;
+  if (typeof setter !== "function") return;
+  void setter(preference).catch(() => {});
+}
+
 function applyResolvedTheme(resolved: ResolvedTheme): void {
   if (typeof document === "undefined") return;
   document.documentElement.dataset.theme = resolved;
   document.documentElement.style.colorScheme = resolved;
 }
 
-function commitState(next: ThemeState): void {
-  const changed =
-    next.preference !== currentState.preference ||
-    next.resolved !== currentState.resolved;
+function commitState(
+  next: ThemeState,
+  options?: { syncDesktop?: boolean },
+): void {
+  const preferenceChanged = next.preference !== currentState.preference;
+  const changed = preferenceChanged || next.resolved !== currentState.resolved;
   if (changed) {
     currentState = next;
   }
   applyResolvedTheme(currentState.resolved);
+  if (options?.syncDesktop || preferenceChanged) {
+    syncThemeToDesktop(currentState.preference);
+  }
   if (changed) {
     for (const listener of listeners) listener();
   }
@@ -94,7 +112,10 @@ export function setThemePreference(preference: ThemePreference): void {
   } catch {
     // Keep the chosen theme for this session when browser storage is unavailable.
   }
-  commitState({ preference, resolved: resolveTheme(preference) });
+  commitState(
+    { preference, resolved: resolveTheme(preference) },
+    { syncDesktop: true },
+  );
 }
 
 export function cycleThemePreference(): ThemePreference {
@@ -111,7 +132,7 @@ export function subscribeToTheme(listener: () => void): () => void {
 }
 
 export function initTheme(): void {
-  commitState(readEnvironmentState());
+  commitState(readEnvironmentState(), { syncDesktop: true });
 
   if (typeof window === "undefined" || cleanupRuntimeListeners) return;
 

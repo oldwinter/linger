@@ -2,6 +2,8 @@ import {
   Activity01Icon,
   AiBrain01Icon,
   AiChipIcon,
+  ArrowDown01Icon,
+  ArrowRight01Icon,
   Award01Icon,
   EyeIcon,
   HeadphonesIcon,
@@ -21,6 +23,11 @@ import { NavLink, Outlet, useLocation } from "react-router";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useT } from "@/i18n/use-translation";
 
+import {
+  isLocalAiLabPath,
+  setLocalAiLabEnabled,
+  useLocalAiLabEnabled,
+} from "./local-ai-lab-toggle";
 import { SaveDiagnosticsButton } from "./save-diagnostics-button";
 import { settingsMessages } from "./settings.messages";
 
@@ -28,11 +35,15 @@ import { settingsMessages } from "./settings.messages";
 export function SettingsLayout() {
   const { pathname } = useLocation();
   const t = useT();
+  const labOptedIn = useLocalAiLabEnabled();
+  const onLabRoute = isLocalAiLabPath(pathname);
+  const showLocalAiLab = labOptedIn || onLabRoute;
+
   return (
     <div className="flex min-h-0 flex-1 flex-col md:flex-row">
       <aside
         aria-label={t(settingsMessages.navigation)}
-        className="flex shrink-0 flex-col border-border px-3 py-4 md:w-[228px] md:border-r"
+        className="flex shrink-0 flex-col border-b border-border px-3 py-4 md:w-[228px] md:border-r md:border-b-0"
       >
         <div className="flex items-center pt-0.5 pb-3.5">
           <p className="text-lg font-medium text-foreground">
@@ -88,34 +99,56 @@ export function SettingsLayout() {
             label={t(settingsMessages.language)}
             to="language"
           />
-          <p className="hidden px-2 pt-3 pb-1 text-[11px] font-medium tracking-wide text-app-muted uppercase md:block">
-            {t(settingsMessages.localAiLab)}
-          </p>
-          <SettingsLink
-            icon={<Icon icon={Award01Icon} size={14} />}
-            label={t(settingsMessages.localArena)}
-            to="local-arena"
-          />
-          <SettingsLink
-            icon={<Icon icon={Shield01Icon} size={14} />}
-            label={t(settingsMessages.privacyRouter)}
-            to="privacy-router"
-          />
-          <SettingsLink
-            icon={<Icon icon={EyeIcon} size={14} />}
-            label={t(settingsMessages.ambientRecall)}
-            to="ambient-recall"
-          />
-          <SettingsLink
-            icon={<Icon icon={HeadphonesIcon} size={14} />}
-            label={t(settingsMessages.voiceCompanion)}
-            to="voice-companion"
-          />
-          <SettingsLink
-            icon={<Icon icon={AiBrain01Icon} size={14} />}
-            label={t(settingsMessages.modelArena)}
-            to="model-arena"
-          />
+          <div className="flex shrink-0 items-center md:mt-2 md:block md:border-t md:border-border/60 md:pt-2">
+            <button
+              aria-expanded={showLocalAiLab}
+              aria-label={t(settingsMessages.localAiLabToggleLabel)}
+              className="flex h-9 shrink-0 items-center justify-between gap-1.5 rounded-md px-2 py-1.5 text-[11px] font-medium tracking-wide text-app-muted uppercase transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:w-full"
+              data-local-ai-lab-toggle="true"
+              onClick={() => setLocalAiLabEnabled(!labOptedIn)}
+              type="button"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Icon
+                  icon={showLocalAiLab ? ArrowDown01Icon : ArrowRight01Icon}
+                  size={12}
+                />
+                <span>{t(settingsMessages.localAiLab)}</span>
+              </span>
+              <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium tracking-normal text-muted-foreground normal-case">
+                {t(settingsMessages.localAiLabExperimental)}
+              </span>
+            </button>
+          </div>
+          {showLocalAiLab ? (
+            <>
+              <SettingsLink
+                icon={<Icon icon={Award01Icon} size={14} />}
+                label={t(settingsMessages.localArena)}
+                to="local-arena"
+              />
+              <SettingsLink
+                icon={<Icon icon={Shield01Icon} size={14} />}
+                label={t(settingsMessages.privacyRouter)}
+                to="privacy-router"
+              />
+              <SettingsLink
+                icon={<Icon icon={EyeIcon} size={14} />}
+                label={t(settingsMessages.ambientRecall)}
+                to="ambient-recall"
+              />
+              <SettingsLink
+                icon={<Icon icon={HeadphonesIcon} size={14} />}
+                label={t(settingsMessages.voiceCompanion)}
+                to="voice-companion"
+              />
+              <SettingsLink
+                icon={<Icon icon={AiBrain01Icon} size={14} />}
+                label={t(settingsMessages.modelArena)}
+                to="model-arena"
+              />
+            </>
+          ) : null}
         </nav>
         <SaveDiagnosticsButton />
       </aside>

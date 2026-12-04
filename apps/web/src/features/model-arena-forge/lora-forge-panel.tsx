@@ -13,11 +13,13 @@ import {
   ThermometerIcon,
   Undo02Icon,
 } from "@hugeicons/core-free-icons";
+import { errorMessage as formatErrorMessage } from "@linger/service-kit";
 import { useId, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
+import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -73,10 +75,7 @@ export function LoraForgePanel({
   const sandboxAdapterId = useId();
   const sandboxPromptId = useId();
 
-  const models =
-    availableModels.length > 0
-      ? availableModels
-      : ["qwen3-8b-local", "gemma3-12b-local", "llama3.3-8b-local"];
+  const models = availableModels;
 
   const overviewQuery = useLoraForgeOverviewQuery(client);
   const buildDatasetMutation = useBuildDatasetMutation(client);
@@ -94,7 +93,10 @@ export function LoraForgePanel({
   const [sourceBattles, setSourceBattles] = useState(true);
 
   const [backend, setBackend] = useState<LoraBackendKind>("mlx");
-  const [baseModelId, setBaseModelId] = useState(models[0] ?? "qwen3-8b-local");
+  const [baseModelId, setBaseModelId] = useState(models[0] ?? "");
+  const effectiveBaseModelId = models.includes(baseModelId)
+    ? baseModelId
+    : (models[0] ?? "");
 
   const [selectedSandboxAdapterId, setSelectedSandboxAdapterId] = useState("");
   const [sandboxPrompt, setSandboxPrompt] = useState("");
@@ -145,11 +147,12 @@ export function LoraForgePanel({
   }
 
   async function handleStartTraining() {
+    if (!effectiveBaseModelId) return;
     setErrorMessage(null);
     try {
       await startTrainingMutation.mutateAsync({
         backend,
-        baseModelId,
+        baseModelId: effectiveBaseModelId,
         datasetFormat,
       });
     } catch (error) {
@@ -229,6 +232,43 @@ export function LoraForgePanel({
 
   const gatePermitted = idleGate?.permitted ?? false;
   const jobIsRunning = activeJob?.status === "running";
+
+  if (overviewQuery.isLoading) {
+    return (
+      <div
+        className="space-y-4"
+        data-arena-panel="lora-forge"
+        data-lora-forge-loading="true"
+      >
+        <Skeleton className="h-36 w-full rounded-xl" />
+        <Skeleton className="h-36 w-full rounded-xl" />
+        <Skeleton className="h-36 w-full rounded-xl" />
+      </div>
+    );
+  }
+
+  if (overviewQuery.isError) {
+    return (
+      <div
+        className="space-y-3"
+        data-arena-panel="lora-forge"
+        data-lora-forge-error="true"
+      >
+        <FormFeedback tone="danger">
+          {formatErrorMessage(overviewQuery.error) || t(m.forgeLoadError)}
+        </FormFeedback>
+        <div>
+          <Button
+            onClick={() => void overviewQuery.refetch()}
+            size="compact"
+            tone="secondary"
+          >
+            {t(m.retryAction)}
+          </Button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-5" data-arena-panel="lora-forge">
@@ -425,16 +465,21 @@ export function LoraForgePanel({
               {t(m.forgeBaseModelLabel)}
             </label>
             <select
-              className="rounded-md border border-border bg-card px-2 py-1 text-xs text-foreground"
+              className="rounded-md border border-border bg-card px-2 py-1 text-xs text-foreground disabled:opacity-50"
+              disabled={models.length === 0}
               id={baseModelSelectId}
               onChange={(event) => setBaseModelId(event.target.value)}
-              value={baseModelId}
+              value={effectiveBaseModelId}
             >
-              {models.map((modelId) => (
-                <option key={modelId} value={modelId}>
-                  {modelId}
-                </option>
-              ))}
+              {models.length === 0 ? (
+                <option value="">{t(m.noLocalModelsOption)}</option>
+              ) : (
+                models.map((modelId) => (
+                  <option key={modelId} value={modelId}>
+                    {modelId}
+                  </option>
+                ))
+              )}
             </select>
 
             {jobIsRunning && activeJob ? (
@@ -448,7 +493,11 @@ export function LoraForgePanel({
               </Button>
             ) : (
               <Button
-                disabled={!gatePermitted || startTrainingMutation.isPending}
+                disabled={
+                  !gatePermitted ||
+                  !effectiveBaseModelId ||
+                  startTrainingMutation.isPending
+                }
                 loading={startTrainingMutation.isPending}
                 onClick={() => void handleStartTraining()}
                 tone="primary"

@@ -5,11 +5,13 @@ import {
   ViewIcon,
   ViewOffIcon,
 } from "@hugeicons/core-free-icons";
+import { errorMessage as formatErrorMessage } from "@linger/service-kit";
 import { useId, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
+import { Spinner } from "@/components/ui/spinner";
 import { StatusPill } from "@/components/ui/status-pill";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -50,17 +52,12 @@ export function BlindBattlePanel({
   const model1Id = useId();
   const model2Id = useId();
 
-  const models =
-    availableModels.length >= 2
-      ? availableModels
-      : ["qwen3-8b-local", "gemma3-12b-local", "llama3.3-8b-local"];
+  const models = availableModels;
 
   const [prompt, setPrompt] = useState("");
   const [category, setCategory] = useState<BattleCategory>("coding");
-  const [firstModel, setFirstModel] = useState(models[0] ?? "qwen3-8b-local");
-  const [secondModel, setSecondModel] = useState(
-    models[1] ?? "gemma3-12b-local",
-  );
+  const [firstModel, setFirstModel] = useState(models[0] ?? "");
+  const [secondModel, setSecondModel] = useState(models[1] ?? "");
   const [boardCategory, setBoardCategory] = useState<
     BattleCategory | "overall"
   >("overall");
@@ -68,6 +65,13 @@ export function BlindBattlePanel({
     null,
   );
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const effectiveFirstModel = models.includes(firstModel)
+    ? firstModel
+    : (models[0] ?? "");
+  const effectiveSecondModel = models.includes(secondModel)
+    ? secondModel
+    : (models.find((modelId) => modelId !== effectiveFirstModel) ?? "");
 
   const startBattleMutation = useStartBattleMutation(client);
   const voteBattleMutation = useVoteBattleMutation(client);
@@ -89,13 +93,21 @@ export function BlindBattlePanel({
   }
 
   async function handleStartBattle() {
-    if (prompt.trim().length === 0 || firstModel === secondModel) return;
+    if (
+      prompt.trim().length === 0 ||
+      models.length < 2 ||
+      !effectiveFirstModel ||
+      !effectiveSecondModel ||
+      effectiveFirstModel === effectiveSecondModel
+    ) {
+      return;
+    }
     setErrorMessage(null);
     try {
       const pending = await startBattleMutation.mutateAsync({
         prompt: prompt.trim(),
         category,
-        modelIds: [firstModel, secondModel],
+        modelIds: [effectiveFirstModel, effectiveSecondModel],
       });
       setActiveBattle(pending);
     } catch (error) {
@@ -125,7 +137,10 @@ export function BlindBattlePanel({
 
   const canStart =
     prompt.trim().length > 0 &&
-    firstModel !== secondModel &&
+    models.length >= 2 &&
+    Boolean(effectiveFirstModel) &&
+    Boolean(effectiveSecondModel) &&
+    effectiveFirstModel !== effectiveSecondModel &&
     !startBattleMutation.isPending;
 
   return (
@@ -187,16 +202,21 @@ export function BlindBattlePanel({
                   {t(m.battleModelFirstLabel)}
                 </label>
                 <select
-                  className="rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground"
+                  className="rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground disabled:opacity-50"
+                  disabled={models.length === 0}
                   id={model1Id}
                   onChange={(event) => setFirstModel(event.target.value)}
-                  value={firstModel}
+                  value={effectiveFirstModel}
                 >
-                  {models.map((modelId) => (
-                    <option key={modelId} value={modelId}>
-                      {modelId}
-                    </option>
-                  ))}
+                  {models.length === 0 ? (
+                    <option value="">{t(m.noLocalModelsOption)}</option>
+                  ) : (
+                    models.map((modelId) => (
+                      <option key={modelId} value={modelId}>
+                        {modelId}
+                      </option>
+                    ))
+                  )}
                 </select>
               </div>
 
@@ -208,33 +228,45 @@ export function BlindBattlePanel({
                   {t(m.battleModelSecondLabel)}
                 </label>
                 <select
-                  className="rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground"
+                  className="rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground disabled:opacity-50"
+                  disabled={models.length === 0}
                   id={model2Id}
                   onChange={(event) => setSecondModel(event.target.value)}
-                  value={secondModel}
+                  value={effectiveSecondModel}
                 >
-                  {models.map((modelId) => (
-                    <option key={modelId} value={modelId}>
-                      {modelId}
-                    </option>
-                  ))}
+                  {models.length === 0 ? (
+                    <option value="">{t(m.noLocalModelsOption)}</option>
+                  ) : (
+                    models.map((modelId) => (
+                      <option key={modelId} value={modelId}>
+                        {modelId}
+                      </option>
+                    ))
+                  )}
                 </select>
               </div>
             </div>
 
-            <Button
-              disabled={!canStart}
-              loading={startBattleMutation.isPending}
-              onClick={() => void handleStartBattle()}
-              tone="primary"
-            >
-              <Icon icon={PlayIcon} size={14} />
-              <span>
-                {startBattleMutation.isPending
-                  ? t(m.battleLaunching)
-                  : t(m.battleStart)}
-              </span>
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              {models.length < 2 ? (
+                <span className="text-xs text-app-warning">
+                  {t(m.battleMinModelsHint)}
+                </span>
+              ) : null}
+              <Button
+                disabled={!canStart}
+                loading={startBattleMutation.isPending}
+                onClick={() => void handleStartBattle()}
+                tone="primary"
+              >
+                <Icon icon={PlayIcon} size={14} />
+                <span>
+                  {startBattleMutation.isPending
+                    ? t(m.battleLaunching)
+                    : t(m.battleStart)}
+                </span>
+              </Button>
+            </div>
           </div>
         </div>
       </section>
@@ -377,7 +409,25 @@ export function BlindBattlePanel({
           </div>
         </div>
 
-        {scoreboardQuery.data && scoreboardQuery.data.ratings.length > 0 ? (
+        {scoreboardQuery.isLoading ? (
+          <div className="mt-4 flex items-center justify-center py-4">
+            <Spinner size={18} />
+          </div>
+        ) : scoreboardQuery.isError ? (
+          <div className="mt-3 space-y-2" data-scoreboard-error="true">
+            <FormFeedback tone="danger">
+              {formatErrorMessage(scoreboardQuery.error) ||
+                t(m.battleScoreboardLoadError)}
+            </FormFeedback>
+            <Button
+              onClick={() => void scoreboardQuery.refetch()}
+              size="compact"
+              tone="secondary"
+            >
+              {t(m.retryAction)}
+            </Button>
+          </div>
+        ) : scoreboardQuery.data && scoreboardQuery.data.ratings.length > 0 ? (
           <div className="mt-3 overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead>

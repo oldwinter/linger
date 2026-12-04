@@ -351,7 +351,9 @@ describe("Settings › Phones", () => {
       </QueryClientProvider>,
     );
 
-    expect(await screen.findByText("Mobile app coming soon")).toBeVisible();
+    expect(
+      await screen.findByText("Pair your phone in LingerX Desktop"),
+    ).toBeVisible();
     expect(screen.queryByRole("button", { name: "Pair a phone" })).toBeNull();
     expect(screen.queryByRole("list", { name: "Relay nodes" })).toBeNull();
     expect(listPhones).not.toHaveBeenCalled();
@@ -380,7 +382,9 @@ describe("Settings › Phones", () => {
       </QueryClientProvider>,
     );
 
-    expect(await screen.findByText("Mobile app coming soon")).toBeVisible();
+    expect(
+      await screen.findByText("Pair your phone in LingerX Desktop"),
+    ).toBeVisible();
     expect(screen.queryByRole("button", { name: "Pair a phone" })).toBeNull();
     expect(listPhones).not.toHaveBeenCalled();
     expect(listRelays).not.toHaveBeenCalled();
@@ -453,7 +457,9 @@ describe("Settings › Phones", () => {
       </QueryClientProvider>,
     );
 
-    expect(await screen.findByText("Mobile app coming soon")).toBeVisible();
+    expect(
+      await screen.findByText("Pair your phone in LingerX Desktop"),
+    ).toBeVisible();
     expect(screen.queryByRole("button", { name: "Pair a phone" })).toBeNull();
     expect(listRelays).not.toHaveBeenCalled();
   });
@@ -506,5 +512,114 @@ describe("Settings › Phones", () => {
     expect(
       screen.queryByRole("list", { name: "Direct connection" }),
     ).toBeNull();
+  });
+
+  it("embeds the Desktop Mobile Companion workflow directly in Settings › Phones even when mobile_enabled is false", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const listPhones = vi.fn(() => ({ items: [] }));
+    runtime.server.on("GET", "/v0/me/phones", listPhones);
+
+    const sampleQrSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#fff"/><path fill="#000" d="M1 1h2v2h-2z"/></svg>';
+
+    let currentState: Record<string, unknown> = {
+      running: true,
+      hostId: "host_desk",
+      hostName: "Studio Mac",
+      desktopVersion: "0.16.20",
+      tlsFingerprint: "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdE",
+      shortFingerprint: "A1B2-C3D4-E5F6-0718",
+      addresses: { lan: ["192.168.1.42"], tailscale: ["100.64.0.9"] },
+      reachableUrls: ["https://192.168.1.42:48210", "https://100.64.0.9:48210"],
+      listenPort: 48210,
+      mdnsActive: true,
+      config: {
+        enabled: true,
+        port: 48210,
+        advertiseMdns: true,
+        tls: true,
+      },
+      devices: [],
+    };
+    let listener: ((next: unknown) => void) | undefined;
+    const run = vi.fn(async (command: { op: string }) => {
+      if (command.op === "pairing.open") {
+        currentState = {
+          ...currentState,
+          pairing: {
+            pairId: "pair_1",
+            pin: "482910",
+            pairingUri: "lingerx://pair?v=1&host=192.168.1.42&port=48210",
+            qrSvg: sampleQrSvg,
+            expiresAt: Date.now() + 5 * 60 * 1000,
+          },
+        };
+      }
+      return currentState;
+    });
+    const openWindow = vi.fn(async () => {});
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      mobileCompanion: {
+        getState: vi.fn(async () => currentState),
+        onState: vi.fn((cb: (next: unknown) => void) => {
+          listener = cb;
+          return () => {
+            if (listener === cb) listener = undefined;
+          };
+        }),
+        openWindow,
+        run,
+      },
+    };
+
+    try {
+      render(
+        <QueryClientProvider
+          client={
+            new QueryClient({ defaultOptions: { queries: { retry: false } } })
+          }
+        >
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <PhonesSettingsPage />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      expect(
+        await screen.findByText(/https:\/\/192\.168\.1\.42:48210/),
+      ).toBeVisible();
+      expect(listPhones).not.toHaveBeenCalled();
+
+      // Open pairing shows formatted 6-digit PIN and safe SVG QR code.
+      fireEvent.click(screen.getByRole("button", { name: "Open Pairing" }));
+      expect(await screen.findByText("482 910")).toBeVisible();
+      expect(run).toHaveBeenCalledWith({ op: "pairing.open" });
+
+      // Simulate pairing completion push: shows paired success banner, NEVER expired.
+      const { pairing: _drop, ...afterPair } = currentState;
+      currentState = {
+        ...afterPair,
+        pairingInProgress: false,
+        lastPairingOutcome: {
+          kind: "paired",
+          at: Date.now(),
+          deviceName: "Alex's iPhone",
+        },
+      };
+      listener?.(currentState);
+      expect(
+        await screen.findByText("Paired with Alex's iPhone."),
+      ).toBeVisible();
+      expect(screen.queryByText(/Pairing code expired/i)).toBeNull();
+
+      // Open standalone Companion window trigger works.
+      fireEvent.click(
+        screen.getByRole("button", { name: "Open Companion Window" }),
+      );
+      expect(openWindow).toHaveBeenCalledOnce();
+    } finally {
+      delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+    }
   });
 });

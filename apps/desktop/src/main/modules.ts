@@ -47,6 +47,7 @@ export interface BusEvents {
   "local-server.retry": [];
   // The window could not load the server it shows.
   "local-server.unreachable": [];
+  "mobile-companion.changed": [];
   "power.changed": [];
   "runtime.activity": [running: number];
   "runtime.model_activity": [running: number];

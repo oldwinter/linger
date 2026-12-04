@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Message, MessageSource } from "@linger/service-kit/messages";
 import { describe, expect, it } from "vitest";
 
+import { dialogMessages } from "../main/dialogs.messages.js";
 import { mobileCompanionMessages } from "../shell/mobile-companion.messages.js";
 import { offlineMessages } from "../shell/offline.messages.js";
 import { quickNoteMessages } from "../shell/quick-note.messages.js";
@@ -59,6 +60,20 @@ describe("desktop message catalogs", () => {
   it("finds the message modules of the shell", () => {
     expect(source.size).toBeGreaterThan(0);
     for (const id of source.keys()) expect(id.split(".")).toHaveLength(2);
+  });
+
+  it("keeps quit confirmation copy truthful about stopping local web and mobile services", () => {
+    const enDetail = String(dialogMessages.quitConfirmDetail.source);
+    expect(enDetail).toMatch(/stops local/i);
+    expect(enDetail).not.toMatch(/will keep running/i);
+
+    const zhCatalog = catalogFor("zh-CN") as
+      | { dialogs?: { quitConfirmDetail?: string } }
+      | undefined;
+    expect(zhCatalog?.dialogs?.quitConfirmDetail).toBeTruthy();
+    expect(zhCatalog?.dialogs?.quitConfirmDetail).not.toContain(
+      "\u4f1a\u7ee7\u7eed\u5728\u540e\u53f0\u8fd0\u884c",
+    );
   });
 
   it("uses the canonical LingerX brand name across all desktop messages", () => {

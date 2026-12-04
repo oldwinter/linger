@@ -104,6 +104,11 @@ describe("Vite config", () => {
         ws: true,
         xfwd: true,
       },
+      "/v1/voice-companion": {
+        changeOrigin: true,
+        target: "http://localhost:8080",
+        xfwd: true,
+      },
     });
   });
 

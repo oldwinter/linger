@@ -212,6 +212,11 @@ async function createFixture(
     readonly gatewayFactory?: (
       options: CompanionGatewayOptions,
     ) => CompanionGateway;
+    readonly discoverAddresses?: () => {
+      readonly lan: readonly string[];
+      readonly tailscale: readonly string[];
+      readonly allIps: readonly string[];
+    };
   } = {},
 ) {
   const userData = tempDirectory();
@@ -232,6 +237,9 @@ async function createFixture(
     ...(options.fetcher ? { fetcher: options.fetcher } : {}),
     ...(options.gatewayFactory
       ? { gatewayFactory: options.gatewayFactory }
+      : {}),
+    ...(options.discoverAddresses
+      ? { discoverAddresses: options.discoverAddresses }
       : {}),
     mdnsFactory: () => mdns,
   });
@@ -642,6 +650,45 @@ describe("MobileCompanionModule", () => {
       expect(f.module.state().error).toBe(
         zhCN.mobileCompanion.errPortInUse.replace("{port}", "48210"),
       );
+    } finally {
+      await f.host.stop("quit");
+    }
+  });
+
+  it("blocks pairing with a localized error instead of encoding 127.0.0.1 when no LAN, Tailscale, or Custom Host address exists", async () => {
+    const f = await createFixture({
+      discoverAddresses: () => ({ lan: [], tailscale: [], allIps: [] }),
+    });
+    try {
+      const { port, state: enabled } = await enableGatewayOnFreePort(
+        f.invokeRun,
+        {
+          tls: true,
+          advertiseMdns: false,
+        },
+      );
+      expect(enabled.running).toBe(true);
+      expect(enabled.reachableUrls).toEqual([]);
+
+      await expect(f.invokeRun({ op: "pairing.open" })).rejects.toThrow(
+        "No LAN or Tailscale address detected.",
+      );
+      expect(f.module.state().pairing).toBeUndefined();
+
+      f.language.choose("zh-CN");
+      await expect(f.invokeRun({ op: "pairing.open" })).rejects.toThrow(
+        zhCN.mobileCompanion.errNoReachableAddress,
+      );
+
+      // Configuring Custom Host makes the gateway reachable and builds full https URL.
+      const withHost = await f.invokeRun({
+        op: "config.update",
+        patch: { customHost: "studio.ts.net" },
+      });
+      expect(withHost.reachableUrls).toEqual([`https://studio.ts.net:${port}`]);
+      const opened = await f.invokeRun({ op: "pairing.open" });
+      expect(opened.pairing?.pairingUri).toContain("host=studio.ts.net");
+      expect(opened.pairing?.pairingUri).not.toContain("127.0.0.1");
     } finally {
       await f.host.stop("quit");
     }

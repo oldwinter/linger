@@ -1,9 +1,9 @@
 import { defineMessages } from "@/i18n/messages";
 
 export const phonesMessages = defineMessages("phones", {
-  comingSoonTitle: "Mobile app coming soon",
+  comingSoonTitle: "Pair your phone in LingerX Desktop",
   comingSoonDescription:
-    "The Linger mobile app is not available yet. When it launches, you will be able to pair your phone here.",
+    "Open Settings › Phones in the LingerX desktop app to turn on Mobile Companion and scan the pairing QR code over LAN or Tailscale.",
   pairPhone: "Pair a phone",
   listLabel: "Paired phones",
   empty: "No phones yet.",
@@ -20,7 +20,7 @@ export const phonesMessages = defineMessages("phones", {
   creatingCode: "Creating a pairing code",
   qrLabel: "Pairing code",
   scanHint:
-    "Open Linger on your phone and scan this code. The code works once and for 10 minutes.",
+    "Open LingerX on your phone and scan this code. The code works once and for 10 minutes.",
   computer: "Pairs with {name}",
   expiresIn: "Expires in {time}",
   expired: "This code has expired.",
@@ -41,7 +41,7 @@ export const phonesMessages = defineMessages("phones", {
   reject: "Not my phone",
   waitingApproval: "Waiting for approval",
   keepOpenHint:
-    "Keep Linger set to open at login so your phone can reach this computer after a restart.",
+    "Keep LingerX set to open at login so your phone can reach this computer after a restart.",
   directTitle: "Direct connection",
   directDescription:
     "When your phone can reach this computer over the same Wi-Fi or Tailscale, Linger connects directly without a Relay.",
@@ -79,4 +79,73 @@ export const phonesMessages = defineMessages("phones", {
   tooManyRelays: "Remove a node you added before adding another.",
   relayLinksOff:
     "This computer keeps no Relay link: TEAMHUB_MOBILE_RELAY_URL is set to off/empty, or it runs on the public development seed. Phones reach it on the same Wi-Fi or over Tailscale only.",
+  companionSubtitle:
+    "Connect the LingerX mobile app to this desktop over LAN or Tailscale.",
+  companionOpenWindow: "Open Companion Window",
+  companionGatewayToggle: "Enable Mobile Companion Gateway",
+  companionToggleOn: "On",
+  companionToggleOff: "Off",
+  companionStatusLabel: "Status",
+  companionStatusRunning: "Running on :{port} ({proto}{mdns})",
+  companionStatusDisabled: "Disabled",
+  companionStatusError: "Error",
+  companionProtoHttps: "HTTPS/TLS 1.3",
+  companionProtoHttp: "HTTP",
+  companionMdnsSuffix: " · mDNS",
+  companionHostLabel: "Host",
+  companionAddressesLabel: "Addresses",
+  companionCopyAddress: "Copy Address",
+  companionNoReachableShort: "No LAN or Tailscale address",
+  companionNoReachableHint:
+    "No LAN or Tailscale address detected. Connect to Wi-Fi, enable Tailscale, or set a Custom Host in Gateway Settings.",
+  companionTlsPinLabel: "TLS Pin",
+  companionTlsDisabled: "TLS disabled",
+  companionCopyTlsPin: "Copy TLS Pin",
+  companionCopied: "Copied",
+  companionRefresh: "Refresh",
+  companionPairHeading: "Pair Mobile Device",
+  companionPairHint:
+    "Pairing stays closed until you open a 5-minute single-use window.",
+  companionPairDisabledHint: "Turn on Mobile Companion above to start pairing.",
+  companionOpenPairing: "Open Pairing",
+  companionRotatePairing: "Rotate Pairing Code",
+  companionClosePairing: "Close Pairing",
+  companionCopyPin: "Copy PIN",
+  companionCopyPairingLink: "Copy Pairing Link",
+  companionQrLabel: "Mobile pairing QR code",
+  companionExpiresIn: "Expires in {min}:{sec}",
+  companionPairingCompleting: "Completing pairing…",
+  companionPairingSucceeded: "Paired with {name}.",
+  companionPairingExpired:
+    "Pairing code expired — click Open Pairing to generate a new code.",
+  companionPairingLocked:
+    "Pairing locked after too many incorrect attempts — click Open Pairing to generate a new code.",
+  companionPairingSessionUnavailable:
+    "Sign in to LingerX on this desktop before pairing a mobile device.",
+  companionPairedDevices: "Paired Devices",
+  companionNoDevices: "No mobile devices paired yet.",
+  companionDeviceLive: "Live",
+  companionDeviceSeen: "Seen {time}",
+  companionSessionDedicated: "Dedicated device session",
+  companionSessionDelegated: "Shared desktop session",
+  companionRevoke: "Revoke",
+  companionRevokeAll: "Revoke All",
+  companionRevokeDeviceConfirm: "Revoke {name}?",
+  companionRevokeAllConfirm:
+    "Revoke all {count} paired devices? They will lose access immediately.",
+  companionConfirmRevoke: "Confirm Revoke",
+  companionConfirmRevokeAll: "Confirm Revoke All",
+  companionGatewaySettings: "Gateway Settings",
+  companionUnsavedChanges: "Unsaved changes",
+  companionSaveSettings: "Save Settings",
+  companionListenPort: "Listen Port",
+  companionCustomHost: "Custom Host (optional)",
+  companionCustomHostPlaceholder: "mac.tailnet.ts.net",
+  companionRequireTls: "Require TLS 1.3",
+  companionTlsDisableWarning:
+    "Traffic on your network will not be encrypted. Only disable TLS 1.3 on trusted tunnels like Tailscale or local development.",
+  companionAdvertiseMdns: "Advertise via mDNS",
+  companionPortError: "Port must be an integer between 1024 and 65535.",
+  companionCopyFailed: "Could not copy to clipboard.",
+  companionLoadFailed: "Could not load Mobile Companion status.",
 });

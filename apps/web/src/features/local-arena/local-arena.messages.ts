@@ -36,6 +36,10 @@ export const localArenaStrings = defineMessages("localArena", {
   leaderboardEmptyHint:
     "Try clearing a filter or run an opt-in local benchmark to publish your anonymized silicon score.",
   leaderboardLoadError: "Could not load leaderboard rankings.",
+  retryButton: "Try again",
+  localRigEmptyTitle: "No local benchmark recorded yet",
+  localRigEmptyHint:
+    "Run a local benchmark on this computer to generate your Cyber Rig Card and personalized peer config recommendations.",
   rankColumn: "Rank",
   rigColumn: "Silicon & Config",
   scoreColumn: "Axis Score",
@@ -111,6 +115,10 @@ export const localArenaStrings = defineMessages("localArena", {
   meshFailoverRemote: "Routing to {peer}",
   meshPeersHeading: "Connected Local Computers",
   meshPeersEmpty: "No peer Local Computers discovered yet.",
+  meshNoComputerTitle: "No local computer connected",
+  meshNoComputerHint:
+    "Connect a local computer in Settings → Computers to inspect multi-host Compute Mesh routing and Game-Mode Auto-Yield.",
+  meshOpenComputers: "Open Computers",
   meshLoadError: "Could not load compute mesh topology.",
 
   // Peer status & transport

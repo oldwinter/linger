@@ -295,6 +295,7 @@ function setup(
     microphoneAccess?: MicrophoneAccessApi;
     hideOnClose?: () => boolean | Promise<boolean>;
     requestQuit?: () => void | Promise<void>;
+    openMobileCompanion?: () => void;
   } = {},
 ) {
   const logs: Array<{
@@ -321,6 +322,9 @@ function setup(
     background: options.background ?? false,
     ...(options.hideOnClose ? { hideOnClose: options.hideOnClose } : {}),
     ...(options.requestQuit ? { requestQuit: options.requestQuit } : {}),
+    ...(options.openMobileCompanion
+      ? { openMobileCompanion: options.openMobileCompanion }
+      : {}),
     ...(options.localServerResumable
       ? { localServerResumable: options.localServerResumable }
       : {}),
@@ -2430,5 +2434,36 @@ describe("WindowManagerModule macOS microphone permissions", () => {
     await flush();
     expect(failedDone).toHaveBeenCalledWith(false);
     await host.stop("quit");
+  });
+
+  it("opens Mobile Companion when the titlebar sends the mobile-companion shell command", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "linux" });
+    try {
+      const openMobileCompanion = vi.fn();
+      const { host } = setup(
+        { serverUrl: "http://127.0.0.1:3000" },
+        { openMobileCompanion },
+      );
+      await host.start();
+
+      const onCall = vi
+        .mocked(ipcMain.on)
+        .mock.calls.filter(([channel]) => channel === SHELL_IPC.command)
+        .at(-1);
+      expect(onCall).toBeDefined();
+      const listener = onCall![1] as (
+        event: { sender: unknown },
+        command: string,
+      ) => void;
+      const tb = titlebarView();
+      expect(tb).toBeDefined();
+      tb!.webContents.getURL = () => "app://shell/titlebar";
+      listener({ sender: tb!.webContents }, "mobile-companion");
+      expect(openMobileCompanion).toHaveBeenCalledOnce();
+      await host.stop("quit");
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
   });
 });

@@ -95,6 +95,7 @@ import { createQuitGuard } from "./quit-guard.js";
 import { ReleaseOrchestratorModule } from "./release-orchestrator.js";
 import { SetupWindowModule } from "./setup-window.js";
 import { loginShellEnvironment, withLoginShell } from "./shell-env.js";
+import { applyShellTheme } from "./shell-theme.js";
 import { markStartMenuShortcut } from "./start-menu-shortcut.js";
 import { StatusModule } from "./status.js";
 import { stopActiveRoomRunsBeforeQuit } from "./stop-tasks.js";
@@ -216,6 +217,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     return;
   }
   config.ensureInstallId();
+  applyShellTheme(config.get().theme ?? "system");
   const defaultDisplayName = os.hostname();
   const daemonDirectory = path.join(userData, "computer");
   const credentials = new CredentialStore(
@@ -320,6 +322,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   // The tray tooltip names the badge count the SPA sends over IPC.
   let requestQuit = (): Promise<void> => Promise.resolve();
   const tray = new TrayModule({ quit: () => void requestQuit() });
+  const mobileCompanionRef: { current?: MobileCompanionModule } = {};
   const windows = new WindowManagerModule({
     preload: path.join(here, "../preload/index.cjs"),
     shellPreload: path.join(here, "../preload/shell.cjs"),
@@ -330,6 +333,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         ? true
         : tray.checkAvailable(),
     requestQuit: () => requestQuit(),
+    openMobileCompanion: () => mobileCompanionRef.current?.show(),
     ...(process.platform === "darwin"
       ? {
           microphoneAccess: {
@@ -830,6 +834,19 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     showFile: (file) => shell.showItemInFolder(file),
     outbox: path.join(userData, "diagnostics-outbox"),
   });
+  const mobileCompanion = new MobileCompanionModule({
+    preload: path.join(here, "../preload/mobile-companion.cjs"),
+    userData,
+    version: VERSION,
+    defaultHostName: defaultDisplayName,
+    localServer,
+    status,
+    daemon,
+    power,
+    herdrCoreBridge,
+    sessionCookie: webSessionCookie,
+  });
+  mobileCompanionRef.current = mobileCompanion;
   const modules: Module[] = [
     {
       name: "Config",
@@ -875,18 +892,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     power,
     windows,
     localServer,
-    new MobileCompanionModule({
-      preload: path.join(here, "../preload/mobile-companion.cjs"),
-      userData,
-      version: VERSION,
-      defaultHostName: defaultDisplayName,
-      localServer,
-      status,
-      daemon,
-      power,
-      herdrCoreBridge,
-      sessionCookie: webSessionCookie,
-    }),
+    mobileCompanion,
     bundleUpdater,
     releaseOrchestrator,
     diagnostics,
@@ -921,6 +927,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       ambientSentinel,
       screenRecall,
       piPrewarmer,
+      mobileCompanion,
       localModelsStorage: new LocalModelsStorage({
         resolveBaseDir: () => daemon.localmodelsBaseDirectory(),
         openPath: (directoryPath) => shell.openPath(directoryPath),

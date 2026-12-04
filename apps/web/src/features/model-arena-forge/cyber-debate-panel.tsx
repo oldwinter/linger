@@ -70,14 +70,15 @@ export interface CyberDebatePanelProps {
 function createInitialPersonas(
   models: readonly string[],
 ): readonly DebatePersonaConfig[] {
-  const fallbackModel = models[0] ?? "qwen3-8b-local";
+  const fallbackModel = models[0] ?? "";
   return DEFAULT_PERSONA_SEEDS.map((seed, index) => ({
     id: seed.id,
     presetId: seed.id,
     name: seed.name,
     roleLabel: seed.roleLabel,
     systemPrompt: seed.systemPrompt,
-    modelId: models[index % Math.max(1, models.length)] ?? fallbackModel,
+    modelId:
+      models.length > 0 ? (models[index % models.length] ?? fallbackModel) : "",
     isBuiltIn: true,
   }));
 }
@@ -94,17 +95,12 @@ export function CyberDebatePanel({
   const customRoleId = useId();
   const customPromptId = useId();
 
-  const models =
-    availableModels.length > 0
-      ? availableModels
-      : ["qwen3-8b-local", "gemma3-12b-local", "llama3.3-8b-local"];
+  const models = availableModels;
 
   const [topic, setTopic] = useState("");
   const [context, setContext] = useState("");
   const [rounds, setRounds] = useState(2);
-  const [moderatorModelId, setModeratorModelId] = useState(
-    models[0] ?? "qwen3-8b-local",
-  );
+  const [moderatorModelId, setModeratorModelId] = useState(models[0] ?? "");
   const [personas, setPersonas] = useState<readonly DebatePersonaConfig[]>(() =>
     createInitialPersonas(models),
   );
@@ -123,7 +119,20 @@ export function CyberDebatePanel({
   const abortRef = useRef<AbortController | null>(null);
   const debateMutation = useRunCyberDebateMutation(client);
 
-  const activePersonas = personas.filter((persona) =>
+  const effectiveModeratorModelId = models.includes(moderatorModelId)
+    ? moderatorModelId
+    : (models[0] ?? "");
+
+  const resolvedPersonas = personas.map((persona, index) => ({
+    ...persona,
+    modelId: models.includes(persona.modelId)
+      ? persona.modelId
+      : models.length > 0
+        ? (models[index % models.length] ?? "")
+        : "",
+  }));
+
+  const activePersonas = resolvedPersonas.filter((persona) =>
     selectedIds.includes(persona.id),
   );
 
@@ -155,7 +164,7 @@ export function CyberDebatePanel({
       name: trimmedName,
       roleLabel: trimmedRole,
       systemPrompt: trimmedPrompt,
-      modelId: models[0] ?? "qwen3-8b-local",
+      modelId: models[0] ?? "",
       isBuiltIn: false,
     };
     setPersonas((prev) => [...prev, nextPersona]);
@@ -167,7 +176,14 @@ export function CyberDebatePanel({
   }
 
   async function handleStartDebate() {
-    if (topic.trim().length === 0 || activePersonas.length < 2) return;
+    if (
+      topic.trim().length === 0 ||
+      activePersonas.length < 2 ||
+      !effectiveModeratorModelId ||
+      activePersonas.some((persona) => !persona.modelId)
+    ) {
+      return;
+    }
     setErrorMessage(null);
     const controller = new AbortController();
     abortRef.current = controller;
@@ -179,7 +195,7 @@ export function CyberDebatePanel({
           ...(context.trim() ? { context: context.trim() } : {}),
           personas: activePersonas,
           rounds,
-          moderatorModelId,
+          moderatorModelId: effectiveModeratorModelId,
         },
         signal: controller.signal,
       });
@@ -202,6 +218,9 @@ export function CyberDebatePanel({
   const canStart =
     topic.trim().length > 0 &&
     activePersonas.length >= 2 &&
+    models.length > 0 &&
+    Boolean(effectiveModeratorModelId) &&
+    activePersonas.every((persona) => Boolean(persona.modelId)) &&
     !debateMutation.isPending;
 
   return (
@@ -296,7 +315,7 @@ export function CyberDebatePanel({
           </div>
 
           <div className="mt-2 flex flex-wrap gap-2">
-            {personas.map((persona) => {
+            {resolvedPersonas.map((persona) => {
               const selected = selectedIds.includes(persona.id);
               return (
                 <div
@@ -326,17 +345,22 @@ export function CyberDebatePanel({
                   {selected ? (
                     <select
                       aria-label={`${persona.name} ${t(m.debateModelLabel)}`}
-                      className="rounded border border-border bg-app-surface px-1.5 py-0.5 text-xs text-foreground"
+                      className="rounded border border-border bg-app-surface px-1.5 py-0.5 text-xs text-foreground disabled:opacity-50"
+                      disabled={models.length === 0}
                       onChange={(event) =>
                         updatePersonaModel(persona.id, event.target.value)
                       }
                       value={persona.modelId}
                     >
-                      {models.map((modelId) => (
-                        <option key={modelId} value={modelId}>
-                          {modelId}
-                        </option>
-                      ))}
+                      {models.length === 0 ? (
+                        <option value="">{t(m.noLocalModelsOption)}</option>
+                      ) : (
+                        models.map((modelId) => (
+                          <option key={modelId} value={modelId}>
+                            {modelId}
+                          </option>
+                        ))
+                      )}
                     </select>
                   ) : null}
                 </div>
@@ -415,16 +439,21 @@ export function CyberDebatePanel({
               {t(m.debateModeratorLabel)}
             </label>
             <select
-              className="rounded-md border border-border bg-card px-2 py-1 text-xs text-foreground"
+              className="rounded-md border border-border bg-card px-2 py-1 text-xs text-foreground disabled:opacity-50"
+              disabled={models.length === 0}
               id={moderatorId}
               onChange={(event) => setModeratorModelId(event.target.value)}
-              value={moderatorModelId}
+              value={effectiveModeratorModelId}
             >
-              {models.map((modelId) => (
-                <option key={modelId} value={modelId}>
-                  {modelId}
-                </option>
-              ))}
+              {models.length === 0 ? (
+                <option value="">{t(m.noLocalModelsOption)}</option>
+              ) : (
+                models.map((modelId) => (
+                  <option key={modelId} value={modelId}>
+                    {modelId}
+                  </option>
+                ))
+              )}
             </select>
           </div>
           <div className="flex items-center gap-2">

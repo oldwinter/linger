@@ -116,6 +116,13 @@
         font-weight: 600;
         letter-spacing: -0.01em;
       }
+      .leading-actions {
+        position: relative;
+        z-index: 1;
+        display: flex;
+        align-items: center;
+        gap: 2px;
+      }
       .controls {
         position: relative;
         display: none;
@@ -146,6 +153,19 @@
     </style>
   </head>
   <body data-platform="linux">
+    <div class="leading-actions dim-when-blurred">
+      <button
+        id="mobile-companion"
+        type="button"
+        data-t-title="mobileCompanion"
+        data-t-aria-label="mobileCompanion"
+      >
+        <svg viewBox="0 0 24 24">
+          <rect x="7" y="3" width="10" height="18" rx="2" />
+          <path d="M11 17h2" />
+        </svg>
+      </button>
+    </div>
     <div class="title dim-when-blurred">
       <strong>LingerX</strong>
     </div>
@@ -194,7 +214,7 @@
           ? restoreIcon
           : maximizeIcon;
       };
-      for (const name of ["minimize", "close"])
+      for (const name of ["minimize", "close", "mobile-companion"])
         $(name).addEventListener("click", () => shell.command(name));
       $("maximize").addEventListener("click", () => shell.command("maximize"));
       document.body.addEventListener("dblclick", (event) => {

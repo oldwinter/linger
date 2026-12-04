@@ -4,8 +4,9 @@ import {
   RefreshIcon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
-import { useQuery } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useMemo, useState } from "react";
+import { useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -14,6 +15,10 @@ import {
   type SegmentedTab,
 } from "@/components/ui/segmented-tabs";
 import { Skeleton } from "@/components/ui/skeleton";
+import { idempotencyHeader, teamHubData } from "@/features/teamhub/teamhub-api";
+import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
+import { createTeamHubMessageContent } from "@/features/teamhub/teamhub-message-content";
+import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 
 import { ambientRecallStrings as m } from "./ambient-recall.messages";
@@ -35,13 +40,14 @@ export interface AmbientRecallPageProps {
   readonly onTriggerQuickAction?: (
     trigger: SentinelTriggerRecord,
     action: SentinelDecisionAction,
-  ) => void;
+  ) => void | Promise<void>;
 }
 
 /**
- * Lazy-loadable hub combining Feature #6 (24/7 Local Ambient Sentinel) and
- * Feature #7 (100% Local Screen Recall). Persists nothing in browser web
- * storage and runs exclusively against the local Desktop IPC bridge.
+ * Lazy-loadable hub combining 24/7 Local Ambient Sentinel and 100% Local
+ * Screen Recall. Persists nothing in browser web storage and runs exclusively
+ * against the local Desktop IPC bridge, forwarding explicit trigger actions to
+ * Pocket Notes or Another Me via TeamHub when connected.
  */
 export function AmbientRecallPage({
   api: injectedApi,
@@ -49,6 +55,10 @@ export function AmbientRecallPage({
   onTriggerQuickAction,
 }: AmbientRecallPageProps = {}) {
   const t = useT();
+  const runtime = useOptionalTeamHubRuntime();
+  const params = useParams();
+  const queryClient = useQueryClient();
+  const tenantId = params.tenantId;
   const api = useMemo(
     () => injectedApi ?? createDesktopAmbientRecallApi(),
     [injectedApi],
@@ -64,6 +74,67 @@ export function AmbientRecallPage({
     ...screenRecallSnapshotQueryOptions(api),
     enabled: available,
   });
+
+  const handleDefaultQuickAction = useCallback(
+    async (trigger: SentinelTriggerRecord, action: SentinelDecisionAction) => {
+      if (!runtime || !tenantId) {
+        throw new Error("Workspace connection is unavailable.");
+      }
+
+      if (action === "quick_note_prompt") {
+        const page = await teamHubData(
+          runtime.client.api.GET("/v0/tenants/{tenantId}/me/pocket-notes", {
+            params: { path: { tenantId }, query: { limit: 1 } },
+          }),
+        );
+        const todayNote = page.items.find((item) => item.date === page.today);
+        const existing = todayNote?.text.trim() ?? "";
+        const entry = `- [${trigger.ruleName}] ${trigger.summary} — ${trigger.suggestedAction}`;
+        const text = existing ? `${existing}\n${entry}` : entry;
+        await teamHubData(
+          runtime.client.api.PUT(
+            "/v0/tenants/{tenantId}/me/pocket-notes/today",
+            {
+              body: { text },
+              params: { path: { tenantId } },
+            },
+          ),
+        );
+        void queryClient.invalidateQueries({
+          queryKey: ["teamhub", tenantId, "pocket-notes"],
+        });
+        return;
+      }
+
+      const anotherMe = await teamHubData(
+        runtime.client.api.GET("/v0/tenants/{tenantId}/another-me", {
+          params: { path: { tenantId } },
+        }),
+      );
+      if (!anotherMe.room_id) {
+        throw new Error("Another Me room is unavailable in this workspace.");
+      }
+      const content = createTeamHubMessageContent({
+        files: [],
+        mentions: [],
+        text: `[Ambient Sentinel · ${trigger.ruleName}] ${trigger.summary}\n\n${trigger.suggestedAction}`,
+      });
+      await teamHubData(
+        runtime.client.api.POST("/v0/rooms/{roomId}/messages", {
+          body: content,
+          params: {
+            header: idempotencyHeader(createTeamHubIdempotencyKey()),
+            path: { roomId: anotherMe.room_id },
+          },
+        }),
+      );
+    },
+    [queryClient, runtime, tenantId],
+  );
+
+  const resolvedQuickAction =
+    onTriggerQuickAction ??
+    (runtime && tenantId ? handleDefaultQuickAction : undefined);
 
   const tabs: readonly SegmentedTab<AmbientRecallTab>[] = [
     {
@@ -152,7 +223,7 @@ export function AmbientRecallPage({
         ) : sentinelQuery.data ? (
           <AmbientSentinelPanel
             api={api}
-            onQuickAction={onTriggerQuickAction}
+            onQuickAction={resolvedQuickAction}
             snapshot={sentinelQuery.data}
           />
         ) : (

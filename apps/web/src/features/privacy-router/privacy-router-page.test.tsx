@@ -260,4 +260,55 @@ describe("PrivacyRouterPage and client", () => {
       message: "Unsupported mode",
     });
   });
+
+  it("shows an honest no-computer empty state instead of querying hardcoded 'local' and surfaces mutation errors", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/t/tenant-1/settings/privacy-router"]}>
+          <Routes>
+            <Route
+              element={<PrivacyRouterPage />}
+              path="/t/:tenantId/settings/privacy-router"
+            />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByText("No local computer connected"),
+    ).toBeVisible();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
+    unmount();
+
+    // Mutation errors surface clearly to the user instead of failing silently.
+    const overview = makeOverview();
+    const failingClient: PrivacyRouterClient = {
+      getOverview: vi.fn().mockResolvedValue(overview),
+      updatePrivacyPolicy: vi.fn(),
+      updateGlossary: vi.fn(),
+      purgeSessionVault: vi
+        .fn()
+        .mockRejectedValue(new Error("Vault purge rejected by daemon")),
+      submitDecision: vi.fn(),
+      updateRoutingPolicy: vi.fn(),
+      setReferenceModel: vi.fn(),
+    };
+    renderPage(failingClient);
+    await waitFor(() => {
+      expect(screen.getByText("$19.50")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("tab", { name: "Privacy airlock" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: /Purge session vault/i }),
+    );
+    expect(
+      await screen.findByText("Vault purge rejected by daemon"),
+    ).toBeVisible();
+  });
 });

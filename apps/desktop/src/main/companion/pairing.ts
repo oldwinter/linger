@@ -16,6 +16,7 @@ import {
 import path from "node:path";
 
 import type { Logger } from "../log.js";
+import type { MobileCompanionPairingOutcome } from "../../shared/mobile-companion.js";
 
 export type DeviceSessionMode = "dedicated" | "delegated";
 
@@ -79,6 +80,11 @@ export type PairErrorCode =
   | "RATE_LIMITED"
   | "SESSION_UNAVAILABLE";
 
+export interface PairErrorDetails {
+  readonly reason: "invalid_pin" | "invalid_code";
+  readonly remaining_attempts: number;
+}
+
 export type PairOutcome =
   | { readonly ok: true; readonly payload: PairSuccessPayload }
   | {
@@ -86,6 +92,7 @@ export type PairOutcome =
       readonly status: number;
       readonly code: PairErrorCode;
       readonly message: string;
+      readonly details?: PairErrorDetails;
     };
 
 export interface PairingManagerOptions {
@@ -222,7 +229,12 @@ function parsePairRequest(input: unknown): ParsedPairRequest | undefined {
   const record = input as Record<string, unknown>;
   const rawCode =
     typeof record.code === "string" ? record.code.trim() : undefined;
-  const rawPin = typeof record.pin === "string" ? record.pin.trim() : undefined;
+  // Normalize formatted PINs such as "482 915" or "482-915" so clients that
+  // mirror the desktop spacing succeed without requiring re-entry.
+  const rawPin =
+    typeof record.pin === "string"
+      ? record.pin.replace(/[\s-]+/gu, "")
+      : undefined;
   const rawName =
     typeof record.device_name === "string" ? record.device_name.trim() : "";
   const rawPlatform =
@@ -270,6 +282,8 @@ export class PairingManager {
   readonly #devices = new Map<string, PairedDeviceRecord>();
   readonly #sessions = new Map<string, DeviceSessionRecord>();
   #activePairing: ActivePairingWindow | undefined;
+  #pairingCompleting = false;
+  #lastPairingOutcome: MobileCompanionPairingOutcome | undefined;
   #touchTimer: NodeJS.Timeout | undefined;
   #touchDirty = false;
 
@@ -297,6 +311,8 @@ export class PairingManager {
       failed_attempts: 0,
     };
     this.#activePairing = window;
+    this.#pairingCompleting = false;
+    this.#lastPairingOutcome = undefined;
     this.#options.log?.info("companion.pairing_opened", {
       pair_id: window.pair_id,
       expires_at: new Date(window.expires_at).toISOString(),
@@ -309,6 +325,8 @@ export class PairingManager {
     if (!this.#activePairing) return;
     const closedId = this.#activePairing.pair_id;
     this.#activePairing = undefined;
+    this.#pairingCompleting = false;
+    this.#lastPairingOutcome = { kind: "closed", at: this.#now() };
     this.#options.log?.info("companion.pairing_closed", { pair_id: closedId });
     this.#options.onChanged?.();
   }
@@ -318,6 +336,7 @@ export class PairingManager {
     if (this.#now() >= this.#activePairing.expires_at) {
       const expiredId = this.#activePairing.pair_id;
       this.#activePairing = undefined;
+      this.#lastPairingOutcome = { kind: "expired", at: this.#now() };
       this.#options.log?.info("companion.pairing_expired", {
         pair_id: expiredId,
       });
@@ -329,6 +348,14 @@ export class PairingManager {
 
   isPairingOpen(): boolean {
     return this.getActivePairing() !== undefined;
+  }
+
+  isPairingCompleting(): boolean {
+    return this.#pairingCompleting;
+  }
+
+  lastPairingOutcome(): MobileCompanionPairingOutcome | undefined {
+    return this.#lastPairingOutcome;
   }
 
   listDevices(): readonly PairedDeviceRecord[] {
@@ -389,6 +416,7 @@ export class PairingManager {
       const attempts = this.#activePairing.failed_attempts;
       if (attempts >= this.#maxAttempts) {
         this.#activePairing = undefined;
+        this.#lastPairingOutcome = { kind: "locked", at: this.#now() };
         this.#options.log?.warn("companion.pairing_locked", {
           pair_id: active.pair_id,
           attempts,
@@ -402,6 +430,8 @@ export class PairingManager {
             "Too many failed pairing attempts; pairing window has been locked and closed.",
         };
       }
+      const isPinOnly = parsed.pin !== undefined && parsed.code === undefined;
+      const remainingAttempts = Math.max(0, this.#maxAttempts - attempts);
       this.#options.log?.warn("companion.pairing_invalid_code", {
         pair_id: active.pair_id,
         attempts,
@@ -410,22 +440,36 @@ export class PairingManager {
         ok: false,
         status: 401,
         code: "INVALID_CODE",
-        message: "Invalid pairing code or PIN.",
+        message: isPinOnly
+          ? "Invalid pairing PIN."
+          : "Invalid pairing code or PIN.",
+        details: {
+          reason: isPinOnly ? "invalid_pin" : "invalid_code",
+          remaining_attempts: remainingAttempts,
+        },
       };
     }
 
     // Consume atomically before async session minting so concurrent requests
-    // cannot reuse the same single-use window.
+    // cannot reuse the same single-use window, and mark completion in progress
+    // so UI subscribers never misclassify this transition as expiry.
     this.#activePairing = undefined;
+    this.#pairingCompleting = true;
     this.#options.onChanged?.();
 
     let minted: MintedDeviceSession | undefined;
     try {
       minted = await this.#options.mintDeviceSession();
     } catch (error) {
+      this.#pairingCompleting = false;
+      this.#lastPairingOutcome = {
+        kind: "session_unavailable",
+        at: this.#now(),
+      };
       this.#options.log?.warn("companion.session_mint_failed", {
         error: String(error),
       });
+      this.#options.onChanged?.();
       return {
         ok: false,
         status: 503,
@@ -435,12 +479,18 @@ export class PairingManager {
     }
 
     if (!minted || !minted.sessionCookie) {
+      this.#pairingCompleting = false;
+      this.#lastPairingOutcome = {
+        kind: "session_unavailable",
+        at: this.#now(),
+      };
+      this.#options.onChanged?.();
       return {
         ok: false,
         status: 503,
         code: "SESSION_UNAVAILABLE",
         message:
-          "Sign in to Linger on this desktop before pairing a mobile device.",
+          "Sign in to LingerX on this desktop before pairing a mobile device.",
       };
     }
 
@@ -467,6 +517,13 @@ export class PairingManager {
     this.#sessions.set(deviceId, sessionRecord);
     this.#persistDevices();
     this.#persistSessions();
+    this.#pairingCompleting = false;
+    this.#lastPairingOutcome = {
+      kind: "paired",
+      at: this.#now(),
+      deviceId,
+      deviceName: parsed.deviceName,
+    };
 
     this.#options.log?.info("companion.device_paired", {
       device_id: deviceId,

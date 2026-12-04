@@ -19,6 +19,8 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT, useTranslation } from "@/i18n/use-translation";
 
+import { desktopMobileCompanion } from "./desktop-mobile-companion";
+import { DesktopMobileCompanionSection } from "./desktop-mobile-companion-section";
 import { DirectConnectionSection } from "./direct-connection-section";
 import { PhonePairingDialog } from "./phone-pairing-dialog";
 import { RelayNodesSection } from "./relay-nodes-section";
@@ -37,6 +39,14 @@ const toastMs = 4_000;
 
 /** Settings › Phones: pair the Mobile App with this computer and manage phones. */
 export function PhonesSettingsPage() {
+  const companion = desktopMobileCompanion();
+  if (companion) {
+    return <DesktopMobileCompanionSection bridge={companion} />;
+  }
+  return <RelayPhonesSettingsPage />;
+}
+
+function RelayPhonesSettingsPage() {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();

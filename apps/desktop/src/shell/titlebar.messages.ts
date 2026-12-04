@@ -6,4 +6,5 @@ export const titlebarMessages = defineMessages("titlebar", {
   maximize: "Maximize",
   restore: "Restore",
   close: "Close",
+  mobileCompanion: "Mobile Companion",
 });
