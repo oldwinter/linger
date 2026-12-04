@@ -197,9 +197,40 @@ vi.mock("./room-document-blocknote-editor-loader", () => ({
   },
 }));
 
+let hasSavedClipboardDescriptor = false;
+let originalClipboardDescriptor: PropertyDescriptor | undefined;
+
+function restoreClipboard() {
+  if (!hasSavedClipboardDescriptor) return;
+  if (originalClipboardDescriptor) {
+    Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
+  } else {
+    Reflect.deleteProperty(navigator, "clipboard");
+  }
+  hasSavedClipboardDescriptor = false;
+  originalClipboardDescriptor = undefined;
+}
+
+function stubClipboard(writeText: () => Promise<void>) {
+  if (!hasSavedClipboardDescriptor) {
+    originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    hasSavedClipboardDescriptor = true;
+  }
+  const write = vi.fn(writeText);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: write },
+    writable: true,
+  });
+  return write;
+}
+
 afterEach(() => {
   downloadedArtifacts.trigger.mockClear();
-  Reflect.deleteProperty(navigator, "clipboard");
+  restoreClipboard();
 });
 
 describe("Unified Document legacy convergence", () => {
@@ -532,8 +563,7 @@ describe("Unified Document legacy convergence", () => {
       ...document,
       from: [{ binding_kind: "wiki_page", context_id: "wiki-jenny" }],
     });
-    const writeText = vi.fn(() => Promise.resolve());
-    Object.assign(navigator, { clipboard: { writeText } });
+    const writeText = stubClipboard(() => Promise.resolve());
     renderUnifiedDocumentPage(
       runtime,
       `/t/tenant-northstar/documents/${document.id}`,
@@ -568,8 +598,7 @@ describe("Unified Document legacy convergence", () => {
         mediaType: "text/markdown",
         sha256: "0".repeat(64),
       });
-    const writeText = vi.fn(() => Promise.resolve());
-    Object.assign(navigator, { clipboard: { writeText } });
+    const writeText = stubClipboard(() => Promise.resolve());
     renderUnifiedDocumentPage(
       runtime,
       `/t/tenant-northstar/documents/${document.id}`,
@@ -878,6 +907,7 @@ describe("Unified Document legacy convergence", () => {
     Object.defineProperty(Navigator.prototype, "clipboard", {
       configurable: true,
       value: { writeText },
+      writable: true,
     });
 
     try {

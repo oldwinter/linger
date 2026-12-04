@@ -97,10 +97,25 @@ function renderWebhooks(
   );
 }
 
+let hasSavedClipboardDescriptor = false;
+let originalClipboardDescriptor: PropertyDescriptor | undefined;
+
+function restoreClipboard() {
+  if (!hasSavedClipboardDescriptor) return;
+  if (originalClipboardDescriptor) {
+    Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
+  } else {
+    Reflect.deleteProperty(navigator, "clipboard");
+  }
+  hasSavedClipboardDescriptor = false;
+  originalClipboardDescriptor = undefined;
+}
+
 describe("WebhooksManagementSection", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+    restoreClipboard();
   });
 
   it("lists endpoints, copies callback URL, creates a new webhook with filter rules, and reveals its one-time secret", async () => {
@@ -113,9 +128,17 @@ describe("WebhooksManagementSection", () => {
     const endpoints: WebhookEndpoint[] = [existing];
 
     const writeText = vi.fn(async () => undefined);
+    if (!hasSavedClipboardDescriptor) {
+      originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
+        navigator,
+        "clipboard",
+      );
+      hasSavedClipboardDescriptor = true;
+    }
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
       value: { writeText },
+      writable: true,
     });
 
     runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({

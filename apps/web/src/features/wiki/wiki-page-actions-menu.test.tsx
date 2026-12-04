@@ -32,9 +32,34 @@ function content(text: string): TeamHubArtifactContent {
   };
 }
 
+let hasSavedClipboardDescriptor = false;
+let originalClipboardDescriptor: PropertyDescriptor | undefined;
+
+function restoreClipboard() {
+  if (!hasSavedClipboardDescriptor) return;
+  if (originalClipboardDescriptor) {
+    Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
+  } else {
+    Reflect.deleteProperty(navigator, "clipboard");
+  }
+  hasSavedClipboardDescriptor = false;
+  originalClipboardDescriptor = undefined;
+}
+
 function stubClipboard(write: () => Promise<void>) {
+  if (!hasSavedClipboardDescriptor) {
+    originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    hasSavedClipboardDescriptor = true;
+  }
   const writeText = vi.fn(write);
-  Object.assign(navigator, { clipboard: { writeText } });
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+    writable: true,
+  });
   return writeText;
 }
 
@@ -61,7 +86,7 @@ function openMenu() {
 }
 
 afterEach(() => {
-  Reflect.deleteProperty(navigator, "clipboard");
+  restoreClipboard();
   Reflect.deleteProperty(document, "execCommand");
   vi.restoreAllMocks();
 });

@@ -63,6 +63,20 @@ async function renderErrorSurface() {
   return view;
 }
 
+let hasSavedClipboardDescriptor = false;
+let originalClipboardDescriptor: PropertyDescriptor | undefined;
+
+function restoreClipboard() {
+  if (!hasSavedClipboardDescriptor) return;
+  if (originalClipboardDescriptor) {
+    Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
+  } else {
+    Reflect.deleteProperty(navigator, "clipboard");
+  }
+  hasSavedClipboardDescriptor = false;
+  originalClipboardDescriptor = undefined;
+}
+
 describe("FullPageRouteErrorSurface auto-recovery and v2 states", () => {
   beforeEach(async () => {
     await import("./full-page-route-error-view");
@@ -84,6 +98,7 @@ describe("FullPageRouteErrorSurface auto-recovery and v2 states", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+    restoreClipboard();
     document.documentElement.removeAttribute("data-desktop-shell");
     delete (window as { lingerDesktop?: unknown }).lingerDesktop;
   });
@@ -364,9 +379,17 @@ describe("FullPageRouteErrorSurface auto-recovery and v2 states", () => {
       new Response(null, { status: 503 }),
     );
     const writeText = vi.fn().mockResolvedValue(undefined);
+    if (!hasSavedClipboardDescriptor) {
+      originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
+        navigator,
+        "clipboard",
+      );
+      hasSavedClipboardDescriptor = true;
+    }
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
       value: { writeText },
+      writable: true,
     });
 
     await renderErrorSurface();
