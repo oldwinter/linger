@@ -40,6 +40,7 @@ const (
 	TypeRunnerLocalModels           = "runner.local_models"
 	TypeRunnerLocalSpeech           = "runner.local_speech"
 	TypeRunnerLocalTts              = "runner.local_tts"
+	TypeRunnerSubscriptionPool      = "runner.subscription_pool"
 	TypeRuntimeRegistrationObserved = "runtime.registration.observed"
 	TypeAgentRunnerState            = "agent_runner.state"
 	TypeExecuted                    = "executed"
@@ -55,36 +56,37 @@ const (
 
 // Message discriminators within one type.
 const (
-	KindCLICredential      = "cli_credential"
-	KindDebugHistory       = "debug_history"
-	KindSkillsScan         = "skills_scan"
-	KindBrowserConnect     = "browser_connect"
-	KindComputerPermission = "computer_permission"
-	KindLocalModels        = "local_models"
-	KindLocalSpeechAction  = "local_speech_action"
-	KindLocalAsrTranscribe = "local_asr_transcribe"
-	KindLocalTtsAction     = "local_tts_action"
-	KindLocalTtsSynthesize = "local_tts_synthesize"
-	KindLocalTtsStream     = "local_tts_stream"
-	KindModelSource        = "model_source"
-	KindSystemTelemetry    = "system_telemetry"
-	KindLocalAiControl     = "local_ai_control"
-	TargetOperation        = "operation"
-	TargetProvider         = "provider"
-	KindSessionCompact     = "session_compact"
-	KindModelInvoke        = "model_invoke"
-	TargetModelInvoke      = "model_invoke"
-	TargetLocalTtsStream   = "local_tts_stream"
-	KindComputerTool       = "computer_tool"
-	StateReady             = "ready"
-	StateRemoved           = "removed"
-	StateFailed            = "failed"
-	OutcomeSucceeded       = "succeeded"
-	OutcomeFailed          = "failed"
-	OutcomeAccepted        = "accepted"
-	OutcomeRefused         = "refused"
-	OutcomeRejected        = "rejected"
-	OutcomeClosed          = "closed"
+	KindCLICredential        = "cli_credential"
+	KindDebugHistory         = "debug_history"
+	KindSkillsScan           = "skills_scan"
+	KindBrowserConnect       = "browser_connect"
+	KindComputerPermission   = "computer_permission"
+	KindLocalModels          = "local_models"
+	KindLocalSpeechAction    = "local_speech_action"
+	KindLocalAsrTranscribe   = "local_asr_transcribe"
+	KindLocalTtsAction       = "local_tts_action"
+	KindLocalTtsSynthesize   = "local_tts_synthesize"
+	KindLocalTtsStream       = "local_tts_stream"
+	KindModelSource          = "model_source"
+	KindSystemTelemetry      = "system_telemetry"
+	KindLocalAiControl       = "local_ai_control"
+	KindSubscriptionPoolSync = "subscription_pool_sync"
+	TargetOperation          = "operation"
+	TargetProvider           = "provider"
+	KindSessionCompact       = "session_compact"
+	KindModelInvoke          = "model_invoke"
+	TargetModelInvoke        = "model_invoke"
+	TargetLocalTtsStream     = "local_tts_stream"
+	KindComputerTool         = "computer_tool"
+	StateReady               = "ready"
+	StateRemoved             = "removed"
+	StateFailed              = "failed"
+	OutcomeSucceeded         = "succeeded"
+	OutcomeFailed            = "failed"
+	OutcomeAccepted          = "accepted"
+	OutcomeRefused           = "refused"
+	OutcomeRejected          = "rejected"
+	OutcomeClosed            = "closed"
 )
 
 // Message names one frame shape by its type and the constant fields that
@@ -116,6 +118,7 @@ var AgentToDaemonMessages = []Message{
 	{Name: "CapabilityModelSource", Type: "execute", Match: map[string]string{"kind": "model_source"}},
 	{Name: "CapabilitySystemTelemetry", Type: "execute", Match: map[string]string{"kind": "system_telemetry"}},
 	{Name: "CapabilityLocalAiControl", Type: "execute", Match: map[string]string{"kind": "local_ai_control"}},
+	{Name: "CapabilitySubscriptionPoolSync", Type: "execute", Match: map[string]string{"kind": "subscription_pool_sync"}},
 	{Name: "OperationPrepare", Type: "prepare", Match: map[string]string{"target": "operation"}},
 	{Name: "ProviderPrepare", Type: "prepare", Match: map[string]string{"target": "provider"}},
 	{Name: "SessionCompact", Type: "execute", Match: map[string]string{"kind": "session_compact"}},
@@ -139,6 +142,7 @@ var DaemonToAgentMessages = []Message{
 	{Name: "RunnerLocalModels", Type: "runner.local_models", Match: nil},
 	{Name: "RunnerLocalSpeech", Type: "runner.local_speech", Match: nil},
 	{Name: "RunnerLocalTts", Type: "runner.local_tts", Match: nil},
+	{Name: "RunnerSubscriptionPool", Type: "runner.subscription_pool", Match: nil},
 	{Name: "RuntimeRegistrationObserved", Type: "runtime.registration.observed", Match: nil},
 	{Name: "AgentRunnerReady", Type: "agent_runner.state", Match: map[string]string{"state": "ready"}},
 	{Name: "AgentRunnerRemoved", Type: "agent_runner.state", Match: map[string]string{"state": "removed"}},
@@ -171,6 +175,8 @@ var DaemonToAgentMessages = []Message{
 	{Name: "CapabilitySystemTelemetryFailed", Type: "executed", Match: map[string]string{"kind": "system_telemetry", "outcome": "failed"}},
 	{Name: "CapabilityLocalAiControlSucceeded", Type: "executed", Match: map[string]string{"kind": "local_ai_control", "outcome": "succeeded"}},
 	{Name: "CapabilityLocalAiControlFailed", Type: "executed", Match: map[string]string{"kind": "local_ai_control", "outcome": "failed"}},
+	{Name: "CapabilitySubscriptionPoolSyncSucceeded", Type: "executed", Match: map[string]string{"kind": "subscription_pool_sync", "outcome": "succeeded"}},
+	{Name: "CapabilitySubscriptionPoolSyncFailed", Type: "executed", Match: map[string]string{"kind": "subscription_pool_sync", "outcome": "failed"}},
 	{Name: "OperationPrepared", Type: "prepared", Match: map[string]string{"target": "operation"}},
 	{Name: "ProviderPrepared", Type: "prepared", Match: map[string]string{"target": "provider"}},
 	{Name: "SessionCompacted", Type: "executed", Match: map[string]string{"kind": "session_compact"}},
@@ -1574,6 +1580,157 @@ func (CapabilityLocalAiControlFailed) FixedFields() map[string]string {
 // RequiredFields lists the keys a CapabilityLocalAiControlFailed must carry.
 func (CapabilityLocalAiControlFailed) RequiredFields() []string {
 	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "action", "error", "outcome"}
+}
+
+// SubscriptionProfileUsage mirrors the SubscriptionProfileUsage schema shape.
+type SubscriptionProfileUsage struct {
+	InputTokens     uint64  `json:"input_tokens"`
+	OutputTokens    uint64  `json:"output_tokens"`
+	CacheReadTokens *uint64 `json:"cache_read_tokens,omitempty"`
+	Requests        uint64  `json:"requests"`
+	WindowResetAt   string  `json:"window_reset_at,omitempty"`
+	UpdatedAt       string  `json:"updated_at,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a SubscriptionProfileUsage.
+func (SubscriptionProfileUsage) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a SubscriptionProfileUsage must carry.
+func (SubscriptionProfileUsage) RequiredFields() []string {
+	return []string{"input_tokens", "output_tokens", "requests"}
+}
+
+// SubscriptionProfileConfig mirrors the SubscriptionProfileConfig schema shape.
+type SubscriptionProfileConfig struct {
+	ID        string `json:"id"`
+	Runtime   string `json:"runtime"`
+	Label     string `json:"label"`
+	HomeDir   string `json:"home_dir,omitempty"`
+	ConfigRef string `json:"config_ref,omitempty"`
+	Priority  uint64 `json:"priority"`
+	Enabled   bool   `json:"enabled"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a SubscriptionProfileConfig.
+func (SubscriptionProfileConfig) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a SubscriptionProfileConfig must carry.
+func (SubscriptionProfileConfig) RequiredFields() []string {
+	return []string{"id", "runtime", "label", "priority", "enabled"}
+}
+
+// SubscriptionProfileRuntimeState mirrors the SubscriptionProfileRuntimeState schema shape.
+type SubscriptionProfileRuntimeState struct {
+	ID            string                   `json:"id"`
+	Runtime       string                   `json:"runtime"`
+	Status        string                   `json:"status"`
+	CooldownUntil string                   `json:"cooldown_until,omitempty"`
+	LastError     string                   `json:"last_error,omitempty"`
+	Usage         SubscriptionProfileUsage `json:"usage"`
+	UpdatedAt     string                   `json:"updated_at,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a SubscriptionProfileRuntimeState.
+func (SubscriptionProfileRuntimeState) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a SubscriptionProfileRuntimeState must carry.
+func (SubscriptionProfileRuntimeState) RequiredFields() []string {
+	return []string{"id", "runtime", "status", "usage"}
+}
+
+// CapabilitySubscriptionPoolSync mirrors the CapabilitySubscriptionPoolSync schema shape.
+type CapabilitySubscriptionPoolSync struct {
+	ProtocolVersion string                      `json:"protocol_version"`
+	CommandID       string                      `json:"command_id"`
+	RunnerID        string                      `json:"runner_id"`
+	TenantID        string                      `json:"tenant_id"`
+	OwnerActorID    string                      `json:"owner_actor_id"`
+	ConnectionEpoch uint64                      `json:"connection_epoch"`
+	ExpiresAt       string                      `json:"expires_at"`
+	Type            string                      `json:"type"`
+	Kind            string                      `json:"kind"`
+	Profiles        []SubscriptionProfileConfig `json:"profiles"`
+	ResetProfileIDs []string                    `json:"reset_profile_ids,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a CapabilitySubscriptionPoolSync.
+func (CapabilitySubscriptionPoolSync) FixedFields() map[string]string {
+	return map[string]string{"protocol_version": "2", "type": "execute", "kind": "subscription_pool_sync"}
+}
+
+// RequiredFields lists the keys a CapabilitySubscriptionPoolSync must carry.
+func (CapabilitySubscriptionPoolSync) RequiredFields() []string {
+	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "profiles"}
+}
+
+// CapabilitySubscriptionPoolSyncSucceeded mirrors the CapabilitySubscriptionPoolSyncSucceeded schema shape.
+type CapabilitySubscriptionPoolSyncSucceeded struct {
+	ProtocolVersion string                            `json:"protocol_version"`
+	CommandID       string                            `json:"command_id"`
+	RunnerID        string                            `json:"runner_id"`
+	TenantID        string                            `json:"tenant_id"`
+	OwnerActorID    string                            `json:"owner_actor_id"`
+	ConnectionEpoch uint64                            `json:"connection_epoch"`
+	ExpiresAt       string                            `json:"expires_at"`
+	Type            string                            `json:"type"`
+	Kind            string                            `json:"kind"`
+	Outcome         string                            `json:"outcome"`
+	Profiles        []SubscriptionProfileRuntimeState `json:"profiles"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a CapabilitySubscriptionPoolSyncSucceeded.
+func (CapabilitySubscriptionPoolSyncSucceeded) FixedFields() map[string]string {
+	return map[string]string{"protocol_version": "2", "type": "executed", "kind": "subscription_pool_sync", "outcome": "succeeded"}
+}
+
+// RequiredFields lists the keys a CapabilitySubscriptionPoolSyncSucceeded must carry.
+func (CapabilitySubscriptionPoolSyncSucceeded) RequiredFields() []string {
+	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "outcome", "profiles"}
+}
+
+// CapabilitySubscriptionPoolSyncFailed mirrors the CapabilitySubscriptionPoolSyncFailed schema shape.
+type CapabilitySubscriptionPoolSyncFailed struct {
+	ProtocolVersion string           `json:"protocol_version"`
+	CommandID       string           `json:"command_id"`
+	RunnerID        string           `json:"runner_id"`
+	TenantID        string           `json:"tenant_id"`
+	OwnerActorID    string           `json:"owner_actor_id"`
+	ConnectionEpoch uint64           `json:"connection_epoch"`
+	ExpiresAt       string           `json:"expires_at"`
+	Type            string           `json:"type"`
+	Kind            string           `json:"kind"`
+	Outcome         string           `json:"outcome"`
+	Error           AgentRunnerError `json:"error"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a CapabilitySubscriptionPoolSyncFailed.
+func (CapabilitySubscriptionPoolSyncFailed) FixedFields() map[string]string {
+	return map[string]string{"protocol_version": "2", "type": "executed", "kind": "subscription_pool_sync", "outcome": "failed"}
+}
+
+// RequiredFields lists the keys a CapabilitySubscriptionPoolSyncFailed must carry.
+func (CapabilitySubscriptionPoolSyncFailed) RequiredFields() []string {
+	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "outcome", "error"}
+}
+
+// RunnerSubscriptionPool mirrors the RunnerSubscriptionPool schema shape.
+type RunnerSubscriptionPool struct {
+	Type            string                            `json:"type"`
+	ProtocolVersion string                            `json:"protocol_version"`
+	RunnerID        string                            `json:"runner_id"`
+	SentAt          string                            `json:"sent_at"`
+	Revision        uint64                            `json:"revision"`
+	Profiles        []SubscriptionProfileRuntimeState `json:"profiles"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a RunnerSubscriptionPool.
+func (RunnerSubscriptionPool) FixedFields() map[string]string {
+	return map[string]string{"type": "runner.subscription_pool", "protocol_version": "2"}
+}
+
+// RequiredFields lists the keys a RunnerSubscriptionPool must carry.
+func (RunnerSubscriptionPool) RequiredFields() []string {
+	return []string{"type", "protocol_version", "runner_id", "sent_at", "revision", "profiles"}
 }
 
 // ComputerPermissionStatusSubjectsItemPermissionsItem mirrors the ComputerPermissionStatusSubjectsItemPermissionsItem schema shape.

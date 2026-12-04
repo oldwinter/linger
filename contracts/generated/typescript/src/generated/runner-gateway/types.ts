@@ -23,6 +23,7 @@ export type AgentToDaemonEnvelope =
   | CapabilityModelSource
   | CapabilitySystemTelemetry
   | CapabilityLocalAiControl
+  | CapabilitySubscriptionPoolSync
   | OperationPrepare
   | ProviderPrepare
   | SessionCompact
@@ -70,7 +71,8 @@ export type ServiceFeature =
   | "direct_pi_model_source"
   | "local_ai_control"
   | "local_models_catalog_v2"
-  | "quota_limit_metadata";
+  | "quota_limit_metadata"
+  | "subscription_pool_sync";
 export type JsonValue =
   | null
   | boolean
@@ -296,6 +298,32 @@ export type LocalAiControlAction =
   | "update_glossary"
   | "purge_vault"
   | "submit_decision";
+/**
+ * Pushes TeamHub's authoritative subscription account profile configuration to the Local Computer Daemon for atomic reconciliation.
+ */
+export type CapabilitySubscriptionPoolSync = LocalSkillCommandIdentity & {
+  type: "execute";
+  kind: "subscription_pool_sync";
+  /**
+   * @maxItems 64
+   */
+  profiles: SubscriptionProfileConfig[];
+  /**
+   * @maxItems 64
+   */
+  reset_profile_ids?: Id[];
+};
+/**
+ * Subscription-backed runtime identifier eligible for multi-account pooling.
+ */
+export type SubscriptionRuntime =
+  | "claude"
+  | "codex"
+  | "antigravity"
+  | "gemini"
+  | "cursor"
+  | "opencode"
+  | "hermes";
 export type OperationPrepare = OperationIdentity & {
   type: "prepare";
   command_id: Id;
@@ -395,6 +423,7 @@ export type DaemonToAgentEnvelope =
   | RunnerLocalModels
   | RunnerLocalSpeech
   | RunnerLocalTts
+  | RunnerSubscriptionPool
   | RuntimeRegistrationObserved
   | AgentRunnerReady
   | AgentRunnerRemoved
@@ -427,6 +456,8 @@ export type DaemonToAgentEnvelope =
   | CapabilitySystemTelemetryFailed
   | CapabilityLocalAiControlSucceeded
   | CapabilityLocalAiControlFailed
+  | CapabilitySubscriptionPoolSyncSucceeded
+  | CapabilitySubscriptionPoolSyncFailed
   | OperationPrepared
   | ProviderPrepared
   | SessionCompacted
@@ -656,6 +687,14 @@ export type LocalTtsFallbackReason =
   | "yielded_to_llm"
   | "yielded_to_stt"
   | "no_supported_gpu";
+/**
+ * Operational health state of one subscription account profile.
+ */
+export type SubscriptionProfileStatus =
+  | "ready"
+  | "rate_limited"
+  | "auth_expired"
+  | "disabled";
 export type AgentRunnerReady = AgentRunnerWireIdentity & {
   type: "agent_runner.state";
   runner_pid: PositiveInteger;
@@ -1052,6 +1091,28 @@ export type CapabilityLocalAiControlFailed = LocalSkillCommandIdentity & {
   action: LocalAiControlAction;
   error: AgentRunnerError;
   outcome: "failed";
+};
+/**
+ * Confirms that the Daemon reconciled TeamHub's subscription account profile configuration and returns the resulting runtime health and usage snapshot.
+ */
+export type CapabilitySubscriptionPoolSyncSucceeded =
+  LocalSkillCommandIdentity & {
+    type: "executed";
+    kind: "subscription_pool_sync";
+    outcome: "succeeded";
+    /**
+     * @maxItems 64
+     */
+    profiles: SubscriptionProfileRuntimeState[];
+  };
+/**
+ * Reports why the Daemon could not apply a subscription_pool_sync command.
+ */
+export type CapabilitySubscriptionPoolSyncFailed = LocalSkillCommandIdentity & {
+  type: "executed";
+  kind: "subscription_pool_sync";
+  outcome: "failed";
+  error: AgentRunnerError;
 };
 export type OperationPrepared = OperationIdentity & {
   type: "prepared";
@@ -1514,6 +1575,18 @@ export interface ByokConfigInput {
   model_id?: string;
   context_window?: number;
   reuse_saved_key?: boolean;
+}
+/**
+ * Authoritative subscription account profile configuration pushed from TeamHub to the Local Computer Daemon without exposing raw host credential files.
+ */
+export interface SubscriptionProfileConfig {
+  id: Id;
+  runtime: SubscriptionRuntime;
+  label: string;
+  home_dir?: string;
+  config_ref?: string;
+  priority: number;
+  enabled: boolean;
 }
 export interface OperationScope {
   protocol_version: ProtocolVersion;
@@ -2925,6 +2998,43 @@ export interface LocalTtsVoice {
   language?: string;
   gender?: string;
   is_clone?: boolean;
+}
+/**
+ * The Computer's observed subscription account pool runtime health, cooldown, and usage telemetry snapshot. Sent only after a runner.welcome whose service_features names subscription_pool_sync.
+ */
+export interface RunnerSubscriptionPool {
+  type: "runner.subscription_pool";
+  protocol_version: ProtocolVersion;
+  runner_id: Id;
+  sent_at: Timestamp;
+  revision: PositiveInteger;
+  /**
+   * @maxItems 64
+   */
+  profiles: SubscriptionProfileRuntimeState[];
+}
+/**
+ * Daemon-observed runtime health, cooldown, and usage telemetry for one subscription profile.
+ */
+export interface SubscriptionProfileRuntimeState {
+  id: Id;
+  runtime: SubscriptionRuntime;
+  status: SubscriptionProfileStatus;
+  cooldown_until?: Timestamp;
+  last_error?: string;
+  usage: SubscriptionProfileUsage;
+  updated_at?: Timestamp;
+}
+/**
+ * Cumulative token and request telemetry observed for one subscription profile.
+ */
+export interface SubscriptionProfileUsage {
+  input_tokens: NonNegativeInteger;
+  output_tokens: NonNegativeInteger;
+  cache_read_tokens?: NonNegativeInteger;
+  requests: NonNegativeInteger;
+  window_reset_at?: Timestamp;
+  updated_at?: Timestamp;
 }
 export interface RuntimeRegistrationObserved {
   type: "runtime.registration.observed";

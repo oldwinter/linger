@@ -2,7 +2,9 @@ package provider
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -209,5 +211,135 @@ func TestSubscriptionPoolConcurrentAccess(t *testing.T) {
 	got, ok := pool.Get(p.ID)
 	if !ok || got.Usage.Requests != 320 || got.Usage.InputTokens != 3200 {
 		t.Fatalf("unexpected concurrent usage totals: %+v", got.Usage)
+	}
+}
+
+func TestSubscriptionPoolReconcileConfigAndCallbacks(t *testing.T) {
+	now := time.Date(2026, 12, 4, 18, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	root := t.TempDir()
+	storePath := filepath.Join(root, SubscriptionAccountsFilename)
+	homeA := filepath.Join(root, "claude-work")
+	if err := os.MkdirAll(homeA, 0o700); err != nil {
+		t.Fatalf("mkdir homeA: %v", err)
+	}
+	credFile := filepath.Join(homeA, "credentials.json")
+	if err := os.WriteFile(credFile, []byte(`{"secret":"keep-me"}`), 0o600); err != nil {
+		t.Fatalf("write credFile: %v", err)
+	}
+
+	pool, err := NewSubscriptionPool(storePath, clock)
+	if err != nil {
+		t.Fatalf("NewSubscriptionPool: %v", err)
+	}
+
+	var mu sync.Mutex
+	var snapshots [][]SubscriptionProfile
+	pool.SetOnChange(func(snapshot []SubscriptionProfile) {
+		mu.Lock()
+		defer mu.Unlock()
+		snapshots = append(snapshots, snapshot)
+	})
+
+	// Initial push from TeamHub creates two profiles including a tilde home dir.
+	reconciled, err := pool.ReconcileConfig([]SubscriptionProfileConfig{
+		{ID: "sub-a", Runtime: "claude", Label: "Work", HomeDir: homeA, Priority: 1, Enabled: true},
+		{ID: "sub-b", Runtime: "claude", Label: "Personal", HomeDir: "~/.claude-personal", Priority: 2, Enabled: true},
+	}, nil)
+	if err != nil {
+		t.Fatalf("ReconcileConfig initial: %v", err)
+	}
+	if len(reconciled) != 2 || reconciled[0].ID != "sub-a" || reconciled[1].ID != "sub-b" {
+		t.Fatalf("unexpected reconciled profiles: %+v", reconciled)
+	}
+
+	// Verify tilde home_dir expands when applying runtime environment.
+	env := ApplyProfileEnvironment("claude", reconciled[1], map[string]string{"PATH": "/usr/bin"})
+	if strings.HasPrefix(env["CLAUDE_CONFIG_DIR"], "~/") || !strings.HasSuffix(env["CLAUDE_CONFIG_DIR"], ".claude-personal") {
+		t.Fatalf("expected expanded CLAUDE_CONFIG_DIR, got %q", env["CLAUDE_CONFIG_DIR"])
+	}
+
+	// Daemon observes rate limit and usage on sub-a, and auth_expired on sub-b.
+	cooldown := now.Add(30 * time.Minute)
+	if _, _, err := pool.MarkRateLimited("sub-a", cooldown, "5h quota"); err != nil {
+		t.Fatalf("MarkRateLimited: %v", err)
+	}
+	if _, err := pool.RecordUsageDelta("sub-a", SubscriptionUsageDelta{InputTokens: 500, OutputTokens: 200, CacheReadTokens: 100, Requests: 3}); err != nil {
+		t.Fatalf("RecordUsageDelta: %v", err)
+	}
+	if _, _, err := pool.MarkAuthExpired("sub-b", "token expired"); err != nil {
+		t.Fatalf("MarkAuthExpired: %v", err)
+	}
+
+	mu.Lock()
+	observedCalls := len(snapshots)
+	mu.Unlock()
+	if observedCalls != 3 {
+		t.Fatalf("expected 3 onChange callbacks (rate_limited, usage, auth_expired), got %d", observedCalls)
+	}
+
+	// Subsequent config reconcile re-prioritizes sub-b, keeps Daemon runtime state on sub-a,
+	// resets cooldown/error on sub-b, and disables a new profile.
+	reconciled, err = pool.ReconcileConfig([]SubscriptionProfileConfig{
+		{ID: "sub-a", Runtime: "claude", Label: "Work Renamed", HomeDir: homeA, Priority: 2, Enabled: true},
+		{ID: "sub-b", Runtime: "claude", Label: "Personal", HomeDir: "~/.claude-personal", Priority: 1, Enabled: true},
+		{ID: "sub-c", Runtime: "codex", Label: "Disabled Codex", Priority: 1, Enabled: false},
+	}, []string{"sub-b"})
+	if err != nil {
+		t.Fatalf("ReconcileConfig update: %v", err)
+	}
+	byID := map[string]SubscriptionProfile{}
+	for _, p := range reconciled {
+		byID[p.ID] = p
+	}
+	if byID["sub-a"].Status != SubscriptionProfileStatusRateLimited || byID["sub-a"].Usage.InputTokens != 500 || byID["sub-a"].Label != "Work Renamed" {
+		t.Fatalf("expected sub-a runtime state preserved across config sync, got %+v", byID["sub-a"])
+	}
+	if byID["sub-b"].Status != SubscriptionProfileStatusReady || byID["sub-b"].LastError != "" || byID["sub-b"].Priority != 1 {
+		t.Fatalf("expected sub-b reset to ready, got %+v", byID["sub-b"])
+	}
+	if byID["sub-c"].Status != SubscriptionProfileStatusDisabled || byID["sub-c"].Enabled {
+		t.Fatalf("expected sub-c disabled, got %+v", byID["sub-c"])
+	}
+
+	// Advancing clock past cooldown triggers SweepExpiredCooldowns and fires onChange.
+	now = cooldown.Add(time.Second)
+	if !pool.SweepExpiredCooldowns() {
+		t.Fatalf("expected SweepExpiredCooldowns to recover sub-a")
+	}
+	gotA, ok := pool.Get("sub-a")
+	if !ok || gotA.Status != SubscriptionProfileStatusReady || gotA.CooldownUntil != nil {
+		t.Fatalf("expected sub-a recovered to ready, got %+v", gotA)
+	}
+	mu.Lock()
+	afterSweepCalls := len(snapshots)
+	mu.Unlock()
+	if afterSweepCalls != 4 {
+		t.Fatalf("expected onChange callback after cooldown sweep, got %d", afterSweepCalls)
+	}
+
+	// Deleting sub-a via ReconcileConfig removes it from the pool without touching host credentials.
+	if _, err := pool.ReconcileConfig([]SubscriptionProfileConfig{
+		{ID: "sub-b", Runtime: "claude", Label: "Personal", HomeDir: "~/.claude-personal", Priority: 1, Enabled: true},
+	}, nil); err != nil {
+		t.Fatalf("ReconcileConfig delete: %v", err)
+	}
+	if _, exists := pool.Get("sub-a"); exists {
+		t.Fatalf("expected sub-a removed from pool")
+	}
+	credBytes, err := os.ReadFile(credFile)
+	if err != nil || string(credBytes) != `{"secret":"keep-me"}` {
+		t.Fatalf("expected host credentials untouched, got err=%v content=%q", err, string(credBytes))
+	}
+
+	// Path traversal in tilde home_dir must be rejected without mutating current pool.
+	if _, err := pool.ReconcileConfig([]SubscriptionProfileConfig{
+		{ID: "sub-bad", Runtime: "claude", Label: "Bad", HomeDir: "~/../etc", Priority: 1, Enabled: true},
+	}, nil); !errors.Is(err, ErrSubscriptionProfileInvalid) {
+		t.Fatalf("expected ErrSubscriptionProfileInvalid for traversal path, got %v", err)
+	}
+	if _, exists := pool.Get("sub-b"); !exists {
+		t.Fatalf("expected failed ReconcileConfig not to mutate existing profiles")
 	}
 }

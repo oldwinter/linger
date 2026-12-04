@@ -37,6 +37,25 @@ import type {
   ModelSourceStatus,
   SystemTelemetrySnapshot,
 } from "@linger/wire-contracts/runner-gateway/types";
+import {
+  LocalLookAroundSweepError,
+  type LocalLookAroundSweepCommand,
+  type LocalLookAroundSweepResult,
+} from "./runner-look-around.js";
+import {
+  LocalSubscriptionPoolSyncError,
+  type LocalSubscriptionPoolSyncCommand,
+  type LocalSubscriptionPoolSyncResult,
+} from "./runner-subscription-pool.js";
+
+export {
+  LocalLookAroundSweepError,
+  LocalSubscriptionPoolSyncError,
+  type LocalLookAroundSweepCommand,
+  type LocalLookAroundSweepResult,
+  type LocalSubscriptionPoolSyncCommand,
+  type LocalSubscriptionPoolSyncResult,
+};
 
 export { isSupportedLocalRuntimeType, type LocalRuntimeType };
 // A Computer below this release is refused with `upgrade_required` and the
@@ -157,6 +176,11 @@ export const FIRST_LOCAL_AI_CONTROL_COMPUTER_VERSION = "0.74.0";
 // a command it cannot decode, so Agent Service refuses the stream before
 // sending it and Voice Runtime falls back to batch WAV synthesis.
 export const FIRST_LOCAL_TTS_STREAM_COMPUTER_VERSION = "0.74.0";
+
+// The first release that understands the `subscription_pool_sync` welcome
+// feature, handles `execute:subscription_pool_sync`, and reports runtime
+// subscription pool health/usage over `runner.subscription_pool`.
+export const FIRST_SUBSCRIPTION_POOL_SYNC_COMPUTER_VERSION = "0.75.0";
 
 const COMPUTER_RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
@@ -327,6 +351,14 @@ export interface LocalComputerManagement {
   localAiControl?(
     command: LocalAiControlCommand,
   ): Promise<LocalAiControlResult>;
+
+  syncSubscriptionPool?(
+    command: LocalSubscriptionPoolSyncCommand,
+  ): Promise<LocalSubscriptionPoolSyncResult>;
+
+  runLookAroundSweep?(
+    command: LocalLookAroundSweepCommand,
+  ): Promise<LocalLookAroundSweepResult>;
 
   /** Returns the placed model as the connected Computer reports it. */
   requireLocalPlacement(

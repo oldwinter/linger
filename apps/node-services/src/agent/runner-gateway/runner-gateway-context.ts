@@ -21,6 +21,7 @@ import type {
   SessionCompact,
   SessionCompacted,
   SessionCompactedUsageEntry,
+  SubscriptionProfileRuntimeState,
 } from "@linger/wire-contracts/runner-gateway/types";
 import { randomUUID } from "node:crypto";
 import type {
@@ -61,6 +62,8 @@ import type { RunnerLocalTts } from "./runner-local-tts.js";
 import type { ModelQueue } from "./model-queue.js";
 import type { RunnerModelInvocation } from "./runner-model-invocation.js";
 import type { RunnerSessionCompaction } from "./runner-session-compaction.js";
+import type { RunnerSubscriptionPool } from "./runner-subscription-pool.js";
+import type { TeamHubSubscriptionPoolClient } from "./teamhub-subscription-pool-client.js";
 
 export type AgentCliCredentialOutcome =
   | AgentCliCredentialStored
@@ -224,6 +227,8 @@ export interface RunnerGatewayOptions {
     readonly signingKey: string;
   };
   readonly computerRegistry?: LocalComputerRegistry;
+  /** TeamHub client for bidirectional subscription account pool sync. */
+  readonly subscriptionPoolClient?: TeamHubSubscriptionPoolClient;
   /** Records each run.start Operation on its Run in TeamHub. */
   readonly recordRunOperation?: (
     record: RunnerRunOperationRecord,
@@ -304,6 +309,10 @@ export interface ConnectedRunner {
   localTtsRevision: number;
   /** The latest runner.local_tts snapshot reported on this connection. */
   localTtsSnapshot?: LocalTtsSnapshot;
+  /** The last runner.subscription_pool revision; 0 until the connection sends one. */
+  subscriptionPoolRevision: number;
+  /** The latest subscription pool runtime state reported on this connection. */
+  subscriptionPoolSnapshot?: readonly SubscriptionProfileRuntimeState[];
 }
 
 export interface AgentRunnerStateWaiter {
@@ -402,6 +411,7 @@ export interface RunnerGatewayContext {
   readonly runtimeModels: LocalRuntimeModelCatalog;
   readonly agentCliCredentialIssuer: AgentCliCredentialIssuer | undefined;
   readonly computerRegistry: LocalComputerRegistry | undefined;
+  readonly subscriptionPoolClient: TeamHubSubscriptionPoolClient | undefined;
   readonly computerDaemonIdentityVerifier: ComputerDaemonIdentityVerifier;
   deploymentFeatures: DeploymentPromptFeatures;
 }
@@ -421,6 +431,7 @@ export interface RunnerGatewayControllers {
   readonly localModels: () => RunnerLocalModels;
   readonly localSpeech: () => RunnerLocalSpeech;
   readonly localTts: () => RunnerLocalTts;
+  readonly subscriptionPool: () => RunnerSubscriptionPool;
   readonly contextViewContent: () => ContextViewContent | undefined;
 }
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 5_000;
@@ -468,6 +479,7 @@ export function createRunnerGatewayContext(
     runtimeModels,
     agentCliCredentialIssuer,
     computerRegistry,
+    subscriptionPoolClient: options.subscriptionPoolClient,
     computerDaemonIdentityVerifier: options.computerDaemonIdentityVerifier,
     deploymentFeatures: {
       connectedApps: true,

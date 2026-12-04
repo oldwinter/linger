@@ -130,6 +130,18 @@ type persistedSubscriptionPool struct {
 	Profiles []SubscriptionProfile `json:"profiles"`
 }
 
+// SubscriptionProfileConfig is the authoritative profile configuration pushed
+// from TeamHub during bidirectional pool sync.
+type SubscriptionProfileConfig struct {
+	ID        string `json:"id"`
+	Runtime   string `json:"runtime"`
+	Label     string `json:"label"`
+	HomeDir   string `json:"home_dir,omitempty"`
+	ConfigRef string `json:"config_ref,omitempty"`
+	Priority  int    `json:"priority"`
+	Enabled   bool   `json:"enabled"`
+}
+
 // SubscriptionPool manages multi-subscription account profiles, health
 // tracking, cooldown auto-recovery, priority-ordered failover selection, and
 // usage telemetry for subscription-backed Agent runtimes.
@@ -138,6 +150,32 @@ type SubscriptionPool struct {
 	storePath string
 	now       func() time.Time
 	profiles  []SubscriptionProfile
+	onChange  func(snapshot []SubscriptionProfile)
+}
+
+// SetOnChange registers a callback invoked asynchronously outside the pool lock
+// whenever runtime status, cooldown recovery, or usage telemetry changes.
+func (p *SubscriptionPool) SetOnChange(fn func(snapshot []SubscriptionProfile)) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.onChange = fn
+	p.mu.Unlock()
+}
+
+func (p *SubscriptionPool) snapshotLocked() []SubscriptionProfile {
+	out := make([]SubscriptionProfile, 0, len(p.profiles))
+	for _, profile := range p.profiles {
+		out = append(out, cloneSubscriptionProfile(profile))
+	}
+	return out
+}
+
+func (p *SubscriptionPool) notifyChange(cb func(snapshot []SubscriptionProfile), snapshot []SubscriptionProfile) {
+	if cb != nil {
+		cb(snapshot)
+	}
 }
 
 // IsSubscriptionRuntime reports whether runtime supports subscription account
@@ -263,10 +301,15 @@ func (p *SubscriptionPool) clearExpiredCooldownsLocked(now time.Time) bool {
 // filtered by runtime. Expired cooldowns are cleared automatically.
 func (p *SubscriptionPool) List(runtimeFilter string) []SubscriptionProfile {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	now := p.currentTime()
+	var cb func([]SubscriptionProfile)
+	var changedSnap []SubscriptionProfile
 	if p.clearExpiredCooldownsLocked(now) {
 		_ = p.saveLocked()
+		cb = p.onChange
+		if cb != nil {
+			changedSnap = p.snapshotLocked()
+		}
 	}
 	filter := strings.ToLower(strings.TrimSpace(runtimeFilter))
 	out := make([]SubscriptionProfile, 0, len(p.profiles))
@@ -276,7 +319,171 @@ func (p *SubscriptionPool) List(runtimeFilter string) []SubscriptionProfile {
 		}
 		out = append(out, cloneSubscriptionProfile(profile))
 	}
+	p.mu.Unlock()
+	p.notifyChange(cb, changedSnap)
 	return out
+}
+
+// SweepExpiredCooldowns clears any expired rate-limit cooldowns, persists the
+// updated pool, notifies onChange when at least one profile recovered, and
+// reports whether any profile changed state.
+func (p *SubscriptionPool) SweepExpiredCooldowns() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	now := p.currentTime()
+	changed := p.clearExpiredCooldownsLocked(now)
+	var cb func([]SubscriptionProfile)
+	var snapshot []SubscriptionProfile
+	if changed {
+		_ = p.saveLocked()
+		cb = p.onChange
+		if cb != nil {
+			snapshot = p.snapshotLocked()
+		}
+	}
+	p.mu.Unlock()
+	if changed {
+		p.notifyChange(cb, snapshot)
+	}
+	return changed
+}
+
+// ReconcileConfig atomically applies TeamHub's authoritative profile configs
+// (adding, updating, re-prioritizing, enabling/disabling, and removing profiles)
+// while preserving Daemon-observed runtime health, cooldowns, and cumulative
+// usage counters. Any profile listed in resetProfileIDs has its cooldown and
+// last error cleared immediately. It never reads or modifies host credential
+// files under home_dir.
+func (p *SubscriptionPool) ReconcileConfig(configs []SubscriptionProfileConfig, resetProfileIDs []string) ([]SubscriptionProfile, error) {
+	if p == nil {
+		return nil, ErrSubscriptionProfileInvalid
+	}
+	if len(configs) > maxSubscriptionProfilesPerPool {
+		return nil, ErrSubscriptionPoolFull
+	}
+	seenIDs := make(map[string]struct{}, len(configs))
+	seenLabels := make(map[string]struct{}, len(configs))
+	validated := make([]SubscriptionProfileConfig, 0, len(configs))
+	for _, cfg := range configs {
+		id := strings.TrimSpace(cfg.ID)
+		if id == "" || len(id) > 128 || strings.ContainsAny(id, "\r\n\x00") {
+			return nil, fmt.Errorf("%w: profile id is invalid", ErrSubscriptionProfileInvalid)
+		}
+		if _, dup := seenIDs[id]; dup {
+			return nil, fmt.Errorf("%w: duplicate profile id %q", ErrSubscriptionProfileConflict, id)
+		}
+		seenIDs[id] = struct{}{}
+		runtimeName := strings.ToLower(strings.TrimSpace(cfg.Runtime))
+		if !IsSubscriptionRuntime(runtimeName) {
+			return nil, fmt.Errorf("%w: unsupported subscription runtime %q", ErrSubscriptionProfileInvalid, cfg.Runtime)
+		}
+		label, err := validateProfileLabel(cfg.Label)
+		if err != nil {
+			return nil, err
+		}
+		labelKey := runtimeName + "\x00" + strings.ToLower(label)
+		if _, dup := seenLabels[labelKey]; dup {
+			return nil, fmt.Errorf("%w: duplicate label %q for %s", ErrSubscriptionProfileConflict, label, runtimeName)
+		}
+		seenLabels[labelKey] = struct{}{}
+		homeDir, err := validateProfileHomeDir(cfg.HomeDir)
+		if err != nil {
+			return nil, err
+		}
+		configRef, err := validateProfileConfigRef(cfg.ConfigRef)
+		if err != nil {
+			return nil, err
+		}
+		if cfg.Priority < 1 || cfg.Priority > maxSubscriptionPriority {
+			return nil, fmt.Errorf("%w: priority must be between 1 and %d", ErrSubscriptionProfileInvalid, maxSubscriptionPriority)
+		}
+		validated = append(validated, SubscriptionProfileConfig{
+			ID:        id,
+			Runtime:   runtimeName,
+			Label:     label,
+			HomeDir:   homeDir,
+			ConfigRef: configRef,
+			Priority:  cfg.Priority,
+			Enabled:   cfg.Enabled,
+		})
+	}
+	resetSet := make(map[string]struct{}, len(resetProfileIDs))
+	for _, id := range resetProfileIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			resetSet[trimmed] = struct{}{}
+		}
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.currentTime()
+	p.clearExpiredCooldownsLocked(now)
+
+	existingByID := make(map[string]SubscriptionProfile, len(p.profiles))
+	for _, existing := range p.profiles {
+		existingByID[existing.ID] = existing
+	}
+
+	nextProfiles := make([]SubscriptionProfile, 0, len(validated))
+	for _, cfg := range validated {
+		if existing, found := existingByID[cfg.ID]; found {
+			merged := cloneSubscriptionProfile(existing)
+			merged.Runtime = cfg.Runtime
+			merged.Label = cfg.Label
+			merged.HomeDir = cfg.HomeDir
+			merged.ConfigRef = cfg.ConfigRef
+			merged.Priority = cfg.Priority
+			merged.Enabled = cfg.Enabled
+			if _, shouldReset := resetSet[cfg.ID]; shouldReset {
+				merged.CooldownUntil = nil
+				merged.LastError = ""
+				if merged.Enabled {
+					merged.Status = SubscriptionProfileStatusReady
+				} else {
+					merged.Status = SubscriptionProfileStatusDisabled
+				}
+			} else if !merged.Enabled {
+				merged.Status = SubscriptionProfileStatusDisabled
+				merged.CooldownUntil = nil
+			} else if merged.Status == SubscriptionProfileStatusDisabled {
+				if merged.CooldownUntil != nil && merged.CooldownUntil.After(now) {
+					merged.Status = SubscriptionProfileStatusRateLimited
+				} else {
+					merged.Status = SubscriptionProfileStatusReady
+					merged.CooldownUntil = nil
+				}
+			}
+			merged.UpdatedAt = now
+			nextProfiles = append(nextProfiles, merged)
+			continue
+		}
+		status := SubscriptionProfileStatusReady
+		if !cfg.Enabled {
+			status = SubscriptionProfileStatusDisabled
+		}
+		nextProfiles = append(nextProfiles, SubscriptionProfile{
+			ID:        cfg.ID,
+			Runtime:   cfg.Runtime,
+			Label:     cfg.Label,
+			HomeDir:   cfg.HomeDir,
+			ConfigRef: cfg.ConfigRef,
+			Priority:  cfg.Priority,
+			Enabled:   cfg.Enabled,
+			Status:    status,
+			CreatedAt: now,
+			UpdatedAt: now,
+		})
+	}
+	previous := p.profiles
+	p.profiles = nextProfiles
+	p.sortLocked()
+	if err := p.saveLocked(); err != nil {
+		p.profiles = previous
+		return nil, err
+	}
+	return p.snapshotLocked(), nil
 }
 
 // Get looks up one profile by ID after clearing expired cooldowns.
@@ -498,12 +705,20 @@ func (p *SubscriptionPool) ResetCooldown(id string) (SubscriptionProfile, error)
 // automatically cleared before selection.
 func (p *SubscriptionPool) SelectHealthy(runtime string, excludeIDs ...string) (SubscriptionProfile, bool) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	now := p.currentTime()
+	var cb func([]SubscriptionProfile)
+	var changedSnap []SubscriptionProfile
 	if p.clearExpiredCooldownsLocked(now) {
 		_ = p.saveLocked()
+		cb = p.onChange
+		if cb != nil {
+			changedSnap = p.snapshotLocked()
+		}
 	}
-	return p.selectHealthyLocked(runtime, excludeIDs...)
+	selected, ok := p.selectHealthyLocked(runtime, excludeIDs...)
+	p.mu.Unlock()
+	p.notifyChange(cb, changedSnap)
+	return selected, ok
 }
 
 func (p *SubscriptionPool) selectHealthyLocked(runtime string, excludeIDs ...string) (SubscriptionProfile, bool) {
@@ -529,11 +744,11 @@ func (p *SubscriptionPool) selectHealthyLocked(runtime string, excludeIDs ...str
 // same runtime.
 func (p *SubscriptionPool) MarkRateLimited(id string, resetsAt time.Time, rawError string) (SubscriptionProfile, bool, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	now := p.currentTime()
 	p.clearExpiredCooldownsLocked(now)
 	index := p.indexByIDLocked(id)
 	if index < 0 {
+		p.mu.Unlock()
 		return SubscriptionProfile{}, false, ErrSubscriptionProfileNotFound
 	}
 	resetsUTC := clampQuotaReset(resetsAt, now)
@@ -545,20 +760,29 @@ func (p *SubscriptionPool) MarkRateLimited(id string, resetsAt time.Time, rawErr
 	profile.UpdatedAt = now
 	_, fallback := p.selectHealthyLocked(profile.Runtime, profile.ID)
 	if err := p.saveLocked(); err != nil {
+		p.mu.Unlock()
 		return SubscriptionProfile{}, false, err
 	}
-	return cloneSubscriptionProfile(*profile), fallback, nil
+	updated := cloneSubscriptionProfile(*profile)
+	cb := p.onChange
+	var snap []SubscriptionProfile
+	if cb != nil {
+		snap = p.snapshotLocked()
+	}
+	p.mu.Unlock()
+	p.notifyChange(cb, snap)
+	return updated, fallback, nil
 }
 
 // MarkAuthExpired marks profile id as auth_expired and returns whether another
 // healthy failover profile remains available for the same runtime.
 func (p *SubscriptionPool) MarkAuthExpired(id string, rawError string) (SubscriptionProfile, bool, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	now := p.currentTime()
 	p.clearExpiredCooldownsLocked(now)
 	index := p.indexByIDLocked(id)
 	if index < 0 {
+		p.mu.Unlock()
 		return SubscriptionProfile{}, false, ErrSubscriptionProfileNotFound
 	}
 	profile := &p.profiles[index]
@@ -568,9 +792,18 @@ func (p *SubscriptionPool) MarkAuthExpired(id string, rawError string) (Subscrip
 	profile.UpdatedAt = now
 	_, fallback := p.selectHealthyLocked(profile.Runtime, profile.ID)
 	if err := p.saveLocked(); err != nil {
+		p.mu.Unlock()
 		return SubscriptionProfile{}, false, err
 	}
-	return cloneSubscriptionProfile(*profile), fallback, nil
+	updated := cloneSubscriptionProfile(*profile)
+	cb := p.onChange
+	var snap []SubscriptionProfile
+	if cb != nil {
+		snap = p.snapshotLocked()
+	}
+	p.mu.Unlock()
+	p.notifyChange(cb, snap)
+	return updated, fallback, nil
 }
 
 // RecordUsage adds model token counts from one completed run to profile id.
@@ -595,9 +828,9 @@ func (p *SubscriptionPool) RecordUsage(id string, usageByModel map[string]native
 // profile id.
 func (p *SubscriptionPool) RecordUsageDelta(id string, delta SubscriptionUsageDelta) (SubscriptionProfile, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	index := p.indexByIDLocked(id)
 	if index < 0 {
+		p.mu.Unlock()
 		return SubscriptionProfile{}, ErrSubscriptionProfileNotFound
 	}
 	now := p.currentTime()
@@ -617,9 +850,18 @@ func (p *SubscriptionPool) RecordUsageDelta(id string, delta SubscriptionUsageDe
 	profile.Usage.UpdatedAt = &now
 	profile.UpdatedAt = now
 	if err := p.saveLocked(); err != nil {
+		p.mu.Unlock()
 		return SubscriptionProfile{}, err
 	}
-	return cloneSubscriptionProfile(*profile), nil
+	updated := cloneSubscriptionProfile(*profile)
+	cb := p.onChange
+	var snap []SubscriptionProfile
+	if cb != nil {
+		snap = p.snapshotLocked()
+	}
+	p.mu.Unlock()
+	p.notifyChange(cb, snap)
+	return updated, nil
 }
 
 // EarliestReset returns the soonest future cooldown reset time across all
@@ -685,6 +927,11 @@ func ApplyProfileEnvironment(runtime string, profile SubscriptionProfile, env ma
 	if homeDir == "" {
 		return cloned
 	}
+	if strings.HasPrefix(homeDir, "~/") || strings.HasPrefix(homeDir, `~\`) {
+		if userHome, err := os.UserHomeDir(); err == nil && strings.TrimSpace(userHome) != "" {
+			homeDir = filepath.Join(userHome, homeDir[2:])
+		}
+	}
 	switch strings.ToLower(strings.TrimSpace(runtime)) {
 	case "claude":
 		cloned["CLAUDE_CONFIG_DIR"] = homeDir
@@ -733,8 +980,30 @@ func validateProfileHomeDir(raw string) (string, error) {
 	if len(trimmed) > maxSubscriptionHomeDir || strings.ContainsAny(trimmed, "\r\n\x00") {
 		return "", fmt.Errorf("%w: home_dir is invalid", ErrSubscriptionProfileInvalid)
 	}
+	normalizedSlashes := strings.ReplaceAll(trimmed, "\\", "/")
+	for _, seg := range strings.Split(normalizedSlashes, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("%w: home_dir must not contain parent traversal", ErrSubscriptionProfileInvalid)
+		}
+	}
+	if strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
+		rest := strings.Trim(trimmed[2:], "/\\")
+		if rest == "" {
+			return "", fmt.Errorf("%w: home_dir cannot be bare home directory", ErrSubscriptionProfileInvalid)
+		}
+		return "~/" + filepath.ToSlash(filepath.Clean(rest)), nil
+	}
 	if !filepath.IsAbs(trimmed) {
-		return "", fmt.Errorf("%w: home_dir must be an absolute path", ErrSubscriptionProfileInvalid)
+		// Allow Windows drive-letter paths even when validated on non-Windows hosts during sync.
+		if len(trimmed) >= 3 &&
+			((trimmed[0] >= 'A' && trimmed[0] <= 'Z') || (trimmed[0] >= 'a' && trimmed[0] <= 'z')) &&
+			trimmed[1] == ':' && (trimmed[2] == '\\' || trimmed[2] == '/') {
+			if strings.Trim(trimmed[3:], `\/`) == "" {
+				return "", fmt.Errorf("%w: home_dir cannot be drive root", ErrSubscriptionProfileInvalid)
+			}
+			return trimmed, nil
+		}
+		return "", fmt.Errorf("%w: home_dir must be an absolute or ~/ path", ErrSubscriptionProfileInvalid)
 	}
 	cleaned := filepath.Clean(trimmed)
 	if cleaned == "/" || cleaned == `\` {

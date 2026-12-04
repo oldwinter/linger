@@ -41,6 +41,7 @@ import {
   FIRST_LOCAL_VOICE_ASR_COMPUTER_VERSION,
   FIRST_LOCAL_VOICE_TTS_COMPUTER_VERSION,
   FIRST_LOCAL_AI_CONTROL_COMPUTER_VERSION,
+  FIRST_SUBSCRIPTION_POOL_SYNC_COMPUTER_VERSION,
   FIRST_SERVICE_FEATURES_COMPUTER_VERSION,
   resolveSupportedReasoningEffort,
   type LocalPlacementRequirement,
@@ -75,6 +76,7 @@ import {
   isLocalTtsStreamOutcome,
   isLocalTtsSynthesizeOutcome,
 } from "./runner-local-tts.js";
+import { isSubscriptionPoolSyncOutcome } from "./runner-subscription-pool.js";
 import {
   RunnerGatewayError,
   RunnerGatewayProtocolError,
@@ -117,6 +119,7 @@ export class RunnerConnections {
       | "localModels"
       | "localSpeech"
       | "localTts"
+      | "subscriptionPool"
       | "operations"
       | "preparation"
       | "queue"
@@ -429,8 +432,12 @@ export class RunnerConnections {
         connectionEpoch,
         createId: this.context.createId,
         send: (command) => this.send(connection, command),
-        onReady: () =>
-          this.owners.operations().completeOperationReconciliation(connection),
+        onReady: async () => {
+          await this.owners
+            .operations()
+            .completeOperationReconciliation(connection);
+          void this.owners.subscriptionPool().reconcileOnConnect(connection);
+        },
       });
     const connection: ConnectedRunner = {
       connectionId: this.context.createId(),
@@ -456,6 +463,7 @@ export class RunnerConnections {
       localModelsRevision: 0,
       localSpeechRevision: 0,
       localTtsRevision: 0,
+      subscriptionPoolRevision: 0,
     };
     this.#connections.set(hello.runner_id, connection);
     if (previous?.connected) {
@@ -551,6 +559,12 @@ export class RunnerConnections {
                 FIRST_LOCAL_AI_CONTROL_COMPUTER_VERSION,
               )
                 ? (["local_ai_control"] as const)
+                : []),
+              ...(isComputerVersionAtLeast(
+                connection.hello.daemon_version,
+                FIRST_SUBSCRIPTION_POOL_SYNC_COMPUTER_VERSION,
+              )
+                ? (["subscription_pool_sync"] as const)
                 : []),
               // A Computer ignores a feature it does not know, so these
               // need no release gate.
@@ -921,6 +935,14 @@ export class RunnerConnections {
       this.owners.localTts().receiveStreamOutcome(connection, envelope);
       return;
     }
+    if (envelope.type === "runner.subscription_pool") {
+      this.owners.subscriptionPool().receiveSnapshot(connection, envelope);
+      return;
+    }
+    if (isSubscriptionPoolSyncOutcome(envelope)) {
+      this.owners.subscriptionPool().receiveOutcome(connection, envelope);
+      return;
+    }
     if (envelope.type === "prepared" && envelope.target === "provider") {
       // Advisory: a prepare outcome carries no Operation identity or state.
       logAgentEvent("info", "runner.provider.prepared", {
@@ -1282,6 +1304,7 @@ export class RunnerConnections {
     this.owners.localModels().disconnected(connection);
     this.owners.localSpeech().disconnected(connection);
     this.owners.localTts().disconnected(connection);
+    this.owners.subscriptionPool().disconnected(connection);
     this.owners.computerTools().disconnected(connection);
     this.owners.herdrCore().disconnected(connection);
     this.owners.debug().rejectWaitersForConnection(connection);

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -166,6 +167,8 @@ type Service struct {
 	pool           *pgxpool.Pool
 	now            func() time.Time
 	onAccountReady func(ctx context.Context, tenantID, runtime string)
+	syncPusher     SyncPusher
+	logger         *slog.Logger
 }
 
 // New constructs a subscription account pool service backed by pool.
@@ -341,6 +344,7 @@ func (s *Service) Create(ctx context.Context, tenantID, ownerActorID, computerID
 		return Account{}, err
 	}
 	created := accountFromRow(row, true)
+	s.pushConfigToDaemon(ctx, tenantID, ownerActorID, computerID, nil)
 	if created.Enabled && created.Status == StatusReady && s.onAccountReady != nil {
 		s.onAccountReady(ctx, tenantID, created.Runtime)
 	}
@@ -451,6 +455,7 @@ func (s *Service) Update(ctx context.Context, tenantID, computerID, accountID st
 	}
 
 	updated := accountFromRow(updatedRow, true)
+	s.pushConfigToDaemon(ctx, updated.TenantID, updated.OwnerActorID, computerID, nil)
 	if !wasReady && updated.Enabled && updated.Status == StatusReady && s.onAccountReady != nil {
 		s.onAccountReady(ctx, tenantID, updated.Runtime)
 	}
@@ -462,8 +467,25 @@ func (s *Service) Delete(ctx context.Context, computerID, accountID string) erro
 	if s == nil || s.pool == nil || computerID == "" || strings.TrimSpace(accountID) == "" {
 		return ErrInvalid
 	}
-	rows, err := store.New(s.pool).DeleteLocalComputerSubscriptionAccount(ctx, store.DeleteLocalComputerSubscriptionAccountParams{
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	queries := store.New(tx)
+	existing, err := queries.GetLocalComputerSubscriptionAccount(ctx, store.GetLocalComputerSubscriptionAccountParams{
 		ID:         strings.TrimSpace(accountID),
+		ComputerID: computerID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	rows, err := queries.DeleteLocalComputerSubscriptionAccount(ctx, store.DeleteLocalComputerSubscriptionAccountParams{
+		ID:         existing.ID,
 		ComputerID: computerID,
 	})
 	if err != nil {
@@ -472,6 +494,10 @@ func (s *Service) Delete(ctx context.Context, computerID, accountID string) erro
 	if rows == 0 {
 		return ErrNotFound
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	s.pushConfigToDaemon(ctx, existing.TenantID, existing.OwnerActorID, computerID, nil)
 	return nil
 }
 
@@ -493,6 +519,7 @@ func (s *Service) ResetCooldown(ctx context.Context, tenantID, computerID, accou
 		return Account{}, err
 	}
 	updated := accountFromRow(row, true)
+	s.pushConfigToDaemon(ctx, updated.TenantID, updated.OwnerActorID, computerID, []string{updated.ID})
 	if updated.Enabled && updated.Status == StatusReady && s.onAccountReady != nil {
 		s.onAccountReady(ctx, tenantID, updated.Runtime)
 	}

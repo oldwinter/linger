@@ -72,6 +72,9 @@
           "$ref": "#/$defs/CapabilityLocalAiControl"
         },
         {
+          "$ref": "#/$defs/CapabilitySubscriptionPoolSync"
+        },
+        {
           "$ref": "#/$defs/OperationPrepare"
         },
         {
@@ -131,6 +134,9 @@
         },
         {
           "$ref": "#/$defs/RunnerLocalTts"
+        },
+        {
+          "$ref": "#/$defs/RunnerSubscriptionPool"
         },
         {
           "$ref": "#/$defs/RuntimeRegistrationObserved"
@@ -229,6 +235,12 @@
           "$ref": "#/$defs/CapabilityLocalAiControlFailed"
         },
         {
+          "$ref": "#/$defs/CapabilitySubscriptionPoolSyncSucceeded"
+        },
+        {
+          "$ref": "#/$defs/CapabilitySubscriptionPoolSyncFailed"
+        },
+        {
           "$ref": "#/$defs/OperationPrepared"
         },
         {
@@ -312,7 +324,8 @@
         "direct_pi_model_source",
         "local_ai_control",
         "local_models_catalog_v2",
-        "quota_limit_metadata"
+        "quota_limit_metadata",
+        "subscription_pool_sync"
       ]
     },
     "ReasoningEffort": {
@@ -2760,6 +2773,247 @@
           }
         }
       ]
+    },
+    "SubscriptionRuntime": {
+      "description": "Subscription-backed runtime identifier eligible for multi-account pooling.",
+      "enum": [
+        "claude",
+        "codex",
+        "antigravity",
+        "gemini",
+        "cursor",
+        "opencode",
+        "hermes"
+      ]
+    },
+    "SubscriptionProfileStatus": {
+      "description": "Operational health state of one subscription account profile.",
+      "enum": ["ready", "rate_limited", "auth_expired", "disabled"]
+    },
+    "SubscriptionProfileUsage": {
+      "description": "Cumulative token and request telemetry observed for one subscription profile.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input_tokens", "output_tokens", "requests"],
+      "properties": {
+        "input_tokens": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "output_tokens": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "cache_read_tokens": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "requests": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        },
+        "window_reset_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      }
+    },
+    "SubscriptionProfileConfig": {
+      "description": "Authoritative subscription account profile configuration pushed from TeamHub to the Local Computer Daemon without exposing raw host credential files.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "runtime", "label", "priority", "enabled"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "runtime": {
+          "$ref": "#/$defs/SubscriptionRuntime"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "home_dir": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "config_ref": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "priority": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "SubscriptionProfileRuntimeState": {
+      "description": "Daemon-observed runtime health, cooldown, and usage telemetry for one subscription profile.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "runtime", "status", "usage"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "runtime": {
+          "$ref": "#/$defs/SubscriptionRuntime"
+        },
+        "status": {
+          "$ref": "#/$defs/SubscriptionProfileStatus"
+        },
+        "cooldown_until": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "last_error": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "usage": {
+          "$ref": "#/$defs/SubscriptionProfileUsage"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      }
+    },
+    "CapabilitySubscriptionPoolSync": {
+      "description": "Pushes TeamHub's authoritative subscription account profile configuration to the Local Computer Daemon for atomic reconciliation.",
+      "type": "object",
+      "unevaluatedProperties": false,
+      "allOf": [
+        {
+          "$ref": "#/$defs/LocalSkillCommandIdentity"
+        },
+        {
+          "type": "object",
+          "required": ["type", "kind", "profiles"],
+          "properties": {
+            "type": {
+              "const": "execute"
+            },
+            "kind": {
+              "const": "subscription_pool_sync"
+            },
+            "profiles": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "$ref": "#/$defs/SubscriptionProfileConfig"
+              }
+            },
+            "reset_profile_ids": {
+              "type": "array",
+              "maxItems": 64,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/Id"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "CapabilitySubscriptionPoolSyncSucceeded": {
+      "description": "Confirms that the Daemon reconciled TeamHub's subscription account profile configuration and returns the resulting runtime health and usage snapshot.",
+      "type": "object",
+      "unevaluatedProperties": false,
+      "allOf": [
+        {
+          "$ref": "#/$defs/LocalSkillCommandIdentity"
+        },
+        {
+          "type": "object",
+          "required": ["type", "kind", "outcome", "profiles"],
+          "properties": {
+            "type": {
+              "const": "executed"
+            },
+            "kind": {
+              "const": "subscription_pool_sync"
+            },
+            "outcome": {
+              "const": "succeeded"
+            },
+            "profiles": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "$ref": "#/$defs/SubscriptionProfileRuntimeState"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "CapabilitySubscriptionPoolSyncFailed": {
+      "description": "Reports why the Daemon could not apply a subscription_pool_sync command.",
+      "type": "object",
+      "unevaluatedProperties": false,
+      "allOf": [
+        {
+          "$ref": "#/$defs/LocalSkillCommandIdentity"
+        },
+        {
+          "type": "object",
+          "required": ["type", "kind", "outcome", "error"],
+          "properties": {
+            "type": {
+              "const": "executed"
+            },
+            "kind": {
+              "const": "subscription_pool_sync"
+            },
+            "outcome": {
+              "const": "failed"
+            },
+            "error": {
+              "$ref": "#/$defs/AgentRunnerError"
+            }
+          }
+        }
+      ]
+    },
+    "RunnerSubscriptionPool": {
+      "description": "The Computer's observed subscription account pool runtime health, cooldown, and usage telemetry snapshot. Sent only after a runner.welcome whose service_features names subscription_pool_sync.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "protocol_version",
+        "runner_id",
+        "sent_at",
+        "revision",
+        "profiles"
+      ],
+      "properties": {
+        "type": {
+          "const": "runner.subscription_pool"
+        },
+        "protocol_version": {
+          "$ref": "#/$defs/ProtocolVersion"
+        },
+        "runner_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "sent_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "revision": {
+          "$ref": "#/$defs/PositiveInteger"
+        },
+        "profiles": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/SubscriptionProfileRuntimeState"
+          }
+        }
+      }
     },
     "ComputerPermissionStatus": {
       "description": "The macOS privacy permissions of this Computer. Other platforms report no subjects.",

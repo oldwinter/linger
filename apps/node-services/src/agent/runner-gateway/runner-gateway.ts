@@ -15,6 +15,11 @@ import type {
 } from "@linger/wire-contracts/runner-gateway/types";
 import { AgentRunnerLifecycle } from "./agent-runner-lifecycle.js";
 import {
+  FIRST_SUBSCRIPTION_POOL_SYNC_COMPUTER_VERSION,
+  isComputerVersionAtLeast,
+  LocalComputerCapabilityError,
+  LocalComputerNotFoundError,
+  LocalComputerOfflineError,
   type LocalAgentRunnerManagement,
   type LocalBrowserConnectionCommand,
   type LocalBrowserConnectionStatus,
@@ -22,6 +27,10 @@ import {
   type LocalComputerPermissionStatus,
   type LocalModelSourceCommand,
   type LocalAiControlCommand,
+  type LocalLookAroundSweepCommand,
+  type LocalLookAroundSweepResult,
+  type LocalSubscriptionPoolSyncCommand,
+  type LocalSubscriptionPoolSyncResult,
   type LocalSystemTelemetryCommand,
   type LocalPlacementRequirement,
   type LocalReasoningEffort,
@@ -115,6 +124,8 @@ import {
   type RunnerModelInvokeRequest,
 } from "./runner-model-invocation.js";
 import { RunnerSessionCompaction } from "./runner-session-compaction.js";
+import { RunnerLookAround } from "./runner-look-around.js";
+import { RunnerSubscriptionPool } from "./runner-subscription-pool.js";
 export type {
   AgentRunnerIdentity,
   AgentRunnerPlacement,
@@ -183,6 +194,8 @@ export class RunnerGateway
   readonly #localModels: RunnerLocalModels;
   readonly #localSpeech: RunnerLocalSpeech;
   readonly #localTts: RunnerLocalTts;
+  readonly #lookAround: RunnerLookAround;
+  readonly #subscriptionPool: RunnerSubscriptionPool;
   constructor(options: RunnerGatewayOptions) {
     const context = createRunnerGatewayContext(options);
     const owners: RunnerGatewayControllers = {
@@ -201,6 +214,7 @@ export class RunnerGateway
       localModels: () => this.#localModels,
       localSpeech: () => this.#localSpeech,
       localTts: () => this.#localTts,
+      subscriptionPool: () => this.#subscriptionPool,
       contextViewContent: () => this.contextViewContent,
     };
     this.#connections = new RunnerConnections(context, owners);
@@ -256,6 +270,53 @@ export class RunnerGateway
     this.#localModels = new RunnerLocalModels(context, owners);
     this.#localSpeech = new RunnerLocalSpeech(context, owners);
     this.#localTts = new RunnerLocalTts(context, owners);
+    this.#lookAround = new RunnerLookAround({
+      getConnection: (computerId) =>
+        this.#connections.getConnection(computerId),
+      ensureReadyLocalAgentRunner: (opts) =>
+        this.#lifecycle.ensureReadyLocalAgentRunner(opts),
+      ...(context.agentCliCredentialIssuer
+        ? {
+            ensureAgentCliCredential: (opts) =>
+              this.#cli.ensureAgentCliCredential(opts),
+          }
+        : {}),
+      publishEmptyContextView: async (input) => {
+        const content = this.contextViewContent;
+        if (!content) return undefined;
+        return content.snapshot({
+          computerId: input.computerId,
+          plan: {
+            ref: input.ref,
+            contextKey: input.contextKey,
+            mappings: [],
+          },
+          runtimeInstanceId: input.runtimeInstanceId,
+          skills: [],
+          signal: input.signal,
+        });
+      },
+      startOperation: (target) => this.#operations.startOperation(target),
+      createOfflineError: () => new LocalComputerOfflineError(),
+      createNotFoundError: () => new LocalComputerNotFoundError(),
+    });
+    this.#subscriptionPool = new RunnerSubscriptionPool({
+      createId: context.createId,
+      client: context.subscriptionPoolClient,
+      getConnection: (computerId) =>
+        this.#connections.getConnection(computerId),
+      sendToCurrentRunner: (envelope) =>
+        this.#connections.sendToCurrentRunner(envelope),
+      supportsSync: (daemonVersion) =>
+        isComputerVersionAtLeast(
+          daemonVersion,
+          FIRST_SUBSCRIPTION_POOL_SYNC_COMPUTER_VERSION,
+        ),
+      createOfflineError: () => new LocalComputerOfflineError(),
+      createNotFoundError: () => new LocalComputerNotFoundError(),
+      createCapabilityError: (message) =>
+        new LocalComputerCapabilityError(message),
+    });
     validateRunnerGatewayContext(context);
     if (options.contextContent) {
       this.contextViewContent = createContextViewContent({
@@ -473,6 +534,18 @@ export class RunnerGateway
 
   async localAiControl(command: LocalAiControlCommand) {
     return this.#capabilities.localAiControl(command);
+  }
+
+  async syncSubscriptionPool(
+    command: LocalSubscriptionPoolSyncCommand,
+  ): Promise<LocalSubscriptionPoolSyncResult> {
+    return this.#subscriptionPool.syncConfig(command);
+  }
+
+  async runLookAroundSweep(
+    command: LocalLookAroundSweepCommand,
+  ): Promise<LocalLookAroundSweepResult> {
+    return this.#lookAround.runSweep(command);
   }
 
   async runLocalComputerMutation<T>(
