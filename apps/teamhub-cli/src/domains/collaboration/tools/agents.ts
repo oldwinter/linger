@@ -229,6 +229,85 @@ export const updateAgentSchema = {
   output: agentChangeOutputSchema,
 };
 
+export const dispatchAgentInputSchema = z
+  .object({
+    agent_id: teamHubIdSchema.describe(
+      "Active General Agent Actor ID owned by your Sponsor.",
+    ),
+    content: z
+      .string()
+      .refine((value) => value.trim().length > 0, "Content must not be blank.")
+      .refine(
+        (value) => [...value].length <= 20_000,
+        "Content must contain at most 20000 Unicode characters.",
+      )
+      .meta({
+        description:
+          "Task brief or direct instruction for the target specialist Agent.",
+        minLength: 1,
+        maxLength: 20_000,
+      }),
+    mode: z
+      .enum(["direct", "task"])
+      .optional()
+      .describe(
+        "direct (default) posts a Coordinator-attributed wakeup message in the specialist Agent's Direct Room; task delegates a background Task under the specialist Agent's identity.",
+      ),
+    name: z
+      .string()
+      .refine((value) => value.trim().length > 0, "Name must not be blank.")
+      .refine(
+        (value) => [...value].length <= 120,
+        "Name must contain at most 120 Unicode characters.",
+      )
+      .meta({
+        description:
+          "Optional Task title when mode is task (auto-derived from content when omitted).",
+        minLength: 1,
+        maxLength: 120,
+      })
+      .optional(),
+  })
+  .strict()
+  .describe(
+    "Dispatch a Sponsor-owned specialist General Agent in its Direct Room or as a delegated background Task.",
+  );
+
+export const dispatchAgentOutputSchema = z
+  .object({
+    accepted: z
+      .literal(true)
+      .describe("Whether TeamHub accepted the dispatch."),
+    mode: z
+      .enum(["direct", "task"])
+      .describe("Dispatch mode that was executed."),
+    agent_id: teamHubIdSchema.describe("Dispatched specialist Agent Actor ID."),
+    room_id: teamHubIdSchema
+      .optional()
+      .describe("Target specialist Direct Room ID when mode is direct."),
+    message_id: teamHubIdSchema
+      .optional()
+      .describe("Posted dispatch message ID when mode is direct."),
+    task_id: teamHubIdSchema
+      .optional()
+      .describe("Created delegated Task ID when mode is task."),
+    status: z
+      .literal("running")
+      .optional()
+      .describe("Delegated Task status when mode is task."),
+    duplicate_request: z
+      .boolean()
+      .optional()
+      .describe("True only when TeamHub recovered a prior committed call."),
+  })
+  .strict()
+  .describe("Outcome of dispatching a specialist Agent.");
+
+export const dispatchAgentSchema = {
+  input: dispatchAgentInputSchema,
+  output: dispatchAgentOutputSchema,
+};
+
 export const addRoomMemberSchema = {
   input: z
     .object({

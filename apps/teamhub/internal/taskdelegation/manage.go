@@ -36,31 +36,33 @@ var (
 
 // TaskSummary is a compact list entry for one delegated Task.
 type TaskSummary struct {
-	TaskID        string
-	Name          string
-	Status        string
-	ReasonCode    string
-	State         string
-	WaitReason    *string
-	WakeSource    *string
-	SnoozedUntil  *time.Time
-	ExternalLinks []workitem.ExternalLink
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
+	TaskID          string
+	Name            string
+	AssigneeAgentID string
+	Status          string
+	ReasonCode      string
+	State           string
+	WaitReason      *string
+	WakeSource      *string
+	SnoozedUntil    *time.Time
+	ExternalLinks   []workitem.ExternalLink
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
 }
 
 // TaskDetail holds full execution state and orchestration metadata for one delegated Task.
 type TaskDetail struct {
-	TaskID        string
-	Name          string
-	OriginRoomID  string
-	WorkRoomID    string
-	State         string
-	WaitReason    *string
-	WakeSource    *string
-	SnoozedUntil  *time.Time
-	ExternalLinks []workitem.ExternalLink
-	CreatedAt     time.Time
+	TaskID          string
+	Name            string
+	AssigneeAgentID string
+	OriginRoomID    string
+	WorkRoomID      string
+	State           string
+	WaitReason      *string
+	WakeSource      *string
+	SnoozedUntil    *time.Time
+	ExternalLinks   []workitem.ExternalLink
+	CreatedAt       time.Time
 	taskexecution.TaskView
 }
 
@@ -125,17 +127,18 @@ func (s *Service) Check(
 		result.Tasks = make([]TaskSummary, 0, len(rows))
 		for _, row := range rows {
 			result.Tasks = append(result.Tasks, TaskSummary{
-				TaskID:        row.TaskID,
-				Name:          row.Title,
-				Status:        row.Status,
-				ReasonCode:    row.ReasonCode,
-				State:         row.State,
-				WaitReason:    optionalTextPtr(row.WaitReason),
-				WakeSource:    optionalTextPtr(row.WakeSource),
-				SnoozedUntil:  optionalTimePtr(row.SnoozedUntil),
-				ExternalLinks: workitem.DecodeExternalLinks(row.ExternalLinks),
-				CreatedAt:     row.CreatedAt.Time,
-				UpdatedAt:     row.UpdatedAt.Time,
+				TaskID:          row.TaskID,
+				Name:            row.Title,
+				AssigneeAgentID: row.AssigneeAgentID,
+				Status:          row.Status,
+				ReasonCode:      row.ReasonCode,
+				State:           row.State,
+				WaitReason:      optionalTextPtr(row.WaitReason),
+				WakeSource:      optionalTextPtr(row.WakeSource),
+				SnoozedUntil:    optionalTimePtr(row.SnoozedUntil),
+				ExternalLinks:   workitem.DecodeExternalLinks(row.ExternalLinks),
+				CreatedAt:       row.CreatedAt.Time,
+				UpdatedAt:       row.UpdatedAt.Time,
 			})
 		}
 	} else {
@@ -148,17 +151,18 @@ func (s *Service) Check(
 			return CheckResult{}, err
 		}
 		result.Task = &TaskDetail{
-			TaskID:        task.TaskID,
-			Name:          task.Title,
-			OriginRoomID:  task.OriginRoomID,
-			WorkRoomID:    task.WorkRoomID,
-			State:         task.State,
-			WaitReason:    optionalTextPtr(task.WaitReason),
-			WakeSource:    optionalTextPtr(task.WakeSource),
-			SnoozedUntil:  optionalTimePtr(task.SnoozedUntil),
-			ExternalLinks: workitem.DecodeExternalLinks(task.ExternalLinks),
-			CreatedAt:     task.CreatedAt.Time,
-			TaskView:      view,
+			TaskID:          task.TaskID,
+			Name:            task.Title,
+			AssigneeAgentID: task.AssigneeAgentID,
+			OriginRoomID:    task.OriginRoomID,
+			WorkRoomID:      task.WorkRoomID,
+			State:           task.State,
+			WaitReason:      optionalTextPtr(task.WaitReason),
+			WakeSource:      optionalTextPtr(task.WakeSource),
+			SnoozedUntil:    optionalTimePtr(task.SnoozedUntil),
+			ExternalLinks:   workitem.DecodeExternalLinks(task.ExternalLinks),
+			CreatedAt:       task.CreatedAt.Time,
+			TaskView:        view,
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -209,14 +213,14 @@ func (s *Service) Send(
 		return ChangeResult{}, err
 	}
 	return s.change(ctx, token, sendTaskTool, input.InvocationID, input.TaskID, requestHash, true,
-		func(tx pgx.Tx, queries *store.Queries, authorization agentauth.Authorization) (ChangeResult, error) {
+		func(tx pgx.Tx, queries *store.Queries, authorization agentauth.Authorization, task store.GetDelegatedTaskForCoordinatorRow) (ChangeResult, error) {
 			status, err := queries.LockTaskExecutionSnapshot(ctx, input.TaskID)
 			if err != nil {
 				return ChangeResult{}, err
 			}
 			if status.TaskExecutionStatus.String != "running" {
-				// Waking a Task counts toward the running cap; a queued message does not.
-				if err := checkRunningCap(ctx, queries, authorization); err != nil {
+				// Waking a Task counts toward the executing Agent's running cap; a queued message does not.
+				if err := checkRunningCap(ctx, queries, authorization.TenantID, task.AssigneeAgentID); err != nil {
 					return ChangeResult{}, err
 				}
 			}
@@ -249,7 +253,7 @@ func (s *Service) Stop(
 		return ChangeResult{}, err
 	}
 	return s.change(ctx, token, stopTaskTool, invocationID, taskID, requestHash, false,
-		func(tx pgx.Tx, queries *store.Queries, authorization agentauth.Authorization) (ChangeResult, error) {
+		func(tx pgx.Tx, queries *store.Queries, authorization agentauth.Authorization, _ store.GetDelegatedTaskForCoordinatorRow) (ChangeResult, error) {
 			revision, err := StopTask(ctx, tx, queries, authorization.TenantID, taskID, authorization.AgentActorID)
 			if err != nil {
 				return ChangeResult{}, err
@@ -510,12 +514,12 @@ func (s *Service) change(
 	tool, invocationID, taskID string,
 	requestHash []byte,
 	lockDelegation bool,
-	apply func(pgx.Tx, *store.Queries, agentauth.Authorization) (ChangeResult, error),
+	apply func(pgx.Tx, *store.Queries, agentauth.Authorization, store.GetDelegatedTaskForCoordinatorRow) (ChangeResult, error),
 ) (ChangeResult, error) {
 	if s == nil || s.pool == nil || s.contexts == nil {
 		return ChangeResult{}, ErrUnavailable
 	}
-	var lockedAgentActorID string
+	var lockedCallerActorID, lockedAssigneeActorID string
 	if lockDelegation {
 		preflight, err := s.contexts.Authorize(ctx, token, tool)
 		if err != nil {
@@ -524,7 +528,14 @@ func (s *Service) change(
 		if preflight.Target.Kind != "room" || preflight.RoomID == "" || preflight.ParticipantTaskID != "" {
 			return ChangeResult{}, ErrForbidden
 		}
-		lockedAgentActorID = preflight.AgentActorID
+		lockedCallerActorID = preflight.AgentActorID
+		lockedAssigneeActorID = preflight.AgentActorID
+		if row, err := store.New(s.pool).GetDelegatedTaskForCoordinator(ctx, store.GetDelegatedTaskForCoordinatorParams{
+			AgentActorID: preflight.AgentActorID, OriginRoomID: preflight.RoomID,
+			TaskID: taskID, TenantID: preflight.TenantID,
+		}); err == nil && row.AssigneeAgentID != "" {
+			lockedAssigneeActorID = row.AssigneeAgentID
+		}
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -532,10 +543,10 @@ func (s *Service) change(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	queries := store.New(tx)
-	if lockedAgentActorID != "" {
-		// Take the per-Agent delegation lock before AuthorizeInTx and row locks
-		// so wakes share the same lock order as Task creation.
-		if err := queries.AcquireAdvisoryTransactionLock(ctx, "task-delegation|"+lockedAgentActorID); err != nil {
+	if lockedAssigneeActorID != "" {
+		// Take the executing Agent's delegation lock before AuthorizeInTx and
+		// row locks so wakes share the same lock order as Task creation.
+		if err := queries.AcquireAdvisoryTransactionLock(ctx, "task-delegation|"+lockedAssigneeActorID); err != nil {
 			return ChangeResult{}, err
 		}
 	}
@@ -543,7 +554,7 @@ func (s *Service) change(
 	if err != nil {
 		return ChangeResult{}, err
 	}
-	if lockedAgentActorID != "" && authorization.AgentActorID != lockedAgentActorID {
+	if lockedCallerActorID != "" && authorization.AgentActorID != lockedCallerActorID {
 		return ChangeResult{}, ErrForbidden
 	}
 	receipt, replay, err := agentauth.LookupReceipt(ctx, tx, authorization.Principal, tool, invocationID, requestHash)
@@ -563,10 +574,14 @@ func (s *Service) change(
 		}
 		return ChangeResult{TaskID: stored.TaskID, Status: stored.Status, Delivery: stored.Delivery, Replay: true}, nil
 	}
-	if _, err := coordinatedTask(ctx, queries, authorization, taskID); err != nil {
+	task, err := coordinatedTask(ctx, queries, authorization, taskID)
+	if err != nil {
 		return ChangeResult{}, err
 	}
-	result, err := apply(tx, queries, authorization)
+	if lockedAssigneeActorID != "" && task.AssigneeAgentID != lockedAssigneeActorID {
+		return ChangeResult{}, ErrConflict
+	}
+	result, err := apply(tx, queries, authorization, task)
 	if err != nil {
 		return ChangeResult{}, mapTaskExecutionError(err)
 	}
@@ -617,12 +632,12 @@ func coordinatedTask(
 	return task, err
 }
 
-// checkRunningCap enforces MaxRunningTasks for an Agent. Callers must already
-// hold the per-Agent "task-delegation|<agentActorID>" advisory transaction lock
-// acquired before row locks.
-func checkRunningCap(ctx context.Context, queries *store.Queries, authorization agentauth.Authorization) error {
+// checkRunningCap enforces MaxRunningTasks for an executing Agent. Callers
+// must already hold the per-Agent "task-delegation|<agentActorID>" advisory
+// transaction lock acquired before row locks.
+func checkRunningCap(ctx context.Context, queries *store.Queries, tenantID, assigneeActorID string) error {
 	running, err := queries.CountRunningDelegatedTasksForAgent(ctx, store.CountRunningDelegatedTasksForAgentParams{
-		TenantID: authorization.TenantID, AgentActorID: authorization.AgentActorID,
+		TenantID: tenantID, AgentActorID: assigneeActorID,
 	})
 	if err != nil {
 		return err

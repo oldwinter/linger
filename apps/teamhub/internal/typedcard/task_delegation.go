@@ -13,13 +13,19 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
 )
 
-// DelegatedTaskInput is one Task a Room's Meta delegates to its own AlterEgo.
-// The caller has already authorized the Agent and its Room.
+// DelegatedTaskInput is one Task a Room's Meta delegates to its own AlterEgo
+// or to a Sponsor-owned specialist Agent. The caller has already authorized
+// both Agents and the origin Room.
 type DelegatedTaskInput struct {
 	TenantID          string
 	OriginRoomID      string
 	Agent             store.Actor
 	AgentManagementID string
+	// Coordinator and CoordinatorManagementID identify the originating Meta
+	// that coordinates this Task and receives its taskmeta:<task-id>
+	// callbacks. When zero, the executing Agent coordinates its own Task.
+	Coordinator             store.Actor
+	CoordinatorManagementID string
 	// Sponsor owns the Work Room; it must be a Human with an Account.
 	Sponsor     store.Actor
 	Name        string
@@ -45,13 +51,22 @@ func CreateDelegatedTaskInTx(
 	queries *store.Queries,
 	input DelegatedTaskInput,
 ) (DelegatedTaskResult, error) {
+	coordinator := input.Coordinator
+	if coordinator.ID == "" {
+		coordinator = input.Agent
+	}
+	coordinatorManagementID := input.CoordinatorManagementID
+	if coordinatorManagementID == "" {
+		coordinatorManagementID = input.AgentManagementID
+	}
 	if input.TenantID == "" || input.OriginRoomID == "" || input.Agent.ID == "" || input.Agent.Kind != "agent" ||
-		input.AgentManagementID == "" || input.Sponsor.ID == "" || !input.Sponsor.AccountID.Valid ||
+		input.AgentManagementID == "" || coordinator.ID == "" || coordinator.Kind != "agent" ||
+		coordinatorManagementID == "" || input.Sponsor.ID == "" || !input.Sponsor.AccountID.Valid ||
 		strings.TrimSpace(input.Name) == "" || strings.TrimSpace(input.Requirement) == "" || input.SourceKey == "" {
 		return DelegatedTaskResult{}, ErrInvalid
 	}
 	coordinatorContextKey, err := agentruntimestate.EncodeContextRef(agentruntimestate.ContextRef{
-		Kind: "meta", AgentID: input.AgentManagementID, RoomID: input.OriginRoomID,
+		Kind: "meta", AgentID: coordinatorManagementID, RoomID: input.OriginRoomID,
 	})
 	if err != nil {
 		return DelegatedTaskResult{}, ErrInvalid
@@ -60,7 +75,7 @@ func CreateDelegatedTaskInTx(
 	if input.Hidden {
 		originRoomID = ""
 	}
-	item, err := workitem.CreateTaskForApprovedCreation(ctx, tx, queries, input.Agent, workitem.CreateInput{
+	item, err := workitem.CreateTaskForApprovedCreation(ctx, tx, queries, coordinator, workitem.CreateInput{
 		Kind: "task", Title: input.Name, Description: input.Requirement, Priority: "medium",
 		AssigneeActorIDs: []string{input.Agent.ID}, OriginRoomID: originRoomID,
 	})
@@ -73,7 +88,7 @@ func CreateDelegatedTaskInTx(
 	}
 	workRoom, err := createTaskWorkRoom(
 		ctx, queries, input.TenantID, item.ID, input.Name, "", content.Segments,
-		input.Agent, input.Sponsor, []string{input.Agent.ID},
+		coordinator, input.Sponsor, []string{input.Agent.ID},
 	)
 	if err != nil {
 		return DelegatedTaskResult{}, mapCreationDecisionError(err)
@@ -111,11 +126,11 @@ func CreateDelegatedTaskInTx(
 		InitialMessage: taskexecution.TurnMessageInput{
 			MessageID: inputID, RawMessage: content.RawMessage, Segments: segments,
 			Author: &taskexecution.TurnMessageAuthor{
-				ActorID: input.Agent.ID, Kind: input.Agent.Kind, DisplayName: input.Agent.DisplayName,
+				ActorID: coordinator.ID, Kind: coordinator.Kind, DisplayName: coordinator.DisplayName,
 			},
 		},
-		CausedByActorID:    input.Agent.ID,
-		CoordinatorActorID: input.Agent.ID, CoordinatorContextKey: coordinatorContextKey,
+		CausedByActorID:    coordinator.ID,
+		CoordinatorActorID: coordinator.ID, CoordinatorContextKey: coordinatorContextKey,
 	}); err != nil {
 		return DelegatedTaskResult{}, mapCreationDecisionError(err)
 	}
@@ -136,7 +151,7 @@ func CreateDelegatedTaskInTx(
 	if input.Hidden {
 		announced.OriginRoomID = &input.OriginRoomID
 	}
-	if err := appendWorkItemChangedEvent(ctx, queries, announced, input.Agent.ID); err != nil {
+	if err := appendWorkItemChangedEvent(ctx, queries, announced, coordinator.ID); err != nil {
 		return DelegatedTaskResult{}, err
 	}
 	return DelegatedTaskResult{TaskID: item.ID, WorkRoomID: workRoom.ID}, nil

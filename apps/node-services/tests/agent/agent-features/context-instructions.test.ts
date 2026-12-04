@@ -457,6 +457,12 @@ describe("static prompt prefix stability", () => {
       expect(specialistDirect).not.toContain("Don't create Rooms or dispatch");
       expect(specialistDirect).toContain("teamhub room create");
       expect(specialistDirect).toContain("teamhub room handoff");
+      expect(specialistDirect).toContain("teamhub task create --agent-id");
+      expect(specialistDirect).toContain("teamhub agent dispatch");
+      expect(specialistDirect).toContain(
+        "teamhub routine create --target-agent-id",
+      );
+      expect(specialistDirect).toContain("teamhub agent look-around");
       expect(specialistDirect).toContain(
         "Only your Sponsor in this direct chat can trigger Room creation or cross-Room handoffs",
       );
@@ -646,6 +652,12 @@ describe("16K minimal instruction tier", () => {
     expect(specialistDirect).not.toContain("Don't create Rooms");
     expect(specialistDirect).toContain("teamhub room create --help");
     expect(specialistDirect).toContain("teamhub room handoff --help");
+    expect(specialistDirect).toContain("teamhub agent dispatch --help");
+    expect(specialistDirect).toContain("teamhub task create --agent-id");
+    expect(specialistDirect).toContain(
+      "teamhub routine create --target-agent-id",
+    );
+    expect(specialistDirect).toContain("teamhub agent look-around --help");
     expect(specialistDirect).not.toContain("collaborate");
     expect(specialistDirect.length).toBeLessThanOrEqual(9_200);
 

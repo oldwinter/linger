@@ -849,6 +849,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/agents/dispatch": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Dispatch work directly to a same-Sponsor specialist General Agent
+     * @description Authorizes a Room Meta Context where the Sponsor is an active member. In mode=direct (default), ensures the target specialist Agent's Direct Room with the Sponsor and posts an attributed Coordinator message mentioning the target Agent so it wakes immediately in its own chat. In mode=task, starts a delegated background Task executing under the target specialist Agent's identity and reporting back to the calling Coordinator.
+     */
+    post: operations["dispatchAgent"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/agent/v1/agents/get": {
     parameters: {
       query?: never;
@@ -1722,15 +1742,32 @@ export interface paths {
       path?: never;
       cookie?: never;
     };
-    /** Read the calling Agent's Look Around configuration and schedule health. */
+    /** Read the calling Agent's (or a same-Sponsor specialist Agent's) Look Around configuration and schedule health. */
     get: operations["getAgentCliLookAroundConfig"];
     put?: never;
     post?: never;
     delete?: never;
     options?: never;
     head?: never;
-    /** Update the calling Agent's Look Around configuration from its Meta context. */
+    /** Update the calling Agent's (or a same-Sponsor specialist Agent's) Look Around configuration from Meta context. */
     patch: operations["updateAgentCliLookAroundConfig"];
+    trace?: never;
+  };
+  "/api/agent/v1/look-around/run": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Trigger an on-demand read-only Look Around sweep for the calling Agent or a same-Sponsor specialist Agent. */
+    post: operations["triggerAgentCliLookAroundRun"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
     trace?: never;
   };
   "/api/agent/v1/look-around/suggestions": {
@@ -1740,7 +1777,7 @@ export interface paths {
       path?: never;
       cookie?: never;
     };
-    /** List Look Around suggestions queued for the calling Agent. */
+    /** List Look Around suggestions queued for the calling Agent or a same-Sponsor specialist Agent. */
     get: operations["listAgentCliLookAroundSuggestions"];
     put?: never;
     /** Record an actionable suggestion from a read-only Look Around sweep. */
@@ -3012,13 +3049,15 @@ export interface components {
       /** @description Stable identifier of the Human approval card message; present when status is pending_approval. */
       message_id?: components["schemas"]["Id"];
     };
-    /** @description One delegated Task created and started immediately for the calling Agent's own AlterEgo. The origin Room is the caller's Room Context; no Human approval is requested. */
+    /** @description One delegated Task created and started immediately for the calling Agent's own AlterEgo, or for an active General Agent owned by the same Sponsor when agent_id is set. The origin Room is the caller's Room Context; no Human approval is requested. */
     AgentCreateTaskRequest: {
       invocation_id: components["schemas"]["AgentInvocationId"];
       /** @description Short Task title shown in Task lists. */
       name: string;
       /** @description Self-contained plain-text brief: the work, the origin Room context it needs, Document IDs or file paths, the completion standard, and what to report. */
       requirement: string;
+      /** @description Optional active General Agent actor ID owned by the same Sponsor to execute this Task under. Omit (or pass self) to delegate to the calling Agent's own AlterEgo. */
+      agent_id?: components["schemas"]["Id"];
     };
     /** @description The created and started delegated Task. */
     AgentCreateTaskResponse: {
@@ -3029,6 +3068,8 @@ export interface components {
       accepted: true;
       /** @description Stable Task identifier used by task check, send and stop. */
       task_id: components["schemas"]["Id"];
+      /** @description Agent actor ID executing this delegated Task. */
+      assignee_agent_id?: components["schemas"]["Id"];
       /**
        * @description A delegated Task starts running immediately.
        * @constant
@@ -3101,6 +3142,8 @@ export interface components {
     AgentTaskDetail: {
       task_id: components["schemas"]["AgentTaskId"];
       name: string;
+      /** @description Agent actor ID executing this delegated Task. */
+      assignee_agent_id?: components["schemas"]["Id"];
       status: components["schemas"]["AgentTaskStatus"];
       /** @description Why the Task is failed (an error code) or canceled (stopped). */
       reason?: string;
@@ -3131,6 +3174,8 @@ export interface components {
     AgentTaskSummary: {
       task_id: components["schemas"]["AgentTaskId"];
       name: string;
+      /** @description Agent actor ID executing this delegated Task. */
+      assignee_agent_id?: components["schemas"]["Id"];
       status: components["schemas"]["AgentTaskStatus"];
       /** @description Why the Task is failed (an error code) or canceled (stopped). */
       reason?: string;
@@ -3320,6 +3365,8 @@ export interface components {
       instruction: string;
       /** @description Omit for plain text. self wakes the calling Agent. Any other value must be an Agent actor still in this room. */
       mention_actor_id?: components["schemas"]["Id"];
+      /** @description Optional active General Agent actor ID owned by the same Sponsor. When set (and different from the calling Agent), TeamHub provisions the Routine in that Specialist Agent's Direct Room with the Sponsor and wakes that Specialist Agent. */
+      target_agent_id?: components["schemas"]["Id"];
       schedule: components["schemas"]["AgentRoutineSchedule"];
       /** @description Optional model or tier override requested when this Routine fires. */
       model_override?: string;
@@ -3346,6 +3393,8 @@ export interface components {
     /** @description A Routine has exactly one of schedule and listener. A listener Routine is an app listener; it can only be paused and enabled, and goes away when the Human revokes AnotherMe's access to the app. */
     AgentRoutine: {
       id: components["schemas"]["Id"];
+      /** @description Room where this Routine lives, including the resolved Direct Room when provisioned via target_agent_id. */
+      room_id?: components["schemas"]["Id"];
       name: string;
       instruction: string;
       /** @description Agent actor woken when the Routine fires. Absent when the message is plain text. */
@@ -3474,6 +3523,50 @@ export interface components {
       message_id?: components["schemas"]["Id"];
       /** @description The confirmation card's decision, when pending. */
       interaction_id?: components["schemas"]["Id"];
+    };
+    /** @description Dispatch work immediately to an active General Agent owned by the calling Agent's Sponsor, either by waking it in its own Direct Room with the Sponsor (mode=direct) or by starting a background Task under its specialist identity (mode=task). */
+    AgentDispatchRequest: {
+      invocation_id: components["schemas"]["AgentInvocationId"];
+      /** @description Actor ID of an active General Agent owned by the calling Agent's Sponsor. */
+      agent_id: components["schemas"]["Id"];
+      /** @description Self-contained instruction or brief for the target Specialist Agent. */
+      content: string;
+      /**
+       * @description direct wakes the Specialist Agent in its own Direct Room with the Sponsor; task starts a background Task under the Specialist Agent's identity that reports back to the Coordinator.
+       * @default direct
+       * @enum {string}
+       */
+      mode: "direct" | "task";
+      /** @description Optional Task title used when mode is task (auto-derived from content when omitted). */
+      name?: string;
+    };
+    /** @description Dispatch receipt for waking a Specialist Agent or delegating a Task to it. */
+    AgentDispatchResponse: {
+      /**
+       * @description Whether TeamHub accepted the dispatch.
+       * @constant
+       */
+      accepted: true;
+      /**
+       * @description Delivery mode executed for the dispatch.
+       * @enum {string}
+       */
+      mode: "direct" | "task";
+      /** @description Target Specialist Agent actor ID. */
+      agent_id: components["schemas"]["Id"];
+      /** @description Target Specialist Agent's Direct Room ID (present when mode is direct). */
+      room_id?: components["schemas"]["Id"];
+      /** @description Posted dispatch message ID (present when mode is direct). */
+      message_id?: components["schemas"]["Id"];
+      /** @description Created background Task ID (present when mode is task). */
+      task_id?: components["schemas"]["Id"];
+      /**
+       * @description Running Task status (present when mode is task).
+       * @enum {string}
+       */
+      status?: "running";
+      /** @description True only when TeamHub recovered a prior committed invocation. */
+      duplicate_request: boolean;
     };
     /** @description One General Agent of the calling Agent's Sponsor to read. */
     AgentGetAgentRequest: {
@@ -4283,6 +4376,16 @@ export interface components {
       featured_suggestions_limit?: number;
       scope_repos?: string[];
       scope_channels?: string[];
+    };
+    /** @description Dispatch receipt for an on-demand read-only Look Around sweep. */
+    AgentLookAroundRunResponse: {
+      run_id: components["schemas"]["Id"];
+      status: components["schemas"]["LookAroundLastStatus"];
+      /** @enum {string} */
+      policy_mode: "read_only_sweep";
+      /** Format: date-time */
+      triggered_at: string;
+      config: components["schemas"]["AgentLookAroundConfig"];
     };
     /**
      * @description Domain category of a proactive Look Around suggestion.
@@ -6036,6 +6139,37 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["AgentAgentChangeResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  dispatchAgent: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentDispatchRequest"];
+      };
+    };
+    responses: {
+      /** @description The specialist Agent was woken in its Direct Room or assigned a running Task. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentDispatchResponse"];
         };
       };
       400: components["responses"]["BadRequest"];
@@ -7861,14 +7995,17 @@ export interface operations {
   };
   getAgentCliLookAroundConfig: {
     parameters: {
-      query?: never;
+      query?: {
+        /** @description Optional active General Agent actor ID owned by the same Sponsor (requires Sponsor active in caller's Room). */
+        agent_id?: components["schemas"]["Id"];
+      };
       header?: never;
       path?: never;
       cookie?: never;
     };
     requestBody?: never;
     responses: {
-      /** @description Calling Agent's Look Around configuration. */
+      /** @description Target Agent's Look Around configuration. */
       200: {
         headers: {
           [name: string]: unknown;
@@ -7877,13 +8014,18 @@ export interface operations {
           "application/json": components["schemas"]["AgentLookAroundConfig"];
         };
       };
+      400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
     };
   };
   updateAgentCliLookAroundConfig: {
     parameters: {
-      query?: never;
+      query?: {
+        /** @description Optional active General Agent actor ID owned by the same Sponsor (requires Sponsor active in caller's Room). */
+        agent_id?: components["schemas"]["Id"];
+      };
       header?: never;
       path?: never;
       cookie?: never;
@@ -7906,12 +8048,43 @@ export interface operations {
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  triggerAgentCliLookAroundRun: {
+    parameters: {
+      query?: {
+        /** @description Optional active General Agent actor ID owned by the same Sponsor (requires Sponsor active in caller's Room). */
+        agent_id?: components["schemas"]["Id"];
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description On-demand Look Around sweep accepted and dispatched. */
+      202: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLookAroundRunResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
     };
   };
   listAgentCliLookAroundSuggestions: {
     parameters: {
       query?: {
         status?: "open" | "promoted" | "dismissed" | "snoozed" | "all";
+        /** @description Optional active General Agent actor ID owned by the same Sponsor (requires Sponsor active in caller's Room). */
+        agent_id?: components["schemas"]["Id"];
       };
       header?: never;
       path?: never;

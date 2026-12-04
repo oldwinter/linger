@@ -29,6 +29,7 @@ export const routesByToolName: Readonly<Record<string, TeamHubApiPostPath>> = {
   list_agent_templates: "/api/agent/v1/agents/templates",
   get_agent: "/api/agent/v1/agents/get",
   create_agent: "/api/agent/v1/agents",
+  dispatch_agent: "/api/agent/v1/agents/dispatch",
   update_agent: "/api/agent/v1/agents/updates",
   create_routine: "/api/agent/v1/routines",
   list_routines: "/api/agent/v1/routines/query",

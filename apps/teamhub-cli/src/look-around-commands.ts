@@ -113,18 +113,39 @@ function renderLookAroundConfig(result: Json): string {
   return rows.join("\n");
 }
 
+const agentIdOption = {
+  description:
+    'Optional active General Agent Actor ID owned by your Sponsor (requires a Room Context with your Sponsor); omit or pass "self" for yourself.',
+};
+
+function parseAgentIdFlag(
+  args: Parameters<CommandDefinition["normalize"]>[0],
+): string | undefined {
+  const raw = option(args, "--agent-id");
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw invalidFlag("--agent-id", "invalid_value", "must not be empty.");
+  }
+  return trimmed;
+}
+
 const lookAroundGet: CommandDefinition = {
   command: ["agent", "look-around", "get"],
   toolName: "get_look_around_config",
   operationId: false,
   readOnly: true,
   description:
-    "Show this Agent's proactive read-only Look Around schedule configuration and health status.",
-  usage: ["teamhub agent look-around get"],
-  options: {},
+    "Show this Agent's (or a Sponsor-owned specialist Agent's) proactive read-only Look Around schedule configuration and health status.",
+  usage: ["teamhub agent look-around get [--agent-id <actor-id>]"],
+  options: {
+    "--agent-id": agentIdOption,
+  },
   inputSchema: {
     type: "object",
-    properties: {},
+    properties: {
+      agent_id: { type: "string", minLength: 1, maxLength: 64 },
+    },
     additionalProperties: false,
   },
   outputSchema: {
@@ -146,12 +167,17 @@ const lookAroundGet: CommandDefinition = {
   },
   normalize: async (args) => {
     assertPositionals(args, 0);
-    return { input: {} };
+    const agentId = parseAgentIdFlag(args);
+    return { input: agentId ? { agent_id: agentId } : {} };
   },
-  execute: async (_input, context) =>
-    await teamHubData(
-      context.client.api.GET("/api/agent/v1/look-around/config"),
-    ),
+  execute: async (input, context) => {
+    const agentId = input.agent_id as string | undefined;
+    return await teamHubData(
+      context.client.api.GET("/api/agent/v1/look-around/config", {
+        params: agentId ? { query: { agent_id: agentId } } : {},
+      }),
+    );
+  },
   render: renderLookAroundConfig,
 };
 
@@ -161,11 +187,12 @@ const lookAroundSet: CommandDefinition = {
   operationId: false,
   readOnly: false,
   description:
-    "Update this Agent's proactive Look Around schedule, cadence, or watched repositories and channels.",
+    "Update this Agent's (or a Sponsor-owned specialist Agent's) proactive Look Around schedule, cadence, or watched repositories and channels.",
   usage: [
-    "teamhub agent look-around set [--on|--off] [--preset <weekdays_4h|daily|custom_hours>] [--interval-hours <n>] [--timezone <tz>] [--repo <owner/repo>] [--channel <name>]",
+    "teamhub agent look-around set [--agent-id <actor-id>] [--on|--off] [--preset <weekdays_4h|daily|custom_hours>] [--interval-hours <n>] [--timezone <tz>] [--repo <owner/repo>] [--channel <name>]",
   ],
   options: {
+    "--agent-id": agentIdOption,
     "--on": {
       description: "Enable scheduled Look Around sweeps.",
       boolean: true,
@@ -218,6 +245,7 @@ const lookAroundSet: CommandDefinition = {
   inputSchema: {
     type: "object",
     properties: {
+      agent_id: { type: "string", minLength: 1, maxLength: 64 },
       enabled: { type: "boolean" },
       cadence_preset: {
         type: "string",
@@ -255,6 +283,7 @@ const lookAroundSet: CommandDefinition = {
   },
   normalize: async (args) => {
     assertPositionals(args, 0);
+    const agentId = parseAgentIdFlag(args);
     const body: ConfigUpdateBody = {};
     const toggle = oneOf(args, ["--on", "--off"], false);
     if (toggle === "--on") body.enabled = true;
@@ -354,15 +383,75 @@ const lookAroundSet: CommandDefinition = {
         inputIssue("options", "missing", "provide at least one update flag."),
       ]);
     }
-    return { input: { ...body } };
+    return { input: { ...(agentId ? { agent_id: agentId } : {}), ...body } };
   },
-  execute: async (input, context) =>
-    await teamHubData(
+  execute: async (input, context) => {
+    const { agent_id: agentId, ...body } = input;
+    return await teamHubData(
       context.client.api.PATCH("/api/agent/v1/look-around/config", {
-        body: input,
+        params:
+          typeof agentId === "string" ? { query: { agent_id: agentId } } : {},
+        body,
       }),
-    ),
+    );
+  },
   render: renderLookAroundConfig,
+};
+
+const lookAroundRun: CommandDefinition = {
+  command: ["agent", "look-around", "run"],
+  toolName: "trigger_look_around_run",
+  operationId: false,
+  readOnly: false,
+  description:
+    "Trigger an on-demand read-only Look Around sweep for this Agent or a Sponsor-owned specialist Agent.",
+  usage: ["teamhub agent look-around run [--agent-id <actor-id>]"],
+  options: {
+    "--agent-id": agentIdOption,
+  },
+  inputSchema: {
+    type: "object",
+    properties: {
+      agent_id: { type: "string", minLength: 1, maxLength: 64 },
+    },
+    additionalProperties: false,
+  },
+  outputSchema: {
+    type: "object",
+    properties: {
+      run_id: { type: "string" },
+      status: { type: "string" },
+      policy_mode: { type: "string" },
+      triggered_at: { type: "string" },
+      config: { type: "object" },
+    },
+    required: ["run_id", "status", "policy_mode", "triggered_at", "config"],
+  },
+  normalize: async (args) => {
+    assertPositionals(args, 0);
+    const agentId = parseAgentIdFlag(args);
+    return { input: agentId ? { agent_id: agentId } : {} };
+  },
+  execute: async (input, context) => {
+    const agentId = input.agent_id as string | undefined;
+    return await teamHubData(
+      context.client.api.POST("/api/agent/v1/look-around/run", {
+        params: agentId ? { query: { agent_id: agentId } } : {},
+      }),
+    );
+  },
+  render: (result) => {
+    const rows = [
+      `Look Around run triggered: ${line(result.run_id)}  [${line(result.status)} / ${line(result.policy_mode || "read_only_sweep")}]`,
+    ];
+    if (result.config && typeof result.config === "object") {
+      const cfg = result.config as Json;
+      if (cfg.agent_actor_id) rows.push(`Agent: ${line(cfg.agent_actor_id)}`);
+      if (cfg.next_run_at) rows.push(`Next run: ${line(cfg.next_run_at)}`);
+      if (cfg.last_error) rows.push(`Last error: ${line(cfg.last_error)}`);
+    }
+    return rows.join("\n");
+  },
 };
 
 const lookAroundList: CommandDefinition = {
@@ -370,11 +459,13 @@ const lookAroundList: CommandDefinition = {
   toolName: "list_look_around_suggestions",
   operationId: false,
   readOnly: true,
-  description: "List suggestions currently in this Agent's Look Around queue.",
+  description:
+    "List suggestions currently in this Agent's (or a Sponsor-owned specialist Agent's) Look Around queue.",
   usage: [
-    "teamhub agent look-around list [--status <open|snoozed|promoted|dismissed|all>]",
+    "teamhub agent look-around list [--agent-id <actor-id>] [--status <open|snoozed|promoted|dismissed|all>]",
   ],
   options: {
+    "--agent-id": agentIdOption,
     "--status": {
       description:
         "Filter suggestions by status: open, snoozed, promoted, dismissed, or all.",
@@ -383,6 +474,7 @@ const lookAroundList: CommandDefinition = {
   inputSchema: {
     type: "object",
     properties: {
+      agent_id: { type: "string", minLength: 1, maxLength: 64 },
       status: {
         type: "string",
         enum: ["open", "promoted", "dismissed", "snoozed", "all"],
@@ -407,6 +499,7 @@ const lookAroundList: CommandDefinition = {
   },
   normalize: async (args) => {
     assertPositionals(args, 0);
+    const agentId = parseAgentIdFlag(args);
     const status = option(args, "--status");
     if (status !== undefined && !STATUS_FILTERS.has(status)) {
       throw invalidFlag(
@@ -415,9 +508,15 @@ const lookAroundList: CommandDefinition = {
         "must be open, snoozed, promoted, dismissed, or all.",
       );
     }
-    return { input: status ? { status } : {} };
+    return {
+      input: {
+        ...(agentId ? { agent_id: agentId } : {}),
+        ...(status ? { status } : {}),
+      },
+    };
   },
   execute: async (input, context) => {
+    const agentId = input.agent_id as string | undefined;
     const status = input.status as
       | "open"
       | "promoted"
@@ -425,9 +524,13 @@ const lookAroundList: CommandDefinition = {
       | "snoozed"
       | "all"
       | undefined;
+    const query = {
+      ...(agentId ? { agent_id: agentId } : {}),
+      ...(status ? { status } : {}),
+    };
     return await teamHubData(
       context.client.api.GET("/api/agent/v1/look-around/suggestions", {
-        params: status ? { query: { status } } : {},
+        params: Object.keys(query).length ? { query } : {},
       }),
     );
   },
@@ -602,5 +705,6 @@ export const lookAroundCommandDefinitions: readonly CommandDefinition[] = [
   lookAroundGet,
   lookAroundSet,
   lookAroundList,
+  lookAroundRun,
   agentSuggest,
 ];

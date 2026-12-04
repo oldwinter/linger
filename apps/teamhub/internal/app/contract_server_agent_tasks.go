@@ -14,7 +14,8 @@ import (
 
 const agentTaskRequestMaxBytes = 128 << 10
 
-// createAgentTask starts a Task for the calling Meta's own AlterEgo.
+// createAgentTask starts a Task for the calling Meta's own AlterEgo, or for
+// an active General Agent owned by the same Sponsor when agent_id is provided.
 func (a *App) createAgentTask(c *gin.Context) {
 	token, ok := a.agentCommandBearer(c)
 	if !ok {
@@ -26,14 +27,22 @@ func (a *App) createAgentTask(c *gin.Context) {
 		a.writeInvalidAgentTask(c)
 		return
 	}
+	agentID := ""
+	if request.AgentId != nil {
+		agentID = *request.AgentId
+	}
 	result, err := a.taskDelegation.Create(c.Request.Context(), token, taskdelegation.CreateInput{
-		InvocationID: request.InvocationId, Name: request.Name, Requirement: request.Requirement,
+		InvocationID: request.InvocationId, Name: request.Name, Requirement: request.Requirement, AgentID: agentID,
 	})
 	if a.writeAgentTaskError(c, err) {
 		return
 	}
 	c.JSON(http.StatusOK, teamhubagentapi.AgentCreateTaskResponse{
-		Accepted: true, TaskId: result.TaskID, Status: "running", DuplicateRequest: result.Replay,
+		Accepted:         true,
+		TaskId:           result.TaskID,
+		AssigneeAgentId:  optionalNonEmptyString(result.AssigneeAgentID),
+		Status:           "running",
+		DuplicateRequest: result.Replay,
 	})
 }
 
@@ -66,7 +75,8 @@ func (a *App) checkAgentTask(c *gin.Context) {
 		tasks := make([]teamhubagentapi.AgentTaskSummary, 0, len(result.Tasks))
 		for _, task := range result.Tasks {
 			summary := teamhubagentapi.AgentTaskSummary{
-				TaskId: task.TaskID, Name: task.Name, Status: teamhubagentapi.AgentTaskStatus(task.Status),
+				TaskId: task.TaskID, Name: task.Name, AssigneeAgentId: optionalNonEmptyString(task.AssigneeAgentID),
+				Status: teamhubagentapi.AgentTaskStatus(task.Status),
 				Reason: optionalTaskReason(task.ReasonCode), CreatedAt: task.CreatedAt, UpdatedAt: task.UpdatedAt,
 				WaitReason: task.WaitReason, WakeSource: task.WakeSource, SnoozedUntil: task.SnoozedUntil,
 			}
@@ -88,7 +98,8 @@ func (a *App) checkAgentTask(c *gin.Context) {
 
 func agentTaskDetail(task taskdelegation.TaskDetail) *teamhubagentapi.AgentTaskDetail {
 	detail := &teamhubagentapi.AgentTaskDetail{
-		TaskId: task.TaskID, Name: task.Name, Status: teamhubagentapi.AgentTaskStatus(task.Status),
+		TaskId: task.TaskID, Name: task.Name, AssigneeAgentId: optionalNonEmptyString(task.AssigneeAgentID),
+		Status: teamhubagentapi.AgentTaskStatus(task.Status),
 		Reason: optionalTaskReason(task.ReasonCode), OriginRoomId: task.OriginRoomID, WorkRoomId: task.WorkRoomID,
 		CreatedAt: task.CreatedAt, StatusSince: task.StatusSince, QueuedMessageCount: task.QueuedMessageCount,
 		WaitReason: task.WaitReason, WakeSource: task.WakeSource, SnoozedUntil: task.SnoozedUntil,

@@ -54,6 +54,9 @@ const taskSummarySchema = z
   .object({
     task_id: taskId(),
     name: taskName(),
+    assignee_agent_id: teamHubIdSchema
+      .optional()
+      .describe("Actor ID of the Agent executing the Task."),
     status: taskStatus(),
     reason: reason().optional(),
     state: workItemState().optional(),
@@ -83,6 +86,9 @@ const taskDetailSchema = z
   .object({
     task_id: taskId(),
     name: taskName(),
+    assignee_agent_id: teamHubIdSchema
+      .optional()
+      .describe("Actor ID of the Agent executing the Task."),
     status: taskStatus(),
     reason: reason().optional(),
     state: workItemState().optional(),

@@ -918,7 +918,8 @@ components:
       type: object
       description: >-
         One delegated Task created and started immediately for the calling Agent's own
-        AlterEgo. The origin Room is the caller's Room Context; no Human approval is requested.
+        AlterEgo, or for an active General Agent owned by the same Sponsor when agent_id is set.
+        The origin Room is the caller's Room Context; no Human approval is requested.
       additionalProperties: false
       required:
         - invocation_id
@@ -939,6 +940,11 @@ components:
             IDs or file paths, the completion standard, and what to report.
           minLength: 1
           maxLength: 20000
+        agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: >-
+            Optional active General Agent actor ID owned by the same Sponsor to execute this Task
+            under. Omit (or pass self) to delegate to the calling Agent's own AlterEgo.
     AgentCreateTaskResponse:
       type: object
       description: The created and started delegated Task.
@@ -956,10 +962,90 @@ components:
         task_id:
           $ref: "./common.yaml#/components/schemas/Id"
           description: Stable Task identifier used by task check, send and stop.
+        assignee_agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Agent actor ID executing this delegated Task.
         status:
           type: string
           const: running
           description: A delegated Task starts running immediately.
+        duplicate_request:
+          type: boolean
+          description: True only when TeamHub recovered a prior committed invocation.
+    AgentDispatchRequest:
+      type: object
+      description: >-
+        Dispatch work immediately to an active General Agent owned by the calling Agent's Sponsor,
+        either by waking it in its own Direct Room with the Sponsor (mode=direct) or by starting a
+        background Task under its specialist identity (mode=task).
+      additionalProperties: false
+      required:
+        - invocation_id
+        - agent_id
+        - content
+      properties:
+        invocation_id:
+          $ref: "#/components/schemas/AgentInvocationId"
+        agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Actor ID of an active General Agent owned by the calling Agent's Sponsor.
+        content:
+          type: string
+          description: Self-contained instruction or brief for the target Specialist Agent.
+          minLength: 1
+          maxLength: 20000
+        mode:
+          type: string
+          description: >-
+            direct wakes the Specialist Agent in its own Direct Room with the Sponsor;
+            task starts a background Task under the Specialist Agent's identity that reports back to the Coordinator.
+          enum: [direct, task]
+          default: direct
+          x-enum-varnames:
+            - AgentDispatchModeDirect
+            - AgentDispatchModeTask
+        name:
+          type: string
+          description: Optional Task title used when mode is task (auto-derived from content when omitted).
+          minLength: 1
+          maxLength: 120
+    AgentDispatchResponse:
+      type: object
+      description: Dispatch receipt for waking a Specialist Agent or delegating a Task to it.
+      additionalProperties: false
+      required:
+        - accepted
+        - mode
+        - agent_id
+        - duplicate_request
+      properties:
+        accepted:
+          type: boolean
+          const: true
+          description: Whether TeamHub accepted the dispatch.
+        mode:
+          type: string
+          enum: [direct, task]
+          x-enum-varnames:
+            - AgentDispatchResponseModeDirect
+            - AgentDispatchResponseModeTask
+          description: Delivery mode executed for the dispatch.
+        agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Target Specialist Agent actor ID.
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Target Specialist Agent's Direct Room ID (present when mode is direct).
+        message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Posted dispatch message ID (present when mode is direct).
+        task_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Created background Task ID (present when mode is task).
+        status:
+          type: string
+          enum: [running]
+          description: Running Task status (present when mode is task).
         duplicate_request:
           type: boolean
           description: True only when TeamHub recovered a prior committed invocation.
@@ -997,6 +1083,9 @@ components:
           $ref: "#/components/schemas/AgentTaskId"
         name:
           type: string
+        assignee_agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Agent actor ID executing this delegated Task.
         status:
           $ref: "#/components/schemas/AgentTaskStatus"
         reason:
@@ -1090,6 +1179,9 @@ components:
           $ref: "#/components/schemas/AgentTaskId"
         name:
           type: string
+        assignee_agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Agent actor ID executing this delegated Task.
         status:
           $ref: "#/components/schemas/AgentTaskStatus"
         reason:
@@ -1650,6 +1742,9 @@ components:
       properties:
         id:
           $ref: "./common.yaml#/components/schemas/Id"
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Room where this Routine lives, including the resolved Direct Room when provisioned via target_agent_id.
         name:
           type: string
           minLength: 1
@@ -1728,6 +1823,12 @@ components:
         mention_actor_id:
           $ref: "./common.yaml#/components/schemas/Id"
           description: Omit for plain text. self wakes the calling Agent. Any other value must be an Agent actor still in this room.
+        target_agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: >-
+            Optional active General Agent actor ID owned by the same Sponsor. When set (and different
+            from the calling Agent), TeamHub provisions the Routine in that Specialist Agent's Direct
+            Room with the Sponsor and wakes that Specialist Agent.
         schedule:
           $ref: "#/components/schemas/AgentRoutineSchedule"
         model_override:

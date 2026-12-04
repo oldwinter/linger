@@ -942,3 +942,148 @@ describe("profile command text output", () => {
     },
   );
 });
+
+describe("specialist bot mobilization commands", () => {
+  it("normalizes task create with optional --agent-id and renders assignee", async () => {
+    const create = command("task create");
+    expect(
+      (
+        await create.normalize(
+          args({
+            "--name": "Audit migrations",
+            "--requirement": "Check every migration file.",
+            "--agent-id": "actor_specialist",
+          }),
+          reader,
+        )
+      ).input,
+    ).toEqual({
+      name: "Audit migrations",
+      requirement: "Check every migration file.",
+      agent_id: "actor_specialist",
+    });
+    expect(
+      renderBusinessResult("task create", {
+        accepted: true,
+        task_id: "task_1",
+        assignee_agent_id: "actor_specialist",
+        status: "running",
+      }),
+    ).toBe(
+      "Task created and running\nTask ID: task_1\nAssignee: actor_specialist",
+    );
+  });
+
+  it("normalizes agent dispatch in direct and task modes and rejects invalid mode", async () => {
+    const dispatch = command("agent dispatch");
+    expect(dispatch.defaultTarget).toBe("room");
+    expect(dispatch.unavailableInTask).toBeTruthy();
+
+    expect(
+      (
+        await dispatch.normalize(
+          args({
+            "--agent-id": "actor_specialist",
+            "--content": "Start auditing Q4 metrics.",
+          }),
+          reader,
+        )
+      ).input,
+    ).toEqual({
+      agent_id: "actor_specialist",
+      content: "Start auditing Q4 metrics.",
+    });
+
+    expect(
+      (
+        await dispatch.normalize(
+          args({
+            "--agent-id": "actor_specialist",
+            "--content": "Run full release check.",
+            "--mode": "task",
+            "--name": "Release check",
+          }),
+          reader,
+        )
+      ).input,
+    ).toEqual({
+      agent_id: "actor_specialist",
+      content: "Run full release check.",
+      mode: "task",
+      name: "Release check",
+    });
+
+    await expect(
+      dispatch.normalize(
+        args({
+          "--agent-id": "actor_specialist",
+          "--content": "Hi",
+          "--mode": "invalid",
+        }),
+        reader,
+      ),
+    ).rejects.toThrow();
+
+    expect(
+      renderBusinessResult("agent dispatch", {
+        accepted: true,
+        mode: "direct",
+        agent_id: "actor_specialist",
+        room_id: "room_direct_1",
+        message_id: "msg_1",
+      }),
+    ).toBe(
+      "Dispatched specialist Agent in its Direct Room\nAgent ID: actor_specialist\nRoom ID: room_direct_1\nMessage ID: msg_1",
+    );
+
+    expect(
+      renderBusinessResult("agent dispatch", {
+        accepted: true,
+        mode: "task",
+        agent_id: "actor_specialist",
+        task_id: "task_99",
+        status: "running",
+      }),
+    ).toBe(
+      "Dispatched Task to specialist Agent\nAgent ID: actor_specialist\nTask ID: task_99\nStatus: running",
+    );
+  });
+
+  it("normalizes routine create with --target-agent-id and renders room_id", async () => {
+    const create = command("routine create");
+    expect(
+      (
+        await create.normalize(
+          args({
+            "--name": "Morning CI watch",
+            "--content": "Check overnight CI failures.",
+            "--daily": "09:00",
+            "--timezone": "UTC",
+            "--target-agent-id": "actor_specialist",
+          }),
+          reader,
+        )
+      ).input,
+    ).toEqual({
+      name: "Morning CI watch",
+      instruction: "Check overnight CI failures.",
+      schedule: { kind: "daily", time: "09:00", timezone: "UTC" },
+      target_agent_id: "actor_specialist",
+    });
+
+    expect(
+      renderBusinessResult("routine create", {
+        routine: {
+          id: "routine_1",
+          room_id: "room_direct_specialist",
+          name: "Morning CI watch",
+          instruction: "Check overnight CI failures.",
+          enabled: true,
+          mention_actor_id: "actor_specialist",
+          schedule: { kind: "daily", time: "09:00", timezone: "UTC" },
+          revision: 1,
+        },
+      }),
+    ).toContain("Room ID: room_direct_specialist");
+  });
+});

@@ -127,8 +127,8 @@ const collaboration = (
     return `## Working with others
 ${
   agentType === "anotherme"
-    ? `Keep turns short; delegate multi-step work via teamhub task create. Start multi-Agent work with teamhub room create --help, or steer another Room you are in with teamhub room handoff --help and confirm in one line.`
-    : `Keep turns short; delegate multi-step work via teamhub task create. When your Sponsor asks or your role calls for multi-Agent work, use teamhub room create --help (or teamhub agent create --help), or steer a shared Room with teamhub room handoff --help and confirm in one line; otherwise say when another role is needed.`
+    ? `Keep turns short; delegate via teamhub task create --agent-id (or self). Mobilize via teamhub agent dispatch --help, teamhub routine create --target-agent-id, teamhub agent look-around --help, or teamhub room create --help; steer Rooms via teamhub room handoff --help.`
+    : `Keep turns short; delegate via teamhub task create --agent-id (or self). Mobilize via teamhub agent dispatch --help, teamhub routine create --target-agent-id, teamhub agent look-around --help, teamhub room create --help, or teamhub agent create --help; steer Rooms via teamhub room handoff --help.`
 }`;
   }
   const own =

@@ -230,6 +230,7 @@ const mentionSchema = teamHubIdSchema.describe(
 export const routineSchema = z
   .object({
     id: teamHubIdSchema.describe("Stable Routine id."),
+    room_id: teamHubIdSchema.optional().describe("Room holding this Routine."),
     name: z.string().min(1).max(120).describe("Routine name."),
     instruction: z
       .string()
@@ -306,6 +307,11 @@ export const createRoutineInputSchema = z
       .describe("The message posted in this room when the Routine fires."),
     schedule: routineScheduleSchema,
     mention_actor_id: mentionSchema.optional(),
+    target_agent_id: teamHubIdSchema
+      .optional()
+      .describe(
+        "Optional active General Agent Actor ID owned by your Sponsor; provisions the Routine in that Agent's Direct Room mentioning it.",
+      ),
     model_override: modelOverrideSchema.optional(),
     precheck_command: precheckCommandSchema.optional(),
     tracking_item_id: z

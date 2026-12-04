@@ -1,5 +1,6 @@
 // Package taskdelegation lets a Room's Meta delegate Tasks to its own
-// AlterEgo without Human approval.
+// AlterEgo or to a Sponsor-owned specialist Agent without Human approval, and
+// dispatch work directly to Sponsor-owned specialist Agents.
 package taskdelegation
 
 import (
@@ -8,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -29,41 +31,56 @@ const (
 )
 
 var (
-	ErrInvalid             = errors.New("Task delegation input is invalid")
-	ErrForbidden           = errors.New("Task delegation is forbidden for this Context")
-	ErrLimitReached        = errors.New("the Agent already has the maximum number of running Tasks")
+	// ErrInvalid reports malformed Task delegation or dispatch input.
+	ErrInvalid = errors.New("Task delegation input is invalid")
+	// ErrForbidden reports an unauthorized Task delegation or dispatch attempt.
+	ErrForbidden = errors.New("Task delegation is forbidden for this Context")
+	// ErrLimitReached reports an executing Agent already at MaxRunningTasks.
+	ErrLimitReached = errors.New("the Agent already has the maximum number of running Tasks")
+	// ErrIdempotencyConflict reports a reused invocation with mismatched input.
 	ErrIdempotencyConflict = errors.New("Task delegation invocation was reused with different input")
-	ErrUnavailable         = errors.New("Task delegation service is unavailable")
+	// ErrUnavailable reports a missing or unusable dependency.
+	ErrUnavailable = errors.New("Task delegation service is unavailable")
 
 	invocationPattern = regexp.MustCompile(`^agent-invocation-sha256:[a-f0-9]{64}$`)
+	actorIDPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 )
 
+// CreateInput holds parameters for delegating a Task to self or a Sponsor-owned specialist Agent.
 type CreateInput struct {
 	InvocationID string
 	Name         string
 	Requirement  string
+	AgentID      string
 }
 
+// CreateResult reports the created delegated Task and its executing Agent.
 type CreateResult struct {
-	TaskID string
-	Replay bool
+	TaskID          string
+	AssigneeAgentID string
+	Replay          bool
 }
 
 type persistedCreate struct {
-	TaskID string `json:"task_id"`
+	TaskID          string `json:"task_id"`
+	AssigneeAgentID string `json:"assignee_agent_id,omitempty"`
 }
 
+// Service manages delegated Tasks and cross-Agent specialist dispatch.
 type Service struct {
 	pool     *pgxpool.Pool
 	contexts *agentauth.Service
 }
 
+// New constructs a taskdelegation Service.
 func New(pool *pgxpool.Pool, contexts *agentauth.Service) *Service {
 	return &Service{pool: pool, contexts: contexts}
 }
 
-// Create starts a Task for the caller's own AlterEgo. The origin Room is the
-// caller's Room Context; a Task Context cannot delegate.
+// Create starts a Task for the caller's own AlterEgo, or for an active
+// General Agent owned by the same Sponsor when input.AgentID targets another
+// Agent. The origin Room is the caller's Room Context; a Task Context cannot
+// delegate.
 func (s *Service) Create(
 	ctx context.Context,
 	token string,
@@ -71,16 +88,16 @@ func (s *Service) Create(
 ) (CreateResult, error) {
 	input.Name = strings.TrimSpace(input.Name)
 	input.Requirement = strings.TrimSpace(input.Requirement)
+	input.AgentID = strings.TrimSpace(input.AgentID)
 	if !invocationPattern.MatchString(input.InvocationID) || input.Name == "" || input.Requirement == "" ||
 		utf8.RuneCountInString(input.Name) > 120 || utf8.RuneCountInString(input.Requirement) > 20000 {
 		return CreateResult{}, ErrInvalid
 	}
+	if input.AgentID != "" && input.AgentID != "self" && !actorIDPattern.MatchString(input.AgentID) {
+		return CreateResult{}, ErrInvalid
+	}
 	if s == nil || s.pool == nil || s.contexts == nil {
 		return CreateResult{}, ErrUnavailable
-	}
-	requestHash, err := hashRequest(input)
-	if err != nil {
-		return CreateResult{}, err
 	}
 	preflight, err := s.contexts.Authorize(ctx, token, createTaskTool)
 	if err != nil {
@@ -89,20 +106,26 @@ func (s *Service) Create(
 	if preflight.Target.Kind != "room" || preflight.RoomID == "" || preflight.ParticipantTaskID != "" {
 		return CreateResult{}, ErrForbidden
 	}
+	assigneeActorID := resolveTargetAgentID(preflight.AgentActorID, input.AgentID)
+	requestHash, err := hashCreateRequest(input.Name, input.Requirement, preflight.AgentActorID, assigneeActorID)
+	if err != nil {
+		return CreateResult{}, err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return CreateResult{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	queries := store.New(tx)
-	// Take per-Agent advisory locks before any row lock or room-mutation fence:
-	// Work Room creation takes tenantmembership.LockAgent, and both Room and Agent
-	// deletion acquire it before agent_registrations and room-mutation locks.
-	if err := tenantmembership.LockAgent(ctx, queries, preflight.AgentActorID); err != nil {
+	// Take per-Agent advisory locks in sorted deterministic actor_id order
+	// before any row lock or room-mutation fence to prevent AB-BA deadlocks:
+	// Work Room creation takes tenantmembership.LockAgents, and both Room and
+	// Agent deletion acquire it before agent_registrations and room locks.
+	if err := tenantmembership.LockAgents(ctx, queries, preflight.AgentActorID, assigneeActorID); err != nil {
 		return CreateResult{}, err
 	}
-	// Count and insert under one per-Agent lock so concurrent creates respect the cap.
-	if err := queries.AcquireAdvisoryTransactionLock(ctx, "task-delegation|"+preflight.AgentActorID); err != nil {
+	// Count and insert under the executing Agent's lock so concurrent creates respect its cap.
+	if err := queries.AcquireAdvisoryTransactionLock(ctx, "task-delegation|"+assigneeActorID); err != nil {
 		return CreateResult{}, err
 	}
 	authorization, err := s.contexts.AuthorizeInTx(ctx, tx, token, createTaskTool)
@@ -125,17 +148,21 @@ func (s *Service) Create(
 		if err := json.Unmarshal(receipt.Body, &stored); err != nil || stored.TaskID == "" {
 			return CreateResult{}, ErrUnavailable
 		}
+		storedAssignee := stored.AssigneeAgentID
+		if storedAssignee == "" {
+			storedAssignee = assigneeActorID
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return CreateResult{}, err
 		}
-		return CreateResult{TaskID: stored.TaskID, Replay: true}, nil
+		return CreateResult{TaskID: stored.TaskID, AssigneeAgentID: storedAssignee, Replay: true}, nil
 	}
-	taskID, err := StartInTx(ctx, tx, authorization, input.Name, input.Requirement,
+	taskID, err := StartForAgentInTx(ctx, tx, authorization, assigneeActorID, input.Name, input.Requirement,
 		"task_delegation:"+operationKey(authorization, input.InvocationID))
 	if err != nil {
 		return CreateResult{}, err
 	}
-	body, err := json.Marshal(persistedCreate{TaskID: taskID})
+	body, err := json.Marshal(persistedCreate{TaskID: taskID, AssigneeAgentID: assigneeActorID})
 	if err != nil {
 		return CreateResult{}, err
 	}
@@ -146,13 +173,26 @@ func (s *Service) Create(
 	if err := tx.Commit(ctx); err != nil {
 		return CreateResult{}, err
 	}
-	return CreateResult{TaskID: taskID}, nil
+	return CreateResult{TaskID: taskID, AssigneeAgentID: assigneeActorID}, nil
 }
 
 // StartInTx starts a Task for the authorized caller's own AlterEgo in the
 // caller's transaction, from its Room Context, within the running-Task cap.
 // sourceKey keeps the Task's origin unique; the caller owns idempotency.
 func StartInTx(ctx context.Context, tx pgx.Tx, authorization agentauth.Authorization, name, requirement, sourceKey string) (string, error) {
+	return StartForAgentInTx(ctx, tx, authorization, authorization.AgentActorID, name, requirement, sourceKey)
+}
+
+// StartForAgentInTx starts a Task executing under assigneeActorID in the
+// caller's transaction, coordinated by authorization's Room Meta Context.
+// Callers must hold tenantmembership.LockAgents(caller, assignee) before any
+// row locks when delegating across Agents.
+func StartForAgentInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	authorization agentauth.Authorization,
+	assigneeActorID, name, requirement, sourceKey string,
+) (string, error) {
 	name, requirement = strings.TrimSpace(name), strings.TrimSpace(requirement)
 	if name == "" || requirement == "" || utf8.RuneCountInString(name) > 120 || utf8.RuneCountInString(requirement) > 20000 {
 		return "", ErrInvalid
@@ -160,10 +200,11 @@ func StartInTx(ctx context.Context, tx pgx.Tx, authorization agentauth.Authoriza
 	if authorization.Target.Kind != "room" || authorization.RoomID == "" || authorization.ParticipantTaskID != "" {
 		return "", ErrForbidden
 	}
+	assigneeActorID = resolveTargetAgentID(authorization.AgentActorID, assigneeActorID)
 	queries := store.New(tx)
-	// Count and insert under one per-Agent lock before locking the room so
-	// concurrent creates follow canonical lock order and respect the cap.
-	if err := queries.AcquireAdvisoryTransactionLock(ctx, "task-delegation|"+authorization.AgentActorID); err != nil {
+	// Count and insert under the executing Agent's lock before locking the room
+	// so concurrent creates follow canonical lock order and respect the cap.
+	if err := queries.AcquireAdvisoryTransactionLock(ctx, "task-delegation|"+assigneeActorID); err != nil {
 		return "", err
 	}
 	if _, err := queries.LockActiveRoomForMutation(ctx, authorization.RoomID); errors.Is(err, pgx.ErrNoRows) {
@@ -171,16 +212,7 @@ func StartInTx(ctx context.Context, tx pgx.Tx, authorization agentauth.Authoriza
 	} else if err != nil {
 		return "", err
 	}
-	running, err := queries.CountRunningDelegatedTasksForAgent(ctx, store.CountRunningDelegatedTasksForAgentParams{
-		TenantID: authorization.TenantID, AgentActorID: authorization.AgentActorID,
-	})
-	if err != nil {
-		return "", err
-	}
-	if running >= MaxRunningTasks {
-		return "", ErrLimitReached
-	}
-	agent, err := queries.GetActor(ctx, store.GetActorParams{ID: authorization.AgentActorID, TenantID: authorization.TenantID})
+	coordinator, err := queries.GetActor(ctx, store.GetActorParams{ID: authorization.AgentActorID, TenantID: authorization.TenantID})
 	if err != nil {
 		return "", err
 	}
@@ -191,16 +223,41 @@ func StartInTx(ctx context.Context, tx pgx.Tx, authorization agentauth.Authoriza
 	if err != nil {
 		return "", err
 	}
+	assignee := coordinator
+	assigneeManagementID := authorization.AgentID
+	if assigneeActorID != authorization.AgentActorID {
+		resolved, resolveErr := resolveSponsorSpecialistInTx(ctx, queries, authorization, assigneeActorID)
+		if resolveErr != nil {
+			return "", resolveErr
+		}
+		assignee = resolved.actor
+		assigneeManagementID = resolved.agentManagementID
+	}
+	running, err := queries.CountRunningDelegatedTasksForAgent(ctx, store.CountRunningDelegatedTasksForAgentParams{
+		TenantID: authorization.TenantID, AgentActorID: assignee.ID,
+	})
+	if err != nil {
+		return "", err
+	}
+	if running >= MaxRunningTasks {
+		return "", ErrLimitReached
+	}
 	quiet, err := startedByProactiveWake(ctx, queries, authorization)
 	if err != nil {
 		return "", err
 	}
 	created, err := typedcard.CreateDelegatedTaskInTx(ctx, tx, queries, typedcard.DelegatedTaskInput{
-		TenantID: authorization.TenantID, OriginRoomID: authorization.RoomID,
-		Agent: agent, AgentManagementID: authorization.AgentID, Sponsor: sponsor,
-		Name: name, Requirement: requirement,
-		SourceKey: sourceKey,
-		Quiet:     quiet,
+		TenantID:                authorization.TenantID,
+		OriginRoomID:            authorization.RoomID,
+		Agent:                   assignee,
+		AgentManagementID:       assigneeManagementID,
+		Coordinator:             coordinator,
+		CoordinatorManagementID: authorization.AgentID,
+		Sponsor:                 sponsor,
+		Name:                    name,
+		Requirement:             requirement,
+		SourceKey:               sourceKey,
+		Quiet:                   quiet,
 	})
 	if errors.Is(err, typedcard.ErrInvalid) {
 		return "", ErrInvalid
@@ -209,6 +266,67 @@ func StartInTx(ctx context.Context, tx pgx.Tx, authorization agentauth.Authoriza
 		return "", err
 	}
 	return created.TaskID, nil
+}
+
+type resolvedSpecialist struct {
+	actor             store.Actor
+	agentManagementID string
+}
+
+// resolveSponsorSpecialistInTx enforces the strict cross-Agent Sponsor boundary:
+// 1. Caller's Sponsor MUST be an active member of authorization.RoomID.
+// 2. Target must be an active "general" Agent owned by the exact same Sponsor
+//    (created_by_actor_id == authorization.SponsorActorID) in the same Tenant.
+func resolveSponsorSpecialistInTx(
+	ctx context.Context,
+	queries *store.Queries,
+	authorization agentauth.Authorization,
+	targetActorID string,
+) (resolvedSpecialist, error) {
+	if authorization.SponsorActorID == "" {
+		return resolvedSpecialist{}, fmt.Errorf("%w: calling Agent has no active Sponsor", ErrForbidden)
+	}
+	sponsorMember, err := queries.IsActiveRoomMember(ctx, store.IsActiveRoomMemberParams{
+		RoomID: authorization.RoomID, TenantID: authorization.TenantID, ActorID: authorization.SponsorActorID,
+	})
+	if err != nil {
+		return resolvedSpecialist{}, err
+	}
+	if !sponsorMember {
+		return resolvedSpecialist{}, fmt.Errorf("%w: your Sponsor must be an active member of this Room to mobilize another Agent", ErrForbidden)
+	}
+	reg, err := queries.GetAgentRegistrationByActor(ctx, store.GetAgentRegistrationByActorParams{
+		ActorID: targetActorID, TenantID: authorization.TenantID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return resolvedSpecialist{}, fmt.Errorf("%w: target Agent must be an active General Agent owned by your Sponsor", ErrForbidden)
+	}
+	if err != nil {
+		return resolvedSpecialist{}, err
+	}
+	if reg.Status != "active" || reg.AgentType != "general" || reg.CreatedByActorID != authorization.SponsorActorID ||
+		!reg.AgentManagementID.Valid || reg.AgentManagementID.String == "" {
+		return resolvedSpecialist{}, fmt.Errorf("%w: target Agent must be an active General Agent owned by your Sponsor", ErrForbidden)
+	}
+	actor, err := queries.GetActor(ctx, store.GetActorParams{ID: targetActorID, TenantID: authorization.TenantID})
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && actor.Kind != "agent") {
+		return resolvedSpecialist{}, fmt.Errorf("%w: target Agent is unavailable", ErrForbidden)
+	}
+	if err != nil {
+		return resolvedSpecialist{}, err
+	}
+	return resolvedSpecialist{
+		actor:             actor,
+		agentManagementID: reg.AgentManagementID.String,
+	}, nil
+}
+
+func resolveTargetAgentID(callerActorID, requested string) string {
+	requested = strings.TrimSpace(requested)
+	if requested == "" || requested == "self" {
+		return callerActorID
+	}
+	return requested
 }
 
 // startedByProactiveWake tells whether the Run creating the Task was started by
@@ -227,8 +345,12 @@ func startedByProactiveWake(ctx context.Context, queries *store.Queries, authori
 	return err == nil && source != reminder.SourceScheduled, err
 }
 
-func hashRequest(input CreateInput) ([]byte, error) {
-	encoded, err := json.Marshal([]string{input.Name, input.Requirement})
+func hashCreateRequest(name, requirement, callerActorID, assigneeActorID string) ([]byte, error) {
+	parts := []string{name, requirement}
+	if assigneeActorID != "" && assigneeActorID != callerActorID {
+		parts = append(parts, assigneeActorID)
+	}
+	encoded, err := json.Marshal(parts)
 	if err != nil {
 		return nil, err
 	}

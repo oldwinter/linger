@@ -112,6 +112,12 @@ export const commandExamples: Record<string, string[]> = {
   list_available_agents: ["--limit", "10"],
   list_agent_templates: ["--category", "coding"],
   get_agent: ["--agent-id", "actor_agent"],
+  dispatch_agent: [
+    "--agent-id",
+    "actor_specialist",
+    "--content",
+    "Audit the Q4 migration checklist and report back.",
+  ],
   add_room_member: ["--agent-id", "actor_agent"],
   hand_off_to_room: [
     "--inbox",
@@ -422,6 +428,7 @@ export const commandExamples: Record<string, string[]> = {
     "oldwinter/linger",
   ],
   list_look_around_suggestions: ["--status", "open"],
+  trigger_look_around_run: ["--agent-id", "actor_specialist"],
   create_look_around_suggestion: [
     "--title",
     "Review stalled PR #252",

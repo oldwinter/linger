@@ -314,7 +314,7 @@ WHERE id=sqlc.arg(task_id)::text
 RETURNING *;
 
 -- name: CountRunningDelegatedTasksForAgent :one
--- One Agent may have at most a fixed number of running Tasks.
+-- One executing Agent may have at most a fixed number of running Tasks.
 SELECT count(*)::bigint
 FROM work_items item
 JOIN task_execution_generations generation
@@ -325,4 +325,4 @@ WHERE item.tenant_id=sqlc.arg(tenant_id)::text
   AND item.kind='task'
   AND item.archived_at IS NULL
   AND item.task_execution_status='running'
-  AND generation.coordinator_actor_id=sqlc.arg(agent_actor_id)::text;
+  AND generation.result_agent_actor_id=sqlc.arg(agent_actor_id)::text;

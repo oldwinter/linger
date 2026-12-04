@@ -16,6 +16,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/tenantmembership"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
 	api "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -438,18 +439,23 @@ func (s *Service) SnoozeSuggestion(
 	return projectPublicSuggestion(snoozed), nil
 }
 
-// GetConfigForAgent returns the calling Agent's Look Around configuration for the Agent CLI.
-func (s *Service) GetConfigForAgent(ctx context.Context, auth agentauth.Authorization) (api.AgentLookAroundConfig, error) {
+// GetConfigForAgent returns the Look Around configuration for the calling
+// Agent, or for a target Sponsor-owned General Agent when targetAgentID is set.
+func (s *Service) GetConfigForAgent(ctx context.Context, auth agentauth.Authorization, targetAgentID string) (api.AgentLookAroundConfig, error) {
 	if auth.Principal == nil {
 		return api.AgentLookAroundConfig{}, ErrForbidden
 	}
 	queries := store.New(s.pool)
+	agentActorID, err := resolveTargetAgentForCLI(ctx, queries, auth, targetAgentID)
+	if err != nil {
+		return api.AgentLookAroundConfig{}, err
+	}
 	row, err := queries.GetAgentLookAroundConfig(ctx, store.GetAgentLookAroundConfigParams{
 		TenantID:     auth.TenantID,
-		AgentActorID: auth.AgentActorID,
+		AgentActorID: agentActorID,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return projectAgentConfigFromPublic(defaultPublicConfig(auth.AgentActorID)), nil
+		return projectAgentConfigFromPublic(defaultPublicConfig(agentActorID)), nil
 	}
 	if err != nil {
 		return api.AgentLookAroundConfig{}, err
@@ -457,10 +463,12 @@ func (s *Service) GetConfigForAgent(ctx context.Context, auth agentauth.Authoriz
 	return projectAgentConfigFromPublic(projectPublicConfig(row)), nil
 }
 
-// UpdateConfigForAgent updates the calling Agent's Look Around configuration from its Meta context.
+// UpdateConfigForAgent updates the calling Agent's Look Around configuration,
+// or a target Sponsor-owned General Agent's configuration from a Meta Room Context.
 func (s *Service) UpdateConfigForAgent(
 	ctx context.Context,
 	auth agentauth.Authorization,
+	targetAgentID string,
 	req api.AgentLookAroundConfigUpdateRequest,
 ) (api.AgentLookAroundConfig, error) {
 	if auth.Principal == nil {
@@ -473,8 +481,17 @@ func (s *Service) UpdateConfigForAgent(
 	defer func() { _ = tx.Rollback(ctx) }()
 	queries := store.New(tx)
 
+	if trimmed := strings.TrimSpace(targetAgentID); trimmed != "" && trimmed != "self" && trimmed != auth.AgentActorID {
+		if err := tenantmembership.LockAgents(ctx, queries, auth.AgentActorID, trimmed); err != nil {
+			return api.AgentLookAroundConfig{}, err
+		}
+	}
+	agentActorID, err := resolveTargetAgentForCLI(ctx, queries, auth, targetAgentID)
+	if err != nil {
+		return api.AgentLookAroundConfig{}, err
+	}
 	publicReq := convertAgentConfigUpdateRequest(req)
-	updated, err := s.applyConfigUpdateTx(ctx, queries, auth.TenantID, auth.AgentActorID, auth.AgentActorID, publicReq)
+	updated, err := s.applyConfigUpdateTx(ctx, queries, auth.TenantID, agentActorID, auth.AgentActorID, publicReq)
 	if err != nil {
 		return api.AgentLookAroundConfig{}, err
 	}
@@ -484,11 +501,123 @@ func (s *Service) UpdateConfigForAgent(
 	return projectAgentConfigFromPublic(projectPublicConfig(updated)), nil
 }
 
-// ListSuggestionsForAgent lists suggestions queued for the calling Agent.
+// TriggerRunForAgent dispatches an on-demand read-only Look Around sweep for
+// the calling Agent or for a target Sponsor-owned General Agent from a Meta Room Context.
+func (s *Service) TriggerRunForAgent(
+	ctx context.Context,
+	auth agentauth.Authorization,
+	targetAgentID string,
+) (api.AgentLookAroundRunResponse, error) {
+	if auth.Principal == nil {
+		return api.AgentLookAroundRunResponse{}, ErrForbidden
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return api.AgentLookAroundRunResponse{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	queries := store.New(tx)
+
+	if trimmed := strings.TrimSpace(targetAgentID); trimmed != "" && trimmed != "self" && trimmed != auth.AgentActorID {
+		if err := tenantmembership.LockAgents(ctx, queries, auth.AgentActorID, trimmed); err != nil {
+			return api.AgentLookAroundRunResponse{}, err
+		}
+	}
+	agentActorID, err := resolveTargetAgentForCLI(ctx, queries, auth, targetAgentID)
+	if err != nil {
+		return api.AgentLookAroundRunResponse{}, err
+	}
+	now := s.currentTime()
+	current, err := loadOrDefaultConfigRowForUpdate(ctx, queries, auth.TenantID, agentActorID)
+	if err != nil {
+		return api.AgentLookAroundRunResponse{}, err
+	}
+	if current.LastStatus == "running" {
+		return api.AgentLookAroundRunResponse{}, fmt.Errorf("%w: a Look Around sweep is already running", ErrConflict)
+	}
+
+	nextRun := current.NextRunAt
+	if current.Enabled {
+		computed := ComputeNextRunAt(scheduleSpecFromRow(current), now)
+		nextRun = pgtype.Timestamptz{Time: computed, Valid: true}
+	}
+	initialStatus := "queued"
+	if s.runner != nil {
+		initialStatus = "running"
+	}
+	saved, err := queries.UpsertAgentLookAroundConfig(ctx, store.UpsertAgentLookAroundConfigParams{
+		AgentActorID:             agentActorID,
+		TenantID:                 auth.TenantID,
+		Enabled:                  current.Enabled,
+		CadencePreset:            current.CadencePreset,
+		IntervalHours:            current.IntervalHours,
+		WeekdaysOnly:             current.WeekdaysOnly,
+		ActiveHoursStart:         current.ActiveHoursStart,
+		ActiveHoursEnd:           current.ActiveHoursEnd,
+		Timezone:                 current.Timezone,
+		MaxDurationSec:           current.MaxDurationSec,
+		MaxActiveSuggestions:     current.MaxActiveSuggestions,
+		FeaturedSuggestionsLimit: current.FeaturedSuggestionsLimit,
+		ConsecutiveFailures:      current.ConsecutiveFailures,
+		AutoDisabledAt:           current.AutoDisabledAt,
+		AutoDisabledReason:       current.AutoDisabledReason,
+		ScopeReposJson:           current.ScopeReposJson,
+		ScopeChannelsJson:        current.ScopeChannelsJson,
+		NextRunAt:                nextRun,
+		LastRunAt:                pgtype.Timestamptz{Time: now, Valid: true},
+		LastStatus:               initialStatus,
+		LastError:                "",
+		UpdatedByActorID:         pgtype.Text{String: auth.AgentActorID, Valid: true},
+	})
+	if err != nil {
+		return api.AgentLookAroundRunResponse{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return api.AgentLookAroundRunResponse{}, err
+	}
+
+	runID := idgen.New("lookaround_run")
+	dispatchReq := SweepDispatchRequest{
+		RunID:                runID,
+		TenantID:             auth.TenantID,
+		AgentActorID:         agentActorID,
+		PolicyMode:           PolicyModeReadOnlySweep,
+		MaxDurationSec:       int(saved.MaxDurationSec),
+		MaxActiveSuggestions: int(saved.MaxActiveSuggestions),
+		ScopeRepos:           decodeStringSlice(saved.ScopeReposJson),
+		ScopeChannels:        decodeStringSlice(saved.ScopeChannelsJson),
+		TriggeredByActorID:   auth.AgentActorID,
+		Manual:               true,
+	}
+
+	finalRow := saved
+	if s.runner != nil {
+		if runErr := s.runner(ctx, dispatchReq); runErr != nil {
+			if rec, err := s.RecordRunFailure(ctx, auth.TenantID, agentActorID, runErr.Error()); err == nil {
+				finalRow = rec
+			}
+		} else {
+			if rec, err := s.RecordRunSuccess(ctx, auth.TenantID, agentActorID); err == nil {
+				finalRow = rec
+			}
+		}
+	}
+
+	return api.AgentLookAroundRunResponse{
+		RunId:       runID,
+		Status:      api.LookAroundLastStatus(finalRow.LastStatus),
+		PolicyMode:  api.AgentLookAroundRunResponsePolicyMode(PolicyModeReadOnlySweep),
+		TriggeredAt: now,
+		Config:      projectAgentConfigFromPublic(projectPublicConfig(finalRow)),
+	}, nil
+}
+
+// ListSuggestionsForAgent lists suggestions queued for the calling Agent,
+// or for a target Sponsor-owned General Agent when targetAgentID is set.
 func (s *Service) ListSuggestionsForAgent(
 	ctx context.Context,
 	auth agentauth.Authorization,
-	statusFilter string,
+	targetAgentID, statusFilter string,
 ) (api.AgentLookAroundSuggestionListResponse, error) {
 	if auth.Principal == nil {
 		return api.AgentLookAroundSuggestionListResponse{}, ErrForbidden
@@ -498,11 +627,72 @@ func (s *Service) ListSuggestionsForAgent(
 		return api.AgentLookAroundSuggestionListResponse{}, err
 	}
 	queries := store.New(s.pool)
-	list, err := s.listSuggestionsForAgentID(ctx, queries, auth.TenantID, auth.AgentActorID, normalizedFilter)
+	agentActorID, err := resolveTargetAgentForCLI(ctx, queries, auth, targetAgentID)
+	if err != nil {
+		return api.AgentLookAroundSuggestionListResponse{}, err
+	}
+	list, err := s.listSuggestionsForAgentID(ctx, queries, auth.TenantID, agentActorID, normalizedFilter)
 	if err != nil {
 		return api.AgentLookAroundSuggestionListResponse{}, err
 	}
 	return projectAgentSuggestionListFromPublic(list), nil
+}
+
+// resolveTargetAgentForCLI resolves targetAgentID for Agent CLI Look Around
+// operations. Empty, "self", or the caller's own actor ID targets self; any
+// other actor ID requires a Meta Room Context where the Sponsor is an active
+// member and the target is an active General Agent owned by the exact same Sponsor.
+func resolveTargetAgentForCLI(
+	ctx context.Context,
+	queries *store.Queries,
+	auth agentauth.Authorization,
+	targetAgentID string,
+) (string, error) {
+	if auth.Principal == nil {
+		return "", ErrForbidden
+	}
+	target := strings.TrimSpace(targetAgentID)
+	if target == "" || target == "self" || target == auth.AgentActorID {
+		return auth.AgentActorID, nil
+	}
+	if auth.Target.Kind != "room" || auth.RoomID == "" || auth.ParticipantTaskID != "" {
+		return "", fmt.Errorf("%w: cross-Agent Look Around operations require a Room Context", ErrForbidden)
+	}
+	if auth.SponsorActorID == "" {
+		return "", fmt.Errorf("%w: calling Agent has no active Sponsor", ErrForbidden)
+	}
+	sponsorMember, err := queries.IsActiveRoomMember(ctx, store.IsActiveRoomMemberParams{
+		RoomID:   auth.RoomID,
+		TenantID: auth.TenantID,
+		ActorID:  auth.SponsorActorID,
+	})
+	if err != nil {
+		return "", err
+	}
+	if !sponsorMember {
+		return "", fmt.Errorf("%w: your Sponsor must be an active member of this Room to manage another Agent's Look Around", ErrForbidden)
+	}
+	reg, err := queries.GetAgentRegistrationByActor(ctx, store.GetAgentRegistrationByActorParams{
+		ActorID:  target,
+		TenantID: auth.TenantID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", fmt.Errorf("%w: target Agent must be an active General Agent owned by your Sponsor", ErrForbidden)
+	}
+	if err != nil {
+		return "", err
+	}
+	if reg.Status != "active" || reg.AgentType != "general" || reg.CreatedByActorID != auth.SponsorActorID {
+		return "", fmt.Errorf("%w: target Agent must be an active General Agent owned by your Sponsor", ErrForbidden)
+	}
+	actor, err := queries.GetActor(ctx, store.GetActorParams{ID: target, TenantID: auth.TenantID})
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && actor.Kind != "agent") {
+		return "", fmt.Errorf("%w: target Agent is unavailable", ErrForbidden)
+	}
+	if err != nil {
+		return "", err
+	}
+	return target, nil
 }
 
 // CreateSuggestionForAgent validates and writes a suggestion from a read-only

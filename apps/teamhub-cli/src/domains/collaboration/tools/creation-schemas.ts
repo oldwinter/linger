@@ -177,10 +177,15 @@ export const createTaskInputSchema = z
       max: MAX_TASK_REQUIREMENT_CODE_POINTS,
       nonBlank: true,
     }),
+    agent_id: teamHubIdSchema
+      .optional()
+      .describe(
+        'Optional active General Agent Actor ID owned by your Sponsor to run this Task under its specialist identity; omit or pass "self" to run under your own AlterEgo.',
+      ),
   })
   .strict()
   .describe(
-    "Arguments accepted by create_task. The Task starts at once for your own AlterEgo; no approval is requested.",
+    "Arguments accepted by create_task. The Task starts at once for your own AlterEgo or a Sponsor-owned specialist Agent; no approval is requested.",
   );
 
 const createRoomOutputShape = {
@@ -227,6 +232,11 @@ export const createTaskOutputSchema = z
     task_id: teamHubIdSchema.describe(
       "Stable Task identifier used by task check, send and stop.",
     ),
+    assignee_agent_id: teamHubIdSchema
+      .optional()
+      .describe(
+        "Actor ID of the Agent executing the Task (your own AlterEgo or the target specialist Agent).",
+      ),
     status: z
       .literal("running")
       .describe("A delegated Task starts running immediately."),

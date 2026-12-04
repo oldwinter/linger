@@ -359,6 +359,48 @@ const agentUpdate = definition(
     ],
   },
 );
+const agentDispatch = definition(
+  ["agent", "dispatch"],
+  "dispatch_agent",
+  "Wake an active General Agent owned by your Sponsor directly in its Direct Room or delegate a background Task to it.",
+  {
+    "--agent-id": flag("Exact Agent Actor ID from teamhub agent list."),
+    ...bodyOptions,
+    "--mode": flag(
+      'Dispatch mode: "direct" (default, wakes the specialist in its Direct Room) or "task" (delegates a background Task under its identity).',
+    ),
+    "--name": flag(
+      "Optional Task title when --mode task is used (auto-derived from content when omitted).",
+    ),
+  },
+  async (args, reader) => {
+    assertPositionals(args, 0);
+    const mode = option(args, "--mode");
+    if (mode !== undefined && mode !== "direct" && mode !== "task")
+      throw invalidFlag(
+        "--mode",
+        "invalid_value",
+        'expected "direct" or "task".',
+      );
+    return {
+      input: await validate("dispatch_agent", {
+        agent_id: requiredOption(args, "--agent-id"),
+        content: await markdownBodySource(args, reader),
+        ...optional("mode", mode),
+        ...optional("name", option(args, "--name")),
+      }),
+    };
+  },
+  {
+    defaultTarget: "room",
+    unavailableInTask: agentsUnavailableInTask,
+    notes: [
+      "Requires your Sponsor to be an active member of your current Room, and --agent-id must be an active General Agent owned by the same Sponsor.",
+      "In direct mode, TeamHub resolves or creates the specialist's Direct Room with your Sponsor and posts a Coordinator-attributed message mentioning the specialist without spoofing your Sponsor.",
+      "In task mode, TeamHub delegates a background Task executing under the specialist Agent's identity while routing completion callbacks back to you.",
+    ],
+  },
+);
 
 function projectConnection(value: unknown): Json {
   const { appKey, ...connection } = object(value, "Connection");
@@ -1455,7 +1497,7 @@ const roomProtocol = definition(
 const taskCreate = definition(
   ["task", "create"],
   "create_task",
-  "Delegate a Task to your own AlterEgo; it starts at once, no approval is requested.",
+  "Delegate a Task to your own AlterEgo or an active General Agent owned by your Sponsor; it starts at once, no approval is requested.",
   {
     "--name": flag("Short Task title, 1-120 characters."),
     "--requirement": flag(
@@ -1463,6 +1505,9 @@ const taskCreate = definition(
     ),
     "--requirement-file": flag(
       "Read the requirement from a UTF-8 file, or - for stdin.",
+    ),
+    "--agent-id": flag(
+      'Optional active General Agent Actor ID owned by your Sponsor to run this Task under its specialist identity; omit or pass "self" for your own AlterEgo.',
     ),
   },
   async (args, reader) => {
@@ -1474,6 +1519,7 @@ const taskCreate = definition(
       input: await validate("create_task", {
         name: requiredOption(args, "--name"),
         requirement: inline ?? (await reader.text(file!, "--requirement-file")),
+        ...optional("agent_id", option(args, "--agent-id")),
       }),
     };
   },
@@ -1796,6 +1842,9 @@ const routines = ["create", "list", "pause", "enable", "run", "delete"].map(
               "--mention-actor-id": flag(
                 "Current Room Agent Actor ID, or self.",
               ),
+              "--target-agent-id": flag(
+                "Optional active General Agent Actor ID owned by your Sponsor; provisions this Routine in that Agent's Direct Room mentioning it.",
+              ),
               ...jsonOptions(
                 "schedule",
                 "Complete daily, weekly, every_n_minutes, once, cron, or once_wait schedule JSON.",
@@ -1860,6 +1909,10 @@ const routines = ["create", "list", "pause", "enable", "run", "delete"].map(
                 ...optional(
                   "mention_actor_id",
                   option(args, "--mention-actor-id"),
+                ),
+                ...optional(
+                  "target_agent_id",
+                  option(args, "--target-agent-id"),
                 ),
                 ...optional("model_override", option(args, "--model")),
                 ...optional("precheck_command", option(args, "--precheck")),
@@ -2415,6 +2468,7 @@ export const businessCommandDefinitions: readonly CommandDefinition[] = [
   agentGet,
   agentCreate,
   agentUpdate,
+  agentDispatch,
   appsList,
   appsConnect,
   browserConnect,
