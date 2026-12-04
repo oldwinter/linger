@@ -332,6 +332,21 @@ export function SnoozePresetBar({
   );
 }
 
+function safeExternalHttpUrl(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!/^https?:\/\/[^/\s]\S*$/iu.test(trimmed)) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      parsed.hostname
+      ? trimmed
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function ExternalLinkChips({
   links,
 }: {
@@ -359,8 +374,7 @@ export function ExternalLinkChips({
     <ul className="mt-2 flex flex-wrap gap-1.5">
       {links.map((link, index) => {
         const key = `${link.kind}:${link.ref ?? link.url ?? link.label}:${index}`;
-        const safeUrl =
-          link.url && /^https?:\/\//i.test(link.url) ? link.url : undefined;
+        const safeUrl = safeExternalHttpUrl(link.url);
         const content = (
           <>
             <span className="font-semibold uppercase text-app-subtle">

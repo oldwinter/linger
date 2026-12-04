@@ -43,10 +43,13 @@ export interface LiveTopologyTaskSummary {
 export function isSafeExternalHttpUrl(url: string | undefined): url is string {
   if (!url) return false;
   const trimmed = url.trim();
-  if (!/^https?:\/\//iu.test(trimmed)) return false;
+  if (!/^https?:\/\/[^/\s]\S*$/iu.test(trimmed)) return false;
   try {
     const parsed = new URL(trimmed);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      Boolean(parsed.hostname)
+    );
   } catch {
     return false;
   }

@@ -3,6 +3,7 @@ package components
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -1154,11 +1155,23 @@ func sanitizeExternalPreview(raw string, maxRunes int) string {
 
 func safeHTTPExternalURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
-	lower := strings.ToLower(trimmed)
-	if (strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://")) && !strings.ContainsAny(trimmed, " \t\r\n") {
-		return trimmed
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
+		return ""
 	}
-	return ""
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return ""
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "https" && scheme != "http") || strings.TrimSpace(u.Hostname()) == "" {
+		return ""
+	}
+	return trimmed
 }
 
 func isBidiControlRune(r rune) bool {
