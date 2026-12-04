@@ -380,6 +380,45 @@ describe("Runtime model call", () => {
     expect(none.invokeModel.mock.calls[0]![1].runtimeType).toBe("antigravity");
   });
 
+  it.each(["gemini", "cursor", "opencode", "hermes"] as const)(
+    "falls back to Claude then Codex for a %s BYOR Agent without model_invoke",
+    async (byorRuntime) => {
+      const placed: ModelPlacement = {
+        ...alice,
+        runtimeType: byorRuntime,
+      };
+      const claude = setup({
+        placements: [placed],
+        ready: (_computer, runtime) =>
+          runtime === "claude" || runtime === "codex",
+      });
+      await claude.modelCall.call({ ...ask, input: "x" });
+      expect(claude.invokeModel.mock.calls[0]![1].runtimeType).toBe("claude");
+
+      const codex = setup({
+        placements: [placed],
+        ready: (_computer, runtime) => runtime === "codex",
+      });
+      await codex.modelCall.call({ ...ask, input: "x" });
+      expect(codex.invokeModel.mock.calls[0]![1].runtimeType).toBe("codex");
+
+      const none = setup({
+        placements: [placed],
+        ready: () => false,
+        outcomes: [
+          new ModelCallError(
+            "runtime_unavailable",
+            `Runtime ${byorRuntime} is not ready`,
+          ),
+        ],
+      });
+      await expect(
+        none.modelCall.call({ ...ask, input: "x" }),
+      ).rejects.toMatchObject({ kind: "runtime_unavailable" });
+      expect(none.invokeModel.mock.calls[0]![1].runtimeType).toBe(byorRuntime);
+    },
+  );
+
   it("caches an owner's placement for 30 seconds and drops it when the Computer is offline", async () => {
     const { modelCall, placements, advance } = setup({
       placements: [alice],

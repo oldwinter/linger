@@ -864,9 +864,10 @@ async function resolvePlacement(
 }
 
 /** Pi stays on Pi, even when it is unavailable. Codex and Claude retain
- * their same-Computer fallback. Antigravity prefers Antigravity when the
- * Computer supports it, falling back to Claude and then Codex when ready (for
- * example on older Computers). Invocations follow the placed Agent's
+ * their same-Computer fallback. Antigravity and the BYOR ACP runtimes prefer
+ * their own Runtime when the Computer supports model_invoke for it, falling
+ * back to Claude and then Codex when ready (for example on older Computers or
+ * runtimes without model_invoke). Invocations follow the placed Agent's
  * configured model on its own Runtime, falling back to the target Runtime's
  * catalog default on cross-Runtime fallback or when unconfigured. */
 function resolveTarget(
@@ -879,15 +880,23 @@ function resolveTarget(
   readonly wireModel?: string;
 } {
   let runtimeType: ModelInvoke["runtime_type"];
-  if (placement.runtimeType === "antigravity") {
-    if (gateway.supportsModelInvoke(placement.computerId, "antigravity")) {
-      runtimeType = "antigravity";
+  if (
+    placement.runtimeType === "antigravity" ||
+    placement.runtimeType === "gemini" ||
+    placement.runtimeType === "cursor" ||
+    placement.runtimeType === "opencode" ||
+    placement.runtimeType === "hermes"
+  ) {
+    if (
+      gateway.supportsModelInvoke(placement.computerId, placement.runtimeType)
+    ) {
+      runtimeType = placement.runtimeType;
     } else if (gateway.supportsModelInvoke(placement.computerId, "claude")) {
       runtimeType = "claude";
     } else if (gateway.supportsModelInvoke(placement.computerId, "codex")) {
       runtimeType = "codex";
     } else {
-      runtimeType = "antigravity";
+      runtimeType = placement.runtimeType;
     }
   } else {
     const preferred = placement.runtimeType;
