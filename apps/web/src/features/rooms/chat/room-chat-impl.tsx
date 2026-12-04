@@ -5,6 +5,7 @@ import { WorkItemCreateDialog } from "@/features/work-items/work-item-create-dia
 import { messageWorkItemDraft } from "@/features/work-items/work-item-create-draft";
 import { useT } from "@/i18n/use-translation";
 
+import { useRoomOutletContext } from "../room-connectivity";
 import { composerMessages } from "./composer.messages";
 import { MessageForwardDialog } from "./message-forward-dialog";
 import { RoomReadStateSync } from "./room-read-state-sync";
@@ -41,7 +42,19 @@ export function RoomChatImpl() {
     tenantId,
   } = data;
   const { currentActor, interactions, onboarding, timeline } = state;
+  const { registerComposerDraftInserter } = useRoomOutletContext();
   const markedRoomIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!registerComposerDraftInserter) return;
+    registerComposerDraftInserter((text) => {
+      if (!interactions.composerRef.current) return false;
+      interactions.composerRef.current.restoreDraft({ body: text });
+      return true;
+    });
+    return () => {
+      registerComposerDraftInserter(null);
+    };
+  }, [interactions.composerRef, registerComposerDraftInserter]);
   useEffect(() => {
     if (markedRoomIdRef.current === roomId) return;
     markedRoomIdRef.current = roomId;

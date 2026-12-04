@@ -41,6 +41,12 @@ export interface RoomOutletContext {
     messageId: string,
     presentation: TeamHubMessagePresentation,
   ) => void;
+  /** Registers the active Room chat composer draft inserter for side panels. */
+  registerComposerDraftInserter?: (
+    handler: ((text: string) => boolean) | null,
+  ) => void;
+  /** Appends a text snippet (such as a Diff review annotation) into the Room composer. */
+  insertComposerDraft?: (text: string) => boolean;
   status: RoomRealtimeStatus;
 }
 

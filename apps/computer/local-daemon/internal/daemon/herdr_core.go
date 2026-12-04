@@ -264,6 +264,22 @@ func (d *Daemon) callHerdrCore(connectionCtx, callCtx context.Context, connectio
 	if !d.herdrCoreV1.Load() {
 		return map[string]any{"status": "unavailable", "detail": "herdr_core_v1 is not enabled on this Runner Gateway connection"}, nil
 	}
+	switch name {
+	case "worktree_create":
+		return d.herdrCoreWorktreeCreate(callCtx, arguments), nil
+	case "worktree_list":
+		return d.herdrCoreWorktreeList(callCtx, arguments), nil
+	case "worktree_status":
+		return d.herdrCoreWorktreeStatus(callCtx, arguments), nil
+	case "worktree_tree":
+		return d.herdrCoreWorktreeTree(callCtx, arguments), nil
+	case "worktree_file":
+		return d.herdrCoreWorktreeFile(callCtx, arguments), nil
+	case "worktree_remove":
+		return d.herdrCoreWorktreeRemove(callCtx, arguments), nil
+	case "worktree_prune":
+		return d.herdrCoreWorktreePrune(callCtx, arguments), nil
+	}
 	if d.herdrCore == nil {
 		return map[string]any{"status": herdrcore.AnswerUnavailable, "detail": "herdr-core is not installed on this Computer"}, nil
 	}
@@ -481,24 +497,25 @@ func (d *Daemon) herdrCoreRead(ctx context.Context, arguments json.RawMessage) m
 
 func (d *Daemon) herdrCoreRun(ctx context.Context, arguments json.RawMessage) map[string]any {
 	var req struct {
-		Argv          []string          `json:"argv"`
-		Line          string            `json:"line"`
-		Template      string            `json:"template"`
-		Task          string            `json:"task"`
-		Name          string            `json:"name"`
-		Cwd           string            `json:"cwd"`
-		On            string            `json:"on"`
-		Keep          bool              `json:"keep"`
-		Labels        map[string]string `json:"labels"`
-		Parent        string            `json:"parent"`
-		RM            bool              `json:"rm"`
-		NoNotify      bool              `json:"no_notify"`
-		NoParent      bool              `json:"no_parent"`
-		OutliveParent bool              `json:"outlive_parent"`
-		Env           map[string]string `json:"env"`
-		Wait          bool              `json:"wait"`
-		Timeout       *float64          `json:"timeout"`
-		Size          json.RawMessage   `json:"size"`
+		Argv          []string              `json:"argv"`
+		Line          string                `json:"line"`
+		Template      string                `json:"template"`
+		Task          string                `json:"task"`
+		Name          string                `json:"name"`
+		Cwd           string                `json:"cwd"`
+		On            string                `json:"on"`
+		Keep          bool                  `json:"keep"`
+		Labels        map[string]string     `json:"labels"`
+		Parent        string                `json:"parent"`
+		RM            bool                  `json:"rm"`
+		NoNotify      bool                  `json:"no_notify"`
+		NoParent      bool                  `json:"no_parent"`
+		OutliveParent bool                  `json:"outlive_parent"`
+		Env           map[string]string     `json:"env"`
+		Wait          bool                  `json:"wait"`
+		Timeout       *float64              `json:"timeout"`
+		Size          json.RawMessage       `json:"size"`
+		Worktree      *herdrCoreWorktreeReq `json:"worktree"`
 	}
 	if len(arguments) > 0 && !decodes(arguments, &req) {
 		return map[string]any{"status": "invalid_arguments", "detail": "Invalid run arguments"}
@@ -554,11 +571,32 @@ func (d *Daemon) herdrCoreRun(ctx context.Context, arguments json.RawMessage) ma
 	if parent := strings.TrimSpace(req.Parent); parent != "" {
 		params.Parent = &parent
 	}
+	var createdWorktree *worktreeInfoResult
+	if req.Worktree != nil && strings.TrimSpace(req.Worktree.RepoPath) != "" {
+		if params.On != nil && !strings.EqualFold(*params.On, "local") {
+			return map[string]any{"status": "invalid_arguments", "detail": "isolated worktree creation is only supported on the local machine"}
+		}
+		wtRes, wtErrRes := d.createWorktreeForLaunch(ctx, *req.Worktree, params.Labels)
+		if wtErrRes != nil {
+			return wtErrRes
+		}
+		createdWorktree = wtRes
+		wtPath := wtRes.info.Path
+		params.Cwd = &wtPath
+		params.Labels = wtRes.labels
+	}
 	res, err := d.herdrCore.TerminalRun(ctx, params)
 	if err != nil {
+		if createdWorktree != nil {
+			d.rollbackCreatedWorktree(createdWorktree.info)
+		}
 		return herdrCoreErrorResult(err, true)
 	}
 	out := map[string]any{"terminal": serializeHerdrCoreTerminal(res.Terminal)}
+	if createdWorktree != nil {
+		bound := d.bindCreatedWorktree(ctx, createdWorktree.info, res.Terminal.Address)
+		out["worktree"] = bound
+	}
 	if res.Output != nil {
 		out["output"] = *res.Output
 	}

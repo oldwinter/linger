@@ -437,10 +437,37 @@ export interface DesktopHerdrCoreStartResult {
   readonly error?: string;
 }
 
+export type DesktopWorktreeOpenApp = "vscode" | "cursor" | "finder";
+
+export interface DesktopWorktreeOpenRequest {
+  readonly path: string;
+  readonly app: DesktopWorktreeOpenApp;
+}
+
+export type DesktopWorktreeOpenErrorCode =
+  | "INVALID_PATH"
+  | "PATH_NOT_ALLOWED"
+  | "UNSUPPORTED_APP"
+  | "NOT_FOUND"
+  | "APP_NOT_FOUND"
+  | "NOT_AVAILABLE"
+  | "OPEN_FAILED";
+
+export type DesktopWorktreeOpenResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly code: DesktopWorktreeOpenErrorCode;
+      readonly message?: string;
+    };
+
 export interface DesktopHerdrCoreApi {
   getBridge(): Promise<DesktopHerdrCoreBridgeInfo>;
   detect(): Promise<DesktopHerdrCoreDetection>;
   startServer(): Promise<DesktopHerdrCoreStartResult>;
+  openWorktreeInApp?(
+    request: DesktopWorktreeOpenRequest,
+  ): Promise<DesktopWorktreeOpenResult>;
 }
 
 // Frameless transparent Voice Mode capsules are enabled on macOS and Windows,
@@ -485,6 +512,7 @@ export const IPC = {
   herdrCoreGetBridge: "herdr-core.get-bridge",
   herdrCoreDetect: "herdr-core.detect",
   herdrCoreStartServer: "herdr-core.start-server",
+  herdrCoreOpenWorktreeInApp: "herdr-core.open-worktree-in-app",
   localModelsStorageOpenFolder: "local-models-storage.open-folder",
   localModelsStorageRevealPath: "local-models-storage.reveal-path",
   piRuntimePrewarm: "pi-runtime.prewarm",

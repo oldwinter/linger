@@ -673,29 +673,36 @@ func (e ExportDocumentResultMediaType) Valid() bool {
 
 // Defines values for HerdrCoreToolName.
 const (
-	Answer    HerdrCoreToolName = "answer"
-	DocGet    HerdrCoreToolName = "doc_get"
-	DocSet    HerdrCoreToolName = "doc_set"
-	Exec      HerdrCoreToolName = "exec"
-	FileEdit  HerdrCoreToolName = "file_edit"
-	FileRead  HerdrCoreToolName = "file_read"
-	FileWrite HerdrCoreToolName = "file_write"
-	Get       HerdrCoreToolName = "get"
-	Interrupt HerdrCoreToolName = "interrupt"
-	Keep      HerdrCoreToolName = "keep"
-	Keys      HerdrCoreToolName = "keys"
-	Kill      HerdrCoreToolName = "kill"
-	Label     HerdrCoreToolName = "label"
-	List      HerdrCoreToolName = "list"
-	Machines  HerdrCoreToolName = "machines"
-	Put       HerdrCoreToolName = "put"
-	Read      HerdrCoreToolName = "read"
-	Rm        HerdrCoreToolName = "rm"
-	Run       HerdrCoreToolName = "run"
-	Send      HerdrCoreToolName = "send"
-	Status    HerdrCoreToolName = "status"
-	Templates HerdrCoreToolName = "templates"
-	Wait      HerdrCoreToolName = "wait"
+	Answer         HerdrCoreToolName = "answer"
+	DocGet         HerdrCoreToolName = "doc_get"
+	DocSet         HerdrCoreToolName = "doc_set"
+	Exec           HerdrCoreToolName = "exec"
+	FileEdit       HerdrCoreToolName = "file_edit"
+	FileRead       HerdrCoreToolName = "file_read"
+	FileWrite      HerdrCoreToolName = "file_write"
+	Get            HerdrCoreToolName = "get"
+	Interrupt      HerdrCoreToolName = "interrupt"
+	Keep           HerdrCoreToolName = "keep"
+	Keys           HerdrCoreToolName = "keys"
+	Kill           HerdrCoreToolName = "kill"
+	Label          HerdrCoreToolName = "label"
+	List           HerdrCoreToolName = "list"
+	Machines       HerdrCoreToolName = "machines"
+	Put            HerdrCoreToolName = "put"
+	Read           HerdrCoreToolName = "read"
+	Rm             HerdrCoreToolName = "rm"
+	Run            HerdrCoreToolName = "run"
+	Send           HerdrCoreToolName = "send"
+	Status         HerdrCoreToolName = "status"
+	Templates      HerdrCoreToolName = "templates"
+	Wait           HerdrCoreToolName = "wait"
+	WorktreeCreate HerdrCoreToolName = "worktree_create"
+	WorktreeFile   HerdrCoreToolName = "worktree_file"
+	WorktreeList   HerdrCoreToolName = "worktree_list"
+	WorktreePrune  HerdrCoreToolName = "worktree_prune"
+	WorktreeRemove HerdrCoreToolName = "worktree_remove"
+	WorktreeStatus HerdrCoreToolName = "worktree_status"
+	WorktreeTree   HerdrCoreToolName = "worktree_tree"
 )
 
 // Valid indicates whether the value is a known member of the HerdrCoreToolName enum.
@@ -746,6 +753,20 @@ func (e HerdrCoreToolName) Valid() bool {
 	case Templates:
 		return true
 	case Wait:
+		return true
+	case WorktreeCreate:
+		return true
+	case WorktreeFile:
+		return true
+	case WorktreeList:
+		return true
+	case WorktreePrune:
+		return true
+	case WorktreeRemove:
+		return true
+	case WorktreeStatus:
+		return true
+	case WorktreeTree:
 		return true
 	default:
 		return false

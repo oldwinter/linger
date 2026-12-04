@@ -483,7 +483,11 @@ async function main(): Promise<void> {
     ...desktopPermissions,
   });
   const power = new PowerGuardModule(electronPower());
-  const herdrCoreBridge = new HerdrCoreBridgeModule();
+  const herdrCoreBridge = new HerdrCoreBridgeModule({
+    stateDir: path.join(userData, "worktrees"),
+    openPath: (directoryPath) => shell.openPath(directoryPath),
+    ...(process.platform === "linux" ? { openWithXdg } : {}),
+  });
   const ambientSentinel = new AmbientSentinelModule({
     storeFilePath: path.join(userData, "sentinel", "ledger.json"),
   });

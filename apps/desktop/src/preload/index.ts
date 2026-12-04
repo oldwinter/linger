@@ -158,6 +158,8 @@ const api: LingerDesktopApi = {
     getBridge: () => ipcRenderer.invoke(IPC.herdrCoreGetBridge),
     detect: () => ipcRenderer.invoke(IPC.herdrCoreDetect),
     startServer: () => ipcRenderer.invoke(IPC.herdrCoreStartServer),
+    openWorktreeInApp: (request) =>
+      ipcRenderer.invoke(IPC.herdrCoreOpenWorktreeInApp, request),
   },
   localModelsStorage: {
     openFolder: () => ipcRenderer.invoke(IPC.localModelsStorageOpenFolder),

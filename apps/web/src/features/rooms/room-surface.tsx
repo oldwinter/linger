@@ -481,6 +481,19 @@ function RoomSurfaceContent({
     scope,
   });
 
+  const composerDraftInserterRef = useRef<((text: string) => boolean) | null>(
+    null,
+  );
+  const registerComposerDraftInserter = useCallback(
+    (handler: ((text: string) => boolean) | null) => {
+      composerDraftInserterRef.current = handler;
+    },
+    [],
+  );
+  const insertComposerDraft = useCallback((text: string) => {
+    return composerDraftInserterRef.current?.(text) ?? false;
+  }, []);
+
   const roomOutletContext: RoomOutletContext = {
     prefetchPanel: prefetchRoomTaskSidebar,
     focusPanelMessageId: focusMessageId,
@@ -490,6 +503,8 @@ function RoomSurfaceContent({
     openPanelTab: openPanelTabFromRoom,
     openRoomSearch: shell?.openRoomSearch,
     recordMessagePresentation,
+    registerComposerDraftInserter,
+    insertComposerDraft,
     status: realtimeStatus,
   };
 

@@ -38,6 +38,17 @@ import {
   acceptWebSocket,
   type WebSocketServerConnection,
 } from "./ws-server.js";
+import type {
+  HerdrCoreWorktreePort,
+  WorktreeCreateInput,
+  WorktreeInfo,
+  WorktreeServiceError,
+} from "./worktree-types.js";
+
+const LABEL_WORKTREE_PATH = "linger.worktree";
+const LABEL_WORKTREE_ID = "linger.worktree_id";
+const LABEL_WORKTREE_BRANCH = "linger.worktree_branch";
+const LABEL_WORKTREE_REPO = "linger.worktree_repo";
 
 const DEFAULT_MAX_JSON_BODY_BYTES = 24 * 1024 * 1024;
 const DEFAULT_SMALL_JSON_BODY_BYTES = 2 * 1024 * 1024;
@@ -52,6 +63,7 @@ export interface HerdrCoreLocalBridgeOptions {
   readonly getAllowedOrigin?: () => string | undefined;
   readonly detectorDeps?: HerdrCoreDetectorDeps;
   readonly dialTargetOverride?: () => HerdrCoreDialTarget;
+  readonly worktreeService?: HerdrCoreWorktreePort;
   readonly log?: Logger;
 }
 
@@ -441,6 +453,47 @@ function parsePositiveInt(
   return Math.max(min, Math.min(max, parsed));
 }
 
+function parseWorktreeCreateInput(
+  raw: Record<string, unknown>,
+  labels: Record<string, string>,
+): WorktreeCreateInput {
+  const metadata: Record<string, string> = {};
+  if (
+    raw.metadata &&
+    typeof raw.metadata === "object" &&
+    !Array.isArray(raw.metadata)
+  ) {
+    for (const [k, v] of Object.entries(
+      raw.metadata as Record<string, unknown>,
+    )) {
+      if (typeof v === "string" && k.trim()) {
+        metadata[k.trim()] = v;
+      }
+    }
+  }
+  const taskId =
+    typeof raw.task_id === "string" && raw.task_id.trim()
+      ? raw.task_id.trim()
+      : labels["linger.work_item"]?.trim() || undefined;
+  return {
+    repo_path: typeof raw.repo_path === "string" ? raw.repo_path.trim() : "",
+    ...(typeof raw.base_ref === "string" && raw.base_ref.trim()
+      ? { base_ref: raw.base_ref.trim() }
+      : {}),
+    ...(typeof raw.branch === "string" && raw.branch.trim()
+      ? { branch: raw.branch.trim() }
+      : {}),
+    ...(typeof raw.slug === "string" && raw.slug.trim()
+      ? { slug: raw.slug.trim() }
+      : {}),
+    ...(taskId ? { task_id: taskId } : {}),
+    ...(typeof raw.worktree_root === "string" && raw.worktree_root.trim()
+      ? { worktree_root: raw.worktree_root.trim() }
+      : {}),
+    ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+  };
+}
+
 /**
  * Authenticated loopback HTTP + WebSocket bridge speaking `herdr-core`'s
  * JSON-RPC 2.0 and framed `terminal.attach` protocol directly over Unix socket
@@ -452,6 +505,7 @@ export class HerdrCoreLocalBridge {
   readonly #token: string;
   readonly #maxPutBytes: number;
   readonly #maxSessions: number;
+  readonly #worktreeService: HerdrCoreWorktreePort | undefined;
   readonly #sockets = new Set<Duplex>();
   readonly #activeSessions = new Set<{ close: () => void }>();
   #server: http.Server | undefined;
@@ -466,6 +520,7 @@ export class HerdrCoreLocalBridge {
       1,
       options.maxSessions ?? DEFAULT_MAX_SESSIONS,
     );
+    this.#worktreeService = options.worktreeService;
   }
 
   running(): boolean {
@@ -490,6 +545,32 @@ export class HerdrCoreLocalBridge {
     const result = await startHerdrCoreServer(this.#options.detectorDeps);
     this.#lastDetection = result.detection;
     return result;
+  }
+
+  async listActiveLocalCwds(): Promise<readonly string[]> {
+    try {
+      const { target, detection } = await this.#resolveDialTarget();
+      if (!this.#options.dialTargetOverride && !detection.running) {
+        return [];
+      }
+      const list = await callHerdrCoreRpc<TerminalListRpcResult>(
+        target,
+        "terminal.list",
+        { all: true },
+      );
+      const cwds: string[] = [];
+      for (const term of list.terminals ?? []) {
+        if (term.address.includes("/")) continue;
+        const wtLabel = term.labels?.[LABEL_WORKTREE_PATH]?.trim();
+        if (wtLabel) cwds.push(wtLabel);
+        const fgCwd = term.foreground?.cwd?.trim();
+        if (fgCwd) cwds.push(fgCwd);
+        if (term.cwd?.trim()) cwds.push(term.cwd.trim());
+      }
+      return cwds;
+    } catch {
+      return [];
+    }
   }
 
   async connectionInfo(): Promise<HerdrCoreBridgeConnectionInfo> {
@@ -764,6 +845,11 @@ export class HerdrCoreLocalBridge {
       return;
     }
 
+    if (subPath === "/worktrees" || subPath.startsWith("/worktrees/")) {
+      await this.#dispatchWorktreeHttp(req, res, subPath, query, extraHeaders);
+      return;
+    }
+
     const { target, detection } = await this.#resolveDialTarget();
     if (!this.#options.dialTargetOverride && !detection.running) {
       writeError(
@@ -848,12 +934,102 @@ export class HerdrCoreLocalBridge {
           }
         }
 
-        const created = await callHerdrCoreRpc(
-          target,
-          "terminal.run",
-          rpcParams,
+        const rawWorktree =
+          b.worktree &&
+          typeof b.worktree === "object" &&
+          !Array.isArray(b.worktree)
+            ? (b.worktree as Record<string, unknown>)
+            : null;
+        let createdWorktree: WorktreeInfo | undefined;
+        if (
+          rawWorktree &&
+          typeof rawWorktree.repo_path === "string" &&
+          rawWorktree.repo_path.trim()
+        ) {
+          if (typeof rpcParams.on === "string" && rpcParams.on.length > 0) {
+            writeError(
+              res,
+              400,
+              "INVALID_REQUEST",
+              "Isolated worktree creation is only supported on the local machine.",
+              extraHeaders,
+            );
+            return;
+          }
+          const worktreeService = this.#worktreeService;
+          if (!worktreeService) {
+            writeError(
+              res,
+              503,
+              "WORKTREE_UNAVAILABLE",
+              "Worktree service is not configured on this bridge.",
+              extraHeaders,
+            );
+            return;
+          }
+          const existingLabels =
+            rpcParams.labels && typeof rpcParams.labels === "object"
+              ? { ...(rpcParams.labels as Record<string, string>) }
+              : {};
+          const wtRes = await worktreeService.createWorktree(
+            parseWorktreeCreateInput(rawWorktree, existingLabels),
+          );
+          if (!wtRes.ok) {
+            writeError(
+              res,
+              wtRes.status,
+              wtRes.code,
+              wtRes.message,
+              extraHeaders,
+            );
+            return;
+          }
+          createdWorktree = wtRes.data;
+          rpcParams.cwd = createdWorktree.path;
+          rpcParams.labels = {
+            ...existingLabels,
+            [LABEL_WORKTREE_PATH]: createdWorktree.path,
+            [LABEL_WORKTREE_ID]: createdWorktree.id,
+            [LABEL_WORKTREE_BRANCH]: createdWorktree.branch,
+            [LABEL_WORKTREE_REPO]: createdWorktree.repo_path,
+          };
+        }
+
+        let created: HerdrCoreTerminal;
+        try {
+          created = await callHerdrCoreRpc<HerdrCoreTerminal>(
+            target,
+            "terminal.run",
+            rpcParams,
+          );
+        } catch (runError) {
+          if (createdWorktree && this.#worktreeService) {
+            await this.#worktreeService
+              .removeWorktree({
+                repo_path: createdWorktree.repo_path,
+                path: createdWorktree.path,
+                force: true,
+                delete_branch: true,
+              })
+              .catch(() => undefined);
+          }
+          throw runError;
+        }
+        if (createdWorktree && created.address && this.#worktreeService) {
+          const bound = await this.#worktreeService.bindTerminal(
+            createdWorktree.path,
+            created.address,
+          );
+          createdWorktree = bound.ok ? bound.data : createdWorktree;
+        }
+        writeJson(
+          res,
+          200,
+          createdWorktree
+            ? { terminal: created, worktree: createdWorktree }
+            : { terminal: created },
+          extraHeaders,
         );
-        writeJson(res, 200, { terminal: created }, extraHeaders);
         return;
       }
 
@@ -1337,6 +1513,449 @@ export class HerdrCoreLocalBridge {
       const mapped = mapRpcError(error);
       writeError(res, mapped.status, mapped.code, mapped.message, extraHeaders);
     }
+  }
+
+  async #resolveWorktreeTargetPath(
+    rawPath: string | null | undefined,
+    rawAddress: string | null | undefined,
+  ): Promise<
+    { readonly ok: true; readonly path: string } | WorktreeServiceError
+  > {
+    const trimmedPath = rawPath?.trim();
+    if (trimmedPath) {
+      return { ok: true, path: trimmedPath };
+    }
+    const address = rawAddress?.trim();
+    if (!address) {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_REQUEST",
+        message: "path or address is required.",
+      };
+    }
+    if (address.includes("/")) {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_REQUEST",
+        message: "Worktree inspection is only supported for local terminals.",
+      };
+    }
+    try {
+      const { target, detection } = await this.#resolveDialTarget();
+      if (this.#options.dialTargetOverride || detection.running) {
+        const term = await callHerdrCoreRpc<HerdrCoreTerminal>(
+          target,
+          "terminal.get",
+          { terminal: address },
+        );
+        const wtLabel = term.labels?.[LABEL_WORKTREE_PATH]?.trim();
+        if (wtLabel) return { ok: true, path: wtLabel };
+        const fgCwd = term.foreground?.cwd?.trim();
+        if (fgCwd) return { ok: true, path: fgCwd };
+        if (term.cwd?.trim()) return { ok: true, path: term.cwd.trim() };
+      }
+    } catch {
+      // Fall back to tracked ledger binding if terminal has exited.
+    }
+    const tracked = this.#worktreeService?.findByTerminal(address);
+    if (tracked?.path) {
+      return { ok: true, path: tracked.path };
+    }
+    return {
+      ok: false,
+      status: 404,
+      code: "NOT_FOUND",
+      message: `Could not resolve a local working directory for terminal ${address}.`,
+    };
+  }
+
+  async #dispatchWorktreeHttp(
+    req: IncomingMessage,
+    res: ServerResponse,
+    subPath: string,
+    query: URLSearchParams,
+    extraHeaders: OutgoingHttpHeaders,
+  ): Promise<void> {
+    const worktreeService = this.#worktreeService;
+    if (!worktreeService) {
+      writeError(
+        res,
+        503,
+        "WORKTREE_UNAVAILABLE",
+        "Worktree service is not configured on this bridge.",
+        extraHeaders,
+      );
+      return;
+    }
+    const method = (req.method ?? "GET").toUpperCase();
+
+    if (subPath === "/worktrees" && method === "GET") {
+      let repoPath = query.get("repo_path")?.trim() || undefined;
+      const address = query.get("address")?.trim() || undefined;
+      if (!repoPath && address) {
+        const resolved = await this.#resolveWorktreeTargetPath(null, address);
+        if (!resolved.ok) {
+          writeError(
+            res,
+            resolved.status,
+            resolved.code,
+            resolved.message,
+            extraHeaders,
+          );
+          return;
+        }
+        repoPath = resolved.path;
+      }
+      const listed = await worktreeService.listWorktrees(repoPath);
+      if (!listed.ok) {
+        writeError(
+          res,
+          listed.status,
+          listed.code,
+          listed.message,
+          extraHeaders,
+        );
+        return;
+      }
+      writeJson(res, 200, { worktrees: listed.data }, extraHeaders);
+      return;
+    }
+
+    if (subPath === "/worktrees" && method === "POST") {
+      const body = await readJsonBody(req, DEFAULT_SMALL_JSON_BODY_BYTES);
+      if (!body.ok) {
+        writeError(res, body.status, body.code, body.message, extraHeaders);
+        return;
+      }
+      const b = body.data;
+      const repoPath =
+        typeof b.repo_path === "string" ? b.repo_path.trim() : "";
+      if (!repoPath) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "repo_path is required.",
+          extraHeaders,
+        );
+        return;
+      }
+      const launch =
+        b.launch && typeof b.launch === "object" && !Array.isArray(b.launch)
+          ? (b.launch as Record<string, unknown>)
+          : null;
+      const launchLabels =
+        launch?.labels &&
+        typeof launch.labels === "object" &&
+        !Array.isArray(launch.labels)
+          ? { ...(launch.labels as Record<string, string>) }
+          : {};
+      const createdWt = await worktreeService.createWorktree(
+        parseWorktreeCreateInput(b, launchLabels),
+      );
+      if (!createdWt.ok) {
+        writeError(
+          res,
+          createdWt.status,
+          createdWt.code,
+          createdWt.message,
+          extraHeaders,
+        );
+        return;
+      }
+      if (!launch) {
+        writeJson(res, 201, { worktree: createdWt.data }, extraHeaders);
+        return;
+      }
+
+      const { target, detection } = await this.#resolveDialTarget();
+      if (!this.#options.dialTargetOverride && !detection.running) {
+        await worktreeService
+          .removeWorktree({
+            repo_path: createdWt.data.repo_path,
+            path: createdWt.data.path,
+            force: true,
+            delete_branch: true,
+          })
+          .catch(() => undefined);
+        writeError(
+          res,
+          503,
+          "HERDR_CORE_UNAVAILABLE",
+          detection.installed
+            ? "herdr-core is installed but not running."
+            : detection.installHint,
+          extraHeaders,
+        );
+        return;
+      }
+
+      const rpcParams: Record<string, unknown> = {
+        cwd: createdWt.data.path,
+        labels: {
+          ...launchLabels,
+          [LABEL_WORKTREE_PATH]: createdWt.data.path,
+          [LABEL_WORKTREE_ID]: createdWt.data.id,
+          [LABEL_WORKTREE_BRANCH]: createdWt.data.branch,
+          [LABEL_WORKTREE_REPO]: createdWt.data.repo_path,
+        },
+      };
+      if (Array.isArray(launch.argv)) {
+        rpcParams.argv = launch.argv;
+      } else if (
+        typeof launch.template === "string" &&
+        launch.template.trim()
+      ) {
+        rpcParams.argv =
+          typeof launch.task === "string" && launch.task.trim()
+            ? [launch.template.trim(), launch.task]
+            : [launch.template.trim()];
+      }
+      if (typeof launch.line === "string" && launch.line.trim()) {
+        rpcParams.line = launch.line;
+      }
+      if (typeof launch.name === "string" && launch.name.trim()) {
+        rpcParams.name = launch.name.trim();
+      }
+      if (typeof launch.keep === "boolean") rpcParams.keep = launch.keep;
+      if (typeof launch.parent === "string" && launch.parent.trim()) {
+        rpcParams.parent = launch.parent.trim();
+      }
+      if (typeof launch.rm === "boolean") rpcParams.rm = launch.rm;
+      if (typeof launch.no_notify === "boolean") {
+        rpcParams.no_notify = launch.no_notify;
+      }
+
+      try {
+        const terminal = await callHerdrCoreRpc<HerdrCoreTerminal>(
+          target,
+          "terminal.run",
+          rpcParams,
+        );
+        const bound = terminal.address
+          ? await worktreeService.bindTerminal(
+              createdWt.data.path,
+              terminal.address,
+            )
+          : { ok: true as const, data: createdWt.data };
+        writeJson(
+          res,
+          201,
+          {
+            worktree: bound.ok ? bound.data : createdWt.data,
+            terminal,
+          },
+          extraHeaders,
+        );
+      } catch (error) {
+        await worktreeService
+          .removeWorktree({
+            repo_path: createdWt.data.repo_path,
+            path: createdWt.data.path,
+            force: true,
+            delete_branch: true,
+          })
+          .catch(() => undefined);
+        const mapped = mapRpcError(error);
+        writeError(
+          res,
+          mapped.status,
+          mapped.code,
+          mapped.message,
+          extraHeaders,
+        );
+      }
+      return;
+    }
+
+    if (subPath === "/worktrees/status" && method === "GET") {
+      const targetPath = await this.#resolveWorktreeTargetPath(
+        query.get("path"),
+        query.get("address"),
+      );
+      if (!targetPath.ok) {
+        writeError(
+          res,
+          targetPath.status,
+          targetPath.code,
+          targetPath.message,
+          extraHeaders,
+        );
+        return;
+      }
+      const result = await worktreeService.inspectStatus(targetPath.path, {
+        diffPath: query.get("diff_path"),
+        staged: parseBooleanParam(query.get("staged"), false),
+        includePr: parseBooleanParam(query.get("include_pr"), true),
+      });
+      if (!result.ok) {
+        writeError(
+          res,
+          result.status,
+          result.code,
+          result.message,
+          extraHeaders,
+        );
+        return;
+      }
+      writeJson(res, 200, result.data, extraHeaders);
+      return;
+    }
+
+    if (subPath === "/worktrees/tree" && method === "GET") {
+      const targetPath = await this.#resolveWorktreeTargetPath(
+        query.get("path"),
+        query.get("address"),
+      );
+      if (!targetPath.ok) {
+        writeError(
+          res,
+          targetPath.status,
+          targetPath.code,
+          targetPath.message,
+          extraHeaders,
+        );
+        return;
+      }
+      const result = worktreeService.inspectTree(
+        targetPath.path,
+        query.get("rel_path"),
+        query.get("q"),
+      );
+      if (!result.ok) {
+        writeError(
+          res,
+          result.status,
+          result.code,
+          result.message,
+          extraHeaders,
+        );
+        return;
+      }
+      writeJson(res, 200, result.data, extraHeaders);
+      return;
+    }
+
+    if (subPath === "/worktrees/file" && method === "GET") {
+      const targetPath = await this.#resolveWorktreeTargetPath(
+        query.get("path"),
+        query.get("address"),
+      );
+      if (!targetPath.ok) {
+        writeError(
+          res,
+          targetPath.status,
+          targetPath.code,
+          targetPath.message,
+          extraHeaders,
+        );
+        return;
+      }
+      const relPath = query.get("rel_path");
+      if (!relPath?.trim()) {
+        writeError(
+          res,
+          400,
+          "INVALID_REQUEST",
+          "Missing required query parameter: rel_path.",
+          extraHeaders,
+        );
+        return;
+      }
+      const maxBytesRaw = query.get("max_bytes");
+      const maxBytes = maxBytesRaw
+        ? parsePositiveInt(maxBytesRaw, 262_144, 1_024, 262_144)
+        : undefined;
+      const result = worktreeService.inspectFile(
+        targetPath.path,
+        relPath,
+        maxBytes,
+      );
+      if (!result.ok) {
+        writeError(
+          res,
+          result.status,
+          result.code,
+          result.message,
+          extraHeaders,
+        );
+        return;
+      }
+      writeJson(res, 200, result.data, extraHeaders);
+      return;
+    }
+
+    if (subPath === "/worktrees/remove" && method === "POST") {
+      const body = await readJsonBody(req, DEFAULT_SMALL_JSON_BODY_BYTES);
+      if (!body.ok) {
+        writeError(res, body.status, body.code, body.message, extraHeaders);
+        return;
+      }
+      const targetPath = await this.#resolveWorktreeTargetPath(
+        typeof body.data.path === "string" ? body.data.path : null,
+        typeof body.data.address === "string" ? body.data.address : null,
+      );
+      if (!targetPath.ok) {
+        writeError(
+          res,
+          targetPath.status,
+          targetPath.code,
+          targetPath.message,
+          extraHeaders,
+        );
+        return;
+      }
+      const result = await worktreeService.removeWorktree({
+        repo_path:
+          typeof body.data.repo_path === "string"
+            ? body.data.repo_path
+            : undefined,
+        path: targetPath.path,
+        force: body.data.force === true,
+        delete_branch: body.data.delete_branch === true,
+      });
+      if (!result.ok) {
+        writeError(
+          res,
+          result.status,
+          result.code,
+          result.message,
+          extraHeaders,
+        );
+        return;
+      }
+      writeJson(res, 200, result.data, extraHeaders);
+      return;
+    }
+
+    if (subPath === "/worktrees/prune" && method === "POST") {
+      const body = await readJsonBody(req, DEFAULT_SMALL_JSON_BODY_BYTES);
+      if (!body.ok) {
+        writeError(res, body.status, body.code, body.message, extraHeaders);
+        return;
+      }
+      const repoPath =
+        typeof body.data.repo_path === "string"
+          ? body.data.repo_path.trim()
+          : undefined;
+      const result = await worktreeService.pruneWorktrees(repoPath);
+      if (!result.ok) {
+        writeError(
+          res,
+          result.status,
+          result.code,
+          result.message,
+          extraHeaders,
+        );
+        return;
+      }
+      writeJson(res, 200, result.data, extraHeaders);
+      return;
+    }
+
+    writeError(res, 404, "NOT_FOUND", "Not found.", extraHeaders);
   }
 
   async #handleStatus(

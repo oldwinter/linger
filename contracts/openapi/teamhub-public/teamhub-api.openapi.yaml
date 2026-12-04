@@ -5838,6 +5838,18 @@ paths:
     $ref: '../paths/web-herdr-core.yaml#/doc'
   /api/v1/computers/{computerId}/herdr-core/attach:
     $ref: '../paths/web-herdr-core.yaml#/attach'
+  /api/v1/computers/{computerId}/herdr-core/worktrees:
+    $ref: '../paths/web-herdr-core.yaml#/worktrees'
+  /api/v1/computers/{computerId}/herdr-core/worktrees/status:
+    $ref: '../paths/web-herdr-core.yaml#/worktreeStatus'
+  /api/v1/computers/{computerId}/herdr-core/worktrees/tree:
+    $ref: '../paths/web-herdr-core.yaml#/worktreeTree'
+  /api/v1/computers/{computerId}/herdr-core/worktrees/file:
+    $ref: '../paths/web-herdr-core.yaml#/worktreeFile'
+  /api/v1/computers/{computerId}/herdr-core/worktrees/remove:
+    $ref: '../paths/web-herdr-core.yaml#/worktreeRemove'
+  /api/v1/computers/{computerId}/herdr-core/worktrees/prune:
+    $ref: '../paths/web-herdr-core.yaml#/worktreePrune'
   /v0/local-benchmarks/submissions:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/benchmarkSubmissions'
   /v0/local-benchmarks/leaderboard:

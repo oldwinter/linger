@@ -65,8 +65,10 @@
 ## Structure
 
 - `local-daemon/` is a Go module. Its `internal/daemon` owns the daemon
-  lifecycle; `internal/process`, `internal/provider`, and `internal/workspace`
-  contain local execution mechanics; `internal/telemetry` implements the
+  lifecycle; `internal/process`, `internal/provider`, `internal/workspace`, and
+  `internal/worktree` (isolated Git worktree lifecycle, confined file/diff
+  inspection, and sensitive-file filtering paired with `herdr-core`) contain
+  local execution mechanics; `internal/telemetry` implements the
   pure-Go (`CGO_ENABLED=0`) rootless host hardware and loopback `llama-server`
   inference telemetry collector (stripping all prompt/completion text at the
   collector boundary and returning `null` for sensors unavailable without

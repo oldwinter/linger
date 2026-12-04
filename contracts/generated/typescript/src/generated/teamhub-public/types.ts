@@ -4850,6 +4850,121 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/v1/computers/{computerId}/herdr-core/worktrees": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List Git worktrees tracked on an owned Local Computer. */
+    get: operations["listHerdrCoreWorktrees"];
+    put?: never;
+    /** Create an isolated Git worktree and optionally launch a herdr-core terminal in it. */
+    post: operations["createHerdrCoreWorktree"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/worktrees/status": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read Git status, changed files, bounded unified diff, and optional PR metadata for a worktree or local terminal. */
+    get: operations["getHerdrCoreWorktreeStatus"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/worktrees/tree": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List read-only directory entries or search paths inside a confined worktree root. */
+    get: operations["listHerdrCoreWorktreeTree"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/worktrees/file": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read a bounded, read-only preview of one confined file inside a worktree. */
+    get: operations["readHerdrCoreWorktreeFile"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/worktrees/remove": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Remove an isolated Git worktree (refusing dirty removal unless force is true). */
+    post: operations["removeHerdrCoreWorktree"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/v1/computers/{computerId}/herdr-core/worktrees/prune": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Prune stale Git worktree metadata entries on an owned Local Computer. */
+    post: operations["pruneHerdrCoreWorktrees"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/local-benchmarks/submissions": {
     parameters: {
       query?: never;
@@ -11270,6 +11385,17 @@ export interface components {
       terminals: components["schemas"]["HerdrCoreTerminal"][];
       machines: components["schemas"]["HerdrCoreMachine"][];
     };
+    HerdrCoreWorktreeCreateSpec: {
+      repo_path: string;
+      base_ref?: string;
+      branch?: string;
+      slug?: string;
+      task_id?: string;
+      worktree_root?: string;
+      metadata?: {
+        [key: string]: string;
+      };
+    };
     HerdrCoreCreateTerminalRequest: {
       argv?: string[];
       line?: string;
@@ -11287,9 +11413,39 @@ export interface components {
       no_notify?: boolean;
       /** @description Initial PTY size, such as COLSxROWS string (for example 120x36) or {cols, rows}. */
       size?: unknown;
+      worktree?: components["schemas"]["HerdrCoreWorktreeCreateSpec"];
+    };
+    HerdrCoreWorktreePR: {
+      number: number;
+      title: string;
+      url: string;
+      state: string;
+      head_ref_name?: string;
+      base_ref_name?: string;
+      is_draft: boolean;
+    };
+    HerdrCoreWorktreeInfo: {
+      id: string;
+      repo_path: string;
+      path: string;
+      branch: string;
+      base_ref?: string;
+      head_sha?: string;
+      slug?: string;
+      task_id?: string;
+      terminal_address?: string;
+      pr?: components["schemas"]["HerdrCoreWorktreePR"] | null;
+      dirty_count: number;
+      is_main: boolean;
+      managed: boolean;
+      created_at?: string;
+      metadata?: {
+        [key: string]: string;
+      };
     };
     HerdrCoreTerminalResponse: {
       terminal: components["schemas"]["HerdrCoreTerminal"];
+      worktree?: components["schemas"]["HerdrCoreWorktreeInfo"];
     };
     HerdrCoreTerminalDeleteResponse: {
       removed: boolean;
@@ -11391,6 +11547,113 @@ export interface components {
     HerdrCoreDocPutResponse: {
       /** Format: int64 */
       version: number;
+    };
+    HerdrCoreWorktreeListResponse: {
+      worktrees: components["schemas"]["HerdrCoreWorktreeInfo"][];
+    };
+    HerdrCoreWorktreeLaunchSpec: {
+      argv?: string[];
+      line?: string;
+      template?: string;
+      task?: string;
+      name?: string;
+      keep?: boolean;
+      labels?: {
+        [key: string]: string;
+      };
+      parent?: string;
+      rm?: boolean;
+      no_notify?: boolean;
+    };
+    HerdrCoreWorktreeCreateRequest: {
+      repo_path: string;
+      base_ref?: string;
+      branch?: string;
+      slug?: string;
+      task_id?: string;
+      worktree_root?: string;
+      metadata?: {
+        [key: string]: string;
+      };
+      launch?: components["schemas"]["HerdrCoreWorktreeLaunchSpec"];
+    };
+    HerdrCoreWorktreeCreateResponse: {
+      worktree: components["schemas"]["HerdrCoreWorktreeInfo"];
+      terminal?: components["schemas"]["HerdrCoreTerminal"];
+    };
+    HerdrCoreWorktreeFileChange: {
+      path: string;
+      orig_path?: string;
+      index_status: string;
+      worktree_status: string;
+      staged: boolean;
+      untracked: boolean;
+      additions?: number;
+      deletions?: number;
+    };
+    HerdrCoreWorktreeStatusResponse: {
+      worktree: components["schemas"]["HerdrCoreWorktreeInfo"];
+      is_git: boolean;
+      branch: string;
+      head_sha: string;
+      head_subject: string;
+      ahead: number;
+      behind: number;
+      dirty_count: number;
+      files: components["schemas"]["HerdrCoreWorktreeFileChange"][];
+      diff_path: string;
+      staged: boolean;
+      diff: string;
+      diff_truncated: boolean;
+      pr?: components["schemas"]["HerdrCoreWorktreePR"] | null;
+    };
+    HerdrCoreWorktreeTreeEntry: {
+      name: string;
+      path: string;
+      /** @enum {string} */
+      kind: "dir" | "file";
+      /** Format: int64 */
+      size_bytes: number;
+      modified_at: string;
+      restricted: boolean;
+    };
+    HerdrCoreWorktreeTreeResponse: {
+      worktree_path: string;
+      path: string;
+      parent_path: string;
+      entries: components["schemas"]["HerdrCoreWorktreeTreeEntry"][];
+      total_entries: number;
+      truncated: boolean;
+    };
+    HerdrCoreWorktreeFileResponse: {
+      worktree_path: string;
+      path: string;
+      name: string;
+      /** Format: int64 */
+      size_bytes: number;
+      line_count: number;
+      language: string;
+      is_binary: boolean;
+      truncated: boolean;
+      content: string;
+    };
+    HerdrCoreWorktreeRemoveRequest: {
+      repo_path?: string;
+      path?: string;
+      address?: string;
+      force?: boolean;
+      delete_branch?: boolean;
+    };
+    HerdrCoreWorktreeRemoveResponse: {
+      removed: boolean;
+      path: string;
+    };
+    HerdrCoreWorktreePruneRequest: {
+      repo_path?: string;
+    };
+    HerdrCoreWorktreePruneResponse: {
+      pruned_repos: string[];
+      removed_paths: string[];
     };
     /** @enum {string} */
     BenchmarkHardwareClass:
@@ -20438,6 +20701,303 @@ export interface operations {
       409: components["responses"]["Conflict"];
       502: components["responses"]["BadGateway"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listHerdrCoreWorktrees: {
+    parameters: {
+      query?: {
+        repo_path?: string;
+        address?: string;
+      };
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Matching Git worktrees. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreWorktreeListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description The Computer did not answer within the request deadline. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  createHerdrCoreWorktree: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["HerdrCoreWorktreeCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description Created Git worktree and optional started terminal. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreWorktreeCreateResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description The Computer did not answer within the request deadline. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  getHerdrCoreWorktreeStatus: {
+    parameters: {
+      query?: {
+        path?: string;
+        address?: string;
+        diff_path?: string;
+        staged?: boolean;
+        include_pr?: boolean;
+      };
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Worktree Git status and unified diff. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreWorktreeStatusResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description The Computer did not answer within the request deadline. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  listHerdrCoreWorktreeTree: {
+    parameters: {
+      query?: {
+        path?: string;
+        address?: string;
+        rel_path?: string;
+        q?: string;
+      };
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Confined directory listing. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreWorktreeTreeResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description The Computer did not answer within the request deadline. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  readHerdrCoreWorktreeFile: {
+    parameters: {
+      query: {
+        path?: string;
+        address?: string;
+        rel_path: string;
+        max_bytes?: number;
+      };
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Bounded file preview. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreWorktreeFileResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description The Computer did not answer within the request deadline. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  removeHerdrCoreWorktree: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["HerdrCoreWorktreeRemoveRequest"];
+      };
+    };
+    responses: {
+      /** @description Worktree removed. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreWorktreeRemoveResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description The Computer did not answer within the request deadline. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  pruneHerdrCoreWorktrees: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["HerdrCoreWorktreePruneRequest"];
+      };
+    };
+    responses: {
+      /** @description Stale worktrees pruned. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HerdrCoreWorktreePruneResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description The Computer did not answer within the request deadline. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
     };
   };
   submitLocalBenchmark: {

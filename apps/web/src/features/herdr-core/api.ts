@@ -25,6 +25,18 @@ import type {
   HerdrCoreTerminalsQuery,
   HerdrCoreTerminalsResponse,
   HerdrCoreTransportMode,
+  HerdrCoreWorktreeCreateRequest,
+  HerdrCoreWorktreeCreateResponse,
+  HerdrCoreWorktreeFileQuery,
+  HerdrCoreWorktreeFileResponse,
+  HerdrCoreWorktreeListResponse,
+  HerdrCoreWorktreePruneResponse,
+  HerdrCoreWorktreeRemoveRequest,
+  HerdrCoreWorktreeRemoveResponse,
+  HerdrCoreWorktreeStatusQuery,
+  HerdrCoreWorktreeStatusResponse,
+  HerdrCoreWorktreeTreeQuery,
+  HerdrCoreWorktreeTreeResponse,
 } from "./types";
 
 export type HerdrCoreApiErrorKind =
@@ -109,6 +121,29 @@ export interface HerdrCoreClient {
     value: unknown,
     options?: { readonly on?: string; readonly version?: number },
   ): Promise<{ readonly version: number }>;
+  listWorktrees?(
+    query?: { readonly repo_path?: string; readonly address?: string },
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreWorktreeListResponse>;
+  createWorktree?(
+    input: HerdrCoreWorktreeCreateRequest,
+  ): Promise<HerdrCoreWorktreeCreateResponse>;
+  getWorktreeStatus?(
+    query: HerdrCoreWorktreeStatusQuery,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreWorktreeStatusResponse>;
+  getWorktreeTree?(
+    query: HerdrCoreWorktreeTreeQuery,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreWorktreeTreeResponse>;
+  getWorktreeFile?(
+    query: HerdrCoreWorktreeFileQuery,
+    signal?: AbortSignal,
+  ): Promise<HerdrCoreWorktreeFileResponse>;
+  removeWorktree?(
+    input: HerdrCoreWorktreeRemoveRequest,
+  ): Promise<HerdrCoreWorktreeRemoveResponse>;
+  pruneWorktrees?(repoPath?: string): Promise<HerdrCoreWorktreePruneResponse>;
   buildAttachWsUrl(params: {
     readonly address: string;
     readonly cols: number;
@@ -417,6 +452,14 @@ export function createHerdrCoreClient(
                   ...input,
                   argv: input.argv ? [...input.argv] : undefined,
                   labels: input.labels ? { ...input.labels } : undefined,
+                  worktree: input.worktree
+                    ? {
+                        ...input.worktree,
+                        metadata: input.worktree.metadata
+                          ? { ...input.worktree.metadata }
+                          : undefined,
+                      }
+                    : undefined,
                 },
               },
             ),
@@ -610,6 +653,175 @@ export function createHerdrCoreClient(
               },
             },
           ),
+    listWorktrees: (query, signal) =>
+      teamHubApi
+        ? runTeamHub<HerdrCoreWorktreeListResponse>(() =>
+            teamHubApi.GET(
+              "/api/v1/computers/{computerId}/herdr-core/worktrees",
+              {
+                params: {
+                  path: { computerId },
+                  query: {
+                    repo_path: query?.repo_path || undefined,
+                    address: query?.address || undefined,
+                  },
+                },
+                signal,
+              },
+            ),
+          )
+        : requestJson<HerdrCoreWorktreeListResponse>("/worktrees", {
+            query: {
+              repo_path: query?.repo_path,
+              address: query?.address,
+            },
+            signal,
+          }),
+    createWorktree: (input) =>
+      teamHubApi
+        ? runTeamHub<HerdrCoreWorktreeCreateResponse>(() =>
+            teamHubApi.POST(
+              "/api/v1/computers/{computerId}/herdr-core/worktrees",
+              {
+                params: { path: { computerId } },
+                body: {
+                  ...input,
+                  metadata: input.metadata ? { ...input.metadata } : undefined,
+                  launch: input.launch
+                    ? {
+                        ...input.launch,
+                        argv: input.launch.argv
+                          ? [...input.launch.argv]
+                          : undefined,
+                        labels: input.launch.labels
+                          ? { ...input.launch.labels }
+                          : undefined,
+                      }
+                    : undefined,
+                },
+              },
+            ),
+          )
+        : requestJson<HerdrCoreWorktreeCreateResponse>("/worktrees", {
+            method: "POST",
+            body: input,
+          }),
+    getWorktreeStatus: (query, signal) =>
+      teamHubApi
+        ? runTeamHub<HerdrCoreWorktreeStatusResponse>(() =>
+            teamHubApi.GET(
+              "/api/v1/computers/{computerId}/herdr-core/worktrees/status",
+              {
+                params: {
+                  path: { computerId },
+                  query: {
+                    path: query.path || undefined,
+                    address: query.address || undefined,
+                    diff_path: query.diff_path || undefined,
+                    staged: query.staged,
+                    include_pr: query.include_pr,
+                  },
+                },
+                signal,
+              },
+            ),
+          )
+        : requestJson<HerdrCoreWorktreeStatusResponse>("/worktrees/status", {
+            query: {
+              path: query.path,
+              address: query.address,
+              diff_path: query.diff_path,
+              staged: query.staged,
+              include_pr: query.include_pr,
+            },
+            signal,
+          }),
+    getWorktreeTree: (query, signal) =>
+      teamHubApi
+        ? runTeamHub<HerdrCoreWorktreeTreeResponse>(() =>
+            teamHubApi.GET(
+              "/api/v1/computers/{computerId}/herdr-core/worktrees/tree",
+              {
+                params: {
+                  path: { computerId },
+                  query: {
+                    path: query.path || undefined,
+                    address: query.address || undefined,
+                    rel_path: query.rel_path || undefined,
+                    q: query.q || undefined,
+                  },
+                },
+                signal,
+              },
+            ),
+          )
+        : requestJson<HerdrCoreWorktreeTreeResponse>("/worktrees/tree", {
+            query: {
+              path: query.path,
+              address: query.address,
+              rel_path: query.rel_path,
+              q: query.q,
+            },
+            signal,
+          }),
+    getWorktreeFile: (query, signal) =>
+      teamHubApi
+        ? runTeamHub<HerdrCoreWorktreeFileResponse>(() =>
+            teamHubApi.GET(
+              "/api/v1/computers/{computerId}/herdr-core/worktrees/file",
+              {
+                params: {
+                  path: { computerId },
+                  query: {
+                    path: query.path || undefined,
+                    address: query.address || undefined,
+                    rel_path: query.rel_path,
+                    max_bytes: query.max_bytes,
+                  },
+                },
+                signal,
+              },
+            ),
+          )
+        : requestJson<HerdrCoreWorktreeFileResponse>("/worktrees/file", {
+            query: {
+              path: query.path,
+              address: query.address,
+              rel_path: query.rel_path,
+              max_bytes: query.max_bytes,
+            },
+            signal,
+          }),
+    removeWorktree: (input) =>
+      teamHubApi
+        ? runTeamHub<HerdrCoreWorktreeRemoveResponse>(() =>
+            teamHubApi.POST(
+              "/api/v1/computers/{computerId}/herdr-core/worktrees/remove",
+              {
+                params: { path: { computerId } },
+                body: input,
+              },
+            ),
+          )
+        : requestJson<HerdrCoreWorktreeRemoveResponse>("/worktrees/remove", {
+            method: "POST",
+            body: input,
+          }),
+    pruneWorktrees: (repoPath) =>
+      teamHubApi
+        ? runTeamHub<HerdrCoreWorktreePruneResponse>(() =>
+            teamHubApi.POST(
+              "/api/v1/computers/{computerId}/herdr-core/worktrees/prune",
+              {
+                params: { path: { computerId } },
+                body: repoPath ? { repo_path: repoPath } : {},
+              },
+            ),
+          )
+        : requestJson<HerdrCoreWorktreePruneResponse>("/worktrees/prune", {
+            method: "POST",
+            body: repoPath ? { repo_path: repoPath } : {},
+          }),
     buildAttachWsUrl: (params) => {
       const url = new URL(`${wsBase}/attach`);
       url.searchParams.set("address", params.address);

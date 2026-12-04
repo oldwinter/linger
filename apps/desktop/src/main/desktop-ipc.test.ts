@@ -181,6 +181,7 @@ const fixture = async (
         installHint: "",
       },
     })),
+    openWorktreeInApp: vi.fn(async () => ({ ok: true as const })),
   };
   const piPrewarmer = {
     prewarm: vi.fn(),
@@ -886,6 +887,37 @@ describe("DesktopIpcModule herdrCore", () => {
     expect(f.herdrCoreBridge.getConnectionInfo).toHaveBeenCalledOnce();
     expect(f.herdrCoreBridge.detect).toHaveBeenCalledOnce();
     expect(f.herdrCoreBridge.startServer).toHaveBeenCalledOnce();
+
+    expect(
+      await f.invoke(IPC.herdrCoreOpenWorktreeInApp, SERVER, {
+        path: "/tmp/wt-1",
+        app: "vscode",
+      }),
+    ).toEqual({ ok: true });
+    expect(f.herdrCoreBridge.openWorktreeInApp).toHaveBeenCalledWith({
+      path: "/tmp/wt-1",
+      app: "vscode",
+    });
+
+    expect(
+      await f.invoke(IPC.herdrCoreOpenWorktreeInApp, SERVER, {
+        path: "/tmp/wt-1",
+        app: "bash",
+      }),
+    ).toMatchObject({ ok: false, code: "INVALID_PATH" });
+
+    expect(() =>
+      f.invoke(IPC.herdrCoreOpenWorktreeInApp, "https://evil.example.com", {
+        path: "/tmp/wt-1",
+        app: "cursor",
+      }),
+    ).toThrow("Not allowed");
+    expect(() =>
+      f.invokeSubframe(IPC.herdrCoreOpenWorktreeInApp, SERVER, {
+        path: "/tmp/wt-1",
+        app: "finder",
+      }),
+    ).toThrow("Not allowed");
     await f.host.stop("quit");
   });
 });

@@ -21,6 +21,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/worktree"
 )
 
 // SelfUpdater receives the Gateway signals that drive a Computer self-upgrade.
@@ -78,6 +79,10 @@ type Options struct {
 	// HerdrCoreStream overrides the outbound PTY attach WebSocket target; when
 	// zero, Daemon derives it from transport.GatewayControlPlane.
 	HerdrCoreStream HerdrCoreStreamTarget
+	// Worktrees manages isolated Git worktrees and confined workspace inspection.
+	// When nil and StateDirectory is set, Daemon initializes a default Manager
+	// beneath <StateDirectory>/worktrees.
+	Worktrees *worktree.Manager
 	// LocalModels runs owner-chosen localmodels library actions; nil
 	// refuses each with TOOL_NOT_INSTALLED.
 	LocalModels LocalModelLibrary
@@ -146,6 +151,7 @@ type Daemon struct {
 	herdrPanes            HerdrPanes
 	herdrCore             HerdrCoreClient
 	herdrCoreStreamTarget HerdrCoreStreamTarget
+	worktrees             *worktree.Manager
 	// feishuMail runs TeamHub's Feishu Mail calls through the owner's lark-cli.
 	feishuMail          *localtools.FeishuMail
 	browserConnections  BrowserConnections
@@ -422,6 +428,7 @@ func New(options Options) (*Daemon, error) {
 		herdrPanes:            options.HerdrPanes,
 		herdrCore:             options.HerdrCore,
 		herdrCoreStreamTarget: resolveHerdrCoreStreamTarget(options.HerdrCoreStream, options.ControlPlane),
+		worktrees:             resolveWorktreeManager(options.Worktrees, options.StateDirectory),
 		herdrCoreStreams:      make(map[string]*herdrCoreAttachBridge),
 		modelInvokeUnready:    options.ModelInvokeUnready,
 	}, nil

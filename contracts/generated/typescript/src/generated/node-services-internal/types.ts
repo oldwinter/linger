@@ -2825,7 +2825,14 @@ export interface components {
       | "file_edit"
       | "doc_get"
       | "doc_set"
-      | "answer";
+      | "answer"
+      | "worktree_create"
+      | "worktree_list"
+      | "worktree_status"
+      | "worktree_tree"
+      | "worktree_file"
+      | "worktree_remove"
+      | "worktree_prune";
     LocalComputerHerdrCoreCallRequest: {
       tool_name: components["schemas"]["HerdrCoreToolName"];
       arguments: {
