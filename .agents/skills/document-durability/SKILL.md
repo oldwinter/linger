@@ -7,8 +7,8 @@ description: "Formal TLA+ model check for native Room Document online body durab
 
 Model-checks every interleaving across `await` boundaries on the Document Runtime worker thread between WebSocket session opening/unloading, client edits, background durability flushes, and TeamHub server changes (`semantic`, `restore`, `comment_anchor`) sharing `document_bodies`.
 
-- **Sync commit**: `035f5a3fe192e8b3dd7d2f2dd69a7422f97dea23`
-- **Baseline outcome at sync commit**: `NoDeadlock` **PASS**, `CommittedEditsPreserved` **PASS**, `ResidentHasAppliedChange` **PASS** (380 distinct states, 852 generated).
+- **Sync commit**: `6487a28838ac81209bc5b3d6e512ed490dc290e6` (audited in sync since `bd73686eb`; only `f9201bfdc` relocated error/config types with no protocol change)
+- **Baseline outcome at sync commit**: `NoDeadlock` **PASS**, `CommittedEditsPreserved` **PASS**, `ResidentHasAppliedChange` **PASS** (380 distinct states, 852 generated; non-vacuity verified by removing `~openWatchStale` in `SessionOpenColdRegister`).
 - **Check command**: `node .agents/skills/document-durability/scripts/check.mjs`
 - **Result presentation**: Read every check result with the `/statechart` skill (never copy `/statechart` paths, flags, or scripts into this skill).
 
@@ -35,7 +35,7 @@ Model-checks every interleaving across `await` boundaries on the Document Runtim
 
 ## When a Change Touches Covered Code
 
-1. **Check for covered changes.** Run `git diff 035f5a3fe192e8b3dd7d2f2dd69a7422f97dea23..HEAD -- apps/node-services/src/document/` and check whether any covered function moved, split, or gained new callers writing `document_bodies` or `DocumentDurabilityCoordinator`.
+1. **Check for covered changes.** Run `git diff 6487a28838ac81209bc5b3d6e512ed490dc290e6..HEAD -- apps/node-services/src/document/` and check whether any covered function moved, split, or gained new callers writing `document_bodies` or `DocumentDurabilityCoordinator`.
 2. **Run the current check first.** Run `node .agents/skills/document-durability/scripts/check.mjs` (uses TLC v1.7.4; first run caches `tla2tools-1.7.4.jar` verified by SHA-256 under `~/.cache/linger-formal-verification/`).
 3. **Update the model from the code.** Keep each synchronous TypeScript turn between `await` points as one TLA+ action in [DocumentDurability.tla](./DocumentDurability.tla). Update actions from the diff before re-running; never weaken `CommittedEditsPreserved` or `ResidentHasAppliedChange` to hide a failure.
 4. **Read every result with `/statechart`.** Run `/statechart` against [DocumentDurability.tla](./DocumentDurability.tla) and [DocumentDurability.cfg](./DocumentDurability.cfg) in a scratch directory outside the repo to inspect the state graph and shortest path to any rule break.

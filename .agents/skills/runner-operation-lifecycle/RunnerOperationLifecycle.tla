@@ -27,6 +27,8 @@ VARIABLES
   qSuspended,
   qActiveNonBg,
   qProbing,
+  probeWave,
+  probeWaveLeases,
   bgProbeActive,
   liveWaiter,
   liveWorkKilledByStaleDisconnect
@@ -37,7 +39,8 @@ vars == <<
   daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
   daemonExecCount, execAfterAccept, wireStartEpoch,
   gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-  opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing, bgProbeActive,
+  opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing,
+  probeWave, probeWaveLeases, bgProbeActive,
   liveWaiter, liveWorkKilledByStaleDisconnect
 >>
 
@@ -65,6 +68,8 @@ Init ==
   /\ qSuspended = 0
   /\ qActiveNonBg = 0
   /\ qProbing = FALSE
+  /\ probeWave = "none"
+  /\ probeWaveLeases = 0
   /\ bgProbeActive = 0
   /\ liveWaiter = "none"
   /\ liveWorkKilledByStaleDisconnect = FALSE
@@ -85,7 +90,8 @@ ConnectFresh ==
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing, bgProbeActive,
+       opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing,
+       probeWave, probeWaveLeases, bgProbeActive,
        liveWaiter, liveWorkKilledByStaleDisconnect
      >>
 
@@ -96,6 +102,13 @@ ReplaceConnection ==
   /\ LET nextEpoch == connEpoch + 1
          afterActive == qActive - bgProbeActive
          admitWaiter == (bgProbeActive > 0 /\ liveWaiter = "waiting" /\ afterActive < 1)
+         probeCleared ==
+           \/ probeWave = "none"
+           \/ probeWave = "filled"
+           \/ admitWaiter
+           \/ liveWaiter = "waiting"
+           \/ qActiveNonBg > 0
+           \/ (afterActive = 0 /\ qSuspended = 0)
      IN
      /\ connEpoch' = nextEpoch
      /\ connPhase' = "reconciling"
@@ -105,7 +118,9 @@ ReplaceConnection ==
      /\ daemonWelcomedEpochs' = daemonWelcomedEpochs \cup {nextEpoch}
      /\ wireStartEpoch' = 0
      /\ bgProbeActive' = 0
-     /\ qProbing' = FALSE
+     /\ probeWaveLeases' = 0
+     /\ qProbing' = IF probeCleared THEN FALSE ELSE qProbing
+     /\ probeWave' = IF probeCleared THEN "none" ELSE probeWave
      /\ IF admitWaiter
           THEN
             /\ liveWaiter' = "admitted"
@@ -140,21 +155,32 @@ ReconcileComplete ==
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept,
        gwOpState, gwOpAccepted, gwOpPhase,
-       opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing, bgProbeActive,
+       opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing,
+       probeWave, probeWaveLeases, bgProbeActive,
        liveWaiter, liveWorkKilledByStaleDisconnect
      >>
 
-(* Current connection drops: RunnerConnections.disconnect(current) -> RunnerModelInvocation.rejectWaitersForComputer *)
+(* Current connection drops: RunnerConnections.disconnect(current) -> RunnerModelInvocation.rejectInFlightForConnection + rejectWaitersForComputer *)
 ConnectionDrop ==
   /\ connPhase \in {"reconciling", "ready"}
-  /\ connPhase' = "offline"
-  /\ helloReportedActive' = FALSE
-  /\ daemonConnEpoch' = 0
-  /\ wireStartEpoch' = 0
-  /\ qActive' = qActive - bgProbeActive
-  /\ bgProbeActive' = 0
-  /\ qProbing' = FALSE
-  /\ liveWaiter' = IF liveWaiter = "waiting" THEN "none" ELSE liveWaiter
+  /\ LET afterActive == qActive - bgProbeActive
+         probeCleared ==
+           \/ probeWave = "none"
+           \/ probeWave = "filled"
+           \/ liveWaiter = "waiting"
+           \/ qActiveNonBg > 0
+           \/ (afterActive = 0 /\ qSuspended = 0)
+     IN
+     /\ connPhase' = "offline"
+     /\ helloReportedActive' = FALSE
+     /\ daemonConnEpoch' = 0
+     /\ wireStartEpoch' = 0
+     /\ qActive' = afterActive
+     /\ bgProbeActive' = 0
+     /\ probeWaveLeases' = 0
+     /\ qProbing' = IF probeCleared THEN FALSE ELSE qProbing
+     /\ probeWave' = IF probeCleared THEN "none" ELSE probeWave
+     /\ liveWaiter' = IF liveWaiter = "waiting" THEN "none" ELSE liveWaiter
   /\ UNCHANGED <<
        connEpoch, staleConnClosing,
        daemonBoot, daemonWelcomedEpochs,
@@ -174,7 +200,8 @@ StaleDisconnectFires ==
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing, bgProbeActive,
+       opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing,
+       probeWave, probeWaveLeases, bgProbeActive,
        liveWaiter, liveWorkKilledByStaleDisconnect
      >>
 
@@ -191,14 +218,24 @@ DaemonCrashRestart ==
   /\ wireStartEpoch' = 0
   /\ IF connPhase \in {"reconciling", "ready"}
        THEN
+         LET afterActive == qActive - bgProbeActive
+             probeCleared ==
+               \/ probeWave = "none"
+               \/ probeWave = "filled"
+               \/ liveWaiter = "waiting"
+               \/ qActiveNonBg > 0
+               \/ (afterActive = 0 /\ qSuspended = 0)
+         IN
          /\ connPhase' = "offline"
          /\ helloReportedActive' = FALSE
-         /\ qActive' = qActive - bgProbeActive
+         /\ qActive' = afterActive
          /\ bgProbeActive' = 0
-         /\ qProbing' = FALSE
+         /\ probeWaveLeases' = 0
+         /\ qProbing' = IF probeCleared THEN FALSE ELSE qProbing
+         /\ probeWave' = IF probeCleared THEN "none" ELSE probeWave
          /\ liveWaiter' = IF liveWaiter = "waiting" THEN "none" ELSE liveWaiter
        ELSE
-         UNCHANGED <<connPhase, helloReportedActive, qActive, bgProbeActive, qProbing, liveWaiter>>
+         UNCHANGED <<connPhase, helloReportedActive, qActive, bgProbeActive, qProbing, probeWave, probeWaveLeases, liveWaiter>>
   /\ UNCHANGED <<
        connEpoch, staleConnClosing,
        daemonExecCount, execAfterAccept,
@@ -206,7 +243,7 @@ DaemonCrashRestart ==
        opLeaseState, qSuspended, qActiveNonBg, liveWorkKilledByStaleDisconnect
      >>
 
-(* RunnerOperations.startOperation -> ModelQueue.acquire -> #startReservedOperation *)
+(* RunnerOperations.startOperation -> ModelQueue.acquire -> #drain (#abortProbe) -> #startReservedOperation *)
 GatewayStartOp ==
   /\ connPhase = "ready"
   /\ gwOpState = "none"
@@ -219,6 +256,8 @@ GatewayStartOp ==
   /\ qActive' = qActive + 1
   /\ qActiveNonBg' = qActiveNonBg + 1
   /\ qProbing' = FALSE
+  /\ probeWave' = "none"
+  /\ probeWaveLeases' = 0
   /\ wireStartEpoch' = connEpoch
   /\ UNCHANGED <<
        connEpoch, connPhase, staleConnClosing, helloReportedActive,
@@ -249,7 +288,7 @@ DaemonHandleStart ==
          /\ daemonTerminalPending' = TRUE
          /\ UNCHANGED <<daemonAcceptedPending, daemonExecCount, execAfterAccept>>
        ELSE
-         (* Fresh admission: Append(operation.accepted) and launch startAcceptedOperation *)
+         (* Fresh admission: Append(operation.accepted), register activeOperations, and launch startAcceptedOperation *)
          /\ daemonLedger' = "running"
          /\ daemonLedgerEpoch' = wireStartEpoch
          /\ daemonAcceptedPending' = TRUE
@@ -260,7 +299,8 @@ DaemonHandleStart ==
        connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing, bgProbeActive,
+       opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing,
+       probeWave, probeWaveLeases, bgProbeActive,
        liveWaiter, liveWorkKilledByStaleDisconnect
      >>
 
@@ -273,7 +313,7 @@ DeliverAccepted ==
   /\ IF gwOpState = "running"
        THEN
          /\ gwOpAccepted' = TRUE
-         /\ UNCHANGED <<gwOpState, opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing, liveWaiter>>
+         /\ UNCHANGED <<gwOpState, opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing, probeWave, probeWaveLeases, liveWaiter>>
        ELSE IF gwOpState = "terminal_retained"
        THEN
          (* Late frame arriving on receiveOperation sees operation.terminal and calls #retireOperation *)
@@ -283,6 +323,7 @@ DeliverAccepted ==
              afterSusp == qSuspended - releasedSusp
              afterNonBg == qActiveNonBg - releasedActive
              admitWaiter == (liveWaiter = "waiting" /\ afterActive < 1)
+             keepProbe == qProbing /\ afterNonBg = 0 /\ liveWaiter /= "waiting" /\ (afterActive > 0 \/ afterSusp > 0)
          IN
          /\ gwOpState' = "retired"
          /\ opLeaseState' = "none"
@@ -293,17 +334,18 @@ DeliverAccepted ==
                 /\ qActive' = afterActive + 1
                 /\ qActiveNonBg' = afterNonBg + 1
                 /\ qProbing' = FALSE
+                /\ probeWave' = "none"
+                /\ probeWaveLeases' = 0
               ELSE
                 /\ liveWaiter' = liveWaiter
                 /\ qActive' = afterActive
                 /\ qActiveNonBg' = afterNonBg
-                /\ qProbing' =
-                     IF qProbing /\ afterNonBg = 0 /\ liveWaiter /= "waiting" /\ (afterActive > 0 \/ afterSusp > 0)
-                       THEN TRUE
-                       ELSE FALSE
+                /\ qProbing' = keepProbe
+                /\ probeWave' = IF keepProbe THEN probeWave ELSE "none"
+                /\ probeWaveLeases' = IF keepProbe THEN probeWaveLeases ELSE 0
          /\ UNCHANGED <<gwOpAccepted>>
        ELSE
-         UNCHANGED <<gwOpState, gwOpAccepted, opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing, liveWaiter>>
+         UNCHANGED <<gwOpState, gwOpAccepted, opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing, probeWave, probeWaveLeases, liveWaiter>>
   /\ UNCHANGED <<
        connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
@@ -323,7 +365,8 @@ DaemonCompleteOp ==
        daemonLedgerEpoch, daemonAcceptedPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing, bgProbeActive,
+       opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing,
+       probeWave, probeWaveLeases, bgProbeActive,
        liveWaiter, liveWorkKilledByStaleDisconnect
      >>
 
@@ -342,6 +385,7 @@ DeliverTerminal ==
              afterSusp == qSuspended - releasedSusp
              afterNonBg == qActiveNonBg - releasedActive
              admitWaiter == (liveWaiter = "waiting" /\ afterActive < 1)
+             keepProbe == qProbing /\ afterNonBg = 0 /\ liveWaiter /= "waiting" /\ (afterActive > 0 \/ afterSusp > 0)
          IN
          /\ gwOpState' = "retired"
          /\ opLeaseState' = "none"
@@ -352,16 +396,17 @@ DeliverTerminal ==
                 /\ qActive' = afterActive + 1
                 /\ qActiveNonBg' = afterNonBg + 1
                 /\ qProbing' = FALSE
+                /\ probeWave' = "none"
+                /\ probeWaveLeases' = 0
               ELSE
                 /\ liveWaiter' = liveWaiter
                 /\ qActive' = afterActive
                 /\ qActiveNonBg' = afterNonBg
-                /\ qProbing' =
-                     IF qProbing /\ afterNonBg = 0 /\ liveWaiter /= "waiting" /\ (afterActive > 0 \/ afterSusp > 0)
-                       THEN TRUE
-                       ELSE FALSE
+                /\ qProbing' = keepProbe
+                /\ probeWave' = IF keepProbe THEN probeWave ELSE "none"
+                /\ probeWaveLeases' = IF keepProbe THEN probeWaveLeases ELSE 0
        ELSE
-         UNCHANGED <<gwOpState, opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing, liveWaiter>>
+         UNCHANGED <<gwOpState, opLeaseState, qActive, qSuspended, qActiveNonBg, qProbing, probeWave, probeWaveLeases, liveWaiter>>
   /\ UNCHANGED <<
        connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
@@ -379,6 +424,7 @@ GatewayCancelTimeout ==
          afterSusp == qSuspended - releasedSusp
          afterNonBg == qActiveNonBg - releasedActive
          admitWaiter == (liveWaiter = "waiting" /\ afterActive < 1)
+         keepProbe == qProbing /\ afterNonBg = 0 /\ liveWaiter /= "waiting" /\ (afterActive > 0 \/ afterSusp > 0)
      IN
      /\ gwOpState' = "retired"
      /\ opLeaseState' = "none"
@@ -389,14 +435,15 @@ GatewayCancelTimeout ==
             /\ qActive' = afterActive + 1
             /\ qActiveNonBg' = afterNonBg + 1
             /\ qProbing' = FALSE
+            /\ probeWave' = "none"
+            /\ probeWaveLeases' = 0
           ELSE
             /\ liveWaiter' = liveWaiter
             /\ qActive' = afterActive
             /\ qActiveNonBg' = afterNonBg
-            /\ qProbing' =
-                 IF qProbing /\ afterNonBg = 0 /\ liveWaiter /= "waiting" /\ (afterActive > 0 \/ afterSusp > 0)
-                   THEN TRUE
-                   ELSE FALSE
+            /\ qProbing' = keepProbe
+            /\ probeWave' = IF keepProbe THEN probeWave ELSE "none"
+            /\ probeWaveLeases' = IF keepProbe THEN probeWaveLeases ELSE 0
   /\ UNCHANGED <<
        connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
@@ -427,11 +474,15 @@ DeliverBgWaiting ==
          /\ qActive' = afterActive + 1
          /\ qActiveNonBg' = afterNonBg + 1
          /\ qProbing' = FALSE
+         /\ probeWave' = "none"
+         /\ probeWaveLeases' = 0
        ELSE
          /\ liveWaiter' = liveWaiter
          /\ qActive' = afterActive
          /\ qActiveNonBg' = afterNonBg
          /\ qProbing' = qProbing
+         /\ probeWave' = probeWave
+         /\ probeWaveLeases' = probeWaveLeases
   /\ UNCHANGED <<
        connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
@@ -440,7 +491,7 @@ DeliverBgWaiting ==
        gwOpState, gwOpAccepted, gwOpEpoch, bgProbeActive, liveWorkKilledByStaleDisconnect
      >>
 
-(* run.background_resumed -> RunnerOperations.receiveOperation -> ModelLease.resume -> #drain (aborts active background probe) *)
+(* run.background_resumed -> RunnerOperations.receiveOperation -> ModelLease.resume -> #abortProbe + #drain *)
 DeliverBgResumed ==
   /\ connPhase \in {"reconciling", "ready"}
   /\ daemonConnEpoch = connEpoch
@@ -455,6 +506,8 @@ DeliverBgResumed ==
   /\ qActive' = qActive + 1
   /\ qActiveNonBg' = qActiveNonBg + 1
   /\ qProbing' = FALSE
+  /\ probeWave' = "none"
+  /\ probeWaveLeases' = 0
   /\ UNCHANGED <<
        connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
@@ -464,16 +517,19 @@ DeliverBgResumed ==
        liveWaiter, liveWorkKilledByStaleDisconnect
      >>
 
-(* ModelQueue.#drain starts silent background concurrency probe (confirmed=1 -> probing=2) when backgroundOnly *)
+(* ModelQueue.#drain starts a full silent background probe wave (confirmed=1 -> probing=2, adopting activeLeases and setting probeWave.filled=true) when backgroundOnly *)
 StartBackgroundProbe ==
   /\ connPhase = "ready"
   /\ ~qProbing
   /\ qActiveNonBg = 0
   /\ liveWaiter /= "waiting"
-  /\ bgProbeActive = 0
-  /\ qProbing' = TRUE
-  /\ bgProbeActive' = 2
-  /\ qActive' = qActive + 2
+  /\ bgProbeActive < 2
+  /\ LET added == 2 - bgProbeActive IN
+     /\ qProbing' = TRUE
+     /\ probeWave' = "filled"
+     /\ probeWaveLeases' = 2
+     /\ bgProbeActive' = 2
+     /\ qActive' = qActive + added
   /\ UNCHANGED <<
        connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
@@ -483,12 +539,84 @@ StartBackgroundProbe ==
        opLeaseState, qSuspended, qActiveNonBg, liveWaiter, liveWorkKilledByStaleDisconnect
      >>
 
-(* One background model_invoke completes -> ModelLease.release -> #drain / #prune *)
+(* ModelQueue.observe(..., { deferDrain: true }) ends limit.probing via promotion or failure before the finishing call releases its lease *)
+ObserveEndProbe ==
+  /\ qProbing
+  /\ bgProbeActive > 0
+  /\ qProbing' = FALSE
+  /\ probeWave' = "none"
+  /\ probeWaveLeases' = 0
+  /\ UNCHANGED <<
+       connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
+       daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
+       daemonExecCount, execAfterAccept, wireStartEpoch,
+       gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
+       opLeaseState, qActive, qSuspended, qActiveNonBg, bgProbeActive,
+       liveWaiter, liveWorkKilledByStaleDisconnect
+     >>
+
+(* ModelQueue.#drain starts a partial silent background probe wave (1 waiter admitted, probeWave.filled=false) *)
+StartBackgroundProbePartial ==
+  /\ connPhase = "ready"
+  /\ ~qProbing
+  /\ qActiveNonBg = 0
+  /\ liveWaiter /= "waiting"
+  /\ bgProbeActive = 0
+  /\ qProbing' = TRUE
+  /\ probeWave' = "filling"
+  /\ probeWaveLeases' = 1
+  /\ bgProbeActive' = 1
+  /\ qActive' = qActive + 1
+  /\ UNCHANGED <<
+       connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
+       daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
+       daemonExecCount, execAfterAccept, wireStartEpoch,
+       gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
+       opLeaseState, qSuspended, qActiveNonBg, liveWaiter, liveWorkKilledByStaleDisconnect
+     >>
+
+(* ModelQueue.#drain admits a second background call into an unfilled probe wave, marking probeWave.filled=true at target=2 *)
+FillBackgroundProbeWave ==
+  /\ connPhase = "ready"
+  /\ qProbing
+  /\ probeWave = "filling"
+  /\ qActiveNonBg = 0
+  /\ liveWaiter /= "waiting"
+  /\ qActive < 2
+  /\ bgProbeActive < 2
+  /\ LET nextActive == qActive + 1
+         nextWaveLeases == probeWaveLeases + 1
+     IN
+     /\ bgProbeActive' = bgProbeActive + 1
+     /\ qActive' = nextActive
+     /\ probeWaveLeases' = nextWaveLeases
+     /\ probeWave' = IF nextActive >= 2 THEN "filled" ELSE "filling"
+  /\ UNCHANGED <<
+       connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
+       daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
+       daemonExecCount, execAfterAccept, wireStartEpoch,
+       gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
+       opLeaseState, qSuspended, qActiveNonBg, qProbing,
+       liveWaiter, liveWorkKilledByStaleDisconnect
+     >>
+
+(* One background model_invoke completes -> ModelLease.release -> #releaseProbeWaveLease -> #drain / #prune *)
 FinishBackgroundProbe ==
   /\ bgProbeActive > 0
   /\ LET afterBg == bgProbeActive - 1
          afterActive == qActive - 1
+         afterWaveLeases == IF probeWaveLeases > 0 THEN probeWaveLeases - 1 ELSE 0
          admitWaiter == (liveWaiter = "waiting" /\ afterActive < 1)
+         waveDrained == (probeWave = "filled" /\ afterWaveLeases = 0)
+         keepProbe ==
+           /\ qProbing
+           /\ ~waveDrained
+           /\ qActiveNonBg = 0
+           /\ liveWaiter /= "waiting"
+           /\ (afterActive > 0 \/ qSuspended > 0)
      IN
      /\ bgProbeActive' = afterBg
      /\ IF admitWaiter
@@ -497,14 +625,15 @@ FinishBackgroundProbe ==
             /\ qActive' = afterActive + 1
             /\ qActiveNonBg' = qActiveNonBg + 1
             /\ qProbing' = FALSE
+            /\ probeWave' = "none"
+            /\ probeWaveLeases' = 0
           ELSE
             /\ liveWaiter' = liveWaiter
             /\ qActive' = afterActive
             /\ qActiveNonBg' = qActiveNonBg
-            /\ qProbing' =
-                 IF qProbing /\ qActiveNonBg = 0 /\ liveWaiter /= "waiting" /\ (afterActive > 0 \/ qSuspended > 0)
-                   THEN TRUE
-                   ELSE FALSE
+            /\ qProbing' = keepProbe
+            /\ probeWave' = IF keepProbe THEN probeWave ELSE "none"
+            /\ probeWaveLeases' = IF keepProbe THEN afterWaveLeases ELSE 0
   /\ UNCHANGED <<
        connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
@@ -514,12 +643,14 @@ FinishBackgroundProbe ==
        opLeaseState, qSuspended, liveWorkKilledByStaleDisconnect
      >>
 
-(* A second interactive Run queues on ModelQueue.acquire while the current connection is ready *)
+(* A second interactive Run queues on ModelQueue.acquire while the current connection is ready (#drain aborts active probe) *)
 QueueLiveWaiter ==
   /\ connPhase = "ready"
   /\ liveWaiter = "none"
   /\ gwOpState /= "none"
   /\ qProbing' = FALSE
+  /\ probeWave' = "none"
+  /\ probeWaveLeases' = 0
   /\ IF qActive < 1
        THEN
          /\ liveWaiter' = "admitted"
@@ -543,14 +674,14 @@ ReleaseLiveWaiter ==
   /\ liveWaiter = "admitted"
   /\ LET afterActive == qActive - 1
          afterNonBg == qActiveNonBg - 1
+         keepProbe == qProbing /\ afterNonBg = 0 /\ (afterActive > 0 \/ qSuspended > 0)
      IN
      /\ liveWaiter' = "none"
      /\ qActive' = afterActive
      /\ qActiveNonBg' = afterNonBg
-     /\ qProbing' =
-          IF qProbing /\ afterNonBg = 0 /\ (afterActive > 0 \/ qSuspended > 0)
-            THEN TRUE
-            ELSE FALSE
+     /\ qProbing' = keepProbe
+     /\ probeWave' = IF keepProbe THEN probeWave ELSE "none"
+     /\ probeWaveLeases' = IF keepProbe THEN probeWaveLeases ELSE 0
   /\ UNCHANGED <<
        connEpoch, connPhase, staleConnClosing, helloReportedActive,
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
@@ -588,6 +719,9 @@ Next ==
   \/ DeliverBgWaiting
   \/ DeliverBgResumed
   \/ StartBackgroundProbe
+  \/ ObserveEndProbe
+  \/ StartBackgroundProbePartial
+  \/ FillBackgroundProbeWave
   \/ FinishBackgroundProbe
   \/ QueueLiveWaiter
   \/ ReleaseLiveWaiter
@@ -624,5 +758,13 @@ ReplacementConnectionIsolated ==
 (* Silent background concurrency probing never runs while non-background work holds an active slot *)
 ProbeIsolation ==
   qProbing => (qActiveNonBg = 0)
+
+(* ProbeWave state stays synchronized with AdaptiveLimit.probing, aborts when a filled wave drains, and clears when idle *)
+ProbeWaveConsistent ==
+  /\ (qProbing <=> probeWave /= "none")
+  /\ probeWaveLeases <= bgProbeActive
+  /\ (probeWave = "none" => probeWaveLeases = 0)
+  /\ (probeWave = "filled" => probeWaveLeases > 0)
+  /\ ((qActive = 0 /\ qSuspended = 0 /\ liveWaiter /= "waiting") => ~qProbing)
 
 =============================================================================

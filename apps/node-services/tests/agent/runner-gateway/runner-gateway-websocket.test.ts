@@ -1359,6 +1359,155 @@ describe("Runner Gateway WebSocket", () => {
     }
   });
 
+  it("accepts all eight supported runtime diagnostics in runner.runtime_diagnostics and runner.hello", async () => {
+    const onSessionError = vi.fn();
+    const fixture = await startFixture({ onSessionError });
+    const owner = { tenantId: "tenant-acme", ownerActorId: "actor-alice" };
+    const allDiagnostics = [
+      ...runtimeDiagnostics({
+        ready: ["codex", "claude", "pi", "antigravity"],
+      }),
+      {
+        type: "gemini" as const,
+        status: "not_installed" as const,
+        protocol: "acp" as const,
+        checked_at: "2026-07-29T00:00:00.000Z",
+        models: [],
+        error: {
+          code: "RUNTIME_NOT_INSTALLED" as const,
+          message: "Runtime executable not found",
+        },
+      },
+      {
+        type: "cursor" as const,
+        status: "error" as const,
+        protocol: "acp" as const,
+        checked_at: "2026-07-29T00:00:00.000Z",
+        models: [],
+        error: {
+          code: "RUNTIME_DIAGNOSTIC_FAILED" as const,
+          message: "Cursor CLI authentication check timed out",
+        },
+      },
+      {
+        type: "opencode" as const,
+        status: "ready" as const,
+        protocol: "acp" as const,
+        checked_at: "2026-07-29T00:00:00.000Z",
+        models: [
+          {
+            id: "opencode-default",
+            label: "OpenCode default",
+            allowed_reasoning_effort: [],
+          },
+        ],
+      },
+      {
+        type: "hermes" as const,
+        status: "ready" as const,
+        protocol: "acp" as const,
+        checked_at: "2026-07-29T00:00:00.000Z",
+        models: [
+          {
+            id: "hermes-default",
+            label: "Hermes default",
+            allowed_reasoning_effort: [],
+          },
+        ],
+      },
+    ];
+
+    const firstSocket = new WebSocket(fixture.url, {
+      headers: { Authorization: "Bearer runner-secret" },
+    });
+    const firstClosed = onceClosed(firstSocket);
+    try {
+      const incoming = messages(firstSocket);
+      await opened(firstSocket);
+      firstSocket.send(
+        JSON.stringify({
+          ...hello(),
+          runtime_diagnostics: [runtimeDiagnostics({ ready: ["codex"] })[0]],
+        }),
+      );
+      expect((await incoming.next()).value).toMatchObject({
+        type: "runner.welcome",
+      });
+      firstSocket.send(
+        JSON.stringify({
+          type: "runner.runtime_diagnostics",
+          protocol_version: "2",
+          runner_id: "runner-local",
+          sent_at: new Date().toISOString(),
+          revision: 1,
+          runtime_diagnostics: allDiagnostics,
+        }),
+      );
+      firstSocket.send(JSON.stringify(heartbeatFrame()));
+      await vi.waitFor(() => {
+        if (onSessionError.mock.calls.length > 0) {
+          throw onSessionError.mock.calls[0]?.[0];
+        }
+        const computer = fixture.computerRegistry.list(owner)[0];
+        expect(
+          computer?.runtimeDiagnostics.map((diagnostic) => diagnostic.type),
+        ).toEqual([
+          "codex",
+          "claude",
+          "pi",
+          "antigravity",
+          "gemini",
+          "cursor",
+          "opencode",
+          "hermes",
+        ]);
+        expect(computer?.runtimes).toEqual([
+          "codex",
+          "claude",
+          "pi",
+          "antigravity",
+          "opencode",
+          "hermes",
+        ]);
+      });
+      expect(firstSocket.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      firstSocket.close();
+      await firstClosed;
+    }
+
+    const secondSocket = new WebSocket(fixture.url, {
+      headers: { Authorization: "Bearer runner-secret" },
+    });
+    try {
+      const incoming = messages(secondSocket);
+      await opened(secondSocket);
+      secondSocket.send(
+        JSON.stringify({
+          ...hello(),
+          connection_nonce: "nonce-2",
+          runtimes: [
+            "codex",
+            "claude",
+            "pi",
+            "antigravity",
+            "opencode",
+            "hermes",
+          ],
+          runtime_diagnostics: allDiagnostics,
+        }),
+      );
+      const welcome = await Promise.race([
+        incoming.next().then((result) => result.value),
+        onceClosed(secondSocket).then((closed) => closed),
+      ]);
+      expect(welcome).toMatchObject({ type: "runner.welcome" });
+    } finally {
+      secondSocket.terminate();
+    }
+    expect(onSessionError).not.toHaveBeenCalled();
+  });
+
   it("rejects an upgrade when credential verification is unavailable", async () => {
     const fixture = await startFixture({
       credentialAuthenticators: [throwingAuthenticator()],

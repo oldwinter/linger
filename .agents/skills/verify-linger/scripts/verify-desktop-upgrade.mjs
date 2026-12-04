@@ -184,6 +184,44 @@ export function isDefaultUserHome(homePath, osHomeDir = homedir()) {
   );
 }
 
+export function detectRunnerProtocolErrors(logText, { sinceIso } = {}) {
+  const sinceMs = sinceIso ? Date.parse(sinceIso) : Number.NaN;
+  const filterByTime = Number.isFinite(sinceMs);
+  const findings = [];
+  for (const rawLine of String(logText ?? "").split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object") continue;
+    if (parsed.event !== "runner.frame.invalid") continue;
+    const rawTime =
+      parsed.time ?? parsed.ts ?? parsed.timestamp ?? parsed.at ?? null;
+    if (filterByTime && typeof rawTime === "string") {
+      const entryMs = Date.parse(rawTime);
+      if (Number.isFinite(entryMs) && entryMs < sinceMs) continue;
+    }
+    findings.push({
+      time: typeof rawTime === "string" ? rawTime : null,
+      event: parsed.event,
+      frameType:
+        typeof parsed.frameType === "string"
+          ? parsed.frameType
+          : typeof parsed.frame_type === "string"
+            ? parsed.frame_type
+            : null,
+      schemaErrors: Array.isArray(parsed.schemaErrors)
+        ? parsed.schemaErrors.slice(0, 3)
+        : [],
+    });
+  }
+  return findings;
+}
+
 export function evaluateUpgradeCheckpoint({
   phase,
   baseline,
@@ -324,6 +362,19 @@ export function evaluateUpgradeCheckpoint({
     ok: COMPLETED_OUTCOMES.includes(current?.journeyOutcome),
     details: {
       journeyOutcome: current?.journeyOutcome ?? null,
+    },
+  });
+
+  // 9. Zero Runner Gateway protocol frame rejections (e.g., RuntimeDiagnostics maxItems overflow).
+  const runnerProtocolErrors = Array.isArray(current?.runnerProtocolErrors)
+    ? current.runnerProtocolErrors
+    : [];
+  checks.push({
+    what: "zero Runner Gateway protocol violations (runner.frame.invalid)",
+    ok: runnerProtocolErrors.length === 0,
+    details: {
+      count: runnerProtocolErrors.length,
+      sample: runnerProtocolErrors.slice(0, 3),
     },
   });
 
@@ -664,10 +715,30 @@ async function main() {
     };
   }
 
+  function readNodeServicesLog(sinceIso) {
+    const logFile = path.join(
+      home,
+      "instances",
+      "desktop",
+      "native",
+      "logs",
+      "node-services.log",
+    );
+    if (!existsSync(logFile)) return [];
+    try {
+      return detectRunnerProtocolErrors(readFileSync(logFile, "utf8"), {
+        sinceIso,
+      });
+    } catch {
+      return [];
+    }
+  }
+
   async function captureState({
     expectedDefaultVersion,
     durableData,
     runJourney = true,
+    sinceIso,
   }) {
     const procSnap = processSnapshot(appExe, home);
     const localServer = readLocalServerRecord(home);
@@ -731,6 +802,10 @@ async function main() {
 
     const modelSourceKind = modelSourceView?.status?.mode ?? null;
     const journey = runJourney ? await runRoomJourney(computerId) : null;
+    const latestComputer = runJourney
+      ? await selectComputer(client).catch(() => computer)
+      : computer;
+    const runnerProtocolErrors = readNodeServicesLog(sinceIso);
     return {
       at: procSnap.at,
       version: localServer.version ?? expectedDefaultVersion ?? null,
@@ -744,7 +819,7 @@ async function main() {
       modelSourceKind,
       ports: procSnap.ports,
       processes: procSnap.all,
-      computer,
+      computer: latestComputer,
       localModelsView,
       modelSourceView,
       piDefaultModel,
@@ -752,6 +827,7 @@ async function main() {
       baselineDocumentReadable,
       journeyOutcome: journey?.outcome ?? null,
       journey,
+      runnerProtocolErrors,
     };
   }
 
@@ -826,6 +902,7 @@ async function main() {
 
   try {
     for (const phase of selectedPhases) {
+      const phaseStartedAt = new Date().toISOString();
       log("phase.started", { phase });
       if (phase === "baseline") {
         const client = await freshSession();
@@ -865,6 +942,7 @@ async function main() {
           expectedDefaultVersion: fromVersion,
           durableData,
           runJourney: true,
+          sinceIso: phaseStartedAt,
         });
         const ok =
           baseline.mainCount === 1 &&
@@ -872,7 +950,8 @@ async function main() {
           baseline.computer?.status === "online" &&
           baseline.baselineMessageReadable &&
           baseline.baselineDocumentReadable &&
-          COMPLETED_OUTCOMES.includes(baseline.journeyOutcome);
+          COMPLETED_OUTCOMES.includes(baseline.journeyOutcome) &&
+          (baseline.runnerProtocolErrors?.length ?? 0) === 0;
         await writeFile(
           path.join(evidenceDir, "baseline.json"),
           `${JSON.stringify(redactForEvidence({ phase, durableData, state: baseline, passed: ok }), null, 2)}\n`,
@@ -905,6 +984,7 @@ async function main() {
         const current = await captureState({
           durableData,
           runJourney: true,
+          sinceIso: phaseStartedAt,
         });
         const checkpoint = evaluateUpgradeCheckpoint({
           phase,
@@ -939,6 +1019,7 @@ async function main() {
         const current = await captureState({
           durableData,
           runJourney: true,
+          sinceIso: phaseStartedAt,
         });
         const checkpoint = evaluateUpgradeCheckpoint({
           phase,
@@ -997,6 +1078,7 @@ async function main() {
         const current = await captureState({
           durableData,
           runJourney: true,
+          sinceIso: phaseStartedAt,
         });
         const checkpoint = evaluateUpgradeCheckpoint({
           phase,

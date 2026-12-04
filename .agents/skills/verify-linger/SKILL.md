@@ -264,7 +264,7 @@ Substitute the recorded ports if overridden. If teardown was interrupted, report
 - `scripts/verify-local-client.mjs` runs cross-platform (Linux, macOS, Windows) Desktop, Installer, Local Models, and BYOK checks plus an isolated live Local Installer loopback proof, and supports `--audit-host` for loopback listener boundary and diagnostics/log canary redaction audits, retaining evidence under `test-results/verify-linger/local-client.XXXXXX/`.
 - `scripts/verify-sleep-quit.mjs` attaches to an installed Desktop running local models to exercise process-tree freeze/thaw, `crash-mid-run`, `engine-kill`, `service-kill`, `quit`, and `relaunch` recovery with real Room Runs (`test-results/verify-linger/sleep-quit.XXXXXX/`).
 - `scripts/verify-network-faults.mjs` verifies network resilience via `--mode self-test` (deterministic proxy blocking, HTTP Range download resume, and SHA-256 verification) and `--mode proxy` (live Desktop offline local-model execution and transient disconnect recovery).
-- `scripts/verify-desktop-upgrade.mjs` drives release-to-release Desktop upgrades on a disposable host/VM (artifact SHA-256 verification, baseline Room and Document creation, upgrade over running services, old-path process leak check, Quit → Reopen, cold restart, and `room-journey.mjs` proof).
+- `scripts/verify-desktop-upgrade.mjs` drives release-to-release Desktop upgrades on a disposable host/VM (artifact SHA-256 verification, baseline Room and Document creation, upgrade over running services, old-path process leak check, Quit → Reopen, cold restart, post-journey `node-services.log` `runner.frame.invalid` protocol check, and `room-journey.mjs` proof).
 
 Invoke these helpers as shown above. Config and spec files run through Playwright, not as standalone scripts.
 

@@ -27,6 +27,7 @@ import {
 import {
   compareSemver,
   detectOldPathProcesses,
+  detectRunnerProtocolErrors,
   evaluateUpgradeCheckpoint,
   isDefaultUserHome,
   parseSha256Sums,
@@ -310,7 +311,7 @@ describe("verify-desktop-upgrade helpers", () => {
       platform: "linux",
     });
     expect(pass.passed).toBe(true);
-    expect(pass.checks).toHaveLength(8);
+    expect(pass.checks).toHaveLength(9);
     expect(pass.checks.every((c) => c.ok)).toBe(true);
 
     // Unchanged sourceDir fails.
@@ -433,6 +434,82 @@ describe("verify-desktop-upgrade helpers", () => {
         platform: "linux",
       }).passed,
     ).toBe(false);
+
+    // Runner Gateway protocol frame rejection fails even when the Computer initially looked online.
+    expect(
+      evaluateUpgradeCheckpoint({
+        phase: "upgrade",
+        baseline,
+        current: {
+          ...cleanCurrent,
+          runnerProtocolErrors: [
+            {
+              time: "2026-12-04T19:28:12.000Z",
+              event: "runner.frame.invalid",
+              frameType: "runner.runtime_diagnostics",
+              schemaErrors: [
+                "/runtime_diagnostics must NOT have more than 4 items",
+              ],
+            },
+          ],
+        },
+        toVersion: "0.16.33",
+        platform: "darwin",
+      }).passed,
+    ).toBe(false);
+  });
+
+  it("detects runner.frame.invalid protocol violations after a phase start timestamp", () => {
+    const logText = [
+      "not json line",
+      JSON.stringify({
+        time: "2026-12-04T19:20:00.000Z",
+        level: "error",
+        event: "runner.frame.invalid",
+        frameType: "runner.hello",
+        schemaErrors: ["old pre-upgrade entry"],
+      }),
+      JSON.stringify({
+        time: "2026-12-04T19:28:00.000Z",
+        level: "info",
+        event: "runner.hello.accepted",
+      }),
+      JSON.stringify({
+        time: "2026-12-04T19:28:16.120Z",
+        level: "error",
+        event: "runner.frame.invalid",
+        frameType: "runner.runtime_diagnostics",
+        schemaErrors: ["/runtime_diagnostics must NOT have more than 4 items"],
+      }),
+      JSON.stringify({
+        time: "2026-12-04T19:28:18.450Z",
+        level: "error",
+        event: "runner.frame.invalid",
+        frameType: "runner.hello",
+        schemaErrors: ["/runtime_diagnostics must NOT have more than 4 items"],
+      }),
+    ].join("\n");
+
+    const all = detectRunnerProtocolErrors(logText);
+    expect(all).toHaveLength(3);
+
+    const afterPhaseStart = detectRunnerProtocolErrors(logText, {
+      sinceIso: "2026-12-04T19:25:00.000Z",
+    });
+    expect(afterPhaseStart).toEqual([
+      {
+        time: "2026-12-04T19:28:16.120Z",
+        event: "runner.frame.invalid",
+        frameType: "runner.runtime_diagnostics",
+        schemaErrors: ["/runtime_diagnostics must NOT have more than 4 items"],
+      },
+      {
+        time: "2026-12-04T19:28:18.450Z",
+        event: "runner.frame.invalid",
+        frameType: "runner.hello",
+        schemaErrors: ["/runtime_diagnostics must NOT have more than 4 items"],
+      },
+    ]);
   });
 });
 
