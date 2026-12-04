@@ -850,6 +850,7 @@ export function AgentLookAroundSection({
                           {t(m.snoozeButton)}
                         </Button>
                         <Button
+                          data-voice-close=""
                           disabled={busy}
                           onClick={() => dismissMutation.mutate(item.id)}
                           size="compact"
