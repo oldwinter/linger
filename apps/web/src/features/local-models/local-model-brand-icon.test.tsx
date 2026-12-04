@@ -94,4 +94,11 @@ describe("ModelBrandIcon dark-mode monochrome markers", () => {
       screen.getByRole("tab", { name: zhCN.localModels.modeVoice }),
     ).toBeVisible();
   });
+
+  it("renders the BYOK hint tooltip with fixed positioning so it escapes SegmentedTabs overflow containment", () => {
+    render(<ModelSourceTabs active="local" onChange={vi.fn()} value="local" />);
+
+    const tooltip = screen.getByRole("tooltip", { hidden: true });
+    expect(tooltip).toHaveClass("fixed");
+  });
 });

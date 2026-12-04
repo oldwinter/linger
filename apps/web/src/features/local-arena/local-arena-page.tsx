@@ -246,8 +246,8 @@ function LocalArenaPageContent({
       className="mx-auto w-full max-w-6xl space-y-5 px-4 py-5"
       data-page="local-arena"
     >
-      <header className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-        <div>
+      <header className="flex flex-wrap items-end justify-between gap-3">
+        <div className="min-w-0 flex-1 basis-72">
           <h1 className="text-lg font-semibold tracking-tight text-foreground">
             {t(m.pageTitle)}
           </h1>
