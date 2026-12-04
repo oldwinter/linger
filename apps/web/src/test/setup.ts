@@ -1,5 +1,5 @@
 import { focusManager, onlineManager } from "@tanstack/react-query";
-import { afterEach, expect, vi } from "vitest";
+import { afterAll, afterEach, expect, vi } from "vitest";
 
 import { resetThemeForTest } from "@/app/theme";
 import { clearToasts } from "@/components/ui/toast-store";
@@ -203,4 +203,16 @@ afterEach(() => {
     assertRealTimerGlobals();
     assertNoUnhandledTestRoutes();
   }
+});
+
+afterAll(async () => {
+  // A file can finish while a heavy React.lazy chunk (such as BlockNote /
+  // Mantine via ReadOnlyBlockNoteDocumentLoader) is still being fetched and
+  // transformed by Vite's module runner. If the worker tears down its jsdom
+  // environment or RPC channel before that graph settles, Vitest raises
+  // EnvironmentTeardownError against whichever suite finishes at teardown.
+  // Draining here lets every in-flight dynamic import complete cleanly and
+  // sweeps any styles appended to document.head.
+  await vi.dynamicImportSettled();
+  resetDocumentGlobals();
 });

@@ -26,8 +26,16 @@ function providerDisplayName(
 function safeHttpUrl(raw?: string): string | undefined {
   if (!raw) return undefined;
   const trimmed = raw.trim();
-  if (/^https?:\/\/\S+$/iu.test(trimmed)) return trimmed;
-  return undefined;
+  if (!/^https?:\/\/[^/\s]\S*$/iu.test(trimmed)) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      parsed.hostname
+      ? trimmed
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**

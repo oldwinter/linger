@@ -2,27 +2,33 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const pdf = vi.hoisted(() => {
+  const renderTextLayer = vi.fn();
+
   class TextLayer {
     options: {
       container: HTMLElement;
       textContentSource: { items?: { str?: string }[] };
     };
+    private canceled = false;
 
     constructor(options: TextLayer["options"]) {
       this.options = options;
-      for (const item of options.textContentSource.items ?? []) {
+    }
+
+    async render() {
+      if (this.canceled) return;
+      for (const item of this.options.textContentSource.items ?? []) {
         if (!item.str) continue;
         const span = document.createElement("span");
         span.textContent = item.str;
-        options.container.append(span);
+        this.options.container.append(span);
       }
+      await renderTextLayer(this.options);
     }
 
-    render() {
-      return Promise.resolve();
+    cancel() {
+      this.canceled = true;
     }
-
-    cancel() {}
 
     get textContentItemsStr() {
       return (this.options.textContentSource.items ?? []).map(
@@ -38,6 +44,7 @@ const pdf = vi.hoisted(() => {
     numPages: 2,
     renderCancel: vi.fn(),
     renderPage: vi.fn(),
+    renderTextLayer,
     textItems: [] as { str: string }[],
   };
 });
@@ -72,6 +79,7 @@ describe("PdfPreviewAdapter task lifecycle", () => {
       cancel: pdf.renderCancel,
       promise: Promise.resolve(),
     }));
+    pdf.renderTextLayer.mockImplementation(() => Promise.resolve());
     const page = {
       getTextContent: vi.fn(async () => ({ items: pdf.textItems })),
       getViewport: ({ scale }: { scale: number }) => ({
@@ -141,25 +149,66 @@ describe("PdfPreviewAdapter task lifecycle", () => {
         filename="brief.pdf"
       />,
     );
-    const line = await screen.findByText("The launch slipped.");
-    expect(screen.queryByLabelText("PDF page 1")).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByText("Rendering PDF...")).not.toBeInTheDocument();
+      expect(screen.getByText("The launch slipped.")).toBeVisible();
+      expect(screen.queryByLabelText("PDF page 1")).not.toBeInTheDocument();
+    });
+    const line = screen.getByText("The launch slipped.");
 
     const setData = vi.fn();
-    vi.spyOn(document, "getSelection").mockReturnValue({
+    const selectionSpy = vi.spyOn(document, "getSelection").mockReturnValue({
       anchorNode: line,
       toString: () => "The launch\0 slipped.",
     } as unknown as Selection);
-    const event = new Event("copy", { bubbles: true, cancelable: true });
-    Object.defineProperty(event, "clipboardData", { value: { setData } });
-    line.dispatchEvent(event);
-    expect(event.defaultPrevented).toBe(true);
-    expect(setData).toHaveBeenCalledWith("text/plain", "The launch slipped.");
+    try {
+      const event = new Event("copy", { bubbles: true, cancelable: true });
+      Object.defineProperty(event, "clipboardData", { value: { setData } });
+      line.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+      expect(setData).toHaveBeenCalledWith("text/plain", "The launch slipped.");
+    } finally {
+      selectionSpy.mockRestore();
+    }
 
     pdf.textItems = [{ str: "The next page." }];
     fireEvent.click(screen.getByRole("button", { name: "Next PDF page" }));
-    expect(await screen.findByText("The next page.")).toBeVisible();
-    expect(screen.queryByText("The launch slipped.")).not.toBeInTheDocument();
-    vi.mocked(document.getSelection).mockRestore();
+    await waitFor(() => {
+      expect(screen.queryByText("Rendering PDF...")).not.toBeInTheDocument();
+      expect(screen.getByText("The next page.")).toBeVisible();
+      expect(screen.queryByText("The launch slipped.")).not.toBeInTheDocument();
+      expect(screen.queryByLabelText("PDF page 2")).not.toBeInTheDocument();
+    });
+  });
+
+  it("waits for asynchronous TextLayer rendering to settle before hiding the fallback canvas label", async () => {
+    const textLayerPending = deferred<void>();
+    pdf.textItems = [{ str: "Deferred text layer." }];
+    pdf.renderTextLayer.mockImplementationOnce(() => textLayerPending.promise);
+
+    const { container } = render(
+      <PdfPreviewAdapter
+        blob={new Blob(["%PDF-1.4\n%%EOF"])}
+        filename="brief.pdf"
+      />,
+    );
+
+    // Even after TextLayer has appended text spans into the DOM container,
+    // the fallback canvas label stays active until TextLayer.render() resolves.
+    expect(await screen.findByText("Deferred text layer.")).toBeVisible();
+    expect(screen.getByLabelText("PDF page 1")).toBeInTheDocument();
+    expect(screen.getByText("Rendering PDF...")).toBeVisible();
+
+    textLayerPending.resolve();
+
+    await waitFor(() => {
+      expect(screen.queryByText("Rendering PDF...")).not.toBeInTheDocument();
+      expect(screen.queryByLabelText("PDF page 1")).not.toBeInTheDocument();
+    });
+    expect(container.querySelector("canvas")).toHaveAttribute(
+      "aria-hidden",
+      "true",
+    );
   });
 
   it("does not rebuild tasks or flash Rendering for the same blob and viewport", async () => {
@@ -216,6 +265,9 @@ describe("PdfPreviewAdapter task lifecycle", () => {
     fireEvent.click(screen.getByRole("button", { name: "Next PDF page" }));
     await waitFor(() => expect(pdf.renderCancel).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(pdf.renderPage).toHaveBeenCalledTimes(3));
+    await waitFor(() =>
+      expect(screen.queryByText("Rendering PDF...")).not.toBeInTheDocument(),
+    );
   });
 
   it("jumps directly to a page number, clamps out-of-range values, and restores on invalid input or Escape", async () => {
@@ -261,6 +313,9 @@ describe("PdfPreviewAdapter task lifecycle", () => {
     fireEvent.change(input, { target: { value: "12" } });
     fireEvent.keyDown(input, { key: "Escape" });
     expect(input).toHaveValue("1");
+    await waitFor(() =>
+      expect(screen.queryByText("Rendering PDF...")).not.toBeInTheDocument(),
+    );
   });
 
   it("displays zoom percentage and resets zoom to fit width", async () => {
@@ -291,6 +346,9 @@ describe("PdfPreviewAdapter task lifecycle", () => {
     expect(zoomLabel).toHaveTextContent("100%");
     expect(readingPosition.scale).toBe(1);
     expect(fitWidth).toBeDisabled();
+    await waitFor(() =>
+      expect(screen.queryByText("Rendering PDF...")).not.toBeInTheDocument(),
+    );
   });
 
   it("pages with keyboard shortcuts inside the viewer while ignoring keys inside inputs", async () => {
@@ -328,6 +386,9 @@ describe("PdfPreviewAdapter task lifecycle", () => {
 
     fireEvent.keyDown(viewer, { key: "PageUp" });
     await waitFor(() => expect(input).toHaveValue("1"));
+    await waitFor(() =>
+      expect(screen.queryByText("Rendering PDF...")).not.toBeInTheDocument(),
+    );
   });
 });
 
