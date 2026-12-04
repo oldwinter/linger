@@ -1060,3 +1060,188 @@ func TestTunnelClientImmediateEmptyPollIsPaced(t *testing.T) {
 		t.Fatalf("immediate empty /poll was not bounded/paced: got %d requests in 150ms", count)
 	}
 }
+
+func TestTunnelClientKeepalivePingsContinueDuringSlowRouteSync(t *testing.T) {
+	secret := bytes.Repeat([]byte{0xbc}, 32)
+	hostID := "thost_slow_sync_01"
+	expectedToken := DeriveHostToken(secret, hostID)
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+
+	var wsConnects atomic.Int32
+	var routePostCount atomic.Int32
+	var routeSyncBlocked atomic.Bool
+	var pingsWhileBlocked atomic.Int32
+
+	wsConnected := make(chan struct{})
+	var wsConnectedOnce sync.Once
+	sync2Started := make(chan struct{})
+	var sync2StartedOnce sync.Once
+	releaseSync2 := make(chan struct{})
+	sync2Finished := make(chan struct{})
+	var sync2FinishedOnce sync.Once
+	sync3Started := make(chan struct{})
+	var sync3StartedOnce sync.Once
+	testDone := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+expectedToken {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/routes") && r.Method == http.MethodPost:
+			_, _ = io.Copy(io.Discard, r.Body)
+			switch routePostCount.Add(1) {
+			case 1:
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"registered":1}`))
+			case 2:
+				routeSyncBlocked.Store(true)
+				sync2StartedOnce.Do(func() { close(sync2Started) })
+				select {
+				case <-releaseSync2:
+				case <-r.Context().Done():
+				case <-testDone:
+				}
+				routeSyncBlocked.Store(false)
+				sync2FinishedOnce.Do(func() { close(sync2Finished) })
+				if r.Context().Err() == nil {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"registered":1}`))
+				}
+			default:
+				sync3StartedOnce.Do(func() { close(sync3Started) })
+				select {
+				case <-r.Context().Done():
+				case <-testDone:
+				}
+			}
+		case strings.Contains(r.URL.Path, "/routes/") && r.Method == http.MethodDelete:
+			w.WriteHeader(http.StatusOK)
+		case strings.HasSuffix(r.URL.Path, "/ws"):
+			wsConnects.Add(1)
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			conn.SetPingHandler(func(appData string) error {
+				if routeSyncBlocked.Load() {
+					pingsWhileBlocked.Add(1)
+				}
+				return conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(time.Second))
+			})
+			wsConnectedOnce.Do(func() { close(wsConnected) })
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+	defer close(testDone)
+
+	var routeVersion atomic.Int32
+	beforeGoroutines := runtime.NumGoroutine()
+	client, err := NewTunnelClient(TunnelConfig{
+		RelayBaseURL:      srv.URL,
+		HostID:            hostID,
+		IngressSecret:     secret,
+		InitialBackoff:    15 * time.Millisecond,
+		MaxBackoff:        50 * time.Millisecond,
+		PingInterval:      20 * time.Millisecond,
+		ReadTimeout:       200 * time.Millisecond,
+		RouteSyncInterval: 10 * time.Second,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Routes: func(context.Context) ([]TunnelRoute, error) {
+			v := routeVersion.Add(1)
+			return []TunnelRoute{{
+				RouteID:       fmt.Sprintf("ecrt_slow_sync_%04d", v),
+				Provider:      ProviderSlack,
+				SigningSecret: "slack_slow_" + "0123456789abcdef",
+			}}, nil
+		},
+		Ingest: func(context.Context, TunnelEnvelope) (InboundOutcome, error) {
+			return InboundOutcome{Status: "routed"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTunnelClient: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		client.Run(ctx)
+	}()
+
+	select {
+	case <-wsConnected:
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for WS tunnel connection")
+	}
+
+	// Trigger a slow route sync and verify keepalive pings keep firing on schedule
+	// while the HTTP /routes call blocks.
+	client.TriggerRouteSync()
+	select {
+	case <-sync2Started:
+	case <-time.After(3 * time.Second):
+		close(releaseSync2)
+		cancel()
+		t.Fatal("timed out waiting for slow route sync to start")
+	}
+
+	pingDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(pingDeadline) && pingsWhileBlocked.Load() < 4 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := pingsWhileBlocked.Load(); got < 4 {
+		close(releaseSync2)
+		cancel()
+		t.Fatalf("expected >= 4 keepalive pings while route sync blocked, got %d", got)
+	}
+	if connects := wsConnects.Load(); connects != 1 {
+		close(releaseSync2)
+		cancel()
+		t.Fatalf("expected tunnel to stay connected during slow route sync, wsConnects=%d", connects)
+	}
+
+	close(releaseSync2)
+	select {
+	case <-sync2Finished:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("slow route sync did not finish after release")
+	}
+
+	// Trigger another blocked route sync and cancel while it is in flight to verify
+	// prompt session cancellation and clean goroutine join without leaks.
+	client.TriggerRouteSync()
+	select {
+	case <-sync3Started:
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for second blocked route sync to start")
+	}
+
+	cancel()
+	select {
+	case <-runDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("TunnelClient.Run did not exit promptly while route sync was blocked")
+	}
+
+	srv.CloseClientConnections()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= beforeGoroutines+3 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("goroutine count did not settle after slow route sync test: before=%d after=%d", beforeGoroutines, runtime.NumGoroutine())
+}

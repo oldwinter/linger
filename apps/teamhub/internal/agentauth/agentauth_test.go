@@ -1,6 +1,8 @@
 package agentauth
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
@@ -202,6 +204,77 @@ func TestConnectedAppActionsNeedAComposioKey(t *testing.T) {
 	}
 	if !New(nil).actionConfigured("execute_app_tool") {
 		t.Fatal("a Service without the capability check must not refuse app actions")
+	}
+}
+
+func TestConnectedAppAccountCheckerBypassesMissingComposioKeyForDirectGoogle(t *testing.T) {
+	ctx := context.Background()
+	globalConfigured := false
+	directActive := false
+	var checkErr error
+	checkerCalls := 0
+
+	service := New(nil)
+	service.SetConnectedApps(func() bool { return globalConfigured })
+	service.SetConnectedAppAccountChecker(func(_ context.Context, tenantID, accountID, action string) (bool, error) {
+		checkerCalls++
+		if tenantID != "tenant_1" || accountID != "acct_1" {
+			return false, nil
+		}
+		if checkErr != nil {
+			return false, checkErr
+		}
+		return directActive, nil
+	})
+
+	// Neither Composio nor Direct Google active: all connected-app actions require a Composio key.
+	for _, action := range []string{"search_app_tools", "execute_app_tool", "manage_auto_reminders"} {
+		if err := service.checkActionConfiguredForAccount(ctx, "tenant_1", "acct_1", action); !errors.Is(err, ErrProviderKeyRequired) {
+			t.Fatalf("%s without providers = %v, want ErrProviderKeyRequired", action, err)
+		}
+	}
+	if checkerCalls != 2 {
+		t.Fatalf("checkerCalls = %d, want 2 (manage_auto_reminders must not call account fallback)", checkerCalls)
+	}
+
+	// Direct Google active for this account: search_app_tools and execute_app_tool succeed,
+	// while manage_auto_reminders still requires a Composio/Feishu provider key.
+	directActive = true
+	for _, action := range []string{"search_app_tools", "execute_app_tool"} {
+		if err := service.checkActionConfiguredForAccount(ctx, "tenant_1", "acct_1", action); err != nil {
+			t.Fatalf("%s with active Direct Google = %v, want nil", action, err)
+		}
+	}
+	if err := service.checkActionConfiguredForAccount(ctx, "tenant_1", "acct_1", "manage_auto_reminders"); !errors.Is(err, ErrProviderKeyRequired) {
+		t.Fatalf("manage_auto_reminders with only Direct Google = %v, want ErrProviderKeyRequired", err)
+	}
+	// Another account without Direct Google OAuth still gets ErrProviderKeyRequired.
+	if err := service.checkActionConfiguredForAccount(ctx, "tenant_1", "acct_other", "execute_app_tool"); !errors.Is(err, ErrProviderKeyRequired) {
+		t.Fatalf("execute_app_tool for inactive account = %v, want ErrProviderKeyRequired", err)
+	}
+	// Missing Sponsor account ID never bypasses the provider key check.
+	if err := service.checkActionConfiguredForAccount(ctx, "tenant_1", "", "execute_app_tool"); !errors.Is(err, ErrProviderKeyRequired) {
+		t.Fatalf("execute_app_tool without sponsor account = %v, want ErrProviderKeyRequired", err)
+	}
+
+	// Checker errors propagate rather than collapsing to ErrProviderKeyRequired.
+	sentinel := errors.New("temporary db failure")
+	checkErr = sentinel
+	if err := service.checkActionConfiguredForAccount(ctx, "tenant_1", "acct_1", "execute_app_tool"); !errors.Is(err, sentinel) {
+		t.Fatalf("execute_app_tool on checker error = %v, want %v", err, sentinel)
+	}
+
+	// When a global provider (Composio/Feishu) is configured, the fallback checker is skipped.
+	checkErr = nil
+	globalConfigured = true
+	callsBefore := checkerCalls
+	for _, action := range []string{"search_app_tools", "execute_app_tool", "manage_auto_reminders", "list_connected_apps"} {
+		if err := service.checkActionConfiguredForAccount(ctx, "tenant_1", "acct_1", action); err != nil {
+			t.Fatalf("%s with global provider = %v, want nil", action, err)
+		}
+	}
+	if checkerCalls != callsBefore {
+		t.Fatalf("global provider called account fallback %d times, want 0", checkerCalls-callsBefore)
 	}
 }
 

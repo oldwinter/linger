@@ -46,10 +46,20 @@ func (s *Service) SetReminderService(reminders *reminder.Service) {
 	s.reminders = reminders
 }
 
+// SetClock overrides the clock used by Service for calendar-day and quiet-hours
+// checks. Passing nil restores time.Now.
+func (s *Service) SetClock(now func() time.Time) {
+	if now == nil {
+		now = time.Now
+	}
+	s.now = now
+}
+
 // WithClock returns the Service judging as if now were the given time.
+// Passing nil falls back to time.Now.
 func (s *Service) WithClock(now func() time.Time) *Service {
 	clocked := *s
-	clocked.now = now
+	clocked.SetClock(now)
 	return &clocked
 }
 
