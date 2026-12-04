@@ -346,12 +346,21 @@ func (d *Daemon) bootstrapLocalCapabilities(ctx context.Context, localModels, lo
 		d.welcomeBootstrapCancel()
 	}
 	runCtx, cancel := context.WithCancel(ctx)
+	d.welcomeBootstrapGen++
+	gen := d.welcomeBootstrapGen
 	d.welcomeBootstrapCancel = cancel
 	stagger := d.welcomeRefreshStagger
 	d.welcomeBootstrapMu.Unlock()
 
 	go func() {
-		defer cancel()
+		defer func() {
+			cancel()
+			d.welcomeBootstrapMu.Lock()
+			if d.welcomeBootstrapGen == gen {
+				d.welcomeBootstrapCancel = nil
+			}
+			d.welcomeBootstrapMu.Unlock()
+		}()
 		var pending []func(context.Context)
 
 		if localModels && d.localModels != nil {
@@ -399,6 +408,17 @@ func (d *Daemon) bootstrapLocalCapabilities(ctx context.Context, localModels, lo
 			refresh(runCtx)
 		}
 	}()
+}
+
+func (d *Daemon) cancelWelcomeBootstrap() {
+	d.welcomeBootstrapMu.Lock()
+	cancel := d.welcomeBootstrapCancel
+	d.welcomeBootstrapCancel = nil
+	d.welcomeBootstrapGen++
+	d.welcomeBootstrapMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // PublishLocalModels sends one runner.local_models snapshot on the live

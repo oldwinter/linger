@@ -2,6 +2,7 @@ package computemesh
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -18,6 +19,7 @@ const (
 	defaultFailureThreshold = 3
 	defaultOpenCooldown     = 30 * time.Second
 	defaultMaxRTTMs         = 250.0
+	defaultMaxPeers         = 1024
 )
 
 // RouterConfig controls peer freshness, circuit-breaker thresholds, and scoring weights.
@@ -28,6 +30,8 @@ type RouterConfig struct {
 	FailureThreshold int
 	// OpenCooldown is how long an open circuit stays open before allowing a half-open probe.
 	OpenCooldown time.Duration
+	// MaxPeers bounds the total number of tracked peers (defaults to 1024 when <= 0).
+	MaxPeers int
 	// Now overrides the clock in tests.
 	Now func() time.Time
 }
@@ -114,6 +118,9 @@ func NewMeshRouter(cfg RouterConfig) *MeshRouter {
 	if cfg.OpenCooldown <= 0 {
 		cfg.OpenCooldown = defaultOpenCooldown
 	}
+	if cfg.MaxPeers <= 0 {
+		cfg.MaxPeers = defaultMaxPeers
+	}
 	now := cfg.Now
 	if now == nil {
 		now = time.Now
@@ -143,6 +150,9 @@ func (r *MeshRouter) UpsertPeer(peer PeerNode) error {
 	}
 	// Resolve fastest reachable endpoint when AltEndpoints are supplied (e.g., LAN mDNS + Tailscale).
 	resolvedURL, resolvedSrc, resolvedRTT := resolveBestEndpoint(peer)
+	if !peer.IsLocal && resolvedURL == "" {
+		return fmt.Errorf("%w: remote peer requires a non-empty endpoint", ErrInvalidPeer)
+	}
 	peer.EndpointURL = resolvedURL
 	peer.DiscoverySource = resolvedSrc
 	peer.RTTMs = resolvedRTT
@@ -153,11 +163,47 @@ func (r *MeshRouter) UpsertPeer(peer PeerNode) error {
 		existing.node = clonePeerNode(peer)
 		return nil
 	}
+	if len(r.peers) >= r.cfg.MaxPeers {
+		r.evictOneRemotePeerLocked(r.now())
+	}
 	r.peers[peer.PeerID] = &peerRecord{
 		node:         clonePeerNode(peer),
 		circuitState: CircuitClosed,
 	}
 	return nil
+}
+
+// evictOneRemotePeerLocked removes one remote peer to keep r.peers bounded,
+// preferring offline or stale peers first and then the oldest LastSeenAt.
+// Local nodes are never evicted.
+func (r *MeshRouter) evictOneRemotePeerLocked(now time.Time) {
+	var (
+		victimID   string
+		victimRank int
+		victimSeen time.Time
+	)
+	for id, rec := range r.peers {
+		if rec.node.IsLocal {
+			continue
+		}
+		rank := 2 // healthy online remote
+		switch {
+		case !rec.node.Online:
+			rank = 0
+		case !rec.node.LastSeenAt.IsZero() && now.Sub(rec.node.LastSeenAt) > r.cfg.PeerStaleTTL:
+			rank = 1
+		}
+		if victimID == "" ||
+			rank < victimRank ||
+			(rank == victimRank && (rec.node.LastSeenAt.Before(victimSeen) || (rec.node.LastSeenAt.Equal(victimSeen) && id < victimID))) {
+			victimID = id
+			victimRank = rank
+			victimSeen = rec.node.LastSeenAt
+		}
+	}
+	if victimID != "" {
+		delete(r.peers, victimID)
+	}
 }
 
 // RemovePeer deletes a peer from the mesh routing table.
@@ -175,10 +221,10 @@ func (r *MeshRouter) UpdateTelemetry(peerID string, snap wire.SystemTelemetrySna
 	if !ok {
 		return false
 	}
-	rec.node.Telemetry = snap
+	rec.node.Telemetry = cloneTelemetrySnapshot(snap)
 	rec.node.LastSeenAt = r.now()
 	rec.node.Online = true
-	if rttMs >= 0 {
+	if isValidRTT(rttMs) {
 		rec.node.RTTMs = rttMs
 	}
 	return true
@@ -527,22 +573,36 @@ func resolveBestEndpoint(peer PeerNode) (string, DiscoverySource, float64) {
 	bestURL := strings.TrimSpace(peer.EndpointURL)
 	bestSrc := peer.DiscoverySource
 	bestRTT := peer.RTTMs
+	if !isValidRTT(bestRTT) {
+		bestRTT = math.Inf(1)
+	}
 
 	for _, alt := range peer.AltEndpoints {
 		u := strings.TrimSpace(alt.URL)
 		if u == "" {
 			continue
 		}
+		altRTT := alt.RTTMs
+		if !isValidRTT(altRTT) {
+			altRTT = math.Inf(1)
+		}
 		if bestURL == "" {
-			bestURL, bestSrc, bestRTT = u, alt.Source, alt.RTTMs
+			bestURL, bestSrc, bestRTT = u, alt.Source, altRTT
 			continue
 		}
 		// Prefer LAN mDNS over Tailscale when RTT is comparable or lower.
-		if alt.RTTMs < bestRTT || (alt.Source == DiscoverySourceMDNS && bestSrc == DiscoverySourceTailscale && alt.RTTMs <= bestRTT+3.0) {
-			bestURL, bestSrc, bestRTT = u, alt.Source, alt.RTTMs
+		if altRTT < bestRTT || (alt.Source == DiscoverySourceMDNS && bestSrc == DiscoverySourceTailscale && altRTT <= bestRTT+3.0) {
+			bestURL, bestSrc, bestRTT = u, alt.Source, altRTT
 		}
 	}
+	if !isValidRTT(bestRTT) {
+		bestRTT = 0
+	}
 	return bestURL, bestSrc, bestRTT
+}
+
+func isValidRTT(rttMs float64) bool {
+	return !math.IsNaN(rttMs) && !math.IsInf(rttMs, 0) && rttMs >= 0
 }
 
 func isPeerThermallyUnhealthy(snap wire.SystemTelemetrySnapshot) bool {
@@ -604,5 +664,131 @@ func clonePeerNode(p PeerNode) PeerNode {
 	if p.AvailableModels != nil {
 		cp.AvailableModels = append([]string(nil), p.AvailableModels...)
 	}
+	cp.Telemetry = cloneTelemetrySnapshot(p.Telemetry)
+	return cp
+}
+
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneTelemetrySnapshot(s wire.SystemTelemetrySnapshot) wire.SystemTelemetrySnapshot {
+	cp := s
+	cp.SampleIntervalMs = clonePtr(s.SampleIntervalMs)
+
+	// Hardware
+	cp.Hardware.GpuCoreCount = clonePtr(s.Hardware.GpuCoreCount)
+	cp.Hardware.AneCores = clonePtr(s.Hardware.AneCores)
+
+	cp.Hardware.Memory.RecommendedWorkingSetBytes = clonePtr(s.Hardware.Memory.RecommendedWorkingSetBytes)
+	cp.Hardware.Memory.OsWiredBytes = clonePtr(s.Hardware.Memory.OsWiredBytes)
+	cp.Hardware.Memory.CompressedBytes = clonePtr(s.Hardware.Memory.CompressedBytes)
+	cp.Hardware.Memory.VramTotalBytes = clonePtr(s.Hardware.Memory.VramTotalBytes)
+	cp.Hardware.Memory.VramUsedBytes = clonePtr(s.Hardware.Memory.VramUsedBytes)
+	cp.Hardware.Memory.VramFreeBytes = clonePtr(s.Hardware.Memory.VramFreeBytes)
+	cp.Hardware.Memory.SwapUsedBytes = clonePtr(s.Hardware.Memory.SwapUsedBytes)
+	cp.Hardware.Memory.SwapTotalBytes = clonePtr(s.Hardware.Memory.SwapTotalBytes)
+	cp.Hardware.Memory.SwapIoMbS = clonePtr(s.Hardware.Memory.SwapIoMbS)
+
+	cp.Hardware.Bandwidth.EffectiveDecodeGbS = clonePtr(s.Hardware.Bandwidth.EffectiveDecodeGbS)
+	cp.Hardware.Bandwidth.TheoreticalGbS = clonePtr(s.Hardware.Bandwidth.TheoreticalGbS)
+	cp.Hardware.Bandwidth.UtilizationPct = clonePtr(s.Hardware.Bandwidth.UtilizationPct)
+
+	cp.Hardware.Disk.TotalBytes = clonePtr(s.Hardware.Disk.TotalBytes)
+	cp.Hardware.Disk.FreeBytes = clonePtr(s.Hardware.Disk.FreeBytes)
+	cp.Hardware.Disk.ModelCacheBytes = clonePtr(s.Hardware.Disk.ModelCacheBytes)
+	cp.Hardware.Disk.ReadMbS = clonePtr(s.Hardware.Disk.ReadMbS)
+	cp.Hardware.Disk.WriteMbS = clonePtr(s.Hardware.Disk.WriteMbS)
+
+	cp.Hardware.Cpu.LogicalThreads = clonePtr(s.Hardware.Cpu.LogicalThreads)
+	cp.Hardware.Cpu.LoadPct = clonePtr(s.Hardware.Cpu.LoadPct)
+	if s.Hardware.Cpu.LoadAvg != nil {
+		cp.Hardware.Cpu.LoadAvg = append([]float64(nil), s.Hardware.Cpu.LoadAvg...)
+	}
+	if s.Hardware.Cpu.Clusters != nil {
+		clusters := make([]wire.SystemTelemetryCpuCluster, len(s.Hardware.Cpu.Clusters))
+		for i, cl := range s.Hardware.Cpu.Clusters {
+			cl.LoadPct = clonePtr(cl.LoadPct)
+			cl.FreqGhz = clonePtr(cl.FreqGhz)
+			clusters[i] = cl
+		}
+		cp.Hardware.Cpu.Clusters = clusters
+	}
+
+	cp.Hardware.Gpu.UtilPct = clonePtr(s.Hardware.Gpu.UtilPct)
+	cp.Hardware.Gpu.RendererPct = clonePtr(s.Hardware.Gpu.RendererPct)
+	cp.Hardware.Gpu.TilerPct = clonePtr(s.Hardware.Gpu.TilerPct)
+	cp.Hardware.Gpu.AllocSystemBytes = clonePtr(s.Hardware.Gpu.AllocSystemBytes)
+	cp.Hardware.Gpu.InUseSystemBytes = clonePtr(s.Hardware.Gpu.InUseSystemBytes)
+	cp.Hardware.Gpu.FreqMhz = clonePtr(s.Hardware.Gpu.FreqMhz)
+	cp.Hardware.Gpu.MaxFreqMhz = clonePtr(s.Hardware.Gpu.MaxFreqMhz)
+	cp.Hardware.Gpu.AneUtilPct = clonePtr(s.Hardware.Gpu.AneUtilPct)
+
+	cp.Hardware.Power.PackageW = clonePtr(s.Hardware.Power.PackageW)
+	cp.Hardware.Power.LimitW = clonePtr(s.Hardware.Power.LimitW)
+	cp.Hardware.Power.CpuW = clonePtr(s.Hardware.Power.CpuW)
+	cp.Hardware.Power.GpuW = clonePtr(s.Hardware.Power.GpuW)
+	cp.Hardware.Power.AneW = clonePtr(s.Hardware.Power.AneW)
+
+	cp.Hardware.Thermal.SocTempC = clonePtr(s.Hardware.Thermal.SocTempC)
+	cp.Hardware.Thermal.GpuTempC = clonePtr(s.Hardware.Thermal.GpuTempC)
+	cp.Hardware.Thermal.ThrottleTempC = clonePtr(s.Hardware.Thermal.ThrottleTempC)
+	cp.Hardware.Thermal.CpuSpeedLimitPct = clonePtr(s.Hardware.Thermal.CpuSpeedLimitPct)
+	cp.Hardware.Thermal.FanRpm = clonePtr(s.Hardware.Thermal.FanRpm)
+	cp.Hardware.Thermal.FanMaxRpm = clonePtr(s.Hardware.Thermal.FanMaxRpm)
+	cp.Hardware.Thermal.FanPct = clonePtr(s.Hardware.Thermal.FanPct)
+
+	// Inference
+	cp.Inference.TtftLiveMs = clonePtr(s.Inference.TtftLiveMs)
+	cp.Inference.TtftP50Ms = clonePtr(s.Inference.TtftP50Ms)
+	cp.Inference.TtftP95Ms = clonePtr(s.Inference.TtftP95Ms)
+	cp.Inference.TheoreticalDecodeCeilingTokS = clonePtr(s.Inference.TheoreticalDecodeCeilingTokS)
+	cp.Inference.BandwidthEfficiencyPct = clonePtr(s.Inference.BandwidthEfficiencyPct)
+	cp.Inference.KvCacheUsedPct = clonePtr(s.Inference.KvCacheUsedPct)
+	cp.Inference.PrefixCacheHitRatePct = clonePtr(s.Inference.PrefixCacheHitRatePct)
+	cp.Inference.Bottleneck.DominantFactorPct = clonePtr(s.Inference.Bottleneck.DominantFactorPct)
+
+	if s.Inference.LoadedModels != nil {
+		models := make([]wire.SystemTelemetryLoadedModel, len(s.Inference.LoadedModels))
+		for i, m := range s.Inference.LoadedModels {
+			m.KvBytes = clonePtr(m.KvBytes)
+			m.RamBytes = clonePtr(m.RamBytes)
+			m.KeepAliveRemainingSec = clonePtr(m.KeepAliveRemainingSec)
+			m.WarmDecodeTokS = clonePtr(m.WarmDecodeTokS)
+			m.WarmPrefillTokS = clonePtr(m.WarmPrefillTokS)
+			models[i] = m
+		}
+		cp.Inference.LoadedModels = models
+	}
+	if s.Inference.Slots != nil {
+		slots := make([]wire.SystemTelemetrySlot, len(s.Inference.Slots))
+		for i, sl := range s.Inference.Slots {
+			sl.NCtx = clonePtr(sl.NCtx)
+			sl.PromptTokens = clonePtr(sl.PromptTokens)
+			sl.PromptProcessed = clonePtr(sl.PromptProcessed)
+			sl.CachedPromptTokens = clonePtr(sl.CachedPromptTokens)
+			sl.DecodedTokens = clonePtr(sl.DecodedTokens)
+			sl.LiveDecodeTokS = clonePtr(sl.LiveDecodeTokS)
+			slots[i] = sl
+		}
+		cp.Inference.Slots = slots
+	}
+	if s.Inference.Requests != nil {
+		reqs := make([]wire.SystemTelemetryRequest, len(s.Inference.Requests))
+		for i, req := range s.Inference.Requests {
+			req.SlotID = clonePtr(req.SlotID)
+			req.TtftMs = clonePtr(req.TtftMs)
+			req.LiveDecodeTokS = clonePtr(req.LiveDecodeTokS)
+			req.ContextUsedPct = clonePtr(req.ContextUsedPct)
+			req.CompletedAtMs = clonePtr(req.CompletedAtMs)
+			reqs[i] = req
+		}
+		cp.Inference.Requests = reqs
+	}
+
 	return cp
 }

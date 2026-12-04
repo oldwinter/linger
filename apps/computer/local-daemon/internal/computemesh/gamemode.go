@@ -216,6 +216,9 @@ func (c *GameModeYieldController) Evaluate(snap wire.SystemTelemetrySnapshot, fg
 			c.reasonCode = "pressure_hysteresis_pending"
 			return YieldAction{Kind: YieldActionNone, State: c.state, ReasonCode: c.reasonCode, TriggerProcess: proc, ObservedAt: now}
 		}
+		if now.Before(c.pressureSince) {
+			c.pressureSince = now
+		}
 		if now.Sub(c.pressureSince) < c.cfg.EnterHoldDuration {
 			return YieldAction{Kind: YieldActionNone, State: c.state, ReasonCode: "pressure_hysteresis_pending", TriggerProcess: proc, ObservedAt: now}
 		}
@@ -297,6 +300,9 @@ func (c *GameModeYieldController) Evaluate(snap wire.SystemTelemetrySnapshot, fg
 				ObservedAt:     now,
 			}
 		}
+		if now.Before(c.cooldownSince) {
+			c.cooldownSince = now
+		}
 		if now.Sub(c.cooldownSince) < c.cfg.CooldownDuration {
 			return YieldAction{
 				Kind:       YieldActionNone,
@@ -332,7 +338,11 @@ func (c *GameModeYieldController) Status() YieldStatus {
 	now := c.now()
 	cooldownRemaining := 0
 	if c.state == YieldStateCooldown && !c.cooldownSince.IsZero() {
-		rem := c.cfg.CooldownDuration - now.Sub(c.cooldownSince)
+		elapsed := now.Sub(c.cooldownSince)
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		rem := c.cfg.CooldownDuration - elapsed
 		if rem > 0 {
 			cooldownRemaining = int(rem.Seconds() + 0.999)
 		}

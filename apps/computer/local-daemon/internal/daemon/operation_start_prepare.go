@@ -23,11 +23,16 @@ func (d *Daemon) operationMCPProxies(ctx context.Context, command protocol.Comma
 	return d.openOperationMCP(ctx, spec, mcpproxy.OperationIdentity{
 		OperationID: command.OperationID, ExecutionLeaseID: command.ExecutionLeaseID, RuntimeType: spec.Provider,
 		BeforeRequest: func(requestCtx context.Context) error {
+			if d.Reconciled() {
+				return requestCtx.Err()
+			}
+			ticker := time.NewTicker(100 * time.Millisecond)
+			defer ticker.Stop()
 			for !d.Reconciled() {
 				select {
 				case <-requestCtx.Done():
 					return requestCtx.Err()
-				case <-time.After(100 * time.Millisecond):
+				case <-ticker.C:
 				}
 			}
 			return requestCtx.Err()

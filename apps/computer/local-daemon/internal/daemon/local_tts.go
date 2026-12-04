@@ -297,35 +297,28 @@ func (d *Daemon) handleLocalTtsSynthesizeCommand(ctx context.Context, stream tra
 	})
 }
 
-func (d *Daemon) registerTtsStream(commandID string, cancel context.CancelFunc) {
-	if commandID == "" || cancel == nil {
-		return
-	}
-	d.ttsStreamsMu.Lock()
-	if d.ttsStreams == nil {
-		d.ttsStreams = make(map[string]context.CancelFunc)
-	}
-	if prev, exists := d.ttsStreams[commandID]; exists {
-		prev()
-	}
-	d.ttsStreams[commandID] = cancel
-	d.ttsStreamsMu.Unlock()
+type ttsStreamEntry struct {
+	cancel context.CancelFunc
 }
 
-func (d *Daemon) unregisterTtsStream(commandID string) {
-	if commandID == "" {
+func (d *Daemon) unregisterTtsStream(commandID string, entry *ttsStreamEntry) {
+	if commandID == "" || entry == nil {
 		return
 	}
 	d.ttsStreamsMu.Lock()
-	delete(d.ttsStreams, commandID)
+	if d.ttsStreams[commandID] == entry {
+		delete(d.ttsStreams, commandID)
+	}
 	d.ttsStreamsMu.Unlock()
 }
 
 func (d *Daemon) cancelAllTtsStreams() {
 	d.ttsStreamsMu.Lock()
 	cancels := make([]context.CancelFunc, 0, len(d.ttsStreams))
-	for id, cancel := range d.ttsStreams {
-		cancels = append(cancels, cancel)
+	for id, entry := range d.ttsStreams {
+		if entry != nil && entry.cancel != nil {
+			cancels = append(cancels, entry.cancel)
+		}
 		delete(d.ttsStreams, id)
 	}
 	d.ttsStreamsMu.Unlock()
@@ -335,10 +328,30 @@ func (d *Daemon) cancelAllTtsStreams() {
 }
 
 func (d *Daemon) startLocalTtsStreamCommand(ctx context.Context, stream transport.Stream, command protocol.Command) {
+	d.admissionMu.Lock()
+	if d.draining || ctx.Err() != nil {
+		d.admissionMu.Unlock()
+		return
+	}
 	streamCtx, cancel := context.WithCancel(ctx)
-	d.registerTtsStream(command.CommandID, cancel)
+	var entry *ttsStreamEntry
+	if command.CommandID != "" {
+		entry = &ttsStreamEntry{cancel: cancel}
+		d.ttsStreamsMu.Lock()
+		if d.ttsStreams == nil {
+			d.ttsStreams = make(map[string]*ttsStreamEntry)
+		}
+		if prev, exists := d.ttsStreams[command.CommandID]; exists && prev != nil && prev.cancel != nil {
+			prev.cancel()
+		}
+		d.ttsStreams[command.CommandID] = entry
+		d.ttsStreamsMu.Unlock()
+	}
+	d.ttsStreamsWG.Add(1)
+	d.admissionMu.Unlock()
 	go func() {
-		defer d.unregisterTtsStream(command.CommandID)
+		defer d.ttsStreamsWG.Done()
+		defer d.unregisterTtsStream(command.CommandID, entry)
 		defer cancel()
 		if err := d.handleLocalTtsStreamCommand(ctx, streamCtx, stream, command); err != nil {
 			slog.Warn("local_tts.stream_outcome_not_sent", "command_id", command.CommandID, "error", err)
@@ -534,10 +547,10 @@ func (d *Daemon) handleLocalTtsStreamCancel(command protocol.Command) error {
 		return nil
 	}
 	d.ttsStreamsMu.Lock()
-	cancel := d.ttsStreams[request.StreamCommandID]
+	entry := d.ttsStreams[request.StreamCommandID]
 	d.ttsStreamsMu.Unlock()
-	if cancel != nil {
-		cancel()
+	if entry != nil && entry.cancel != nil {
+		entry.cancel()
 	}
 	return nil
 }

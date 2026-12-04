@@ -369,9 +369,9 @@ func PlanClusterShards(
 					layers = modelCopy.TotalLayers - assignedLayers
 				}
 				layerShare := float64(layers) / float64(modelCopy.TotalLayers)
-				weights = uint64(math.Round(float64(modelCopy.WeightsBytes) * layerShare))
-				kv = uint64(math.Round(float64(modelCopy.KVCacheBytes) * layerShare))
-				comp = uint64(math.Round(float64(modelCopy.ComputeBufferBytes) * layerShare))
+				weights = min(uint64(math.Round(float64(modelCopy.WeightsBytes)*layerShare)), modelCopy.WeightsBytes-assignedWeights)
+				kv = min(uint64(math.Round(float64(modelCopy.KVCacheBytes)*layerShare)), modelCopy.KVCacheBytes-assignedKV)
+				comp = min(uint64(math.Round(float64(modelCopy.ComputeBufferBytes)*layerShare)), modelCopy.ComputeBufferBytes-assignedCompute)
 			}
 
 			layerStart := assignedLayers

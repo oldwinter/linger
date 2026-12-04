@@ -368,7 +368,12 @@ func (l *MemoryLedger) Acknowledge(_ context.Context, identity OperationIdentity
 			operation.eventBytes += retained.size
 		}
 	}
-	operation.events = kept
+	clear(operation.events[len(kept):])
+	if len(kept) == 0 && cap(operation.events) > 64 {
+		operation.events = nil
+	} else {
+		operation.events = kept
+	}
 	l.pruneLocked()
 	return nil
 }

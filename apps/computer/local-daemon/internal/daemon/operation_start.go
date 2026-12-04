@@ -17,7 +17,8 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	// only a retained Operation of this Context can hold it; its View stays.
 	viewStartedAt := time.Now()
 	var viewErr error
-	staleEpoch := d.welcomeSeen && command.ConnectionEpoch != d.connectionEpoch
+	welcomeSeen, currentEpoch, _ := d.connectionWelcomeState()
+	staleEpoch := welcomeSeen && command.ConnectionEpoch != currentEpoch
 	if !staleEpoch && len(command.ContextViewRef) > 0 && !d.contextHasActiveOperation(command) {
 		viewErr = d.ensureContextView(ctx, command, command.ContextViewRef)
 	}
@@ -53,7 +54,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 		defer d.connectionMu.Unlock()
 		return d.replayRetainedEvents(ctx, stream, []string{command.OperationID})
 	}
-	if d.welcomeSeen && command.ConnectionEpoch != d.connectionEpoch {
+	if welcomeSeen, currentEpoch, _ := d.connectionWelcomeState(); welcomeSeen && command.ConnectionEpoch != currentEpoch {
 		return d.finishStaleEpochStart(ctx, stream, command, identity)
 	}
 	d.activeMu.Lock()
