@@ -86,7 +86,7 @@ type Notifier interface {
 // Invalidate publishes one hint in the caller's transaction.
 func Invalidate(ctx context.Context, notifier Notifier, hint Invalidation) error {
 	if hint.TenantID == "" || hint.ID == "" || !ValidInvalidationResource(hint.Resource) ||
-		strings.ContainsAny(hint.TenantID+hint.ID, "\r\n") ||
+		strings.ContainsAny(hint.TenantID+hint.ID, "\r\n\x00") ||
 		len(hint.TenantID) > maxNotificationFieldBytes || len(hint.ID) > maxNotificationFieldBytes ||
 		hint.RoomSeq < 0 || (hint.Resource != InvalidateRoom && hint.RoomSeq != 0) {
 		return errors.New("realtime invalidation is invalid")
@@ -102,7 +102,10 @@ func Invalidate(ctx context.Context, notifier Notifier, hint Invalidation) error
 func InvalidationFromEvent(event Event) (Invalidation, bool) {
 	tenantID, found := strings.CutPrefix(event.Topic, "tenant:")
 	resource, isHint := strings.CutPrefix(event.Kind, InvalidationKindPrefix)
-	if !found || !isHint || tenantID == "" || !ValidInvalidationResource(resource) {
+	if !found || !isHint || tenantID == "" || event.ResourceID == "" ||
+		!ValidInvalidationResource(resource) ||
+		event.Sequence < 0 || (resource != InvalidateRoom && event.Sequence != 0) ||
+		strings.ContainsAny(tenantID+event.ResourceID, "\r\n\x00") {
 		return Invalidation{}, false
 	}
 	return Invalidation{TenantID: tenantID, Resource: resource, ID: event.ResourceID, RoomSeq: event.Sequence}, true

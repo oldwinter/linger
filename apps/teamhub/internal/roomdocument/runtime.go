@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
@@ -44,7 +46,8 @@ func (e *RuntimeError) Error() string {
 // NewHTTPRuntime returns a Runtime client for the origin baseURL.
 func NewHTTPRuntime(baseURL, token string, client *http.Client) (*HTTPRuntime, error) {
 	trimmedURL := strings.TrimSpace(baseURL)
-	if trimmedURL == "" || strings.TrimSpace(token) == "" {
+	if trimmedURL == "" || strings.TrimSpace(token) == "" ||
+		strings.TrimSpace(token) != token || strings.ContainsFunc(token, unicode.IsControl) {
 		return nil, errors.New("Document Runtime URL and token are required")
 	}
 	parsed, err := url.Parse(trimmedURL)
@@ -54,7 +57,9 @@ func NewHTTPRuntime(baseURL, token string, client *http.Client) (*HTTPRuntime, e
 		return nil, fmt.Errorf("invalid Document Runtime URL %q", baseURL)
 	}
 	if client == nil {
-		client = &http.Client{}
+		client = &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
 	}
 	generated, err := nodeservicesinternal.NewClient(strings.TrimRight(trimmedURL, "/"),
 		nodeservicesinternal.WithHTTPClient(client),
@@ -71,15 +76,29 @@ func NewHTTPRuntime(baseURL, token string, client *http.Client) (*HTTPRuntime, e
 
 // Import computes the initial state of a new native Document.
 func (r *HTTPRuntime) Import(ctx context.Context, input document.ImportRequest) (document.ImportedState, error) {
-	if !validDocumentSessionID(input.OperationID) {
+	sourceKind := nodeservicesinternal.ImportDocumentRequestSourceKind(input.SourceKind)
+	if !validDocumentSessionID(input.OperationID) || !sourceKind.Valid() ||
+		len(input.SourceBytes) > 32<<20 ||
+		(sourceKind == nodeservicesinternal.ImportDocumentRequestSourceKindBlank && len(input.SourceBytes) > 0) ||
+		!validReferenceIDs(input.AllowedAssetIDs) || len(input.AssetMappings) > 4096 {
 		return document.ImportedState{}, ErrInvalidState
+	}
+	seenMappingSources := make(map[string]struct{}, len(input.AssetMappings))
+	for _, mapping := range input.AssetMappings {
+		if !validDocumentSessionID(mapping.SourceAssetID) || !validDocumentSessionID(mapping.TargetAssetID) {
+			return document.ImportedState{}, ErrInvalidState
+		}
+		if _, dup := seenMappingSources[mapping.SourceAssetID]; dup {
+			return document.ImportedState{}, ErrInvalidState
+		}
+		seenMappingSources[mapping.SourceAssetID] = struct{}{}
 	}
 	ctx, cancel := context.WithTimeout(ctx, importTimeout)
 	defer cancel()
 	request := nodeservicesinternal.ImportDocumentRequest{
 		OperationId:   input.OperationID,
 		SchemaVersion: 1,
-		SourceKind:    nodeservicesinternal.ImportDocumentRequestSourceKind(input.SourceKind),
+		SourceKind:    sourceKind,
 	}
 	if input.AllowedAssetIDs != nil {
 		allowed := append([]string{}, input.AllowedAssetIDs...)
@@ -147,15 +166,24 @@ func rejectTrailingJSON(decoder *json.Decoder) error {
 func validateComputedState(computed nodeservicesinternal.ComputedDocumentState) (document.ImportedState, error) {
 	if computed.CompleteReferences.DocumentAssetIds == nil ||
 		computed.CompleteReferences.DocumentThreadIds == nil ||
-		computed.Warnings == nil {
+		computed.Warnings == nil ||
+		!validReferenceIDs(computed.CompleteReferences.DocumentAssetIds) ||
+		!validReferenceIDs(computed.CompleteReferences.DocumentThreadIds) ||
+		len(computed.CompleteReferences.DocumentAssetIds)+len(computed.CompleteReferences.DocumentThreadIds) > 4096 ||
+		len(computed.Warnings) > 256 {
 		return document.ImportedState{}, ErrInvalidState
 	}
-	stateBytes, err := base64.StdEncoding.Strict().DecodeString(computed.StateBytes)
-	if err != nil || len(stateBytes) > 32<<20 {
+	for _, warning := range computed.Warnings {
+		if !utf8.ValidString(warning) || utf8.RuneCountInString(warning) > 1024 {
+			return document.ImportedState{}, ErrInvalidState
+		}
+	}
+	stateBytes, err := decodeCanonicalBase64(computed.StateBytes, 32<<20)
+	if err != nil {
 		return document.ImportedState{}, ErrInvalidState
 	}
-	stateVector, err := base64.StdEncoding.Strict().DecodeString(computed.StateVector)
-	if err != nil || len(stateVector) > 1<<20 {
+	stateVector, err := decodeCanonicalBase64(computed.StateVector, 1<<20)
+	if err != nil {
 		return document.ImportedState{}, ErrInvalidState
 	}
 	if bytesHash(stateBytes) != computed.BytesSha256 ||
@@ -168,8 +196,8 @@ func validateComputedState(computed nodeservicesinternal.ComputedDocumentState) 
 		StateBytes: stateBytes, StateBytesSHA256: computed.BytesSha256,
 		StateVector: stateVector, FullStateFingerprint: computed.StateHash,
 		StateHashVersion:  computed.StateHashVersion,
-		CompleteAssetIDs:  computed.CompleteReferences.DocumentAssetIds,
-		CompleteThreadIDs: computed.CompleteReferences.DocumentThreadIds,
+		CompleteAssetIDs:  slices.Clone(computed.CompleteReferences.DocumentAssetIds),
+		CompleteThreadIDs: slices.Clone(computed.CompleteReferences.DocumentThreadIds),
 	}, nil
 }
 

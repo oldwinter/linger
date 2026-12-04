@@ -172,12 +172,16 @@ func immutableContentDisposition(record immutableContentMetadata) string {
 			}
 		}
 	}
-	formatted := mime.FormatMediaType(disposition, map[string]string{"filename": record.Filename})
+	return formatContentDisposition(disposition, record.Filename)
+}
+
+func formatContentDisposition(disposition, filename string) string {
+	formatted := mime.FormatMediaType(disposition, map[string]string{"filename": filename})
 	if formatted == "" {
 		return disposition
 	}
 	if extParam, ok := strings.CutPrefix(formatted, disposition+"; "); ok && strings.HasPrefix(extParam, "filename*=") {
-		return fmt.Sprintf(`%s; filename=%q; %s`, disposition, asciiDispositionFallback(record.Filename), extParam)
+		return fmt.Sprintf(`%s; filename=%q; %s`, disposition, asciiDispositionFallback(filename), extParam)
 	}
 	return formatted
 }

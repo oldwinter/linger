@@ -2,6 +2,7 @@ package realtime
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 )
@@ -273,5 +274,96 @@ func TestBrokerWorkWakeBypassesSubscribers(t *testing.T) {
 	broker.PublishAll()
 	if wakes != 2 || reconnects != 1 {
 		t.Fatalf("wakes=%d reconnects=%d want=2,1", wakes, reconnects)
+	}
+	select {
+	case event := <-direct.Events():
+		t.Fatalf("work-wake direct subscriber received PublishAll event %+v", event)
+	default:
+	}
+
+	// Clearing a work wake with nil must remove the route instead of panicking.
+	broker.SetWorkWake(WorkRiverDueTopic, nil)
+	broker.Publish(Event{Topic: WorkRiverDueTopic, Kind: WorkReadyKind, ResourceID: "all"})
+	broker.PublishAll()
+	if wakes != 2 || reconnects != 1 {
+		t.Fatalf("cleared work wake still ran: wakes=%d reconnects=%d", wakes, reconnects)
+	}
+}
+
+func TestSubscriptionDrainIsBoundedUnderContinuousPublish(t *testing.T) {
+	broker := NewBroker(4)
+	sub := broker.Subscribe(HumanEventsTopic)
+	defer sub.Close()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var seq int64 = 1
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				broker.Publish(Event{Topic: "room:r1", Kind: "room.event", ResourceID: "e", Sequence: seq})
+				seq++
+			}
+		}
+	}()
+
+	first := <-sub.Events()
+	burst := sub.Drain(first)
+	close(stop)
+	wg.Wait()
+
+	if len(burst) == 0 || len(burst) > cap(sub.events)+1 {
+		t.Fatalf("drained burst len=%d, want in [1, %d]", len(burst), cap(sub.events)+1)
+	}
+}
+
+func TestBrokerHighConcurrencySubscribePublishDrainClose(t *testing.T) {
+	broker := NewBroker(4)
+	topics := []string{"room:r1", "room:r2", "tenant:t1", HumanEventsTopic, AgentInboxWakeTopic}
+
+	var wg sync.WaitGroup
+	for worker := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 200 {
+				topic := topics[(id+i)%len(topics)]
+				sub := broker.Subscribe(topic)
+				select {
+				case ev := <-sub.Events():
+					_ = sub.Drain(ev)
+				default:
+				}
+				sub.Close()
+				sub.Close()
+			}
+		}(worker)
+	}
+	for pub := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 1; i <= 250; i++ {
+				broker.Publish(Event{Topic: "room:r1", Kind: "room.event", ResourceID: "ev", Sequence: int64(id*1000 + i)})
+				broker.Publish(Event{Topic: "tenant:t1", Kind: "invalidate.room", ResourceID: "r1", Sequence: int64(i)})
+				broker.Publish(Event{Topic: AgentInboxWakeTopic, Kind: RunQueuedKind, ContextKey: fmt.Sprintf("ctx-%d", i%10)})
+				if i%50 == 0 {
+					broker.PublishAll()
+				}
+			}
+		}(pub)
+	}
+	wg.Wait()
+
+	broker.mu.Lock()
+	remaining := len(broker.topics)
+	broker.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected all closed subscriptions cleaned up, got topics=%d", remaining)
 	}
 }

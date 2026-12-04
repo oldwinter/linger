@@ -61,12 +61,16 @@ func NewBroker(queueCapacity int) *Broker {
 }
 
 // SetWorkWake routes a service-only work topic to wake instead of to
-// subscribers. wake must not block or do I/O; it runs on the Listener's
-// goroutine for each notification and, with reconnect set, after each
-// reconnect.
+// subscribers. Passing a nil wake removes the routing. wake must not block or
+// do I/O; it runs on the Listener's goroutine for each notification and, with
+// reconnect set, after each reconnect.
 func (b *Broker) SetWorkWake(topic string, wake func(reconnect bool)) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if wake == nil {
+		delete(b.workWakes, topic)
+		return
+	}
 	b.workWakes[topic] = wake
 }
 
@@ -108,6 +112,9 @@ func (b *Broker) PublishAll() {
 	b.mu.Lock()
 	wakes := slices.Collect(maps.Values(b.workWakes))
 	for topic, subscriptions := range b.topics {
+		if _, work := b.workWakes[topic]; work {
+			continue
+		}
 		for id, subscription := range subscriptions {
 			if !subscription.enqueueLocked(Event{Topic: topic, Kind: ReconcileKind}) {
 				subscription.closeLocked()
@@ -242,11 +249,14 @@ func (s *Subscription) collapseWhenFullLocked(event Event) {
 // Events returns the wake-up hint channel; callers must read the event body from PostgreSQL.
 func (s *Subscription) Events() <-chan Event { return s.events }
 
-// Drain returns first followed by every hint already queued behind it, so a
-// stream answers one burst of commits with one read.
+// Drain returns first followed by up to the queue's capacity of hints already
+// queued behind it, so a stream answers one burst of commits with one bounded
+// read without livelocking under continuous publication.
 func (s *Subscription) Drain(first Event) []Event {
-	events := []Event{first}
-	for {
+	limit := cap(s.events)
+	events := make([]Event, 1, limit+1)
+	events[0] = first
+	for range limit {
 		select {
 		case event := <-s.events:
 			events = append(events, event)
@@ -254,6 +264,7 @@ func (s *Subscription) Drain(first Event) []Event {
 			return events
 		}
 	}
+	return events
 }
 
 // Done returns the subscription close signal.

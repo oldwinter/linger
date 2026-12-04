@@ -3,7 +3,6 @@ package app
 import (
 	"errors"
 	"fmt"
-	"mime"
 	"net/http"
 	"strconv"
 
@@ -72,7 +71,8 @@ func (a *App) downloadRoomDocumentAssetContent(c *gin.Context) {
 	}
 	defer content.Reader.Close()
 	sendAsStored(c)
-	c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": content.Asset.Filename}))
+	c.Header("Content-Disposition", formatContentDisposition("attachment", content.Asset.Filename))
+	c.Header("Content-Security-Policy", "sandbox; default-src 'none'")
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.DataFromReader(http.StatusOK, content.Asset.SizeBytes, content.Asset.MediaType, content.Reader, map[string]string{
 		"Content-Length": strconv.FormatInt(content.Asset.SizeBytes, 10),

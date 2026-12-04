@@ -125,3 +125,34 @@ func TestHumanEventsSubscriberThatFallsBehindGetsOneReconcile(t *testing.T) {
 		t.Fatalf("burst=%+v", burst)
 	}
 }
+
+func TestInvalidationAndNotificationRejectMalformedFieldsAndControlChars(t *testing.T) {
+	notifier := &recordingNotifier{}
+	if err := Invalidate(context.Background(), notifier, Invalidation{
+		TenantID: "tenant_1", Resource: InvalidateDocument, ID: "doc\x001",
+	}); err == nil {
+		t.Fatal("Invalidate accepted NUL byte in ID")
+	}
+
+	for name, event := range map[string]Event{
+		"empty resource id":         {Topic: "tenant:t1", Kind: "invalidate.document", ResourceID: ""},
+		"negative sequence":         {Topic: "tenant:t1", Kind: "invalidate.room", ResourceID: "r1", Sequence: -1},
+		"sequence on non-room hint": {Topic: "tenant:t1", Kind: "invalidate.document", ResourceID: "d1", Sequence: 2},
+		"newline in tenant":         {Topic: "tenant:t1\n", Kind: "invalidate.document", ResourceID: "d1"},
+		"nul byte in resource id":   {Topic: "tenant:t1", Kind: "invalidate.document", ResourceID: "d1\x00"},
+	} {
+		if _, ok := InvalidationFromEvent(event); ok {
+			t.Fatalf("InvalidationFromEvent accepted %s: %+v", name, event)
+		}
+	}
+
+	for _, payload := range []string{
+		`{"topic":"tenant:t1\n","kind":"invalidate.document","resource_id":"d1","sequence":0,"revision":0}`,
+		`{"topic":"tenant:t1","kind":"invalidate.document","resource_id":"d1\r","sequence":0,"revision":0}`,
+		`{"topic":"room:r1\u0000","kind":"room.event","resource_id":"e1","sequence":1,"revision":0}`,
+	} {
+		if _, err := DecodeNotification([]byte(payload)); err == nil {
+			t.Fatalf("DecodeNotification accepted control character payload %s", payload)
+		}
+	}
+}

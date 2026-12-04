@@ -89,6 +89,96 @@ func TestHTTPRuntimeDefaultClientDefersToOperationDeadlines(t *testing.T) {
 	if client.Timeout != 0 {
 		t.Fatalf("default Runtime client timeout=%s, want operation-scoped deadline", client.Timeout)
 	}
+	if client.CheckRedirect == nil {
+		t.Fatal("default Runtime client must disable HTTP redirects")
+	}
+	if err := client.CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("default Runtime client CheckRedirect err=%v, want http.ErrUseLastResponse", err)
+	}
+}
+
+func TestNewHTTPRuntimeRejectsTokenWithControlCharsOrWhitespace(t *testing.T) {
+	for _, token := range []string{"secret\r\nX-Injected: 1", "secret\n", " secret", "secret ", "secret\x00"} {
+		if _, err := NewHTTPRuntime("https://runtime.example.test", token, nil); err == nil {
+			t.Fatalf("NewHTTPRuntime accepted unsafe token %q", token)
+		}
+	}
+}
+
+func TestHTTPRuntimeImportAndApplyRejectInvalidInputsAndResponses(t *testing.T) {
+	stateBytes := []byte{1, 2, 3, 4}
+	digest := sha256.Sum256(stateBytes)
+	hashHex := hex.EncodeToString(digest[:])
+
+	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		t.Fatalf("unexpected transport call for invalid input: %s", request.URL.Path)
+		return nil, nil
+	})}
+	runtime, err := NewHTTPRuntime("https://runtime.example.test", "runtime-secret", client)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, req := range map[string]document.ImportRequest{
+		"invalid source kind": {OperationID: "op_1", SourceKind: "exe"},
+		"blank with bytes":    {OperationID: "op_1", SourceKind: "blank", SourceBytes: []byte("data")},
+		"unsorted assets":     {OperationID: "op_1", SourceKind: "markdown", AllowedAssetIDs: []string{"b", "a"}},
+		"invalid asset id":    {OperationID: "op_1", SourceKind: "markdown", AllowedAssetIDs: []string{"../escape"}},
+		"duplicate mapping": {OperationID: "op_1", SourceKind: "document_state", AssetMappings: []document.DuplicateAssetMapping{
+			{SourceAssetID: "asset_1", TargetAssetID: "asset_2"},
+			{SourceAssetID: "asset_1", TargetAssetID: "asset_3"},
+		}},
+	} {
+		if _, err := runtime.Import(context.Background(), req); !errors.Is(err, ErrInvalidState) {
+			t.Fatalf("Import(%s) err=%v, want ErrInvalidState", name, err)
+		}
+	}
+
+	for name, anchor := range map[string]*document.CommentAnchorChange{
+		"invalid thread id":  {ThreadID: "../thread", QuotedText: "hello"},
+		"blank quoted text":  {ThreadID: "thread_1", QuotedText: "   "},
+		"invalid utf8 quote": {ThreadID: "thread_1", QuotedText: "\xff"},
+	} {
+		if _, err := runtime.Apply(context.Background(), document.ApplyRequest{
+			DocumentID: "doc_1", OperationID: "op_1", ActorID: "actor_1", CommentAnchor: anchor,
+		}); !errors.Is(err, ErrInvalidState) {
+			t.Fatalf("Apply(%s) err=%v, want ErrInvalidState", name, err)
+		}
+	}
+
+	// Verify validateComputedState rejects non-canonical base64 and invalid references.
+	for name, body := range map[string]string{
+		"crlf in base64": `{"state_bytes":"AQID\r\nBA==","bytes_sha256":"` + hashHex +
+			`","state_vector":"AA==","state_hash":"` + hashHex +
+			`","state_hash_version":1,"complete_references":{"document_asset_ids":[],"document_thread_ids":[]},"warnings":[]}`,
+		"unsorted asset ids": `{"state_bytes":"` + base64.StdEncoding.EncodeToString(stateBytes) + `","bytes_sha256":"` + hashHex +
+			`","state_vector":"AA==","state_hash":"` + hashHex +
+			`","state_hash_version":1,"complete_references":{"document_asset_ids":["b","a"],"document_thread_ids":[]},"warnings":[]}`,
+		"traversal thread id": `{"state_bytes":"` + base64.StdEncoding.EncodeToString(stateBytes) + `","bytes_sha256":"` + hashHex +
+			`","state_vector":"AA==","state_hash":"` + hashHex +
+			`","state_hash_version":1,"complete_references":{"document_asset_ids":[],"document_thread_ids":["../x"]},"warnings":[]}`,
+	} {
+		respClient := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), Request: request}, nil
+		})}
+		rt, _ := NewHTTPRuntime("https://runtime.example.test", "runtime-secret", respClient)
+		if _, err := rt.Import(context.Background(), document.ImportRequest{OperationID: "op_1", SourceKind: "blank"}); !errors.Is(err, ErrInvalidState) {
+			t.Fatalf("Import invalid computed state (%s) err=%v, want ErrInvalidState", name, err)
+		}
+	}
+
+	// Verify validateApplyResult rejects null reference slices.
+	nullRefsClient := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		body := `{"status":"applied","seq":1,"state_hash":"` + strings.Repeat("a", 64) + `","title":"T","complete_references":{"document_asset_ids":null,"document_thread_ids":[]}}`
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), Request: request}, nil
+	})}
+	rt, _ := NewHTTPRuntime("https://runtime.example.test", "runtime-secret", nullRefsClient)
+	if _, err := rt.Apply(context.Background(), document.ApplyRequest{
+		DocumentID: "doc_1", OperationID: "op_1", ActorID: "actor_1",
+		CommentAnchor: &document.CommentAnchorChange{ThreadID: "thread_1", QuotedText: "hi"},
+	}); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("Apply null references err=%v, want ErrInvalidState", err)
+	}
 }
 
 func TestNewHTTPRuntimeRejectsNonOriginURL(t *testing.T) {

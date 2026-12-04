@@ -58,3 +58,21 @@ func TestClassifyHumanWakes(t *testing.T) {
 		t.Fatal("reconcile was not reported")
 	}
 }
+
+func TestClassifyHumanWakesIsolatesTenantsWithSameResourceAndID(t *testing.T) {
+	burst := classifyHumanWakes([]realtime.Event{
+		{Topic: "tenant:tenant_a", Kind: "invalidate.room", ResourceID: "shared_id", Sequence: 9},
+		{Topic: "tenant:tenant_b", Kind: "invalidate.room", ResourceID: "shared_id", Sequence: 2},
+		{Topic: "tenant:tenant_a", Kind: "invalidate.local-models", ResourceID: "computer_1"},
+		{Topic: "tenant:tenant_b", Kind: "invalidate.local-models", ResourceID: "computer_1"},
+	}, nil)
+	want := []realtime.Invalidation{
+		{TenantID: "tenant_a", Resource: realtime.InvalidateRoom, ID: "shared_id", RoomSeq: 9},
+		{TenantID: "tenant_b", Resource: realtime.InvalidateRoom, ID: "shared_id", RoomSeq: 2},
+		{TenantID: "tenant_a", Resource: realtime.InvalidateLocalModels, ID: "computer_1"},
+		{TenantID: "tenant_b", Resource: realtime.InvalidateLocalModels, ID: "computer_1"},
+	}
+	if !reflect.DeepEqual(burst.hints, want) {
+		t.Fatalf("cross-tenant invalidation hints collided: got=%+v want=%+v", burst.hints, want)
+	}
+}

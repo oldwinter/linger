@@ -192,10 +192,113 @@ func TestPublicAddress(t *testing.T) {
 	for _, address := range []string{
 		"127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254",
 		"100.64.0.1", "0.0.0.0", "::1", "fd00::1", "fe80::1", "224.0.0.1", "198.18.0.1",
-		"64:ff9b::a00:1", "64:ff9b:1::1", "fec0::1",
+		"192.88.99.1", "64:ff9b::a00:1", "64:ff9b:1::1", "fec0::1",
+		"::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:10.0.0.1",
+		"::127.0.0.1", "::ffff:0:127.0.0.1", "100::1",
+		"2001::1", "2001:2::1", "2001:10::1", "2002:7f00:1::", "2002:a9fe:a9fe::",
+		"3fff::1", "5f00::1",
+		"fec0::1%en0", "64:ff9b::7f00:1%en0", "2001:db8::1%en0", "2606:4700::1111%en0",
 	} {
 		if publicAddress(netip.MustParseAddr(address)) {
 			t.Errorf("%s should not be public", address)
+		}
+	}
+	if publicAddress(netip.Addr{}) {
+		t.Error("zero Addr should not be public")
+	}
+}
+
+func TestProbeBlocksProxyNonCanonicalIPsAndLocalHosts(t *testing.T) {
+	var proxied atomic.Bool
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		proxied.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer proxy.Close()
+	proxyURL, _ := url.Parse(proxy.URL)
+	viaProxy := func(*http.Request) (*url.URL, error) { return proxyURL, nil }
+	resolved := names{
+		"localhost":         {netip.MustParseAddr("93.184.215.14")},
+		"sub.localhost":     {netip.MustParseAddr("93.184.215.14")},
+		"printer.local":     {netip.MustParseAddr("93.184.215.14")},
+		"metadata.internal": {netip.MustParseAddr("93.184.215.14")},
+		"0x7f000001":        {netip.MustParseAddr("93.184.215.14")},
+		"2130706433":        {netip.MustParseAddr("93.184.215.14")},
+		"0177.0.0.1":        {netip.MustParseAddr("93.184.215.14")},
+		"127.1":             {netip.MustParseAddr("93.184.215.14")},
+		"127.0.0.1.":        {netip.MustParseAddr("93.184.215.14")},
+		"zoned.example":     {netip.MustParseAddr("fec0::1%en0")},
+	}
+	prober := newProber(settings{proxy: viaProxy, allowed: publicAddress, names: resolved})
+
+	for _, page := range []string{
+		"http://localhost/",
+		"http://sub.localhost/",
+		"http://printer.local/",
+		"http://metadata.internal/",
+		"http://0x7f000001/",
+		"http://2130706433/",
+		"http://0177.0.0.1/",
+		"http://127.1/",
+		"http://127.0.0.1./",
+		"http://[::ffff:127.0.0.1]/",
+		"http://[fec0::1%25en0]/",
+		"http://zoned.example/",
+	} {
+		framing, err := prober.Probe(context.Background(), page, "")
+		if err != nil || framing != Unknown || proxied.Load() {
+			t.Fatalf("%s: framing = %v, %v, proxied = %v", page, framing, err, proxied.Load())
+		}
+	}
+}
+
+func TestProbeDoesNotFollowNonRedirect3xxOrUnsafeRedirects(t *testing.T) {
+	var followed atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/use-proxy":
+			w.Header().Set("Location", "/target")
+			w.Header().Set("X-Frame-Options", "DENY")
+			w.WriteHeader(http.StatusUseProxy)
+		case "/to-javascript":
+			w.Header().Set("Location", "javascript:alert(1)")
+			w.WriteHeader(http.StatusFound)
+		case "/to-userinfo":
+			w.Header().Set("Location", "http://user:pass@example.com/")
+			w.WriteHeader(http.StatusFound)
+		case "/target":
+			followed.Store(true)
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer server.Close()
+	prober := localProber()
+
+	framing, err := prober.Probe(context.Background(), server.URL+"/use-proxy", "")
+	if err != nil || framing != Refused || followed.Load() {
+		t.Fatalf("305 Use Proxy: framing = %v, %v, followed = %v", framing, err, followed.Load())
+	}
+	for _, path := range []string{"/to-javascript", "/to-userinfo"} {
+		framing, err := prober.Probe(context.Background(), server.URL+path, "")
+		if err != nil || framing != Unknown {
+			t.Fatalf("%s: framing = %v, %v", path, framing, err)
+		}
+	}
+}
+
+func TestProbeRejectsOversizedAndInvalidUTF8URLsAndBoundsIdleConns(t *testing.T) {
+	prober := New()
+	oversized := "https://example.com/" + strings.Repeat("a", maxURLLength)
+	if _, err := prober.Probe(context.Background(), oversized, ""); !errors.Is(err, ErrInvalidURL) {
+		t.Fatalf("oversized URL err = %v, want ErrInvalidURL", err)
+	}
+	if _, err := prober.Probe(context.Background(), "https://example.com/\xff", ""); !errors.Is(err, ErrInvalidURL) {
+		t.Fatalf("invalid UTF-8 URL err = %v, want ErrInvalidURL", err)
+	}
+	for name, client := range map[string]*http.Client{"direct": prober.direct, "proxied": prober.proxied} {
+		tr := client.Transport.(*http.Transport)
+		if tr.MaxIdleConns <= 0 || tr.MaxIdleConns > maxIdleConns {
+			t.Fatalf("%s MaxIdleConns = %d, want in (0, %d]", name, tr.MaxIdleConns, maxIdleConns)
 		}
 	}
 }
