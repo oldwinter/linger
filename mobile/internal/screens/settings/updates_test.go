@@ -147,18 +147,18 @@ func TestSettingsAppUpdatesCardFullAndroidLifecycle(t *testing.T) {
 	}, testutil.StandardMobileViewports[1])
 	tt.Frame()
 
-	// 1. Tap "Check for Updates" -> discovers v0.3.9 with SHA-256 badge and release notes.
+	// 1. Tap "Check for Updates" -> discovers v0.3.9 with pre-download SHA-256 checksum badge and release notes.
 	clickOrScroll(t, tt, "Check for Updates")
 	waitUntil(t, 5*time.Second, func() bool {
 		settle(tt)
-		return tt.HasText("LingerX v0.3.9") && tt.HasText("Download & Install") && tt.HasText("SHA-256 verified")
+		return tt.HasText("LingerX v0.3.9") && tt.HasText("Download & Install") && tt.HasText("SHA-256 checksum") && !tt.HasText("SHA-256 verified")
 	})
 
 	// 2. Tap "Download & Install" -> downloads, verifies SHA-256, prompts for Android install permission.
 	clickOrScroll(t, tt, "Download & Install")
 	waitUntil(t, 5*time.Second, func() bool {
 		settle(tt)
-		return tt.HasText("Allow in Settings") && tt.HasText("Permission needed")
+		return tt.HasText("Allow in Settings") && tt.HasText("Permission needed") && tt.HasText("SHA-256 verified")
 	})
 
 	// 3. Tap "Allow in Settings" -> grants permission and auto-launches installer, returning to Ready to install.

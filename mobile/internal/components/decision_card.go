@@ -1016,6 +1016,14 @@ func renderExternalAccessRequestCard(
 		})
 	}
 
+	if safeURL := safeHTTPExternalURL(v.ExternalURL); safeURL != "" {
+		openBtn := SecondaryTouchButton(c, i18n.T("decision.external_access.open_source"), false)
+		openBtn.FillWidth()
+		if openBtn.Clicked() {
+			c.OpenURL(safeURL)
+		}
+	}
+
 	if agentName != "" {
 		ui.Text(c, i18n.Tf("decision.external_access.security_note", map[string]any{"agent": agentName})).
 			FontSize(11.5).LineHeight(1.35).TextColor(ex.TextSubtle)
@@ -1129,6 +1137,15 @@ func sanitizeExternalPreview(raw string, maxRunes int) string {
 		}
 	}
 	return truncateEllipsis(strings.Join(compact, "\n"), maxRunes)
+}
+
+func safeHTTPExternalURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	lower := strings.ToLower(trimmed)
+	if (strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://")) && !strings.ContainsAny(trimmed, " \t\r\n") {
+		return trimmed
+	}
+	return ""
 }
 
 func isBidiControlRune(r rune) bool {

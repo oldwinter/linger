@@ -6,6 +6,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/mobile"
+	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/components"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
@@ -61,12 +62,17 @@ func (s *Screen) viewAppUpdatesCard(c *ui.Context, prefs config.AppPreferences) 
 			sw := mobile.Switch(c, &autoOn).Label(i18n.T("updater.auto_check_a11y"))
 			if sw.Changed() {
 				components.HapticLight()
+				var saveErr error
 				if mgr != nil {
-					_ = mgr.SetAutoCheckEnabled(autoOn)
+					saveErr = mgr.SetAutoCheckEnabled(autoOn)
 				} else if s.deps.Store != nil {
 					u := prefs.Updates
 					u.AutoCheckDisabled = !autoOn
-					_ = s.deps.Store.SetUpdatePreferences(u)
+					saveErr = s.deps.Store.SetUpdatePreferences(u)
+				}
+				if saveErr != nil {
+					s.prefsError = api.PresentError(saveErr)
+					s.errorToast(s.prefsError)
 				}
 			}
 		})
@@ -103,8 +109,10 @@ func (s *Screen) viewReleaseDetailBox(c *ui.Context, snap updater.Snapshot) {
 			if rel.APKAsset != nil && rel.APKAsset.Size > 0 {
 				components.StatusPill(c, formatByteSize(rel.APKAsset.Size), components.ToneNeutral)
 			}
-			if rel.ExpectedSHA256 != "" || snap.VerifiedSHA256 != "" {
+			if snap.VerifiedSHA256 != "" {
 				components.StatusPill(c, i18n.T("updater.sha256_verified_pill"), components.ToneSuccess)
+			} else if rel.ExpectedSHA256 != "" {
+				components.StatusPill(c, i18n.T("updater.sha256_available_pill"), components.ToneInfo)
 			}
 		})
 
@@ -233,13 +241,16 @@ func (s *Screen) viewUpdateActions(c *ui.Context, mgr *updater.Manager, snap upd
 			}
 		}
 
-		ui.Row(c).FillWidth().Gap(8).Children(func() {
+		ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
 			if !snap.IsReleaseSkipped() && snap.Release != nil {
 				skipBtn := components.SecondaryTouchButton(c, i18n.T("updater.btn.skip_version"), mgr == nil)
 				skipBtn.Grow(1).Basis(0)
 				if skipBtn.Clicked() && mgr != nil {
 					components.HapticLight()
-					_ = mgr.SkipCurrentRelease()
+					if err := mgr.SkipCurrentRelease(); err != nil {
+						s.prefsError = api.PresentError(err)
+						s.errorToast(s.prefsError)
+					}
 				}
 			}
 			checkBtn := components.SecondaryTouchButton(c, i18n.T("updater.btn.check"), mgr == nil)

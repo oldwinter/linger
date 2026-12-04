@@ -190,15 +190,15 @@ func TestWorkViewportsInsetsThemesCJKAndIME(t *testing.T) {
 	tt.Frame()
 	clickOrScroll(t, tt, "Work item #12 Ship Mobile Companion Wave C-2")
 	clickOrScroll(t, tt, "Work Item Comment Input")
-	beforeCount := len(srv.WorkItemComments["wi_12"])
+	beforeCount := len(srv.WorkItemCommentsSnapshot("wi_12"))
 	tt.Type("Prefix ")
 	tt.Frame()
 	tt.Compose("\u4f60\u597d", 2)
 	tt.Key(0, ui.KeyEnter)
 	tt.Frame()
 	time.Sleep(40 * time.Millisecond)
-	if len(srv.WorkItemComments["wi_12"]) != beforeCount {
-		t.Fatalf("IME Enter prematurely submitted comment: got %d want %d", len(srv.WorkItemComments["wi_12"]), beforeCount)
+	if got := len(srv.WorkItemCommentsSnapshot("wi_12")); got != beforeCount {
+		t.Fatalf("IME Enter prematurely submitted comment: got %d want %d", got, beforeCount)
 	}
 	// Once IME composition commits, bare Enter submits the complete comment.
 	tt.Compose("", 0)
@@ -207,7 +207,7 @@ func TestWorkViewportsInsetsThemesCJKAndIME(t *testing.T) {
 	tt.Key(0, ui.KeyEnter)
 	waitUntil(t, 2*time.Second, func() bool {
 		tt.Frame()
-		return len(srv.WorkItemComments["wi_12"]) == beforeCount+1
+		return len(srv.WorkItemCommentsSnapshot("wi_12")) == beforeCount+1
 	})
 	if scr.BadgeCount() < 2 {
 		t.Fatalf("expected BadgeCount >= 2, got %d", scr.BadgeCount())
@@ -263,7 +263,7 @@ func TestWorkPocketNoteOfflineOutboxRetryRecovery(t *testing.T) {
 
 	// Simulate reconnect while server temporarily fails first, then recovers on Retry Sync.
 	online.Store(true)
-	srv.FailPocketNotePut = true
+	srv.SetFailPocketNotePut(true)
 	if err := scr.SyncPocketOutbox(context.Background()); err == nil {
 		t.Fatal("expected SyncPocketOutbox to fail when server errors")
 	}
@@ -273,7 +273,7 @@ func TestWorkPocketNoteOfflineOutboxRetryRecovery(t *testing.T) {
 	}
 
 	// Now server recovers -> click Retry Sync button in UI!
-	srv.FailPocketNotePut = false
+	srv.SetFailPocketNotePut(false)
 	if err := tt.Click("Retry Sync"); err != nil {
 		t.Fatalf("click Retry Sync: %v", err)
 	}
@@ -291,8 +291,8 @@ func TestWorkPocketNoteOfflineOutboxRetryRecovery(t *testing.T) {
 	if tt.HasText("Retry Sync") {
 		t.Fatalf("expected Retry Sync hidden when synced with zero pending outbox items, texts=%v", tt.Texts())
 	}
-	if srv.PocketNotes[0].Text != draft {
-		t.Fatalf("server pocket note = %q, want %q", srv.PocketNotes[0].Text, draft)
+	if got := srv.PocketNoteText(0); got != draft {
+		t.Fatalf("server pocket note = %q, want %q", got, draft)
 	}
 
 	// Test Send to Another Me quick action.
@@ -359,7 +359,7 @@ func TestWorkRoutineSlowSaveBusyStateAndErrorPreservation(t *testing.T) {
 
 	// Release gate -> server returns error -> form stays open with error banner & preserved text!
 	closeGate()
-	srv.RoutineSaveGate = nil
+	srv.SetRoutineSaveGate(nil)
 	conflictCopy := i18n.T("err.conflict")
 	waitUntil(t, 10*time.Second, func() bool {
 		tt.Frame()
@@ -500,7 +500,7 @@ func TestWorkItemDeleteCommentConfirmUTF8SafeAndCancelPreserves(t *testing.T) {
 	}
 	// Cancel must not delete the comment.
 	clickOrScroll(t, tt, "Cancel")
-	if srv.WorkItemComments["wi_12"][0].DeletedAt != nil {
+	if comments := srv.WorkItemCommentsSnapshot("wi_12"); len(comments) > 0 && comments[0].DeletedAt != nil {
 		t.Fatal("comment was deleted after cancelling confirmation")
 	}
 
@@ -509,7 +509,8 @@ func TestWorkItemDeleteCommentConfirmUTF8SafeAndCancelPreserves(t *testing.T) {
 	clickOrScroll(t, tt, "Delete Comment")
 	waitUntil(t, 2*time.Second, func() bool {
 		settle(tt)
-		return srv.WorkItemComments["wi_12"][0].DeletedAt != nil
+		comments := srv.WorkItemCommentsSnapshot("wi_12")
+		return len(comments) > 0 && comments[0].DeletedAt != nil
 	})
 }
 

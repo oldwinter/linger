@@ -15,6 +15,7 @@ import {
   tenantAgentsQueryOptions,
 } from "@/features/rooms/room-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
 import {
@@ -63,7 +64,7 @@ export function AgentPackagePanel({
             {t(mode === "export" ? m.exportSubtitle : m.importSubtitle)}
           </p>
         </div>
-        <Button onClick={onBack} size="compact" tone="ghost">
+        <Button onClick={onBack} size="compact" tone="ghost" type="button">
           <Icon icon={ArrowLeft01Icon} size={13} />
           {t(m.backToTemplates)}
         </Button>
@@ -85,14 +86,12 @@ export function AgentPackagePanel({
 function AgentPackageExportSection({ tenantId }: { tenantId: string }) {
   const t = useT();
   const { client } = useTeamHubRuntime();
-  const { data: identity } = useQuery(teamHubIdentityQueryOptions(client));
-  const { data: agentsPage } = useQuery(
-    tenantAgentsQueryOptions(client, tenantId),
-  );
-  const currentActorId = identity?.actors.find(
+  const identityQuery = useQuery(teamHubIdentityQueryOptions(client));
+  const agentsQuery = useQuery(tenantAgentsQueryOptions(client, tenantId));
+  const currentActorId = identityQuery.data?.actors.find(
     (actor) => actor.tenant_id === tenantId,
   )?.id;
-  const exportableAgents = (agentsPage?.items ?? []).filter(
+  const exportableAgents = (agentsQuery.data?.items ?? []).filter(
     (agent) => !currentActorId || agent.created_by.id === currentActorId,
   );
 
@@ -108,8 +107,11 @@ function AgentPackageExportSection({ tenantId }: { tenantId: string }) {
   const [successFilename, setSuccessFilename] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const effectiveAgentId =
-    selectedAgentId || exportableAgents[0]?.actor.id || "";
+  const effectiveAgentId = exportableAgents.some(
+    (agent) => agent.actor.id === selectedAgentId,
+  )
+    ? selectedAgentId
+    : (exportableAgents[0]?.actor.id ?? "");
 
   async function handleExport() {
     if (!effectiveAgentId || busy) return;
@@ -144,6 +146,36 @@ function AgentPackageExportSection({ tenantId }: { tenantId: string }) {
     } finally {
       setBusy(false);
     }
+  }
+
+  if (agentsQuery.isPending) {
+    return (
+      <p
+        className="rounded-xl border border-border bg-muted/30 p-4 text-center text-xs text-muted-foreground"
+        role="status"
+      >
+        {t(m.loadingAgents)}
+      </p>
+    );
+  }
+
+  if (agentsQuery.isError) {
+    return (
+      <div
+        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-app-danger/30 bg-app-danger/8 p-3 text-xs text-app-danger"
+        role="alert"
+      >
+        <span>{t(m.loadAgentsError)}</span>
+        <Button
+          onClick={() => void agentsQuery.refetch()}
+          size="compact"
+          tone="secondary"
+          type="button"
+        >
+          {t(commonMessages.retry)}
+        </Button>
+      </div>
+    );
   }
 
   if (exportableAgents.length === 0) {
@@ -209,11 +241,11 @@ function AgentPackageExportSection({ tenantId }: { tenantId: string }) {
 
       {successFilename ? (
         <p
-          className="flex items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+          className="flex items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 [overflow-wrap:anywhere] dark:text-emerald-300"
           role="status"
         >
-          <Icon icon={CheckmarkCircle02Icon} size={14} />
-          {t(m.exportSuccess, { filename: successFilename })}
+          <Icon className="shrink-0" icon={CheckmarkCircle02Icon} size={14} />
+          <span>{t(m.exportSuccess, { filename: successFilename })}</span>
         </p>
       ) : null}
 
@@ -230,6 +262,7 @@ function AgentPackageExportSection({ tenantId }: { tenantId: string }) {
           onClick={() => void handleExport()}
           size="compact"
           tone="primary"
+          type="button"
         >
           <Icon icon={Download01Icon} size={13} />
           {t(busy ? m.exportingAction : m.exportAction)}
@@ -328,7 +361,10 @@ function AgentPackageImportSection({
           <input
             accept=".zip,.linger-agent.zip,application/zip"
             aria-label={t(m.chooseFileLabel)}
-            className="block w-full text-xs text-muted-foreground file:mr-2.5 file:rounded-lg file:border file:border-border file:bg-background file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-foreground hover:file:bg-muted"
+            className="block w-full text-xs text-muted-foreground file:mr-2.5 file:rounded-lg file:border file:border-border file:bg-background file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-foreground hover:file:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            onClick={(event) => {
+              event.currentTarget.value = "";
+            }}
             onChange={(event) => {
               const picked = event.target.files?.[0] ?? null;
               setFile(picked);
@@ -341,7 +377,7 @@ function AgentPackageImportSection({
           />
         </label>
         {file ? (
-          <p className="text-[11px] text-muted-foreground">
+          <p className="text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
             {t(m.selectedFileLabel, { filename: file.name })}
           </p>
         ) : null}
@@ -469,8 +505,8 @@ function AgentPackageImportSection({
                 {t(m.planWarningsHeading)}
               </p>
               <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-amber-700 dark:text-amber-300">
-                {preview.plan.warnings.map((warning) => (
-                  <li key={warning}>{warning}</li>
+                {preview.plan.warnings.map((warning, idx) => (
+                  <li key={`${warning}-${idx}`}>{warning}</li>
                 ))}
               </ul>
             </div>
@@ -501,6 +537,7 @@ function AgentPackageImportSection({
           onClick={() => void runImport(true)}
           size="compact"
           tone="secondary"
+          type="button"
         >
           {t(busyMode === "preview" ? m.previewingAction : m.previewAction)}
         </Button>
@@ -510,6 +547,7 @@ function AgentPackageImportSection({
           onClick={() => void runImport(false)}
           size="compact"
           tone="primary"
+          type="button"
         >
           <Icon icon={Upload01Icon} size={13} />
           {t(busyMode === "import" ? m.importingAction : m.confirmImportAction)}

@@ -53,4 +53,9 @@ export const liveTopologyMessages = defineMessages("collaborationTopology", {
   sendsTo: "Sends to",
   none: "None",
   nodeAriaLabel: "{name} · {role} · {status}",
+  telemetryLoading: "Loading live task & approval telemetry…",
+  telemetryLoadError: "Live task or approval overlay could not be refreshed.",
+  emptyTopology:
+    "No members are listed in this Room's collaboration topology yet.",
+  selectNeighborNode: "Inspect {name}",
 });

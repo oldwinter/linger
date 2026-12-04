@@ -379,6 +379,7 @@
   "decision.external_access.agent": "Target Agent: {agent}",
   "decision.external_access.thread": "Thread: {thread}",
   "decision.external_access.preview_label": "Message preview",
+  "decision.external_access.open_source": "Open source thread",
   "decision.external_access.security_note": "Granting adds this requester to {agent}'s LingerX Who can ask list. Outbound writes still require your approval.",
 
   "decision.kind.runtime_permission": "Permission",
@@ -1848,6 +1849,7 @@
   "updater.status.installing": "Installing",
   "updater.status.error": "Update failed",
   "updater.release_heading": "LingerX v{version}",
+  "updater.sha256_available_pill": "SHA-256 checksum",
   "updater.sha256_verified_pill": "SHA-256 verified",
   "updater.progress_known": "Downloading {downloaded} / {total} ({percent}%)",
   "updater.progress_unknown": "Downloading {downloaded}...",

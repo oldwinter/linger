@@ -78,7 +78,7 @@ func TestWorkDelegatedSpecialistBadgeENAndZhHans(t *testing.T) {
 	// Switch to zh-Hans and verify localized badge copy renders cleanly.
 	i18n.SetPreference(config.LanguageZhHans)
 	tt.Frame()
-	wantZh := "\u6267\u884c Agent\uff1aLingerX Security Auditor"
+	wantZh := "\u6267\u884c\u667a\u80fd\u4f53\uff1aLingerX Security Auditor"
 	wantZhBy := "\u7531 Command Center \u59d4\u6d3e"
 	if !tt.HasText(wantZh) || !tt.HasText(wantZhBy) {
 		t.Fatalf("expected zh-Hans specialist badge %q and %q, texts=%v", wantZh, wantZhBy, tt.Texts())

@@ -241,4 +241,58 @@ describe("AgentLookAroundSection", () => {
       expect(screen.queryByText("Review PR #253")).not.toBeInTheDocument(),
     );
   });
+
+  it("validates active window bounds, exposes aria-pressed on filters, and retries on load failure", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let failSuggestions = true;
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions",
+      () => {
+        if (failSuggestions) {
+          return new Response(JSON.stringify({ message: "db error" }), {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return {
+          items: [],
+          active_count: 0,
+          max_active_suggestions: 5,
+          featured_suggestions_limit: 3,
+        };
+      },
+    );
+
+    renderSection(runtime);
+
+    expect(
+      await screen.findByText("Could not load suggestions."),
+    ).toBeVisible();
+    const openFilter = screen.getByRole("button", { name: "Open" });
+    expect(openFilter).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "All" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+
+    failSuggestions = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByText("No suggestions match this filter yet."),
+    ).toBeVisible();
+
+    fireEvent.change(screen.getByLabelText("Window start (hour)"), {
+      target: { value: "21" },
+    });
+    fireEvent.change(screen.getByLabelText("Window end (hour)"), {
+      target: { value: "8" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save schedule" }));
+    expect(
+      await screen.findByText(
+        "Window start hour must be earlier than window end hour.",
+      ),
+    ).toBeVisible();
+  });
 });

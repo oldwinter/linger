@@ -96,4 +96,72 @@ describe("AgentExternalChannelsSection", () => {
       expect(screen.queryByText("Acme Core")).not.toBeInTheDocument(),
     );
   });
+
+  it("surfaces load errors with retry and mutation errors instead of masking them as empty states", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let failLoad = true;
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-askers",
+        () => {
+          if (failLoad) {
+            return new Response(JSON.stringify({ message: "askers down" }), {
+              status: 500,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return { items: [], active_count: 0, max_active: 200 };
+        },
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-askers",
+        () =>
+          new Response(
+            JSON.stringify({
+              error: { code: "CONFLICT", message: "Already allowlisted" },
+            }),
+            {
+              status: 409,
+              headers: { "content-type": "application/json" },
+            },
+          ),
+      );
+
+    renderSection(runtime);
+
+    expect(
+      await screen.findByText("Could not load allowed askers."),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(/Only you can trigger this Agent externally/),
+    ).toBeNull();
+
+    failLoad = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByText(/Only you can trigger this Agent externally/),
+    ).toBeVisible();
+
+    const addButton = screen.getByRole("button", { name: "Allow person" });
+    expect(addButton).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(addButton);
+    expect(screen.getByRole("button", { name: "Cancel" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+
+    fireEvent.change(screen.getByLabelText("Workspace or repository ID"), {
+      target: { value: "T012345" },
+    });
+    fireEvent.change(screen.getByLabelText("External user ID or handle"), {
+      target: { value: "U99999" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Grant access" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Already allowlisted",
+    );
+  });
 });

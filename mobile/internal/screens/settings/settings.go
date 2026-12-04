@@ -756,6 +756,10 @@ func (s *Screen) tenantID() string {
 func (s *Screen) notify() {
 	if s.deps.OnNotify != nil {
 		s.deps.OnNotify()
+		return
+	}
+	if s.deps.Store != nil {
+		s.deps.Store.Notify()
 	}
 }
 

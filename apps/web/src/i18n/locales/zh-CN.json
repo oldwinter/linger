@@ -2401,6 +2401,7 @@
     "askerWorkspaceRequired": "请填写工作区或仓库 ID。",
     "askersCount": "已启用 {active} / {max}",
     "askersEmpty": "当前仅你本人可在外部触发此 Agent。可在此手动添加同事，或在收到访问申请卡片时批准。",
+    "askersLoadError": "无法加载白名单。",
     "askersLoading": "正在加载白名单…",
     "askersTitle": "谁可以提问（Who can ask）",
     "bindingBotHandleLabel": "提及账号名（可选）",
@@ -2427,6 +2428,7 @@
     "bindingWorkspaceNamePlaceholder": "例如 Acme 研发部",
     "bindingWorkspaceRequired": "请填写工作区、仓库或组织 ID。",
     "bindingsEmpty": "尚未连接外部渠道。连接 Slack、GitHub 或 Linear 后即可经 Relay 零入站端口桥接线程。",
+    "bindingsLoadError": "无法加载已连接渠道。",
     "bindingsLoading": "正在加载外部渠道…",
     "bindingsTitle": "已连接的外部渠道",
     "cancelAddAsker": "取消",
@@ -2449,8 +2451,10 @@
     "threadTriggeredByAsker": "由 {name} 提问",
     "threadTriggeredByOwner": "由你发起",
     "threadsEmpty": "暂无关联到此 Agent 的外部线程。",
+    "threadsLoadError": "无法加载已关联外部线程。",
     "threadsLoading": "正在加载外部线程…",
-    "threadsTitle": "已关联的外部线程"
+    "threadsTitle": "已关联的外部线程",
+    "actionFailed": "操作失败，请重试。"
   },
   "filePreview": {
     "audio": "音频",
@@ -7126,8 +7130,11 @@
     "autoDisabledBanner": "因连续巡检失败，已自动暂停定时巡检。",
     "suggestionsTitle": "建议队列",
     "suggestionsCapacity": "活跃 {active} / {max}",
+    "suggestionsLoading": "正在加载建议队列…",
     "suggestionsEmpty": "当前筛选条件下暂无建议。",
     "suggestionsLoadError": "无法加载建议队列。",
+    "filterGroupLabel": "按状态筛选建议",
+    "windowRangeError": "开始时段必须早于结束时段。",
     "filterOpen": "待处理",
     "filterSnoozed": "已延后",
     "filterPromoted": "已转工作项",
@@ -7194,6 +7201,9 @@
     "authModeOptionDirect": "优先使用本地直连 OAuth",
     "authModeOptionComposio": "继续优先使用 Composio",
     "scopesLabel": "最小权限 Google 授权范围",
+    "scopesSelectedCount": {
+      "other": "已选 {count} 项权限范围"
+    },
     "scopeAccessRead": "只读",
     "scopeAccessWrite": "写入",
     "scopeGmailReadonly": "Gmail 只读（列表、搜索与读取邮件）",
@@ -7218,6 +7228,7 @@
     "setupGuideStep3": "3. 在你的本地电脑运行以下命令，无需 Composio 即可完成浏览器授权：",
     "copyCommand": "复制命令",
     "copiedCommand": "已复制",
+    "copyFailed": "无法复制到剪贴板，请从上方手动复制命令。",
     "guardrailNotice": "4 级服务端写入护栏持续生效：发送邮件、创建或修改日历日程、共享 Drive 文件仍强制需要严格的确认卡片与 SHA-256 草稿锁定。"
   },
   "agentPackage": {
@@ -7229,6 +7240,8 @@
     "importSubtitle": "在创建 Agent 前校验压缩包安全性，并预览即将导入与自动剥离的内容。",
     "backToTemplates": "返回模板库",
     "selectAgentLabel": "选择要导出的 Agent",
+    "loadingAgents": "正在加载可导出的 Agent…",
+    "loadAgentsError": "无法加载可导出的 Agent 列表。",
     "noExportableAgents": "当前没有可导出的自有 Agent。",
     "includeMemory": "包含整理后的工作记忆（MEMORY.md）",
     "includeSkills": "包含已绑定的 Skill 包",
@@ -7310,6 +7323,10 @@
     "receivesFrom": "接收上游",
     "sendsTo": "发送下游",
     "none": "无",
-    "nodeAriaLabel": "{name} · {role} · {status}"
+    "nodeAriaLabel": "{name} · {role} · {status}",
+    "telemetryLoading": "正在加载实时任务与审批状态…",
+    "telemetryLoadError": "实时任务或审批状态暂未刷新成功。",
+    "emptyTopology": "此 Room 的协作拓扑中暂无成员。",
+    "selectNeighborNode": "查看 {name}"
   }
 }

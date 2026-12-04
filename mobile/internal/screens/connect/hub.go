@@ -696,9 +696,9 @@ func (h *Hub) viewDirectLogin(c *ui.Context, busy bool) {
 		components.FormField(c, i18n.T("connect.server_url"), i18n.T("connect.server_url_placeholder"), &h.directURL, false)
 		components.FormField(c, i18n.T("connect.email"), i18n.T("connect.email_placeholder"), &h.directEmail, false)
 		components.FormField(c, i18n.T("connect.password"), i18n.T("connect.password_placeholder"), &h.directPassword, true)
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+		ui.Row(c).FillWidth().MinHeight(theme.TouchTarget).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 			ui.Text(c, i18n.T("connect.allow_plain_http_direct")).FontSize(12).TextColor(t.TextMuted).Grow(1).Basis(0)
-			mobile.Switch(c, &h.directPlain)
+			mobile.Switch(c, &h.directPlain).Label(i18n.T("connect.allow_plain_http_direct"))
 		})
 		canSubmit := !busy && strings.TrimSpace(h.directURL) != "" && strings.TrimSpace(h.directEmail) != "" && h.directPassword != ""
 		signInBtn := components.PrimaryTouchButton(c, i18n.T("connect.sign_in"), !canSubmit)
@@ -773,7 +773,7 @@ func (h *Hub) viewHostActionSheet(c *ui.Context, snap state.Snapshot) {
 
 	components.ActionSheet(c, &h.actionSheetOpen, mobile.ActionSheetOptions{
 		Title:   host.Name,
-		Message: host.PrimaryURL,
+		Message: hostDisplayEndpoint(host),
 		Cancel:  i18n.T("common.cancel"),
 	}, actions...)
 }
@@ -814,11 +814,11 @@ func (h *Hub) viewEditHostSheet(c *ui.Context) {
 					if saveBtn.Clicked() {
 						if err := h.store.UpdateSavedHostMeta(hostID, h.editHostName, h.editHostTailscale); err != nil {
 							h.mu.Lock()
-							h.editHostErr = err.Error()
+							h.editHostErr = api.PresentError(err)
 							h.mu.Unlock()
 						} else if err := h.store.UpdateSavedHostRelay(hostID, h.editHostRelay, h.editHostPubKey, indexToRoutePref(h.editHostRouteIdx)); err != nil {
 							h.mu.Lock()
-							h.editHostErr = err.Error()
+							h.editHostErr = api.PresentError(err)
 							h.mu.Unlock()
 						} else {
 							components.HapticSuccess()
@@ -827,6 +827,7 @@ func (h *Hub) viewEditHostSheet(c *ui.Context) {
 							h.editHostErr = ""
 							h.inlineNotice = i18n.T("connect.toast.host_updated")
 							h.mu.Unlock()
+							h.store.Notify()
 						}
 					}
 					cancelBtn := components.SecondaryTouchButton(c, i18n.T("common.cancel"), false)
@@ -850,7 +851,7 @@ func (h *Hub) viewRemoveHostConfirm(c *ui.Context) {
 	}
 	components.ActionSheet(c, &h.removeHostConfirm, mobile.ActionSheetOptions{
 		Title:   i18n.Tf("connect.remove_confirm_title", map[string]any{"name": host.Name}),
-		Message: i18n.Tf("connect.remove_confirm_body", map[string]any{"name": host.Name, "url": host.PrimaryURL}),
+		Message: i18n.Tf("connect.remove_confirm_body", map[string]any{"name": host.Name, "url": hostDisplayEndpoint(host)}),
 		Cancel:  i18n.T("common.cancel"),
 	}, mobile.Action{
 		Label:       i18n.T("connect.action.unpair_remove"),
@@ -899,9 +900,9 @@ func (h *Hub) viewPINSheet(c *ui.Context) {
 					components.StatusBanner(c, components.ToneWarning,
 						i18n.T("connect.pin_plain_http_warn"), "", nil)
 					optIn := false
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+					ui.Row(c).FillWidth().MinHeight(theme.TouchTarget).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 						ui.Text(c, i18n.T("connect.allow_plain_http_pairing")).FontSize(12).FontWeight(600).TextColor(t.Text).Grow(1).Basis(0)
-						sw := mobile.Switch(c, &optIn)
+						sw := mobile.Switch(c, &optIn).Label(i18n.T("connect.allow_plain_http_pairing"))
 						if sw.Changed() && optIn {
 							h.openPINProbe(targetURL, hostName, true)
 						}
@@ -1346,6 +1347,16 @@ func (h *Hub) unpairAsync(hostID string) {
 			h.mu.Unlock()
 		})
 	}()
+}
+
+func hostDisplayEndpoint(host config.HostProfile) string {
+	if ep := strings.TrimSpace(host.PrimaryURL); ep != "" {
+		return ep
+	}
+	if ep := strings.TrimSpace(host.TailscaleURL); ep != "" {
+		return ep
+	}
+	return strings.TrimSpace(host.RelayURL)
 }
 
 func routePrefToIndex(pref string) int {

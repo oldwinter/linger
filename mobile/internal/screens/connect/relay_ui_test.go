@@ -71,6 +71,27 @@ func TestConnectionHubRelayHostBadgeAndRelayURIPreviewBilingual(t *testing.T) {
 		if !tt.HasText(i18n.T("connect.mode.relay")) {
 			t.Errorf("locale %s: expected E2EE Relay mode badge in Connection Hub", lang)
 		}
+
+		// Opening the saved Relay-only host ActionSheet displays its RelayURL instead of blank.
+		hub.SelectSegment(0)
+		tt.Frame()
+		if err := tt.Click(i18n.Tf("connect.host_a11y", map[string]any{"name": "Relay Studio Mac"})); err != nil {
+			t.Errorf("locale %s: click saved relay host row: %v", lang, err)
+		} else {
+			tt.Frame()
+			if !tt.HasText("wss://relay.heylinger.com") {
+				t.Errorf("locale %s: expected RelayURL in ActionSheet for Relay-only host, texts=%v", lang, tt.Texts())
+			}
+			tt.Key(0, ui.KeyEscape)
+			tt.Frame()
+		}
+
+		// Direct login plain-HTTP switch exposes an accessible label.
+		hub.SelectSegment(2)
+		tt.Frame()
+		if _, ok := tt.AccessByRole(ui.RoleSwitch, i18n.T("connect.allow_plain_http_direct")); !ok {
+			t.Errorf("locale %s: expected accessible switch label on Direct Login plain-HTTP toggle", lang)
+		}
 		store.Disconnect()
 	}
 }

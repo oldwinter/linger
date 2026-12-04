@@ -153,7 +153,7 @@ func TestAgentRoomRoutineMCP(t *testing.T) {
 	update["instruction"] = "Write the updated note."
 	update["schedule"] = map[string]any{"kind": "every_n_hours", "interval_hours": 3}
 	status, body = postAgentInRoom(t, env, token, roomID, "/api/agent/v1/routines/updates", update)
-	if status != http.StatusOK || !strings.Contains(string(body), `"name":"Updated note"`) || !strings.Contains(string(body), `"kind":"every_n_hours"`) {
+	if status != http.StatusOK || !strings.Contains(string(body), `"name":"Updated note"`) || !strings.Contains(string(body), `"kind":"every_n_minutes"`) || !strings.Contains(string(body), `"interval_minutes":180`) {
 		t.Fatalf("update: %d %s", status, body)
 	}
 	var updated struct {

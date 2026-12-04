@@ -38,7 +38,7 @@ export function AgentPackageBlockedAlert({
         <ul className="space-y-1 pl-5">
           {response.findings.map((finding, idx) => (
             <li
-              className="list-disc font-mono text-[11px] text-app-ink"
+              className="list-disc break-all font-mono text-[11px] text-app-ink"
               key={`${finding.file}-${finding.line}-${finding.column}-${finding.rule}-${idx}`}
             >
               <span>

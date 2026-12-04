@@ -42,6 +42,10 @@ export const googleDirectOAuthMessages = defineMessages("googleDirectOAuth", {
   authModeOptionDirect: "Prefer Local Direct OAuth",
   authModeOptionComposio: "Keep Composio preferred",
   scopesLabel: "Least-privilege Google scopes",
+  scopesSelectedCount: {
+    one: "{count} scope selected",
+    other: "{count} scopes selected",
+  },
   scopeAccessRead: "Read",
   scopeAccessWrite: "Write",
   scopeGmailReadonly: "Gmail read-only (list, search, and read messages)",
@@ -70,6 +74,7 @@ export const googleDirectOAuthMessages = defineMessages("googleDirectOAuth", {
     "3. Run this command on your Local Computer to complete browser sign-in without Composio:",
   copyCommand: "Copy command",
   copiedCommand: "Copied",
+  copyFailed: "Could not copy command. Copy it manually from the box above.",
   guardrailNotice:
     "4-tier guardrails enforced: sending emails, creating or modifying calendar events, and sharing Drive files always require strict Sponsor confirmation with SHA-256 draft locking.",
 });

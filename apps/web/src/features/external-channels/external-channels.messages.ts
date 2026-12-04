@@ -17,6 +17,7 @@ export const externalChannelsMessages = defineMessages("externalChannels", {
   askersTitle: "Who can ask",
   askersCount: "{active} / {max} active",
   askersLoading: "Loading allowed askers...",
+  askersLoadError: "Could not load allowed askers.",
   askersEmpty:
     "Only you can trigger this Agent externally. Grant colleagues here or approve their access request card.",
   addAsker: "Allow person",
@@ -40,6 +41,7 @@ export const externalChannelsMessages = defineMessages("externalChannels", {
   // Channel bindings
   bindingsTitle: "Connected external channels",
   bindingsLoading: "Loading connected channels...",
+  bindingsLoadError: "Could not load connected channels.",
   bindingsEmpty:
     "No external channels connected yet. Connect Slack, GitHub, or Linear to bridge threads with zero open ports via Relay.",
   addBinding: "Connect channel",
@@ -74,7 +76,9 @@ export const externalChannelsMessages = defineMessages("externalChannels", {
   // Linked external threads
   threadsTitle: "Linked external threads",
   threadsLoading: "Loading linked threads...",
+  threadsLoadError: "Could not load linked threads.",
   threadsEmpty: "No external threads linked to this Agent yet.",
+  actionFailed: "Action failed. Try again.",
   threadTriggeredByOwner: "Started by you",
   threadTriggeredByAsker: "Asked by {name}",
   threadMutedBadge: "Muted",

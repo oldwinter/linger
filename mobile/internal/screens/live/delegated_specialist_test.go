@@ -71,7 +71,7 @@ func TestLiveDelegatedSpecialistBadgeOnActiveRunsAndApprovals(t *testing.T) {
 
 	i18n.SetPreference(config.LanguageZhHans)
 	tt.Frame()
-	wantByZh := "\u6267\u884c Agent\uff1aLingerX Security Auditor \u00b7 \u59d4\u6d3e\u81ea Command Center"
+	wantByZh := "\u6267\u884c\u667a\u80fd\u4f53\uff1aLingerX Security Auditor \u00b7 \u59d4\u6d3e\u81ea Command Center"
 	wantTaskZh := "\u4efb\u52a1 #99 \u00b7 Audit deployment keys"
 	if !tt.HasText(wantByZh) || !tt.HasText(wantTaskZh) {
 		t.Fatalf("expected zh-Hans delegated specialist badge on Live Active Run, texts=%v", tt.Texts())

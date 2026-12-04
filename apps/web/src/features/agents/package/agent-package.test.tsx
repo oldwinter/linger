@@ -291,4 +291,54 @@ describe("AgentPackagePanel", () => {
 
     queryClient.clear();
   });
+
+  it("shows export load error with retry instead of false empty state", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let failLoad = true;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => {
+      if (failLoad) {
+        return new Response(JSON.stringify({ message: "server error" }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return {
+        items: [sampleTenantAgent],
+        page: { has_more: false },
+      };
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <AgentPackagePanel
+            mode="export"
+            onBack={vi.fn()}
+            tenantId="tenant-northstar"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByText("Could not load Agents for export."),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(/No Sponsor-owned Agents are available/i),
+    ).toBeNull();
+
+    failLoad = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByRole("button", {
+        name: "Scan & Export .linger-agent.zip",
+      }),
+    ).toBeVisible();
+
+    queryClient.clear();
+  });
 });
