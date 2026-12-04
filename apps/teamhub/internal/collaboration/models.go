@@ -149,11 +149,11 @@ func roomListItemModel(row store.ListRoomsForTenantAccountRow, creator store.Act
 		pinnedAt := row.PinnedAt.Time
 		model.PinnedAt = &pinnedAt
 	}
-	if len(row.MemberPreviewIds) > 0 {
-		preview := make([]httpapi.ActorRef, 0, len(row.MemberPreviewIds))
-		for index, id := range row.MemberPreviewIds {
+	if previewLen := min(len(row.MemberPreviewIds), len(row.MemberPreviewKinds), len(row.MemberPreviewNames)); previewLen > 0 {
+		preview := make([]httpapi.ActorRef, 0, previewLen)
+		for index := range previewLen {
 			preview = append(preview, httpapi.ActorRef{
-				Id: id, TenantId: row.TenantID,
+				Id: row.MemberPreviewIds[index], TenantId: row.TenantID,
 				Kind:        httpapi.ActorKind(row.MemberPreviewKinds[index]),
 				DisplayName: row.MemberPreviewNames[index],
 			})

@@ -19,6 +19,11 @@ const messageActivityPageLimit = 500
 
 const messageActivityRecordLimit = 10000
 
+// maxMessageActivityHistoryPages bounds reverse pagination across native
+// Runtime history so corrupt cursor chains or unbounded histories cannot spin
+// indefinitely or exhaust memory.
+const maxMessageActivityHistoryPages = 200
+
 type messageActivityIdentity struct {
 	callIDs      map[string]struct{}
 	providerKind string
@@ -92,7 +97,10 @@ func findMessageActivityIdentity(
 		callIDs: map[string]struct{}{}, status: httpapi.MessageActivityLogStatusAvailable, turnIDs: map[string]struct{}{},
 	}
 	cursor, seen := "", map[string]struct{}{}
-	for {
+	for pages := 0; pages < maxMessageActivityHistoryPages; pages++ {
+		if err := ctx.Err(); err != nil {
+			return messageActivityIdentity{}, err
+		}
 		limit := messageActivityPageLimit
 		options := roomagent.RuntimeHistoryReadOptions{Limit: &limit}
 		if cursor != "" {
@@ -142,6 +150,7 @@ func findMessageActivityIdentity(
 		seen[page.PreviousCursor] = struct{}{}
 		cursor = page.PreviousCursor
 	}
+	return identity, nil
 }
 
 func readMessageActivityRecords(
@@ -154,7 +163,11 @@ func readMessageActivityRecords(
 	cursor, seen := "", map[string]struct{}{}
 	oldestLoaded := int(^uint(0) >> 1)
 	oldestSelected := oldestLoaded
-	for {
+	truncated := false
+	for pages := 0; pages < maxMessageActivityHistoryPages; pages++ {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
 		limit := messageActivityPageLimit
 		options := roomagent.RuntimeHistoryReadOptions{Limit: &limit}
 		if cursor != "" {
@@ -192,9 +205,12 @@ func readMessageActivityRecords(
 		}
 		seen[page.PreviousCursor] = struct{}{}
 		cursor = page.PreviousCursor
+		if pages+1 == maxMessageActivityHistoryPages {
+			truncated = true
+		}
 	}
 	sort.Slice(records, func(i, j int) bool { return records[i].Ordinal < records[j].Ordinal })
-	return records, false, nil
+	return records, truncated, nil
 }
 
 // messageActivityRecordMatches selects a Run's records: those of its turns,

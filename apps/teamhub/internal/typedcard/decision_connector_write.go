@@ -70,17 +70,17 @@ type ConnectorWriteDecision struct {
 // The advisory lock serializes concurrent identical submissions.
 func reusePendingConnectorWrite(
 	ctx context.Context, tx pgx.Tx, queries *store.Queries,
-	tenantID, roomID, agentActorID, actionDigest, alterEgoTaskID string,
+	tenantID, roomID, agentActorID, deciderActorID, actionDigest, alterEgoTaskID string,
 ) (CreateResult, bool, error) {
 	if err := queries.AcquireAdvisoryTransactionLock(ctx, "connector-confirmation|"+agentActorID+"|"+actionDigest); err != nil {
 		return CreateResult{}, false, err
 	}
 	var pending CreateResult
 	err := tx.QueryRow(ctx, `SELECT message_id, id FROM decisions
- WHERE tenant_id=$1 AND requested_by_actor_id=$2 AND kind='connector_write' AND request->>'action_digest'=$3
- AND room_id=$4 AND status='pending' AND expires_at>clock_timestamp()
- AND alter_ego_task_id IS NOT DISTINCT FROM $5
- ORDER BY created_at DESC LIMIT 1`, tenantID, agentActorID, actionDigest, roomID, optionalText(alterEgoTaskID)).Scan(&pending.MessageID, &pending.DecisionID)
+ WHERE tenant_id=$1 AND requested_by_actor_id=$2 AND decider_actor_id=$3 AND kind='connector_write' AND request->>'action_digest'=$4
+ AND room_id=$5 AND status='pending' AND expires_at>clock_timestamp()
+ AND alter_ego_task_id IS NOT DISTINCT FROM $6
+ ORDER BY created_at DESC LIMIT 1`, tenantID, agentActorID, deciderActorID, actionDigest, roomID, optionalText(alterEgoTaskID)).Scan(&pending.MessageID, &pending.DecisionID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return CreateResult{}, false, nil
 	}

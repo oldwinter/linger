@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
@@ -141,7 +142,13 @@ type SearchKeyCard struct {
 // caller cannot see, ErrForbidden for one they do not decide, and ErrInvalid
 // for another kind of card.
 func (s *Service) SearchKeyCardRequest(ctx context.Context, accountID, decisionID string) (SearchKeyCard, error) {
-	tx, err := s.pool.Begin(ctx)
+	if strings.TrimSpace(accountID) == "" {
+		return SearchKeyCard{}, ErrForbidden
+	}
+	if strings.TrimSpace(decisionID) == "" {
+		return SearchKeyCard{}, ErrNotFound
+	}
+	tx, err := s.beginTx(ctx)
 	if err != nil {
 		return SearchKeyCard{}, err
 	}
@@ -154,7 +161,7 @@ func (s *Service) SearchKeyCardRequest(ctx context.Context, accountID, decisionI
 		return SearchKeyCard{}, err
 	case authority.Kind != DecisionKindSearchKey:
 		return SearchKeyCard{}, ErrInvalid
-	case authority.CallerActorID != authority.DeciderActorID:
+	case authority.CallerActorID == "" || authority.CallerActorID != authority.DeciderActorID:
 		return SearchKeyCard{}, ErrForbidden
 	}
 	card := SearchKeyCard{Open: authority.Open}
@@ -225,10 +232,23 @@ type searchKeyPayload struct {
 	ErrorCode        string          `json:"error_code,omitempty"`
 }
 
+// searchKeyDisplayName returns a backend's display name, falling back to the
+// trimmed raw backend identifier when unrecognized.
+func searchKeyDisplayName(backend string) string {
+	if name := strings.TrimSpace(websearch.DisplayName(websearch.Backend(backend))); name != "" {
+		return name
+	}
+	return strings.TrimSpace(backend)
+}
+
 // searchKeyName is a backend's API key with its article, as the notice says it.
 func searchKeyName(backend string) string {
-	name := websearch.DisplayName(websearch.Backend(backend))
-	if strings.ContainsAny(name[:1], "AEIOU") {
+	name := searchKeyDisplayName(backend)
+	if name == "" {
+		return "a web search API key"
+	}
+	first, _ := utf8.DecodeRuneInString(name)
+	if strings.ContainsRune("AEIOUaeiou", first) {
 		return "an " + name + " API key"
 	}
 	return "a " + name + " API key"
@@ -279,15 +299,15 @@ func searchKeyNoticeText(decisionID string, decision decisionRecord, answer deci
 		text = who + " added " + searchKeyName(configured)
 		if requested != "" && requested != configured {
 			payload.RequestedBackend = requested
-			text += " instead of " + websearch.DisplayName(websearch.Backend(requested))
+			text += " instead of " + searchKeyDisplayName(requested)
 		}
 		action := "search for " + strconv.Quote(request.Query)
 		if request.Command == "open" {
 			action = "page open of " + request.URL
 		}
-		rerun := " with --backend " + configured
-		if requested == configured {
-			rerun = ""
+		rerun := ""
+		if configured != "" && requested != configured {
+			rerun = " with --backend " + configured
 		}
 		switch {
 		case len(replay.Results) > 0:

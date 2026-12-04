@@ -88,6 +88,8 @@ type OnboardingConnections func(ctx context.Context, tx pgx.Tx, agentActorID, te
 
 // SetOnboarding installs the handoff writer and the grant reader the app owns.
 func (s *Service) SetOnboarding(writer OnboardingHandoffWriter, connections OnboardingConnections) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.onboardingHandoff, s.onboardingConnections = writer, connections
 }
 
@@ -137,10 +139,11 @@ func (s *Service) OnboardingProgressTx(ctx context.Context, tx pgx.Tx, queries *
 }
 
 func (s *Service) grantedConnections(ctx context.Context, tx pgx.Tx, agent store.Actor) ([]OnboardingConnection, error) {
-	if s.onboardingConnections == nil {
+	connections := s.onboardingConnectionsReader()
+	if connections == nil {
 		return nil, nil
 	}
-	return s.onboardingConnections(ctx, tx, agent.ID, agent.TenantID)
+	return connections(ctx, tx, agent.ID, agent.TenantID)
 }
 
 // onboardingStatus is what the setup cards have collected when TeamHub tells
@@ -416,7 +419,8 @@ func (s *Service) onboardingFinished(
 	accountID, decisionID string,
 	human, agent store.Actor,
 ) (messagecreation.Persisted, bool, error) {
-	if s.onboardingHandoff == nil {
+	handoffWriter := s.onboardingHandoffWriter()
+	if handoffWriter == nil {
 		return messagecreation.Persisted{}, false, errors.New("onboarding handoff writer is not configured")
 	}
 	chatted, err := queries.HumanWroteInRoom(ctx, store.HumanWroteInRoomParams{RoomID: authority.RoomID, HumanActorID: human.ID})
@@ -440,7 +444,7 @@ func (s *Service) onboardingFinished(
 		return messagecreation.Persisted{}, false, err
 	}
 	status.connections = connections
-	handoff, err := s.onboardingHandoff(ctx, tx, queries, OnboardingHandoff{
+	handoff, err := handoffWriter(ctx, tx, queries, OnboardingHandoff{
 		TenantID: authority.TenantID, RoomID: authority.RoomID, AccountID: accountID,
 		Human: human, Agent: agent, CardMessageID: authority.MessageID,
 		IdempotencyKey: decisionID, Text: onboardingStatusText(status), AttachmentUploadIDs: answer.AttachmentUploadIDs,
@@ -560,7 +564,8 @@ func normalizeProfileSourcesAnswer(command DecisionAnswerCommand) (decisionAnswe
 	}
 	uploads := map[string]struct{}{}
 	for _, id := range command.AttachmentUploadIDs {
-		if _, duplicate := uploads[id]; duplicate || id == "" {
+		id = strings.TrimSpace(id)
+		if _, duplicate := uploads[id]; duplicate || id == "" || len(id) > 128 {
 			return decisionAnswer{}, ErrInvalid
 		}
 		uploads[id] = struct{}{}

@@ -83,7 +83,9 @@ func (s *Service) PrepareRoomPresenceContexts(ctx context.Context, roomID string
 	sent := 0
 	for _, key := range keys {
 		if err := realtime.NotifyContextPrepare(ctx, s.pool, key); err != nil {
-			s.logger.Warn("Room presence hint was not sent", "room_id", roomID, "error", err)
+			if s.logger != nil {
+				s.logger.Warn("Room presence hint was not sent", "room_id", roomID, "error", err)
+			}
 			continue
 		}
 		sent++

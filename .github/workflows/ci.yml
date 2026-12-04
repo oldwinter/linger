@@ -12,9 +12,9 @@ name: CI
 # package and tests only its Windows launcher, CLI, config, local-model and
 # process packages; a TeamHub migration change applies every migration to an
 # empty PostgreSQL; the rest of check-computer (TS and process
-# tests) and the heavier suites (node-services, voice-runtime, integration,
-# containers and E2E) stay local: run `make check BASE=<target-ref>` and the
-# targets in the Makefile before you open a pull request.
+# tests) and the heavier suites (voice-runtime, integration, containers and
+# E2E) stay local: run `make check BASE=<target-ref>` and the targets in the
+# Makefile before you open a pull request.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
@@ -50,6 +50,7 @@ jobs:
       installer: ${{ steps.filter.outputs.installer }}
       desktop: ${{ steps.filter.outputs.desktop }}
       contracts: ${{ steps.filter.outputs.contracts }}
+      node-services: ${{ steps.filter.outputs['node-services'] }}
       teamhub: ${{ steps.filter.outputs.teamhub }}
       relay: ${{ steps.filter.outputs.relay }}
       computer-go: ${{ steps.filter.outputs.computer-go }}
@@ -235,6 +236,30 @@ jobs:
         with:
           app: contracts
           changes-result: ${{ needs.changes.result }}
+
+  node_services:
+    name: check (node-services)
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) && (needs.changes.result != 'success' || needs.changes.outputs['node-services'] == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Fail when the path filter failed
+        if: needs.changes.result != 'success'
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        run: |
+          echo "::error::The changes job did not succeed ($CHANGES_RESULT); no check can be skipped."
+          exit 1
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          go: false
+      - name: Check and build Node Services
+        run: |
+          set -euo pipefail
+          pnpm --filter @linger/node-services check
+          pnpm --filter @linger/node-services build
 
   teamhub:
     name: check (teamhub)

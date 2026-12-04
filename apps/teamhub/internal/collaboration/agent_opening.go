@@ -2,8 +2,10 @@ package collaboration
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
-	"math/rand/v2"
+	"math/big"
+	"slices"
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
@@ -97,10 +99,16 @@ func PostAgentOpening(ctx context.Context, queries *store.Queries, tenantID, roo
 // blankAgentQuestion offers a random few options, so the card does not read
 // the same for every new Agent.
 func blankAgentQuestion() typedcard.OpeningDecision {
+	pool := slices.Clone(blankAgentOptions)
 	options := make([]typedcard.DecisionQuestionOption, 0, blankAgentOfferedOption)
-	for index, pick := range rand.Perm(len(blankAgentOptions))[:blankAgentOfferedOption] {
+	for index := range blankAgentOfferedOption {
+		pick := index
+		if n, err := rand.Int(rand.Reader, big.NewInt(int64(len(pool)-index))); err == nil {
+			pick = index + int(n.Int64())
+		}
+		pool[index], pool[pick] = pool[pick], pool[index]
 		options = append(options, typedcard.DecisionQuestionOption{
-			ID: fmt.Sprintf("o%d", index+1), Label: blankAgentOptions[pick],
+			ID: fmt.Sprintf("o%d", index+1), Label: pool[index],
 		})
 	}
 	return typedcard.OpeningDecision{Kind: typedcard.DecisionKindQuestion, Prompt: blankAgentCardTitle, Questions: []typedcard.DecisionQuestion{{

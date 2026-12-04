@@ -122,8 +122,9 @@ func (s *Service) AddRoomMembers(ctx context.Context, accountID, roomID string, 
 		return RoomMemberAdditions{}, err
 	}
 	defer tx.Rollback(ctx)
+	queries := s.queries.WithTx(tx)
 	ids := slices.Compact(slices.Sorted(slices.Values(actorIDs)))
-	if err := lockRoomAdmissions(ctx, s.queries.WithTx(tx), roomID, ids); err != nil {
+	if err := lockRoomAdmissions(ctx, tx, queries, accountID, roomID, ids); err != nil {
 		return RoomMemberAdditions{}, err
 	}
 	result := RoomMemberAdditions{Added: []string{}, AlreadyMembers: []string{}}
@@ -144,16 +145,32 @@ func (s *Service) AddRoomMembers(ctx context.Context, accountID, roomID string, 
 	return result, nil
 }
 
-// lockRoomAdmissions takes the Room's membership lock and then the Agent lock
-// of every Actor that admitting ids touches, before the first member write
-// takes row locks; putRoomMemberTx takes the same locks again per Actor.
-func lockRoomAdmissions(ctx context.Context, queries *store.Queries, roomID string, ids []string) error {
+// lockRoomAdmissions verifies caller Room access, takes the Room's membership
+// lock, then acquires all Agent, membership-row, Context, and bound-Document
+// locks for every Actor admitting ids touches before the first member write
+// takes the rooms row lock; putRoomMemberTx takes the same locks again per Actor.
+func lockRoomAdmissions(ctx context.Context, tx pgx.Tx, queries *store.Queries, accountID, roomID string, ids []string) error {
 	tenantID, err := queries.GetRoomTenantID(ctx, roomID)
 	if err != nil {
 		return err
 	}
 	if err := roomcreation.LockMembership(ctx, queries, roomID); err != nil {
 		return err
+	}
+	if err := rejectImmutableRoomSubtype(ctx, queries, roomID); err != nil {
+		return err
+	}
+	authority, err := queries.GetRoomOwnerAuthority(ctx, store.GetRoomOwnerAuthorityParams{
+		ID: roomID, AccountID: textValue(accountID),
+	})
+	if err != nil {
+		return err
+	}
+	if authority.TenantID != tenantID {
+		return pgx.ErrNoRows
+	}
+	if len(ids) == 0 {
+		return nil
 	}
 	var lockActorIDs []string
 	for _, id := range ids {
@@ -167,7 +184,23 @@ func lockRoomAdmissions(ctx context.Context, queries *store.Queries, roomID stri
 		}
 		lockActorIDs = append(lockActorIDs, touched...)
 	}
-	return tenantmembership.LockAgents(ctx, queries, lockActorIDs...)
+	lockActorIDs = slices.Compact(slices.Sorted(slices.Values(lockActorIDs)))
+	if err := tenantmembership.LockAgents(ctx, queries, lockActorIDs...); err != nil {
+		return err
+	}
+	for _, actorID := range lockActorIDs {
+		if err := lockRoomMembershipForUpdate(ctx, queries, roomID, actorID); err != nil {
+			return err
+		}
+	}
+	if err := agentruntimestate.LockRoomMembershipContexts(ctx, queries, lockActorIDs, []string{roomID}); err != nil {
+		return err
+	}
+	roomDocumentIDs, err := queries.ListRoomBoundDocumentIDsForLock(ctx, roomID)
+	if err != nil {
+		return err
+	}
+	return document.Lock(ctx, tx, roomDocumentIDs)
 }
 
 // admissionActorIDs is the target and, for a Human, their active AnotherMe
@@ -536,6 +569,9 @@ func (s *Service) UpdateRoom(ctx context.Context, accountID, roomID string, requ
 	}
 	defer tx.Rollback(ctx)
 	queries := s.queries.WithTx(tx)
+	if err := roomcreation.LockMembership(ctx, queries, roomID); err != nil {
+		return httpapi.Room{}, err
+	}
 	if err := rejectImmutableRoomSubtype(ctx, queries, roomID); err != nil {
 		return httpapi.Room{}, err
 	}
@@ -549,6 +585,9 @@ func (s *Service) UpdateRoom(ctx context.Context, accountID, roomID string, requ
 	room, err := queries.GetRoomForAccount(ctx, store.GetRoomForAccountParams{ID: roomID, AccountID: textValue(accountID)})
 	if err != nil {
 		return httpapi.Room{}, err
+	}
+	if room.DeletionStartedAt.Valid {
+		return httpapi.Room{}, pgx.ErrNoRows
 	}
 	name, description := room.Name, room.Description
 	if request.Name != nil {

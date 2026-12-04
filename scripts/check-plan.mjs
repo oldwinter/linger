@@ -160,6 +160,7 @@ export const TARGETS = [
     // TeamHub sources and shared fixtures.
     target: "check-node-services",
     lane: "heavy",
+    ci: "node-services",
     packages: ["apps/node-services"],
     paths: [
       "apps/computer/local-daemon/",

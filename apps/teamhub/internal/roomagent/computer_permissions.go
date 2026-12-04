@@ -73,8 +73,11 @@ type LocalComputerPermissionEntry struct {
 
 // Granted reports whether every listed permission of the subject is granted.
 // A Computer that is not a Mac has no such permissions, so they count as
-// granted there.
+// granted there; an empty platform fails closed.
 func (s LocalComputerPermissionStatus) Granted(subject string, permissions []string) bool {
+	if s.Platform == "" {
+		return false
+	}
 	if s.Platform != "darwin" {
 		return true
 	}

@@ -109,6 +109,8 @@ type ConnectionAuthorizer interface {
 
 // SetConnectionAuthorizer installs External Source's grant policy.
 func (s *Service) SetConnectionAuthorizer(authorizer ConnectionAuthorizer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.connections = authorizer
 }
 
@@ -120,6 +122,8 @@ type BrowserConnectionSkipper interface {
 
 // SetBrowserConnectionSkipper installs the Local Computer skip hook.
 func (s *Service) SetBrowserConnectionSkipper(skipper BrowserConnectionSkipper) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.browserSkipper = skipper
 }
 
@@ -129,6 +133,10 @@ func (s *Service) skipBrowserConnectionBeforeDecision(
 	accountID, decisionID string,
 	command DecisionAnswerCommand,
 ) error {
+	skipper := s.browserConnectionSkipper()
+	if skipper == nil || strings.TrimSpace(accountID) == "" || strings.TrimSpace(decisionID) == "" {
+		return nil
+	}
 	if strings.TrimSpace(command.Comment) != "" || command.ConnectionID != "" || command.Remember || command.ApprovalScope != "" || len(command.Answers) > 0 ||
 		len(command.Links) > 0 || len(command.AttachmentUploadIDs) > 0 {
 		return nil
@@ -143,6 +151,7 @@ func (s *Service) skipBrowserConnectionBeforeDecision(
 		return err
 	}
 	if authority.Kind != DecisionKindBrowserConnection ||
+		authority.CallerActorID == "" ||
 		authority.CallerActorID != authority.DeciderActorID ||
 		authority.CardVersion != command.ExpectedVersion ||
 		!authority.Open {
@@ -152,7 +161,7 @@ func (s *Service) skipBrowserConnectionBeforeDecision(
 	if err := json.Unmarshal(authority.View, &view); err != nil || view.ComputerID == "" {
 		return ErrInvalid
 	}
-	return s.browserSkipper.SkipLocalBrowserConnection(ctx, authority.TenantID, authority.DeciderActorID, view.ComputerID)
+	return skipper.SkipLocalBrowserConnection(ctx, authority.TenantID, authority.DeciderActorID, view.ComputerID)
 }
 
 // lockDecisionRoom takes the membership locks before card rows, matching Room
@@ -214,7 +223,8 @@ func (s *Service) reusePendingConnectionAuth(
 	command ConnectionAuthDecision, alterEgoTaskID string,
 ) (CreateResult, bool, error) {
 	appKey := strings.TrimSpace(command.AppKey)
-	if s.connections == nil || !s.connections.SupportsAgentTools(appKey) {
+	connections := s.connectionAuthorizer()
+	if connections == nil || !connections.SupportsAgentTools(appKey) {
 		return CreateResult{}, false, ErrInvalid
 	}
 	eligible, err := connectionAuthParticipants(ctx, tx, tenantID, roomID, humanID, agentID)
@@ -289,7 +299,8 @@ func (s *Service) beginConnectionAuthorization(ctx context.Context, tx pgx.Tx, a
 	if err := json.Unmarshal(authority.View, &view); err != nil {
 		return "", err
 	}
-	if s.connections == nil || !s.connections.SupportsAgentTools(view.AppKey) {
+	connections := s.connectionAuthorizer()
+	if connections == nil || !connections.SupportsAgentTools(view.AppKey) {
 		return "", ErrInvalid
 	}
 	eligible, err := connectionAuthParticipants(ctx, tx, authority.TenantID, authority.RoomID, authority.DeciderActorID, authority.RequestedByActorID)
@@ -311,7 +322,7 @@ func (s *Service) beginConnectionAuthorization(ctx context.Context, tx pgx.Tx, a
 	}
 	switch {
 	case connectionStatus == "active":
-		if err := s.connections.GrantAgentConnectionInTx(ctx, tx, accountID, connectionID, authority.RequestedByActorID); err != nil {
+		if err := connections.GrantAgentConnectionInTx(ctx, tx, accountID, connectionID, authority.RequestedByActorID); err != nil {
 			return "", err
 		}
 		return "succeeded", nil
@@ -361,7 +372,8 @@ func (s *Service) settleConnectionAuthorizations(ctx context.Context, query stri
 // settleConnectionAuthorization ends one open card whose deadline passed or
 // whose Connection became active or unusable, and tells its Agent.
 func (s *Service) settleConnectionAuthorization(ctx context.Context, id string) error {
-	tx, err := s.pool.Begin(ctx)
+	connections := s.connectionAuthorizer()
+	tx, err := s.beginTx(ctx)
 	if err != nil {
 		return err
 	}
@@ -399,7 +411,7 @@ func (s *Service) settleConnectionAuthorization(ctx context.Context, id string) 
 		if err != nil {
 			return err
 		}
-		if !eligible || s.connections == nil || !s.connections.SupportsAgentTools(view.AppKey) {
+		if !eligible || connections == nil || !connections.SupportsAgentTools(view.AppKey) {
 			next = "failed"
 			break
 		}
@@ -435,7 +447,7 @@ func (s *Service) settleConnectionAuthorization(ctx context.Context, id string) 
 		case err != nil:
 			return err
 		case current == "active":
-			if err := s.connections.GrantAgentConnectionInTx(ctx, tx, accountID, effectiveConnectionID, agentID); err != nil {
+			if err := connections.GrantAgentConnectionInTx(ctx, tx, accountID, effectiveConnectionID, agentID); err != nil {
 				return err
 			}
 			next = "succeeded"
@@ -481,7 +493,8 @@ func endSettledDecision(ctx context.Context, tx pgx.Tx, id string, alterEgo bool
 // confirmed the connection.
 func (s *Service) SettleBrowserConnections(ctx context.Context, tenantID, ownerActorID, computerID string) error {
 	rows, err := s.pool.Query(ctx, `SELECT id FROM decisions
- WHERE tenant_id=$1 AND decider_actor_id=$2 AND kind='browser_connection' AND view->>'computer_id'=$3 AND status='pending'`,
+ WHERE tenant_id=$1 AND decider_actor_id=$2 AND kind='browser_connection' AND view->>'computer_id'=$3 AND status='pending'
+ ORDER BY id`,
 		tenantID, ownerActorID, computerID)
 	if err != nil {
 		return err
@@ -524,7 +537,7 @@ func (s *Service) SettleProviderKeys(ctx context.Context) error {
 // what happened outside it, records result when it is set, and hands the
 // answer to its Agent.
 func (s *Service) answerConnectionCard(ctx context.Context, id string, answer decisionAnswer, result []byte) error {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.beginTx(ctx)
 	if err != nil {
 		return err
 	}

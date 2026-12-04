@@ -94,7 +94,8 @@ func historyCardPresentation(raw json.RawMessage) *historyCard {
 
 func (s *Service) copyRoomHistory(ctx context.Context, q *store.Queries, accountID, roomID, shareID string) (int, error) {
 	// Use the same Human timeline query and immutable attachment versions as Chat.
-	var all []store.ListMessagesForRoomAccountRow
+	var pages [][]store.ListMessagesForRoomAccountRow
+	totalRows := 0
 	var sourceBytes int64
 	cursor := ""
 	for {
@@ -112,23 +113,26 @@ func (s *Service) copyRoomHistory(ctx context.Context, q *store.Queries, account
 				return 0, ErrHistoryTooLarge
 			}
 		}
-		all = append(rows, all...)
-		if len(all) > 10000 {
+		totalRows += len(rows)
+		if totalRows > 10000 {
 			return 0, ErrHistoryTooLarge
 		}
-		cursor = rows[0].ID
-		if len(rows) < 200 {
+		pages = append(pages, rows)
+		nextCursor := rows[0].ID
+		if nextCursor == "" || nextCursor == cursor || len(rows) < 200 {
 			break
 		}
+		cursor = nextCursor
 	}
-	// A shared history keeps the conversation; Room notices stay behind.
-	conversation := all[:0]
-	for _, row := range all {
-		if row.MessageKind != "room_notice" {
-			conversation = append(conversation, row)
+	// Flatten pages chronologically in O(N) while dropping Room notices.
+	all := make([]store.ListMessagesForRoomAccountRow, 0, totalRows)
+	for i := len(pages) - 1; i >= 0; i-- {
+		for _, row := range pages[i] {
+			if row.MessageKind != "room_notice" {
+				all = append(all, row)
+			}
 		}
 	}
-	all = conversation
 	var totalBytes int64
 	for index, row := range all {
 		content, err := storedMessageContent(row.Body, row.Segments)
@@ -151,6 +155,9 @@ func (s *Service) copyRoomHistory(ctx context.Context, q *store.Queries, account
 		for _, file := range attachments {
 			item := historyAttachment{ID: file.ID, Filename: file.Filename, MediaType: file.MediaType, SizeBytes: file.SizeBytes}
 			if file.Available && safeHistoryImage(file.MediaType) {
+				if file.SizeBytes < 0 {
+					return 0, errors.New("image content size is invalid")
+				}
 				objectKey, err := q.GetDocumentVersionContentObjectID(ctx, file.DocumentVersionID)
 				if err != nil {
 					return 0, err

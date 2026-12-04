@@ -65,6 +65,8 @@ type HerdrCoreDeliverer func(ctx context.Context, delivery HerdrCoreDelivery) st
 // SetHerdrCoreDeliverer installs how herdr-core question card answers reach the
 // Computer; without one an answered card is recorded as not delivered.
 func (s *Service) SetHerdrCoreDeliverer(deliver HerdrCoreDeliverer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.herdrCoreDeliverer = deliver
 }
 
@@ -172,12 +174,23 @@ func herdrCoreOutcome(status string) string {
 // contacting the Computer so a crash mid-delivery ends as outcome_unknown
 // instead of replaying input into the terminal.
 func (s *Service) deliverHerdrCoreAnswer(ctx context.Context, decisionID string) (bool, error) {
-	tx, err := s.pool.Begin(ctx)
+	deliver := s.herdrCoreAnswerDeliverer()
+	tx, err := s.beginTx(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback(ctx)
 	queries := store.New(tx)
+	location, err := queries.LocateDecision(ctx, decisionID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := queries.AcquireAdvisoryTransactionLock(ctx, "room-membership|"+location.RoomID); err != nil {
+		return false, err
+	}
 	decision, err := queries.LockHerdrAnswerDecision(ctx, decisionID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
@@ -217,7 +230,7 @@ func (s *Service) deliverHerdrCoreAnswer(ctx context.Context, decisionID string)
 	case status != "":
 	case !ok:
 		status = HerdrCoreAnswerInvalid
-	case s.herdrCoreDeliverer == nil || decision.AgentManagementID == "":
+	case deliver == nil || decision.AgentManagementID == "":
 		status = HerdrCoreAnswerNotDelivered
 	default:
 		computer, err := queries.GetAgentRuntimeLocalComputer(ctx, request.HerdrCore.ComputerID)
@@ -241,7 +254,7 @@ func (s *Service) deliverHerdrCoreAnswer(ctx context.Context, decisionID string)
 	if err := tx.Commit(ctx); err != nil {
 		return true, err
 	}
-	status = s.herdrCoreDeliverer(ctx, HerdrCoreDelivery{
+	status = deliver(ctx, HerdrCoreDelivery{
 		TenantID:          decision.TenantID,
 		OwnerActorID:      decision.DeciderActorID,
 		AgentManagementID: decision.AgentManagementID,
@@ -249,12 +262,16 @@ func (s *Service) deliverHerdrCoreAnswer(ctx context.Context, decisionID string)
 		Text:              text,
 		Keys:              keys,
 	})
-	tx, err = s.pool.Begin(ctx)
+	tx, err = s.beginTx(ctx)
 	if err != nil {
 		return true, err
 	}
 	defer tx.Rollback(ctx)
-	decision, err = store.New(tx).LockHerdrAnswerDecision(ctx, decisionID)
+	queries = store.New(tx)
+	if err := queries.AcquireAdvisoryTransactionLock(ctx, "room-membership|"+location.RoomID); err != nil {
+		return true, err
+	}
+	decision, err = queries.LockHerdrAnswerDecision(ctx, decisionID)
 	if err != nil {
 		return true, err
 	}

@@ -2,6 +2,7 @@ package typedcard
 
 import (
 	"context"
+	"strings"
 	"time"
 )
 
@@ -33,6 +34,9 @@ func (s *Service) ListLocalComputerAppGrants(
 	ctx context.Context,
 	tenantID, ownerActorID, computerID string,
 ) ([]LocalComputerAppGrant, error) {
+	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(ownerActorID) == "" || strings.TrimSpace(computerID) == "" {
+		return nil, ErrLocalComputerNotFound
+	}
 	var exists bool
 	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(
 		SELECT 1 FROM local_computers
@@ -75,6 +79,12 @@ func (s *Service) RevokeLocalComputerAppGrant(
 	ctx context.Context,
 	tenantID, ownerActorID, computerID, grantID string,
 ) error {
+	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(ownerActorID) == "" || strings.TrimSpace(computerID) == "" {
+		return ErrLocalComputerNotFound
+	}
+	if strings.TrimSpace(grantID) == "" {
+		return ErrNotFound
+	}
 	var exists bool
 	if err := s.pool.QueryRow(ctx, `SELECT EXISTS(
 		SELECT 1 FROM local_computers
