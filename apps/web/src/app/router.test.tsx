@@ -6,7 +6,7 @@ import {
   type LoaderFunction,
   type RouteObject,
 } from "react-router";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
@@ -21,13 +21,35 @@ import {
   type DesktopLocalAccount,
 } from "@/features/auth/desktop-local-account";
 
-import { createAppRoutes, InitialAppLoading } from "./router";
+import * as roomChatLoader from "@/features/rooms/room-chat-loader";
+import * as roomShellLoader from "@/features/rooms/room-shell-loader";
 
-afterEach(() => {
+import {
+  createAppRoutes,
+  InitialAppLoading,
+  waitForPendingRoomPreloads,
+} from "./router";
+
+let preloadRoomShellSpy: ReturnType<typeof vi.spyOn>;
+let preloadRoomChatSpy: ReturnType<typeof vi.spyOn>;
+
+beforeEach(() => {
+  // Route contract tests inspect redirects and cache hydration without
+  // launching unawaited RoomShell/RoomChat dynamic imports into teardown.
+  preloadRoomShellSpy = vi
+    .spyOn(roomShellLoader, "preloadRoomShell")
+    .mockResolvedValue(undefined);
+  preloadRoomChatSpy = vi
+    .spyOn(roomChatLoader, "preloadRoomChat")
+    .mockResolvedValue(undefined);
+});
+
+afterEach(async () => {
   vi.useRealTimers();
   resetDesktopLocalSignInStateForTest();
   delete (window as { lingerDesktop?: { localAccount?: DesktopLocalAccount } })
     .lingerDesktop;
+  await waitForPendingRoomPreloads();
 });
 
 describe("Web app route contract", () => {
@@ -295,6 +317,8 @@ describe("Web app route contract", () => {
     expect((thrown as Response).headers.get("Location")).toBe(
       `/t/${runtime.seed.tenant.id}/rooms/room-another-me/chat`,
     );
+    expect(preloadRoomShellSpy).toHaveBeenCalledOnce();
+    expect(preloadRoomChatSpy).toHaveBeenCalledOnce();
     expect(queryClient.getQueryData(teamHubIdentityQueryKey)).toEqual(
       runtime.seed.identity,
     );
@@ -508,6 +532,18 @@ describe("Web app route contract", () => {
       expect(route).toBeDefined();
       expect(route?.HydrateFallback).toBe(InitialAppLoading);
     }
+  });
+
+  it("settles real Room shell and chat chunk preloads via waitForPendingRoomPreloads", async () => {
+    preloadRoomShellSpy.mockRestore();
+    preloadRoomChatSpy.mockRestore();
+
+    void roomShellLoader.preloadRoomShell();
+    void roomChatLoader.preloadRoomChat();
+    await waitForPendingRoomPreloads();
+
+    const shellRoute = await roomShellLoader.loadRoomShellRoute();
+    expect(shellRoute.Component).toBeTypeOf("function");
   });
 });
 

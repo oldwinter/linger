@@ -21,6 +21,7 @@ import { createAppRoutes } from "./router";
 const routeFixture = vi.hoisted(() => ({
   chatError: null as Error | null,
   preloadRoomChat: vi.fn(() => Promise.resolve()),
+  preloadRoomShell: vi.fn(() => Promise.resolve()),
 }));
 
 vi.mock("@/features/auth/teamhub-login-page", () => ({
@@ -41,6 +42,13 @@ vi.mock("@/features/rooms/room-shell", () => ({
     </div>
   ),
 }));
+vi.mock("@/features/rooms/room-shell-loader", () => ({
+  loadRoomShellRoute: async () => ({
+    Component: (await import("@/features/rooms/room-shell")).RoomShell,
+  }),
+  preloadRoomShell: routeFixture.preloadRoomShell,
+  waitForPendingRoomShellPreloads: () => Promise.resolve(),
+}));
 vi.mock("@/features/rooms/room-chat-loader", async () => {
   const { lazy } = await import("react");
   return {
@@ -48,6 +56,7 @@ vi.mock("@/features/rooms/room-chat-loader", async () => {
       default: (await import("@/features/rooms/chat/room-chat")).RoomChat,
     })),
     preloadRoomChat: routeFixture.preloadRoomChat,
+    waitForPendingRoomChatPreloads: () => Promise.resolve(),
   };
 });
 vi.mock("@/features/rooms/room-surface", () => ({
@@ -130,6 +139,7 @@ describe("TeamHub routes", () => {
   beforeEach(() => {
     routeFixture.chatError = null;
     routeFixture.preloadRoomChat.mockClear();
+    routeFixture.preloadRoomShell.mockClear();
   });
 
   it("keeps the Composio OAuth completion route public", async () => {
@@ -656,7 +666,7 @@ describe("TeamHub routes", () => {
     );
   });
 
-  it("preloads the Room chat chunk from /, /t/:tenantId/rooms, and /t/:tenantId/rooms/:roomId loaders", async () => {
+  it("preloads the Room shell and chat chunks from /, /t/:tenantId/rooms, and /t/:tenantId/rooms/:roomId loaders", async () => {
     const runtime = createTestTeamHubRuntime();
     const queryClient = testQueryClient();
     const router = createMemoryRouter(createAppRoutes(queryClient, runtime), {
@@ -667,14 +677,17 @@ describe("TeamHub routes", () => {
     expect(
       await screen.findByRole("heading", { name: "Fixture Room Chat" }),
     ).toBeVisible();
-    // Both `/` and `/t/:tenantId/rooms/:roomId` loaders trigger preloadRoomChat.
+    // Both `/` and `/t/:tenantId/rooms/:roomId` loaders trigger both preloads.
+    expect(routeFixture.preloadRoomShell).toHaveBeenCalledTimes(2);
     expect(routeFixture.preloadRoomChat).toHaveBeenCalledTimes(2);
 
+    routeFixture.preloadRoomShell.mockClear();
     routeFixture.preloadRoomChat.mockClear();
     await router.navigate(`/t/${runtime.seed.tenant.id}/rooms`);
-    await waitFor(() =>
-      expect(routeFixture.preloadRoomChat).toHaveBeenCalled(),
-    );
+    await waitFor(() => {
+      expect(routeFixture.preloadRoomShell).toHaveBeenCalled();
+      expect(routeFixture.preloadRoomChat).toHaveBeenCalled();
+    });
 
     router.dispose();
     queryClient.clear();

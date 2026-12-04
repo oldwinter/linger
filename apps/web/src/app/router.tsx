@@ -35,10 +35,12 @@ import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import {
   loadRoomShellRoute,
   preloadRoomShell,
+  waitForPendingRoomShellPreloads,
 } from "@/features/rooms/room-shell-loader";
 import {
   LazyRoomChat,
   preloadRoomChat,
+  waitForPendingRoomChatPreloads,
 } from "@/features/rooms/room-chat-loader";
 import { routeLayoutKey } from "@/features/rooms/route-layout-key";
 import { RoomChatLoading } from "@/features/rooms/room-chat-loading";
@@ -59,6 +61,14 @@ import {
 import { routePagesMessages } from "./route-pages.messages";
 
 const OAUTH_COMPLETE_PATH = "/oauth/composio-complete";
+
+/** Waits for fire-and-forget Room chunk preloads started by route loaders to settle. */
+export async function waitForPendingRoomPreloads(): Promise<void> {
+  await Promise.all([
+    waitForPendingRoomShellPreloads(),
+    waitForPendingRoomChatPreloads(),
+  ]);
+}
 
 export function createAppRoutes(
   queryClient: QueryClient,
