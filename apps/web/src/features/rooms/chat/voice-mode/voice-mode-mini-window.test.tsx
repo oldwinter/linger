@@ -1002,7 +1002,7 @@ describe("Voice Mode mini window", () => {
 
       expect(screen.getByText("No mic audio")).toBeVisible();
       expect(screen.getByRole("alert")).toHaveTextContent(
-        "No microphone audio detected. Check macOS Microphone permission or restart Linger.",
+        "No microphone audio detected. Check macOS Microphone permission or restart LingerX.",
       );
       fireEvent.click(
         screen.getByRole("button", { name: "Microphone Settings" }),
@@ -1012,8 +1012,8 @@ describe("Voice Mode mini window", () => {
         subject: "linger",
         permission: "microphone",
       });
-      fireEvent.click(screen.getByRole("button", { name: "Restart Linger" }));
-      fireEvent.click(screen.getByRole("button", { name: "Restart Linger" }));
+      fireEvent.click(screen.getByRole("button", { name: "Restart LingerX" }));
+      fireEvent.click(screen.getByRole("button", { name: "Restart LingerX" }));
       expect(actDesktop).toHaveBeenCalledTimes(2);
       expect(actDesktop).toHaveBeenLastCalledWith({
         action: "relaunch",
@@ -1063,7 +1063,7 @@ describe("Voice Mode mini window", () => {
         floating.getByRole("button", { name: "Microphone Settings" }),
       ).toBeInTheDocument();
       expect(
-        floating.getByRole("button", { name: "Restart Linger" }),
+        floating.getByRole("button", { name: "Restart LingerX" }),
       ).toBeInTheDocument();
 
       // Opening and closing the conversation keeps the banner height instead of

@@ -30,11 +30,11 @@ export const voiceWindowMessages = defineMessages("voiceWindow", {
 
   // Guardrail when active microphone capture stays strictly digital zero.
   silentMicMac:
-    "No microphone audio detected. Check macOS Microphone permission or restart Linger.",
+    "No microphone audio detected. Check macOS Microphone permission or restart LingerX.",
   silentMicGeneral:
     "No microphone audio detected. Check your microphone connection, mute switch, or permission settings.",
   openMicrophoneSettings: "Microphone Settings",
-  restartLinger: "Restart Linger",
+  restartLinger: "Restart LingerX",
 
   // The conversation in the window.
   conversation: "Voice Mode conversation",

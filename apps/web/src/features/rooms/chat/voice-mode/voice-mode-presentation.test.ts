@@ -11,7 +11,7 @@ describe("Voice Mode visible status", () => {
     [{ status: "listening" }, "Listening · Sends when you finish speaking"],
     [
       { status: "listening", microphoneSilent: true },
-      "No microphone audio detected · Check microphone permission or restart Linger",
+      "No microphone audio detected · Check microphone permission or restart LingerX",
     ],
     [
       { status: "listening", speechLoading: true },

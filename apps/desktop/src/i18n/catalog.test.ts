@@ -98,6 +98,37 @@ describe("desktop message catalogs", () => {
     }
   });
 
+  it("enforces cross-platform zh-CN glossary terminology across desktop messages", () => {
+    const zhCatalog = catalogFor("zh-CN") ?? {};
+    const disallowedZhPatterns: readonly [string, RegExp][] = [
+      ["Quick Note", /\bQuick\s+Note\b/iu],
+      ["Pocket Notes", /\bPocket\s+Notes?\b/iu],
+      ["legacy Pocket Notes variant", /\u4fbf\u7b3a|\u7b14\u8bb0/u],
+      ["polite second-person pronoun", /\u60a8/u],
+      ["non-standard Revoke translation", /\u540a\u9500/u],
+      ["non-standard Mobile Companion label", /\u624b\u673a\u4f34\u4fa3/u],
+      ["non-standard Open Pairing label", /\u6253\u5f00\u914d\u5bf9/u],
+      ["untranslated API key", /\bAPI\s+[Kk]ey\b/u],
+      ["non-standard Computer Use label", /\u684c\u9762\u64cd\u4f5c/u],
+      ["non-standard Account label", /\u8d26\u6237/u],
+    ];
+
+    const offenders: string[] = [];
+    for (const [namespace, messages] of Object.entries(zhCatalog)) {
+      for (const [name, text] of Object.entries(messages)) {
+        const id = `${namespace}.${name}`;
+        for (const form of forms(text)) {
+          for (const [rule, pattern] of disallowedZhPatterns) {
+            if (pattern.test(form)) {
+              offenders.push(`${id} (${rule}): ${form}`);
+            }
+          }
+        }
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
   describe.each(LANGUAGES.filter((language) => language !== SOURCE_LANGUAGE))(
     "%s",
     (language) => {

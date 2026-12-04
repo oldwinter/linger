@@ -291,7 +291,7 @@ describe("BrowserConnectionDialog", () => {
 
     expect(
       await screen.findByText(
-        /Linger Computer on this Computer is out of date/,
+        /LingerX Computer on this Computer is out of date/,
       ),
     ).toBeVisible();
     expect(screen.queryByLabelText("Extension token")).toBeNull();
@@ -307,7 +307,7 @@ describe("BrowserConnectionDialog", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Reconnect" }));
     expect(
       await screen.findByText(
-        /Linger Computer on this Computer is out of date/,
+        /LingerX Computer on this Computer is out of date/,
       ),
     ).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
@@ -350,7 +350,7 @@ describe("BrowserConnectionDialog", () => {
 
     expect(
       await screen.findByRole("link", {
-        name: /Install Linger Chrome Extension/,
+        name: /Install LingerX Chrome Extension/,
       }),
     ).toHaveAttribute(
       "href",

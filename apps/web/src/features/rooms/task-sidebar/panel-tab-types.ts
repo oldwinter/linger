@@ -64,7 +64,7 @@ export const PANEL_COLLECTION_TAB_IDS = {
  */
 export const PANEL_COLLECTION_TAB_TITLES = {
   file: "Files",
-  thread: "Anotherme",
+  thread: "Another Me",
   roomSettings: "Room settings",
   roomInfo: "Room info",
   routines: "Routines",

@@ -88,7 +88,7 @@ describe("ComputerBrowserConnection", () => {
 
     expect(
       await screen.findByText(
-        /Linger Computer on this Computer is out of date/,
+        /LingerX Computer on this Computer is out of date/,
       ),
     ).toBeVisible();
     expect(

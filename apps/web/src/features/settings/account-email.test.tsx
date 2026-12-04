@@ -236,7 +236,7 @@ describe("Account login email change", () => {
     });
     expect(
       within(reopened).getByText(
-        "Change the email address used to sign in to this Linger.",
+        "Change the email address used to sign in to this LingerX.",
       ),
     ).toBeVisible();
     expect(within(reopened).getByLabelText("New sign-in email")).toHaveValue(

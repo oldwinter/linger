@@ -485,7 +485,7 @@ export function VoiceSettingsPage() {
   ].filter(Boolean);
 
   return (
-    <main className="mx-auto flex min-h-0 w-full max-w-(--app-settings-width) flex-col gap-7 pb-8">
+    <div className="mx-auto flex min-h-0 w-full max-w-(--app-settings-width) flex-col gap-7 pb-8">
       <SettingsPageHeading title={t(m.title)} />
 
       {saveError ? (
@@ -848,7 +848,7 @@ export function VoiceSettingsPage() {
           </div>
         </ModalDialog>
       ) : null}
-    </main>
+    </div>
   );
 }
 

@@ -326,7 +326,7 @@ describe("FullPageRouteErrorSurface auto-recovery and v2 states", () => {
 
     const main = screen.getByRole("alert", { name: "TeamHub loading error" });
     expect(main).toHaveAttribute("data-state", "unreachable");
-    expect(screen.getByText("Can't reach Linger")).toBeInTheDocument();
+    expect(screen.getByText("Can't reach LingerX")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Details" }));
     const dialog = screen.getByRole("dialog", {
@@ -378,7 +378,7 @@ describe("FullPageRouteErrorSurface auto-recovery and v2 states", () => {
 
     const main = screen.getByRole("alert", { name: "TeamHub loading error" });
     expect(main).toHaveAttribute("data-state", "persistent");
-    expect(screen.getByText("Still can't reach Linger")).toBeInTheDocument();
+    expect(screen.getByText("Still can't reach LingerX")).toBeInTheDocument();
     expect(screen.getByText("Tried 3 times")).toBeInTheDocument();
     // Persistent meta line does not render a disconnected Settings button.
     expect(

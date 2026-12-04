@@ -39,7 +39,7 @@ export function AuthShell({
         </section>
       </div>
 
-      <footer className="auth-footer">&copy; 2026 Linger</footer>
+      <footer className="auth-footer">&copy; 2026 LingerX</footer>
     </main>
   );
 }
@@ -47,7 +47,7 @@ export function AuthShell({
 function LingerWordmark() {
   return (
     <svg
-      aria-label="Linger"
+      aria-label="LingerX"
       className="auth-brand-wordmark"
       height={386}
       role="img"

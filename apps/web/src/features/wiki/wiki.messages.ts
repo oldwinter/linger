@@ -116,7 +116,7 @@ export const wikiMessages = defineMessages("wiki", {
   writingWiki: "Another Me is writing your Wiki",
   updatePaused: "Wiki couldn't update right now.",
   updatePausedComputerOffline:
-    "Wiki hasn't updated because your Computer was offline. Open Linger on your Computer to resume.",
+    "Wiki hasn't updated because your Computer was offline. Open LingerX on your Computer to resume.",
   updatePausedSignIn:
     "Wiki update paused — sign in to your local Runtime to resume.",
   updatePausedIncompatible:

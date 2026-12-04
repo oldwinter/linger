@@ -84,7 +84,7 @@ describe("WikiRefreshFailureNotice", () => {
     ],
     [
       "computer_offline",
-      "Wiki hasn't updated because your Computer was offline. Open Linger on your Computer to resume.",
+      "Wiki hasn't updated because your Computer was offline. Open LingerX on your Computer to resume.",
     ],
   ] as const)(
     "reveals actionable guidance and Settings link for %s",

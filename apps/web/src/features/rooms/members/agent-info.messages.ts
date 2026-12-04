@@ -48,6 +48,8 @@ export const agentInfoMessages = defineMessages("agentInfo", {
   runtimeStatus: "<term>Status:</term> <value>{status}</value>",
   runtimeVersion: "<term>Version:</term> <value>{version}</value>",
   runtimeBusy: "Runtime settings can't change while this Agent is working.",
+  skillsAndCapabilities: "Skills & capabilities",
+  skillsAndCapabilitiesHint: "View built-in defaults and toggle custom skills",
   agentActions: "Agent actions",
   profileUnavailable: "Agent profile is unavailable.",
 

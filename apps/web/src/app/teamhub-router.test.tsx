@@ -618,7 +618,7 @@ describe("TeamHub routes", () => {
     renderApp(queryClient, runtime, router);
 
     expect(
-      await screen.findByRole("heading", { name: "Can't reach Linger" }),
+      await screen.findByRole("heading", { name: "Can't reach LingerX" }),
     ).toBeVisible();
     expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
     expect(screen.queryByText(/Back to my Rooms/)).not.toBeInTheDocument();

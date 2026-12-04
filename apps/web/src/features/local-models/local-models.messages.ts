@@ -119,7 +119,7 @@ export const localModelsMessages = defineMessages("localModels", {
   featuredReadAnnouncement: "Read announcement",
   featuredHuggingFace: "Hugging Face",
   featuredNotInCatalog:
-    "Not in this computer's catalog yet. Update Linger to get it.",
+    "Not in this computer's catalog yet. Update LingerX to get it.",
   recommended: "Recommended",
   installedBadge: "Installed",
   selectedModel: "Selected",
@@ -225,7 +225,7 @@ export const localModelsMessages = defineMessages("localModels", {
   storageOpenFailed: "Couldn't open folder — copy the path instead.",
   storageNotFound: "This folder or file doesn't exist on disk yet.",
   storageNotAvailable: "Local folder access isn't available for this computer.",
-  storageOutsideRoot: "This path is outside Linger's model storage folder.",
+  storageOutsideRoot: "This path is outside LingerX's model storage folder.",
   memoryOn: "{size} on {place}",
   runtimeMemory: "Runtime memory",
   diskSpace: "Disk space",
@@ -345,7 +345,7 @@ export const localModelsMessages = defineMessages("localModels", {
   subscriptionPoolDisable: "Disable",
   subscriptionPoolRemove: "Remove",
   subscriptionPoolEmpty:
-    "No extra subscription profiles yet. Add a second account so Linger fails over automatically before pausing tasks for quota resets.",
+    "No extra subscription profiles yet. Add a second account so LingerX fails over automatically before pausing tasks for quota resets.",
   subscriptionPoolLoading: "Loading subscription account pool…",
   subscriptionPoolLoadFailed: "Couldn't load the subscription account pool.",
   subscriptionPoolActionFailed:
@@ -446,7 +446,7 @@ export const localModelsMessages = defineMessages("localModels", {
     "This computer is missing a system runtime library required for local models.",
   refusalModelUnknown: "The computer doesn't have this model anymore.",
   refusalServiceUnavailable:
-    "Linger couldn't reach the computer right now. Try again.",
+    "LingerX couldn't reach the computer right now. Try again.",
   refusalToolsUnavailable:
     "The local model tools on this computer aren't working.",
   refusalComputerNotFound:
@@ -483,9 +483,9 @@ export const localModelsMessages = defineMessages("localModels", {
     "A required system runtime library is missing on this computer.",
   errorUnknownError: "Something went wrong on this computer. Try again.",
   errorGatewayHomeNotPrivate:
-    "It loaded, but Agents couldn't be given access to it: a Linger folder on the computer belongs to another account.",
+    "It loaded, but Agents couldn't be given access to it: a LingerX folder on the computer belongs to another account.",
   errorGatewayHomeNotPrivatePath:
-    "It loaded, but Agents couldn't be given access to it: the folder {path} belongs to another account. Quit Linger, rename that folder, then open Linger and load the model again.",
+    "It loaded, but Agents couldn't be given access to it: the folder {path} belongs to another account. Quit LingerX, rename that folder, then open LingerX and load the model again.",
   shortCancelled: "loading stopped",
   shortChecksumMismatch: "files damaged",
   shortDiskInsufficient: "not enough disk",
@@ -591,7 +591,7 @@ export const localModelsMessages = defineMessages("localModels", {
   driverDialogInstalling:
     "Installing NVIDIA driver {version}… Your screen may blink briefly.",
   driverDialogRebootRequired:
-    "NVIDIA driver {version} installed. Restart Windows to finish — when you reopen Linger, your GPU will be rechecked automatically.",
+    "NVIDIA driver {version} installed. Restart Windows to finish — when you reopen LingerX, your GPU will be rechecked automatically.",
   driverDialogInstallComplete:
     "NVIDIA driver {version} installed. Rechecking your GPU now…",
   driverDialogErrorUnsupportedGpu:
@@ -611,7 +611,7 @@ export const localModelsMessages = defineMessages("localModels", {
   driverResumeBannerRegion: "NVIDIA driver update status",
   driverResumeRebootTitle: "Restart Windows to finish the NVIDIA driver update",
   driverResumeRebootBody:
-    "NVIDIA driver {version} is installed. Restart Windows, then reopen Linger to unlock local models.",
+    "NVIDIA driver {version} is installed. Restart Windows, then reopen LingerX to unlock local models.",
   driverResumeReadyTitle: "NVIDIA driver {version} is ready",
   driverResumeReadyBody:
     "Your local models have been rechecked with the updated driver.",
@@ -622,7 +622,7 @@ export const localModelsMessages = defineMessages("localModels", {
   driverDialogOpenNvidiaApp: "Open NVIDIA App",
   driverDialogOpenGfe: "Open GeForce Experience",
   driverDialogNvidiaAppSteps:
-    "In {app}, open Drivers, download the latest driver, and choose Express Installation. Linger checks again when you return.",
+    "In {app}, open Drivers, download the latest driver, and choose Express Installation. LingerX checks again when you return.",
   driverDialogDownloadOfficial: "Download from NVIDIA",
   driverDialogWindowsManualHint:
     "Choose your GPU on NVIDIA's download page, install the latest Game Ready or Studio driver, then return here.",
@@ -676,7 +676,7 @@ export const localModelsMessages = defineMessages("localModels", {
   debugBannerTinyTitle: "Debug mode active (tiny)",
   debugBannerSimulateTitle: "Debug mode active (simulate)",
   debugBannerEnvBody:
-    "LOCALMODELS_DEBUG is overriding the catalog. Unset it and restart Linger.",
+    "LOCALMODELS_DEBUG is overriding the catalog. Unset it and restart LingerX.",
   debugBannerConfigBody:
     "A debug config ({path}) is overriding the catalog. Run localmodels debug off or delete it.",
   debugBannerConfigBodyHidden:
@@ -685,19 +685,19 @@ export const localModelsMessages = defineMessages("localModels", {
   // A Computer that reports no model library.
   libraryNotReportedTitle: "{computer} hasn't reported local models yet",
   libraryNotReportedBody:
-    "It reports them once it connects with an up-to-date Linger app.",
+    "It reports them once it connects with an up-to-date LingerX app.",
   libraryNotReportedNoSourceBody:
-    "Install or update to an up-to-date Linger app on that computer before configuring local models or BYOK.",
+    "Install or update to an up-to-date LingerX app on that computer before configuring local models or BYOK.",
   libraryToolFailedTitle: "Couldn't read the local models on {computer}",
   libraryToolFailedBody:
     "The local model tools on this computer didn't answer. Check that they're installed and working, then open this page again.",
   libraryToolFailedNoSourceBody:
-    "The local model tools on this computer didn't answer. Check that Linger is installed and up to date before configuring local models or BYOK, then try again.",
+    "The local model tools on this computer didn't answer. Check that LingerX is installed and up to date before configuring local models or BYOK, then try again.",
   libraryToolNotInstalledTitle: "Local models aren't set up on {computer}",
   libraryToolNotInstalledBody:
-    "Run Quick Install in the Linger desktop app on that computer to add them.",
+    "Run Quick Install in the LingerX desktop app on that computer to add them.",
   libraryToolNotInstalledNoSourceBody:
-    "Run Quick Install in the Linger desktop app or update Linger on that computer before configuring local models or BYOK.",
+    "Run Quick Install in the LingerX desktop app or update LingerX on that computer before configuring local models or BYOK.",
 
   capabilityCoding: "Coding",
   capabilityMultilingual: "Multilingual",
@@ -771,7 +771,7 @@ export const localModelsMessages = defineMessages("localModels", {
   sourceForbidden:
     "Only the person who connected this computer can change its models.",
   sourceUnavailable:
-    "This computer can't switch models. Update Linger on it, then try again.",
+    "This computer can't switch models. Update LingerX on it, then try again.",
   sourceUnconfirmed:
     "The computer didn't answer in time. It may still be switching; check again in a minute.",
   sourceByokProbeUnconfirmed:

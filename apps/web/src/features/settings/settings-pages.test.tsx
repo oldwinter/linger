@@ -32,6 +32,9 @@ import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 
+import { ModelArenaForgePage } from "@/features/model-arena-forge/model-arena-forge-page";
+import { VoiceSettingsPage } from "@/features/voice-settings/voice-settings-page";
+
 import { DisconnectAccountDialog } from "./account-disconnect-dialogs";
 import { AccountSettingsPage } from "./account-settings-page";
 import { SettingsLayout } from "./settings-page";
@@ -401,15 +404,15 @@ describe("Settings surfaces", () => {
     await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
   });
 
-  it("wraps mobile Settings section links cleanly so Models and Language are not clipped at 390px width", async () => {
+  it("uses a single-row horizontally scrollable strip on narrow screens so tabs do not stack into a chip wall", async () => {
     const runtime = await testRuntime();
     renderSettings(runtime);
 
     const nav = await screen.findByRole("navigation", {
       name: "Settings sections",
     });
-    expect(nav).toHaveClass("flex-wrap");
-    expect(nav).not.toHaveClass("overflow-x-auto");
+    expect(nav).toHaveClass("flex-nowrap", "overflow-x-auto");
+    expect(nav).not.toHaveClass("flex-wrap");
 
     const links = within(nav).getAllByRole("link");
     expect(
@@ -426,7 +429,7 @@ describe("Settings surfaces", () => {
       "Language",
     ]);
     for (const link of links) {
-      expect(link).toHaveClass("shrink-0");
+      expect(link).toHaveClass("shrink-0", "whitespace-nowrap");
     }
   });
 });
@@ -684,6 +687,36 @@ describe("Voice API keys", () => {
     expect(
       within(expandedNav).getByRole("link", { name: "Privacy & Router" }),
     ).toBeVisible();
+    const labGroup = within(expandedNav).getByRole("group", {
+      name: "Local AI Lab",
+    });
+    expect(within(labGroup).getAllByRole("link")).toHaveLength(5);
+  });
+
+  it("renders strictly one main landmark with no nested main on Voice and Arena & LoRA Forge settings pages", async () => {
+    const runtime = await testRuntime();
+
+    const voiceView = renderSettings(
+      runtime,
+      "/t/tenant-northstar/settings/voice",
+    );
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Voice" }),
+    ).toBeVisible();
+    const voiceMains = screen.getAllByRole("main");
+    expect(voiceMains).toHaveLength(1);
+    expect(voiceMains[0]?.querySelector("main")).toBeNull();
+    voiceView.unmount();
+
+    const arenaView = renderSettings(
+      runtime,
+      "/t/tenant-northstar/settings/model-arena",
+    );
+    expect(await screen.findByRole("heading", { level: 1 })).toBeVisible();
+    const arenaMains = screen.getAllByRole("main");
+    expect(arenaMains).toHaveLength(1);
+    expect(arenaMains[0]?.querySelector("main")).toBeNull();
+    arenaView.unmount();
   });
 });
 
@@ -711,6 +744,13 @@ function renderSettings(
                 children: [
                   { element: <AccountSettingsPage />, path: "account" },
                   { element: <ShortcutsSettingsPage />, path: "shortcuts" },
+                  { element: <VoiceSettingsPage />, path: "voice" },
+                  {
+                    element: (
+                      <ModelArenaForgePage availableModels={["qwen3-8b-q4"]} />
+                    ),
+                    path: "model-arena",
+                  },
                   { element: <p>Language page</p>, path: "language" },
                   {
                     element: <p>Privacy router page</p>,

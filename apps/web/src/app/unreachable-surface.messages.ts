@@ -3,7 +3,7 @@ import { defineMessages } from "@/i18n/messages";
 /** Copy for the lazy-loaded full-page unreachable / recovery surface. */
 export const unreachableSurfaceMessages = defineMessages("unreachableSurface", {
   unreachableDescription: "Check your connection, then try again.",
-  reconnectingTitle: "Reconnecting to Linger",
+  reconnectingTitle: "Reconnecting to LingerX",
   reconnectingDescription:
     "Checking the connection and restoring your session.",
   localServiceTitle: "Local service isn't responding",
@@ -11,8 +11,8 @@ export const unreachableSurfaceMessages = defineMessages("unreachableSurface", {
     "Local services may still be starting. Your local data is safely retained.",
   offlineTitle: "You're offline",
   offlineDescription:
-    "No network detected. Linger will reconnect once you're back online.",
-  persistentTitle: "Still can't reach Linger",
+    "No network detected. LingerX will reconnect once you're back online.",
+  persistentTitle: "Still can't reach LingerX",
   persistentDescription:
     "Multiple attempts timed out. Inspect diagnostics for details.",
   recoveredTitle: "Back online",
@@ -20,7 +20,7 @@ export const unreachableSurfaceMessages = defineMessages("unreachableSurface", {
     "Connection is restored. Pick up right where you left off.",
   retryAction: "Try again",
   connectingAction: "Connecting…",
-  openLingerAction: "Open Linger",
+  openLingerAction: "Open LingerX",
   viewDiagnosticsAction: "Diagnostics",
   retryingIn: "Retrying in {seconds}s",
   autoRetryPaused: "Auto-retry paused",
@@ -37,7 +37,7 @@ export const unreachableSurfaceMessages = defineMessages("unreachableSurface", {
   recoveredMeta: "Connected · {ms}ms latency",
   diagnosticsCopiedToast: "Diagnostics copied",
   diagnosticsCopyFailedToast: "Couldn't copy diagnostics",
-  reconnectedToast: "Reconnected to Linger",
+  reconnectedToast: "Reconnected to LingerX",
   retryFailedToast: "Still unable to connect",
   diagnosticsTitle: "Connection diagnostics",
   diagnosticsDescription:

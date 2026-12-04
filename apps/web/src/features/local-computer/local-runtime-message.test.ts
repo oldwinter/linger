@@ -63,7 +63,7 @@ describe("localRuntimeMessage", () => {
         "Studio Mac",
         translate,
       ),
-    ).toBe("Studio Mac needs a Linger update.");
+    ).toBe("Studio Mac needs a LingerX update.");
 
     await setLanguage("zh-CN");
     expect(

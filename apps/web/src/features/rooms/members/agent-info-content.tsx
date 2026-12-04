@@ -1,5 +1,9 @@
 /* eslint-disable jsx-a11y/no-autofocus -- The name input is mounted only after an explicit edit action. */
-import { ArrowDown01Icon, ArrowRight01Icon } from "@hugeicons/core-free-icons";
+import {
+  ArrowDown01Icon,
+  ArrowRight01Icon,
+  SparklesIcon,
+} from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import {
   lazy,
@@ -10,6 +14,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { Link } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import {
@@ -28,6 +33,7 @@ import type {
 
 import { roomQueryOptions } from "../room-queries";
 import { ActorAvatar } from "./actor-avatar";
+import { agentCanDoPath } from "./agent-can-do";
 import { AvatarEditButton } from "./avatar-edit-button";
 import { agentInfoMessages } from "./agent-info.messages";
 import { AgentStatus } from "./agent-status";
@@ -163,6 +169,31 @@ export function AgentInfoContent({
         aria-labelledby={`${tabId}-tab-basic`}
       >
         {details}
+        <div className="px-1.5">
+          <Link
+            className="flex min-h-12 w-full items-center justify-between gap-3 rounded-xl bg-card px-4 py-3 text-left shadow-outline transition-colors duration-150 hover:bg-accent/40 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-app-focus"
+            to={agentCanDoPath(tenantId, actor.id)}
+          >
+            <span className="flex min-w-0 flex-1 items-start gap-3">
+              <span className="mt-0.5 shrink-0 text-app-muted">
+                <Icon icon={SparklesIcon} size={16} />
+              </span>
+              <span className="min-w-0">
+                <span className="block text-xs font-medium text-app-ink">
+                  {t(agentInfoMessages.skillsAndCapabilities)}
+                </span>
+                <span className="mt-0.5 block text-xs text-app-muted">
+                  {t(agentInfoMessages.skillsAndCapabilitiesHint)}
+                </span>
+              </span>
+            </span>
+            <Icon
+              className="shrink-0 text-app-muted"
+              icon={ArrowRight01Icon}
+              size={16}
+            />
+          </Link>
+        </div>
         {runtimeDetails ? (
           <section
             aria-label={t(agentInfoMessages.modelAndRuntime)}

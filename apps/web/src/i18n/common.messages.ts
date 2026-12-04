@@ -3,8 +3,8 @@ import { defineMessages } from "./messages";
 /** Text shown before any feature loads, and words every feature shares. */
 export const commonMessages = defineMessages("common", {
   close: "Close",
-  loadingApp: "Loading Linger",
-  loadingAppStatus: "Loading Linger…",
+  loadingApp: "Loading LingerX",
+  loadingAppStatus: "Loading LingerX…",
   loadingRoom: "Loading Room...",
   unavailableTitle: "Web client unavailable",
   unavailableBody: "The application could not finish loading.",

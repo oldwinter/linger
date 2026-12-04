@@ -2354,7 +2354,7 @@ describe("Room Message timeline cards", () => {
       code: "cleanup_unconfirmed",
       detail: "Provider cancellation cleanup is unconfirmed",
       reason:
-        "Couldn't confirm it stopped. Check what it did, then restart Linger on its computer before retrying.",
+        "Couldn't confirm it stopped. Check what it did, then restart LingerX on its computer before retrying.",
     },
   ] as const;
 

@@ -358,7 +358,7 @@ describe("TeamHubLoginPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Log in" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Linger could not establish a browser session. Use the secure workspace address or contact your workspace administrator.",
+      "LingerX could not establish a browser session. Use the secure workspace address or contact your workspace administrator.",
     );
     expect(onAuthenticated).not.toHaveBeenCalled();
   });
@@ -722,7 +722,7 @@ describe("TeamHubLoginPage in the desktop app", () => {
 
   it("renders the inline Linger wordmark with currentColor letterforms and an uninverted brand dot", () => {
     renderAuthenticationPage({});
-    const wordmark = screen.getByRole("img", { name: "Linger" });
+    const wordmark = screen.getByRole("img", { name: "LingerX" });
     expect(wordmark.tagName.toLowerCase()).toBe("svg");
     expect(wordmark).toHaveClass("auth-brand-wordmark");
 

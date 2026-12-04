@@ -204,7 +204,7 @@ function buildShareableRigCardText(
   badgeLabels: readonly string[],
 ): string {
   const lines = [
-    `Linger Cyber Rig Benchmark Card`,
+    `LingerX Cyber Rig Benchmark Card`,
     `Silicon: ${rig.gpuModel} (${String(rig.memoryGb)} GB)`,
     `Model: ${rig.modelId} (${rig.quant} · ${rig.engine})`,
     `Decode: ${rig.decodeTokS.toFixed(1)} tok/s · Stability: ${rig.stabilityScore.toFixed(1)}% · Agent Probe: ${rig.agentCompositeScore.toFixed(1)}%`,

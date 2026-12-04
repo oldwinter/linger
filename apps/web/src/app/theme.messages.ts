@@ -4,7 +4,7 @@ import { defineMessages } from "@/i18n/messages";
 export const themeMessages = defineMessages("theme", {
   appearance: "Appearance",
   appearanceHint:
-    "Choose how Linger looks on this device, or match your system setting.",
+    "Choose how LingerX looks on this device, or match your system setting.",
   system: "System",
   light: "Light",
   dark: "Dark",
