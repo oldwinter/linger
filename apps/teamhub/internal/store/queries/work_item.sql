@@ -221,6 +221,7 @@ RETURNING id, tenant_id, number, kind, title, description, priority, state, reso
 -- name: UpdateDelegatedTaskStateAndLinks :one
 UPDATE work_items
 SET state=sqlc.arg(state)::text,
+    resolution=sqlc.narg(resolution)::text,
     wait_reason=sqlc.narg(wait_reason)::text,
     wake_source=sqlc.narg(wake_source)::text,
     snoozed_until=CASE WHEN state<>sqlc.arg(state)::text THEN NULL ELSE snoozed_until END,

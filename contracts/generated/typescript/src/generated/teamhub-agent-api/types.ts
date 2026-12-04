@@ -3265,10 +3265,10 @@ export interface components {
       invocation_id: components["schemas"]["AgentInvocationId"];
       task_id: components["schemas"]["AgentTaskId"];
       /**
-       * @description Switch the Task between active (in_progress) and waiting on an external dependency.
+       * @description Switch the Task between active (in_progress), waiting on an external dependency (waiting), or completed/closed (resolved).
        * @enum {string}
        */
-      state?: "in_progress" | "waiting";
+      state?: "in_progress" | "waiting" | "resolved";
       /** @description Explains what the Task is waiting on; accepted when state is waiting. An empty string clears it. */
       wait_reason?: string;
       /** @description Optional structured wake reference such as a PR or terminal; accepted when state is waiting. An empty string clears it. */

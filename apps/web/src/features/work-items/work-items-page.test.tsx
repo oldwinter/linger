@@ -85,6 +85,7 @@ describe("Dashboard page", () => {
     expect(
       await screen.findByRole("heading", { name: "Dashboard" }),
     ).toBeVisible();
+    // Default Active tab keeps focus on active columns while Completed tracks resolved items.
     expect(
       within(screen.getByRole("region", { name: "Todo" })).getByText(
         "Plan release",
@@ -95,6 +96,12 @@ describe("Dashboard page", () => {
         "Implement release",
       ),
     ).toBeVisible();
+    expect(
+      screen.queryByRole("region", { name: "Done" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Completed.*\(2\)/ })).toBeVisible();
+
+    fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
     expect(
       within(screen.getByRole("region", { name: "Done" })).getByText(
         "Verify release",
@@ -1379,6 +1386,7 @@ describe("Dashboard page", () => {
     ]);
 
     renderPage(runtime);
+    fireEvent.click(await screen.findByRole("tab", { name: /^Completed/ }));
     await screen.findByText("Duplicate work");
 
     fireEvent.click(screen.getByRole("button", { name: "Collapse closed" }));
@@ -1705,6 +1713,12 @@ describe("Dashboard page", () => {
     renderPage(runtime);
 
     expect(await screen.findByText("Check board grid")).toBeVisible();
+    const activeGrid = document.querySelector(".work-items-board > div");
+    const activeGridClasses = activeGrid?.className.split(/\s+/) ?? [];
+    expect(activeGridClasses).toContain("grid-cols-1");
+    expect(activeGridClasses).toContain("md:grid-cols-3");
+
+    fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
     const grid = document.querySelector(".work-items-board > div");
     const gridClasses = grid?.className.split(/\s+/) ?? [];
     expect(gridClasses).toContain("grid-cols-1");
@@ -1818,6 +1832,196 @@ describe("Dashboard page", () => {
     expect(filtersToggle).not.toHaveClass("sm:hidden");
     expect(filtersToggle.parentElement).toHaveClass("sm:hidden");
     expect(filtersToggle.parentElement).not.toHaveClass("select-pill");
+  });
+
+  it("paginates Completed items by 25 and confirms before archiving all completed items with Undo", async () => {
+    const runtime = await testRuntime();
+    const human = runtime.seed.identity.actors[0]!;
+    const completedItems: TeamHubWorkItem[] = Array.from(
+      { length: 28 },
+      (_, index) =>
+        workItem(human, {
+          id: `workitem-done-${index + 1}`,
+          number: index + 1,
+          resolution: "completed",
+          state: "resolved",
+          title: `Completed job ${index + 1}`,
+          updated_at: `2026-07-30T00:${String(index).padStart(2, "0")}:00Z`,
+          version: 1,
+        }),
+    );
+    const activeItem = workItem(human, {
+      id: "workitem-live",
+      number: 99,
+      state: "in_progress",
+      task_execution: taskExecution("running"),
+      title: "Live running job",
+    });
+    seedWorkItems(runtime, [activeItem, ...completedItems]);
+
+    const archivedIds: string[] = [];
+    const unarchivedIds: string[] = [];
+    runtime.server
+      .on("POST", "/v0/work-items/{workItemId}/archive", ({ params }) => {
+        const workItemId = params.workItemId!;
+        archivedIds.push(workItemId);
+        const found = runtime.seed.workItems.find(
+          (item) => item.id === workItemId,
+        )!;
+        const updated: TeamHubWorkItem = {
+          ...found,
+          archived_at: "2026-07-30T12:00:00Z",
+          version: found.version + 1,
+        };
+        runtime.seed.workItems = runtime.seed.workItems.map((item) =>
+          item.id === updated.id ? updated : item,
+        );
+        return updated;
+      })
+      .on("POST", "/v0/work-items/{workItemId}/unarchive", ({ params }) => {
+        const workItemId = params.workItemId!;
+        unarchivedIds.push(workItemId);
+        const found = runtime.seed.workItems.find(
+          (item) => item.id === workItemId,
+        )!;
+        const updated: TeamHubWorkItem = {
+          ...found,
+          archived_at: undefined,
+          version: found.version + 1,
+        };
+        runtime.seed.workItems = runtime.seed.workItems.map((item) =>
+          item.id === updated.id ? updated : item,
+        );
+        return updated;
+      });
+
+    renderPage(runtime);
+    expect(await screen.findByText("Live running job")).toBeVisible();
+    expect(screen.queryByText("Completed job 28")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: /Completed.*\(28\)/ }));
+    expect(await screen.findByText("Completed job 28")).toBeVisible();
+    // 28 completed items render 25 initially with a Show more (3) button.
+    const showMore = screen.getByRole("button", { name: "Show more (3)" });
+    expect(showMore).toBeVisible();
+    fireEvent.click(showMore);
+    expect(await screen.findByText("Completed job 1")).toBeVisible();
+
+    // Archive completed opens a confirmation dialog before mutating anything.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Archive completed (28)" }),
+    );
+    const confirmDialog = await screen.findByRole("dialog", {
+      name: "Archive 28 items?",
+    });
+    expect(archivedIds).toHaveLength(0);
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Archive" }),
+    );
+
+    await waitFor(() => expect(archivedIds).toHaveLength(28));
+    expect(await screen.findByText("Archived 28 items.")).toBeVisible();
+
+    // Undo restores all archived completed items.
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    await waitFor(() => expect(unarchivedIds).toHaveLength(28));
+    expect(await screen.findByText("Restored 28 items.")).toBeVisible();
+  });
+
+  it("offers safe batch Mark all complete with confirmation and Undo for stopped or failed delegated tasks", async () => {
+    const runtime = await testRuntime();
+    const human = runtime.seed.identity.actors[0]!;
+    const stoppedTask = workItem(human, {
+      id: "workitem-stopped",
+      kind: "task",
+      number: 10,
+      state: "in_progress",
+      task_execution: taskExecution("canceled"),
+      title: "Stopped background task",
+      version: 2,
+    });
+    const failedTask = workItem(human, {
+      id: "workitem-failed",
+      kind: "task",
+      number: 11,
+      state: "in_progress",
+      task_execution: taskExecution("failed"),
+      title: "Failed background task",
+      version: 3,
+    });
+    const runningTask = workItem(human, {
+      id: "workitem-running",
+      kind: "task",
+      number: 12,
+      state: "in_progress",
+      task_execution: taskExecution("running"),
+      title: "Active background task",
+      version: 1,
+    });
+    seedWorkItems(runtime, [stoppedTask, failedTask, runningTask]);
+
+    const transitions: Array<{ id: string; state: string }> = [];
+    runtime.server.on(
+      "POST",
+      "/v0/work-items/{workItemId}/transitions",
+      ({ body, params }) => {
+        const workItemId = params.workItemId!;
+        const payload = body as {
+          resolution?: TeamHubWorkItem["resolution"];
+          state: TeamHubWorkItem["state"];
+        };
+        transitions.push({ id: workItemId, state: payload.state });
+        const found = runtime.seed.workItems.find(
+          (item) => item.id === workItemId,
+        )!;
+        const updated: TeamHubWorkItem = {
+          ...found,
+          resolution:
+            payload.state === "resolved" ? payload.resolution : undefined,
+          state: payload.state,
+          version: found.version + 1,
+        };
+        runtime.seed.workItems = runtime.seed.workItems.map((item) =>
+          item.id === updated.id ? updated : item,
+        );
+        return updated;
+      },
+    );
+
+    renderPage(runtime);
+    const banner = await screen.findByTestId("stale-tasks-cleanup-banner");
+    expect(banner).toHaveTextContent(
+      "2 stopped or failed tasks are still open.",
+    );
+
+    fireEvent.click(
+      within(banner).getByRole("button", { name: "Mark all complete" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Mark 2 items complete?",
+    });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Mark all complete" }),
+    );
+
+    await waitFor(() => expect(transitions).toHaveLength(2));
+    expect(transitions).toEqual(
+      expect.arrayContaining([
+        { id: "workitem-stopped", state: "resolved" },
+        { id: "workitem-failed", state: "resolved" },
+      ]),
+    );
+    expect(await screen.findByText("Marked 2 items complete.")).toBeVisible();
+
+    // Undo transitions the managed tasks back to in_progress.
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    await waitFor(() => expect(transitions).toHaveLength(4));
+    expect(transitions.slice(2)).toEqual(
+      expect.arrayContaining([
+        { id: "workitem-stopped", state: "in_progress" },
+        { id: "workitem-failed", state: "in_progress" },
+      ]),
+    );
   });
 });
 

@@ -10,6 +10,7 @@ export const directRoomWorkItemsMessages = defineMessages(
       other: "{count} active background tasks",
     },
     showAllTasks: "Show all ({count})",
+    showMoreRecent: "Show more ({count})",
     collapseTasks: "Collapse",
     fromRoom: "From {room}",
     externalAssignment: "Assigned from another Room",

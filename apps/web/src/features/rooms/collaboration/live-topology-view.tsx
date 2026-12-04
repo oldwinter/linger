@@ -35,6 +35,8 @@ import { ActorAvatar } from "../members/actor-avatar";
 import { useRoomRunStatusCollection } from "../runtime-status/use-room-run-statuses";
 import {
   buildLiveTopologyGraph,
+  isLiveTopologyTaskWaiting,
+  isLiveTopologyTaskWorking,
   isSafeExternalHttpUrl,
   liveTopologyStateLabels,
   type LiveTopologyEdgeKind,
@@ -847,14 +849,13 @@ function resolveSafeTaskLinks(
 
 function TaskSummaryRow({ task }: { task: LiveTopologyTaskSummary }) {
   const t = useT();
-  const stateLabel =
-    task.state === "in_progress"
+  const stateLabel = isLiveTopologyTaskWaiting(task)
+    ? t(m.taskStateWaiting)
+    : isLiveTopologyTaskWorking(task)
       ? t(m.taskStateInProgress)
-      : task.state === "waiting"
-        ? t(m.taskStateWaiting)
-        : task.state === "resolved"
-          ? t(m.taskStateResolved)
-          : t(m.taskStateOpen);
+      : task.state === "resolved"
+        ? t(m.taskStateResolved)
+        : t(m.taskStateOpen);
   const safeExternalLinks = resolveSafeTaskLinks(task, t(m.openExternalLink));
   return (
     <li className="rounded-lg border border-app-border bg-app-surface px-2.5 py-1.5">

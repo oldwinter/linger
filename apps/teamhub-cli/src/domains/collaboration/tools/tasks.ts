@@ -250,10 +250,10 @@ export const updateTaskSchema = {
     .object({
       task_id: taskId(),
       state: z
-        .enum(["in_progress", "waiting"])
+        .enum(["in_progress", "waiting", "resolved"])
         .optional()
         .describe(
-          "Switch the Task between active (in_progress) and waiting on an external dependency.",
+          "Switch the Task between active (in_progress), waiting on an external dependency (waiting), or completed/closed (resolved).",
         ),
       wait_reason: z
         .string()

@@ -338,6 +338,58 @@ export function archiveWorkItemRequest(
   );
 }
 
+/** The one unarchive request, used by Undo after single or bulk archive. */
+export function unarchiveWorkItemRequest(
+  client: Pick<TeamHubClient, "api">,
+  workItemId: string,
+  expectedVersion: number,
+) {
+  return teamHubData(
+    client.api.POST("/v0/work-items/{workItemId}/unarchive", {
+      body: { expected_version: expectedVersion },
+      params: {
+        header: idempotencyHeader(createTeamHubIdempotencyKey()),
+        path: { workItemId },
+      },
+    }),
+  );
+}
+
+/** The one transition request, so single and bulk Mark Complete share the same path. */
+export function transitionWorkItemRequest(
+  client: Pick<TeamHubClient, "api">,
+  workItemId: string,
+  input: WorkItemTransitionInput,
+) {
+  return teamHubData(
+    client.api.POST("/v0/work-items/{workItemId}/transitions", {
+      body: {
+        expected_version: input.expectedVersion,
+        resolution: input.resolution,
+        state: input.state,
+        wait_reason: input.waitReason,
+        wake_source: input.wakeSource,
+      },
+      params: {
+        header: idempotencyHeader(createTeamHubIdempotencyKey()),
+        path: { workItemId },
+      },
+    }),
+  );
+}
+
+/** Updates target caches and invalidates Dashboard + Needs You after bulk transitions. */
+export function refreshWorkItemsAfterTransition(
+  queryClient: ReturnType<typeof useQueryClient>,
+  tenantId: string,
+  items: readonly TeamHubWorkItem[],
+) {
+  refreshWorkItemsAfterArchive(queryClient, tenantId, items);
+  void queryClient.invalidateQueries({
+    queryKey: needsYouInboxQueryKey(tenantId),
+  });
+}
+
 export function useArchiveWorkItem(tenantId: string, workItemId: string) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
@@ -354,15 +406,7 @@ export function useUnarchiveWorkItem(tenantId: string, workItemId: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (expectedVersion: number) =>
-      teamHubData(
-        client.api.POST("/v0/work-items/{workItemId}/unarchive", {
-          body: { expected_version: expectedVersion },
-          params: {
-            header: idempotencyHeader(createTeamHubIdempotencyKey()),
-            path: { workItemId },
-          },
-        }),
-      ),
+      unarchiveWorkItemRequest(client, workItemId, expectedVersion),
     onSuccess: (item) =>
       refreshWorkItemsAfterArchive(queryClient, tenantId, [item]),
   });

@@ -39,14 +39,18 @@ export function isRoomWorkItemExecuting(item: TeamHubWorkItem): boolean {
   return status === "running" || status === "waiting_for_approval";
 }
 
-/** Reports whether a non-archived Work Item is actively running, in progress, or waiting. */
+/**
+ * Reports whether a non-archived Work Item is actively running, in progress, or
+ * waiting. Delegated Tasks whose execution is already `idle`, `failed`, or
+ * `canceled` (and not explicitly `waiting`) are treated as finished rather than
+ * active so stale tasks never masquerade as live work.
+ */
 export function isRoomWorkItemActive(item: TeamHubWorkItem): boolean {
-  if (item.archived_at) return false;
-  return (
-    isRoomWorkItemExecuting(item) ||
-    item.state === "in_progress" ||
-    item.state === "waiting"
-  );
+  if (item.archived_at || item.state === "resolved") return false;
+  if (item.task_execution) {
+    return isRoomWorkItemExecuting(item) || item.state === "waiting";
+  }
+  return item.state === "in_progress" || item.state === "waiting";
 }
 
 /** Reports whether a non-archived Work Item has recently completed or stopped. */

@@ -67,7 +67,8 @@ func (q *Queries) GetDelegatedTaskForAlterEgo(ctx context.Context, arg GetDelega
 
 const getDelegatedTaskForCoordinator = `-- name: GetDelegatedTaskForCoordinator :one
 SELECT item.id AS task_id,item.tenant_id,item.title,item.created_at,
-       item.state,item.wait_reason,item.wake_source,item.snoozed_until,item.external_links,
+       item.state,item.resolution,item.wait_reason,item.wake_source,item.snoozed_until,item.external_links,
+       COALESCE(item.task_execution_status,'')::text AS status,
        item.task_execution_generation::bigint AS generation,
        generation.result_agent_actor_id AS assignee_agent_id,
        $1::text AS origin_room_id,
@@ -102,10 +103,12 @@ type GetDelegatedTaskForCoordinatorRow struct {
 	Title           string             `json:"title"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	State           string             `json:"state"`
+	Resolution      pgtype.Text        `json:"resolution"`
 	WaitReason      pgtype.Text        `json:"wait_reason"`
 	WakeSource      pgtype.Text        `json:"wake_source"`
 	SnoozedUntil    pgtype.Timestamptz `json:"snoozed_until"`
 	ExternalLinks   []byte             `json:"external_links"`
+	Status          string             `json:"status"`
 	Generation      int64              `json:"generation"`
 	AssigneeAgentID string             `json:"assignee_agent_id"`
 	OriginRoomID    string             `json:"origin_room_id"`
@@ -128,10 +131,12 @@ func (q *Queries) GetDelegatedTaskForCoordinator(ctx context.Context, arg GetDel
 		&i.Title,
 		&i.CreatedAt,
 		&i.State,
+		&i.Resolution,
 		&i.WaitReason,
 		&i.WakeSource,
 		&i.SnoozedUntil,
 		&i.ExternalLinks,
+		&i.Status,
 		&i.Generation,
 		&i.AssigneeAgentID,
 		&i.OriginRoomID,
@@ -416,13 +421,15 @@ const setDelegatedTaskStatus = `-- name: SetDelegatedTaskStatus :execrows
 UPDATE work_items
 SET task_execution_status=$1::text,
     task_execution_reason_code=$2::text,
-    state=CASE WHEN $1::text='running' AND state='waiting' THEN 'in_progress' ELSE state END,
-    wait_reason=CASE WHEN $1::text='running' AND state='waiting' THEN NULL ELSE wait_reason END,
-    wake_source=CASE WHEN $1::text='running' AND state='waiting' THEN NULL ELSE wake_source END,
-    snoozed_until=CASE WHEN $1::text='running' AND state='waiting' THEN NULL ELSE snoozed_until END,
+    state=CASE WHEN $1::text='running' AND state IN ('waiting', 'resolved') THEN 'in_progress' ELSE state END,
+    resolution=CASE WHEN $1::text='running' AND state IN ('waiting', 'resolved') THEN NULL ELSE resolution END,
+    wait_reason=CASE WHEN $1::text='running' AND state IN ('waiting', 'resolved') THEN NULL ELSE wait_reason END,
+    wake_source=CASE WHEN $1::text='running' AND state IN ('waiting', 'resolved') THEN NULL ELSE wake_source END,
+    snoozed_until=CASE WHEN $1::text='running' AND state IN ('waiting', 'resolved') THEN NULL ELSE snoozed_until END,
     task_execution_revision=task_execution_revision+1,
     task_execution_updated_at=clock_timestamp(),
     task_next_reconcile_at=clock_timestamp(),
+    updated_at=clock_timestamp(),
     task_worker_id=NULL,
     task_lease_token_hash=NULL,
     task_lease_expires_at=NULL

@@ -291,7 +291,7 @@ func (s *Service) Update(
 	}
 	if input.State != nil {
 		state := strings.TrimSpace(*input.State)
-		if state != "in_progress" && state != "waiting" {
+		if state != "in_progress" && state != "waiting" && state != "resolved" {
 			return UpdateResult{}, ErrInvalid
 		}
 		input.State = &state
@@ -381,8 +381,18 @@ func (s *Service) Update(
 	if input.State != nil {
 		nextState = *input.State
 	}
-	if nextState != "in_progress" && nextState != "waiting" {
+	if nextState != "in_progress" && nextState != "waiting" && nextState != "resolved" {
 		return UpdateResult{}, ErrConflict
+	}
+	var nextResolution pgtype.Text
+	if nextState == "resolved" {
+		if task.Status == "running" || task.Status == "waiting_for_approval" {
+			return UpdateResult{}, ErrConflict
+		}
+		nextResolution = task.Resolution
+		if !nextResolution.Valid {
+			nextResolution = pgtype.Text{String: "completed", Valid: true}
+		}
 	}
 	nextWaitReason := task.WaitReason
 	nextWakeSource := task.WakeSource
@@ -412,6 +422,7 @@ func (s *Service) Update(
 	}
 	updated, err := queries.UpdateDelegatedTaskStateAndLinks(ctx, store.UpdateDelegatedTaskStateAndLinksParams{
 		State:            nextState,
+		Resolution:       nextResolution,
 		WaitReason:       nextWaitReason,
 		WakeSource:       nextWakeSource,
 		ExternalLinks:    nextLinksJSON,

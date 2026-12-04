@@ -1306,10 +1306,14 @@ components:
           $ref: "#/components/schemas/AgentTaskId"
         state:
           type: string
-          enum: [in_progress, waiting]
+          enum: [in_progress, waiting, resolved]
           x-enum-varnames:
-            [AgentTaskWorkStateInProgress, AgentTaskWorkStateWaiting]
-          description: Switch the Task between active (in_progress) and waiting on an external dependency.
+            [
+              AgentTaskWorkStateInProgress,
+              AgentTaskWorkStateWaiting,
+              AgentTaskWorkStateResolved,
+            ]
+          description: Switch the Task between active (in_progress), waiting on an external dependency (waiting), or completed/closed (resolved).
         wait_reason:
           type: string
           maxLength: 500

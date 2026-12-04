@@ -71,7 +71,11 @@ import {
 } from "./work-item-queries";
 import { WorkItemShareAction } from "./work-item-share-action";
 import { workItemStoryPath } from "./work-item-story";
-import { drawerStatusKey, drawerStatusOptions } from "./work-item-transitions";
+import {
+  drawerStatusKey,
+  drawerStatusOptions,
+  isManagedTaskRunning,
+} from "./work-item-transitions";
 import { WorkItemSubscriptionsSection } from "./work-item-subscriptions";
 import { workItemsMessages as m } from "./work-items.messages";
 import { workItemsViewMessages as vm } from "./work-items-view.messages";
@@ -751,12 +755,13 @@ function WorkItemDrawerEditForm({
     titleInputRef.current?.focus();
   }, []);
 
+  const statusLocked = isManagedTaskRunning(baseline);
   const baselineStatus = drawerStatusKey(baseline.state, baseline.resolution);
   const statusOptions = drawerStatusOptions(baseline, t);
   const chosenStatusOption = statusOptions.find(
     (option) => option.value === statusValue,
   );
-  const targetState = baseline.task_execution
+  const targetState = statusLocked
     ? baseline.state
     : (chosenStatusOption?.state ?? baseline.state);
   const trimmedTitle = title.trim();
@@ -799,8 +804,7 @@ function WorkItemDrawerEditForm({
       : {}),
   };
   const hasMetadataChanges = Object.keys(metadataChanges).length > 0;
-  const hasStatusChange =
-    !baseline.task_execution && statusValue !== baselineStatus;
+  const hasStatusChange = !statusLocked && statusValue !== baselineStatus;
   const isDirty =
     hasMetadataChanges ||
     hasStatusChange ||
@@ -959,7 +963,7 @@ function WorkItemDrawerEditForm({
           <span className="mb-1 block text-xs font-medium text-muted-foreground">
             {t(vm.statusLabel)}
           </span>
-          {baseline.task_execution ? (
+          {statusLocked ? (
             <div className="space-y-1">
               <div>{statusBadge}</div>
               <p className="text-xs text-muted-foreground">

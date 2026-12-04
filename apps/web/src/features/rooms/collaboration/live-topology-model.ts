@@ -33,10 +33,48 @@ export interface LiveTopologyTaskSummary {
   id: string;
   title: string;
   state: "open" | "in_progress" | "waiting" | "resolved";
+  executionStatus?: NonNullable<TeamHubWorkItem["task_execution"]>["status"];
   waitReason?: string;
   worktrees: string[];
   externalUrl?: string;
   externalLinks?: LiveTopologyExternalLink[];
+}
+
+/**
+ * Reports whether a Work Item should count as live workload on the topology
+ * graph. Managed delegated Tasks only remain active while running, awaiting
+ * approval, or explicitly waiting; idle/failed/canceled managed Tasks do not
+ * mark their Agent busy.
+ */
+export function isLiveTopologyWorkItemActive(item: TeamHubWorkItem): boolean {
+  if (item.archived_at || item.state === "resolved") return false;
+  if (item.task_execution) {
+    return (
+      item.task_execution.status === "running" ||
+      item.task_execution.status === "waiting_for_approval" ||
+      item.state === "waiting"
+    );
+  }
+  return true;
+}
+
+/** Reports whether a topology task summary represents actively executing work. */
+export function isLiveTopologyTaskWorking(
+  task: LiveTopologyTaskSummary,
+): boolean {
+  if (task.executionStatus !== undefined) {
+    return task.executionStatus === "running";
+  }
+  return task.state === "in_progress";
+}
+
+/** Reports whether a topology task summary is waiting on an external dependency or approval. */
+export function isLiveTopologyTaskWaiting(
+  task: LiveTopologyTaskSummary,
+): boolean {
+  return (
+    task.state === "waiting" || task.executionStatus === "waiting_for_approval"
+  );
 }
 
 /** Accepts only explicit http(s) URLs so untrusted schemes cannot render as links. */
@@ -218,7 +256,7 @@ export function buildLiveTopologyGraph({
   };
 
   for (const item of workItems) {
-    if (item.archived_at || item.state === "resolved") continue;
+    if (!isLiveTopologyWorkItemActive(item)) continue;
     seenWorkItemIds.add(item.id);
     const worktrees: string[] = [];
     let externalUrl: string | undefined;
@@ -247,6 +285,9 @@ export function buildLiveTopologyGraph({
       id: item.id,
       title: item.title,
       state: item.state,
+      ...(item.task_execution
+        ? { executionStatus: item.task_execution.status }
+        : {}),
       waitReason: item.wait_reason,
       worktrees,
       externalUrl,
@@ -262,12 +303,14 @@ export function buildLiveTopologyGraph({
   }
 
   // Overlay room-level background tasks not already represented by work items.
+  // TeamHub's background-tasks endpoint only lists running or approval-waiting Tasks.
   for (const bg of backgroundTasks) {
     if (seenWorkItemIds.has(bg.id)) continue;
     attachTask(coordinatorId, {
       id: bg.id,
       title: bg.title,
       state: "in_progress",
+      executionStatus: "running",
       worktrees: [],
     });
   }
@@ -282,13 +325,13 @@ export function buildLiveTopologyGraph({
     const actorTasks = tasksByActor.get(actorId) ?? [];
     if (
       workingRunActors.has(actorId) ||
-      actorTasks.some((task) => task.state === "in_progress")
+      actorTasks.some(isLiveTopologyTaskWorking)
     ) {
       return "working";
     }
     if (
       queuedRunActors.has(actorId) ||
-      actorTasks.some((task) => task.state === "waiting")
+      actorTasks.some(isLiveTopologyTaskWaiting)
     ) {
       return "waiting";
     }

@@ -198,10 +198,14 @@ func (s *Service) TransitionForHuman(ctx context.Context, accountID, workItemID,
 	if err := lockDeliveryScope(ctx, command.tx, command.queries, command.item); err != nil {
 		return Result[Item]{}, err
 	}
-	if command.item.Kind == "task" && command.item.TaskExecutionGeneration.Valid {
+	if command.item.Version != normalized.ExpectedVersion {
 		return Result[Item]{}, ErrConflict
 	}
-	if command.item.Version != normalized.ExpectedVersion || !transitionAllowed(command.item.State, normalized.State) {
+	if command.item.Kind == "task" && command.item.TaskExecutionGeneration.Valid {
+		if !managedTaskHumanTransitionAllowed(command.item, normalized.State) {
+			return Result[Item]{}, ErrConflict
+		}
+	} else if !transitionAllowed(command.item.State, normalized.State) {
 		return Result[Item]{}, ErrConflict
 	}
 	resolution := pgtype.Text{}
@@ -437,6 +441,28 @@ func transitionAllowed(from, to string) bool {
 		return to == "open" || to == "in_progress" || to == "resolved"
 	case "resolved":
 		return to == "open"
+	default:
+		return false
+	}
+}
+
+// managedTaskHumanTransitionAllowed permits a signed-in Human to resolve or
+// reopen a delegated Task only when its execution is not currently running or
+// waiting for approval. Actively executing Tasks remain controlled by their Agent.
+func managedTaskHumanTransitionAllowed(item store.WorkItem, toState string) bool {
+	if !item.TaskExecutionStatus.Valid {
+		return false
+	}
+	switch item.TaskExecutionStatus.String {
+	case "idle", "failed", "canceled":
+	default:
+		return false
+	}
+	switch item.State {
+	case "in_progress", "waiting":
+		return toState == "resolved"
+	case "resolved":
+		return toState == "in_progress"
 	default:
 		return false
 	}

@@ -1086,4 +1086,22 @@ describe("specialist bot mobilization commands", () => {
       }),
     ).toContain("Room ID: room_direct_specialist");
   });
+
+  it("normalizes task update with --state resolved", async () => {
+    const update = command("task update");
+    expect(
+      (
+        await update.normalize(
+          args({
+            "--task-id": "workitem_123",
+            "--state": "resolved",
+          }),
+          reader,
+        )
+      ).input,
+    ).toEqual({
+      task_id: "workitem_123",
+      state: "resolved",
+    });
+  });
 });

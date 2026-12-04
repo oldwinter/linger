@@ -272,8 +272,8 @@ describe("Work Items Dashboard Phase 3 features", () => {
     const movedCard = within(inProgressColumn).getByRole("link", {
       name: /Drag me across columns/,
     });
-    const doneColumn = screen.getByRole("region", { name: "Done" });
     fireEvent.dragStart(movedCard, { dataTransfer });
+    const doneColumn = screen.getByRole("region", { name: "Done" });
     fireEvent.dragOver(doneColumn, { dataTransfer });
     fireEvent.drop(doneColumn, { dataTransfer });
     fireEvent.dragEnd(movedCard);

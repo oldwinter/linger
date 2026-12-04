@@ -76,6 +76,7 @@ describe("Work Items board keyboard", () => {
     const runtime = await seededRuntime();
     renderPage(runtime);
     await boardReady();
+    fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
 
     press("j");
     press("Enter", screen.getByRole("button", { name: "Collapse closed" }));

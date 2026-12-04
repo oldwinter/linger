@@ -35,6 +35,7 @@ import {
 } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
+import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
 import { cn } from "@/lib/cn";
 import {
@@ -114,14 +115,20 @@ import {
 } from "./work-item-sort";
 import {
   dashboardColumnFor,
+  isManagedTaskRunning,
+  isResolvableWorkItem,
+  isStaleNonRunningManagedTask,
   useBoardWorkItemTransition,
   workItemTransitionForColumn,
   type DashboardColumnId,
 } from "./work-item-transitions";
 import { leadUnmetPromises } from "./work-item-unmet-promise";
 import {
+  parseWorkItemDashboardScope,
   parseWorkItemViewMode,
+  workItemDashboardTabSearch,
   workItemDashboardViewSearch,
+  type WorkItemDashboardScope,
   type WorkItemViewMode,
 } from "./work-item-view-mode";
 import { useWorkItemSelection } from "./use-work-item-selection";
@@ -148,10 +155,25 @@ const stateFilterMessages: Record<WorkItemDashboardState, Message<string>> = {
   resolved: m.stateResolved,
 };
 
+const COMPLETED_PAGE_SIZE = 25;
+
+const ACTIVE_COLUMN_IDS = new Set<DashboardColumnId>([
+  "todo",
+  "in-progress",
+  "waiting",
+]);
+const COMPLETED_COLUMN_IDS = new Set<DashboardColumnId>(["done", "closed"]);
+
+interface BatchConfirmState {
+  items: TeamHubWorkItem[];
+  kind: "archive" | "resolve";
+}
+
 /** One column's cards in the order the board shows them. */
 interface BoardSection {
   column: DashboardColumn;
   items: TeamHubWorkItem[];
+  totalCount: number;
 }
 
 const executionMessages: Record<
@@ -226,9 +248,31 @@ export function WorkItemsPage() {
   const filters = createWorkItemDashboardFilters(searchParams);
   const sort = createWorkItemDashboardSort(searchParams.get("sort"));
   const viewMode = parseWorkItemViewMode(searchParams.get("view"));
-  const dashboardSearch = workItemDashboardViewSearch(
-    workItemDashboardSortSearch(workItemDashboardFiltersSearch(filters), sort),
+  const explicitScope = parseWorkItemDashboardScope(searchParams.get("tab"));
+  const buildDashboardSearch = useCallback(
+    (
+      nextFilters: WorkItemDashboardFilters,
+      nextSort: WorkItemDashboardSort,
+      nextViewMode: WorkItemViewMode,
+      nextScope: WorkItemDashboardScope | undefined,
+    ) =>
+      workItemDashboardTabSearch(
+        workItemDashboardViewSearch(
+          workItemDashboardSortSearch(
+            workItemDashboardFiltersSearch(nextFilters),
+            nextSort,
+          ),
+          nextViewMode,
+        ),
+        nextScope,
+      ),
+    [],
+  );
+  const dashboardSearch = buildDashboardSearch(
+    filters,
+    sort,
     viewMode,
+    explicitScope,
   );
   const closeDetail = useCallback(() => {
     void navigate({
@@ -317,46 +361,53 @@ export function WorkItemsPage() {
     : undefined;
 
   function updateFilters(next: WorkItemDashboardFilters) {
-    setSearchParams(
-      workItemDashboardViewSearch(
-        workItemDashboardSortSearch(workItemDashboardFiltersSearch(next), sort),
-        viewMode,
-      ),
-      { replace: true },
-    );
+    let nextScope = explicitScope;
+    if (next.state === "resolved" && nextScope === "active") {
+      nextScope = "completed";
+    } else if (
+      next.state &&
+      next.state !== "resolved" &&
+      nextScope === "completed"
+    ) {
+      nextScope = "active";
+    }
+    setSearchParams(buildDashboardSearch(next, sort, viewMode, nextScope), {
+      replace: true,
+    });
   }
 
   // A new order is a step the reader can undo, so it pushes a history entry.
   function updateSort(next: WorkItemDashboardSort) {
     setSearchParams(
-      workItemDashboardViewSearch(
-        workItemDashboardSortSearch(
-          workItemDashboardFiltersSearch(filters),
-          next,
-        ),
-        viewMode,
-      ),
+      buildDashboardSearch(filters, next, viewMode, explicitScope),
     );
   }
 
   function updateViewMode(next: WorkItemViewMode) {
-    setSearchParams(
-      workItemDashboardViewSearch(
-        workItemDashboardSortSearch(
-          workItemDashboardFiltersSearch(filters),
-          sort,
-        ),
-        next,
-      ),
-      { replace: true },
-    );
+    setSearchParams(buildDashboardSearch(filters, sort, next, explicitScope), {
+      replace: true,
+    });
+  }
+
+  function updateScope(next: WorkItemDashboardScope) {
+    const nextFilters =
+      next === "active" && filters.state === "resolved"
+        ? { ...filters, state: "" as const }
+        : next === "completed" && filters.state && filters.state !== "resolved"
+          ? { ...filters, state: "" as const }
+          : filters;
+    setSearchParams(buildDashboardSearch(nextFilters, sort, viewMode, next), {
+      replace: true,
+    });
   }
 
   return (
     <WorkItemsLoadedView
       currentActorId={currentActorId}
+      dashboardSearch={dashboardSearch}
       day={day}
       duplicateItem={duplicateItem}
+      explicitScope={explicitScope}
       filters={filters}
       focusedCardRef={focusedCardRef}
       focusedWorkItem={focusedWorkItem}
@@ -369,6 +420,7 @@ export function WorkItemsPage() {
       onDuplicate={setDuplicateItem}
       onPeek={openPeek}
       onUpdateFilters={updateFilters}
+      onUpdateScope={updateScope}
       onUpdateSort={updateSort}
       onUpdateViewMode={updateViewMode}
       peekWorkItem={peekWorkItem}
@@ -382,8 +434,10 @@ export function WorkItemsPage() {
 
 function WorkItemsLoadedView({
   currentActorId,
+  dashboardSearch,
   day,
   duplicateItem,
+  explicitScope,
   filters,
   focusedCardRef,
   focusedWorkItem,
@@ -396,6 +450,7 @@ function WorkItemsLoadedView({
   onDuplicate,
   onPeek,
   onUpdateFilters,
+  onUpdateScope,
   onUpdateSort,
   onUpdateViewMode,
   peekWorkItem,
@@ -405,8 +460,10 @@ function WorkItemsLoadedView({
   viewMode,
 }: {
   currentActorId?: string;
+  dashboardSearch: string;
   day: Date;
   duplicateItem?: TeamHubWorkItem;
+  explicitScope?: WorkItemDashboardScope;
   filters: WorkItemDashboardFilters;
   focusedCardRef: RefCallback<HTMLAnchorElement>;
   focusedWorkItem?: TeamHubWorkItem;
@@ -419,6 +476,7 @@ function WorkItemsLoadedView({
   onDuplicate: (item: TeamHubWorkItem) => void;
   onPeek: (item: TeamHubWorkItem, card: HTMLAnchorElement) => void;
   onUpdateFilters: (next: WorkItemDashboardFilters) => void;
+  onUpdateScope: (next: WorkItemDashboardScope) => void;
   onUpdateSort: (next: WorkItemDashboardSort) => void;
   onUpdateViewMode: (next: WorkItemViewMode) => void;
   peekWorkItem?: TeamHubWorkItem;
@@ -430,6 +488,11 @@ function WorkItemsLoadedView({
   const t = useT();
   const [closedExpanded, setClosedExpanded] = useState(true);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const [completedVisibleLimit, setCompletedVisibleLimit] =
+    useState(COMPLETED_PAGE_SIZE);
+  const [batchConfirm, setBatchConfirm] = useState<BatchConfirmState | null>(
+    null,
+  );
   const activeSecondaryFilterCount =
     Number(Boolean(filters.room)) +
     Number(Boolean(filters.state)) +
@@ -447,10 +510,40 @@ function WorkItemsLoadedView({
       (filters.assignment !== "unassigned" || item.assignees.length === 0),
   );
   const orderedItems = sortWorkItems(filteredItems, sort);
-  const dashboardSearch = workItemDashboardViewSearch(
-    workItemDashboardSortSearch(workItemDashboardFiltersSearch(filters), sort),
-    viewMode,
+  const activeItems = orderedItems.filter((item) => item.state !== "resolved");
+  const completedItems = orderedItems.filter(
+    (item) => item.state === "resolved",
   );
+  const effectiveScope: WorkItemDashboardScope =
+    explicitScope ??
+    (filters.state === "resolved"
+      ? "completed"
+      : filters.archived || focusedWorkItem?.state === "resolved"
+        ? "all"
+        : "active");
+  const resetPagingKey = `${effectiveScope}|${dashboardSearch}`;
+  const [prevResetPagingKey, setPrevResetPagingKey] = useState(resetPagingKey);
+  if (prevResetPagingKey !== resetPagingKey) {
+    setPrevResetPagingKey(resetPagingKey);
+    setCompletedVisibleLimit(COMPLETED_PAGE_SIZE);
+  }
+  const visibleColumns = dashboardColumns.filter((column) => {
+    if (effectiveScope === "active") return ACTIVE_COLUMN_IDS.has(column.id);
+    if (effectiveScope === "completed") {
+      return COMPLETED_COLUMN_IDS.has(column.id);
+    }
+    return true;
+  });
+  const scopedItems =
+    effectiveScope === "active"
+      ? activeItems
+      : effectiveScope === "completed"
+        ? completedItems
+        : orderedItems;
+  const staleNonRunningTasks =
+    effectiveScope === "active" && !filters.archived
+      ? activeItems.filter(isStaleNonRunningManagedTask)
+      : [];
   const hasActiveFilters = hasWorkItemDashboardFilters(filters);
   const showFilterBar = items.length > 0 || hasActiveFilters;
   const showClearFilters = hasWorkItemDashboardNarrowingFilters(filters);
@@ -458,34 +551,55 @@ function WorkItemsLoadedView({
   // hides every card says why and offers one way back.
   const filtersHideBoard = hasActiveFilters && filteredItems.length === 0;
   // The columns render these exact lists, so the copied Markdown matches them.
-  const boardSections: BoardSection[] = dashboardColumns.map((column) => {
-    const columnItems = orderedItems.filter(
+  const fullBoardSections = visibleColumns.map((column) => {
+    const columnItems = scopedItems.filter(
       (item) => dashboardColumnFor(item) === column.id,
     );
+    const orderedColumnItems =
+      column.id === "todo" && sort === DEFAULT_WORK_ITEM_DASHBOARD_SORT
+        ? leadUnmetPromises(columnItems, currentActorId, day)
+        : columnItems;
     return {
       column,
-      items:
-        column.id === "todo" && sort === DEFAULT_WORK_ITEM_DASHBOARD_SORT
-          ? leadUnmetPromises(columnItems, currentActorId, day)
-          : columnItems,
+      items: orderedColumnItems,
     };
   });
+  const boardSections: BoardSection[] = fullBoardSections.map(
+    ({ column, items: columnItems }) => {
+      const capped = COMPLETED_COLUMN_IDS.has(column.id)
+        ? columnItems.slice(0, completedVisibleLimit)
+        : columnItems;
+      return {
+        column,
+        items: capped,
+        totalCount: columnItems.length,
+      };
+    },
+  );
+  const listVisibleItems =
+    effectiveScope === "completed"
+      ? scopedItems.slice(0, completedVisibleLimit)
+      : scopedItems;
+  const listRemainingCount =
+    effectiveScope === "completed"
+      ? Math.max(0, scopedItems.length - listVisibleItems.length)
+      : 0;
   // A collapsed column shows no cards on the board, so its Items leave the move
-  // order and selection there; List view displays every filtered Item.
+  // order and selection there; List view displays every loaded Item in scope.
   const shownItems = filtersHideBoard
     ? []
-    : boardSections.flatMap(({ column, items: columnItems }) =>
-        viewMode === "board" && column.id === "closed" && !closedExpanded
-          ? []
-          : columnItems,
-      );
+    : viewMode === "list"
+      ? listVisibleItems
+      : boardSections.flatMap(({ column, items: columnItems }) =>
+          column.id === "closed" && !closedExpanded ? [] : columnItems,
+        );
   const selection = useWorkItemSelection({
     initialSelectedIds,
     items: shownItems,
     tenantId,
   });
   const hasSelection = selection.count > 0;
-  const exportSections = boardSections.map(
+  const exportSections = fullBoardSections.map(
     ({ column, items: columnItems }) => ({
       items: columnItems,
       label: t(column.label),
@@ -504,6 +618,32 @@ function WorkItemsLoadedView({
     sections: exportSections,
     tenantId,
   });
+  const handleResolveOne = (item: TeamHubWorkItem) => {
+    void selection.resolveItems([item]);
+  };
+  const handleConfirmBatch = () => {
+    if (!batchConfirm) return;
+    const { items: targetItems, kind } = batchConfirm;
+    setBatchConfirm(null);
+    if (kind === "resolve") {
+      void selection.resolveItems(targetItems);
+    } else {
+      void selection.archiveItems(targetItems);
+    }
+  };
+  const scopeTabs: readonly {
+    count: number;
+    id: WorkItemDashboardScope;
+    label: string;
+  }[] = [
+    { count: activeItems.length, id: "active", label: t(vm.scopeActive) },
+    {
+      count: completedItems.length,
+      id: "completed",
+      label: t(vm.scopeCompleted),
+    },
+    { count: orderedItems.length, id: "all", label: t(vm.scopeAll) },
+  ];
 
   return (
     <main className="work-items-surface flex min-h-0 flex-1 flex-col overflow-hidden bg-app-surface">
@@ -567,6 +707,57 @@ function WorkItemsLoadedView({
             <WorkItemCreateAction rooms={rooms} tenantId={tenantId} />
           </div>
         </div>
+        {showFilterBar ? (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+            <div
+              aria-label={t(vm.scopeTabs)}
+              className="inline-flex items-center rounded-lg border border-app-border bg-app-hover/60 p-0.5"
+              role="tablist"
+            >
+              {scopeTabs.map((tab) => {
+                const selected = tab.id === effectiveScope;
+                return (
+                  <button
+                    aria-selected={selected}
+                    className={cn(
+                      "inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus",
+                      selected
+                        ? "bg-app-surface text-app-ink shadow-xs"
+                        : "text-app-muted hover:text-app-ink",
+                    )}
+                    key={tab.id}
+                    onClick={() => onUpdateScope(tab.id)}
+                    role="tab"
+                    type="button"
+                  >
+                    <span>{tab.label}</span>
+                    <span className="tabular-nums opacity-75">
+                      ({tab.count})
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            {effectiveScope === "completed" &&
+            !filters.archived &&
+            completedItems.length > 0 ? (
+              <Button
+                data-voice-risk="never"
+                disabled={selection.pending || selection.undoing}
+                onClick={() =>
+                  setBatchConfirm({
+                    items: completedItems,
+                    kind: "archive",
+                  })
+                }
+                size="compact"
+                tone="secondary"
+              >
+                {t(vm.archiveCompleted, { count: completedItems.length })}
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
         {showFilterBar ? (
           <div
             aria-label={t(m.filters)}
@@ -755,6 +946,49 @@ function WorkItemsLoadedView({
 
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          {staleNonRunningTasks.length > 0 && !filtersHideBoard ? (
+            <div
+              className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-app-border bg-muted/40 px-4 py-2 text-xs sm:px-5"
+              data-testid="stale-tasks-cleanup-banner"
+              role="region"
+            >
+              <span className="text-app-body">
+                {t(vm.staleTasksNotice, {
+                  count: staleNonRunningTasks.length,
+                })}
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  data-voice-risk="never"
+                  disabled={selection.pending || selection.undoing}
+                  onClick={() =>
+                    setBatchConfirm({
+                      items: staleNonRunningTasks,
+                      kind: "resolve",
+                    })
+                  }
+                  size="compact"
+                  tone="secondary"
+                >
+                  {t(vm.markAllComplete)}
+                </Button>
+                <Button
+                  data-voice-risk="never"
+                  disabled={selection.pending || selection.undoing}
+                  onClick={() =>
+                    setBatchConfirm({
+                      items: staleNonRunningTasks,
+                      kind: "archive",
+                    })
+                  }
+                  size="compact"
+                  tone="ghost"
+                >
+                  {t(vm.archiveAll)}
+                </Button>
+              </div>
+            </div>
+          ) : null}
           {filtersHideBoard ? (
             <section
               aria-label={t(m.noMatchingItems)}
@@ -783,6 +1017,45 @@ function WorkItemsLoadedView({
                 </Button>
               </div>
             </section>
+          ) : items.length > 0 &&
+            scopedItems.length === 0 &&
+            !hasActiveFilters ? (
+            <>
+              <WorkItemSelectionBar
+                search={dashboardSearch}
+                selection={selection}
+                shownItems={shownItems}
+                tenantId={tenantId}
+              />
+              <section className="flex min-h-0 flex-1 items-center justify-center px-6 py-12 text-center">
+                <div>
+                  <h2 className="text-sm font-semibold text-app-ink">
+                    {t(
+                      effectiveScope === "completed"
+                        ? vm.noCompletedItems
+                        : vm.noActiveItems,
+                    )}
+                  </h2>
+                  <p className="mt-1 max-w-sm text-sm text-muted-foreground">
+                    {effectiveScope === "completed"
+                      ? t(vm.noCompletedItemsHint)
+                      : t(vm.allItemsCompletedHint, {
+                          count: completedItems.length,
+                        })}
+                  </p>
+                  {effectiveScope === "active" && completedItems.length > 0 ? (
+                    <Button
+                      className="mt-4"
+                      onClick={() => onUpdateScope("completed")}
+                      size="compact"
+                      tone="secondary"
+                    >
+                      {t(vm.viewCompletedTab, { count: completedItems.length })}
+                    </Button>
+                  ) : null}
+                </div>
+              </section>
+            </>
           ) : items.length || showFilterBar ? (
             viewMode === "list" ? (
               <>
@@ -797,8 +1070,18 @@ function WorkItemsLoadedView({
                   focusedWorkItemId={focusedWorkItemId}
                   items={shownItems}
                   onDuplicate={onDuplicate}
+                  onLoadMore={
+                    listRemainingCount > 0
+                      ? () =>
+                          setCompletedVisibleLimit(
+                            (current) => current + COMPLETED_PAGE_SIZE,
+                          )
+                      : undefined
+                  }
                   onPeek={onPeek}
+                  onResolve={handleResolveOne}
                   originRoomLabel={roomFilter.originLabel}
+                  remainingCount={listRemainingCount}
                   rooms={rooms}
                   search={dashboardSearch}
                   selection={selection}
@@ -808,10 +1091,17 @@ function WorkItemsLoadedView({
             ) : (
               <WorkItemBoard
                 closedExpanded={closedExpanded}
+                effectiveScope={effectiveScope}
                 focusedCardRef={focusedCardRef}
                 focusedWorkItemId={focusedWorkItemId}
                 onDuplicate={onDuplicate}
+                onLoadMoreCompleted={() =>
+                  setCompletedVisibleLimit(
+                    (current) => current + COMPLETED_PAGE_SIZE,
+                  )
+                }
                 onPeek={onPeek}
+                onResolve={handleResolveOne}
                 onSetClosedExpanded={setClosedExpanded}
                 originRoomLabel={roomFilter.originLabel}
                 search={dashboardSearch}
@@ -876,6 +1166,50 @@ function WorkItemsLoadedView({
           tenantId={tenantId}
         />
       ) : null}
+      {batchConfirm ? (
+        <ModalDialog
+          footer={
+            <div className="flex items-center justify-end gap-2">
+              <Button
+                onClick={() => setBatchConfirm(null)}
+                size="compact"
+                tone="secondary"
+              >
+                {t(commonMessages.cancel)}
+              </Button>
+              <Button
+                data-voice-risk="never"
+                onClick={handleConfirmBatch}
+                size="compact"
+                tone="primary"
+              >
+                {t(
+                  batchConfirm.kind === "resolve"
+                    ? vm.markAllComplete
+                    : m.archive,
+                )}
+              </Button>
+            </div>
+          }
+          onCancel={() => setBatchConfirm(null)}
+          onClose={() => setBatchConfirm(null)}
+          size="sm"
+          title={t(
+            batchConfirm.kind === "resolve"
+              ? vm.confirmResolveTitle
+              : vm.confirmArchiveTitle,
+            { count: batchConfirm.items.length },
+          )}
+        >
+          <p className="text-sm text-app-muted">
+            {t(
+              batchConfirm.kind === "resolve"
+                ? vm.confirmResolveDescription
+                : vm.confirmArchiveDescription,
+            )}
+          </p>
+        </ModalDialog>
+      ) : null}
     </main>
   );
 }
@@ -897,10 +1231,13 @@ function cardForWorkItem(workItemId: string) {
  */
 function WorkItemBoard({
   closedExpanded,
+  effectiveScope,
   focusedCardRef,
   focusedWorkItemId,
   onDuplicate,
+  onLoadMoreCompleted,
   onPeek,
+  onResolve,
   onSetClosedExpanded,
   originRoomLabel,
   search,
@@ -910,10 +1247,13 @@ function WorkItemBoard({
   tenantId,
 }: {
   closedExpanded: boolean;
+  effectiveScope: WorkItemDashboardScope;
   focusedCardRef: RefCallback<HTMLAnchorElement>;
   focusedWorkItemId?: string;
   onDuplicate: (item: TeamHubWorkItem) => void;
+  onLoadMoreCompleted: () => void;
   onPeek: (item: TeamHubWorkItem, card: HTMLAnchorElement) => void;
+  onResolve: (item: TeamHubWorkItem) => void;
   onSetClosedExpanded: (
     updater: boolean | ((expanded: boolean) => boolean),
   ) => void;
@@ -939,8 +1279,12 @@ function WorkItemBoard({
         items.some((item) => item.id === focusedWorkItemId),
       )?.column.id
     : undefined;
+  const fallbackColumn = sections[0]?.column.id ?? "todo";
   const activeMobileColumn: DashboardColumn["id"] =
-    selectedMobileColumn ?? focusedItemColumn ?? "todo";
+    selectedMobileColumn &&
+    sections.some(({ column }) => column.id === selectedMobileColumn)
+      ? selectedMobileColumn
+      : (focusedItemColumn ?? fallbackColumn);
   const hasSelection = selection.count > 0;
   const draggedItem = draggingItemId
     ? shownItems.find((item) => item.id === draggingItemId)
@@ -1080,15 +1424,26 @@ function WorkItemBoard({
   }
 
   useEffect(() => {
-    const activeIndex = dashboardColumns.findIndex(
-      (column) => column.id === activeMobileColumn,
+    const activeIndex = sections.findIndex(
+      ({ column }) => column.id === activeMobileColumn,
     );
     if (activeIndex < 0) return;
     columnTabRefs.current[activeIndex]?.scrollIntoView?.({
       block: "nearest",
       inline: "nearest",
     });
-  }, [activeMobileColumn]);
+  }, [activeMobileColumn, sections]);
+
+  const showQuickResolveDropBar =
+    effectiveScope === "active" &&
+    draggingItemId !== null &&
+    (canDropInColumn("done") || canDropInColumn("closed"));
+  const boardGridClassName =
+    sections.length === 2
+      ? "grid h-full grid-cols-1 gap-3 md:min-w-[540px] md:grid-cols-2"
+      : sections.length === 3
+        ? "grid h-full grid-cols-1 gap-3 md:min-w-[760px] md:grid-cols-3"
+        : "grid h-full grid-cols-1 gap-3 md:min-w-[1180px] md:grid-cols-5";
 
   return (
     <>
@@ -1115,12 +1470,58 @@ function WorkItemBoard({
           </Button>
         </div>
       ) : null}
+      {showQuickResolveDropBar ? (
+        <div className="grid shrink-0 grid-cols-2 gap-2 border-b border-app-border bg-muted/30 px-4 py-2 sm:px-5">
+          {(["done", "closed"] as const).map((targetId) => {
+            const accepts = canDropInColumn(targetId);
+            const active = dragOverColumn === targetId && accepts;
+            return (
+              <div
+                aria-label={t(
+                  targetId === "done" ? m.columnDone : m.columnClosed,
+                )}
+                className={cn(
+                  "flex items-center justify-center rounded-lg border border-dashed px-3 py-2 text-xs font-medium transition-colors",
+                  active
+                    ? "border-app-focus bg-accent/40 text-app-ink"
+                    : "border-app-border text-app-muted",
+                )}
+                data-drop-target={active ? "true" : undefined}
+                key={targetId}
+                onDragLeave={(event) => {
+                  if (
+                    !event.currentTarget.contains(
+                      event.relatedTarget as Node | null,
+                    )
+                  ) {
+                    setDragOverColumn((current) =>
+                      current === targetId ? null : current,
+                    );
+                  }
+                }}
+                onDragOver={(event) => {
+                  if (!accepts) return;
+                  event.preventDefault();
+                  if (event.dataTransfer) {
+                    event.dataTransfer.dropEffect = "move";
+                  }
+                  setDragOverColumn(targetId);
+                }}
+                onDrop={(event) => handleColumnDrop(event, targetId)}
+                role="region"
+              >
+                {t(targetId === "done" ? vm.dropToDone : vm.dropToClosed)}
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
       <div
         aria-label={t(m.boardColumns)}
         className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-app-border px-4 py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden md:hidden"
         role="tablist"
       >
-        {sections.map(({ column, items }, index) => {
+        {sections.map(({ column, totalCount }, index) => {
           const selected = column.id === activeMobileColumn;
           return (
             <button
@@ -1142,14 +1543,14 @@ function WorkItemBoard({
               type="button"
             >
               <span>{t(column.label)}</span>
-              <span className="tabular-nums opacity-75">({items.length})</span>
+              <span className="tabular-nums opacity-75">({totalCount})</span>
             </button>
           );
         })}
       </div>
       <div className="work-items-board workspace-scrollbar min-h-0 flex-1 overflow-x-auto overflow-y-hidden p-4 sm:p-5">
-        <div className="grid h-full grid-cols-1 gap-3 md:min-w-[1180px] md:grid-cols-5">
-          {sections.map(({ column, items }) => (
+        <div className={boardGridClassName}>
+          {sections.map(({ column, items, totalCount }) => (
             <WorkItemColumn
               canAcceptDrop={canDropInColumn(column.id)}
               closedExpanded={closedExpanded}
@@ -1179,7 +1580,11 @@ function WorkItemBoard({
               onColumnDragOver={() => setDragOverColumn(column.id)}
               onColumnDrop={(event) => handleColumnDrop(event, column.id)}
               onDuplicate={onDuplicate}
+              onLoadMore={
+                totalCount > items.length ? onLoadMoreCompleted : undefined
+              }
               onPeek={onPeek}
+              onResolve={onResolve}
               onToggleClosed={() =>
                 onSetClosedExpanded((expanded) => !expanded)
               }
@@ -1188,6 +1593,7 @@ function WorkItemBoard({
               search={search}
               selectionActive={hasSelection}
               tenantId={tenantId}
+              totalCount={totalCount}
             />
           ))}
         </div>
@@ -1267,9 +1673,22 @@ function WorkItemSelectionBar({
           {t(m.readSideBySide)}
         </Link>
       ) : null}
+      {hasSelection && selectedItems.some(isResolvableWorkItem) ? (
+        <Button
+          data-voice-risk="never"
+          disabled={selection.undoing}
+          loading={selection.pending}
+          onClick={() => void selection.resolveSelected()}
+          size="compact"
+          tone="secondary"
+        >
+          {t(vm.markComplete)}
+        </Button>
+      ) : null}
       {hasSelection ? (
         <Button
           data-voice-risk="never"
+          disabled={selection.undoing}
           loading={selection.pending}
           onClick={() => void selection.archive()}
           size="compact"
@@ -1280,7 +1699,7 @@ function WorkItemSelectionBar({
       ) : null}
       {hasSelection ? (
         <Button
-          disabled={selection.pending}
+          disabled={selection.pending || selection.undoing}
           onClick={selection.clear}
           size="compact"
           tone="ghost"
@@ -1289,14 +1708,28 @@ function WorkItemSelectionBar({
         </Button>
       ) : null}
       {selection.outcome ? (
-        <p
-          className={
-            selection.outcome.failed ? "text-app-danger" : "text-app-muted"
-          }
-          role={selection.outcome.failed ? "alert" : "status"}
-        >
-          {selection.outcome.message}
-        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          <p
+            className={
+              selection.outcome.failed ? "text-app-danger" : "text-app-muted"
+            }
+            role={selection.outcome.failed ? "alert" : "status"}
+          >
+            {selection.outcome.message}
+          </p>
+          {selection.canUndo ? (
+            <Button
+              data-voice-risk="never"
+              disabled={selection.pending}
+              loading={selection.undoing}
+              onClick={() => void selection.undo()}
+              size="compact"
+              tone="ghost"
+            >
+              {t(selection.undoing ? vm.undoing : vm.undoAction)}
+            </Button>
+          ) : null}
+        </div>
       ) : null}
     </div>
   );
@@ -1427,13 +1860,16 @@ function WorkItemColumn({
   onColumnDragOver,
   onColumnDrop,
   onDuplicate,
+  onLoadMore,
   onPeek,
+  onResolve,
   onToggleClosed,
   onToggleSelected,
   originRoomLabel,
   search,
   selectionActive,
   tenantId,
+  totalCount,
 }: {
   canAcceptDrop: boolean;
   closedExpanded: boolean;
@@ -1454,7 +1890,9 @@ function WorkItemColumn({
   onColumnDragOver: () => void;
   onColumnDrop: (event: ReactDragEvent<HTMLElement>) => void;
   onDuplicate: (item: TeamHubWorkItem) => void;
+  onLoadMore?: () => void;
   onPeek: (item: TeamHubWorkItem, card: HTMLAnchorElement) => void;
+  onResolve: (item: TeamHubWorkItem) => void;
   onToggleClosed: () => void;
   onToggleSelected: (workItemId: string) => void;
   originRoomLabel: (item: TeamHubWorkItem) => string;
@@ -1462,10 +1900,12 @@ function WorkItemColumn({
   /** Whether any card is selected, which keeps every checkbox in view. */
   selectionActive: boolean;
   tenantId: string;
+  totalCount: number;
 }) {
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
   const isClosed = column.id === "closed";
+  const remainingCount = Math.max(0, totalCount - items.length);
 
   return (
     <section
@@ -1497,7 +1937,7 @@ function WorkItemColumn({
             <WorkItemStatus status={column.id} />
           </h2>
           <span className="text-xs tabular-nums text-muted-foreground">
-            {items.length}
+            {totalCount}
           </span>
         </span>
         {isClosed ? (
@@ -1531,14 +1971,15 @@ function WorkItemColumn({
                 }
                 className={cn(
                   "work-item-card block px-3 py-2.5 text-app-ink outline-none focus-visible:ring-2 focus-visible:ring-app-focus",
-                  !item.task_execution && "cursor-grab active:cursor-grabbing",
+                  !isManagedTaskRunning(item) &&
+                    "cursor-grab active:cursor-grabbing",
                   draggingItemId === item.id && "opacity-50",
                 )}
                 data-keyboard-focus={
                   item.id === keyboardFocusId ? "true" : undefined
                 }
                 data-work-item-id={item.id}
-                draggable={!item.task_execution}
+                draggable={!isManagedTaskRunning(item)}
                 onClick={(event) => {
                   // A plain click peeks at the Item; keyboard activation does
                   // the same. Modified clicks keep the full page for a new tab.
@@ -1555,7 +1996,7 @@ function WorkItemColumn({
                 }}
                 onDragEnd={onCardDragEnd}
                 onDragStart={(event) => {
-                  if (item.task_execution) {
+                  if (isManagedTaskRunning(item)) {
                     event.preventDefault();
                     return;
                   }
@@ -1675,6 +2116,7 @@ function WorkItemColumn({
                   <WorkItemCardMenu
                     item={item}
                     onDuplicate={onDuplicate}
+                    onResolve={onResolve}
                     tenantId={tenantId}
                   />
                 </span>
@@ -1687,6 +2129,13 @@ function WorkItemColumn({
               </Link>
             </li>
           ))}
+          {remainingCount > 0 && onLoadMore ? (
+            <li className="pt-1 text-center">
+              <Button onClick={onLoadMore} size="compact" tone="secondary">
+                {t(vm.showMoreItems, { count: remainingCount })}
+              </Button>
+            </li>
+          ) : null}
         </ul>
       ) : null}
     </section>

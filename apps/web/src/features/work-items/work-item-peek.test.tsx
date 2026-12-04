@@ -2128,6 +2128,7 @@ describe("Work Item peek", () => {
         workItemStateLabel({ resolution: "not_planned", state: "resolved" }),
       ),
     ).toBeVisible();
+    fireEvent.click(screen.getByRole("tab", { name: /^Completed/ }));
     const closed = await screen.findByRole("region", { name: "Closed" });
     expect(await within(closed).findByText("Fix login failure")).toBeVisible();
   });

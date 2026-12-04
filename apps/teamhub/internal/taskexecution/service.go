@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomattention"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomevent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -504,7 +505,11 @@ func appendExecutionEventsForRooms(
 			return err
 		}
 	}
-	return nil
+	return realtime.Invalidate(ctx, queries, realtime.Invalidation{
+		TenantID: tenantID,
+		Resource: realtime.InvalidateWorkItems,
+		ID:       tenantID,
+	})
 }
 
 func canonicalObject(raw json.RawMessage) ([]byte, error) {

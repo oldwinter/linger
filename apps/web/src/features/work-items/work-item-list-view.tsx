@@ -1,6 +1,7 @@
 import type { RefCallback } from "react";
 import { Link } from "react-router";
 
+import { Button } from "@/components/ui/button";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import type {
   TeamHubRoomListItem,
@@ -32,11 +33,23 @@ export interface WorkItemListViewProps {
   focusedWorkItemId?: string;
   items: readonly TeamHubWorkItem[];
   onDuplicate: (item: TeamHubWorkItem) => void;
+  onLoadMore?: () => void;
   onPeek: (item: TeamHubWorkItem, card: HTMLAnchorElement) => void;
+  onResolve?: (item: TeamHubWorkItem) => void;
   originRoomLabel: (item: TeamHubWorkItem) => string;
+  remainingCount?: number;
   rooms: readonly TeamHubRoomListItem[];
   search: string;
-  selection: ReturnType<typeof useWorkItemSelection>;
+  selection: Pick<
+    ReturnType<typeof useWorkItemSelection>,
+    | "allSelected"
+    | "deselectAll"
+    | "isSelected"
+    | "pending"
+    | "selectAll"
+    | "toggle"
+  > &
+    Partial<ReturnType<typeof useWorkItemSelection>>;
   tenantId: string;
 }
 
@@ -46,8 +59,11 @@ export function WorkItemListView({
   focusedWorkItemId,
   items,
   onDuplicate,
+  onLoadMore,
   onPeek,
+  onResolve,
   originRoomLabel,
+  remainingCount = 0,
   rooms,
   search,
   selection,
@@ -252,6 +268,7 @@ export function WorkItemListView({
                       <WorkItemCardMenu
                         item={item}
                         onDuplicate={onDuplicate}
+                        onResolve={onResolve}
                         tenantId={tenantId}
                       />
                     </div>
@@ -262,6 +279,13 @@ export function WorkItemListView({
           </tbody>
         </table>
       </div>
+      {remainingCount > 0 && onLoadMore ? (
+        <div className="mt-3 flex justify-center">
+          <Button onClick={onLoadMore} size="compact" tone="secondary">
+            {t(vm.showMoreItems, { count: remainingCount })}
+          </Button>
+        </div>
+      ) : null}
     </div>
   );
 }

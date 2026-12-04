@@ -44,16 +44,64 @@ export function dashboardColumnFor(item: TeamHubWorkItem): DashboardColumnId {
 }
 
 /**
+ * Reports whether a managed delegated Task currently owns a live execution turn
+ * (`running` or `waiting_for_approval`), during which manual state transitions
+ * are blocked.
+ */
+export function isManagedTaskRunning(item: TeamHubWorkItem): boolean {
+  const status = item.task_execution?.status;
+  return status === "running" || status === "waiting_for_approval";
+}
+
+/**
+ * Reports whether a Human can mark this Work Item complete directly from the
+ * Dashboard (non-archived, not yet resolved, and not currently executing).
+ */
+export function isResolvableWorkItem(item: TeamHubWorkItem): boolean {
+  return (
+    !item.archived_at &&
+    item.state !== "resolved" &&
+    !isManagedTaskRunning(item)
+  );
+}
+
+/**
+ * Reports whether a delegated Task is no longer running (`idle`, `failed`, or
+ * `canceled`) while still sitting in `in_progress`, making it eligible for
+ * one-click cleanup.
+ */
+export function isStaleNonRunningManagedTask(item: TeamHubWorkItem): boolean {
+  return (
+    !item.archived_at &&
+    Boolean(item.task_execution) &&
+    !isManagedTaskRunning(item) &&
+    item.state === "in_progress"
+  );
+}
+
+/**
  * Returns the TeamHub transition payload when dragging `item` onto `target`, or
- * `null` when TeamHub does not permit the move (managed Tasks, same column, or
- * resolved items dragged directly to non-Todo columns).
+ * `null` when TeamHub does not permit the move (actively running managed Tasks,
+ * same column, or disallowed transitions).
  */
 export function workItemTransitionForColumn(
   item: TeamHubWorkItem,
   target: DashboardColumnId,
 ): WorkItemTransitionSpec | null {
-  if (item.task_execution) return null;
   if (dashboardColumnFor(item) === target) return null;
+  if (item.task_execution) {
+    if (isManagedTaskRunning(item)) return null;
+    if (item.state === "resolved") {
+      return target === "in-progress" ? { state: "in_progress" } : null;
+    }
+    if (target === "done") {
+      return { resolution: "completed", state: "resolved" };
+    }
+    if (target === "closed") {
+      return { resolution: "not_planned", state: "resolved" };
+    }
+    return null;
+  }
   if (item.state === "resolved") {
     return target === "todo" ? { state: "open" } : null;
   }
@@ -94,9 +142,19 @@ export function drawerStatusOptions(
     state: item.state,
     value: currentKey,
   };
-  if (item.task_execution) return [currentOption];
-  const candidates: WorkItemTransitionSpec[] =
-    item.state === "open"
+  if (isManagedTaskRunning(item)) return [currentOption];
+  const candidates: WorkItemTransitionSpec[] = item.task_execution
+    ? item.state === "resolved"
+      ? [
+          { resolution: item.resolution, state: "resolved" },
+          { state: "in_progress" },
+        ]
+      : [
+          { state: item.state },
+          { resolution: "completed", state: "resolved" },
+          { resolution: "not_planned", state: "resolved" },
+        ]
+    : item.state === "open"
       ? [
           { state: "open" },
           { state: "in_progress" },
