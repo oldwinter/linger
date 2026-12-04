@@ -79,29 +79,13 @@ func (a *App) onLocalComputerOnlineGoogleDirect(ctx context.Context, tx pgx.Tx, 
 		strings.TrimSpace(computer.Owner.TenantID) == "" || strings.TrimSpace(computer.Owner.OwnerActorID) == "" {
 		return nil
 	}
-	var accountID, daemonVersion string
-	err := tx.QueryRow(ctx, `
-		SELECT a.account_id, COALESCE(lc.daemon_version, '')
-		FROM public.local_computers lc
-		JOIN public.actors a
-		  ON a.tenant_id = lc.owner_tenant_id
-		 AND a.id = lc.owner_actor_id
-		 AND a.kind = 'human'
-		JOIN public.google_direct_oauth_configs g
-		  ON g.tenant_id = lc.owner_tenant_id
-		 AND g.account_id = a.account_id
-		 AND g.auth_mode = 'direct_oauth'
-		 AND g.client_id <> ''
-		WHERE lc.computer_id = $1
-		  AND lc.owner_tenant_id = $2
-		  AND lc.owner_actor_id = $3
-		  AND lc.status = 'online'
-		  AND lc.removed_at IS NULL
-		LIMIT 1
-	`, computer.ComputerID, computer.Owner.TenantID, computer.Owner.OwnerActorID).Scan(&accountID, &daemonVersion)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
-	}
+	target, ok, err := directgoogle.ResolveReconnectProbeTargetInTx(
+		ctx,
+		tx,
+		computer.Owner.TenantID,
+		computer.Owner.OwnerActorID,
+		computer.ComputerID,
+	)
 	if err != nil {
 		if a.logger != nil {
 			a.logger.WarnContext(ctx, "direct_google.reconnect_lookup_failed",
@@ -112,7 +96,10 @@ func (a *App) onLocalComputerOnlineGoogleDirect(ctx context.Context, tx pgx.Tx, 
 		}
 		return nil
 	}
-	a.TriggerGoogleDirectReconnectHealthSync(computer.Owner.TenantID, accountID, computer.ComputerID, daemonVersion)
+	if !ok {
+		return nil
+	}
+	a.TriggerGoogleDirectReconnectHealthSync(computer.Owner.TenantID, target.AccountID, computer.ComputerID, target.DaemonVersion)
 	return nil
 }
 

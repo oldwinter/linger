@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // FirstGoogleDirectComputerVersion is the minimum Local Computer Daemon
@@ -69,6 +71,55 @@ func parseSemverTriple(version string) ([3]int, bool) {
 		return [3]int{}, false
 	}
 	return [3]int{major, minor, patch}, true
+}
+
+// ReconnectProbeTarget holds the resolved owner account and Daemon version for
+// an online Local Computer whose owner has Direct Google OAuth configured.
+type ReconnectProbeTarget struct {
+	AccountID     string
+	DaemonVersion string
+}
+
+// ResolveReconnectProbeTargetInTx checks inside the enclosing runtime-state
+// transaction whether computerID is an online Local Computer whose owner has
+// Direct Google OAuth configured in direct_oauth mode. Returns (zero, false, nil)
+// when no probe is warranted.
+func ResolveReconnectProbeTargetInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID, ownerActorID, computerID string,
+) (ReconnectProbeTarget, bool, error) {
+	if tx == nil || strings.TrimSpace(tenantID) == "" ||
+		strings.TrimSpace(ownerActorID) == "" || strings.TrimSpace(computerID) == "" {
+		return ReconnectProbeTarget{}, false, nil
+	}
+	var target ReconnectProbeTarget
+	err := tx.QueryRow(ctx, `
+		SELECT a.account_id, COALESCE(lc.daemon_version, '')
+		FROM public.local_computers lc
+		JOIN public.actors a
+		  ON a.tenant_id = lc.owner_tenant_id
+		 AND a.id = lc.owner_actor_id
+		 AND a.kind = 'human'
+		JOIN public.google_direct_oauth_configs g
+		  ON g.tenant_id = lc.owner_tenant_id
+		 AND g.account_id = a.account_id
+		 AND g.auth_mode = 'direct_oauth'
+		 AND g.client_id <> ''
+		WHERE lc.computer_id = $1
+		  AND lc.owner_tenant_id = $2
+		  AND lc.owner_actor_id = $3
+		  AND lc.status = 'online'
+		  AND lc.removed_at IS NULL
+		LIMIT 1
+	`, computerID, tenantID, ownerActorID).Scan(&target.AccountID, &target.DaemonVersion)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ReconnectProbeTarget{}, false, nil
+	}
+	if err != nil {
+		return ReconnectProbeTarget{}, false, err
+	}
+	return target, true, nil
 }
 
 // TokenHealthProbeFunc probes one online Local Computer Daemon and persists its
