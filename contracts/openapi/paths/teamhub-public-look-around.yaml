@@ -1,0 +1,240 @@
+agentLookAroundConfig:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: agentId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Agents]
+    operationId: getAgentLookAroundConfig
+    summary: Read an Agent's Look Around proactive sweep configuration and health status.
+    responses:
+      "200":
+        description: Current Look Around configuration for the Agent.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/look-around.yaml#/components/schemas/AgentLookAroundConfig"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  patch:
+    tags: [Agents]
+    operationId: updateAgentLookAroundConfig
+    summary: Update an Agent's Look Around sweep cadence, scope, or enabled state.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/look-around.yaml#/components/schemas/AgentLookAroundConfigUpdateRequest"
+    responses:
+      "200":
+        description: Updated Look Around configuration.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/look-around.yaml#/components/schemas/AgentLookAroundConfig"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+agentLookAroundRun:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: agentId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Agents]
+    operationId: triggerAgentLookAroundRun
+    summary: Trigger an on-demand hard read-only Look Around sweep for the Agent.
+    responses:
+      "202":
+        description: Read-only Look Around sweep accepted and dispatched.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/look-around.yaml#/components/schemas/AgentLookAroundRunResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+agentLookAroundSuggestions:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: agentId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Agents]
+    operationId: listAgentLookAroundSuggestions
+    summary: List Look Around suggestions queued for an Agent.
+    parameters:
+      - name: status
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [open, promoted, dismissed, snoozed, all]
+    responses:
+      "200":
+        description: Suggestions Queue for the Agent.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/look-around.yaml#/components/schemas/AgentLookAroundSuggestionListResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+agentLookAroundSuggestionPromote:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: agentId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: suggestionId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Agents]
+    operationId: promoteAgentLookAroundSuggestion
+    summary: Atomically promote a Look Around suggestion into a TeamHub WorkItem assigned to the Agent.
+    responses:
+      "200":
+        description: Suggestion promoted and linked to the newly created WorkItem.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/look-around.yaml#/components/schemas/AgentLookAroundSuggestionPromoteResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+agentLookAroundSuggestionDismiss:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: agentId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: suggestionId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Agents]
+    operationId: dismissAgentLookAroundSuggestion
+    summary: Dismiss a Look Around suggestion so future sweeps skip its dedupe key.
+    responses:
+      "200":
+        description: Dismissed suggestion record.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/look-around.yaml#/components/schemas/AgentLookAroundSuggestion"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+agentLookAroundSuggestionSnooze:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: agentId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: suggestionId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Agents]
+    operationId: snoozeAgentLookAroundSuggestion
+    summary: Temporarily snooze a Look Around suggestion until a future timestamp.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/look-around.yaml#/components/schemas/AgentLookAroundSuggestionSnoozeRequest"
+    responses:
+      "200":
+        description: Snoozed suggestion record.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/look-around.yaml#/components/schemas/AgentLookAroundSuggestion"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"

@@ -1,0 +1,287 @@
+-- name: AuthorizeAgentLookAroundRead :one
+SELECT registration.actor_id, registration.tenant_id, registration.agent_management_id,
+       caller.id AS caller_actor_id
+FROM agent_registrations registration
+JOIN actors caller ON caller.tenant_id = registration.tenant_id
+WHERE registration.actor_id = sqlc.arg(agent_actor_id)::text
+  AND registration.tenant_id = sqlc.arg(tenant_id)::text
+  AND registration.status = 'active'
+  AND registration.agent_type IN ('general', 'anotherme')
+  AND caller.account_id = sqlc.arg(account_id)::text
+  AND caller.kind = 'human';
+
+-- name: AuthorizeAgentLookAroundWrite :one
+SELECT registration.actor_id, registration.tenant_id, registration.agent_management_id,
+       caller.id AS caller_actor_id
+FROM agent_registrations registration
+JOIN actors caller ON caller.tenant_id = registration.tenant_id
+WHERE registration.actor_id = sqlc.arg(agent_actor_id)::text
+  AND registration.tenant_id = sqlc.arg(tenant_id)::text
+  AND registration.status = 'active'
+  AND registration.agent_type IN ('general', 'anotherme')
+  AND caller.account_id = sqlc.arg(account_id)::text
+  AND caller.kind = 'human'
+  AND (
+      registration.created_by_actor_id = caller.id
+      OR registration.user_artifact_owner_actor_id = caller.id
+      OR registration.represented_human_actor_id = caller.id
+  );
+
+-- name: GetAgentLookAroundConfig :one
+SELECT agent_actor_id, tenant_id, enabled, cadence_preset, interval_hours, weekdays_only,
+       active_hours_start, active_hours_end, timezone, max_duration_sec,
+       max_active_suggestions, featured_suggestions_limit, consecutive_failures,
+       auto_disabled_at, auto_disabled_reason, scope_repos_json, scope_channels_json,
+       next_run_at, last_run_at, last_status, last_error, updated_by_actor_id,
+       created_at, updated_at
+FROM agent_look_around_configs
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND agent_actor_id = sqlc.arg(agent_actor_id)::text;
+
+-- name: GetAgentLookAroundConfigForUpdate :one
+SELECT agent_actor_id, tenant_id, enabled, cadence_preset, interval_hours, weekdays_only,
+       active_hours_start, active_hours_end, timezone, max_duration_sec,
+       max_active_suggestions, featured_suggestions_limit, consecutive_failures,
+       auto_disabled_at, auto_disabled_reason, scope_repos_json, scope_channels_json,
+       next_run_at, last_run_at, last_status, last_error, updated_by_actor_id,
+       created_at, updated_at
+FROM agent_look_around_configs
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND agent_actor_id = sqlc.arg(agent_actor_id)::text
+FOR UPDATE;
+
+-- name: UpsertAgentLookAroundConfig :one
+INSERT INTO agent_look_around_configs (
+    agent_actor_id, tenant_id, enabled, cadence_preset, interval_hours, weekdays_only,
+    active_hours_start, active_hours_end, timezone, max_duration_sec,
+    max_active_suggestions, featured_suggestions_limit, consecutive_failures,
+    auto_disabled_at, auto_disabled_reason, scope_repos_json, scope_channels_json,
+    next_run_at, last_run_at, last_status, last_error, updated_by_actor_id
+)
+VALUES (
+    sqlc.arg(agent_actor_id)::text,
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(enabled)::boolean,
+    sqlc.arg(cadence_preset)::text,
+    sqlc.arg(interval_hours)::integer,
+    sqlc.arg(weekdays_only)::boolean,
+    sqlc.arg(active_hours_start)::integer,
+    sqlc.arg(active_hours_end)::integer,
+    sqlc.arg(timezone)::text,
+    sqlc.arg(max_duration_sec)::integer,
+    sqlc.arg(max_active_suggestions)::integer,
+    sqlc.arg(featured_suggestions_limit)::integer,
+    sqlc.arg(consecutive_failures)::integer,
+    sqlc.narg(auto_disabled_at)::timestamptz,
+    sqlc.arg(auto_disabled_reason)::text,
+    sqlc.arg(scope_repos_json)::jsonb,
+    sqlc.arg(scope_channels_json)::jsonb,
+    sqlc.narg(next_run_at)::timestamptz,
+    sqlc.narg(last_run_at)::timestamptz,
+    sqlc.arg(last_status)::text,
+    sqlc.arg(last_error)::text,
+    sqlc.narg(updated_by_actor_id)::text
+)
+ON CONFLICT (agent_actor_id) DO UPDATE SET
+    enabled = EXCLUDED.enabled,
+    cadence_preset = EXCLUDED.cadence_preset,
+    interval_hours = EXCLUDED.interval_hours,
+    weekdays_only = EXCLUDED.weekdays_only,
+    active_hours_start = EXCLUDED.active_hours_start,
+    active_hours_end = EXCLUDED.active_hours_end,
+    timezone = EXCLUDED.timezone,
+    max_duration_sec = EXCLUDED.max_duration_sec,
+    max_active_suggestions = EXCLUDED.max_active_suggestions,
+    featured_suggestions_limit = EXCLUDED.featured_suggestions_limit,
+    consecutive_failures = EXCLUDED.consecutive_failures,
+    auto_disabled_at = EXCLUDED.auto_disabled_at,
+    auto_disabled_reason = EXCLUDED.auto_disabled_reason,
+    scope_repos_json = EXCLUDED.scope_repos_json,
+    scope_channels_json = EXCLUDED.scope_channels_json,
+    next_run_at = EXCLUDED.next_run_at,
+    last_run_at = EXCLUDED.last_run_at,
+    last_status = EXCLUDED.last_status,
+    last_error = EXCLUDED.last_error,
+    updated_by_actor_id = EXCLUDED.updated_by_actor_id,
+    updated_at = clock_timestamp()
+RETURNING agent_actor_id, tenant_id, enabled, cadence_preset, interval_hours, weekdays_only,
+          active_hours_start, active_hours_end, timezone, max_duration_sec,
+          max_active_suggestions, featured_suggestions_limit, consecutive_failures,
+          auto_disabled_at, auto_disabled_reason, scope_repos_json, scope_channels_json,
+          next_run_at, last_run_at, last_status, last_error, updated_by_actor_id,
+          created_at, updated_at;
+
+-- name: ListDueAgentLookAroundConfigs :many
+SELECT c.agent_actor_id, c.tenant_id, c.enabled, c.cadence_preset, c.interval_hours, c.weekdays_only,
+       c.active_hours_start, c.active_hours_end, c.timezone, c.max_duration_sec,
+       c.max_active_suggestions, c.featured_suggestions_limit, c.consecutive_failures,
+       c.auto_disabled_at, c.auto_disabled_reason, c.scope_repos_json, c.scope_channels_json,
+       c.next_run_at, c.last_run_at, c.last_status, c.last_error, c.updated_by_actor_id,
+       c.created_at, c.updated_at
+FROM agent_look_around_configs c
+JOIN agent_registrations r
+  ON r.actor_id = c.agent_actor_id
+ AND r.tenant_id = c.tenant_id
+ AND r.status = 'active'
+WHERE c.enabled = true
+  AND c.next_run_at IS NOT NULL
+  AND c.next_run_at <= sqlc.arg(now)::timestamptz
+  AND c.last_status <> 'running'
+ORDER BY c.next_run_at ASC
+LIMIT sqlc.arg(max_rows)::integer
+FOR UPDATE OF c SKIP LOCKED;
+
+-- name: WakeExpiredSnoozedAgentSuggestions :exec
+UPDATE agent_suggestions
+SET status = 'open',
+    snoozed_until = NULL,
+    updated_at = clock_timestamp()
+WHERE status = 'snoozed'
+  AND snoozed_until IS NOT NULL
+  AND snoozed_until <= sqlc.arg(now)::timestamptz;
+
+-- name: WakeExpiredSnoozedAgentSuggestionsForAgent :exec
+UPDATE agent_suggestions
+SET status = 'open',
+    snoozed_until = NULL,
+    updated_at = clock_timestamp()
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND agent_actor_id = sqlc.arg(agent_actor_id)::text
+  AND status = 'snoozed'
+  AND snoozed_until IS NOT NULL
+  AND snoozed_until <= sqlc.arg(now)::timestamptz;
+
+-- name: ListAgentSuggestions :many
+SELECT id, tenant_id, agent_actor_id, title, summary, rationale, category, priority,
+       dedupe_key, source_url, status, snoozed_until, promoted_work_item_id,
+       created_at, updated_at
+FROM agent_suggestions
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND agent_actor_id = sqlc.arg(agent_actor_id)::text
+  AND (sqlc.arg(status_filter)::text = '' OR status = sqlc.arg(status_filter)::text)
+ORDER BY
+    CASE status
+        WHEN 'open' THEN 0
+        WHEN 'snoozed' THEN 1
+        WHEN 'promoted' THEN 2
+        ELSE 3
+    END,
+    CASE priority
+        WHEN 'urgent' THEN 0
+        WHEN 'high' THEN 1
+        WHEN 'medium' THEN 2
+        ELSE 3
+    END,
+    created_at DESC,
+    id DESC
+LIMIT sqlc.arg(max_rows)::integer;
+
+-- name: CountActiveAgentSuggestions :one
+SELECT count(*)::integer
+FROM agent_suggestions
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND agent_actor_id = sqlc.arg(agent_actor_id)::text
+  AND status = 'open';
+
+-- name: HasDismissedAgentSuggestionDedupeKey :one
+SELECT EXISTS(
+    SELECT 1
+    FROM agent_suggestions
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND agent_actor_id = sqlc.arg(agent_actor_id)::text
+      AND dedupe_key = sqlc.arg(dedupe_key)::text
+      AND status = 'dismissed'
+);
+
+-- name: FindActiveAgentSuggestionByDedupeKey :one
+SELECT id, tenant_id, agent_actor_id, title, summary, rationale, category, priority,
+       dedupe_key, source_url, status, snoozed_until, promoted_work_item_id,
+       created_at, updated_at
+FROM agent_suggestions
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND agent_actor_id = sqlc.arg(agent_actor_id)::text
+  AND dedupe_key = sqlc.arg(dedupe_key)::text
+  AND status IN ('open', 'snoozed')
+ORDER BY created_at DESC
+LIMIT 1;
+
+-- name: GetAgentSuggestionByIDForUpdate :one
+SELECT id, tenant_id, agent_actor_id, title, summary, rationale, category, priority,
+       dedupe_key, source_url, status, snoozed_until, promoted_work_item_id,
+       created_at, updated_at
+FROM agent_suggestions
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND agent_actor_id = sqlc.arg(agent_actor_id)::text
+FOR UPDATE;
+
+-- name: InsertAgentSuggestion :one
+INSERT INTO agent_suggestions (
+    id, tenant_id, agent_actor_id, title, summary, rationale, category, priority,
+    dedupe_key, source_url, status
+)
+VALUES (
+    sqlc.arg(id)::text,
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(agent_actor_id)::text,
+    sqlc.arg(title)::text,
+    sqlc.arg(summary)::text,
+    sqlc.arg(rationale)::text,
+    sqlc.arg(category)::text,
+    sqlc.arg(priority)::text,
+    sqlc.arg(dedupe_key)::text,
+    sqlc.narg(source_url)::text,
+    'open'
+)
+RETURNING id, tenant_id, agent_actor_id, title, summary, rationale, category, priority,
+          dedupe_key, source_url, status, snoozed_until, promoted_work_item_id,
+          created_at, updated_at;
+
+-- name: RefreshAgentSuggestion :one
+UPDATE agent_suggestions
+SET title = sqlc.arg(title)::text,
+    summary = sqlc.arg(summary)::text,
+    rationale = sqlc.arg(rationale)::text,
+    category = sqlc.arg(category)::text,
+    priority = sqlc.arg(priority)::text,
+    source_url = sqlc.narg(source_url)::text,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+RETURNING id, tenant_id, agent_actor_id, title, summary, rationale, category, priority,
+          dedupe_key, source_url, status, snoozed_until, promoted_work_item_id,
+          created_at, updated_at;
+
+-- name: MarkAgentSuggestionPromoted :one
+UPDATE agent_suggestions
+SET status = 'promoted',
+    snoozed_until = NULL,
+    promoted_work_item_id = sqlc.arg(promoted_work_item_id)::text,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+RETURNING id, tenant_id, agent_actor_id, title, summary, rationale, category, priority,
+          dedupe_key, source_url, status, snoozed_until, promoted_work_item_id,
+          created_at, updated_at;
+
+-- name: MarkAgentSuggestionDismissed :one
+UPDATE agent_suggestions
+SET status = 'dismissed',
+    snoozed_until = NULL,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+RETURNING id, tenant_id, agent_actor_id, title, summary, rationale, category, priority,
+          dedupe_key, source_url, status, snoozed_until, promoted_work_item_id,
+          created_at, updated_at;
+
+-- name: MarkAgentSuggestionSnoozed :one
+UPDATE agent_suggestions
+SET status = 'snoozed',
+    snoozed_until = sqlc.arg(snoozed_until)::timestamptz,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+RETURNING id, tenant_id, agent_actor_id, title, summary, rationale, category, priority,
+          dedupe_key, source_url, status, snoozed_until, promoted_work_item_id,
+          created_at, updated_at;

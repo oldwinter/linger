@@ -27,6 +27,7 @@ import { outlookCalendarCommandDefinitions } from "./connector-outlook-calendar.
 import { webCommandDefinitions } from "./web-commands.js";
 import { webhookCommandDefinitions } from "./webhook-commands.js";
 import { mcpCommandDefinitions } from "./mcp-commands.js";
+import { lookAroundCommandDefinitions } from "./look-around-commands.js";
 import { publicBusinessSchemas } from "./business-schemas.js";
 import { CliError } from "./errors.js";
 
@@ -48,6 +49,7 @@ export const commandDefinitions: readonly CommandDefinition[] = [
   ...webCommandDefinitions,
   ...webhookCommandDefinitions,
   ...mcpCommandDefinitions,
+  ...lookAroundCommandDefinitions,
 ];
 export interface DomainCommand {
   readonly route: "commands" | "schema" | "help";

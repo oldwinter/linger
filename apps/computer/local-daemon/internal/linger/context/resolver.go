@@ -15,6 +15,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/clicredential"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/registration"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 )
@@ -271,6 +272,10 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 	if request.Kind != "run.start" {
 		return provider.OperationSpec{}, fmt.Errorf("unsupported semantic Operation kind %q", request.Kind)
 	}
+	policyMode, err := permission.ParsePolicyMode(request.RunContext.PolicyMode)
+	if err != nil {
+		return provider.OperationSpec{}, err
+	}
 	resumeSessionID := request.Session.threadID()
 	if resumeSessionID == "" {
 		resumeSessionID = request.Session.SessionID
@@ -329,6 +334,21 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 	}
 	if devHadMarker || (!baseHadMarker && len(daemonStaticGuides) > 0) {
 		spec.DeveloperInstructions = &resolvedDeveloper
+	}
+	if policyMode == permission.PolicyModeReadOnlySweep {
+		spec.PermissionReview = true
+		spec.MCPRelays = nil
+		spec.WithoutNativeWebTools = true
+		if spec.Environment == nil {
+			spec.Environment = map[string]string{}
+		}
+		setEnvFold(spec.Environment, permission.EnvPolicyMode, string(permission.PolicyModeReadOnlySweep))
+	} else {
+		for name := range spec.Environment {
+			if strings.EqualFold(name, permission.EnvPolicyMode) {
+				delete(spec.Environment, name)
+			}
+		}
 	}
 	// Strip any untrusted LINGER_CLI_NODE_PATH before binding the locally
 	// configured runtime Node executable for installed TeamHub CLI wrappers.
@@ -397,7 +417,7 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 			return provider.OperationSpec{}, err
 		}
 	}
-	if command.RuntimeType == "claude" {
+	if command.RuntimeType == "claude" && policyMode != permission.PolicyModeReadOnlySweep {
 		spec.ClaudeSkillNames = authorizedClaudeSkillNames(view.View.Mappings)
 	}
 	spec.ContextSkillDigest = contextSkillDigest(view.View.Mappings)
@@ -553,6 +573,7 @@ type semanticRequest struct {
 		HumanInteractions bool   `json:"human_interactions,omitempty"`
 		PermissionReview  bool   `json:"permission_review,omitempty"`
 		StopHook          bool   `json:"stop_hook,omitempty"`
+		PolicyMode        string `json:"policy_mode,omitempty"`
 	} `json:"run_context,omitempty"`
 }
 

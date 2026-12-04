@@ -680,6 +680,45 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
   >();
   const inheritSharedByAgent = new Map<string, boolean>();
   let nextMcpId = 1;
+  const lookAroundConfigByAgent = new Map<
+    string,
+    import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["AgentLookAroundConfig"]
+  >();
+  const lookAroundSuggestionsByAgent = new Map<
+    string,
+    Array<
+      import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["AgentLookAroundSuggestion"]
+    >
+  >();
+  let nextLookAroundRunId = 1;
+  let nextPromotedWorkItemNumber = 100;
+  const getOrInitLookAroundConfig = (
+    agentId: string,
+  ): import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["AgentLookAroundConfig"] => {
+    const existing = lookAroundConfigByAgent.get(agentId);
+    if (existing) return existing;
+    const initial: import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["AgentLookAroundConfig"] =
+      {
+        agent_actor_id: agentId,
+        enabled: false,
+        cadence_preset: "weekdays_4h",
+        interval_hours: 4,
+        weekdays_only: true,
+        active_hours_start: 8,
+        active_hours_end: 20,
+        timezone: "UTC",
+        max_duration_sec: 600,
+        max_active_suggestions: 5,
+        featured_suggestions_limit: 3,
+        consecutive_failures: 0,
+        scope_repos: [],
+        scope_channels: [],
+        policy_mode: "read_only_sweep",
+        last_status: "idle",
+      };
+    lookAroundConfigByAgent.set(agentId, initial);
+    return initial;
+  };
 
   server
     .on(
@@ -793,6 +832,194 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
           body as import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["AgentMcpSettingsUpdateRequest"];
         inheritSharedByAgent.set(agentId, input.inherit_shared_mcps);
         return { inherit_shared_mcps: input.inherit_shared_mcps };
+      },
+    )
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/look-around",
+      ({ params }) => getOrInitLookAroundConfig(params.agentId!),
+    )
+    .on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/agents/{agentId}/look-around",
+      ({ body, params }) => {
+        const agentId = params.agentId!;
+        const current = getOrInitLookAroundConfig(agentId);
+        const patch =
+          body as import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["AgentLookAroundConfigUpdateRequest"];
+        const updated: import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["AgentLookAroundConfig"] =
+          {
+            ...current,
+            ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+            ...(patch.cadence_preset !== undefined
+              ? { cadence_preset: patch.cadence_preset }
+              : {}),
+            ...(patch.interval_hours !== undefined
+              ? { interval_hours: patch.interval_hours }
+              : {}),
+            ...(patch.weekdays_only !== undefined
+              ? { weekdays_only: patch.weekdays_only }
+              : {}),
+            ...(patch.active_hours_start !== undefined
+              ? { active_hours_start: patch.active_hours_start }
+              : {}),
+            ...(patch.active_hours_end !== undefined
+              ? { active_hours_end: patch.active_hours_end }
+              : {}),
+            ...(patch.timezone !== undefined
+              ? { timezone: patch.timezone }
+              : {}),
+            ...(patch.max_duration_sec !== undefined
+              ? { max_duration_sec: patch.max_duration_sec }
+              : {}),
+            ...(patch.max_active_suggestions !== undefined
+              ? { max_active_suggestions: patch.max_active_suggestions }
+              : {}),
+            ...(patch.featured_suggestions_limit !== undefined
+              ? { featured_suggestions_limit: patch.featured_suggestions_limit }
+              : {}),
+            ...(patch.scope_repos !== undefined
+              ? { scope_repos: patch.scope_repos }
+              : {}),
+            ...(patch.scope_channels !== undefined
+              ? { scope_channels: patch.scope_channels }
+              : {}),
+            ...(patch.enabled === true
+              ? {
+                  consecutive_failures: 0,
+                  auto_disabled_at: undefined,
+                  auto_disabled_reason: undefined,
+                }
+              : {}),
+            updated_at: new Date().toISOString(),
+          };
+        lookAroundConfigByAgent.set(agentId, updated);
+        return updated;
+      },
+    )
+    .on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/look-around/run",
+      ({ params }) => {
+        const agentId = params.agentId!;
+        const now = new Date().toISOString();
+        const updated: import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["AgentLookAroundConfig"] =
+          {
+            ...getOrInitLookAroundConfig(agentId),
+            last_run_at: now,
+            last_status: "queued",
+            updated_at: now,
+          };
+        lookAroundConfigByAgent.set(agentId, updated);
+        return {
+          run_id: `lookaround_run_${nextLookAroundRunId++}`,
+          status: "queued" as const,
+          policy_mode: "read_only_sweep" as const,
+          triggered_at: now,
+          config: updated,
+        };
+      },
+    )
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions",
+      ({ params, query }) => {
+        const agentId = params.agentId!;
+        const cfg = getOrInitLookAroundConfig(agentId);
+        const all = lookAroundSuggestionsByAgent.get(agentId) ?? [];
+        const status = query.get("status");
+        const items =
+          !status || status === "all"
+            ? all
+            : all.filter((item) => item.status === status);
+        return {
+          items,
+          active_count: all.filter((item) => item.status === "open").length,
+          max_active_suggestions: cfg.max_active_suggestions,
+          featured_suggestions_limit: cfg.featured_suggestions_limit,
+        };
+      },
+    )
+    .on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/promote",
+      ({ params }) => {
+        const agentId = params.agentId!;
+        const suggestionId = params.suggestionId!;
+        const all = lookAroundSuggestionsByAgent.get(agentId) ?? [];
+        const target = all.find((item) => item.id === suggestionId);
+        if (!target) return notFound("NOT_FOUND");
+        const workItemNumber = nextPromotedWorkItemNumber++;
+        const workItemId = `workitem-promoted-${workItemNumber}`;
+        const updated: import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["AgentLookAroundSuggestion"] =
+          {
+            ...target,
+            status: "promoted",
+            promoted_work_item_id: workItemId,
+            updated_at: new Date().toISOString(),
+          };
+        lookAroundSuggestionsByAgent.set(
+          agentId,
+          all.map((item) => (item.id === suggestionId ? updated : item)),
+        );
+        return {
+          suggestion: updated,
+          work_item_id: workItemId,
+          work_item_number: workItemNumber,
+        };
+      },
+    )
+    .on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/dismiss",
+      ({ params }) => {
+        const agentId = params.agentId!;
+        const suggestionId = params.suggestionId!;
+        const all = lookAroundSuggestionsByAgent.get(agentId) ?? [];
+        const target = all.find((item) => item.id === suggestionId);
+        if (!target) return notFound("NOT_FOUND");
+        const updated: import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["AgentLookAroundSuggestion"] =
+          {
+            ...target,
+            status: "dismissed",
+            updated_at: new Date().toISOString(),
+          };
+        lookAroundSuggestionsByAgent.set(
+          agentId,
+          all.map((item) => (item.id === suggestionId ? updated : item)),
+        );
+        return updated;
+      },
+    )
+    .on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/snooze",
+      ({ body, params }) => {
+        const agentId = params.agentId!;
+        const suggestionId = params.suggestionId!;
+        const all = lookAroundSuggestionsByAgent.get(agentId) ?? [];
+        const target = all.find((item) => item.id === suggestionId);
+        if (!target) return notFound("NOT_FOUND");
+        const input =
+          (body as
+            | import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["AgentLookAroundSuggestionSnoozeRequest"]
+            | undefined) ?? {};
+        const hours = input.duration_hours ?? 24;
+        const snoozedUntil =
+          input.snoozed_until ??
+          new Date(Date.now() + hours * 3600 * 1000).toISOString();
+        const updated: import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["AgentLookAroundSuggestion"] =
+          {
+            ...target,
+            status: "snoozed",
+            snoozed_until: snoozedUntil,
+            updated_at: new Date().toISOString(),
+          };
+        lookAroundSuggestionsByAgent.set(
+          agentId,
+          all.map((item) => (item.id === suggestionId ? updated : item)),
+        );
+        return updated;
       },
     )
     .on("GET", "/v0/session", () => ({

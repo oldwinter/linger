@@ -59,7 +59,8 @@ func taskContextBlocked(tool string) bool {
 		"create_document", "create_room", "create_team_md",
 		"create_task", "check_task", "send_task", "stop_task", "update_task",
 		"list_proactive_subscriptions", "drop_proactive_subscription",
-		"create_webhook", "list_webhooks", "get_webhook", "update_webhook", "rotate_webhook_secret", "delete_webhook", "list_webhook_deliveries":
+		"create_webhook", "list_webhooks", "get_webhook", "update_webhook", "rotate_webhook_secret", "delete_webhook", "list_webhook_deliveries",
+		"update_look_around_config":
 		return true
 	}
 	return false
@@ -226,7 +227,8 @@ func businessAction(action string) bool {
 		"get_personal_profile", "write_personal_profile", "start_personal_profile_build", "get_account_profile", "update_account_profile",
 		"request_browser_connection", "read_computer_permissions", "request_computer_permission", "web_search", "list_mcp_servers",
 		"record_shadow_divergence", "act_under_mandate", "list_proactive_subscriptions", "drop_proactive_subscription", "ask_herdr_pane", "ask_herdr_core_terminal", "call_herdr_core",
-		"create_webhook", "list_webhooks", "get_webhook", "update_webhook", "rotate_webhook_secret", "delete_webhook", "list_webhook_deliveries":
+		"create_webhook", "list_webhooks", "get_webhook", "update_webhook", "rotate_webhook_secret", "delete_webhook", "list_webhook_deliveries",
+		"get_look_around_config", "update_look_around_config", "list_look_around_suggestions", "create_look_around_suggestion":
 		return true
 	}
 	return knowledgeAction(action)
@@ -283,6 +285,12 @@ func businessCapability(i Authorization, action string) bool {
 	case "create_webhook", "list_webhooks", "get_webhook", "update_webhook", "rotate_webhook_secret", "delete_webhook", "list_webhook_deliveries":
 		// Webhook endpoints belong to the Agent's Human owner and are managed from Meta.
 		return i.ParticipantTaskID == "" && i.UserArtifactOwnerActorID != "" && i.Target.Kind != "document"
+	case "update_look_around_config":
+		// Updating Look Around schedule config is restricted to the Agent's Meta context.
+		return i.ParticipantTaskID == "" && i.Target.Kind != "document"
+	case "get_look_around_config", "list_look_around_suggestions", "create_look_around_suggestion":
+		// Reading Look Around state and recording suggestions are allowed during read-only sweeps and Meta runs.
+		return i.Target.Kind != "document"
 	case "get_document_comment_thread", "reply_document_comment", "replace_document_comment_text":
 		return i.Target.Kind == "document"
 	case "apply_document_semantic_mutation":

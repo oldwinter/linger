@@ -178,6 +178,76 @@ func (s *Service) CreateForHuman(ctx context.Context, accountID, tenantID, key s
 	return result, commitResult(ctx, tx, result)
 }
 
+// CreateForHumanTx creates a human-authored Work Item inside an existing
+// database transaction so callers such as Look Around suggestion promotion can
+// link the new Work Item atomically with their own state transition.
+func (s *Service) CreateForHumanTx(ctx context.Context, tx pgx.Tx, accountID, tenantID string, input CreateInput) (Item, error) {
+	normalized, err := normalizeCreate(input)
+	if err != nil {
+		return Item{}, err
+	}
+	if normalized.Kind == "task" {
+		return Item{}, ErrUnavailable
+	}
+	queries := store.New(tx)
+	if err := tenantmembership.Lock(ctx, queries, tenantID); err != nil {
+		return Item{}, err
+	}
+	actor, err := humanActor(ctx, queries, accountID, tenantID)
+	if err != nil {
+		return Item{}, err
+	}
+	if _, err := resolveActors(ctx, queries, tenantID, normalized.ReferencedActorIDs); err != nil {
+		return Item{}, err
+	}
+	if _, err := resolveAssignableActors(ctx, queries, tenantID, normalized.AssigneeActorIDs); err != nil {
+		return Item{}, err
+	}
+	if err := validateOriginLink(ctx, queries, tenantID, actor.ID, normalized); err != nil {
+		return Item{}, err
+	}
+	number, err := queries.AllocateTenantWorkItemNumber(ctx, tenantID)
+	if err != nil {
+		return Item{}, err
+	}
+	externalLinksJSON, err := EncodeExternalLinks(normalized.ExternalLinks)
+	if err != nil {
+		return Item{}, err
+	}
+	record, err := queries.CreateWorkItem(ctx, store.CreateWorkItemParams{
+		ID: idgen.New("workitem"), TenantID: tenantID, Number: number, Kind: normalized.Kind,
+		Title: normalized.Title, Description: normalized.Description, Priority: normalized.Priority,
+		CreatedByActorID: actor.ID, ExternalLinks: externalLinksJSON,
+	})
+	if err != nil {
+		return Item{}, err
+	}
+	if err := createOriginLink(ctx, queries, record, actor.ID, normalized); err != nil {
+		return Item{}, err
+	}
+	if err := createDescriptionReferences(ctx, queries, record, normalized.ReferencedActorIDs); err != nil {
+		return Item{}, err
+	}
+	for _, actorID := range normalized.AssigneeActorIDs {
+		if _, err := queries.CreateWorkItemAssignment(ctx, store.CreateWorkItemAssignmentParams{
+			WorkItemID: record.ID, TenantID: tenantID, ActorID: actorID, AssignedByActorID: actor.ID,
+		}); err != nil {
+			return Item{}, err
+		}
+	}
+	if err := createActivity(ctx, queries, record.ID, tenantID, "created", actor.ID, "", "", ""); err != nil {
+		return Item{}, err
+	}
+	items, err := loadItems(ctx, queries, []store.WorkItem{record})
+	if err != nil {
+		return Item{}, err
+	}
+	if err := appendChangedEvents(ctx, queries, items[0], actor.ID); err != nil {
+		return Item{}, err
+	}
+	return items[0], nil
+}
+
 func humanActor(ctx context.Context, queries *store.Queries, accountID, tenantID string) (store.Actor, error) {
 	actor, err := queries.GetHumanActor(ctx, store.GetHumanActorParams{
 		TenantID: tenantID, AccountID: pgtype.Text{String: accountID, Valid: accountID != ""},

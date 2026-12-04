@@ -1,0 +1,405 @@
+components:
+  schemas:
+    LookAroundCadencePreset:
+      description: Schedule preset controlling how often an Agent runs Look Around sweeps.
+      type: string
+      enum: [weekdays_4h, daily, custom_hours]
+      x-enum-varnames:
+        - LookAroundCadencePresetWeekdays4h
+        - LookAroundCadencePresetDaily
+        - LookAroundCadencePresetCustomHours
+    LookAroundLastStatus:
+      description: Outcome state of the latest Look Around sweep execution.
+      type: string
+      enum: [idle, queued, running, succeeded, failed, auto_disabled]
+      x-enum-varnames:
+        - LookAroundLastStatusIdle
+        - LookAroundLastStatusQueued
+        - LookAroundLastStatusRunning
+        - LookAroundLastStatusSucceeded
+        - LookAroundLastStatusFailed
+        - LookAroundLastStatusAutoDisabled
+    LookAroundSuggestionCategory:
+      description: Domain category of a proactive Look Around suggestion.
+      type: string
+      enum:
+        [
+          pr_review,
+          ci_failure,
+          issue_triage,
+          stale_branch,
+          code_health,
+          channel_followup,
+          general,
+        ]
+      x-enum-varnames:
+        - LookAroundSuggestionCategoryPrReview
+        - LookAroundSuggestionCategoryCiFailure
+        - LookAroundSuggestionCategoryIssueTriage
+        - LookAroundSuggestionCategoryStaleBranch
+        - LookAroundSuggestionCategoryCodeHealth
+        - LookAroundSuggestionCategoryChannelFollowup
+        - LookAroundSuggestionCategoryGeneral
+    LookAroundSuggestionPriority:
+      description: Urgency level of a proactive Look Around suggestion.
+      type: string
+      enum: [low, medium, high, urgent]
+      x-enum-varnames:
+        - LookAroundSuggestionPriorityLow
+        - LookAroundSuggestionPriorityMedium
+        - LookAroundSuggestionPriorityHigh
+        - LookAroundSuggestionPriorityUrgent
+    LookAroundSuggestionStatus:
+      description: Lifecycle state of an Agent Look Around suggestion.
+      type: string
+      enum: [open, promoted, dismissed, snoozed]
+      x-enum-varnames:
+        - LookAroundSuggestionStatusOpen
+        - LookAroundSuggestionStatusPromoted
+        - LookAroundSuggestionStatusDismissed
+        - LookAroundSuggestionStatusSnoozed
+    LookAroundSuggestionCreateOutcome:
+      description: Result of recording a suggestion during a Look Around sweep.
+      type: string
+      enum: [created, updated, skipped_dismissed, capped]
+      x-enum-varnames:
+        - LookAroundSuggestionCreateOutcomeCreated
+        - LookAroundSuggestionCreateOutcomeUpdated
+        - LookAroundSuggestionCreateOutcomeSkippedDismissed
+        - LookAroundSuggestionCreateOutcomeCapped
+    AgentLookAroundConfig:
+      description: Proactive read-only Look Around sweep configuration and runtime health for one Agent.
+      type: object
+      additionalProperties: false
+      required:
+        - agent_actor_id
+        - enabled
+        - cadence_preset
+        - interval_hours
+        - weekdays_only
+        - active_hours_start
+        - active_hours_end
+        - timezone
+        - max_duration_sec
+        - max_active_suggestions
+        - featured_suggestions_limit
+        - consecutive_failures
+        - scope_repos
+        - scope_channels
+        - policy_mode
+        - last_status
+      properties:
+        agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        enabled:
+          type: boolean
+        cadence_preset:
+          $ref: "#/components/schemas/LookAroundCadencePreset"
+        interval_hours:
+          type: integer
+          minimum: 1
+          maximum: 168
+        weekdays_only:
+          type: boolean
+        active_hours_start:
+          type: integer
+          minimum: 0
+          maximum: 23
+        active_hours_end:
+          type: integer
+          minimum: 1
+          maximum: 24
+        timezone:
+          type: string
+          minLength: 1
+          maxLength: 128
+        max_duration_sec:
+          type: integer
+          minimum: 60
+          maximum: 1800
+        max_active_suggestions:
+          type: integer
+          minimum: 1
+          maximum: 20
+        featured_suggestions_limit:
+          type: integer
+          minimum: 1
+          maximum: 10
+        consecutive_failures:
+          type: integer
+          minimum: 0
+        auto_disabled_at:
+          type: string
+          format: date-time
+        auto_disabled_reason:
+          type: string
+          maxLength: 500
+        scope_repos:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            minLength: 1
+            maxLength: 200
+        scope_channels:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            minLength: 1
+            maxLength: 200
+        policy_mode:
+          type: string
+          enum: [read_only_sweep]
+        next_run_at:
+          type: string
+          format: date-time
+        last_run_at:
+          type: string
+          format: date-time
+        last_status:
+          $ref: "#/components/schemas/LookAroundLastStatus"
+        last_error:
+          type: string
+          maxLength: 1000
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    AgentLookAroundConfigUpdateRequest:
+      description: Partial update to an Agent's Look Around configuration.
+      type: object
+      additionalProperties: false
+      properties:
+        enabled:
+          type: boolean
+        cadence_preset:
+          $ref: "#/components/schemas/LookAroundCadencePreset"
+        interval_hours:
+          type: integer
+          minimum: 1
+          maximum: 168
+        weekdays_only:
+          type: boolean
+        active_hours_start:
+          type: integer
+          minimum: 0
+          maximum: 23
+        active_hours_end:
+          type: integer
+          minimum: 1
+          maximum: 24
+        timezone:
+          type: string
+          minLength: 1
+          maxLength: 128
+        max_duration_sec:
+          type: integer
+          minimum: 60
+          maximum: 1800
+        max_active_suggestions:
+          type: integer
+          minimum: 1
+          maximum: 20
+        featured_suggestions_limit:
+          type: integer
+          minimum: 1
+          maximum: 10
+        scope_repos:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            minLength: 1
+            maxLength: 200
+        scope_channels:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            minLength: 1
+            maxLength: 200
+    AgentLookAroundRunResponse:
+      description: Dispatch receipt for an on-demand read-only Look Around sweep.
+      type: object
+      additionalProperties: false
+      required:
+        - run_id
+        - status
+        - policy_mode
+        - triggered_at
+        - config
+      properties:
+        run_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        status:
+          $ref: "#/components/schemas/LookAroundLastStatus"
+        policy_mode:
+          type: string
+          enum: [read_only_sweep]
+        triggered_at:
+          type: string
+          format: date-time
+        config:
+          $ref: "#/components/schemas/AgentLookAroundConfig"
+    AgentLookAroundSuggestion:
+      description: One actionable proposal recorded in an Agent's Suggestions Queue during a read-only sweep.
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - agent_actor_id
+        - title
+        - summary
+        - rationale
+        - category
+        - priority
+        - dedupe_key
+        - status
+        - created_at
+        - updated_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        rationale:
+          type: string
+          maxLength: 4000
+        category:
+          $ref: "#/components/schemas/LookAroundSuggestionCategory"
+        priority:
+          $ref: "#/components/schemas/LookAroundSuggestionPriority"
+        dedupe_key:
+          type: string
+          minLength: 1
+          maxLength: 200
+        source_url:
+          type: string
+          maxLength: 2048
+        status:
+          $ref: "#/components/schemas/LookAroundSuggestionStatus"
+        snoozed_until:
+          type: string
+          format: date-time
+        promoted_work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    AgentLookAroundSuggestionListResponse:
+      description: Suggestions Queue snapshot for one Agent.
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - active_count
+        - max_active_suggestions
+        - featured_suggestions_limit
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentLookAroundSuggestion"
+        active_count:
+          type: integer
+          minimum: 0
+        max_active_suggestions:
+          type: integer
+          minimum: 1
+        featured_suggestions_limit:
+          type: integer
+          minimum: 1
+    AgentLookAroundSuggestionCreateRequest:
+      description: Request from an Agent during a Look Around sweep to record an actionable suggestion.
+      type: object
+      additionalProperties: false
+      required:
+        - title
+        - summary
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        rationale:
+          type: string
+          maxLength: 4000
+        category:
+          $ref: "#/components/schemas/LookAroundSuggestionCategory"
+        priority:
+          $ref: "#/components/schemas/LookAroundSuggestionPriority"
+        dedupe_key:
+          type: string
+          minLength: 1
+          maxLength: 200
+        source_url:
+          type: string
+          maxLength: 2048
+    AgentLookAroundSuggestionCreateResponse:
+      description: Result of recording a Look Around suggestion with deduplication and active cap enforcement.
+      type: object
+      additionalProperties: false
+      required:
+        - outcome
+        - active_count
+        - max_active_suggestions
+      properties:
+        outcome:
+          $ref: "#/components/schemas/LookAroundSuggestionCreateOutcome"
+        suggestion:
+          $ref: "#/components/schemas/AgentLookAroundSuggestion"
+        reason:
+          type: string
+          maxLength: 500
+        active_count:
+          type: integer
+          minimum: 0
+        max_active_suggestions:
+          type: integer
+          minimum: 1
+    AgentLookAroundSuggestionSnoozeRequest:
+      description: Snooze duration or explicit wake timestamp for a Look Around suggestion.
+      type: object
+      additionalProperties: false
+      properties:
+        snoozed_until:
+          type: string
+          format: date-time
+        duration_hours:
+          type: integer
+          minimum: 1
+          maximum: 720
+    AgentLookAroundSuggestionPromoteResponse:
+      description: Result of atomically promoting a Look Around suggestion into a TeamHub WorkItem.
+      type: object
+      additionalProperties: false
+      required:
+        - suggestion
+        - work_item_id
+        - work_item_number
+      properties:
+        suggestion:
+          $ref: "#/components/schemas/AgentLookAroundSuggestion"
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        work_item_number:
+          type: integer
+          minimum: 1

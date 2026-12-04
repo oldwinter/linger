@@ -78,7 +78,7 @@ async function setup(
 }
 
 describe("Agent Info", () => {
-  it("shows Details, Routines, Connectors, and Memory tabs", async () => {
+  it("shows Details, Routines, Look Around, Connectors, and Memory tabs", async () => {
     await setup();
     expect(await screen.findByRole("tab", { name: "Details" })).toBeVisible();
     const tabs = within(
@@ -87,6 +87,7 @@ describe("Agent Info", () => {
     expect(tabs.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
       "Details",
       "Routines",
+      "Look Around",
       "Connectors",
       "Memory",
     ]);
@@ -96,6 +97,13 @@ describe("Agent Info", () => {
       expect(tab).not.toHaveClass("truncate", "w-[92px]");
     }
     expect(tabs.getAllByRole("tab")[0]).not.toHaveClass("flex-1");
+  });
+
+  it("opens the Look Around tab with read-only sweep settings and Suggestions Queue", async () => {
+    await setup();
+    fireEvent.click(await screen.findByRole("tab", { name: "Look Around" }));
+    expect(await screen.findByText("Hard read-only")).toBeVisible();
+    expect(screen.getByText("Suggestions Queue")).toBeVisible();
   });
 
   it("shows Connectors directly without a collapsible section", async () => {

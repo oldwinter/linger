@@ -74,6 +74,36 @@ func (e AgentChangeDecisionViewAction) Valid() bool {
 	}
 }
 
+// Defines values for AgentLookAroundConfigPolicyMode.
+const (
+	AgentLookAroundConfigPolicyModeReadOnlySweep AgentLookAroundConfigPolicyMode = "read_only_sweep"
+)
+
+// Valid indicates whether the value is a known member of the AgentLookAroundConfigPolicyMode enum.
+func (e AgentLookAroundConfigPolicyMode) Valid() bool {
+	switch e {
+	case AgentLookAroundConfigPolicyModeReadOnlySweep:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentLookAroundRunResponsePolicyMode.
+const (
+	AgentLookAroundRunResponsePolicyModeReadOnlySweep AgentLookAroundRunResponsePolicyMode = "read_only_sweep"
+)
+
+// Valid indicates whether the value is a known member of the AgentLookAroundRunResponsePolicyMode enum.
+func (e AgentLookAroundRunResponsePolicyMode) Valid() bool {
+	switch e {
+	case AgentLookAroundRunResponsePolicyModeReadOnlySweep:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentMcpSecretPreviewKind.
 const (
 	Env    AgentMcpSecretPreviewKind = "env"
@@ -3845,6 +3875,138 @@ func (e LocalTtsViewUnavailableReasonCode) Valid() bool {
 	}
 }
 
+// Defines values for LookAroundCadencePreset.
+const (
+	LookAroundCadencePresetCustomHours LookAroundCadencePreset = "custom_hours"
+	LookAroundCadencePresetDaily       LookAroundCadencePreset = "daily"
+	LookAroundCadencePresetWeekdays4h  LookAroundCadencePreset = "weekdays_4h"
+)
+
+// Valid indicates whether the value is a known member of the LookAroundCadencePreset enum.
+func (e LookAroundCadencePreset) Valid() bool {
+	switch e {
+	case LookAroundCadencePresetCustomHours:
+		return true
+	case LookAroundCadencePresetDaily:
+		return true
+	case LookAroundCadencePresetWeekdays4h:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LookAroundLastStatus.
+const (
+	LookAroundLastStatusAutoDisabled LookAroundLastStatus = "auto_disabled"
+	LookAroundLastStatusFailed       LookAroundLastStatus = "failed"
+	LookAroundLastStatusIdle         LookAroundLastStatus = "idle"
+	LookAroundLastStatusQueued       LookAroundLastStatus = "queued"
+	LookAroundLastStatusRunning      LookAroundLastStatus = "running"
+	LookAroundLastStatusSucceeded    LookAroundLastStatus = "succeeded"
+)
+
+// Valid indicates whether the value is a known member of the LookAroundLastStatus enum.
+func (e LookAroundLastStatus) Valid() bool {
+	switch e {
+	case LookAroundLastStatusAutoDisabled:
+		return true
+	case LookAroundLastStatusFailed:
+		return true
+	case LookAroundLastStatusIdle:
+		return true
+	case LookAroundLastStatusQueued:
+		return true
+	case LookAroundLastStatusRunning:
+		return true
+	case LookAroundLastStatusSucceeded:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LookAroundSuggestionCategory.
+const (
+	LookAroundSuggestionCategoryChannelFollowup LookAroundSuggestionCategory = "channel_followup"
+	LookAroundSuggestionCategoryCiFailure       LookAroundSuggestionCategory = "ci_failure"
+	LookAroundSuggestionCategoryCodeHealth      LookAroundSuggestionCategory = "code_health"
+	LookAroundSuggestionCategoryGeneral         LookAroundSuggestionCategory = "general"
+	LookAroundSuggestionCategoryIssueTriage     LookAroundSuggestionCategory = "issue_triage"
+	LookAroundSuggestionCategoryPrReview        LookAroundSuggestionCategory = "pr_review"
+	LookAroundSuggestionCategoryStaleBranch     LookAroundSuggestionCategory = "stale_branch"
+)
+
+// Valid indicates whether the value is a known member of the LookAroundSuggestionCategory enum.
+func (e LookAroundSuggestionCategory) Valid() bool {
+	switch e {
+	case LookAroundSuggestionCategoryChannelFollowup:
+		return true
+	case LookAroundSuggestionCategoryCiFailure:
+		return true
+	case LookAroundSuggestionCategoryCodeHealth:
+		return true
+	case LookAroundSuggestionCategoryGeneral:
+		return true
+	case LookAroundSuggestionCategoryIssueTriage:
+		return true
+	case LookAroundSuggestionCategoryPrReview:
+		return true
+	case LookAroundSuggestionCategoryStaleBranch:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LookAroundSuggestionPriority.
+const (
+	LookAroundSuggestionPriorityHigh   LookAroundSuggestionPriority = "high"
+	LookAroundSuggestionPriorityLow    LookAroundSuggestionPriority = "low"
+	LookAroundSuggestionPriorityMedium LookAroundSuggestionPriority = "medium"
+	LookAroundSuggestionPriorityUrgent LookAroundSuggestionPriority = "urgent"
+)
+
+// Valid indicates whether the value is a known member of the LookAroundSuggestionPriority enum.
+func (e LookAroundSuggestionPriority) Valid() bool {
+	switch e {
+	case LookAroundSuggestionPriorityHigh:
+		return true
+	case LookAroundSuggestionPriorityLow:
+		return true
+	case LookAroundSuggestionPriorityMedium:
+		return true
+	case LookAroundSuggestionPriorityUrgent:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LookAroundSuggestionStatus.
+const (
+	LookAroundSuggestionStatusDismissed LookAroundSuggestionStatus = "dismissed"
+	LookAroundSuggestionStatusOpen      LookAroundSuggestionStatus = "open"
+	LookAroundSuggestionStatusPromoted  LookAroundSuggestionStatus = "promoted"
+	LookAroundSuggestionStatusSnoozed   LookAroundSuggestionStatus = "snoozed"
+)
+
+// Valid indicates whether the value is a known member of the LookAroundSuggestionStatus enum.
+func (e LookAroundSuggestionStatus) Valid() bool {
+	switch e {
+	case LookAroundSuggestionStatusDismissed:
+		return true
+	case LookAroundSuggestionStatusOpen:
+		return true
+	case LookAroundSuggestionStatusPromoted:
+		return true
+	case LookAroundSuggestionStatusSnoozed:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MailCanvasStateStatus.
 const (
 	MailCanvasStateStatusDeclined  MailCanvasStateStatus = "declined"
@@ -6835,22 +6997,22 @@ func (e WorkItemResolution) Valid() bool {
 
 // Defines values for WorkItemState.
 const (
-	InProgress WorkItemState = "in_progress"
-	Open       WorkItemState = "open"
-	Resolved   WorkItemState = "resolved"
-	Waiting    WorkItemState = "waiting"
+	WorkItemStateInProgress WorkItemState = "in_progress"
+	WorkItemStateOpen       WorkItemState = "open"
+	WorkItemStateResolved   WorkItemState = "resolved"
+	WorkItemStateWaiting    WorkItemState = "waiting"
 )
 
 // Valid indicates whether the value is a known member of the WorkItemState enum.
 func (e WorkItemState) Valid() bool {
 	switch e {
-	case InProgress:
+	case WorkItemStateInProgress:
 		return true
-	case Open:
+	case WorkItemStateOpen:
 		return true
-	case Resolved:
+	case WorkItemStateResolved:
 		return true
-	case Waiting:
+	case WorkItemStateWaiting:
 		return true
 	default:
 		return false
@@ -6920,6 +7082,33 @@ func (e ListLibraryDocumentsParamsView) Valid() bool {
 	case Shared:
 		return true
 	case Unfiled:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ListAgentLookAroundSuggestionsParamsStatus.
+const (
+	ListAgentLookAroundSuggestionsParamsStatusAll       ListAgentLookAroundSuggestionsParamsStatus = "all"
+	ListAgentLookAroundSuggestionsParamsStatusDismissed ListAgentLookAroundSuggestionsParamsStatus = "dismissed"
+	ListAgentLookAroundSuggestionsParamsStatusOpen      ListAgentLookAroundSuggestionsParamsStatus = "open"
+	ListAgentLookAroundSuggestionsParamsStatusPromoted  ListAgentLookAroundSuggestionsParamsStatus = "promoted"
+	ListAgentLookAroundSuggestionsParamsStatusSnoozed   ListAgentLookAroundSuggestionsParamsStatus = "snoozed"
+)
+
+// Valid indicates whether the value is a known member of the ListAgentLookAroundSuggestionsParamsStatus enum.
+func (e ListAgentLookAroundSuggestionsParamsStatus) Valid() bool {
+	switch e {
+	case ListAgentLookAroundSuggestionsParamsStatusAll:
+		return true
+	case ListAgentLookAroundSuggestionsParamsStatusDismissed:
+		return true
+	case ListAgentLookAroundSuggestionsParamsStatusOpen:
+		return true
+	case ListAgentLookAroundSuggestionsParamsStatusPromoted:
+		return true
+	case ListAgentLookAroundSuggestionsParamsStatusSnoozed:
 		return true
 	default:
 		return false
@@ -7079,6 +7268,130 @@ type AgentCreatedNotice struct {
 	Agent      ActorRef  `json:"agent"`
 	ApprovedBy *ActorRef `json:"approved_by,omitempty"`
 	Type       string    `json:"type"`
+}
+
+// AgentLookAroundConfig Proactive read-only Look Around sweep configuration and runtime health for one Agent.
+type AgentLookAroundConfig struct {
+	ActiveHoursEnd   int `json:"active_hours_end"`
+	ActiveHoursStart int `json:"active_hours_start"`
+
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId       Id         `json:"agent_actor_id"`
+	AutoDisabledAt     *time.Time `json:"auto_disabled_at,omitempty"`
+	AutoDisabledReason *string    `json:"auto_disabled_reason,omitempty"`
+
+	// CadencePreset Schedule preset controlling how often an Agent runs Look Around sweeps.
+	CadencePreset            LookAroundCadencePreset `json:"cadence_preset"`
+	ConsecutiveFailures      int                     `json:"consecutive_failures"`
+	CreatedAt                *time.Time              `json:"created_at,omitempty"`
+	Enabled                  bool                    `json:"enabled"`
+	FeaturedSuggestionsLimit int                     `json:"featured_suggestions_limit"`
+	IntervalHours            int                     `json:"interval_hours"`
+	LastError                *string                 `json:"last_error,omitempty"`
+	LastRunAt                *time.Time              `json:"last_run_at,omitempty"`
+
+	// LastStatus Outcome state of the latest Look Around sweep execution.
+	LastStatus           LookAroundLastStatus            `json:"last_status"`
+	MaxActiveSuggestions int                             `json:"max_active_suggestions"`
+	MaxDurationSec       int                             `json:"max_duration_sec"`
+	NextRunAt            *time.Time                      `json:"next_run_at,omitempty"`
+	PolicyMode           AgentLookAroundConfigPolicyMode `json:"policy_mode"`
+	ScopeChannels        []string                        `json:"scope_channels"`
+	ScopeRepos           []string                        `json:"scope_repos"`
+	Timezone             string                          `json:"timezone"`
+	UpdatedAt            *time.Time                      `json:"updated_at,omitempty"`
+	WeekdaysOnly         bool                            `json:"weekdays_only"`
+}
+
+// AgentLookAroundConfigPolicyMode defines model for AgentLookAroundConfig.PolicyMode.
+type AgentLookAroundConfigPolicyMode string
+
+// AgentLookAroundConfigUpdateRequest Partial update to an Agent's Look Around configuration.
+type AgentLookAroundConfigUpdateRequest struct {
+	ActiveHoursEnd   *int `json:"active_hours_end,omitempty"`
+	ActiveHoursStart *int `json:"active_hours_start,omitempty"`
+
+	// CadencePreset Schedule preset controlling how often an Agent runs Look Around sweeps.
+	CadencePreset            *LookAroundCadencePreset `json:"cadence_preset,omitempty"`
+	Enabled                  *bool                    `json:"enabled,omitempty"`
+	FeaturedSuggestionsLimit *int                     `json:"featured_suggestions_limit,omitempty"`
+	IntervalHours            *int                     `json:"interval_hours,omitempty"`
+	MaxActiveSuggestions     *int                     `json:"max_active_suggestions,omitempty"`
+	MaxDurationSec           *int                     `json:"max_duration_sec,omitempty"`
+	ScopeChannels            *[]string                `json:"scope_channels,omitempty"`
+	ScopeRepos               *[]string                `json:"scope_repos,omitempty"`
+	Timezone                 *string                  `json:"timezone,omitempty"`
+	WeekdaysOnly             *bool                    `json:"weekdays_only,omitempty"`
+}
+
+// AgentLookAroundRunResponse Dispatch receipt for an on-demand read-only Look Around sweep.
+type AgentLookAroundRunResponse struct {
+	// Config Proactive read-only Look Around sweep configuration and runtime health for one Agent.
+	Config     AgentLookAroundConfig                `json:"config"`
+	PolicyMode AgentLookAroundRunResponsePolicyMode `json:"policy_mode"`
+
+	// RunId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RunId Id `json:"run_id"`
+
+	// Status Outcome state of the latest Look Around sweep execution.
+	Status      LookAroundLastStatus `json:"status"`
+	TriggeredAt time.Time            `json:"triggered_at"`
+}
+
+// AgentLookAroundRunResponsePolicyMode defines model for AgentLookAroundRunResponse.PolicyMode.
+type AgentLookAroundRunResponsePolicyMode string
+
+// AgentLookAroundSuggestion One actionable proposal recorded in an Agent's Suggestions Queue during a read-only sweep.
+type AgentLookAroundSuggestion struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId Id `json:"agent_actor_id"`
+
+	// Category Domain category of a proactive Look Around suggestion.
+	Category  LookAroundSuggestionCategory `json:"category"`
+	CreatedAt time.Time                    `json:"created_at"`
+	DedupeKey string                       `json:"dedupe_key"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// Priority Urgency level of a proactive Look Around suggestion.
+	Priority LookAroundSuggestionPriority `json:"priority"`
+
+	// PromotedWorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	PromotedWorkItemId *Id        `json:"promoted_work_item_id,omitempty"`
+	Rationale          string     `json:"rationale"`
+	SnoozedUntil       *time.Time `json:"snoozed_until,omitempty"`
+	SourceUrl          *string    `json:"source_url,omitempty"`
+
+	// Status Lifecycle state of an Agent Look Around suggestion.
+	Status    LookAroundSuggestionStatus `json:"status"`
+	Summary   string                     `json:"summary"`
+	Title     string                     `json:"title"`
+	UpdatedAt time.Time                  `json:"updated_at"`
+}
+
+// AgentLookAroundSuggestionListResponse Suggestions Queue snapshot for one Agent.
+type AgentLookAroundSuggestionListResponse struct {
+	ActiveCount              int                         `json:"active_count"`
+	FeaturedSuggestionsLimit int                         `json:"featured_suggestions_limit"`
+	Items                    []AgentLookAroundSuggestion `json:"items"`
+	MaxActiveSuggestions     int                         `json:"max_active_suggestions"`
+}
+
+// AgentLookAroundSuggestionPromoteResponse Result of atomically promoting a Look Around suggestion into a TeamHub WorkItem.
+type AgentLookAroundSuggestionPromoteResponse struct {
+	// Suggestion One actionable proposal recorded in an Agent's Suggestions Queue during a read-only sweep.
+	Suggestion AgentLookAroundSuggestion `json:"suggestion"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId     Id  `json:"work_item_id"`
+	WorkItemNumber int `json:"work_item_number"`
+}
+
+// AgentLookAroundSuggestionSnoozeRequest Snooze duration or explicit wake timestamp for a Look Around suggestion.
+type AgentLookAroundSuggestionSnoozeRequest struct {
+	DurationHours *int       `json:"duration_hours,omitempty"`
+	SnoozedUntil  *time.Time `json:"snoozed_until,omitempty"`
 }
 
 // AgentMcpSecretPreview Redacted summary of one stored secret header or environment variable. Plaintext secret values are never returned by public or Agent APIs.
@@ -11068,6 +11381,21 @@ type LoginRequest struct {
 	Identifier string  `json:"identifier"`
 	Password   *string `json:"password,omitempty"`
 }
+
+// LookAroundCadencePreset Schedule preset controlling how often an Agent runs Look Around sweeps.
+type LookAroundCadencePreset string
+
+// LookAroundLastStatus Outcome state of the latest Look Around sweep execution.
+type LookAroundLastStatus string
+
+// LookAroundSuggestionCategory Domain category of a proactive Look Around suggestion.
+type LookAroundSuggestionCategory string
+
+// LookAroundSuggestionPriority Urgency level of a proactive Look Around suggestion.
+type LookAroundSuggestionPriority string
+
+// LookAroundSuggestionStatus Lifecycle state of an Agent Look Around suggestion.
+type LookAroundSuggestionStatus string
 
 // MailCanvasState defines model for MailCanvasState.
 type MailCanvasState struct {
@@ -15591,6 +15919,14 @@ type GetTenantAgentAvatarImageParams struct {
 	IfNoneMatch *string `json:"If-None-Match,omitempty"`
 }
 
+// ListAgentLookAroundSuggestionsParams defines parameters for ListAgentLookAroundSuggestions.
+type ListAgentLookAroundSuggestionsParams struct {
+	Status *ListAgentLookAroundSuggestionsParamsStatus `form:"status,omitempty" json:"status,omitempty"`
+}
+
+// ListAgentLookAroundSuggestionsParamsStatus defines parameters for ListAgentLookAroundSuggestions.
+type ListAgentLookAroundSuggestionsParamsStatus string
+
 // ListTenantAgentMemoryHistoryParams defines parameters for ListTenantAgentMemoryHistory.
 type ListTenantAgentMemoryHistoryParams struct {
 	Cursor *string `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -16078,6 +16414,12 @@ type UpdateTenantAgentJSONRequestBody = TenantAgentUpdateRequest
 
 // UpdateTenantAgentAvatarJSONRequestBody defines body for UpdateTenantAgentAvatar for application/json ContentType.
 type UpdateTenantAgentAvatarJSONRequestBody = TenantAgentAvatarUpdateRequest
+
+// UpdateAgentLookAroundConfigJSONRequestBody defines body for UpdateAgentLookAroundConfig for application/json ContentType.
+type UpdateAgentLookAroundConfigJSONRequestBody = AgentLookAroundConfigUpdateRequest
+
+// SnoozeAgentLookAroundSuggestionJSONRequestBody defines body for SnoozeAgentLookAroundSuggestion for application/json ContentType.
+type SnoozeAgentLookAroundSuggestionJSONRequestBody = AgentLookAroundSuggestionSnoozeRequest
 
 // CreateAgentMcpServerJSONRequestBody defines body for CreateAgentMcpServer for application/json ContentType.
 type CreateAgentMcpServerJSONRequestBody = AgentMcpServerCreateRequest

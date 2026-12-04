@@ -358,6 +358,27 @@ export const commandExamples: Record<string, string[]> = {
   ],
   get_account_profile: [],
   update_account_profile: ["--name", "Alice", "--organization", "Acme"],
+  get_look_around_config: [],
+  update_look_around_config: [
+    "--on",
+    "--preset",
+    "weekdays_4h",
+    "--repo",
+    "oldwinter/linger",
+  ],
+  list_look_around_suggestions: ["--status", "open"],
+  create_look_around_suggestion: [
+    "--title",
+    "Review stalled PR #252",
+    "--summary",
+    "PR has been open for 3 days with passing CI.",
+    "--category",
+    "pr_review",
+    "--priority",
+    "high",
+    "--source-url",
+    "https://github.com/oldwinter/linger/pull/252",
+  ],
 };
 
 export const fileExamples = [

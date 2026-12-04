@@ -26,10 +26,11 @@ type Action struct {
 }
 
 type Environment struct {
-	RuntimeVersion string `json:"runtime_version,omitempty"`
-	Platform       string `json:"platform,omitempty"`
-	Sandbox        string `json:"sandbox,omitempty"`
-	Workspace      string `json:"workspace,omitempty"`
+	RuntimeVersion string     `json:"runtime_version,omitempty"`
+	Platform       string     `json:"platform,omitempty"`
+	Sandbox        string     `json:"sandbox,omitempty"`
+	Workspace      string     `json:"workspace,omitempty"`
+	PolicyMode     PolicyMode `json:"policy_mode,omitempty"`
 }
 
 // TranscriptEntry is one recent assistant message or tool call/result from

@@ -5993,6 +5993,130 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/agents/{agentId}/look-around": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read an Agent's Look Around proactive sweep configuration and health status. */
+    get: operations["getAgentLookAroundConfig"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Update an Agent's Look Around sweep cadence, scope, or enabled state. */
+    patch: operations["updateAgentLookAroundConfig"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/look-around/run": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Trigger an on-demand hard read-only Look Around sweep for the Agent. */
+    post: operations["triggerAgentLookAroundRun"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List Look Around suggestions queued for an Agent. */
+    get: operations["listAgentLookAroundSuggestions"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/promote": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+        suggestionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Atomically promote a Look Around suggestion into a TeamHub WorkItem assigned to the Agent. */
+    post: operations["promoteAgentLookAroundSuggestion"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/dismiss": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+        suggestionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Dismiss a Look Around suggestion so future sweeps skip its dedupe key. */
+    post: operations["dismissAgentLookAroundSuggestion"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/snooze": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+        suggestionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Temporarily snooze a Look Around suggestion until a future timestamp. */
+    post: operations["snoozeAgentLookAroundSuggestion"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -12865,6 +12989,140 @@ export interface components {
     };
     TenantSharedMcpServerListResponse: {
       servers: components["schemas"]["AgentMcpServer"][];
+    };
+    /**
+     * @description Schedule preset controlling how often an Agent runs Look Around sweeps.
+     * @enum {string}
+     */
+    LookAroundCadencePreset: "weekdays_4h" | "daily" | "custom_hours";
+    /**
+     * @description Outcome state of the latest Look Around sweep execution.
+     * @enum {string}
+     */
+    LookAroundLastStatus:
+      | "idle"
+      | "queued"
+      | "running"
+      | "succeeded"
+      | "failed"
+      | "auto_disabled";
+    /** @description Proactive read-only Look Around sweep configuration and runtime health for one Agent. */
+    AgentLookAroundConfig: {
+      agent_actor_id: components["schemas"]["Id"];
+      enabled: boolean;
+      cadence_preset: components["schemas"]["LookAroundCadencePreset"];
+      interval_hours: number;
+      weekdays_only: boolean;
+      active_hours_start: number;
+      active_hours_end: number;
+      timezone: string;
+      max_duration_sec: number;
+      max_active_suggestions: number;
+      featured_suggestions_limit: number;
+      consecutive_failures: number;
+      /** Format: date-time */
+      auto_disabled_at?: string;
+      auto_disabled_reason?: string;
+      scope_repos: string[];
+      scope_channels: string[];
+      /** @enum {string} */
+      policy_mode: "read_only_sweep";
+      /** Format: date-time */
+      next_run_at?: string;
+      /** Format: date-time */
+      last_run_at?: string;
+      last_status: components["schemas"]["LookAroundLastStatus"];
+      last_error?: string;
+      /** Format: date-time */
+      created_at?: string;
+      /** Format: date-time */
+      updated_at?: string;
+    };
+    /** @description Partial update to an Agent's Look Around configuration. */
+    AgentLookAroundConfigUpdateRequest: {
+      enabled?: boolean;
+      cadence_preset?: components["schemas"]["LookAroundCadencePreset"];
+      interval_hours?: number;
+      weekdays_only?: boolean;
+      active_hours_start?: number;
+      active_hours_end?: number;
+      timezone?: string;
+      max_duration_sec?: number;
+      max_active_suggestions?: number;
+      featured_suggestions_limit?: number;
+      scope_repos?: string[];
+      scope_channels?: string[];
+    };
+    /** @description Dispatch receipt for an on-demand read-only Look Around sweep. */
+    AgentLookAroundRunResponse: {
+      run_id: components["schemas"]["Id"];
+      status: components["schemas"]["LookAroundLastStatus"];
+      /** @enum {string} */
+      policy_mode: "read_only_sweep";
+      /** Format: date-time */
+      triggered_at: string;
+      config: components["schemas"]["AgentLookAroundConfig"];
+    };
+    /**
+     * @description Domain category of a proactive Look Around suggestion.
+     * @enum {string}
+     */
+    LookAroundSuggestionCategory:
+      | "pr_review"
+      | "ci_failure"
+      | "issue_triage"
+      | "stale_branch"
+      | "code_health"
+      | "channel_followup"
+      | "general";
+    /**
+     * @description Urgency level of a proactive Look Around suggestion.
+     * @enum {string}
+     */
+    LookAroundSuggestionPriority: "low" | "medium" | "high" | "urgent";
+    /**
+     * @description Lifecycle state of an Agent Look Around suggestion.
+     * @enum {string}
+     */
+    LookAroundSuggestionStatus: "open" | "promoted" | "dismissed" | "snoozed";
+    /** @description One actionable proposal recorded in an Agent's Suggestions Queue during a read-only sweep. */
+    AgentLookAroundSuggestion: {
+      id: components["schemas"]["Id"];
+      agent_actor_id: components["schemas"]["Id"];
+      title: string;
+      summary: string;
+      rationale: string;
+      category: components["schemas"]["LookAroundSuggestionCategory"];
+      priority: components["schemas"]["LookAroundSuggestionPriority"];
+      dedupe_key: string;
+      source_url?: string;
+      status: components["schemas"]["LookAroundSuggestionStatus"];
+      /** Format: date-time */
+      snoozed_until?: string;
+      promoted_work_item_id?: components["schemas"]["Id"];
+      /** Format: date-time */
+      created_at: string;
+      /** Format: date-time */
+      updated_at: string;
+    };
+    /** @description Suggestions Queue snapshot for one Agent. */
+    AgentLookAroundSuggestionListResponse: {
+      items: components["schemas"]["AgentLookAroundSuggestion"][];
+      active_count: number;
+      max_active_suggestions: number;
+      featured_suggestions_limit: number;
+    };
+    /** @description Result of atomically promoting a Look Around suggestion into a TeamHub WorkItem. */
+    AgentLookAroundSuggestionPromoteResponse: {
+      suggestion: components["schemas"]["AgentLookAroundSuggestion"];
+      work_item_id: components["schemas"]["Id"];
+      work_item_number: number;
+    };
+    /** @description Snooze duration or explicit wake timestamp for a Look Around suggestion. */
+    AgentLookAroundSuggestionSnoozeRequest: {
+      /** Format: date-time */
+      snoozed_until?: string;
+      duration_hours?: number;
     };
     /** @description WebRTC audio statistics the browser observed since its previous audio_stats report, as deltas rather than cumulative totals. Reply fields come from the reply track's inbound-rtp stats and packets_sent from the microphone's outbound-rtp stats; a field is absent when the browser does not report it, a replaced reply or microphone track counts from zero, and a counter that went down (packets_lost after late packets) reports 0. No audio or text. */
     VoiceLiveAudioStats: {
@@ -23645,6 +23903,206 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  getAgentLookAroundConfig: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current Look Around configuration for the Agent. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLookAroundConfig"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateAgentLookAroundConfig: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentLookAroundConfigUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Look Around configuration. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLookAroundConfig"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  triggerAgentLookAroundRun: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Read-only Look Around sweep accepted and dispatched. */
+      202: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLookAroundRunResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  listAgentLookAroundSuggestions: {
+    parameters: {
+      query?: {
+        status?: "open" | "promoted" | "dismissed" | "snoozed" | "all";
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Suggestions Queue for the Agent. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLookAroundSuggestionListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  promoteAgentLookAroundSuggestion: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+        suggestionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Suggestion promoted and linked to the newly created WorkItem. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLookAroundSuggestionPromoteResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  dismissAgentLookAroundSuggestion: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+        suggestionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Dismissed suggestion record. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLookAroundSuggestion"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  snoozeAgentLookAroundSuggestion: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+        suggestionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["AgentLookAroundSuggestionSnoozeRequest"];
+      };
+    };
+    responses: {
+      /** @description Snoozed suggestion record. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLookAroundSuggestion"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
     };
   };
 }

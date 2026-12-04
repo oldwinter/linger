@@ -1705,6 +1705,10 @@ export interface ContextRunContext {
    * Continue the exact native session of this Run after a confirmed scheduler cancellation.
    */
   resume_after_yield?: boolean;
+  /**
+   * Hard local permission policy mode enforced by the Daemon for this Run. read_only_sweep restricts execution to read-only file inspection, strict allowlisted read-only git/gh/teamhub commands, and suggestion creation.
+   */
+  policy_mode?: "default" | "read_only_sweep";
   execution_run_ref: Id;
   /**
    * @maxItems 1024

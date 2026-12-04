@@ -52,6 +52,10 @@ type Reviewer struct {
 	// ScriptScope is the ScriptScope of the Run's Agent and Context; a Skill
 	// script run_script allows runs only in that scope.
 	ScriptScope string
+	// Mode selects a hard local policy mode for this Run. When set to
+	// PolicyModeReadOnlySweep, Review enforces deterministic code-level
+	// read-only restrictions without consulting Requester or prompt rules.
+	Mode PolicyMode
 
 	mu sync.Mutex
 	// reuse holds the desktop navigation shapes (GUIReuseKey) the judge
@@ -121,6 +125,9 @@ func (r *Reviewer) ApprovedComputerAppList() []string {
 // hands it to a pane. Every failure answers Unavailable: the Runtime must not
 // run a call nobody judged.
 func (r *Reviewer) Review(ctx context.Context, request Request) Verdict {
+	if r != nil && r.PolicyMode() == PolicyModeReadOnlySweep {
+		return EvaluateReadOnlySweep(request, r.Environment.Workspace)
+	}
 	var computerTarget *Desktop
 	perAppComputerGate := false
 	if strings.HasPrefix(request.Action.Tool, "mcp__computer__") {
