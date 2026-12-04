@@ -10,6 +10,7 @@ import { MemoryRouter } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { localModelsQueryKey } from "@/features/local-models/local-models-queries";
 import {
   gb,
   labView,
@@ -687,6 +688,319 @@ describe("Direct Agent runtime settings", () => {
       ),
     );
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it.each([
+    {
+      expectedButtonName: "Switch model (current: Neon)",
+      expectedEffort: "Extra high",
+      expectedLabel: "Neon",
+      expectedTitle: "Switch model (current: Neon, Extra high)",
+      model: "neon",
+      reasoningEffort: "xhigh" as const,
+      runtimeType: "antigravity" as const,
+    },
+    {
+      expectedButtonName: "Switch model (current: Claude Sonnet 4.6)",
+      expectedLabel: "Claude Sonnet 4.6",
+      expectedTitle: "Switch model (current: Claude Sonnet 4.6)",
+      model: "claude-sonnet-4-6",
+      runtimeType: "claude" as const,
+    },
+    {
+      expectedButtonName: "Switch model (current: 5.4 Sol)",
+      expectedEffort: "Medium",
+      expectedLabel: "5.4 Sol",
+      expectedTitle: "Switch model (current: 5.4 Sol, Medium)",
+      model: "gpt-5.4",
+      reasoningEffort: "medium" as const,
+      runtimeType: "codex" as const,
+    },
+    {
+      expectedButtonName: "Switch model (current: GPT-5.4)",
+      expectedLabel: "GPT-5.4",
+      expectedTitle: "Switch model (current: GPT-5.4)",
+      model: "localmodels-byok/gpt-5.4",
+      runtimeType: "pi" as const,
+    },
+  ])(
+    "ignores cached uninstalled Inkling 2 Mini entries for $runtimeType ($model) agents",
+    async ({
+      expectedButtonName,
+      expectedEffort,
+      expectedLabel,
+      expectedTitle,
+      model,
+      reasoningEffort,
+      runtimeType,
+    }) => {
+      const polyPiModel =
+        "localmodels-lib-inkling-2-mini-q4-poly/Inkling-2-Mini";
+      const agent: TeamHubTenantAgent = {
+        ...localAgent(),
+        runtime: {
+          model,
+          ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+          placement: {
+            computer_id: "computer-mac",
+            runtime_type: runtimeType,
+            type: "local",
+            workspace_grant_id: "grant-1",
+          },
+        },
+      };
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers",
+        () => ({
+          items: [
+            {
+              computer_id: "computer-mac",
+              display_name: "MacBook Pro",
+              platform: "darwin",
+              runtimes: [
+                {
+                  models: [
+                    {
+                      allowed_reasoning_effort: ["medium", "high", "xhigh"],
+                      id: "neon",
+                      label: "Neon",
+                    },
+                  ],
+                  status: "ready",
+                  type: "antigravity",
+                },
+                {
+                  models: [
+                    { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
+                  ],
+                  status: "ready",
+                  type: "claude",
+                },
+                {
+                  models: runtimeModels,
+                  status: "ready",
+                  type: "codex",
+                },
+                {
+                  models: [
+                    {
+                      id: polyPiModel,
+                      label: "Inkling 2 Mini (UD-Q4_K_XL) · PolyStrata",
+                    },
+                    { id: "localmodels-byok/gpt-5.4", label: "GPT-5.4" },
+                  ],
+                  status: "ready",
+                  type: "pi",
+                },
+              ],
+              status: "online",
+              workspace_grants: [
+                {
+                  grant_id: "grant-1",
+                  label: "Workspace",
+                  mode: "workspace-write",
+                },
+              ],
+            },
+          ],
+        }),
+      );
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      queryClient.setQueryData(
+        localModelsQueryKey("tenant-northstar", "computer-mac"),
+        macView({
+          models: [
+            modelView(
+              localModel({
+                display_name: "Inkling 2 Mini",
+                engine: "llama.cpp",
+                engine_label: "llama.cpp b12588 · Metal",
+                fit: "unified",
+                id: "inkling-2-mini:UD-Q4_K_M",
+                memory_bytes: gb(16),
+                name: "Inkling 2 Mini (UD-Q4_K_M)",
+                pi_model: undefined,
+                pool: "unified",
+                quant: "UD-Q4_K_M",
+                state: "absent",
+              }),
+            ),
+            modelView(
+              localModel({
+                context_tokens: 131_072,
+                display_name: "Inkling 2 Mini",
+                engine: "polystrata",
+                engine_display_name: "PolyStrata",
+                engine_label: "PolyStrata 0.2.20-poly.9 · Metal",
+                fit: "unified",
+                id: "inkling-2-mini-q4-poly:UD-Q4_K_XL",
+                memory_bytes: gb(26.2),
+                name: "Inkling 2 Mini (UD-Q4_K_XL) · PolyStrata",
+                pi_model: polyPiModel,
+                pool: "unified",
+                quant: "UD-Q4_K_XL",
+                quant_fidelity: "high_fidelity_compact",
+                state: "loaded",
+              }),
+            ),
+          ],
+        }),
+      );
+
+      render(
+        <MemoryRouter>
+          <QueryClientProvider client={queryClient}>
+            <DirectAgentModelSwitch
+              client={runtime.client}
+              currentActorId="actor-jenny"
+              registration={agent}
+              tenantId="tenant-northstar"
+            />
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+
+      const trigger = await screen.findByRole("button", {
+        name: expectedButtonName,
+      });
+      expect(trigger).toHaveAttribute("title", expectedTitle);
+      expect(within(trigger).getByText(expectedLabel)).toHaveClass(
+        "agent-model-switch-trigger-label",
+      );
+      expect(trigger).not.toHaveTextContent("Inkling 2 Mini");
+      expect(
+        trigger.querySelector(".agent-model-switch-trigger-engine"),
+      ).toBeNull();
+      if (expectedEffort) {
+        expect(within(trigger).getByText(expectedEffort)).toHaveClass(
+          "agent-model-switch-trigger-effort",
+        );
+      }
+    },
+  );
+
+  it("still resolves real local-library Pi models when uninstalled entries precede them in cache", async () => {
+    const polyPiModel = "localmodels-lib-inkling-2-mini-q4-poly/Inkling-2-Mini";
+    const piAgent: TeamHubTenantAgent = {
+      ...localAgent(),
+      runtime: {
+        model: polyPiModel,
+        placement: {
+          computer_id: "computer-mac",
+          runtime_type: "pi",
+          type: "local",
+          workspace_grant_id: "grant-1",
+        },
+        reasoning_effort: "medium",
+      },
+    };
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [
+        {
+          computer_id: "computer-mac",
+          display_name: "MacBook Pro",
+          platform: "darwin",
+          runtimes: [
+            {
+              models: [
+                {
+                  id: polyPiModel,
+                  label: "Inkling 2 Mini (UD-Q4_K_XL) · PolyStrata",
+                },
+              ],
+              status: "ready",
+              type: "pi",
+            },
+          ],
+          status: "online",
+          workspace_grants: [
+            {
+              grant_id: "grant-1",
+              label: "Workspace",
+              mode: "workspace-write",
+            },
+          ],
+        },
+      ],
+    }));
+    const localModelsPayload = macView({
+      models: [
+        modelView(
+          localModel({
+            display_name: "Inkling 2 Mini",
+            engine: "llama.cpp",
+            engine_label: "llama.cpp b12588 · Metal",
+            fit: "unified",
+            id: "inkling-2-mini:UD-Q4_K_M",
+            memory_bytes: gb(16),
+            name: "Inkling 2 Mini (UD-Q4_K_M)",
+            pi_model: undefined,
+            pool: "unified",
+            quant: "UD-Q4_K_M",
+            state: "absent",
+          }),
+        ),
+        modelView(
+          localModel({
+            context_tokens: 131_072,
+            display_name: "Inkling 2 Mini",
+            engine: "polystrata",
+            engine_display_name: "PolyStrata",
+            engine_label: "PolyStrata 0.2.20-poly.9 · Metal",
+            fit: "unified",
+            id: "inkling-2-mini-q4-poly:UD-Q4_K_XL",
+            memory_bytes: gb(26.2),
+            name: "Inkling 2 Mini (UD-Q4_K_XL) · PolyStrata",
+            pi_model: polyPiModel,
+            pool: "unified",
+            quant: "UD-Q4_K_XL",
+            quant_fidelity: "high_fidelity_compact",
+            state: "loaded",
+          }),
+        ),
+      ],
+    });
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models",
+      () => localModelsPayload,
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(
+      localModelsQueryKey("tenant-northstar", "computer-mac"),
+      localModelsPayload,
+    );
+
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <DirectAgentModelSwitch
+            client={runtime.client}
+            currentActorId="actor-jenny"
+            registration={piAgent}
+            tenantId="tenant-northstar"
+          />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const trigger = await screen.findByRole("button", {
+      name: "Switch model (current: Inkling 2 Mini)",
+    });
+    expect(trigger).toHaveTextContent("Inkling 2 Mini · PolyStrata Medium");
+    expect(trigger).toHaveAttribute(
+      "title",
+      "Inkling 2 Mini · High-fidelity compact · UD-Q4_K_XL · PolyStrata · 128K · Loaded",
+    );
   });
 });
 

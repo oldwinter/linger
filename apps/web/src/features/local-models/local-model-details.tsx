@@ -179,8 +179,9 @@ function gatewayFactValue(
   computer: TeamHubLocalComputerPage["items"][number] | undefined,
   t: Translate,
 ): ReactNode {
+  const entryPiModel = normalizeLocalPiModel(entry.model.pi_model);
   // The direct connection label when Pi details are unavailable.
-  if (!computer || !entry.model.pi_model) return t(m.gatewayDirect);
+  if (!computer || !entryPiModel) return t(m.gatewayDirect);
   const piRuntime = computer.runtimes.find((runtime) => runtime.type === "pi");
   if (!piRuntime) {
     return (
@@ -191,11 +192,10 @@ function gatewayFactValue(
   }
   if (piRuntime.status === "ready") {
     if (
-      piRuntime.models.some(
-        (item) =>
-          normalizeLocalPiModel(item.id) ===
-          normalizeLocalPiModel(entry.model.pi_model),
-      )
+      piRuntime.models.some((item) => {
+        const itemPiModel = normalizeLocalPiModel(item.id);
+        return Boolean(itemPiModel) && itemPiModel === entryPiModel;
+      })
     ) {
       return (
         <span className="inline-flex items-center gap-1.5">
