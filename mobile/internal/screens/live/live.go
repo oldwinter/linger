@@ -503,7 +503,7 @@ func (ctl *Controller) viewActiveRuns(c *ui.Context, snap state.Snapshot) {
 		}
 		elapsed := formatElapsedSince(run.CreatedAt)
 
-		card := ui.Column(c.Key(run.RunID)).FillWidth().Background(t.Surface).Radius(10).Padding(13, 14).Gap(9)
+		card := ui.Column(c.Key(run.RunID)).FillWidth().Background(t.Surface).Radius(18).Padding(16, 16).Gap(10)
 		components.ApplyCardElevation(card, t)
 		card.Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(11).Children(func() {
@@ -654,12 +654,12 @@ func renderDelegatedTaskBadge(c *ui.Context, wi api.WorkItem, specialist api.Act
 		"num":   wi.Number,
 		"title": wi.Title,
 	})
-	ui.Row(c).FillWidth().Padding(5, 8).Radius(6).
-		Background(ex.BrandTint).Border(0.75, ex.Brand.Alpha(0.24)).
-		AlignItems(ui.Center).Gap(7).Role(ui.RoleStatus).Label(byLabel).Children(func() {
-		components.AvatarBadge(c, specialist.DisplayName, 20)
+	ui.Row(c).FillWidth().Padding(7, 10).Radius(12).
+		Background(ex.BrandTint).
+		AlignItems(ui.Center).Gap(8).Role(ui.RoleStatus).Label(byLabel).Children(func() {
+		components.AvatarBadge(c, specialist.DisplayName, 22)
 		ui.Column(c).Grow(1).Basis(0).Gap(1).Children(func() {
-			ui.Text(c, byLabel).FontSize(11.5).FontWeight(600).TextColor(ex.Brand).MaxLines(1)
+			ui.Text(c, byLabel).FontSize(12).FontWeight(600).TextColor(ex.BrandText).MaxLines(1)
 			ui.Text(c, taskLabel).FontSize(11).TextColor(t.TextMuted).MaxLines(1)
 		})
 	})

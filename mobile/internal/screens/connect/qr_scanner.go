@@ -286,10 +286,12 @@ func (h *Hub) viewScannerStatusModal(c *ui.Context, snap state.Snapshot, scanSna
 		}
 
 		backdrop.Children(func() {
-			ui.Column(c).Fill().Padding(safeTop+16, safeRight+16, safeBottom+16, safeLeft+16).
-				AlignItems(ui.Center).Justify(ui.Center).Children(func() {
-				card := ui.Column(c).FillWidth().MaxWidth(440).Background(t.Surface).Radius(14).
-					Padding(18, 18).Gap(12)
+			// Anchor card consistently below safeTop so the Close button stays at a stable
+			// Y coordinate across PhaseRequestingPermission -> PhasePermissionDenied transitions.
+			ui.Column(c).Fill().Padding(safeTop+72, safeRight+18, safeBottom+20, safeLeft+18).
+				AlignItems(ui.Center).Justify(ui.Start).Children(func() {
+				card := ui.Column(c).FillWidth().MaxWidth(440).Background(t.Surface).Radius(22).
+					Padding(20, 20).Gap(14)
 				components.ApplyCardElevation(card, t)
 				card.Clicked() // Absorb taps inside card.
 
@@ -313,12 +315,12 @@ func (h *Hub) viewScannerStatusModal(c *ui.Context, snap state.Snapshot, scanSna
 					}
 
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
-						ui.Row(c).Grow(1).Basis(0).AlignItems(ui.Center).Gap(10).Children(func() {
-							ui.Row(c).Size(36, 36).Radius(10).Background(ex.MutedBg).Border(0.75, ex.SubtleBorder).
+						ui.Row(c).Grow(1).Basis(0).AlignItems(ui.Center).Gap(11).Children(func() {
+							ui.Row(c).Size(38, 38).Radius(19).Background(ex.MutedBg).
 								AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
 								theme.IconBox(c, 18, iconCol, iconFn)
 							})
-							ui.Text(c, i18n.T(titleKey)).FontSize(16.5).FontWeight(700).LetterSpacing(-0.2).
+							ui.Text(c, i18n.T(titleKey)).FontSize(17).FontWeight(700).LetterSpacing(-0.25).
 								TextColor(t.Text).Grow(1).Basis(0).MaxLines(2)
 						})
 						closeBtn := components.CompactSecondaryButton(c, i18n.T("common.close"), nil, false)

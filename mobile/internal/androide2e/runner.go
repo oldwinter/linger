@@ -352,30 +352,20 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 				recordPIDs(pids)
 
 				// If denying camera permission opened the in-app recovery modal
-				// ("Camera Access Needed"), capture it and dismiss it cleanly so
+				// ("Camera Access Needed"), capture it and dismiss it reliably so
 				// Connect Hub is foregrounded before the granted-state tap below.
 				closeLabels := LocalizedLabels("common.close", "common.cancel", "nav.back")
-				nodesPostDeny, xmlPostDeny, _ := r.dumpNodes(ctx)
-				if _, stillOnHub := FindNode(nodesPostDeny, NodeQuery{
-					ExactTexts:       scanLabels,
-					PreferClickable:  true,
-					RequireClickable: true,
-				}); !stillOnHub {
+				dismissTimeout := r.Cfg.StepTimeout / 2
+				if dismissTimeout < 8*time.Second {
+					dismissTimeout = 8 * time.Second
+				}
+				if dismissTimeout > 15*time.Second {
+					dismissTimeout = 15 * time.Second
+				}
+				modalObserved, modalArts := r.dismissScannerOverlayToHub(ctx, scanLabels, closeLabels, "02a-camera-recovery-modal", dismissTimeout, true)
+				artifacts = append(artifacts, modalArts...)
+				if modalObserved {
 					metrics["recovery_modal_observed"] = "true"
-					if artsModal, _, modalErr := r.captureAndVerify(ctx, "02a-camera-recovery-modal", xmlPostDeny); modalErr == nil {
-						artifacts = append(artifacts, artsModal...)
-					}
-					if closeBtn, ok := FindNode(nodesPostDeny, NodeQuery{
-						ExactTexts:       closeLabels,
-						PreferClickable:  true,
-						RequireClickable: true,
-					}); ok {
-						bx, by := closeBtn.Bounds.Center()
-						_ = r.ADB.Tap(ctx, bx, by)
-					} else {
-						_ = r.ADB.KeyEvent(ctx, "KEYCODE_BACK")
-					}
-					r.sleep(ctx, r.SettleDelay)
 				} else {
 					metrics["recovery_modal_observed"] = "false"
 				}
@@ -434,24 +424,15 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 				recordPIDs(pids)
 
 				// Forward-compatible cleanup: if a full-screen QR scanner sheet is open,
-				// close it cleanly so subsequent deep-link pairing starts from Connect Hub.
+				// close it reliably so subsequent deep-link pairing starts from Connect Hub.
 				if _, stillOnHub := FindNode(nodesAfterGrantedTap, NodeQuery{
 					ExactTexts:       scanLabels,
 					PreferClickable:  true,
 					RequireClickable: true,
 				}); !stillOnHub {
 					metrics["scanner_overlay_opened"] = "true"
-					if closeBtn, ok := FindNode(nodesAfterGrantedTap, NodeQuery{
-						ExactTexts:       closeLabels,
-						PreferClickable:  true,
-						RequireClickable: true,
-					}); ok {
-						bx, by := closeBtn.Bounds.Center()
-						_ = r.ADB.Tap(ctx, bx, by)
-					} else {
-						_ = r.ADB.KeyEvent(ctx, "KEYCODE_BACK")
-					}
-					r.sleep(ctx, r.SettleDelay)
+					_, overlayArts := r.dismissScannerOverlayToHub(ctx, scanLabels, closeLabels, "", dismissTimeout, false)
+					artifacts = append(artifacts, overlayArts...)
 				} else {
 					metrics["scanner_overlay_opened"] = "false"
 				}
@@ -823,6 +804,100 @@ func (r *Runner) tapNavTab(ctx context.Context, tabKey string, screenH int) erro
 		return r.ADB.Tap(ctx, cx, cy)
 	}
 	return fmt.Errorf("navigation tab %s (%v) not found (visible: %v)", tabKey, labels, VisibleLabels(nodes, 15))
+}
+
+func (r *Runner) dismissScannerOverlayToHub(ctx context.Context, scanLabels, closeLabels []string, capturePrefix string, timeout time.Duration, checkDelayedAppear bool) (bool, []string) {
+	if timeout < 2*time.Second {
+		timeout = 2 * time.Second
+	}
+	var artifacts []string
+	observed := false
+	captured := false
+	confirmedHubOnce := false
+	deadline := time.Now().Add(timeout)
+
+	for attempt := 0; ; attempt++ {
+		nodes, rawXML, err := r.dumpNodes(ctx)
+		if err == nil {
+			if IsPermissionDialogVisible(nodes) {
+				if denyBtn, ok := FindPermissionDenyButton(nodes); ok {
+					dx, dy := denyBtn.Bounds.Center()
+					_ = r.ADB.Tap(ctx, dx, dy)
+				} else {
+					_ = r.ADB.KeyEvent(ctx, "KEYCODE_BACK")
+				}
+				r.sleep(ctx, r.PollInterval)
+				if !time.Now().Before(deadline) {
+					break
+				}
+				continue
+			}
+
+			_, onHub := FindNode(nodes, NodeQuery{
+				ExactTexts:       scanLabels,
+				PreferClickable:  true,
+				RequireClickable: true,
+			})
+			if onHub {
+				if !observed && checkDelayedAppear && !confirmedHubOnce {
+					// Give Android's permission-denial callback one settle beat to mount
+					// the in-app recovery modal before concluding none appeared.
+					confirmedHubOnce = true
+					r.sleep(ctx, r.SettleDelay)
+					continue
+				}
+				break
+			}
+
+			observed = true
+			if !captured && capturePrefix != "" {
+				captured = true
+				if artsModal, _, modalErr := r.captureAndVerify(ctx, capturePrefix, rawXML); modalErr == nil {
+					artifacts = append(artifacts, artsModal...)
+				}
+				// Re-dump fresh bounds after screencap so layout transitions during
+				// capture never cause a tap at stale Close button coordinates.
+				if freshNodes, _, freshErr := r.dumpNodes(ctx); freshErr == nil {
+					nodes = freshNodes
+					if _, nowOnHub := FindNode(nodes, NodeQuery{
+						ExactTexts:       scanLabels,
+						PreferClickable:  true,
+						RequireClickable: true,
+					}); nowOnHub {
+						break
+					}
+				}
+			}
+
+			closeBtn, ok := FindNode(nodes, NodeQuery{
+				ExactTexts:       closeLabels,
+				PreferClickable:  true,
+				RequireClickable: true,
+			})
+			if !ok {
+				closeBtn, ok = FindNode(nodes, NodeQuery{
+					ExactTexts:      closeLabels,
+					PreferClickable: true,
+				})
+			}
+			if ok {
+				bx, by := closeBtn.Bounds.Center()
+				_ = r.ADB.Tap(ctx, bx, by)
+			} else {
+				_ = r.ADB.KeyEvent(ctx, "KEYCODE_BACK")
+			}
+			if ok && attempt > 0 && attempt%2 == 1 {
+				r.sleep(ctx, r.SettleDelay)
+				_ = r.ADB.KeyEvent(ctx, "KEYCODE_BACK")
+			}
+		}
+
+		if !time.Now().Before(deadline) {
+			break
+		}
+		r.sleep(ctx, r.SettleDelay)
+	}
+	return observed, artifacts
 }
 
 func (r *Runner) captureArtifact(ctx context.Context, name, rawXML string) ([]string, error) {

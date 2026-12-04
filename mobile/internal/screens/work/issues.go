@@ -83,7 +83,7 @@ func (s *Screen) viewIssuesSegment(c *ui.Context) {
 							}
 						})
 					})
-					ui.Text(c, wi.Title).FontSize(14.5).FontWeight(500).LetterSpacing(-0.15).LineHeight(1.32).TextColor(t.Text).MaxLines(2)
+					ui.Text(c, wi.Title).FontSize(15.5).FontWeight(600).LetterSpacing(-0.2).LineHeight(1.34).TextColor(t.Text).MaxLines(2)
 					if specialist := wi.DelegatedSpecialist(); specialist != nil {
 						renderDelegatedSpecialistChip(c, wi, *specialist, false)
 					}
@@ -112,14 +112,14 @@ func (s *Screen) viewIssuesSegment(c *ui.Context) {
 				}
 
 				if m.GridColumns < 2 {
-					// Linear grouped issue list on phone: crisp hairline rows inside one card.
+					// Clean grouped issue list on phone: generous rows inside one rounded spatial surface.
 					components.GroupedCard(c, func() {
 						for i, wi := range filtered {
 							wi := wi
 							if i > 0 {
-								components.InsetDivider(c, 14)
+								components.InsetDivider(c, 16)
 							}
-							row := ui.Column(c.Key(wi.ID)).FillWidth().Padding(11, 14).Gap(5).
+							row := ui.Column(c.Key(wi.ID)).FillWidth().Padding(14, 16).Gap(6).
 								Background(t.Surface).
 								Role(ui.RoleButton).Label(i18n.Tf("work.issues.item_a11y", map[string]any{
 								"num":   wi.Number,
@@ -137,10 +137,10 @@ func (s *Screen) viewIssuesSegment(c *ui.Context) {
 						}
 					})
 				} else {
-					layout.TwoColumnCards(c, m.GridColumns, 10, len(filtered), func(i int) {
+					layout.TwoColumnCards(c, m.GridColumns, 12, len(filtered), func(i int) {
 						wi := filtered[i]
-						row := ui.Column(c.Key(wi.ID)).FillWidth().Padding(12, 14).Gap(6).
-							Radius(10).Background(t.Surface).Clip().
+						row := ui.Column(c.Key(wi.ID)).FillWidth().Padding(14, 16).Gap(7).
+							Radius(18).Background(t.Surface).Clip().
 							Role(ui.RoleButton).Label(i18n.Tf("work.issues.item_a11y", map[string]any{
 							"num":   wi.Number,
 							"title": wi.Title,
@@ -166,12 +166,12 @@ func renderDelegatedSpecialistChip(c *ui.Context, wi api.WorkItem, specialist ap
 	t := c.Theme()
 	ex := theme.Extra(t)
 	label := i18n.Tf("work.issues.executing_agent", map[string]any{"name": specialist.DisplayName})
-	ui.Row(c).FillWidth().Padding(4, 8).Radius(6).
-		Background(ex.BrandTint).Border(0.75, ex.Brand.Alpha(0.24)).
-		AlignItems(ui.Center).Gap(6).Role(ui.RoleStatus).Label(label).Children(func() {
-		components.AvatarBadge(c, specialist.DisplayName, 18)
+	ui.Row(c).FillWidth().Padding(6, 10).Radius(12).
+		Background(ex.BrandTint).
+		AlignItems(ui.Center).Gap(7).Role(ui.RoleStatus).Label(label).Children(func() {
+		components.AvatarBadge(c, specialist.DisplayName, 20)
 		ui.Column(c).Grow(1).Basis(0).Gap(1).Children(func() {
-			ui.Text(c, label).FontSize(11.5).FontWeight(600).TextColor(ex.Brand).MaxLines(1)
+			ui.Text(c, label).FontSize(12).FontWeight(600).TextColor(ex.BrandText).MaxLines(1)
 			if showCoordinator && strings.TrimSpace(wi.CreatedBy.DisplayName) != "" {
 				ui.Text(c, i18n.Tf("work.issues.delegated_by", map[string]any{
 					"coordinator": wi.CreatedBy.DisplayName,

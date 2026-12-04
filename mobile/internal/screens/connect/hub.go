@@ -215,7 +215,7 @@ func (h *Hub) View(c *ui.Context) {
 
 	ui.Scroll(c).FillWidth().Grow(1).Basis(0).Children(func() {
 		layout.ReadableWrap(c, m.ReadableMaxWidth, func() {
-			ui.Column(c).FillWidth().Padding(4, 16, 16, 16).Gap(7).Children(func() {
+			ui.Column(c).FillWidth().Padding(2, 16, 16, 16).Gap(8).Children(func() {
 				// Active transient error or status banners (cleared automatically on recovery).
 				if snap.TransientError != "" {
 					components.StatusBanner(c, components.ToneDanger, snap.TransientError, i18n.T("common.dismiss"), func() {
@@ -279,10 +279,17 @@ func (h *Hub) View(c *ui.Context) {
 					renderAppearance()
 				}
 
-				// Footer link to diagnostics.
-				ui.Row(c).FillWidth().Justify(ui.Center).Padding(2, 0).Children(func() {
-					btn := components.SecondaryTouchButton(c, i18n.T("connect.diagnostics_title"), false)
-					btn.FillWidth()
+				// Quiet footer link to diagnostics.
+				ui.Row(c).FillWidth().Justify(ui.Center).Padding(4, 0).Children(func() {
+					btn := ui.Row(c).MinHeight(theme.TouchTarget).Padding(8, 18).Radius(999).
+						AlignItems(ui.Center).Justify(ui.Center).
+						Role(ui.RoleButton).Label(i18n.T("connect.diagnostics_title"))
+					if btn.Pressed() {
+						btn.Background(theme.Extra(t).MutedBg)
+					}
+					btn.Children(func() {
+						ui.Text(c, i18n.T("connect.diagnostics_title")).FontSize(13).FontWeight(500).TextColor(t.TextMuted).NoWrap()
+					})
 					if btn.Clicked() {
 						h.OpenDiagnostics()
 					}
@@ -329,38 +336,47 @@ func (h *Hub) viewConnectionOverviewCard(c *ui.Context, snap state.Snapshot) {
 	tlsPinned := snap.ActiveHost != nil && snap.ActiveHost.TLS && snap.ActiveHost.TLSFingerprint != ""
 	plainHTTP := snap.ActiveHost != nil && !snap.ActiveHost.TLS
 	connected := snap.Phase == state.PhaseConnected
+	ex := theme.Extra(t)
 
-	heroPadV, heroGap := float32(12), float32(8)
+	// Unpaired flagship onboarding masthead: borderless editorial header with ambient radial glow directly on canvas.
 	if snap.ActiveHost == nil {
-		heroPadV, heroGap = 11, 5
+		ui.Row(c).FillWidth().Padding(2, 4, 0, 4).Gap(11).AlignItems(ui.Center).Children(func() {
+			ui.Box(c).Size(48, 48).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
+				p.FillRadialGradient(r, ui.RadialGradient{
+					Stops: []ui.GradientStop{
+						{Color: ex.VoiceGlowInner, At: 0},
+						{Color: ex.VoiceGlowOuter, At: 1},
+					},
+					Oklab: true,
+				}, r.W/2)
+				markSize := float32(36)
+				mx := r.X + (r.W-markSize)/2
+				my := r.Y + (r.H-markSize)/2
+				theme.IconBrandMark(p, ui.Rect{X: mx, Y: my, W: markSize, H: markSize}, t.Text)
+			})
+			ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+				ui.Text(c, title).FontSize(18).FontWeight(700).LetterSpacing(-0.35).TextColor(t.Text)
+				ui.Text(c, subtitle).FontSize(11.5).LineHeight(1.32).TextColor(t.TextMuted)
+			})
+		})
+		return
 	}
-	hero := ui.Column(c).FillWidth().Background(t.Surface).Radius(10).Padding(heroPadV, 14).Gap(heroGap)
+
+	hero := ui.Column(c).FillWidth().Background(t.Surface).Radius(20).Padding(16, 16).Gap(10)
 	components.ApplyCardElevation(hero, t)
 	hero.Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-			if snap.ActiveHost == nil {
-				theme.IconBox(c, 32, t.Accent, theme.IconBrandMark)
-			} else {
-				components.AvatarBadge(c, hostName, 38)
-			}
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+			components.AvatarBadge(c, hostName, 42)
 			ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
-				ui.Text(c, title).FontSize(15.5).FontWeight(600).LetterSpacing(-0.2).TextColor(t.Text).MaxLines(1)
-				if snap.ActiveHost != nil {
-					ui.Text(c, subtitle).FontSize(12.5).LineHeight(1.35).TextColor(t.TextMuted).MaxLines(2)
-				}
+				ui.Text(c, title).FontSize(16.5).FontWeight(600).LetterSpacing(-0.25).TextColor(t.Text).MaxLines(1)
+				ui.Text(c, subtitle).FontSize(12.5).LineHeight(1.35).TextColor(t.TextMuted).MaxLines(2)
 			})
-			if snap.ActiveHost != nil && layout.Of(c).GridColumns < 2 {
+			if layout.Of(c).GridColumns < 2 {
 				components.ConnectionHealthChip(c, hostName, connected, tlsPinned, plainHTTP, snap.RTTMs, func() {
 					h.OpenDiagnostics()
 				})
 			}
 		})
-
-		if snap.ActiveHost == nil {
-			ui.Text(c, subtitle).
-				FontSize(12).LineHeight(1.35).TextColor(t.TextMuted)
-			return
-		}
 
 		ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
 			modeLabel := i18n.T("connect.mode.companion")
@@ -458,15 +474,12 @@ func (h *Hub) viewSavedHosts(c *ui.Context, snap state.Snapshot, busy bool) {
 					},
 				}, func() {
 					ex := theme.Extra(t)
-					borderCol := ex.SubtleBorder
-					borderW := float32(0.75)
-					if isActive {
-						borderCol = t.Accent
-						borderW = 1.25
-					}
-					row := ui.Row(c).FillWidth().MinHeight(58).Padding(10, 12).Gap(10).
-						Radius(8).Background(ex.MutedBg).Border(borderW, borderCol).
+					row := ui.Row(c).FillWidth().MinHeight(62).Padding(12, 14).Gap(12).
+						Radius(14).Background(ex.MutedBg).
 						AlignItems(ui.Center).Role(ui.RoleButton).Label(i18n.Tf("connect.host_a11y", map[string]any{"name": host.Name}))
+					if isActive {
+						row.Border(1.25, ex.Brand.Alpha(0.65))
+					}
 
 					row.Children(func() {
 						components.AvatarBadge(c, host.Name, 38)
@@ -528,15 +541,21 @@ func (h *Hub) viewPairDesktop(c *ui.Context, snap state.Snapshot, busy bool) {
 	ex := theme.Extra(t)
 
 	// 1. Primary above-the-fold CTA: Scan Desktop QR Code.
-	qrCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(10).Padding(12, 14).Gap(8)
+	qrCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(20).Padding(11, 14).Gap(8)
 	components.ApplyCardElevation(qrCard, t)
 	qrCard.Children(func() {
-		ui.Column(c).FillWidth().Gap(2).Children(func() {
-			ui.Text(c, i18n.T("connect.qr_title")).FontSize(14.5).FontWeight(600).LetterSpacing(-0.15).TextColor(t.Text)
-			ui.Text(c, i18n.T("connect.qr_subtitle")).FontSize(12).TextColor(t.TextMuted)
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(11).Children(func() {
+			ui.Row(c).Size(36, 36).Radius(18).Background(ex.BrandTint).
+				AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
+				theme.IconBox(c, 17, ex.BrandText, theme.IconQR)
+			})
+			ui.Column(c).Grow(1).Basis(0).Gap(1.5).Children(func() {
+				ui.Text(c, i18n.T("connect.qr_title")).FontSize(15).FontWeight(600).LetterSpacing(-0.2).TextColor(t.Text)
+				ui.Text(c, i18n.T("connect.qr_subtitle")).FontSize(12).LineHeight(1.3).TextColor(t.TextMuted)
+			})
 		})
 		scanBtn := components.PrimaryTouchButton(c, i18n.T("connect.scan_qr"), busy)
-		scanBtn.FillWidth()
+		scanBtn.FillWidth().MinHeight(46)
 		if scanBtn.Clicked() {
 			h.triggerCameraScan()
 		}
@@ -547,37 +566,39 @@ func (h *Hub) viewPairDesktop(c *ui.Context, snap state.Snapshot, busy bool) {
 	if len(snap.Discovered) > 0 {
 		foundTone = components.ToneBrand
 	}
-	nearbyCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(10).Padding(12, 14).Gap(8)
+	nearbyCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(20).Padding(11, 14).Gap(6)
 	components.ApplyCardElevation(nearbyCard, t)
 	nearbyCard.Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 			ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
-				ui.Text(c, i18n.T("connect.mdns_title")).FontSize(14.5).FontWeight(600).LetterSpacing(-0.15).TextColor(t.Text)
-				ui.Text(c, i18n.T("connect.mdns_subtitle")).FontSize(12).TextColor(t.TextMuted)
+				ui.Text(c, i18n.T("connect.mdns_title")).FontSize(15.5).FontWeight(600).LetterSpacing(-0.2).TextColor(t.Text)
+				ui.Text(c, i18n.T("connect.mdns_subtitle")).FontSize(12.5).LineHeight(1.35).TextColor(t.TextMuted)
 			})
 			components.StatusDotPill(c, i18n.Tf("connect.mdns_found", map[string]any{"count": len(snap.Discovered)}), foundTone)
 		})
 		if len(snap.Discovered) == 0 {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-				theme.IconBox(c, 18, t.TextMuted, theme.IconRadar)
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Padding(4, 0, 0, 0).Children(func() {
+				ui.Row(c).Size(32, 32).Radius(16).Background(ex.MutedBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
+					theme.IconBox(c, 16, t.TextMuted, theme.IconRadar)
+				})
 				ui.Text(c, i18n.T("connect.mdns_empty")).
-					Grow(1).Basis(0).FontSize(12.5).LineHeight(1.3).TextColor(t.TextMuted)
+					Grow(1).Basis(0).FontSize(12.5).LineHeight(1.4).TextColor(t.TextMuted)
 			})
 		} else {
 			ui.Column(c).FillWidth().Gap(0).Children(func() {
 				for _, dh := range snap.Discovered {
 					dh := dh
 					components.InsetDivider(c, 0)
-					ui.Row(c.Key(dh.HostID)).FillWidth().MinHeight(60).Padding(10, 0).Gap(10).
+					ui.Row(c.Key(dh.HostID)).FillWidth().MinHeight(64).Padding(12, 0).Gap(12).
 						AlignItems(ui.Center).Children(func() {
-						ui.Row(c).Size(34, 34).Radius(8).Background(ex.MutedBg).Border(0.75, ex.SubtleBorder).
+						ui.Row(c).Size(38, 38).Radius(19).Background(ex.MutedBg).
 							AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
-							theme.IconBox(c, 17, t.TextMuted, theme.IconHost)
+							theme.IconBox(c, 18, t.Text, theme.IconHost)
 						})
 						ui.Column(c).Grow(1).Basis(0).Gap(3).Children(func() {
-							ui.Text(c, dh.Name).FontSize(14).FontWeight(600).TextColor(t.Text).MaxLines(1)
-							ui.Text(c, dh.BaseURL()).FontSize(11.5).TextColor(t.TextMuted).MaxLines(1)
-							ui.Row(c).Wrap().Gap(5).Children(func() {
+							ui.Text(c, dh.Name).FontSize(15).FontWeight(600).TextColor(t.Text).MaxLines(1)
+							ui.Text(c, dh.BaseURL()).FontSize(12).TextColor(t.TextMuted).MaxLines(1)
+							ui.Row(c).Wrap().Gap(6).Children(func() {
 								if dh.TLS {
 									components.StatusDotPill(c, i18n.T("connect.tls13"), components.ToneSuccess)
 								} else {
@@ -605,21 +626,21 @@ func (h *Hub) viewPairDesktop(c *ui.Context, snap state.Snapshot, busy bool) {
 	h.mu.Lock()
 	advOpen := h.advancedOpen
 	h.mu.Unlock()
-	advCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(10).Padding(6, 14).Gap(8)
+	advCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(20).Padding(6, 14).Gap(6)
 	components.ApplyCardElevation(advCard, t)
 	advCard.Children(func() {
-		toggle := ui.Row(c).FillWidth().MinHeight(44).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).
+		toggle := ui.Row(c).FillWidth().MinHeight(46).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).
 			Role(ui.RoleButton).Label(i18n.T("connect.advanced_toggle"))
 		toggle.Children(func() {
 			ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
-				ui.Text(c, i18n.T("connect.advanced_toggle")).FontSize(14.5).FontWeight(600).LetterSpacing(-0.15).TextColor(t.Text)
-				ui.Text(c, i18n.T("connect.advanced_subtitle")).FontSize(12).TextColor(t.TextMuted)
+				ui.Text(c, i18n.T("connect.advanced_toggle")).FontSize(15).FontWeight(600).LetterSpacing(-0.18).TextColor(t.Text)
+				ui.Text(c, i18n.T("connect.advanced_subtitle")).FontSize(12.5).LineHeight(1.35).TextColor(t.TextMuted)
 			})
-			chev := "\u25b8"
 			if advOpen {
-				chev = "\u25be"
+				ui.Text(c, "\u25be").FontSize(15).TextColor(t.TextMuted).NoWrap()
+			} else {
+				theme.IconBox(c, 16, ex.TextSubtle, theme.IconChevronRight)
 			}
-			ui.Text(c, chev).FontSize(14).TextColor(t.TextMuted).NoWrap()
 		})
 		if toggle.Clicked() {
 			h.mu.Lock()

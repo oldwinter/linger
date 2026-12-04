@@ -75,16 +75,12 @@ func (s *Screen) viewLaunchSheet(c *ui.Context, machines []herdr.MachineView) {
 									tpl := tpl
 									selected := s.launchTemplate == tpl.Name
 									bg := ex.MutedBg
-									borderCol := ex.SubtleBorder
-									borderW := float32(0.75)
-									if selected {
-										bg = ex.BrandTint
-										borderCol = ex.Brand
-										borderW = 1.25
-									}
-									row := ui.Row(c.Key("tpl_"+tpl.Name)).FillWidth().MinHeight(54).Padding(10, 12).Radius(12).
-										Background(bg).Border(borderW, borderCol).AlignItems(ui.Center).Gap(10).
+									row := ui.Row(c.Key("tpl_"+tpl.Name)).FillWidth().MinHeight(56).Padding(12, 14).Radius(16).
+										Background(bg).AlignItems(ui.Center).Gap(10).
 										Role(ui.RoleButton).Label(tpl.Name).Checked(selected).Disabled(s.launchBusy)
+									if selected {
+										row.Background(ex.BrandTint).Border(1.25, ex.Brand)
+									}
 									if !s.launchBusy && row.Pressed() {
 										row.Scale(0.99, 0.99)
 									}
@@ -134,16 +130,14 @@ func (s *Screen) viewLaunchSheet(c *ui.Context, machines []herdr.MachineView) {
 							ui.Row(c).Gap(6).Padding(1, 1).Children(func() {
 								renderMach := func(id, label string, remote, online bool) {
 									on := s.launchMachine == id
-									bg := t.Surface
+									bg := ex.MutedBg
 									fg := t.TextMuted
-									borderCol := ex.SubtleBorder
 									if on {
 										bg = t.Accent
 										fg = t.AccentText
-										borderCol = t.Accent
 									}
-									chip := ui.Row(c.Key("lm_"+id)).MinHeight(theme.TouchTarget).Padding(5, 10).Radius(6).
-										Background(bg).Border(0.75, borderCol).AlignItems(ui.Center).Gap(5).Shrink(0).
+									chip := ui.Row(c.Key("lm_"+id)).MinHeight(theme.TouchTarget).Padding(6, 14).Radius(999).
+										Background(bg).AlignItems(ui.Center).Gap(5).Shrink(0).
 										Role(ui.RoleButton).Label(label).Checked(on).Disabled(s.launchBusy)
 									if !s.launchBusy && !on && chip.Pressed() {
 										chip.Background(t.SurfacePressed)
@@ -179,8 +173,8 @@ func (s *Screen) viewLaunchSheet(c *ui.Context, machines []herdr.MachineView) {
 					components.FormField(c, i18n.T("terminals.launch.name_label"), i18n.T("terminals.launch.name_placeholder"), &s.launchName, false).Disabled(s.launchBusy)
 
 					// Quiet smart-defaults summary pill confirming keep=true and linger.origin=mobile.
-					ui.Row(c).FillWidth().Padding(8, 11).Radius(10).Background(ex.MutedBg).
-						Border(0.75, ex.SubtleBorder).AlignItems(ui.Center).Gap(7).Children(func() {
+					ui.Row(c).FillWidth().Padding(10, 14).Radius(12).Background(ex.MutedBg).
+						AlignItems(ui.Center).Gap(8).Children(func() {
 						ui.Box(c).Size(6, 6).Radius(3).Background(t.Success).Shrink(0)
 						ui.Text(c, i18n.T("terminals.launch.defaults_hint")).FontSize(11.5).FontWeight(500).TextColor(t.TextMuted).Grow(1).Basis(0)
 					})

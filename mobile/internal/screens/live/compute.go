@@ -59,8 +59,8 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 			if !daemonOK {
 				daemonDot = t.Warning
 			}
-			ui.Column(c).FillWidth().Radius(8).Background(ex.MutedBg).Border(0.75, ex.SubtleBorder).Clip().Children(func() {
-				ui.Row(c).FillWidth().BorderWidth(0, 0, 0.75, 0).BorderColor(ex.Divider).Children(func() {
+			ui.Column(c).FillWidth().Radius(14).Background(ex.MutedBg).Clip().Children(func() {
+				ui.Row(c).FillWidth().BorderWidth(0, 0, 0.5, 0).BorderColor(ex.Divider).Children(func() {
 					telemetryCell(i18n.Tf("live.compute.daemon", map[string]any{"status": i18n.StatusLabel(cs.DaemonConnection)}), daemonDot, true)
 					telemetryCell(i18n.Tf("live.compute.server", map[string]any{"status": i18n.StatusLabel(cs.LocalServerPhase)}), ex.Info, false)
 				})
@@ -121,10 +121,10 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 					tone = components.ToneWarning
 				}
 				ui.Column(c.Key(comp.ComputerID)).FillWidth().Padding(2, 0).Gap(9).Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-						ui.Row(c).Size(34, 34).Radius(8).Background(ex.MutedBg).Border(0.75, ex.SubtleBorder).
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+						ui.Row(c).Size(38, 38).Radius(19).Background(ex.MutedBg).
 							AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
-							theme.IconBox(c, 16, t.TextMuted, theme.IconHost)
+							theme.IconBox(c, 17, t.Text, theme.IconHost)
 						})
 						ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
 							ui.Text(c, comp.DisplayName).FontSize(14).FontWeight(600).TextColor(t.Text).MaxLines(1)
@@ -230,8 +230,8 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 	}), func() {
 		components.StatusDotPill(c, i18n.ModelSourceLabel(msMode), components.ToneBrand)
 	}, func() {
-		// Linear recessed 3-column switcher tray with subtle elevated active thumb.
-		ui.Row(c).FillWidth().Background(ex.MutedBg).Border(0.75, ex.SubtleBorder).Radius(8).Padding(2, 2).Gap(2).Children(func() {
+		// Smooth borderless pill 3-column switcher tray with elevated active pill thumb.
+		ui.Row(c).FillWidth().Background(ex.MutedBg).Radius(999).Padding(3, 3).Gap(2).Children(func() {
 			for _, m := range []string{"local", "subscription", "byok"} {
 				m := m
 				isCurrent := strings.EqualFold(msMode, m)
@@ -255,13 +255,13 @@ func (ctl *Controller) viewCompute(c *ui.Context, snap state.Snapshot) {
 					innerBg = t.SurfacePressed
 				}
 				btn.Children(func() {
-					thumb := ui.Row(c).FillWidth().Height(36).PaddingX(6).Radius(6).Background(innerBg).
+					thumb := ui.Row(c).FillWidth().Height(36).PaddingX(8).Radius(999).Background(innerBg).
 						AlignItems(ui.Center).Justify(ui.Center).Gap(5)
 					if isCurrent {
 						if t.Dark {
-							thumb.Border(0.75, t.Border)
+							thumb.InsetShadow(0, 1, 0, 0, ex.CardHighlight)
 						} else {
-							thumb.Border(0.75, ex.SubtleBorder).Shadow(0, 1, 2, 0, ex.CardShadow)
+							thumb.Shadow(0, 1, 4, 0, ex.CardShadow)
 						}
 					}
 					thumb.Children(func() {

@@ -236,12 +236,12 @@ func (s *Screen) ViewBody(c *ui.Context) {
 
 	ui.Scroll(c).FillWidth().Grow(1).Basis(0).Children(func() {
 		layout.ReadableWrap(c, layout.Of(c).SheetMaxWidth, func() {
-			ui.Column(c).FillWidth().Padding(12, 16, 28, 16).Gap(12).Children(func() {
-				// Header: title + room context + live semantic status pill.
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+			ui.Column(c).FillWidth().Padding(14, 20, 32, 20).Gap(18).Children(func() {
+				// Clean borderless header: bold title + room context + soft status capsule.
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
 					ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
-						ui.Text(c, i18n.T("voice.title")).FontSize(19).FontWeight(700).LetterSpacing(-0.25).TextColor(t.Text).MaxLines(1)
-						ui.Text(c, roomName).FontSize(12.5).FontWeight(500).TextColor(t.TextMuted).MaxLines(1)
+						ui.Text(c, i18n.T("voice.title")).FontSize(22).FontWeight(700).LetterSpacing(-0.4).TextColor(t.Text).MaxLines(1)
+						ui.Text(c, roomName).FontSize(13.5).FontWeight(500).TextColor(t.TextMuted).MaxLines(1)
 					})
 					statusLbl, statusTone := phaseBadge(vsnap.Phase)
 					components.StatusDotPill(c, statusLbl, statusTone)
@@ -294,36 +294,34 @@ func (s *Screen) ViewBody(c *ui.Context) {
 					})
 				}
 
-				// Acoustic hero card: orbital visualizer + speaking status + input/output meters.
-				heroCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(10).Padding(16, 14).Gap(12).AlignItems(ui.Center)
-				components.ApplyCardElevation(heroCard, t)
-				heroCard.Children(func() {
+				// Hark Pro / Grok Voice atmospheric orb stage directly on canvas (no boxy card cage).
+				ui.Column(c).FillWidth().Padding(8, 8, 6, 8).Gap(14).AlignItems(ui.Center).Children(func() {
 					renderAcousticOrb(c, vsnap)
 
-					ui.Text(c, voiceHeadline(vsnap)).FontSize(15).FontWeight(600).TextColor(t.Text).TextAlign(ui.Center)
-					if !isLive && !isBusy {
-						ui.Text(c, i18n.T("voice.ready_hint")).FontSize(12.5).LineHeight(1.4).TextColor(t.TextMuted).TextAlign(ui.Center)
-					}
-
-					// Live audio input & remote playback level meters.
-					ui.Column(c).FillWidth().Gap(8).Children(func() {
-						renderAudioMeter(c, i18n.T("voice.meter_mic"), vsnap.InputLevel, ex.Brand, vsnap.LocalSpeaking)
-						if vsnap.Purpose == api.VoicePurposeChatLive {
-							renderAudioMeter(c, i18n.T("voice.meter_remote"), vsnap.OutputLevel, theme.Nature.Lake, vsnap.RemoteSpeaking)
+					ui.Column(c).FillWidth().AlignItems(ui.Center).Gap(5).Children(func() {
+						ui.Text(c, voiceHeadline(vsnap)).FontSize(20).FontWeight(600).LetterSpacing(-0.3).TextColor(t.Text).TextAlign(ui.Center)
+						if !isLive && !isBusy {
+							ui.Text(c, i18n.T("voice.ready_hint")).FontSize(13.5).LineHeight(1.45).TextColor(t.TextMuted).TextAlign(ui.Center)
 						}
 					})
+
+					// Sculpted equalizer waveform strip replacing diagnostic horizontal progress bars.
+					renderAcousticWaveStrip(c, vsnap)
 				})
 
-				// Tactile primary call controls (>=44pt touch targets).
+				// Borderless editorial Live Transcript stream (no boxes-inside-boxes).
+				s.viewTranscriptStream(c, vsnap, isLive)
+
+				// Hark/Grok tactile circular bottom call control dock (>=44pt touch targets).
 				if isLive {
-					ui.Row(c).FillWidth().Gap(10).Children(func() {
+					ui.Row(c).FillWidth().Padding(6, 8, 4, 8).Justify(ui.SpaceEvenly).AlignItems(ui.Start).Gap(14).Children(func() {
 						muteLbl := i18n.T("voice.btn.mute")
 						muteIcon := theme.IconMic
 						if vsnap.Muted {
 							muteLbl = i18n.T("voice.btn.unmute")
 							muteIcon = theme.IconMicOff
 						}
-						muteBtn := controlTileButton(c, muteLbl, muteIcon, vsnap.Muted, false)
+						muteBtn := voiceRoundControl(c, "voice_mute", muteLbl, muteIcon, vsnap.Muted, false)
 						if muteBtn.Clicked() {
 							components.HapticLight()
 							_ = s.ctl.ToggleMute()
@@ -336,13 +334,13 @@ func (s *Screen) ViewBody(c *ui.Context) {
 								spkLbl = i18n.T("voice.btn.speaker_off")
 								spkIcon = theme.IconSpeakerOff
 							}
-							spkBtn := controlTileButton(c, spkLbl, spkIcon, vsnap.SpeakerMuted, false)
+							spkBtn := voiceRoundControl(c, "voice_speaker", spkLbl, spkIcon, vsnap.SpeakerMuted, false)
 							if spkBtn.Clicked() {
 								components.HapticLight()
 								s.ctl.ToggleSpeakerMuted()
 							}
 						} else {
-							commitBtn := controlTileButton(c, i18n.T("voice.btn.commit_turn"), theme.IconSend, false, false)
+							commitBtn := voiceRoundControl(c, "voice_commit", i18n.T("voice.btn.commit_turn"), theme.IconSend, false, false)
 							if commitBtn.Clicked() {
 								components.HapticLight()
 								s.launchAsync(func() {
@@ -350,23 +348,22 @@ func (s *Screen) ViewBody(c *ui.Context) {
 								})
 							}
 						}
-					})
 
-					endBtn := components.DangerTouchButton(c, i18n.T("voice.btn.disconnect"), false)
-					endBtn.FillWidth()
-					if endBtn.Clicked() {
-						components.HapticLight()
-						s.launchAsync(func() {
-							s.ctl.Disconnect(context.Background())
-						})
-					}
+						endBtn := voiceRoundControl(c, "voice_end", i18n.T("voice.btn.disconnect"), theme.IconPhoneOff, false, true)
+						if endBtn.Clicked() {
+							components.HapticLight()
+							s.launchAsync(func() {
+								s.ctl.Disconnect(context.Background())
+							})
+						}
+					})
 				} else {
 					connectLbl := i18n.T("voice.btn.connect")
 					if isBusy {
 						connectLbl = i18n.T("voice.btn.connecting")
 					}
 					connectBtn := components.PrimaryTouchButton(c, connectLbl, isBusy || roomID == "")
-					connectBtn.FillWidth()
+					connectBtn.FillWidth().MinHeight(50)
 					if connectBtn.Clicked() {
 						components.HapticLight()
 						s.launchAsync(func() {
@@ -374,9 +371,7 @@ func (s *Screen) ViewBody(c *ui.Context) {
 						})
 					}
 				}
-
-				// Live Transcript & Assistant Subtitles card.
-				s.viewTranscriptCard(c, vsnap, isLive)
+				_ = ex
 			})
 		})
 	})
@@ -442,58 +437,61 @@ func (s *Screen) viewPermissionDeniedCard(c *ui.Context, roomID, roomName string
 	})
 }
 
-func (s *Screen) viewTranscriptCard(c *ui.Context, vsnap voicecore.Snapshot, isLive bool) {
+func (s *Screen) viewTranscriptStream(c *ui.Context, vsnap voicecore.Snapshot, isLive bool) {
 	t := c.Theme()
 	ex := theme.Extra(t)
 
-	var trailing func()
-	if isLive {
-		trailing = func() {
-			if vsnap.RuntimeReady {
-				components.StatusDotPill(c, i18n.T("voice.runtime_ready"), components.ToneSuccess)
-			} else {
-				components.StatusDotPill(c, i18n.T("voice.runtime_waiting"), components.ToneInfo)
+	ui.Column(c).FillWidth().Gap(12).Children(func() {
+		components.InsetDivider(c, 0)
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+			ui.Text(c, i18n.T("voice.transcript.title")).FontSize(12.5).FontWeight(600).LetterSpacing(0.15).TextColor(ex.TextSubtle)
+			if isLive {
+				if vsnap.RuntimeReady {
+					components.StatusDotPill(c, i18n.T("voice.runtime_ready"), components.ToneSuccess)
+				} else {
+					components.StatusDotPill(c, i18n.T("voice.runtime_waiting"), components.ToneInfo)
+				}
 			}
-		}
-	}
+		})
 
-	components.SectionCard(c, i18n.T("voice.transcript.title"), "", trailing, func() {
 		hasContent := len(vsnap.Entries) > 0 ||
 			strings.TrimSpace(vsnap.PartialTranscript) != "" ||
 			strings.TrimSpace(vsnap.ReplySubtitle) != ""
 		if !hasContent {
-			ui.Text(c, i18n.T("voice.transcript.empty")).FontSize(13).LineHeight(1.4).TextColor(t.TextMuted)
+			ui.Text(c, i18n.T("voice.transcript.empty")).FontSize(14).LineHeight(1.48).TextColor(t.TextMuted)
 			return
 		}
 
-		ui.Column(c).FillWidth().Gap(8).Children(func() {
+		renderTurn := func(key any, speaker string, speakerCol ui.Color, body string, emphasis bool) {
+			bodyCol := t.TextMuted
+			if emphasis {
+				bodyCol = t.Text
+			}
+			ui.Column(c.Key(key)).FillWidth().Gap(3).Children(func() {
+				ui.Text(c, speaker).FontSize(11.5).FontWeight(600).TextColor(speakerCol)
+				ui.Text(c, body).FontSize(15).LineHeight(1.48).TextColor(bodyCol)
+			})
+		}
+
+		ui.Column(c).FillWidth().Gap(14).Children(func() {
 			for i, entry := range vsnap.Entries {
-				roleLbl := i18n.T("voice.transcript.agent")
-				roleTone := components.ToneInfo
+				speaker := i18n.T("voice.transcript.agent")
+				speakerCol := ex.BrandText
 				if entry.Role == "user" {
-					roleLbl = i18n.T("voice.transcript.you")
-					roleTone = components.ToneBrand
+					speaker = i18n.T("voice.transcript.you")
+					speakerCol = ex.TextSubtle
 				}
 				body := entry.Text
 				if entry.Interrupted {
 					body += " " + i18n.T("voice.transcript.interrupted")
 				}
-				ui.Column(c.Key(i)).FillWidth().Padding(8, 10).Radius(12).Background(ex.MutedBg).Gap(5).AlignItems(ui.Start).Children(func() {
-					components.StatusPill(c, roleLbl, roleTone)
-					ui.Text(c, body).FontSize(13.5).LineHeight(1.4).TextColor(t.Text)
-				})
+				renderTurn(i, speaker, speakerCol, body, i == len(vsnap.Entries)-1 && strings.TrimSpace(vsnap.ReplySubtitle) == "")
 			}
 			if pt := strings.TrimSpace(vsnap.PartialTranscript); pt != "" {
-				ui.Column(c.Key("partial")).FillWidth().Padding(8, 10).Radius(12).Background(ex.BrandTint).Gap(5).AlignItems(ui.Start).Children(func() {
-					components.StatusPill(c, i18n.T("voice.transcript.you"), components.ToneBrand)
-					ui.Text(c, pt).FontSize(13.5).LineHeight(1.4).TextColor(t.Text)
-				})
+				renderTurn("partial", i18n.T("voice.transcript.you"), ex.BrandText, pt, true)
 			}
 			if rs := strings.TrimSpace(vsnap.ReplySubtitle); rs != "" {
-				ui.Column(c.Key("reply_sub")).FillWidth().Padding(8, 10).Radius(12).Background(ex.InfoTint).Gap(5).AlignItems(ui.Start).Children(func() {
-					components.StatusPill(c, i18n.T("voice.transcript.agent"), components.ToneInfo)
-					ui.Text(c, rs).FontSize(13.5).LineHeight(1.4).TextColor(t.Text)
-				})
+				renderTurn("reply_sub", i18n.T("voice.transcript.agent"), theme.Nature.Lake, rs, true)
 			}
 		})
 	})
@@ -514,117 +512,187 @@ func renderAcousticOrb(c *ui.Context, vsnap voicecore.Snapshot) {
 		level = 1
 	}
 
-	orbColor := ex.MutedBg
-	iconColor := t.TextMuted
-	ringColor := ex.SubtleBorder
+	glowCol := ex.Brand
+	coreFrom := ex.OrbCoreFrom
+	coreTo := ex.OrbCoreTo
+	iconCol := ex.OnBrand
 	iconFn := theme.IconMic
 
 	switch {
 	case vsnap.Muted && vsnap.Phase == voicecore.PhaseConnected:
-		orbColor = ex.DangerTint
-		iconColor = t.Danger
-		ringColor = t.Danger.Alpha(0.28)
+		glowCol = t.Danger
+		coreFrom = t.Danger
+		coreTo = t.Danger.Alpha(0.75)
+		iconCol = ex.OnDanger
 		iconFn = theme.IconMicOff
 	case vsnap.RemoteSpeaking:
-		orbColor = theme.Nature.Lake.Alpha(0.18)
-		iconColor = theme.Nature.Lake
-		ringColor = theme.Nature.Lake.Alpha(0.32)
+		glowCol = theme.Nature.Lake
+		coreFrom = theme.Nature.Lake
+		coreTo = ex.OrbCoreFrom
+		iconCol = ex.OnBrand
 		iconFn = theme.IconSpeaker
 	case vsnap.LocalSpeaking:
-		orbColor = ex.BrandTint
-		iconColor = ex.Brand
-		ringColor = ex.Brand.Alpha(0.38)
+		glowCol = ex.Brand
+		coreFrom = ex.OrbCoreFrom
+		coreTo = theme.Nature.Lavender
+		iconCol = ex.OnBrand
 		iconFn = theme.IconMic
 	case vsnap.Phase == voicecore.PhaseConnected:
-		orbColor = ex.OKTint
-		iconColor = t.Success
-		ringColor = t.Success.Alpha(0.28)
+		glowCol = t.Success
+		coreFrom = theme.Nature.Lake
+		coreTo = ex.OrbCoreFrom
+		iconCol = ex.OnBrand
 		iconFn = theme.IconMic
 	case vsnap.Phase == voicecore.PhasePermissionDenied || vsnap.Phase == voicecore.PhaseError:
-		orbColor = ex.DangerTint
-		iconColor = t.Danger
-		ringColor = t.Danger.Alpha(0.25)
+		glowCol = t.Danger
+		coreFrom = ex.DangerTint
+		coreTo = ex.MutedBg
+		iconCol = t.Danger
 		iconFn = theme.IconMicOff
 	case vsnap.Phase == voicecore.PhasePolicyBlocked:
-		orbColor = ex.WarnTint
-		iconColor = t.Warning
-		ringColor = t.Warning.Alpha(0.25)
+		glowCol = t.Warning
+		coreFrom = ex.WarnTint
+		coreTo = ex.MutedBg
+		iconCol = t.Warning
 		iconFn = theme.IconMicOff
+	default:
+		glowCol = ex.TextSubtle
+		coreFrom = ex.ElevatedBg
+		coreTo = ex.MutedBg
+		iconCol = t.TextMuted
+		iconFn = theme.IconMic
 	}
 
-	ui.Box(c).Size(96, 96).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
+	ui.Box(c).Size(176, 176).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
 		cx := r.X + r.W/2
 		cy := r.Y + r.H/2
-		outerR := float32(34) + level*13
-		midR := float32(28) + level*7
-		coreR := float32(26)
 
-		p.Fill(ui.Rect{X: cx - outerR, Y: cy - outerR, W: outerR * 2, H: outerR * 2}, ringColor.Alpha(0.22), outerR)
-		p.Fill(ui.Rect{X: cx - midR, Y: cy - midR, W: midR * 2, H: midR * 2}, ringColor.Alpha(0.38), midR)
-		p.Fill(ui.Rect{X: cx - coreR, Y: cy - coreR, W: coreR * 2, H: coreR * 2}, orbColor, coreR)
-		p.Stroke(ui.Rect{X: cx - coreR, Y: cy - coreR, W: coreR * 2, H: coreR * 2}, ringColor, coreR, 1.25)
+		// Soft atmospheric radial aura inspired by Hark Pro & Grok Voice.
+		p.FillRadialGradient(r, ui.RadialGradient{
+			Stops: []ui.GradientStop{
+				{Color: glowCol.Alpha(0.28 + level*0.14), At: 0.25},
+				{Color: glowCol.Alpha(0.08 + level*0.06), At: 0.62},
+				{Color: glowCol.Alpha(0.0), At: 1.0},
+			},
+			Oklab: true,
+		}, r.W/2)
 
-		iconSize := float32(26)
-		iconFn(p, ui.Rect{X: cx - iconSize/2, Y: cy - iconSize/2, W: iconSize, H: iconSize}, iconColor)
+		outerR := float32(58) + level*14
+		midR := float32(47) + level*8
+		coreR := float32(40) + level*3
+
+		p.Stroke(ui.Rect{X: cx - outerR, Y: cy - outerR, W: outerR * 2, H: outerR * 2}, glowCol.Alpha(0.22), outerR, 1)
+		p.Fill(ui.Rect{X: cx - midR, Y: cy - midR, W: midR * 2, H: midR * 2}, glowCol.Alpha(0.16), midR)
+
+		coreRect := ui.Rect{X: cx - coreR, Y: cy - coreR, W: coreR * 2, H: coreR * 2}
+		p.FillGradient(coreRect, ui.LinearGradient{
+			From:  coreFrom,
+			To:    coreTo,
+			Angle: 145,
+			Oklab: true,
+		}, coreR)
+		p.Stroke(coreRect, ex.AccentHighlight, coreR, 1)
+
+		iconSize := float32(30)
+		iconFn(p, ui.Rect{X: cx - iconSize/2, Y: cy - iconSize/2, W: iconSize, H: iconSize}, iconCol)
 	})
 }
 
-func renderAudioMeter(c *ui.Context, label string, level float32, barColor ui.Color, active bool) {
+func renderAcousticWaveStrip(c *ui.Context, vsnap voicecore.Snapshot) {
 	t := c.Theme()
 	ex := theme.Extra(t)
-	if level < 0 {
-		level = 0
+	inLvl := clampUnit(vsnap.InputLevel)
+	outLvl := clampUnit(vsnap.OutputLevel)
+
+	activeLevel := inLvl
+	barCol := ex.Brand
+	if vsnap.RemoteSpeaking || outLvl > inLvl {
+		activeLevel = outLvl
+		barCol = theme.Nature.Lake
 	}
-	if level > 1 {
-		level = 1
+	if vsnap.Muted {
+		activeLevel = 0.08
+		barCol = t.Danger.Alpha(0.55)
 	}
 
-	ui.Column(c).FillWidth().Gap(4).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-			lblColor := t.TextMuted
-			if active {
-				lblColor = t.Text
+	meterLabel := i18n.T("voice.meter_mic")
+	if vsnap.RemoteSpeaking || outLvl > inLvl {
+		meterLabel = i18n.T("voice.meter_remote")
+	}
+
+	ui.Box(c).Width(168).Height(28).Shrink(0).Role(ui.RoleStatus).Label(meterLabel).Draw(func(p *ui.Painter, r ui.Rect) {
+		weights := []float32{0.32, 0.56, 0.84, 1.0, 0.72, 0.94, 0.62, 0.88, 0.48, 0.74, 0.40}
+		n := len(weights)
+		barW := float32(4.5)
+		gap := float32(9)
+		totalW := float32(n)*barW + float32(n-1)*gap
+		startX := r.X + (r.W-totalW)/2
+		cy := r.Y + r.H/2
+		for i, w := range weights {
+			h := float32(5) + activeLevel*w*(r.H-6)
+			if h > r.H {
+				h = r.H
 			}
-			ui.Text(c, label).FontSize(11.5).FontWeight(600).TextColor(lblColor)
-			dotColor := ex.SubtleBorder
-			if active {
-				dotColor = barColor
+			col := ex.MutedBg
+			if activeLevel > 0.05 {
+				col = barCol.Alpha(0.45 + 0.55*w)
 			}
-			ui.Box(c).Size(7, 7).Radius(3.5).Background(dotColor).Shrink(0)
-		})
-		ui.Box(c).FillWidth().Height(7).Radius(3.5).Draw(func(p *ui.Painter, r ui.Rect) {
-			p.Fill(r, ex.MutedBg, 3.5)
-			if level > 0.01 {
-				fillW := r.W * level
-				if fillW < 7 {
-					fillW = 7
-				}
-				p.Fill(ui.Rect{X: r.X, Y: r.Y, W: fillW, H: r.H}, barColor, 3.5)
-			}
-		})
+			bx := startX + float32(i)*(barW+gap)
+			p.Fill(ui.Rect{X: bx, Y: cy - h/2, W: barW, H: h}, col, barW/2)
+		}
 	})
 }
 
-func controlTileButton(c *ui.Context, label string, icon theme.IconFunc, activeAlert bool, disabled bool) ui.Element {
+func clampUnit(v float32) float32 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+func voiceRoundControl(c *ui.Context, key, label string, icon theme.IconFunc, activeAlert, destructive bool) ui.Element {
 	t := c.Theme()
 	ex := theme.Extra(t)
-	bg := ex.ElevatedBg
+	circleSize := float32(58)
+	bg := ex.MutedBg
+	if t.Dark {
+		bg = ex.ElevatedBg
+	}
 	fg := t.Text
-	borderCol := ex.SubtleBorder
 	if activeAlert {
 		bg = ex.DangerTint
 		fg = t.Danger
-		borderCol = t.Danger.Alpha(0.32)
 	}
-	btn := ui.Row(c).Grow(1).Basis(0).MinHeight(46).Padding(10, 12).Radius(12).
-		Background(bg).Border(0.75, borderCol).AlignItems(ui.Center).Justify(ui.Center).Gap(7).
-		Role(ui.RoleButton).Label(label).Disabled(disabled)
-	if !disabled && btn.Pressed() {
-		btn.Scale(0.98, 0.98)
+	if destructive {
+		circleSize = 60
+		bg = t.Danger
+		fg = ex.OnDanger
+	}
+	btn := ui.Column(c.Key(key)).MinWidth(74).MinHeight(78).Gap(7).
+		AlignItems(ui.Center).Justify(ui.Start).
+		Role(ui.RoleButton).Label(label)
+	if btn.Pressed() {
+		btn.Scale(0.95, 0.95)
 	}
 	btn.Children(func() {
-		theme.IconBox(c, 16, fg, icon)
-		ui.Text(c, label).FontSize(13.5).FontWeight(600).TextColor(fg).NoWrap().MaxLines(1)
+		orb := ui.Row(c).Size(circleSize, circleSize).Radius(circleSize / 2).
+			Background(bg).AlignItems(ui.Center).Justify(ui.Center)
+		if destructive {
+			orb.Shadow(0, 4, 14, 0, t.Danger.Alpha(0.32))
+		} else if t.Dark {
+			orb.Border(0.5, ex.SubtleBorder)
+		}
+		orb.Children(func() {
+			theme.IconBox(c, 22, fg, icon)
+		})
+		lblCol := t.TextMuted
+		if destructive {
+			lblCol = t.Danger
+		}
+		ui.Text(c, label).FontSize(11.5).FontWeight(500).TextColor(lblCol).NoWrap().MaxLines(1)
 	})
 	return btn
 }
