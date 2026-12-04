@@ -2,11 +2,14 @@ package components_test
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/components"
+	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
 	"github.com/oldwinter/linger/mobile/internal/theme"
 )
@@ -74,6 +77,23 @@ func TestAll12DecisionCardsAndDuplicateTapProtection(t *testing.T) {
 		{
 			DecisionID: "d12", Kind: "profile_setup_sources", Status: "pending", Title: "Share Profile Sources", Version: 1,
 			ProfileSetup: rawJSON(api.ProfileSetupDecisionView{}),
+		},
+		{
+			DecisionID: "d13", Kind: "external_access_request", Status: "pending", Title: "Allow Alice to ask Scout from Slack?", Version: 1,
+			Requester: api.MessageCardActorRef{ID: "a1", Kind: "agent", DisplayName: "Scout"},
+			ExternalAccessRequest: rawJSON(api.ExternalAccessRequestDecisionView{
+				Prompt:              "Allow Alice to ask Scout from Slack?",
+				AgentActorID:        "a1",
+				AgentDisplayName:    "Scout",
+				Provider:            "slack",
+				WorkspaceID:         "T012345",
+				WorkspaceName:       "Acme Engineering",
+				ExternalUserID:      "U99999",
+				ExternalDisplayName: "Alice",
+				ChannelID:           "C01",
+				ThreadID:            "1750000000.000100",
+				MessagePreview:      "Can you summarize the latest release notes?",
+			}),
 		},
 	}
 
@@ -437,5 +457,163 @@ func TestQuestionCardPreservesRadioSelectionWhenTypingOptionalNote(t *testing.T)
 	_ = json.Unmarshal(cWire, &cDecoded)
 	if cDecoded["q_env"] != "staging-eu" || customReq.Comment != nil {
 		t.Fatalf("unexpected custom answer payload: answers=%s comment=%v", cWire, customReq.Comment)
+	}
+}
+
+func TestExternalAccessRequestDecisionCardRenderActionsSanitizationAndError(t *testing.T) {
+	t.Cleanup(func() {
+		i18n.SetPreference(config.LanguageEN)
+	})
+	i18n.SetPreference(config.LanguageEN)
+
+	rawJSON := func(v any) json.RawMessage {
+		b, _ := json.Marshal(v)
+		return b
+	}
+
+	// Verify Slack, GitHub, and Linear rendering plus preview sanitization/truncation.
+	longPreview := "Hello\x00\u202e\n\n" + strings.Repeat("release-status ", 30)
+	providers := []struct {
+		key   string
+		label string
+	}{
+		{"slack", "Slack"},
+		{"github", "GitHub"},
+		{"linear", "Linear"},
+	}
+	for _, p := range providers {
+		t.Run("provider_"+p.key, func(t *testing.T) {
+			card := api.DecisionRequestedMessageCard{
+				DecisionID: "dec_ext_" + p.key,
+				Kind:       "external_access_request",
+				Status:     "pending",
+				Title:      "Allow Alice to ask Scout?",
+				Version:    2,
+				Requester:  api.MessageCardActorRef{ID: "ag_1", Kind: "agent", DisplayName: "Scout"},
+				ExternalAccessRequest: rawJSON(api.ExternalAccessRequestDecisionView{
+					Prompt:              "Allow Alice to ask Scout?",
+					AgentActorID:        "ag_1",
+					AgentDisplayName:    "Scout",
+					Provider:            p.key,
+					WorkspaceID:         "ws_acme_01",
+					WorkspaceName:       "Acme Workspace",
+					ExternalUserID:      "ext_u_alice",
+					ExternalDisplayName: "Alice",
+					ChannelID:           "ch_ops",
+					ThreadID:            "#42",
+					MessagePreview:      longPreview,
+				}),
+			}
+			var gotReq api.DecisionRequest
+			decided := false
+			st := &components.DecisionCardState{}
+			tt := testutil.NewPhoneTester(func(c *ui.Context) {
+				c.SetTheme(theme.TownLight())
+				ui.Scroll(c).Fill().Background(c.Theme().Background).Children(func() {
+					ui.Column(c).FillWidth().Padding(10, 10).Children(func() {
+						components.DecisionCardView(c, "room_1", "Product Launch", card, st, components.DecisionCardCallbacks{
+							OnDecide: func(_, _ string, req api.DecisionRequest) {
+								gotReq = req
+								decided = true
+							},
+						})
+					})
+				})
+			}, testutil.StandardMobileViewports[1])
+			tt.Frame()
+
+			for _, want := range []string{
+				"External Access",
+				p.label,
+				"Acme Workspace",
+				"Requester: Alice (ext_u_alice)",
+				"Target Agent: Scout",
+				"Thread: ch_ops · #42",
+				"Message preview",
+				"Grant access",
+				"Decline",
+			} {
+				if !tt.HasText(want) {
+					t.Fatalf("missing expected text %q for provider %s; texts=%v", want, p.key, tt.Texts())
+				}
+			}
+			// Confirm bidi override and NUL were stripped and long preview was truncated cleanly.
+			for _, txt := range tt.Texts() {
+				if strings.ContainsRune(txt, '\x00') || strings.ContainsRune(txt, '\u202e') {
+					t.Fatalf("unsanitized control/bidi rune rendered in card text: %q", txt)
+				}
+			}
+			if !tt.HasText("\u2026") {
+				t.Fatalf("expected truncated preview with ellipsis, texts=%v", tt.Texts())
+			}
+
+			// Tap Grant access -> submits decision="approve" and enters busy "Granting..." state.
+			if err := tt.Click("Grant access"); err != nil {
+				t.Fatalf("click Grant access: %v", err)
+			}
+			tt.Frame()
+			if !decided || gotReq.Decision != "approve" || gotReq.ExpectedVersion != 2 {
+				t.Fatalf("unexpected Grant access submission: decided=%v req=%+v", decided, gotReq)
+			}
+			if !tt.HasText("Granting...") {
+				t.Fatalf("expected Granting... loading state, texts=%v", tt.Texts())
+			}
+
+			// Error surfaces inline and clears busy state cleanly.
+			st.SetBusy("")
+			st.SetError("Only the Agent's Sponsor may decide this request.")
+			tt.Frame()
+			if !tt.HasText("Only the Agent's Sponsor may decide this request.") {
+				t.Fatalf("expected inline error feedback on card, texts=%v", tt.Texts())
+			}
+
+			// Tap Decline -> clears old error and submits decision="deny" immediately (one-tap).
+			decided = false
+			if err := tt.Click("Decline"); err != nil {
+				t.Fatalf("click Decline: %v", err)
+			}
+			tt.Frame()
+			if !decided || gotReq.Decision != "deny" || gotReq.ExpectedVersion != 2 {
+				t.Fatalf("unexpected Decline submission: decided=%v req=%+v", decided, gotReq)
+			}
+			if tt.HasText("Only the Agent's Sponsor may decide this request.") {
+				t.Fatal("expected inline error to clear when starting a retry action")
+			}
+			if !tt.HasText("Declining...") {
+				t.Fatalf("expected Declining... loading state, texts=%v", tt.Texts())
+			}
+		})
+	}
+
+	// Verify zh-Hans localized copy matches expected Sponsor Grant/Decline labels.
+	i18n.SetPreference(config.LanguageZhHans)
+	zhCard := api.DecisionRequestedMessageCard{
+		DecisionID: "dec_ext_zh",
+		Kind:       "external_access_request",
+		Status:     "pending",
+		Title:      "Allow Bob?",
+		Version:    1,
+		ExternalAccessRequest: rawJSON(api.ExternalAccessRequestDecisionView{
+			Prompt:              "Allow Bob?",
+			AgentActorID:        "ag_1",
+			AgentDisplayName:    "Scout",
+			Provider:            "github",
+			WorkspaceID:         "acme/core",
+			ExternalUserID:      "bob",
+			ExternalDisplayName: "Bob",
+			MessagePreview:      "@scout please review PR #9",
+		}),
+	}
+	ttZh := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownDark())
+		ui.Column(c).FillWidth().Padding(10, 10).Children(func() {
+			components.DecisionCardView(c, "room_1", "Room", zhCard, &components.DecisionCardState{}, components.DecisionCardCallbacks{})
+		})
+	}, testutil.StandardMobileViewports[1])
+	ttZh.Frame()
+	wantGrantZh := "\u6279\u51c6\u8bbf\u95ee"
+	wantDeclineZh := "\u62d2\u7edd"
+	if !ttZh.HasText(wantGrantZh) || !ttZh.HasText(wantDeclineZh) {
+		t.Fatalf("expected zh-Hans Grant/Decline labels (%q / %q), texts=%v", wantGrantZh, wantDeclineZh, ttZh.Texts())
 	}
 }

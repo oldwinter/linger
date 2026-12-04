@@ -497,6 +497,14 @@ func (m *EdgeModel) TriageTeamHubDecision(ctx context.Context, card api.Decision
 				in.Rationale = *v.Description
 			}
 		}
+	case "external_access_request":
+		var v api.ExternalAccessRequestDecisionView
+		if len(card.ExternalAccessRequest) > 0 && json.Unmarshal(card.ExternalAccessRequest, &v) == nil {
+			in.App = v.Provider
+			in.Detail = strings.TrimSpace(v.ExternalDisplayName + " @ " + firstNonEmptyStr(v.WorkspaceName, v.WorkspaceID))
+			in.Prompt = v.MessagePreview
+			in.Rationale = v.Prompt
+		}
 	}
 	return m.TriageDecisionCard(ctx, in)
 }
@@ -648,6 +656,11 @@ func triageDecisionDeterministic(in DecisionTriageInput) DecisionTriageResult {
 			score = 42
 			addBullet("Modifies agent configuration or system instructions")
 		}
+	case "external_access_request":
+		if score < 45 {
+			score = 45
+		}
+		addBullet(fmt.Sprintf("Grants %s external access to trigger this agent", nonEmptyStr(in.App, "external")))
 	}
 
 	// Ensure 1..3 concise bullets always exist.
