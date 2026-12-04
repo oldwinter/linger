@@ -10,6 +10,8 @@ import type {
 
 export interface TenantAgentCreation {
   agentType: TeamHubCreatableAgentType;
+  avatarKey?: string;
+  description?: string;
   instructions: string;
   model: string;
   reasoningEffort?: TeamHubTenantAgentCreateInput["runtime"]["reasoning_effort"];
@@ -20,6 +22,7 @@ export interface TenantAgentCreation {
     type: "local";
     workspaceGrantId: string;
   };
+  templateId?: string;
   tenantId: string;
   visibilityScope: TeamHubAgentVisibilityScope;
 }
@@ -34,8 +37,13 @@ export async function createTenantAgent(
       params: { path: { tenantId: input.tenantId } },
       body: {
         agent_type: input.agentType,
+        ...(input.avatarKey ? { avatar_key: input.avatarKey } : {}),
+        ...(input.description?.trim()
+          ? { description: input.description.trim() }
+          : {}),
         instructions: input.instructions.trim(),
         name: input.name.trim(),
+        ...(input.templateId ? { template_id: input.templateId } : {}),
         visibility_scope: input.visibilityScope,
         runtime: {
           model: input.model.trim(),

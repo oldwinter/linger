@@ -232,6 +232,11 @@ func (s *Service) TransitionForHuman(ctx context.Context, accountID, workItemID,
 	if err := createActivity(ctx, command.queries, workItemID, command.item.TenantID, "state_transitioned", command.actor.ID, command.item.State, normalized.State, ""); err != nil {
 		return Result[Item]{}, err
 	}
+	if normalized.State == "resolved" && command.item.State != "resolved" {
+		if err := appendCompletionJournalInTx(ctx, command.queries, record, command.actor); err != nil {
+			return Result[Item]{}, err
+		}
+	}
 	result, err := itemCommandResult(ctx, command.queries, record, command.actor.ID)
 	if err != nil {
 		return Result[Item]{}, err

@@ -106,9 +106,31 @@ func (a *App) createAgent(c *gin.Context) {
 	if request.Description != nil {
 		description = *request.Description
 	}
+	name := request.Name
+	prompt := request.Prompt
+	if request.TemplateId != nil && *request.TemplateId != "" {
+		tpl, found, err := agentregistry.LookupTemplate(*request.TemplateId)
+		if err != nil {
+			a.writeAgentAPIError(c, http.StatusInternalServerError, api.AgentApiErrorCodeInternalError, "Agent template lookup failed")
+			return
+		}
+		if !found {
+			a.writeAgentAPIError(c, http.StatusNotFound, api.AgentApiErrorCodeNotFound, "Agent template was not found")
+			return
+		}
+		if name == "" {
+			name = tpl.Name
+		}
+		if description == "" {
+			description = tpl.Description
+		}
+		if prompt == "" {
+			prompt = tpl.Prompt
+		}
+	}
 	change := agentregistry.AgentProfileChange{
-		Name: agentregistry.NormalizedAgentText(&request.Name), Description: agentregistry.NormalizedAgentText(&description),
-		Instructions: agentregistry.NormalizedAgentText(&request.Prompt),
+		Name: agentregistry.NormalizedAgentText(&name), Description: agentregistry.NormalizedAgentText(&description),
+		Instructions: agentregistry.NormalizedAgentText(&prompt),
 	}
 	if !agentregistry.ValidAgentProfileChange(change) || !agentregistry.AgentInvocationPattern.MatchString(request.InvocationId) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Provide a name and prompt within the limits")

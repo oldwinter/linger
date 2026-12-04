@@ -265,6 +265,29 @@ const agentGet = definition(
   },
   { readOnly: true, unavailableInTask: agentsUnavailableInTask },
 );
+const agentTemplates = definition(
+  ["agent", "templates"],
+  "list_agent_templates",
+  "List built-in scenario Agent template packages.",
+  {
+    "--category": flag(
+      "Filter by category: coding, releases, support, planning, ops, or personal.",
+    ),
+    "--query": flag(
+      "Filter templates by name, description, connector, or skill.",
+    ),
+  },
+  async (args) => {
+    assertPositionals(args, 0);
+    return {
+      input: await validate("list_agent_templates", {
+        ...optional("category", option(args, "--category")),
+        ...optional("q", option(args, "--query")),
+      }),
+    };
+  },
+  { readOnly: true, unavailableInTask: agentsUnavailableInTask },
+);
 const agentCreate = definition(
   ["agent", "create"],
   "create_agent",
@@ -272,6 +295,9 @@ const agentCreate = definition(
   {
     "--name": flag("Stable role-oriented Agent name."),
     "--description": flag("Optional Human-facing description."),
+    "--template": flag(
+      "Optional built-in Agent template ID from teamhub agent templates.",
+    ),
     ...promptOptions,
   },
   async (args, reader) => {
@@ -281,6 +307,7 @@ const agentCreate = definition(
         name: requiredOption(args, "--name"),
         prompt: await markdownBodySource(args, reader, true, promptFlags),
         ...optional("description", option(args, "--description")),
+        ...optional("template_id", option(args, "--template")),
       }),
     };
   },
@@ -2384,6 +2411,7 @@ const accountProfileUpdate = definition(
 
 export const businessCommandDefinitions: readonly CommandDefinition[] = [
   agentList,
+  agentTemplates,
   agentGet,
   agentCreate,
   agentUpdate,

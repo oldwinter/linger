@@ -1,0 +1,228 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import type {
+  TeamHubAgentMemoryRevision,
+  TeamHubAgentMemoryState,
+  TeamHubAgentMemoryUpdateRequest,
+} from "@/features/teamhub/teamhub-types";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
+
+import { AgentMemoryPanel } from "./agent-memory-panel";
+
+function renderPanel(runtime = createTestTeamHubRuntime()) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={queryClient}>
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <AgentMemoryPanel
+          agentActorId="actor-codex"
+          tenantId="tenant-northstar"
+        />
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+  return { runtime, queryClient };
+}
+
+describe("AgentMemoryPanel", () => {
+  it("loads memory, previews diffs, saves edits, handles 409 conflicts, undoes revisions, and shows monthly journals", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let currentState: TeamHubAgentMemoryState = {
+      agent_actor_id: "actor-codex",
+      revision: 2,
+      summary: "Prefers concise reports",
+      memory: "# Standing Facts\n- Prefers concise reports\n- Uses Go 1.24",
+      updated_at: "2026-12-01T10:00:00Z",
+      journal_months: [
+        {
+          month: "2026-12",
+          entry_count: 1,
+          markdown:
+            "# Work Journal 2026-12\n\n- 2026-12-01 | [workitem_1] Ship P0-5 — Completed and verified",
+        },
+      ],
+    };
+    const revisions: TeamHubAgentMemoryRevision[] = [
+      {
+        id: "rev_2",
+        revision: 2,
+        source: "human_edit",
+        actor_id: "actor-jenny",
+        note: "Added Go version",
+        before_summary: "Prefers concise reports",
+        after_summary: "Prefers concise reports",
+        before_memory: "# Standing Facts\n- Prefers concise reports",
+        after_memory:
+          "# Standing Facts\n- Prefers concise reports\n- Uses Go 1.24",
+        added_lines: 1,
+        removed_lines: 0,
+        created_at: "2026-12-01T10:00:00Z",
+      },
+    ];
+
+    let failWithConflict = false;
+    const putSpy = vi.fn(({ body }: { body: unknown }) => {
+      const req = body as TeamHubAgentMemoryUpdateRequest;
+      if (failWithConflict) {
+        return teamHubErrorResponse(
+          409,
+          "CONFLICT",
+          "agent memory revision conflict",
+        );
+      }
+      currentState = {
+        ...currentState,
+        revision: currentState.revision + 1,
+        summary: req.summary ?? currentState.summary,
+        memory: req.memory,
+      };
+      const entry: TeamHubAgentMemoryRevision = {
+        id: `rev_${currentState.revision}`,
+        revision: currentState.revision,
+        source: "human_edit",
+        actor_id: "actor-jenny",
+        note: req.note ?? "",
+        before_summary: "Prefers concise reports",
+        after_summary: currentState.summary,
+        before_memory:
+          "# Standing Facts\n- Prefers concise reports\n- Uses Go 1.24",
+        after_memory: req.memory,
+        added_lines: 1,
+        removed_lines: 0,
+        created_at: "2026-12-02T10:00:00Z",
+      };
+      revisions.unshift(entry);
+      return { state: currentState, revision_entry: entry };
+    });
+
+    const undoSpy = vi.fn(() => {
+      currentState = {
+        ...currentState,
+        revision: currentState.revision + 1,
+        memory:
+          "# Standing Facts\n- Prefers concise reports\n- Keep newer line",
+      };
+      const entry: TeamHubAgentMemoryRevision = {
+        id: `rev_${currentState.revision}`,
+        revision: currentState.revision,
+        source: "undo",
+        actor_id: "actor-jenny",
+        note: "Undo revision 2",
+        before_summary: currentState.summary,
+        after_summary: currentState.summary,
+        before_memory:
+          "# Standing Facts\n- Prefers concise reports\n- Uses Go 1.24\n- Keep newer line",
+        after_memory: currentState.memory,
+        restored_from_revision_id: "rev_2",
+        added_lines: 0,
+        removed_lines: 1,
+        created_at: "2026-12-03T10:00:00Z",
+      };
+      revisions.unshift(entry);
+      return {
+        state: currentState,
+        revision_entry: entry,
+        skipped_conflicts: ["- Keep newer line"],
+      };
+    });
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/memory",
+      () => currentState,
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/agents/{agentId}/memory",
+      putSpy,
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/memory/history",
+      () => ({ items: revisions, has_more: false }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/memory/undo",
+      undoSpy,
+    );
+
+    renderPanel(runtime);
+
+    const textarea = await screen.findByLabelText("Memory Markdown");
+    expect(textarea).toHaveValue(
+      "# Standing Facts\n- Prefers concise reports\n- Uses Go 1.24",
+    );
+
+    // Edit memory, toggle diff preview, and save.
+    fireEvent.change(textarea, {
+      target: {
+        value:
+          "# Standing Facts\n- Prefers concise reports\n- Uses Go 1.24\n- Keep newer line",
+      },
+    });
+    fireEvent.change(screen.getByLabelText("Change note (optional)"), {
+      target: { value: "Document new line" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Preview diff" }));
+    expect(screen.getByText("+1 / -0")).toBeVisible();
+    expect(screen.getByText(/\+ - Keep newer line/)).toBeVisible();
+
+    // First attempt triggers 409 conflict.
+    failWithConflict = true;
+    fireEvent.click(screen.getByRole("button", { name: "Save memory" }));
+    expect(
+      await screen.findByText(/Memory was updated elsewhere/i),
+    ).toBeVisible();
+
+    // Next attempt succeeds.
+    failWithConflict = false;
+    fireEvent.click(screen.getByRole("button", { name: "Save memory" }));
+    await waitFor(() => {
+      expect(screen.getByText("Saved revision v3.")).toBeVisible();
+    });
+    expect(putSpy).toHaveBeenCalledTimes(2);
+
+    // Open History (90d) tab, inspect diff, and click Undo on rev_2.
+    fireEvent.click(screen.getByRole("tab", { name: "History (90d)" }));
+    expect(await screen.findByText("Added Go version")).toBeVisible();
+    const undoButtons = screen.getAllByRole("button", { name: "Undo" });
+    fireEvent.click(undoButtons[1]!);
+    await waitFor(() => {
+      expect(undoSpy).toHaveBeenCalledOnce();
+    });
+    expect(await screen.findByText("Undid revision v2.")).toBeVisible();
+    expect(screen.getByText("- Keep newer line")).toBeVisible();
+
+    // Open Journal tab and verify deterministic monthly entry.
+    fireEvent.click(screen.getByRole("tab", { name: "Journal" }));
+    expect(await screen.findByText("journal/2026-12.md")).toBeVisible();
+    expect(screen.getByText(/Ship P0-5/)).toBeVisible();
+  });
+
+  it("shows sponsor-only notice on 403", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/memory",
+      () =>
+        teamHubErrorResponse(
+          403,
+          "FORBIDDEN",
+          "only the agent sponsor may inspect or edit memory",
+        ),
+    );
+    renderPanel(runtime);
+    expect(
+      await screen.findByText(
+        "Only this Agent's sponsor can view or edit its persistent memory.",
+      ),
+    ).toBeVisible();
+  });
+});

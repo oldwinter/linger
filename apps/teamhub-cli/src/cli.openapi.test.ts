@@ -273,6 +273,32 @@ async function respond(request: Request): Promise<Response> {
     });
   if (endpoint.endsWith("/available-agents"))
     return Response.json({ agents: [] });
+  if (endpoint.endsWith("/agents/templates"))
+    return Response.json({
+      items: [
+        {
+          id: "pr-review",
+          name: "PR Review Partner",
+          category: "coding",
+          description: "Reviews pull requests for correctness and security.",
+          avatar_key: "avatar-01",
+          prompt: "Review pull requests carefully.",
+          recommended_skills: ["code-review"],
+          required_connectors: ["github"],
+          preset_schedules: [
+            {
+              id: "pr-digest",
+              name: "Daily PR digest",
+              schedule: "Weekdays 09:30",
+              prompt: "Summarize open PRs.",
+              enabled: false,
+            },
+          ],
+          report_first_rules: ["Summarize findings before pushing changes."],
+          starter_default: false,
+        },
+      ],
+    });
   if (endpoint.endsWith("/agents/get"))
     return Response.json({
       actor_id: "actor_agent",

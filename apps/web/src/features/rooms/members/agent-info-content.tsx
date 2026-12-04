@@ -37,10 +37,17 @@ const RemindersPanel = lazy(() =>
   })),
 );
 
+const AgentMemoryPanel = lazy(() =>
+  import("./agent-memory-panel").then((module) => ({
+    default: module.AgentMemoryPanel,
+  })),
+);
+
 const AGENT_INFO_TABS = [
   ["basic", agentInfoMessages.tabDetails],
   ["routines", agentInfoMessages.tabRoutines],
   ["connectors", agentInfoMessages.tabConnectors],
+  ["memory", agentInfoMessages.tabMemory],
 ] as const satisfies readonly (readonly [string, Message<string>])[];
 
 type AgentInfoTab = (typeof AGENT_INFO_TABS)[number][0];
@@ -190,6 +197,18 @@ export function AgentInfoContent({
           aria-labelledby={`${tabId}-tab-connectors`}
         >
           <AgentConnectors agentActorId={actor.id} tenantId={tenantId} />
+        </div>
+      ) : null}
+      {tab === "memory" ? (
+        <div
+          className="agent-settings-column workspace-scrollbar min-h-0 flex-1 overflow-y-auto pb-6 [scrollbar-gutter:stable_both-edges]"
+          role="tabpanel"
+          id={`${tabId}-memory`}
+          aria-labelledby={`${tabId}-tab-memory`}
+        >
+          <Suspense fallback={null}>
+            <AgentMemoryPanel agentActorId={actor.id} tenantId={tenantId} />
+          </Suspense>
         </div>
       ) : null}
       {dialogs}

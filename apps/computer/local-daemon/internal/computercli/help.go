@@ -143,6 +143,24 @@ Options:
   --json                       Print machine-readable results
   --prune                      Remove this computer's local enrollment
 ` + runtimePathOptions + "\n" + configOption + "\n",
+	"bot-import": `Usage:
+  linger-computer bot-import preview [--source all|openclaw|hermes|orca] [--home <dir>] [--json]
+  linger-computer bot-import apply --candidate <id> --confirm [--source all|openclaw|hermes|orca] [--home <dir>] [--json]
+
+Commands:
+  preview                      Inspect external OpenClaw/Hermes/Orca bots with secret blocking and redaction
+  apply                        Prepare a confirmed Linger Agent import payload for one discovered candidate
+`,
+	"bot-import preview": `Usage:
+  linger-computer bot-import preview [--source all|openclaw|hermes|orca] [--home <dir>] [--json]
+
+Discover non-sensitive Bot files (SOUL.md, MEMORY.md, skills/*.md) without reading credentials, keys, or databases.
+`,
+	"bot-import apply": `Usage:
+  linger-computer bot-import apply --candidate <id> --confirm [--source all|openclaw|hermes|orca] [--home <dir>] [--json]
+
+Require explicit --confirm after preview to emit a sanitized Linger Agent payload.
+`,
 	"version": `Usage:
   linger-computer version
 `,
@@ -161,6 +179,7 @@ Commands:
   daemon logs [-f]             Show daemon logs
   runtime check [name]         Check Codex, Claude Code, Pi, and Antigravity
   runtime login <name>         Open a runtime here to sign in to it
+  bot-import preview|apply     Safely preview and import OpenClaw/Hermes/Orca bots
   doctor                       Check installation, connection, and runtimes
   version                      Show the CLI version
 

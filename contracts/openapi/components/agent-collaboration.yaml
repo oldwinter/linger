@@ -595,6 +595,20 @@ components:
           type: string
           minLength: 1
           maxLength: 50000
+        template_id:
+          type: string
+          minLength: 1
+          maxLength: 80
+          pattern: "^[a-z0-9][a-z0-9-]{0,79}$"
+    AgentTemplateListRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        category:
+          $ref: "./agent-templates-and-memory.yaml#/components/schemas/AgentTemplateCategory"
+        q:
+          type: string
+          maxLength: 120
     AgentUpdateAgentRequest:
       type: object
       description: >-

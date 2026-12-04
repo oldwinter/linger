@@ -47,6 +47,12 @@ type command struct {
 	executable  string
 	serviceArgs []string
 	cwd         string
+
+	// bot-import preview|apply
+	importSource      string
+	importHomeDir     string
+	importCandidateID string
+	importConfirm     bool
 }
 
 type parseOptions struct {
@@ -58,7 +64,7 @@ type parseOptions struct {
 	commandName      string
 }
 
-var groups = map[string]bool{"auth": true, "daemon": true, "runtime": true}
+var groups = map[string]bool{"auth": true, "bot-import": true, "daemon": true, "runtime": true}
 
 func isHelpFlag(value string) bool { return value == "help" || value == "--help" || value == "-h" }
 
@@ -266,6 +272,39 @@ func parseArguments(rawArgs []string, options parseOptions) (command, error) {
 			parsed.cwd = options.workingDirectory
 			return parsed, nil
 		}
+	case "bot-import preview":
+		if parsed.json, err = removeFlag(&args, "--json"); err != nil {
+			return command{}, err
+		}
+		if parsed.importSource, err = removeOption(&args, "--source"); err != nil {
+			return command{}, err
+		}
+		if parsed.importHomeDir, err = removeOption(&args, "--home"); err != nil {
+			return command{}, err
+		}
+		parsed.name = "bot-import-preview"
+		return parsed, requireEmpty()
+	case "bot-import apply":
+		if parsed.json, err = removeFlag(&args, "--json"); err != nil {
+			return command{}, err
+		}
+		if parsed.importSource, err = removeOption(&args, "--source"); err != nil {
+			return command{}, err
+		}
+		if parsed.importHomeDir, err = removeOption(&args, "--home"); err != nil {
+			return command{}, err
+		}
+		if parsed.importCandidateID, err = removeOption(&args, "--candidate"); err != nil {
+			return command{}, err
+		}
+		if parsed.importConfirm, err = removeFlag(&args, "--confirm"); err != nil {
+			return command{}, err
+		}
+		if strings.TrimSpace(parsed.importCandidateID) == "" {
+			return command{}, newError(categoryUsage, "bot-import apply requires --candidate <id>")
+		}
+		parsed.name = "bot-import-apply"
+		return parsed, requireEmpty()
 	}
 	return command{}, unknown()
 }

@@ -110,6 +110,7 @@ export const commandExamples: Record<string, string[]> = {
     "Updated evidence",
   ],
   list_available_agents: ["--limit", "10"],
+  list_agent_templates: ["--category", "coding"],
   get_agent: ["--agent-id", "actor_agent"],
   add_room_member: ["--agent-id", "actor_agent"],
   hand_off_to_room: [

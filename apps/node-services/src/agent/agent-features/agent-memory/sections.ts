@@ -4,10 +4,15 @@
  * section is kept as it is.
  */
 
+import {
+  normalizeMemoryLine,
+  type ExplicitForgetOptions,
+} from "./guardrail.js";
+
 /** A model output, or an edit in it, that cannot be published. */
 export class InvalidMemoryOutputError extends Error {}
 
-export const MEMORY_EDIT_OPS = ["replace", "add", "delete"] as const;
+export const MEMORY_EDIT_OPS = ["replace", "add", "delete", "forget"] as const;
 
 interface Section {
   readonly heading: string;
@@ -99,6 +104,36 @@ export function applyMemoryEdits(memory: string, edits: unknown): string {
       current = [...current, { heading, lines: last ? ["", ...lines] : lines }];
       continue;
     }
+    if (op === "forget") {
+      if (!exists)
+        throw new InvalidMemoryOutputError(
+          `Memory section not found: ${heading}`,
+        );
+      const targets = content
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean);
+      if (targets.length === 0)
+        throw new InvalidMemoryOutputError(
+          `Memory forget edit requires target lines or '*': ${heading}`,
+        );
+      if (targets.length === 1 && targets[0] === "*") {
+        current = current.filter((section) => section.heading !== heading);
+        continue;
+      }
+      const targetKeys = new Set(
+        targets.map((line) => normalizeMemoryLine(line)),
+      );
+      current = current.map((section) => {
+        if (section.heading !== heading) return section;
+        const header = section.lines[0]!;
+        const body = section.lines
+          .slice(1)
+          .filter((line) => !targetKeys.has(normalizeMemoryLine(line)));
+        return { heading: section.heading, lines: [header, ...body] };
+      });
+      continue;
+    }
     if (!exists)
       throw new InvalidMemoryOutputError(
         `Memory section not found: ${heading}`,
@@ -113,4 +148,44 @@ export function applyMemoryEdits(memory: string, edits: unknown): string {
   }
   // Untouched text, including a missing final newline, stays byte for byte.
   return [...head, ...current.flatMap((section) => section.lines)].join("\n");
+}
+
+/**
+ * Extracts explicit forget targets declared via `{ op: "forget" }` edits so
+ * the anti-silent-delete guardrail allows only explicitly forgotten lines or
+ * sections to be removed.
+ */
+export function extractExplicitForgetsFromEdits(
+  edits: unknown,
+): ExplicitForgetOptions {
+  if (!Array.isArray(edits)) return {};
+  const forgottenLines: string[] = [];
+  const forgottenHeadings: string[] = [];
+  for (const edit of edits as unknown[]) {
+    const {
+      op,
+      heading: raw,
+      content,
+    } = (edit ?? {}) as Record<string, unknown>;
+    if (
+      op !== "forget" ||
+      typeof raw !== "string" ||
+      typeof content !== "string"
+    )
+      continue;
+    const heading = raw
+      .trim()
+      .replace(/^#+\s*/u, "")
+      .trim();
+    const targets = content
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (targets.length === 1 && targets[0] === "*") {
+      if (heading) forgottenHeadings.push(heading);
+    } else {
+      forgottenLines.push(...targets);
+    }
+  }
+  return { forgottenLines, forgottenHeadings };
 }

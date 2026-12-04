@@ -4,6 +4,7 @@ import {
 } from "../../executor/context-ref.js";
 import { defineFeature, type FeatureDeclaration } from "../contracts.js";
 import type { AgentMemoryCoordinator } from "./coordinator.js";
+import type { MemoryTurnGuard } from "./guardrail.js";
 import type { AgentMemoryProjection } from "./projection.js";
 import {
   renderAgentMemoryNote,
@@ -23,6 +24,13 @@ export interface AgentMemoryFeatureDeps {
   readonly agentMemory: Pick<AgentMemoryCoordinator, "recordRun" | "wake">;
   /** Shared projection preparing the memory summary and Runtime View. */
   readonly agentMemoryProjection: AgentMemoryProjection;
+  /** Optional turn-convergence guard that restores silently deleted memory lines. */
+  readonly memoryTurnGuard?: MemoryTurnGuard;
+  /** Optional hook reading and writing a mutable workspace MEMORY.md file for turn-level reconciliation. */
+  readonly memoryFileStore?: {
+    read(agentId: string): Promise<string | undefined>;
+    write(agentId: string, markdown: string): Promise<void>;
+  };
 }
 
 /** When one Context instance's conversation gets the memory summary. */
@@ -76,6 +84,21 @@ export const createAgentMemoryFeature = (
         );
         return {
           onRunTerminal: (context, event) => {
+            if (deps.memoryTurnGuard && deps.memoryFileStore) {
+              const guard = deps.memoryTurnGuard;
+              const store = deps.memoryFileStore;
+              void (async () => {
+                const current = await store.read(context.ref.agentId);
+                if (current === undefined) return;
+                const reconciled = guard.reconcileTurn(
+                  context.ref.agentId,
+                  current,
+                );
+                if (reconciled.restored) {
+                  await store.write(context.ref.agentId, reconciled.markdown);
+                }
+              })();
+            }
             // Maintenance reads only Meta Context history.
             if (
               event.terminal.type === "succeeded" &&
@@ -123,6 +146,12 @@ export const createAgentMemoryFeature = (
             view.ref.agentId,
             input.signal,
           );
+          if (deps.memoryTurnGuard) {
+            const baseline = prepared.mapping?.inlineFiles?.["MEMORY.md"];
+            if (typeof baseline === "string") {
+              deps.memoryTurnGuard.captureBaseline(view.ref.agentId, baseline);
+            }
+          }
           const note = notes.get(encodeExecutionContextRef(view.ref));
           if (note) {
             note.mapped = prepared.summary;

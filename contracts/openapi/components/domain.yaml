@@ -448,6 +448,14 @@ components:
             defaults to an empty object and must satisfy each selected Manifest.
           items:
             $ref: "./skills.yaml#/components/schemas/AgentSkillRegistration"
+        template_id:
+          type: string
+          minLength: 1
+          maxLength: 80
+          pattern: "^[a-z0-9][a-z0-9-]{0,79}$"
+          description: >-
+            Optional built-in Agent template identifier. When supplied without explicit
+            skill_bindings, TeamHub binds the template's available recommended Skills.
     TenantAgentAvatarUpdateRequest:
       type: object
       additionalProperties: false

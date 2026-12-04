@@ -36,6 +36,112 @@ export const agentProfileSchema = z
   .strict()
   .describe("The current profile of one General Agent.");
 
+const agentTemplateIdSchema = z
+  .string()
+  .min(1)
+  .max(80)
+  .regex(
+    /^[a-z0-9][a-z0-9-]{0,79}$/u,
+    "Template ID must be lowercase kebab-case.",
+  );
+
+export const agentTemplateCategorySchema = z.enum([
+  "coding",
+  "releases",
+  "support",
+  "planning",
+  "ops",
+  "personal",
+]);
+
+export const listAgentTemplatesInputSchema = z
+  .object({
+    category: agentTemplateCategorySchema
+      .optional()
+      .describe("Optional template category filter."),
+    q: z
+      .string()
+      .max(120)
+      .optional()
+      .describe("Optional case-insensitive search term."),
+  })
+  .strict()
+  .describe("List built-in scenario Agent template packages.");
+
+const agentTemplatePresetScheduleSchema = z
+  .object({
+    id: z.string().min(1).max(80).describe("Preset schedule identifier."),
+    name: z.string().min(1).max(120).describe("Human-readable schedule name."),
+    schedule: z
+      .string()
+      .min(1)
+      .max(120)
+      .describe("Human-readable cadence expression."),
+    prompt: z
+      .string()
+      .min(1)
+      .max(2000)
+      .describe("Instruction executed when the schedule is enabled."),
+    enabled: z
+      .boolean()
+      .describe(
+        "Whether the schedule starts enabled (always false by default).",
+      ),
+  })
+  .strict()
+  .describe("Preset schedule recommendation included with a template.");
+
+const agentTemplatePackageSchema = z
+  .object({
+    id: agentTemplateIdSchema.describe("Stable built-in template identifier."),
+    name: agentNameSchema.describe("Default Agent display name."),
+    category: agentTemplateCategorySchema.describe(
+      "Functional category of the template.",
+    ),
+    description: agentDescriptionSchema.describe(
+      "Human-facing summary of the template role.",
+    ),
+    avatar_key: z
+      .string()
+      .min(1)
+      .max(64)
+      .describe("Default built-in avatar key."),
+    prompt: agentPromptSchema.describe(
+      "Soul seed instructions applied when creating an Agent from this template.",
+    ),
+    recommended_skills: z
+      .array(z.string().min(1).max(120).describe("Recommended skill name."))
+      .max(50)
+      .describe("Skills recommended for this template."),
+    required_connectors: z
+      .array(z.string().min(1).max(80).describe("Required connector key."))
+      .max(50)
+      .describe("External connectors needed by this template."),
+    preset_schedules: z
+      .array(agentTemplatePresetScheduleSchema)
+      .max(20)
+      .describe("Disabled-by-default schedule presets for this template."),
+    report_first_rules: z
+      .array(z.string().min(1).max(500).describe("Report-first safety rule."))
+      .max(20)
+      .describe("Report-first guardrails recommended for this template."),
+    starter_default: z
+      .boolean()
+      .describe("Whether this template is auto-provisioned for new Humans."),
+  })
+  .strict()
+  .describe("Built-in scenario Agent template package.");
+
+export const listAgentTemplatesOutputSchema = z
+  .object({
+    items: z
+      .array(agentTemplatePackageSchema)
+      .max(100)
+      .describe("Matching built-in scenario Agent template packages."),
+  })
+  .strict()
+  .describe("Built-in scenario Agent templates.");
+
 export const createAgentInputSchema = z
   .object({
     name: agentNameSchema.describe("Stable role-oriented display name."),
@@ -45,6 +151,11 @@ export const createAgentInputSchema = z
     description: agentDescriptionSchema
       .optional()
       .describe("Optional Human-facing description of the Agent."),
+    template_id: agentTemplateIdSchema
+      .optional()
+      .describe(
+        "Optional built-in Agent template ID from teamhub agent templates.",
+      ),
   })
   .strict()
   .describe(
@@ -104,6 +215,10 @@ export const agentChangeOutputSchema = z
 export const getAgentSchema = {
   input: getAgentInputSchema,
   output: agentProfileSchema,
+};
+export const listAgentTemplatesSchema = {
+  input: listAgentTemplatesInputSchema,
+  output: listAgentTemplatesOutputSchema,
 };
 export const createAgentSchema = {
   input: createAgentInputSchema,

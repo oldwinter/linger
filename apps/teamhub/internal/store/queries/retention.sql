@@ -40,6 +40,14 @@ DELETE FROM agent_memories WHERE agent_id IN (
   JOIN agent_registrations registration ON registration.agent_management_id=memory.agent_id
   WHERE registration.status='revoked' LIMIT sqlc.arg(row_limit)::int);
 
+-- name: DeleteExpiredAgentMemoryRevisions :execrows
+-- Agent memory revision snapshots are kept for 90 days for Undo and audit.
+DELETE FROM agent_memory_revisions WHERE id IN (
+  SELECT id FROM agent_memory_revisions
+  WHERE created_at<now()-interval '90 days'
+  ORDER BY created_at ASC
+  LIMIT sqlc.arg(row_limit)::int);
+
 -- name: DeleteExpiredVoiceTranscriptSegments :execrows
 -- Seven days after a voice session closes, the words spoken outside a
 -- recording go.

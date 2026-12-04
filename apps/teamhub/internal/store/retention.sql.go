@@ -9,6 +9,23 @@ import (
 	"context"
 )
 
+const deleteExpiredAgentMemoryRevisions = `-- name: DeleteExpiredAgentMemoryRevisions :execrows
+DELETE FROM agent_memory_revisions WHERE id IN (
+  SELECT id FROM agent_memory_revisions
+  WHERE created_at<now()-interval '90 days'
+  ORDER BY created_at ASC
+  LIMIT $1::int)
+`
+
+// Agent memory revision snapshots are kept for 90 days for Undo and audit.
+func (q *Queries) DeleteExpiredAgentMemoryRevisions(ctx context.Context, rowLimit int32) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteExpiredAgentMemoryRevisions, rowLimit)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const deleteExpiredAuthSessions = `-- name: DeleteExpiredAuthSessions :execrows
 
 DELETE FROM auth_sessions WHERE id IN (

@@ -809,6 +809,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/agents/templates": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * List built-in scenario Agent template packages
+     * @description Returns built-in scenario Agent template packages with prompt seeds, recommended Skills, required connectors, disabled-by-default preset schedules, and report-first rules.
+     */
+    post: operations["listAgentTemplates"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/agent/v1/agents": {
     parameters: {
       query?: never;
@@ -3084,12 +3104,55 @@ export interface components {
       deleted: true;
       routine_id: components["schemas"]["Id"];
     };
+    /**
+     * @description Functional domain grouping for a built-in Agent template package.
+     * @enum {string}
+     */
+    AgentTemplateCategory:
+      | "coding"
+      | "releases"
+      | "support"
+      | "planning"
+      | "ops"
+      | "personal";
+    AgentTemplateListRequest: {
+      category?: components["schemas"]["AgentTemplateCategory"];
+      q?: string;
+    };
+    AgentTemplatePresetSchedule: {
+      id: string;
+      name: string;
+      /** @description Human-readable schedule expression or cadence description. */
+      schedule: string;
+      prompt: string;
+      /** @description Built-in template preset schedules always default to false to prevent unintended runs. */
+      enabled: boolean;
+    };
+    AgentTemplatePackage: {
+      id: string;
+      name: string;
+      category: components["schemas"]["AgentTemplateCategory"];
+      description: string;
+      avatar_key: string;
+      /** @description Soul seed instructions applied when deploying an Agent from this template. */
+      prompt: string;
+      recommended_skills: string[];
+      required_connectors: string[];
+      preset_schedules: components["schemas"]["AgentTemplatePresetSchedule"][];
+      report_first_rules: string[];
+      /** @description True for starter workspace Agents provisioned automatically for new Humans. */
+      starter_default: boolean;
+    };
+    AgentTemplateListResponse: {
+      items: components["schemas"]["AgentTemplatePackage"][];
+    };
     /** @description A new General Agent for the calling Agent's Sponsor. Sponsor, Runtime, and Room are derived by TeamHub, never accepted from the caller. */
     AgentCreateAgentRequest: {
       invocation_id: components["schemas"]["AgentInvocationId"];
       name: string;
       description?: string;
       prompt: string;
+      template_id?: string;
     };
     /** @description applied means TeamHub made the change now. confirmation_pending means it waits for the Sponsor's card; TeamHub runs it after approval and tells the caller the result. */
     AgentAgentChangeResponse: {
@@ -5193,6 +5256,36 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentTemplates: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentTemplateListRequest"];
+      };
+    };
+    responses: {
+      /** @description Matching built-in Agent template packages. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentTemplateListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
       503: components["responses"]["ServiceUnavailable"];
       default: components["responses"]["InternalError"];
     };

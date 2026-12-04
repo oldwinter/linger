@@ -15,8 +15,11 @@ export function createMemoryProjection(
   return {
     async prepare(agentId, signal) {
       const document = await client.read(agentId, signal);
-      // Before the first publication there is nothing to read or describe.
-      if (!document.summary && !document.memory) return {};
+      const journals = document.journals ?? {};
+      const journalEntries = Object.entries(journals);
+      // Before the first publication or work journal there is nothing to read or describe.
+      if (!document.summary && !document.memory && journalEntries.length === 0)
+        return {};
       const files: Record<string, string> = {
         "summary.md": document.summary,
         "MEMORY.md": document.memory,
@@ -26,6 +29,11 @@ export function createMemoryProjection(
           throw new Error("Invalid memory session key");
         files[`session_summaries/${key}.md`] = session.summary;
       }
+      for (const [month, markdown] of journalEntries) {
+        if (!/^\d{4}-\d{2}$/u.test(month))
+          throw new Error("Invalid memory journal month key");
+        files[`journal/${month}.md`] = markdown;
+      }
       signal.throwIfAborted();
       return {
         mapping: {
@@ -34,7 +42,7 @@ export function createMemoryProjection(
           targetPath: "/workspace/agent-memory",
           access: "read_only",
         },
-        summary: document.summary,
+        ...(document.summary ? { summary: document.summary } : {}),
       };
     },
   };

@@ -985,6 +985,42 @@ paths:
           $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
         default:
           $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+  /api/agent/v1/agents/templates:
+    post:
+      tags: [Agent Business API]
+      operationId: listAgentTemplates
+      summary: List built-in scenario Agent template packages
+      description: >-
+        Returns built-in scenario Agent template packages with prompt seeds, recommended Skills,
+        required connectors, disabled-by-default preset schedules, and report-first rules.
+      security:
+        - agentBearer: []
+      x-deadline-ms: 5000
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-collaboration.yaml#/components/schemas/AgentTemplateListRequest"
+      responses:
+        "200":
+          description: Matching built-in Agent template packages.
+          content:
+            application/json:
+              schema:
+                $ref: "../components/agent-templates-and-memory.yaml#/components/schemas/AgentTemplateListResponse"
+        "400":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+        "401":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+        "403":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+        "404":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+        "503":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+        default:
+          $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
   /api/agent/v1/agents:
     post:
       tags: [Agent Business API]

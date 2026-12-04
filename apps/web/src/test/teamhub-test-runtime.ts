@@ -936,6 +936,28 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
         wireRunStatus,
       ),
     }))
+    .on("GET", "/v0/tenants/{tenantId}/agent-templates", () => ({
+      items: [],
+    }))
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/memory",
+      ({ params }) => ({
+        agent_actor_id: params.agentId!,
+        journal_months: [],
+        memory: "",
+        revision: 0,
+        summary: "",
+      }),
+    )
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/memory/history",
+      () => ({
+        has_more: false,
+        items: [],
+      }),
+    )
     .on("GET", "/v0/rooms/{roomId}/background-tasks", () => ({ items: [] }))
     .on("GET", "/v0/rooms/{roomId}/routines", () => page([]))
     .on("GET", "/v0/rooms/{roomId}/pins", () => ({ items: [] }))

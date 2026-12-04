@@ -457,6 +457,41 @@ paths:
           $ref: '../components/common.yaml#/components/responses/Unauthenticated'
         '404':
           $ref: '../components/common.yaml#/components/responses/NotFound'
+  /v0/tenants/{tenantId}/agent-templates:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    get:
+      tags: [Agents]
+      operationId: listTenantAgentTemplates
+      summary: List built-in scenario Agent template packages.
+      description: >-
+        Returns structured Agent template packages with prompt seeds, recommended Skills,
+        required connectors, disabled-by-default preset schedules, and report-first rules.
+      parameters:
+        - name: category
+          in: query
+          required: false
+          schema:
+            $ref: '../components/agent-templates-and-memory.yaml#/components/schemas/AgentTemplateCategory'
+        - name: q
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 120
+      responses:
+        '200':
+          description: Matching built-in Agent template packages.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/agent-templates-and-memory.yaml#/components/schemas/AgentTemplateListResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
   /v0/tenants/{tenantId}/agents:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -635,6 +670,123 @@ paths:
             application/json:
               schema:
                 $ref: '../components/domain.yaml#/components/schemas/TenantAgent'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+  /v0/tenants/{tenantId}/agents/{agentId}/memory:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/AgentId'
+    get:
+      tags: [Agents]
+      operationId: getTenantAgentMemory
+      summary: Read one Sponsor-owned Agent's working memory and monthly work journals.
+      responses:
+        '200':
+          description: Current Agent working memory, revision, and deterministic monthly work journals.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/agent-templates-and-memory.yaml#/components/schemas/AgentMemoryState'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+    put:
+      tags: [Agents]
+      operationId: updateTenantAgentMemory
+      summary: Edit one Sponsor-owned Agent's working memory with optimistic concurrency.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/agent-templates-and-memory.yaml#/components/schemas/AgentMemoryUpdateRequest'
+      responses:
+        '200':
+          description: Updated Agent memory state and recorded history revision.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/agent-templates-and-memory.yaml#/components/schemas/AgentMemoryUpdateResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+  /v0/tenants/{tenantId}/agents/{agentId}/memory/history:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/AgentId'
+    get:
+      tags: [Agents]
+      operationId: listTenantAgentMemoryHistory
+      summary: List up to 90 days of memory change revisions for one Sponsor-owned Agent.
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 512
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 30
+      responses:
+        '200':
+          description: Memory revision history within the 90-day retention window.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/agent-templates-and-memory.yaml#/components/schemas/AgentMemoryHistoryResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+  /v0/tenants/{tenantId}/agents/{agentId}/memory/undo:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/AgentId'
+    post:
+      tags: [Agents]
+      operationId: undoTenantAgentMemory
+      summary: Conflict-aware undo of a recorded memory revision for one Sponsor-owned Agent.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/agent-templates-and-memory.yaml#/components/schemas/AgentMemoryUndoRequest'
+      responses:
+        '200':
+          description: Reverted Agent memory state, undo revision record, and any lines preserved due to later edits.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/agent-templates-and-memory.yaml#/components/schemas/AgentMemoryUndoResponse'
         '400':
           $ref: '../components/common.yaml#/components/responses/BadRequest'
         '401':

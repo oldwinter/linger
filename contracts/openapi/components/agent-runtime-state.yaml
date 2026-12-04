@@ -1838,6 +1838,13 @@ components:
         memory:
           type: string
           maxLength: 200000
+        journals:
+          type: object
+          maxProperties: 120
+          description: Deterministic monthly work journals projected as agent-memory/journal/YYYY-MM.md.
+          additionalProperties:
+            type: string
+            maxLength: 200000
         cursors:
           type: object
           additionalProperties:

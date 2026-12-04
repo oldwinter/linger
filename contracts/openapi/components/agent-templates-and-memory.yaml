@@ -1,0 +1,281 @@
+components:
+  schemas:
+    AgentTemplateCategory:
+      type: string
+      enum: [coding, releases, support, planning, ops, personal]
+      description: Functional domain grouping for a built-in Agent template package.
+    AgentTemplatePresetSchedule:
+      type: object
+      additionalProperties: false
+      required: [id, name, schedule, prompt, enabled]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 80
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        schedule:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Human-readable schedule expression or cadence description.
+        prompt:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        enabled:
+          type: boolean
+          description: Built-in template preset schedules always default to false to prevent unintended runs.
+    AgentTemplatePackage:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - category
+        - description
+        - avatar_key
+        - prompt
+        - recommended_skills
+        - required_connectors
+        - preset_schedules
+        - report_first_rules
+        - starter_default
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 80
+          pattern: "^[a-z0-9][a-z0-9-]{0,79}$"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        category:
+          $ref: "#/components/schemas/AgentTemplateCategory"
+        description:
+          type: string
+          maxLength: 1000
+        avatar_key:
+          type: string
+          minLength: 1
+          maxLength: 64
+        prompt:
+          type: string
+          minLength: 1
+          maxLength: 50000
+          description: Soul seed instructions applied when deploying an Agent from this template.
+        recommended_skills:
+          type: array
+          maxItems: 50
+          items:
+            type: string
+            minLength: 1
+            maxLength: 120
+        required_connectors:
+          type: array
+          maxItems: 50
+          items:
+            type: string
+            minLength: 1
+            maxLength: 80
+        preset_schedules:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/AgentTemplatePresetSchedule"
+        report_first_rules:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            minLength: 1
+            maxLength: 500
+        starter_default:
+          type: boolean
+          description: True for starter workspace Agents provisioned automatically for new Humans.
+    AgentTemplateListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/AgentTemplatePackage"
+    AgentMemoryJournalMonth:
+      type: object
+      additionalProperties: false
+      required: [month, markdown, entry_count]
+      properties:
+        month:
+          type: string
+          pattern: "^[0-9]{4}-[0-9]{2}$"
+        markdown:
+          type: string
+          maxLength: 200000
+        entry_count:
+          type: integer
+          minimum: 0
+    AgentMemoryState:
+      type: object
+      additionalProperties: false
+      required:
+        - agent_actor_id
+        - revision
+        - summary
+        - memory
+        - journal_months
+      properties:
+        agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        revision:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        summary:
+          type: string
+          maxLength: 8000
+        memory:
+          type: string
+          maxLength: 200000
+        updated_at:
+          type: string
+          format: date-time
+        journal_months:
+          type: array
+          maxItems: 120
+          items:
+            $ref: "#/components/schemas/AgentMemoryJournalMonth"
+    AgentMemoryRevisionSource:
+      type: string
+      enum: [runtime_consolidation, human_edit, undo, journal, import]
+    AgentMemoryRevision:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - revision
+        - source
+        - note
+        - before_summary
+        - after_summary
+        - before_memory
+        - after_memory
+        - added_lines
+        - removed_lines
+        - created_at
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        revision:
+          type: integer
+          minimum: 1
+          maximum: 9007199254740991
+        source:
+          $ref: "#/components/schemas/AgentMemoryRevisionSource"
+        actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        note:
+          type: string
+          maxLength: 500
+        before_summary:
+          type: string
+          maxLength: 8000
+        after_summary:
+          type: string
+          maxLength: 8000
+        before_memory:
+          type: string
+          maxLength: 200000
+        after_memory:
+          type: string
+          maxLength: 200000
+        restored_from_revision_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        added_lines:
+          type: integer
+          minimum: 0
+        removed_lines:
+          type: integer
+          minimum: 0
+        created_at:
+          type: string
+          format: date-time
+    AgentMemoryUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_revision, memory]
+      properties:
+        expected_revision:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        memory:
+          type: string
+          maxLength: 200000
+        summary:
+          type: string
+          maxLength: 8000
+        note:
+          type: string
+          maxLength: 500
+    AgentMemoryUpdateResponse:
+      type: object
+      additionalProperties: false
+      required: [state, revision_entry]
+      properties:
+        state:
+          $ref: "#/components/schemas/AgentMemoryState"
+        revision_entry:
+          $ref: "#/components/schemas/AgentMemoryRevision"
+    AgentMemoryHistoryResponse:
+      type: object
+      additionalProperties: false
+      required: [items, has_more]
+      properties:
+        items:
+          type: array
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/AgentMemoryRevision"
+        next_cursor:
+          type: string
+          maxLength: 512
+        has_more:
+          type: boolean
+    AgentMemoryUndoRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_revision, revision_id]
+      properties:
+        expected_revision:
+          type: integer
+          minimum: 1
+          maximum: 9007199254740991
+        revision_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+    AgentMemoryUndoResponse:
+      type: object
+      additionalProperties: false
+      required: [state, revision_entry, skipped_conflicts]
+      properties:
+        state:
+          $ref: "#/components/schemas/AgentMemoryState"
+        revision_entry:
+          $ref: "#/components/schemas/AgentMemoryRevision"
+        skipped_conflicts:
+          type: array
+          maxItems: 500
+          items:
+            type: string

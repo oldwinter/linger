@@ -210,6 +210,31 @@ type AgentMemory struct {
 	Document []byte `json:"document"`
 }
 
+type AgentMemoryJournalEntry struct {
+	ID         string             `json:"id"`
+	AgentID    string             `json:"agent_id"`
+	WorkItemID string             `json:"work_item_id"`
+	MonthKey   string             `json:"month_key"`
+	EntryLine  string             `json:"entry_line"`
+	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
+	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+}
+
+type AgentMemoryRevision struct {
+	ID                     string             `json:"id"`
+	AgentID                string             `json:"agent_id"`
+	Revision               int64              `json:"revision"`
+	Source                 string             `json:"source"`
+	ActorID                pgtype.Text        `json:"actor_id"`
+	Note                   string             `json:"note"`
+	BeforeSummary          string             `json:"before_summary"`
+	AfterSummary           string             `json:"after_summary"`
+	BeforeMemory           string             `json:"before_memory"`
+	AfterMemory            string             `json:"after_memory"`
+	RestoredFromRevisionID pgtype.Text        `json:"restored_from_revision_id"`
+	CreatedAt              pgtype.Timestamptz `json:"created_at"`
+}
+
 type AgentPresentationSequence struct {
 	ID               string             `json:"id"`
 	TenantID         string             `json:"tenant_id"`

@@ -74,6 +74,33 @@ func (e AgentChangeDecisionViewAction) Valid() bool {
 	}
 }
 
+// Defines values for AgentMemoryRevisionSource.
+const (
+	HumanEdit            AgentMemoryRevisionSource = "human_edit"
+	Import               AgentMemoryRevisionSource = "import"
+	Journal              AgentMemoryRevisionSource = "journal"
+	RuntimeConsolidation AgentMemoryRevisionSource = "runtime_consolidation"
+	Undo                 AgentMemoryRevisionSource = "undo"
+)
+
+// Valid indicates whether the value is a known member of the AgentMemoryRevisionSource enum.
+func (e AgentMemoryRevisionSource) Valid() bool {
+	switch e {
+	case HumanEdit:
+		return true
+	case Import:
+		return true
+	case Journal:
+		return true
+	case RuntimeConsolidation:
+		return true
+	case Undo:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentNoticeFieldChangeField.
 const (
 	AgentNoticeFieldDescription AgentNoticeFieldChangeField = "description"
@@ -395,6 +422,36 @@ func (e AgentRuntimeWorkingStatusChangedEventStatus) Valid() bool {
 	case AgentRuntimeWorkingStatusChangedEventStatusWaitingBackground:
 		return true
 	case AgentRuntimeWorkingStatusChangedEventStatusWorking:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentTemplateCategory.
+const (
+	AgentTemplateCategoryCoding   AgentTemplateCategory = "coding"
+	AgentTemplateCategoryOps      AgentTemplateCategory = "ops"
+	AgentTemplateCategoryPersonal AgentTemplateCategory = "personal"
+	AgentTemplateCategoryPlanning AgentTemplateCategory = "planning"
+	AgentTemplateCategoryReleases AgentTemplateCategory = "releases"
+	AgentTemplateCategorySupport  AgentTemplateCategory = "support"
+)
+
+// Valid indicates whether the value is a known member of the AgentTemplateCategory enum.
+func (e AgentTemplateCategory) Valid() bool {
+	switch e {
+	case AgentTemplateCategoryCoding:
+		return true
+	case AgentTemplateCategoryOps:
+		return true
+	case AgentTemplateCategoryPersonal:
+		return true
+	case AgentTemplateCategoryPlanning:
+		return true
+	case AgentTemplateCategoryReleases:
+		return true
+	case AgentTemplateCategorySupport:
 		return true
 	default:
 		return false
@@ -6799,6 +6856,79 @@ type AgentCreatedNotice struct {
 	Type       string    `json:"type"`
 }
 
+// AgentMemoryHistoryResponse defines model for AgentMemoryHistoryResponse.
+type AgentMemoryHistoryResponse struct {
+	HasMore    bool                  `json:"has_more"`
+	Items      []AgentMemoryRevision `json:"items"`
+	NextCursor *string               `json:"next_cursor,omitempty"`
+}
+
+// AgentMemoryJournalMonth defines model for AgentMemoryJournalMonth.
+type AgentMemoryJournalMonth struct {
+	EntryCount int    `json:"entry_count"`
+	Markdown   string `json:"markdown"`
+	Month      string `json:"month"`
+}
+
+// AgentMemoryRevision defines model for AgentMemoryRevision.
+type AgentMemoryRevision struct {
+	// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ActorId                *Id                       `json:"actor_id,omitempty"`
+	AddedLines             int                       `json:"added_lines"`
+	AfterMemory            string                    `json:"after_memory"`
+	AfterSummary           string                    `json:"after_summary"`
+	BeforeMemory           string                    `json:"before_memory"`
+	BeforeSummary          string                    `json:"before_summary"`
+	CreatedAt              time.Time                 `json:"created_at"`
+	Id                     string                    `json:"id"`
+	Note                   string                    `json:"note"`
+	RemovedLines           int                       `json:"removed_lines"`
+	RestoredFromRevisionId *string                   `json:"restored_from_revision_id,omitempty"`
+	Revision               int                       `json:"revision"`
+	Source                 AgentMemoryRevisionSource `json:"source"`
+}
+
+// AgentMemoryRevisionSource defines model for AgentMemoryRevisionSource.
+type AgentMemoryRevisionSource string
+
+// AgentMemoryState defines model for AgentMemoryState.
+type AgentMemoryState struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId  Id                        `json:"agent_actor_id"`
+	JournalMonths []AgentMemoryJournalMonth `json:"journal_months"`
+	Memory        string                    `json:"memory"`
+	Revision      int                       `json:"revision"`
+	Summary       string                    `json:"summary"`
+	UpdatedAt     *time.Time                `json:"updated_at,omitempty"`
+}
+
+// AgentMemoryUndoRequest defines model for AgentMemoryUndoRequest.
+type AgentMemoryUndoRequest struct {
+	ExpectedRevision int    `json:"expected_revision"`
+	RevisionId       string `json:"revision_id"`
+}
+
+// AgentMemoryUndoResponse defines model for AgentMemoryUndoResponse.
+type AgentMemoryUndoResponse struct {
+	RevisionEntry    AgentMemoryRevision `json:"revision_entry"`
+	SkippedConflicts []string            `json:"skipped_conflicts"`
+	State            AgentMemoryState    `json:"state"`
+}
+
+// AgentMemoryUpdateRequest defines model for AgentMemoryUpdateRequest.
+type AgentMemoryUpdateRequest struct {
+	ExpectedRevision int     `json:"expected_revision"`
+	Memory           string  `json:"memory"`
+	Note             *string `json:"note,omitempty"`
+	Summary          *string `json:"summary,omitempty"`
+}
+
+// AgentMemoryUpdateResponse defines model for AgentMemoryUpdateResponse.
+type AgentMemoryUpdateResponse struct {
+	RevisionEntry AgentMemoryRevision `json:"revision_entry"`
+	State         AgentMemoryState    `json:"state"`
+}
+
 // AgentModel defines model for AgentModel.
 type AgentModel struct {
 	AllowedReasoningEffort *[]AgentReasoningEffort `json:"allowed_reasoning_effort,omitempty"`
@@ -7068,6 +7198,47 @@ type AgentSkillRegistration struct {
 
 	// SkillId Stable, case-sensitive logical Skill identifier.
 	SkillId SkillIdentifier `json:"skill_id"`
+}
+
+// AgentTemplateCategory Functional domain grouping for a built-in Agent template package.
+type AgentTemplateCategory string
+
+// AgentTemplateListResponse defines model for AgentTemplateListResponse.
+type AgentTemplateListResponse struct {
+	Items []AgentTemplatePackage `json:"items"`
+}
+
+// AgentTemplatePackage defines model for AgentTemplatePackage.
+type AgentTemplatePackage struct {
+	AvatarKey string `json:"avatar_key"`
+
+	// Category Functional domain grouping for a built-in Agent template package.
+	Category        AgentTemplateCategory         `json:"category"`
+	Description     string                        `json:"description"`
+	Id              string                        `json:"id"`
+	Name            string                        `json:"name"`
+	PresetSchedules []AgentTemplatePresetSchedule `json:"preset_schedules"`
+
+	// Prompt Soul seed instructions applied when deploying an Agent from this template.
+	Prompt             string   `json:"prompt"`
+	RecommendedSkills  []string `json:"recommended_skills"`
+	ReportFirstRules   []string `json:"report_first_rules"`
+	RequiredConnectors []string `json:"required_connectors"`
+
+	// StarterDefault True for starter workspace Agents provisioned automatically for new Humans.
+	StarterDefault bool `json:"starter_default"`
+}
+
+// AgentTemplatePresetSchedule defines model for AgentTemplatePresetSchedule.
+type AgentTemplatePresetSchedule struct {
+	// Enabled Built-in template preset schedules always default to false to prevent unintended runs.
+	Enabled bool   `json:"enabled"`
+	Id      string `json:"id"`
+	Name    string `json:"name"`
+	Prompt  string `json:"prompt"`
+
+	// Schedule Human-readable schedule expression or cadence description.
+	Schedule string `json:"schedule"`
 }
 
 // AgentType Persisted Agent runtime type.
@@ -13398,6 +13569,9 @@ type TenantAgentCreateRequest struct {
 	// SkillBindings Initial enabled Agent Skill bindings; skill_id values must be unique. Configuration defaults to an empty object and must satisfy each selected Manifest.
 	SkillBindings *[]AgentSkillRegistration `json:"skill_bindings,omitempty"`
 
+	// TemplateId Optional built-in Agent template identifier. When supplied without explicit skill_bindings, TeamHub binds the template's available recommended Skills.
+	TemplateId *string `json:"template_id,omitempty"`
+
 	// VisibilityScope Tenant directory visibility only. Sponsor visibility does not hide the Agent from members of a Room where the Sponsor explicitly admitted it, and workspace visibility does not grant Agent management or ordinary Room admission rights.
 	VisibilityScope *AgentVisibilityScope `json:"visibility_scope,omitempty"`
 }
@@ -15006,6 +15180,12 @@ type ListTenantAgentAvailabilityParams struct {
 	Limit  *Limit  `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// ListTenantAgentTemplatesParams defines parameters for ListTenantAgentTemplates.
+type ListTenantAgentTemplatesParams struct {
+	Category *AgentTemplateCategory `form:"category,omitempty" json:"category,omitempty"`
+	Q        *string                `form:"q,omitempty" json:"q,omitempty"`
+}
+
 // ListTenantAgentsParams defines parameters for ListTenantAgents.
 type ListTenantAgentsParams struct {
 	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -15017,6 +15197,12 @@ type GetTenantAgentAvatarImageParams struct {
 	// V Image version from avatar_image_url.
 	V           *string `form:"v,omitempty" json:"v,omitempty"`
 	IfNoneMatch *string `json:"If-None-Match,omitempty"`
+}
+
+// ListTenantAgentMemoryHistoryParams defines parameters for ListTenantAgentMemoryHistory.
+type ListTenantAgentMemoryHistoryParams struct {
+	Cursor *string `form:"cursor,omitempty" json:"cursor,omitempty"`
+	Limit  *int    `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
 // DeleteAgentSkillBindingParams defines parameters for DeleteAgentSkillBinding.
@@ -15500,6 +15686,12 @@ type UpdateTenantAgentJSONRequestBody = TenantAgentUpdateRequest
 
 // UpdateTenantAgentAvatarJSONRequestBody defines body for UpdateTenantAgentAvatar for application/json ContentType.
 type UpdateTenantAgentAvatarJSONRequestBody = TenantAgentAvatarUpdateRequest
+
+// UpdateTenantAgentMemoryJSONRequestBody defines body for UpdateTenantAgentMemory for application/json ContentType.
+type UpdateTenantAgentMemoryJSONRequestBody = AgentMemoryUpdateRequest
+
+// UndoTenantAgentMemoryJSONRequestBody defines body for UndoTenantAgentMemory for application/json ContentType.
+type UndoTenantAgentMemoryJSONRequestBody = AgentMemoryUndoRequest
 
 // PutAgentSkillBindingJSONRequestBody defines body for PutAgentSkillBinding for application/json ContentType.
 type PutAgentSkillBindingJSONRequestBody = AgentSkillBindingPutRequest

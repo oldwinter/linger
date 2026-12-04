@@ -1,0 +1,785 @@
+import {
+  queryOptions,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { useMemo, useState } from "react";
+
+import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
+import { teamHubData } from "@/features/teamhub/teamhub-api";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type {
+  TeamHubAgentMemoryRevision,
+  TeamHubAgentMemoryRevisionSource,
+} from "@/features/teamhub/teamhub-types";
+import type { Message } from "@/i18n/messages";
+import { useT } from "@/i18n/use-translation";
+
+import { teamHubQueryRoot } from "../room-queries";
+import { agentMemoryMessages } from "./agent-memory.messages";
+
+export function agentMemoryQueryKey(tenantId: string, agentActorId: string) {
+  return [...teamHubQueryRoot, tenantId, "agent-memory", agentActorId] as const;
+}
+
+export function agentMemoryHistoryQueryKey(
+  tenantId: string,
+  agentActorId: string,
+) {
+  return [
+    ...teamHubQueryRoot,
+    tenantId,
+    "agent-memory-history",
+    agentActorId,
+  ] as const;
+}
+
+export function agentMemoryQueryOptions(
+  client: Pick<TeamHubClient, "api">,
+  tenantId: string,
+  agentActorId: string,
+) {
+  return queryOptions({
+    queryKey: agentMemoryQueryKey(tenantId, agentActorId),
+    queryFn: () =>
+      teamHubData(
+        client.api.GET("/v0/tenants/{tenantId}/agents/{agentId}/memory", {
+          params: { path: { tenantId, agentId: agentActorId } },
+        }),
+      ),
+    retry: false,
+  });
+}
+
+export function agentMemoryHistoryQueryOptions(
+  client: Pick<TeamHubClient, "api">,
+  tenantId: string,
+  agentActorId: string,
+) {
+  return queryOptions({
+    queryKey: agentMemoryHistoryQueryKey(tenantId, agentActorId),
+    queryFn: () =>
+      teamHubData(
+        client.api.GET(
+          "/v0/tenants/{tenantId}/agents/{agentId}/memory/history",
+          {
+            params: {
+              path: { tenantId, agentId: agentActorId },
+              query: { limit: 50 },
+            },
+          },
+        ),
+      ),
+    retry: false,
+  });
+}
+
+type MemorySubTab = "editor" | "history" | "journal";
+
+const SOURCE_LABELS: Record<
+  TeamHubAgentMemoryRevisionSource,
+  Message<string>
+> = {
+  runtime_consolidation: agentMemoryMessages.sourceRuntime,
+  human_edit: agentMemoryMessages.sourceHuman,
+  undo: agentMemoryMessages.sourceUndo,
+  journal: agentMemoryMessages.sourceJournal,
+  import: agentMemoryMessages.sourceImport,
+};
+
+interface DiffLine {
+  id: string;
+  kind: "added" | "removed" | "context";
+  text: string;
+}
+
+function computeLineDiff(beforeText: string, afterText: string): DiffLine[] {
+  const before =
+    beforeText === "" ? [] : beforeText.replace(/\r\n/g, "\n").split("\n");
+  const after =
+    afterText === "" ? [] : afterText.replace(/\r\n/g, "\n").split("\n");
+  if (before.length === 0 && after.length === 0) return [];
+  if (before.length * after.length <= 160_000) {
+    const n = before.length;
+    const m = after.length;
+    const dp: number[][] = Array.from({ length: n + 1 }, () =>
+      new Array<number>(m + 1).fill(0),
+    );
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        if (before[i] === after[j]) {
+          dp[i]![j] = dp[i + 1]![j + 1]! + 1;
+        } else {
+          dp[i]![j] = Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
+        }
+      }
+    }
+    const out: DiffLine[] = [];
+    let i = 0;
+    let j = 0;
+    while (i < n && j < m) {
+      if (before[i] === after[j]) {
+        out.push({ id: `ctx-${i}-${j}`, kind: "context", text: before[i]! });
+        i++;
+        j++;
+      } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
+        out.push({ id: `rem-${i}`, kind: "removed", text: before[i]! });
+        i++;
+      } else {
+        out.push({ id: `add-${j}`, kind: "added", text: after[j]! });
+        j++;
+      }
+    }
+    while (i < n) {
+      out.push({ id: `rem-${i}`, kind: "removed", text: before[i]! });
+      i++;
+    }
+    while (j < m) {
+      out.push({ id: `add-${j}`, kind: "added", text: after[j]! });
+      j++;
+    }
+    return out;
+  }
+
+  // Fallback for very large files: multiset diff preserving order.
+  const afterCounts = new Map<string, number>();
+  for (const line of after) {
+    afterCounts.set(line, (afterCounts.get(line) ?? 0) + 1);
+  }
+  const beforeCounts = new Map<string, number>();
+  for (const line of before) {
+    beforeCounts.set(line, (beforeCounts.get(line) ?? 0) + 1);
+  }
+  const out: DiffLine[] = [];
+  let beforeLine = 0;
+  for (const line of before) {
+    beforeLine++;
+    const remaining = afterCounts.get(line) ?? 0;
+    if (remaining > 0) {
+      afterCounts.set(line, remaining - 1);
+    } else {
+      out.push({ id: `rem-fb-${beforeLine}`, kind: "removed", text: line });
+    }
+  }
+  let afterLine = 0;
+  for (const line of after) {
+    afterLine++;
+    const remaining = beforeCounts.get(line) ?? 0;
+    if (remaining > 0) {
+      beforeCounts.set(line, remaining - 1);
+    } else {
+      out.push({ id: `add-fb-${afterLine}`, kind: "added", text: line });
+    }
+  }
+  return out;
+}
+
+function summarizeDiff(lines: readonly DiffLine[]) {
+  let added = 0;
+  let removed = 0;
+  for (const line of lines) {
+    if (line.kind === "added") added++;
+    else if (line.kind === "removed") removed++;
+  }
+  return { added, removed };
+}
+
+export function AgentMemoryPanel({
+  agentActorId,
+  tenantId,
+}: {
+  agentActorId: string;
+  tenantId: string;
+}) {
+  const t = useT();
+  const { client } = useTeamHubRuntime();
+  const queryClient = useQueryClient();
+
+  const [subTab, setSubTab] = useState<MemorySubTab>("editor");
+  const [showDiffPreview, setShowDiffPreview] = useState(false);
+  const [expandedRevisionId, setExpandedRevisionId] = useState<string | null>(
+    null,
+  );
+  const [draft, setDraft] = useState<{
+    baseRevision: number;
+    summary: string;
+    memory: string;
+    note: string;
+  } | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [errorNotice, setErrorNotice] = useState<string | null>(null);
+  const [conflictDetected, setConflictDetected] = useState(false);
+  const [undoConflicts, setUndoConflicts] = useState<string[]>([]);
+
+  const memoryQuery = useQuery(
+    agentMemoryQueryOptions(client, tenantId, agentActorId),
+  );
+  const historyQuery = useQuery({
+    ...agentMemoryHistoryQueryOptions(client, tenantId, agentActorId),
+    enabled: subTab === "history" && Boolean(memoryQuery.data),
+  });
+
+  const serverState = memoryQuery.data;
+  const activeDraft =
+    draft && serverState && draft.baseRevision === serverState.revision
+      ? draft
+      : null;
+  const summaryValue = activeDraft
+    ? activeDraft.summary
+    : (serverState?.summary ?? "");
+  const memoryValue = activeDraft
+    ? activeDraft.memory
+    : (serverState?.memory ?? "");
+  const noteValue = activeDraft ? activeDraft.note : "";
+  const isDirty = Boolean(
+    serverState &&
+    (summaryValue !== serverState.summary ||
+      memoryValue !== serverState.memory),
+  );
+
+  const previewDiff = useMemo(
+    () =>
+      serverState && showDiffPreview
+        ? computeLineDiff(serverState.memory, memoryValue)
+        : [],
+    [serverState, showDiffPreview, memoryValue],
+  );
+  const previewDiffStats = useMemo(
+    () => summarizeDiff(previewDiff),
+    [previewDiff],
+  );
+
+  const saveMutation = useMutation({
+    mutationFn: () => {
+      if (!serverState) {
+        throw new Error("Memory state is not loaded");
+      }
+      return teamHubData(
+        client.api.PUT("/v0/tenants/{tenantId}/agents/{agentId}/memory", {
+          params: { path: { tenantId, agentId: agentActorId } },
+          body: {
+            expected_revision: serverState.revision,
+            memory: memoryValue,
+            summary: summaryValue,
+            ...(noteValue.trim() ? { note: noteValue.trim() } : {}),
+          },
+        }),
+      );
+    },
+    onSuccess: (result) => {
+      queryClient.setQueryData(
+        agentMemoryQueryKey(tenantId, agentActorId),
+        result.state,
+      );
+      void queryClient.invalidateQueries({
+        queryKey: agentMemoryHistoryQueryKey(tenantId, agentActorId),
+      });
+      setDraft(null);
+      setShowDiffPreview(false);
+      setConflictDetected(false);
+      setErrorNotice(null);
+      setUndoConflicts([]);
+      setStatusNotice(
+        t(agentMemoryMessages.savedStatus, { revision: result.state.revision }),
+      );
+    },
+    onError: (error) => {
+      setStatusNotice(null);
+      if (error instanceof TeamHubError && error.status === 409) {
+        setConflictDetected(true);
+        setErrorNotice(t(agentMemoryMessages.saveConflict));
+      } else {
+        setConflictDetected(false);
+        setErrorNotice(t(agentMemoryMessages.saveError));
+      }
+    },
+  });
+
+  const undoMutation = useMutation({
+    mutationFn: (revision: TeamHubAgentMemoryRevision) => {
+      if (!serverState) {
+        throw new Error("Memory state is not loaded");
+      }
+      return teamHubData(
+        client.api.POST("/v0/tenants/{tenantId}/agents/{agentId}/memory/undo", {
+          params: { path: { tenantId, agentId: agentActorId } },
+          body: {
+            expected_revision: serverState.revision,
+            revision_id: revision.id,
+          },
+        }),
+      );
+    },
+    onSuccess: (result, revision) => {
+      queryClient.setQueryData(
+        agentMemoryQueryKey(tenantId, agentActorId),
+        result.state,
+      );
+      void queryClient.invalidateQueries({
+        queryKey: agentMemoryHistoryQueryKey(tenantId, agentActorId),
+      });
+      setDraft(null);
+      setConflictDetected(false);
+      setErrorNotice(null);
+      setUndoConflicts(result.skipped_conflicts);
+      setStatusNotice(
+        t(agentMemoryMessages.undoSuccess, { revision: revision.revision }),
+      );
+    },
+    onError: (error) => {
+      setStatusNotice(null);
+      setUndoConflicts([]);
+      if (error instanceof TeamHubError && error.status === 409) {
+        setConflictDetected(true);
+        setErrorNotice(t(agentMemoryMessages.saveConflict));
+      } else {
+        setErrorNotice(t(agentMemoryMessages.undoError));
+      }
+    },
+  });
+
+  function updateDraft(patch: {
+    summary?: string;
+    memory?: string;
+    note?: string;
+  }) {
+    if (!serverState) return;
+    setStatusNotice(null);
+    setErrorNotice(null);
+    setConflictDetected(false);
+    setDraft({
+      baseRevision: serverState.revision,
+      summary: patch.summary ?? summaryValue,
+      memory: patch.memory ?? memoryValue,
+      note: patch.note ?? noteValue,
+    });
+  }
+
+  if (memoryQuery.isPending) {
+    return (
+      <div
+        className="flex items-center justify-center gap-2 px-4 py-8 text-xs text-muted-foreground"
+        role="status"
+      >
+        <Spinner size={14} />
+        <span>{t(agentMemoryMessages.loading)}</span>
+      </div>
+    );
+  }
+
+  if (memoryQuery.error) {
+    const forbidden =
+      memoryQuery.error instanceof TeamHubError &&
+      memoryQuery.error.status === 403;
+    return (
+      <div className="space-y-3 px-4 py-6 text-center text-xs" role="alert">
+        <p className={forbidden ? "text-muted-foreground" : "text-app-danger"}>
+          {t(
+            forbidden
+              ? agentMemoryMessages.forbidden
+              : agentMemoryMessages.loadError,
+          )}
+        </p>
+        {!forbidden ? (
+          <Button onClick={() => void memoryQuery.refetch()} size="compact">
+            {t(agentMemoryMessages.retry)}
+          </Button>
+        ) : null}
+      </div>
+    );
+  }
+
+  if (!serverState) return null;
+
+  const journals = serverState.journal_months ?? [];
+
+  return (
+    <div className="space-y-3 px-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div className="flex items-center gap-2">
+            <h3 className="text-xs font-semibold text-foreground">
+              {t(agentMemoryMessages.title)}
+            </h3>
+            <span className="rounded-full border border-border bg-muted/60 px-2 py-0.5 font-mono text-[10px] text-muted-foreground">
+              {t(agentMemoryMessages.revisionBadge, {
+                revision: serverState.revision,
+              })}
+            </span>
+          </div>
+          <p className="mt-0.5 text-[11px] text-muted-foreground">
+            {t(agentMemoryMessages.subtitle)}
+          </p>
+        </div>
+
+        <div
+          aria-label={t(agentMemoryMessages.title)}
+          className="flex items-center gap-1 rounded-full bg-muted/60 p-0.5"
+          role="tablist"
+        >
+          {(
+            [
+              ["editor", agentMemoryMessages.subtabEditor],
+              ["history", agentMemoryMessages.subtabHistory],
+              ["journal", agentMemoryMessages.subtabJournal],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              aria-selected={subTab === id}
+              className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                subTab === id
+                  ? "bg-background text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+              key={id}
+              onClick={() => setSubTab(id)}
+              role="tab"
+              type="button"
+            >
+              {t(label)}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {statusNotice ? (
+        <div
+          className="rounded-lg border border-border bg-muted/50 px-3 py-2 text-xs text-foreground"
+          role="status"
+        >
+          <p>{statusNotice}</p>
+          {undoConflicts.length > 0 ? (
+            <div className="mt-1.5 space-y-1">
+              <p className="text-[11px] text-muted-foreground">
+                {t(agentMemoryMessages.undoConflictsNotice, {
+                  count: undoConflicts.length,
+                })}
+              </p>
+              <ul className="list-disc space-y-0.5 pl-4 font-mono text-[11px] text-muted-foreground">
+                {undoConflicts.map((line) => (
+                  <li key={line}>{line}</li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {errorNotice ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-3 py-2 text-xs text-app-body"
+          role="alert"
+        >
+          <span>{errorNotice}</span>
+          {conflictDetected ? (
+            <Button
+              onClick={() => {
+                setDraft(null);
+                setConflictDetected(false);
+                setErrorNotice(null);
+                void memoryQuery.refetch();
+                void historyQuery.refetch();
+              }}
+              size="compact"
+            >
+              {t(agentMemoryMessages.reloadLatest)}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {subTab === "editor" ? (
+        <div className="space-y-3">
+          <div className="space-y-1">
+            <label
+              className="block text-[11px] font-medium text-foreground"
+              htmlFor={`agent-memory-summary-${agentActorId}`}
+            >
+              {t(agentMemoryMessages.summaryLabel)}
+            </label>
+            <input
+              className="h-8 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              id={`agent-memory-summary-${agentActorId}`}
+              maxLength={8000}
+              onChange={(event) => updateDraft({ summary: event.target.value })}
+              placeholder={t(agentMemoryMessages.summaryPlaceholder)}
+              type="text"
+              value={summaryValue}
+            />
+          </div>
+
+          <div className="space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <label
+                className="block text-[11px] font-medium text-foreground"
+                htmlFor={`agent-memory-body-${agentActorId}`}
+              >
+                {t(agentMemoryMessages.memoryLabel)}
+              </label>
+              <button
+                className="rounded-md px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                onClick={() => setShowDiffPreview((open) => !open)}
+                type="button"
+              >
+                {t(
+                  showDiffPreview
+                    ? agentMemoryMessages.hideDiffToggle
+                    : agentMemoryMessages.previewDiffToggle,
+                )}
+              </button>
+            </div>
+            <textarea
+              className="min-h-48 w-full resize-y rounded-lg border border-border bg-background p-2.5 font-mono text-xs leading-5 text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              id={`agent-memory-body-${agentActorId}`}
+              onChange={(event) => updateDraft({ memory: event.target.value })}
+              placeholder={t(agentMemoryMessages.memoryPlaceholder)}
+              rows={10}
+              value={memoryValue}
+            />
+          </div>
+
+          {showDiffPreview ? (
+            <div className="rounded-lg border border-border bg-muted/30 p-2.5">
+              <div className="mb-1.5 flex items-center justify-between text-[11px] text-muted-foreground">
+                <span>{t(agentMemoryMessages.previewDiffToggle)}</span>
+                <span className="font-mono">
+                  {t(agentMemoryMessages.diffStats, previewDiffStats)}
+                </span>
+              </div>
+              {previewDiffStats.added === 0 &&
+              previewDiffStats.removed === 0 ? (
+                <p className="text-[11px] text-muted-foreground">
+                  {t(agentMemoryMessages.diffEmpty)}
+                </p>
+              ) : (
+                <DiffPreview lines={previewDiff} />
+              )}
+            </div>
+          ) : null}
+
+          <div className="space-y-1">
+            <label
+              className="block text-[11px] font-medium text-foreground"
+              htmlFor={`agent-memory-note-${agentActorId}`}
+            >
+              {t(agentMemoryMessages.noteLabel)}
+            </label>
+            <input
+              className="h-8 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              id={`agent-memory-note-${agentActorId}`}
+              maxLength={500}
+              onChange={(event) => updateDraft({ note: event.target.value })}
+              placeholder={t(agentMemoryMessages.notePlaceholder)}
+              type="text"
+              value={noteValue}
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {isDirty ? (
+              <Button
+                data-voice-risk="never"
+                disabled={saveMutation.isPending}
+                onClick={() => {
+                  setDraft(null);
+                  setShowDiffPreview(false);
+                  setErrorNotice(null);
+                  setConflictDetected(false);
+                }}
+                size="compact"
+              >
+                {t(agentMemoryMessages.discardButton)}
+              </Button>
+            ) : null}
+            <Button
+              disabled={!isDirty || saveMutation.isPending}
+              onClick={() => saveMutation.mutate()}
+              size="compact"
+              tone="primary"
+            >
+              {t(
+                saveMutation.isPending
+                  ? agentMemoryMessages.savingButton
+                  : agentMemoryMessages.saveButton,
+              )}
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
+      {subTab === "history" ? (
+        <div className="space-y-2.5">
+          <p className="text-[11px] text-muted-foreground">
+            {t(agentMemoryMessages.historyRetentionHint)}
+          </p>
+          {historyQuery.isPending ? (
+            <div className="flex items-center gap-2 py-4 text-xs text-muted-foreground">
+              <Spinner size={14} />
+              <span>{t(agentMemoryMessages.loading)}</span>
+            </div>
+          ) : historyQuery.error ? (
+            <div
+              className="space-y-2 py-3 text-xs text-app-danger"
+              role="alert"
+            >
+              <p>{t(agentMemoryMessages.loadError)}</p>
+              <Button
+                onClick={() => void historyQuery.refetch()}
+                size="compact"
+              >
+                {t(agentMemoryMessages.retry)}
+              </Button>
+            </div>
+          ) : (historyQuery.data?.items.length ?? 0) === 0 ? (
+            <p className="rounded-lg border border-border bg-muted/30 px-3 py-4 text-center text-xs text-muted-foreground">
+              {t(agentMemoryMessages.historyEmpty)}
+            </p>
+          ) : (
+            <ul className="space-y-2">
+              {historyQuery.data.items.map((rev) => {
+                const expanded = expandedRevisionId === rev.id;
+                const revDiff = expanded
+                  ? computeLineDiff(rev.before_memory, rev.after_memory)
+                  : [];
+                return (
+                  <li
+                    className="rounded-xl border border-border bg-background p-2.5 text-xs"
+                    key={rev.id}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono font-semibold text-foreground">
+                          {t(agentMemoryMessages.revisionBadge, {
+                            revision: rev.revision,
+                          })}
+                        </span>
+                        <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                          {t(SOURCE_LABELS[rev.source])}
+                        </span>
+                        <span className="font-mono text-[11px] text-muted-foreground">
+                          {t(agentMemoryMessages.diffStats, {
+                            added: rev.added_lines,
+                            removed: rev.removed_lines,
+                          })}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          className="rounded-md px-2 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          onClick={() =>
+                            setExpandedRevisionId(expanded ? null : rev.id)
+                          }
+                          type="button"
+                        >
+                          {t(
+                            expanded
+                              ? agentMemoryMessages.hideChanges
+                              : agentMemoryMessages.showChanges,
+                          )}
+                        </button>
+                        <Button
+                          disabled={
+                            undoMutation.isPending || serverState.revision < 1
+                          }
+                          onClick={() => undoMutation.mutate(rev)}
+                          size="compact"
+                        >
+                          {t(
+                            undoMutation.isPending &&
+                              undoMutation.variables?.id === rev.id
+                              ? agentMemoryMessages.undoingButton
+                              : agentMemoryMessages.undoButton,
+                          )}
+                        </Button>
+                      </div>
+                    </div>
+                    {rev.note ? (
+                      <p className="mt-1 text-[11px] text-foreground">
+                        {rev.note}
+                      </p>
+                    ) : null}
+                    <p className="mt-1 text-[10px] text-muted-foreground">
+                      {new Date(rev.created_at).toLocaleString()}
+                    </p>
+                    {expanded ? (
+                      <div className="mt-2 border-t border-border pt-2">
+                        <DiffPreview lines={revDiff} />
+                      </div>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      ) : null}
+
+      {subTab === "journal" ? (
+        <div className="space-y-2.5">
+          <p className="text-[11px] text-muted-foreground">
+            {t(agentMemoryMessages.journalHint)}
+          </p>
+          {journals.length === 0 ? (
+            <p className="rounded-lg border border-border bg-muted/30 px-3 py-4 text-center text-xs text-muted-foreground">
+              {t(agentMemoryMessages.journalEmpty)}
+            </p>
+          ) : (
+            <div className="space-y-2.5">
+              {journals.map((journal) => (
+                <section
+                  className="rounded-xl border border-border bg-background p-2.5"
+                  key={journal.month}
+                >
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <span className="font-mono text-xs font-semibold text-foreground">
+                      {t(agentMemoryMessages.journalMonthLabel, {
+                        month: journal.month,
+                      })}
+                    </span>
+                    <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">
+                      {t(agentMemoryMessages.journalEntryCount, {
+                        count: journal.entry_count,
+                      })}
+                    </span>
+                  </div>
+                  <pre className="workspace-scrollbar max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-muted/40 p-2 font-mono text-[11px] leading-5 text-foreground">
+                    {journal.markdown}
+                  </pre>
+                </section>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function DiffPreview({ lines }: { lines: readonly DiffLine[] }) {
+  const changed = lines.filter((line) => line.kind !== "context");
+  if (changed.length === 0) return null;
+  return (
+    <pre className="workspace-scrollbar max-h-48 overflow-auto rounded-lg bg-background p-2 font-mono text-[11px] leading-5">
+      {lines.map((line) => {
+        const prefix =
+          line.kind === "added" ? "+ " : line.kind === "removed" ? "- " : "  ";
+        const className =
+          line.kind === "added"
+            ? "block bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+            : line.kind === "removed"
+              ? "block bg-rose-500/15 text-rose-700 dark:text-rose-300"
+              : "block text-muted-foreground";
+        return (
+          <span className={className} key={line.id}>
+            {prefix}
+            {line.text}
+          </span>
+        );
+      })}
+    </pre>
+  );
+}

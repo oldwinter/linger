@@ -3018,7 +3018,10 @@ type AgentMemoryDocument struct {
 		ThreadId string `json:"thread_id"`
 		Through  int    `json:"through"`
 	} `json:"cursors"`
-	Memory string `json:"memory"`
+
+	// Journals Deterministic monthly work journals projected as agent-memory/journal/YYYY-MM.md.
+	Journals *map[string]string `json:"journals,omitempty"`
+	Memory   string             `json:"memory"`
 
 	// Pending An extract stage names its source session; a consolidate stage merges every waiting candidate.
 	Pending *struct {

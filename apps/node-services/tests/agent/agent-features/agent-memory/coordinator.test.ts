@@ -479,7 +479,7 @@ describe("Agent memory lifecycle", () => {
       expect(f.documents.get("A")).toMatchObject({
         summary: "Orchard release",
         memory:
-          "## Releases\n\nRelease code: lantern-482\n\n## Tooling\n\n- Run the gate.\n",
+          "## Releases\n\nRelease code: lantern-482\n- lantern-77\n\n## Tooling\n\n- Run the gate.\n",
       });
     } finally {
       await f.coordinator.close();
