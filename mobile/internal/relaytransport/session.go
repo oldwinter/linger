@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"runtime"
 	"strings"
@@ -176,6 +177,7 @@ type Session struct {
 	nextStreamID     uint32
 	streams          map[uint32]*clientStream
 	closing          bool
+	closeErr         error
 	pending          bool
 	confirmationCode string
 	approvedCh       chan struct{}
@@ -303,6 +305,7 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 	if keepalive == 0 {
 		keepalive = defaultKeepaliveInterval
 	}
+	hsCancel()
 	go s.run(keepalive)
 	return s, nil
 }
@@ -353,6 +356,12 @@ func (s *Session) Closed() <-chan struct{} { return s.closed }
 
 // Err returns the session termination cause once closed, or nil while open.
 func (s *Session) Err() error {
+	s.mu.Lock()
+	err := s.closeErr
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
 	select {
 	case <-s.closed:
 		if cause := context.Cause(s.ctx); cause != nil {
@@ -388,12 +397,20 @@ func (s *Session) run(keepalive time.Duration) {
 		defer close(writeDone)
 		s.writeLoop()
 	}()
+	var keepaliveDone chan struct{}
 	if keepalive > 0 {
-		go s.keepaliveLoop(keepalive)
+		keepaliveDone = make(chan struct{})
+		go func() {
+			defer close(keepaliveDone)
+			s.keepaliveLoop(keepalive)
+		}()
 	}
 	err := s.readLoop()
 	s.shutdown(err)
 	<-writeDone
+	if keepaliveDone != nil {
+		<-keepaliveDone
+	}
 	s.wire.Close(CloseNormal, "")
 }
 
@@ -411,12 +428,16 @@ func (s *Session) keepaliveLoop(interval time.Duration) {
 }
 
 func (s *Session) shutdown(cause error) {
+	if cause == nil {
+		cause = ErrSessionClosed
+	}
 	s.mu.Lock()
 	if s.closing {
 		s.mu.Unlock()
 		return
 	}
 	s.closing = true
+	s.closeErr = cause
 	streams := make([]*clientStream, 0, len(s.streams))
 	for _, st := range s.streams {
 		streams = append(streams, st)
@@ -424,9 +445,6 @@ func (s *Session) shutdown(cause error) {
 	s.streams = make(map[uint32]*clientStream)
 	s.mu.Unlock()
 
-	if cause == nil {
-		cause = ErrSessionClosed
-	}
 	s.cancel(cause)
 	for _, st := range streams {
 		st.abort(cause)
@@ -435,6 +453,9 @@ func (s *Session) shutdown(cause error) {
 
 func (s *Session) writeLoop() {
 	for {
+		if s.ctx.Err() != nil {
+			return
+		}
 		var plaintext []byte
 		select {
 		case plaintext = <-s.urgent:
@@ -554,6 +575,12 @@ func (s *Session) markApproved() {
 }
 
 func (s *Session) enqueue(ctx context.Context, queue chan []byte, kind FrameType, streamID uint32, payload []byte) error {
+	if s.ctx.Err() != nil {
+		return context.Cause(s.ctx)
+	}
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
 	encoded, err := EncodeFrame(kind, streamID, payload)
 	if err != nil {
 		return err
@@ -572,7 +599,10 @@ func (s *Session) openStream(reqCtx context.Context) (*clientStream, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closing {
-		return nil, s.Err()
+		if s.closeErr != nil {
+			return nil, s.closeErr
+		}
+		return nil, ErrSessionClosed
 	}
 	if len(s.streams) >= MaxOpenStreams {
 		return nil, &StreamResetError{Code: "TOO_MANY_STREAMS"}
@@ -662,6 +692,9 @@ func (s *Session) RoundTrip(req *http.Request) (*http.Response, error) {
 		if err := s.enqueue(reqCtx, s.out, FrameEnd, st.id, nil); err != nil {
 			s.removeStream(st.id)
 			st.abort(err)
+			if reqCtx.Err() != nil {
+				s.sendResetAsync(st.id, "CANCELED")
+			}
 			return nil, err
 		}
 	}
@@ -711,7 +744,9 @@ func (s *Session) sendRequestBody(reqCtx context.Context, st *clientStream, body
 			for len(chunk) > 0 {
 				allowed, err := st.takeWindow(reqCtx, len(chunk))
 				if err != nil {
-					s.sendResetAsync(st.id, "CANCELED")
+					if !errors.Is(err, io.EOF) && reqCtx != nil && reqCtx.Err() != nil {
+						s.sendResetAsync(st.id, "CANCELED")
+					}
 					return
 				}
 				part := append([]byte(nil), chunk[:allowed]...)
@@ -726,13 +761,18 @@ func (s *Session) sendRequestBody(reqCtx context.Context, st *clientStream, body
 			return
 		}
 		if readErr != nil {
-			s.sendResetAsync(st.id, "BODY_READ_ERROR")
+			if st.ctx.Err() == nil {
+				s.sendResetAsync(st.id, "BODY_READ_ERROR")
+			}
 			return
 		}
 	}
 }
 
 func (s *Session) sendResetAsync(streamID uint32, code string) {
+	if s.ctx.Err() != nil {
+		return
+	}
 	encoded, err := json.Marshal(ResetPayload{Code: code})
 	if err != nil {
 		return
@@ -751,15 +791,15 @@ type clientStream struct {
 	cancel  context.CancelCauseFunc
 
 	respReady chan struct{}
-	respOnce  sync.Once
 	respHead  ResponseHead
 
-	mu         sync.Mutex
-	cond       *sync.Cond
-	chunks     [][]byte
-	eof        bool
-	err        error
-	sendWindow int
+	mu            sync.Mutex
+	cond          *sync.Cond
+	respDelivered bool
+	chunks        [][]byte
+	eof           bool
+	err           error
+	sendWindow    int64
 }
 
 func newClientStream(reqCtx context.Context, s *Session, id uint32) *clientStream {
@@ -773,22 +813,35 @@ func newClientStream(reqCtx context.Context, s *Session, id uint32) *clientStrea
 		sendWindow: StreamWindow,
 	}
 	st.cond = sync.NewCond(&st.mu)
+	var stopReq func() bool
 	if reqCtx != nil {
-		stop := context.AfterFunc(reqCtx, func() {
+		stopReq = context.AfterFunc(reqCtx, func() {
 			st.mu.Lock()
 			st.cond.Broadcast()
 			st.mu.Unlock()
 		})
-		context.AfterFunc(ctx, func() { _ = stop() })
 	}
+	context.AfterFunc(ctx, func() {
+		if stopReq != nil {
+			_ = stopReq()
+		}
+		st.mu.Lock()
+		st.cond.Broadcast()
+		st.mu.Unlock()
+	})
 	return st
 }
 
 func (st *clientStream) deliverResponse(head ResponseHead) {
-	st.respOnce.Do(func() {
-		st.respHead = head
-		close(st.respReady)
-	})
+	st.mu.Lock()
+	if st.respDelivered || st.eof || st.err != nil {
+		st.mu.Unlock()
+		return
+	}
+	st.respDelivered = true
+	st.respHead = head
+	close(st.respReady)
+	st.mu.Unlock()
 }
 
 func (st *clientStream) waitResponse(reqCtx context.Context) (ResponseHead, error) {
@@ -819,6 +872,15 @@ func (st *clientStream) deliverData(payload []byte) {
 
 func (st *clientStream) deliverEOF() {
 	st.mu.Lock()
+	if !st.respDelivered && st.err == nil {
+		st.err = io.ErrUnexpectedEOF
+		st.eof = true
+		st.chunks = nil
+		st.cond.Broadcast()
+		st.mu.Unlock()
+		st.cancel(io.ErrUnexpectedEOF)
+		return
+	}
 	st.eof = true
 	st.cond.Broadcast()
 	st.mu.Unlock()
@@ -829,8 +891,16 @@ func (st *clientStream) abort(cause error) {
 	if st.err == nil {
 		st.err = cause
 	}
+	st.chunks = nil
 	st.cond.Broadcast()
 	st.mu.Unlock()
+	st.cancel(cause)
+}
+
+func (st *clientStream) finish(cause error) {
+	if cause == nil {
+		cause = io.EOF
+	}
 	st.cancel(cause)
 }
 
@@ -839,7 +909,12 @@ func (st *clientStream) addWindow(increment uint32) {
 		return
 	}
 	st.mu.Lock()
-	st.sendWindow += int(increment)
+	inc := int64(increment)
+	if inc > math.MaxInt64-st.sendWindow {
+		st.sendWindow = math.MaxInt64
+	} else {
+		st.sendWindow += inc
+	}
 	st.cond.Broadcast()
 	st.mu.Unlock()
 }
@@ -847,8 +922,8 @@ func (st *clientStream) addWindow(increment uint32) {
 func (st *clientStream) takeWindow(reqCtx context.Context, want int) (int, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	for st.sendWindow <= 0 && st.err == nil {
-		if reqCtx.Err() != nil {
+	for st.sendWindow <= 0 && !st.eof && st.err == nil {
+		if reqCtx != nil && reqCtx.Err() != nil {
 			return 0, context.Cause(reqCtx)
 		}
 		if st.ctx.Err() != nil {
@@ -859,14 +934,20 @@ func (st *clientStream) takeWindow(reqCtx context.Context, want int) (int, error
 	if st.err != nil {
 		return 0, st.err
 	}
-	if reqCtx.Err() != nil {
+	if st.eof {
+		return 0, io.EOF
+	}
+	if reqCtx != nil && reqCtx.Err() != nil {
 		return 0, context.Cause(reqCtx)
 	}
-	take := want
-	if take > st.sendWindow {
-		take = st.sendWindow
+	if st.ctx.Err() != nil {
+		return 0, context.Cause(st.ctx)
 	}
-	st.sendWindow -= take
+	take := want
+	if int64(take) > st.sendWindow {
+		take = int(st.sendWindow)
+	}
+	st.sendWindow -= int64(take)
 	return take, nil
 }
 
@@ -898,6 +979,7 @@ type streamBodyReader struct {
 	session   *Session
 	stream    *clientStream
 	leftover  []byte
+	stopMu    sync.Mutex
 	stopCtx   func() bool
 	closeOnce sync.Once
 }
@@ -905,20 +987,33 @@ type streamBodyReader struct {
 func newStreamBodyReader(reqCtx context.Context, s *Session, st *clientStream) *streamBodyReader {
 	r := &streamBodyReader{session: s, stream: st}
 	if reqCtx != nil {
+		// Hold stopMu across context.AfterFunc assignment so an already-canceled
+		// reqCtx callback cannot race reading r.stopCtx inside abortAndReset.
+		r.stopMu.Lock()
 		r.stopCtx = context.AfterFunc(reqCtx, func() {
 			r.abortAndReset(context.Cause(reqCtx), "CANCELED")
 		})
+		r.stopMu.Unlock()
 	}
 	return r
+}
+
+func (r *streamBodyReader) stopContextWatch() {
+	r.stopMu.Lock()
+	stop := r.stopCtx
+	r.stopCtx = nil
+	r.stopMu.Unlock()
+	if stop != nil {
+		_ = stop()
+	}
 }
 
 func (r *streamBodyReader) Read(p []byte) (int, error) {
 	for len(r.leftover) == 0 {
 		chunk, err := r.stream.nextChunk()
 		if err != nil {
-			if errors.Is(err, io.EOF) && r.stopCtx != nil {
-				r.stopCtx()
-			}
+			r.stopContextWatch()
+			r.stream.finish(err)
 			return 0, err
 		}
 		r.leftover = chunk
@@ -930,16 +1025,19 @@ func (r *streamBodyReader) Read(p []byte) (int, error) {
 
 func (r *streamBodyReader) abortAndReset(cause error, code string) {
 	r.closeOnce.Do(func() {
-		if r.stopCtx != nil {
-			r.stopCtx()
-		}
+		r.stopContextWatch()
 		r.stream.mu.Lock()
 		finished := r.stream.eof || r.stream.err != nil
+		if finished {
+			r.stream.chunks = nil
+		}
 		r.stream.mu.Unlock()
 		r.session.removeStream(r.stream.id)
 		if !finished {
 			r.stream.abort(cause)
 			r.session.sendResetAsync(r.stream.id, code)
+		} else {
+			r.stream.finish(cause)
 		}
 	})
 }

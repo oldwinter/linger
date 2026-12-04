@@ -56,6 +56,8 @@ type Transport struct {
 	onRouteChanged    func(tier, endpoint string)
 	onWelcome         func(WelcomePayload)
 	onApproved        func()
+	closeCtx          context.Context
+	closeCancel       context.CancelFunc
 
 	dialMu sync.Mutex
 
@@ -83,6 +85,7 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 	if dialTimeout <= 0 {
 		dialTimeout = 8 * time.Second
 	}
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	return &Transport{
 		hostPublicKey:      append([]byte(nil), cfg.HostPublicKey...),
 		phoneKey:           KeyPair{Private: append([]byte(nil), cfg.PhoneKey.Private...), Public: append([]byte(nil), cfg.PhoneKey.Public...)},
@@ -92,6 +95,8 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 		onRouteChanged:     cfg.OnRouteChanged,
 		onWelcome:          cfg.OnWelcome,
 		onApproved:         cfg.OnApproved,
+		closeCtx:           closeCtx,
+		closeCancel:        closeCancel,
 		lanEndpoints:       dedupeStrings(cfg.LANEndpoints),
 		tailscaleEndpoints: dedupeStrings(cfg.TailscaleEndpoints),
 		relayEndpoints:     dedupeStrings(cfg.RelayEndpoints),
@@ -216,7 +221,7 @@ func (t *Transport) Pair(ctx context.Context, invite, deviceName, platform strin
 		Name:     strings.TrimSpace(deviceName),
 		Platform: NormalizePlatform(platform),
 	}
-	sess, err := t.dialCandidates(ctx, hello, true)
+	sess, err := t.dialCandidates(ctx, hello, true, nil)
 	if err != nil {
 		return nil, WelcomePayload{}, err
 	}
@@ -229,31 +234,46 @@ func (t *Transport) EnsureConnected(ctx context.Context) (*Session, error) {
 	if sess := t.Session(); sess != nil {
 		return sess, nil
 	}
-	return t.dialCandidates(ctx, HelloPayload{Type: "resume"}, false)
+	return t.dialCandidates(ctx, HelloPayload{Type: "resume"}, false, nil)
 }
 
 // ProbeAndSelect forces a fresh probe in preferred tier order (useful when
 // switching networks or checking if LAN became reachable again).
 func (t *Transport) ProbeAndSelect(ctx context.Context) (tier, endpoint string, err error) {
-	sess, err := t.dialCandidates(ctx, HelloPayload{Type: "resume"}, true)
+	sess, err := t.dialCandidates(ctx, HelloPayload{Type: "resume"}, true, nil)
 	if err != nil {
 		return "", "", err
 	}
 	return sess.RouteLabel(), sess.Endpoint(), nil
 }
 
-func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forceNew bool) (*Session, error) {
+func (t *Transport) isClosed() bool {
+	t.mu.RLock()
+	closed := t.closed
+	t.mu.RUnlock()
+	return closed
+}
+
+func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forceNew bool, replace *Session) (*Session, error) {
 	t.dialMu.Lock()
 	defer t.dialMu.Unlock()
 
 	t.mu.RLock()
 	closed := t.closed
 	existing := t.session
+	var phoneKey KeyPair
+	if !closed {
+		phoneKey = KeyPair{
+			Private: append([]byte(nil), t.phoneKey.Private...),
+			Public:  append([]byte(nil), t.phoneKey.Public...),
+		}
+	}
 	t.mu.RUnlock()
 	if closed {
 		return nil, ErrSessionClosed
 	}
-	if !forceNew && existing != nil && existing.Err() == nil {
+	defer phoneKey.Zero()
+	if !forceNew && existing != nil && existing != replace && existing.Err() == nil {
 		return existing, nil
 	}
 
@@ -264,6 +284,9 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 
 	var lastErr error
 	for _, cand := range candidates {
+		if t.isClosed() {
+			return nil, ErrSessionClosed
+		}
 		if ctx.Err() != nil {
 			return nil, context.Cause(ctx)
 		}
@@ -279,10 +302,11 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 			}
 		}
 		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
+		stopClose := context.AfterFunc(t.closeCtx, cancel)
 		sess, err := Dial(attemptCtx, DialConfig{
 			EndpointURL:       cand.URL,
 			HostPublicKey:     t.hostPublicKey,
-			PhoneKey:          t.phoneKey,
+			PhoneKey:          phoneKey,
 			Hello:             hello,
 			Dialer:            t.dialer,
 			HandshakeTimeout:  timeout,
@@ -290,10 +314,16 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 			RouteLabel:        cand.Tier,
 			OnApproved:        t.onApproved,
 		})
+		stopClose()
 		cancel()
 		if err == nil {
-			t.installSession(sess, cand.Tier, cand.URL)
+			if !t.installSession(sess, cand.Tier, cand.URL) {
+				return nil, ErrSessionClosed
+			}
 			return sess, nil
+		}
+		if t.isClosed() {
+			return nil, ErrSessionClosed
 		}
 		lastErr = err
 		// A cryptographic refusal from the computer itself (e.g. PHONE_REMOVED,
@@ -309,9 +339,14 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 	return nil, fmt.Errorf("all Noise_XK routes failed: %w", lastErr)
 }
 
-func (t *Transport) installSession(sess *Session, tier, endpoint string) {
+func (t *Transport) installSession(sess *Session, tier, endpoint string) bool {
 	welcome := sess.Welcome()
 	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		_ = sess.Close()
+		return false
+	}
 	old := t.session
 	t.session = sess
 	t.activeTier = tier
@@ -352,11 +387,15 @@ func (t *Transport) installSession(sess *Session, tier, endpoint string) {
 	if welcomeCb != nil {
 		welcomeCb(welcome)
 	}
+	return true
 }
 
 // RoundTrip executes req over the active Noise_XK session, reconnecting once
 // automatically if a stale cached session drops on an idempotent/replayable request.
 func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, errors.New("request or URL is nil")
+	}
 	sess, err := t.EnsureConnected(req.Context())
 	if err != nil {
 		return nil, err
@@ -375,7 +414,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Body != nil && req.Body != http.NoBody && req.GetBody == nil {
 		return nil, err
 	}
-	if sess.Err() == nil {
+	if sess.Err() == nil || t.isClosed() {
 		return nil, err
 	}
 	if req.GetBody != nil {
@@ -386,8 +425,11 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		req = req.Clone(req.Context())
 		req.Body = freshBody
 	}
-	reconnected, dialErr := t.dialCandidates(req.Context(), HelloPayload{Type: "resume"}, true)
+	reconnected, dialErr := t.dialCandidates(req.Context(), HelloPayload{Type: "resume"}, false, sess)
 	if dialErr != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
 		return nil, dialErr
 	}
 	return reconnected.RoundTrip(req)
@@ -404,6 +446,7 @@ func (t *Transport) Close() error {
 	t.activeEndpoint = ""
 	t.phoneKey.Zero()
 	t.mu.Unlock()
+	t.closeCancel()
 	if sess != nil {
 		return sess.Close()
 	}
