@@ -93,6 +93,54 @@ func (c CronSchedule) Canonical() string {
 	return c.canonical
 }
 
+// violatesMinInterval reports whether any two consecutive firing times of c
+// occur fewer than minMinutes apart (within the same hour, across adjacent
+// hours, or across midnight between consecutive matching calendar days).
+func (c CronSchedule) violatesMinInterval(minMinutes int) bool {
+	if minMinutes <= 1 {
+		return false
+	}
+	var mins []int
+	for m := 0; m < 60; m++ {
+		if hasBit(c.minute, m) {
+			mins = append(mins, m)
+		}
+	}
+	if len(mins) == 0 {
+		return false
+	}
+	for i := 1; i < len(mins); i++ {
+		if mins[i]-mins[i-1] < minMinutes {
+			return true
+		}
+	}
+	wrapGap := (60 - mins[len(mins)-1]) + mins[0]
+	if wrapGap >= minMinutes {
+		return false
+	}
+	for h := 0; h < 23; h++ {
+		if hasBit(uint64(c.hour), h) && hasBit(uint64(c.hour), h+1) {
+			return true
+		}
+	}
+	if !hasBit(uint64(c.hour), 23) || !hasBit(uint64(c.hour), 0) {
+		return false
+	}
+	// Check a full 28-year Gregorian cycle (covering every leap and non-leap
+	// weekday alignment) for any two consecutive matching calendar days.
+	prevMatched := false
+	start := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2052, 1, 2, 0, 0, 0, 0, time.UTC)
+	for d := start; !d.After(end); d = d.AddDate(0, 0, 1) {
+		matched := hasBit(uint64(c.month), int(d.Month())) && c.matchesDay(d.Day(), int(d.Weekday()))
+		if matched && prevMatched {
+			return true
+		}
+		prevMatched = matched
+	}
+	return false
+}
+
 // Next returns the first instant strictly after after that matches the cron
 // schedule in loc, returned in UTC.
 func (c CronSchedule) Next(after time.Time, loc *time.Location) (time.Time, error) {

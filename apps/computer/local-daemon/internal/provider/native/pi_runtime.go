@@ -231,7 +231,7 @@ func (p *piRuntime) reuse(ctx context.Context, proc *piProcess, plan piLaunchPla
 	}
 	turn.maxTokens = liveMaxTokens
 	turn.readiness = plan.spec.Readiness
-	turn.reviewer, turn.dir = plan.spec.PermissionReviewer, plan.spec.Dir
+	turn.reviewer, turn.dir, turn.sharedTaskLink = plan.spec.PermissionReviewer, plan.spec.Dir, plan.spec.SharedTaskLink
 	turn.stopHook = plan.spec.StopHook
 	if err := proc.bind(turn); err != nil {
 		return fail(err)
@@ -350,7 +350,7 @@ func (p *piRuntime) spawn(ctx context.Context, plan piLaunchPlan, lock *os.File)
 	turn.contextWindow = spec.ContextWindow
 	turn.requestedThinking = plan.thinking
 	turn.readiness = plan.spec.Readiness
-	turn.reviewer, turn.dir = spec.PermissionReviewer, spec.Dir
+	turn.reviewer, turn.dir, turn.sharedTaskLink = spec.PermissionReviewer, spec.Dir, spec.SharedTaskLink
 	turn.stopHook = plan.spec.StopHook
 	spec.Readiness.spawned()
 	spec.Readiness.session(spec.ResumeID != "")

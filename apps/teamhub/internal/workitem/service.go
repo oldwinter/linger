@@ -32,6 +32,7 @@ func New(pool *pgxpool.Pool) *Service {
 // ListForHuman returns a page of Work Items visible to the signed-in Human in the Tenant.
 func (s *Service) ListForHuman(ctx context.Context, accountID, tenantID string, filter ListFilter) (Page, error) {
 	if filter.Limit < 1 || filter.Limit > 200 || len(filter.Cursor) > 512 ||
+		!validOptional(filter.Scope, "personal", "tenant") ||
 		!validOptional(filter.Kind, "issue", "task") ||
 		!validOptional(filter.State, "open", "in_progress", "waiting", "resolved") ||
 		!validOptional(filter.Priority, "low", "medium", "high", "urgent") ||
@@ -47,7 +48,7 @@ func (s *Service) ListForHuman(ctx context.Context, accountID, tenantID string, 
 		return Page{}, err
 	}
 	records, err := queries.ListWorkItemsForHuman(ctx, store.ListWorkItemsForHumanParams{
-		TenantID: tenantID, AccountID: accountID, KindFilter: filter.Kind,
+		TenantID: tenantID, AccountID: accountID, ScopeFilter: filter.Scope, KindFilter: filter.Kind,
 		StateFilter: filter.State, PriorityFilter: filter.Priority,
 		ExecutionStatusFilter:   filter.ExecutionStatus,
 		HasPendingControlFilter: filter.PendingControl != nil,

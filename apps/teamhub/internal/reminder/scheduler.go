@@ -303,8 +303,8 @@ func deliverReminderWithExtra(ctx context.Context, tx pgx.Tx, queries *store.Que
 	if err != nil {
 		return 0, "", dropped, err
 	}
-	instruction := extraContext + wakeInstruction(record)
-	origin := &messagecreation.FiredRoutine{ID: record.ID, Instruction: strings.TrimSpace(instruction)}
+	bodyInstruction := extraContext + wakeInstruction(record)
+	origin := firedRoutineOrigin(record)
 	seq := func() (int64, error) {
 		return appendChangedWithName(ctx, queries, Authority{
 			TenantID: record.TenantID, RoomID: record.RoomID, ActorID: record.CreatedByActorID,
@@ -322,7 +322,7 @@ func deliverReminderWithExtra(ctx context.Context, tx pgx.Tx, queries *store.Que
 			}
 			if err := EnqueueTx(ctx, tx, Wake{
 				Source: source, TenantID: record.TenantID, RoomID: record.RoomID, Author: author, Agent: *mention,
-				Body: scheduleLabel(record.Name) + instruction, TrackingItemID: record.TrackingItemID.String,
+				Body: scheduleLabel(record.Name) + bodyInstruction, TrackingItemID: record.TrackingItemID.String,
 				FiredRoutine: origin,
 			}); err != nil {
 				return 0, "", dropped, err
@@ -331,7 +331,7 @@ func deliverReminderWithExtra(ctx context.Context, tx pgx.Tx, queries *store.Que
 			return value, "", dropped, err
 		}
 	}
-	content, err := fireContent(scheduleLabel(record.Name), instruction, mention)
+	content, err := fireContent(scheduleLabel(record.Name), bodyInstruction, mention)
 	if err != nil {
 		return 0, "", dropped, err
 	}
@@ -350,6 +350,16 @@ func deliverReminderWithExtra(ctx context.Context, tx pgx.Tx, queries *store.Que
 		return 0, "", dropped, err
 	}
 	return value, created.Message.ID, dropped, nil
+}
+
+// firedRoutineOrigin builds the trusted FiredRoutine origin metadata from the
+// persisted Routine instruction alone, excluding any untrusted external event
+// payload delivered in the wake body.
+func firedRoutineOrigin(record store.RoomReminder) *messagecreation.FiredRoutine {
+	return &messagecreation.FiredRoutine{
+		ID:          record.ID,
+		Instruction: strings.TrimSpace(record.Instruction),
+	}
 }
 
 // wakeInstruction is what a fired Routine tells its Agent: optional model

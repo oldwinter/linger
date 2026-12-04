@@ -109,6 +109,86 @@ func TestBYORACPHelperProcess(t *testing.T) {
 			if len(p.Prompt) > 0 {
 				promptText = p.Prompt[0].Text
 			}
+			if mode == "permission" {
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "planning tool call"},
+						},
+					},
+				})
+				var toolCall map[string]any
+				if rawTC := os.Getenv("BYOR_ACP_TOOL_CALL"); rawTC != "" {
+					_ = json.Unmarshal([]byte(rawTC), &toolCall)
+				}
+				if toolCall == nil {
+					toolCall = map[string]any{
+						"toolCallId": "byor-call-1",
+						"name":       "run_command",
+						"kind":       "execute",
+						"rawInput":   map[string]any{"CommandLine": "rm -rf /tmp/target"},
+					}
+				}
+				var options []any
+				if rawOpts := os.Getenv("BYOR_ACP_OPTIONS"); rawOpts != "" {
+					_ = json.Unmarshal([]byte(rawOpts), &options)
+				}
+				if options == nil {
+					options = []any{
+						map[string]any{"optionId": "allow-once", "kind": "allow_once"},
+						map[string]any{"optionId": "allow-always", "kind": "allow_always"},
+						map[string]any{"optionId": "reject-once", "kind": "reject_once"},
+					}
+				}
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      77,
+					"method":  "session/request_permission",
+					"params": map[string]any{
+						"sessionId": "sess-byor-1",
+						"toolCall":  toolCall,
+						"options":   options,
+					},
+				})
+				// Wait for the daemon's response to id=77.
+				permReply := ""
+				for scanner.Scan() {
+					line := strings.TrimSpace(scanner.Text())
+					if line == "" {
+						continue
+					}
+					var resp struct {
+						ID     json.RawMessage `json:"id"`
+						Result json.RawMessage `json:"result"`
+					}
+					if json.Unmarshal([]byte(line), &resp) == nil && string(resp.ID) == "77" {
+						permReply = string(resp.Result)
+						break
+					}
+				}
+				if outFile := os.Getenv("BYOR_ACP_PERM_OUT"); outFile != "" {
+					_ = os.WriteFile(outFile, []byte(permReply), 0o600)
+				}
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "perm:" + permReply},
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"stopReason": "end_turn"},
+				})
+				continue
+			}
 			_ = encoder.Encode(map[string]any{
 				"jsonrpc": "2.0",
 				"method":  "session/update",

@@ -251,6 +251,9 @@ func (s *Service) TransitionForAgent(ctx context.Context, agentManagementID, wor
 	} else if found {
 		return replay, commitResult(ctx, command.tx, replay)
 	}
+	if err := lockDeliveryScope(ctx, command.tx, command.queries, command.item); err != nil {
+		return Result[Item]{}, err
+	}
 	assigned, err := command.queries.IsWorkItemAssignedToActor(ctx, store.IsWorkItemAssignedToActorParams{
 		WorkItemID: workItemID, ActorID: command.actor.ID,
 	})

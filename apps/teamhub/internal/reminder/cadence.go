@@ -179,6 +179,9 @@ func validateCadence(cadence Cadence) (Cadence, error) {
 		if err != nil {
 			return Cadence{}, err
 		}
+		if parsed.violatesMinInterval(minIntervalMinutes) {
+			return Cadence{}, fmt.Errorf("%w: minimum interval is %d minutes", ErrCronInvalid, minIntervalMinutes)
+		}
 		return Cadence{
 			Kind:           kind,
 			Timezone:       timezone,

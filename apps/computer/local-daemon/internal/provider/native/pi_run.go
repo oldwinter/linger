@@ -45,10 +45,12 @@ type piTurn struct {
 	requests  *modelRequestClock
 	readiness *ReadinessCounters
 	// reviewer judges the calls the managed extension asks about; nil
-	// allows them all. dir is the workspace commands are judged in.
-	reviewer *permission.Reviewer
-	dir      string
-	stopHook StopHookFunc
+	// allows them all. dir is the workspace commands and file edits are
+	// judged in, and sharedTaskLink is the Context's verified shared Task link.
+	reviewer       *permission.Reviewer
+	dir            string
+	sharedTaskLink permission.CodexTaskLink
+	stopHook       StopHookFunc
 
 	// steering is the steer waiting for Pi to show its user message; at most
 	// one, as steerMu serializes steers.

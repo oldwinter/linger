@@ -27,6 +27,9 @@ func (s *Service) PutAssignmentForHuman(ctx context.Context, accountID, workItem
 	} else if found {
 		return replay, commitResult(ctx, command.tx, replay)
 	}
+	if err := lockDeliveryScope(ctx, command.tx, command.queries, command.item); err != nil {
+		return Result[Assignment]{}, err
+	}
 	actors, err := resolveAssignableActors(ctx, command.queries, command.item.TenantID, []string{targetActorID})
 	if err != nil {
 		return Result[Assignment]{}, err
@@ -90,6 +93,9 @@ func (s *Service) PutAccessGrantForHuman(ctx context.Context, accountID, workIte
 		return Result[AccessGrant]{}, err
 	} else if found {
 		return replay, commitResult(ctx, command.tx, replay)
+	}
+	if err := lockDeliveryScope(ctx, command.tx, command.queries, command.item); err != nil {
+		return Result[AccessGrant]{}, err
 	}
 	actors, err := resolveActors(ctx, command.queries, command.item.TenantID, []string{targetActorID})
 	if err != nil {
@@ -157,6 +163,9 @@ func (s *Service) deleteActorRelationForHuman(ctx context.Context, accountID, wo
 		return Result[struct{}]{}, err
 	} else if found {
 		return replay, commitResult(ctx, command.tx, replay)
+	}
+	if err := lockDeliveryScope(ctx, command.tx, command.queries, command.item); err != nil {
+		return Result[struct{}]{}, err
 	}
 	actors, err := resolveActors(ctx, command.queries, command.item.TenantID, []string{targetActorID})
 	if err != nil {

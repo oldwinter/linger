@@ -382,8 +382,15 @@ type antigravityTurn struct {
 	textID          string
 	output          strings.Builder
 	tools           map[string]BackgroundTool
+	transcript      acpTranscriptBuffer
 	// lastUpdate is when the prompted session last reported anything.
 	lastUpdate time.Time
+}
+
+func (t *antigravityTurn) transcriptSnapshot() []permission.TranscriptEntry {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.transcript.snapshot()
 }
 
 func (t *antigravityTurn) unregister() {
@@ -1488,6 +1495,7 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 		}
 		id := t.textID
 		t.output.WriteString(text)
+		t.transcript.appendAssistantChunk(text)
 		t.mu.Unlock()
 		t.emit(Event{Kind: EventText, ObservedAt: observed, ID: id, ModelMessageID: update.MessageID, Body: text})
 	case "agent_thought_chunk":
@@ -1506,6 +1514,7 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 		t.sawActivity = true
 		t.textID = ""
 		t.tools[update.ToolCallID] = BackgroundTool{CallID: callID, ToolName: toolName, StartedAt: observed}
+		t.transcript.appendToolCall(toolName, update.RawInput)
 		t.mu.Unlock()
 		t.emit(Event{
 			Kind: EventToolCall, ObservedAt: observed, ToolName: toolName, InvocationID: callID,
@@ -1549,7 +1558,7 @@ func (t *antigravityTurn) toolResult(update acpUpdate, observed time.Time) {
 		return
 	}
 	t.mu.Lock()
-	_, open := t.tools[update.ToolCallID]
+	bgTool, open := t.tools[update.ToolCallID]
 	delete(t.tools, update.ToolCallID)
 	t.mu.Unlock()
 	if !open {
@@ -1560,6 +1569,9 @@ func (t *antigravityTurn) toolResult(update acpUpdate, observed time.Time) {
 	if output == "" && len(update.RawOutput) > 0 && string(update.RawOutput) != "null" {
 		output = piText(update.RawOutput)
 	}
+	t.mu.Lock()
+	t.transcript.appendToolResult(bgTool.ToolName, output)
+	t.mu.Unlock()
 	t.emit(Event{Kind: EventToolOutput, ObservedAt: observed, Status: antigravityToolStatus(update), InvocationID: antigravityInvocationID(update.ToolCallID), Output: output})
 }
 
@@ -1593,15 +1605,13 @@ func antigravityToolStatus(update acpUpdate) string {
 }
 
 // permission answers session/request_permission: through the Run's
-// permission review when it has one, otherwise with the allow option, as
-// the Runtime runs with the Agent's full local authority.
+// permission review when it has one, otherwise with allow_once, as
+// the Runtime runs with the Agent's full local authority. It never selects
+// allow_always so child runtimes cannot persist session-wide auto-approvals.
 func (t *antigravityTurn) permission(frame acpFrame) {
 	var request struct {
-		ToolCall acpUpdate `json:"toolCall"`
-		Options  []struct {
-			OptionID string `json:"optionId"`
-			Kind     string `json:"kind"`
-		} `json:"options"`
+		ToolCall acpUpdate             `json:"toolCall"`
+		Options  []acpPermissionOption `json:"options"`
 	}
 	if json.Unmarshal(frame.Params, &request) != nil {
 		_ = t.proc.conn.respondError(frame.ID, -32602, "invalid permission request")
@@ -1610,54 +1620,34 @@ func (t *antigravityTurn) permission(frame acpFrame) {
 	allow := !t.compaction
 	if allow {
 		if reviewer := t.spec.PermissionReviewer; reviewer != nil {
-			allow = reviewer.Review(t.runCtx, antigravityReview(request.ToolCall, t.spec.Dir)).Decision == permission.Allow
-		}
-	}
-	wanted := []string{"reject_once", "reject_always"}
-	if allow {
-		wanted = []string{"allow_once", "allow_always"}
-	}
-	for _, kind := range wanted {
-		for _, option := range request.Options {
-			if option.Kind == kind {
-				_ = t.proc.conn.respond(frame.ID, map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": option.OptionID}})
-				return
+			prepared := antigravityPreparedReview(request.ToolCall, t.spec.Dir, reviewer, t.transcriptSnapshot())
+			if prepared.localDeny {
+				allow = false
+			} else {
+				allow = reviewer.Review(t.runCtx, prepared.request).Decision == permission.Allow
 			}
 		}
 	}
-	_ = t.proc.conn.respond(frame.ID, map[string]any{"outcome": map[string]any{"outcome": "cancelled"}})
+	_ = t.proc.conn.respond(frame.ID, acpPermissionOutcome(request.Options, allow))
+}
+
+func antigravityPreparedReview(call acpUpdate, workspace string, reviewer *permission.Reviewer, transcript []permission.TranscriptEntry) preparedToolReview {
+	toolName := antigravityToolName(call)
+	input := normalizeToolInput(antigravityInput(call.RawInput))
+	isCmd := isACPCommandCall(call, toolName, input)
+	return prepareToolReview("antigravity", call, toolName, isCmd, input, workspace, reviewer, transcript)
 }
 
 // antigravityReview builds the permission review of one tool call.
 func antigravityReview(call acpUpdate, workspace string) permission.Request {
-	return toolReview("antigravity", antigravityToolName(call), call.Kind == "execute", antigravityInput(call.RawInput), workspace)
+	return antigravityPreparedReview(call, workspace, nil, nil).request
 }
 
 // toolReview builds the permission review of one call of a Runtime that
 // hands the Daemon its tool calls. A command call is reviewed as a shell
 // command, from its input's "command", so the shared shell rules apply.
 func toolReview(runtime, tool string, isCommand bool, input map[string]any, workspace string) permission.Request {
-	if input == nil {
-		input = map[string]any{}
-	}
-	encoded, _ := json.Marshal(input)
-	command := ""
-	if isCommand {
-		command, _ = input["command"].(string)
-		if tool == "powershell" {
-			tool = "PowerShell"
-		} else {
-			tool = "Bash"
-		}
-	}
-	request := permission.Request{Action: permission.Action{
-		Runtime: runtime, Surface: permission.Surface(tool, command), Tool: tool,
-		Command: command, Input: string(encoded),
-	}}
-	if isCommand {
-		request.Evidence = permission.ScriptEvidence(command, workspace)
-	}
-	return request
+	return prepareToolReview(runtime, acpUpdate{}, tool, isCommand, input, workspace, nil, nil).request
 }
 
 // antigravityToolName is the tool's own name, such as run_command. The

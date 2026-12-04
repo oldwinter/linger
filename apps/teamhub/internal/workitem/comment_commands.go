@@ -51,6 +51,9 @@ func updateComment(ctx context.Context, command commentActorCommand, commentID, 
 	} else if found {
 		return replay, commitResult(ctx, command.tx, replay)
 	}
+	if err := lockDeliveryScope(ctx, command.tx, command.queries, command.item); err != nil {
+		return Result[Comment]{}, err
+	}
 	if record.AuthorActorID != command.actor.ID {
 		return Result[Comment]{}, ErrForbidden
 	}
@@ -143,6 +146,9 @@ func deleteComment(ctx context.Context, command commentActorCommand, commentID, 
 		return Result[Comment]{}, err
 	} else if found {
 		return replay, commitResult(ctx, command.tx, replay)
+	}
+	if err := lockDeliveryScope(ctx, command.tx, command.queries, command.item); err != nil {
+		return Result[Comment]{}, err
 	}
 	if record.AuthorActorID != command.actor.ID {
 		return Result[Comment]{}, ErrForbidden
