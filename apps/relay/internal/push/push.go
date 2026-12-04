@@ -1,7 +1,7 @@
 // Package push is the Push Service: it seals push grants for phones and
-// delivers content-free alerts to them through Expo. Only the official
-// deployment configures it, because only it holds the provider credentials;
-// a self-hosted Relay leaves it off. docs/mobile.md describes the flow.
+// delivers content-free alerts through Expo Push Service or directly to
+// Apple Push Notification service (APNs HTTP/2) and Firebase Cloud Messaging
+// (FCM HTTP v1). docs/mobile.md describes the flow.
 package push
 
 import (
@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -16,7 +17,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -26,24 +29,85 @@ import (
 )
 
 const (
+	// DefaultExpoURL is Expo's push delivery endpoint.
+	DefaultExpoURL = "https://exp.host/--/api/v2/push/send"
 	// GrantLifetime is how long a grant works; the phone renews it well
 	// before then.
 	GrantLifetime = 30 * 24 * time.Hour
-	// PerDevicePerMinute and PerDevicePerDay bound what reaches one device,
-	// however many grants name it: asking for more grants buys no more.
+	// PerDevicePerMinute bounds alerts per minute for one device, however many
+	// grants name it.
 	PerDevicePerMinute = 30
-	PerDevicePerDay    = 300
+	// PerDevicePerDay bounds alerts per day for one device, however many grants
+	// name it.
+	PerDevicePerDay = 300
 	// GrantsPerMinute bounds grant requests per client address.
 	GrantsPerMinute = 20
-	grantLabel      = "linger-push-grant/1"
-	maxBody         = 8 << 10
+
+	grantLabel               = "linger-push-grant/1"
+	maxBody                  = 8 << 10
+	maxProviderResponseBytes = 64 << 10
+	maxAPNsCollapseIDBytes   = 64
+	minFCMTokenBytes         = 8
+	maxFCMTokenBytes         = 4096
+	defaultHTTPTimeout       = 15 * time.Second
 )
 
-var (
-	expoToken = regexp.MustCompile(`^Expo(nent)?PushToken\[[A-Za-z0-9_\-]{8,128}\]$`)
-	hostIDRE  = regexp.MustCompile(`^[0-9a-f]{32}$`)
-	idRE      = regexp.MustCompile(`^[A-Za-z0-9_\-]{1,128}$`)
+// Provider identifies which push delivery backend handles a sealed token.
+type Provider string
+
+const (
+	// ProviderExpo routes alerts through Expo Push Service.
+	ProviderExpo Provider = "expo"
+	// ProviderAPNs routes alerts directly to Apple Push Notification service.
+	ProviderAPNs Provider = "apns"
+	// ProviderFCM routes alerts directly to Firebase Cloud Messaging HTTP v1.
+	ProviderFCM Provider = "fcm"
 )
+
+// DeliveryStatus reports the outcome of a single alert delivery attempt.
+type DeliveryStatus int
+
+const (
+	// DeliveryOK indicates the upstream push provider accepted the alert.
+	DeliveryOK DeliveryStatus = iota
+	// DeliveryGone indicates the device token is permanently invalid and the
+	// caller should evict its stored grant.
+	DeliveryGone
+)
+
+// ErrBackendNotConfigured indicates the Push Service has no credentials
+// configured for the token's delivery provider.
+var ErrBackendNotConfigured = errors.New("push backend is not configured")
+
+var errRedirectsDisabled = errors.New("redirects are disabled")
+
+var (
+	expoTokenRE = regexp.MustCompile(`^Expo(nent)?PushToken\[[A-Za-z0-9_\-]{8,128}\]$`)
+	apnsHexRE   = regexp.MustCompile(`^[0-9a-fA-F]{64,256}$`)
+	fcmTokenRE  = regexp.MustCompile(`^[A-Za-z0-9_\-:.]+$`)
+	hostIDRE    = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	idRE        = regexp.MustCompile(`^[A-Za-z0-9_\-]{1,128}$`)
+)
+
+// Alert holds one content-free push notification ready for backend delivery.
+type Alert struct {
+	// Token is the provider-native device or registration token.
+	Token string
+	// Title is the notification title.
+	Title string
+	// Body is the localized content-free notification body.
+	Body string
+	// Kind is the event kind ("message", "decision", or "terminal_blocked").
+	Kind string
+	// Level is the notification interruption level ("active" or "time-sensitive").
+	Level string
+	// Data holds the opaque handle fields routed back to the mobile app.
+	Data map[string]string
+}
+
+type backend interface {
+	Deliver(ctx context.Context, msg Alert) (DeliveryStatus, error)
+}
 
 // Alert texts per kind and interface language. They name the kind of event,
 // never its content. A decision interrupts more than a reply where the app
@@ -79,6 +143,77 @@ func alertBody(kind, language string) string {
 	return alerts[kind].body["en"]
 }
 
+// ParseToken validates a push token and optional platform hint, returning the
+// canonical sealed form (ExponentPushToken[...], apns:<hex>, or fcm:<token>),
+// its target Provider, and the backend-native raw token.
+func ParseToken(raw, platform string) (canonical string, provider Provider, target string, ok bool) {
+	input := strings.TrimSpace(raw)
+	if input == "" {
+		return "", "", "", false
+	}
+	plat := strings.ToLower(strings.TrimSpace(platform))
+	switch plat {
+	case "", "expo", "ios", "apns", "android", "fcm":
+	default:
+		return "", "", "", false
+	}
+
+	if expoTokenRE.MatchString(input) {
+		if plat != "" && plat != "expo" {
+			return "", "", "", false
+		}
+		return input, ProviderExpo, input, true
+	}
+	if strings.HasPrefix(input, "apns:") {
+		if plat != "" && plat != "ios" && plat != "apns" {
+			return "", "", "", false
+		}
+		hexTok := strings.TrimPrefix(input, "apns:")
+		if len(hexTok)%2 != 0 || !apnsHexRE.MatchString(hexTok) {
+			return "", "", "", false
+		}
+		norm := strings.ToLower(hexTok)
+		return "apns:" + norm, ProviderAPNs, norm, true
+	}
+	if strings.HasPrefix(input, "fcm:") {
+		if plat != "" && plat != "android" && plat != "fcm" {
+			return "", "", "", false
+		}
+		regTok := strings.TrimPrefix(input, "fcm:")
+		if !isValidFCMToken(regTok) {
+			return "", "", "", false
+		}
+		return "fcm:" + regTok, ProviderFCM, regTok, true
+	}
+
+	// Unprefixed native tokens are accepted only when platform explicitly names
+	// the direct delivery target.
+	switch plat {
+	case "ios", "apns":
+		if len(input)%2 != 0 || !apnsHexRE.MatchString(input) {
+			return "", "", "", false
+		}
+		norm := strings.ToLower(input)
+		return "apns:" + norm, ProviderAPNs, norm, true
+	case "android", "fcm":
+		if !isValidFCMToken(input) {
+			return "", "", "", false
+		}
+		return "fcm:" + input, ProviderFCM, input, true
+	default:
+		return "", "", "", false
+	}
+}
+
+func isValidFCMToken(tok string) bool {
+	return len(tok) >= minFCMTokenBytes && len(tok) <= maxFCMTokenBytes && fcmTokenRE.MatchString(tok)
+}
+
+func parseCanonicalToken(canonical string) (Provider, string, bool) {
+	_, provider, target, ok := ParseToken(canonical, "")
+	return provider, target, ok
+}
+
 // Options configures the Push Service.
 type Options struct {
 	// SealKey seals grants; rotating it invalidates every grant, and phones
@@ -87,18 +222,28 @@ type Options struct {
 	// ExpoAccessToken authenticates sends when Expo enhanced push security is
 	// on, which makes a leaked Expo token useless without this service.
 	ExpoAccessToken string
-	ExpoURL         string
-	Client          *http.Client
-	Logger          *slog.Logger
+	// ExpoURL overrides Expo's push endpoint when Expo delivery is enabled.
+	ExpoURL string
+	// APNs optionally enables direct HTTP/2 delivery to Apple APNs.
+	APNs *APNsConfig
+	// FCM optionally enables direct HTTP v1 delivery to Firebase Cloud Messaging.
+	FCM *FCMConfig
+	// Client overrides the shared HTTP client for configured backends that do
+	// not supply their own Client.
+	Client *http.Client
+	// Logger receives metadata-only push.* events; never logs tokens or secrets.
+	Logger *slog.Logger
 	// ClientAddress picks the rate-limit key of a request.
 	ClientAddress func(*http.Request) string
-	Now           func() time.Time
+	// Now overrides the clock for tests.
+	Now func() time.Time
 }
 
-// Service handles /v1/push/*.
+// Service handles /v1/push/* and routes deliveries across configured backends.
 type Service struct {
 	key      []byte
 	options  Options
+	backends map[Provider]backend
 	mu       sync.Mutex
 	counters map[string]*counter
 	grants   map[string]*counter
@@ -128,17 +273,72 @@ func New(options Options) (*Service, error) {
 	if _, err := chacha20poly1305.NewX(options.SealKey); err != nil {
 		return nil, err
 	}
-	if options.Client == nil {
-		options.Client = &http.Client{Timeout: 15 * time.Second}
-	}
+	sharedClient := hardenHTTPClient(options.Client)
+	options.Client = sharedClient
 	if options.Now == nil {
 		options.Now = time.Now
 	}
 	if options.Logger == nil {
 		options.Logger = slog.Default()
 	}
-	return &Service{key: append([]byte(nil), options.SealKey...), options: options,
-		counters: map[string]*counter{}, grants: map[string]*counter{}}, nil
+	if options.ClientAddress == nil {
+		options.ClientAddress = func(r *http.Request) string { return r.RemoteAddr }
+	}
+
+	backends := map[Provider]backend{}
+	if options.ExpoAccessToken != "" || strings.TrimSpace(options.ExpoURL) != "" {
+		expoURL := strings.TrimSpace(options.ExpoURL)
+		if expoURL == "" {
+			expoURL = DefaultExpoURL
+		}
+		backends[ProviderExpo] = &expoBackend{
+			accessToken: options.ExpoAccessToken,
+			url:         expoURL,
+			client:      sharedClient,
+		}
+	}
+	if options.APNs != nil {
+		apnsCfg := *options.APNs
+		if apnsCfg.Client == nil {
+			apnsCfg.Client = sharedClient
+		}
+		if apnsCfg.Now == nil {
+			apnsCfg.Now = options.Now
+		}
+		apnsBackend, err := NewAPNsBackend(apnsCfg)
+		if err != nil {
+			return nil, err
+		}
+		backends[ProviderAPNs] = apnsBackend
+	}
+	if options.FCM != nil {
+		fcmCfg := *options.FCM
+		if fcmCfg.Client == nil {
+			fcmCfg.Client = sharedClient
+		}
+		if fcmCfg.Now == nil {
+			fcmCfg.Now = options.Now
+		}
+		fcmBackend, err := NewFCMBackend(fcmCfg)
+		if err != nil {
+			return nil, err
+		}
+		backends[ProviderFCM] = fcmBackend
+	}
+
+	return &Service{
+		key:      append([]byte(nil), options.SealKey...),
+		options:  options,
+		backends: backends,
+		counters: map[string]*counter{},
+		grants:   map[string]*counter{},
+	}, nil
+}
+
+// HasBackend reports whether the Service has provider configured.
+func (s *Service) HasBackend(provider Provider) bool {
+	_, ok := s.backends[provider]
+	return ok
 }
 
 // Register mounts the Push Service routes.
@@ -164,21 +364,43 @@ func (s *Service) handleGrant(w http.ResponseWriter, r *http.Request) {
 	}
 	var request struct {
 		ExpoToken string `json:"expo_token"`
+		Token     string `json:"token"`
+		Platform  string `json:"platform"`
 		HostID    string `json:"host_id"`
 		// Language is optional; an unknown one falls back to English.
 		Language string `json:"language"`
 	}
 	if json.NewDecoder(io.LimitReader(r.Body, maxBody)).Decode(&request) != nil ||
-		!expoToken.MatchString(request.ExpoToken) || !hostIDRE.MatchString(request.HostID) {
+		!hostIDRE.MatchString(request.HostID) {
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST")
 		return
 	}
+	trimmedExpo := strings.TrimSpace(request.ExpoToken)
+	trimmedToken := strings.TrimSpace(request.Token)
+	if trimmedExpo != "" && trimmedToken != "" && trimmedExpo != trimmedToken {
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST")
+		return
+	}
+	rawToken := trimmedToken
+	if rawToken == "" {
+		rawToken = trimmedExpo
+	}
+	canonicalToken, provider, _, ok := ParseToken(rawToken, request.Platform)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST")
+		return
+	}
+	if !s.HasBackend(provider) {
+		writeError(w, http.StatusServiceUnavailable, "BACKEND_NOT_CONFIGURED")
+		return
+	}
+
 	expires := s.options.Now().Add(GrantLifetime).UTC().Truncate(time.Second)
 	language := request.Language
 	if _, known := alerts["message"].body[language]; !known {
 		language = ""
 	}
-	grant, err := s.seal(sealedGrant{Token: request.ExpoToken, HostID: request.HostID, ExpiresAt: expires.Unix(), Language: language})
+	grant, err := s.seal(sealedGrant{Token: canonicalToken, HostID: request.HostID, ExpiresAt: expires.Unix(), Language: language})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR")
 		return
@@ -216,57 +438,87 @@ func (s *Service) handleSend(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusGone, "GRANT_EXPIRED")
 		return
 	}
+	provider, target, ok := parseCanonicalToken(grant.Token)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "GRANT_INVALID")
+		return
+	}
+	if !s.HasBackend(provider) {
+		s.options.Logger.Warn("push.backend_not_configured", "provider", provider)
+		writeError(w, http.StatusServiceUnavailable, "BACKEND_NOT_CONFIGURED")
+		return
+	}
 	digest := sha256.Sum256([]byte(grant.Token))
 	if !s.allow(s.grants, hex.EncodeToString(digest[:]), PerDevicePerMinute, PerDevicePerDay) {
 		writeError(w, http.StatusTooManyRequests, "RATE_LIMITED")
 		return
 	}
-	status, err := s.deliver(r.Context(), grant.Token, alertTitle, alertBody(request.Kind, grant.Language), alert.level, map[string]string{
-		"kind": request.Kind, "host_id": request.Handle.HostID, "room_id": request.Handle.RoomID, "event_id": request.Handle.EventID,
+	status, err := s.deliver(r.Context(), provider, Alert{
+		Token: target,
+		Title: alertTitle,
+		Body:  alertBody(request.Kind, grant.Language),
+		Kind:  request.Kind,
+		Level: alert.level,
+		Data: map[string]string{
+			"kind": request.Kind, "host_id": request.Handle.HostID, "room_id": request.Handle.RoomID, "event_id": request.Handle.EventID,
+		},
 	})
 	switch {
+	case errors.Is(err, ErrBackendNotConfigured):
+		s.options.Logger.Warn("push.backend_not_configured", "provider", provider)
+		writeError(w, http.StatusServiceUnavailable, "BACKEND_NOT_CONFIGURED")
 	case err != nil:
-		s.options.Logger.Warn("push.delivery_failed", "error", err)
+		s.options.Logger.Warn("push.delivery_failed", "provider", provider, "error", err)
 		writeError(w, http.StatusBadGateway, "DELIVERY_FAILED")
-	case status == deliveryGone:
+	case status == DeliveryGone:
 		writeError(w, http.StatusGone, "DEVICE_NOT_REGISTERED")
 	default:
-		s.options.Logger.Info("push.delivered", "kind", request.Kind)
+		s.options.Logger.Info("push.delivered", "provider", provider, "kind", request.Kind)
 		w.WriteHeader(http.StatusAccepted)
 	}
 }
 
-const (
-	deliveryOK = iota
-	deliveryGone
-)
+func (s *Service) deliver(ctx context.Context, provider Provider, msg Alert) (DeliveryStatus, error) {
+	b, ok := s.backends[provider]
+	if !ok {
+		return DeliveryOK, fmt.Errorf("%w: %s", ErrBackendNotConfigured, provider)
+	}
+	return b.Deliver(ctx, msg)
+}
 
-// deliver sends one alert through Expo and reports whether the device is gone.
-func (s *Service) deliver(ctx context.Context, token, title, body, level string, data map[string]string) (int, error) {
+type expoBackend struct {
+	accessToken string
+	url         string
+	client      *http.Client
+}
+
+// Deliver sends one alert through Expo Push Service and reports whether the
+// device token is gone.
+func (b *expoBackend) Deliver(ctx context.Context, msg Alert) (DeliveryStatus, error) {
 	// One notification per Room and kind: a new one replaces the last on
 	// iOS (collapseId) and Android (tag), and a Room's alerts group together.
-	room := data["kind"] + ":" + data["room_id"]
+	room := msg.Data["kind"] + ":" + msg.Data["room_id"]
 	payload, err := json.Marshal([]map[string]any{{
-		"to": token, "title": title, "body": body, "data": data,
+		"to": msg.Token, "title": msg.Title, "body": msg.Body, "data": msg.Data,
 		"sound": "default", "priority": "high",
-		"collapseId": room, "tag": room, "threadId": data["room_id"],
-		"interruptionLevel": level,
+		"collapseId": room, "tag": room, "threadId": msg.Data["room_id"],
+		"interruptionLevel": msg.Level,
 	}})
 	if err != nil {
-		return 0, err
+		return DeliveryOK, err
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, s.options.ExpoURL, bytes.NewReader(payload))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, b.url, bytes.NewReader(payload)) //nolint:gosec // G704: operator-configured Expo push endpoint
 	if err != nil {
-		return 0, err
+		return DeliveryOK, unwrapURLError(err)
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json")
-	if s.options.ExpoAccessToken != "" {
-		request.Header.Set("Authorization", "Bearer "+s.options.ExpoAccessToken)
+	if b.accessToken != "" {
+		request.Header.Set("Authorization", "Bearer "+b.accessToken)
 	}
-	response, err := s.options.Client.Do(request)
+	response, err := b.client.Do(request) //nolint:gosec // G704: operator-configured Expo push endpoint with redirects disabled
 	if err != nil {
-		return 0, err
+		return DeliveryOK, fmt.Errorf("expo request failed: %w", unwrapURLError(err))
 	}
 	defer response.Body.Close()
 	var result struct {
@@ -277,19 +529,19 @@ func (s *Service) deliver(ctx context.Context, token, title, body, level string,
 			} `json:"details"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&result); err != nil {
-		return 0, fmt.Errorf("expo answered %d without a receipt", response.StatusCode)
+	if err := json.NewDecoder(io.LimitReader(response.Body, maxProviderResponseBytes)).Decode(&result); err != nil {
+		return DeliveryOK, fmt.Errorf("expo answered %d without a receipt", response.StatusCode)
 	}
 	if response.StatusCode >= 300 || len(result.Data) != 1 {
-		return 0, fmt.Errorf("expo answered %d", response.StatusCode)
+		return DeliveryOK, fmt.Errorf("expo answered %d", response.StatusCode)
 	}
 	if result.Data[0].Status == "error" {
 		if result.Data[0].Details.Error == "DeviceNotRegistered" {
-			return deliveryGone, nil
+			return DeliveryGone, nil
 		}
-		return 0, fmt.Errorf("expo refused the alert: %s", result.Data[0].Details.Error)
+		return DeliveryOK, fmt.Errorf("expo refused the alert: %s", sanitizeReason(result.Data[0].Details.Error))
 	}
-	return deliveryOK, nil
+	return DeliveryOK, nil
 }
 
 func (s *Service) seal(grant sealedGrant) (string, error) {
@@ -317,7 +569,11 @@ func (s *Service) open(encoded string) (sealedGrant, error) {
 		return sealedGrant{}, errGrant
 	}
 	var grant sealedGrant
-	if json.Unmarshal(plain, &grant) != nil || !expoToken.MatchString(grant.Token) || !hostIDRE.MatchString(grant.HostID) {
+	if err := json.Unmarshal(plain, &grant); err != nil {
+		return sealedGrant{}, errGrant
+	}
+	_, _, validToken := parseCanonicalToken(grant.Token)
+	if !validToken || !hostIDRE.MatchString(grant.HostID) {
 		return sealedGrant{}, errGrant
 	}
 	return grant, nil
@@ -353,4 +609,81 @@ func (s *Service) allow(counters map[string]*counter, key string, perMinute, per
 	c.minuteCount++
 	c.dayCount++
 	return true
+}
+
+// hardenHTTPClient returns a cloned HTTP client with strict timeouts,
+// TLS 1.2+ with HTTP/2 enabled by default, and redirects disabled so
+// credential-bearing requests never forward authorization headers.
+func hardenHTTPClient(base *http.Client) *http.Client {
+	if base == nil {
+		transport := &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   10 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          64,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 10 * time.Second,
+			ExpectContinueTimeout: time.Second,
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+			},
+		}
+		return &http.Client{
+			Transport:     transport,
+			Timeout:       defaultHTTPTimeout,
+			CheckRedirect: disallowRedirects,
+		}
+	}
+	cloned := *base
+	if cloned.Timeout <= 0 {
+		cloned.Timeout = defaultHTTPTimeout
+	}
+	cloned.CheckRedirect = disallowRedirects
+	return &cloned
+}
+
+func disallowRedirects(*http.Request, []*http.Request) error {
+	return errRedirectsDisabled
+}
+
+// unwrapURLError strips *url.Error wrappers so request paths (such as APNs
+// device tokens in /3/device/<token>) never leak into error messages or logs.
+func unwrapURLError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		return urlErr.Err
+	}
+	return err
+}
+
+func collapseKey(kind, roomID string) string {
+	if kind == "" && roomID == "" {
+		return ""
+	}
+	raw := kind + ":" + roomID
+	if len(raw) <= maxAPNsCollapseIDBytes {
+		return raw
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+func sanitizeReason(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(trimmed), 64))
+	for i := 0; i < len(trimmed) && b.Len() < 64; i++ {
+		ch := trimmed[i]
+		if ch >= 0x20 && ch <= 0x7e {
+			b.WriteByte(ch)
+		}
+	}
+	return b.String()
 }

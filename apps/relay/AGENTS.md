@@ -22,7 +22,9 @@ self-host it; see `README.md`.
   `deploy.sh`, `healthcheck.sh`, and the runbook `OPERATIONS.md`.
 - `internal/push`: the Push Service (`/v1/push/grants`, `/v1/push/send`),
   mounted only when `RELAY_PUSH_SEAL_KEY` is set. It seals push grants with
-  XChaCha20-Poly1305 and sends content-free alerts through Expo.
+  XChaCha20-Poly1305 and delivers content-free alerts through Expo Push
+  Service or directly to Apple APNs (HTTP/2 ES256 JWT) and Firebase Cloud
+  Messaging (HTTP v1 RS256 OAuth2).
 - `internal/connectoringress`: stateless external channel webhook ingress
   (`/v1/connectors/ingress/{provider}/{routeId}` and host outbound tunnel
   `/v1/connectors/hosts/{hostId}/{routes,poll,ack,ws}`), mounted only when

@@ -42,15 +42,42 @@ func run(logger *slog.Logger) error {
 	if cfg.PushSealKey != nil || cfg.ConnectorIngressKey != nil {
 		mux := http.NewServeMux()
 		if cfg.PushSealKey != nil {
-			pushService, err := push.New(push.Options{
-				SealKey: cfg.PushSealKey, ExpoAccessToken: cfg.PushExpoAccessToken, ExpoURL: cfg.PushExpoURL,
-				Logger: logger, ClientAddress: server.ClientAddress,
-			})
+			pushOpts := push.Options{
+				SealKey:       cfg.PushSealKey,
+				Logger:        logger,
+				ClientAddress: server.ClientAddress,
+			}
+			if cfg.PushExpoAccessToken != "" {
+				pushOpts.ExpoAccessToken = cfg.PushExpoAccessToken
+				pushOpts.ExpoURL = cfg.PushExpoURL
+			}
+			if cfg.PushAPNs != nil {
+				pushOpts.APNs = &push.APNsConfig{
+					KeyID:         cfg.PushAPNs.KeyID,
+					TeamID:        cfg.PushAPNs.TeamID,
+					BundleID:      cfg.PushAPNs.BundleID,
+					PrivateKeyPEM: cfg.PushAPNs.PrivateKeyPEM,
+					Sandbox:       cfg.PushAPNs.Sandbox,
+				}
+			}
+			if cfg.PushFCM != nil {
+				pushOpts.FCM = &push.FCMConfig{
+					ProjectID:     cfg.PushFCM.ProjectID,
+					ClientEmail:   cfg.PushFCM.ClientEmail,
+					PrivateKeyPEM: cfg.PushFCM.PrivateKeyPEM,
+				}
+			}
+			pushService, err := push.New(pushOpts)
 			if err != nil {
 				return err
 			}
 			pushService.Register(mux)
-			logger.Info("relay.push_enabled")
+			logger.Info("relay.push_enabled",
+				"expo", pushService.HasBackend(push.ProviderExpo),
+				"apns", pushService.HasBackend(push.ProviderAPNs),
+				"apns_sandbox", cfg.PushAPNs != nil && cfg.PushAPNs.Sandbox,
+				"fcm", pushService.HasBackend(push.ProviderFCM),
+			)
 		}
 		if cfg.ConnectorIngressKey != nil {
 			svc, err := connectoringress.New(connectoringress.Options{
