@@ -126,7 +126,10 @@ describe("AgentMcpServersSection", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save server" }));
 
     expect(await screen.findByText("github-tools")).toBeVisible();
-    expect(screen.getByText("Auth configured")).toBeVisible();
+    const authBadge = screen.getByText("Auth configured");
+    expect(authBadge).toBeVisible();
+    expect(authBadge).toHaveClass("text-app-success");
+    expect(authBadge.className).not.toMatch(/\bdark:/u);
     // Plaintext secret is never rendered; only the redacted preview appears.
     expect(screen.queryByText(/ghp_super_secret_token_9999/)).toBeNull();
     expect(screen.getByText(/Authorization: Bear\*\*\*9999/)).toBeVisible();

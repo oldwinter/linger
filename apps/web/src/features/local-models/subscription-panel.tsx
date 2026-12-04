@@ -74,12 +74,12 @@ function statusBadgeTone(
 ) {
   switch (status) {
     case "ready":
-      return "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400";
+      return "bg-[var(--app-status-success-surface)] text-app-success";
     case "authentication_required":
-      return "bg-amber-500/12 text-amber-800 dark:text-amber-300";
+      return "bg-[var(--app-status-warning-surface)] text-app-warning";
     case "incompatible":
     case "error":
-      return "bg-destructive/10 text-destructive";
+      return "bg-[var(--app-status-danger-surface)] text-app-danger";
     default:
       return "bg-muted text-muted-foreground";
   }
@@ -127,7 +127,7 @@ export function SubscriptionPanel({
       className="mt-5 flex flex-col gap-4"
     >
       <div className="rounded-2xl bg-card p-5 shadow-outline">
-        <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="flex flex-col items-start justify-between gap-2.5 sm:flex-row sm:items-start">
           <div className="min-w-0 flex-1">
             <h2 className="text-base font-medium text-foreground">
               {t(m.subscriptionHeading)}
@@ -138,7 +138,7 @@ export function SubscriptionPanel({
           </div>
           {effectiveStatus.mode === "subscription" &&
           resolved.activeRuntimeReady ? (
-            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--app-status-success-surface)] px-2.5 py-1 text-xs font-medium text-app-success">
               <span className="size-1.5 rounded-full bg-app-success" />
               {t(m.sourceSubscription, { runtime: activeRuntimeLabel })}
             </span>

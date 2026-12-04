@@ -782,7 +782,14 @@ describe("Models BYOK draft retention & FeaturedModelSpotlight controls", () => 
     // Codex row shows Ready + In use, without a redundant Switch to Codex button.
     const codexLabel = within(section).getByText("Codex");
     const codexRow = codexLabel.closest(".flex.flex-col.gap-2\\.5")!;
-    expect(within(codexRow as HTMLElement).getByText("Ready")).toBeVisible();
+    const readyBadge = within(codexRow as HTMLElement).getByText("Ready");
+    expect(readyBadge).toBeVisible();
+    // Status badges use data-theme semantic tokens instead of OS-media dark: classes.
+    expect(readyBadge).toHaveClass("text-app-success");
+    expect(readyBadge.className).not.toMatch(/\bdark:/u);
+    const activePill = within(section).getByText("Subscription · Codex");
+    expect(activePill).toHaveClass("text-app-success");
+    expect(activePill.className).not.toMatch(/\bdark:/u);
     expect(within(codexRow as HTMLElement).getByText("In use")).toBeVisible();
     expect(
       within(codexRow as HTMLElement).queryByRole("button", {
