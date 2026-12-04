@@ -43,6 +43,8 @@ type Deps struct {
 	TenantID                string
 	OnOpenRoom              func(roomID string)
 	OnOpenConnect           func()
+	OnOpenCompute           func()
+	OnNavigateSection       func(section int)
 	OnThemeChanged          func(config.ThemePreference)
 	OnLanguageChanged       func(config.LanguagePreference)
 	OnBiometricChanged      func(bool)
@@ -80,16 +82,19 @@ type Screen struct {
 	bioSupported    bool
 
 	// UI-thread-only state.
-	section       int
-	scroll        [5]ui.ScrollState
-	hostBusy      bool
-	hostNotice    string
-	hostError     string
-	unpairConfirm bool
+	section                int
+	scroll                 [5]ui.ScrollState
+	hostBusy               bool
+	hostNotice             string
+	hostError              string
+	connectionAdvancedOpen bool
+	unpairConfirm          bool
 
 	// Rules UI state.
 	ruleBusyID       string
 	ruleError        string
+	ruleActionSheet  bool
+	ruleActionItem   *api.ProactiveRule
 	ruleEditOpen     bool
 	ruleEditID       string
 	ruleEditText     string
@@ -181,6 +186,9 @@ func (s *Screen) SelectSection(idx int) {
 		s.section = idx
 		s.updatesFocused = false
 	})
+	if s.deps.OnNavigateSection != nil {
+		s.deps.OnNavigateSection(idx)
+	}
 }
 
 // FocusUpdates opens Preferences with the App Updates card hoisted to the top of
@@ -191,11 +199,27 @@ func (s *Screen) FocusUpdates() {
 		s.updatesFocused = true
 		s.scroll[SectionPreferences] = ui.ScrollState{}
 	})
+	if s.deps.OnNavigateSection != nil {
+		s.deps.OnNavigateSection(SectionPreferences)
+	}
 }
 
 // ActiveSection returns the currently active Settings sub-section index.
 func (s *Screen) ActiveSection() int {
 	return s.section
+}
+
+func (s *Screen) navigateToSection(idx int) {
+	if idx < SectionOverview || idx > SectionPreferences {
+		return
+	}
+	s.section = idx
+	if idx != SectionPreferences {
+		s.updatesFocused = false
+	}
+	if s.deps.OnNavigateSection != nil {
+		s.deps.OnNavigateSection(idx)
+	}
 }
 
 // Refresh fetches Proactive Rules, Profiles, Insights, External Connections,
@@ -304,9 +328,29 @@ func (s *Screen) Refresh(ctx context.Context) {
 	s.notify()
 }
 
-// View renders Tab 5 (More / Settings).
+// View renders Tab 5 (More / Settings) in standalone mode.
 func (s *Screen) View(c *ui.Context) {
 	s.drainPending()
+	s.renderSection(c, s.section, s.deps.OnNavigateSection == nil)
+}
+
+// ViewRoutedSection renders a specific Settings section inside Shell's unified
+// TabMore router stack so the top bar owns the single back button and title.
+func (s *Screen) ViewRoutedSection(c *ui.Context, section int, active bool) {
+	s.drainPending()
+	if section < SectionOverview || section > SectionPreferences {
+		section = SectionOverview
+	}
+	if active {
+		s.section = section
+		if section == SectionOverview {
+			s.updatesFocused = false
+		}
+	}
+	s.renderSection(c, section, false)
+}
+
+func (s *Screen) renderSection(c *ui.Context, section int, showInlineBack bool) {
 	t := c.Theme()
 
 	s.mu.Lock()
@@ -315,12 +359,12 @@ func (s *Screen) View(c *ui.Context) {
 	s.mu.Unlock()
 
 	ui.Column(c).Fill().Background(t.Background).Children(func() {
-		// On Overview, the grouped directory rows serve as single primary navigation;
-		// sub-sections display a clean Town Atelier "< More · Section" back header.
-		if s.section != SectionOverview || syncErr != "" {
+		// In standalone mode (without Shell's router top bar), sub-sections render a compact back header.
+		// When routed through Shell's TabMore router, Shell's single top bar owns back navigation and title.
+		if (showInlineBack && section != SectionOverview) || syncErr != "" {
 			layout.ReadableWrap(c, layout.Of(c).ReadableMaxWidth, func() {
 				ui.Column(c).FillWidth().Padding(8, 14, 6, 14).Gap(8).Shrink(0).Children(func() {
-					if s.section != SectionOverview {
+					if showInlineBack && section != SectionOverview {
 						secTitles := []string{
 							i18n.T("tab.more"),
 							i18n.T("settings.tab.rules"),
@@ -328,7 +372,7 @@ func (s *Screen) View(c *ui.Context) {
 							i18n.T("settings.tab.connectors"),
 							i18n.T("settings.tab.prefs"),
 						}
-						secTitle := secTitles[s.section%len(secTitles)]
+						secTitle := secTitles[section%len(secTitles)]
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 							backBtn := ui.Row(c).MinHeight(44).Padding(6, 13).Radius(999).Background(theme.Extra(t).MutedBg).
 								AlignItems(ui.Center).Gap(5).Shrink(0).
@@ -341,8 +385,7 @@ func (s *Screen) View(c *ui.Context) {
 								ui.Text(c, i18n.T("tab.more")).FontSize(13.5).FontWeight(600).TextColor(t.Text).NoWrap()
 							})
 							if backBtn.Clicked() {
-								s.section = SectionOverview
-								s.updatesFocused = false
+								s.navigateToSection(SectionOverview)
 							}
 							ui.Text(c, secTitle).FontSize(16).FontWeight(600).LetterSpacing(-0.2).TextColor(t.Text).Grow(1).Basis(0).MaxLines(1)
 						})
@@ -356,7 +399,7 @@ func (s *Screen) View(c *ui.Context) {
 			})
 		}
 
-		switch s.section {
+		switch section {
 		case SectionOverview:
 			s.viewOverviewSection(c, loading)
 		case SectionRules:
@@ -372,6 +415,7 @@ func (s *Screen) View(c *ui.Context) {
 
 	// Modal sheets & confirmation action sheets.
 	s.viewUnpairConfirm(c)
+	s.viewRuleActionSheet(c)
 	s.viewRuleEditSheet(c)
 	s.viewRuleMandateSheet(c)
 	s.viewRuleDeleteSheet(c)
@@ -461,45 +505,63 @@ func (s *Screen) viewOverviewSection(c *ui.Context, loading bool) {
 					transportTone = components.ToneSuccess
 				}
 
-				renderHostCard := func() {
-					hostCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(20).Padding(16, 16).Gap(12)
-					components.ApplyCardElevation(hostCard, t)
-					hostCard.Children(func() {
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
-							if snap.ActiveHost == nil && s.client() == nil {
-								theme.IconBox(c, 42, t.Accent, theme.IconBrandMark)
-							} else {
-								components.AvatarBadge(c, hostName, 44)
-							}
-							ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
-								ui.Text(c, hostName).FontSize(16.5).FontWeight(600).LetterSpacing(-0.25).TextColor(t.Text).MaxLines(1)
-								ui.Text(c, hostSub).FontSize(12.5).TextColor(t.TextMuted).MaxLines(1)
-							})
+				ex := theme.Extra(t)
+				hostCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(20).Padding(16, 16).Gap(12)
+				components.ApplyCardElevation(hostCard, t)
+				hostCard.Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+						if snap.ActiveHost == nil && s.client() == nil {
+							theme.IconBox(c, 42, t.Accent, theme.IconBrandMark)
+						} else {
+							components.AvatarBadge(c, hostName, 44)
+						}
+						ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+							ui.Text(c, hostName).FontSize(16.5).FontWeight(600).LetterSpacing(-0.25).TextColor(t.Text).MaxLines(1)
+							ui.Text(c, hostSub).FontSize(12.5).TextColor(t.TextMuted).MaxLines(1)
 						})
+					})
 
-						// Suppress duplicate disconnected/SSE pills when unpaired (TopBar already shows Disconnected).
-						if snap.ActiveHost != nil || s.client() != nil {
-							ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
-								components.StatusDotPill(c, transportLabel, transportTone)
-								if snap.RTTMs > 0 {
-									components.StatusPill(c, i18n.Tf("settings.host.rtt", map[string]any{"ms": fmt.Sprintf("%d", snap.RTTMs)}), components.ToneNeutral)
+					// Suppress duplicate disconnected/SSE pills when unpaired (TopBar already shows Disconnected).
+					if snap.ActiveHost != nil || s.client() != nil {
+						ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
+							components.StatusDotPill(c, transportLabel, transportTone)
+							if snap.RTTMs > 0 {
+								components.StatusPill(c, i18n.Tf("settings.host.rtt", map[string]any{"ms": fmt.Sprintf("%d", snap.RTTMs)}), components.ToneNeutral)
+							}
+							if snap.SSEState != "" {
+								sseTone := components.ToneNeutral
+								if snap.SSEState == "connected" {
+									sseTone = components.ToneSuccess
 								}
-								if snap.SSEState != "" {
-									sseTone := components.ToneNeutral
-									if snap.SSEState == "connected" {
-										sseTone = components.ToneSuccess
-									}
-									components.StatusDotPill(c, i18n.Tf("conn.badge.sse_status", map[string]any{"status": i18n.SSEStatusLabel(string(snap.SSEState))}), sseTone)
-								}
-							})
-						}
+								components.StatusDotPill(c, i18n.Tf("conn.badge.sse_status", map[string]any{"status": i18n.SSEStatusLabel(string(snap.SSEState))}), sseTone)
+							}
+						})
+					}
 
-						manageBtn := components.PrimaryTouchButton(c, i18n.T("settings.host.manage_hosts"), false)
-						manageBtn.FillWidth()
-						if manageBtn.Clicked() && s.deps.OnOpenConnect != nil {
-							s.deps.OnOpenConnect()
-						}
+					manageBtn := components.PrimaryTouchButton(c, i18n.T("settings.host.manage_hosts"), false)
+					manageBtn.FillWidth()
+					if manageBtn.Clicked() && s.deps.OnOpenConnect != nil {
+						s.deps.OnOpenConnect()
+					}
 
+					// Low-frequency connection engineering actions folded behind a quiet disclosure.
+					components.InsetDivider(c, 0)
+					advToggle := ui.Row(c).FillWidth().MinHeight(theme.TouchTarget).AlignItems(ui.Center).
+						Justify(ui.SpaceBetween).Gap(8).
+						Role(ui.RoleButton).Label(i18n.T("settings.host.advanced_details")).Checked(s.connectionAdvancedOpen)
+					advToggle.Children(func() {
+						ui.Text(c, i18n.T("settings.host.advanced_details")).FontSize(13.5).FontWeight(600).TextColor(t.TextMuted)
+						if s.connectionAdvancedOpen {
+							theme.IconBox(c, 15, ex.TextSubtle, theme.IconChevronDown)
+						} else {
+							theme.IconBox(c, 15, ex.TextSubtle, theme.IconChevronRight)
+						}
+					})
+					if advToggle.Clicked() {
+						components.HapticLight()
+						s.connectionAdvancedOpen = !s.connectionAdvancedOpen
+					}
+					if s.connectionAdvancedOpen {
 						ui.Row(c).FillWidth().Gap(8).Children(func() {
 							isCompanion := snap.ActiveHost == nil || snap.ActiveHost.Mode == config.HostModeCompanion
 							if isCompanion && s.client() != nil {
@@ -520,70 +582,47 @@ func (s *Screen) viewOverviewSection(c *ui.Context, loading bool) {
 								s.exportDiagnostics()
 							}
 						})
+					}
+				})
 
-						if snap.ActiveHost != nil || s.client() != nil {
-							signOutBtn := components.DangerTouchButton(c, i18n.T("settings.host.unpair_signout"), s.hostBusy)
-							signOutBtn.FillWidth()
-							if signOutBtn.Clicked() {
-								s.unpairConfirm = true
-							}
-						}
-					})
-				}
-
-				renderAppearanceCard := func() {
-					// Quick-access Appearance & Language card (works offline & before pairing).
-					components.SectionCard(c, i18n.T("appearance.title"), i18n.T("appearance.quick_subtitle"), nil, func() {
-						components.ThemeSegmentedSelector(c, snap.Prefs.Theme, func(next config.ThemePreference) {
-							if s.deps.Store != nil {
-								_ = s.deps.Store.SetThemePreference(next)
-							}
-							if s.deps.OnThemeChanged != nil {
-								s.deps.OnThemeChanged(next)
-							}
-						})
-						components.LanguageSegmentedSelector(c, snap.Prefs.Language, func(next config.LanguagePreference) {
-							if s.deps.Store != nil {
-								_ = s.deps.Store.SetLanguagePreference(next)
-							}
-							if s.deps.OnLanguageChanged != nil {
-								s.deps.OnLanguageChanged(next)
-							}
-						})
-					})
-				}
-
-				layout.TwoPaneRow(c, m.GridColumns >= 2, 12, renderHostCard, renderAppearanceCard)
-
-				// Editorial Quick Hub Directory with sculpted icon tiles
+				// Editorial Quick Hub Directory with sculpted icon tiles (Appearance & Language lives canonically in Preferences).
 				components.SectionEyebrow(c, i18n.T("settings.nav.title"), func() {
 					refLbl := i18n.T("common.sync")
 					if loading {
 						refLbl = i18n.T("common.syncing")
 					}
-					refBtn := components.CompactSecondaryButton(c, refLbl, theme.IconRefresh, loading)
-					refBtn.MinHeight(theme.TouchTarget)
+					refBtn := components.CompactIconButton(c, refLbl, theme.IconRefresh, loading)
 					if refBtn.Clicked() {
+						components.HapticLight()
 						go s.Refresh(context.Background())
 					}
 				})
 				components.GroupedCard(c, func() {
+					s.hubRow(c, theme.IconCpu, theme.Nature.Rain,
+						i18n.T("settings.nav.models_title"),
+						i18n.T("settings.nav.models_sub"), func() {
+							components.HapticLight()
+							if s.deps.OnOpenCompute != nil {
+								s.deps.OnOpenCompute()
+							}
+						})
+					components.InsetDivider(c, 56)
 					s.hubRow(c, theme.IconRule, theme.Nature.Acorn,
 						i18n.T("settings.nav.rules_title"),
 						i18n.Tf("settings.nav.rules_sub", map[string]any{"active": activeRuleCount, "shadow": shadowCount}), func() {
-							s.section = SectionRules
+							s.navigateToSection(SectionRules)
 						})
 					components.InsetDivider(c, 56)
 					s.hubRow(c, theme.IconUser, theme.Nature.Lake,
 						i18n.T("settings.nav.profile_title"),
 						i18n.Tf("settings.nav.profile_sub", map[string]any{"count": insightCount}), func() {
-							s.section = SectionProfile
+							s.navigateToSection(SectionProfile)
 						})
 					components.InsetDivider(c, 56)
 					s.hubRow(c, theme.IconPlug, theme.Nature.Bluebell,
 						i18n.T("settings.nav.connectors_title"),
 						i18n.Tf("settings.nav.connectors_sub", map[string]any{"count": connCount}), func() {
-							s.section = SectionIntegrations
+							s.navigateToSection(SectionIntegrations)
 						})
 					components.InsetDivider(c, 56)
 					prefsSub := i18n.T("settings.nav.prefs_sub")
@@ -593,10 +632,25 @@ func (s *Screen) viewOverviewSection(c *ui.Context, loading bool) {
 					s.hubRow(c, theme.IconSliders, theme.Nature.Lavender,
 						i18n.T("settings.nav.prefs_title"),
 						prefsSub, func() {
-							s.section = SectionPreferences
 							s.updatesFocused = false
+							s.navigateToSection(SectionPreferences)
 						})
 				})
+
+				// Dedicated bottom Danger Zone keeping destructive Sign Out away from everyday controls.
+				if snap.ActiveHost != nil || s.client() != nil {
+					components.SectionEyebrow(c, i18n.T("settings.danger.title"), nil)
+					dangerCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(18).Padding(14, 16).Gap(10)
+					components.ApplyCardElevation(dangerCard, t)
+					dangerCard.Children(func() {
+						ui.Text(c, i18n.T("settings.danger.subtitle")).FontSize(12.5).LineHeight(1.38).TextColor(t.TextMuted)
+						signOutBtn := components.DangerTouchButton(c, i18n.T("settings.host.unpair_signout"), s.hostBusy)
+						signOutBtn.FillWidth()
+						if signOutBtn.Clicked() {
+							s.unpairConfirm = true
+						}
+					})
+				}
 			})
 		})
 	})

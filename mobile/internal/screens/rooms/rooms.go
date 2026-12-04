@@ -25,13 +25,14 @@ import (
 
 // NavigationHooks connects Rooms actions to other tabs without tight coupling.
 type NavigationHooks struct {
-	OnOpenConnect       func()
-	OnOpenSettingsKey   func(kind, key string)
-	OnOpenCompute       func(computerID, section string)
-	OnOpenVoice         func(roomID, roomName string)
-	OnOpenEdgeAssistant func()
-	OnOpenDocument      func(docID string)
-	OnOpenRoutine       func(routineID, roomID string)
+	OnOpenConnect             func()
+	OnOpenSettingsKey         func(kind, key string)
+	OnOpenCompute             func(computerID, section string)
+	OnOpenVoice               func(roomID, roomName string)
+	OnOpenEdgeAssistant       func()
+	OnOpenDocument            func(docID string)
+	OnOpenRoutine             func(routineID, roomID string)
+	ShellHandlesOfflineBanner bool
 }
 
 // Controller manages Tab 1 Rooms state, sheets, inspector, run watch, and composer state.
@@ -40,10 +41,11 @@ type Controller struct {
 	nav   NavigationHooks
 	win   *mygo.Window
 
-	mu          sync.Mutex
-	filter      int // 0: All, 1: Unread, 2: Working, 3: Direct, 4: Rooms
-	refresh     ui.RefreshState
-	swipeStates map[string]*mobile.SwipeState
+	mu              sync.Mutex
+	filter          int // 0: All, 1: Unread, 2: Working, 3: Direct, 4: Rooms
+	roomSearchQuery string
+	refresh         ui.RefreshState
+	swipeStates     map[string]*mobile.SwipeState
 
 	// Catch-Up Walk & New Room / DM sheets
 	catchUpOpen   bool
@@ -122,6 +124,7 @@ type Controller struct {
 	// Live Run Watch, Run History & Background Tasks state
 	watchRoomID         string
 	watchRunID          string
+	runActionsOpen      bool
 	cancelConfirmOpen   bool
 	bgTasksOpen         bool
 	bgTasks             []api.RoomBackgroundTask
@@ -135,9 +138,11 @@ type Controller struct {
 	runHistoryLoading   bool
 	runHistory          []api.RuntimePresentationRun
 
-	// Per-room message timeline scroll state (UI-thread-only map entries).
-	chatScrolls    map[string]*ui.ScrollState
-	scrollToBottom map[string]bool
+	// Per-room message timeline scroll & search state (UI-thread-only map entries).
+	chatScrolls     map[string]*ui.ScrollState
+	scrollToBottom  map[string]bool
+	chatSearchOpen  map[string]bool
+	chatSearchQuery map[string]*string
 
 	// Last viewed room ID for seamless fold <-> unfold split-pane continuity.
 	lastRoomID string
@@ -171,8 +176,43 @@ func NewController(store *state.AppStore, nav NavigationHooks) *Controller {
 		expandedActivities: map[string]bool{},
 		chatScrolls:        map[string]*ui.ScrollState{},
 		scrollToBottom:     map[string]bool{},
+		chatSearchOpen:     map[string]bool{},
+		chatSearchQuery:    map[string]*string{},
 		focusedPinByRoom:   map[string]*api.Message{},
 	}
+}
+
+// OpenInspector opens the Room Info sheet for roomID (used by Shell top bar action).
+func (ctl *Controller) OpenInspector(roomID string, snap state.Snapshot) {
+	if strings.TrimSpace(roomID) == "" {
+		return
+	}
+	ctl.openInspector(roomID, snap)
+}
+
+// ToggleChatSearch toggles the inline in-room message search bar for roomID.
+func (ctl *Controller) ToggleChatSearch(roomID string) {
+	roomID = strings.TrimSpace(roomID)
+	if roomID == "" {
+		return
+	}
+	ctl.mu.Lock()
+	next := !ctl.chatSearchOpen[roomID]
+	ctl.chatSearchOpen[roomID] = next
+	if !next {
+		if q := ctl.chatSearchQuery[roomID]; q != nil {
+			*q = ""
+		}
+	}
+	ctl.mu.Unlock()
+	ctl.store.Notify()
+}
+
+// IsChatSearchOpen reports whether in-room message search is open for roomID.
+func (ctl *Controller) IsChatSearchOpen(roomID string) bool {
+	ctl.mu.Lock()
+	defer ctl.mu.Unlock()
+	return ctl.chatSearchOpen[strings.TrimSpace(roomID)]
 }
 
 // SetWindow attaches the mygo.Window for camera/WebView preview sheets.
@@ -423,7 +463,7 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 
 	scroll.Children(func() {
 		ui.Column(c).FillWidth().Padding(10, listPadH, 24, listPadH).Gap(10).Children(func() {
-			if snap.OfflineViewingCache {
+			if snap.OfflineViewingCache && !ctl.nav.ShellHandlesOfflineBanner {
 				components.StatusBanner(c, components.ToneWarning, i18n.T("rooms.offline_banner"), i18n.T("rooms.reconnect"), func() {
 					if snap.ActiveHost != nil {
 						go func() { _ = ctl.store.ConnectHost(context.Background(), snap.ActiveHost.ID) }()
@@ -435,7 +475,7 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 						ctl.nav.OnOpenEdgeAssistant()
 					})
 				}
-			} else if snap.TransientError != "" {
+			} else if !snap.OfflineViewingCache && snap.TransientError != "" {
 				components.StatusBanner(c, components.ToneDanger, snap.TransientError, i18n.T("nav.connect"), func() {
 					if ctl.nav.OnOpenConnect != nil {
 						ctl.nav.OnOpenConnect()
@@ -522,6 +562,11 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 				}
 			})
 
+			// Compact search bar for instant room title/preview filtering.
+			ui.SearchField(c.Key("rooms_list_search"), &ctl.roomSearchQuery).FillWidth().MinHeight(42).Radius(999).
+				Placeholder(i18n.T("rooms.search_placeholder")).
+				Label(i18n.T("rooms.search_a11y"))
+
 			// Narrow-screen-safe (320px+) horizontal filter pill strip.
 			if components.SegmentedControl(c, &filter,
 				i18n.T("rooms.filter.all"),
@@ -533,11 +578,12 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 				ctl.SetFilter(filter)
 			}
 
-			filtered := filterRooms(snap.Rooms, snap.WorkingRoomIDs, filter)
+			filtered := filterRoomsByQuery(filterRooms(snap.Rooms, snap.WorkingRoomIDs, filter), ctl.roomSearchQuery)
 			if len(filtered) == 0 {
 				components.EmptyState(c, theme.IconRooms, i18n.T("rooms.empty_filtered_title"),
 					i18n.T("rooms.empty_filtered_body"), i18n.T("rooms.show_all"), func() {
 						ctl.SetFilter(0)
+						ctl.roomSearchQuery = ""
 					})
 				return
 			}
@@ -959,6 +1005,27 @@ func filterRooms(rooms []api.RoomListItem, working map[string]bool, filter int) 
 		}
 		return out[i].UpdatedAt.After(out[j].UpdatedAt)
 	})
+	return out
+}
+
+func filterRoomsByQuery(rooms []api.RoomListItem, query string) []api.RoomListItem {
+	needle := strings.ToLower(strings.TrimSpace(query))
+	if needle == "" {
+		return rooms
+	}
+	out := make([]api.RoomListItem, 0, len(rooms))
+	for _, rm := range rooms {
+		hay := strings.ToLower(rm.Name)
+		if rm.Description != nil {
+			hay += " " + strings.ToLower(*rm.Description)
+		}
+		if rm.LatestMessage != nil {
+			hay += " " + strings.ToLower(rm.LatestMessage.Author.DisplayName+" "+rm.LatestMessage.RawMessage)
+		}
+		if strings.Contains(hay, needle) {
+			out = append(out, rm)
+		}
+	}
 	return out
 }
 

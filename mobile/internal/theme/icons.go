@@ -636,6 +636,53 @@ func IconPhoneOff(p *ui.Painter, r ui.Rect, color ui.Color) {
 	p.Line(r.X+r.W*0.86, r.Y+r.H*0.58, r.X+r.W*0.76, r.Y+r.H*0.66, sw*1.15, color)
 }
 
+// IconInfo draws a refined circle-i icon for room details and info triggers.
+func IconInfo(p *ui.Painter, r ui.Rect, color ui.Color) {
+	sw := iconStrokeWidth(r)
+	var circle ui.Path
+	circle.Circle(r.X+r.W*0.50, r.Y+r.H*0.50, r.W*0.38)
+	p.StrokePath(&circle, sw, color)
+	dotR := sw * 0.72
+	p.Fill(ui.Rect{X: r.X + r.W*0.50 - dotR, Y: r.Y + r.H*0.31 - dotR, W: dotR * 2, H: dotR * 2}, color, dotR)
+	p.Line(r.X+r.W*0.50, r.Y+r.H*0.46, r.X+r.W*0.50, r.Y+r.H*0.69, sw, color)
+}
+
+// IconClose draws a clean geometric X close icon for modal sheets and dismiss controls.
+func IconClose(p *ui.Painter, r ui.Rect, color ui.Color) {
+	sw := iconStrokeWidth(r) * 1.05
+	var d1, d2 ui.Path
+	d1.Cap(ui.RoundCap)
+	d1.MoveTo(r.X+r.W*0.24, r.Y+r.H*0.24).LineTo(r.X+r.W*0.76, r.Y+r.H*0.76)
+	p.StrokePath(&d1, sw, color)
+	d2.Cap(ui.RoundCap)
+	d2.MoveTo(r.X+r.W*0.76, r.Y+r.H*0.24).LineTo(r.X+r.W*0.24, r.Y+r.H*0.76)
+	p.StrokePath(&d2, sw, color)
+}
+
+// IconMoreHorizontal draws a balanced three-dot horizontal overflow icon.
+func IconMoreHorizontal(p *ui.Painter, r ui.Rect, color ui.Color) {
+	dotR := r.W * 0.085
+	if dotR < 1.4 {
+		dotR = 1.4
+	}
+	cy := r.Y + r.H*0.50
+	for _, fx := range []float32{0.24, 0.50, 0.76} {
+		cx := r.X + r.W*fx
+		p.Fill(ui.Rect{X: cx - dotR, Y: cy - dotR, W: dotR * 2, H: dotR * 2}, color, dotR)
+	}
+}
+
+// IconChevronDown draws a clean downward chevron for collapsible disclosures and sheet minimize triggers.
+func IconChevronDown(p *ui.Painter, r ui.Rect, color ui.Color) {
+	sw := iconStrokeWidth(r) * 1.05
+	var chevron ui.Path
+	chevron.Cap(ui.RoundCap).Join(ui.RoundJoin)
+	chevron.MoveTo(r.X+r.W*0.24, r.Y+r.H*0.38).
+		LineTo(r.X+r.W*0.50, r.Y+r.H*0.64).
+		LineTo(r.X+r.W*0.76, r.Y+r.H*0.38)
+	p.StrokePath(&chevron, sw, color)
+}
+
 // IconBox renders a sized icon inside a layout box.
 func IconBox(c *ui.Context, size float32, color ui.Color, draw IconFunc) ui.Element {
 	return ui.Box(c).Size(size, size).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {

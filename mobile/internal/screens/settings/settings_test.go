@@ -256,7 +256,8 @@ func TestSettingsProactiveShadowRulePromotionAndEdit(t *testing.T) {
 		return tt.HasText("Active Rules (2)")
 	})
 
-	// Test Edit sheet with CJK escaped input
+	// Test Edit sheet via rule overflow ActionSheet with CJK escaped input
+	clickOrScroll(t, tt, "Actions for Notify when CI fails on main")
 	clickOrScroll(t, tt, "Edit")
 	clickOrScroll(t, tt, "Rule Text")
 	tt.Type(" \u4f18\u5148\u5904\u7406")
@@ -267,7 +268,8 @@ func TestSettingsProactiveShadowRulePromotionAndEdit(t *testing.T) {
 		return !tt.HasText("Save Rule") && tt.HasText("\u4f18\u5148\u5904\u7406")
 	})
 
-	// Test Mandate ActionSheet
+	// Test Mandate ActionSheet via rule overflow ActionSheet
+	clickOrScroll(t, tt, "Actions for Create a task for urgent customer bug reports")
 	clickOrScroll(t, tt, "Mandate")
 	clickOrScroll(t, tt, "Create Work Item")
 	waitUntil(t, 5*time.Second, func() bool {
@@ -587,6 +589,8 @@ func TestSettingsProfileInsightsBiometricsThemeAndHostControls(t *testing.T) {
 	if !opened {
 		t.Fatal("expected OnOpenConnect callback")
 	}
+	// Expand Connection Details & Advanced disclosure before triggering Export Diagnostics.
+	clickOrScroll(t, tt, "Connection Details & Advanced")
 	clickOrScroll(t, tt, "Export Diagnostics")
 	waitUntil(t, 2*time.Second, func() bool {
 		tt.Frame()

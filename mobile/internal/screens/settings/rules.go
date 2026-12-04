@@ -90,43 +90,23 @@ func (s *Screen) viewRulesSection(c *ui.Context) {
 							for _, r := range activeRules {
 								r := r
 								busy := s.ruleBusyID == r.ID
-								ui.Column(c.Key("act:"+r.ID)).FillWidth().Padding(12, 12).Gap(8).
-									Radius(12).Background(theme.Extra(t).MutedBg).Border(0.75, theme.Extra(t).SubtleBorder).Children(func() {
-									ui.Text(c, r.Text).FontSize(14).FontWeight(600).TextColor(t.Text)
+								ui.Column(c.Key("act:"+r.ID)).FillWidth().Padding(12, 14).Gap(8).
+									Radius(14).Background(theme.Extra(t).MutedBg).Border(0.75, theme.Extra(t).SubtleBorder).Children(func() {
+									ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(8).Children(func() {
+										ui.Text(c, r.Text).FontSize(14).FontWeight(600).LineHeight(1.36).TextColor(t.Text).Grow(1).Basis(0)
+										moreBtn := components.CompactIconButton(c, i18n.Tf("settings.rules.more_actions_a11y", map[string]any{"text": r.Text}), theme.IconMoreHorizontal, busy || s.ruleBusyID != "")
+										if moreBtn.Clicked() {
+											components.HapticLight()
+											cp := r
+											s.ruleActionItem = &cp
+											s.ruleActionSheet = true
+										}
+									})
 									ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
 										components.StatusPill(c, i18n.Tf("settings.rules.source_prefix", map[string]any{"src": i18n.RuleSourceLabel(r.Source)}), components.ToneNeutral)
 										components.StatusPill(c, i18n.Tf("settings.rules.mandate_prefix", map[string]any{"mandate": i18n.RuleMandateLabel(r.Mandate)}), components.ToneInfo)
 										if r.Pinned {
 											components.StatusPill(c, i18n.T("settings.rules.pinned"), components.ToneSuccess)
-										}
-									})
-									ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
-										pinLbl := i18n.T("settings.rules.pin")
-										if r.Pinned {
-											pinLbl = i18n.T("settings.rules.unpin")
-										}
-										pinBtn := components.SecondaryTouchButton(c, pinLbl, busy)
-										if pinBtn.Clicked() {
-											s.pinRuleAsync(r.ID, !r.Pinned)
-										}
-										mBtn := components.SecondaryTouchButton(c, i18n.T("settings.rules.mandate_btn"), busy)
-										if mBtn.Clicked() {
-											cp := r
-											s.ruleMandateItem = &cp
-											s.ruleMandateSheet = true
-										}
-										eBtn := components.SecondaryTouchButton(c, i18n.T("common.edit"), busy)
-										if eBtn.Clicked() {
-											s.ruleEditID = r.ID
-											s.ruleEditText = r.Text
-											s.ruleEditErr = ""
-											s.ruleEditOpen = true
-										}
-										dBtn := components.DangerTouchButton(c, i18n.T("common.delete"), busy)
-										if dBtn.Clicked() {
-											cp := r
-											s.ruleDeleteItem = &cp
-											s.ruleDeleteSheet = true
 										}
 									})
 								})
@@ -188,7 +168,7 @@ func (s *Screen) pinRuleAsync(ruleID string, pinned bool) {
 func (s *Screen) setRuleMandateAsync(ruleID, mandate string) {
 	client := s.client()
 	tenantID := s.tenantID()
-	if client == nil || tenantID == "" {
+	if client == nil || tenantID == "" || s.ruleBusyID != "" {
 		return
 	}
 	s.ruleBusyID = ruleID
@@ -212,7 +192,7 @@ func (s *Screen) setRuleMandateAsync(ruleID, mandate string) {
 func (s *Screen) deleteRuleAsync(ruleID string) {
 	client := s.client()
 	tenantID := s.tenantID()
-	if client == nil || tenantID == "" {
+	if client == nil || tenantID == "" || s.ruleBusyID != "" {
 		return
 	}
 	s.ruleBusyID = ruleID
@@ -231,6 +211,55 @@ func (s *Screen) deleteRuleAsync(ruleID string) {
 			s.toast(i18n.T("settings.rules.toast.removed"))
 		})
 	}()
+}
+
+func (s *Screen) viewRuleActionSheet(c *ui.Context) {
+	r := s.ruleActionItem
+	if r == nil {
+		s.ruleActionSheet = false
+		return
+	}
+	rule := *r
+	pinLbl := i18n.T("settings.rules.pin")
+	if rule.Pinned {
+		pinLbl = i18n.T("settings.rules.unpin")
+	}
+	components.ActionSheet(c, &s.ruleActionSheet, mobile.ActionSheetOptions{
+		Title:   i18n.T("settings.rules.actions_title"),
+		Message: rule.Text,
+		Cancel:  i18n.T("common.cancel"),
+	},
+		mobile.Action{
+			Label: pinLbl,
+			OnTap: func() { s.pinRuleAsync(rule.ID, !rule.Pinned) },
+		},
+		mobile.Action{
+			Label: i18n.T("settings.rules.mandate_btn"),
+			OnTap: func() {
+				cp := rule
+				s.ruleMandateItem = &cp
+				s.ruleMandateSheet = true
+			},
+		},
+		mobile.Action{
+			Label: i18n.T("common.edit"),
+			OnTap: func() {
+				s.ruleEditID = rule.ID
+				s.ruleEditText = rule.Text
+				s.ruleEditErr = ""
+				s.ruleEditOpen = true
+			},
+		},
+		mobile.Action{
+			Label:       i18n.T("common.delete"),
+			Destructive: true,
+			OnTap: func() {
+				cp := rule
+				s.ruleDeleteItem = &cp
+				s.ruleDeleteSheet = true
+			},
+		},
+	)
 }
 
 func (s *Screen) viewRuleEditSheet(c *ui.Context) {

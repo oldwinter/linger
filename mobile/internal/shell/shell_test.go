@@ -193,15 +193,23 @@ func TestShellFirstFrameConnectTitleAndKeyboardHidesDock(t *testing.T) {
 	tt := testutil.NewPhoneTester(appShell.View, vp)
 	tt.Frame()
 
-	// First frame on disconnected startup must display "Connect" (never stale "More").
+	// First frame on unpaired startup displays "Connect" and hides the empty 5-tab dock
+	// so onboarding stays focused on QR pairing and Nearby Computers.
 	if !tt.HasText("Connect") {
 		t.Fatal("expected first disconnected frame top bar title to be Connect")
 	}
+	if tt.HasText("Rooms") || tt.HasText("Library") {
+		t.Fatalf("expected empty 5-tab dock hidden during unpaired onboarding, texts=%v", tt.Texts())
+	}
+
+	// Once a host exists (or after switching to More Overview), the 5-tab dock appears
+	// and hides cleanly whenever the mobile software keyboard is open (bottom inset > 120).
+	store.Routers[state.TabMore].Replace("/more")
+	tt.Frame()
 	if !tt.HasText("Rooms") {
 		t.Fatal("expected bottom navigation bar visible when software keyboard is closed")
 	}
 
-	// Opening the mobile software keyboard (bottom inset > 120) must hide the bottom dock bar.
 	testutil.ApplyKeyboardInset(tt, vp.Top)
 	tt.Frame()
 	if tt.HasText("Library") {

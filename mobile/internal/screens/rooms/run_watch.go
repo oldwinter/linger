@@ -130,17 +130,22 @@ func (ctl *Controller) ViewRunWatch(c *ui.Context, snap state.Snapshot, roomID, 
 
 	ui.Scroll(c).FillWidth().Grow(1).Basis(0).Children(func() {
 		ui.Column(c).FillWidth().Padding(14, 16, 28, 16).Gap(14).Children(func() {
-			// Run Hero Card & Balanced 2-Column Pill Controls
+			// Run Hero Card: clean status summary + overflow menu + single contextual primary CTA.
 			hero := ui.Column(c).FillWidth().Background(t.Surface).Radius(20).Padding(16, 16).Gap(12)
 			components.ApplyCardElevation(hero, t)
 			hero.Children(func() {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 					components.AvatarBadge(c, agentName, 44)
 					ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
 						ui.Text(c, agentName).FontSize(17.5).FontWeight(600).LetterSpacing(-0.25).TextColor(t.Text).MaxLines(1)
 						ui.Text(c, i18n.Tf("run.header", map[string]any{"id": runID, "status": elapsed})).FontSize(12.5).TextColor(t.TextMuted).MaxLines(1)
 					})
 					components.StatusDotPill(c, i18n.StatusLabel(statusLabel), statusTone)
+					moreBtn := components.CompactIconButton(c, i18n.T("run.more_actions_a11y"), theme.IconMoreHorizontal, false)
+					if moreBtn.Clicked() {
+						components.HapticLight()
+						ctl.runActionsOpen = true
+					}
 				})
 				if statusDetail != "" {
 					ui.Text(c, statusDetail).FontSize(13.5).LineHeight(1.4).TextColor(t.TextMuted)
@@ -148,27 +153,9 @@ func (ctl *Controller) ViewRunWatch(c *ui.Context, snap state.Snapshot, roomID, 
 				if failureCode != "" {
 					components.ErrorInline(c, i18n.Tf("run.failure_prefix", map[string]any{"err": failureCode}), nil)
 				}
-				ui.Row(c).FillWidth().Gap(8).Children(func() {
-					syncBtn := components.SecondaryTouchButton(c, i18n.T("run.sync_events"), false)
-					syncBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget)
-					if syncBtn.Clicked() {
-						go func() { _ = ctl.store.SyncRunPresentation(context.Background(), roomID, runID) }()
-					}
-					bgBtn := components.SecondaryTouchButton(c, i18n.T("run.background_tasks"), false)
-					bgBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget)
-					if bgBtn.Clicked() {
-						ctl.openBackgroundTasks(roomID)
-					}
-				})
-				ui.Row(c).FillWidth().Gap(8).Children(func() {
-					histBtn := components.SecondaryTouchButton(c, i18n.T("run.history_btn"), false)
-					histBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget)
-					if histBtn.Clicked() {
-						components.HapticLight()
-						ctl.openRunHistory(roomID)
-					}
-					stopBtn := components.DangerTouchButton(c, i18n.T("run.stop_run"), runMeta != nil && runMeta.Status != "active")
-					stopBtn.Grow(1).Basis(0).MinHeight(theme.TouchTarget)
+				if isLive {
+					stopBtn := components.DangerTouchButton(c, i18n.T("run.stop_run"), false)
+					stopBtn.FillWidth().MinHeight(theme.TouchTarget)
 					if stopBtn.Clicked() {
 						ctl.mu.Lock()
 						ctl.watchRoomID = roomID
@@ -176,8 +163,8 @@ func (ctl *Controller) ViewRunWatch(c *ui.Context, snap state.Snapshot, roomID, 
 						ctl.cancelConfirmOpen = true
 						ctl.mu.Unlock()
 					}
-				})
-				if unconfirmedCount > 0 || (runMeta != nil && runMeta.Status != "active") {
+				}
+				if unconfirmedCount > 0 {
 					redeliverBtn := components.SecondaryTouchButton(c, i18n.T("run.redeliver_inputs"), false)
 					redeliverBtn.FillWidth().MinHeight(theme.TouchTarget)
 					if redeliverBtn.Clicked() {
@@ -351,6 +338,30 @@ func (ctl *Controller) ViewRunWatch(c *ui.Context, snap state.Snapshot, roomID, 
 				})
 			}
 		})
+	})
+
+	// Overflow Run Actions sheet (Sync Events, Background Tasks, Run History)
+	components.ActionSheet(c, &ctl.runActionsOpen, mobile.ActionSheetOptions{
+		Title:  i18n.T("run.more_actions_title"),
+		Cancel: i18n.T("common.cancel"),
+	}, mobile.Action{
+		Label: i18n.T("run.sync_events"),
+		OnTap: func() {
+			components.HapticLight()
+			go func() { _ = ctl.store.SyncRunPresentation(context.Background(), roomID, runID) }()
+		},
+	}, mobile.Action{
+		Label: i18n.T("run.background_tasks"),
+		OnTap: func() {
+			components.HapticLight()
+			ctl.openBackgroundTasks(roomID)
+		},
+	}, mobile.Action{
+		Label: i18n.T("run.history_btn"),
+		OnTap: func() {
+			components.HapticLight()
+			ctl.openRunHistory(roomID)
+		},
 	})
 
 	// Cancel Run Confirmation ActionSheet + Haptics.Warning

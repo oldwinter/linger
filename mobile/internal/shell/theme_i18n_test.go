@@ -268,9 +268,9 @@ func TestShellLiveLanguageSwitchingAndSystemLocale(t *testing.T) {
 	// Follows OS zh-Hans-CN immediately on start.
 	zhRooms := i18n.Tp(i18n.LocaleZhHans, "tab.rooms", nil)
 	zhMore := i18n.Tp(i18n.LocaleZhHans, "tab.more", nil)
-	zhPrefsTab := i18n.Tp(i18n.LocaleZhHans, "settings.tab.prefs", nil)
+	zhPrefsTitle := i18n.Tp(i18n.LocaleZhHans, "settings.nav.prefs_title", nil)
 	zhAppearance := i18n.Tp(i18n.LocaleZhHans, "appearance.title", nil)
-	if !tt.HasText(zhRooms) || !tt.HasText(zhMore) || !tt.HasText(zhPrefsTab) || !tt.HasText(zhAppearance) {
+	if !tt.HasText(zhRooms) || !tt.HasText(zhMore) || !tt.HasText(zhPrefsTitle) || !tt.HasText(zhAppearance) {
 		t.Fatalf("expected Simplified Chinese system locale UI, texts=%v", tt.Texts())
 	}
 
@@ -420,8 +420,11 @@ func TestOfflineConnectHubAppearanceQuickControlsAndPrefsNavigation(t *testing.T
 		t.Fatalf("click quick Chinese pill on Connect Hub: %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText(i18n.Tp(i18n.LocaleZhHans, "connect.tab.saved", nil)) || !tt.HasText(i18n.Tp(i18n.LocaleZhHans, "connect.tab.pair", nil)) {
+	if !tt.HasText(i18n.Tp(i18n.LocaleZhHans, "connect.tab.pair", nil)) || !tt.HasText(i18n.Tp(i18n.LocaleZhHans, "connect.tab.direct", nil)) {
 		t.Fatalf("expected Connect Hub translated in 1 frame, texts=%v", tt.Texts())
+	}
+	if tt.HasText(i18n.Tp(i18n.LocaleZhHans, "connect.tab.saved", nil)) {
+		t.Fatalf("expected empty Saved Hosts segment hidden when 0 hosts paired, texts=%v", tt.Texts())
 	}
 
 	// Tap All Prefs opens More -> Prefs offline even when unpaired!
@@ -528,19 +531,22 @@ func TestChineseLayoutSafetyAcrossPhoneViewports(t *testing.T) {
 			assertVisibleControlsHaveValidBounds(t, tt, "Library", vp)
 			assertAccessibleControlLabelsAndTargets(t, tt, "Library", vp)
 
-			// More Overview & Prefs
+			// More Overview & Prefs (Appearance & Language lives canonically in Preferences)
 			store.SetActiveTab(state.TabMore)
 			store.Routers[state.TabMore] = ui.NewRouter("/more")
 			appShell.Settings().SelectSection(settings.SectionOverview)
 			settleFrame(tt)
-			if !tt.HasText(i18n.Tp(i18n.LocaleZhHans, "appearance.title", nil)) {
-				t.Fatalf("%s: expected Chinese Appearance card in More Overview, texts=%v", vp.Name, tt.Texts())
+			if !tt.HasText(i18n.Tp(i18n.LocaleZhHans, "settings.nav.models_title", nil)) || !tt.HasText(i18n.Tp(i18n.LocaleZhHans, "settings.nav.prefs_title", nil)) {
+				t.Fatalf("%s: expected Chinese Models & Prefs entries in More Overview, texts=%v", vp.Name, tt.Texts())
 			}
 			assertVisibleControlsHaveValidBounds(t, tt, "MoreOverview", vp)
 			assertAccessibleControlLabelsAndTargets(t, tt, "MoreOverview", vp)
 
 			appShell.Settings().SelectSection(settings.SectionPreferences)
 			settleFrame(tt)
+			if !tt.HasText(i18n.Tp(i18n.LocaleZhHans, "appearance.title", nil)) {
+				t.Fatalf("%s: expected Chinese Appearance card in Preferences, texts=%v", vp.Name, tt.Texts())
+			}
 			assertVisibleControlsHaveValidBounds(t, tt, "MorePrefs", vp)
 			assertAccessibleControlLabelsAndTargets(t, tt, "MorePrefs", vp)
 		})

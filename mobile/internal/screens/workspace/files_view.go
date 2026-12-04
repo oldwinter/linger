@@ -58,6 +58,9 @@ func (s *Screen) openFile(wsID, relPath string) {
 		s.fileScroll.X = 0
 		s.fileScroll.Y = 0
 	})
+	if s.deps.OnOpenFile != nil {
+		s.deps.OnOpenFile(wsID, relPath)
+	}
 	go s.loadFile(context.Background(), wsID, relPath)
 }
 
@@ -272,7 +275,7 @@ func (s *Screen) viewFilesSegment(c *ui.Context, ws api.WorkspaceSummary) {
 	})
 }
 
-func (s *Screen) viewFileReader(c *ui.Context, wsID, relPath string) {
+func (s *Screen) viewFileReader(c *ui.Context, wsID, relPath string, showInlineBack bool) {
 	t := c.Theme()
 	ex := theme.Extra(t)
 	m := layout.Of(c)
@@ -289,18 +292,22 @@ func (s *Screen) viewFileReader(c *ui.Context, wsID, relPath string) {
 			ui.Column(c).FillWidth().Padding(8, 14, 8, 14).Gap(8).Shrink(0).
 				BorderWidth(0, 0, 0.75, 0).BorderColor(ex.Divider).Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-					backBtn := components.CompactSecondaryButton(c, i18n.T("ws.back_to_files"), theme.IconBack, false)
-					backBtn.MinHeight(theme.TouchTarget)
-					if backBtn.Clicked() {
-						components.HapticLight()
-						s.mu.Lock()
-						s.selectedFile = ""
-						s.fileData = nil
-						s.fileErr = ""
-						s.mu.Unlock()
-						return
+					if showInlineBack {
+						backBtn := components.CompactSecondaryButton(c, i18n.T("ws.back_to_files"), theme.IconBack, false)
+						backBtn.MinHeight(theme.TouchTarget)
+						if backBtn.Clicked() {
+							components.HapticLight()
+							s.mu.Lock()
+							s.selectedFile = ""
+							s.fileData = nil
+							s.fileErr = ""
+							s.mu.Unlock()
+							return
+						}
+						ui.Spacer(c)
+					} else {
+						ui.Text(c, relPath).FontSize(13.5).FontWeight(600).TextColor(t.Text).Grow(1).Basis(0).MaxLines(2)
 					}
-					ui.Spacer(c)
 					if file != nil && !file.IsBinary && file.Content != "" {
 						shareBtn := components.CompactSecondaryButton(c, i18n.T("ws.share_btn"), theme.IconShare, false)
 						shareBtn.MinHeight(theme.TouchTarget)
@@ -309,8 +316,7 @@ func (s *Screen) viewFileReader(c *ui.Context, wsID, relPath string) {
 							s.shareText(file.Content)
 						}
 					}
-					refBtn := components.CompactSecondaryButton(c, i18n.T("common.refresh"), theme.IconRefresh, loading)
-					refBtn.MinHeight(theme.TouchTarget)
+					refBtn := components.CompactIconButton(c, i18n.T("common.refresh"), theme.IconRefresh, loading)
 					if refBtn.Clicked() {
 						components.HapticLight()
 						go s.loadFile(context.Background(), wsID, relPath)
@@ -318,7 +324,9 @@ func (s *Screen) viewFileReader(c *ui.Context, wsID, relPath string) {
 				})
 
 				ui.Column(c).FillWidth().Gap(4).Children(func() {
-					ui.Text(c, relPath).FontSize(14.5).FontWeight(700).TextColor(t.Text).MaxLines(2)
+					if showInlineBack {
+						ui.Text(c, relPath).FontSize(14.5).FontWeight(700).TextColor(t.Text).MaxLines(2)
+					}
 					if file != nil {
 						ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
 							if file.Language != "" {
@@ -363,11 +371,14 @@ func (s *Screen) viewFileReader(c *ui.Context, wsID, relPath string) {
 					if s.fileWrap {
 						wrapLbl = i18n.T("terminals.detail.wrap_on")
 					}
-					wrapBtn := ui.Row(c.Key("ws_file_wrap")).MinHeight(26).Padding(3, 8).Radius(6).
-						Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+					wrapBtn := ui.Row(c.Key("ws_file_wrap")).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
+						AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 						Role(ui.RoleButton).Label(wrapLbl).Checked(s.fileWrap)
 					wrapBtn.Children(func() {
-						ui.Text(c, wrapLbl).FontSize(11).FontWeight(600).TextColor(plateCol.Ink).NoWrap()
+						ui.Row(c).Height(30).Padding(0, 10).Radius(8).Background(plateCol.PillBg).
+							AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+							ui.Text(c, wrapLbl).FontSize(11.5).FontWeight(600).TextColor(plateCol.Ink).NoWrap()
+						})
 					})
 					if wrapBtn.Clicked() {
 						components.HapticLight()

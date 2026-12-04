@@ -80,8 +80,8 @@ func TestFoldableDynamicResizeAndHingeAlignment(t *testing.T) {
 		t.Fatalf("expected vertical left navigation rail on Z Fold unfolded 720x840, got rect=%+v", navRect)
 	}
 
-	// Master Rooms list AND Chat Detail (Inspector button) must be simultaneously visible!
-	if !tt.HasText("Product Launch") || !tt.HasText("Catch-Up") || !tt.HasText("Inspector") {
+	// Master Rooms list AND Chat Detail (Room info button) must be simultaneously visible!
+	if _, hasInfo := tt.Find("Room info"); !tt.HasText("Product Launch") || !tt.HasText("Catch-Up") || !hasInfo {
 		t.Fatal("expected simultaneous Rooms list + Chat detail in split pane on Z Fold unfolded 720x840")
 	}
 
@@ -92,9 +92,9 @@ func TestFoldableDynamicResizeAndHingeAlignment(t *testing.T) {
 	if !ok {
 		t.Fatal("expected New Room button at right edge of master pane on Z Fold unfolded")
 	}
-	inspRect, ok := tt.Find("Room Inspector")
+	inspRect, ok := tt.Find("Room info")
 	if !ok {
-		t.Fatal("expected Room Inspector button in detail pane on Z Fold unfolded")
+		t.Fatal("expected Room info button in detail pane on Z Fold unfolded")
 	}
 	if newBtnRect.X+newBtnRect.W > creaseX {
 		t.Fatalf("Z Fold master controls cross crease: right=%.1f > creaseX=%.1f", newBtnRect.X+newBtnRect.W, creaseX)
@@ -103,7 +103,7 @@ func TestFoldableDynamicResizeAndHingeAlignment(t *testing.T) {
 		t.Fatalf("Z Fold master pane edge expected near crease %.1f, right+pad=%.1f", creaseX, newBtnRect.X+newBtnRect.W+10)
 	}
 	if inspRect.X < creaseX {
-		t.Fatalf("Z Fold detail Inspector expected right of crease %.1f, got X=%.1f", creaseX, inspRect.X)
+		t.Fatalf("Z Fold detail Room info expected right of crease %.1f, got X=%.1f", creaseX, inspRect.X)
 	}
 
 	// Transition live to iPhone Duo Outer Cover (466x678, short-height wide cover display).
@@ -115,7 +115,7 @@ func TestFoldableDynamicResizeAndHingeAlignment(t *testing.T) {
 	if !ok || navRect.W < 400 {
 		t.Fatalf("expected compact bottom dock on iPhone Duo cover 466x678, got ok=%v rect=%+v", ok, navRect)
 	}
-	if tt.HasText("Inspector") {
+	if _, hasInfo := tt.Find("Room info"); hasInfo {
 		t.Fatal("expected single-pane Rooms list (not split chat) when folded on iPhone Duo cover 466x678")
 	}
 
@@ -124,7 +124,7 @@ func TestFoldableDynamicResizeAndHingeAlignment(t *testing.T) {
 	testutil.ResizeViewport(tt, duoInner)
 	tt.Frame()
 
-	if !tt.HasText("Product Launch") || !tt.HasText("Inspector") {
+	if _, hasInfo := tt.Find("Room info"); !tt.HasText("Product Launch") || !hasInfo {
 		t.Fatal("expected simultaneous Rooms master + Chat detail on iPhone Duo unfolded 669x951")
 	}
 	duoCreaseX := float32(duoInner.Width) / 2
@@ -132,9 +132,9 @@ func TestFoldableDynamicResizeAndHingeAlignment(t *testing.T) {
 	if !ok {
 		t.Fatal("expected New Room button on iPhone Duo unfolded")
 	}
-	inspRect, ok = tt.Find("Room Inspector")
+	inspRect, ok = tt.Find("Room info")
 	if !ok {
-		t.Fatal("expected Room Inspector button on iPhone Duo unfolded")
+		t.Fatal("expected Room info button on iPhone Duo unfolded")
 	}
 	if newBtnRect.X+newBtnRect.W > duoCreaseX {
 		t.Fatalf("iPhone Duo master controls cross crease: right=%.1f > creaseX=%.1f", newBtnRect.X+newBtnRect.W, duoCreaseX)
@@ -187,8 +187,8 @@ func TestFoldableDynamicResizeAndHingeAlignment(t *testing.T) {
 	appShell.Settings().SelectSection(settings.SectionOverview)
 	tt.Frame()
 	// Verify ZH localized overview rendered cleanly without panic on expanded foldable.
-	if !tt.HasText("\u5916\u89c2\u4e0e\u8bed\u8a00") {
-		t.Fatal("expected ZH Appearance & Language card on unfolded landscape More overview")
+	if !tt.HasText("\u6a21\u578b\u4e0e\u7b97\u529b") || !tt.HasText("\u5b89\u5168\u3001\u4e3b\u9898\u4e0e\u79bb\u7ebf\u7f13\u5b58") {
+		t.Fatal("expected ZH Models & Prefs entries on unfolded landscape More overview")
 	}
 }
 
@@ -224,8 +224,8 @@ func TestFoldableSplitPaneBackStackContinuity(t *testing.T) {
 	if _, ok := tt.Find("Back"); !ok {
 		t.Fatal("expected global Back button after folding from split-pane room to cover screen")
 	}
-	if !tt.HasText("Inspector") {
-		t.Fatal("expected active room chat preserved after folding to cover screen")
+	if _, hasInfo := tt.Find("Room info"); !hasInfo {
+		t.Fatal("expected active room chat preserved with top-bar Room info button after folding to cover screen")
 	}
 
 	if err := tt.Click("Back"); err != nil {
@@ -239,7 +239,7 @@ func TestFoldableSplitPaneBackStackContinuity(t *testing.T) {
 	// Unfold again: last viewed room should automatically populate the right detail pane.
 	testutil.ResizeViewport(tt, duoInner)
 	tt.Frame()
-	if !tt.HasText("Inspector") || !tt.HasText("Product Launch") {
+	if _, hasInfo := tt.Find("Room info"); !hasInfo || !tt.HasText("Product Launch") {
 		t.Fatal("expected last-viewed room restored in right detail pane after unfolding")
 	}
 }

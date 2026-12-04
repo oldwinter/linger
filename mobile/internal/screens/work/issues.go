@@ -3,6 +3,7 @@ package work
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -277,16 +278,28 @@ func (s *Screen) filterWorkItems(items []api.WorkItem) []api.WorkItem {
 func (s *Screen) openCreateWorkItemSheet() {
 	s.createSheetOpen = true
 	s.createError = ""
+	if s.createAssigneeIDs == nil {
+		s.createAssigneeIDs = map[string]bool{}
+	}
 }
 
 func (s *Screen) viewCreateWorkItemSheet(c *ui.Context) {
 	t := c.Theme()
+	ex := theme.Extra(t)
 	mobile.Sheet(c, &s.createSheetOpen, mobile.SheetOptions{
 		Detents: []float32{0.92},
 		Label:   i18n.T("work.issues.create_title"),
 	}, func() {
+		s.mu.Lock()
+		actors := append([]api.Actor(nil), s.actors...)
+		rooms := append([]api.RoomListItem(nil), s.rooms...)
+		s.mu.Unlock()
+		if s.createAssigneeIDs == nil {
+			s.createAssigneeIDs = map[string]bool{}
+		}
+
 		ui.Scroll(c).FillWidth().Grow(1).Basis(0).Children(func() {
-			ui.Column(c).FillWidth().Padding(12, 16, 24, 16).Gap(12).Children(func() {
+			ui.Column(c).FillWidth().Padding(12, 16, 28, 16).Gap(12).Children(func() {
 				ui.Text(c, i18n.T("work.issues.create_title")).FontSize(18).Bold().TextColor(t.Text)
 				if s.createError != "" {
 					components.StatusBanner(c, components.ToneDanger, s.createError, i18n.T("common.dismiss"), func() {
@@ -311,6 +324,89 @@ func (s *Screen) viewCreateWorkItemSheet(c *ui.Context) {
 					i18n.WorkPriorityLabel("medium"),
 					i18n.WorkPriorityLabel("high"),
 					i18n.WorkPriorityLabel("urgent"))
+
+				// Optional Assignees selector (multi-select chips)
+				if len(actors) > 0 {
+					ui.Column(c).FillWidth().Gap(6).Children(func() {
+						ui.Text(c, i18n.T("work.issues.assignees_optional")).FontSize(12).FontWeight(600).TextColor(t.TextMuted)
+						ui.ScrollHorizontal(c).FillWidth().Children(func() {
+							ui.Row(c).Gap(6).Padding(1, 1).Children(func() {
+								for _, act := range actors {
+									act := act
+									selected := s.createAssigneeIDs[act.ID]
+									bg := ex.MutedBg
+									fg := t.TextMuted
+									if selected {
+										bg = ex.BrandTint
+										fg = ex.BrandText
+									}
+									chip := ui.Row(c.Key("ca_"+act.ID)).MinHeight(theme.TouchTarget).
+										AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+										Role(ui.RoleButton).Label(act.DisplayName).Checked(selected).Disabled(s.createBusy)
+									chip.Children(func() {
+										pill := ui.Row(c).Height(32).Padding(0, 11).Radius(999).Background(bg).
+											AlignItems(ui.Center).Gap(6)
+										if selected {
+											pill.Border(1, ex.Brand.Alpha(0.5))
+										}
+										pill.Children(func() {
+											components.AvatarBadge(c, act.DisplayName, 18)
+											ui.Text(c, act.DisplayName).FontSize(12).FontWeight(600).TextColor(fg).NoWrap()
+										})
+									})
+									if chip.Clicked() {
+										components.HapticLight()
+										if selected {
+											delete(s.createAssigneeIDs, act.ID)
+										} else {
+											s.createAssigneeIDs[act.ID] = true
+										}
+									}
+								}
+							})
+						})
+					})
+				}
+
+				// Optional Source Room selector
+				if len(rooms) > 0 {
+					ui.Column(c).FillWidth().Gap(6).Children(func() {
+						ui.Text(c, i18n.T("work.issues.source_room_optional")).FontSize(12).FontWeight(600).TextColor(t.TextMuted)
+						ui.ScrollHorizontal(c).FillWidth().Children(func() {
+							ui.Row(c).Gap(6).Padding(1, 1).Children(func() {
+								renderRoomChip := func(id, label string) {
+									selected := s.createOriginRoomID == id
+									bg := ex.MutedBg
+									fg := t.TextMuted
+									if selected {
+										bg = t.Accent
+										fg = t.AccentText
+									}
+									chip := ui.Row(c.Key("cr_"+id)).MinHeight(theme.TouchTarget).
+										AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+										Role(ui.RoleButton).Label(label).Checked(selected).Disabled(s.createBusy)
+									chip.Children(func() {
+										ui.Row(c).Height(32).Padding(0, 12).Radius(999).Background(bg).
+											AlignItems(ui.Center).Children(func() {
+											ui.Text(c, label).FontSize(12).FontWeight(600).TextColor(fg).NoWrap()
+										})
+									})
+									if chip.Clicked() && !selected {
+										components.HapticLight()
+										s.createOriginRoomID = id
+									}
+								}
+								renderRoomChip("", i18n.T("work.issues.room_none"))
+								for _, rm := range rooms {
+									if rm.Kind == "thread" {
+										continue
+									}
+									renderRoomChip(rm.ID, rm.Name)
+								}
+							})
+						})
+					})
+				}
 
 				submitLabel := i18n.T("work.issues.create_btn")
 				if s.createBusy {
@@ -358,17 +454,25 @@ func (s *Screen) submitCreateWorkItem() {
 		origin := s.createOriginRoomID
 		originPtr = &origin
 	}
+	var assigneeIDs []string
+	for id, on := range s.createAssigneeIDs {
+		if on && strings.TrimSpace(id) != "" {
+			assigneeIDs = append(assigneeIDs, id)
+		}
+	}
+	sort.Strings(assigneeIDs)
 
 	s.createBusy = true
 	s.createError = ""
 
 	go func() {
 		wi, err := client.CreateWorkItemIdempotent(context.Background(), tenantID, api.WorkItemCreateInput{
-			Kind:         kind,
-			Title:        title,
-			Description:  descPtr,
-			Priority:     &prio,
-			OriginRoomID: originPtr,
+			Kind:             kind,
+			Title:            title,
+			Description:      descPtr,
+			Priority:         &prio,
+			AssigneeActorIDs: assigneeIDs,
+			OriginRoomID:     originPtr,
 		}, "")
 		if err != nil {
 			s.enqueueUI(func() {
@@ -388,6 +492,8 @@ func (s *Screen) submitCreateWorkItem() {
 			s.createError = ""
 			s.createTitle = ""
 			s.createDesc = ""
+			s.createOriginRoomID = ""
+			s.createAssigneeIDs = map[string]bool{}
 			s.createSheetOpen = false
 			s.toast(i18n.Tf("work.issues.toast.created", map[string]any{"num": wi.Number}))
 		})

@@ -74,7 +74,15 @@ func TestRunWatchActivityFiltersExpandAllAndRunHistory(t *testing.T) {
 	}
 	tt.Frame()
 
-	// 3. Open Run History sheet and verify historical runs populate.
+	// 3. Open Run History sheet via the overflow Run Actions menu and verify historical runs populate.
+	if err := tt.Click(i18n.T("run.more_actions_a11y")); err != nil {
+		t.Fatalf("click More run actions: %v", err)
+	}
+	for range 4 {
+		tt.Frame()
+		tt.Advance(250 * time.Millisecond)
+		tt.Frame()
+	}
 	if err := tt.Click(i18n.T("run.history_btn")); err != nil {
 		t.Fatalf("click Run History: %v", err)
 	}

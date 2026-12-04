@@ -24,6 +24,17 @@ type graphNodePos struct {
 
 func (s *Screen) viewWikiSegment(c *ui.Context) {
 	t := c.Theme()
+	m := layout.Of(c)
+
+	// On narrow phone viewports (< 600dp), default to readable Wiki Pages so
+	// actual content leads immediately above the fold; keep Knowledge Graph one tap away.
+	if !s.wikiModeChosen {
+		if m.Width > 0 && m.Width < layout.MediumMinWidth {
+			s.wikiViewMode = 1
+		} else {
+			s.wikiViewMode = 0
+		}
+	}
 
 	s.mu.Lock()
 	wiki := s.personalWiki
@@ -33,15 +44,15 @@ func (s *Screen) viewWikiSegment(c *ui.Context) {
 	s.mu.Unlock()
 
 	ui.Scroll(c).FillWidth().Grow(1).Basis(0).TrackScroll(&s.scroll[SegmentWiki]).Children(func() {
-		layout.ReadableWrap(c, layout.Of(c).ReadableMaxWidth, func() {
-			ui.Column(c).FillWidth().Padding(8, 14, 24, 14).Gap(10).Children(func() {
+		layout.ReadableWrap(c, m.ReadableMaxWidth, func() {
+			ui.Column(c).FillWidth().Padding(4, 14, 24, 14).Gap(10).Children(func() {
 				if s.wikiErr != "" {
 					components.StatusBanner(c, components.ToneDanger, s.wikiErr, i18n.T("common.dismiss"), func() {
 						s.wikiErr = ""
 					})
 				}
 
-				// Compact editorial Wiki Status & Refresh strip so Knowledge Graph leads above the fold.
+				// Compact single-row Wiki header + one-tap view toggle so >= 55% of viewport goes to content.
 				stateStr := "uninitialized"
 				if wiki != nil {
 					stateStr = wiki.State
@@ -50,33 +61,33 @@ func (s *Screen) viewWikiSegment(c *ui.Context) {
 				if pageCount == 0 && graph != nil {
 					pageCount = len(graph.Nodes)
 				}
-				wikiCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(18).Padding(14, 16).Gap(8)
-				components.ApplyCardElevation(wikiCard, t)
-				wikiCard.Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-						ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
-							ui.Text(c, i18n.T("library.wiki.title")).FontSize(15).FontWeight(600).LetterSpacing(-0.15).TextColor(t.Text).MaxLines(1)
-							ui.Text(c, i18n.Tf("library.wiki.meta_summary", map[string]any{
-								"status": i18n.StatusLabel(stateStr),
-								"count":  pageCount,
-							})).FontSize(12).TextColor(t.TextMuted)
-						})
-						refLbl := i18n.T("library.wiki.refresh_btn")
-						if s.wikiRefreshing {
-							refLbl = i18n.T("library.wiki.refreshing")
-						}
-						btn := components.CompactSecondaryButton(c, refLbl, theme.IconRefresh, s.wikiRefreshing)
-						if btn.Clicked() {
-							s.refreshWikiAsync()
-						}
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Padding(2, 2).Children(func() {
+					ui.Column(c).Grow(1).Basis(0).Gap(1).Children(func() {
+						ui.Text(c, i18n.T("library.wiki.title")).FontSize(14.5).FontWeight(600).LetterSpacing(-0.15).TextColor(t.Text).MaxLines(1)
+						ui.Text(c, i18n.Tf("library.wiki.meta_summary", map[string]any{
+							"status": i18n.StatusLabel(stateStr),
+							"count":  pageCount,
+						})).FontSize(11.5).TextColor(t.TextMuted).MaxLines(1)
 					})
-					if len(preview) > 0 {
-						ui.Text(c, i18n.Tf("library.wiki.preview_ready", map[string]any{"count": len(preview)})).
-							FontSize(12).TextColor(t.TextMuted)
+
+					toggleLbl := i18n.T("library.wiki.view_graph")
+					nextMode := 0
+					if s.wikiViewMode == 0 {
+						toggleLbl = i18n.T("library.wiki.view_pages")
+						nextMode = 1
+					}
+					toggleBtn := components.CompactSecondaryButton(c, toggleLbl, nil, false)
+					toggleBtn.MinHeight(theme.TouchTarget)
+					if toggleBtn.Clicked() {
+						components.HapticLight()
+						s.wikiViewMode = nextMode
+						s.wikiModeChosen = true
 					}
 				})
-
-				components.SegmentedControl(c, &s.wikiViewMode, i18n.T("library.wiki.view_graph"), i18n.T("library.wiki.view_pages"))
+				if len(preview) > 0 {
+					ui.Text(c, i18n.Tf("library.wiki.preview_ready", map[string]any{"count": len(preview)})).
+						FontSize(12).TextColor(t.TextMuted)
+				}
 
 				if s.wikiViewMode == 0 {
 					s.viewKnowledgeGraph(c, graph, wikiDocs)

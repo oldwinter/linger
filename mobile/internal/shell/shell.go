@@ -74,6 +74,7 @@ type Shell struct {
 	hostSwitcherOpen    bool
 	hostSwitcherBusy    bool
 	hostProbing         bool
+	hostDiagOpen        bool
 	revokeDeviceConfirm bool
 	revokeDeviceTarget  api.CompanionDevice
 
@@ -120,10 +121,11 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		OnOpenCompute: func(computerID, section string) {
 			s.OpenLiveCompute(computerID, section)
 		},
-		OnOpenVoice:         s.OpenVoice,
-		OnOpenEdgeAssistant: s.OpenEdgeAssistant,
-		OnOpenDocument:      s.OpenLibraryDocument,
-		OnOpenRoutine:       s.OpenRoutine,
+		OnOpenVoice:               s.OpenVoice,
+		OnOpenEdgeAssistant:       s.OpenEdgeAssistant,
+		OnOpenDocument:            s.OpenLibraryDocument,
+		OnOpenRoutine:             s.OpenRoutine,
+		ShellHandlesOfflineBanner: true,
 	})
 	s.liveCtl = live.NewController(store, live.NavigationHooks{
 		OnOpenConnect: s.OpenConnect,
@@ -147,8 +149,14 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 	s.workspaceScr = workspace.New(workspace.Deps{
 		Store:         store,
 		OnOpenConnect: s.OpenConnect,
-		ShowToast:     s.ShowToast,
-		OnNotify:      store.Notify,
+		OnOpenFile: func(_, _ string) {
+			s.openWorkspaceSubRoute("/live/workspaces/file")
+		},
+		OnOpenDiff: func(_, _ string, _ bool) {
+			s.openWorkspaceSubRoute("/live/workspaces/diff")
+		},
+		ShowToast: s.ShowToast,
+		OnNotify:  store.Notify,
 	})
 	s.workScr = work.New(work.Deps{
 		Store:      store,
@@ -169,6 +177,10 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		Store:         store,
 		OnOpenRoom:    s.OpenRoom,
 		OnOpenConnect: s.OpenConnect,
+		OnOpenCompute: func() {
+			s.OpenLiveCompute("", "")
+		},
+		OnNavigateSection: s.navigateSettingsSection,
 		OnHapticsChanged: func(enabled bool) {
 			_ = store.SetHapticsPreference(enabled)
 		},
@@ -454,14 +466,21 @@ func (s *Shell) OpenRunWatch(roomID, runID string) {
 	s.roomsCtl.OpenRunWatch(roomID, runID)
 }
 
-// OpenConnect switches to Tab 5 More and pushes the Connection Hub.
+// OpenConnect switches to Tab 5 More and opens the Connection Hub.
 func (s *Shell) OpenConnect() {
 	s.stopLiveTelemetry()
 	s.stopTerminalAttach()
 	s.store.SetActiveTab(state.TabMore)
-	if s.store.Routers[state.TabMore].Path() != "/more/connect" {
-		s.store.Routers[state.TabMore].Push("/more/connect")
+	snap := s.store.Snapshot()
+	router := s.store.Routers[state.TabMore]
+	if router.Path() == "/more/connect" {
+		return
 	}
+	if len(snap.Hosts) == 0 && snap.ActiveHost == nil && snap.Phase != state.PhaseConnected {
+		router.Replace("/more/connect")
+		return
+	}
+	router.Push("/more/connect")
 }
 
 // OpenMoreRoute switches to Tab 5 More and navigates to a target section or sub-route.
@@ -470,15 +489,70 @@ func (s *Shell) OpenMoreRoute(target string) {
 	s.stopTerminalAttach()
 	s.store.SetActiveTab(state.TabMore)
 	if strings.HasPrefix(target, "/more/connect") {
-		if s.store.Routers[state.TabMore].Path() != "/more/connect" {
-			s.store.Routers[state.TabMore].Push("/more/connect")
-		}
+		s.OpenConnect()
 		return
 	}
-	s.applySettingsDeepLink(target)
+	if s.applySettingsDeepLink(target) {
+		return
+	}
 	if s.store.Routers[state.TabMore].Path() != "/more" {
 		s.store.Routers[state.TabMore].Replace("/more")
 	}
+}
+
+func settingsRouteForSection(section int) string {
+	switch section {
+	case settings.SectionRules:
+		return "/more/settings/rules"
+	case settings.SectionProfile:
+		return "/more/settings/profile"
+	case settings.SectionIntegrations:
+		return "/more/settings/integrations"
+	case settings.SectionPreferences:
+		return "/more/settings/preferences"
+	default:
+		return "/more"
+	}
+}
+
+func (s *Shell) navigateSettingsSection(section int) {
+	target := settingsRouteForSection(section)
+	router := s.store.Routers[state.TabMore]
+	cur := router.Path()
+	if cur == target {
+		return
+	}
+	if target == "/more" {
+		if router.CanGoBack() {
+			router.Back()
+			if router.Path() == "/more" {
+				return
+			}
+		}
+		router.Replace("/more")
+		return
+	}
+	if strings.HasPrefix(cur, "/more/settings/") {
+		router.Replace(target)
+		return
+	}
+	router.Push(target)
+}
+
+func (s *Shell) openWorkspaceSubRoute(target string) {
+	router := s.store.Routers[state.TabLive]
+	cur := router.Path()
+	if cur == target {
+		return
+	}
+	if cur != "/live/workspaces" && !strings.HasPrefix(cur, "/live/workspaces/") {
+		router.Push("/live/workspaces")
+	}
+	if strings.HasPrefix(router.Path(), "/live/workspaces/") {
+		router.Replace(target)
+		return
+	}
+	router.Push(target)
 }
 
 // OpenLiveCompute switches to Tab 2 Compute segment and optionally opens permissions or browser sheet.
@@ -568,23 +642,30 @@ func (s *Shell) OpenWorkspaces(preferredCwd string) {
 	}
 }
 
-func (s *Shell) applySettingsDeepLink(target string) {
+func (s *Shell) applySettingsDeepLink(target string) bool {
 	if s.settingsScr == nil {
-		return
+		return false
 	}
 	low := strings.ToLower(target)
 	switch {
 	case strings.Contains(low, "focus=provider_key"), strings.Contains(low, "focus=search_key"),
 		strings.Contains(low, "focus=connection_auth"), strings.Contains(low, "integrations"), strings.Contains(low, "connectors"):
 		s.settingsScr.SelectSection(settings.SectionIntegrations)
+		return true
 	case strings.Contains(low, "rules"):
 		s.settingsScr.SelectSection(settings.SectionRules)
+		return true
 	case strings.Contains(low, "profile"):
 		s.settingsScr.SelectSection(settings.SectionProfile)
+		return true
 	case strings.Contains(low, "focus=updates"), strings.Contains(low, "focus=update"):
 		s.settingsScr.FocusUpdates()
+		return true
 	case strings.Contains(low, "prefs"), strings.Contains(low, "preferences"), strings.Contains(low, "security"), strings.Contains(low, "update"):
 		s.settingsScr.SelectSection(settings.SectionPreferences)
+		return true
+	default:
+		return false
 	}
 }
 
@@ -642,6 +723,9 @@ func (s *Shell) View(c *ui.Context) {
 	if !strings.HasPrefix(livePath, "/live/terminals/") && s.terminalsScr != nil {
 		s.terminalsScr.ExitDetail()
 	}
+	if !strings.HasPrefix(livePath, "/live/workspaces") && s.workspaceScr != nil {
+		s.workspaceScr.ExitSubView()
+	}
 	if snap.ActiveTab != state.TabMore || !strings.HasPrefix(s.store.Routers[state.TabMore].Path(), "/more/connect") {
 		if s.connectHub != nil {
 			s.connectHub.CloseScanner()
@@ -652,15 +736,29 @@ func (s *Shell) View(c *ui.Context) {
 	t := c.Theme()
 	m := layout.Of(c)
 
+	activeTab := snap.ActiveTab
+	router := s.store.Routers[activeTab]
+	unpairedOnboarding := len(snap.Hosts) == 0 && snap.ActiveHost == nil && snap.Phase != state.PhaseConnected &&
+		activeTab == state.TabMore &&
+		strings.HasPrefix(router.Path(), "/more/connect")
+
 	renderMainStage := func(activeTab int, router *ui.Router) {
 		// Editorial top navigation bar with live connection health beacon.
 		s.viewTopBar(c, snap, activeTab, router, m)
 
+		// Minimized Active Voice Call floating pill: tap to return, explicit crimson End button to hang up.
+		if s.voiceScr != nil && s.voiceScr.IsMinimizedActive() {
+			s.viewMinimizedVoiceBanner(c)
+		}
+
+		// Global Offline / Reconnecting status banner with direct one-tap Ask Offline Assistant CTA.
+		if !unpairedOnboarding && snap.ActiveHost != nil && (snap.OfflineViewingCache || snap.Phase == state.PhaseReconnecting || !snap.Online) {
+			s.viewOfflineBanner(c, snap)
+		}
+
 		// Non-intrusive app update bar when a newer unskipped release is available.
 		inUpdatePrefs := activeTab == state.TabMore &&
-			router.Path() == "/more" &&
-			s.settingsScr != nil &&
-			s.settingsScr.ActiveSection() == settings.SectionPreferences
+			router.Path() == "/more/settings/preferences"
 		if snap.Update.HasBannerUpdate() && snap.Update.Release != nil && !inUpdatePrefs {
 			s.viewUpdateBanner(c, snap)
 		}
@@ -725,13 +823,10 @@ func (s *Shell) View(c *ui.Context) {
 		return
 	}
 
-	activeTab := snap.ActiveTab
-	router := s.store.Routers[activeTab]
-
 	// Unfolded foldables (iPhone Duo inner 669pt+, Galaxy Z Fold 720dp+, Pixel Fold 800dp+,
 	// and landscape tablets) switch to an editorial left Navigation Rail so vertical space
-	// goes directly to content and two-pane layouts.
-	if m.UseNavRail {
+	// goes directly to content and two-pane layouts. Hide empty nav chrome during unpaired onboarding.
+	if m.UseNavRail && !unpairedOnboarding {
 		ui.Row(c).Fill().Background(t.Background).Children(func() {
 			s.viewNavRail(c, snap, activeTab, m)
 			ui.Column(c).Grow(1).Basis(0).FillHeight().Children(func() {
@@ -752,8 +847,10 @@ func (s *Shell) View(c *ui.Context) {
 	root.Children(func() {
 		renderMainStage(activeTab, router)
 
-		// Refined 5-destination elevated dock bar with duotone active icons and haloed badges.
-		s.viewBottomBar(c, snap, activeTab, m)
+		// Refined 5-destination elevated dock bar (hidden during focused first-launch unpaired onboarding).
+		if !unpairedOnboarding {
+			s.viewBottomBar(c, snap, activeTab, m)
+		}
 	})
 	if s.voiceScr != nil {
 		s.voiceScr.ViewSheet(c, snap)
@@ -1108,13 +1205,28 @@ func (s *Shell) viewTopBar(c *ui.Context, snap state.Snapshot, tab int, router *
 		if m.ShortHeight {
 			minH = 44
 		}
-		ui.Row(c).FillWidth().MinHeight(minH).Padding(4, 16, 6, 8).Gap(6).Background(t.Background).
+		ui.Row(c).FillWidth().MinHeight(minH).Padding(4, 16, 6, 8).Gap(4).Background(t.Background).
 			AlignItems(ui.Center).BorderWidth(0, 0, 0.5, 0).BorderColor(ex.Divider).Shrink(0).Children(func() {
 			if components.TopBarIconButton(c, i18n.T("nav.back"), theme.IconBack, t.Text).Clicked() {
 				router.Back()
 			}
 			ui.Text(c, title).FontSize(17).FontWeight(600).LetterSpacing(-0.25).TextColor(t.Text).
 				Grow(1).Basis(0).MaxLines(1)
+			if tab == state.TabRooms && isTopLevelRoomPath(router.Path()) && router.Path() != "/rooms" && s.roomsCtl != nil {
+				roomID := strings.TrimPrefix(router.Path(), "/rooms/")
+				searchCol := t.Text
+				if s.roomsCtl.IsChatSearchOpen(roomID) {
+					searchCol = ex.BrandText
+				}
+				if components.TopBarIconButton(c, i18n.T("chat.search_a11y"), theme.IconSearch, searchCol).Clicked() {
+					components.HapticLight()
+					s.roomsCtl.ToggleChatSearch(roomID)
+				}
+				if components.TopBarIconButton(c, i18n.T("rooms.title.inspector"), theme.IconInfo, t.Text).Clicked() {
+					components.HapticLight()
+					s.roomsCtl.OpenInspector(roomID, snap)
+				}
+			}
 			components.ConnectionHealthChip(c, hostName, connected, tlsPinned, plainHTTP, snap.RTTMs, s.OpenHostSwitcher)
 		})
 		return
@@ -1183,8 +1295,26 @@ func (s *Shell) topBarTitle(tab int, router *ui.Router) string {
 		if path == "/live/terminals" {
 			return i18n.T("terminals.title")
 		}
+		if path == "/live/workspaces/file" && s.workspaceScr != nil {
+			return s.workspaceScr.FileTitle()
+		}
+		if path == "/live/workspaces/diff" && s.workspaceScr != nil {
+			return s.workspaceScr.DiffTitle()
+		}
 		if path == "/live/workspaces" {
 			return i18n.T("ws.title")
+		}
+	}
+	if tab == state.TabMore {
+		switch path {
+		case "/more/settings/rules":
+			return i18n.T("settings.nav.rules_title")
+		case "/more/settings/profile":
+			return i18n.T("settings.nav.profile_title")
+		case "/more/settings/integrations":
+			return i18n.T("settings.nav.connectors_title")
+		case "/more/settings/preferences":
+			return i18n.T("settings.nav.prefs_title")
 		}
 	}
 	if title := router.Title(); title != "" {
@@ -1226,10 +1356,24 @@ func (s *Shell) routeLive(c *ui.Context, r *ui.Route, snap state.Snapshot) {
 			return
 		}
 	}
+	if r.Match("/live/workspaces/file") {
+		if s.workspaceScr != nil {
+			r.Title(s.workspaceScr.FileTitle())
+			s.workspaceScr.ViewFileRoute(c, active)
+		}
+		return
+	}
+	if r.Match("/live/workspaces/diff") {
+		if s.workspaceScr != nil {
+			r.Title(s.workspaceScr.DiffTitle())
+			s.workspaceScr.ViewDiffRoute(c, active)
+		}
+		return
+	}
 	if r.Match("/live/workspaces") {
 		r.Title(i18n.T("ws.title"))
 		if s.workspaceScr != nil {
-			s.workspaceScr.View(c)
+			s.workspaceScr.ViewOverview(c, active)
 		}
 		return
 	}
@@ -1278,11 +1422,105 @@ func (s *Shell) routeMore(c *ui.Context, r *ui.Route, snap state.Snapshot) {
 	if hook != nil && hook(c, r, snap) {
 		return
 	}
-	r.Title(i18n.T("tab.more"))
 	if s.settingsScr != nil {
-		s.settingsScr.View(c)
+		curPath := s.store.Routers[state.TabMore].Path()
+		active := curPath == r.Path()
+		switch {
+		case r.Match("/more/settings/rules"):
+			r.Title(i18n.T("settings.nav.rules_title"))
+			s.settingsScr.ViewRoutedSection(c, settings.SectionRules, active)
+			return
+		case r.Match("/more/settings/profile"):
+			r.Title(i18n.T("settings.nav.profile_title"))
+			s.settingsScr.ViewRoutedSection(c, settings.SectionProfile, active)
+			return
+		case r.Match("/more/settings/integrations"):
+			r.Title(i18n.T("settings.nav.connectors_title"))
+			s.settingsScr.ViewRoutedSection(c, settings.SectionIntegrations, active)
+			return
+		case r.Match("/more/settings/preferences"):
+			r.Title(i18n.T("settings.nav.prefs_title"))
+			s.settingsScr.ViewRoutedSection(c, settings.SectionPreferences, active)
+			return
+		}
+		r.Title(i18n.T("tab.more"))
+		s.settingsScr.ViewRoutedSection(c, settings.SectionOverview, active)
 		return
 	}
+	r.Title(i18n.T("tab.more"))
+}
+
+func (s *Shell) viewMinimizedVoiceBanner(c *ui.Context) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+	roomName := s.voiceScr.ActiveRoomName()
+	bannerText := i18n.Tf("voice.minimized_banner", map[string]any{"room": roomName})
+
+	ui.Box(c).FillWidth().Padding(4, 14, 4, 14).Shrink(0).Children(func() {
+		ui.Row(c).FillWidth().MinHeight(theme.TouchTarget).Padding(4, 6, 4, 12).Gap(8).
+			Radius(16).Background(ex.OKTint).Border(0.75, t.Success.Alpha(0.38)).
+			AlignItems(ui.Center).Children(func() {
+			retBtn := ui.Row(c.Key("voice_minimized_return")).Grow(1).Basis(0).MinHeight(theme.TouchTarget).
+				AlignItems(ui.Center).Gap(8).Role(ui.RoleButton).Label(bannerText)
+			retBtn.Children(func() {
+				ui.Box(c).Size(8, 8).Radius(4).Background(t.Success).Shrink(0)
+				theme.IconBox(c, 15, t.Success, theme.IconMic)
+				ui.Text(c, bannerText).FontSize(12.5).FontWeight(600).TextColor(t.Text).Grow(1).Basis(0).MaxLines(1)
+			})
+			if retBtn.Clicked() {
+				components.HapticLight()
+				s.voiceScr.Reopen()
+			}
+
+			endBtn := ui.Row(c.Key("voice_minimized_end")).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
+				AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+				Role(ui.RoleButton).Label(i18n.T("voice.btn.disconnect"))
+			endBtn.Children(func() {
+				ui.Row(c).Height(30).Padding(0, 12).Radius(999).Background(t.Danger).
+					AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+					ui.Text(c, i18n.T("voice.btn.end_short")).FontSize(12).FontWeight(600).TextColor(ex.OnDanger).NoWrap()
+				})
+			})
+			if endBtn.Clicked() {
+				components.HapticWarning()
+				s.voiceScr.EndCall()
+			}
+		})
+	})
+}
+
+func (s *Shell) viewOfflineBanner(c *ui.Context, snap state.Snapshot) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+	msg := i18n.T("rooms.offline_banner")
+	if !snap.OfflineViewingCache && snap.Phase == state.PhaseReconnecting {
+		msg = i18n.T("shell.offline_reconnecting")
+	}
+	canAssist := s.store.EdgeModel() != nil && !snap.Prefs.EdgeAI.EmergencyAssistDisabled
+
+	ui.Box(c).FillWidth().Padding(4, 14, 4, 14).Shrink(0).Children(func() {
+		ui.Column(c).FillWidth().Padding(10, 12).Gap(8).Radius(14).
+			Background(ex.WarnTint).Border(0.75, t.Warning.Alpha(0.34)).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.Box(c).Size(7, 7).Radius(3.5).Background(t.Warning).Shrink(0)
+				ui.Text(c, msg).FontSize(12.5).FontWeight(500).LineHeight(1.35).TextColor(t.Text).Grow(1).Basis(0)
+			})
+			ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(8).Children(func() {
+				if canAssist {
+					assistBtn := components.CompactPrimaryButton(c, i18n.T("edge.assist.offline_cta_btn"), theme.IconSparkle, false)
+					if assistBtn.Clicked() {
+						components.HapticLight()
+						s.OpenEdgeAssistant()
+					}
+				}
+				recBtn := components.CompactSecondaryButton(c, i18n.T("rooms.reconnect"), theme.IconRefresh, false)
+				if recBtn.Clicked() {
+					components.HapticLight()
+					go func() { _ = s.store.ReconnectActiveHost(s.shellCtx) }()
+				}
+			})
+		})
+	})
 }
 
 func (s *Shell) viewBiometricLockGate(c *ui.Context, m layout.Metrics) {

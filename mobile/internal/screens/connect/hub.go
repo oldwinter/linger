@@ -210,8 +210,9 @@ func (h *Hub) View(c *ui.Context) {
 		h.PrefillPairURI(pending)
 	}
 
+	hasHosts := len(snap.Hosts) > 0
 	h.mu.Lock()
-	if !h.segmentChosen && len(snap.Hosts) == 0 {
+	if !hasHosts && (!h.segmentChosen || h.segment == 0) {
 		h.segment = 1
 	}
 	seg := h.segment
@@ -270,26 +271,54 @@ func (h *Hub) View(c *ui.Context) {
 					)
 				}
 
-				// On unfolded foldables, show hero + offline Appearance side-by-side;
-				// on compact phones, keep primary QR/Nearby CTA above the fold.
-				if m.GridColumns >= 2 {
-					layout.TwoPaneRow(c, true, 12, func() {
+				// When hosts exist or a host is active, show the active host overview card
+				// (side-by-side with Appearance on unfolded foldables). On first-launch
+				// unpaired onboarding (0 saved hosts), omit the redundant "No Active Host"
+				// card so Scan QR Code + Nearby Computers sit cleanly above the fold.
+				showOverview := hasHosts || snap.ActiveHost != nil
+				appearanceRenderedTop := false
+				if showOverview {
+					if m.GridColumns >= 2 {
+						appearanceRenderedTop = true
+						layout.TwoPaneRow(c, true, 12, func() {
+							h.viewConnectionOverviewCard(c, snap)
+						}, renderAppearance)
+					} else {
 						h.viewConnectionOverviewCard(c, snap)
-					}, renderAppearance)
-				} else {
-					h.viewConnectionOverviewCard(c, snap)
+					}
 				}
 
-				// Narrow-screen-safe segmented switcher.
-				if components.SegmentedControl(c, &seg, i18n.T("connect.tab.saved"), i18n.T("connect.tab.pair"), i18n.T("connect.tab.direct")) {
-					if seg != 1 {
-						h.CloseScanner()
+				// Narrow-screen-safe segmented switcher. Hide empty "Saved Hosts" tab when
+				// 0 hosts are paired so onboarding stays focused on Pair Desktop & Direct Login.
+				if hasHosts {
+					if components.SegmentedControl(c, &seg, i18n.T("connect.tab.saved"), i18n.T("connect.tab.pair"), i18n.T("connect.tab.direct")) {
+						if seg != 1 {
+							h.CloseScanner()
+						}
+						h.mu.Lock()
+						h.segment = seg
+						h.segmentChosen = true
+						h.inlineError = ""
+						h.mu.Unlock()
 					}
-					h.mu.Lock()
-					h.segment = seg
-					h.segmentChosen = true
-					h.inlineError = ""
-					h.mu.Unlock()
+				} else {
+					unpairedSeg := 0
+					if seg == 2 {
+						unpairedSeg = 1
+					}
+					if components.SegmentedControl(c, &unpairedSeg, i18n.T("connect.tab.pair"), i18n.T("connect.tab.direct")) {
+						nextSeg := 1
+						if unpairedSeg == 1 {
+							nextSeg = 2
+							h.CloseScanner()
+						}
+						seg = nextSeg
+						h.mu.Lock()
+						h.segment = seg
+						h.segmentChosen = true
+						h.inlineError = ""
+						h.mu.Unlock()
+					}
 				}
 
 				switch seg {
@@ -301,7 +330,7 @@ func (h *Hub) View(c *ui.Context) {
 					h.viewDirectLogin(c, busy)
 				}
 
-				if m.GridColumns < 2 {
+				if !appearanceRenderedTop {
 					renderAppearance()
 				}
 
@@ -589,21 +618,40 @@ func (h *Hub) viewPairDesktop(c *ui.Context, snap state.Snapshot, busy bool) {
 	}
 
 	// 1. Primary above-the-fold CTA: Scan Desktop QR Code.
-	qrCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(20).Padding(11, 14).Gap(8)
+	qrCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(20).Padding(14, 16).Gap(10)
 	components.ApplyCardElevation(qrCard, t)
 	qrCard.Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(11).Children(func() {
-			ui.Row(c).Size(36, 36).Radius(18).Background(ex.BrandTint).
-				AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
-				theme.IconBox(c, 17, ex.BrandText, theme.IconQR)
-			})
-			ui.Column(c).Grow(1).Basis(0).Gap(1.5).Children(func() {
-				ui.Text(c, i18n.T("connect.qr_title")).FontSize(15).FontWeight(600).LetterSpacing(-0.2).TextColor(t.Text)
-				ui.Text(c, i18n.T("connect.qr_subtitle")).FontSize(12).LineHeight(1.3).TextColor(t.TextMuted)
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+			if len(snap.Hosts) == 0 && snap.ActiveHost == nil {
+				ui.Box(c).Size(44, 44).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
+					p.FillRadialGradient(r, ui.RadialGradient{
+						Stops: []ui.GradientStop{
+							{Color: ex.VoiceGlowInner, At: 0},
+							{Color: ex.VoiceGlowOuter, At: 1},
+						},
+						Oklab: true,
+					}, r.W/2)
+					markSize := float32(34)
+					mx := r.X + (r.W-markSize)/2
+					my := r.Y + (r.H-markSize)/2
+					theme.IconBrandMark(p, ui.Rect{X: mx, Y: my, W: markSize, H: markSize}, t.Text)
+				})
+			} else {
+				ui.Row(c).Size(36, 36).Radius(18).Background(ex.BrandTint).
+					AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
+					theme.IconBox(c, 17, ex.BrandText, theme.IconQR)
+				})
+			}
+			ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+				ui.Text(c, i18n.T("connect.qr_title")).FontSize(16).FontWeight(700).LetterSpacing(-0.25).TextColor(t.Text)
+				ui.Text(c, i18n.T("connect.qr_subtitle")).FontSize(12.5).LineHeight(1.35).TextColor(t.TextMuted)
 			})
 		})
+		if len(snap.Hosts) == 0 && snap.ActiveHost == nil {
+			ui.Text(c, i18n.T("connect.zero_config_hint")).FontSize(12).LineHeight(1.38).TextColor(t.TextMuted)
+		}
 		scanBtn := components.PrimaryTouchButton(c, i18n.T("connect.scan_qr"), busy)
-		scanBtn.FillWidth().MinHeight(46)
+		scanBtn.FillWidth().MinHeight(48)
 		if scanBtn.Clicked() {
 			h.triggerCameraScan()
 		}

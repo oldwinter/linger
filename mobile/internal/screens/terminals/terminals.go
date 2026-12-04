@@ -11,8 +11,10 @@ import (
 	"sync"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/mobile"
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/components"
+	"github.com/oldwinter/linger/mobile/internal/edgemodel"
 	"github.com/oldwinter/linger/mobile/internal/herdr"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/layout"
@@ -89,12 +91,17 @@ type Screen struct {
 	detailScrollBottom bool
 
 	// UI-thread-only state.
-	machineFilter      string
-	statusFilter       int
-	overviewSearchOpen bool
-	overviewQuery      string
-	listScroll         ui.ScrollState
-	compScroll         ui.ScrollState
+	machineFilter       string
+	statusFilter        int
+	overviewSearchOpen  bool
+	overviewQuery       string
+	compPickerOpen      bool
+	highRiskConfirmOpen bool
+	highRiskTermAddr    string
+	highRiskTermName    string
+	highRiskPrompt      string
+	listScroll          ui.ScrollState
+	compScroll          ui.ScrollState
 	detailScroll       ui.ScrollState
 	plateToolbarScroll ui.ScrollState
 	detailKeysScroll   ui.ScrollState
@@ -457,10 +464,10 @@ func (s *Screen) viewOverviewBody(c *ui.Context) {
 			return
 		}
 
-		// Compact sticky control header (computer picker + actions + machine & status filters).
+		// Compact sticky control header: 1 consolidated Computer+Machine bar + 1 status filter row.
 		layout.ReadableWrap(c, m.ReadableMaxWidth, func() {
-			ui.Column(c).FillWidth().Padding(8, 14, 6, 14).Gap(7).Shrink(0).Children(func() {
-				s.viewTopActionRow(c, computers, activeCompID, loading, unavailable)
+			ui.Column(c).FillWidth().Padding(8, 14, 6, 14).Gap(6).Shrink(0).Children(func() {
+				s.viewConsolidatedScopeRow(c, computers, activeCompID, machines, allTerms, loading, unavailable)
 
 				if notice != "" {
 					components.StatusBanner(c, components.ToneSuccess, notice, i18n.T("common.ok"), func() {
@@ -476,7 +483,6 @@ func (s *Screen) viewOverviewBody(c *ui.Context) {
 				}
 
 				if !unavailable {
-					s.viewMachineChips(c, machines, allTerms)
 					if components.SegmentedControl(c, &s.statusFilter,
 						i18n.T("terminals.filter.all"),
 						i18n.T("terminals.filter.blocked"),
@@ -545,13 +551,22 @@ func (s *Screen) viewOverviewBody(c *ui.Context) {
 						return
 					}
 
-					if coreStatus != nil && coreStatus.Available {
-						s.viewCoreSummaryStrip(c, *coreStatus, allTerms)
+					actionsRendered := false
+					if m.Width >= 560 {
+						s.viewCoreSummaryActionStrip(c, coreStatus, allTerms, loading)
+						actionsRendered = true
+					} else if coreStatus != nil && coreStatus.Available {
+						s.viewCoreSummaryOnlyStrip(c, *coreStatus, allTerms)
 					}
 
 					visibleTerms := filterTerminalsByQuery(allTerms, s.overviewQuery)
 					blockedTerms := filterBlockedByMachine(visibleTerms, s.machineFilter)
 					if len(allTerms) == 0 {
+						if !actionsRendered {
+							ui.Row(c).FillWidth().Justify(ui.End).AlignItems(ui.Center).Gap(6).Children(func() {
+								s.viewCompactActionButtons(c, loading)
+							})
+						}
 						components.EmptyState(c, theme.IconTerminal,
 							i18n.T("terminals.empty.none_title"),
 							i18n.T("terminals.empty.none_body"),
@@ -575,11 +590,21 @@ func (s *Screen) viewOverviewBody(c *ui.Context) {
 					// Priority Blocked Inbox at top (no duplicate cards underneath).
 					showBlockedInbox := len(blockedTerms) > 0 && (s.statusFilter == FilterAll || s.statusFilter == FilterBlocked)
 					if showBlockedInbox {
-						s.viewBlockedInbox(c, blockedTerms, m)
+						var headerTrailing func()
+						if !actionsRendered {
+							actionsRendered = true
+							headerTrailing = func() { s.viewCompactActionButtons(c, loading) }
+						}
+						s.viewBlockedInbox(c, blockedTerms, m, headerTrailing)
 					}
 
 					if s.statusFilter == FilterBlocked {
 						if len(blockedTerms) == 0 {
+							if !actionsRendered {
+								ui.Row(c).FillWidth().Justify(ui.End).AlignItems(ui.Center).Gap(6).Children(func() {
+									s.viewCompactActionButtons(c, loading)
+								})
+							}
 							s.viewFilteredEmpty(c)
 						}
 						return
@@ -591,28 +616,30 @@ func (s *Screen) viewOverviewBody(c *ui.Context) {
 					}
 					if len(filtered) == 0 {
 						if !showBlockedInbox {
+							if !actionsRendered {
+								ui.Row(c).FillWidth().Justify(ui.End).AlignItems(ui.Center).Gap(6).Children(func() {
+									s.viewCompactActionButtons(c, loading)
+								})
+							}
 							s.viewFilteredEmpty(c)
 						}
 						return
 					}
 
 					groups := groupTerminalsHierarchically(filtered)
-					components.SectionEyebrow(c, i18n.Tf("terminals.list.section_title", map[string]any{"count": len(filtered)}), nil)
-					ui.Column(c.Key("terms_grid")).FillWidth().Gap(10).Children(func() {
-						layout.TwoColumnCards(c, m.GridColumns, 10, len(groups), func(i int) {
-							grp := groups[i]
-							ui.Column(c.Key("grp_" + grp[0].term.Address)).FillWidth().Gap(8).Children(func() {
-								for _, entry := range grp {
-									s.viewTerminalCard(c, entry.term, entry.isChild)
-								}
-							})
-						})
-					})
+					var listTrailing func()
+					if !actionsRendered {
+						listTrailing = func() { s.viewCompactActionButtons(c, loading) }
+					}
+					components.SectionEyebrow(c, i18n.Tf("terminals.list.section_title", map[string]any{"count": len(filtered)}), listTrailing)
+					s.viewTerminalGroups(c, groups, m)
 				})
 			})
 		})
 	})
 
+	s.viewComputerPickerSheet(c, computers, activeCompID)
+	s.viewHighRiskEnterConfirmSheet(c)
 	s.viewLaunchSheet(c, machines)
 }
 
@@ -644,134 +671,114 @@ func filterTerminalsByQuery(terms []herdr.Terminal, query string) []herdr.Termin
 	return out
 }
 
-func (s *Screen) viewTopActionRow(c *ui.Context, computers []api.LocalComputer, activeCompID string, loading, unavailable bool) {
+func (s *Screen) viewConsolidatedScopeRow(c *ui.Context, computers []api.LocalComputer, activeCompID string, machines []herdr.MachineView, terms []herdr.Terminal, loading, unavailable bool) {
 	t := c.Theme()
 	ex := theme.Extra(t)
 
-	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-		// Computer selector chips (scrollable for 3+ computers or 320px viewports) with soft right-edge fade.
-		compScroll := ui.ScrollHorizontal(c).Grow(1).Basis(0).TrackScroll(&s.compScroll)
-		if s.compScroll.MaxX > 2 && s.compScroll.X < s.compScroll.MaxX-2 {
-			canvasBg := t.Background
-			compScroll.DrawOver(func(p *ui.Painter, r ui.Rect) {
-				p.FillGradient(ui.Rect{X: r.X + r.W - 22, Y: r.Y, W: 22, H: r.H}, ui.LinearGradient{
-					Angle: 90,
-					Stops: []ui.GradientStop{
-						{Color: canvasBg.Alpha(0), At: 0},
-						{Color: canvasBg, At: 1},
-					},
-				}, 0)
-			})
+	var activeComp *api.LocalComputer
+	for i := range computers {
+		if computers[i].ComputerID == activeCompID {
+			cp := computers[i]
+			activeComp = &cp
+			break
 		}
-		compScroll.Children(func() {
-			ui.Row(c).Gap(6).Padding(1, 1).AlignItems(ui.Center).Children(func() {
-				if len(computers) == 0 && activeCompID != "" {
-					components.StatusDotPill(c, activeCompID, components.ToneInfo)
-					return
-				}
-				for _, comp := range computers {
-					comp := comp
-					active := comp.ComputerID == activeCompID
-					online := strings.EqualFold(comp.Status, "online")
-					bg := ex.MutedBg
-					fg := t.TextMuted
-					if active {
-						bg = t.Accent
-						fg = t.AccentText
-					}
-					dotCol := t.Success
-					if !online {
-						dotCol = t.Warning
-					}
-					chip := ui.Row(c.Key("comp_" + comp.ComputerID)).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
-						AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
-						Role(ui.RoleButton).Label(i18n.Tf("terminals.list.computer_a11y", map[string]any{"name": comp.DisplayName})).Checked(active)
-					if !active && chip.Pressed() {
-						bg = t.SurfacePressed
-					}
-					chip.Children(func() {
-						ui.Row(c).Height(32).Padding(0, 12).Radius(999).Background(bg).
-							AlignItems(ui.Center).Gap(6).Children(func() {
-							ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
-							ui.Text(c, comp.DisplayName).FontSize(12.5).FontWeight(600).TextColor(fg).NoWrap()
-						})
-					})
-					if chip.Clicked() && !active {
-						components.HapticLight()
-						s.SelectComputer(comp.ComputerID)
-					}
-				}
-			})
-		})
+	}
+	if activeComp == nil && len(computers) > 0 {
+		cp := computers[0]
+		activeComp = &cp
+	}
 
-		if !unavailable {
-			launchBtn := components.CompactPrimaryButton(c, i18n.T("terminals.launch_short"), nil, false)
-			launchBtn.MinHeight(theme.TouchTarget).Padding(6, 9)
-			if launchBtn.Clicked() {
-				components.HapticLight()
-				s.openLaunchSheet()
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+		// Compact single computer selector pill (opens Switch Computer ActionSheet when 2+ computers exist)
+		// so neighboring computer names never clip harshly at 390px.
+		if activeComp != nil {
+			online := strings.EqualFold(activeComp.Status, "online")
+			dotCol := t.Success
+			if !online {
+				dotCol = t.Warning
 			}
-
-			searchActive := s.overviewSearchOpen || strings.TrimSpace(s.overviewQuery) != ""
-			searchBg := ex.MutedBg
-			searchFg := t.TextMuted
-			if searchActive {
-				searchBg = ex.BrandTint
-				searchFg = ex.BrandText
+			canSwitch := len(computers) > 1
+			compLabel := i18n.Tf("terminals.list.computer_a11y", map[string]any{"name": activeComp.DisplayName})
+			if canSwitch {
+				compLabel = i18n.Tf("terminals.list.select_computer_a11y", map[string]any{"name": activeComp.DisplayName})
 			}
-			searchBtn := ui.Row(c.Key("terminals_search_toggle")).Size(theme.TouchTarget, theme.TouchTarget).
+			compPill := ui.Row(c.Key("comp_picker_pill")).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
 				AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
-				Role(ui.RoleButton).Label(i18n.T("terminals.search_a11y")).Checked(s.overviewSearchOpen)
-			if !searchActive && searchBtn.Pressed() {
-				searchBg = t.SurfacePressed
+				Role(ui.RoleButton).Label(compLabel).Checked(true)
+			bg := t.Accent
+			if canSwitch && compPill.Pressed() {
+				bg = t.AccentPressed
 			}
-			searchBtn.Children(func() {
-				ui.Row(c).Size(34, 34).Radius(17).Background(searchBg).
-					AlignItems(ui.Center).Justify(ui.Center).Children(func() {
-					theme.IconBox(c, 15, searchFg, theme.IconSearch)
+			compPill.Children(func() {
+				ui.Row(c).Height(32).Padding(0, 11).Radius(999).Background(bg).
+					AlignItems(ui.Center).Gap(5).Children(func() {
+					ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
+					ui.Text(c, activeComp.DisplayName).FontSize(12.5).FontWeight(600).TextColor(t.AccentText).NoWrap()
+					if canSwitch {
+						theme.IconBox(c, 12, t.AccentText.Alpha(0.85), theme.IconChevronDown)
+					}
 				})
 			})
-			if searchBtn.Clicked() {
+			if compPill.Clicked() && canSwitch {
 				components.HapticLight()
-				s.overviewSearchOpen = !s.overviewSearchOpen
-				if !s.overviewSearchOpen {
-					s.overviewQuery = ""
-				}
+				s.compPickerOpen = true
 			}
+		} else if activeCompID != "" {
+			components.StatusDotPill(c, activeCompID, components.ToneInfo)
 		}
 
-		// Circular icon sync button keeps computer pills unclipped on 390px viewports.
-		syncLbl := i18n.T("common.sync")
-		if loading {
-			syncLbl = i18n.T("common.syncing")
+		if unavailable {
+			ui.Box(c).Grow(1).Basis(0)
+			syncLbl := i18n.T("common.sync")
+			if loading {
+				syncLbl = i18n.T("common.syncing")
+			}
+			refBtn := components.CompactIconButton(c, syncLbl, theme.IconRefresh, loading)
+			if refBtn.Clicked() {
+				components.HapticLight()
+				go s.Refresh(context.Background())
+			}
+			return
 		}
-		refBg := ex.MutedBg
-		refFg := t.TextMuted
-		if loading {
-			refBg, refFg, _ = DisabledButtonColors(t)
-		}
-		refBtn := ui.Row(c.Key("terminals_sync_btn")).Size(theme.TouchTarget, theme.TouchTarget).
-			AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
-			Role(ui.RoleButton).Label(syncLbl).Disabled(loading)
-		if !loading && refBtn.Pressed() {
-			refBg = t.SurfacePressed
-		}
-		refBtn.Children(func() {
-			ui.Row(c).Size(34, 34).Radius(17).Background(refBg).
-				AlignItems(ui.Center).Justify(ui.Center).Children(func() {
-				theme.IconBox(c, 15, refFg, theme.IconRefresh)
-			})
-		})
-		if refBtn.Clicked() {
-			components.HapticLight()
-			go s.Refresh(context.Background())
-		}
+
+		// Whisper vertical divider between Computer selector and scrollable Machine filter pills.
+		ui.Box(c).Width(1).Height(18).Background(ex.Divider).Shrink(0)
+		s.viewMachineChipsInline(c, machines, terms)
 	})
 }
 
-func (s *Screen) viewCoreSummaryStrip(c *ui.Context, st herdr.CoreStatus, terms []herdr.Terminal) {
-	t := c.Theme()
-	ex := theme.Extra(t)
+func (s *Screen) viewComputerPickerSheet(c *ui.Context, computers []api.LocalComputer, activeCompID string) {
+	if len(computers) <= 1 {
+		s.compPickerOpen = false
+		return
+	}
+	actions := make([]mobile.Action, 0, len(computers))
+	for _, comp := range computers {
+		comp := comp
+		lbl := comp.DisplayName
+		if comp.ComputerID == activeCompID {
+			lbl = "\u2713 " + lbl
+		}
+		if !strings.EqualFold(comp.Status, "online") {
+			lbl += " · " + i18n.StatusLabel("offline")
+		}
+		actions = append(actions, mobile.Action{
+			Label: lbl,
+			OnTap: func() {
+				if comp.ComputerID != activeCompID {
+					components.HapticLight()
+					s.SelectComputer(comp.ComputerID)
+				}
+			},
+		})
+	}
+	components.ActionSheet(c, &s.compPickerOpen, mobile.ActionSheetOptions{
+		Title:  i18n.T("terminals.list.select_computer_title"),
+		Cancel: i18n.T("common.cancel"),
+	}, actions...)
+}
+
+func (s *Screen) coreSummaryText(st herdr.CoreStatus, terms []herdr.Terminal) (string, int) {
 	liveCount := st.LiveCount
 	blockedCount := st.BlockedCount
 	workingCount := st.WorkingCount
@@ -789,23 +796,27 @@ func (s *Screen) viewCoreSummaryStrip(c *ui.Context, st herdr.CoreStatus, terms 
 			}
 		}
 	}
-	var summary string
 	if strings.TrimSpace(st.Version) != "" {
-		summary = i18n.Tf("terminals.core_summary", map[string]any{
+		return i18n.Tf("terminals.core_summary", map[string]any{
 			"version": st.Version,
 			"live":    liveCount,
 			"blocked": blockedCount,
 			"working": workingCount,
-		})
-	} else {
-		summary = i18n.Tf("terminals.core_summary_no_ver", map[string]any{
-			"live":    liveCount,
-			"blocked": blockedCount,
-			"working": workingCount,
-		})
+		}), blockedCount
 	}
-	ui.Row(c).FillWidth().Padding(8, 12).Radius(12).Background(ex.MutedBg).
-		AlignItems(ui.Center).Gap(8).Children(func() {
+	return i18n.Tf("terminals.core_summary_no_ver", map[string]any{
+		"live":    liveCount,
+		"blocked": blockedCount,
+		"working": workingCount,
+	}), blockedCount
+}
+
+func (s *Screen) viewCoreSummaryOnlyStrip(c *ui.Context, st herdr.CoreStatus, terms []herdr.Terminal) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+	summary, blockedCount := s.coreSummaryText(st, terms)
+	ui.Row(c).FillWidth().Padding(7, 12).Radius(12).Background(ex.MutedBg).
+		AlignItems(ui.Center).Gap(7).Children(func() {
 		dotCol := t.Success
 		if blockedCount > 0 {
 			dotCol = t.Warning
@@ -815,7 +826,85 @@ func (s *Screen) viewCoreSummaryStrip(c *ui.Context, st herdr.CoreStatus, terms 
 	})
 }
 
-func (s *Screen) viewMachineChips(c *ui.Context, machines []herdr.MachineView, terms []herdr.Terminal) {
+func (s *Screen) viewCompactActionButtons(c *ui.Context, loading bool) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+	ui.Row(c).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
+		launchBtn := components.CompactPrimaryButton(c, i18n.T("terminals.launch_short"), nil, false)
+		launchBtn.MinHeight(theme.TouchTarget).Padding(6, 10)
+		if launchBtn.Clicked() {
+			components.HapticLight()
+			s.openLaunchSheet()
+		}
+
+		searchActive := s.overviewSearchOpen || strings.TrimSpace(s.overviewQuery) != ""
+		searchBg := ex.MutedBg
+		searchFg := t.TextMuted
+		if searchActive {
+			searchBg = ex.BrandTint
+			searchFg = ex.BrandText
+		}
+		searchBtn := ui.Row(c.Key("terminals_search_toggle")).Size(theme.TouchTarget, theme.TouchTarget).
+			AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+			Role(ui.RoleButton).Label(i18n.T("terminals.search_a11y")).Checked(s.overviewSearchOpen)
+		if !searchActive && searchBtn.Pressed() {
+			searchBg = t.SurfacePressed
+		}
+		searchBtn.Children(func() {
+			ui.Row(c).Size(34, 34).Radius(17).Background(searchBg).
+				AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+				theme.IconBox(c, 15, searchFg, theme.IconSearch)
+			})
+		})
+		if searchBtn.Clicked() {
+			components.HapticLight()
+			s.overviewSearchOpen = !s.overviewSearchOpen
+			if !s.overviewSearchOpen {
+				s.overviewQuery = ""
+			}
+		}
+
+		syncLbl := i18n.T("common.sync")
+		if loading {
+			syncLbl = i18n.T("common.syncing")
+		}
+		refBtn := components.CompactIconButton(c, syncLbl, theme.IconRefresh, loading)
+		if refBtn.Clicked() {
+			components.HapticLight()
+			go s.Refresh(context.Background())
+		}
+	})
+}
+
+func (s *Screen) viewCoreSummaryActionStrip(c *ui.Context, st *herdr.CoreStatus, terms []herdr.Terminal, loading bool) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+
+	var summary string
+	var blockedCount int
+	if st != nil && st.Available {
+		summary, blockedCount = s.coreSummaryText(*st, terms)
+	}
+
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+		if summary != "" {
+			ui.Row(c).Grow(1).Basis(0).Padding(8, 12).Radius(12).Background(ex.MutedBg).
+				AlignItems(ui.Center).Gap(7).Children(func() {
+				dotCol := t.Success
+				if blockedCount > 0 {
+					dotCol = t.Warning
+				}
+				ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
+				ui.Text(c, summary).FontSize(11.5).FontWeight(500).TextColor(t.TextMuted).Grow(1).Basis(0).MaxLines(1)
+			})
+		} else {
+			ui.Box(c).Grow(1).Basis(0)
+		}
+		s.viewCompactActionButtons(c, loading)
+	})
+}
+
+func (s *Screen) viewMachineChipsInline(c *ui.Context, machines []herdr.MachineView, terms []herdr.Terminal) {
 	t := c.Theme()
 	ex := theme.Extra(t)
 
@@ -846,8 +935,21 @@ func (s *Screen) viewMachineChips(c *ui.Context, machines []herdr.MachineView, t
 		}
 	}
 
-	ui.ScrollHorizontal(c).FillWidth().Shrink(0).Children(func() {
-		ui.Row(c).Gap(4).Padding(0, 1).Children(func() {
+	machScroll := ui.ScrollHorizontal(c).Grow(1).Basis(0).TrackScroll(&s.compScroll)
+	if s.compScroll.MaxX > 2 && s.compScroll.X < s.compScroll.MaxX-2 {
+		canvasBg := t.Background
+		machScroll.DrawOver(func(p *ui.Painter, r ui.Rect) {
+			p.FillGradient(ui.Rect{X: r.X + r.W - 18, Y: r.Y, W: 18, H: r.H}, ui.LinearGradient{
+				Angle: 90,
+				Stops: []ui.GradientStop{
+					{Color: canvasBg.Alpha(0), At: 0},
+					{Color: canvasBg, At: 1},
+				},
+			}, 0)
+		})
+	}
+	machScroll.Children(func() {
+		ui.Row(c).Gap(3).Padding(0, 1).AlignItems(ui.Center).Children(func() {
 			for _, opt := range opts {
 				opt := opt
 				active := s.machineFilter == opt.id
@@ -867,7 +969,7 @@ func (s *Screen) viewMachineChips(c *ui.Context, machines []herdr.MachineView, t
 					bg = t.SurfacePressed
 				}
 				chip.Children(func() {
-					pill := ui.Row(c).Height(30).Padding(0, 12).Radius(999).Background(bg).AlignItems(ui.Center).Gap(5)
+					pill := ui.Row(c).Height(30).Padding(0, 11).Radius(999).Background(bg).AlignItems(ui.Center).Gap(5)
 					if active && !t.Dark {
 						pill.Shadow(0, 1, 3, 0, ex.CardShadow)
 					}
@@ -896,13 +998,13 @@ func (s *Screen) viewMachineChips(c *ui.Context, machines []herdr.MachineView, t
 	})
 }
 
-func (s *Screen) viewBlockedInbox(c *ui.Context, blocked []herdr.Terminal, m layout.Metrics) {
+func (s *Screen) viewBlockedInbox(c *ui.Context, blocked []herdr.Terminal, m layout.Metrics, headerTrailing func()) {
 	t := c.Theme()
 	ex := theme.Extra(t)
 
 	// Single tightly grouped editorial header (eliminates redundant stacked banner + eyebrow).
 	ui.Column(c).FillWidth().Gap(2).Children(func() {
-		components.SectionEyebrow(c, i18n.Tf("terminals.blocked.section_title", map[string]any{"count": len(blocked)}), nil)
+		components.SectionEyebrow(c, i18n.Tf("terminals.blocked.section_title", map[string]any{"count": len(blocked)}), headerTrailing)
 		ui.Text(c, i18n.T("terminals.blocked.section_sub")).FontSize(12).TextColor(t.TextMuted).Padding(0, 4)
 	})
 
@@ -963,22 +1065,27 @@ func (s *Screen) viewBlockedInbox(c *ui.Context, blocked []herdr.Terminal, m lay
 					}
 				})
 
-				// Scenario C: On-device commute risk triage badge for blocked herdr-core prompts.
+				// Scenario C: On-device commute risk triage badge for blocked terminal prompts.
+				var triageRisk edgemodel.RiskLevel
 				if s.deps.Store != nil && s.deps.Store.Snapshot().Prefs.EdgeAI.DecisionTriageEnabled() {
 					if em := s.deps.Store.EdgeModel(); em != nil {
 						if triage, err := em.TriageHerdrPrompt(context.Background(), term.DisplayName(), term.EffectiveApp(), st.Kind, msg, st.Detail, term.EffectiveCwd()); err == nil {
+							triageRisk = triage.Risk
 							components.EdgeTriageStrip(c, triage)
 						}
 					}
 				}
+				highRisk := triageRisk == edgemodel.RiskHigh || isHighRiskTerminalPrompt(st.Kind, msg, st.Detail)
 
 				// Comfortable >=44pt quick approval keys (Enter, Esc, Up, Down, y, n).
+				// For high-risk prompts, Enter is styled neutrally and gated by a confirmation sheet
+				// so a stray thumb tap cannot approve a destructive command or migration.
 				quickKeys := []struct {
 					label   string
 					key     string
 					primary bool
 				}{
-					{"Enter", "enter", true},
+					{"Enter", "enter", !highRisk},
 					{"Esc", "esc", false},
 					{"\u2191", "up", false},
 					{"\u2193", "down", false},
@@ -991,7 +1098,15 @@ func (s *Screen) viewBlockedInbox(c *ui.Context, blocked []herdr.Terminal, m lay
 							qk := qk
 							btn := quickKeyButton(c, "qk_"+term.Address+"_"+qk.key, qk.label, qk.primary, busy)
 							if btn.Clicked() {
-								s.sendKeysAsync(term.Address, term.DisplayName(), []string{qk.key}, qk.label)
+								if qk.key == "enter" && highRisk {
+									components.HapticWarning()
+									s.highRiskTermAddr = term.Address
+									s.highRiskTermName = term.DisplayName()
+									s.highRiskPrompt = msg
+									s.highRiskConfirmOpen = true
+								} else {
+									s.sendKeysAsync(term.Address, term.DisplayName(), []string{qk.key}, qk.label)
+								}
 							}
 						}
 					})
@@ -1047,6 +1162,206 @@ func (s *Screen) viewTerminalBadges(c *ui.Context, term herdr.Terminal) {
 			components.StatusPill(c, i18n.Tf("terminals.list.exit_code", map[string]any{"code": *term.ExitCode}), exitTone)
 		}
 	})
+}
+
+func (s *Screen) viewHighRiskEnterConfirmSheet(c *ui.Context) {
+	if strings.TrimSpace(s.highRiskTermAddr) == "" {
+		s.highRiskConfirmOpen = false
+		return
+	}
+	addr := s.highRiskTermAddr
+	name := s.highRiskTermName
+	prompt := s.highRiskPrompt
+	components.ActionSheet(c, &s.highRiskConfirmOpen, mobile.ActionSheetOptions{
+		Title:   i18n.T("terminals.blocked.confirm_title"),
+		Message: prompt,
+		Cancel:  i18n.T("common.cancel"),
+	}, mobile.Action{
+		Label:       i18n.T("terminals.blocked.confirm_enter"),
+		Destructive: true,
+		OnTap: func() {
+			components.HapticWarning()
+			s.sendKeysAsync(addr, name, []string{"enter"}, "Enter")
+		},
+	})
+}
+
+func isHighRiskTerminalPrompt(kind, msg, detail string) bool {
+	hay := strings.ToLower(strings.TrimSpace(kind + " " + msg + " " + detail))
+	if hay == "" {
+		return false
+	}
+	for _, token := range []string{
+		"migration", "migrate", "drop ", "delete", "rm -rf", "rm -r",
+		"--force", "force push", "reset --hard", "truncate", "production",
+		"prod ", "sudo ", "chmod ", "chown ", "destroy", "deploy",
+		"database", "kubectl delete", "terraform apply", "terraform destroy",
+		"confirm_destructive", "destructive",
+	} {
+		if strings.Contains(hay, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Screen) viewTerminalGroups(c *ui.Context, groups [][]orderedTerminal, m layout.Metrics) {
+	if m.GridColumns >= 2 && len(groups) >= 2 {
+		// Balance parent+child groups across 2 independent columns by estimated height weight
+		// so foldable viewports never create ~180px empty dead zones beside parent+child clusters.
+		var leftGroups, rightGroups [][]orderedTerminal
+		leftWeight, rightWeight := 0, 0
+		for _, grp := range groups {
+			w := 2 + (len(grp) - 1)
+			if leftWeight <= rightWeight {
+				leftGroups = append(leftGroups, grp)
+				leftWeight += w
+			} else {
+				rightGroups = append(rightGroups, grp)
+				rightWeight += w
+			}
+		}
+		ui.Row(c.Key("terms_grid")).FillWidth().AlignItems(ui.Start).Gap(10).Children(func() {
+			ui.Column(c.Key("terms_col_l")).Grow(1).Basis(0).Gap(10).Children(func() {
+				for _, grp := range leftGroups {
+					s.viewTerminalGroupCard(c, grp)
+				}
+			})
+			ui.Column(c.Key("terms_col_r")).Grow(1).Basis(0).Gap(10).Children(func() {
+				for _, grp := range rightGroups {
+					s.viewTerminalGroupCard(c, grp)
+				}
+			})
+		})
+		return
+	}
+
+	ui.Column(c.Key("terms_grid")).FillWidth().Gap(10).Children(func() {
+		for _, grp := range groups {
+			s.viewTerminalGroupCard(c, grp)
+		}
+	})
+}
+
+func (s *Screen) viewTerminalGroupCard(c *ui.Context, grp []orderedTerminal) {
+	if len(grp) == 0 {
+		return
+	}
+	if len(grp) == 1 {
+		s.viewTerminalCard(c, grp[0].term, grp[0].isChild)
+		return
+	}
+	t := c.Theme()
+	ex := theme.Extra(t)
+	parent := grp[0].term
+
+	surface := ui.Column(c.Key("grp_card_" + parent.Address)).FillWidth().Background(t.Surface).Radius(18).Clip()
+	components.ApplyCardElevation(surface, t)
+	surface.Children(func() {
+		s.viewTerminalCardInner(c, parent)
+		for _, childEntry := range grp[1:] {
+			ch := childEntry.term
+			st := ch.EffectiveStatus()
+			tone := statusTone(st.State)
+			components.InsetDivider(c, 16)
+
+			row := ui.Row(c.Key("term_" + ch.Address)).FillWidth().MinHeight(54).
+				Padding(10, 14, 10, 16).Gap(10).AlignItems(ui.Center).
+				Role(ui.RoleButton).Label(i18n.Tf("terminals.list.row_a11y", map[string]any{
+				"name":   ch.DisplayName(),
+				"status": i18n.StatusLabel(st.State),
+			}))
+			if row.Pressed() {
+				row.Background(t.SurfacePressed)
+			}
+			row.Children(func() {
+				ui.Box(c).Width(2).Height(32).Radius(1).Background(ex.Brand.Alpha(0.45)).Shrink(0)
+				ui.Column(c).Grow(1).Basis(0).Gap(3).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+						ui.Text(c, ch.DisplayName()).FontSize(13.5).FontWeight(600).TextColor(t.Text).Grow(1).Basis(0).MaxLines(1)
+						components.StatusDotPill(c, i18n.StatusLabel(st.State), tone)
+					})
+					s.viewTerminalBadges(c, ch)
+					preview := strings.TrimSpace(st.Msg)
+					if preview == "" {
+						preview = strings.TrimSpace(st.Title)
+					}
+					if preview == "" {
+						preview = ch.EffectiveApp() + " · " + s.machineLabel(ch.EffectiveMachine())
+					}
+					if preview != "" {
+						ui.Text(c, preview).FontSize(11.5).TextColor(t.TextMuted).MaxLines(1)
+					}
+				})
+				theme.IconBox(c, 14, ex.TextSubtle, theme.IconChevronRight)
+			})
+			if row.Clicked() {
+				components.HapticLight()
+				s.requestOpenTerminal(ch.Address)
+			}
+		}
+	})
+}
+
+func (s *Screen) viewTerminalCardInner(c *ui.Context, term herdr.Terminal) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+	st := term.EffectiveStatus()
+	tone := statusTone(st.State)
+
+	card := ui.Column(c.Key("term_" + term.Address)).FillWidth().Padding(14, 16).Gap(8).
+		Role(ui.RoleButton).Label(i18n.Tf("terminals.list.row_a11y", map[string]any{
+		"name":   term.DisplayName(),
+		"status": i18n.StatusLabel(st.State),
+	}))
+	if card.Pressed() {
+		card.Background(t.SurfacePressed)
+	}
+	card.Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+				ui.Text(c, term.DisplayName()).FontSize(14.5).FontWeight(600).LetterSpacing(-0.15).TextColor(t.Text).MaxLines(1)
+				sub := term.EffectiveApp() + " · " + s.machineLabel(term.EffectiveMachine())
+				if term.Name != "" && term.Name != term.Address {
+					sub = term.Address + " · " + sub
+				}
+				ui.Text(c, sub).FontSize(11.5).TextColor(t.TextMuted).MaxLines(1)
+			})
+			components.StatusDotPill(c, i18n.StatusLabel(st.State), tone)
+			theme.IconBox(c, 15, ex.TextSubtle, theme.IconChevronRight)
+		})
+
+		s.viewTerminalBadges(c, term)
+
+		preview := strings.TrimSpace(st.Msg)
+		if preview == "" {
+			preview = strings.TrimSpace(st.Title)
+		}
+		if preview == "" {
+			preview = strings.TrimSpace(term.Title)
+		}
+		if preview == "" {
+			preview = strings.TrimSpace(term.Where)
+		}
+		if preview != "" {
+			ui.Text(c, preview).FontSize(12.5).LineHeight(1.35).TextColor(t.Text).MaxLines(2)
+		}
+
+		if pct, hasProg := st.ProgressPercent(); hasProg && !term.IsFinished() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.Progress(c, float64(pct)/100.0).Grow(1).Basis(0).Height(4)
+				ui.Text(c, fmt.Sprintf("%d%%", pct)).FontSize(11.5).FontWeight(600).TextColor(ex.Info).NoWrap()
+			})
+		}
+
+		if cwd := term.EffectiveCwd(); cwd != "" {
+			ui.Text(c, cwd).Font("monospace").FontSize(11).TextColor(t.TextMuted).MaxLines(1)
+		}
+	})
+	if card.Clicked() {
+		components.HapticLight()
+		s.requestOpenTerminal(term.Address)
+	}
 }
 
 func (s *Screen) viewTerminalCard(c *ui.Context, term herdr.Terminal, isChild bool) {

@@ -366,18 +366,26 @@ func TestLibraryWikiKnowledgeGraphZoomableAndNodeTap(t *testing.T) {
 	}, 0, 0)
 	zeroTT.Frame()
 
-	// Narrow 320px and standard 390px viewports render graph inside Zoomable cleanly.
+	// Narrow phone viewports (< 600dp) default to readable Wiki Pages with a one-tap Knowledge Graph toggle.
 	for _, vp := range testutil.StandardMobileViewports {
+		scrPhone, _, _, _ := newTestLibraryScreen(t, srv)
+		scrPhone.SelectSegment(library.SegmentWiki)
 		tt := testutil.NewPhoneTester(func(c *ui.Context) {
 			c.SetTheme(theme.TownLight())
-			scr.View(c)
+			scrPhone.View(c)
 		}, vp)
 		tt.Frame()
+		if !tt.HasText("projects/linger-mobile") || !tt.HasText("Knowledge Graph") {
+			t.Fatalf("viewport %s expected default Wiki Pages list + Knowledge Graph toggle: %v", vp.Name, tt.Texts())
+		}
+		clickOrScroll(t, tt, "Knowledge Graph")
+		tt.Frame()
 		if !tt.HasText("4 nodes · 3 links") {
-			t.Fatalf("viewport %s missing graph stats: %v", vp.Name, tt.Texts())
+			t.Fatalf("viewport %s missing graph stats after toggling Knowledge Graph: %v", vp.Name, tt.Texts())
 		}
 	}
 
+	scr.SelectWikiViewMode(0)
 	tt := testutil.NewPhoneTester(func(c *ui.Context) {
 		c.SetTheme(theme.TownLight())
 		scr.View(c)

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/audio"
@@ -94,6 +95,8 @@ type Screen struct {
 	audioGen              uint64
 	htmlPreviewGen        uint64
 	previewWebViewFactory func(mygo.WebViewOptions) (*mygo.WebView, error)
+	searchDebounceTimer   *time.Timer
+	searchGen             uint64
 
 	// UI-thread-only state.
 	segment int
@@ -151,6 +154,7 @@ type Screen struct {
 
 	// Wiki & Knowledge Graph state.
 	wikiViewMode     int // 0: Graph, 1: Pages
+	wikiModeChosen   bool
 	wikiRefreshing   bool
 	wikiErr          string
 	wikiCategory     string
@@ -188,12 +192,17 @@ func New(deps Deps) *Screen {
 	return s
 }
 
-// Close releases active Voice SSE streams, WebViews, and audio players.
+// Close releases active Voice SSE streams, WebViews, debounce timers, and audio players.
 func (s *Screen) Close() {
 	s.mu.Lock()
 	s.closed = true
 	s.audioGen++
 	s.htmlPreviewGen++
+	s.searchGen++
+	if s.searchDebounceTimer != nil {
+		s.searchDebounceTimer.Stop()
+		s.searchDebounceTimer = nil
+	}
 	cancel := s.voiceStreamCancel
 	s.voiceStreamCancel = nil
 	player := s.audioPlayer
@@ -233,15 +242,69 @@ func (s *Screen) OpenDocumentByID(docID string) {
 	})
 }
 
+// SelectWikiViewMode switches between Knowledge Graph (0) and Wiki Pages (1).
+func (s *Screen) SelectWikiViewMode(mode int) {
+	if mode != 0 && mode != 1 {
+		return
+	}
+	s.enqueueUI(func() {
+		s.wikiViewMode = mode
+		s.wikiModeChosen = true
+	})
+}
+
 // SetSearchQuery updates the search field, executes local FTS5 search, and optionally submits live search.
 func (s *Screen) SetSearchQuery(q string, submit bool) {
 	s.enqueueUI(func() {
 		s.searchQuery = q
 		s.runLocalFTS5Search(q)
 		if submit {
+			s.cancelDebouncedLiveSearch()
 			s.submitLiveSearch()
+		} else {
+			s.scheduleDebouncedLiveSearch(q)
 		}
 	})
+}
+
+func (s *Screen) cancelDebouncedLiveSearch() {
+	s.mu.Lock()
+	s.searchGen++
+	if s.searchDebounceTimer != nil {
+		s.searchDebounceTimer.Stop()
+		s.searchDebounceTimer = nil
+	}
+	s.mu.Unlock()
+}
+
+func (s *Screen) scheduleDebouncedLiveSearch(q string) {
+	trimmed := strings.TrimSpace(q)
+	s.mu.Lock()
+	s.searchGen++
+	gen := s.searchGen
+	if s.searchDebounceTimer != nil {
+		s.searchDebounceTimer.Stop()
+		s.searchDebounceTimer = nil
+	}
+	if trimmed == "" || s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.searchDebounceTimer = time.AfterFunc(300*time.Millisecond, func() {
+		s.mu.Lock()
+		if s.closed || s.searchGen != gen {
+			s.mu.Unlock()
+			return
+		}
+		s.searchDebounceTimer = nil
+		s.mu.Unlock()
+		s.enqueueUI(func() {
+			if strings.TrimSpace(s.searchQuery) == trimmed {
+				s.submitLiveSearch()
+			}
+		})
+	})
+	s.mu.Unlock()
 }
 
 // Refresh syncs Documents, Trees, Personal Wiki, Graph, Memory journals, and active Voice Capture.
@@ -379,14 +442,14 @@ func (s *Screen) View(c *ui.Context) {
 						Label(i18n.T("library.search.a11y"))
 					if sf.Changed() {
 						s.runLocalFTS5Search(s.searchQuery)
+						s.scheduleDebouncedLiveSearch(s.searchQuery)
 					}
 					if sf.Submitted() {
+						s.cancelDebouncedLiveSearch()
 						s.submitLiveSearch()
 					}
-					searchBtn := components.CompactPrimaryButton(c, i18n.T("library.search.btn"), nil, s.searchBusy || strings.TrimSpace(s.searchQuery) == "")
-					searchBtn.MinHeight(theme.TouchTarget)
-					if searchBtn.Clicked() {
-						s.submitLiveSearch()
+					if s.searchBusy {
+						ui.Spinner(c).FontSize(16).TextColor(theme.Extra(t).BrandText).Shrink(0)
 					}
 				})
 
@@ -400,14 +463,25 @@ func (s *Screen) View(c *ui.Context) {
 								i18n.T("library.tab.wiki"),
 								i18n.T("library.tab.memory"))
 						})
+						refBusy := loading
 						refLabel := i18n.T("common.sync")
-						if loading {
+						if s.segment == SegmentWiki {
+							refBusy = loading || s.wikiRefreshing
+							refLabel = i18n.T("library.wiki.refresh_btn")
+							if s.wikiRefreshing {
+								refLabel = i18n.T("library.wiki.refreshing")
+							}
+						} else if loading {
 							refLabel = i18n.T("common.syncing")
 						}
-						refBtn := components.CompactSecondaryButton(c, refLabel, theme.IconRefresh, loading)
-						refBtn.MinHeight(theme.TouchTarget)
+						refBtn := components.CompactIconButton(c, refLabel, theme.IconRefresh, refBusy)
 						if refBtn.Clicked() {
-							go s.Refresh(context.Background())
+							components.HapticLight()
+							if s.segment == SegmentWiki {
+								s.refreshWikiAsync()
+							} else {
+								go s.Refresh(context.Background())
+							}
 						}
 					})
 				}

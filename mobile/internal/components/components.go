@@ -642,3 +642,36 @@ func TopBarIconButton(c *ui.Context, label string, icon theme.IconFunc, color ui
 	})
 	return btn
 }
+
+// CompactIconButton renders a >=44x44 accessible circular tonal icon button
+// (used for compact refresh, close, and overflow actions without cluttering narrow headers).
+func CompactIconButton(c *ui.Context, label string, icon theme.IconFunc, disabled bool) ui.Element {
+	t := c.Theme()
+	ex := theme.Extra(t)
+	bg := ex.MutedBg
+	if t.Dark {
+		bg = ex.ElevatedBg
+	}
+	fg := t.TextMuted
+	if disabled {
+		bg = ex.MutedBg
+		fg = ex.TextSubtle
+	}
+	btn := ui.Row(c).Size(theme.TouchTarget, theme.TouchTarget).
+		AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+		Role(ui.RoleButton).Label(label).Disabled(disabled)
+	if !disabled && btn.Pressed() {
+		bg = t.SurfacePressed
+	}
+	btn.Children(func() {
+		inner := ui.Row(c).Size(34, 34).Radius(17).Background(bg).
+			AlignItems(ui.Center).Justify(ui.Center)
+		if !disabled && t.Dark {
+			inner.Border(0.5, ex.SubtleBorder)
+		}
+		inner.Children(func() {
+			theme.IconBox(c, 16, fg, icon)
+		})
+	})
+	return btn
+}

@@ -40,40 +40,82 @@ func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, 
 		myActorID = snap.Identity.Actors[0].ID
 	}
 
+	ctl.mu.Lock()
+	searchOpen := ctl.chatSearchOpen[roomID]
+	searchPtr := ctl.chatSearchQuery[roomID]
+	if searchPtr == nil {
+		empty := ""
+		searchPtr = &empty
+		ctl.chatSearchQuery[roomID] = searchPtr
+	}
+	ctl.mu.Unlock()
+
+	visibleMsgs := msgs
+	searchNeedle := ""
+	if searchOpen {
+		searchNeedle = strings.ToLower(strings.TrimSpace(*searchPtr))
+	}
+	if searchNeedle != "" {
+		filteredMsgs := make([]api.Message, 0, len(msgs))
+		for _, m := range msgs {
+			if m.MessageKind == "agent_runtime" {
+				continue
+			}
+			hay := strings.ToLower(m.RawMessage + " " + m.Author.DisplayName)
+			if m.CardTitle != nil {
+				hay += " " + strings.ToLower(*m.CardTitle)
+			}
+			if strings.Contains(hay, searchNeedle) {
+				filteredMsgs = append(filteredMsgs, m)
+			}
+		}
+		visibleMsgs = filteredMsgs
+	}
+
 	ui.Column(c).Fill().Children(func() {
-		// Slim chrome-free Room sub-bar: message count + borderless tonal Inspector pill.
-		ui.Row(c).FillWidth().Padding(4, 16).Gap(8).Background(t.Background).AlignItems(ui.Center).
-			Justify(ui.SpaceBetween).BorderWidth(0, 0, 0.5, 0).BorderColor(ex.Divider).Children(func() {
-			if isThread {
+		// On phones, Room title + Search + Room info (i) live directly in the Shell top bar,
+		// reclaiming ~48pt of vertical reading space. Keep a slim header only for Threads or
+		// the unfolded split-pane detail column where Shell's top bar shows "Rooms".
+		if isThread {
+			ui.Row(c).FillWidth().Padding(6, 16).Gap(8).Background(t.Background).AlignItems(ui.Center).
+				Justify(ui.SpaceBetween).BorderWidth(0, 0, 0.5, 0).BorderColor(ex.Divider).Children(func() {
 				ui.Text(c, i18n.Tf("chat.thread_in", map[string]any{"name": roomTitle(snap, parentRoomID)})).FontSize(12.5).FontWeight(600).TextColor(t.TextMuted).MaxLines(1).Grow(1).Basis(0)
-			} else {
-				if inSplitPane {
-					ui.Column(c).Grow(1).Basis(0).Gap(1).Children(func() {
-						ui.Text(c, roomTitle(snap, roomID)).FontSize(15.5).FontWeight(700).LetterSpacing(-0.2).TextColor(t.Text).MaxLines(1)
-						ui.Text(c, i18n.Tf("chat.reply_count_bar", map[string]any{"count": len(msgs)})).FontSize(12).FontWeight(500).TextColor(ex.TextSubtle).MaxLines(1)
-					})
-				} else {
-					ui.Text(c, i18n.Tf("chat.reply_count_bar", map[string]any{"count": len(msgs)})).FontSize(12.5).FontWeight(500).TextColor(ex.TextSubtle).Grow(1).Basis(0)
+			})
+		} else if inSplitPane {
+			ui.Row(c).FillWidth().Padding(4, 14).Gap(6).Background(t.Background).AlignItems(ui.Center).
+				Justify(ui.SpaceBetween).BorderWidth(0, 0, 0.5, 0).BorderColor(ex.Divider).Children(func() {
+				ui.Text(c, roomTitle(snap, roomID)).FontSize(16).FontWeight(700).LetterSpacing(-0.2).TextColor(t.Text).MaxLines(1).Grow(1).Basis(0)
+				searchBtn := components.CompactIconButton(c, i18n.T("chat.search_a11y"), theme.IconSearch, false)
+				if searchBtn.Clicked() {
+					components.HapticLight()
+					ctl.ToggleChatSearch(roomID)
 				}
-				inspBg := ex.MutedBg
-				inspBtn := ui.Row(c).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
-					AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
-					Role(ui.RoleButton).Label(i18n.T("rooms.title.inspector"))
-				if inspBtn.Pressed() {
-					inspBg = t.SurfacePressed
-				}
-				inspBtn.Children(func() {
-					ui.Row(c).Height(32).Padding(0, 12).Radius(999).Background(inspBg).
-						AlignItems(ui.Center).Gap(6).Children(func() {
-						theme.IconBox(c, 14, t.TextMuted, theme.IconSliders)
-						ui.Text(c, i18n.T("chat.inspector")).FontSize(12.5).FontWeight(600).TextColor(t.Text).NoWrap()
-					})
-				})
-				if inspBtn.Clicked() {
+				infoBtn := components.CompactIconButton(c, i18n.T("rooms.title.inspector"), theme.IconInfo, false)
+				if infoBtn.Clicked() {
+					components.HapticLight()
 					ctl.openInspector(roomID, snap)
 				}
-			}
-		})
+			})
+		}
+
+		// Inline in-room message search bar when toggled from the top bar or split-pane header.
+		if searchOpen {
+			ui.Row(c).FillWidth().Padding(6, 14).Gap(6).Background(t.Background).AlignItems(ui.Center).
+				BorderWidth(0, 0, 0.5, 0).BorderColor(ex.Divider).Children(func() {
+				ui.SearchField(c.Key("chat_search_"+roomID), searchPtr).Grow(1).Basis(0).MinHeight(40).Radius(999).
+					Placeholder(i18n.T("chat.search_placeholder")).
+					Label(i18n.T("chat.search_a11y"))
+				if searchNeedle != "" {
+					ui.Text(c, i18n.Tf("chat.search_count", map[string]any{"count": len(visibleMsgs)})).
+						FontSize(11.5).FontWeight(600).TextColor(ex.TextSubtle).NoWrap()
+				}
+				closeBtn := components.CompactIconButton(c, i18n.T("common.close"), theme.IconClose, false)
+				if closeBtn.Clicked() {
+					components.HapticLight()
+					ctl.ToggleChatSearch(roomID)
+				}
+			})
+		}
 
 		// Live Agent Run activity banner inside Room Chat — tapping opens Live Run Watch!
 		for _, run := range runs {
@@ -115,8 +157,8 @@ func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, 
 			})
 		}
 
-		// Offline / transient error banner (disappears automatically on recovery).
-		if snap.OfflineViewingCache {
+		// Offline / transient error banner (skip duplicate offline banner when Shell renders global banner).
+		if snap.OfflineViewingCache && !ctl.nav.ShellHandlesOfflineBanner {
 			ui.Box(c).FillWidth().Padding(6, 12, 0, 12).Children(func() {
 				actionLbl := ""
 				var onAction func()
@@ -126,7 +168,7 @@ func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, 
 				}
 				components.StatusBanner(c, components.ToneWarning, i18n.T("chat.offline_cached"), actionLbl, onAction)
 			})
-		} else if snap.TransientError != "" {
+		} else if !snap.OfflineViewingCache && snap.TransientError != "" {
 			ui.Box(c).FillWidth().Padding(6, 12, 0, 12).Children(func() {
 				components.StatusBanner(c, components.ToneDanger, snap.TransientError, i18n.T("common.dismiss"), func() {
 					ctl.store.ClearTransientError()
@@ -141,18 +183,25 @@ func (ctl *Controller) viewChatPane(c *ui.Context, snap state.Snapshot, roomID, 
 		}
 		ui.Scroll(c).TrackScroll(scrollState).FillWidth().Grow(1).Basis(0).Children(func() {
 			ui.Column(c).FillWidth().Padding(12, 16, 18, 16).Gap(14).Children(func() {
-				if hasMore {
+				if hasMore && searchNeedle == "" {
 					olderBtn := components.SecondaryTouchButton(c, i18n.T("chat.load_older"), false)
 					olderBtn.FillWidth()
 					if olderBtn.Clicked() {
 						go func() { _ = ctl.store.LoadRoomMessages(context.Background(), roomID, true) }()
 					}
 				}
-				if len(msgs) == 0 {
-					components.EmptyState(c, theme.IconRooms, i18n.T("chat.empty_title"),
-						i18n.T("chat.empty_body"), "", nil)
+				if len(visibleMsgs) == 0 {
+					if searchNeedle != "" {
+						components.EmptyState(c, theme.IconSearch, i18n.T("chat.search_empty"),
+							i18n.T("chat.search_placeholder"), i18n.T("common.clear"), func() {
+								*searchPtr = ""
+							})
+					} else {
+						components.EmptyState(c, theme.IconRooms, i18n.T("chat.empty_title"),
+							i18n.T("chat.empty_body"), "", nil)
+					}
 				}
-				for _, m := range msgs {
+				for _, m := range visibleMsgs {
 					m := m
 					if m.MessageKind == "agent_runtime" {
 						continue
@@ -200,11 +249,10 @@ func (ctl *Controller) viewMessageRow(c *ui.Context, snap state.Snapshot, roomID
 		len(m.Attachments) > 0
 
 	ui.Column(c.Key(m.ID)).FillWidth().AlignItems(align).Gap(6).Children(func() {
-		// Author + timestamp line + compact overflow actions trigger (right-aligned for own messages).
+		// Clean own-message metadata aligned right above the user's obsidian pill (omitting redundant self-name).
 		if isOwn {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.End).Gap(4).Children(func() {
-				ui.Text(c, m.Author.DisplayName).FontSize(12).FontWeight(500).TextColor(ex.TextSubtle).MaxLines(1)
-				ui.Text(c, "· "+i18n.FormatRoomTime(m.CreatedAt)).FontSize(11.5).TextColor(ex.TextSubtle).NoWrap()
+				ui.Text(c, i18n.FormatRoomTime(m.CreatedAt)).FontSize(11.5).TextColor(ex.TextSubtle).NoWrap()
 				moreBtn := ui.Row(c).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).Padding(4, 6).Radius(14).
 					AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 					Role(ui.RoleButton).Label(i18n.T("chat.msg_actions_a11y"))

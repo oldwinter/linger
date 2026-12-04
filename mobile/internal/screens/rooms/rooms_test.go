@@ -337,6 +337,14 @@ func TestRunWatchBackgroundTaskCancelRequiresConfirmation(t *testing.T) {
 	tt := testutil.NewPhoneTester(view, testutil.StandardMobileViewports[1])
 	tt.Frame()
 
+	if err := tt.Click(i18n.T("run.more_actions_a11y")); err != nil {
+		t.Fatalf("click More run actions: %v", err)
+	}
+	for range 4 {
+		tt.Frame()
+		tt.Advance(250 * time.Millisecond)
+		tt.Frame()
+	}
 	if err := tt.Click("Background Tasks"); err != nil {
 		t.Fatalf("click Background Tasks: %v", err)
 	}
