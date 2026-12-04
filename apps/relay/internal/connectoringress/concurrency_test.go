@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -96,9 +97,37 @@ func TestShutdownUnblocksLongPollAndActiveWSAndIsIdempotent(t *testing.T) {
 	}
 }
 
+func awaitWSReady(t *testing.T, conn *websocket.Conn) {
+	t.Helper()
+	_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	if err := conn.WriteJSON(map[string]any{"type": "ping"}); err != nil {
+		t.Fatalf("ws ping write: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var reply struct {
+		Type string `json:"type"`
+	}
+	if err := conn.ReadJSON(&reply); err != nil {
+		t.Fatalf("ws pong read: %v", err)
+	}
+	if reply.Type != "pong" {
+		t.Fatalf("ws readiness reply type = %q, want pong", reply.Type)
+	}
+}
+
+func expectReplacedClose(t *testing.T, conn *websocket.Conn) {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_, _, err := conn.ReadMessage()
+	if !websocket.IsCloseError(err, websocket.CloseNormalClosure) ||
+		!strings.Contains(err.Error(), "replaced by newer host tunnel") {
+		t.Fatalf("expected replaced-tunnel close 1000, got %v", err)
+	}
+}
+
 func TestHostWSReconnectDeliversWithoutStolenNotifyAndReleasesUnsentLeases(t *testing.T) {
 	clock := &fakeClock{now: time.Unix(1_750_000_000, 0).UTC()}
-	_, ts, key := newTestServer(t, Options{
+	svc, ts, key := newTestServer(t, Options{
 		Now:              clock.Now,
 		DeliveryLease:    30 * time.Second, // long lease so any missed notify or leaked lease causes timeout
 		IngressPerMinute: 1000,
@@ -134,13 +163,17 @@ func TestHostWSReconnectDeliversWithoutStolenNotifyAndReleasesUnsentLeases(t *te
 		return c
 	}
 
-	// Connect WS #1, then immediately replace it with WS #2 while concurrently
-	// posting 10 signed webhooks. WS #2 must receive all of them promptly (<< 30s).
+	// Connect WS #1 and wait for protocol readiness barrier before replacing it
+	// with WS #2 so replacement order is deterministic, then verify WS #1 is
+	// evicted and WS #2 receives all 10 webhooks promptly (<< 30s).
 	conn1 := dialWS()
 	defer conn1.Close()
+	awaitWSReady(t, conn1)
 
 	conn2 := dialWS()
 	defer conn2.Close()
+	expectReplacedClose(t, conn1)
+	awaitWSReady(t, conn2)
 
 	const totalEvents = 10
 	for i := range totalEvents {
@@ -176,6 +209,165 @@ func TestHostWSReconnectDeliversWithoutStolenNotifyAndReleasesUnsentLeases(t *te
 				"envelope_ids": []string{frame.Envelope.EnvelopeID},
 			})
 		}
+	}
+	// Ping/pong barrier guarantees all prior ack frames on conn2 were processed.
+	awaitWSReady(t, conn2)
+	if stats := svc.QueueStats(hostID); stats.Count != 0 {
+		t.Fatalf("expected queue empty after acks, got %d", stats.Count)
+	}
+}
+
+func TestHostWSRapidReconnectOrdersByHandshakeAndReleasesInFlightLeases(t *testing.T) {
+	clock := &fakeClock{now: time.Unix(1_750_000_000, 0).UTC()}
+	svc, ts, key := newTestServer(t, Options{
+		Now:                  clock.Now,
+		DeliveryLease:        30 * time.Second,
+		IngressPerMinute:     1000,
+		HostControlPerMinute: 1000,
+	})
+
+	hostID := "host_rapid_reconn"
+	routeID := "ecrt_github_rapid001"
+	secret := "gh_rapid_secret_123456"
+	tok := DeriveHostToken(key, hostID)
+
+	regResp := registerRouteHTTP(t, ts.URL, hostID, tok, []RouteRegistration{{
+		RouteID:       routeID,
+		Provider:      ProviderGitHub,
+		SigningSecret: secret,
+	}})
+	_ = regResp.Body.Close()
+	if regResp.StatusCode != http.StatusOK {
+		t.Fatalf("register route status = %d", regResp.StatusCode)
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/v1/connectors/hosts/" + hostID + "/ws"
+	dialWS := func() *websocket.Conn {
+		t.Helper()
+		c, r, err := websocket.DefaultDialer.Dial(wsURL, http.Header{
+			"Authorization": []string{"Bearer " + tok},
+		})
+		if r != nil && r.Body != nil {
+			_ = r.Body.Close()
+		}
+		if err != nil {
+			t.Fatalf("ws dial: %v", err)
+		}
+		return c
+	}
+
+	// 1. Rapid back-to-back dials with NO barrier between conn1 and conn2 must
+	// never let an earlier Upgrade goroutine overwrite and evict conn2.
+	for round := range 20 {
+		conn1 := dialWS()
+		conn2 := dialWS()
+		expectReplacedClose(t, conn1)
+		_ = conn1.Close()
+		awaitWSReady(t, conn2)
+
+		// A malformed non-upgrade GET to /ws must not disturb the active tunnel.
+		badReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/connectors/hosts/"+hostID+"/ws", nil)
+		badReq.Header.Set("Authorization", "Bearer "+tok)
+		badResp, err := http.DefaultClient.Do(badReq)
+		if err != nil {
+			_ = conn2.Close()
+			t.Fatalf("round %d bad ws request: %v", round, err)
+		}
+		_ = badResp.Body.Close()
+		if badResp.StatusCode != http.StatusBadRequest {
+			_ = conn2.Close()
+			t.Fatalf("round %d bad ws status = %d, want 400", round, badResp.StatusCode)
+		}
+		awaitWSReady(t, conn2)
+		_ = conn2.Close()
+	}
+
+	// 2. Replacing a tunnel while its pump holds active 30s leases blocked on
+	// write must immediately release those unsent leases to the replacement.
+	conn1 := dialWS()
+	defer conn1.Close()
+	awaitWSReady(t, conn1)
+
+	svc.mu.Lock()
+	hs1 := svc.hosts[hostID].wsConn
+	svc.mu.Unlock()
+	if hs1 == nil {
+		t.Fatal("expected active hostSocket for conn1")
+	}
+
+	// Block hs1's writeJSON so its pump leases the batch under a 30s lease and
+	// parks before transmitting any frame.
+	hs1.writeMu.Lock()
+	const batchEvents = 5
+	for i := range batchEvents {
+		body := []byte(fmt.Sprintf(`{"action":"created","inflight":%d}`, i))
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/connectors/ingress/github/"+routeID, bytes.NewReader(body))
+		req.Header = signGitHub(secret, body)
+		req.Header.Set("X-GitHub-Event", "issue_comment")
+		req.Header.Set("X-GitHub-Delivery", fmt.Sprintf("inflight-del-%d", i))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			hs1.writeMu.Unlock()
+			t.Fatalf("inflight ingress %d: %v", i, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusAccepted {
+			hs1.writeMu.Unlock()
+			t.Fatalf("inflight ingress %d status = %d", i, resp.StatusCode)
+		}
+	}
+
+	leaseDeadline := time.Now().Add(3 * time.Second)
+	for {
+		svc.mu.Lock()
+		leased := false
+		if h := svc.hosts[hostID]; h != nil {
+			for _, item := range h.queue.items {
+				if item.leaseID != 0 {
+					leased = true
+					break
+				}
+			}
+		}
+		svc.mu.Unlock()
+		if leased {
+			break
+		}
+		if time.Now().After(leaseDeadline) {
+			hs1.writeMu.Unlock()
+			t.Fatal("timed out waiting for conn1 pump to lease envelopes")
+		}
+		runtime.Gosched()
+	}
+
+	// Connect conn2 (detaching and closing hs1 without acquiring hs1.writeMu),
+	// then unblock hs1 so it detects closure and releases its unsent leases.
+	conn2 := dialWS()
+	defer conn2.Close()
+	hs1.writeMu.Unlock()
+	expectReplacedClose(t, conn1)
+
+	received := make(map[string]bool)
+	_ = conn2.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for len(received) < batchEvents {
+		var frame struct {
+			Type     string   `json:"type"`
+			Envelope Envelope `json:"envelope"`
+		}
+		if err := conn2.ReadJSON(&frame); err != nil {
+			t.Fatalf("conn2 read after %d/%d inflight envelopes: %v", len(received), batchEvents, err)
+		}
+		if frame.Type == "envelope" {
+			received[frame.Envelope.DeliveryID] = true
+			_ = conn2.WriteJSON(map[string]any{
+				"type":         "ack",
+				"envelope_ids": []string{frame.Envelope.EnvelopeID},
+			})
+		}
+	}
+	awaitWSReady(t, conn2)
+	if stats := svc.QueueStats(hostID); stats.Count != 0 {
+		t.Fatalf("expected queue empty after inflight handoff acks, got %d", stats.Count)
 	}
 }
 

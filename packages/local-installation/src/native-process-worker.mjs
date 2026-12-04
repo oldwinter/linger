@@ -56,6 +56,30 @@ const privateOwner = (info) =>
   process.platform === "win32" ||
   (info.uid === process.getuid?.() && !(info.mode & 0o077));
 let output;
+let logClosed = false;
+const closeLog = () => {
+  if (logClosed || !output) return;
+  logClosed = true;
+  try {
+    closeSync(output.fd);
+  } catch {
+    // Already closed.
+  }
+};
+const notifyParent = (message) => {
+  if (!process.connected || typeof process.send !== "function") return;
+  try {
+    process.send(message, () => {
+      // Parent may have disconnected or aborted before receiving the message.
+    });
+  } catch {
+    // Ignore ERR_IPC_DISCONNECTED / ERR_IPC_CHANNEL_CLOSED / EPIPE.
+  }
+};
+let parentDisconnected = !process.connected;
+process.on("disconnect", () => {
+  parentDisconnected = true;
+});
 try {
   const input = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
   let job;
@@ -67,7 +91,7 @@ try {
   } finally {
     await input.close();
   }
-  await rm(file);
+  await rm(file, { force: true });
   if (
     typeof job.executable !== "string" ||
     !Array.isArray(job.args) ||
@@ -158,11 +182,7 @@ try {
       }
       await endLeftovers(lease);
       for (const stream of streams) stream.flush();
-      try {
-        closeSync(output.fd);
-      } catch {
-        // Already closed.
-      }
+      closeLog();
       process.exit(0);
     })();
     return termCleanupPromise;
@@ -248,8 +268,7 @@ try {
   let run = launch();
   activeRun = run;
   await run.spawned;
-  process.send?.("ready");
-  process.on("disconnect", () => {});
+  notifyParent("ready");
   note(`started pid=${run.child.pid}`);
   const policy = job.restart;
   const exits = [];
@@ -386,16 +405,55 @@ try {
     // descendant (including separate groups on POSIX and the full tree on
     // Windows), so flush and exit immediately instead of running a slow
     // process-table scan before exiting.
-    closeSync(output.fd);
+    closeLog();
     process.exit(0);
   }
+  const waitForParentDisconnectOrExit = () => {
+    if (
+      parentDisconnected ||
+      !process.connected ||
+      termRequested ||
+      stopRequested()
+    ) {
+      closeLog();
+      process.exit(0);
+    }
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(deadlineTimer);
+      clearInterval(stopTimer);
+      process.off("disconnect", finish);
+      closeLog();
+      process.exit(0);
+    };
+    process.once("disconnect", finish);
+    const stopTimer = setInterval(() => {
+      if (
+        parentDisconnected ||
+        !process.connected ||
+        termRequested ||
+        stopRequested()
+      ) {
+        finish();
+      }
+    }, 50);
+    stopTimer.unref?.();
+    const deadlineTimer = setTimeout(finish, 30_000);
+    deadlineTimer.unref?.();
+  };
   const check = async () => {
+    if (termRequested || stopRequested()) {
+      closeLog();
+      process.exit(0);
+    }
     try {
       // Air and other watchers create new groups. Their inherited lease
       // keeps ownership provable even after their original parent exits.
       if (!(await nativeLeaseProcesses(lease)).length) {
-        closeSync(output.fd);
-        process.exit(0);
+        waitForParentDisconnectOrExit();
+        return;
       }
     } catch {
       /* Keep the owner alive when group membership is uncertain. */
@@ -404,7 +462,7 @@ try {
   };
   void check();
 } catch {
-  process.send?.("failed");
-  await output?.close().catch(() => {});
+  notifyParent("failed");
+  if (!logClosed) await output?.close().catch(() => {});
   process.exit(1);
 }

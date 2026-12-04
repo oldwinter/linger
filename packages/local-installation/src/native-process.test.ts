@@ -16,6 +16,9 @@ import { closeSync, openSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 const failure = vi.hoisted(() => ({ file: "" }));
+const atomicHooks = vi.hoisted(
+  () => new Map<string, (contents: string) => Promise<void> | void>(),
+);
 vi.mock("./private-files.js", async (original) => {
   const actual = await original<typeof import("./private-files.js")>();
   return {
@@ -24,6 +27,11 @@ vi.mock("./private-files.js", async (original) => {
       if (file === failure.file) {
         await new Promise((resolve) => setTimeout(resolve, 200));
         throw new Error("fixture persistence failed");
+      }
+      const hook = atomicHooks.get(file);
+      if (hook) {
+        atomicHooks.delete(file);
+        await hook(contents);
       }
       return actual.atomicPrivate(file, contents);
     },
@@ -984,6 +992,109 @@ test.for([
         `^\\[linger-supervisor\\] web exited code=2 signal=null uptime_ms=\\d+ restart=no reason=${reason}$`,
       ),
     );
+  },
+);
+test("handles a service that exits immediately before identity verification and disconnect finish", async (context) => {
+  const { expect } = context;
+  const root = await fixture(context);
+  await startNativeProcess({
+    root,
+    name: "web",
+    executable: process.execPath,
+    args: ["-e", "process.exit(2)"],
+    cwd: root,
+    env: process.env,
+    restartOnExit: fastRestart,
+  });
+  await expect
+    .poll(() => inspectNativeProcess(root, "web"))
+    .toMatchObject({ running: false });
+  expect((await supervisorLines(root)).at(-1)).toMatch(
+    /^\[linger-supervisor\] web exited code=2 signal=null uptime_ms=\d+ restart=no reason=startup$/,
+  );
+});
+test("does not throw ERR_IPC_DISCONNECTED when supervisor exits and disconnects IPC before record write finishes", async (context) => {
+  const { expect } = context;
+  const root = await fixture(context);
+  const recordPath = path.join(root, "native", "processes", "web.json");
+  let hookRan = false;
+  atomicHooks.set(recordPath, async (contents) => {
+    hookRan = true;
+    const { pid } = JSON.parse(contents) as { pid: number };
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Already exited.
+    }
+    if (!windows) {
+      await expect.poll(() => exited(pid)).toBe(true);
+    } else {
+      await expect
+        .poll(() => {
+          try {
+            process.kill(pid, 0);
+            return false;
+          } catch {
+            return true;
+          }
+        })
+        .toBe(true);
+    }
+    // Allow libuv to process IPC pipe EOF so child.connected is false before
+    // startNativeProcess reaches disconnectChild(child).
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  });
+  try {
+    const started = await startNativeProcess({
+      root,
+      name: "web",
+      executable: process.execPath,
+      args: ["-e", "process.exit(2)"],
+      cwd: root,
+      env: process.env,
+      restartOnExit: fastRestart,
+    });
+    expect(hookRan).toBe(true);
+    expect(started.running).toBe(true);
+    expect(started.pid).toBeGreaterThan(0);
+    await expect
+      .poll(() => inspectNativeProcess(root, "web"))
+      .toMatchObject({ running: false });
+  } finally {
+    atomicHooks.delete(recordPath);
+  }
+});
+posix(
+  "stops persisted supervisor cleanly when AbortSignal fires during record write",
+  async (context) => {
+    const { expect } = context;
+    const root = await fixture(context);
+    const recordPath = path.join(root, "native", "processes", "web.json");
+    const controller = new AbortController();
+    let supervisorPid = 0;
+    atomicHooks.set(recordPath, (contents) => {
+      supervisorPid = (JSON.parse(contents) as { pid: number }).pid;
+      controller.abort(new Error("aborted during record write"));
+    });
+    try {
+      await expect(
+        startNativeProcess({
+          root,
+          name: "web",
+          executable: process.execPath,
+          args: ["-e", "setInterval(()=>{},1000)"],
+          cwd: root,
+          env: process.env,
+          signal: controller.signal,
+        }),
+      ).rejects.toThrow("aborted during record write");
+      expect(supervisorPid).toBeGreaterThan(0);
+      await expect.poll(() => exited(supervisorPid)).toBe(true);
+      expect((await inspectNativeProcess(root, "web")).running).toBe(false);
+      expect(await readdir(path.join(root, "native", "processes"))).toEqual([]);
+    } finally {
+      atomicHooks.delete(recordPath);
+    }
   },
 );
 posix("names the folders a running process starts from", async (context) => {
