@@ -1317,7 +1317,11 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
 
     await f.invoke(IPC.windowShowAndFocus);
     expect(f.windows.show).toHaveBeenCalledOnce();
-    expect(focusApp).toHaveBeenCalledWith({ steal: true });
+    if (process.platform === "darwin") {
+      expect(focusApp).toHaveBeenCalledWith({ steal: true });
+    } else {
+      expect(focusApp).not.toHaveBeenCalled();
+    }
 
     expect(() =>
       f.invoke(IPC.windowShowAndFocus, "https://evil.example.com"),
