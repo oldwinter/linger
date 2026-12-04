@@ -15,6 +15,7 @@ const loadable = [
   "create_task",
   "create_team_md",
   "delete_routine",
+  "dispatch_agent",
   "enable_routine",
   "execute_app_tool",
   "get_account_profile",

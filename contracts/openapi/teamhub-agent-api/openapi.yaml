@@ -1058,6 +1058,47 @@ paths:
           $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
         default:
           $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+  /api/agent/v1/agents/dispatch:
+    post:
+      tags: [Agent Business API]
+      operationId: dispatchAgent
+      summary: Dispatch work directly to a same-Sponsor specialist General Agent
+      description: >-
+        Authorizes a Room Meta Context where the Sponsor is an active member. In mode=direct (default),
+        ensures the target specialist Agent's Direct Room with the Sponsor and posts an attributed
+        Coordinator message mentioning the target Agent so it wakes immediately in its own chat.
+        In mode=task, starts a delegated background Task executing under the target specialist Agent's
+        identity and reporting back to the calling Coordinator.
+      security:
+        - agentBearer: []
+      x-deadline-ms: 15000
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-collaboration.yaml#/components/schemas/AgentDispatchRequest"
+      responses:
+        "200":
+          description: The specialist Agent was woken in its Direct Room or assigned a running Task.
+          content:
+            application/json:
+              schema:
+                $ref: "../components/agent-collaboration.yaml#/components/schemas/AgentDispatchResponse"
+        "400":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+        "401":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+        "403":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+        "404":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+        "409":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+        "503":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+        default:
+          $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
   /api/agent/v1/agents/get:
     post:
       tags: [Agent Business API]
@@ -1508,6 +1549,8 @@ paths:
     $ref: "../paths/agent-mcp-servers.yaml#/list"
   /api/agent/v1/look-around/config:
     $ref: "../paths/agent-look-around.yaml#/config"
+  /api/agent/v1/look-around/run:
+    $ref: "../paths/agent-look-around.yaml#/run"
   /api/agent/v1/look-around/suggestions:
     $ref: "../paths/agent-look-around.yaml#/suggestions"
   /api/agent/v1/external-channels/askers/query:

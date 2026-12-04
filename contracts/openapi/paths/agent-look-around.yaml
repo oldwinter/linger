@@ -1,25 +1,43 @@
 config:
   get:
     operationId: getAgentCliLookAroundConfig
-    summary: Read the calling Agent's Look Around configuration and schedule health.
+    summary: Read the calling Agent's (or a same-Sponsor specialist Agent's) Look Around configuration and schedule health.
     security:
       - agentBearer: []
+    parameters:
+      - name: agent_id
+        in: query
+        required: false
+        description: Optional active General Agent actor ID owned by the same Sponsor (requires Sponsor active in caller's Room).
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
     responses:
       "200":
-        description: Calling Agent's Look Around configuration.
+        description: Target Agent's Look Around configuration.
         content:
           application/json:
             schema:
               $ref: "../components/look-around.yaml#/components/schemas/AgentLookAroundConfig"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
       "401":
         $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
       "403":
         $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
   patch:
     operationId: updateAgentCliLookAroundConfig
-    summary: Update the calling Agent's Look Around configuration from its Meta context.
+    summary: Update the calling Agent's (or a same-Sponsor specialist Agent's) Look Around configuration from Meta context.
     security:
       - agentBearer: []
+    parameters:
+      - name: agent_id
+        in: query
+        required: false
+        description: Optional active General Agent actor ID owned by the same Sponsor (requires Sponsor active in caller's Room).
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
     requestBody:
       required: true
       content:
@@ -39,11 +57,44 @@ config:
         $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
       "403":
         $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+
+run:
+  post:
+    operationId: triggerAgentCliLookAroundRun
+    summary: Trigger an on-demand read-only Look Around sweep for the calling Agent or a same-Sponsor specialist Agent.
+    security:
+      - agentBearer: []
+    parameters:
+      - name: agent_id
+        in: query
+        required: false
+        description: Optional active General Agent actor ID owned by the same Sponsor (requires Sponsor active in caller's Room).
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
+    responses:
+      "202":
+        description: On-demand Look Around sweep accepted and dispatched.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/look-around.yaml#/components/schemas/AgentLookAroundRunResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
 
 suggestions:
   get:
     operationId: listAgentCliLookAroundSuggestions
-    summary: List Look Around suggestions queued for the calling Agent.
+    summary: List Look Around suggestions queued for the calling Agent or a same-Sponsor specialist Agent.
     security:
       - agentBearer: []
     parameters:
@@ -53,6 +104,12 @@ suggestions:
         schema:
           type: string
           enum: [open, promoted, dismissed, snoozed, all]
+      - name: agent_id
+        in: query
+        required: false
+        description: Optional active General Agent actor ID owned by the same Sponsor (requires Sponsor active in caller's Room).
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
     responses:
       "200":
         description: Suggestions Queue for the calling Agent.

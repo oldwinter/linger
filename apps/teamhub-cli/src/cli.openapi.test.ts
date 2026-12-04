@@ -916,6 +916,15 @@ async function respond(request: Request): Promise<Response> {
         },
       ],
     });
+  if (endpoint === "/api/agent/v1/agents/dispatch" && request.method === "POST")
+    return Response.json({
+      accepted: true,
+      mode: "direct",
+      agent_id: "actor_specialist",
+      room_id: "room_direct_specialist",
+      message_id: "message_dispatch_1",
+      duplicate_request: false,
+    });
   if (
     endpoint === "/api/agent/v1/look-around/config" &&
     (request.method === "GET" || request.method === "PATCH")
@@ -938,6 +947,34 @@ async function respond(request: Request): Promise<Response> {
       policy_mode: "read_only_sweep",
       last_status: "idle",
     });
+  if (endpoint === "/api/agent/v1/look-around/run" && request.method === "POST")
+    return Response.json(
+      {
+        run_id: "lookaround_run_one",
+        status: "queued",
+        policy_mode: "read_only_sweep",
+        triggered_at: "2026-12-04T09:00:00Z",
+        config: {
+          agent_actor_id: "actor_specialist",
+          enabled: true,
+          cadence_preset: "weekdays_4h",
+          interval_hours: 4,
+          weekdays_only: true,
+          active_hours_start: 8,
+          active_hours_end: 20,
+          timezone: "UTC",
+          max_duration_sec: 600,
+          max_active_suggestions: 5,
+          featured_suggestions_limit: 3,
+          consecutive_failures: 0,
+          scope_repos: ["oldwinter/linger"],
+          scope_channels: [],
+          policy_mode: "read_only_sweep",
+          last_status: "queued",
+        },
+      },
+      { status: 202 },
+    );
   if (
     endpoint === "/api/agent/v1/look-around/suggestions" &&
     request.method === "GET"

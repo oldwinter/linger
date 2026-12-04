@@ -11,6 +11,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskdelegation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	api "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
@@ -50,6 +51,50 @@ func (a *App) writeAgentChangeError(c *gin.Context, action string, err error) bo
 		return a.writeAgentAuthError(c, action, err)
 	}
 	return true
+}
+
+func (a *App) dispatchAgent(c *gin.Context) {
+	token, ok := a.agentCommandBearer(c)
+	if !ok {
+		return
+	}
+	var request api.AgentDispatchRequest
+	if !a.decodeAgentRequest(c, &request) {
+		return
+	}
+	mode := ""
+	if request.Mode != nil {
+		mode = string(*request.Mode)
+	}
+	name := ""
+	if request.Name != nil {
+		name = *request.Name
+	}
+	result, err := a.taskDelegation.Dispatch(c.Request.Context(), token, taskdelegation.DispatchInput{
+		InvocationID: request.InvocationId,
+		AgentID:      request.AgentId,
+		Content:      request.Content,
+		Mode:         mode,
+		Name:         name,
+	})
+	if a.writeAgentTaskError(c, err) {
+		return
+	}
+	response := api.AgentDispatchResponse{
+		Accepted:         true,
+		Mode:             api.AgentDispatchResponseMode(result.Mode),
+		AgentId:          result.AgentID,
+		RoomId:           optionalNonEmptyString(result.RoomID),
+		MessageId:        optionalNonEmptyString(result.MessageID),
+		TaskId:           optionalNonEmptyString(result.TaskID),
+		DuplicateRequest: result.Replay,
+	}
+	if result.Status != "" {
+		status := api.AgentDispatchResponseStatus(result.Status)
+		response.Status = &status
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, response)
 }
 
 func (a *App) getAgent(c *gin.Context) {

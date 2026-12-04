@@ -154,6 +154,7 @@ function taskCheck(result: Json): string {
   const links = (task.external_links as Json[] | undefined) ?? [];
   return [
     `Task: ${singleLine(task.name)} (${singleLine(task.task_id)})`,
+    ...optionalLine("Assignee", task.assignee_agent_id),
     `Status: ${singleLine(task.status)}${task.reason === undefined ? "" : ` (${singleLine(task.reason)})`} since ${singleLine(task.status_since)}`,
     ...optionalLine("State", task.state),
     ...optionalLine("Wait reason", task.wait_reason),
@@ -247,6 +248,25 @@ export function renderBusinessResult(command: string, result: Json): string {
     return result.room_id === undefined
       ? `Created Agent ${singleLine(result.actor_id)}.`
       : `Created Agent ${singleLine(result.actor_id)} in Room ${singleLine(result.room_id)}. Wake it with an Agent reference in that Room.`;
+  }
+  if (command === "agent dispatch") {
+    if (result.mode === "task")
+      return [
+        result.duplicate_request
+          ? "Task already dispatched"
+          : "Dispatched Task to specialist Agent",
+        `Agent ID: ${singleLine(result.agent_id)}`,
+        `Task ID: ${singleLine(result.task_id)}`,
+        ...optionalLine("Status", result.status),
+      ].join("\n");
+    return [
+      result.duplicate_request
+        ? "Dispatch already sent"
+        : "Dispatched specialist Agent in its Direct Room",
+      `Agent ID: ${singleLine(result.agent_id)}`,
+      ...optionalLine("Room ID", result.room_id),
+      ...optionalLine("Message ID", result.message_id),
+    ].join("\n");
   }
   if (command === "agent templates") {
     const items = result.items as Json[];
@@ -356,6 +376,7 @@ export function renderBusinessResult(command: string, result: Json): string {
         ? "Task already created"
         : "Task created and running",
       `Task ID: ${String(result.task_id)}`,
+      ...optionalLine("Assignee", result.assignee_agent_id),
     ].join("\n");
   if (command === "task send")
     return [
@@ -428,6 +449,7 @@ export function renderBusinessResult(command: string, result: Json): string {
     const action = command.slice("routine ".length);
     return [
       `${action === "run" ? "Posted routine instruction" : action === "create" || action === "watch-pr" ? "Created routine" : action === "pause" ? "Paused routine" : action === "update" ? "Updated routine" : "Enabled routine"} ${String(routine.id)}`,
+      ...optionalLine("Room ID", routine.room_id),
       `Name: ${String(routine.name)}`,
       `Enabled: ${String(routine.enabled)}`,
       `Schedule: ${schedule(routine)}`,

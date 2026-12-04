@@ -144,9 +144,9 @@ func AppendSubscribedTaskInput(ctx context.Context, queries *store.Queries, inpu
 			ExecutionRevision: snapshot.TaskExecutionRevision.Int64,
 		}, nil
 	}
-	if status != "running" && input.MaxRunningTasks > 0 && snapshot.CoordinatorActorID.Valid && snapshot.CoordinatorActorID.String != "" {
+	if status != "running" && input.MaxRunningTasks > 0 && snapshot.ResultAgentActorID != "" {
 		running, err := queries.CountRunningDelegatedTasksForAgent(ctx, store.CountRunningDelegatedTasksForAgentParams{
-			TenantID: snapshot.TenantID, AgentActorID: snapshot.CoordinatorActorID.String,
+			TenantID: snapshot.TenantID, AgentActorID: snapshot.ResultAgentActorID,
 		})
 		if err != nil {
 			return TaskInputResult{}, err
@@ -182,7 +182,11 @@ func appendDelegatedTaskInput(
 ) (TaskInputResult, error) {
 	generation := snapshot.TaskExecutionGeneration.Int64
 	status := snapshot.TaskExecutionStatus.String
-	author, err := queries.GetActor(ctx, store.GetActorParams{ID: snapshot.ResultAgentActorID, TenantID: snapshot.TenantID})
+	authorActorID := snapshot.ResultAgentActorID
+	if snapshot.CoordinatorActorID.Valid && snapshot.CoordinatorActorID.String != "" {
+		authorActorID = snapshot.CoordinatorActorID.String
+	}
+	author, err := queries.GetActor(ctx, store.GetActorParams{ID: authorActorID, TenantID: snapshot.TenantID})
 	if err != nil {
 		return TaskInputResult{}, err
 	}

@@ -1,16 +1,17 @@
 -- name: GetDelegatedTaskForCoordinator :one
 -- Only the Meta of the Task's origin Room sees and manages it, so
--- a Task is addressed by its Agent and its origin Room together.
+-- a Task is addressed by its Coordinator Agent and its origin Room together.
 SELECT item.id AS task_id,item.tenant_id,item.title,item.created_at,
        item.state,item.wait_reason,item.wake_source,item.snoozed_until,item.external_links,
        item.task_execution_generation::bigint AS generation,
+       generation.result_agent_actor_id AS assignee_agent_id,
        sqlc.arg(origin_room_id)::text AS origin_room_id,
        COALESCE(work_room.room_id,'')::text AS work_room_id
 FROM work_items item
 JOIN task_execution_generations generation
   ON generation.task_id=item.id AND generation.tenant_id=item.tenant_id
  AND generation.generation=item.task_execution_generation
- AND generation.result_agent_actor_id=sqlc.arg(agent_actor_id)::text
+ AND COALESCE(generation.coordinator_actor_id,generation.result_agent_actor_id)=sqlc.arg(agent_actor_id)::text
 
 LEFT JOIN work_item_room_links work_room
   ON work_room.work_item_id=item.id AND work_room.tenant_id=item.tenant_id
@@ -25,6 +26,7 @@ WHERE item.id=sqlc.arg(task_id)::text
 -- name: ListDelegatedTasksForCoordinator :many
 SELECT item.id AS task_id,item.title,item.created_at,
        item.state,item.wait_reason,item.wake_source,item.snoozed_until,item.external_links,
+       generation.result_agent_actor_id AS assignee_agent_id,
        COALESCE(item.task_execution_status,'')::text AS status,
        COALESCE(item.task_execution_reason_code,'')::text AS reason_code,
        item.task_execution_updated_at::timestamptz AS updated_at
@@ -32,7 +34,7 @@ FROM work_items item
 JOIN task_execution_generations generation
   ON generation.task_id=item.id AND generation.tenant_id=item.tenant_id
  AND generation.generation=item.task_execution_generation
- AND generation.result_agent_actor_id=sqlc.arg(agent_actor_id)::text
+ AND COALESCE(generation.coordinator_actor_id,generation.result_agent_actor_id)=sqlc.arg(agent_actor_id)::text
 
 WHERE item.tenant_id=sqlc.arg(tenant_id)::text
   AND item.kind='task'

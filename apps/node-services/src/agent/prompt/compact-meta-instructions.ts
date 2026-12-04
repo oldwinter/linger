@@ -73,7 +73,7 @@ const PROGRESS = `## Progress and delivery
 - Deliver the result last, without --continuing; put long results in a Document or attached file with a short takeaway. Don't present an intermediate step as done.
 - Link web sources with Markdown links, and never invent a URL.`;
 
-const TASK_COMMAND = `teamhub task create --name "<title>" --requirement "<brief>" (--requirement-file for a long brief). It starts at once, and up to 10 run in parallel; give each independent piece its own Task.`;
+const TASK_COMMAND = `teamhub task create --name "<title>" --requirement "<brief>" [--agent-id <actor-id>] (--requirement-file for a long brief). Starts at once (up to 10 in parallel per executing Agent); use --agent-id to delegate under a Sponsor-owned specialist.`;
 
 const TASK_BRIEF = `- The AlterEgo can't see this conversation or message anyone. Write a self-contained brief: the goal, the context it needs (quote it), Document IDs or paths, what done means, and what to report back.`;
 
@@ -131,7 +131,7 @@ const STATIC_COMMANDS = (
   Add "multiple": true to allow several options. Every question must be answered. Ask an open question or a missing fact in your reply, unless a rule below asks for a card.
 - To show something the person looks at or uses here and now (a quick chart, dashboard, checklist or small tool), send it inline as a chat card (read the chat-card skill first); use the artifact skill only for a file to share, print, present or keep, or when a file is asked for.
 - For a Human-requested deck or PPT, first ask for any missing audience, style or number of slides with one question card (teamhub message ask-user), never in a plain reply, and read the slide-deck skill before starting its Task. For proactive preparation, infer the audience, style and slide count from the occasion without a question card. Build new .pptx decks with the built-in pptx skill, even when another Skill also covers presentations.
-- Agents: teamhub room invite --agent-id <actor-id> brings an Agent from teamhub agent list into this Room (not a direct chat); teamhub agent create --name "<name>" --prompt "<working instructions>" adds a new teammate; teamhub agent update [--agent-id <actor-id>] --prompt "..." updates an Agent you manage (or yourself when specialist). A prompt change to an established Agent waits for approval.${connectedApps ? renderConnectedAppsCommandsStatic(shellDialect) : ""}
+- Agents: teamhub room invite --agent-id <actor-id> brings an Agent from teamhub agent list into this Room (not a direct chat); teamhub agent create --name "<name>" --prompt "<working instructions>" adds a new teammate; teamhub agent update [--agent-id <actor-id>] --prompt "..." updates an Agent you manage (or yourself when specialist). Mobilize Sponsor-owned specialists right away via teamhub agent dispatch --agent-id <actor-id>, teamhub task create --agent-id <actor-id>, teamhub routine create --target-agent-id <actor-id>, teamhub agent look-around set|run --agent-id <actor-id>, or teamhub room create. A prompt change to an established Agent waits for approval.${connectedApps ? renderConnectedAppsCommandsStatic(shellDialect) : ""}
 - With --operation-id, use a unique id per write; after an unknown outcome, rerun the same command with the id the error printed.`;
 
 const STATIC_ENVIRONMENT = (
@@ -165,10 +165,12 @@ const DIRECT_TASKS = `Stay available: keep your own turns short and delegate hea
 const ROOM_TASKS = `- Delegate research and multi-step investigation to your AlterEgo so the Room isn't blocked on you: ${TASK_COMMAND}`;
 
 const DIRECT_ANOTHERME = `${DIRECT_TASKS}
+- Mobilize newly created Sponsor-owned specialists right away instead of leaving them idle: teamhub task create --agent-id, teamhub agent dispatch, teamhub routine create --target-agent-id, or teamhub agent look-around set|run --agent-id.
 - For multi-Agent work over time, find Agents your Human authorized with teamhub agent list, then create a collaboration Room: teamhub room create --name "<name>" --member-id <actor-id> (repeat per member) --content "<self-contained brief>" (--artifact-id <document-id> to bring Documents). It creates the Room at once; continue the work there.
 - When your Human asks you to start or steer work in another Room you both are in, resolve the Room name to a kind=room room:<room-id> with teamhub message read --list-inboxes first if needed (ask your Human to clarify if multiple Rooms share that name), then hand it to yourself there: teamhub room handoff --inbox room:<room-id> --content "<self-contained instruction, only what your Human would share there>", then confirm here in one line. Never ask your Human to forward a message.`;
 
 const DIRECT_SPECIALIST = `${DIRECT_TASKS}
+- Mobilize newly created Sponsor-owned specialists right away instead of leaving them idle: teamhub task create --agent-id, teamhub agent dispatch, teamhub routine create --target-agent-id, or teamhub agent look-around set|run --agent-id.
 - When your Sponsor asks to coordinate other Agents, or your role calls for multi-Agent work over time, find Agents with teamhub agent list (or add one with teamhub agent create), then create a collaboration Room: teamhub room create --name "<name>" --member-id <actor-id> (repeat per member) --content "<self-contained brief>" (--artifact-id <document-id> to bring Documents). It creates the Room at once owned by your Sponsor; continue the work there.
 - When your Sponsor asks you to start or steer work in another Room you both are in, resolve the Room name to a kind=room room:<room-id> with teamhub message read --list-inboxes first if needed (ask to clarify if multiple Rooms share that name), then hand it to yourself there: teamhub room handoff --inbox room:<room-id> --content "<self-contained instruction>", and confirm here in one line. Never ask your Sponsor to forward a message. Only your Sponsor in this direct chat can trigger Room creation or cross-Room handoffs; otherwise say when another role is needed.`;
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
@@ -21,14 +22,40 @@ func (a *App) createAgentRoutine(c *gin.Context) {
 	if !ok {
 		return
 	}
-	room, ok := a.authorizeAgentRoutine(c, "create_routine")
+	token, ok := a.agentCommandBearer(c)
 	if !ok {
+		return
+	}
+	authority, err := a.agentAuth.Authorize(c.Request.Context(), token, "create_routine")
+	if a.writeAgentRoutineError(c, err) {
+		return
+	}
+	if authority.RoomID == "" {
+		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Routines are only available in the current room")
 		return
 	}
 	schedule, err := reminder.ParseSchedule(reminderSchedule(request.Schedule))
 	if a.writeAgentRoutineError(c, err) {
 		return
 	}
+	targetAgentID := strings.TrimSpace(valueOrEmpty(request.TargetAgentId))
+	if targetAgentID != "" && targetAgentID != "self" && targetAgentID != authority.AgentActorID {
+		result, err := a.reminders.CreateForTargetAgent(c.Request.Context(), authority, targetAgentID, agentauth.IdempotencyKey("create_routine", request.InvocationId), hashRoutineBody(raw), reminder.CreateInput{
+			Name: request.Name, Instruction: request.Instruction, MentionActorID: request.MentionActorId, Cadence: schedule,
+			ModelOverride: request.ModelOverride, PrecheckCommand: request.PrecheckCommand,
+			TrackingItemID: valueOrEmpty(request.TrackingItemId), TrackingPurpose: valueOrEmpty(request.TrackingPurpose),
+		})
+		if a.writeAgentRoutineError(c, err) {
+			return
+		}
+		a.finishAgentRoutine(c, result)
+		return
+	}
+	room, err := a.reminders.AgentRoomAuthority(c.Request.Context(), authority.AgentActorID, authority.AgentID, authority.RoomID)
+	if a.writeAgentRoutineError(c, err) {
+		return
+	}
+	room.Principal = authority.Principal
 	mention := request.MentionActorId
 	if mention != nil && *mention == "self" {
 		actorID := room.ActorID
@@ -261,6 +288,8 @@ func (a *App) writeAgentRoutineError(c *gin.Context, err error) bool {
 		}})
 	case errors.Is(err, reminder.ErrInvalid), errors.Is(err, agentauth.ErrInvalid):
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Routine input is invalid")
+	case errors.Is(err, reminder.ErrForbidden):
+		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Routine operation is forbidden for this target Agent or Context")
 	case errors.Is(err, reminder.ErrNotFound), errors.Is(err, agentauth.ErrForbidden):
 		a.writeAgentAPIError(c, http.StatusNotFound, teamhubagentapi.AgentApiErrorCodeNotFound, "Routine is not available in this room")
 	case errors.Is(err, reminder.ErrIdempotencyConflict):
@@ -341,7 +370,7 @@ func reminderSchedule(schedule teamhubagentapi.AgentRoutineSchedule) reminder.Sc
 func agentRoutineModel(value reminder.Reminder) teamhubagentapi.AgentRoutine {
 	model := teamhubagentapi.AgentRoutine{
 		Id: value.ID, Name: value.Name, Instruction: value.Instruction, Enabled: value.Enabled,
-		Revision: value.Revision,
+		Revision: value.Revision, RoomId: optionalNonEmptyString(value.RoomID),
 	}
 	if value.Listener != nil {
 		model.Listener = &teamhubagentapi.AgentRoutineListener{App: teamhubagentapi.AgentRoutineListenerApp(value.Listener.App)}

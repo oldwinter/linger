@@ -16,6 +16,9 @@ export async function loadAgentCommandSchema(
     case "create_agent":
       return (await import("./domains/collaboration/tools/agents.js"))
         .createAgentSchema;
+    case "dispatch_agent":
+      return (await import("./domains/collaboration/tools/agents.js"))
+        .dispatchAgentSchema;
     case "create_document":
       return (await import("./domains/collaboration/tools/document-tools.js"))
         .createDocumentSchema;

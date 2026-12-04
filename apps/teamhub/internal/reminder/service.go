@@ -115,16 +115,25 @@ func (s *Service) List(ctx context.Context, authority Authority, cursor string, 
 	return page, nil
 }
 
-// Create adds a Routine to a Room. A Tracking Item link must name an item of
-// the Human the calling AnotherMe represents, so only Agents can make one.
-func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string, requestHash []byte, input CreateInput) (Result, error) {
+type normalizedCreateInput struct {
+	name            string
+	instruction     string
+	cadence         Cadence
+	modelOverride   *string
+	precheckCommand *string
+	enabled         bool
+	trackingID      pgtype.Text
+	trackingPurpose pgtype.Text
+}
+
+func (s *Service) normalizeCreateInput(input CreateInput) (normalizedCreateInput, error) {
 	name, err := normalizeName(input.Name)
 	if err != nil {
-		return Result{}, err
+		return normalizedCreateInput{}, err
 	}
 	instruction, err := normalizePrompt(input.Instruction)
 	if err != nil {
-		return Result{}, err
+		return normalizedCreateInput{}, err
 	}
 	if input.Cadence.Kind == "once_wait" && input.Cadence.RunAt == nil {
 		deadline := s.currentTime().Add(DefaultOnceWaitTTL).Truncate(time.Second)
@@ -132,59 +141,78 @@ func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string,
 	}
 	cadence, err := validateCadence(input.Cadence)
 	if err != nil {
-		return Result{}, err
+		return normalizedCreateInput{}, err
 	}
 	modelOverride, err := normalizeModelOverride(input.ModelOverride)
 	if err != nil {
-		return Result{}, err
+		return normalizedCreateInput{}, err
 	}
 	precheckCommand, err := normalizePrecheckCommand(input.PrecheckCommand)
 	if err != nil {
-		return Result{}, err
+		return normalizedCreateInput{}, err
 	}
 	enabled := input.Enabled == nil || *input.Enabled
 	var trackingID, trackingPurpose pgtype.Text
 	if input.TrackingItemID != "" || input.TrackingPurpose != "" {
 		purpose := strings.TrimSpace(input.TrackingPurpose)
 		if input.TrackingItemID == "" || purpose == "" || utf8.RuneCountInString(purpose) > 500 {
-			return Result{}, ErrInvalid
+			return normalizedCreateInput{}, ErrInvalid
 		}
 		trackingID = pgtype.Text{String: input.TrackingItemID, Valid: true}
 		trackingPurpose = pgtype.Text{String: purpose, Valid: true}
+	}
+	return normalizedCreateInput{
+		name:            name,
+		instruction:     instruction,
+		cadence:         cadence,
+		modelOverride:   modelOverride,
+		precheckCommand: precheckCommand,
+		enabled:         enabled,
+		trackingID:      trackingID,
+		trackingPurpose: trackingPurpose,
+	}, nil
+}
+
+// Create adds a Routine to a Room. A Tracking Item link must name an item of
+// the Human the calling AnotherMe represents, so only Agents can make one.
+func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string, requestHash []byte, input CreateInput) (Result, error) {
+	normalized, err := s.normalizeCreateInput(input)
+	if err != nil {
+		return Result{}, err
 	}
 	room := func(*store.Queries) (string, error) { return roomID, nil }
 	return s.write(ctx, caller, "createRoutine:"+roomID, key, requestHash, room, func(ctx context.Context, tx pgx.Tx, queries *store.Queries, authority Authority) (Result, error) {
 		if err := lockMention(ctx, queries, roomID, input.MentionActorID); err != nil {
 			return Result{}, err
 		}
-		if err := checkLimits(ctx, queries, authority, nil, cadence.Kind, enabled); err != nil {
+		if err := checkLimits(ctx, queries, authority, nil, normalized.cadence.Kind, normalized.enabled); err != nil {
 			return Result{}, err
 		}
-		if trackingID.Valid {
+		if normalized.trackingID.Valid {
 			if _, err := queries.GetAgentOwnedTrackingItem(ctx, store.GetAgentOwnedTrackingItemParams{
-				ID: trackingID.String, AgentActorID: authority.ActorID,
+				ID: normalized.trackingID.String, AgentActorID: authority.ActorID,
 			}); err != nil {
 				return Result{}, notFound(err)
 			}
 		}
-		next, err := upcomingRun(cadence, enabled, s.currentTime())
+		next, err := upcomingRun(normalized.cadence, normalized.enabled, s.currentTime())
 		if err != nil {
 			return Result{}, err
 		}
 		record, err := queries.CreateRoomReminder(ctx, store.CreateRoomReminderParams{
 			ID: ids.New("routine"), TenantID: authority.TenantID, RoomID: roomID,
-			CreatedByActorID: authority.ActorID, Name: name, Instruction: instruction, MentionActorID: optionalText(input.MentionActorID),
-			CadenceKind: optionalText(&cadence.Kind), Timezone: routineTimezone(cadence), Hour: optionalInt4(cadence.Hour),
-			Minute: optionalInt4(cadence.Minute), Weekdays: cadence.Weekdays,
-			IntervalMinutes: optionalInt4(cadence.IntervalMinutes), RunAt: optionalTimestamptz(cadence.RunAt),
-			CronExpression: optionalNonEmptyText(cadence.CronExpression),
-			ModelOverride:  optionalText(modelOverride), PrecheckCommand: optionalText(precheckCommand),
-			WaitEventSource: optionalNonEmptyText(cadence.WaitEventSource),
-			WaitEventKey:    optionalNonEmptyText(cadence.WaitEventKey),
-			WaitEventKinds:  cadence.WaitEventKinds,
-			Enabled:         enabled,
+			CreatedByActorID: authority.ActorID, Name: normalized.name, Instruction: normalized.instruction, MentionActorID: optionalText(input.MentionActorID),
+			CadenceKind: optionalText(&normalized.cadence.Kind), Timezone: routineTimezone(normalized.cadence), Hour: optionalInt4(normalized.cadence.Hour),
+			Minute: optionalInt4(normalized.cadence.Minute), Weekdays: normalized.cadence.Weekdays,
+			IntervalMinutes: optionalInt4(normalized.cadence.IntervalMinutes), RunAt: optionalTimestamptz(normalized.cadence.RunAt),
+			CronExpression: optionalNonEmptyText(normalized.cadence.CronExpression),
+			ModelOverride:  optionalText(normalized.modelOverride), PrecheckCommand: optionalText(normalized.precheckCommand),
+			WaitEventSource: optionalNonEmptyText(normalized.cadence.WaitEventSource),
+			WaitEventKey:    optionalNonEmptyText(normalized.cadence.WaitEventKey),
+			WaitEventKinds:  normalized.cadence.WaitEventKinds,
+			Enabled:         normalized.enabled,
 			NextRunAt:       optionalTimestamptz(next),
-			TrackingItemID:  trackingID, TrackingPurpose: trackingPurpose,
+			TrackingItemID:  normalized.trackingID, TrackingPurpose: normalized.trackingPurpose,
 		})
 		if err != nil {
 			return Result{}, err

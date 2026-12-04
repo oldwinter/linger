@@ -158,7 +158,7 @@ WHERE item.tenant_id=$1::text
   AND item.kind='task'
   AND item.archived_at IS NULL
   AND item.task_execution_status='running'
-  AND generation.coordinator_actor_id=$2::text
+  AND generation.result_agent_actor_id=$2::text
 `
 
 type CountRunningDelegatedTasksForAgentParams struct {
@@ -166,7 +166,7 @@ type CountRunningDelegatedTasksForAgentParams struct {
 	AgentActorID string `json:"agent_actor_id"`
 }
 
-// One Agent may have at most a fixed number of running Tasks.
+// One executing Agent may have at most a fixed number of running Tasks.
 func (q *Queries) CountRunningDelegatedTasksForAgent(ctx context.Context, arg CountRunningDelegatedTasksForAgentParams) (int64, error) {
 	row := q.db.QueryRow(ctx, countRunningDelegatedTasksForAgent, arg.TenantID, arg.AgentActorID)
 	var column_1 int64

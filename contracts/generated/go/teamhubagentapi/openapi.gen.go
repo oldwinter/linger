@@ -308,6 +308,57 @@ func (e AgentCreationApprovalResponseStatus) Valid() bool {
 	}
 }
 
+// Defines values for AgentDispatchRequestMode.
+const (
+	AgentDispatchModeDirect AgentDispatchRequestMode = "direct"
+	AgentDispatchModeTask   AgentDispatchRequestMode = "task"
+)
+
+// Valid indicates whether the value is a known member of the AgentDispatchRequestMode enum.
+func (e AgentDispatchRequestMode) Valid() bool {
+	switch e {
+	case AgentDispatchModeDirect:
+		return true
+	case AgentDispatchModeTask:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentDispatchResponseMode.
+const (
+	AgentDispatchResponseModeDirect AgentDispatchResponseMode = "direct"
+	AgentDispatchResponseModeTask   AgentDispatchResponseMode = "task"
+)
+
+// Valid indicates whether the value is a known member of the AgentDispatchResponseMode enum.
+func (e AgentDispatchResponseMode) Valid() bool {
+	switch e {
+	case AgentDispatchResponseModeDirect:
+		return true
+	case AgentDispatchResponseModeTask:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentDispatchResponseStatus.
+const (
+	Running AgentDispatchResponseStatus = "running"
+)
+
+// Valid indicates whether the value is a known member of the AgentDispatchResponseStatus enum.
+func (e AgentDispatchResponseStatus) Valid() bool {
+	switch e {
+	case Running:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentDocumentCommentAuthorKind.
 const (
 	AgentDocumentCommentAuthorKindAgent AgentDocumentCommentAuthorKind = "agent"
@@ -502,13 +553,28 @@ func (e AgentKnowledgeSearchRequestScope) Valid() bool {
 
 // Defines values for AgentLookAroundConfigPolicyMode.
 const (
-	ReadOnlySweep AgentLookAroundConfigPolicyMode = "read_only_sweep"
+	AgentLookAroundConfigPolicyModeReadOnlySweep AgentLookAroundConfigPolicyMode = "read_only_sweep"
 )
 
 // Valid indicates whether the value is a known member of the AgentLookAroundConfigPolicyMode enum.
 func (e AgentLookAroundConfigPolicyMode) Valid() bool {
 	switch e {
-	case ReadOnlySweep:
+	case AgentLookAroundConfigPolicyModeReadOnlySweep:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentLookAroundRunResponsePolicyMode.
+const (
+	AgentLookAroundRunResponsePolicyModeReadOnlySweep AgentLookAroundRunResponsePolicyMode = "read_only_sweep"
+)
+
+// Valid indicates whether the value is a known member of the AgentLookAroundRunResponsePolicyMode enum.
+func (e AgentLookAroundRunResponsePolicyMode) Valid() bool {
+	switch e {
+	case AgentLookAroundRunResponsePolicyModeReadOnlySweep:
 		return true
 	default:
 		return false
@@ -2723,6 +2789,9 @@ type AgentCreateRoutineRequest struct {
 	PrecheckCommand *string              `json:"precheck_command,omitempty"`
 	Schedule        AgentRoutineSchedule `json:"schedule"`
 
+	// TargetAgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetAgentId *Id `json:"target_agent_id,omitempty"`
+
 	// TrackingItemId Tracking Item of the represented Human this Routine serves. Deleting the item deletes the Routine.
 	TrackingItemId *string `json:"tracking_item_id,omitempty"`
 
@@ -2730,8 +2799,11 @@ type AgentCreateRoutineRequest struct {
 	TrackingPurpose *string `json:"tracking_purpose,omitempty"`
 }
 
-// AgentCreateTaskRequest One delegated Task created and started immediately for the calling Agent's own AlterEgo. The origin Room is the caller's Room Context; no Human approval is requested.
+// AgentCreateTaskRequest One delegated Task created and started immediately for the calling Agent's own AlterEgo, or for an active General Agent owned by the same Sponsor when agent_id is set. The origin Room is the caller's Room Context; no Human approval is requested.
 type AgentCreateTaskRequest struct {
+	// AgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentId *Id `json:"agent_id,omitempty"`
+
 	// InvocationId Stable SHA-256 operation identity derived by the CLI from the Agent identity, command, and caller operation ID. Credential rotation and Runtime restarts do not change it.
 	InvocationId AgentInvocationId `json:"invocation_id"`
 
@@ -2746,6 +2818,9 @@ type AgentCreateTaskRequest struct {
 type AgentCreateTaskResponse struct {
 	// Accepted Whether TeamHub durably created the Task.
 	Accepted bool `json:"accepted"`
+
+	// AssigneeAgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AssigneeAgentId *Id `json:"assignee_agent_id,omitempty"`
 
 	// DuplicateRequest True only when TeamHub recovered a prior committed invocation.
 	DuplicateRequest bool `json:"duplicate_request"`
@@ -2839,6 +2914,60 @@ type AgentDeleteRoutineResponse struct {
 	// RoutineId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	RoutineId Id `json:"routine_id"`
 }
+
+// AgentDispatchRequest Dispatch work immediately to an active General Agent owned by the calling Agent's Sponsor, either by waking it in its own Direct Room with the Sponsor (mode=direct) or by starting a background Task under its specialist identity (mode=task).
+type AgentDispatchRequest struct {
+	// AgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentId Id `json:"agent_id"`
+
+	// Content Self-contained instruction or brief for the target Specialist Agent.
+	Content string `json:"content"`
+
+	// InvocationId Stable SHA-256 operation identity derived by the CLI from the Agent identity, command, and caller operation ID. Credential rotation and Runtime restarts do not change it.
+	InvocationId AgentInvocationId `json:"invocation_id"`
+
+	// Mode direct wakes the Specialist Agent in its own Direct Room with the Sponsor; task starts a background Task under the Specialist Agent's identity that reports back to the Coordinator.
+	Mode *AgentDispatchRequestMode `json:"mode,omitempty"`
+
+	// Name Optional Task title used when mode is task (auto-derived from content when omitted).
+	Name *string `json:"name,omitempty"`
+}
+
+// AgentDispatchRequestMode direct wakes the Specialist Agent in its own Direct Room with the Sponsor; task starts a background Task under the Specialist Agent's identity that reports back to the Coordinator.
+type AgentDispatchRequestMode string
+
+// AgentDispatchResponse Dispatch receipt for waking a Specialist Agent or delegating a Task to it.
+type AgentDispatchResponse struct {
+	// Accepted Whether TeamHub accepted the dispatch.
+	Accepted bool `json:"accepted"`
+
+	// AgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentId Id `json:"agent_id"`
+
+	// DuplicateRequest True only when TeamHub recovered a prior committed invocation.
+	DuplicateRequest bool `json:"duplicate_request"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId *Id `json:"message_id,omitempty"`
+
+	// Mode Delivery mode executed for the dispatch.
+	Mode AgentDispatchResponseMode `json:"mode"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId *Id `json:"room_id,omitempty"`
+
+	// Status Running Task status (present when mode is task).
+	Status *AgentDispatchResponseStatus `json:"status,omitempty"`
+
+	// TaskId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TaskId *Id `json:"task_id,omitempty"`
+}
+
+// AgentDispatchResponseMode Delivery mode executed for the dispatch.
+type AgentDispatchResponseMode string
+
+// AgentDispatchResponseStatus Running Task status (present when mode is task).
+type AgentDispatchResponseStatus string
 
 // AgentDocumentAuthorityId Opaque document identifier.
 type AgentDocumentAuthorityId = string
@@ -3298,6 +3427,23 @@ type AgentLookAroundConfigUpdateRequest struct {
 	Timezone                 *string                  `json:"timezone,omitempty"`
 	WeekdaysOnly             *bool                    `json:"weekdays_only,omitempty"`
 }
+
+// AgentLookAroundRunResponse Dispatch receipt for an on-demand read-only Look Around sweep.
+type AgentLookAroundRunResponse struct {
+	// Config Proactive read-only Look Around sweep configuration and runtime health for one Agent.
+	Config     AgentLookAroundConfig                `json:"config"`
+	PolicyMode AgentLookAroundRunResponsePolicyMode `json:"policy_mode"`
+
+	// RunId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RunId Id `json:"run_id"`
+
+	// Status Outcome state of the latest Look Around sweep execution.
+	Status      LookAroundLastStatus `json:"status"`
+	TriggeredAt time.Time            `json:"triggered_at"`
+}
+
+// AgentLookAroundRunResponsePolicyMode defines model for AgentLookAroundRunResponse.PolicyMode.
+type AgentLookAroundRunResponsePolicyMode string
 
 // AgentLookAroundSuggestion One actionable proposal recorded in an Agent's Suggestions Queue during a read-only sweep.
 type AgentLookAroundSuggestion struct {
@@ -3794,7 +3940,10 @@ type AgentRoutine struct {
 	PrecheckCommand *string `json:"precheck_command,omitempty"`
 
 	// Revision Monotonic revision, sent back as expected_revision to update.
-	Revision int64                 `json:"revision"`
+	Revision int64 `json:"revision"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId   *Id                   `json:"room_id,omitempty"`
 	Schedule *AgentRoutineSchedule `json:"schedule,omitempty"`
 
 	// TrackingItemId Tracking Item this Routine serves, when it serves one.
@@ -4046,8 +4195,10 @@ type AgentTaskActivity struct {
 
 // AgentTaskDetail defines model for AgentTaskDetail.
 type AgentTaskDetail struct {
-	CreatedAt     time.Time               `json:"created_at"`
-	ExternalLinks *[]WorkItemExternalLink `json:"external_links,omitempty"`
+	// AssigneeAgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AssigneeAgentId *Id                     `json:"assignee_agent_id,omitempty"`
+	CreatedAt       time.Time               `json:"created_at"`
+	ExternalLinks   *[]WorkItemExternalLink `json:"external_links,omitempty"`
 
 	// LastReport The Task's latest report to this Meta, truncated to 4000 characters.
 	LastReport *AgentTaskReport `json:"last_report,omitempty"`
@@ -4113,9 +4264,11 @@ type AgentTaskStatus string
 
 // AgentTaskSummary defines model for AgentTaskSummary.
 type AgentTaskSummary struct {
-	CreatedAt     time.Time               `json:"created_at"`
-	ExternalLinks *[]WorkItemExternalLink `json:"external_links,omitempty"`
-	Name          string                  `json:"name"`
+	// AssigneeAgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AssigneeAgentId *Id                     `json:"assignee_agent_id,omitempty"`
+	CreatedAt       time.Time               `json:"created_at"`
+	ExternalLinks   *[]WorkItemExternalLink `json:"external_links,omitempty"`
+	Name            string                  `json:"name"`
 
 	// Reason Why the Task is failed (an error code) or canceled (stopped).
 	Reason       *string        `json:"reason,omitempty"`
@@ -5742,9 +5895,30 @@ type PublicDownloadAgentCLIFileParams struct {
 // PublicDownloadAgentCLIFileParamsFormat defines parameters for PublicDownloadAgentCLIFile.
 type PublicDownloadAgentCLIFileParamsFormat string
 
+// GetAgentCliLookAroundConfigParams defines parameters for GetAgentCliLookAroundConfig.
+type GetAgentCliLookAroundConfigParams struct {
+	// AgentId Optional active General Agent actor ID owned by the same Sponsor (requires Sponsor active in caller's Room).
+	AgentId *Id `form:"agent_id,omitempty" json:"agent_id,omitempty"`
+}
+
+// UpdateAgentCliLookAroundConfigParams defines parameters for UpdateAgentCliLookAroundConfig.
+type UpdateAgentCliLookAroundConfigParams struct {
+	// AgentId Optional active General Agent actor ID owned by the same Sponsor (requires Sponsor active in caller's Room).
+	AgentId *Id `form:"agent_id,omitempty" json:"agent_id,omitempty"`
+}
+
+// TriggerAgentCliLookAroundRunParams defines parameters for TriggerAgentCliLookAroundRun.
+type TriggerAgentCliLookAroundRunParams struct {
+	// AgentId Optional active General Agent actor ID owned by the same Sponsor (requires Sponsor active in caller's Room).
+	AgentId *Id `form:"agent_id,omitempty" json:"agent_id,omitempty"`
+}
+
 // ListAgentCliLookAroundSuggestionsParams defines parameters for ListAgentCliLookAroundSuggestions.
 type ListAgentCliLookAroundSuggestionsParams struct {
 	Status *ListAgentCliLookAroundSuggestionsParamsStatus `form:"status,omitempty" json:"status,omitempty"`
+
+	// AgentId Optional active General Agent actor ID owned by the same Sponsor (requires Sponsor active in caller's Room).
+	AgentId *Id `form:"agent_id,omitempty" json:"agent_id,omitempty"`
 }
 
 // ListAgentCliLookAroundSuggestionsParamsStatus defines parameters for ListAgentCliLookAroundSuggestions.
@@ -5758,6 +5932,9 @@ type UpdateAgentAccountProfileJSONRequestBody = AgentAccountProfileUpdateRequest
 
 // CreateAgentJSONRequestBody defines body for CreateAgent for application/json ContentType.
 type CreateAgentJSONRequestBody = AgentCreateAgentRequest
+
+// DispatchAgentJSONRequestBody defines body for DispatchAgent for application/json ContentType.
+type DispatchAgentJSONRequestBody = AgentDispatchRequest
 
 // GetAgentJSONRequestBody defines body for GetAgent for application/json ContentType.
 type GetAgentJSONRequestBody = AgentGetAgentRequest

@@ -221,4 +221,154 @@ describe("teamhub agent look-around & suggest commands", () => {
     expect(badPriority.code).not.toBe(0);
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it("supports --agent-id across look-around get, set, list, and run", async () => {
+    const requests: { method: string; url: string; body?: unknown }[] = [];
+    const fetchMock = vi.fn(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const method =
+          init?.method ?? (input instanceof Request ? input.method : "GET");
+        let body: unknown;
+        if (method === "PATCH") {
+          const raw =
+            typeof init?.body === "string"
+              ? init.body
+              : input instanceof Request
+                ? await input.text()
+                : "{}";
+          body = JSON.parse(raw);
+        }
+        requests.push({ method, url, body });
+        if (url.includes("/look-around/run")) {
+          return Response.json(
+            {
+              run_id: "lookaround_run_42",
+              status: "queued",
+              policy_mode: "read_only_sweep",
+              triggered_at: "2026-12-04T10:00:00Z",
+              config: {
+                agent_actor_id: "actor_specialist",
+                enabled: true,
+                cadence_preset: "daily",
+                interval_hours: 24,
+                weekdays_only: true,
+                active_hours_start: 8,
+                active_hours_end: 20,
+                timezone: "UTC",
+                max_duration_sec: 600,
+                max_active_suggestions: 5,
+                featured_suggestions_limit: 3,
+                consecutive_failures: 0,
+                scope_repos: ["oldwinter/linger"],
+                scope_channels: [],
+                policy_mode: "read_only_sweep",
+                last_status: "queued",
+              },
+            },
+            { status: 202 },
+          );
+        }
+        if (url.includes("/look-around/suggestions")) {
+          return Response.json({
+            items: [],
+            active_count: 0,
+            max_active_suggestions: 5,
+            featured_suggestions_limit: 3,
+          });
+        }
+        return Response.json({
+          agent_actor_id: "actor_specialist",
+          enabled: true,
+          cadence_preset: "daily",
+          interval_hours: 24,
+          weekdays_only: true,
+          active_hours_start: 8,
+          active_hours_end: 20,
+          timezone: "UTC",
+          max_duration_sec: 600,
+          max_active_suggestions: 5,
+          featured_suggestions_limit: 3,
+          consecutive_failures: 0,
+          scope_repos: ["oldwinter/linger"],
+          scope_channels: [],
+          policy_mode: "read_only_sweep",
+          last_status: "idle",
+        });
+      },
+    );
+
+    const got = await runWithMock(
+      ["agent", "look-around", "get", "--agent-id", "actor_specialist"],
+      fetchMock,
+    );
+    expect(got.code, got.stderr).toBe(0);
+
+    const setRes = await runWithMock(
+      [
+        "agent",
+        "look-around",
+        "set",
+        "--agent-id",
+        "actor_specialist",
+        "--on",
+        "--preset",
+        "daily",
+      ],
+      fetchMock,
+    );
+    expect(setRes.code, setRes.stderr).toBe(0);
+
+    const listRes = await runWithMock(
+      [
+        "agent",
+        "look-around",
+        "list",
+        "--agent-id",
+        "actor_specialist",
+        "--status",
+        "open",
+      ],
+      fetchMock,
+    );
+    expect(listRes.code, listRes.stderr).toBe(0);
+
+    const runRes = await runWithMock(
+      ["agent", "look-around", "run", "--agent-id", "actor_specialist"],
+      fetchMock,
+    );
+    expect(runRes.code, runRes.stderr).toBe(0);
+    expect(runRes.stdout).toContain(
+      "Look Around run triggered: lookaround_run_42  [queued / read_only_sweep]",
+    );
+    expect(runRes.stdout).toContain("Agent: actor_specialist");
+
+    expect(requests).toEqual([
+      {
+        method: "GET",
+        url: "https://teamhub.test/api/agent/v1/look-around/config?agent_id=actor_specialist",
+        body: undefined,
+      },
+      {
+        method: "PATCH",
+        url: "https://teamhub.test/api/agent/v1/look-around/config?agent_id=actor_specialist",
+        body: { enabled: true, cadence_preset: "daily" },
+      },
+      {
+        method: "GET",
+        url: "https://teamhub.test/api/agent/v1/look-around/suggestions?agent_id=actor_specialist&status=open",
+        body: undefined,
+      },
+      {
+        method: "POST",
+        url: "https://teamhub.test/api/agent/v1/look-around/run?agent_id=actor_specialist",
+        body: undefined,
+      },
+    ]);
+  });
 });

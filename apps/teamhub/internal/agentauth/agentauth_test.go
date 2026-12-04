@@ -204,3 +204,42 @@ func TestConnectedAppActionsNeedAComposioKey(t *testing.T) {
 		t.Fatal("a Service without the capability check must not refuse app actions")
 	}
 }
+
+func TestSpecialistMobilizationActionsRequireRoomOrMetaContext(t *testing.T) {
+	for _, action := range []string{"dispatch_agent", "trigger_look_around_run"} {
+		if !businessAction(action) {
+			t.Fatalf("%s is not in businessAction allowlist", action)
+		}
+		if !taskContextBlocked(action) {
+			t.Fatalf("%s must be blocked in Task Context", action)
+		}
+	}
+	for _, agentType := range []string{"general", "anotherme"} {
+		principal := &agentcredential.Principal{AgentType: agentType}
+		roomMeta := Authorization{Principal: principal, Target: Target{Kind: "room", ID: "room_1"}, RoomID: "room_1"}
+		noCtx := Authorization{Principal: principal}
+		taskCtx := Authorization{Principal: principal, Target: Target{Kind: "task", ID: "task_1"}, RoomID: "room_1", ParticipantTaskID: "task_1"}
+		docCtx := Authorization{Principal: principal, Target: Target{Kind: "document", ID: "doc_1"}}
+
+		if !businessCapability(roomMeta, "dispatch_agent") {
+			t.Fatalf("%s Room Meta cannot run dispatch_agent", agentType)
+		}
+		if businessCapability(noCtx, "dispatch_agent") || businessCapability(taskCtx, "dispatch_agent") || businessCapability(docCtx, "dispatch_agent") {
+			t.Fatalf("%s dispatch_agent allowed outside Room Meta", agentType)
+		}
+		if !businessCapability(roomMeta, "trigger_look_around_run") || !businessCapability(noCtx, "trigger_look_around_run") {
+			t.Fatalf("%s Meta cannot run trigger_look_around_run", agentType)
+		}
+		if businessCapability(taskCtx, "trigger_look_around_run") || businessCapability(docCtx, "trigger_look_around_run") {
+			t.Fatalf("%s trigger_look_around_run allowed in Task or Document Context", agentType)
+		}
+	}
+	builder := Authorization{
+		Principal: &agentcredential.Principal{AgentType: "builder"},
+		Target:    Target{Kind: "room", ID: "room_1"},
+		RoomID:    "room_1",
+	}
+	if businessCapability(builder, "dispatch_agent") || businessCapability(builder, "trigger_look_around_run") {
+		t.Fatal("retired Builder must not acquire specialist mobilization actions")
+	}
+}

@@ -15,6 +15,7 @@ import (
 const (
 	getLookAroundConfigAction        = "get_look_around_config"
 	updateLookAroundConfigAction     = "update_look_around_config"
+	triggerLookAroundRunAction       = "trigger_look_around_run"
 	listLookAroundSuggestionsAction  = "list_look_around_suggestions"
 	createLookAroundSuggestionAction = "create_look_around_suggestion"
 )
@@ -143,7 +144,7 @@ func (a *App) getAgentCliLookAroundConfig(c *gin.Context) {
 	if a.writeAgentAuthError(c, "authorize get Look Around config", err) {
 		return
 	}
-	cfg, err := a.lookAround.GetConfigForAgent(c.Request.Context(), auth)
+	cfg, err := a.lookAround.GetConfigForAgent(c.Request.Context(), auth, c.Query("agent_id"))
 	if a.writeAgentLookAroundError(c, "get Agent CLI Look Around config", err) {
 		return
 	}
@@ -165,12 +166,29 @@ func (a *App) updateAgentCliLookAroundConfig(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Look Around configuration update is invalid")
 		return
 	}
-	cfg, err := a.lookAround.UpdateConfigForAgent(c.Request.Context(), auth, request)
+	cfg, err := a.lookAround.UpdateConfigForAgent(c.Request.Context(), auth, c.Query("agent_id"), request)
 	if a.writeAgentLookAroundError(c, "update Agent CLI Look Around config", err) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, cfg)
+}
+
+func (a *App) triggerAgentCliLookAroundRun(c *gin.Context) {
+	token, ok := a.agentCommandBearer(c)
+	if !ok {
+		return
+	}
+	auth, err := a.agentAuth.Authorize(c.Request.Context(), token, triggerLookAroundRunAction)
+	if a.writeAgentAuthError(c, "authorize trigger Look Around sweep", err) {
+		return
+	}
+	receipt, err := a.lookAround.TriggerRunForAgent(c.Request.Context(), auth, c.Query("agent_id"))
+	if a.writeAgentLookAroundError(c, "trigger Agent CLI Look Around sweep", err) {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusAccepted, receipt)
 }
 
 func (a *App) listAgentCliLookAroundSuggestions(c *gin.Context) {
@@ -182,7 +200,7 @@ func (a *App) listAgentCliLookAroundSuggestions(c *gin.Context) {
 	if a.writeAgentAuthError(c, "authorize list Look Around suggestions", err) {
 		return
 	}
-	list, err := a.lookAround.ListSuggestionsForAgent(c.Request.Context(), auth, c.Query("status"))
+	list, err := a.lookAround.ListSuggestionsForAgent(c.Request.Context(), auth, c.Query("agent_id"), c.Query("status"))
 	if a.writeAgentLookAroundError(c, "list Agent CLI Look Around suggestions", err) {
 		return
 	}
@@ -242,6 +260,8 @@ func (a *App) writeAgentLookAroundError(c *gin.Context, action string, err error
 		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeForbidden, "Agent is not authorized for this Look Around action")
 	case errors.Is(err, lookaround.ErrNotFound):
 		a.writeAgentAPIError(c, http.StatusNotFound, api.AgentApiErrorCodeNotFound, "Look Around resource was not found")
+	case errors.Is(err, lookaround.ErrConflict):
+		a.writeAgentAPIError(c, http.StatusConflict, api.AgentApiErrorCodeVersionConflict, err.Error())
 	default:
 		a.logger.Error("look_around.agent_cli_failed", "action", action, "request_id", c.GetString("request_id"), "error", err)
 		a.writeAgentAPIError(c, http.StatusInternalServerError, api.AgentApiErrorCodeInternalError, "Look Around operation failed")
