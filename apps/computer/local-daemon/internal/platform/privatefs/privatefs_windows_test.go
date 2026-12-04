@@ -523,3 +523,81 @@ func TestReplaceFileRetriesTransientSharingErrors(t *testing.T) {
 		t.Fatalf("non-retryable error: err=%v attempts=%d, want ERROR_FILE_NOT_FOUND in 1 attempt", err, attempts)
 	}
 }
+
+func TestWin32ExtendedPath(t *testing.T) {
+	short := `C:\Users\tester\linger`
+	if got := win32ExtendedPath(short); got != short {
+		t.Fatalf("short path = %q, want %q", got, short)
+	}
+
+	at247 := `C:\` + strings.Repeat("a", 244)
+	if len(at247) != 247 {
+		t.Fatalf("unexpected length %d", len(at247))
+	}
+	if got := win32ExtendedPath(at247); got != at247 {
+		t.Fatalf("247-byte path = %q, want unchanged", got)
+	}
+
+	at248 := `C:\` + strings.Repeat("a", 245)
+	if len(at248) != 248 {
+		t.Fatalf("unexpected length %d", len(at248))
+	}
+	if got := win32ExtendedPath(at248); got != `\\?\`+at248 {
+		t.Fatalf("248-byte path = %q, want \\\\?\\%s", got, at248)
+	}
+
+	alreadyPrefixed := `\\?\` + at248
+	if got := win32ExtendedPath(alreadyPrefixed); got != alreadyPrefixed {
+		t.Fatalf("already-prefixed path = %q, want unchanged", got)
+	}
+}
+
+func TestWindowsEnsureDirLongPath(t *testing.T) {
+	dir := t.TempDir()
+	for len(dir) <= 270 {
+		dir = filepath.Join(dir, "long-private-segment-0123456789")
+	}
+	if err := EnsureDir(dir); err != nil {
+		t.Fatalf("EnsureDir(%d-byte path) failed: %v", len(dir), err)
+	}
+	if err := CheckPath(dir, "directory", true); err != nil {
+		t.Fatalf("CheckPath(%d-byte path) failed: %v", len(dir), err)
+	}
+	secret := filepath.Join(dir, "secret.json")
+	if err := WriteFile(secret, []byte("long-path-secret"), true); err != nil {
+		t.Fatalf("WriteFile(%d-byte path) failed: %v", len(secret), err)
+	}
+	got, err := ReadFile(secret, 0)
+	if err != nil {
+		t.Fatalf("ReadFile(%d-byte path) failed: %v", len(secret), err)
+	}
+	if string(got) != "long-path-secret" {
+		t.Fatalf("ReadFile = %q, want %q", string(got), "long-path-secret")
+	}
+}
+
+func TestProtectDirectoryStripsInheritedDACL(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "computer")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "credential.json")
+	if err := os.WriteFile(file, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ProtectDirectory(dir); err != nil {
+		t.Fatalf("ProtectDirectory: %v", err)
+	}
+	for _, target := range []string{dir, file} {
+		h, err := openHandle(target, windows.FILE_READ_ATTRIBUTES, windows.OPEN_EXISTING, nil)
+		if err != nil {
+			t.Fatalf("openHandle(%s): %v", target, err)
+		}
+		protected := hasProtectedOwnerOnlyDACL(windows.Handle(h.Fd()))
+		_ = h.Close()
+		if !protected {
+			t.Fatalf("%s retained inherited or non-owner-only DACL after ProtectDirectory", target)
+		}
+	}
+}

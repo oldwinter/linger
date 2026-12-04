@@ -227,6 +227,11 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   input for compatibility with older CLI/Desktop builds); Web API keeps
   `every_n_hours` + `interval_hours` for whole-hour intervals and uses
   `every_n_minutes` + `interval_minutes` for non-whole-hour intervals.
+  Daily and weekly Routines retain their configured local clock when advancing
+  to another date; normalization of a nonexistent clock on a daylight-saving
+  transition day must not shift the scheduled hour or weekday on later dates.
+  Daily Routines advance to a later occurrence even when a midnight gap
+  normalizes the scheduled slot onto the preceding local date.
 
 - Room input acceptance: Runtime State validates canonical
   conversation/targeted agent_runtime inputs atomically with Local Run and cursor.
@@ -527,6 +532,9 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   error code. Any save answers every other pending card `configured` with the
   saved backend, which the Agent reruns with; saves outside a card use the
   official check (Brave has none and stays unverified until its first call).
+  Provider titles and snippets strip HTML with a tokenizer, preserving literal
+  comparisons and quoted attribute boundaries. The formatter decodes entities
+  once after tokenization and then applies the character limit.
 - Local models: `local_computer_model_snapshots` keeps each Computer's latest
   model library snapshot and the last host any snapshot carried; removing the
   Computer deletes the row in the same transaction. Recording a snapshot

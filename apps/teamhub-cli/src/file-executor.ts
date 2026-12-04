@@ -1,4 +1,5 @@
-import { realpath } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import { isExcludedPublicationEntry } from "./files/publication-filter.js";
 import { createFileBackend } from "./file-backend.js";
@@ -11,6 +12,7 @@ export async function executeFileCommand(
   client: TeamHubHttpClient,
   emit: (result: Record<string, unknown>) => Promise<void>,
   timing?: CliTiming,
+  stateRoot?: string,
 ): Promise<void> {
   if (
     !["docs/ls", "docs/get", "docs/replace", "skill/publish"].includes(
@@ -32,15 +34,6 @@ export async function executeFileCommand(
   }
   const commandDependency = <T>(load: () => Promise<T>): Promise<T> =>
     timing ? timing.measure("command_dependencies", load) : load();
-  const [
-    { TeamHubWorkingCopies },
-    { createHostTeamHubWorkingCopyStateFiles, createHostTeamHubWorkspaceFiles },
-  ] = await commandDependency(() =>
-    Promise.all([
-      import("./files/teamhub-working-copies.js"),
-      import("./files/teamhub-workspace-files.js"),
-    ]),
-  );
   const requestedPath = String(
     command.body.file_path ??
       command.body.target_path ??
@@ -59,10 +52,62 @@ export async function executeFileCommand(
   if (canonicalTarget) assertPublicPath(canonicalTarget);
   const targetPath = path.join(directory, path.basename(requestedPath));
   const signal = new AbortController().signal;
+  if (command.route === "skill/publish") {
+    const { packContextSkillFolder } = await commandDependency(
+      () => import("./files/context-skill-folder-packer.js"),
+    );
+    const packed = await packContextSkillFolder({
+      playgroundRootPath: directory,
+      folderPath: path.basename(targetPath),
+      signal,
+    });
+    const response = await client.request("/api/agent/v1/skills/packages", {
+      method: "POST",
+      headers: {
+        "content-type": "application/zip",
+        "x-package-sha256": packed.archiveSha256,
+        "idempotency-key": packed.packageSha256,
+        "x-teamhub-operation-id": packed.packageSha256,
+      },
+      body: Uint8Array.from(packed.archive),
+    });
+    const result = (await response.json()) as Record<string, unknown>;
+    await emit({
+      status: result.replayed ? "unchanged" : "published",
+      ...result,
+    });
+    return;
+  }
+  const [
+    { TeamHubWorkingCopies },
+    { createHostTeamHubWorkingCopyStateFiles, createHostTeamHubWorkspaceFiles },
+  ] = await commandDependency(() =>
+    Promise.all([
+      import("./files/teamhub-working-copies.js"),
+      import("./files/teamhub-workspace-files.js"),
+    ]),
+  );
+  let stateWorkspace = directory;
+  let stateNamespace = client.config.identityKey;
+  let legacyWorkspacePath: string | undefined;
+  let legacyNamespace: string | undefined;
+  if (stateRoot !== undefined) {
+    await mkdir(stateRoot, { recursive: true, mode: 0o700 });
+    stateWorkspace = await realpath(stateRoot);
+    const normalizedDir =
+      process.platform === "win32" ? directory.toLowerCase() : directory;
+    stateNamespace = createHash("sha256")
+      .update(`${client.config.identityKey}\0${normalizedDir}`)
+      .digest("hex");
+    legacyWorkspacePath = directory;
+    legacyNamespace = client.config.identityKey;
+  }
   const stateFiles = createHostTeamHubWorkingCopyStateFiles({
-    workspacePath: directory,
+    workspacePath: stateWorkspace,
     signal,
-    namespace: client.config.identityKey,
+    namespace: stateNamespace,
+    ...(legacyWorkspacePath ? { legacyWorkspacePath } : {}),
+    ...(legacyNamespace ? { legacyNamespace } : {}),
   });
   await stateFiles.withPinnedDirectory(async (pinnedStateFiles) => {
     const files = createHostTeamHubWorkspaceFiles({
@@ -109,32 +154,6 @@ export async function executeFileCommand(
                 : {}),
             }
           : {}),
-      });
-      return;
-    }
-    if (command.route === "skill/publish") {
-      const { packContextSkillFolder } = await commandDependency(
-        () => import("./files/context-skill-folder-packer.js"),
-      );
-      const packed = await packContextSkillFolder({
-        playgroundRootPath: directory,
-        folderPath: path.basename(targetPath),
-        signal,
-      });
-      const response = await client.request("/api/agent/v1/skills/packages", {
-        method: "POST",
-        headers: {
-          "content-type": "application/zip",
-          "x-package-sha256": packed.archiveSha256,
-          "idempotency-key": packed.packageSha256,
-          "x-teamhub-operation-id": packed.packageSha256,
-        },
-        body: Uint8Array.from(packed.archive),
-      });
-      const result = (await response.json()) as Record<string, unknown>;
-      await emit({
-        status: result.replayed ? "unchanged" : "published",
-        ...result,
       });
       return;
     }

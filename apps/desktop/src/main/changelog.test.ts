@@ -84,12 +84,16 @@ describe("ChangelogClient", () => {
     const raw = JSON.parse(
       await readFile(sourcePath, "utf8"),
     ) as ChangelogSourceFile;
-    const built = buildChangelogFeed(raw, { version: "0.1.16" });
+    const built = buildChangelogFeed(raw);
+    expect(built.releases.length).toBeGreaterThan(0);
+    const latestVersion = built.releases[0]!.version;
     const parsed = parseChangelogFeed(built);
     expect(parsed).not.toBeNull();
-    expect(parsed?.releases.some((r) => r.version === "0.1.16")).toBe(true);
+    expect(parsed?.releases.some((r) => r.version === latestVersion)).toBe(
+      true,
+    );
 
-    const bundled = loadBundledChangelog(desktopDir, "0.1.16");
+    const bundled = loadBundledChangelog(desktopDir, latestVersion);
     expect(parseChangelogFeed(bundled)).not.toBeNull();
   });
 

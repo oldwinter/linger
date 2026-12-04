@@ -154,6 +154,11 @@ func run(args []string) (resultErr error) {
 	if err := privatefs.EnsureDir(computer.StateDirectory); err != nil {
 		return err
 	}
+	if computer.Desktop != nil {
+		if err := protectDesktopDirectories(args[1], computer.StateDirectory); err != nil {
+			slog.Warn("desktop.protect_private_directories_failed", "error", err)
+		}
+	}
 	instanceLease, err := lingercontrol.AcquireLease(context.Background(), computer.StateDirectory)
 	if err != nil {
 		return err
@@ -517,7 +522,7 @@ func run(args []string) (resultErr error) {
 		)
 	}
 	onModelSourceApplied = func(applyCtx context.Context) map[string][]localmodels.RuntimeModelOption {
-		localModels.Refresh(applyCtx)
+		localModels.RefreshAsync()
 		var catalogs map[string][]localmodels.RuntimeModelOption
 		if next, discoverErr := discover(applyCtx, currentDiscoveryOptions()); discoverErr == nil {
 			if pubErr := applyDiscovered(applyCtx, next); pubErr != nil {
@@ -553,6 +558,7 @@ func run(args []string) (resultErr error) {
 		LocalModelsStateDir: localModelsStateDir,
 		LocalModelsBaseDir:  localModelsBaseDir,
 	})
+	antigravityModelSessions := &provider.AntigravitySessions{Root: filepath.Join(computer.StateDirectory, "model-invoke", "antigravity-sessions")}
 	antigravityHome, _ := localworkspace.AntigravitySourceHome(providerEnvironment)
 	localDaemon, err = daemon.New(daemon.Options{
 		ComputerID: computer.ComputerID, DisplayName: computer.DisplayName,
@@ -592,10 +598,13 @@ func run(args []string) (resultErr error) {
 		SystemTelemetry:     telemetryCollector,
 		TelemetryTracker:    telemetryCollector.Tracker(),
 		ModelInvoker: provider.ModelInvoker{
-			TempBase:         operationTempBase,
-			ClaudeConfigRoot: filepath.Join(computer.StateDirectory, "model-invoke", "claude", ".claude"),
-			CodexSessions:    codexModelSessions,
-			RuntimeHomeRoot:  filepath.Join(computer.StateDirectory, "runtime-homes"),
+			TempBase:            operationTempBase,
+			StableWorkDir:       filepath.Join(computer.StateDirectory, "model-invoke", "work"),
+			ClaudeConfigRoot:    filepath.Join(computer.StateDirectory, "model-invoke", "claude", ".claude"),
+			PiMCPExtension:      piExtension,
+			CodexSessions:       codexModelSessions,
+			AntigravitySessions: antigravityModelSessions,
+			RuntimeHomeRoot:     filepath.Join(computer.StateDirectory, "runtime-homes"),
 			Lookup: func(ctx context.Context, runtimeType string) (provider.ModelInvokeRuntime, bool, error) {
 				installed, ok, err := providerCatalog.Lookup(ctx, runtimeType)
 				return provider.ModelInvokeRuntime{

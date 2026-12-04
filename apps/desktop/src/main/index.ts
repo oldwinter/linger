@@ -21,7 +21,7 @@ import { lingerHome } from "@linger/local-installation/home";
 
 import { matchLanguage, translator } from "../i18n/language.js";
 import { AppMenuModule } from "./app-menu.js";
-import { quitRequested } from "./app-window.js";
+import { AppLifecycle, quitRequested } from "./app-window.js";
 import { BundleStoreModule } from "./bundle-store.js";
 import { BundleUpdaterModule } from "./bundle-updater.js";
 import { BundledPiPrewarmer } from "./bundled-pi-prewarm.js";
@@ -78,6 +78,10 @@ import {
   type SourceArchive,
   type SourceDependencies,
 } from "./local-server.js";
+import {
+  ensureLinuxDesktopEntry,
+  LINUX_DESKTOP_ENTRY_NAME,
+} from "./linux-desktop-entry.js";
 import { fileLogger, type Logger } from "./log.js";
 import { macRelaunchEnv, scheduleMacAppRelaunch } from "./macos-relaunch.js";
 import { MacPermissions } from "./mac-permissions.js";
@@ -121,17 +125,26 @@ else if (app.isPackaged) {
 // carries. The installer makes the shortcut; the app writes the id into it.
 const APP_USER_MODEL_ID = "dev.oldwinter.lingerx.desktop";
 if (process.platform === "win32") app.setAppUserModelId(APP_USER_MODEL_ID);
+if (process.platform === "linux") app.setDesktopName(LINUX_DESKTOP_ENTRY_NAME);
 
 // `--quit` (the uninstaller) asks a running Linger to quit, and starts
 // nothing when none runs.
 if (!app.requestSingleInstanceLock() || quitRequested(process.argv)) {
   app.quit();
 } else {
+  const lifecycle = new AppLifecycle({ quit: () => app.quit() });
+  app.on("second-instance", (_event, argv) => {
+    lifecycle.handleSecondInstance(argv);
+  });
+  app.on("activate", () => {
+    lifecycle.handleActivate();
+  });
   registerAppScheme();
-  void app.whenReady().then(main);
+  void app.whenReady().then(() => main(lifecycle));
 }
 
-async function main(): Promise<void> {
+async function main(lifecycle: AppLifecycle): Promise<void> {
+  if (lifecycle.shouldAbortStart()) return;
   if (process.platform === "darwin" && process.env.LINGER_NO_FOCUS === "1") {
     app.dock?.hide();
   }
@@ -170,6 +183,24 @@ async function main(): Promise<void> {
           error: error instanceof Error ? error.message : String(error),
         }),
     });
+  if (
+    process.platform === "linux" &&
+    app.isPackaged &&
+    ensureLinuxDesktopEntry({
+      home: app.getPath("home"),
+      execPath: process.execPath,
+      resourcesPath: process.resourcesPath,
+      env: process.env,
+      onWriteError: (error) =>
+        log.warn("desktop.linux_desktop_entry_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        }),
+    })
+  ) {
+    log.info("desktop.linux_desktop_entry_updated", {
+      exec_path: process.execPath,
+    });
+  }
   const background = process.argv.includes("--background");
   const envServer = parseServerUrl(process.env.LINGER_SERVER_URL ?? "");
   // A config.json that exists but cannot be read stops the start here,
@@ -375,10 +406,6 @@ async function main(): Promise<void> {
     systemLanguages: () => app.getPreferredSystemLanguages(),
   });
   const status = new StatusModule();
-  // Set once the bundle was swapped, so quitting relaunches the new version.
-  let relaunch = false;
-  // Set once the setup program of an update runs; it starts the new version.
-  let updating = false;
   const updateInstall = app.isPackaged
     ? updateInstallFor(process.platform, process.execPath, existsSync)
     : undefined;
@@ -402,12 +429,10 @@ async function main(): Promise<void> {
       notice.show();
     },
     restart: async () => {
-      relaunch = true;
-      app.quit();
+      lifecycle.requestRestart();
     },
     quit: async () => {
-      updating = true;
-      app.quit();
+      lifecycle.requestUpdateQuit();
     },
     openExternal: (url) => shell.openExternal(url),
   });
@@ -435,8 +460,7 @@ async function main(): Promise<void> {
           openExternal: (url: string) => shell.openExternal(url),
           // The same quit and relaunch path an installed update takes.
           relaunch: () => {
-            relaunch = true;
-            app.quit();
+            lifecycle.requestRestart();
           },
         }
       : undefined;
@@ -916,40 +940,6 @@ async function main(): Promise<void> {
   ];
   const host = new ModuleHost(modules, { config, log, bus });
 
-  // The uninstaller, or setup replacing this release, asked to quit.
-  let replacing = false;
-  const quitting = false;
-  const showApp = (): void => {
-    if (quitting) return;
-    setup.showApp();
-  };
-  // Reopening or activating during explicit Quit's bounded teardown must not
-  // create a broken SetupWindow (after app:// unregistered) or silently drop
-  // the user's launch; schedule a clean relaunch once teardown finishes.
-  const requestReopenDuringQuit = (): void => {
-    if (quitting && !replacing && !updating) {
-      relaunch = true;
-    }
-  };
-  app.on("second-instance", (_event, argv) => {
-    // Without asking: the uninstaller is removing the app.
-    if (quitRequested(argv)) {
-      replacing = true;
-      relaunch = false;
-      app.quit();
-    } else if (quitting) {
-      requestReopenDuringQuit();
-    } else {
-      showApp();
-    }
-  });
-  app.on("activate", () => {
-    if (quitting) {
-      requestReopenDuringQuit();
-    } else {
-      showApp();
-    }
-  });
   // Closing the main window hides to the tray when available; quitting is
   // triggered explicitly from Setup/main close handlers or the tray menu.
   app.on("window-all-closed", () => {});
@@ -977,6 +967,7 @@ async function main(): Promise<void> {
       app.relaunch({ args: relaunchArgs() });
     }
   };
+  if (lifecycle.shouldAbortStart()) return;
   // Tasks run in the app, so quitting takes this computer offline; every
   // user-initiated quit path (Tray, Cmd+Q, Dock, App menu) confirms when
   // tasks are actively running or a V2 update is transitioning, while
@@ -984,7 +975,7 @@ async function main(): Promise<void> {
   const quitGuard = createQuitGuard({
     isBusy: () =>
       status.current().tone === "busy" || releaseOrchestrator.isTransitioning(),
-    isAutomaticQuit: () => relaunch || updating || replacing,
+    isAutomaticQuit: () => lifecycle.shouldAbortStart(),
     confirmBusyQuit: async () => {
       const options = {
         type: "warning" as const,
@@ -1003,7 +994,11 @@ async function main(): Promise<void> {
         : dialog.showMessageBox(options));
       return response === 0;
     },
-    prepareQuit: () => windows.prepareQuit(),
+    prepareQuit: () => {
+      lifecycle.beginQuit();
+      host.abortStart();
+      windows.prepareQuit();
+    },
     stopTasksBeforeQuit: async () => {
       const current = config.get();
       await Promise.allSettled([
@@ -1034,7 +1029,7 @@ async function main(): Promise<void> {
     },
     requestAppQuit: () => app.quit(),
     relaunchIfNeeded: async () => {
-      if (relaunch) await relaunchApp();
+      if (lifecycle.shouldRelaunch()) await relaunchApp();
     },
     exitApp: () => app.exit(0),
   });
@@ -1043,6 +1038,7 @@ async function main(): Promise<void> {
 
   try {
     await host.start();
+    if (lifecycle.shouldAbortStart()) return;
     // Uptime since process start, to see where launch time goes.
     log.info("desktop.started", {
       version: VERSION,
@@ -1050,7 +1046,13 @@ async function main(): Promise<void> {
       readyMs: readyAt,
       startedMs: Math.round(process.uptime() * 1000),
     });
+    lifecycle.markStarted(() => setup.showApp());
   } catch (error) {
+    lifecycle.markStartFailed();
+    if (lifecycle.shouldAbortStart()) {
+      log.info("desktop.start_aborted_on_quit", { error: String(error) });
+      return;
+    }
     log.error("desktop.start_failed", { error: String(error) });
     dialog.showErrorBox(
       "LingerX",

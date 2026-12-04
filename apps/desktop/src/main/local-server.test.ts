@@ -4883,6 +4883,7 @@ describe("LocalServerModule install location", () => {
           path: f.home,
           custom: false,
           error: "LingerX can't write to this folder. Choose another one.",
+          errorDetail: { code: "not_writable" },
           rejectedPath: locked,
         });
       } finally {
@@ -5688,6 +5689,14 @@ describe("LocalServerModule after a restart", () => {
     await f.host.stop("quit");
     await f.module.stopLocalServicesOnQuit();
     await installPromise;
+    expect(existsSync(path.join(f.home, "installer", "quit-stop.log"))).toBe(
+      false,
+    );
+    expect(
+      existsSync(
+        path.join(path.resolve(chosenHome), "installer", "quit-stop.log"),
+      ),
+    ).toBe(true);
     expect(
       JSON.parse(readFileSync(path.join(f.home, "stop-services.json"), "utf8")),
     ).toEqual({
@@ -10285,6 +10294,65 @@ describe("LocalServerModule owner account", () => {
     }
   });
 
+  it("syncs local-account.json password after verifying with the installed TeamHub server", async () => {
+    const updatedPassword = "updated-web-password-1";
+    const seenPaths: string[] = [];
+    const baseFetcher = passwordTeamhub(
+      updatedPassword,
+      () => new Response(null, { status: 204 }),
+    );
+    const fetcher = vi.fn(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url,
+        );
+        seenPaths.push(url.pathname);
+        return baseFetcher(input, init);
+      },
+    );
+    const f = fixture({ fetch: fetcher }, enrolled, installed(OWNER));
+    const info = vi.spyOn(silentLog, "info");
+    await f.host.start();
+    try {
+      await waitForInstaller(() =>
+        expect(f.module.status().phase).toBe("ready"),
+      );
+      seenPaths.length = 0;
+      await f.module.syncAccountPassword(updatedPassword);
+      const file = path.join(
+        f.home,
+        "instances",
+        LOCAL_INSTANCE,
+        "local-account.json",
+      );
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+        ...OWNER,
+        password: updatedPassword,
+      });
+      expect(seenPaths).toEqual([
+        "/v0/local/identity",
+        "/v0/auth/login",
+        "/v0/auth/logout",
+      ]);
+      expect(info).toHaveBeenCalledWith("local_server.account_password_synced");
+
+      // A wrong password is rejected without overwriting local-account.json.
+      await expect(
+        f.module.syncAccountPassword("wrong-password-123"),
+      ).rejects.toThrow();
+      expect(JSON.parse(readFileSync(file, "utf8")).password).toBe(
+        updatedPassword,
+      );
+    } finally {
+      info.mockRestore();
+      await f.host.stop("quit");
+    }
+  });
+
   it("leaves the account file alone when the server refuses the change", async () => {
     const fetcher = passwordTeamhub(OWNER.password, () =>
       Response.json(
@@ -11584,6 +11652,132 @@ describe("LocalServerModule setup sources", () => {
         { ...row, sourceOrg: 7 },
       ]).map((option) => option.sourceOrg),
     ).toEqual(["inclusionai", undefined, undefined, undefined]);
+    expect(
+      setupModelOptions([
+        {
+          ...row,
+          engine: "llama.cpp",
+          engineLabel: "llama.cpp b12588 · Metal",
+        },
+        {
+          ...row,
+          engine: "polystrata",
+          engineLabel: "PolyStrata 0.2.20-poly.9 · Metal",
+        },
+        { ...row, engine: "future", engineLabel: "x".repeat(121) },
+      ]).map((option) => ({
+        engine: option.engine,
+        engineLabel: option.engineLabel,
+      })),
+    ).toEqual([
+      { engine: "llama.cpp", engineLabel: "llama.cpp b12588 · Metal" },
+      {
+        engine: "polystrata",
+        engineLabel: "PolyStrata 0.2.20-poly.9 · Metal",
+      },
+      { engine: undefined, engineLabel: undefined },
+    ]);
+  });
+
+  it("keeps colon-less models whose quant is empty while rejecting invalid quant values", () => {
+    const base = {
+      library: "Whisper-Large-v3",
+      name: "Whisper Large v3",
+      downloadBytes: 1,
+      memoryBytes: 1,
+      fits: true,
+    };
+    expect(
+      setupModelOptions([
+        { ...base, quant: "" },
+        { ...base, quant: "q".repeat(61) },
+        { ...base, quant: 42 },
+      ]),
+    ).toEqual([
+      {
+        library: "Whisper-Large-v3",
+        name: "Whisper Large v3",
+        quant: "",
+        downloadBytes: 1,
+        memoryBytes: 1,
+        fits: true,
+      },
+    ]);
+  });
+
+  it("preserves engine, hybrid RAM, context, and catalog v2 metadata while dropping unknown enums", () => {
+    const [valid, sanitized] = setupModelOptions([
+      {
+        library: "inkling-2-mini-gsq-iq3s-poly:GSQ-RCO-IQ3_S",
+        name: "Inkling 2 Mini (GSQ-RCO-IQ3_S) · PolyStrata",
+        displayName: "Inkling 2 Mini",
+        groupId: "inkling-2-mini",
+        quant: "GSQ-RCO-IQ3_S",
+        engine: "polystrata",
+        engineLabel: "PolyStrata 0.2.20-poly.9 · CUDA",
+        engineDisplayName: "PolyStrata",
+        hostRamBytes: 1_288_490_188,
+        contextTokens: 131_072,
+        fit: "gpu",
+        offloadMode: "hybrid_gpu_ram",
+        suitabilityRank: 1,
+        bestForHost: true,
+        quantMethod: "gsq_rco",
+        bitsPerWeight: 3.5,
+        quantFidelity: "high_fidelity_compact",
+        recommendationReasons: [
+          "polystrata_engine",
+          "smaller_footprint",
+          "unknown_future_code",
+        ],
+        baselineComparison: {
+          referenceQuant: "UD-Q4_K_XL",
+          downloadSavedBytes: 6_206_228_070,
+          memorySavedBytes: 5_476_083_302,
+          contextDeltaTokens: 0,
+        },
+        downloadBytes: 11_424_613_007,
+        memoryBytes: 9_556_302_233,
+        fits: true,
+      },
+      {
+        library: "other:Q4_K_M",
+        name: "Other",
+        groupId: "../bad",
+        quant: "Q4_K_M",
+        engine: "future-engine",
+        quantFidelity: "invented_tier",
+        downloadBytes: 1,
+        memoryBytes: 1,
+        fits: true,
+      },
+    ]);
+    expect(valid).toMatchObject({
+      displayName: "Inkling 2 Mini",
+      groupId: "inkling-2-mini",
+      engine: "polystrata",
+      engineLabel: "PolyStrata 0.2.20-poly.9 · CUDA",
+      engineDisplayName: "PolyStrata",
+      hostRamBytes: 1_288_490_188,
+      contextTokens: 131_072,
+      fit: "gpu",
+      offloadMode: "hybrid_gpu_ram",
+      suitabilityRank: 1,
+      bestForHost: true,
+      quantMethod: "gsq_rco",
+      bitsPerWeight: 3.5,
+      quantFidelity: "high_fidelity_compact",
+      recommendationReasons: ["polystrata_engine", "smaller_footprint"],
+      baselineComparison: {
+        referenceQuant: "UD-Q4_K_XL",
+        downloadSavedBytes: 6_206_228_070,
+        memorySavedBytes: 5_476_083_302,
+        contextDeltaTokens: 0,
+      },
+    });
+    expect(sanitized?.groupId).toBeUndefined();
+    expect(sanitized?.engine).toBeUndefined();
+    expect(sanitized?.quantFidelity).toBeUndefined();
   });
 
   it("lists the kit's models, prices a pick and installs exactly that model", async () => {

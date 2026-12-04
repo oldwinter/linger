@@ -1,5 +1,9 @@
 import { lazy, Suspense, useMemo, useRef, useState } from "react";
-import { Cancel01Icon, Search01Icon } from "@hugeicons/core-free-icons";
+import {
+  Building03Icon,
+  Cancel01Icon,
+  Search01Icon,
+} from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
 import type { TeamHubDocument } from "@/features/teamhub/teamhub-types";
 import { Navigate, useParams } from "react-router";
@@ -13,7 +17,10 @@ import {
 import { useWikiGraphNodes } from "./wiki-graph-queries";
 import {
   editedLabel,
+  entityColor,
   entryName,
+  initials,
+  personAvatarStyle,
   useWikiCollectionPages,
   WikiBack,
   WikiEntryLink,
@@ -194,7 +201,7 @@ function WikiCollectionContent({ collection }: { collection: WikiCollection }) {
         // One full-width row per page: the name and its description on the
         // left, the date on the right.
         <div className="flex flex-col gap-0.5">
-          {pages.map(({ entry, snippet }) => (
+          {pages.map(({ entry, snippet }, index) => (
             <WikiEntryLink
               className="wiki-entity-card wiki-entity-row"
               documentPath={documentPath}
@@ -202,6 +209,23 @@ function WikiCollectionContent({ collection }: { collection: WikiCollection }) {
               key={entry.key}
               tenantId={tenantId}
             >
+              {collection === "contacts" ? (
+                <span
+                  aria-hidden="true"
+                  className="person-avatar"
+                  style={personAvatarStyle(index)}
+                >
+                  {initials(entryName(entry))}
+                </span>
+              ) : collection === "clients" ? (
+                <span
+                  aria-hidden="true"
+                  className="company-icon"
+                  style={{ color: entityColor(index) }}
+                >
+                  <Icon icon={Building03Icon} size={16} />
+                </span>
+              ) : null}
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-sm font-medium text-foreground">
                   {entryName(entry)}

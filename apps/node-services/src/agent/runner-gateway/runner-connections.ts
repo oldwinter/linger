@@ -573,6 +573,7 @@ export class RunnerConnections {
               "local_model_loading_status",
               "browser_pairing",
               "direct_pi_model_source",
+              "local_models_catalog_v2",
             ],
           }
         : {}),
@@ -1342,6 +1343,10 @@ export class RunnerConnections {
 
   getConnection(computerId: string): ConnectedRunner | undefined {
     return this.#connections.get(computerId);
+  }
+
+  localComputerPlatform(computerId: string): string | undefined {
+    return this.#connections.get(computerId)?.hello.platform;
   }
 
   hasConnection(computerId: string): boolean {

@@ -1,35 +1,33 @@
 # Personal Memory Surface
 
-- Own the authenticated Human's Tenant-scoped Memory views: the Timeline graph
-  with its Daily and Weekly reports, Meetings (calendar, reader, audio), and
-  This day (`/library/day`), which reads Pocket, meetings, and the Daily for
-  one calendar day. Shape of today draws one calendar day as open stretches
-  and the meetings that sit in them. While that page stays open on the live
-  day, the local midnight replaces it with the new day; a day opened in the
-  past stays. The Meetings tab keeps Today and the past seven days on the
-  viewer's calendar day: when that day ends, yesterday's meetings leave Today
-  and the seven squares slide forward. Searching the Timeline centers the best
-  matching page and shows the pages the graph links to it. Opening one
-  recenters the search on that page. While a refresh is still writing, a page
-  that is not published yet lands on this graph, and a dated session lands on
+- Own the authenticated Human's Tenant-scoped Memory views: Daily and Weekly
+  reports (editorial vertical stream, minimalist single-month/single-year
+  click-to-open heatmap, and full-height right-side reading drawer with
+  slide-out contents), Meetings (calendar, reader, audio), and This day
+  (`/library/day`), which reads Pocket, meetings, and the Daily for one
+  calendar day. Shape of today draws one calendar day as open stretches and
+  the meetings that sit in them. While that page stays open on the live day,
+  the local midnight replaces it with the new day; a day opened in the past
+  stays. The Meetings tab keeps Today and the past seven days on the viewer's
+  calendar day: when that day ends, yesterday's meetings leave Today and the
+  seven squares slide forward. While a refresh is still writing, a page that
+  is not published yet lands on the live graph, and a dated session lands on
   its day. A summary topic can open the lines the recording spoke while that
-  topic was going on. Tell this story retells a meeting as Play the year walks the days something
-  landed, names each page, and skips the empty days between them. Tell this
-  story retells a meeting as
-  the lines you could say out loud, then the one line you would actually tell.
-  That chosen line stays on this computer and leads the meeting when you come
-  back, while the meeting document stays unchanged.
-  The week in memory is the Monday-through-Sunday picture of meetings, dailies,
-  and Pocket notes together. Carrying a decision posts that decision into a
-  room the reader chooses; the meeting stays unchanged. Up next is the live
-  clock to the closest meeting. A topic's time starts that meeting's
-  recording at the moment the topic began. While a recording is still being
-  heard, today's meetings show the line being said. On the transcript, the
-  recording marks the turn being spoken and keeps that turn in view. When one
-  meeting begins while an earlier one is still underway, that day says so.
-  When that meeting's start time arrives while the app is open somewhere else,
-  the meeting opens, unless you are already on it, writing, or a dialog is
-  open. Personal Wiki navigation in `features/wiki` links here.
+  topic was going on. Tell this story retells a meeting as the lines you could
+  say out loud, then the one line you would actually tell. That chosen line
+  stays on this computer and leads the meeting when you come back, while the
+  meeting document stays unchanged. The week in memory is the
+  Monday-through-Sunday picture of meetings, dailies, and Pocket notes
+  together. Carrying a decision posts that decision into a room the reader
+  chooses; the meeting stays unchanged. Up next is the live clock to the
+  closest meeting. A topic's time starts that meeting's recording at the
+  moment the topic began. While a recording is still being heard, today's
+  meetings show the line being said. On the transcript, the recording marks
+  the turn being spoken and keeps that turn in view. When one meeting begins
+  while an earlier one is still underway, that day says so. When that
+  meeting's start time arrives while the app is open somewhere else, the
+  meeting opens, unless you are already on it, writing, or a dialog is open.
+  Personal Wiki navigation in `features/wiki` links here.
 - Call TeamHub through the generated client (`client.api`) and generated
   Memory types; do not handwrite URLs or wire DTOs in components.
 - From a meeting, Ask Another Me writes a follow-up into that room's

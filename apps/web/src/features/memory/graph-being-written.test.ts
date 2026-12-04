@@ -54,7 +54,7 @@ describe("graphWithPagesBeingWritten", () => {
     ]);
     expect(
       nodeMoments(result.graph).get("sessions/2026-11-15/kickoff.md"),
-    ).toEqual([{ day: "2026-11-15", strength: "session" }]);
+    ).toEqual([{ day: "2026-11-15" }]);
     expect(result.graph.edges).toEqual([
       {
         source: "sessions/2026-11-15/kickoff.md",

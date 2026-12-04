@@ -40,6 +40,7 @@ import type {
   ContextInstructionFacts,
 } from "../agent-features/contracts.js";
 import type { InstructionTier } from "../prompt/instruction-tier.js";
+import { isWindowsShellDialect, type ShellDialect } from "../prompt/index.js";
 import {
   isLocalComputerOfflineError,
   localComputerRunFailure,
@@ -114,6 +115,8 @@ export interface ContextRuntimeBackendPreflightRequest<TRuntimeSettings> {
 export interface ContextRuntimeBackendPreflight {
   /** Selected 3-tier prompt sizing for the placed Runtime model. */
   readonly instructionTier: InstructionTier;
+  /** Shell syntax dialect matching the connected Local Computer OS. */
+  readonly shellDialect?: ShellDialect;
 }
 
 export interface ContextRuntimeBackendActivation {
@@ -439,6 +442,7 @@ async function activateContextRuntime<TRuntimeSettings>(
     });
     const instructionTier: InstructionTier =
       preflight?.instructionTier ?? "full";
+    const shellDialect = preflight?.shellDialect;
     signal.throwIfAborted();
     // A-class activation features own memory.md resolution and
     // Agent Memory projection. They do not depend on the resource,
@@ -499,6 +503,7 @@ async function activateContextRuntime<TRuntimeSettings>(
         connectedAppKeys,
         connectableAppKeys,
         instructionTier,
+        shellDialect,
       ),
       executionResources,
       signal,
@@ -720,15 +725,19 @@ const instructedAgent = <TRuntimeSettings>(
   connectedAppKeys: readonly string[],
   connectableAppKeys: readonly string[],
   instructionTier: InstructionTier,
+  shellDialect?: ShellDialect,
 ): AgentDefinition => {
   const instructed =
     request.renderDeveloperInstructions &&
-    (connectedApps !== undefined || instructionTier !== "full")
+    (connectedApps !== undefined ||
+      instructionTier !== "full" ||
+      isWindowsShellDialect(shellDialect))
       ? request.renderDeveloperInstructions({
           connectedApps: connectedApps ?? true,
           connectedAppKeys,
           connectableAppKeys,
           instructionTier,
+          ...(isWindowsShellDialect(shellDialect) ? { shellDialect } : {}),
         })
       : request.agent.developerInstructions;
   return {

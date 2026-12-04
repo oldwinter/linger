@@ -427,9 +427,13 @@ func TestUnloadAndRemoveAnswerWhenTheToolFinishes(t *testing.T) {
 	if refusal, _ := library.Act(context.Background(), Action{Name: ActionUnload, Model: testModel}, soon()); refusal != nil {
 		t.Fatalf("unload refused: %+v", refusal)
 	}
-	waitFor(t, "the idle snapshot and a diagnostics re-run", func() bool {
-		model := modelState(record.last(), testModel)
-		return model != nil && model.State == "idle" && model.Endpoint == nil && record.changes() > 0
+	// The refreshed idle snapshot must already be committed when Act returns so
+	// callers refetching immediately never observe the stale loaded state.
+	if state := modelState(record.last(), testModel); state == nil || state.State != "idle" || state.Endpoint != nil {
+		t.Fatalf("model state immediately after unload = %+v, want idle without endpoint", state)
+	}
+	waitFor(t, "a diagnostics re-run", func() bool {
+		return record.changes() > 0
 	})
 	refusal, _ := library.Act(context.Background(), Action{Name: ActionRemove, Model: testModel}, soon())
 	if refusal == nil || refusal.Code != "INVALID_STATE" || refusal.Detail != "refused by the fake" {
@@ -1194,5 +1198,47 @@ func TestRetiredInvalidStateModelIsExcludedFromCatalogStandbyAndFailsFast(t *tes
 		if strings.Contains(call, "library load") {
 			t.Fatalf("EnsureLoaded invoked load for retired INVALID_STATE model: %q", call)
 		}
+	}
+}
+
+func TestSupportsNativeJSONSchemaChecksLlamaCppEngine(t *testing.T) {
+	fake := newFakeTool(t)
+	llama := model(testModel, "loaded")
+	llama["engine"] = "llama.cpp"
+	llama["engine_label"] = "llama.cpp b11370 · CUDA"
+
+	polystrata := model("gemma-4-26b:Q4_K_M", "loaded")
+	polystrata["pi_model"] = "localmodels-lib-gemma-4-26b-q4-k-m/Gemma-4-26B-Q4_K_M"
+	polystrata["engine"] = "polystrata"
+	polystrata["engine_label"] = "PolyStrata 0.2.19"
+
+	untyped := model("legacy-model:Q4_K_M", "idle")
+	untyped["pi_model"] = "localmodels-lib-legacy-model-q4-k-m/Legacy-Q4_K_M"
+	// EngineLabel is display-only and must not enable native json_schema when
+	// the structured engine enum is absent or sanitized.
+	untyped["engine_label"] = "llama.cpp b11370 · CUDA"
+
+	fake.write("status.json", status(llama, polystrata, untyped))
+	library := newLibrary(t, fake, &recorder{}, time.Second)
+	if library.SupportsNativeJSONSchema(testPiModel) {
+		t.Fatal("expected false before first Refresh")
+	}
+	library.Refresh(t.Context())
+
+	if !library.SupportsNativeJSONSchema(testPiModel) {
+		t.Fatalf("SupportsNativeJSONSchema(%q) = false, want true", testPiModel)
+	}
+	normalizedLlama := NormalizeLocalPiModel(testPiModel)
+	if !library.SupportsNativeJSONSchema(normalizedLlama) {
+		t.Fatalf("SupportsNativeJSONSchema(%q) = false, want true", normalizedLlama)
+	}
+	if library.SupportsNativeJSONSchema("localmodels-lib-gemma-4-26b-q4-k-m/Gemma-4-26B-Q4_K_M") {
+		t.Fatal("PolyStrata model must not report SupportsNativeJSONSchema")
+	}
+	if library.SupportsNativeJSONSchema("localmodels-lib-legacy-model-q4-k-m/Legacy-Q4_K_M") {
+		t.Fatal("model without structured engine==llama.cpp must not report SupportsNativeJSONSchema")
+	}
+	if library.SupportsNativeJSONSchema("") || library.SupportsNativeJSONSchema("localmodels-byok/vendor/model") {
+		t.Fatal("empty or BYOK model must not report SupportsNativeJSONSchema")
 	}
 }

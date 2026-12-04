@@ -1,4 +1,5 @@
 import { app, ipcMain, type IpcMainInvokeEvent } from "electron";
+import { LOCAL_MODEL_ID_PATTERN } from "@linger/service-kit/local-model-id";
 import { z } from "zod";
 
 import {
@@ -116,11 +117,7 @@ const driverInstallRequestInput = z
       .trim()
       .regex(/^\d+(?:\.\d+){0,2}$/)
       .optional(),
-    resumeModelId: z
-      .string()
-      .trim()
-      .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/)
-      .optional(),
+    resumeModelId: z.string().trim().regex(LOCAL_MODEL_ID_PATTERN).optional(),
   })
   .strict();
 
@@ -340,6 +337,21 @@ export class DesktopIpcModule implements Module {
         });
       }
     });
+    handle(
+      IPC.localAccountSyncPassword,
+      async (password: unknown): Promise<void> => {
+        if (typeof password !== "string" || !password) return;
+        try {
+          await localServer.syncAccountPassword(password);
+        } catch (error) {
+          const message =
+            error instanceof Error ? error.message : String(error);
+          ctx.log.warn("local_server.account_password_sync_failed", {
+            error: message,
+          });
+        }
+      },
+    );
 
     // The language picked in the page's Settings, for the shell's own text.
     handle(IPC.languageSet, (tag) => {

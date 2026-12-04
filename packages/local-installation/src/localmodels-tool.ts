@@ -7,6 +7,7 @@ import path from "node:path";
 import { Transform } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { isWindowsReservedName, sleep } from "@linger/service-kit";
+import { isLocalModelId } from "@linger/service-kit/local-model-id";
 import { x as extract, type ReadEntry } from "tar";
 import {
   cachedRegion,
@@ -37,6 +38,10 @@ import {
 } from "./bundled-pi.js";
 import { runBounded, sha256File } from "./verified-stamps.js";
 import { retireLegacyFoundationsController } from "./model-gateway.js";
+import {
+  windowsProcesses,
+  type WindowsProcess,
+} from "./native-process-identity.js";
 export type LocalmodelsToolSource = PublishedServiceSource & {
   sourceCommit: string;
   manifestSha256: string;
@@ -57,6 +62,9 @@ type Options = ProcessOptions & {
   // Names what a `harness apply` download installs (codex, claude or pi),
   // carried on its byte progress.
   progressName?: string;
+  // Passed only to legacy `stack down` during upgrade stops so a pre-direct-Pi
+  // kit locates its per-home Bifrost directory.
+  legacyBifrostDir?: string;
 };
 export function validateToolSource(value: unknown): LocalmodelsToolSource {
   const source = validatePublishedServiceSource(value);
@@ -829,6 +837,8 @@ const STRIPPED_LOCALMODELS_ENVIRONMENT = new Set([
   "PYTHONIOENCODING",
   "LOCALMODELS_STATE",
   "LOCALMODELS_TOOLS_DIR",
+  "LOCALMODELS_BIFROST_DIR",
+  "LOCALMODELS_BIFROST_ADDR",
   "SIMPLEX_REGION",
   "SIMPLEX_REGION_FILE",
 ]);
@@ -882,11 +892,10 @@ export function localmodelsResumeModelsFile(home: string): string {
   );
 }
 const RESUME_MODELS_SCHEMA = "linger.localmodels-resume/v1";
-const LIBRARY_MODEL_ID_PATTERN = /^[a-z0-9][a-z0-9._-]*:[A-Za-z0-9._-]+$/;
 
 /** Reports whether `id` is a valid localmodels library model identifier. */
 export function isLibraryModelId(id: unknown): id is string {
-  return typeof id === "string" && LIBRARY_MODEL_ID_PATTERN.test(id);
+  return isLocalModelId(id);
 }
 
 /** Filters valid library model IDs and deduplicates them in order. */
@@ -1179,6 +1188,9 @@ async function localmodelsEnvironment(
     PYTHONPATH: tool.moduleDir,
     LOCALMODELS_STATE: state,
     ...isolation,
+    ...(options.legacyBifrostDir
+      ? { LOCALMODELS_BIFROST_DIR: options.legacyBifrostDir }
+      : {}),
     PYTHONNOUSERSITE: "1",
     PYTHONDONTWRITEBYTECODE: "1",
     // Force UTF-8 mode so Python reads and writes UTF-8 state files and stdio
@@ -1396,6 +1408,153 @@ const DEFAULT_STOP_DEADLINE_MS = 120_000;
  * reported as a stop failure. Every stop command runs even when an earlier
  * command fails; the error names each that did not stop.
  */
+interface LegacyBifrostState {
+  present: boolean;
+  bifrostDir?: string;
+  appDir?: string;
+  addrFile: string;
+}
+
+async function detectLegacyBifrost(home: string): Promise<LegacyBifrostState> {
+  const root = path.join(path.resolve(home), "runtime", "localmodels");
+  const bifrostDir = path.join(root, "bifrost");
+  const addrFile = path.join(root, "bifrost-addr");
+  const hasDir = existsSync(bifrostDir);
+  const hasAddr = existsSync(addrFile);
+  let appDir: string | undefined;
+  let hasOwnedBifrost = false;
+  for (const toolsDir of [
+    localmodelsToolsDirectory(home),
+    await legacyLocalmodelsTools(home).catch(() => undefined),
+  ]) {
+    if (!toolsDir) continue;
+    const owned = await readOwnedJson(path.join(toolsDir, "owned.json"));
+    const bifrost = field(field(owned, "gateway"), "bifrost");
+    if (bifrost && typeof bifrost === "object") {
+      hasOwnedBifrost = true;
+      const rawAppDir = field(bifrost, "app_dir");
+      if (typeof rawAppDir === "string" && path.isAbsolute(rawAppDir)) {
+        appDir = path.normalize(rawAppDir);
+      }
+      break;
+    }
+  }
+  return {
+    present: hasDir || hasAddr || hasOwnedBifrost,
+    ...(hasDir ? { bifrostDir } : {}),
+    ...(appDir ? { appDir } : {}),
+    addrFile,
+  };
+}
+
+function normalizeMatchPath(value: string): string {
+  return path.resolve(value).replaceAll("\\", "/").toLowerCase();
+}
+
+function hasPathPrefix(command: string, prefix: string): boolean {
+  const clean = prefix.replace(/\/+$/, "");
+  if (!clean) return false;
+  let index = command.indexOf(clean);
+  while (index !== -1) {
+    const before = index === 0 ? "" : command[index - 1]!;
+    const after = command[index + clean.length] ?? "";
+    const leftOk =
+      before === "" || before === '"' || before === "=" || /\s/.test(before);
+    const rightOk =
+      after === "" || after === "/" || after === '"' || /\s/.test(after);
+    if (leftOk && rightOk) return true;
+    index = command.indexOf(clean, index + 1);
+  }
+  return false;
+}
+
+function matchesWindowsBifrostCommand(
+  command: string,
+  prefixes: readonly string[],
+): boolean {
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  const normalized = trimmed.replaceAll("\\", "/").toLowerCase();
+  let executable: string;
+  if (trimmed.startsWith('"')) {
+    const end = trimmed.indexOf('"', 1);
+    executable = (end > 1 ? trimmed.slice(1, end) : trimmed.slice(1))
+      .replaceAll("\\", "/")
+      .toLowerCase();
+  } else {
+    const exeMatch = /^(?:[a-z]:\/|\/)[^"<>|?*:]+?\.exe(?=\s|$)/i.exec(
+      normalized,
+    );
+    executable =
+      exeMatch && !/\s[-/]/.test(exeMatch[0])
+        ? exeMatch[0]
+        : (normalized.split(/\s+/, 1)[0] ?? "");
+  }
+  const basename = path.posix.basename(executable);
+  if (basename !== "bifrost-http.exe" && basename !== "bifrost-http") {
+    return false;
+  }
+  return prefixes.some((prefix) => hasPathPrefix(normalized, prefix));
+}
+
+async function retireLegacyBifrostProcess(
+  home: string,
+  legacy: LegacyBifrostState,
+  options: { signal: AbortSignal; log?: (message: string) => void },
+  dependencies: {
+    listWindowsProcesses?: () => Promise<WindowsProcess[]>;
+    killProcess?: (pid: number) => void;
+  } = {},
+): Promise<void> {
+  if (!legacy.present) return;
+  if (process.platform === "win32" || dependencies.listWindowsProcesses) {
+    options.signal.throwIfAborted();
+    const list = dependencies.listWindowsProcesses ?? windowsProcesses;
+    const kill =
+      dependencies.killProcess ??
+      ((pid: number) => process.kill(pid, "SIGKILL"));
+    const prefixes = [
+      normalizeMatchPath(
+        path.join(path.resolve(home), "runtime", "localmodels"),
+      ),
+      ...(legacy.appDir ? [normalizeMatchPath(legacy.appDir)] : []),
+    ];
+    let processes: WindowsProcess[];
+    try {
+      processes = await list();
+    } catch {
+      return;
+    }
+    for (const candidate of processes) {
+      if (!matchesWindowsBifrostCommand(candidate.command, prefixes)) continue;
+      try {
+        kill(candidate.pid);
+        options.log?.(
+          `Stopped legacy bifrost-http process (PID ${candidate.pid}).`,
+        );
+      } catch {
+        // Already exited or not permitted.
+      }
+    }
+  }
+  await rm(legacy.addrFile, { force: true }).catch(() => undefined);
+}
+
+/** Best-effort retirement of a legacy Bifrost gateway process and stale addr file left by 0.1.12 or earlier. */
+export async function retireLegacyBifrost(
+  home: string,
+  options: { signal: AbortSignal; log?: (message: string) => void },
+  dependencies: {
+    listWindowsProcesses?: () => Promise<WindowsProcess[]>;
+    killProcess?: (pid: number) => void;
+  } = {},
+): Promise<void> {
+  const runtimeDir = path.join(path.resolve(home), "runtime", "localmodels");
+  if (!existsSync(runtimeDir)) return;
+  const legacy = await detectLegacyBifrost(home);
+  await retireLegacyBifrostProcess(home, legacy, options, dependencies);
+}
+
 export async function stopLocalmodels(
   home: string,
   options: {
@@ -1408,6 +1567,9 @@ export async function stopLocalmodels(
     run?: typeof runLocalmodels;
     runProcess?: typeof runProcess;
     installed?: (home: string) => Promise<boolean>;
+    hasState?: (home: string) => boolean;
+    listWindowsProcesses?: () => Promise<WindowsProcess[]>;
+    killProcess?: (pid: number) => void;
     cancelPollMs?: number;
     cancelWaitMs?: number;
   } = {},
@@ -1425,10 +1587,28 @@ export async function stopLocalmodels(
       },
     );
   }
-  if (!installed) {
+  const runtimeDir = path.join(path.resolve(home), "runtime", "localmodels");
+  const hasRuntimeDir = dependencies.hasState
+    ? dependencies.hasState(home)
+    : dependencies.run
+      ? true
+      : existsSync(runtimeDir);
+  const legacyBifrost = hasRuntimeDir
+    ? await detectLegacyBifrost(home)
+    : {
+        present: false,
+        addrFile: path.join(runtimeDir, "bifrost-addr"),
+      };
+  if (!installed || !hasRuntimeDir) {
     if (!options.keepController) {
       await retireLegacyFoundationsController(home, options.signal);
     }
+    await retireLegacyBifrostProcess(
+      home,
+      legacyBifrost,
+      options,
+      dependencies,
+    );
     return;
   }
   const run =
@@ -1445,17 +1625,18 @@ export async function stopLocalmodels(
     options.deadlineAt ?? Date.now() + DEFAULT_STOP_DEADLINE_MS;
   const base = localmodelsBaseDirectory(home);
   const stateDir = localmodelsStateDirectory(home);
-  // If an earlier stack-managed release left active run records behind (stored
-  // under state/stacks/*.run.json, or state/runs/*.run.json in older layouts),
-  // reserve budget for a best-effort `stack down` at the end.
+  // If an earlier stack-managed or Bifrost release left run records or gateway
+  // state behind, reserve budget for a best-effort `stack down` at the end.
   const legacyRunEntries = await Promise.all(
     ["stacks", "runs"].map((dir) =>
       readdir(path.join(stateDir, dir)).catch(() => [] as string[]),
     ),
   );
-  const hasLegacyStacks = legacyRunEntries.some((entries) =>
-    entries.some((name) => name.endsWith(".run.json")),
-  );
+  const hasLegacyStacks =
+    legacyBifrost.present ||
+    legacyRunEntries.some((entries) =>
+      entries.some((name) => name.endsWith(".run.json")),
+    );
   const reserveMs = hasLegacyStacks ? STACK_DOWN_RESERVE_MS : 0;
   const failed: string[] = [];
   const step = async (
@@ -1465,11 +1646,13 @@ export async function stopLocalmodels(
       report = true,
       timeoutCapMs,
       reserveForStackDown = true,
+      legacyBifrostDir,
     }: {
       name?: string;
       report?: boolean;
       timeoutCapMs: number;
       reserveForStackDown?: boolean;
+      legacyBifrostDir?: string;
     },
   ) => {
     options.signal.throwIfAborted();
@@ -1504,6 +1687,7 @@ export async function stopLocalmodels(
     const result = await run(home, args, {
       signal: options.signal,
       timeoutMs,
+      ...(legacyBifrostDir ? { legacyBifrostDir } : {}),
     }).catch((error: unknown) => {
       options.signal.throwIfAborted();
       return {
@@ -1639,7 +1823,7 @@ export async function stopLocalmodels(
         "localmodels speech status: skipped to reserve budget for stack down",
       );
     } else if (speechStatus.code === 0) {
-      const parsed = parseSpeechStatusForStop(speechStatus.stdout);
+      const parsed = parseSidecarStatusForStop(speechStatus.stdout);
       for (const model of parsed.activeJobs) {
         const result = await step(
           ["speech", "cancel", model, "--base-dir", base, "--json"],
@@ -1659,23 +1843,81 @@ export async function stopLocalmodels(
       }
     }
   }
+  const ttsStateDir = path.join(stateDir, "tts");
+  if (await hasActiveTtsState(ttsStateDir)) {
+    const ttsStatus = await step(
+      ["tts", "status", "--base-dir", base, "--json"],
+      {
+        name: "tts status",
+        report: false,
+        timeoutCapMs: STOP_PROBE_TIMEOUT_MS,
+      },
+    );
+    if (ttsStatus.skipped) {
+      failed.push(
+        "localmodels tts status: skipped to reserve budget for stack down",
+      );
+    } else if (ttsStatus.code === 0) {
+      const parsed = parseSidecarStatusForStop(ttsStatus.stdout);
+      for (const model of parsed.activeJobs) {
+        const result = await step(
+          ["tts", "cancel", model, "--base-dir", base, "--json"],
+          {
+            name: `tts cancel ${model}`,
+            report: false,
+            timeoutCapMs: STOP_PROBE_TIMEOUT_MS,
+          },
+        );
+        if (result.skipped) break;
+      }
+      if (parsed.shouldStop) {
+        await step(["tts", "stop", "--base-dir", base, "--json"], {
+          name: "tts stop",
+          timeoutCapMs: STOP_UNLOAD_TIMEOUT_MS,
+        });
+      }
+    } else {
+      options.log?.(
+        `Skipping localmodels tts stop: tts status exited with ${stopFailure(ttsStatus)}.`,
+      );
+    }
+  }
   if (!options.keepController) {
     await retireLegacyFoundationsController(home, options.signal);
   }
-  // Ask localmodels to bring down legacy stack run records best-effort so
-  // upgraded installs never leak legacy stack engines.
+  // Ask localmodels to bring down legacy stack run records or Bifrost gateway
+  // best-effort so upgraded installs never leak legacy engines or gateways.
   if (hasLegacyStacks) {
     await step(["stack", "down", "--json"], {
       name: "stack down",
       report: false,
       timeoutCapMs: STOP_STACK_DOWN_TIMEOUT_MS,
       reserveForStackDown: false,
+      ...(legacyBifrost.bifrostDir
+        ? { legacyBifrostDir: legacyBifrost.bifrostDir }
+        : {}),
     });
   }
+  await retireLegacyBifrostProcess(home, legacyBifrost, options, dependencies);
   if (failed.length) throw new Error(failed.join("; "));
 }
 
-function parseSpeechStatusForStop(stdout: string): {
+async function hasActiveTtsState(ttsStateDir: string): Promise<boolean> {
+  if (
+    existsSync(path.join(ttsStateDir, "runtime.json")) ||
+    existsSync(path.join(ttsStateDir, "server.pid"))
+  ) {
+    return true;
+  }
+  const jobEntries = await readdir(path.join(ttsStateDir, "jobs")).catch(
+    () => [] as string[],
+  );
+  return jobEntries.some(
+    (name) => name.endsWith(".json") || name.endsWith(".pid"),
+  );
+}
+
+function parseSidecarStatusForStop(stdout: string): {
   activeJobs: string[];
   shouldStop: boolean;
 } {
@@ -1688,7 +1930,7 @@ function parseSpeechStatusForStop(stdout: string): {
     let hasLoadedOrLoading = false;
     if (Array.isArray(doc.models)) {
       for (const model of doc.models) {
-        if (typeof model?.id !== "string" || typeof model?.state !== "string")
+        if (!isLocalModelId(model?.id) || typeof model?.state !== "string")
           continue;
         if (model.state === "downloading" || model.state === "loading") {
           activeJobs.push(model.id);
