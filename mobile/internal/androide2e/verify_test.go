@@ -20,6 +20,7 @@ func TestDumpsysPermissionsVerification(t *testing.T) {
       android.permission.RECORD_AUDIO
       android.permission.MODIFY_AUDIO_SETTINGS
       android.permission.USE_BIOMETRIC
+      android.permission.REQUEST_INSTALL_PACKAGES
       android.permission.POST_NOTIFICATIONS
     install permissions:
       android.permission.INTERNET: granted=true

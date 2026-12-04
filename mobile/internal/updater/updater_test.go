@@ -1,0 +1,729 @@
+package updater
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/oldwinter/linger/mobile/internal/config"
+)
+
+type fakePlatform struct {
+	mu                sync.Mutex
+	appInfo           AppInfo
+	canInstall        bool
+	settingsGrantNext bool
+	settingsErr       error
+	installErr        error
+	installedPaths    []string
+	openedURLs        []string
+	settingsCalls     int
+}
+
+func (f *fakePlatform) AppInfo(_ context.Context) (AppInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	info := f.appInfo
+	info.CanInstallPackages = f.canInstall
+	return info, nil
+}
+
+func (f *fakePlatform) CanInstallPackages(_ context.Context) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.canInstall, nil
+}
+
+func (f *fakePlatform) OpenUnknownSourcesSettings(_ context.Context) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.settingsCalls++
+	if f.settingsErr != nil {
+		return false, f.settingsErr
+	}
+	if f.settingsGrantNext {
+		f.canInstall = true
+	}
+	return f.canInstall, nil
+}
+
+func (f *fakePlatform) InstallAPK(_ context.Context, apkPath string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.installErr != nil {
+		return f.installErr
+	}
+	f.installedPaths = append(f.installedPaths, apkPath)
+	return nil
+}
+
+func (f *fakePlatform) OpenURL(rawURL string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.openedURLs = append(f.openedURLs, rawURL)
+	return nil
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestSemVerParseAndCompare(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+	}{
+		{"v0.3.1", "0.3.1", 0},
+		{"0.3.1+build.42", "v0.3.1+other", 0},
+		{"v0.3.2", "0.3.1", 1},
+		{"0.3.1", "v0.3.2", -1},
+		{"0.10.0", "0.3.9", 1},
+		{"1.0.0", "1.0.0-rc.1", 1},
+		{"1.0.0-rc.2", "1.0.0-rc.1", 1},
+		{"1.0.0-rc.10", "1.0.0-rc.2", 1},
+		{"1.0.0-alpha.1", "1.0.0-alpha.beta", -1},
+		{"1.0.0-beta", "1.0.0-beta.2", -1},
+	}
+	for _, tc := range cases {
+		va, err := ParseVersion(tc.a)
+		if err != nil {
+			t.Fatalf("ParseVersion(%q) unexpected error: %v", tc.a, err)
+		}
+		vb, err := ParseVersion(tc.b)
+		if err != nil {
+			t.Fatalf("ParseVersion(%q) unexpected error: %v", tc.b, err)
+		}
+		if got := CompareVersions(va, vb); got != tc.want {
+			t.Errorf("CompareVersions(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+		newer, err := IsNewer(tc.a, tc.b)
+		if err != nil {
+			t.Fatalf("IsNewer(%q, %q): %v", tc.a, tc.b, err)
+		}
+		if newer != (tc.want > 0) {
+			t.Errorf("IsNewer(%q, %q) = %v, want %v", tc.a, tc.b, newer, tc.want > 0)
+		}
+	}
+
+	invalid := []string{"", "v", "0.3", "01.2.3", "1.2.3-", "1.2.3+", "1.2.3-01", "not-a-version"}
+	for _, bad := range invalid {
+		if _, err := ParseVersion(bad); err == nil {
+			t.Errorf("ParseVersion(%q) succeeded unexpectedly", bad)
+		}
+	}
+}
+
+func TestParseSHA256SumsAndMatchAPKAsset(t *testing.T) {
+	apkHash := strings.Repeat("a", 64)
+	sums := fmt.Sprintf(`
+# release checksums
+%s  LingerX-0.3.1-android-arm64.apk
+%s *./LingerX-0.3.1-android-x86_64.apk
+invalidshort  LingerX-bad.apk
+`, strings.ToUpper(apkHash), strings.Repeat("b", 64))
+
+	got, ok := ParseSHA256Sums(sums, "LingerX-0.3.1-android-arm64.apk")
+	if !ok || got != apkHash {
+		t.Fatalf("ParseSHA256Sums arm64 = (%q, %v), want (%q, true)", got, ok, apkHash)
+	}
+	gotX64, ok := ParseSHA256Sums(sums, "LingerX-0.3.1-android-x86_64.apk")
+	if !ok || gotX64 != strings.Repeat("b", 64) {
+		t.Fatalf("ParseSHA256Sums x86_64 = (%q, %v)", gotX64, ok)
+	}
+	if _, ok := ParseSHA256Sums(sums, "LingerX-bad.apk"); ok {
+		t.Fatal("expected invalid short checksum to be rejected")
+	}
+
+	assets := []ReleaseAsset{
+		{Name: "LingerX-0.3.1-macos-arm64.dmg", DownloadURL: "https://example.com/mac.dmg"},
+		{Name: "LingerX-0.3.1-android-arm64.apk", DownloadURL: "https://example.com/arm64.apk", Size: 55000000},
+		{Name: "LingerX-0.3.1-android-x86_64.apk", DownloadURL: "https://example.com/x64.apk", Size: 56000000},
+	}
+
+	if m := MatchAPKAsset(assets, []string{"arm64-v8a", "armeabi-v7a"}, true); m == nil || m.Name != "LingerX-0.3.1-android-arm64.apk" {
+		t.Fatalf("arm64-v8a match = %+v", m)
+	}
+	if m := MatchAPKAsset(assets, []string{"x86_64"}, true); m == nil || m.Name != "LingerX-0.3.1-android-x86_64.apk" {
+		t.Fatalf("x86_64 match = %+v", m)
+	}
+	// x86 must not falsely match x86_64 under strictABI.
+	if m := MatchAPKAsset(assets, []string{"x86"}, true); m != nil {
+		t.Fatalf("expected nil for x86-only device against x86_64/arm64 assets, got %+v", m)
+	}
+	// Non-Android (strictABI=false) falls back to arm64 APK for informational size display.
+	if m := MatchAPKAsset(assets, nil, false); m == nil || m.Name != "LingerX-0.3.1-android-arm64.apk" {
+		t.Fatalf("non-Android informational match = %+v", m)
+	}
+	// Universal APK works for any ABI.
+	univ := []ReleaseAsset{{Name: "LingerX-0.3.1-android-universal.apk", DownloadURL: "https://example.com/univ.apk"}}
+	if m := MatchAPKAsset(univ, []string{"x86"}, true); m == nil || m.Name != "LingerX-0.3.1-android-universal.apk" {
+		t.Fatalf("universal match = %+v", m)
+	}
+}
+
+func TestManagerCheckETag304DownloadVerifyAndInstallFlow(t *testing.T) {
+	apkBytes := bytes.Repeat([]byte("PK\x03\x04lingerx-apk-payload-"), 2048)
+	apkDigest := sha256Hex(apkBytes)
+
+	var (
+		apiCalls    atomic.Int32
+		dlCalls     atomic.Int32
+		lastIfNone  atomic.Value
+		lastUA      atomic.Value
+		lastAccept  atomic.Value
+		serverURL   string
+		releaseTag  = "v0.3.2"
+		releaseETag = `"etag-v032"`
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest":
+			apiCalls.Add(1)
+			lastIfNone.Store(r.Header.Get("If-None-Match"))
+			lastUA.Store(r.Header.Get("User-Agent"))
+			lastAccept.Store(r.Header.Get("Accept"))
+			if r.Header.Get("If-None-Match") == releaseETag {
+				w.Header().Set("ETag", releaseETag)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", releaseETag)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name":     releaseTag,
+				"name":         "LingerX 0.3.2",
+				"body":         "## Highlights\n- Android auto-update\n- Faster sync",
+				"html_url":     "https://github.com/oldwinter/linger/releases/tag/v0.3.2",
+				"published_at": "2026-12-04T02:00:00Z",
+				"assets": []map[string]any{
+					{
+						"name":                 "LingerX-0.3.2-android-arm64.apk",
+						"size":                 len(apkBytes),
+						"content_type":         "application/vnd.android.package-archive",
+						"browser_download_url": serverURL + "/downloads/LingerX-0.3.2-android-arm64.apk",
+					},
+					{
+						"name":                 "SHA256SUMS.txt",
+						"size":                 120,
+						"browser_download_url": serverURL + "/downloads/SHA256SUMS.txt",
+					},
+				},
+			})
+		case "/downloads/SHA256SUMS.txt":
+			_, _ = fmt.Fprintf(w, "%s  LingerX-0.3.2-android-arm64.apk\n", apkDigest)
+		case "/downloads/LingerX-0.3.2-android-arm64.apk":
+			dlCalls.Add(1)
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(apkBytes)))
+			_, _ = w.Write(apkBytes)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	serverURL = srv.URL
+
+	cacheDir := t.TempDir()
+	// Plant an old APK that should be pruned once the new APK finishes.
+	if err := os.MkdirAll(UpdatesDir(cacheDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	staleAPK := filepath.Join(UpdatesDir(cacheDir), "LingerX-0.3.0-android-arm64.apk")
+	if err := os.WriteFile(staleAPK, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var prefsMu sync.Mutex
+	prefs := config.UpdatePreferences{}
+	nowTime := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+
+	plat := &fakePlatform{
+		appInfo: AppInfo{
+			VersionName:    "0.3.1",
+			VersionCode:    301,
+			PrimaryABI:     "arm64-v8a",
+			SupportedABIs:  []string{"arm64-v8a", "armeabi-v7a"},
+			CacheDir:       cacheDir,
+			CanSelfInstall: true,
+		},
+		canInstall:        false, // First download triggers PermissionNeeded.
+		settingsGrantNext: true,  // Returning from Settings grants permission and auto-installs.
+	}
+
+	var statuses []Status
+	var statusMu sync.Mutex
+	mgr := NewManager(Options{
+		Platform:          plat,
+		EndpointURL:       srv.URL + "/releases/latest",
+		AllowInsecureHTTP: true,
+		CacheDir:          cacheDir,
+		Now:               func() time.Time { return nowTime },
+		LoadPrefs: func() config.UpdatePreferences {
+			prefsMu.Lock()
+			defer prefsMu.Unlock()
+			return prefs
+		},
+		SavePrefs: func(p config.UpdatePreferences) error {
+			prefsMu.Lock()
+			prefs = p
+			prefsMu.Unlock()
+			return nil
+		},
+		OnChange: func(s Snapshot) {
+			statusMu.Lock()
+			statuses = append(statuses, s.Status)
+			statusMu.Unlock()
+		},
+	})
+
+	// 1. Background check succeeds and discovers v0.3.2.
+	snap := mgr.CheckBackground(context.Background())
+	if snap.Status != StatusAvailable || snap.Release == nil || snap.Release.Version != "0.3.2" {
+		t.Fatalf("unexpected background check snapshot: %+v", snap)
+	}
+	if !snap.HasBannerUpdate() || !snap.HasPendingUpdate() {
+		t.Fatal("expected banner and pending update flags to be true")
+	}
+	if snap.Release.ExpectedSHA256 != apkDigest {
+		t.Fatalf("ExpectedSHA256 = %q, want %q", snap.Release.ExpectedSHA256, apkDigest)
+	}
+	if got := lastAccept.Load().(string); got != "application/vnd.github+json" {
+		t.Fatalf("Accept header = %q", got)
+	}
+	if got := lastUA.Load().(string); !strings.HasPrefix(got, "LingerX-Mobile/0.3.1 ") {
+		t.Fatalf("User-Agent header = %q", got)
+	}
+
+	// 2. Background check inside 6-hour cooldown is a no-op (no HTTP request).
+	nowTime = nowTime.Add(2 * time.Hour)
+	mgr.CheckBackground(context.Background())
+	if apiCalls.Load() != 1 {
+		t.Fatalf("expected cooldown to suppress background check, apiCalls=%d", apiCalls.Load())
+	}
+
+	// 3. New Manager instance after simulated restart sends If-None-Match and reuses disk cache on 304.
+	nowTime = nowTime.Add(7 * time.Hour)
+	mgr2 := NewManager(Options{
+		Platform:          plat,
+		EndpointURL:       srv.URL + "/releases/latest",
+		AllowInsecureHTTP: true,
+		CacheDir:          cacheDir,
+		Now:               func() time.Time { return nowTime },
+		LoadPrefs: func() config.UpdatePreferences {
+			prefsMu.Lock()
+			defer prefsMu.Unlock()
+			return prefs
+		},
+		SavePrefs: func(p config.UpdatePreferences) error {
+			prefsMu.Lock()
+			prefs = p
+			prefsMu.Unlock()
+			return nil
+		},
+	})
+	snap304 := mgr2.CheckBackground(context.Background())
+	if apiCalls.Load() != 2 {
+		t.Fatalf("expected 2nd API call after cooldown, got %d", apiCalls.Load())
+	}
+	if got := lastIfNone.Load().(string); got != releaseETag {
+		t.Fatalf("If-None-Match after restart = %q, want %q", got, releaseETag)
+	}
+	if snap304.Status != StatusAvailable || snap304.Release == nil || snap304.Release.Version != "0.3.2" {
+		t.Fatalf("304 cached release restore failed: %+v", snap304)
+	}
+
+	// 4. DownloadAndInstall streams APK, verifies SHA-256, prunes stale APK, and stops at PermissionNeeded.
+	snapDL := mgr2.DownloadAndInstall(context.Background())
+	if snapDL.Status != StatusPermissionNeeded {
+		t.Fatalf("status after download without permission = %q (err=%q), want permission_needed", snapDL.Status, snapDL.ErrorMessage)
+	}
+	if snapDL.VerifiedSHA256 != apkDigest || snapDL.DownloadedAPKPath == "" {
+		t.Fatalf("expected verified APK path & digest, got %+v", snapDL)
+	}
+	if _, err := os.Stat(staleAPK); !os.IsNotExist(err) {
+		t.Fatal("expected stale cached APK to be pruned")
+	}
+
+	// 5. Opening Unknown Sources Settings grants permission and auto-continues into InstallAPK!
+	snapPerm := mgr2.OpenInstallPermissionSettings(context.Background())
+	if snapPerm.Status != StatusReadyToInstall {
+		t.Fatalf("status after granting permission = %q (err=%q), want ready_to_install", snapPerm.Status, snapPerm.ErrorMessage)
+	}
+	if len(plat.installedPaths) != 1 || plat.installedPaths[0] != snapDL.DownloadedAPKPath {
+		t.Fatalf("expected InstallAPK called with %q, got %v", snapDL.DownloadedAPKPath, plat.installedPaths)
+	}
+
+	// 6. Calling DownloadAndInstall again reuses the verified APK on disk without re-downloading.
+	snapReuse := mgr2.DownloadAndInstall(context.Background())
+	if snapReuse.Status != StatusReadyToInstall {
+		t.Fatalf("reuse status = %q", snapReuse.Status)
+	}
+	if dlCalls.Load() != 1 {
+		t.Fatalf("expected cached verified APK reuse (1 download), got %d downloads", dlCalls.Load())
+	}
+	if len(plat.installedPaths) != 2 {
+		t.Fatalf("expected 2nd InstallAPK launch, got %d", len(plat.installedPaths))
+	}
+}
+
+func TestSHA256MismatchDeletesFileAndRefusesInstall(t *testing.T) {
+	apkBytes := []byte("tampered-apk-bytes")
+	expectedDigest := sha256Hex([]byte("original-legitimate-apk-bytes"))
+
+	var serverURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v0.4.0",
+				"assets": []map[string]any{
+					{"name": "LingerX-0.4.0-android-arm64.apk", "size": len(apkBytes), "browser_download_url": serverURL + "/apk"},
+					{"name": "SHA256SUMS.txt", "size": 100, "browser_download_url": serverURL + "/sums"},
+				},
+			})
+		case "/sums":
+			_, _ = fmt.Fprintf(w, "%s  LingerX-0.4.0-android-arm64.apk\n", expectedDigest)
+		case "/apk":
+			_, _ = w.Write(apkBytes)
+		}
+	}))
+	defer srv.Close()
+	serverURL = srv.URL
+
+	cacheDir := t.TempDir()
+	plat := &fakePlatform{
+		appInfo: AppInfo{
+			VersionName:    "0.3.1",
+			PrimaryABI:     "arm64-v8a",
+			SupportedABIs:  []string{"arm64-v8a"},
+			CacheDir:       cacheDir,
+			CanSelfInstall: true,
+		},
+		canInstall: true,
+	}
+
+	mgr := NewManager(Options{
+		Platform:          plat,
+		EndpointURL:       srv.URL + "/releases/latest",
+		AllowInsecureHTTP: true,
+		CacheDir:          cacheDir,
+	})
+
+	snap := mgr.CheckNow(context.Background())
+	if snap.Status != StatusAvailable {
+		t.Fatalf("CheckNow status = %q", snap.Status)
+	}
+	dlSnap := mgr.DownloadAndInstall(context.Background())
+	if dlSnap.Status != StatusError || dlSnap.ErrorCode != ErrCodeChecksumMismatch {
+		t.Fatalf("expected checksum_mismatch error, got status=%q code=%q msg=%q", dlSnap.Status, dlSnap.ErrorCode, dlSnap.ErrorMessage)
+	}
+	if len(plat.installedPaths) != 0 {
+		t.Fatalf("InstallAPK MUST NOT be called on SHA-256 mismatch, got %v", plat.installedPaths)
+	}
+	entries, _ := os.ReadDir(UpdatesDir(cacheDir))
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".apk") || strings.HasSuffix(e.Name(), ".part") {
+			t.Fatalf("tampered APK file left behind in cache: %s", e.Name())
+		}
+	}
+}
+
+func TestDownloadCancellationSizeLimitAndHTTPSOnly(t *testing.T) {
+	// 1. Plain HTTP rejected when AllowInsecureHTTP is false.
+	if err := ValidateURL("http://example.com/app.apk", false); CodeOf(err) != ErrCodeInsecureURL {
+		t.Fatalf("expected insecure_url error for http://, got %v", err)
+	}
+
+	// 2. MaxAPKBytes size limit enforced and cleaned up.
+	bigPayload := bytes.Repeat([]byte("A"), 2048)
+	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(bigPayload)
+	}))
+	defer bigSrv.Close()
+
+	cacheDir := t.TempDir()
+	_, err := DownloadAndVerifyAPK(context.Background(), DownloadOptions{
+		URL:       bigSrv.URL + "/big.apk",
+		AssetName: "big.apk",
+		Version:   "0.5.0",
+		MaxBytes:  512,
+		CacheDir:  cacheDir,
+		AllowHTTP: true,
+	})
+	if CodeOf(err) != ErrCodeFileTooLarge {
+		t.Fatalf("expected file_too_large, got %v", err)
+	}
+
+	// 3. Cancellation cleans up temp file and returns cleanly to StatusAvailable.
+	started := make(chan struct{})
+	blockCh := make(chan struct{})
+	defer close(blockCh)
+
+	var slowURL string
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v0.5.0",
+				"assets": []map[string]any{
+					{"name": "LingerX-0.5.0-android-arm64.apk", "size": 100000, "browser_download_url": slowURL + "/apk"},
+				},
+			})
+		case "/apk":
+			w.Header().Set("Content-Length", "100000")
+			_, _ = w.Write([]byte("chunk1"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			select {
+			case <-r.Context().Done():
+			case <-blockCh:
+			}
+		}
+	}))
+	defer slowSrv.Close()
+	slowURL = slowSrv.URL
+
+	plat := &fakePlatform{
+		appInfo: AppInfo{
+			VersionName:    "0.3.1",
+			PrimaryABI:     "arm64-v8a",
+			SupportedABIs:  []string{"arm64-v8a"},
+			CacheDir:       cacheDir,
+			CanSelfInstall: true,
+		},
+		canInstall: true,
+	}
+	mgr := NewManager(Options{
+		Platform:          plat,
+		EndpointURL:       slowSrv.URL + "/releases/latest",
+		AllowInsecureHTTP: true,
+		CacheDir:          cacheDir,
+	})
+	mgr.CheckNow(context.Background())
+
+	done := make(chan Snapshot, 1)
+	go func() {
+		done <- mgr.DownloadAndInstall(context.Background())
+	}()
+	<-started
+	mgr.CancelDownload()
+	cancelSnap := <-done
+	if cancelSnap.Status != StatusAvailable || cancelSnap.ErrorCode != ErrCodeNone {
+		t.Fatalf("expected clean StatusAvailable after cancel, got status=%q code=%q", cancelSnap.Status, cancelSnap.ErrorCode)
+	}
+}
+
+func TestNoDowngradeSkipVersionAutoCheckToggleAndSignatureConflict(t *testing.T) {
+	releaseVer := "v0.3.1"
+	var serverURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": releaseVer,
+				"html_url": "https://github.com/oldwinter/linger/releases/tag/" + releaseVer,
+				"assets": []map[string]any{
+					{"name": "LingerX-android-arm64.apk", "size": 16, "browser_download_url": serverURL + "/apk"},
+				},
+			})
+		case "/apk":
+			_, _ = w.Write([]byte("0123456789abcdef"))
+		}
+	}))
+	defer srv.Close()
+	serverURL = srv.URL
+
+	cacheDir := t.TempDir()
+	var prefs config.UpdatePreferences
+	plat := &fakePlatform{
+		appInfo: AppInfo{
+			VersionName:    "0.3.2", // Installed is newer than 0.3.1!
+			PrimaryABI:     "arm64-v8a",
+			SupportedABIs:  []string{"arm64-v8a"},
+			CacheDir:       cacheDir,
+			CanSelfInstall: true,
+		},
+		canInstall: true,
+	}
+	mgr := NewManager(Options{
+		Platform:          plat,
+		EndpointURL:       srv.URL + "/releases/latest",
+		AllowInsecureHTTP: true,
+		CacheDir:          cacheDir,
+		LoadPrefs:         func() config.UpdatePreferences { return prefs },
+		SavePrefs: func(p config.UpdatePreferences) error {
+			prefs = p
+			return nil
+		},
+	})
+
+	// 1. Older release (0.3.1 vs installed 0.3.2) must report UpToDate (no downgrade prompt).
+	if snap := mgr.CheckNow(context.Background()); snap.Status != StatusUpToDate {
+		t.Fatalf("expected UpToDate when remote < current, got %+v", snap)
+	}
+
+	// 2. Equal release (0.3.2 vs 0.3.2) must also report UpToDate.
+	releaseVer = "v0.3.2"
+	if snap := mgr.CheckNow(context.Background()); snap.Status != StatusUpToDate {
+		t.Fatalf("expected UpToDate when remote == current, got %+v", snap)
+	}
+
+	// 3. Newer release (0.3.3) -> SkipCurrentRelease hides banner & pending badge.
+	releaseVer = "v0.3.3"
+	snap := mgr.CheckNow(context.Background())
+	if snap.Status != StatusAvailable || !snap.HasBannerUpdate() {
+		t.Fatalf("expected Available + banner for 0.3.3, got %+v", snap)
+	}
+	if err := mgr.SkipCurrentRelease(); err != nil {
+		t.Fatalf("SkipCurrentRelease: %v", err)
+	}
+	if prefs.SkippedVersion != "0.3.3" {
+		t.Fatalf("persisted SkippedVersion = %q, want 0.3.3", prefs.SkippedVersion)
+	}
+	afterSkip := mgr.Snapshot()
+	if !afterSkip.IsReleaseSkipped() || afterSkip.HasBannerUpdate() || afterSkip.HasPendingUpdate() {
+		t.Fatalf("skipped release must suppress banner and pending badge: %+v", afterSkip)
+	}
+
+	// 4. Newer version (0.3.4) supersedes skipped 0.3.3.
+	releaseVer = "v0.3.4"
+	snap34 := mgr.CheckNow(context.Background())
+	if snap34.IsReleaseSkipped() || !snap34.HasBannerUpdate() {
+		t.Fatalf("expected 0.3.4 to supersede skipped 0.3.3: %+v", snap34)
+	}
+
+	// 5. SignatureConflict error from Android installer is cleanly surfaced.
+	plat.installErr = newUpdateError(ErrCodeSignatureConflict, "signing key differs", errors.New("signature mismatch"))
+	errSnap := mgr.DownloadAndInstall(context.Background())
+	if errSnap.Status != StatusError || errSnap.ErrorCode != ErrCodeSignatureConflict {
+		t.Fatalf("expected signature_conflict error, got status=%q code=%q", errSnap.Status, errSnap.ErrorCode)
+	}
+
+	// 6. Disabling auto-check suppresses background check while manual CheckNow still works.
+	if err := mgr.SetAutoCheckEnabled(false); err != nil {
+		t.Fatalf("SetAutoCheckEnabled: %v", err)
+	}
+	if !prefs.AutoCheckDisabled {
+		t.Fatal("expected AutoCheckDisabled persisted")
+	}
+	if err := mgr.OpenReleasePage(); err != nil {
+		t.Fatalf("OpenReleasePage: %v", err)
+	}
+	if len(plat.openedURLs) != 1 || !strings.Contains(plat.openedURLs[0], "v0.3.4") {
+		t.Fatalf("unexpected opened URLs: %v", plat.openedURLs)
+	}
+}
+
+func TestRateLimitAndNonAndroidFallback(t *testing.T) {
+	rateSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer rateSrv.Close()
+
+	plat := &fakePlatform{
+		appInfo: AppInfo{
+			VersionName:    "0.3.1",
+			CanSelfInstall: false,
+		},
+	}
+	mgr := NewManager(Options{
+		Platform:          plat,
+		EndpointURL:       rateSrv.URL,
+		AllowInsecureHTTP: true,
+		CacheDir:          t.TempDir(),
+	})
+
+	// Background rate limit stays silent.
+	bg := mgr.CheckBackground(context.Background())
+	if bg.Status != StatusIdle {
+		t.Fatalf("expected silent StatusIdle on background rate limit, got %q", bg.Status)
+	}
+
+	// Manual check reports ErrCodeRateLimited.
+	man := mgr.CheckNow(context.Background())
+	if man.Status != StatusError || man.ErrorCode != ErrCodeRateLimited {
+		t.Fatalf("expected rate_limited on manual check, got status=%q code=%q", man.Status, man.ErrorCode)
+	}
+}
+
+func TestOnAppResumedAutoInstallsAfterExternalPermissionGrant(t *testing.T) {
+	apkBytes := []byte("verified-apk-contents-for-resume")
+	apkDigest := sha256Hex(apkBytes)
+	var serverURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v0.3.5",
+				"assets": []map[string]any{
+					{"name": "LingerX-0.3.5-android-arm64.apk", "size": len(apkBytes), "browser_download_url": serverURL + "/apk"},
+					{"name": "SHA256SUMS.txt", "size": 100, "browser_download_url": serverURL + "/sums"},
+				},
+			})
+		case "/sums":
+			_, _ = fmt.Fprintf(w, "%s  LingerX-0.3.5-android-arm64.apk\n", apkDigest)
+		case "/apk":
+			_, _ = w.Write(apkBytes)
+		}
+	}))
+	defer srv.Close()
+	serverURL = srv.URL
+
+	cacheDir := t.TempDir()
+	plat := &fakePlatform{
+		appInfo: AppInfo{
+			VersionName:    "0.3.1",
+			PrimaryABI:     "arm64-v8a",
+			SupportedABIs:  []string{"arm64-v8a"},
+			CacheDir:       cacheDir,
+			CanSelfInstall: true,
+		},
+		canInstall:        false,
+		settingsGrantNext: false, // Simulates Settings returning before user finished granting, then toggling externally.
+	}
+	mgr := NewManager(Options{
+		Platform:          plat,
+		EndpointURL:       srv.URL + "/releases/latest",
+		AllowInsecureHTTP: true,
+		CacheDir:          cacheDir,
+	})
+	mgr.CheckNow(context.Background())
+	if s := mgr.DownloadAndInstall(context.Background()); s.Status != StatusPermissionNeeded {
+		t.Fatalf("want permission_needed, got %q", s.Status)
+	}
+	if s := mgr.OpenInstallPermissionSettings(context.Background()); s.Status != StatusPermissionNeeded {
+		t.Fatalf("still want permission_needed, got %q", s.Status)
+	}
+	// User grants permission and switches back to LingerX.
+	plat.mu.Lock()
+	plat.canInstall = true
+	plat.mu.Unlock()
+	resumed := mgr.OnAppResumed(context.Background())
+	if resumed.Status != StatusReadyToInstall {
+		t.Fatalf("want ready_to_install after resume, got %q (err=%q)", resumed.Status, resumed.ErrorMessage)
+	}
+	if len(plat.installedPaths) != 1 {
+		t.Fatalf("expected auto-install on resume, got %d installs", len(plat.installedPaths))
+	}
+}

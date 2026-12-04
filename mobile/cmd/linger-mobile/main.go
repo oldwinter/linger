@@ -92,6 +92,9 @@ func main() {
 	mygo.Power.OnResume(func() {
 		appStore.SetSuspended(false)
 		appShell.SetSuspended(false)
+		if upd := appStore.Updater(); upd != nil {
+			go upd.OnAppResumed(context.Background())
+		}
 	})
 	mygo.Network.OnChanged(func(status mygo.NetworkStatus) {
 		appStore.SetOnline(status.Online)
@@ -99,6 +102,9 @@ func main() {
 
 	mygo.App.OnWillQuit(func(_ *mygo.QuitEvent) {
 		kept.ActiveTab = appStore.Snapshot().ActiveTab
+		if upd := appStore.Updater(); upd != nil {
+			upd.Close()
+		}
 		appShell.Close()
 		appStore.StopDiscovery()
 		appStore.Disconnect()
@@ -188,6 +194,14 @@ func main() {
 		})
 
 		appStore.StartDiscovery(context.Background())
+
+		if upd := appStore.Updater(); upd != nil {
+			go func() {
+				ctx := context.Background()
+				upd.RefreshAppInfo(ctx)
+				upd.CheckBackground(ctx)
+			}()
+		}
 
 		// Connect immediately when launched with preview flags, pair URI, or a saved active host.
 		if pairURI := strings.TrimSpace(*flagPairURI); pairURI != "" {

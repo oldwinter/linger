@@ -26,6 +26,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/edgemodel"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/realtime"
+	"github.com/oldwinter/linger/mobile/internal/updater"
 )
 
 // TabIndex identifies the 5 top-level bottom-bar tabs.
@@ -94,6 +95,7 @@ type Snapshot struct {
 	CompanionDevices    []api.CompanionDevice
 	EdgeStatus          edgemodel.EngineStatus
 	PendingHandoffs     int
+	Update              updater.Snapshot
 }
 
 // Options configures AppStore construction.
@@ -103,6 +105,7 @@ type Options struct {
 	OnNotify         func() // invokes Window.Update / redraw on state mutation
 	ThemeOverride    *config.ThemePreference
 	LanguageOverride *config.LanguagePreference
+	Updater          *updater.Manager
 }
 
 // AppStore owns all runtime services and thread-safe application state.
@@ -181,6 +184,7 @@ type AppStore struct {
 	edgeModel           *edgemodel.EdgeModel
 	pendingHandoffs     int
 	memHandoffs         []edgeHandoffJob
+	updaterMgr          *updater.Manager
 }
 
 // NewAppStore initializes an AppStore with 5 independent per-tab routers.
@@ -245,6 +249,26 @@ func NewAppStore(opts Options) *AppStore {
 		s.mu.Unlock()
 		s.notify()
 	})
+	if opts.Updater != nil {
+		s.updaterMgr = opts.Updater
+	} else {
+		cacheDir := ""
+		if strings.TrimSpace(opts.DataDir) != "" {
+			cacheDir = filepath.Join(strings.TrimSpace(opts.DataDir), "cache")
+		}
+		s.updaterMgr = updater.NewManager(updater.Options{
+			CacheDir: cacheDir,
+			LoadPrefs: func() config.UpdatePreferences {
+				return s.cfg.Preferences().Updates
+			},
+			SavePrefs: func(u config.UpdatePreferences) error {
+				return s.SetUpdatePreferences(u)
+			},
+			OnChange: func(_ updater.Snapshot) {
+				s.notify()
+			},
+		})
+	}
 	return s
 }
 
@@ -271,9 +295,36 @@ func (s *AppStore) SetOnLanguageChanged(fn func(config.LanguagePreference)) {
 
 // SetDataDir updates the base directory used for per-host SQLite cache files.
 func (s *AppStore) SetDataDir(dir string) {
+	trimmed := strings.TrimSpace(dir)
 	s.mu.Lock()
-	s.dataDir = strings.TrimSpace(dir)
+	s.dataDir = trimmed
+	upd := s.updaterMgr
 	s.mu.Unlock()
+	if upd != nil && trimmed != "" {
+		upd.SetCacheDir(filepath.Join(trimmed, "cache"))
+	}
+}
+
+// Updater returns the app update manager.
+func (s *AppStore) Updater() *updater.Manager {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.updaterMgr
+}
+
+// SetUpdater replaces the active update manager (primarily for UI tests).
+func (s *AppStore) SetUpdater(m *updater.Manager) {
+	s.mu.Lock()
+	s.updaterMgr = m
+	s.mu.Unlock()
+	s.notify()
+}
+
+// SetUpdatePreferences persists app update preferences without clobbering other fields.
+func (s *AppStore) SetUpdatePreferences(u config.UpdatePreferences) error {
+	p := s.effectivePreferences()
+	p.Updates = config.NormalizeUpdatePreferences(u)
+	return s.UpdatePreferences(p)
 }
 
 func (s *AppStore) notify() {
@@ -309,6 +360,14 @@ func (s *AppStore) Snapshot() Snapshot {
 	if ah, ok := s.cfg.ActiveHost(); ok {
 		cp := ah
 		activeHost = &cp
+	}
+
+	s.mu.RLock()
+	upd := s.updaterMgr
+	s.mu.RUnlock()
+	var updateSnap updater.Snapshot
+	if upd != nil {
+		updateSnap = upd.Snapshot()
 	}
 
 	s.mu.RLock()
@@ -402,6 +461,7 @@ func (s *AppStore) Snapshot() Snapshot {
 		CompanionDevices:    append([]api.CompanionDevice(nil), s.companionDevices...),
 		EdgeStatus:          s.edgeModel.Status(),
 		PendingHandoffs:     s.pendingHandoffs + len(s.memHandoffs),
+		Update:              updateSnap,
 	}
 }
 

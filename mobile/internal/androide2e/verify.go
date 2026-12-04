@@ -251,7 +251,7 @@ func AnalyzeLogcat(logcat, packageID string, appPIDs []string) LogcatReport {
 
 		isAppPID := pid != "" && pidSet[pid]
 		mentionsPkg := packageID != "" && strings.Contains(line, packageID)
-		isMyGoTag := tag == "mygo" || tag == "Go" || tag == "LingerVoiceMic"
+		isMyGoTag := tag == "mygo" || tag == "Go" || tag == "LingerVoiceMic" || tag == "LingerUpdater"
 		isAppLine := isAppPID || mentionsPkg || isMyGoTag
 
 		if isAppLine {

@@ -172,3 +172,30 @@ func (p EdgeAIPreferences) DraftGuardEnabled() bool {
 func (p EdgeAIPreferences) EmergencyAssistEnabled() bool {
 	return p.Enabled && !p.EmergencyAssistDisabled
 }
+
+// UpdatePreferences persists mobile app update settings, skipped versions,
+// and GitHub Releases polling metadata.
+type UpdatePreferences struct {
+	AutoCheckDisabled bool   `json:"auto_check_disabled,omitempty"`
+	SkippedVersion    string `json:"skipped_version,omitempty"`
+	LastCheckedAtUnix int64  `json:"last_checked_at_unix,omitempty"`
+	ETag              string `json:"etag,omitempty"`
+}
+
+// AutoCheckEnabled reports whether silent update checks on launch are enabled (on by default).
+func (p UpdatePreferences) AutoCheckEnabled() bool {
+	return !p.AutoCheckDisabled
+}
+
+// NormalizeUpdatePreferences trims persisted update strings and guards negative timestamps.
+func NormalizeUpdatePreferences(p UpdatePreferences) UpdatePreferences {
+	ver := strings.TrimSpace(p.SkippedVersion)
+	ver = strings.TrimPrefix(ver, "v")
+	ver = strings.TrimPrefix(ver, "V")
+	p.SkippedVersion = strings.TrimSpace(ver)
+	p.ETag = strings.TrimSpace(p.ETag)
+	if p.LastCheckedAtUnix < 0 {
+		p.LastCheckedAtUnix = 0
+	}
+	return p
+}
