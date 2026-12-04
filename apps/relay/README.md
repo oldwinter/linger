@@ -40,17 +40,49 @@ docker run -d --name linger-relay -p 127.0.0.1:8090:8090 linger-relay
 
 Logs are JSON lines on standard output.
 
-### Push Service (official deployment only)
+### Push Service (Expo, direct APNs, and direct FCM HTTP v1)
 
-The same binary runs the Push Service when these are set. A self-hosted Relay
-leaves them empty: every Mobile App uses the official Push Service, because
-only it holds the app's push credentials.
+The same binary runs the Push Service (`/v1/push/grants`, `/v1/push/send`) when
+`RELAY_PUSH_SEAL_KEY` and at least one delivery backend (Expo, direct APNs, or
+direct FCM HTTP v1) are configured. A self-hosted Relay that relies on the
+official Push Service leaves all of these empty.
 
-| Variable                       | Default                                | Meaning                                                                                       |
-| ------------------------------ | -------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `RELAY_PUSH_SEAL_KEY`          | empty                                  | 32 random bytes in base64 that seal push grants. Rotating it voids every grant; phones renew. |
-| `RELAY_PUSH_EXPO_ACCESS_TOKEN` | empty                                  | Expo access token; turn on enhanced push security in the Expo project. Required with the key. |
-| `RELAY_PUSH_EXPO_URL`          | `https://exp.host/--/api/v2/push/send` | Expo's push endpoint.                                                                         |
+Self-hosted Relay + Mobile deployments that want zero Expo dependency can enable
+direct APNs (HTTP/2 ES256 JWT) for iOS and/or direct FCM HTTP v1 (Google Service
+Account RS256 OAuth2) for Android. All three backends may also run side by side:
+the Push Service routes each grant by token scheme (`ExponentPushToken[...]`,
+`apns:<hex-device-token>`, `fcm:<registration-token>`, or structured `token` +
+`platform` on grant creation).
+
+| Variable                       | Default                                | Meaning                                                                                                                          |
+| ------------------------------ | -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `RELAY_PUSH_SEAL_KEY`          | empty                                  | 32 random bytes in base64 that seal push grants. Rotating it voids every grant; phones renew.                                    |
+| `RELAY_PUSH_EXPO_ACCESS_TOKEN` | empty                                  | Expo access token (with enhanced push security enabled). Optional when direct APNs or FCM is configured.                         |
+| `RELAY_PUSH_EXPO_URL`          | `https://exp.host/--/api/v2/push/send` | Expo's push endpoint.                                                                                                            |
+| `RELAY_APNS_KEY_ID`            | empty                                  | 10-character Apple Developer APNs Auth Key ID (`kid`). Required for direct APNs.                                                 |
+| `RELAY_APNS_TEAM_ID`           | empty                                  | 10-character Apple Developer Team ID (`iss`). Required for direct APNs.                                                          |
+| `RELAY_APNS_BUNDLE_ID`         | empty                                  | iOS app bundle identifier sent as `apns-topic`. Required for direct APNs.                                                        |
+| `RELAY_APNS_PRIVATE_KEY_PEM`   | empty                                  | Inline PEM-encoded P-256 `.p8` key (supports escaped `\n`). Mutually exclusive with `RELAY_APNS_PRIVATE_KEY_FILE`.               |
+| `RELAY_APNS_PRIVATE_KEY_FILE`  | empty                                  | Path to the `.p8` P-256 private key file on disk. Mutually exclusive with `RELAY_APNS_PRIVATE_KEY_PEM`.                          |
+| `RELAY_APNS_SANDBOX`           | `false`                                | Set `true` to send to `api.sandbox.push.apple.com` instead of production `api.push.apple.com`.                                   |
+| `RELAY_FCM_PROJECT_ID`         | empty                                  | Firebase / Google Cloud project ID. Required for direct FCM HTTP v1.                                                             |
+| `RELAY_FCM_CLIENT_EMAIL`       | empty                                  | Google Service Account email (`client_email`) granted Firebase Cloud Messaging send permission. Required for direct FCM HTTP v1. |
+| `RELAY_FCM_PRIVATE_KEY_PEM`    | empty                                  | Inline PEM-encoded RSA service-account key (supports escaped `\n`). Mutually exclusive with `RELAY_FCM_PRIVATE_KEY_FILE`.        |
+| `RELAY_FCM_PRIVATE_KEY_FILE`   | empty                                  | Path to the PEM-encoded RSA service-account key file on disk. Mutually exclusive with `RELAY_FCM_PRIVATE_KEY_PEM`.               |
+
+Example self-hosted direct APNs + FCM startup (no Expo token required):
+
+```sh
+export RELAY_PUSH_SEAL_KEY="$(openssl rand -base64 32)"
+export RELAY_APNS_KEY_ID="ABC123DEF4"
+export RELAY_APNS_TEAM_ID="TEAM123456"
+export RELAY_APNS_BUNDLE_ID="com.example.linger"
+export RELAY_APNS_PRIVATE_KEY_FILE="/etc/linger-relay/AuthKey_ABC123DEF4.p8"
+export RELAY_FCM_PROJECT_ID="my-linger-project"
+export RELAY_FCM_CLIENT_EMAIL="fcm-sender@my-linger-project.iam.gserviceaccount.com"
+export RELAY_FCM_PRIVATE_KEY_FILE="/etc/linger-relay/fcm-service-account.pem"
+./bin/relay
+```
 
 ### Connector Ingress (self-hostable external channel webhooks)
 
