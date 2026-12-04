@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { openWithXdg } from "./open-url.js";
+import { openWithXdg, sanitizeXdgTarget } from "./open-url.js";
 
 const clean: string[] = [];
 afterEach(async () => {
@@ -50,5 +50,33 @@ describe.skipIf(process.platform === "win32")("openWithXdg", () => {
     await expect(
       openWithXdg("https://example.com", { command, waitMs: 100 }),
     ).resolves.toBeUndefined();
+  });
+
+  it("rejects dangerous schemes, credentials, control characters, and option injection", async () => {
+    expect(sanitizeXdgTarget("https://example.com/path")).toBe(
+      "https://example.com/path",
+    );
+    expect(sanitizeXdgTarget("/tmp/models/demo")).toBe("/tmp/models/demo");
+
+    const command = await opener("process.exit(0)");
+    for (const bad of [
+      "file:///etc/passwd",
+      "javascript:alert(1)",
+      "vbscript:msgbox(1)",
+      "data:text/html,<h1>x</h1>",
+      "https://user:secret@example.com/",
+      "https://example.com/\r\ninjected",
+      "--help",
+      "-e",
+      "relative/path",
+      `https://example.com/${"a".repeat(9000)}`,
+    ]) {
+      expect(() => sanitizeXdgTarget(bad)).toThrow(
+        /Refusing|Invalid xdg-open target/,
+      );
+      await expect(openWithXdg(bad, { command })).rejects.toThrow(
+        /Refusing|Invalid xdg-open target/,
+      );
+    }
   });
 });

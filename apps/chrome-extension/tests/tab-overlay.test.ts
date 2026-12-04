@@ -118,4 +118,48 @@ describe("TabOverlay", () => {
       overlay.stopHeartbeat();
     }
   });
+
+  it("clears stale execution contexts on stopHeartbeat while letting uninstall unmount cleanly", async () => {
+    const sent: SentEval[] = [];
+    const api = createOverlayApi(async (method, params) => {
+      sent.push({ method, params });
+      if (method === "Page.addScriptToEvaluateOnNewDocument") {
+        return { identifier: "script-stale" };
+      }
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "main-frame" } } };
+      }
+      if (method === "Page.createIsolatedWorld") {
+        return { executionContextId: 55 };
+      }
+      return { ok: true };
+    });
+
+    const overlay = new TabOverlay(api, 12, true);
+    await overlay.install();
+    overlay.stopHeartbeat();
+
+    // After stopHeartbeat(), stale contextId must not receive Runtime.evaluate calls.
+    const countAfterStop = sent.length;
+    overlay.setAction("click", 300);
+    overlay.notifyKeyboardActivity();
+    expect(sent.slice(countAfterStop)).toEqual([]);
+
+    // Re-install and uninstall: uninstall must remove the script and unmount before clearing context.
+    await overlay.install();
+    const beforeUninstall = sent.length;
+    await overlay.uninstall();
+    const uninstallCmds = sent.slice(beforeUninstall);
+    expect(
+      uninstallCmds.some(
+        (c) => c.method === "Page.removeScriptToEvaluateOnNewDocument",
+      ),
+    ).toBe(true);
+    expect(
+      uninstallCmds.some(
+        (c) =>
+          c.method === "Runtime.evaluate" && c.params?.["contextId"] === 55,
+      ),
+    ).toBe(true);
+  });
 });

@@ -27,6 +27,10 @@ export const HOSTED_DIAGNOSTICS_UPLOAD_URL: string | undefined =
 
 // Receivers may accept less; this keeps a runaway log from leaving at all.
 export const MAX_DIAGNOSTICS_UPLOAD_BYTES = 50 * 1024 * 1024;
+const MAX_TICKET_RESPONSE_BYTES = 64 * 1024;
+const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+// eslint-disable-next-line no-control-regex
+const HEADER_VALUE_UNSAFE_RE = /[\x00-\x08\x0a-\x1f\x7f]/;
 
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
@@ -104,9 +108,53 @@ const sha256File = async (file: string): Promise<string> => {
   return hash.digest("hex");
 };
 
+const readBoundedJson = async (
+  response: Response,
+  maxBytes: number,
+): Promise<unknown> => {
+  const declared = Number(response.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    return undefined;
+  }
+  if (!response.body) {
+    const text = await response.text().catch(() => undefined);
+    if (text === undefined || Buffer.byteLength(text, "utf8") > maxBytes)
+      return undefined;
+    try {
+      return JSON.parse(text) as unknown;
+    } catch {
+      return undefined;
+    }
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return undefined;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks, total).toString("utf8")) as unknown;
+  } catch {
+    return undefined;
+  }
+};
+
 const refusal = async (response: Response): Promise<DiagnosticsUploadError> => {
   const body = errorEnvelope.safeParse(
-    await response.json().catch(() => undefined),
+    await readBoundedJson(response, MAX_TICKET_RESPONSE_BYTES),
   );
   const said = body.success ? `: ${body.data.error.message}` : "";
   if (response.status === 413)
@@ -172,16 +220,36 @@ export const uploadDiagnostics = async (
   }
   if (!response.ok) throw await refusal(response);
   const ticket = uploadTicket.safeParse(
-    await response.json().catch(() => undefined),
+    await readBoundedJson(response, MAX_TICKET_RESPONSE_BYTES),
   );
   if (!ticket.success)
     throw new DiagnosticsUploadError(
       "The server gave an answer this version of LingerX doesn't understand",
       false,
     );
+  const endpointUrl = new URL(options.endpoint);
+  const uploadTargetUrl = new URL(ticket.data.upload.url);
+  // Prevent a remote HTTPS receiver from downgrading the upload to plaintext
+  // HTTP or pivoting into loopback services.
+  if (
+    endpointUrl.protocol === "https:" &&
+    uploadTargetUrl.protocol !== "https:"
+  ) {
+    throw new DiagnosticsUploadError(
+      "The server gave an answer this version of LingerX doesn't understand",
+      false,
+    );
+  }
   const headers: Record<string, string> = {};
-  for (const [name, value] of Object.entries(ticket.data.upload.headers))
-    if (!RESERVED_HEADERS.has(name.toLowerCase())) headers[name] = value;
+  for (const [name, value] of Object.entries(ticket.data.upload.headers)) {
+    if (
+      RESERVED_HEADERS.has(name.toLowerCase()) ||
+      !HEADER_NAME_RE.test(name) ||
+      HEADER_VALUE_UNSAFE_RE.test(value)
+    )
+      continue;
+    headers[name] = value;
+  }
   await put(ticket.data.upload.url, headers, options);
   return ticket.data.reportId;
 };
@@ -258,6 +326,7 @@ export class DiagnosticsSender {
   #state: SetupDiagnosticsSend = { phase: "idle" };
   #bundle: PreparedDiagnostics | undefined;
   #endpoint: string | undefined;
+  #starting = false;
 
   constructor(options: DiagnosticsSenderOptions) {
     this.#options = options;
@@ -269,48 +338,55 @@ export class DiagnosticsSender {
 
   // Whether start() may run now; one send at a time.
   idle(): boolean {
-    return ["idle", "sent", "failed"].includes(this.#state.phase);
+    return (
+      !this.#starting && ["idle", "sent", "failed"].includes(this.#state.phase)
+    );
   }
 
   async start(): Promise<void> {
     if (!this.idle()) return;
-    await this.#drop();
-    const endpoint = this.#options.endpoint();
-    if (!endpoint) {
-      this.#set({
-        phase: "failed",
-        error: "No diagnostics server is set up.",
-        retry: false,
-      });
-      return;
-    }
-    this.#endpoint = endpoint;
-    this.#set({ phase: "preparing" });
+    this.#starting = true;
     try {
-      this.#bundle = await this.#options.prepare();
-    } catch (error) {
-      this.#set({
-        phase: "failed",
-        error: `Couldn't collect the diagnostics: ${message(error)}`,
-        retry: true,
-      });
-      return;
-    }
-    if (this.#bundle.bytes > MAX_DIAGNOSTICS_UPLOAD_BYTES) {
       await this.#drop();
+      const endpoint = this.#options.endpoint();
+      if (!endpoint) {
+        this.#set({
+          phase: "failed",
+          error: "No diagnostics server is set up.",
+          retry: false,
+        });
+        return;
+      }
+      this.#endpoint = endpoint;
+      this.#set({ phase: "preparing" });
+      try {
+        this.#bundle = await this.#options.prepare();
+      } catch (error) {
+        this.#set({
+          phase: "failed",
+          error: `Couldn't collect the diagnostics: ${message(error)}`,
+          retry: true,
+        });
+        return;
+      }
+      if (this.#bundle.bytes > MAX_DIAGNOSTICS_UPLOAD_BYTES) {
+        await this.#drop();
+        this.#set({
+          phase: "failed",
+          error: `The diagnostics are larger than ${MAX_DIAGNOSTICS_UPLOAD_BYTES / 1024 / 1024} MB. Use Save Diagnostics instead.`,
+          retry: false,
+        });
+        return;
+      }
       this.#set({
-        phase: "failed",
-        error: `The diagnostics are larger than ${MAX_DIAGNOSTICS_UPLOAD_BYTES / 1024 / 1024} MB. Use Save Diagnostics instead.`,
-        retry: false,
+        phase: "confirm",
+        host: new URL(endpoint).host,
+        files: this.#bundle.entries,
+        bytes: this.#bundle.bytes,
       });
-      return;
+    } finally {
+      this.#starting = false;
     }
-    this.#set({
-      phase: "confirm",
-      host: new URL(endpoint).host,
-      files: this.#bundle.entries,
-      bytes: this.#bundle.bytes,
-    });
   }
 
   // The person agreed to the files shown; uploads them.

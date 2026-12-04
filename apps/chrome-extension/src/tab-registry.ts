@@ -192,7 +192,17 @@ export class TabRegistry {
     if (tab.id === undefined || to.closed || !isDebuggableTab(tab)) return;
     await this.release(tab.id);
     if (to.closed) return;
-    this.claim(tab, to, options);
+    const latest = await this.#api.tabs.get(tab.id).catch(() => undefined);
+    if (
+      !latest ||
+      to.closed ||
+      !isDebuggableTab(latest) ||
+      this.#reservedTabIds.has(tab.id) ||
+      (this.ownerOf(tab.id) !== undefined && this.ownerOf(tab.id) !== to)
+    ) {
+      return;
+    }
+    this.claim(latest, to, options);
   }
 
   async releaseAll(session: OwnedTabSession): Promise<void> {

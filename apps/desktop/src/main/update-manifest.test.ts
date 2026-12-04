@@ -8,6 +8,7 @@ import {
   archivePackageFor,
   compareVersions,
   feedUrls,
+  isAllowedUpdateFeedUrl,
   packageFor,
   packageUrl,
   releasePageUrl,
@@ -107,12 +108,30 @@ describe("update manifest", () => {
 
   it("rejects package paths outside the release", () => {
     const { privateKey, publicPem } = keys();
-    const bad = structuredClone(manifest);
-    bad.packages["darwin-arm64"].file = "../Linger.tar.gz";
-    const { bytes, signature } = signed(bad, privateKey);
-    expect(() => verifyManifest(bytes, signature, publicPem)).toThrow(
-      "Update manifest is invalid",
-    );
+    for (const file of ["../Linger.tar.gz", ".", ".."]) {
+      const bad = structuredClone(manifest);
+      bad.packages["darwin-arm64"].file = file;
+      const { bytes, signature } = signed(bad, privateKey);
+      expect(() => verifyManifest(bytes, signature, publicPem)).toThrow(
+        "Update manifest is invalid",
+      );
+    }
+  });
+
+  it("rejects embedded credentials in update feed URLs", () => {
+    expect(
+      isAllowedUpdateFeedUrl(new URL("https://releases.example.com/linger")),
+    ).toBe(true);
+    expect(
+      isAllowedUpdateFeedUrl(
+        new URL("https://user:pass@releases.example.com/linger"),
+      ),
+    ).toBe(false);
+    expect(
+      isAllowedUpdateFeedUrl(new URL("http://user@127.0.0.1:8080/linger"), {
+        allowLoopback: true,
+      }),
+    ).toBe(false);
   });
 
   it("compares versions numerically", () => {

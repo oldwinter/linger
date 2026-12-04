@@ -644,4 +644,137 @@ describe("DriverUpdater", () => {
     expect(detectGpuName).toHaveBeenCalledOnce();
     expect(runInstaller).toHaveBeenCalledOnce();
   });
+
+  it("aborts stalled downloads via idle timeout, caps lookup responses, and rejects disallowed final response URLs", async () => {
+    const downloadDirectory = await makeTempDir();
+    const busyEvents: boolean[] = [];
+
+    // 1. Stalled installer stream times out cleanly, releases busy state, and removes .part files.
+    const stalledFetch = vi.fn(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        if (requestUrlText(input).includes("AjaxDriverService.php")) {
+          return new Response(JSON.stringify(lookupJson("621.24")), {
+            status: 200,
+          });
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array([1, 2, 3]));
+            init?.signal?.addEventListener(
+              "abort",
+              () => controller.error(new Error("aborted")),
+              { once: true },
+            );
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-length": "1000" },
+        });
+      },
+    );
+    const stalledUpdater = new DriverUpdater({
+      platform: "win32",
+      arch: "x64",
+      existsSync: () => false,
+      env: {},
+      launchExecutable: vi.fn(),
+      openExternal: vi.fn(),
+      onBusyChange: (busy) => busyEvents.push(busy),
+      directInstall: {
+        downloadDirectory,
+        downloadIdleTimeoutMs: 40,
+        fetch: stalledFetch,
+        detectGpuName: vi.fn(async () => "NVIDIA GeForce RTX 5060"),
+        verifyAuthenticode: vi.fn(),
+        runInstaller: vi.fn(),
+        readPendingUpdate: () => undefined,
+        writePendingUpdate: vi.fn(),
+      },
+    });
+    await stalledUpdater.startInstall({
+      gpuName: "NVIDIA GeForce RTX 5060",
+      requiredCuda: "13.0",
+    });
+    await stalledUpdater.waitForIdle();
+    expect(stalledUpdater.installState()).toEqual({
+      phase: "failed",
+      code: "DOWNLOAD_FAILED",
+    });
+    expect(busyEvents.at(-1)).toBe(false);
+    expect(await readdir(downloadDirectory)).toEqual([]);
+
+    // 2. Oversized lookup response (> 512 KB) fails with LOOKUP_FAILED.
+    const bigLookupUpdater = new DriverUpdater({
+      platform: "win32",
+      arch: "x64",
+      existsSync: () => false,
+      env: {},
+      launchExecutable: vi.fn(),
+      openExternal: vi.fn(),
+      directInstall: {
+        downloadDirectory,
+        fetch: vi.fn(
+          async () =>
+            new Response("x".repeat(600_000), {
+              status: 200,
+              headers: { "content-length": "600000" },
+            }),
+        ),
+        detectGpuName: vi.fn(async () => "NVIDIA GeForce RTX 5060"),
+        verifyAuthenticode: vi.fn(),
+        runInstaller: vi.fn(),
+        readPendingUpdate: () => undefined,
+        writePendingUpdate: vi.fn(),
+      },
+    });
+    await bigLookupUpdater.startInstall({
+      gpuName: "NVIDIA GeForce RTX 5060",
+      requiredCuda: "13.0",
+    });
+    await bigLookupUpdater.waitForIdle();
+    expect(bigLookupUpdater.installState()).toEqual({
+      phase: "failed",
+      code: "LOOKUP_FAILED",
+    });
+
+    // 3. Disallowed final response.url (even without 3xx header) is rejected.
+    const badFinalUrlUpdater = new DriverUpdater({
+      platform: "win32",
+      arch: "x64",
+      existsSync: () => false,
+      env: {},
+      launchExecutable: vi.fn(),
+      openExternal: vi.fn(),
+      directInstall: {
+        downloadDirectory,
+        fetch: vi.fn(async (input: string | URL | Request) => {
+          if (requestUrlText(input).includes("AjaxDriverService.php")) {
+            return new Response(JSON.stringify(lookupJson("621.24")), {
+              status: 200,
+            });
+          }
+          const res = bytesResponse("evil-installer");
+          Object.defineProperty(res, "url", {
+            value: "https://evil.example.com/driver.exe",
+          });
+          return res;
+        }),
+        detectGpuName: vi.fn(async () => "NVIDIA GeForce RTX 5060"),
+        verifyAuthenticode: vi.fn(),
+        runInstaller: vi.fn(),
+        readPendingUpdate: () => undefined,
+        writePendingUpdate: vi.fn(),
+      },
+    });
+    await badFinalUrlUpdater.startInstall({
+      gpuName: "NVIDIA GeForce RTX 5060",
+      requiredCuda: "13.0",
+    });
+    await badFinalUrlUpdater.waitForIdle();
+    expect(badFinalUrlUpdater.installState()).toEqual({
+      phase: "failed",
+      code: "DOWNLOAD_FAILED",
+    });
+  });
 });

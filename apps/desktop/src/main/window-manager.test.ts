@@ -269,7 +269,7 @@ vi.mock("../shell/messages.html", () => ({
   default: "<script>/* messages */</script>",
 }));
 
-import { ipcMain, protocol, session } from "electron";
+import { ipcMain, protocol, session, shell } from "electron";
 
 import { IPC } from "../shared/api.js";
 import { SHELL_IPC } from "../shared/shell.js";
@@ -2508,5 +2508,98 @@ describe("WindowManagerModule macOS microphone permissions", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("blocks untrusted app://offline side-effect requests, unsafe subframe navigations, and credentialed external links", async () => {
+    const server = "https://linger.example.com";
+    const { host, manager, config } = setup({ serverUrl: server });
+    await host.start();
+    const content = contentView().webContents;
+    const appHandler = vi
+      .mocked(protocol.handle)
+      .mock.calls.filter(([scheme]) => scheme === "app")
+      .at(-1)?.[1];
+    expect(appHandler).toBeDefined();
+
+    // 1. While showing the remote server page (not app://offline), /connect and /reset are refused with 403.
+    const attackConnect = new Request(
+      "app://offline/connect?server=https://evil.example.com",
+      {
+        headers: {
+          "sec-fetch-dest": "empty",
+          "sec-fetch-mode": "cors",
+          origin: server,
+        },
+      },
+    );
+    const blockedRes = await appHandler!(attackConnect);
+    expect(blockedRes.status).toBe(403);
+    expect(config.get().serverUrl).toBe(server);
+
+    // 2. Even after entering the offline shell page, subresource/fetch requests to /reset are refused.
+    manager.showStartFailed("offline");
+    const subresourceReset = new Request("app://offline/reset", {
+      headers: {
+        "sec-fetch-dest": "image",
+        "sec-fetch-mode": "no-cors",
+      },
+    });
+    expect((await appHandler!(subresourceReset)).status).toBe(403);
+
+    // Legitimate top-level navigation from app://offline/ to /connect succeeds.
+    const trustedConnect = new Request(
+      "app://offline/connect?server=https://next.example.com",
+      {
+        headers: {
+          "sec-fetch-dest": "document",
+          "sec-fetch-mode": "navigate",
+          referer: "app://offline/?failed=offline",
+        },
+      },
+    );
+    const allowedRes = await appHandler!(trustedConnect);
+    expect(allowedRes.status).toBe(204);
+    expect(config.get().serverUrl).toBe("https://next.example.com");
+
+    // 3. Subframe navigation/redirect to app:// or file:// is prevented.
+    const frameAppEvent = {
+      url: "app://offline/reset",
+      isMainFrame: false,
+      preventDefault: vi.fn(),
+    };
+    content.emit("will-frame-navigate", frameAppEvent);
+    expect(frameAppEvent.preventDefault).toHaveBeenCalledOnce();
+
+    const subframeRedirectEvent = {
+      isMainFrame: false,
+      preventDefault: vi.fn(),
+    };
+    content.emit("will-redirect", subframeRedirectEvent, "file:///etc/passwd");
+    expect(subframeRedirectEvent.preventDefault).toHaveBeenCalledOnce();
+
+    // 4. External links with userinfo or control chars never reach shell.openExternal.
+    const openCallsBefore = vi.mocked(shell.openExternal).mock.calls.length;
+    const openHandler = content.setWindowOpenHandler.mock.calls.at(
+      -1,
+    )?.[0] as (details: { url: string; frameName: string }) => {
+      action: string;
+    };
+    expect(
+      openHandler({
+        url: "https://user:secret@evil.example.com/",
+        frameName: "",
+      }),
+    ).toEqual({ action: "deny" });
+    expect(
+      openHandler({
+        url: "https://evil.example.com/\r\n",
+        frameName: "",
+      }),
+    ).toEqual({ action: "deny" });
+    expect(vi.mocked(shell.openExternal)).toHaveBeenCalledTimes(
+      openCallsBefore,
+    );
+
+    await host.stop("quit");
   });
 });

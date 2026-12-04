@@ -6,6 +6,9 @@ import {
   navigationDecision,
   parseServerUrl,
   permissionAllowed,
+  sameOrigin,
+  sanitizeExternalHttpUrl,
+  isSafeSubframeUrl,
   serverSwitch,
   windowLoadDecision,
   isVoiceIslandFrameName,
@@ -181,6 +184,61 @@ describe("window policy", () => {
       "http://192.168.1.20:3000",
     );
     expect(parseServerUrl("http://linger.example.com")).toBeUndefined();
+    expect(parseServerUrl("http://127.0.0.1:3000/\r\n")).toBeUndefined();
+  });
+
+  it("never treats opaque origins or control characters as same-origin", () => {
+    expect(sameOrigin("javascript:alert(1)", "file:///etc/passwd")).toBe(false);
+    expect(sameOrigin("data:text/html,a", "about:blank")).toBe(false);
+    expect(sameOrigin("https://linger.example.com\n", server)).toBe(false);
+    expect(sameOrigin(`${server}/a`, `${server}/b`)).toBe(true);
+  });
+
+  it("denies navigation URLs containing credentials, control chars, or spoofed offline hosts", () => {
+    expect(
+      navigationDecision("https://user:pass@linger.example.com/", server),
+    ).toBe("deny");
+    expect(
+      navigationDecision("https://user:pass@evil.example.com/", server),
+    ).toBe("deny");
+    expect(navigationDecision("https://evil.example.com/\r\n", server)).toBe(
+      "deny",
+    );
+    expect(navigationDecision("vbscript:msgbox(1)", server)).toBe("deny");
+    expect(
+      navigationDecision(
+        "app://offline.evil.com/connect",
+        server,
+        "app://offline/",
+      ),
+    ).toBe("deny");
+  });
+
+  it("sanitizes external HTTP(S) URLs and guards subframe URLs", () => {
+    expect(sanitizeExternalHttpUrl("https://example.com/a?b=1")).toBe(
+      "https://example.com/a?b=1",
+    );
+    expect(sanitizeExternalHttpUrl("file:///etc/passwd")).toBeUndefined();
+    expect(sanitizeExternalHttpUrl("javascript:alert(1)")).toBeUndefined();
+    expect(sanitizeExternalHttpUrl("vbscript:msgbox(1)")).toBeUndefined();
+    expect(sanitizeExternalHttpUrl("data:text/html,hi")).toBeUndefined();
+    expect(
+      sanitizeExternalHttpUrl("https://user:pw@example.com/"),
+    ).toBeUndefined();
+    expect(
+      sanitizeExternalHttpUrl("https://example.com/\x00evil"),
+    ).toBeUndefined();
+
+    expect(isSafeSubframeUrl("https://cdn.example.com/embed")).toBe(true);
+    expect(isSafeSubframeUrl("about:blank")).toBe(true);
+    expect(isSafeSubframeUrl("about:srcdoc")).toBe(true);
+    expect(isSafeSubframeUrl("blob:https://example.com/123")).toBe(true);
+    expect(isSafeSubframeUrl("app://offline/reset")).toBe(false);
+    expect(isSafeSubframeUrl("file:///etc/passwd")).toBe(false);
+    expect(isSafeSubframeUrl("javascript:alert(1)")).toBe(false);
+    expect(isSafeSubframeUrl("vbscript:msgbox(1)")).toBe(false);
+    expect(isSafeSubframeUrl("blob:file:///etc/passwd")).toBe(false);
+    expect(isSafeSubframeUrl("https://example.com/\r\n")).toBe(false);
   });
 });
 

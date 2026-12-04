@@ -9,13 +9,18 @@ type ReturnHandler = (connectedAccountId?: string) => void;
 export class ConnectorOAuth {
   #server?: Server;
   #origin?: Promise<string>;
+  #generation = 0;
   readonly #pending = new Map<
     string,
     { expires: number; onReturn: ReturnHandler }
   >();
 
   async prepare(onReturn: ReturnHandler): Promise<string> {
-    const origin = await (this.#origin ??= this.#listen());
+    const generation = this.#generation;
+    const origin = await (this.#origin ??= this.#listen(generation));
+    if (this.#generation !== generation) {
+      throw new Error("Connector OAuth callback server was stopped");
+    }
     const now = Date.now();
     for (const [key, attempt] of this.#pending) {
       if (attempt.expires <= now) this.#pending.delete(key);
@@ -28,7 +33,7 @@ export class ConnectorOAuth {
     return origin + pathname;
   }
 
-  #listen(): Promise<string> {
+  #listen(generation: number): Promise<string> {
     return new Promise<string>((resolve, reject) => {
       const server = createServer({ requestTimeout: 10_000 }, (req, res) => {
         const address = server.address();
@@ -37,6 +42,8 @@ export class ConnectorOAuth {
             ? `127.0.0.1:${address.port}`
             : "";
         res.setHeader("Cache-Control", "no-store");
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.setHeader("X-Frame-Options", "DENY");
         if (
           !host ||
           req.method !== "GET" ||
@@ -46,9 +53,16 @@ export class ConnectorOAuth {
           res.writeHead(404).end("Authorization callback not found.");
           return;
         }
-        const url = new URL(req.url, `http://${host}`);
+        let url: URL;
+        try {
+          url = new URL(req.url, `http://${host}`);
+        } catch {
+          res.writeHead(404).end("Authorization callback not found.");
+          return;
+        }
         const attempt = this.#pending.get(url.pathname);
         if (!attempt || attempt.expires <= Date.now()) {
+          if (attempt) this.#pending.delete(url.pathname);
           res.writeHead(404).end("Authorization callback not found.");
           return;
         }
@@ -57,7 +71,8 @@ export class ConnectorOAuth {
         res
           .writeHead(200, {
             "Content-Type": "text/html; charset=utf-8",
-            "Content-Security-Policy": "default-src 'none'",
+            "Content-Security-Policy":
+              "default-src 'none'; frame-ancestors 'none'",
             "Referrer-Policy": "no-referrer",
           })
           .end(
@@ -70,22 +85,45 @@ export class ConnectorOAuth {
         );
       });
       this.#server = server;
-      server.once("error", reject);
+      const onStartupError = (error: Error): void => {
+        reject(error);
+      };
+      server.once("error", onStartupError);
       server.listen(0, "127.0.0.1", () => {
+        server.off("error", onStartupError);
+        // Prevent late server errors from crashing the process after startup.
+        server.on("error", () => undefined);
         server.unref();
+        if (this.#generation !== generation) {
+          server.close();
+          server.closeAllConnections();
+          reject(new Error("Connector OAuth callback server was stopped"));
+          return;
+        }
         const address = server.address();
-        if (address && typeof address !== "string")
+        if (address && typeof address !== "string") {
           resolve(`http://127.0.0.1:${address.port}`);
+        } else {
+          server.close();
+          reject(new Error("Connector OAuth callback server has no TCP port"));
+        }
       });
     }).catch((error: unknown) => {
-      this.#origin = undefined;
+      if (this.#generation === generation) {
+        this.#origin = undefined;
+        this.#server = undefined;
+      }
       throw error;
     });
   }
 
   stop(): void {
+    this.#generation += 1;
     this.#pending.clear();
-    this.#server?.close();
-    this.#server?.closeAllConnections();
+    const server = this.#server;
+    this.#server = undefined;
+    this.#origin = undefined;
+    server?.close();
+    server?.closeAllConnections();
   }
 }

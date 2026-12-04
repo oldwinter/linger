@@ -45,6 +45,7 @@ export class TabGroupManager {
   readonly #sessions = new Map<OwnedTabSession, SessionGroupConfig>();
   readonly #windowGroups = new Map<number, number>();
   readonly #knownGroupIds = new Set<number>();
+  #pendingGroupChanges: Promise<unknown> = Promise.resolve();
 
   constructor(
     api: ChromeApi,
@@ -92,20 +93,22 @@ export class TabGroupManager {
         // move only the stopped session's tabs out so the purple group only
         // highlights actively controlled tabs.
         if (releasedTabIds.length > 0) {
-          await changeGroups(() =>
+          await this.#changeGroups(() =>
             this.#api.tabs.ungroup([...releasedTabIds]),
           ).catch(() => {});
         }
         continue;
       }
       this.#forgetGroup(groupId);
-      await markOrphan(this.#api, groupId, config.title);
+      await this.#markOrphan(groupId, config.title);
     }
     await this.#recordClientGroups();
   }
 
   async ungroup(tabId: number): Promise<void> {
-    await changeGroups(() => this.#api.tabs.ungroup(tabId)).catch(() => {});
+    await this.#changeGroups(() => this.#api.tabs.ungroup(tabId)).catch(
+      () => {},
+    );
   }
 
   async #moveIntoGroup(
@@ -114,11 +117,14 @@ export class TabGroupManager {
   ): Promise<void> {
     const config = this.#sessions.get(session);
     const tabId = tab.id;
-    if (!config || tabId === undefined) return;
+    if (!config || tabId === undefined || session.closed) return;
     const windowId = tab.windowId ?? 0;
 
     let assignedGroupId: number | undefined;
-    await changeGroups(async () => {
+    await this.#changeGroups(async () => {
+      if (session.closed || !this.#sessions.has(session)) {
+        return;
+      }
       const existingGroupId = this.#windowGroups.get(windowId);
       if (existingGroupId !== undefined && tab.groupId === existingGroupId) {
         assignedGroupId = existingGroupId;
@@ -130,6 +136,10 @@ export class TabGroupManager {
             groupId: existingGroupId,
             tabIds: [tabId],
           });
+          if (session.closed || !this.#sessions.has(session)) {
+            assignedGroupId = undefined;
+            await this.#api.tabs.ungroup(tabId).catch(() => {});
+          }
           return;
         } catch (groupError) {
           // Verify whether the group actually disappeared before forgetting it
@@ -146,7 +156,18 @@ export class TabGroupManager {
           this.#forgetGroup(existingGroupId);
         }
       }
+      if (session.closed || !this.#sessions.has(session)) {
+        return;
+      }
       const created = await this.#api.tabs.group({ tabIds: [tabId] });
+      if (session.closed || !this.#sessions.has(session)) {
+        await this.#api.tabs.ungroup(tabId).catch(async () => {
+          await this.#api.tabGroups
+            .update(created, { color: ORPHAN_COLOR, title: config.title })
+            .catch(() => {});
+        });
+        return;
+      }
       assignedGroupId = created;
       this.#windowGroups.set(windowId, created);
       this.#knownGroupIds.add(created);
@@ -156,7 +177,11 @@ export class TabGroupManager {
       });
     }).catch(() => {});
 
-    if (assignedGroupId !== undefined) {
+    if (
+      assignedGroupId !== undefined &&
+      !session.closed &&
+      this.#sessions.has(session)
+    ) {
       config.groupIds.add(assignedGroupId);
       await this.#recordClientGroups();
     }
@@ -165,7 +190,7 @@ export class TabGroupManager {
   async #onTabChangedGroup(tab: ChromeTab): Promise<void> {
     const tabId = tab.id;
     if (tabId === undefined) return;
-    await pendingGroupChanges;
+    await this.#pendingGroupChanges;
     // Re-read the live tab after queued group mutations settle so we never
     // act on a stale pre-await groupId or URL snapshot.
     const latest = await this.#api.tabs.get(tabId).catch(() => undefined);
@@ -237,28 +262,22 @@ export class TabGroupManager {
       ? rawGroupIds.filter((id): id is number => typeof id === "number")
       : [];
     await Promise.all(
-      groupIds.map((id) => markOrphan(this.#api, id, DEFAULT_GROUP_TITLE)),
+      groupIds.map((id) => this.#markOrphan(id, DEFAULT_GROUP_TITLE)),
     );
     await this.#api.storage.session.remove(STORAGE_KEY).catch(() => {});
   }
-}
 
-async function markOrphan(
-  api: ChromeApi,
-  groupId: number,
-  title: string,
-): Promise<void> {
-  await changeGroups(() =>
-    api.tabGroups.update(groupId, { color: ORPHAN_COLOR, title }),
-  ).catch(() => {});
-}
+  async #markOrphan(groupId: number, title: string): Promise<void> {
+    await this.#changeGroups(() =>
+      this.#api.tabGroups.update(groupId, { color: ORPHAN_COLOR, title }),
+    ).catch(() => {});
+  }
 
-let pendingGroupChanges: Promise<unknown> = Promise.resolve();
-
-function changeGroups<T>(change: () => Promise<T>): Promise<T> {
-  const result = pendingGroupChanges.then(() => retryBounded(change));
-  pendingGroupChanges = result.catch(() => {});
-  return result;
+  #changeGroups<T>(change: () => Promise<T>): Promise<T> {
+    const result = this.#pendingGroupChanges.then(() => retryBounded(change));
+    this.#pendingGroupChanges = result.catch(() => {});
+    return result;
+  }
 }
 
 async function retryBounded<T>(action: () => Promise<T>): Promise<T> {

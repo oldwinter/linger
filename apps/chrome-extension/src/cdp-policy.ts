@@ -51,6 +51,17 @@ const ALLOWED_NAVIGATION_PROTOCOLS: ReadonlySet<string> = new Set([
   "https:",
 ]);
 
+const CDP_METHOD_PATTERN = /^[A-Za-z][A-Za-z0-9]*\.[A-Za-z][A-Za-z0-9]*$/;
+const MAX_RELAY_URL_LENGTH = 4_096;
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
 /**
  * Validates that a tab navigation or tab-creation URL targets a normal web
  * page (`http:`, `https:`, or `about:blank`) and never navigates into
@@ -60,6 +71,9 @@ export function assertAllowedNavigationUrl(rawUrl: unknown): void {
   if (rawUrl === undefined || rawUrl === "") return;
   if (typeof rawUrl !== "string") {
     throw new Error("Navigation URL must be a string");
+  }
+  if (hasControlChars(rawUrl)) {
+    throw new Error("Navigation URL with control characters is not allowed");
   }
   const trimmed = rawUrl.trim();
   if (trimmed === "" || trimmed === "about:blank") {
@@ -87,11 +101,13 @@ export function assertAllowedCdpMethod(
   params?: Record<string, unknown>,
 ): void {
   if (
+    typeof method !== "string" ||
+    !CDP_METHOD_PATTERN.test(method) ||
     BLOCKED_CDP_METHODS.has(method) ||
     BLOCKED_CDP_DOMAINS.some((prefix) => method.startsWith(prefix))
   ) {
     throw new Error(
-      `${method} is not allowed: it changes or reads browser-wide state outside the owned tab`,
+      `${String(method)} is not allowed: it changes or reads browser-wide state outside the owned tab`,
     );
   }
   if (method === "Target.getTargetInfo" && params?.["targetId"] !== undefined) {
@@ -114,10 +130,19 @@ export function validateLoopbackRelayUrl(
   if (!relayUrl) {
     return "Missing mcpRelayUrl parameter.";
   }
+  if (relayUrl.length > MAX_RELAY_URL_LENGTH) {
+    return "Invalid mcpRelayUrl: exceeds maximum length.";
+  }
+  if (hasControlChars(relayUrl)) {
+    return "Invalid mcpRelayUrl: contains control characters.";
+  }
   try {
     const parsed = new URL(relayUrl);
     if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
       return `Unsupported relay protocol: ${parsed.protocol}`;
+    }
+    if (parsed.username !== "" || parsed.password !== "") {
+      return "Invalid mcpRelayUrl: embedded credentials are not allowed.";
     }
     if (parsed.hostname !== "127.0.0.1" && parsed.hostname !== "[::1]") {
       return `Only loopback relay connections are allowed (received ${parsed.hostname}).`;

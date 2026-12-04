@@ -1,4 +1,4 @@
-import { existsSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
@@ -11,7 +11,10 @@ import {
   tempDirectory,
   testHost,
 } from "./test-support.js";
-import { WorkspaceGrantsModule } from "./workspace-grants.js";
+import {
+  WorkspaceGrantsModule,
+  isWithinWorkspaceGrant,
+} from "./workspace-grants.js";
 
 const pickNothing = async () => undefined;
 
@@ -140,4 +143,57 @@ describe("WorkspaceGrantsModule", () => {
     expect(grants.defaultFailure()).toBeUndefined();
     await host.stop("quit");
   });
+
+  it("enforces path-boundary containment without sibling prefix bypass or Windows case mismatch", () => {
+    expect(isWithinWorkspaceGrant("/foo/bar", "/foo/bar", "linux")).toBe(true);
+    expect(
+      isWithinWorkspaceGrant("/foo/bar", "/foo/bar/nested/file.txt", "linux"),
+    ).toBe(true);
+    expect(isWithinWorkspaceGrant("/foo/bar", "/foo/bar-evil", "linux")).toBe(
+      false,
+    );
+    expect(
+      isWithinWorkspaceGrant("/foo/bar", "/foo/bar/../bar-evil", "linux"),
+    ).toBe(false);
+    expect(
+      isWithinWorkspaceGrant(
+        "\\\\?\\C:\\Users\\Alice\\Linger",
+        "c:\\users\\alice\\linger\\notes.md",
+        "win32",
+      ),
+    ).toBe(true);
+    expect(
+      isWithinWorkspaceGrant(
+        "C:\\Users\\Alice\\Linger",
+        "C:\\Users\\Alice\\Linger-Evil\\notes.md",
+        "win32",
+      ),
+    ).toBe(false);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "refuses a symlink at defaultDirectory and rejects NUL bytes in add()",
+    async () => {
+      const target = tempDirectory();
+      const parent = tempDirectory();
+      const symlinkDefault = path.join(parent, "Linger");
+      symlinkSync(target, symlinkDefault);
+
+      const grants = new WorkspaceGrantsModule({
+        pickDirectory: pickNothing,
+        defaultDirectory: symlinkDefault,
+      });
+      const host = testHost([stubModule("Config"), grants], {
+        computerId: "computer_1",
+      });
+      await host.start();
+
+      expect(grants.list()).toEqual([]);
+      expect(grants.defaultFailure()?.error).toMatch(/symlink/i);
+      await expect(grants.add(`${target}\0evil`)).rejects.toThrow(
+        /Workspace path is invalid/,
+      );
+      await host.stop("quit");
+    },
+  );
 });

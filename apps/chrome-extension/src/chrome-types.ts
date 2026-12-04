@@ -73,6 +73,7 @@ export interface ChromeMessageSender {
   readonly id?: string;
   readonly tab?: ChromeTab;
   readonly url?: string;
+  readonly frameId?: number;
 }
 
 export interface ChromeStorageArea {

@@ -13,6 +13,7 @@ import {
   type DesktopNvidiaAppKind,
 } from "@linger/service-kit/nvidia-driver";
 import { randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { createWriteStream } from "node:fs";
 import { mkdir, rename, rm } from "node:fs/promises";
 import path from "node:path";
@@ -62,6 +63,7 @@ export interface WindowsDirectInstallDeps {
   ) => void;
   readonly now?: () => number;
   readonly systemUptimeSeconds?: () => number;
+  readonly downloadIdleTimeoutMs?: number;
 }
 
 export interface DriverUpdaterOptions {
@@ -109,6 +111,8 @@ const GEFORCE_RTX_LOOKUP_PARAMS: Readonly<
   notebook: { psid: "133", pfid: "1079" },
 };
 const MAX_INSTALLER_BYTES = 2 * 1024 * 1024 * 1024;
+const MAX_LOOKUP_BYTES = 512 * 1024;
+const DOWNLOAD_IDLE_TIMEOUT_MS = 60_000;
 const MAX_REDIRECTS = 5;
 const PENDING_UPDATE_MAX_AGE_MS = 72 * 60 * 60_000;
 const PROGRESS_EMIT_INTERVAL_MS = 200;
@@ -393,6 +397,7 @@ export class DriverUpdater implements DriverUpdaterHost {
         exePath,
         pkg.version,
         fetchImpl,
+        direct.downloadIdleTimeoutMs ?? DOWNLOAD_IDLE_TIMEOUT_MS,
       );
       if (!downloaded) {
         this.#fail("DOWNLOAD_FAILED");
@@ -474,8 +479,13 @@ export class DriverUpdater implements DriverUpdaterHost {
           redirect: "manual",
           signal: AbortSignal.timeout(15_000),
         });
-        if (!response.ok) continue;
-        const json: unknown = await response.json();
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => undefined);
+          continue;
+        }
+        const text = await this.#readBoundedLookupText(response);
+        if (text === undefined) continue;
+        const json: unknown = JSON.parse(text);
         const parsed = parseNvidiaDriverLookupResponse(json);
         if (parsed) return parsed;
       } catch {
@@ -485,24 +495,75 @@ export class DriverUpdater implements DriverUpdaterHost {
     return undefined;
   }
 
+  async #readBoundedLookupText(
+    response: Response,
+  ): Promise<string | undefined> {
+    const declared = Number(response.headers.get("content-length") ?? "");
+    if (Number.isFinite(declared) && declared > MAX_LOOKUP_BYTES) {
+      await response.body?.cancel().catch(() => undefined);
+      return undefined;
+    }
+    if (!response.body) {
+      const text = await response.text();
+      return Buffer.byteLength(text, "utf8") <= MAX_LOOKUP_BYTES
+        ? text
+        : undefined;
+    }
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > MAX_LOOKUP_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          return undefined;
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  }
+
   async #downloadInstaller(
     initialUrl: string,
     destPath: string,
     version: string,
     fetchImpl: typeof fetch,
+    idleTimeoutMs: number,
   ): Promise<boolean> {
     if (!isAllowedNvidiaDownloadUrl(initialUrl)) return false;
     const partPath = `${destPath}.part`;
+    const idleController = new AbortController();
+    let idleTimer: NodeJS.Timeout | undefined;
+    const armIdleTimer = (): void => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        idleController.abort(new Error("Driver download timed out"));
+      }, idleTimeoutMs);
+      idleTimer.unref?.();
+    };
+    let sink: ReturnType<typeof createWriteStream> | undefined;
 
     try {
       await mkdir(path.dirname(destPath), { recursive: true, mode: 0o700 });
       await rm(partPath, { force: true }).catch(() => undefined);
 
+      armIdleTimer();
       const response = await this.#fetchFollowingAllowedRedirects(
         initialUrl,
         fetchImpl,
+        idleController.signal,
       );
-      if (!response || !response.ok || !response.body) return false;
+      if (!response || !response.ok || !response.body) {
+        await response?.body?.cancel().catch(() => undefined);
+        return false;
+      }
 
       const rawLength = response.headers.get("content-length");
       const parsedLength =
@@ -510,6 +571,7 @@ export class DriverUpdater implements DriverUpdaterHost {
           ? Number.parseInt(rawLength.trim(), 10)
           : undefined;
       if (parsedLength !== undefined && parsedLength > MAX_INSTALLER_BYTES) {
+        await response.body.cancel().catch(() => undefined);
         return false;
       }
 
@@ -539,6 +601,7 @@ export class DriverUpdater implements DriverUpdaterHost {
       const source = Readable.fromWeb(response.body as never);
       async function* meter(chunks: AsyncIterable<Buffer>) {
         for await (const chunk of chunks) {
+          armIdleTimer();
           completedBytes += chunk.length;
           if (completedBytes > MAX_INSTALLER_BYTES) {
             throw new Error("Installer exceeded maximum allowed size");
@@ -548,11 +611,8 @@ export class DriverUpdater implements DriverUpdaterHost {
         }
       }
 
-      await pipeline(
-        source,
-        meter,
-        createWriteStream(partPath, { flags: "wx", mode: 0o600 }),
-      );
+      sink = createWriteStream(partPath, { flags: "wx", mode: 0o600 });
+      await pipeline(source, meter, sink, { signal: idleController.signal });
       if (parsedLength !== undefined && completedBytes !== parsedLength) {
         await rm(partPath, { force: true }).catch(() => undefined);
         return false;
@@ -565,20 +625,30 @@ export class DriverUpdater implements DriverUpdaterHost {
       await rename(partPath, destPath);
       return true;
     } catch {
+      if (sink) {
+        if (!sink.destroyed) sink.destroy();
+        if (!sink.closed) await once(sink, "close").catch(() => undefined);
+      }
       await rm(partPath, { force: true }).catch(() => undefined);
       await rm(destPath, { force: true }).catch(() => undefined);
       return false;
+    } finally {
+      clearTimeout(idleTimer);
     }
   }
 
   async #fetchFollowingAllowedRedirects(
     initialUrl: string,
     fetchImpl: typeof fetch,
+    signal: AbortSignal,
   ): Promise<Response | undefined> {
     let current = initialUrl;
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
       if (!isAllowedNvidiaDownloadUrl(current)) return undefined;
-      const response = await fetchImpl(current, { redirect: "manual" });
+      const response = await fetchImpl(current, {
+        redirect: "manual",
+        signal,
+      });
       if (
         response.status === 301 ||
         response.status === 302 ||
@@ -591,6 +661,10 @@ export class DriverUpdater implements DriverUpdaterHost {
         if (!location) return undefined;
         current = new URL(location, current).toString();
         continue;
+      }
+      if (response.url && !isAllowedNvidiaDownloadUrl(response.url)) {
+        await response.body?.cancel().catch(() => undefined);
+        return undefined;
       }
       return response;
     }

@@ -1,5 +1,7 @@
 import { randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
 import http from "node:http";
+import https from "node:https";
 import type { AddressInfo } from "node:net";
 import { Readable, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -124,5 +126,59 @@ describe("updateFetch", () => {
     await expect(updateFetch(new URL("file:///etc/hosts"))).rejects.toThrow(
       "Unsupported protocol file:",
     );
+  });
+
+  it("refuses HTTPS downgrade redirects, embedded credentials, and honors AbortSignal", async () => {
+    await expect(
+      updateFetch(new URL("https://user:pass@releases.example.com/app.tar.gz")),
+    ).rejects.toThrow("Refusing update URL with embedded credentials");
+
+    // Redirect from an HTTP server to a credentialed URL is also blocked.
+    const credRedirect = await serve((_req, res) => {
+      res.writeHead(302, {
+        location: "https://user:secret@releases.example.com/pkg",
+      });
+      res.end();
+    });
+    await expect(updateFetch(new URL(`${credRedirect}/pkg`))).rejects.toThrow(
+      "Refusing update URL with embedded credentials",
+    );
+
+    // HTTPS -> HTTP downgrade redirect is refused.
+    const httpsSpy = vi.spyOn(https, "get").mockImplementation(((
+      _url: unknown,
+      _opts: unknown,
+      cb: unknown,
+    ) => {
+      const req = Object.assign(new EventEmitter(), {
+        setTimeout: vi.fn(),
+        destroy: vi.fn(),
+      });
+      const res = Object.assign(new EventEmitter(), {
+        statusCode: 302,
+        headers: { location: "http://127.0.0.1:9999/downgrade" },
+        destroy: vi.fn(),
+      });
+      queueMicrotask(() => (cb as (r: unknown) => void)(res));
+      return req;
+    }) as never);
+    try {
+      await expect(
+        updateFetch(new URL("https://releases.example.com/manifest.json")),
+      ).rejects.toThrow("Refusing HTTPS downgrade redirect to http:");
+    } finally {
+      httpsSpy.mockRestore();
+    }
+
+    // AbortSignal aborts an in-flight stalled request cleanly.
+    const stalled = await serve((_req, _res) => {
+      // Intentionally never respond.
+    });
+    const controller = new AbortController();
+    const pending = updateFetch(new URL(`${stalled}/stalled`), {
+      signal: controller.signal,
+    });
+    controller.abort(new Error("stop update"));
+    await expect(pending).rejects.toThrow(/stop update|Aborted/);
   });
 });

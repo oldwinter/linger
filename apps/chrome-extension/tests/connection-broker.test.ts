@@ -1676,4 +1676,161 @@ describe("ConnectionBroker", () => {
       broker.disconnectAll("test cleanup");
     }
   });
+
+  it("validates RPC params, cleans up waitForDebuggableTab listeners on revoke, avoids orphaned purple groups on close race, and guards transfer/attach races", async () => {
+    const fake = createFakeChrome();
+    const listeners = new ChromeListeners();
+    const registry = new TabRegistry(fake.api, listeners);
+    const groups = new TabGroupManager(fake.api, registry, listeners);
+    await Promise.all([registry.ready, groups.ready]);
+
+    const channels: FakeChannel[] = [];
+    const broker = new ConnectionBroker(
+      fake.api,
+      registry,
+      groups,
+      listeners,
+      async () => {
+        const ch = new FakeChannel();
+        channels.push(ch);
+        return ch;
+      },
+    );
+
+    // 1. ClientSession rejects malformed RPC parameter shapes.
+    await broker.connectDirect("ws://127.0.0.1:41020/extension/val", {
+      grantId: "grant-val",
+      clientName: "Agent Val",
+      background: true,
+    });
+    const tabId = broker.status()[0]!.tabIds[0]!;
+    await expect(
+      channels[0]!.onCommand!("chrome.debugger.attach", [{ tabId }, 123]),
+    ).rejects.toThrow(/protocol version/u);
+    await expect(
+      channels[0]!.onCommand!("chrome.debugger.sendCommand", [
+        { tabId },
+        "Page.navigate",
+        "not-an-object",
+      ]),
+    ).rejects.toThrow(/JSON object/u);
+    await expect(
+      channels[0]!.onCommand!("chrome.tabs.remove", [[-1]]),
+    ).rejects.toThrow(/non-negative integer/u);
+    await expect(
+      channels[0]!.onCommand!("chrome.tabs.remove", [
+        Array.from({ length: 65 }, (_, i) => i + 1),
+      ]),
+    ).rejects.toThrow(/Invalid tab id list/u);
+
+    // 2. TabRegistry.transfer() does not throw or claim if the tab becomes restricted mid-transfer.
+    const secondTab: ChromeTab = {
+      id: 610,
+      windowId: 1,
+      url: "https://example.com/start",
+    };
+    fake.tabs.set(610, secondTab);
+    const session = registry.ownerOf(tabId)!;
+    const origGet = fake.api.tabs.get;
+    (fake.api.tabs as { get: ChromeApi["tabs"]["get"] }).get = async (id) => {
+      if (id === 610) {
+        return { id: 610, windowId: 1, url: "chrome://settings" };
+      }
+      return await origGet(id);
+    };
+    await registry.transfer(secondTab, session);
+    expect(registry.ownerOf(610)).toBeUndefined();
+    (fake.api.tabs as { get: ChromeApi["tabs"]["get"] }).get = origGet;
+
+    broker.disconnectAll("cleanup-1");
+
+    // 3. connectFromTab cleans up tabs.onUpdated/onRemoved listeners immediately if grant is revoked mid-wait.
+    const connectTabId = 710;
+    fake.tabs.set(connectTabId, {
+      id: connectTabId,
+      windowId: 1,
+      url: "chrome-extension://ext/connect.html",
+    });
+    const origUpdate = fake.api.tabs.update;
+    let releaseWaitCheck!: () => void;
+    const waitStarted = new Promise<void>((resolve) => {
+      releaseWaitCheck = resolve;
+    });
+    (fake.api.tabs as { update: ChromeApi["tabs"]["update"] }).update = async (
+      id,
+    ) => {
+      releaseWaitCheck();
+      return {
+        id,
+        windowId: 1,
+        url: "chrome-extension://ext/connect.html",
+      };
+    };
+    const addUpdatedSpy = vi.spyOn(fake.api.tabs.onUpdated, "addListener");
+    const removeUpdatedSpy = vi.spyOn(
+      fake.api.tabs.onUpdated,
+      "removeListener",
+    );
+    const addRemovedSpy = vi.spyOn(fake.api.tabs.onRemoved, "addListener");
+    const removeRemovedSpy = vi.spyOn(
+      fake.api.tabs.onRemoved,
+      "removeListener",
+    );
+    const connectPromise = broker.connectFromTab(
+      connectTabId,
+      "ws://127.0.0.1:41021/extension/wait",
+      {
+        grantId: "grant-wait-revoke",
+        clientName: "Agent Wait",
+        background: true,
+      },
+    );
+    await waitStarted;
+    await vi.waitFor(() => {
+      expect(addUpdatedSpy).toHaveBeenCalled();
+      expect(addRemovedSpy).toHaveBeenCalled();
+    });
+    broker.disconnectGrant("grant-wait-revoke");
+    await expect(connectPromise).rejects.toThrow(/Session closed/u);
+    expect(removeUpdatedSpy).toHaveBeenCalledTimes(
+      addUpdatedSpy.mock.calls.length,
+    );
+    expect(removeRemovedSpy).toHaveBeenCalledTimes(
+      addRemovedSpy.mock.calls.length,
+    );
+    addUpdatedSpy.mockRestore();
+    removeUpdatedSpy.mockRestore();
+    addRemovedSpy.mockRestore();
+    removeRemovedSpy.mockRestore();
+    (fake.api.tabs as { update: ChromeApi["tabs"]["update"] }).update =
+      origUpdate;
+
+    // 4. Closing a session while tabs.group() is awaiting does NOT leave an orphaned purple group.
+    let releaseGroup!: () => void;
+    const groupEntered = new Promise<void>((resolve) => {
+      const origGroup = fake.api.tabs.group;
+      (fake.api.tabs as { group: ChromeApi["tabs"]["group"] }).group = async (
+        opts,
+      ) => {
+        resolve();
+        await new Promise<void>((done) => {
+          releaseGroup = done;
+        });
+        return await origGroup(opts);
+      };
+    });
+    await broker.connectDirect("ws://127.0.0.1:41022/extension/race", {
+      grantId: "grant-group-race",
+      clientName: "Agent Race",
+      background: true,
+    });
+    await groupEntered;
+    broker.disconnectGrant("grant-group-race");
+    releaseGroup();
+    await new Promise((r) => setTimeout(r, 20));
+    const purpleGroups = [...fake.groups.values()].filter(
+      (g) => g.color === "purple",
+    );
+    expect(purpleGroups).toEqual([]);
+  });
 });

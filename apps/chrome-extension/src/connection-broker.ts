@@ -174,12 +174,17 @@ export class ConnectionBroker {
       return await this.#attachSession(
         channel,
         options,
-        async () => {
+        async (signal) => {
           const updated = await this.#api.tabs.update(connectTabId, {
             url: "about:blank",
             ...(options.background ? {} : { active: true }),
           });
-          return await this.#waitForDebuggableTab(connectTabId, updated);
+          return await this.#waitForDebuggableTab(
+            connectTabId,
+            updated,
+            5_000,
+            signal,
+          );
         },
         true,
       );
@@ -245,7 +250,7 @@ export class ConnectionBroker {
   async #attachSession(
     channel: RelayChannel,
     options: ClientSessionOptions,
-    acquireInitialTab: () => Promise<ChromeTab>,
+    acquireInitialTab: (signal: AbortSignal) => Promise<ChromeTab>,
     createdByExtension: boolean,
   ): Promise<string> {
     const session = new ClientSession(
@@ -259,8 +264,10 @@ export class ConnectionBroker {
     this.#didChangeActivity();
 
     let closedEarly = false;
+    const attachAbort = new AbortController();
     session.onClose = () => {
       closedEarly = true;
+      attachAbort.abort();
       const closeExtensionTabs = this.#revokedSessions.delete(session);
       const ownedTabs = this.#registry.ownedTabsOf(session);
       this.#sessions.delete(sessionId);
@@ -270,7 +277,7 @@ export class ConnectionBroker {
 
     try {
       this.#groups.register(session, options.tabGroup);
-      const tab = await acquireInitialTab();
+      const tab = await acquireInitialTab(attachAbort.signal);
       if (closedEarly || session.closed) {
         if (createdByExtension && tab.id !== undefined) {
           await this.#api.tabs.remove(tab.id).catch(() => {});
@@ -344,7 +351,11 @@ export class ConnectionBroker {
     tabId: number,
     initial: ChromeTab,
     timeoutMs = 5_000,
+    signal?: AbortSignal,
   ): Promise<ChromeTab> {
+    if (signal?.aborted) {
+      throw new Error("Session closed while waiting for debuggable tab");
+    }
     if (isDebuggableUrl(initial.url)) {
       return initial;
     }
@@ -361,6 +372,9 @@ export class ConnectionBroker {
         settled = true;
         cleanup();
         reject(error);
+      };
+      const onAbort = (): void => {
+        fail(new Error("Session closed while waiting for debuggable tab"));
       };
       const onUpdated = (
         updatedTabId: number,
@@ -385,9 +399,11 @@ export class ConnectionBroker {
       }, timeoutMs);
       const cleanup = (): void => {
         clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
         this.#api.tabs.onUpdated.removeListener(onUpdated);
         this.#api.tabs.onRemoved.removeListener(onRemoved);
       };
+      signal?.addEventListener("abort", onAbort, { once: true });
       this.#api.tabs.onUpdated.addListener(onUpdated);
       this.#api.tabs.onRemoved.addListener(onRemoved);
       // Re-read once after subscribing in case navigation committed before addListener.

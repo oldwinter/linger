@@ -14,7 +14,7 @@ import {
   type PreviewCommand,
   type PreviewViewState,
 } from "../shared/api.js";
-import { sameOrigin } from "./navigation.js";
+import { hasControlChars, sameOrigin } from "./navigation.js";
 
 // Previews keep their sign-ins across restarts, apart from the app's own
 // session with the Linger server.
@@ -44,9 +44,14 @@ interface Preview {
   crashedAt?: number;
 }
 
-/** An http or https URL without credentials, as a view may load. */
+/** An http or https URL without credentials or control chars, as a view may load. */
 export function previewUrl(value: unknown): string | undefined {
-  if (typeof value !== "string" || value.length > 8192) return undefined;
+  if (
+    typeof value !== "string" ||
+    value.length > 8192 ||
+    hasControlChars(value)
+  )
+    return undefined;
   try {
     const url = new URL(value);
     if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
@@ -103,13 +108,40 @@ function ensurePreviewSession(): Session {
   return target;
 }
 
+function previewWebPreferences(): Electron.WebPreferences {
+  return {
+    session: ensurePreviewSession(),
+    sandbox: true,
+    contextIsolation: true,
+    nodeIntegration: false,
+    webSecurity: true,
+    safeDialogs: true,
+  };
+}
+
+function isAllowedPreviewSubframeUrl(value: unknown): boolean {
+  if (typeof value !== "string" || hasControlChars(value)) return false;
+  const lower = value.trim().toLowerCase();
+  if (lower === "about:blank" || lower === "about:srcdoc") return true;
+  return previewUrl(value) !== undefined;
+}
+
 /** A page, view or popup may load only http and https. */
 function keepToWeb(contents: WebContents): void {
   const allowWeb = (event: { preventDefault(): void }, url: string) => {
     if (!previewUrl(url)) event.preventDefault();
   };
-  contents.on("will-navigate", (event) => allowWeb(event, event.url));
+  contents.on("will-navigate", (event, url) =>
+    allowWeb(event, typeof url === "string" ? url : event.url),
+  );
   contents.on("will-redirect", (event) => allowWeb(event, event.url));
+  contents.on("will-frame-navigate", (event) => {
+    if (event.isMainFrame) {
+      allowWeb(event, event.url);
+    } else if (!isAllowedPreviewSubframeUrl(event.url)) {
+      event.preventDefault();
+    }
+  });
   contents.on("will-attach-webview", (event) => event.preventDefault());
 }
 
@@ -168,6 +200,7 @@ export class PreviewViews {
       contents &&
       server &&
       !contents.isDestroyed() &&
+      contents.mainFrame &&
       event.sender === contents &&
       event.senderFrame === contents.mainFrame &&
       sameOrigin(contents.getURL(), server),
@@ -178,20 +211,17 @@ export class PreviewViews {
     const url = previewUrl(value);
     if (!url) throw new Error("Invalid preview URL");
     let preview = this.#previews.get(id);
+    if (preview?.view.webContents.isDestroyed()) {
+      this.#close(id);
+      preview = undefined;
+    }
     if (!preview) {
       const window = this.#host.window();
       if (!window || window.isDestroyed()) throw new Error("No window");
       if (this.#previews.size >= MAX_VIEWS)
         throw new Error("Too many previews");
       const view = new WebContentsView({
-        webPreferences: {
-          session: ensurePreviewSession(),
-          sandbox: true,
-          contextIsolation: true,
-          nodeIntegration: false,
-          webSecurity: true,
-          safeDialogs: true,
-        },
+        webPreferences: previewWebPreferences(),
       });
       view.setBackgroundColor("#ffffff");
       view.setVisible(false);
@@ -206,7 +236,7 @@ export class PreviewViews {
   #place(id: string, value: unknown): void {
     const view = this.#previews.get(id)?.view;
     const page = this.#host.content();
-    if (!view || !page) return;
+    if (!view || !page || view.webContents.isDestroyed()) return;
     const bounds = windowBounds(
       value,
       page.getBounds(),
@@ -218,12 +248,19 @@ export class PreviewViews {
   }
 
   #hide(id: string): void {
-    this.#previews.get(id)?.view.setVisible(false);
+    const view = this.#previews.get(id)?.view;
+    if (!view || view.webContents.isDestroyed()) return;
+    view.setVisible(false);
   }
 
   #command(id: string, value: unknown): void {
     const contents = this.#previews.get(id)?.view.webContents;
-    if (!contents || !COMMANDS.has(value as PreviewCommand)) return;
+    if (
+      !contents ||
+      contents.isDestroyed() ||
+      !COMMANDS.has(value as PreviewCommand)
+    )
+      return;
     const history = contents.navigationHistory;
     switch (value as PreviewCommand) {
       case "back":
@@ -242,7 +279,9 @@ export class PreviewViews {
     const preview = this.#previews.get(id);
     if (!preview) return;
     this.#previews.delete(id);
-    for (const popup of preview.popups) if (!popup.isDestroyed()) popup.close();
+    const popups = [...preview.popups];
+    preview.popups.clear();
+    for (const popup of popups) if (!popup.isDestroyed()) popup.close();
     const window = this.#host.window();
     if (window && !window.isDestroyed())
       window.contentView.removeChildView(preview.view);
@@ -280,12 +319,17 @@ export class PreviewViews {
           autoHideMenuBar: true,
           parent: window,
           title: new URL(url).host,
+          webPreferences: previewWebPreferences(),
         },
       };
     });
     contents.on("did-create-window", (popup) => {
+      if (this.#previews.get(id) !== preview) {
+        if (!popup.isDestroyed()) popup.close();
+        return;
+      }
       preview.popups.add(popup);
-      popup.on("closed", () => preview.popups.delete(popup));
+      popup.once("closed", () => preview.popups.delete(popup));
       keepToWeb(popup.webContents);
       popup.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
       const titleWithHost = () => {
@@ -294,6 +338,11 @@ export class PreviewViews {
       };
       popup.on("page-title-updated", (event) => event.preventDefault());
       popup.webContents.on("did-navigate", titleWithHost);
+    });
+    contents.once("destroyed", () => {
+      if (this.#previews.get(id) === preview) {
+        this.#close(id);
+      }
     });
     const report = () => this.#report(id, contents);
     contents.on("did-navigate", report);

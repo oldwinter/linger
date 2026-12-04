@@ -1256,4 +1256,46 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
     }
     await f.host.stop("quit");
   });
+
+  it("refuses subframes, foreign senders, destroyed windows, and oversized password payloads on privileged IPC channels", async () => {
+    const f = await fixture();
+
+    // Even same-origin subframes are refused across all desktop IPC channels.
+    for (const channel of [
+      IPC.settingsGet,
+      IPC.settingsSet,
+      IPC.diagnosticsSave,
+      IPC.updateInstall,
+      IPC.localAccountSignIn,
+      IPC.driverUpdateStartInstall,
+      IPC.languageSet,
+    ]) {
+      expect(() => f.invokeSubframe(channel, SERVER, {})).toThrow(
+        "Not allowed",
+      );
+    }
+
+    // Foreign WebContents (e.g., preview view or popup) is refused even with same origin.
+    const foreignSender = {
+      sender: { send: vi.fn(), mainFrame: { origin: SERVER } },
+      senderFrame: { origin: SERVER },
+    };
+    expect(() => handlers.get(IPC.diagnosticsSave)!(foreignSender)).toThrow(
+      "Not allowed",
+    );
+
+    // Destroyed main window WebContents is refused.
+    const mainContents = f.windows.webContents() as {
+      isDestroyed?: () => boolean;
+    };
+    mainContents.isDestroyed = () => true;
+    expect(() => f.invoke(IPC.settingsGet)).toThrow("Not allowed");
+    mainContents.isDestroyed = () => false;
+
+    // Oversized password sync payloads are silently ignored rather than forwarded.
+    await f.invoke(IPC.localAccountSyncPassword, SERVER, "x".repeat(4097));
+    expect(f.local.syncAccountPassword).not.toHaveBeenCalled();
+
+    await f.host.stop("quit");
+  });
 });

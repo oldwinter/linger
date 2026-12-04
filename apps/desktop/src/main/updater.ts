@@ -27,7 +27,7 @@ import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 
 import type { ComputerDaemonModule } from "./computer-daemon.js";
-import { configuredUpdateFeedUrl } from "./config.js";
+import { allowLoopbackUpdateFeed, configuredUpdateFeedUrl } from "./config.js";
 import { resolveIsolatedExecutableSpawn } from "./isolated-spawn.js";
 import { unpackArchive } from "./local-server.js";
 import type { Module, ModuleContext } from "./modules.js";
@@ -39,6 +39,7 @@ import {
   archivePackageFor,
   compareVersions,
   feedUrls,
+  isAllowedUpdateFeedUrl,
   isValidVersion,
   packageFor,
   packageUrl,
@@ -188,6 +189,8 @@ const WINDOWS_APPLY_COMMAND = "apply-windows-update";
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const MAX_STAGED_METADATA_BYTES = 32 * 1024 * 1024;
 const MAX_INFO_PLIST_BYTES = 2 * 1024 * 1024;
+const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
+const MAX_SIGNATURE_BYTES = 64 * 1024;
 const HASH_CONCURRENCY = 8;
 
 export class UpdateError extends Error {}
@@ -763,9 +766,156 @@ async function readStagedBundleMetadata(
   };
 }
 
+async function readBoundedResponseBytes(
+  response: Response,
+  maxBytes: number,
+  label: string,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  const declared = Number(response.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new UpdateError(`${label} exceeds maximum allowed size`);
+  }
+  if (!response.body) {
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.byteLength > maxBytes) {
+      throw new UpdateError(`${label} exceeds maximum allowed size`);
+    }
+    return buffer;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      signal?.throwIfAborted();
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new UpdateError(`${label} exceeds maximum allowed size`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total);
+}
+
+/**
+ * Inspects `tar -tvzf` verbose output before extraction and rejects archive
+ * entries that use absolute paths, `..` traversal segments, or symlink/hardlink
+ * targets escaping `destinationDir`.
+ */
+export function validateTarListing(
+  listing: string,
+  destinationDir: string,
+): void {
+  const resolvedDest = path.resolve(destinationDir);
+  const isInside = (candidate: string): boolean => {
+    const rel = path.relative(resolvedDest, candidate);
+    return (
+      rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
+    );
+  };
+  // Match both BSD tar (`mode links user group size Mon DD HH:MM|YYYY path`)
+  // and GNU tar (`mode user/group size YYYY-MM-DD HH:MM[:SS] path`).
+  const bsdTarRe =
+    /^[bcdlhps-][rwxstST-]{9}[.+@]?\s+\d+\s+\S+\s+\S+\s+\d+\s+\S+\s+\d+\s+\S+\s+(.+)$/;
+  const gnuTarRe =
+    /^[bcdlhps-][rwxstST-]{9}[.+@]?\s+\S+\/\S+\s+\d+\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s+(.+)$/;
+  for (const rawLine of listing.split(/\r?\n/)) {
+    const line = rawLine.trimEnd();
+    if (!line) continue;
+    const typeChar = line[0];
+    if (
+      typeChar !== "-" &&
+      typeChar !== "d" &&
+      typeChar !== "l" &&
+      typeChar !== "h"
+    ) {
+      throw new UpdateError(
+        `Update archive contains an unsupported entry type (${typeChar})`,
+      );
+    }
+    const match = bsdTarRe.exec(line) ?? gnuTarRe.exec(line);
+    if (!match?.[1]) {
+      throw new UpdateError("Update archive contains an unreadable entry");
+    }
+    const rest = match[1];
+    let entryPath = rest;
+    let linkTarget: string | undefined;
+    if (typeChar === "l") {
+      const arrow = rest.indexOf(" -> ");
+      if (arrow < 0) {
+        throw new UpdateError(
+          "Update archive contains an invalid symlink entry",
+        );
+      }
+      entryPath = rest.slice(0, arrow);
+      linkTarget = rest.slice(arrow + 4);
+    } else if (typeChar === "h") {
+      const marker = rest.indexOf(" link to ");
+      if (marker < 0) {
+        throw new UpdateError(
+          "Update archive contains an invalid hardlink entry",
+        );
+      }
+      entryPath = rest.slice(0, marker);
+      linkTarget = rest.slice(marker + 9);
+    }
+    const normalizedPath = entryPath.replace(/\\/g, "/");
+    if (
+      !normalizedPath ||
+      normalizedPath.includes("\0") ||
+      normalizedPath.startsWith("/") ||
+      /^[A-Za-z]:/.test(normalizedPath) ||
+      normalizedPath.split("/").includes("..")
+    ) {
+      throw new UpdateError("Update archive contains an unsafe entry path");
+    }
+    const entryTarget = path.resolve(resolvedDest, normalizedPath);
+    if (!isInside(entryTarget)) {
+      throw new UpdateError("Update archive entry escapes staging directory");
+    }
+    if (linkTarget !== undefined) {
+      const normalizedLink = linkTarget.replace(/\\/g, "/");
+      if (
+        !normalizedLink ||
+        normalizedLink.includes("\0") ||
+        normalizedLink.startsWith("/") ||
+        /^[A-Za-z]:/.test(normalizedLink)
+      ) {
+        throw new UpdateError("Update archive contains an unsafe link target");
+      }
+      const resolvedLink =
+        typeChar === "l"
+          ? path.resolve(path.dirname(entryTarget), normalizedLink)
+          : path.resolve(resolvedDest, normalizedLink);
+      if (!isInside(resolvedLink)) {
+        throw new UpdateError("Update archive link escapes staging directory");
+      }
+    }
+  }
+}
+
 // /usr/bin/tar keeps the symlinks and code signatures inside the bundle.
 const untar = async (archive: string, directory: string): Promise<void> => {
-  await run("/usr/bin/tar", ["-xzf", archive, "-C", directory]);
+  const { stdout } = await run("/usr/bin/tar", ["-tvzf", archive], {
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  validateTarListing(String(stdout ?? ""), directory);
+  await run("/usr/bin/tar", [
+    "--no-same-owner",
+    "-xzf",
+    archive,
+    "-C",
+    directory,
+  ]);
 };
 
 // The portable zip holds one top-level Linger folder; unpackArchive strips
@@ -818,8 +968,10 @@ export class UpdaterModule implements Module {
   #cleanupTimer: NodeJS.Timeout | undefined;
   #cleanupOnce: Promise<void> | undefined;
   #checking: Promise<void> | undefined;
+  #checkAbort: AbortController | undefined;
   #prepareAbort: AbortController | undefined;
   #generation = 0;
+  #stopped = false;
   #consecutiveCheckFailures = 0;
   #lastCheckFailure: string | undefined;
   #suppressedCheckFailures = 0;
@@ -834,6 +986,12 @@ export class UpdaterModule implements Module {
 
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
+    this.#stopped = false;
+    if (this.#state.kind === "checking" || this.#state.kind === "downloading") {
+      this.#state = { kind: "idle" };
+    }
+    this.#checkAbort?.abort();
+    this.#checkAbort = new AbortController();
     const generation = ++this.#generation;
     clearTimeout(this.#timer);
     this.#timer = undefined;
@@ -881,13 +1039,17 @@ export class UpdaterModule implements Module {
   }
 
   async stop(): Promise<void> {
+    this.#stopped = true;
     this.#generation += 1;
     clearTimeout(this.#timer);
     this.#timer = undefined;
     clearTimeout(this.#cleanupTimer);
     this.#cleanupTimer = undefined;
+    this.#checkAbort?.abort();
+    this.#checkAbort = undefined;
     this.#prepareAbort?.abort();
     this.#prepareAbort = undefined;
+    this.#checking = undefined;
     for (const off of this.#unsubscribe.splice(0)) off();
   }
 
@@ -898,25 +1060,39 @@ export class UpdaterModule implements Module {
   // Fetches and verifies the manifest, then downloads a newer package. Only
   // one check runs at a time; a downloaded update is not checked again.
   check(): Promise<void> {
-    if (!this.#options.install) return Promise.resolve();
+    if (!this.#options.install || this.#stopped) return Promise.resolve();
     const state = this.#state;
     const settled =
       state.kind === "idle" ||
       state.kind === "failed" ||
       state.kind === "available";
     if (!settled) return this.#checking ?? Promise.resolve();
-    this.#checking = this.#check().finally(() => (this.#checking = undefined));
-    return this.#checking;
+    const pending = this.#check().finally(() => {
+      if (this.#checking === pending) this.#checking = undefined;
+    });
+    this.#checking = pending;
+    return pending;
   }
 
   // Opens the Shell download page for `minShellVersion` when the V2
   // BundleUpdater reports a newer Shell is required and the Shell updater
   // does not yet have an actionable installer available/staged.
   async openDownloadPage(minShellVersion: string): Promise<void> {
+    if (!isValidVersion(minShellVersion)) {
+      throw new UpdateError("Invalid minimum shell version");
+    }
     const feed =
       configuredUpdateFeedUrl(this.#ctx?.config.get() ?? {}) ??
       DEFAULT_FEED_URL;
-    await this.#options.openExternal(releasePageUrl(feed, minShellVersion));
+    const pageUrl = new URL(releasePageUrl(feed, minShellVersion));
+    if (
+      !isAllowedUpdateFeedUrl(pageUrl, {
+        allowLoopback: allowLoopbackUpdateFeed(),
+      })
+    ) {
+      throw new UpdateError("The update feed must use https");
+    }
+    await this.#options.openExternal(pageUrl.toString());
   }
 
   // "Restart to Update" or "Download". With tasks running, the restart
@@ -960,18 +1136,21 @@ export class UpdaterModule implements Module {
 
   async #check(): Promise<void> {
     const generation = this.#generation;
+    const signal = this.#checkAbort?.signal;
     const ctx = this.#ctx!;
     const install = this.#options.install!;
     const feed = ctx.config.get().updateFeedUrl ?? DEFAULT_FEED_URL;
     this.#setState({ kind: "checking" });
     try {
-      if (new URL(feed).protocol !== "https:")
+      const feedUrl = new URL(feed);
+      if (!isAllowedUpdateFeedUrl(feedUrl))
         throw new UpdateError("The update feed must use https");
       const urls = feedUrls(feed);
       const [bytes, signature] = await Promise.all([
-        this.#get(urls.manifest),
-        this.#get(urls.signature),
+        this.#get(urls.manifest, MAX_MANIFEST_BYTES, signal),
+        this.#get(urls.signature, MAX_SIGNATURE_BYTES, signal),
       ]);
+      if (this.#generation !== generation || signal?.aborted) return;
       // The newest release was published without a manifest: nothing to
       // offer until one is.
       if (!bytes || !signature) {
@@ -1059,8 +1238,12 @@ export class UpdaterModule implements Module {
           packageUrl(feed, version, selectedPkg.file),
           file,
           selectedPkg,
+          signal,
         );
-        if (this.#generation !== generation) return;
+        if (this.#generation !== generation || signal?.aborted) {
+          await rm(file, this.#rmOptions()).catch(() => undefined);
+          return;
+        }
         if (install.kind === "app-bundle") {
           let stagedPath: string;
           try {
@@ -1135,6 +1318,16 @@ export class UpdaterModule implements Module {
       ctx.log.info("update.ready", { version });
       this.#announce({ kind: "ready", version });
     } catch (error) {
+      if (this.#generation !== generation || signal?.aborted) {
+        if (
+          this.#generation === generation &&
+          (this.#state.kind === "checking" ||
+            this.#state.kind === "downloading")
+        ) {
+          this.#setState({ kind: "idle" });
+        }
+        return;
+      }
       this.#failCheck(error);
     }
   }
@@ -1142,27 +1335,53 @@ export class UpdaterModule implements Module {
   // Follows redirects: GitHub sends release files from another host. The
   // signature and the checksums, not the host, decide what is trusted.
   // Undefined when the file does not exist.
-  async #get(url: URL): Promise<Buffer | undefined> {
-    const response = await (this.#options.fetch ?? updateFetch)(url);
-    if (response.status === 404) return undefined;
-    if (!response.ok)
+  async #get(
+    url: URL,
+    maxBytes: number,
+    signal?: AbortSignal,
+  ): Promise<Buffer | undefined> {
+    const response = this.#options.fetch
+      ? await this.#options.fetch(url)
+      : await updateFetch(url, signal ? { signal } : undefined);
+    if (response.status === 404) {
+      await response.body?.cancel().catch(() => undefined);
+      return undefined;
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
       throw new UpdateError(`${url.pathname} returned ${response.status}`);
-    return Buffer.from(await response.arrayBuffer());
+    }
+    return readBoundedResponseBytes(response, maxBytes, url.pathname, signal);
   }
 
   // Streams to disk while hashing; a mismatch deletes the file.
-  async #download(url: URL, file: string, pkg: UpdatePackage): Promise<void> {
+  async #download(
+    url: URL,
+    file: string,
+    pkg: UpdatePackage,
+    signal?: AbortSignal,
+  ): Promise<void> {
     await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-    const response = await (this.#options.fetch ?? updateFetch)(url);
-    if (!response.ok || !response.body)
+    const response = this.#options.fetch
+      ? await this.#options.fetch(url)
+      : await updateFetch(url, signal ? { signal } : undefined);
+    if (!response.ok || !response.body) {
+      await response.body?.cancel().catch(() => undefined);
       throw new UpdateError(`${url.pathname} returned ${response.status}`);
+    }
     const sink = createWriteStream(file, { mode: 0o600 });
     try {
-      await this.#verify(Readable.fromWeb(response.body as never), pkg, sink);
+      await this.#verify(
+        Readable.fromWeb(response.body as never),
+        pkg,
+        sink,
+        signal,
+      );
     } catch (error) {
       // A body that fails early can do so before the file has even opened;
       // removed before it closes, the file would be created again behind
       // the removal and left half-written.
+      if (!sink.destroyed) sink.destroy();
       if (!sink.closed) await once(sink, "close").catch(() => {});
       await rm(file, this.#rmOptions()).catch(() => undefined);
       throw error;
@@ -1173,11 +1392,13 @@ export class UpdaterModule implements Module {
     source: Readable,
     pkg: UpdatePackage,
     sink?: NodeJS.WritableStream,
+    signal?: AbortSignal,
   ): Promise<void> {
     const hash = createHash("sha256");
     let received = 0;
     async function* meter(chunks: AsyncIterable<Buffer>) {
       for await (const chunk of chunks) {
+        signal?.throwIfAborted();
         received += chunk.length;
         if (received > pkg.size)
           throw new UpdateError("Update package is larger than announced");
@@ -1185,7 +1406,7 @@ export class UpdaterModule implements Module {
         yield chunk;
       }
     }
-    if (sink) await pipeline(source, meter, sink);
+    if (sink) await pipeline(source, meter, sink, signal ? { signal } : {});
     else for await (const _chunk of meter(source));
     if (received !== pkg.size || hash.digest("hex") !== pkg.sha256)
       throw new UpdateError("Update package does not match its checksum");

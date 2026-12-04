@@ -91,6 +91,8 @@ export class OwnedTab {
   #active: boolean;
   #windowVisible: boolean;
   #lastReannounceTime = 0;
+  #reannounceTimer: ReturnType<typeof setTimeout> | undefined;
+  #attachEpoch = 0;
   #navGeneration = 0;
   #mouseQueue: Promise<void> = Promise.resolve();
   #pendingScreencast: PendingScreencast | undefined;
@@ -144,7 +146,12 @@ export class OwnedTab {
   }
 
   async attach(requiredVersion: string): Promise<void> {
+    this.#clearReannounceTimer();
+    const attachEpoch = ++this.#attachEpoch;
     const current = await this.#api.tabs.get(this.tabId).catch(() => undefined);
+    if (this.#disposed || attachEpoch !== this.#attachEpoch) {
+      return;
+    }
     if (current && !isDebuggableTab(current)) {
       throw new Error(
         `Refusing to attach debugger to restricted URL: ${current.pendingUrl ?? current.url ?? "unknown"}`,
@@ -152,14 +159,14 @@ export class OwnedTab {
     }
     await this.#api.debugger.attach({ tabId: this.tabId }, requiredVersion);
     this.#debuggerAttached = true;
-    if (this.#disposed) {
+    if (this.#disposed || attachEpoch !== this.#attachEpoch) {
       await this.#detachDebugger();
       return;
     }
     const postAttach = await this.#api.tabs
       .get(this.tabId)
       .catch(() => undefined);
-    if (this.#disposed) {
+    if (this.#disposed || attachEpoch !== this.#attachEpoch) {
       await this.#detachDebugger();
       return;
     }
@@ -177,7 +184,7 @@ export class OwnedTab {
     }
     this.#setAttached(true);
     await this.#overlay.install();
-    if (this.#disposed) {
+    if (this.#disposed || attachEpoch !== this.#attachEpoch) {
       await this.#overlay.uninstall();
       this.#setAttached(false);
       await this.#detachDebugger();
@@ -185,8 +192,10 @@ export class OwnedTab {
   }
 
   async detach(): Promise<void> {
+    this.#attachEpoch += 1;
     this.#navGeneration += 1;
     this.#mouseButtonDown = false;
+    this.#clearReannounceTimer();
     this.#cancelPendingScreencast();
     if (this.#attached) {
       await this.#overlay.uninstall();
@@ -288,8 +297,10 @@ export class OwnedTab {
 
   async dispose(): Promise<void> {
     this.#disposed = true;
+    this.#attachEpoch += 1;
     this.#navGeneration += 1;
     this.#mouseButtonDown = false;
+    this.#clearReannounceTimer();
     this.#cancelPendingScreencast();
     if (!this.#attached && !this.#debuggerAttached) {
       this.#setDialogOpen(false);
@@ -345,7 +356,9 @@ export class OwnedTab {
   }
 
   didDetachDebugger(reason: string): void {
+    this.#attachEpoch += 1;
     this.#navGeneration += 1;
+    this.#mouseButtonDown = false;
     this.#cancelPendingScreencast();
     this.#setDialogOpen(false);
     this.#overlay.stopHeartbeat();
@@ -359,7 +372,7 @@ export class OwnedTab {
       return;
     }
     // Only re-announce after a navigation target swap, never after user cancel.
-    if (reason === "target_closed") {
+    if (reason === "target_closed" && !this.#disposed && !this.session.closed) {
       this.#reannounceLater();
     }
   }
@@ -548,20 +561,34 @@ export class OwnedTab {
     return await run;
   }
 
+  #clearReannounceTimer(): void {
+    if (this.#reannounceTimer !== undefined) {
+      clearTimeout(this.#reannounceTimer);
+      this.#reannounceTimer = undefined;
+    }
+  }
+
   #reannounceLater(): void {
+    if (this.#disposed || this.session.closed) return;
     const now = Date.now();
     if (now - this.#lastReannounceTime < REANNOUNCE_COOLDOWN_MS) return;
     this.#lastReannounceTime = now;
-    setTimeout(() => {
+    this.#clearReannounceTimer();
+    const timer = setTimeout(() => {
+      if (this.#reannounceTimer === timer) {
+        this.#reannounceTimer = undefined;
+      }
+      if (this.#disposed || this.session.closed) return;
       void this.#api.tabs
         .get(this.tabId)
         .then((tab) => {
-          if (!this.#disposed) {
+          if (!this.#disposed && !this.session.closed) {
             this.#announce(tab);
           }
         })
         .catch(() => {});
     }, REANNOUNCE_DELAY_MS);
+    this.#reannounceTimer = timer;
   }
 
   #announce(tab: ChromeTab): void {

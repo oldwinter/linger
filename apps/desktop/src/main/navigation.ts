@@ -7,9 +7,66 @@ export const OFFLINE_ORIGIN = "app://offline";
 // The local title bar page.
 export const SHELL_ORIGIN = "app://shell";
 
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+export const hasControlChars = (value: string): boolean =>
+  CONTROL_CHAR_RE.test(value);
+
 export const sameOrigin = (url: string, serverUrl: string): boolean => {
+  if (hasControlChars(url) || hasControlChars(serverUrl)) return false;
   try {
-    return new URL(url).origin === new URL(serverUrl).origin;
+    const a = new URL(url);
+    const b = new URL(serverUrl);
+    return a.origin !== "null" && a.origin === b.origin;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Validates and normalizes an external http(s) URL for OS/browser opening.
+ * Rejects control characters, embedded credentials (userinfo), and any
+ * non-http(s) scheme such as file:, javascript:, vbscript:, or data:.
+ */
+export const sanitizeExternalHttpUrl = (rawUrl: string): string | undefined => {
+  if (typeof rawUrl !== "string" || hasControlChars(rawUrl)) return undefined;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 8192) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:")
+      return undefined;
+    if (parsed.username || parsed.password) return undefined;
+    return parsed.href;
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * Reports whether a subframe navigation or redirect URL is safe inside the
+ * main window: allows normal web pages and sandboxed blank/srcdoc/blob/data
+ * documents, while blocking privileged `app:`, `file:`, `javascript:`,
+ * `vbscript:`, and custom OS protocol handlers.
+ */
+export const isSafeSubframeUrl = (rawUrl: string): boolean => {
+  if (typeof rawUrl !== "string" || hasControlChars(rawUrl)) return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower === "about:blank" || lower === "about:srcdoc") return true;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return !parsed.username && !parsed.password;
+    }
+    if (parsed.protocol === "data:") return true;
+    if (parsed.protocol === "blob:") {
+      const inner = trimmed.slice("blob:".length).toLowerCase();
+      return inner.startsWith("https://") || inner.startsWith("http://");
+    }
+    return false;
   } catch {
     return false;
   }
@@ -143,18 +200,24 @@ export const navigationDecision = (
   serverUrl: string | undefined,
   fromUrl?: string,
 ): NavigationDecision => {
-  if (url.startsWith(`${OFFLINE_ORIGIN}/`))
-    return fromUrl?.startsWith(`${OFFLINE_ORIGIN}/`) ? "allow" : "deny";
-  if (serverUrl && sameOrigin(url, serverUrl)) return "allow";
+  if (hasControlChars(url)) return "deny";
+  if (isOfflineOrigin(url))
+    return fromUrl !== undefined && isOfflineOrigin(fromUrl) ? "allow" : "deny";
+  let parsed: URL;
   try {
-    const { protocol } = new URL(url);
-    return protocol === "https:" || protocol === "http:" ? "external" : "deny";
+    parsed = new URL(url);
   } catch {
     return "deny";
   }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:")
+    return "deny";
+  if (parsed.username || parsed.password) return "deny";
+  if (serverUrl && sameOrigin(url, serverUrl)) return "allow";
+  return "external";
 };
 
-const isOfflineOrigin = (url: string): boolean => {
+export const isOfflineOrigin = (url: string): boolean => {
+  if (hasControlChars(url)) return false;
   try {
     const parsed = new URL(url);
     return (
@@ -225,6 +288,7 @@ export const isLocalNetworkHost = (hostname: string): boolean => {
 // computer credential from this address. It comes from the user on
 // app://offline.
 export const parseServerUrl = (value: string): string | undefined => {
+  if (hasControlChars(value)) return undefined;
   try {
     const url = new URL(value.trim());
     if (

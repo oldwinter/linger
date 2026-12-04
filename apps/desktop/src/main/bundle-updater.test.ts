@@ -1,5 +1,5 @@
 import { generateKeyPairSync, sign, type KeyObject } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -956,5 +956,218 @@ describe("BundleUpdaterModule", () => {
     await pendingCheck;
     expect(fetchCalls).toBe(0);
     expect(updater.state()).toEqual({ kind: "idle" });
+  });
+
+  it("blocks HTTPS downgrade redirects, enforces manifest size caps, and cleans partial downloads on checksum mismatch", async () => {
+    const home = await makeTempDir("linger-updater-hardening-");
+    const payload = await makeTempDir("linger-updater-hardening-p-");
+    const out = await makeTempDir("linger-updater-hardening-out-");
+    await writeFile(path.join(payload, "index.html"), "hello", "utf8");
+    const pack = await packDeterministicTarZst(payload, out, "web");
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicPem = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+
+    // 1. HTTPS -> HTTP downgrade redirect on manifest is refused.
+    const store1 = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const config1 = new ConfigStore(path.join(home, "config1.json"), {
+      updateFeedUrl: "https://cdn.example.com/linger",
+      updateChannel: "stable",
+      installId: "sec-1",
+    });
+    const downgradeUpdater = new BundleUpdaterModule({
+      shellVersion: "0.2.0",
+      target: "darwin-arm64",
+      enabled: true,
+      checkDelayMs: 60 * 60_000,
+      publicKey: publicPem,
+      fetch: async () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: "http://evil.example.com/app-manifest.json" },
+        }),
+    });
+    const host1 = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store1,
+        downgradeUpdater,
+      ],
+      { config: config1, log: noopLog, bus: new EventBus() },
+    );
+    await host1.start();
+    await downgradeUpdater.check();
+    expect(downgradeUpdater.state()).toMatchObject({
+      kind: "failed",
+      error: expect.stringMatching(/non-HTTPS|downgrade|redirect/i),
+    });
+    await host1.stop("quit");
+
+    // 2. Oversized manifest (> 1 MB) is rejected cleanly.
+    const home2 = await makeTempDir("linger-updater-cap-");
+    const store2 = new BundleStoreModule({
+      home: home2,
+      target: "darwin-arm64",
+    });
+    const config2 = new ConfigStore(path.join(home2, "config2.json"), {
+      updateFeedUrl: "https://cdn.example.com/linger",
+      updateChannel: "stable",
+      installId: "sec-2",
+    });
+    const capUpdater = new BundleUpdaterModule({
+      shellVersion: "0.2.0",
+      target: "darwin-arm64",
+      enabled: true,
+      checkDelayMs: 60 * 60_000,
+      publicKey: publicPem,
+      fetch: async () =>
+        new Response("a".repeat(1_200_000), {
+          status: 200,
+          headers: { "content-length": "1200000" },
+        }),
+    });
+    const host2 = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store2,
+        capUpdater,
+      ],
+      { config: config2, log: noopLog, bus: new EventBus() },
+    );
+    await host2.start();
+    await capUpdater.check();
+    expect(capUpdater.state()).toMatchObject({
+      kind: "failed",
+      error: expect.stringMatching(/exceeds maximum allowed size/),
+    });
+    await host2.stop("quit");
+
+    // 3. Checksum mismatch removes .part files without leaving stray partial files.
+    const home3 = await makeTempDir("linger-updater-part-");
+    const store3 = new BundleStoreModule({
+      home: home3,
+      target: "darwin-arm64",
+    });
+    const config3 = new ConfigStore(path.join(home3, "config3.json"), {
+      updateFeedUrl: "https://cdn.example.com/linger",
+      updateChannel: "stable",
+      installId: "sec-3",
+    });
+    const nodeDepsHash = `sha256:${"a".repeat(64)}`;
+    const manifest: AppManifestV3 = {
+      schema: 3,
+      channel: "stable",
+      releaseId: "r-bad-hash",
+      appVersion: "0.2.99",
+      publishedAt: "2026-12-05T00:00:00Z",
+      rollout: { percent: 100 },
+      compat: {
+        minShellVersion: "0.2.0",
+        minNativeDepsHash: nodeDepsHash,
+        runnerGatewayProtocol: 1,
+        dbSchemaEpoch: 892,
+        rollbackSafe: true,
+      },
+      bundles: {
+        web: {
+          arch: "noarch",
+          originAppVersion: "0.2.99",
+          inputHash: "1".repeat(64),
+          artifact: {
+            artifactId: `web-${pack.sha256.slice(0, 12)}`,
+            format: "tar.zst",
+            url: "https://cdn.example.com/linger/bundles/web/web.tar.zst",
+            sha256: "f".repeat(64),
+            size: pack.size,
+          },
+        },
+        backend: {
+          arch: "per-target",
+          originAppVersion: "0.2.99",
+          inputHash: "2".repeat(64),
+          nativeDepsHash: nodeDepsHash,
+          targets: {
+            "darwin-arm64": {
+              artifactId: `backend-${pack.sha256.slice(0, 12)}`,
+              format: "tar.zst",
+              url: "https://cdn.example.com/linger/bundles/backend/b.tar.zst",
+              sha256: pack.sha256,
+              size: pack.size,
+            },
+          },
+        },
+        "node-native-deps": {
+          arch: "per-target",
+          originAppVersion: "0.2.99",
+          inputHash: "3".repeat(64),
+          targets: {
+            "darwin-arm64": {
+              artifactId: `node-native-deps-${pack.sha256.slice(0, 12)}`,
+              format: "tar.zst",
+              url: "https://cdn.example.com/linger/bundles/ndeps/n.tar.zst",
+              sha256: pack.sha256,
+              size: pack.size,
+            },
+          },
+        },
+      },
+    };
+    const signed = makeSignedPayload(manifest, privateKey);
+    const packBytes = await readFile(pack.filePath);
+    const mismatchUpdater = new BundleUpdaterModule({
+      shellVersion: "0.2.0",
+      target: "darwin-arm64",
+      enabled: true,
+      checkDelayMs: 60 * 60_000,
+      publicKey: publicPem,
+      fetch: async (input) => {
+        const u =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (u.endsWith(".sig"))
+          return new Response(signed.sig, { status: 200 });
+        if (u.endsWith("app-manifest.json")) {
+          return new Response(new Uint8Array(signed.bytes), { status: 200 });
+        }
+        return new Response(new Uint8Array(packBytes), { status: 200 });
+      },
+    });
+    const host3 = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store3,
+        mismatchUpdater,
+      ],
+      { config: config3, log: noopLog, bus: new EventBus() },
+    );
+    await host3.start();
+    await mismatchUpdater.check();
+    expect(mismatchUpdater.state()).toMatchObject({
+      kind: "failed",
+      error: expect.stringMatching(/checksum mismatch/i),
+    });
+    const downloadsDir = path.join(home3, "downloads");
+    const leftovers = await readdir(downloadsDir).catch(() => []);
+    expect(leftovers.filter((name) => name.includes(".part"))).toEqual([]);
+    await host3.stop("quit");
   });
 });

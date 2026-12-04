@@ -16,6 +16,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 
 import type { HerdrCoreLocalBridge } from "../herdr-core/local-bridge.js";
+import { isPathWithinRoot } from "../local-models-storage.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -357,9 +358,7 @@ export function normalizeWorkspaceRelPath(
 }
 
 function isInsideRoot(rootReal: string, targetReal: string): boolean {
-  if (targetReal === rootReal) return true;
-  const prefix = rootReal.endsWith(path.sep) ? rootReal : rootReal + path.sep;
-  return targetReal.startsWith(prefix);
+  return isPathWithinRoot(rootReal, targetReal, process.platform);
 }
 
 export function resolveConfinedTarget(

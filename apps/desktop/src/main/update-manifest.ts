@@ -28,19 +28,28 @@ export function isValidVersion(version: string): boolean {
 }
 const SHA256 = /^[0-9a-f]{64}$/;
 const SAFE_ARTIFACT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SAFE_PACKAGE_FILE = z
+  .string()
+  .regex(/^[A-Za-z0-9._-]+$/)
+  .refine((value) => value !== "." && value !== "..", {
+    message: "Package file must be a bare filename",
+  });
 const HTTPS_URL = z
   .string()
   .url()
   .refine(
     (value) => {
       try {
-        return new URL(value).protocol === "https:";
+        const parsed = new URL(value);
+        return (
+          parsed.protocol === "https:" && !parsed.username && !parsed.password
+        );
       } catch {
         return false;
       }
     },
     {
-      message: "URL must use https",
+      message: "URL must use https without embedded credentials",
     },
   );
 // Safe feed-relative bundle path (e.g. `bundles/web/web-abc123.tar.zst`) so a
@@ -61,7 +70,7 @@ const ARTIFACT_URL = z.union([HTTPS_URL, RELATIVE_BUNDLE_PATH]);
 
 const updatePackage = z.object({
   // A bare file name: the package always comes from the manifest's release.
-  file: z.string().regex(/^[A-Za-z0-9._-]+$/),
+  file: SAFE_PACKAGE_FILE,
   sha256: z.string().regex(SHA256),
   size: z.number().int().positive(),
 });
@@ -143,7 +152,7 @@ const compatIndexEntry = z.object({
 export type CompatIndexEntry = z.infer<typeof compatIndexEntry>;
 
 const shellPackageV3 = z.object({
-  file: z.string().regex(/^[A-Za-z0-9._-]+$/),
+  file: SAFE_PACKAGE_FILE,
   url: HTTPS_URL,
   mirrors: z.array(HTTPS_URL).optional(),
   sha256: z.string().regex(SHA256),
@@ -229,6 +238,7 @@ export function isAllowedUpdateFeedUrl(
   url: URL,
   options: { readonly allowLoopback?: boolean } = {},
 ): boolean {
+  if (url.username || url.password) return false;
   if (url.protocol === "https:") return true;
   return (
     url.protocol === "http:" &&

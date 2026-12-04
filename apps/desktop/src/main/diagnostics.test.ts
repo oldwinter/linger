@@ -23,6 +23,7 @@ import {
   homeRedactor,
   redactDiagnostics,
 } from "./diagnostics.js";
+import { savedSecretValues } from "./provider-keys.js";
 import { stubModule, tempDirectory, testHost } from "./test-support.js";
 
 // Reads every entry of a zip through its central directory.
@@ -1002,4 +1003,129 @@ describe("collectDiagnostics", () => {
       events.indexOf("stop:LocalServer"),
     );
   });
+
+  it("redacts extended auth headers, cookies, CLI secret flags, PEM keys, JWTs, token prefixes, and secret env vars", () => {
+    // Construct secret-like fixtures dynamically to avoid static secret scanners.
+    const googleSecret = ["GOC", "SPX-", "FakeOAuthSecretValue123456"].join("");
+    const googleApi = [
+      "AI",
+      "za",
+      "SyFakeApiKey123456789012345678901234567",
+    ].join("");
+    const awsTemp = ["AS", "IA", "IOSFODNN7EXAMPLE"].join("");
+    const gitlabPat = ["gl", "pat-", "FakeGitLabToken123456"].join("");
+    const npmTok = ["np", "m_", "FakeNpmToken12345678901234567890123456"].join(
+      "",
+    );
+    const hfTok = ["h", "f_", "FakeHuggingFaceToken12345678901234"].join("");
+    const pemHeader = ["-----BEGIN ", "RSA PRIVATE KEY-----"].join("");
+    const pemFooter = ["-----END ", "RSA PRIVATE KEY-----"].join("");
+    const jwt = [
+      "eyJhbGciOiJIUzI1NiJ9",
+      "eyJzdWIiOiJ1c2VyLTEifQ",
+      "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+    ].join(".");
+
+    const sample = [
+      "Authorization: Token tok_custom_auth_9999",
+      "Authorization: ApiKey key_custom_api_8888",
+      "Proxy-Authorization: Basic dXNlcjpzZWNyZXRwYXNz",
+      "Cookie: session=abc123; csrf=xyz789",
+      "Set-Cookie: sid=secret-sid; HttpOnly; Secure",
+      "cmd --api-key cli_secret_val_1 --token cli_secret_val_2 --password cli_secret_val_3",
+      "passphrase=my-vault-passphrase signing_key=hmac_signing_secret_42",
+      `tokens=${googleSecret} ${googleApi} ${awsTemp} ${gitlabPat} ${npmTok} ${hfTok}`,
+      `jwt=${jwt}`,
+      `${pemHeader}\nMIIBOgIBAAJBALeakedKeyMaterial\n${pemFooter}`,
+    ].join("\n");
+
+    const redacted = redactDiagnostics(sample);
+    const envHome = tempDirectory();
+    write(
+      path.join(envHome, "instances", "desktop", "user.env"),
+      "CUSTOM_API_KEY=custom_user_env_secret_value\nPUBLIC_FLAG=not-a-secret\n",
+    );
+    const extracted = savedSecretValues(envHome, "desktop");
+    expect(extracted).toContain("custom_user_env_secret_value");
+    expect(extracted).not.toContain("not-a-secret");
+    for (const leaked of [
+      "tok_custom_auth_9999",
+      "key_custom_api_8888",
+      "dXNlcjpzZWNyZXRwYXNz",
+      "abc123",
+      "xyz789",
+      "secret-sid",
+      "cli_secret_val_1",
+      "cli_secret_val_2",
+      "cli_secret_val_3",
+      "my-vault-passphrase",
+      "hmac_signing_secret_42",
+      googleSecret,
+      googleApi,
+      awsTemp,
+      gitlabPat,
+      npmTok,
+      hfTok,
+      jwt,
+      "MIIBOgIBAAJBALeakedKeyMaterial",
+    ]) {
+      expect(redacted).not.toContain(leaked);
+    }
+
+    for (const sensitiveName of [
+      "cert.pfx",
+      "keystore.jks",
+      "vault.kdbx",
+      "id_ed25519",
+      ".netrc",
+      ".npmrc",
+      ".git-credentials",
+    ]) {
+      expect(excludedFromDiagnostics(sensitiveName)).toBe(true);
+    }
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "never follows symlinked config, state, or instance directories during collectDiagnostics",
+    async () => {
+      const root = tempDirectory();
+      const userData = path.join(root, "userData");
+      const home = path.join(root, "home");
+      const output = path.join(root, "out");
+      const outside = path.join(root, "outside");
+      mkdirSync(userData, { recursive: true });
+      mkdirSync(path.join(home, "state"), { recursive: true });
+      mkdirSync(path.join(home, "instances"), { recursive: true });
+      mkdirSync(output, { recursive: true });
+      mkdirSync(path.join(outside, "logs"), { recursive: true });
+
+      const secretFile = path.join(outside, "secret.txt");
+      write(secretFile, "DO_NOT_EXFILTRATE_SYMLINK_CONTENT");
+      write(
+        path.join(outside, "logs", "teamhub.log"),
+        "DO_NOT_EXFILTRATE_INSTANCE_DIR_SYMLINK",
+      );
+
+      symlinkSync(secretFile, path.join(userData, "config.json"));
+      symlinkSync(secretFile, path.join(userData, "local-server.json"));
+      symlinkSync(secretFile, path.join(home, "state", "current.json"));
+      symlinkSync(outside, path.join(home, "instances", "linked"));
+
+      const { file } = await collectDiagnostics({
+        userData,
+        homes: [home],
+        output,
+        summary: {},
+      });
+      const entries = unzip(file);
+      const allContent = [...entries.values()].join("\n");
+      expect(allContent).not.toContain("DO_NOT_EXFILTRATE_SYMLINK_CONTENT");
+      expect(allContent).not.toContain(
+        "DO_NOT_EXFILTRATE_INSTANCE_DIR_SYMLINK",
+      );
+      expect(entries.has("desktop/config.json")).toBe(false);
+      expect(entries.has("desktop/local-server.json")).toBe(false);
+      expect(entries.has("linger-home/state/current.json")).toBe(false);
+    },
+  );
 });

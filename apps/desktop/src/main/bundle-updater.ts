@@ -1,6 +1,7 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { createWriteStream } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -79,6 +80,10 @@ const CHECK_INTERVAL_MS = 60 * 60_000;
 const RETRY_DELAY_MS = 5 * 60_000;
 const MANIFEST_TIMEOUT_MS = 30_000;
 const DOWNLOAD_IDLE_TIMEOUT_MS = 60_000;
+const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
+const MAX_SIGNATURE_BYTES = 64 * 1024;
+const MAX_REDIRECTS = 10;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 const MODULE_IDS: readonly BundleModuleId[] = ["web", "backend"];
 
@@ -381,8 +386,8 @@ export class BundleUpdaterModule implements Module {
     stopSignal?: AbortSignal,
   ): Promise<AppManifestV3 | undefined> {
     const [bytes, sig] = await Promise.all([
-      this.#getBytes(manifestUrl, stopSignal),
-      this.#getBytes(signatureUrl, stopSignal),
+      this.#getBytes(manifestUrl, MAX_MANIFEST_BYTES, stopSignal),
+      this.#getBytes(signatureUrl, MAX_SIGNATURE_BYTES, stopSignal),
     ]);
     if (!bytes || !sig) return undefined;
     return verifyAppManifestV3(bytes, sig.toString("utf8"), publicKey);
@@ -546,12 +551,13 @@ export class BundleUpdaterModule implements Module {
         store.downloadsDir,
         `${task.artifact.artifactId}.tar.zst`,
       );
+      const baseDownloaded = bytesDownloaded;
       await this.#downloadWithMirrors(
         feed,
         task.artifact,
         destFile,
-        (chunkBytes) => {
-          bytesDownloaded += chunkBytes;
+        (attemptBytes) => {
+          bytesDownloaded = baseDownloaded + attemptBytes;
           this.#setState({
             kind: "downloading",
             version: manifest.appVersion,
@@ -614,8 +620,72 @@ export class BundleUpdaterModule implements Module {
     return changedModules;
   }
 
+  async #fetchFollowingAllowedRedirects(
+    initialUrl: URL,
+    signal: AbortSignal,
+  ): Promise<Response> {
+    const fetchImpl = this.#options.fetch ?? fetch;
+    let current = initialUrl;
+    let requireHttps = initialUrl.protocol === "https:";
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+      if (!isAllowedFeedUrl(current)) {
+        throw new ManifestError(
+          `Refusing non-HTTPS update URL: ${current.toString()}`,
+        );
+      }
+      if (requireHttps && current.protocol !== "https:") {
+        throw new ManifestError(
+          `Refusing HTTPS downgrade redirect to ${current.protocol}`,
+        );
+      }
+      if (signal.aborted) {
+        throw signal.reason ?? new Error("Aborted");
+      }
+      const response = await fetchImpl(current, {
+        redirect: "manual",
+        signal,
+      });
+      if (REDIRECT_STATUSES.has(response.status)) {
+        const location = response.headers.get("location");
+        await response.body?.cancel().catch(() => undefined);
+        if (!location) {
+          throw new Error(
+            `${current.pathname} returned redirect HTTP ${response.status} without Location`,
+          );
+        }
+        if (hop === MAX_REDIRECTS) {
+          throw new Error(`${initialUrl.pathname} redirected too many times`);
+        }
+        if (current.protocol === "https:") requireHttps = true;
+        current = new URL(location, current);
+        continue;
+      }
+      if (response.url) {
+        let finalUrl: URL;
+        try {
+          finalUrl = new URL(response.url);
+        } catch {
+          await response.body?.cancel().catch(() => undefined);
+          throw new ManifestError("Invalid redirect URL on update response");
+        }
+        if (
+          !isAllowedFeedUrl(finalUrl) ||
+          (requireHttps && finalUrl.protocol !== "https:")
+        ) {
+          await response.body?.cancel().catch(() => undefined);
+          throw new ManifestError(
+            `Refusing disallowed redirect URL: ${finalUrl.toString()}`,
+          );
+        }
+      }
+      return response;
+    }
+    throw new Error(`${initialUrl.pathname} redirected too many times`);
+  }
+
   async #getBytes(
     url: URL,
+    maxBytes: number,
     stopSignal?: AbortSignal,
   ): Promise<Buffer | undefined> {
     if (!isAllowedFeedUrl(url)) {
@@ -629,19 +699,58 @@ export class BundleUpdaterModule implements Module {
     const signal = stopSignal
       ? AbortSignal.any([stopSignal, timeoutSignal])
       : timeoutSignal;
-    const response = await (this.#options.fetch ?? fetch)(url, { signal });
-    if (response.status === 404) return undefined;
+    const response = await this.#fetchFollowingAllowedRedirects(url, signal);
+    if (response.status === 404) {
+      await response.body?.cancel().catch(() => undefined);
+      return undefined;
+    }
     if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
       throw new Error(`${url.pathname} returned HTTP ${response.status}`);
     }
-    return Buffer.from(await response.arrayBuffer());
+    const declared = Number(response.headers.get("content-length") ?? "");
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new ManifestError(`${url.pathname} exceeds maximum allowed size`);
+    }
+    if (!response.body) {
+      const buf = Buffer.from(await response.arrayBuffer());
+      if (buf.byteLength > maxBytes) {
+        throw new ManifestError(`${url.pathname} exceeds maximum allowed size`);
+      }
+      return buf;
+    }
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        if (signal.aborted) {
+          throw signal.reason ?? new Error("Aborted");
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new ManifestError(
+            `${url.pathname} exceeds maximum allowed size`,
+          );
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, total);
   }
 
   async #downloadWithMirrors(
     feed: string,
     artifact: ArtifactRef,
     destPath: string,
-    onProgress: (deltaBytes: number) => void,
+    onAttemptProgress: (attemptBytes: number) => void,
     stopSignal: AbortSignal,
   ): Promise<void> {
     const candidates = [artifact.url, ...(artifact.mirrors ?? [])];
@@ -651,11 +760,12 @@ export class BundleUpdaterModule implements Module {
         throw stopSignal.reason ?? new Error("Aborted");
       }
       try {
+        onAttemptProgress(0);
         await this.#downloadSingle(
           resolveArtifactUrl(feed, candidate),
           artifact,
           destPath,
-          onProgress,
+          onAttemptProgress,
           stopSignal,
         );
         return;
@@ -680,7 +790,7 @@ export class BundleUpdaterModule implements Module {
     url: URL,
     artifact: ArtifactRef,
     destPath: string,
-    onProgress: (deltaBytes: number) => void,
+    onAttemptProgress: (attemptBytes: number) => void,
     stopSignal: AbortSignal,
   ): Promise<void> {
     if (!isAllowedFeedUrl(url)) {
@@ -706,10 +816,13 @@ export class BundleUpdaterModule implements Module {
       idleTimer.unref?.();
     };
     const signal = AbortSignal.any([stopSignal, idleController.signal]);
+    const partPath = `${destPath}.${randomUUID()}.part`;
+    let sink: ReturnType<typeof createWriteStream> | undefined;
     armIdleTimer();
     try {
-      const response = await (this.#options.fetch ?? fetch)(url, { signal });
+      const response = await this.#fetchFollowingAllowedRedirects(url, signal);
       if (!response.ok || !response.body) {
+        await response.body?.cancel().catch(() => undefined);
         throw new Error(
           `HTTP ${response.status} downloading ${artifact.artifactId}`,
         );
@@ -726,22 +839,28 @@ export class BundleUpdaterModule implements Module {
             );
           }
           hash.update(chunk);
-          onProgress(chunk.length);
+          onAttemptProgress(received);
           yield chunk;
         }
       }
-      await pipeline(
-        Readable.fromWeb(response.body as never),
-        meter,
-        createWriteStream(destPath, { mode: 0o600 }),
-        { signal },
-      );
+      sink = createWriteStream(partPath, { flags: "wx", mode: 0o600 });
+      await pipeline(Readable.fromWeb(response.body as never), meter, sink, {
+        signal,
+      });
       if (
         received !== artifact.size ||
         hash.digest("hex") !== artifact.sha256
       ) {
         throw new Error(`Checksum mismatch for ${artifact.artifactId}`);
       }
+      await rename(partPath, destPath);
+    } catch (error) {
+      if (sink) {
+        if (!sink.destroyed) sink.destroy();
+        if (!sink.closed) await once(sink, "close").catch(() => undefined);
+      }
+      await rm(partPath, { force: true }).catch(() => undefined);
+      throw error;
     } finally {
       clearTimeout(idleTimer);
     }
