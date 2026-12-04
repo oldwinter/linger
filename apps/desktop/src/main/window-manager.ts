@@ -298,6 +298,10 @@ const extractAssetPaths = (documentHtml: string): string[] => {
 export class WindowManagerModule implements Module {
   readonly name = "WindowManager";
   readonly dependsOn = ["Config", "Language"];
+  // Wait for DesktopIpc to register preload IPC handlers before loading the
+  // SPA URL when both are hosted together, without requiring DesktopIpc in
+  // isolated unit tests or reversing stop order.
+  readonly startAfter = ["DesktopIpc"];
   readonly #options: WindowManagerOptions;
   #ctx: ModuleContext | undefined;
   #window: BaseWindow | undefined;
@@ -313,6 +317,7 @@ export class WindowManagerModule implements Module {
   #loadStartedAt: number | undefined;
   #lastLoadReason: WindowLoadReason | undefined;
   #pendingShow = false;
+  #pendingShowBeforeStart = false;
   #revealTimer: NodeJS.Timeout | undefined;
   #pendingNavigationTimer: NodeJS.Immediate | undefined;
   #cleanupWindow: (() => void) | undefined;
@@ -379,11 +384,15 @@ export class WindowManagerModule implements Module {
         this.#titlebar?.webContents.reload(),
       ),
     );
-    if (!this.#options.background) this.show();
+    const shouldShow =
+      !this.#options.background || this.#pendingShowBeforeStart;
+    this.#pendingShowBeforeStart = false;
+    if (shouldShow) this.show();
   }
 
   async stop(): Promise<void> {
     this.#quitting = true;
+    this.#pendingShowBeforeStart = false;
     this.#clearRevealTimer();
     if (this.#pendingNavigationTimer !== undefined) {
       clearImmediate(this.#pendingNavigationTimer);
@@ -405,6 +414,7 @@ export class WindowManagerModule implements Module {
   // explicit quit feels instant while local services finish shutting down.
   prepareQuit(): void {
     this.#quitting = true;
+    this.#pendingShowBeforeStart = false;
     this.hide();
     this.#voiceWindow?.close();
   }
@@ -478,7 +488,11 @@ export class WindowManagerModule implements Module {
   }
 
   show(): void {
-    if (!this.#ctx || this.#quitting) return;
+    if (this.#quitting) return;
+    if (!this.#ctx) {
+      this.#pendingShowBeforeStart = true;
+      return;
+    }
     if (this.#window) {
       this.#pendingShow = false;
       this.#clearRevealTimer();

@@ -553,10 +553,12 @@ export interface DiagnosticsModuleOptions {
 // page, the start failure page and the tray.
 export class DiagnosticsModule implements Module {
   readonly name = "Diagnostics";
-  readonly dependsOn = ["LocalServer", "ComputerDaemon", "Status"];
+  readonly dependsOn: readonly string[] = [];
+  readonly stopDependsOn = ["LocalServer", "ComputerDaemon", "Status"];
   readonly #options: DiagnosticsModuleOptions;
   #ctx: ModuleContext | undefined;
   #saving: Promise<string> | undefined;
+  #outboxCleanup: Promise<void> | undefined;
   readonly sender: DiagnosticsSender;
 
   constructor(options: DiagnosticsModuleOptions) {
@@ -564,6 +566,7 @@ export class DiagnosticsModule implements Module {
     this.sender = new DiagnosticsSender({
       endpoint: () => this.uploadUrl(),
       prepare: async () => {
+        await this.#outboxCleanup;
         await mkdir(options.outbox, { recursive: true, mode: 0o700 });
         return this.#collect(options.outbox);
       },
@@ -596,8 +599,20 @@ export class DiagnosticsModule implements Module {
 
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
-    // A bundle left by a send the app quit during.
-    await rm(this.#options.outbox, { recursive: true, force: true });
+    // Remove any bundle left behind by a previous interrupted send off the
+    // synchronous startup critical path; `sender.prepare` and `stop()` wait
+    // on this promise so there is no race with a new send or teardown.
+    const cleanup = rm(this.#options.outbox, {
+      recursive: true,
+      force: true,
+    }).catch((error: unknown) => {
+      ctx.log.warn("diagnostics.outbox_cleanup_failed", {
+        error: String(error),
+      });
+    });
+    this.#outboxCleanup = cleanup.finally(() => {
+      if (this.#outboxCleanup === cleanup) this.#outboxCleanup = undefined;
+    });
   }
 
   // The receiver Send Diagnostics uploads to; none hides it.
@@ -606,7 +621,9 @@ export class DiagnosticsModule implements Module {
     return config && diagnosticsUploadUrl(config);
   }
 
-  async stop(): Promise<void> {}
+  async stop(): Promise<void> {
+    await this.#outboxCleanup;
+  }
 
   // Opens the log folder in Explorer, Finder or the file manager.
   async openLogs(): Promise<void> {
@@ -630,9 +647,8 @@ export class DiagnosticsModule implements Module {
   }
 
   #collect(output: string): Promise<PreparedDiagnostics> {
-    const local = this.#ctx
-      ?.get<LocalServerStatusReader>("LocalServer")
-      .status();
+    const local =
+      this.#optionalModule<LocalServerStatusReader>("LocalServer")?.status();
     const daemon = this.#optionalModule<ComputerDaemonModule>("ComputerDaemon");
     const status = this.#optionalModule<StatusModule>("Status")?.current();
     const config = this.#ctx?.config.get();

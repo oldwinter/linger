@@ -1,5 +1,7 @@
 import {
+  existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   statSync,
   symlinkSync,
@@ -909,6 +911,95 @@ describe("collectDiagnostics", () => {
     ).toBe(false);
     expect([...entries.values()].join("\n")).not.toContain(
       "never-read-symlink",
+    );
+  });
+
+  it("starts DiagnosticsModule without waiting on LocalServer and serializes outbox cleanup with prepare/stop", async () => {
+    const root = tempDirectory();
+    const userData = path.join(root, "userData");
+    const home = path.join(root, "home");
+    const outbox = path.join(userData, "diagnostics-outbox");
+    const staleFile = path.join(outbox, "stale.zip");
+    write(staleFile, "stale-outbox-bundle");
+
+    let releaseLocalServer!: () => void;
+    const localServerGate = new Promise<void>((resolve) => {
+      releaseLocalServer = resolve;
+    });
+    const events: string[] = [];
+
+    const diagnostics = new DiagnosticsModule({
+      userData,
+      logs: path.join(userData, "logs"),
+      home,
+      version: "0.16.27",
+      output: () => path.join(root, "out"),
+      outbox,
+      openFolder: async () => "",
+      showFile: vi.fn(),
+    });
+    const originalStop = diagnostics.stop.bind(diagnostics);
+    diagnostics.stop = async () => {
+      events.push("stop:Diagnostics");
+      await originalStop();
+    };
+
+    const host = testHost(
+      [
+        {
+          ...stubModule("LocalServer"),
+          start: async () => {
+            events.push("start:LocalServer");
+            await localServerGate;
+          },
+          stop: async () => {
+            events.push("stop:LocalServer");
+          },
+          status: () => ({
+            phase: "idle",
+            location: { path: home },
+          }),
+        } as never,
+        Object.assign(stubModule("ComputerDaemon"), {
+          state: () => "ready",
+          connection: () => "online",
+          running: () => 0,
+          failure: () => undefined,
+        }),
+        Object.assign(stubModule("Status"), {
+          current: () => ({ tone: "online", label: "Ready" }),
+        }),
+        diagnostics,
+      ],
+      {
+        diagnosticsUploadUrl: "https://diag.example.com/upload",
+      },
+    );
+
+    const starting = host.start();
+    // Diagnostics becomes usable immediately while LocalServer is still blocked.
+    await vi.waitFor(() =>
+      expect(diagnostics.uploadUrl()).toBe("https://diag.example.com/upload"),
+    );
+
+    // Preparing a send waits for background outbox cleanup first so the stale
+    // file is gone and the newly prepared bundle stays intact.
+    await diagnostics.sender.start();
+    expect(existsSync(staleFile)).toBe(false);
+    const senderState = diagnostics.sender.state();
+    expect(senderState.phase).toBe("confirm");
+    expect(readdirSync(outbox).some((entry) => entry.endsWith(".zip"))).toBe(
+      true,
+    );
+    await diagnostics.sender.cancel();
+
+    releaseLocalServer();
+    await starting;
+    await host.stop("quit");
+
+    // Reverse stop ordering keeps Diagnostics stopping before LocalServer.
+    expect(events.indexOf("stop:Diagnostics")).toBeLessThan(
+      events.indexOf("stop:LocalServer"),
     );
   });
 });

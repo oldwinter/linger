@@ -109,6 +109,7 @@ export class SetupWindowModule implements Module {
   #ctx: ModuleContext | undefined;
   #window: BrowserWindow | undefined;
   #windowShown = false;
+  #started = false;
   #stopping = false;
   #signedIn = false;
   // The runtime's sign-in was waiting on the browser.
@@ -221,6 +222,7 @@ export class SetupWindowModule implements Module {
         void win.loadURL(SETUP_URL).catch(() => undefined);
       }),
     );
+    this.#started = true;
     const show =
       typeof this.#options.show === "function"
         ? this.#options.show()
@@ -230,11 +232,16 @@ export class SetupWindowModule implements Module {
 
   async stop(): Promise<void> {
     this.#stopping = true;
+    this.#started = false;
     for (const off of this.#unsubscribe.splice(0)) off();
     this.#account?.dispose();
     this.#window?.destroy();
     this.#window = undefined;
     this.#windowShown = false;
+  }
+
+  isStarted(): boolean {
+    return this.#started && !this.#stopping;
   }
 
   visible(): boolean {

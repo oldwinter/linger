@@ -118,14 +118,17 @@ export class TrayModule implements Module, DesktopTrayHost {
     "ComputerDaemon",
     "Status",
     "PowerGuard",
-    "WindowManager",
     "Enrollment",
-    "SetupWindow",
     "QuickNote",
-    "MobileCompanion",
     "Updater",
     "Diagnostics",
     "Language",
+  ];
+  readonly stopDependsOn = [
+    "WindowManager",
+    "SetupWindow",
+    "MobileCompanion",
+    "LocalServer",
   ];
   readonly #options: TrayOptions;
   #ctx: ModuleContext | undefined;
@@ -145,14 +148,13 @@ export class TrayModule implements Module, DesktopTrayHost {
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
     this.#started = false;
-    const setup = ctx.get<SetupWindowModule>("SetupWindow");
     try {
       if (headlessDisplay()) throw new Error("No display");
       this.#tray = new Tray(this.#icon());
       this.#tray.setToolTip("LingerX");
       // Windows and Linux open the window on click; macOS shows the menu.
       if (process.platform !== "darwin")
-        this.#tray.on("click", () => setup.showApp());
+        this.#tray.on("click", () => this.#openApp());
     } catch (error) {
       ctx.log.warn("tray.unavailable", { error: String(error) });
     }
@@ -358,22 +360,46 @@ export class TrayModule implements Module, DesktopTrayHost {
     };
   }
 
+  #openApp(): void {
+    const ctx = this.#ctx;
+    if (!ctx) return;
+    const setup = this.#optional<SetupWindowModule>("SetupWindow");
+    const windows = this.#optional<WindowManagerModule>("WindowManager");
+    // While SetupWindow waits behind LocalServer startup I/O, an already
+    // enrolled computer can open the main window immediately; an unenrolled
+    // computer queues SetupWindow.showApp() until SetupWindow finishes start().
+    if (setup) {
+      if (
+        typeof setup.isStarted === "function" &&
+        !setup.isStarted() &&
+        ctx.config.get().computerId &&
+        windows
+      ) {
+        windows.show();
+        return;
+      }
+      setup.showApp();
+      return;
+    }
+    windows?.show();
+  }
+
   #run(action: TrayAction, app?: ComputerUseApp): void {
     const ctx = this.#ctx!;
     switch (action) {
       case "enroll":
         // A new computer goes through setup; a connected one re-enrolls.
         if (ctx.config.get().computerId) void this.#enroll();
-        else ctx.get<SetupWindowModule>("SetupWindow").show();
+        else this.#optional<SetupWindowModule>("SetupWindow")?.show();
         break;
       case "open":
-        ctx.get<SetupWindowModule>("SetupWindow").showApp();
+        this.#openApp();
         break;
       case "quick-note":
         ctx.get<QuickNoteModule>("QuickNote").show();
         break;
       case "mobile-companion":
-        ctx.get<MobileCompanionModule>("MobileCompanion").show();
+        this.#optional<MobileCompanionModule>("MobileCompanion")?.show();
         break;
       case "toggle-prevent-sleep": {
         const power = ctx.get<PowerGuardModule>("PowerGuard");
@@ -417,7 +443,8 @@ export class TrayModule implements Module, DesktopTrayHost {
         void sendWithPrompts(
           ctx.get<DiagnosticsModule>("Diagnostics").sender,
           diagnosticsDialogs(
-            () => ctx.get<WindowManagerModule>("WindowManager").window(),
+            () =>
+              this.#optional<WindowManagerModule>("WindowManager")?.window(),
             this.#t,
           ),
         );
@@ -430,15 +457,15 @@ export class TrayModule implements Module, DesktopTrayHost {
 
   async #enroll(): Promise<void> {
     const ctx = this.#ctx!;
-    const windows = ctx.get<WindowManagerModule>("WindowManager");
-    windows.show();
+    const windows = this.#optional<WindowManagerModule>("WindowManager");
+    windows?.show();
     try {
       await ctx.get<EnrollmentModule>("Enrollment").enroll();
     } catch (error) {
       ctx.log.warn("tray.enroll_failed", { error: String(error) });
       const signedOut =
         error instanceof EnrollmentError && error.code === "NOT_SIGNED_IN";
-      const window = windows.window();
+      const window = windows?.window();
       const options = {
         type: "warning" as const,
         message: signedOut
