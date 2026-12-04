@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -56,20 +58,23 @@ type LocalAiSessionAudit struct {
 	LastActivity       string         `json:"last_activity"`
 }
 
+const maxLocalAiDecisionsLog = 1024
+
 // LocalAiController owns live volatile Privacy Airlock state and Compute Mesh
 // runtime controls inside the Local Computer Daemon.
 type LocalAiController struct {
-	mu           sync.RWMutex
-	computerID   string
-	meshRouter   *computemesh.MeshRouter
-	gameMode     *computemesh.GameModeYieldController
-	vault        *privacy.Vault
-	policy       LocalAiPolicyState
-	glossary     []LocalAiGlossaryEntry
-	audit        LocalAiSessionAudit
-	pending      map[string]LocalAiPendingDecision
-	decisionsLog map[string]string
-	now          func() time.Time
+	mu             sync.RWMutex
+	computerID     string
+	meshRouter     *computemesh.MeshRouter
+	gameMode       *computemesh.GameModeYieldController
+	vault          *privacy.Vault
+	policy         LocalAiPolicyState
+	glossary       []LocalAiGlossaryEntry
+	audit          LocalAiSessionAudit
+	pending        map[string]LocalAiPendingDecision
+	decisionsLog   map[string]string
+	decisionsOrder []string
+	now            func() time.Time
 }
 
 // NewLocalAiController initializes a LocalAiController with volatile in-memory
@@ -255,14 +260,34 @@ func (c *LocalAiController) gameModeStatusLocked() map[string]any {
 func (c *LocalAiController) airlockStatus() map[string]any {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	policyCopy := c.policy
+	if c.policy.BlockCategories != nil {
+		policyCopy.BlockCategories = append([]string(nil), c.policy.BlockCategories...)
+	}
+	glossaryCopy := append([]LocalAiGlossaryEntry{}, c.glossary...)
+	auditCopy := c.audit
+	auditCopy.EntityCounts = maps.Clone(c.audit.EntityCounts)
+	if auditCopy.EntityCounts == nil {
+		auditCopy.EntityCounts = map[string]int{}
+	}
 	decisions := make([]LocalAiPendingDecision, 0, len(c.pending))
 	for _, d := range c.pending {
-		decisions = append(decisions, d)
+		dCopy := d
+		if d.EntityCounts != nil {
+			dCopy.EntityCounts = maps.Clone(d.EntityCounts)
+		}
+		if d.Choices != nil {
+			dCopy.Choices = append([]string(nil), d.Choices...)
+		}
+		decisions = append(decisions, dCopy)
 	}
+	sort.Slice(decisions, func(i, j int) bool {
+		return decisions[i].DecisionID < decisions[j].DecisionID
+	})
 	return map[string]any{
-		"policy":            c.policy,
-		"glossary":          c.glossary,
-		"session_audit":     c.audit,
+		"policy":            policyCopy,
+		"glossary":          glossaryCopy,
+		"session_audit":     auditCopy,
 		"pending_decisions": decisions,
 	}
 }
@@ -284,7 +309,7 @@ func (c *LocalAiController) updatePolicy(mode *string, blockCats []string, maxHi
 	}
 	return map[string]any{
 		"mode":                       c.policy.Mode,
-		"block_categories":           c.policy.BlockCategories,
+		"block_categories":           append([]string(nil), c.policy.BlockCategories...),
 		"max_high_risk_before_block": c.policy.MaxHighRiskBeforeBlock,
 		"local_classifier_enabled":   c.policy.LocalClassifierEnabled,
 	}
@@ -299,7 +324,7 @@ func (c *LocalAiController) updateGlossary(entries []LocalAiGlossaryEntry) map[s
 		c.glossary = append([]LocalAiGlossaryEntry(nil), entries...)
 	}
 	return map[string]any{
-		"entries": c.glossary,
+		"entries": append([]LocalAiGlossaryEntry{}, c.glossary...),
 	}
 }
 
@@ -326,6 +351,15 @@ func (c *LocalAiController) submitDecision(decisionID, choice string) map[string
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.pending, decisionID)
+	if _, exists := c.decisionsLog[decisionID]; !exists {
+		if len(c.decisionsLog) >= maxLocalAiDecisionsLog && len(c.decisionsOrder) > 0 {
+			oldest := c.decisionsOrder[0]
+			c.decisionsOrder[0] = ""
+			c.decisionsOrder = c.decisionsOrder[1:]
+			delete(c.decisionsLog, oldest)
+		}
+		c.decisionsOrder = append(c.decisionsOrder, decisionID)
+	}
 	c.decisionsLog[decisionID] = choice
 	c.audit.LastActivity = c.now().UTC().Format(time.RFC3339)
 	return map[string]any{

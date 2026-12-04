@@ -378,7 +378,10 @@ func TestNewerHostLinkReplacesOlder(t *testing.T) {
 	older := connectHost(t, base, key)
 	newer := connectHost(t, base, key)
 	select {
-	case <-older.ended:
+	case err := <-older.ended:
+		if err == nil {
+			t.Fatal("expected close error on replaced older control link")
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("older control link stayed open")
 	}

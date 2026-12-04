@@ -313,38 +313,42 @@ type Daemon struct {
 	localTtsMu       sync.Mutex
 	localTtsRevision uint64
 	ttsStreamsMu     sync.Mutex
-	ttsStreams       map[string]context.CancelFunc
+	ttsStreams       map[string]*ttsStreamEntry
+	ttsStreamsWG     sync.WaitGroup
 	// welcomeBootstrapMu serializes and cancels overlapping welcome capability
 	// refreshes so reconnects never launch a 3-way parallel Python startup burst.
-	welcomeBootstrapMu      sync.Mutex
-	welcomeBootstrapCancel  context.CancelFunc
-	welcomeRefreshStagger   time.Duration
-	operationWG             sync.WaitGroup
-	inputWG                 sync.WaitGroup
-	preparationWG           sync.WaitGroup
-	cleanupWG               sync.WaitGroup
-	herdrCoreStreamsMu      sync.Mutex
-	herdrCoreStreams        map[string]*herdrCoreAttachBridge
-	herdrCoreStreamsWG      sync.WaitGroup
-	draining                bool
-	closing                 bool
-	selfUpdate              SelfUpdater
-	retryDelay              func(int) time.Duration
-	stableConnection        time.Duration
-	now                     func() time.Time
-	displayName             string
-	runtimes                []string
-	runtimeDiagnostics      json.RawMessage
-	workspaceGrants         json.RawMessage
-	stateDirectory          string
-	runtimeHomeRoot         string
-	antigravityHome         string
-	runtimeObservations     []transport.RegistrationObservation
-	inventoryMu             sync.RWMutex
-	diagnosticsRevision     uint64
-	connectionMu            sync.Mutex
-	diagnosticsStream       transport.Stream
-	sentDiagnosticsRevision uint64
+	welcomeBootstrapMu       sync.Mutex
+	welcomeBootstrapCancel   context.CancelFunc
+	welcomeBootstrapGen      uint64
+	welcomeRefreshStagger    time.Duration
+	operationWG              sync.WaitGroup
+	inputWG                  sync.WaitGroup
+	preparationWG            sync.WaitGroup
+	cleanupWG                sync.WaitGroup
+	herdrCoreStreamsMu       sync.Mutex
+	herdrCoreStreams         map[string]*herdrCoreAttachBridge
+	herdrCoreStreamsCloseGen uint64
+	herdrCoreStreamsWG       sync.WaitGroup
+	heartbeat                connectionHeartbeat
+	draining                 bool
+	closing                  bool
+	selfUpdate               SelfUpdater
+	retryDelay               func(int) time.Duration
+	stableConnection         time.Duration
+	now                      func() time.Time
+	displayName              string
+	runtimes                 []string
+	runtimeDiagnostics       json.RawMessage
+	workspaceGrants          json.RawMessage
+	stateDirectory           string
+	runtimeHomeRoot          string
+	antigravityHome          string
+	runtimeObservations      []transport.RegistrationObservation
+	inventoryMu              sync.RWMutex
+	diagnosticsRevision      uint64
+	connectionMu             sync.Mutex
+	diagnosticsStream        transport.Stream
+	sentDiagnosticsRevision  uint64
 	// localModelsStream is the live connection when its Agent Service
 	// accepts runner.local_models; nil otherwise.
 	localModelsStream transport.Stream
@@ -442,7 +446,7 @@ func New(options Options) (*Daemon, error) {
 		localModels:           options.LocalModels,
 		localSpeech:           options.LocalSpeech,
 		localTts:              options.LocalTts,
-		ttsStreams:            make(map[string]context.CancelFunc),
+		ttsStreams:            make(map[string]*ttsStreamEntry),
 		modelSource:           options.ModelSource,
 		systemTelemetry:       options.SystemTelemetry,
 		localAiControl:        NewLocalAiController(options.ComputerID),
@@ -517,8 +521,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	var quickRedialUntil time.Time
 	for attempt := 0; ; attempt++ {
 		d.setGatewayState("connecting")
-		d.connectionEpoch = 0
-		d.welcomeSeen = false
+		d.resetConnectionWelcome()
 		if d.selfUpdate != nil {
 			d.selfUpdate.ConnectionStarted()
 		}
@@ -533,7 +536,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 		if err != nil {
 			slog.Warn("Runner Gateway connection ended", "error", redact.Text(err.Error()))
 		}
-		if err != nil && !d.welcomeSeen && d.selfUpdate != nil {
+		welcomeSeen, _, welcomedAt := d.connectionWelcomeState()
+		if err != nil && !welcomeSeen && d.selfUpdate != nil {
 			d.selfUpdate.ConnectionFailed(err, transport.ClassifyConnectionFailure(err))
 		}
 		var authenticationError *transport.AuthenticationError
@@ -560,7 +564,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 			}
 			quickRedialUntil = d.now().Add(gatewayRestartRedialWindow)
 		}
-		if d.welcomeSeen && time.Since(d.welcomedAt) >= d.stableConnection {
+		if welcomeSeen && time.Since(welcomedAt) >= d.stableConnection {
 			attempt = 0
 		}
 		var delay time.Duration
@@ -717,6 +721,7 @@ func (d *Daemon) DrainWithReason(reason string) {
 	d.cancelSessionCompacts(sessionCompactAll, "drain")
 	d.cancelModelInvokes("drain")
 	d.cancelAllTtsStreams()
+	d.cancelWelcomeBootstrap()
 	d.activeMu.Lock()
 	for _, active := range d.activeOperations {
 		if active.reason == "" {
@@ -762,6 +767,7 @@ func (d *Daemon) WaitForOperations() {
 	d.operationWG.Wait()
 	d.inputWG.Wait()
 	d.cleanupWG.Wait()
+	d.ttsStreamsWG.Wait()
 	d.herdrCoreStreamsWG.Wait()
 }
 

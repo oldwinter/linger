@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -28,6 +29,10 @@ const (
 	herdrCoreStreamMaxHistoryLines = 10000
 	herdrCoreStreamMaxPutBase64Len = 1_500_000
 )
+
+// herdrCoreStreamCloseTimeout bounds best-effort close notices and WebSocket
+// close control frames during teardown so a stalled peer cannot block shutdown.
+var herdrCoreStreamCloseTimeout = 250 * time.Millisecond
 
 type herdrCoreAttachRequest struct {
 	SessionID           string `json:"session_id"`
@@ -51,15 +56,17 @@ type herdrCoreAttachBridge struct {
 	ctx                 context.Context
 	cancel              context.CancelFunc
 
-	wsWriteMu  sync.Mutex
-	mu         sync.Mutex
-	attach     *herdrcore.AttachSession
-	attachGate chan struct{}
-	observe    bool
-	cols       uint16
-	rows       uint16
-	closed     bool
-	closedOnce sync.Once
+	wsWriteSem  chan struct{}
+	closing     chan struct{}
+	closingOnce sync.Once
+	closedSent  atomic.Bool
+	mu          sync.Mutex
+	attach      *herdrcore.AttachSession
+	attachGate  chan struct{}
+	observe     bool
+	cols        uint16
+	rows        uint16
+	closed      bool
 }
 
 func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, connectionEpoch uint64, arguments json.RawMessage) map[string]any {
@@ -105,6 +112,7 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 		d.herdrCoreStreamsMu.Unlock()
 		return map[string]any{"status": "conflict", "detail": "Attach session_id is already active"}
 	}
+	closeGen := d.herdrCoreStreamsCloseGen
 	d.herdrCoreStreams[req.SessionID] = nil
 	d.herdrCoreStreamsMu.Unlock()
 	reserved := true
@@ -169,6 +177,8 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 		ws:                  wsConn,
 		ctx:                 sessionCtx,
 		cancel:              sessionCancel,
+		wsWriteSem:          make(chan struct{}, 1),
+		closing:             make(chan struct{}),
 		attach:              attachSession,
 		observe:             req.Observe,
 		cols:                effectiveCols,
@@ -187,6 +197,14 @@ func (d *Daemon) attachHerdrCoreStream(connectionCtx, callCtx context.Context, c
 		return map[string]any{"status": "unavailable", "detail": "Local Computer Daemon is draining or disconnected"}
 	}
 	d.herdrCoreStreamsMu.Lock()
+	if d.herdrCoreStreamsCloseGen != closeGen {
+		d.herdrCoreStreamsMu.Unlock()
+		d.admissionMu.Unlock()
+		sessionCancel()
+		_ = wsConn.Close()
+		_ = attachSession.Close()
+		return map[string]any{"status": "unavailable", "detail": "Runner Gateway connection epoch changed while attaching"}
+	}
 	d.herdrCoreStreams[req.SessionID] = bridge
 	d.herdrCoreStreamsWG.Add(1)
 	reserved = false
@@ -240,6 +258,7 @@ func (d *Daemon) unregisterHerdrCoreStream(sessionID string, bridge *herdrCoreAt
 // example on disconnect, connection epoch change, or daemon drain).
 func (d *Daemon) closeHerdrCoreStreams(reason string) {
 	d.herdrCoreStreamsMu.Lock()
+	d.herdrCoreStreamsCloseGen++
 	bridges := make([]*herdrCoreAttachBridge, 0, len(d.herdrCoreStreams))
 	for _, bridge := range d.herdrCoreStreams {
 		if bridge != nil {
@@ -247,9 +266,22 @@ func (d *Daemon) closeHerdrCoreStreams(reason string) {
 		}
 	}
 	d.herdrCoreStreamsMu.Unlock()
-	for _, bridge := range bridges {
-		bridge.closeWithReason(reason)
+	if len(bridges) == 0 {
+		return
 	}
+	if len(bridges) == 1 {
+		bridges[0].closeWithReason(reason)
+		return
+	}
+	var closeWG sync.WaitGroup
+	for _, bridge := range bridges {
+		closeWG.Add(1)
+		go func(b *herdrCoreAttachBridge) {
+			defer closeWG.Done()
+			b.closeWithReason(reason)
+		}(bridge)
+	}
+	closeWG.Wait()
 }
 
 // ActiveHerdrCoreStreamCount reports how many outbound binary PTY attach
@@ -271,10 +303,16 @@ func (b *herdrCoreAttachBridge) run() {
 	defer b.daemon.unregisterHerdrCoreStream(b.sessionID, b)
 	defer b.teardown("stream_ended")
 
+	watchDone := make(chan struct{})
 	stopWatch := context.AfterFunc(b.ctx, func() {
+		defer close(watchDone)
 		b.closeUnderlying()
 	})
-	defer stopWatch()
+	defer func() {
+		if !stopWatch() {
+			<-watchDone
+		}
+	}()
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -690,9 +728,44 @@ func (b *herdrCoreAttachBridge) isReplaced(sess *herdrcore.AttachSession) bool {
 	return !b.closed && b.attach != nil && b.attach != sess
 }
 
+func (b *herdrCoreAttachBridge) signalClosing() {
+	if b.closing == nil {
+		return
+	}
+	b.closingOnce.Do(func() {
+		close(b.closing)
+	})
+}
+
+func (b *herdrCoreAttachBridge) acquireWrite() bool {
+	select {
+	case <-b.closing:
+		return false
+	default:
+	}
+	select {
+	case b.wsWriteSem <- struct{}{}:
+	case <-b.closing:
+		return false
+	}
+	select {
+	case <-b.closing:
+		<-b.wsWriteSem
+		return false
+	default:
+		return true
+	}
+}
+
+func (b *herdrCoreAttachBridge) releaseWrite() {
+	<-b.wsWriteSem
+}
+
 func (b *herdrCoreAttachBridge) writeBinary(data []byte) error {
-	b.wsWriteMu.Lock()
-	defer b.wsWriteMu.Unlock()
+	if !b.acquireWrite() {
+		return websocket.ErrCloseSent
+	}
+	defer b.releaseWrite()
 	if err := b.ws.SetWriteDeadline(time.Now().Add(herdrCoreStreamWriteTimeout)); err != nil {
 		return err
 	}
@@ -704,8 +777,10 @@ func (b *herdrCoreAttachBridge) writeJSON(value any) error {
 	if err != nil {
 		return err
 	}
-	b.wsWriteMu.Lock()
-	defer b.wsWriteMu.Unlock()
+	if !b.acquireWrite() {
+		return websocket.ErrCloseSent
+	}
+	defer b.releaseWrite()
 	if err := b.ws.SetWriteDeadline(time.Now().Add(herdrCoreStreamWriteTimeout)); err != nil {
 		return err
 	}
@@ -713,17 +788,36 @@ func (b *herdrCoreAttachBridge) writeJSON(value any) error {
 }
 
 func (b *herdrCoreAttachBridge) sendClosed(reason string) {
-	b.closedOnce.Do(func() {
-		_ = b.writeJSON(map[string]any{"type": "closed", "reason": reason})
-	})
+	if !b.closedSent.CompareAndSwap(false, true) {
+		return
+	}
+	encoded, err := json.Marshal(map[string]any{"type": "closed", "reason": reason})
+	if err != nil {
+		return
+	}
+	timeout := herdrCoreStreamCloseTimeout
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case b.wsWriteSem <- struct{}{}:
+	case <-timer.C:
+		return
+	}
+	defer b.releaseWrite()
+	if err := b.ws.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+		return
+	}
+	_ = b.ws.WriteMessage(websocket.TextMessage, encoded)
 }
 
 func (b *herdrCoreAttachBridge) closeWithReason(reason string) {
+	b.signalClosing()
 	b.sendClosed(reason)
 	b.teardown(reason)
 }
 
 func (b *herdrCoreAttachBridge) teardown(reason string) {
+	b.signalClosing()
 	b.mu.Lock()
 	alreadyClosed := b.closed
 	b.closed = true
@@ -735,18 +829,24 @@ func (b *herdrCoreAttachBridge) teardown(reason string) {
 		_ = sess.Close()
 	}
 	if !alreadyClosed {
-		b.wsWriteMu.Lock()
-		_ = b.ws.WriteControl(
-			websocket.CloseMessage,
-			websocket.FormatCloseMessage(websocket.CloseNormalClosure, clipRunes(reason, 120)),
-			time.Now().Add(2*time.Second),
-		)
-		b.wsWriteMu.Unlock()
+		// Only attempt a best-effort Close control frame when no stalled message
+		// writer holds the socket; otherwise close immediately to unblock it.
+		select {
+		case b.wsWriteSem <- struct{}{}:
+			_ = b.ws.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseNormalClosure, clipRunes(reason, 120)),
+				time.Now().Add(herdrCoreStreamCloseTimeout),
+			)
+			b.releaseWrite()
+		default:
+		}
 		_ = b.ws.Close()
 	}
 }
 
 func (b *herdrCoreAttachBridge) closeUnderlying() {
+	b.signalClosing()
 	b.mu.Lock()
 	b.closed = true
 	sess := b.attach

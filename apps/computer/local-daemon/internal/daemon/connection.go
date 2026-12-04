@@ -12,6 +12,7 @@ import (
 	mathrand "math/rand/v2"
 	"slices"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/assignment"
@@ -41,6 +42,7 @@ func (d *Daemon) runConnection(ctx context.Context, deviceIdentity transport.Ide
 	defer d.cancelSessionCompacts(sessionCompactAll, "connection_lost")
 	defer d.cancelModelInvokes("connection_lost")
 	defer d.cancelAllTtsStreams()
+	defer d.heartbeat.stop()
 	defer cancelConnection()
 	dispatch := newCommandDispatcher(connectionCtx, stream, d.contextDispatchLimit)
 	d.dispatcher.Store(dispatch)
@@ -77,6 +79,39 @@ func (d *Daemon) runConnection(ctx context.Context, deviceIdentity transport.Ide
 			return err
 		}
 	}
+}
+
+type connectionHeartbeat struct {
+	mu     sync.Mutex
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+func (h *connectionHeartbeat) start(parent context.Context, run func(context.Context)) {
+	h.mu.Lock()
+	if h.cancel != nil {
+		h.cancel()
+	}
+	hbCtx, cancel := context.WithCancel(parent)
+	h.cancel = cancel
+	h.wg.Add(1)
+	h.mu.Unlock()
+	go func() {
+		defer h.wg.Done()
+		defer cancel()
+		run(hbCtx)
+	}()
+}
+
+func (h *connectionHeartbeat) stop() {
+	h.mu.Lock()
+	cancel := h.cancel
+	h.cancel = nil
+	h.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	h.wg.Wait()
 }
 
 // connectionHello builds the signed hello that opens a Gateway connection from
@@ -150,14 +185,14 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			return err
 		}
 	case protocol.CommandRunnerReconciled:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch || command.RunnerID != d.computerID {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) || command.RunnerID != d.computerID {
 			return errors.New("Reconciliation receipt uses a stale connection epoch")
 		}
 		d.gatewayStateMu.Lock()
 		d.reconciled = true
 		d.gatewayStateMu.Unlock()
 	case protocol.CommandOperationPrepare:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Operation preparation uses a stale connection epoch")
 		}
 		if err := dispatch.route(command, func() error {
@@ -166,7 +201,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			return err
 		}
 	case protocol.CommandProviderPrepare:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Provider preparation uses a stale connection epoch")
 		}
 		if err := dispatch.route(command, func() error {
@@ -175,7 +210,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			return err
 		}
 	case protocol.CommandSessionCompact:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Session compaction uses a stale connection epoch")
 		}
 		if err := dispatch.route(command, func() error {
@@ -184,7 +219,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			return err
 		}
 	case protocol.CommandComputerToolCall:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Computer tool connection authority is stale")
 		}
 		// A synthetic dispatch key serializes one Live session without occupying
@@ -197,7 +232,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 		}
 		dispatch.submit(command, func() error { return d.handleComputerTool(connectionCtx, stream, command) })
 	case protocol.CommandModelInvoke:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Model invocation uses a stale connection epoch")
 		}
 		// It has no Context, so it bypasses the Context dispatch queues; the
@@ -206,14 +241,14 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			return err
 		}
 	case protocol.CommandModelInvokeCancel:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Model invocation cancel uses a stale connection epoch")
 		}
 		if err := d.cancelModelInvoke(command); err != nil {
 			return err
 		}
 	case protocol.CommandOperationStart:
-		if !d.welcomeSeen {
+		if welcomeSeen, _, _ := d.connectionWelcomeState(); !welcomeSeen {
 			return errors.New("operation uses a stale connection epoch")
 		}
 		slog.Info("runner.operation.start", "phase", "received", "operation_id", command.OperationID,
@@ -224,7 +259,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			return err
 		}
 	case protocol.CommandOperationInput:
-		if !d.welcomeSeen {
+		if welcomeSeen, _, _ := d.connectionWelcomeState(); !welcomeSeen {
 			return errors.New("Operation input arrived before Runner Gateway welcome")
 		}
 		if !dispatch.followOperation(command, func() error { return d.handleOperationInput(ctx, stream, command) }) {
@@ -233,7 +268,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			}
 		}
 	case protocol.CommandAgentRunnerEnsure, protocol.CommandAgentRunnerRemove:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Agent Runner command uses a stale connection epoch")
 		}
 		if err := dispatch.awaitAgent(command.TenantID, command.AgentID); err != nil {
@@ -243,7 +278,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			return err
 		}
 	case protocol.CommandAgentCLICredentialPut:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Agent CLI credential command uses a stale connection epoch")
 		}
 		if err := dispatch.awaitAgent(command.TenantID, command.AgentID); err != nil {
@@ -253,7 +288,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			return err
 		}
 	case protocol.CommandDebugInspect:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Debug inspection uses a stale connection epoch")
 		}
 		if err := dispatch.route(command, func() error {
@@ -262,14 +297,14 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			return err
 		}
 	case protocol.CommandCapabilitySkillsScan:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Local Skill command uses a stale connection epoch")
 		}
 		if err := d.handleLocalSkillCommand(ctx, stream, command); err != nil {
 			return err
 		}
 	case protocol.CommandCapabilityBrowserConnect:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Browser connection command uses a stale connection epoch")
 		}
 		// Verifying a token can take most of a minute. Operation
@@ -280,7 +315,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			}
 		}()
 	case protocol.CommandCapabilityComputerPermission:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Computer permission command uses a stale connection epoch")
 		}
 		// Starting CuaDriver or waiting on the Desktop app takes seconds;
@@ -291,7 +326,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			}
 		}()
 	case protocol.CommandCapabilityLocalModels:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Local models command uses a stale connection epoch")
 		}
 		// Downloads and loads wait for the tool's first answer; Operation
@@ -302,7 +337,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			}
 		}()
 	case protocol.CommandCapabilityLocalSpeechAction:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Local speech action command uses a stale connection epoch")
 		}
 		go func() {
@@ -311,7 +346,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			}
 		}()
 	case protocol.CommandCapabilityLocalAsrTranscribe:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Local ASR transcribe command uses a stale connection epoch")
 		}
 		go func() {
@@ -320,7 +355,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			}
 		}()
 	case protocol.CommandCapabilityLocalTtsAction:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Local TTS action command uses a stale connection epoch")
 		}
 		go func() {
@@ -329,7 +364,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			}
 		}()
 	case protocol.CommandCapabilityLocalTtsSynthesize:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Local TTS synthesize command uses a stale connection epoch")
 		}
 		go func() {
@@ -338,19 +373,19 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			}
 		}()
 	case protocol.CommandCapabilityLocalTtsStream:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Local TTS stream command uses a stale connection epoch")
 		}
 		d.startLocalTtsStreamCommand(connectionCtx, stream, command)
 	case protocol.CommandLocalTtsStreamCancel:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Local TTS stream cancel uses a stale connection epoch")
 		}
 		if err := d.handleLocalTtsStreamCancel(command); err != nil {
 			return err
 		}
 	case protocol.CommandCapabilityModelSource:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Model source command uses a stale connection epoch")
 		}
 		// Probing endpoints or mounting Bifrost can take seconds; Operation
@@ -361,7 +396,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			}
 		}()
 	case protocol.CommandCapabilitySystemTelemetry:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("System telemetry command uses a stale connection epoch")
 		}
 		// Host hardware and loopback inference probes run off the receive loop.
@@ -371,7 +406,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			}
 		}()
 	case protocol.CommandCapabilityLocalAiControl:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Local AI control command uses a stale connection epoch")
 		}
 		go func() {
@@ -380,7 +415,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			}
 		}()
 	case protocol.CommandCapabilitySubscriptionPoolSync:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Subscription pool sync command uses a stale connection epoch")
 		}
 		go func() {
@@ -389,7 +424,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 			}
 		}()
 	case protocol.CommandCapabilityGoogleDirect:
-		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Direct Google OAuth command uses a stale connection epoch")
 		}
 		go func() {
@@ -419,12 +454,9 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	if command.ConnectionEpoch == 0 {
 		return errors.New("Runner Gateway welcome omitted connection epoch")
 	}
-	d.connectionEpoch = command.ConnectionEpoch
-	d.recordWelcomedEpoch(command.ConnectionEpoch)
+	d.setConnectionWelcome(command.ConnectionEpoch, time.Now())
 	contentURL := command.ContextContentURL
 	d.contentURL.Store(&contentURL)
-	d.welcomeSeen = true
-	d.welcomedAt = time.Now()
 	if d.selfUpdate != nil {
 		d.selfUpdate.WelcomeAccepted(ctx, command.TargetRelease)
 	}
@@ -477,9 +509,43 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	if subscriptionPoolSync {
 		go d.publishInitialSubscriptionPoolSnapshot()
 	}
-	go d.heartbeatLoop(connectionCtx, stream, command.HeartbeatIntervalMs)
+	d.heartbeat.start(connectionCtx, func(hbCtx context.Context) {
+		d.heartbeatLoop(hbCtx, stream, command.HeartbeatIntervalMs)
+	})
 	d.bootstrapLocalCapabilities(connectionCtx, localModels, localVoiceAsr, localVoiceTts)
 	return nil
+}
+
+func (d *Daemon) setConnectionWelcome(epoch uint64, welcomedAt time.Time) {
+	d.gatewayStateMu.Lock()
+	d.connectionEpoch = epoch
+	d.welcomeSeen = true
+	d.welcomedAt = welcomedAt
+	if d.welcomedEpochs == nil {
+		d.welcomedEpochs = make(map[uint64]bool)
+	}
+	d.welcomedEpochs[epoch] = true
+	d.gatewayStateMu.Unlock()
+}
+
+func (d *Daemon) resetConnectionWelcome() {
+	d.gatewayStateMu.Lock()
+	d.connectionEpoch = 0
+	d.welcomeSeen = false
+	d.welcomedAt = time.Time{}
+	d.gatewayStateMu.Unlock()
+}
+
+func (d *Daemon) connectionWelcomeState() (welcomeSeen bool, epoch uint64, welcomedAt time.Time) {
+	d.gatewayStateMu.RLock()
+	defer d.gatewayStateMu.RUnlock()
+	return d.welcomeSeen, d.connectionEpoch, d.welcomedAt
+}
+
+func (d *Daemon) validConnectionEpoch(epoch uint64) bool {
+	d.gatewayStateMu.RLock()
+	defer d.gatewayStateMu.RUnlock()
+	return d.welcomeSeen && epoch == d.connectionEpoch
 }
 
 func (d *Daemon) GatewayState() string {
@@ -690,6 +756,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 	}
 	d.connectionMu.Unlock()
 	if cleared {
+		d.cancelWelcomeBootstrap()
 		d.closeHerdrCoreStreams("connection_lost")
 	}
 }

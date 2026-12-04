@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -49,17 +50,17 @@ func TestVerifySignatureSlack(t *testing.T) {
 
 	// Expired timestamp rejected.
 	stale := signSlack(secret, now.Add(-10*time.Minute).Unix(), body)
-	if err := VerifySignature(ProviderSlack, secret, stale, body, now, DefaultReplayWindow); err != ErrTimestampReplay {
+	if err := VerifySignature(ProviderSlack, secret, stale, body, now, DefaultReplayWindow); !errors.Is(err, ErrTimestampReplay) {
 		t.Fatalf("expected ErrTimestampReplay, got %v", err)
 	}
 
 	// Tampered payload rejected.
-	if err := VerifySignature(ProviderSlack, secret, signSlack(secret, now.Unix(), body), []byte(`{"tampered":true}`), now, DefaultReplayWindow); err != ErrInvalidSignature {
+	if err := VerifySignature(ProviderSlack, secret, signSlack(secret, now.Unix(), body), []byte(`{"tampered":true}`), now, DefaultReplayWindow); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("expected ErrInvalidSignature, got %v", err)
 	}
 
 	// Wrong secret rejected.
-	if err := VerifySignature(ProviderSlack, "wrong_secret_value", signSlack(secret, now.Unix(), body), body, now, DefaultReplayWindow); err != ErrInvalidSignature {
+	if err := VerifySignature(ProviderSlack, "wrong_secret_value", signSlack(secret, now.Unix(), body), body, now, DefaultReplayWindow); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("expected ErrInvalidSignature for wrong secret, got %v", err)
 	}
 }
@@ -75,7 +76,7 @@ func TestVerifySignatureGitHub(t *testing.T) {
 
 	h := signGitHub(secret, body)
 	h.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(make([]byte, 32)))
-	if err := VerifySignature(ProviderGitHub, secret, h, body, now, DefaultReplayWindow); err != ErrInvalidSignature {
+	if err := VerifySignature(ProviderGitHub, secret, h, body, now, DefaultReplayWindow); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("expected ErrInvalidSignature, got %v", err)
 	}
 }
@@ -90,11 +91,11 @@ func TestVerifySignatureLinear(t *testing.T) {
 	}
 
 	staleBody := []byte(fmt.Sprintf(`{"type":"Comment","action":"create","webhookTimestamp":%d}`, now.Add(-15*time.Minute).UnixMilli()))
-	if err := VerifySignature(ProviderLinear, secret, signLinear(secret, staleBody), staleBody, now, DefaultReplayWindow); err != ErrTimestampReplay {
+	if err := VerifySignature(ProviderLinear, secret, signLinear(secret, staleBody), staleBody, now, DefaultReplayWindow); !errors.Is(err, ErrTimestampReplay) {
 		t.Fatalf("expected ErrTimestampReplay, got %v", err)
 	}
 
-	if err := VerifySignature(ProviderLinear, secret, signLinear("other_key_value", freshBody), freshBody, now, DefaultReplayWindow); err != ErrInvalidSignature {
+	if err := VerifySignature(ProviderLinear, secret, signLinear("other_key_value", freshBody), freshBody, now, DefaultReplayWindow); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("expected ErrInvalidSignature, got %v", err)
 	}
 }

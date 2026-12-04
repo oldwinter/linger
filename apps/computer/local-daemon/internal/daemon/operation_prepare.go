@@ -220,7 +220,9 @@ func (d *Daemon) handleOperationPrepare(ctx context.Context, stream transport.St
 		prepared.cancelMu.Lock()
 		defer prepared.cancelMu.Unlock()
 		if !prepared.adopted {
-			prepared.cancelSource = "gateway_context"
+			if prepared.cancelSource == "" {
+				prepared.cancelSource = "gateway_context"
+			}
 			prepared.cancel()
 		}
 	})
@@ -277,11 +279,16 @@ func (d *Daemon) runOperationPrepare(ctx context.Context, stream transport.Strea
 		proxies, err = d.openOperationMCP(ctx, spec, mcpproxy.OperationIdentity{
 			OperationID: command.OperationID, ExecutionLeaseID: command.ExecutionLeaseID, RuntimeType: spec.Provider,
 			BeforeRequest: func(requestCtx context.Context) error {
+				if d.Reconciled() {
+					return requestCtx.Err()
+				}
+				ticker := time.NewTicker(100 * time.Millisecond)
+				defer ticker.Stop()
 				for !d.Reconciled() {
 					select {
 					case <-requestCtx.Done():
 						return requestCtx.Err()
-					case <-time.After(100 * time.Millisecond):
+					case <-ticker.C:
 					}
 				}
 				return requestCtx.Err()
@@ -467,13 +474,15 @@ func (d *Daemon) discardPreparedOperationWithin(prepared *preparedOperation, wai
 		return nil
 	}
 	d.discardPreparedOperationAsync(prepared, source)
+	timer := time.NewTimer(waitLimit)
+	defer timer.Stop()
 	select {
 	case <-prepared.cleanupDone:
 		if errors.Is(prepared.err, provider.ErrPreparationCleanupUnconfirmed) {
 			return prepared.err
 		}
 		return nil
-	case <-time.After(waitLimit):
+	case <-timer.C:
 		slog.Warn("runner.operation.prepare", "phase", "cleanup_finish", "operation_id", prepared.command.OperationID, "outcome", "deadline_exceeded")
 		return errors.Join(provider.ErrPreparationCleanupUnconfirmed, errors.New("Operation MCP preparation cleanup did not complete before fallback deadline"))
 	}
@@ -505,7 +514,12 @@ func (d *Daemon) discardPreparedOperationAsync(prepared *preparedOperation, sour
 }
 
 func (d *Daemon) releasePreparedOperation(prepared *preparedOperation) {
-	prepared.stopConnection()
+	if prepared.expiryTimer != nil {
+		prepared.expiryTimer.Stop()
+	}
+	if prepared.stopConnection != nil {
+		prepared.stopConnection()
+	}
 	d.preparationMu.Lock()
 	if d.preparedOperations[prepared.command.OperationID] == prepared {
 		delete(d.preparedOperations, prepared.command.OperationID)
