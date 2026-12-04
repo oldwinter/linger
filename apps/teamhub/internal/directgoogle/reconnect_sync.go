@@ -43,7 +43,7 @@ func SupportsDaemonVersion(version string) bool {
 	if !ok {
 		return false
 	}
-	for i := range observed {
+	for i := 0; i < 3; i++ {
 		if observed[i] != required[i] {
 			return observed[i] > required[i]
 		}
@@ -56,15 +56,19 @@ func parseSemverTriple(version string) ([3]int, bool) {
 	if len(matches) != 4 {
 		return [3]int{}, false
 	}
-	var out [3]int
-	for i := range out {
-		n, err := strconv.Atoi(matches[i+1])
-		if err != nil || n < 0 {
-			return [3]int{}, false
-		}
-		out[i] = n
+	major, err := strconv.Atoi(matches[1])
+	if err != nil || major < 0 {
+		return [3]int{}, false
 	}
-	return out, true
+	minor, err := strconv.Atoi(matches[2])
+	if err != nil || minor < 0 {
+		return [3]int{}, false
+	}
+	patch, err := strconv.Atoi(matches[3])
+	if err != nil || patch < 0 {
+		return [3]int{}, false
+	}
+	return [3]int{major, minor, patch}, true
 }
 
 // TokenHealthProbeFunc probes one online Local Computer Daemon and persists its
