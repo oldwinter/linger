@@ -161,6 +161,7 @@ function DirectRoomWorkItemDrawerBridge({
       <button
         aria-label={t(commonMessages.close)}
         className="absolute inset-0 bg-black/20"
+        data-voice-close
         onClick={onClose}
         tabIndex={-1}
         type="button"
