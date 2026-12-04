@@ -113,14 +113,23 @@ func taskReports(t *testing.T, env *testEnv, taskID string) []string {
 
 func assertDelegatedTaskState(t *testing.T, env *testEnv, taskID, status, reason string) {
 	t.Helper()
+	wantWorkItemState := "in_progress"
+	wantResolution := ""
+	switch {
+	case status == "idle" && reason == "run_succeeded":
+		wantWorkItemState = "resolved"
+		wantResolution = "completed"
+	case status == "idle" && reason == "quota_rate_limited":
+		wantWorkItemState = "waiting"
+	}
 	if got := countRows(t, env, `SELECT count(*) FROM work_items item
 		JOIN task_execution_generations generation ON generation.task_id=item.id AND generation.generation=item.task_execution_generation
 		WHERE item.id=$1 AND item.task_execution_status=$2 AND COALESCE(item.task_execution_reason_code,'')=$3
-		  AND item.state='in_progress' AND item.resolution IS NULL AND generation.terminal_at IS NULL`,
-		taskID, status, reason); got != 1 {
-		var gotStatus, gotReason string
-		_ = env.pool.QueryRow(t.Context(), `SELECT task_execution_status,COALESCE(task_execution_reason_code,'') FROM work_items WHERE id=$1`, taskID).Scan(&gotStatus, &gotReason)
-		t.Fatalf("Task state=%s/%s want %s/%s", gotStatus, gotReason, status, reason)
+		  AND item.state=$4 AND COALESCE(item.resolution,'')=$5 AND generation.terminal_at IS NULL`,
+		taskID, status, reason, wantWorkItemState, wantResolution); got != 1 {
+		var gotStatus, gotReason, gotState, gotResolution string
+		_ = env.pool.QueryRow(t.Context(), `SELECT task_execution_status,COALESCE(task_execution_reason_code,''),state,COALESCE(resolution,'') FROM work_items WHERE id=$1`, taskID).Scan(&gotStatus, &gotReason, &gotState, &gotResolution)
+		t.Fatalf("Task state=%s/%s work_item=%s/%s want %s/%s work_item=%s/%s", gotStatus, gotReason, gotState, gotResolution, status, reason, wantWorkItemState, wantResolution)
 	}
 }
 
@@ -245,6 +254,118 @@ func TestDelegatedTaskTurnOutcomesAndReports(t *testing.T) {
 		assertDelegatedTaskState(t, env, created.TaskID, "waiting_for_approval", "pending_approval")
 		if reports := taskReports(t, env, created.TaskID); len(reports) != 0 {
 			t.Fatalf("waiting Task reported=%q", reports)
+		}
+	})
+
+	t.Run("a soft quota limit reply moves the Task into waiting instead of auto-resolving", func(t *testing.T) {
+		created := createDelegatedTask(t, env, issued, "outcome-soft-quota", "Audit backlog", "Audit the backlog.", roomID)
+		worker := claimDelegatedTask(t, env, created.TaskID, "worker-outcome-soft-quota")
+		effectID := worker.startTurn("run-outcome-soft-quota")
+		insertAlterEgoLocalRun(t, env, created.TaskID, "run-outcome-soft-quota",
+			"⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h18m19s.")
+		worker.endTurn(effectID, "run-outcome-soft-quota", "succeeded", "")
+		worker.advance()
+
+		assertDelegatedTaskState(t, env, created.TaskID, "idle", "quota_rate_limited")
+		if reports := taskReports(t, env, created.TaskID); len(reports) != 0 {
+			t.Fatalf("soft-quota waiting Task emitted false completion reports=%q", reports)
+		}
+		var waitReason, wakeSource string
+		if err := env.pool.QueryRow(t.Context(), `SELECT COALESCE(wait_reason,''),COALESCE(wake_source,'') FROM work_items WHERE id=$1`, created.TaskID).Scan(&waitReason, &wakeSource); err != nil {
+			t.Fatal(err)
+		}
+		if wakeSource != "quota_reset" || !strings.Contains(waitReason, "quota") {
+			t.Fatalf("soft-quota wait_reason=%q wake_source=%q", waitReason, wakeSource)
+		}
+		if got := countRows(t, env, `SELECT count(*) FROM task_attempts WHERE task_id=$1 AND status='stopped' AND stop_reason_code='quota_rate_limited'`, created.TaskID); got != 1 {
+			t.Fatalf("stopped quota attempts=%d want=1", got)
+		}
+	})
+
+	t.Run("task send reopens an auto-resolved Task into in_progress and running", func(t *testing.T) {
+		created := createDelegatedTask(t, env, issued, "outcome-reopen", "Draft release notes", "Draft release notes.", roomID)
+		worker := claimDelegatedTask(t, env, created.TaskID, "worker-outcome-reopen")
+		effectID := worker.startTurn("run-outcome-reopen-1")
+		insertAlterEgoLocalRun(t, env, created.TaskID, "run-outcome-reopen-1", "First draft complete.")
+		worker.endTurn(effectID, "run-outcome-reopen-1", "succeeded", "")
+		worker.advance()
+
+		assertDelegatedTaskState(t, env, created.TaskID, "idle", "run_succeeded")
+
+		reopened := sendDelegatedTask(t, env, issued, roomID, "outcome-reopen-send", created.TaskID, "Add the migration section too.", false)
+		if reopened["delivery"] != "started" || reopened["status"] != "running" {
+			t.Fatalf("reopen send=%v", reopened)
+		}
+		assertDelegatedTaskState(t, env, created.TaskID, "running", "")
+		if got := countRows(t, env, `SELECT count(*) FROM task_attempts WHERE task_id=$1 AND attempt_number=2 AND status='running'`, created.TaskID); got != 1 {
+			t.Fatalf("reopened attempt rows=%d want=1", got)
+		}
+	})
+
+	t.Run("task update and human transitions can resolve non-running Tasks but reject running Tasks", func(t *testing.T) {
+		created := createDelegatedTask(t, env, issued, "outcome-manual-resolve", "Run verification", "Run verification.", roomID)
+		getVersion := func(t *testing.T) int64 {
+			t.Helper()
+			var version int64
+			if err := env.pool.QueryRow(t.Context(), `SELECT version FROM work_items WHERE id=$1`, created.TaskID).Scan(&version); err != nil {
+				t.Fatal(err)
+			}
+			return version
+		}
+
+		// Running Task cannot be marked resolved by Agent update or Human transition.
+		code, body := postTaskCommand(t, env, issued, "update", map[string]any{
+			"invocation_id": mcpCreationInvocationID("manual-resolve-running"),
+			"task_id":       created.TaskID,
+			"state":         "resolved",
+		}, taskDelegationRoomContext(roomID))
+		if code != http.StatusConflict {
+			t.Fatalf("resolve running Task via agent update=%d %s want 409", code, body)
+		}
+		code, _, body = env.request(alice, http.MethodPost, "/v0/work-items/"+created.TaskID+"/transitions", map[string]any{
+			"expected_version": getVersion(t),
+			"state":            "resolved",
+			"resolution":       "completed",
+		}, "manual-resolve-running-human")
+		if code != http.StatusConflict {
+			t.Fatalf("resolve running Task via human transition=%d %s want 409", code, body)
+		}
+
+		// Stop the Task, then resolve via Agent task update --state resolved.
+		stopDelegatedTask(t, env, issued, roomID, "manual-resolve-stop", created.TaskID)
+		assertDelegatedTaskState(t, env, created.TaskID, "canceled", "stopped")
+
+		code, body = postTaskCommand(t, env, issued, "update", map[string]any{
+			"invocation_id": mcpCreationInvocationID("manual-resolve-stopped"),
+			"task_id":       created.TaskID,
+			"state":         "resolved",
+		}, taskDelegationRoomContext(roomID))
+		if code != http.StatusOK || !strings.Contains(string(body), `"state":"resolved"`) {
+			t.Fatalf("resolve stopped Task via agent update=%d %s", code, body)
+		}
+		var state, resolution string
+		if err := env.pool.QueryRow(t.Context(), `SELECT state,COALESCE(resolution,'') FROM work_items WHERE id=$1`, created.TaskID).Scan(&state, &resolution); err != nil {
+			t.Fatal(err)
+		}
+		if state != "resolved" || resolution != "completed" {
+			t.Fatalf("resolved stopped Task state=%s resolution=%s want resolved/completed", state, resolution)
+		}
+
+		// Human can reopen a non-running resolved delegated Task (Undo) and re-resolve it.
+		code, _, body = env.request(alice, http.MethodPost, "/v0/work-items/"+created.TaskID+"/transitions", map[string]any{
+			"expected_version": getVersion(t),
+			"state":            "in_progress",
+		}, "manual-reopen-stopped-human")
+		if code != http.StatusOK || !strings.Contains(string(body), `"state":"in_progress"`) {
+			t.Fatalf("human reopen stopped Task=%d %s", code, body)
+		}
+		code, _, body = env.request(alice, http.MethodPost, "/v0/work-items/"+created.TaskID+"/transitions", map[string]any{
+			"expected_version": getVersion(t),
+			"state":            "resolved",
+			"resolution":       "completed",
+		}, "manual-resolve-stopped-human")
+		if code != http.StatusOK || !strings.Contains(string(body), `"state":"resolved"`) {
+			t.Fatalf("human resolve stopped Task=%d %s", code, body)
 		}
 	})
 }

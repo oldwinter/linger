@@ -17,11 +17,13 @@ SET state=$1::text,
     resolution=$2::text,
     wait_reason=CASE WHEN $1::text='waiting' THEN COALESCE($3::text, wait_reason) ELSE NULL END,
     wake_source=CASE WHEN $1::text='waiting' THEN COALESCE($4::text, wake_source) ELSE NULL END,
+    snoozed_until=CASE WHEN state<>$1::text THEN NULL ELSE snoozed_until END,
     task_execution_status=$5::text,
     task_execution_reason_code=$6::text,
     task_execution_revision=task_execution_revision+1,
     task_execution_updated_at=clock_timestamp(),
-    task_next_reconcile_at=clock_timestamp()
+    task_next_reconcile_at=clock_timestamp(),
+    updated_at=clock_timestamp()
 WHERE id=$7::text
   AND tenant_id=$8::text
   AND task_execution_generation=$9::bigint

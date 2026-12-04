@@ -13,12 +13,13 @@ import (
 )
 
 type fakeExecEventDB struct {
-	directRooms      []string
-	deletingRooms    map[string]bool
-	nextSeqByRoom    map[string]int64
-	lockedRoomIDs    []string
-	appendedRooms    []string
-	invalidatedRooms []string
+	directRooms          []string
+	deletingRooms        map[string]bool
+	nextSeqByRoom        map[string]int64
+	lockedRoomIDs        []string
+	appendedRooms        []string
+	invalidatedRooms     []string
+	invalidatedWorkItems []string
 }
 
 func (f *fakeExecEventDB) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
@@ -27,8 +28,13 @@ func (f *fakeExecEventDB) Exec(_ context.Context, sql string, args ...any) (pgco
 		f.lockedRoomIDs, _ = args[1].([]string)
 		return pgconn.CommandTag{}, nil
 	case strings.Contains(sql, "PublishInvalidation"):
-		roomID, _ := args[2].(string)
-		f.invalidatedRooms = append(f.invalidatedRooms, roomID)
+		kind, _ := args[1].(string)
+		resourceID, _ := args[2].(string)
+		if kind == "invalidate.work-items" {
+			f.invalidatedWorkItems = append(f.invalidatedWorkItems, resourceID)
+		} else {
+			f.invalidatedRooms = append(f.invalidatedRooms, resourceID)
+		}
 		return pgconn.CommandTag{}, nil
 	default:
 		return pgconn.CommandTag{}, errors.New("unexpected Exec SQL: " + sql)
@@ -139,5 +145,8 @@ func TestAppendExecutionEventsForRoomsNotifiesSpecialistDirectRoom(t *testing.T)
 	}
 	if !slices.Equal(db.invalidatedRooms, wantAppended) {
 		t.Fatalf("invalidatedRooms=%v want %v", db.invalidatedRooms, wantAppended)
+	}
+	if !slices.Equal(db.invalidatedWorkItems, []string{"tenant_a"}) {
+		t.Fatalf("invalidatedWorkItems=%v want [tenant_a]", db.invalidatedWorkItems)
 	}
 }

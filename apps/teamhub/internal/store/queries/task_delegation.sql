@@ -2,7 +2,8 @@
 -- Only the Meta of the Task's origin Room sees and manages it, so
 -- a Task is addressed by its Coordinator Agent and its origin Room together.
 SELECT item.id AS task_id,item.tenant_id,item.title,item.created_at,
-       item.state,item.wait_reason,item.wake_source,item.snoozed_until,item.external_links,
+       item.state,item.resolution,item.wait_reason,item.wake_source,item.snoozed_until,item.external_links,
+       COALESCE(item.task_execution_status,'')::text AS status,
        item.task_execution_generation::bigint AS generation,
        generation.result_agent_actor_id AS assignee_agent_id,
        sqlc.arg(origin_room_id)::text AS origin_room_id,
@@ -80,13 +81,15 @@ LIMIT 1;
 UPDATE work_items
 SET task_execution_status=sqlc.arg(next_status)::text,
     task_execution_reason_code=sqlc.narg(reason_code)::text,
-    state=CASE WHEN sqlc.arg(next_status)::text='running' AND state='waiting' THEN 'in_progress' ELSE state END,
-    wait_reason=CASE WHEN sqlc.arg(next_status)::text='running' AND state='waiting' THEN NULL ELSE wait_reason END,
-    wake_source=CASE WHEN sqlc.arg(next_status)::text='running' AND state='waiting' THEN NULL ELSE wake_source END,
-    snoozed_until=CASE WHEN sqlc.arg(next_status)::text='running' AND state='waiting' THEN NULL ELSE snoozed_until END,
+    state=CASE WHEN sqlc.arg(next_status)::text='running' AND state IN ('waiting', 'resolved') THEN 'in_progress' ELSE state END,
+    resolution=CASE WHEN sqlc.arg(next_status)::text='running' AND state IN ('waiting', 'resolved') THEN NULL ELSE resolution END,
+    wait_reason=CASE WHEN sqlc.arg(next_status)::text='running' AND state IN ('waiting', 'resolved') THEN NULL ELSE wait_reason END,
+    wake_source=CASE WHEN sqlc.arg(next_status)::text='running' AND state IN ('waiting', 'resolved') THEN NULL ELSE wake_source END,
+    snoozed_until=CASE WHEN sqlc.arg(next_status)::text='running' AND state IN ('waiting', 'resolved') THEN NULL ELSE snoozed_until END,
     task_execution_revision=task_execution_revision+1,
     task_execution_updated_at=clock_timestamp(),
     task_next_reconcile_at=clock_timestamp(),
+    updated_at=clock_timestamp(),
     task_worker_id=NULL,
     task_lease_token_hash=NULL,
     task_lease_expires_at=NULL

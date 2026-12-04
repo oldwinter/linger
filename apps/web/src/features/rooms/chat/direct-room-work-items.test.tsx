@@ -448,4 +448,97 @@ describe("Direct Room assigned background Work Items", () => {
 
     expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
   });
+
+  it("classifies stopped, failed, and legacy idle managed tasks as recently completed and paginates them", async () => {
+    const staleCanceled = makeWorkItem({
+      id: "wi-stale-canceled",
+      state: "in_progress",
+      task_execution: {
+        control_revision: 1,
+        control_settled_revision: 1,
+        desired_control: "run",
+        execution_revision: 2,
+        execution_updated_at: "2026-12-05T03:55:00Z",
+        generation: 1,
+        pending_control: false,
+        status: "canceled",
+      },
+      title: "Stopped specialist job",
+    });
+    const staleFailed = makeWorkItem({
+      id: "wi-stale-failed",
+      state: "in_progress",
+      task_execution: {
+        ...staleCanceled.task_execution!,
+        status: "failed",
+      },
+      title: "Failed specialist job",
+    });
+    const quotaWaiting = makeWorkItem({
+      id: "wi-quota-wait",
+      state: "waiting",
+      task_execution: {
+        ...staleCanceled.task_execution!,
+        status: "idle",
+      },
+      title: "Quota waiting job",
+    });
+
+    expect(isRoomWorkItemActive(staleCanceled)).toBe(false);
+    expect(isRoomWorkItemActive(staleFailed)).toBe(false);
+    expect(isRoomWorkItemActive(quotaWaiting)).toBe(true);
+
+    const completedBatch = Array.from({ length: 7 }, (_, index) =>
+      makeWorkItem({
+        id: `wi-recent-${index + 1}`,
+        resolution: "completed",
+        state: "resolved",
+        task_execution: {
+          ...staleCanceled.task_execution!,
+          status: "idle",
+        },
+        title: `Completed specialist task ${index + 1}`,
+      }),
+    );
+
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/rooms/{roomId}/work-items", () => ({
+      items: completedBatch,
+      page: { has_more: false },
+    }));
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <DirectRoomWorkItemsPanel
+              roomId="room-dm-codex"
+              tenantId="tenant-northstar"
+            />
+          ),
+          path: "/",
+        },
+      ],
+      { initialEntries: ["/"] },
+    );
+
+    render(
+      <QueryClientProvider client={testQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByText("Completed specialist task 1"),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("Completed specialist task 6"),
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Show more (2)" }));
+    expect(
+      await screen.findByText("Completed specialist task 7"),
+    ).toBeVisible();
+  });
 });

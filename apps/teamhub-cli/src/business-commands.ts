@@ -1607,7 +1607,7 @@ const taskUpdate = definition(
   "Update a delegated Task's waiting state, wait metadata, or structured external links.",
   {
     "--task-id": flag("Task to update."),
-    "--state": flag("Lifecycle state: in_progress or waiting."),
+    "--state": flag("Lifecycle state: in_progress, waiting, or resolved."),
     "--wait-reason": flag(
       "Why the Task is waiting; accepted when state is waiting. Pass an empty string to clear.",
     ),

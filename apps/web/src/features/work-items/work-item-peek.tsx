@@ -66,6 +66,7 @@ import {
 import { WorkItemShareAction } from "./work-item-share-action";
 import { workItemStoryPath, workRoomPath } from "./work-item-story";
 import { WorkItemSubscriptionsSection } from "./work-item-subscriptions";
+import { isManagedTaskRunning } from "./work-item-transitions";
 import { useWorkItemClipboardCopy } from "./use-work-item-copy";
 
 const commentLimit = 3;
@@ -738,14 +739,33 @@ function WorkItemEditForm({
 }
 
 /**
- * TeamHub refuses a transition on a managed Task, whose execution is owned by
- * its Agent, so the peek offers none there.
+ * TeamHub refuses transitions on actively executing managed Tasks (`running` or
+ * `waiting_for_approval`), while allowing non-running managed Tasks to be
+ * resolved or reopened to `in_progress`.
  */
 function allowedTransitions(
   item: TeamHubWorkItem,
   t: Translate,
 ): PeekTransition[] {
-  if (item.task_execution) return [];
+  if (isManagedTaskRunning(item)) return [];
+  if (item.task_execution) {
+    if (item.state === "resolved") {
+      return [{ label: t(m.actionReopen), state: "in_progress" }];
+    }
+    return [
+      {
+        label: t(m.actionResolve),
+        resolution: "completed",
+        state: "resolved",
+      },
+      {
+        label: t(m.actionCloseAsNotPlanned),
+        resolution: "not_planned",
+        state: "resolved",
+        voiceClose: true,
+      },
+    ];
+  }
   switch (item.state) {
     case "open":
       return [

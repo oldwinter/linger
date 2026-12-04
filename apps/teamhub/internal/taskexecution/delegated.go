@@ -129,7 +129,8 @@ func AppendSubscribedTaskInput(ctx context.Context, queries *store.Queries, inpu
 		return TaskInputResult{}, ErrNotFound
 	}
 	status := snapshot.TaskExecutionStatus.String
-	if snapshot.ArchivedAt.Valid || snapshot.WorkItemState == "resolved" {
+	if snapshot.ArchivedAt.Valid ||
+		(snapshot.WorkItemState == "resolved" && snapshot.Resolution.Valid && snapshot.Resolution.String != "completed") {
 		return TaskInputResult{
 			Delivery:          "skipped_task_closed",
 			Status:            status,

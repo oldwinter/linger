@@ -64,4 +64,46 @@ export const workItemsViewMessages = defineMessages("workItemsView", {
   externalLinkUrlInvalid:
     "External link URLs must start with http:// or https://.",
   noExternalLinks: "No external links yet.",
+  scopeTabs: "Work Item scope",
+  scopeActive: "Active",
+  scopeCompleted: "Completed",
+  scopeAll: "All",
+  showMoreItems: "Show more ({count})",
+  markComplete: "Mark complete",
+  markAllComplete: "Mark all complete",
+  archiveAll: "Archive all",
+  archiveCompleted: "Archive completed ({count})",
+  staleTasksNotice: {
+    one: "{count} stopped or failed task is still open.",
+    other: "{count} stopped or failed tasks are still open.",
+  },
+  confirmResolveTitle: "Mark {count} items complete?",
+  confirmResolveDescription:
+    "Non-running items will be marked completed and moved to the Completed tab. You can undo this right away.",
+  confirmArchiveTitle: "Archive {count} items?",
+  confirmArchiveDescription:
+    "Archived items leave the default view until the Archived filter is on. You can undo this right away.",
+  undoAction: "Undo",
+  undoing: "Undoing…",
+  markedCompleteCount: {
+    one: "Marked {count} item complete.",
+    other: "Marked {count} items complete.",
+  },
+  markedCompletePartial:
+    "Marked {done} of {total} items complete. Failed: {failed}.",
+  restoredItemsCount: {
+    one: "Restored {count} item.",
+    other: "Restored {count} items.",
+  },
+  undoFailed: "Could not undo all changes.",
+  noActiveItems: "No active items",
+  allItemsCompletedHint: {
+    one: "{count} completed item is in the Completed tab.",
+    other: "All {count} items are in the Completed tab.",
+  },
+  viewCompletedTab: "View completed ({count})",
+  noCompletedItems: "No completed items yet",
+  noCompletedItemsHint: "Finished tasks and resolved issues will appear here.",
+  dropToDone: "Drop here to mark Done",
+  dropToClosed: "Drop here to Close",
 });

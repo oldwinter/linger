@@ -1115,6 +1115,7 @@ func (e AgentTemplateCategory) Valid() bool {
 // Defines values for AgentUpdateTaskRequestState.
 const (
 	AgentTaskWorkStateInProgress AgentUpdateTaskRequestState = "in_progress"
+	AgentTaskWorkStateResolved   AgentUpdateTaskRequestState = "resolved"
 	AgentTaskWorkStateWaiting    AgentUpdateTaskRequestState = "waiting"
 )
 
@@ -1122,6 +1123,8 @@ const (
 func (e AgentUpdateTaskRequestState) Valid() bool {
 	switch e {
 	case AgentTaskWorkStateInProgress:
+		return true
+	case AgentTaskWorkStateResolved:
 		return true
 	case AgentTaskWorkStateWaiting:
 		return true
@@ -4589,7 +4592,7 @@ type AgentUpdateTaskRequest struct {
 	// InvocationId Stable SHA-256 operation identity derived by the CLI from the Agent identity, command, and caller operation ID. Credential rotation and Runtime restarts do not change it.
 	InvocationId AgentInvocationId `json:"invocation_id"`
 
-	// State Switch the Task between active (in_progress) and waiting on an external dependency.
+	// State Switch the Task between active (in_progress), waiting on an external dependency (waiting), or completed/closed (resolved).
 	State *AgentUpdateTaskRequestState `json:"state,omitempty"`
 
 	// TaskId A delegated Task created by this Room's Meta.
@@ -4602,7 +4605,7 @@ type AgentUpdateTaskRequest struct {
 	WakeSource *string `json:"wake_source,omitempty"`
 }
 
-// AgentUpdateTaskRequestState Switch the Task between active (in_progress) and waiting on an external dependency.
+// AgentUpdateTaskRequestState Switch the Task between active (in_progress), waiting on an external dependency (waiting), or completed/closed (resolved).
 type AgentUpdateTaskRequestState string
 
 // AgentUpdateTaskResponse defines model for AgentUpdateTaskResponse.

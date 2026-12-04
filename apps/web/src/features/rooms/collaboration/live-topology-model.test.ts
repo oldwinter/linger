@@ -267,4 +267,111 @@ describe("buildLiveTopologyGraph", () => {
       },
     ]);
   });
+
+  it("keeps idle, failed, and canceled delegated tasks from falsely marking Agents working", () => {
+    const baseTask = (
+      id: string,
+      actor: TeamHubActorRef,
+      state: TeamHubWorkItem["state"],
+      execStatus: NonNullable<TeamHubWorkItem["task_execution"]>["status"],
+      waitReason?: string,
+    ): TeamHubWorkItem => ({
+      id,
+      tenant_id: "tenant-1",
+      number: 300,
+      kind: "task",
+      title: `Task ${id}`,
+      description: "Delegated task",
+      referenced_actors: [],
+      priority: "medium",
+      state,
+      ...(waitReason ? { wait_reason: waitReason } : {}),
+      task_execution: {
+        control_revision: 1,
+        control_settled_revision: 1,
+        desired_control: "run",
+        execution_revision: 2,
+        execution_updated_at: "2026-12-04T10:01:00Z",
+        generation: 1,
+        pending_control: false,
+        status: execStatus,
+      },
+      version: 1,
+      created_by: humanActor,
+      updated_by: actor,
+      assignees: [
+        {
+          actor,
+          assigned_by: humanActor,
+          assigned_at: "2026-12-04T10:00:00Z",
+        },
+      ],
+      explicit_access_grants: [],
+      origin_room_id: "room-1",
+      created_at: "2026-12-04T10:00:00Z",
+      updated_at: "2026-12-04T10:01:00Z",
+    });
+
+    const staleGraph = buildLiveTopologyGraph({
+      document: seedTeamMd,
+      actors: [humanActor, coordinatorActor, verifierActor, extraObserverActor],
+      runStatuses: [],
+      backgroundTasks: [],
+      workItems: [
+        baseTask("wi-idle-stale", coordinatorActor, "in_progress", "idle"),
+        baseTask("wi-canceled", verifierActor, "in_progress", "canceled"),
+        baseTask("wi-failed", extraObserverActor, "in_progress", "failed"),
+      ],
+      roomId: "room-1",
+      width: 600,
+    });
+
+    const staleById = new Map(
+      staleGraph.nodes.map((node) => [node.actorId, node]),
+    );
+    expect(staleById.get(coordinatorActor.id)?.state).toBe("idle");
+    expect(staleById.get(coordinatorActor.id)?.activeTaskCount).toBe(0);
+    expect(staleById.get(verifierActor.id)?.state).toBe("idle");
+    expect(staleById.get(verifierActor.id)?.activeTaskCount).toBe(0);
+    expect(staleById.get(extraObserverActor.id)?.state).toBe("idle");
+    expect(staleGraph.summary.workingCount).toBe(0);
+    expect(staleGraph.summary.totalActiveTasks).toBe(0);
+
+    const activeGraph = buildLiveTopologyGraph({
+      document: seedTeamMd,
+      actors: [humanActor, coordinatorActor, verifierActor, extraObserverActor],
+      runStatuses: [],
+      backgroundTasks: [],
+      workItems: [
+        baseTask("wi-running", coordinatorActor, "in_progress", "running"),
+        baseTask(
+          "wi-quota-wait",
+          verifierActor,
+          "waiting",
+          "idle",
+          "Antigravity quota resets in 1h",
+        ),
+        baseTask(
+          "wi-approval",
+          extraObserverActor,
+          "in_progress",
+          "waiting_for_approval",
+        ),
+      ],
+      roomId: "room-1",
+      width: 600,
+    });
+
+    const activeById = new Map(
+      activeGraph.nodes.map((node) => [node.actorId, node]),
+    );
+    expect(activeById.get(coordinatorActor.id)?.state).toBe("working");
+    expect(activeById.get(coordinatorActor.id)?.activeTaskCount).toBe(1);
+    expect(activeById.get(verifierActor.id)?.state).toBe("waiting");
+    expect(activeById.get(verifierActor.id)?.activeTaskCount).toBe(1);
+    expect(activeById.get(extraObserverActor.id)?.state).toBe("waiting");
+    expect(activeGraph.summary.workingCount).toBe(1);
+    expect(activeGraph.summary.waitingCount).toBe(2);
+    expect(activeGraph.summary.totalActiveTasks).toBe(3);
+  });
 });

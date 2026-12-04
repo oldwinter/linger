@@ -24,6 +24,8 @@ import {
 } from "./use-room-work-items";
 
 const RELATIVE_TIME_TICK_MS = 30_000;
+const INITIAL_RECENT_VISIBLE_COUNT = 5;
+const RECENT_PAGE_STEP = 10;
 
 /**
  * Sidebar panel listing Work Items linked to the current Direct Room or
@@ -47,6 +49,14 @@ export function DirectRoomWorkItemsPanel({
     roomId: string;
   } | null>(null);
   const [clockNow, setClockNow] = useState(Date.now);
+  const [recentVisibleLimit, setRecentVisibleLimit] = useState(
+    INITIAL_RECENT_VISIBLE_COUNT,
+  );
+  const [prevRoomId, setPrevRoomId] = useState(roomId);
+  if (prevRoomId !== roomId) {
+    setPrevRoomId(roomId);
+    setRecentVisibleLimit(INITIAL_RECENT_VISIBLE_COUNT);
+  }
 
   const workItems = useRoomWorkItems({
     client,
@@ -142,10 +152,23 @@ export function DirectRoomWorkItemsPanel({
           {workItems.recentlyCompleted.length > 0 ? (
             <PanelWorkItemGroup
               clockNow={clockNow}
-              items={workItems.recentlyCompleted}
+              items={workItems.recentlyCompleted.slice(0, recentVisibleLimit)}
               locale={locale}
               onInspect={inspectWorkItem}
+              onShowMore={
+                workItems.recentlyCompleted.length > recentVisibleLimit
+                  ? () =>
+                      setRecentVisibleLimit(
+                        (current) => current + RECENT_PAGE_STEP,
+                      )
+                  : undefined
+              }
+              remainingCount={Math.max(
+                0,
+                workItems.recentlyCompleted.length - recentVisibleLimit,
+              )}
               title={t(m.sectionRecent)}
+              totalCount={workItems.recentlyCompleted.length}
             />
           ) : null}
           {workItems.other.length > 0 ? (
@@ -175,19 +198,31 @@ function PanelWorkItemGroup({
   items,
   locale,
   onInspect,
+  onShowMore,
+  remainingCount = 0,
   title,
+  totalCount,
 }: {
   clockNow: number;
   items: readonly TeamHubWorkItem[];
   locale: string;
   onInspect: (item: TeamHubWorkItem) => void;
+  onShowMore?: () => void;
+  remainingCount?: number;
   title: string;
+  totalCount?: number;
 }) {
   const { t } = useTranslation();
+  const displayCount = totalCount ?? items.length;
 
   return (
     <div className="flex flex-col gap-1.5">
-      <h3 className="px-1 text-xs font-medium text-app-muted">{title}</h3>
+      <div className="flex items-center justify-between px-1">
+        <h3 className="text-xs font-medium text-app-muted">{title}</h3>
+        <span className="text-[11px] tabular-nums text-app-subtle">
+          {displayCount}
+        </span>
+      </div>
       <ul className="flex flex-col gap-1.5">
         {items.map((item) => {
           const statusKind = roomWorkItemStatusKind(item);
@@ -258,6 +293,17 @@ function PanelWorkItemGroup({
           );
         })}
       </ul>
+      {remainingCount > 0 && onShowMore ? (
+        <Button
+          className="self-start"
+          onClick={onShowMore}
+          size="compact"
+          tone="ghost"
+          type="button"
+        >
+          {t(m.showMoreRecent, { count: remainingCount })}
+        </Button>
+      ) : null}
     </div>
   );
 }

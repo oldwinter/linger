@@ -49,6 +49,7 @@ describe("Work Items selection", () => {
     archiveRoutes(runtime);
     renderPage(runtime);
     await boardReady();
+    fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
 
     fireEvent.click(selectAllButton());
 
@@ -92,6 +93,7 @@ describe("Work Items selection", () => {
     archiveRoutes(runtime);
     renderPage(runtime);
     await boardReady();
+    fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
 
     fireEvent.click(selectAllButton());
     expect(await screen.findByText("4 selected")).toBeVisible();
@@ -153,6 +155,7 @@ describe("Work Items selection", () => {
     renderPage(runtime);
     await boardReady();
 
+    fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
     fireEvent.click(selectBox("Alpha item"));
     expect(await screen.findByText("1 selected")).toBeVisible();
     expect(screen.getByRole("button", { name: "Select all" })).toBeVisible();
@@ -169,6 +172,7 @@ describe("Work Items selection", () => {
     archiveRoutes(runtime);
     renderPage(runtime);
     await boardReady();
+    fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
 
     fireEvent.click(selectAllButton());
     expect(await screen.findByText("4 selected")).toBeVisible();
@@ -305,6 +309,7 @@ describe("Work Items selection", () => {
     archiveRoutes(runtime);
     renderPage(runtime);
     await boardReady();
+    fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
 
     fireEvent.click(selectBox("Closed item"));
     expect(await screen.findByText("1 selected")).toBeVisible();

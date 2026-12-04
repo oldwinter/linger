@@ -1464,19 +1464,21 @@ func (q *Queries) TransitionWorkItem(ctx context.Context, arg TransitionWorkItem
 const updateDelegatedTaskStateAndLinks = `-- name: UpdateDelegatedTaskStateAndLinks :one
 UPDATE work_items
 SET state=$1::text,
-    wait_reason=$2::text,
-    wake_source=$3::text,
+    resolution=$2::text,
+    wait_reason=$3::text,
+    wake_source=$4::text,
     snoozed_until=CASE WHEN state<>$1::text THEN NULL ELSE snoozed_until END,
-    external_links=$4::jsonb,
-    updated_by_actor_id=$5::text,
+    external_links=$5::jsonb,
+    updated_by_actor_id=$6::text,
     version=version+1,
     updated_at=now()
-WHERE id=$6::text AND tenant_id=$7::text
+WHERE id=$7::text AND tenant_id=$8::text
 RETURNING state, wait_reason, wake_source, external_links
 `
 
 type UpdateDelegatedTaskStateAndLinksParams struct {
 	State            string      `json:"state"`
+	Resolution       pgtype.Text `json:"resolution"`
 	WaitReason       pgtype.Text `json:"wait_reason"`
 	WakeSource       pgtype.Text `json:"wake_source"`
 	ExternalLinks    []byte      `json:"external_links"`
@@ -1495,6 +1497,7 @@ type UpdateDelegatedTaskStateAndLinksRow struct {
 func (q *Queries) UpdateDelegatedTaskStateAndLinks(ctx context.Context, arg UpdateDelegatedTaskStateAndLinksParams) (UpdateDelegatedTaskStateAndLinksRow, error) {
 	row := q.db.QueryRow(ctx, updateDelegatedTaskStateAndLinks,
 		arg.State,
+		arg.Resolution,
 		arg.WaitReason,
 		arg.WakeSource,
 		arg.ExternalLinks,

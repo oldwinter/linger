@@ -300,11 +300,13 @@ SET state=sqlc.arg(work_item_state)::text,
     resolution=sqlc.narg(resolution)::text,
     wait_reason=CASE WHEN sqlc.arg(work_item_state)::text='waiting' THEN COALESCE(sqlc.narg(wait_reason)::text, wait_reason) ELSE NULL END,
     wake_source=CASE WHEN sqlc.arg(work_item_state)::text='waiting' THEN COALESCE(sqlc.narg(wake_source)::text, wake_source) ELSE NULL END,
+    snoozed_until=CASE WHEN state<>sqlc.arg(work_item_state)::text THEN NULL ELSE snoozed_until END,
     task_execution_status=sqlc.arg(next_status)::text,
     task_execution_reason_code=sqlc.narg(reason_code)::text,
     task_execution_revision=task_execution_revision+1,
     task_execution_updated_at=clock_timestamp(),
-    task_next_reconcile_at=clock_timestamp()
+    task_next_reconcile_at=clock_timestamp(),
+    updated_at=clock_timestamp()
 WHERE id=sqlc.arg(task_id)::text
   AND tenant_id=sqlc.arg(tenant_id)::text
   AND task_execution_generation=sqlc.arg(generation)::bigint

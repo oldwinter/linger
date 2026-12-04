@@ -89,6 +89,12 @@ describe("the Dashboard in the language on screen", () => {
     ).toBeVisible();
     expect(screen.getByRole("group", { name: words.filters })).toBeVisible();
     expect(screen.getByLabelText(words.room)).toBeVisible();
+    // Switch to the All scope tab to inspect all five board columns in Chinese.
+    fireEvent.click(
+      screen.getByRole("tab", {
+        name: new RegExp(`^${zhCN.workItemsView.scopeAll}`),
+      }),
+    );
     for (const column of [
       words.columnTodo,
       words.columnInProgress,

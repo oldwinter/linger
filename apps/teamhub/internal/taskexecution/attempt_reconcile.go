@@ -31,10 +31,11 @@ type currentAttemptRuns struct {
 
 // reconcileTaskAttempt reduces only PostgreSQL-authoritative facts for the
 // current Attempt/InputRevision. When the current turn has ended,
-// the Task becomes idle and reports the Run's last reply to its Meta, waits
-// for the AlterEgo's approval cards, pauses in waiting state when subscription
-// quota is exhausted with an automatic resume trigger, or fails and reports
-// the error. Nothing is retried and the generation never ends: a Meta message,
+// the Task resolves cleanly as idle and reports the Run's last reply to its
+// Meta, waits for the AlterEgo's approval cards, pauses in waiting state when
+// subscription quota is exhausted (including soft-quota replies returned as
+// succeeded text) with an automatic resume trigger, or fails and reports the
+// error. Nothing is retried and the generation never ends: a Meta message,
 // quota reset, or approval result starts the next Attempt.
 func reconcileTaskAttempt(
 	ctx context.Context,
@@ -102,7 +103,7 @@ func reconcileTaskAttempt(
 		return false, stopTaskAttempt(ctx, tx, queries, lease, snapshot, input, current, inputs, outcome, now.Time, quotaWaitScheduler)
 	}
 	if runs.allTerminal && runs.allSucceeded {
-		return false, settleTaskTurn(ctx, queries, lease, snapshot, input, current, runs.lastRun)
+		return false, settleTaskTurn(ctx, tx, queries, lease, snapshot, input, current, inputs, runs, now.Time, quotaWaitScheduler)
 	}
 	return false, nil
 }
@@ -257,6 +258,9 @@ func inspectCurrentAttemptRuns(input store.TaskInputRevision, effects []store.Ta
 	for _, terminal := range terminals {
 		switch terminal.Status {
 		case "succeeded":
+			if rt := strings.TrimSpace(terminal.RuntimeType); rt != "" && result.runtimeType == "" {
+				result.runtimeType = rt
+			}
 		case "failed":
 			result.failed = true
 			result.allSucceeded = false
@@ -283,25 +287,25 @@ func inspectCurrentAttemptRuns(input store.TaskInputRevision, effects []store.Ta
 
 // settleTaskTurn ends a turn whose Runs all succeeded. While the AlterEgo
 // still has approval cards pending, their results wake it again, so the
-// Task waits and reports nothing; otherwise it is idle and reports the
-// Run's last reply to the Meta.
+// Task waits in_progress and reports nothing. When the final reply matches a
+// provider soft-quota notice (e.g. Antigravity's "Individual quota reached"),
+// the Task enters waiting state with automatic quota-reset scheduling instead
+// of resolving. Otherwise it resolves cleanly as idle and reports the Run's
+// last reply to the Meta.
 func settleTaskTurn(
 	ctx context.Context,
+	tx pgx.Tx,
 	queries *store.Queries,
 	lease store.WorkItem,
 	snapshot store.LockTaskExecutionSnapshotRow,
 	input WorkerTransitionInput,
 	attempt store.TaskAttempt,
-	lastRun participantRun,
+	inputs []store.TaskInputRevision,
+	runs currentAttemptRuns,
+	now time.Time,
+	quotaWaitScheduler QuotaWaitScheduler,
 ) error {
-	if updated, err := queries.PassTaskAttemptForReconcile(ctx, store.PassTaskAttemptForReconcileParams{
-		AttemptID: attempt.ID, TaskID: input.TaskID, Generation: input.ExecutionGeneration,
-		ExpectedInputRevision: attempt.CurrentInputRevision,
-	}); err != nil {
-		return err
-	} else if updated != 1 {
-		return ErrConflict
-	}
+	lastRun := runs.lastRun
 	contextKey, err := alterEgoContextKey(lastRun.AgentManagementID, input.TaskID)
 	if err != nil {
 		return ErrConflict
@@ -312,17 +316,41 @@ func settleTaskTurn(
 	if err != nil {
 		return err
 	}
-	status, reason := "idle", "run_succeeded"
-	var reports []string
-	if len(pending) > 0 {
-		status, reason = "waiting_for_approval", "pending_approval"
-	} else {
-		reply, err := queries.GetAgentLocalRunFinalResponse(ctx, store.GetAgentLocalRunFinalResponseParams{
+	var reply string
+	if len(pending) == 0 {
+		reply, err = queries.GetAgentLocalRunFinalResponse(ctx, store.GetAgentLocalRunFinalResponseParams{
 			RunID: lastRun.AgentRunRef, ContextKey: contextKey,
 		})
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
+		if softQuota, matched := DetectSoftQuotaLimitReply(reply, runs.runtimeType, now); matched {
+			return stopTaskAttempt(ctx, tx, queries, lease, snapshot, input, attempt, inputs, attemptStopOutcome{
+				status:         "idle",
+				workItemState:  "waiting",
+				stopReason:     QuotaStopReasonCode,
+				failureMessage: strings.TrimSpace(reply),
+				waitReason:     softQuota.WaitReason,
+				wakeSource:     QuotaWakeSource,
+				quotaRuntime:   softQuota.Runtime,
+				quotaResetsAt:  softQuota.ResetsAt,
+				notifyMeta:     false,
+			}, now, quotaWaitScheduler)
+		}
+	}
+	if updated, err := queries.PassTaskAttemptForReconcile(ctx, store.PassTaskAttemptForReconcileParams{
+		AttemptID: attempt.ID, TaskID: input.TaskID, Generation: input.ExecutionGeneration,
+		ExpectedInputRevision: attempt.CurrentInputRevision,
+	}); err != nil {
+		return err
+	} else if updated != 1 {
+		return ErrConflict
+	}
+	workItemState, resolution, status, reason := "resolved", "completed", "idle", "run_succeeded"
+	var reports []string
+	if len(pending) > 0 {
+		workItemState, resolution, status, reason = "in_progress", "", "waiting_for_approval", "pending_approval"
+	} else {
 		if reply = strings.TrimSpace(reply); reply == "" {
 			reply = "(no reply)"
 		}
@@ -330,7 +358,7 @@ func settleTaskTurn(
 		// own report, the one a live call tells as the Task's latest.
 		reports = []string{"Task " + snapshot.Title + " (" + input.TaskID + ") is idle. " + taskDoneReminder(input.TaskID, snapshot.Quiet), reply}
 	}
-	return settleTaskStatus(ctx, queries, lease, snapshot, input, status, reason, reports, map[string]any{
+	return settleTaskStatusWithWaiting(ctx, queries, lease, snapshot, input, workItemState, resolution, status, reason, "", "", reports, map[string]any{
 		"attempt_id": attempt.ID, "input_revision": attempt.CurrentInputRevision,
 		"agent_run_ref": lastRun.AgentRunRef, "pending_approvals": len(pending),
 	})
@@ -439,23 +467,7 @@ func stopTaskAttempt(
 			}
 		}
 	}
-	return settleTaskStatusWithWaiting(ctx, queries, lease, snapshot, input, outcome.workItemState, outcome.status, outcome.stopReason, outcome.waitReason, outcome.wakeSource, reports, factPayload)
-}
-
-// settleTaskStatus moves a running Task to the state its ended turn
-// produced and writes its reports, in order, to the Task's hidden callback
-// stream, which wakes the coordinating Meta.
-func settleTaskStatus(
-	ctx context.Context,
-	queries *store.Queries,
-	lease store.WorkItem,
-	snapshot store.LockTaskExecutionSnapshotRow,
-	input WorkerTransitionInput,
-	status, reason string,
-	reports []string,
-	payload map[string]any,
-) error {
-	return settleTaskStatusWithWaiting(ctx, queries, lease, snapshot, input, "in_progress", status, reason, "", "", reports, payload)
+	return settleTaskStatusWithWaiting(ctx, queries, lease, snapshot, input, outcome.workItemState, "", outcome.status, outcome.stopReason, outcome.waitReason, outcome.wakeSource, reports, factPayload)
 }
 
 func settleTaskStatusWithWaiting(
@@ -464,14 +476,17 @@ func settleTaskStatusWithWaiting(
 	lease store.WorkItem,
 	snapshot store.LockTaskExecutionSnapshotRow,
 	input WorkerTransitionInput,
-	workItemState, status, reason, waitReason, wakeSource string,
+	workItemState, resolution, status, reason, waitReason, wakeSource string,
 	reports []string,
 	payload map[string]any,
 ) error {
 	if strings.TrimSpace(workItemState) == "" {
 		workItemState = "in_progress"
 	}
-	var waitReasonParam, wakeSourceParam pgtype.Text
+	var resolutionParam, waitReasonParam, wakeSourceParam pgtype.Text
+	if workItemState == "resolved" {
+		resolutionParam = optionalText(resolution)
+	}
 	if workItemState == "waiting" {
 		waitReasonParam = optionalText(waitReason)
 		wakeSourceParam = optionalText(wakeSource)
@@ -486,7 +501,7 @@ func settleTaskStatusWithWaiting(
 		return err
 	}
 	if _, err := queries.AdvanceTaskExecutionStatus(ctx, store.AdvanceTaskExecutionStatusParams{
-		WorkItemState: workItemState, NextStatus: status, ReasonCode: optionalText(reason),
+		WorkItemState: workItemState, Resolution: resolutionParam, NextStatus: status, ReasonCode: optionalText(reason),
 		WaitReason: waitReasonParam, WakeSource: wakeSourceParam,
 		TaskID: input.TaskID, TenantID: lease.TenantID, Generation: input.ExecutionGeneration,
 		ExpectedExecutionRevision: input.ExpectedExecutionRevision,
