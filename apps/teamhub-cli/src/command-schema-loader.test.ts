@@ -40,6 +40,7 @@ const loadable = [
   "send_task",
   "start_personal_profile_build",
   "stop_task",
+  "update_task",
   "update_account_profile",
   "update_agent",
   "update_routine",

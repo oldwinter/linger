@@ -2,6 +2,7 @@ const stateLabel: Record<string, string> = {
   in_progress: "In progress",
   open: "Todo",
   resolved: "Resolved",
+  waiting: "Waiting",
 };
 
 /** One line of a Work Item's story. Display only. */

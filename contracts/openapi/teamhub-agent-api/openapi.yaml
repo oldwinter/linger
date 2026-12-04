@@ -574,6 +574,46 @@ paths:
           $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
         default:
           $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+  /api/agent/v1/tasks/update:
+    post:
+      tags: [Agent Business API]
+      operationId: updateAgentTask
+      summary: Update a delegated Task's waiting state metadata or external links
+      description: >-
+        Resolves the Agent from the opaque Bearer token and the Room from the caller's Room
+        Context header. Only the Meta of the Task's origin Room sees and manages a Task: a Task
+        of another Agent or another origin Room is reported as not found, and a Task Context
+        is forbidden.
+      security:
+        - agentBearer: []
+      x-deadline-ms: 5000
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-collaboration.yaml#/components/schemas/AgentUpdateTaskRequest"
+      responses:
+        "200":
+          description: The updated Task state and links.
+          content:
+            application/json:
+              schema:
+                $ref: "../components/agent-collaboration.yaml#/components/schemas/AgentUpdateTaskResponse"
+        "400":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+        "401":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+        "403":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+        "404":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+        "409":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+        "503":
+          $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+        default:
+          $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
   /api/agent/v1/tasks/stop:
     post:
       tags: [Agent Business API]

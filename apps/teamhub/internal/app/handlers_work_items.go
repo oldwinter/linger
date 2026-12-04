@@ -85,6 +85,9 @@ func (a *App) createWorkItem(c *gin.Context) {
 	if request.OriginRoomId != nil {
 		input.OriginRoomID = *request.OriginRoomId
 	}
+	if request.ExternalLinks != nil {
+		input.ExternalLinks = publicExternalLinksToDomain(*request.ExternalLinks)
+	}
 	result, err := a.workItems.CreateForHuman(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("tenantId"), key, input)
 	if a.writeWorkItemError(c, "create Work Item", err) {
 		return
@@ -111,7 +114,13 @@ func (a *App) updateWorkItem(c *gin.Context) {
 		return
 	}
 	input := workitem.UpdateInput{
-		ExpectedVersion: request.ExpectedVersion, Title: request.Title, Description: request.Description,
+		ExpectedVersion: request.ExpectedVersion,
+		Title:           request.Title,
+		Description:     request.Description,
+		WaitReason:      request.WaitReason,
+		WakeSource:      request.WakeSource,
+		SnoozedUntil:    request.SnoozedUntil,
+		ClearSnooze:     request.ClearSnooze != nil && *request.ClearSnooze,
 	}
 	if request.Priority != nil {
 		value := string(*request.Priority)
@@ -120,6 +129,10 @@ func (a *App) updateWorkItem(c *gin.Context) {
 	if request.ReferencedActorIds != nil {
 		values := idsToStrings(*request.ReferencedActorIds)
 		input.ReferencedActorIDs = &values
+	}
+	if request.ExternalLinks != nil {
+		values := publicExternalLinksToDomain(*request.ExternalLinks)
+		input.ExternalLinks = &values
 	}
 	result, err := a.workItems.UpdateForHuman(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("workItemId"), key, input)
 	if a.writeWorkItemError(c, "update Work Item", err) {
@@ -138,7 +151,12 @@ func (a *App) transitionWorkItem(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Work Item transition is invalid")
 		return
 	}
-	input := workitem.TransitionInput{ExpectedVersion: request.ExpectedVersion, State: string(request.State)}
+	input := workitem.TransitionInput{
+		ExpectedVersion: request.ExpectedVersion,
+		State:           string(request.State),
+		WaitReason:      request.WaitReason,
+		WakeSource:      request.WakeSource,
+	}
 	if request.Resolution != nil {
 		value := string(*request.Resolution)
 		input.Resolution = &value
@@ -270,6 +288,21 @@ func workItemModel(item workitem.Item) httpapi.WorkItem {
 		value := httpapi.WorkItemResolution(*item.Resolution)
 		model.Resolution = &value
 	}
+	model.WaitReason = item.WaitReason
+	model.WakeSource = item.WakeSource
+	model.SnoozedUntil = item.SnoozedUntil
+	externalLinks := make([]httpapi.WorkItemExternalLink, 0, len(item.ExternalLinks))
+	for _, link := range item.ExternalLinks {
+		externalLinks = append(externalLinks, httpapi.WorkItemExternalLink{
+			Kind:    httpapi.WorkItemExternalLinkKind(link.Kind),
+			Label:   link.Label,
+			Url:     optionalNonEmptyString(link.URL),
+			Ref:     optionalNonEmptyString(link.Ref),
+			Status:  optionalNonEmptyString(link.Status),
+			Summary: optionalNonEmptyString(link.Summary),
+		})
+	}
+	model.ExternalLinks = &externalLinks
 	model.OriginRoomId = item.OriginRoomID
 	model.OriginMessageId = item.OriginMessageID
 	model.WorkRoomId = item.WorkRoomID
@@ -325,6 +358,30 @@ func workItemAccessGrantModel(grant workitem.AccessGrant) httpapi.WorkItemAccess
 func idsToStrings(ids []httpapi.Id) []string {
 	values := make([]string, 0, len(ids))
 	values = append(values, ids...)
+	return values
+}
+
+func publicExternalLinksToDomain(links []httpapi.WorkItemExternalLink) []workitem.ExternalLink {
+	values := make([]workitem.ExternalLink, 0, len(links))
+	for _, link := range links {
+		item := workitem.ExternalLink{
+			Kind:  string(link.Kind),
+			Label: link.Label,
+		}
+		if link.Url != nil {
+			item.URL = *link.Url
+		}
+		if link.Ref != nil {
+			item.Ref = *link.Ref
+		}
+		if link.Status != nil {
+			item.Status = *link.Status
+		}
+		if link.Summary != nil {
+			item.Summary = *link.Summary
+		}
+		values = append(values, item)
+	}
 	return values
 }
 

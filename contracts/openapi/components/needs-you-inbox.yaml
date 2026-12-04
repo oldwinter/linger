@@ -1,0 +1,253 @@
+components:
+  schemas:
+    NeedsYouInboxItemKind:
+      type: string
+      enum: [decision, work_item, herdr_terminal]
+      x-enum-varnames:
+        [
+          NeedsYouInboxItemKindDecision,
+          NeedsYouInboxItemKindWorkItem,
+          NeedsYouInboxItemKindHerdrTerminal,
+        ]
+    NeedsYouInboxRoomKind:
+      type: string
+      enum: [room, direct, thread]
+      x-enum-varnames:
+        [
+          NeedsYouInboxRoomKindRoom,
+          NeedsYouInboxRoomKindDirect,
+          NeedsYouInboxRoomKindThread,
+        ]
+    NeedsYouInboxDecisionItem:
+      type: object
+      additionalProperties: false
+      description: >-
+        An open Typed Card decision that the signed-in Human is authorized to
+        decide in this Tenant, hydrated with the full DecisionRequestedMessageCard
+        view so clients can act on it directly without opening the Room first.
+      required:
+        - decision_id
+        - message_id
+        - room_id
+        - room_name
+        - room_kind
+        - created_at
+        - snoozed
+        - room_member_decision_allowed
+        - card
+      properties:
+        decision_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_name:
+          type: string
+          minLength: 1
+          maxLength: 240
+        room_kind:
+          $ref: "#/components/schemas/NeedsYouInboxRoomKind"
+        parent_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        alter_ego_task_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        snoozed_until:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        snoozed:
+          type: boolean
+        room_member_decision_allowed:
+          type: boolean
+          description: True when any Room member may decide this workspace-scoped room_creation card.
+        card:
+          $ref: "./message-cards.yaml#/components/schemas/DecisionRequestedMessageCard"
+    NeedsYouInboxWorkItemEntry:
+      type: object
+      additionalProperties: false
+      description: >-
+        An active Work Item in waiting state or a delegated Task waiting for
+        approval, scoped to the signed-in Human's visibility in this Tenant.
+      required:
+        - work_item
+        - needs_approval
+        - pending_decision_ids
+        - snoozed
+      properties:
+        work_item:
+          $ref: "./work-items.yaml#/components/schemas/WorkItem"
+        origin_room_name:
+          type: string
+          minLength: 1
+          maxLength: 240
+        needs_approval:
+          type: boolean
+          description: True when task_execution.status is waiting_for_approval.
+        pending_decision_ids:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        snoozed:
+          type: boolean
+    NeedsYouInboxHerdrTerminalItem:
+      type: object
+      additionalProperties: false
+      description: >-
+        A blocked herdr-core terminal reported by one of the signed-in Human's
+        enrolled Local Computers.
+      required:
+        - id
+        - computer_id
+        - computer_name
+        - computer_online
+        - address
+        - turn
+        - status_ms
+        - updated_at
+        - snoozed
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 320
+          description: Stable terminal alert key in the form <computer_id>/<address>.
+        computer_id:
+          type: string
+          pattern: "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+        computer_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        computer_online:
+          type: boolean
+        address:
+          type: string
+          minLength: 1
+          maxLength: 256
+        machine:
+          type: string
+          maxLength: 128
+        turn:
+          type: integer
+          format: int64
+          minimum: 0
+        status_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        app:
+          type: string
+          maxLength: 120
+        name:
+          type: string
+          maxLength: 200
+        cwd:
+          type: string
+          maxLength: 4096
+        title:
+          type: string
+          maxLength: 500
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_name:
+          type: string
+          maxLength: 240
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        block_kind:
+          type: string
+          maxLength: 120
+        block_reason:
+          type: string
+          maxLength: 2000
+        tail:
+          type: string
+          maxLength: 16000
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        snoozed_until:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        snoozed:
+          type: boolean
+    NeedsYouInboxCounts:
+      type: object
+      additionalProperties: false
+      required: [needs_you, waiting, snoozed]
+      properties:
+        needs_you:
+          type: integer
+          minimum: 0
+          description: Unsnoozed pending decisions plus unsnoozed blocked herdr-core terminals.
+        waiting:
+          type: integer
+          minimum: 0
+          description: Unsnoozed waiting Work Items and waiting-for-approval Tasks.
+        snoozed:
+          type: integer
+          minimum: 0
+          description: Total currently snoozed items across decisions, waiting Work Items, and herdr-core terminals.
+    NeedsYouInboxResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - generated_at
+        - counts
+        - decisions
+        - waiting_work_items
+        - herdr_terminals
+      properties:
+        generated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        counts:
+          $ref: "#/components/schemas/NeedsYouInboxCounts"
+        decisions:
+          type: array
+          items:
+            $ref: "#/components/schemas/NeedsYouInboxDecisionItem"
+        waiting_work_items:
+          type: array
+          items:
+            $ref: "#/components/schemas/NeedsYouInboxWorkItemEntry"
+        herdr_terminals:
+          type: array
+          items:
+            $ref: "#/components/schemas/NeedsYouInboxHerdrTerminalItem"
+    NeedsYouInboxSnoozeRequest:
+      type: object
+      additionalProperties: false
+      required: [item_kind, item_id, snoozed_until]
+      properties:
+        item_kind:
+          $ref: "#/components/schemas/NeedsYouInboxItemKind"
+        item_id:
+          type: string
+          minLength: 1
+          maxLength: 320
+        snoozed_until:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    NeedsYouInboxUnsnoozeRequest:
+      type: object
+      additionalProperties: false
+      required: [item_kind, item_id]
+      properties:
+        item_kind:
+          $ref: "#/components/schemas/NeedsYouInboxItemKind"
+        item_id:
+          type: string
+          minLength: 1
+          maxLength: 320
+    NeedsYouInboxSnoozeResponse:
+      type: object
+      additionalProperties: false
+      required: [item_kind, item_id]
+      properties:
+        item_kind:
+          $ref: "#/components/schemas/NeedsYouInboxItemKind"
+        item_id:
+          type: string
+          minLength: 1
+          maxLength: 320
+        snoozed_until:
+          $ref: "./common.yaml#/components/schemas/Timestamp"

@@ -67,6 +67,7 @@ func (q *Queries) GetDelegatedTaskForAlterEgo(ctx context.Context, arg GetDelega
 
 const getDelegatedTaskForCoordinator = `-- name: GetDelegatedTaskForCoordinator :one
 SELECT item.id AS task_id,item.tenant_id,item.title,item.created_at,
+       item.state,item.wait_reason,item.wake_source,item.snoozed_until,item.external_links,
        item.task_execution_generation::bigint AS generation,
        $1::text AS origin_room_id,
        COALESCE(work_room.room_id,'')::text AS work_room_id
@@ -95,13 +96,18 @@ type GetDelegatedTaskForCoordinatorParams struct {
 }
 
 type GetDelegatedTaskForCoordinatorRow struct {
-	TaskID       string             `json:"task_id"`
-	TenantID     string             `json:"tenant_id"`
-	Title        string             `json:"title"`
-	CreatedAt    pgtype.Timestamptz `json:"created_at"`
-	Generation   int64              `json:"generation"`
-	OriginRoomID string             `json:"origin_room_id"`
-	WorkRoomID   string             `json:"work_room_id"`
+	TaskID        string             `json:"task_id"`
+	TenantID      string             `json:"tenant_id"`
+	Title         string             `json:"title"`
+	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+	State         string             `json:"state"`
+	WaitReason    pgtype.Text        `json:"wait_reason"`
+	WakeSource    pgtype.Text        `json:"wake_source"`
+	SnoozedUntil  pgtype.Timestamptz `json:"snoozed_until"`
+	ExternalLinks []byte             `json:"external_links"`
+	Generation    int64              `json:"generation"`
+	OriginRoomID  string             `json:"origin_room_id"`
+	WorkRoomID    string             `json:"work_room_id"`
 }
 
 // Only the Meta of the Task's origin Room sees and manages it, so
@@ -119,6 +125,11 @@ func (q *Queries) GetDelegatedTaskForCoordinator(ctx context.Context, arg GetDel
 		&i.TenantID,
 		&i.Title,
 		&i.CreatedAt,
+		&i.State,
+		&i.WaitReason,
+		&i.WakeSource,
+		&i.SnoozedUntil,
+		&i.ExternalLinks,
 		&i.Generation,
 		&i.OriginRoomID,
 		&i.WorkRoomID,
@@ -211,6 +222,7 @@ func (q *Queries) ListDelegatedTaskPendingApprovals(ctx context.Context, arg Lis
 
 const listDelegatedTasksForCoordinator = `-- name: ListDelegatedTasksForCoordinator :many
 SELECT item.id AS task_id,item.title,item.created_at,
+       item.state,item.wait_reason,item.wake_source,item.snoozed_until,item.external_links,
        COALESCE(item.task_execution_status,'')::text AS status,
        COALESCE(item.task_execution_reason_code,'')::text AS reason_code,
        item.task_execution_updated_at::timestamptz AS updated_at
@@ -236,12 +248,17 @@ type ListDelegatedTasksForCoordinatorParams struct {
 }
 
 type ListDelegatedTasksForCoordinatorRow struct {
-	TaskID     string             `json:"task_id"`
-	Title      string             `json:"title"`
-	CreatedAt  pgtype.Timestamptz `json:"created_at"`
-	Status     string             `json:"status"`
-	ReasonCode string             `json:"reason_code"`
-	UpdatedAt  pgtype.Timestamptz `json:"updated_at"`
+	TaskID        string             `json:"task_id"`
+	Title         string             `json:"title"`
+	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+	State         string             `json:"state"`
+	WaitReason    pgtype.Text        `json:"wait_reason"`
+	WakeSource    pgtype.Text        `json:"wake_source"`
+	SnoozedUntil  pgtype.Timestamptz `json:"snoozed_until"`
+	ExternalLinks []byte             `json:"external_links"`
+	Status        string             `json:"status"`
+	ReasonCode    string             `json:"reason_code"`
+	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
 }
 
 func (q *Queries) ListDelegatedTasksForCoordinator(ctx context.Context, arg ListDelegatedTasksForCoordinatorParams) ([]ListDelegatedTasksForCoordinatorRow, error) {
@@ -257,6 +274,11 @@ func (q *Queries) ListDelegatedTasksForCoordinator(ctx context.Context, arg List
 			&i.TaskID,
 			&i.Title,
 			&i.CreatedAt,
+			&i.State,
+			&i.WaitReason,
+			&i.WakeSource,
+			&i.SnoozedUntil,
+			&i.ExternalLinks,
 			&i.Status,
 			&i.ReasonCode,
 			&i.UpdatedAt,
@@ -388,6 +410,10 @@ const setDelegatedTaskStatus = `-- name: SetDelegatedTaskStatus :execrows
 UPDATE work_items
 SET task_execution_status=$1::text,
     task_execution_reason_code=$2::text,
+    state=CASE WHEN $1::text='running' AND state='waiting' THEN 'in_progress' ELSE state END,
+    wait_reason=CASE WHEN $1::text='running' AND state='waiting' THEN NULL ELSE wait_reason END,
+    wake_source=CASE WHEN $1::text='running' AND state='waiting' THEN NULL ELSE wake_source END,
+    snoozed_until=CASE WHEN $1::text='running' AND state='waiting' THEN NULL ELSE snoozed_until END,
     task_execution_revision=task_execution_revision+1,
     task_execution_updated_at=clock_timestamp(),
     task_next_reconcile_at=clock_timestamp(),

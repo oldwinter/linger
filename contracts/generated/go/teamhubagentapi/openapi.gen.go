@@ -833,6 +833,24 @@ func (e AgentTaskStatus) Valid() bool {
 	}
 }
 
+// Defines values for AgentUpdateTaskRequestState.
+const (
+	AgentTaskWorkStateInProgress AgentUpdateTaskRequestState = "in_progress"
+	AgentTaskWorkStateWaiting    AgentUpdateTaskRequestState = "waiting"
+)
+
+// Valid indicates whether the value is a known member of the AgentUpdateTaskRequestState enum.
+func (e AgentUpdateTaskRequestState) Valid() bool {
+	switch e {
+	case AgentTaskWorkStateInProgress:
+		return true
+	case AgentTaskWorkStateWaiting:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ComputerPermissionId.
 const (
 	ComputerPermissionIdAccessibility   ComputerPermissionId = "accessibility"
@@ -1688,6 +1706,57 @@ func (e WebSearchSearchBackend) Valid() bool {
 	case WebSearchSearchBackendTavily:
 		return true
 	case WebSearchSearchBackendYou:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WorkItemExternalLinkKind.
+const (
+	HerdrTerminal WorkItemExternalLinkKind = "herdr_terminal"
+	Issue         WorkItemExternalLinkKind = "issue"
+	Pr            WorkItemExternalLinkKind = "pr"
+	Url           WorkItemExternalLinkKind = "url"
+	Worktree      WorkItemExternalLinkKind = "worktree"
+)
+
+// Valid indicates whether the value is a known member of the WorkItemExternalLinkKind enum.
+func (e WorkItemExternalLinkKind) Valid() bool {
+	switch e {
+	case HerdrTerminal:
+		return true
+	case Issue:
+		return true
+	case Pr:
+		return true
+	case Url:
+		return true
+	case Worktree:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WorkItemState.
+const (
+	InProgress WorkItemState = "in_progress"
+	Open       WorkItemState = "open"
+	Resolved   WorkItemState = "resolved"
+	Waiting    WorkItemState = "waiting"
+)
+
+// Valid indicates whether the value is a known member of the WorkItemState enum.
+func (e WorkItemState) Valid() bool {
+	switch e {
+	case InProgress:
+		return true
+	case Open:
+		return true
+	case Resolved:
+		return true
+	case Waiting:
 		return true
 	default:
 		return false
@@ -3187,7 +3256,8 @@ type AgentTaskActivity struct {
 
 // AgentTaskDetail defines model for AgentTaskDetail.
 type AgentTaskDetail struct {
-	CreatedAt time.Time `json:"created_at"`
+	CreatedAt     time.Time               `json:"created_at"`
+	ExternalLinks *[]WorkItemExternalLink `json:"external_links,omitempty"`
 
 	// LastReport The Task's latest report to this Meta, truncated to 4000 characters.
 	LastReport *AgentTaskReport `json:"last_report,omitempty"`
@@ -3207,6 +3277,8 @@ type AgentTaskDetail struct {
 
 	// RecentActivity The latest state changes and inputs, newest first.
 	RecentActivity []AgentTaskActivity `json:"recent_activity"`
+	SnoozedUntil   *time.Time          `json:"snoozed_until,omitempty"`
+	State          *WorkItemState      `json:"state,omitempty"`
 
 	// Status A delegated Task's state. None is terminal: task send wakes every state but running.
 	Status AgentTaskStatus `json:"status"`
@@ -3215,7 +3287,9 @@ type AgentTaskDetail struct {
 	StatusSince time.Time `json:"status_since"`
 
 	// TaskId A delegated Task created by this Room's Meta.
-	TaskId AgentTaskId `json:"task_id"`
+	TaskId     AgentTaskId `json:"task_id"`
+	WaitReason *string     `json:"wait_reason,omitempty"`
+	WakeSource *string     `json:"wake_source,omitempty"`
 
 	// WorkRoomId The Task's execution Room; read-only for Humans.
 	WorkRoomId string `json:"work_room_id"`
@@ -3249,18 +3323,23 @@ type AgentTaskStatus string
 
 // AgentTaskSummary defines model for AgentTaskSummary.
 type AgentTaskSummary struct {
-	CreatedAt time.Time `json:"created_at"`
-	Name      string    `json:"name"`
+	CreatedAt     time.Time               `json:"created_at"`
+	ExternalLinks *[]WorkItemExternalLink `json:"external_links,omitempty"`
+	Name          string                  `json:"name"`
 
 	// Reason Why the Task is failed (an error code) or canceled (stopped).
-	Reason *string `json:"reason,omitempty"`
+	Reason       *string        `json:"reason,omitempty"`
+	SnoozedUntil *time.Time     `json:"snoozed_until,omitempty"`
+	State        *WorkItemState `json:"state,omitempty"`
 
 	// Status A delegated Task's state. None is terminal: task send wakes every state but running.
 	Status AgentTaskStatus `json:"status"`
 
 	// TaskId A delegated Task created by this Room's Meta.
-	TaskId    AgentTaskId `json:"task_id"`
-	UpdatedAt time.Time   `json:"updated_at"`
+	TaskId     AgentTaskId `json:"task_id"`
+	UpdatedAt  time.Time   `json:"updated_at"`
+	WaitReason *string     `json:"wait_reason,omitempty"`
+	WakeSource *string     `json:"wake_source,omitempty"`
 }
 
 // AgentTeamMdResponse The Room's current team.md. A readable Room where none has been published yet, the normal state of a new Room, answers published false and revision 0 without raw_markdown or updated_at.
@@ -3328,6 +3407,45 @@ type AgentUpdateRoutineRequest struct {
 	// RoutineId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	RoutineId Id                    `json:"routine_id"`
 	Schedule  *AgentRoutineSchedule `json:"schedule,omitempty"`
+}
+
+// AgentUpdateTaskRequest Update a delegated Task's waiting state metadata or structured external links.
+type AgentUpdateTaskRequest struct {
+	// ExternalLinks Replaces the Task's structured external links.
+	ExternalLinks *[]WorkItemExternalLink `json:"external_links,omitempty"`
+
+	// InvocationId Stable SHA-256 operation identity derived by the CLI from the Agent identity, command, and caller operation ID. Credential rotation and Runtime restarts do not change it.
+	InvocationId AgentInvocationId `json:"invocation_id"`
+
+	// State Switch the Task between active (in_progress) and waiting on an external dependency.
+	State *AgentUpdateTaskRequestState `json:"state,omitempty"`
+
+	// TaskId A delegated Task created by this Room's Meta.
+	TaskId AgentTaskId `json:"task_id"`
+
+	// WaitReason Explains what the Task is waiting on; accepted when state is waiting. An empty string clears it.
+	WaitReason *string `json:"wait_reason,omitempty"`
+
+	// WakeSource Optional structured wake reference such as a PR or terminal; accepted when state is waiting. An empty string clears it.
+	WakeSource *string `json:"wake_source,omitempty"`
+}
+
+// AgentUpdateTaskRequestState Switch the Task between active (in_progress) and waiting on an external dependency.
+type AgentUpdateTaskRequestState string
+
+// AgentUpdateTaskResponse defines model for AgentUpdateTaskResponse.
+type AgentUpdateTaskResponse struct {
+	Accepted bool `json:"accepted"`
+
+	// DuplicateRequest True only when TeamHub recovered a prior committed invocation.
+	DuplicateRequest bool                   `json:"duplicate_request"`
+	ExternalLinks    []WorkItemExternalLink `json:"external_links"`
+	State            WorkItemState          `json:"state"`
+
+	// TaskId A delegated Task created by this Room's Meta.
+	TaskId     AgentTaskId `json:"task_id"`
+	WaitReason *string     `json:"wait_reason,omitempty"`
+	WakeSource *string     `json:"wake_source,omitempty"`
 }
 
 // ArtifactTreeSegment defines model for ArtifactTreeSegment.
@@ -4046,6 +4164,30 @@ type WebSearchResult struct {
 // WebSearchSearchBackend A backend that runs searches.
 type WebSearchSearchBackend string
 
+// WorkItemExternalLink defines model for WorkItemExternalLink.
+type WorkItemExternalLink struct {
+	Kind  WorkItemExternalLinkKind `json:"kind"`
+	Label string                   `json:"label"`
+
+	// Ref Structured identifier such as owner/repo#42, branch name, or computerId/address.
+	Ref *string `json:"ref,omitempty"`
+
+	// Status Optional cached status badge such as open, merged, ci_failed, or blocked.
+	Status *string `json:"status,omitempty"`
+
+	// Summary Optional single-line status summary.
+	Summary *string `json:"summary,omitempty"`
+
+	// Url Optional http or https URL for this external link.
+	Url *string `json:"url,omitempty"`
+}
+
+// WorkItemExternalLinkKind defines model for WorkItemExternalLinkKind.
+type WorkItemExternalLinkKind string
+
+// WorkItemState defines model for WorkItemState.
+type WorkItemState string
+
 // CLIFileDocumentId defines model for CLIFileDocumentId.
 type CLIFileDocumentId = string
 
@@ -4402,6 +4544,9 @@ type SendAgentTaskJSONRequestBody = AgentSendTaskRequest
 
 // StopAgentTaskJSONRequestBody defines body for StopAgentTask for application/json ContentType.
 type StopAgentTaskJSONRequestBody = AgentStopTaskRequest
+
+// UpdateAgentTaskJSONRequestBody defines body for UpdateAgentTask for application/json ContentType.
+type UpdateAgentTaskJSONRequestBody = AgentUpdateTaskRequest
 
 // CreateAgentTeamMdJSONRequestBody defines body for CreateAgentTeamMd for application/json ContentType.
 type CreateAgentTeamMdJSONRequestBody = AgentCreateTeamMdRequest

@@ -121,6 +121,21 @@ components:
           $ref: "./work-items.yaml#/components/schemas/WorkItemPriority"
         state:
           $ref: "./work-items.yaml#/components/schemas/WorkItemState"
+        wait_reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+        wake_source:
+          type: string
+          minLength: 1
+          maxLength: 200
+        snoozed_until:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        external_links:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "./work-items.yaml#/components/schemas/WorkItemExternalLink"
         resolution:
           $ref: "./work-items.yaml#/components/schemas/WorkItemResolution"
         version:

@@ -147,10 +147,24 @@ function taskCheck(result: Json): string {
   const approvals = task.pending_approvals as Json[];
   const activity = task.recent_activity as Json[];
   const report = task.last_report as Json | undefined;
+  const links = (task.external_links as Json[] | undefined) ?? [];
   return [
     `Task: ${singleLine(task.name)} (${singleLine(task.task_id)})`,
     `Status: ${singleLine(task.status)}${task.reason === undefined ? "" : ` (${singleLine(task.reason)})`} since ${singleLine(task.status_since)}`,
+    ...optionalLine("State", task.state),
+    ...optionalLine("Wait reason", task.wait_reason),
+    ...optionalLine("Wake source", task.wake_source),
+    ...optionalLine("Snoozed until", task.snoozed_until),
     `Queued messages: ${String(task.queued_message_count)}`,
+    ...(links.length
+      ? [
+          "External links:",
+          ...links.map(
+            (link) =>
+              `  [${singleLine(link.kind)}] ${singleLine(link.label)}${link.status === undefined ? "" : ` (${singleLine(link.status)})`}${link.url === undefined ? (link.ref === undefined ? "" : ` ${singleLine(link.ref)}`) : ` ${singleLine(link.url)}`}`,
+          ),
+        ]
+      : []),
     ...(approvals.length
       ? [
           "Pending approvals:",
@@ -339,6 +353,14 @@ export function renderBusinessResult(command: string, result: Json): string {
     return [
       result.duplicate_request ? "Task already stopped" : "Task stopped",
       `Task ID: ${String(result.task_id)}`,
+    ].join("\n");
+  if (command === "task update")
+    return [
+      result.duplicate_request ? "Task already updated" : "Task updated",
+      `Task ID: ${String(result.task_id)}`,
+      `State: ${singleLine(result.state)}`,
+      ...optionalLine("Wait reason", result.wait_reason),
+      ...optionalLine("Wake source", result.wake_source),
     ].join("\n");
   if (command === "room create") {
     if (result.status === "pending_approval")

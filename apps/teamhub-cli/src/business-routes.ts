@@ -19,6 +19,7 @@ export const routesByToolName: Readonly<Record<string, TeamHubApiPostPath>> = {
   check_task: "/api/agent/v1/tasks/check",
   send_task: "/api/agent/v1/tasks/send",
   stop_task: "/api/agent/v1/tasks/stop",
+  update_task: "/api/agent/v1/tasks/update",
   create_team_md: "/api/agent/v1/team-md",
   add_room_member: "/api/agent/v1/room-members/add",
   hand_off_to_room: "/api/agent/v1/room-handoffs",

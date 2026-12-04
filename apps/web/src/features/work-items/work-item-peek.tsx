@@ -1019,6 +1019,22 @@ function allowedTransitions(
           voiceClose: true,
         },
       ];
+    case "waiting":
+      return [
+        { label: t(m.actionResume), state: "in_progress" },
+        { label: t(m.actionMoveToTodo), state: "open" },
+        {
+          label: t(m.actionResolve),
+          resolution: "completed",
+          state: "resolved",
+        },
+        {
+          label: t(m.actionCloseAsNotPlanned),
+          resolution: "not_planned",
+          state: "resolved",
+          voiceClose: true,
+        },
+      ];
     case "resolved":
       return [{ label: t(m.actionReopen), state: "open" }];
   }

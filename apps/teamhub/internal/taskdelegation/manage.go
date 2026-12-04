@@ -10,17 +10,21 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskexecution"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
 )
 
 const (
-	checkTaskTool = "check_task"
-	sendTaskTool  = "send_task"
-	stopTaskTool  = "stop_task"
+	checkTaskTool  = "check_task"
+	sendTaskTool   = "send_task"
+	stopTaskTool   = "stop_task"
+	updateTaskTool = "update_task"
 )
 
 var (
@@ -30,22 +34,54 @@ var (
 	ErrConflict = errors.New("Task changed concurrently")
 )
 
+// TaskSummary is a compact list entry for one delegated Task.
 type TaskSummary struct {
-	TaskID     string
-	Name       string
-	Status     string
-	ReasonCode string
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
+	TaskID        string
+	Name          string
+	Status        string
+	ReasonCode    string
+	State         string
+	WaitReason    *string
+	WakeSource    *string
+	SnoozedUntil  *time.Time
+	ExternalLinks []workitem.ExternalLink
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
 }
 
+// TaskDetail holds full execution state and orchestration metadata for one delegated Task.
 type TaskDetail struct {
-	TaskID       string
-	Name         string
-	OriginRoomID string
-	WorkRoomID   string
-	CreatedAt    time.Time
+	TaskID        string
+	Name          string
+	OriginRoomID  string
+	WorkRoomID    string
+	State         string
+	WaitReason    *string
+	WakeSource    *string
+	SnoozedUntil  *time.Time
+	ExternalLinks []workitem.ExternalLink
+	CreatedAt     time.Time
 	taskexecution.TaskView
+}
+
+// UpdateInput carries waiting-state metadata and external links updates for a delegated Task.
+type UpdateInput struct {
+	InvocationID  string
+	TaskID        string
+	State         *string
+	WaitReason    *string
+	WakeSource    *string
+	ExternalLinks *[]workitem.ExternalLink
+}
+
+// UpdateResult reports the updated waiting-state metadata and external links for a delegated Task.
+type UpdateResult struct {
+	TaskID        string
+	State         string
+	WaitReason    *string
+	WakeSource    *string
+	ExternalLinks []workitem.ExternalLink
+	Replay        bool
 }
 
 // CheckResult holds one Task's detail, or the Room's Tasks when no Task was named.
@@ -89,8 +125,17 @@ func (s *Service) Check(
 		result.Tasks = make([]TaskSummary, 0, len(rows))
 		for _, row := range rows {
 			result.Tasks = append(result.Tasks, TaskSummary{
-				TaskID: row.TaskID, Name: row.Title, Status: row.Status, ReasonCode: row.ReasonCode,
-				CreatedAt: row.CreatedAt.Time, UpdatedAt: row.UpdatedAt.Time,
+				TaskID:        row.TaskID,
+				Name:          row.Title,
+				Status:        row.Status,
+				ReasonCode:    row.ReasonCode,
+				State:         row.State,
+				WaitReason:    optionalTextPtr(row.WaitReason),
+				WakeSource:    optionalTextPtr(row.WakeSource),
+				SnoozedUntil:  optionalTimePtr(row.SnoozedUntil),
+				ExternalLinks: workitem.DecodeExternalLinks(row.ExternalLinks),
+				CreatedAt:     row.CreatedAt.Time,
+				UpdatedAt:     row.UpdatedAt.Time,
 			})
 		}
 	} else {
@@ -103,8 +148,17 @@ func (s *Service) Check(
 			return CheckResult{}, err
 		}
 		result.Task = &TaskDetail{
-			TaskID: task.TaskID, Name: task.Title, OriginRoomID: task.OriginRoomID, WorkRoomID: task.WorkRoomID,
-			CreatedAt: task.CreatedAt.Time, TaskView: view,
+			TaskID:        task.TaskID,
+			Name:          task.Title,
+			OriginRoomID:  task.OriginRoomID,
+			WorkRoomID:    task.WorkRoomID,
+			State:         task.State,
+			WaitReason:    optionalTextPtr(task.WaitReason),
+			WakeSource:    optionalTextPtr(task.WakeSource),
+			SnoozedUntil:  optionalTimePtr(task.SnoozedUntil),
+			ExternalLinks: workitem.DecodeExternalLinks(task.ExternalLinks),
+			CreatedAt:     task.CreatedAt.Time,
+			TaskView:      view,
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -202,6 +256,197 @@ func (s *Service) Stop(
 			}
 			return ChangeResult{TaskID: taskID, Status: "canceled", ExecutionRevision: revision}, nil
 		})
+}
+
+type persistedTaskUpdate struct {
+	TaskID        string                  `json:"task_id"`
+	State         string                  `json:"state"`
+	WaitReason    *string                 `json:"wait_reason,omitempty"`
+	WakeSource    *string                 `json:"wake_source,omitempty"`
+	ExternalLinks []workitem.ExternalLink `json:"external_links"`
+}
+
+// Update updates a delegated Task's waiting-state metadata and structured external links.
+func (s *Service) Update(
+	ctx context.Context,
+	token string,
+	input UpdateInput,
+) (UpdateResult, error) {
+	input.TaskID = strings.TrimSpace(input.TaskID)
+	if !invocationPattern.MatchString(input.InvocationID) || input.TaskID == "" || len(input.TaskID) > 255 {
+		return UpdateResult{}, ErrInvalid
+	}
+	if input.State == nil && input.WaitReason == nil && input.WakeSource == nil && input.ExternalLinks == nil {
+		return UpdateResult{}, ErrInvalid
+	}
+	if input.State != nil {
+		state := strings.TrimSpace(*input.State)
+		if state != "in_progress" && state != "waiting" {
+			return UpdateResult{}, ErrInvalid
+		}
+		input.State = &state
+	}
+	if input.WaitReason != nil {
+		normalized, err := workitem.NormalizeWaitReason(*input.WaitReason)
+		if err != nil {
+			return UpdateResult{}, ErrInvalid
+		}
+		input.WaitReason = &normalized
+	}
+	if input.WakeSource != nil {
+		normalized, err := workitem.NormalizeWakeSource(*input.WakeSource)
+		if err != nil {
+			return UpdateResult{}, ErrInvalid
+		}
+		input.WakeSource = &normalized
+	}
+	if input.ExternalLinks != nil {
+		normalized, err := workitem.NormalizeExternalLinks(*input.ExternalLinks)
+		if err != nil {
+			return UpdateResult{}, ErrInvalid
+		}
+		input.ExternalLinks = &normalized
+	}
+	if s == nil || s.pool == nil || s.contexts == nil {
+		return UpdateResult{}, ErrUnavailable
+	}
+	hashInput, err := json.Marshal(struct {
+		TaskID        string                   `json:"task_id"`
+		State         *string                  `json:"state,omitempty"`
+		WaitReason    *string                  `json:"wait_reason,omitempty"`
+		WakeSource    *string                  `json:"wake_source,omitempty"`
+		ExternalLinks *[]workitem.ExternalLink `json:"external_links,omitempty"`
+	}{
+		TaskID:        input.TaskID,
+		State:         input.State,
+		WaitReason:    input.WaitReason,
+		WakeSource:    input.WakeSource,
+		ExternalLinks: input.ExternalLinks,
+	})
+	if err != nil {
+		return UpdateResult{}, err
+	}
+	digest := sha256.Sum256(hashInput)
+	requestHash := digest[:]
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return UpdateResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	authorization, err := s.authorizeRoomMeta(ctx, tx, token, updateTaskTool)
+	if err != nil {
+		return UpdateResult{}, err
+	}
+	receipt, replay, err := agentauth.LookupReceipt(ctx, tx, authorization.Principal, updateTaskTool, input.InvocationID, requestHash)
+	if errors.Is(err, agentauth.ErrReceiptConflict) {
+		return UpdateResult{}, ErrIdempotencyConflict
+	}
+	if err != nil {
+		return UpdateResult{}, err
+	}
+	if replay {
+		var stored persistedTaskUpdate
+		if err := json.Unmarshal(receipt.Body, &stored); err != nil || stored.TaskID == "" {
+			return UpdateResult{}, ErrUnavailable
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return UpdateResult{}, err
+		}
+		return UpdateResult{
+			TaskID:        stored.TaskID,
+			State:         stored.State,
+			WaitReason:    stored.WaitReason,
+			WakeSource:    stored.WakeSource,
+			ExternalLinks: stored.ExternalLinks,
+			Replay:        true,
+		}, nil
+	}
+	queries := store.New(tx)
+	task, err := coordinatedTask(ctx, queries, authorization, input.TaskID)
+	if err != nil {
+		return UpdateResult{}, err
+	}
+	nextState := task.State
+	if input.State != nil {
+		nextState = *input.State
+	}
+	if nextState != "in_progress" && nextState != "waiting" {
+		return UpdateResult{}, ErrConflict
+	}
+	nextWaitReason := task.WaitReason
+	nextWakeSource := task.WakeSource
+	if nextState != "waiting" {
+		if (input.WaitReason != nil && *input.WaitReason != "") || (input.WakeSource != nil && *input.WakeSource != "") {
+			return UpdateResult{}, ErrInvalid
+		}
+		nextWaitReason = pgtype.Text{}
+		nextWakeSource = pgtype.Text{}
+	} else {
+		if input.WaitReason != nil {
+			nextWaitReason = pgtype.Text{String: *input.WaitReason, Valid: *input.WaitReason != ""}
+		}
+		if input.WakeSource != nil {
+			nextWakeSource = pgtype.Text{String: *input.WakeSource, Valid: *input.WakeSource != ""}
+		}
+	}
+	nextLinksJSON := task.ExternalLinks
+	if len(nextLinksJSON) == 0 {
+		nextLinksJSON = []byte("[]")
+	}
+	if input.ExternalLinks != nil {
+		nextLinksJSON, err = workitem.EncodeExternalLinks(*input.ExternalLinks)
+		if err != nil {
+			return UpdateResult{}, err
+		}
+	}
+	updated, err := queries.UpdateDelegatedTaskStateAndLinks(ctx, store.UpdateDelegatedTaskStateAndLinksParams{
+		State:            nextState,
+		WaitReason:       nextWaitReason,
+		WakeSource:       nextWakeSource,
+		ExternalLinks:    nextLinksJSON,
+		UpdatedByActorID: authorization.AgentActorID,
+		ID:               input.TaskID,
+		TenantID:         authorization.TenantID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return UpdateResult{}, ErrNotFound
+	}
+	if err != nil {
+		return UpdateResult{}, err
+	}
+	if err := realtime.Invalidate(ctx, queries, realtime.Invalidation{
+		TenantID: authorization.TenantID,
+		Resource: realtime.InvalidateWorkItems,
+		ID:       authorization.TenantID,
+	}); err != nil {
+		return UpdateResult{}, err
+	}
+	result := UpdateResult{
+		TaskID:        input.TaskID,
+		State:         updated.State,
+		WaitReason:    optionalTextPtr(updated.WaitReason),
+		WakeSource:    optionalTextPtr(updated.WakeSource),
+		ExternalLinks: workitem.DecodeExternalLinks(updated.ExternalLinks),
+	}
+	body, err := json.Marshal(persistedTaskUpdate{
+		TaskID:        result.TaskID,
+		State:         result.State,
+		WaitReason:    result.WaitReason,
+		WakeSource:    result.WakeSource,
+		ExternalLinks: result.ExternalLinks,
+	})
+	if err != nil {
+		return UpdateResult{}, err
+	}
+	if err := agentauth.SaveReceipt(ctx, tx, authorization.Principal, updateTaskTool, input.InvocationID, requestHash,
+		agentauth.Receipt{ResourceID: input.TaskID, Body: body}); err != nil {
+		return UpdateResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return UpdateResult{}, err
+	}
+	return result, nil
 }
 
 // StopTask stops a delegated Task's current turn and expires the approval
@@ -414,4 +659,20 @@ func boolText(value bool) string {
 		return "true"
 	}
 	return "false"
+}
+
+func optionalTextPtr(value pgtype.Text) *string {
+	if !value.Valid {
+		return nil
+	}
+	v := value.String
+	return &v
+}
+
+func optionalTimePtr(value pgtype.Timestamptz) *time.Time {
+	if !value.Valid {
+		return nil
+	}
+	t := value.Time
+	return &t
 }

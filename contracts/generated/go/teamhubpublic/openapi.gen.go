@@ -3893,6 +3893,48 @@ func (e ModelSourceRuntime) Valid() bool {
 	}
 }
 
+// Defines values for NeedsYouInboxItemKind.
+const (
+	NeedsYouInboxItemKindDecision      NeedsYouInboxItemKind = "decision"
+	NeedsYouInboxItemKindHerdrTerminal NeedsYouInboxItemKind = "herdr_terminal"
+	NeedsYouInboxItemKindWorkItem      NeedsYouInboxItemKind = "work_item"
+)
+
+// Valid indicates whether the value is a known member of the NeedsYouInboxItemKind enum.
+func (e NeedsYouInboxItemKind) Valid() bool {
+	switch e {
+	case NeedsYouInboxItemKindDecision:
+		return true
+	case NeedsYouInboxItemKindHerdrTerminal:
+		return true
+	case NeedsYouInboxItemKindWorkItem:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for NeedsYouInboxRoomKind.
+const (
+	NeedsYouInboxRoomKindDirect NeedsYouInboxRoomKind = "direct"
+	NeedsYouInboxRoomKindRoom   NeedsYouInboxRoomKind = "room"
+	NeedsYouInboxRoomKindThread NeedsYouInboxRoomKind = "thread"
+)
+
+// Valid indicates whether the value is a known member of the NeedsYouInboxRoomKind enum.
+func (e NeedsYouInboxRoomKind) Valid() bool {
+	switch e {
+	case NeedsYouInboxRoomKindDirect:
+		return true
+	case NeedsYouInboxRoomKindRoom:
+		return true
+	case NeedsYouInboxRoomKindThread:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for NotionResourceKind.
 const (
 	NotionResourceKindNotionDatabase NotionResourceKind = "notion_database"
@@ -6245,6 +6287,33 @@ func (e WorkItemActivityKind) Valid() bool {
 	}
 }
 
+// Defines values for WorkItemExternalLinkKind.
+const (
+	HerdrTerminal WorkItemExternalLinkKind = "herdr_terminal"
+	Issue         WorkItemExternalLinkKind = "issue"
+	Pr            WorkItemExternalLinkKind = "pr"
+	Url           WorkItemExternalLinkKind = "url"
+	Worktree      WorkItemExternalLinkKind = "worktree"
+)
+
+// Valid indicates whether the value is a known member of the WorkItemExternalLinkKind enum.
+func (e WorkItemExternalLinkKind) Valid() bool {
+	switch e {
+	case HerdrTerminal:
+		return true
+	case Issue:
+		return true
+	case Pr:
+		return true
+	case Url:
+		return true
+	case Worktree:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for WorkItemKind.
 const (
 	WorkItemKindIssue WorkItemKind = "issue"
@@ -6316,6 +6385,7 @@ const (
 	InProgress WorkItemState = "in_progress"
 	Open       WorkItemState = "open"
 	Resolved   WorkItemState = "resolved"
+	Waiting    WorkItemState = "waiting"
 )
 
 // Valid indicates whether the value is a known member of the WorkItemState enum.
@@ -6326,6 +6396,8 @@ func (e WorkItemState) Valid() bool {
 	case Open:
 		return true
 	case Resolved:
+		return true
+	case Waiting:
 		return true
 	default:
 		return false
@@ -10830,6 +10902,137 @@ type MyDocumentTree struct {
 	Items []DocumentPlacementNode `json:"items"`
 }
 
+// NeedsYouInboxCounts defines model for NeedsYouInboxCounts.
+type NeedsYouInboxCounts struct {
+	// NeedsYou Unsnoozed pending decisions plus unsnoozed blocked herdr-core terminals.
+	NeedsYou int `json:"needs_you"`
+
+	// Snoozed Total currently snoozed items across decisions, waiting Work Items, and herdr-core terminals.
+	Snoozed int `json:"snoozed"`
+
+	// Waiting Unsnoozed waiting Work Items and waiting-for-approval Tasks.
+	Waiting int `json:"waiting"`
+}
+
+// NeedsYouInboxDecisionItem An open Typed Card decision that the signed-in Human is authorized to decide in this Tenant, hydrated with the full DecisionRequestedMessageCard view so clients can act on it directly without opening the Room first.
+type NeedsYouInboxDecisionItem struct {
+	// AlterEgoTaskId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AlterEgoTaskId *Id `json:"alter_ego_task_id,omitempty"`
+
+	// Card A request waiting on one Human's decision. TeamHub runs what the decision approves and reports the result to the requesting Agent. Exactly the view property named by kind is present; both AnotherMe setup kinds use profile_setup.
+	Card DecisionRequestedMessageCard `json:"card"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// DecisionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DecisionId Id `json:"decision_id"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId Id `json:"message_id"`
+
+	// ParentRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ParentRoomId *Id `json:"parent_room_id,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId   Id                    `json:"room_id"`
+	RoomKind NeedsYouInboxRoomKind `json:"room_kind"`
+
+	// RoomMemberDecisionAllowed True when any Room member may decide this workspace-scoped room_creation card.
+	RoomMemberDecisionAllowed bool   `json:"room_member_decision_allowed"`
+	RoomName                  string `json:"room_name"`
+	Snoozed                   bool   `json:"snoozed"`
+
+	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	SnoozedUntil *Timestamp `json:"snoozed_until,omitempty"`
+}
+
+// NeedsYouInboxHerdrTerminalItem A blocked herdr-core terminal reported by one of the signed-in Human's enrolled Local Computers.
+type NeedsYouInboxHerdrTerminalItem struct {
+	Address        string  `json:"address"`
+	App            *string `json:"app,omitempty"`
+	BlockKind      *string `json:"block_kind,omitempty"`
+	BlockReason    *string `json:"block_reason,omitempty"`
+	ComputerId     string  `json:"computer_id"`
+	ComputerName   string  `json:"computer_name"`
+	ComputerOnline bool    `json:"computer_online"`
+	Cwd            *string `json:"cwd,omitempty"`
+
+	// Id Stable terminal alert key in the form <computer_id>/<address>.
+	Id      string  `json:"id"`
+	Machine *string `json:"machine,omitempty"`
+	Name    *string `json:"name,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId   *Id     `json:"room_id,omitempty"`
+	RoomName *string `json:"room_name,omitempty"`
+	Snoozed  bool    `json:"snoozed"`
+
+	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	SnoozedUntil *Timestamp `json:"snoozed_until,omitempty"`
+	StatusMs     int64      `json:"status_ms"`
+	Tail         *string    `json:"tail,omitempty"`
+	Title        *string    `json:"title,omitempty"`
+	Turn         int64      `json:"turn"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId *Id `json:"work_item_id,omitempty"`
+}
+
+// NeedsYouInboxItemKind defines model for NeedsYouInboxItemKind.
+type NeedsYouInboxItemKind string
+
+// NeedsYouInboxResponse defines model for NeedsYouInboxResponse.
+type NeedsYouInboxResponse struct {
+	Counts    NeedsYouInboxCounts         `json:"counts"`
+	Decisions []NeedsYouInboxDecisionItem `json:"decisions"`
+
+	// GeneratedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	GeneratedAt      Timestamp                        `json:"generated_at"`
+	HerdrTerminals   []NeedsYouInboxHerdrTerminalItem `json:"herdr_terminals"`
+	WaitingWorkItems []NeedsYouInboxWorkItemEntry     `json:"waiting_work_items"`
+}
+
+// NeedsYouInboxRoomKind defines model for NeedsYouInboxRoomKind.
+type NeedsYouInboxRoomKind string
+
+// NeedsYouInboxSnoozeRequest defines model for NeedsYouInboxSnoozeRequest.
+type NeedsYouInboxSnoozeRequest struct {
+	ItemId   string                `json:"item_id"`
+	ItemKind NeedsYouInboxItemKind `json:"item_kind"`
+
+	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	SnoozedUntil Timestamp `json:"snoozed_until"`
+}
+
+// NeedsYouInboxSnoozeResponse defines model for NeedsYouInboxSnoozeResponse.
+type NeedsYouInboxSnoozeResponse struct {
+	ItemId   string                `json:"item_id"`
+	ItemKind NeedsYouInboxItemKind `json:"item_kind"`
+
+	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	SnoozedUntil *Timestamp `json:"snoozed_until,omitempty"`
+}
+
+// NeedsYouInboxUnsnoozeRequest defines model for NeedsYouInboxUnsnoozeRequest.
+type NeedsYouInboxUnsnoozeRequest struct {
+	ItemId   string                `json:"item_id"`
+	ItemKind NeedsYouInboxItemKind `json:"item_kind"`
+}
+
+// NeedsYouInboxWorkItemEntry An active Work Item in waiting state or a delegated Task waiting for approval, scoped to the signed-in Human's visibility in this Tenant.
+type NeedsYouInboxWorkItemEntry struct {
+	// NeedsApproval True when task_execution.status is waiting_for_approval.
+	NeedsApproval      bool     `json:"needs_approval"`
+	OriginRoomName     *string  `json:"origin_room_name,omitempty"`
+	PendingDecisionIds []Id     `json:"pending_decision_ids"`
+	Snoozed            bool     `json:"snoozed"`
+	WorkItem           WorkItem `json:"work_item"`
+}
+
 // NotionResource defines model for NotionResource.
 type NotionResource struct {
 	Id    string             `json:"id"`
@@ -13671,6 +13874,9 @@ type WorkItem struct {
 	Description          string                `json:"description"`
 	ExplicitAccessGrants []WorkItemAccessGrant `json:"explicit_access_grants"`
 
+	// ExternalLinks Structured external links (PRs, issues, worktrees, herdr-core terminals, URLs) associated with this Work Item.
+	ExternalLinks *[]WorkItemExternalLink `json:"external_links,omitempty"`
+
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id   Id           `json:"id"`
 	Kind WorkItemKind `json:"kind"`
@@ -13685,12 +13891,15 @@ type WorkItem struct {
 	OriginMessageId *Id `json:"origin_message_id,omitempty"`
 
 	// OriginRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	OriginRoomId     *Id                           `json:"origin_room_id,omitempty"`
-	Priority         WorkItemPriority              `json:"priority"`
-	ReferencedActors []ActorRef                    `json:"referenced_actors"`
-	Resolution       *WorkItemResolution           `json:"resolution,omitempty"`
-	State            WorkItemState                 `json:"state"`
-	TaskExecution    *WorkItemTaskExecutionSummary `json:"task_execution,omitempty"`
+	OriginRoomId     *Id                 `json:"origin_room_id,omitempty"`
+	Priority         WorkItemPriority    `json:"priority"`
+	ReferencedActors []ActorRef          `json:"referenced_actors"`
+	Resolution       *WorkItemResolution `json:"resolution,omitempty"`
+
+	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	SnoozedUntil  *Timestamp                    `json:"snoozed_until,omitempty"`
+	State         WorkItemState                 `json:"state"`
+	TaskExecution *WorkItemTaskExecutionSummary `json:"task_execution,omitempty"`
 
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId Id     `json:"tenant_id"`
@@ -13700,6 +13909,12 @@ type WorkItem struct {
 	UpdatedAt Timestamp `json:"updated_at"`
 	UpdatedBy ActorRef  `json:"updated_by"`
 	Version   int64     `json:"version"`
+
+	// WaitReason Present when state is waiting and explains what external dependency or event the item is waiting on.
+	WaitReason *string `json:"wait_reason,omitempty"`
+
+	// WakeSource Optional structured source or reference that can wake a waiting Work Item.
+	WakeSource *string `json:"wake_source,omitempty"`
 
 	// WorkRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	WorkRoomId *Id `json:"work_room_id,omitempty"`
@@ -13846,9 +14061,10 @@ type WorkItemCommentUpdateRequest struct {
 
 // WorkItemCreateRequest defines model for WorkItemCreateRequest.
 type WorkItemCreateRequest struct {
-	AssigneeActorIds *[]Id        `json:"assignee_actor_ids,omitempty"`
-	Description      *string      `json:"description,omitempty"`
-	Kind             WorkItemKind `json:"kind"`
+	AssigneeActorIds *[]Id                   `json:"assignee_actor_ids,omitempty"`
+	Description      *string                 `json:"description,omitempty"`
+	ExternalLinks    *[]WorkItemExternalLink `json:"external_links,omitempty"`
+	Kind             WorkItemKind            `json:"kind"`
 
 	// OriginRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	OriginRoomId       *Id               `json:"origin_room_id,omitempty"`
@@ -13856,6 +14072,27 @@ type WorkItemCreateRequest struct {
 	ReferencedActorIds *[]Id             `json:"referenced_actor_ids,omitempty"`
 	Title              string            `json:"title"`
 }
+
+// WorkItemExternalLink defines model for WorkItemExternalLink.
+type WorkItemExternalLink struct {
+	Kind  WorkItemExternalLinkKind `json:"kind"`
+	Label string                   `json:"label"`
+
+	// Ref Structured identifier such as owner/repo#42, branch name, or computerId/address.
+	Ref *string `json:"ref,omitempty"`
+
+	// Status Optional cached status badge such as open, merged, ci_failed, or blocked.
+	Status *string `json:"status,omitempty"`
+
+	// Summary Optional single-line status summary.
+	Summary *string `json:"summary,omitempty"`
+
+	// Url Optional http or https URL for this external link.
+	Url *string `json:"url,omitempty"`
+}
+
+// WorkItemExternalLinkKind defines model for WorkItemExternalLinkKind.
+type WorkItemExternalLinkKind string
 
 // WorkItemKind defines model for WorkItemKind.
 type WorkItemKind string
@@ -13930,15 +14167,35 @@ type WorkItemTransitionRequest struct {
 	ExpectedVersion int64               `json:"expected_version"`
 	Resolution      *WorkItemResolution `json:"resolution,omitempty"`
 	State           WorkItemState       `json:"state"`
+
+	// WaitReason Accepted only when entering waiting; leaving waiting clears it.
+	WaitReason *string `json:"wait_reason,omitempty"`
+
+	// WakeSource Accepted only when entering waiting; leaving waiting clears it.
+	WakeSource *string `json:"wake_source,omitempty"`
 }
 
 // WorkItemUpdateRequest defines model for WorkItemUpdateRequest.
 type WorkItemUpdateRequest struct {
-	Description        *string           `json:"description,omitempty"`
-	ExpectedVersion    int64             `json:"expected_version"`
-	Priority           *WorkItemPriority `json:"priority,omitempty"`
-	ReferencedActorIds *[]Id             `json:"referenced_actor_ids,omitempty"`
-	Title              *string           `json:"title,omitempty"`
+	// ClearSnooze When true, clears snoozed_until on the Work Item.
+	ClearSnooze     *bool   `json:"clear_snooze,omitempty"`
+	Description     *string `json:"description,omitempty"`
+	ExpectedVersion int64   `json:"expected_version"`
+
+	// ExternalLinks Replaces the Work Item's structured external links.
+	ExternalLinks      *[]WorkItemExternalLink `json:"external_links,omitempty"`
+	Priority           *WorkItemPriority       `json:"priority,omitempty"`
+	ReferencedActorIds *[]Id                   `json:"referenced_actor_ids,omitempty"`
+
+	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	SnoozedUntil *Timestamp `json:"snoozed_until,omitempty"`
+	Title        *string    `json:"title,omitempty"`
+
+	// WaitReason Updates the waiting reason while state is waiting; an empty string clears it.
+	WaitReason *string `json:"wait_reason,omitempty"`
+
+	// WakeSource Updates the wake source while state is waiting; an empty string clears it.
+	WakeSource *string `json:"wake_source,omitempty"`
 }
 
 // WorkItemVersionRequest defines model for WorkItemVersionRequest.
@@ -14406,6 +14663,15 @@ type UploadTenantDocumentParams struct {
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
+// GetNeedsYouInboxParams defines parameters for GetNeedsYouInbox.
+type GetNeedsYouInboxParams struct {
+	// IncludeSnoozed When false, omits currently snoozed items from the returned lists while still reporting snoozed count. Defaults to true.
+	IncludeSnoozed *bool `form:"include_snoozed,omitempty" json:"include_snoozed,omitempty"`
+
+	// Limit Maximum items returned per category (1 to 200, default 100).
+	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
 // ListPocketNotesParams defines parameters for ListPocketNotes.
 type ListPocketNotesParams struct {
 	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -14863,6 +15129,12 @@ type CreateTenantDocumentJSONRequestBody = DocumentCreateRequest
 
 // UploadTenantDocumentMultipartRequestBody defines body for UploadTenantDocument for multipart/form-data ContentType.
 type UploadTenantDocumentMultipartRequestBody = DocumentUploadRequest
+
+// SnoozeNeedsYouInboxItemJSONRequestBody defines body for SnoozeNeedsYouInboxItem for application/json ContentType.
+type SnoozeNeedsYouInboxItemJSONRequestBody = NeedsYouInboxSnoozeRequest
+
+// UnsnoozeNeedsYouInboxItemJSONRequestBody defines body for UnsnoozeNeedsYouInboxItem for application/json ContentType.
+type UnsnoozeNeedsYouInboxItemJSONRequestBody = NeedsYouInboxUnsnoozeRequest
 
 // CreateLocalComputerEnrollmentJSONRequestBody defines body for CreateLocalComputerEnrollment for application/json ContentType.
 type CreateLocalComputerEnrollmentJSONRequestBody = LocalComputerEnrollmentCreateRequest

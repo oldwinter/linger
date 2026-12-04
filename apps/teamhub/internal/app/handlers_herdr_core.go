@@ -275,6 +275,12 @@ func (a *App) callOwnerHerdrCore(
 		a.writeHerdrCoreGatewayError(c, "herdr-core "+toolName, err)
 		return nil, false
 	}
+	switch toolName {
+	case "send", "keys", "interrupt", "kill", "rm":
+		if address, ok := args["address"].(string); ok && strings.TrimSpace(address) != "" && a.needsYouInbox != nil {
+			_ = a.needsYouInbox.ClearHerdrCoreTerminalAlert(c.Request.Context(), tenantID, computerID, address)
+		}
+	}
 	return result, true
 }
 

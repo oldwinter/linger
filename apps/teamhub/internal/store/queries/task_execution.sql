@@ -125,6 +125,8 @@ RETURNING *;
 UPDATE work_items
 SET state=sqlc.arg(work_item_state)::text,
     resolution=NULL,
+    wait_reason=CASE WHEN sqlc.arg(work_item_state)::text='waiting' THEN wait_reason ELSE NULL END,
+    wake_source=CASE WHEN sqlc.arg(work_item_state)::text='waiting' THEN wake_source ELSE NULL END,
     task_source_key=sqlc.narg(source_key)::text,
     quiet=sqlc.arg(quiet)::boolean,
     task_execution_generation=sqlc.arg(generation)::bigint,
@@ -295,6 +297,8 @@ WHERE id=$1 AND task_id=$2 AND generation=$3;
 UPDATE work_items
 SET state=sqlc.arg(work_item_state)::text,
     resolution=sqlc.narg(resolution)::text,
+    wait_reason=CASE WHEN sqlc.arg(work_item_state)::text='waiting' THEN wait_reason ELSE NULL END,
+    wake_source=CASE WHEN sqlc.arg(work_item_state)::text='waiting' THEN wake_source ELSE NULL END,
     task_execution_status=sqlc.arg(next_status)::text,
     task_execution_reason_code=sqlc.narg(reason_code)::text,
     task_execution_revision=task_execution_revision+1,

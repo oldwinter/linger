@@ -93,7 +93,8 @@ func loadItems(ctx context.Context, queries *store.Queries, records []store.Work
 			ID: record.ID, TenantID: record.TenantID, Number: record.Number, Kind: record.Kind,
 			Title: record.Title, Description: record.Description, Priority: record.Priority,
 			State: record.State, Version: record.Version,
-			CreatedBy: actorMap[record.CreatedByActorID], UpdatedBy: actorMap[record.UpdatedByActorID],
+			ExternalLinks: DecodeExternalLinks(record.ExternalLinks),
+			CreatedBy:     actorMap[record.CreatedByActorID], UpdatedBy: actorMap[record.UpdatedByActorID],
 			ReferencedActors:     nonNilActors(referenceMap[record.ID]),
 			Assignees:            nonNilAssignments(assignmentMap[record.ID]),
 			ExplicitAccessGrants: nonNilAccessGrants(grantMap[record.ID]),
@@ -102,6 +103,16 @@ func loadItems(ctx context.Context, queries *store.Queries, records []store.Work
 		}
 		if record.Resolution.Valid {
 			item.Resolution = &record.Resolution.String
+		}
+		if record.WaitReason.Valid {
+			item.WaitReason = &record.WaitReason.String
+		}
+		if record.WakeSource.Valid {
+			item.WakeSource = &record.WakeSource.String
+		}
+		if record.SnoozedUntil.Valid {
+			snoozedAt := record.SnoozedUntil.Time
+			item.SnoozedUntil = &snoozedAt
 		}
 		if record.ArchivedAt.Valid {
 			item.ArchivedAt = &record.ArchivedAt.Time

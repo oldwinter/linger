@@ -8,6 +8,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskdelegation"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
 
@@ -64,10 +65,20 @@ func (a *App) checkAgentTask(c *gin.Context) {
 	} else {
 		tasks := make([]teamhubagentapi.AgentTaskSummary, 0, len(result.Tasks))
 		for _, task := range result.Tasks {
-			tasks = append(tasks, teamhubagentapi.AgentTaskSummary{
+			summary := teamhubagentapi.AgentTaskSummary{
 				TaskId: task.TaskID, Name: task.Name, Status: teamhubagentapi.AgentTaskStatus(task.Status),
 				Reason: optionalTaskReason(task.ReasonCode), CreatedAt: task.CreatedAt, UpdatedAt: task.UpdatedAt,
-			})
+				WaitReason: task.WaitReason, WakeSource: task.WakeSource, SnoozedUntil: task.SnoozedUntil,
+			}
+			if task.State != "" {
+				state := teamhubagentapi.WorkItemState(task.State)
+				summary.State = &state
+			}
+			if len(task.ExternalLinks) > 0 {
+				links := agentExternalLinksToAPI(task.ExternalLinks)
+				summary.ExternalLinks = &links
+			}
+			tasks = append(tasks, summary)
 		}
 		response.Tasks = &tasks
 	}
@@ -80,8 +91,17 @@ func agentTaskDetail(task taskdelegation.TaskDetail) *teamhubagentapi.AgentTaskD
 		TaskId: task.TaskID, Name: task.Name, Status: teamhubagentapi.AgentTaskStatus(task.Status),
 		Reason: optionalTaskReason(task.ReasonCode), OriginRoomId: task.OriginRoomID, WorkRoomId: task.WorkRoomID,
 		CreatedAt: task.CreatedAt, StatusSince: task.StatusSince, QueuedMessageCount: task.QueuedMessageCount,
+		WaitReason: task.WaitReason, WakeSource: task.WakeSource, SnoozedUntil: task.SnoozedUntil,
 		RecentActivity:   make([]teamhubagentapi.AgentTaskActivity, 0, len(task.RecentActivity)),
 		PendingApprovals: make([]teamhubagentapi.AgentTaskPendingApproval, 0, len(task.PendingApprovals)),
+	}
+	if task.State != "" {
+		state := teamhubagentapi.WorkItemState(task.State)
+		detail.State = &state
+	}
+	if len(task.ExternalLinks) > 0 {
+		links := agentExternalLinksToAPI(task.ExternalLinks)
+		detail.ExternalLinks = &links
 	}
 	for _, activity := range task.RecentActivity {
 		detail.RecentActivity = append(detail.RecentActivity, teamhubagentapi.AgentTaskActivity{
@@ -152,6 +172,86 @@ func (a *App) stopAgentTask(c *gin.Context) {
 	c.JSON(http.StatusOK, teamhubagentapi.AgentStopTaskResponse{
 		Accepted: true, TaskId: result.TaskID, Status: result.Status, DuplicateRequest: result.Replay,
 	})
+}
+
+// updateAgentTask updates a delegated Task's waiting-state metadata and external links.
+func (a *App) updateAgentTask(c *gin.Context) {
+	token, ok := a.agentCommandBearer(c)
+	if !ok {
+		return
+	}
+	var request teamhubagentapi.AgentUpdateTaskRequest
+	body := http.MaxBytesReader(c.Writer, c.Request.Body, agentTaskRequestMaxBytes)
+	if err := decodeStrictJSON(body, &request, "request body must contain one JSON object"); err != nil {
+		a.writeInvalidAgentTask(c)
+		return
+	}
+	input := taskdelegation.UpdateInput{
+		InvocationID: request.InvocationId,
+		TaskID:       request.TaskId,
+		WaitReason:   request.WaitReason,
+		WakeSource:   request.WakeSource,
+	}
+	if request.State != nil {
+		state := string(*request.State)
+		input.State = &state
+	}
+	if request.ExternalLinks != nil {
+		links := agentExternalLinksToDomain(*request.ExternalLinks)
+		input.ExternalLinks = &links
+	}
+	result, err := a.taskDelegation.Update(c.Request.Context(), token, input)
+	if a.writeAgentTaskError(c, err) {
+		return
+	}
+	c.JSON(http.StatusOK, teamhubagentapi.AgentUpdateTaskResponse{
+		Accepted:         true,
+		TaskId:           result.TaskID,
+		State:            teamhubagentapi.WorkItemState(result.State),
+		WaitReason:       result.WaitReason,
+		WakeSource:       result.WakeSource,
+		ExternalLinks:    agentExternalLinksToAPI(result.ExternalLinks),
+		DuplicateRequest: result.Replay,
+	})
+}
+
+func agentExternalLinksToDomain(links []teamhubagentapi.WorkItemExternalLink) []workitem.ExternalLink {
+	values := make([]workitem.ExternalLink, 0, len(links))
+	for _, link := range links {
+		item := workitem.ExternalLink{
+			Kind:  string(link.Kind),
+			Label: link.Label,
+		}
+		if link.Url != nil {
+			item.URL = *link.Url
+		}
+		if link.Ref != nil {
+			item.Ref = *link.Ref
+		}
+		if link.Status != nil {
+			item.Status = *link.Status
+		}
+		if link.Summary != nil {
+			item.Summary = *link.Summary
+		}
+		values = append(values, item)
+	}
+	return values
+}
+
+func agentExternalLinksToAPI(links []workitem.ExternalLink) []teamhubagentapi.WorkItemExternalLink {
+	values := make([]teamhubagentapi.WorkItemExternalLink, 0, len(links))
+	for _, link := range links {
+		values = append(values, teamhubagentapi.WorkItemExternalLink{
+			Kind:    teamhubagentapi.WorkItemExternalLinkKind(link.Kind),
+			Label:   link.Label,
+			Url:     optionalNonEmptyString(link.URL),
+			Ref:     optionalNonEmptyString(link.Ref),
+			Status:  optionalNonEmptyString(link.Status),
+			Summary: optionalNonEmptyString(link.Summary),
+		})
+	}
+	return values
 }
 
 func (a *App) writeInvalidAgentTask(c *gin.Context) {

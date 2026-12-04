@@ -826,6 +826,26 @@ type GmailCanvasDraftLease struct {
 	ExpiresAt    pgtype.Timestamptz `json:"expires_at"`
 }
 
+type HerdrCoreTerminalAlert struct {
+	ComputerID   string             `json:"computer_id"`
+	Address      string             `json:"address"`
+	TenantID     string             `json:"tenant_id"`
+	OwnerActorID string             `json:"owner_actor_id"`
+	Machine      string             `json:"machine"`
+	Turn         int64              `json:"turn"`
+	StatusMs     int64              `json:"status_ms"`
+	App          string             `json:"app"`
+	Name         string             `json:"name"`
+	Cwd          string             `json:"cwd"`
+	Title        string             `json:"title"`
+	RoomID       string             `json:"room_id"`
+	WorkItemID   string             `json:"work_item_id"`
+	BlockKind    string             `json:"block_kind"`
+	BlockReason  string             `json:"block_reason"`
+	Tail         string             `json:"tail"`
+	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
+}
+
 type LocalBenchmarkSubmission struct {
 	ID                          string             `json:"id"`
 	SubmittedAt                 pgtype.Timestamptz `json:"submitted_at"`
@@ -1308,6 +1328,16 @@ type MobileRelayNode struct {
 	Position   int32              `json:"position"`
 	CreatedAt  pgtype.Timestamptz `json:"created_at"`
 	PublicOnly bool               `json:"public_only"`
+}
+
+type NeedsYouInboxSnooze struct {
+	TenantID     string             `json:"tenant_id"`
+	ActorID      string             `json:"actor_id"`
+	ItemKind     string             `json:"item_kind"`
+	ItemID       string             `json:"item_id"`
+	SnoozedUntil pgtype.Timestamptz `json:"snoozed_until"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
 }
 
 type PairedPhone struct {
@@ -2284,6 +2314,10 @@ type WorkItem struct {
 	TaskLeaseGeneration           pgtype.Int8        `json:"task_lease_generation"`
 	TaskLeaseExpiresAt            pgtype.Timestamptz `json:"task_lease_expires_at"`
 	Quiet                         bool               `json:"quiet"`
+	WaitReason                    pgtype.Text        `json:"wait_reason"`
+	WakeSource                    pgtype.Text        `json:"wake_source"`
+	SnoozedUntil                  pgtype.Timestamptz `json:"snoozed_until"`
+	ExternalLinks                 []byte             `json:"external_links"`
 }
 
 type WorkItemAccessGrant struct {

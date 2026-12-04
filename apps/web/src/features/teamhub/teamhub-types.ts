@@ -421,6 +421,7 @@ export type TeamHubInvalidationResource =
   | "work-items"
   | "document"
   | "document-access"
+  | "herdr-core"
   | "local-models"
   | "local-speech"
   | "local-tts";
@@ -492,3 +493,21 @@ export type TeamHubVoiceLiveAudioStats =
   components["schemas"]["VoiceLiveAudioStats"];
 export type TeamHubVoiceLiveRuntimeEvent =
   components["schemas"]["VoiceLiveRuntimeEvent"];
+export type TeamHubWorkItemExternalLink =
+  components["schemas"]["WorkItemExternalLink"];
+export type TeamHubWorkItemExternalLinkKind =
+  components["schemas"]["WorkItemExternalLinkKind"];
+export type TeamHubNeedsYouInbox =
+  components["schemas"]["NeedsYouInboxResponse"];
+export type TeamHubNeedsYouCounts =
+  components["schemas"]["NeedsYouInboxCounts"];
+export type TeamHubNeedsYouDecisionItem =
+  components["schemas"]["NeedsYouInboxDecisionItem"];
+export type TeamHubNeedsYouWorkItemEntry =
+  components["schemas"]["NeedsYouInboxWorkItemEntry"];
+export type TeamHubNeedsYouHerdrTerminalItem =
+  components["schemas"]["NeedsYouInboxHerdrTerminalItem"];
+export type TeamHubNeedsYouItemKind =
+  components["schemas"]["NeedsYouInboxItemKind"];
+export type TeamHubNeedsYouSnoozeResponse =
+  components["schemas"]["NeedsYouInboxSnoozeResponse"];

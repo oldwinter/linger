@@ -2,6 +2,7 @@
 -- Only the Meta of the Task's origin Room sees and manages it, so
 -- a Task is addressed by its Agent and its origin Room together.
 SELECT item.id AS task_id,item.tenant_id,item.title,item.created_at,
+       item.state,item.wait_reason,item.wake_source,item.snoozed_until,item.external_links,
        item.task_execution_generation::bigint AS generation,
        sqlc.arg(origin_room_id)::text AS origin_room_id,
        COALESCE(work_room.room_id,'')::text AS work_room_id
@@ -23,6 +24,7 @@ WHERE item.id=sqlc.arg(task_id)::text
 
 -- name: ListDelegatedTasksForCoordinator :many
 SELECT item.id AS task_id,item.title,item.created_at,
+       item.state,item.wait_reason,item.wake_source,item.snoozed_until,item.external_links,
        COALESCE(item.task_execution_status,'')::text AS status,
        COALESCE(item.task_execution_reason_code,'')::text AS reason_code,
        item.task_execution_updated_at::timestamptz AS updated_at
@@ -76,6 +78,10 @@ LIMIT 1;
 UPDATE work_items
 SET task_execution_status=sqlc.arg(next_status)::text,
     task_execution_reason_code=sqlc.narg(reason_code)::text,
+    state=CASE WHEN sqlc.arg(next_status)::text='running' AND state='waiting' THEN 'in_progress' ELSE state END,
+    wait_reason=CASE WHEN sqlc.arg(next_status)::text='running' AND state='waiting' THEN NULL ELSE wait_reason END,
+    wake_source=CASE WHEN sqlc.arg(next_status)::text='running' AND state='waiting' THEN NULL ELSE wake_source END,
+    snoozed_until=CASE WHEN sqlc.arg(next_status)::text='running' AND state='waiting' THEN NULL ELSE snoozed_until END,
     task_execution_revision=task_execution_revision+1,
     task_execution_updated_at=clock_timestamp(),
     task_next_reconcile_at=clock_timestamp(),

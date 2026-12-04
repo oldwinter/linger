@@ -33,7 +33,9 @@ export interface DrawerStatusOption {
 /** Maps a Work Item's state and resolution to its Dashboard column. */
 export function dashboardColumnFor(item: TeamHubWorkItem): DashboardColumnId {
   if (item.state === "open") return "todo";
-  if (item.state === "in_progress") return "in-progress";
+  if (item.state === "in_progress" || item.state === "waiting") {
+    return "in-progress";
+  }
   return item.resolution === "completed" ? "done" : "closed";
 }
 
@@ -92,13 +94,15 @@ export function drawerStatusOptions(
       ? [
           { state: "open" },
           { state: "in_progress" },
+          { state: "waiting" },
           { resolution: "completed", state: "resolved" },
           { resolution: "not_planned", state: "resolved" },
         ]
-      : item.state === "in_progress"
+      : item.state === "in_progress" || item.state === "waiting"
         ? [
             { state: "open" },
             { state: "in_progress" },
+            { state: "waiting" },
             { resolution: "completed", state: "resolved" },
             { resolution: "not_planned", state: "resolved" },
           ]
@@ -130,6 +134,7 @@ function statusOptionLabel(
 ): string {
   if (state === "open") return t(vm.statusTodo);
   if (state === "in_progress") return t(vm.statusInProgress);
+  if (state === "waiting") return t(vm.statusWaiting);
   if (resolution === "completed" || !resolution) return t(vm.statusDone);
   if (resolution === "failed") return t(vm.statusClosedFailed);
   if (resolution === "duplicate") return t(vm.statusClosedDuplicate);

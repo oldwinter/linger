@@ -60,6 +60,7 @@ const invalidationResources = {
   directory: true,
   document: true,
   "document-access": true,
+  "herdr-core": true,
   "local-models": true,
   "local-speech": true,
   "local-tts": true,

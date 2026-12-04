@@ -57,7 +57,7 @@ func taskContextBlocked(tool string) bool {
 	switch tool {
 	case "send_message", "send_message_sequence", "send_direct_message", "hand_off_to_room", "send_emoji", "ask_user", "show_fragment",
 		"create_document", "create_room", "create_team_md",
-		"create_task", "check_task", "send_task", "stop_task",
+		"create_task", "check_task", "send_task", "stop_task", "update_task",
 		"list_proactive_subscriptions", "drop_proactive_subscription":
 		return true
 	}
@@ -199,7 +199,7 @@ func authorizeAgentPrincipal(ctx context.Context, tx pgx.Tx, token, action strin
 		return Authorization{}, ErrTaskContextForbidden
 	}
 	// Delegated Tasks belong to the caller's Room Context.
-	if (action == "create_task" || action == "check_task" || action == "send_task" || action == "stop_task") &&
+	if (action == "create_task" || action == "check_task" || action == "send_task" || action == "stop_task" || action == "update_task") &&
 		(target.Kind != "room" || i.RoomID == "") {
 		return Authorization{}, ErrForbidden
 	}
@@ -220,7 +220,7 @@ func authorizeAgentPrincipal(ctx context.Context, tx pgx.Tx, token, action strin
 // service independently enforces the action's current permissions.
 func businessAction(action string) bool {
 	switch action {
-	case "apply_document_semantic_mutation", "ask_user", "check_task", "create_document", "create_task", "create_room", "create_routine", "create_team_md", "delete_routine", "enable_routine", "get_document_comment_thread", "hand_off_to_room", "list_available_agents", "list_routines", "pause_routine", "replace_document_comment_text", "reply_document_comment", "run_routine", "send_direct_message", "send_emoji", "send_message", "send_message_sequence", "send_task", "show_fragment", "stop_task", "update_routine", "upload_artifact_tree", "upload_artifacts",
+	case "apply_document_semantic_mutation", "ask_user", "check_task", "create_document", "create_task", "create_room", "create_routine", "create_team_md", "delete_routine", "enable_routine", "get_document_comment_thread", "hand_off_to_room", "list_available_agents", "list_routines", "pause_routine", "replace_document_comment_text", "reply_document_comment", "run_routine", "send_direct_message", "send_emoji", "send_message", "send_message_sequence", "send_task", "show_fragment", "stop_task", "update_routine", "update_task", "upload_artifact_tree", "upload_artifacts",
 		"add_room_member", "create_agent", "get_agent", "update_agent", "list_connected_apps", "search_app_tools", "execute_app_tool", "manage_auto_reminders",
 		"get_personal_profile", "write_personal_profile", "start_personal_profile_build", "get_account_profile", "update_account_profile",
 		"request_browser_connection", "read_computer_permissions", "request_computer_permission", "web_search",
@@ -276,7 +276,7 @@ func businessCapability(i Authorization, action string) bool {
 		// From an Agent's Meta in a Room; the service requires its direct chat
 		// with its represented Human (AnotherMe) or Sponsor (General Agent).
 		return i.ParticipantTaskID == "" && i.Target.Kind == "room" && i.RoomID != ""
-	case "create_task", "check_task", "send_task", "stop_task", "create_room", "create_team_md", "show_fragment":
+	case "create_task", "check_task", "send_task", "stop_task", "update_task", "create_room", "create_team_md", "show_fragment":
 		return i.ParticipantTaskID == "" && i.Target.Kind != "document"
 	case "get_document_comment_thread", "reply_document_comment", "replace_document_comment_text":
 		return i.Target.Kind == "document"
