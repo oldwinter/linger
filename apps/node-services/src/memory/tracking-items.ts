@@ -480,7 +480,17 @@ export function trackingSessionPath(logicalPath: string): string {
     throw new Error(`Not a Session path: ${logicalPath}`);
   return relative;
 }
-export function teamHubTrackingItemStore(): TrackingItemStore {
+const MAX_TRACKING_LIST_PAGES = 500;
+
+function trackingRequestSignal(signal?: AbortSignal): AbortSignal {
+  return signal
+    ? AbortSignal.any([signal, AbortSignal.timeout(30_000)])
+    : AbortSignal.timeout(30_000);
+}
+
+export function teamHubTrackingItemStore(
+  options: { signal?: AbortSignal } = {},
+): TrackingItemStore {
   const access = teamHubContentAccess();
   const client = createTeamHubTrackingItemClient({
     baseUrl: access.baseUrl,
@@ -490,37 +500,57 @@ export function teamHubTrackingItemStore(): TrackingItemStore {
   return {
     async list(owner) {
       const items: TrackingItem[] = [];
+      const seenCursors = new Set<string>();
       let cursor = "";
-      do {
+      for (
+        let pageIndex = 0;
+        pageIndex < MAX_TRACKING_LIST_PAGES;
+        pageIndex += 1
+      ) {
         const response = await client.list(
           owner.ownerActorId,
           { limit: 200, cursor, include_closed: true },
-          AbortSignal.timeout(30_000),
+          trackingRequestSignal(options.signal),
         );
-        if (!response.ok)
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => undefined);
           throw new Error(`Tracking Item list failed: ${response.status}`);
-        const page = (await response.json()) as S["TrackingItemPage"];
+        }
+        const page = (await response.json()) as Partial<S["TrackingItemPage"]>;
+        if (!Array.isArray(page.items)) {
+          throw new Error("Tracking Item list returned an invalid page");
+        }
         items.push(...page.items);
-        cursor = page.next_cursor;
-      } while (cursor);
-      return items;
+        const nextCursor =
+          typeof page.next_cursor === "string" ? page.next_cursor : "";
+        if (!nextCursor) return items;
+        if (nextCursor === cursor || seenCursors.has(nextCursor)) {
+          throw new Error("Tracking Item list pagination cursor repeated");
+        }
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
+      }
+      throw new Error("Tracking Item list exceeded maximum pagination pages");
     },
     async apply(owner, changes) {
       const response = await client.apply(
         owner.ownerActorId,
         changes,
-        AbortSignal.timeout(30_000),
+        trackingRequestSignal(options.signal),
       );
-      if (!response.ok)
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
         throw new Error(`Tracking Item command failed: ${response.status}`);
+      }
       return (await response.json()) as S["TrackingItemResult"];
     },
     async plan(owner, itemIds) {
       const response = await client.plan(
         owner.ownerActorId,
         { item_ids: [...itemIds] },
-        AbortSignal.timeout(30_000),
+        trackingRequestSignal(options.signal),
       );
+      await response.body?.cancel().catch(() => undefined);
       if (!response.ok)
         throw new Error(`Tracking Item plan failed: ${response.status}`);
     },

@@ -240,10 +240,10 @@ export const createTeamHubRuntimeStateClient = (
         ? AbortSignal.any([init.signal, timeoutSignal])
         : timeoutSignal;
       try {
-        const response = await Promise.race([
+        const response = await raceWithAbort(
           fetchRequest(input, { ...init, signal }),
-          rejectWhenAborted(signal),
-        ]);
+          signal,
+        );
         if (configRead) configRead.httpStatus = response.status;
         if (response.status >= 500 && attempt < attempts) {
           const isUpgradeFence =
@@ -583,10 +583,7 @@ const bufferResponse = async (
   if (!response.body) return response;
   let body: ArrayBuffer;
   try {
-    body = await Promise.race([
-      response.arrayBuffer(),
-      rejectWhenAborted(signal),
-    ]);
+    body = await raceWithAbort(response.arrayBuffer(), signal);
   } catch (error) {
     await response.body?.cancel().catch(() => undefined);
     throw error;
@@ -598,16 +595,35 @@ const bufferResponse = async (
   });
 };
 
-const rejectWhenAborted = (signal: AbortSignal): Promise<never> =>
-  new Promise((_, reject) => {
-    if (signal.aborted) {
+const raceWithAbort = <T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+): Promise<T> => {
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.reject(signal.reason);
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      cleanup();
       reject(signal.reason);
-      return;
-    }
-    signal.addEventListener("abort", () => reject(signal.reason), {
-      once: true,
-    });
+    };
+    const cleanup = () => {
+      signal.removeEventListener("abort", onAbort);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error: unknown) => {
+        cleanup();
+        reject(error);
+      },
+    );
   });
+};
 
 const parseRetryAfterMs = (header: string | null): number | undefined => {
   if (!header) return undefined;

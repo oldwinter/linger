@@ -197,8 +197,10 @@ export async function startMemoryService({
   const stop = async () => {
     scheduler.stop();
     await server.close();
+    await scheduler.idle();
     await wikiIndex.close();
     await chunkIndex.close();
+    await sessionFacts.close();
     await closeMemoryDatabase();
   };
   return {

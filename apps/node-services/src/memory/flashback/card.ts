@@ -48,9 +48,65 @@ const dailyItemSections = new Map<string, DailyItemKind>([
   [DAILY_REPORT_SECTIONS.tomorrowFocus, "focus"],
 ]);
 const suggestedFocus = `${SUGGESTED_FOCUS_LABEL}: `;
-/** A rendered source link and the space before it; its label escapes brackets. */
-const sourceLink = /\s*\[(?:\\.|[^\]\\])*\]\([^)]*\)/gu;
 const roomCitation = /\]\(teamhub:\/\/rooms\/([^/)\s]+)/gu;
+
+/**
+ * Strips rendered source links (`[label](target)`) and immediately preceding
+ * whitespace in linear time without regex backtracking on malformed brackets.
+ */
+function stripSourceLinks(text: string): string {
+  let out = "";
+  let cursor = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] !== "[") continue;
+    let closeBracket = -1;
+    for (let j = i + 1; j < text.length; j += 1) {
+      const ch = text[j]!;
+      if (ch === "\\") {
+        j += 1;
+        continue;
+      }
+      if (ch === "]") {
+        closeBracket = j;
+        break;
+      }
+    }
+    if (closeBracket < 0) break;
+    if (text[closeBracket + 1] !== "(") {
+      i = closeBracket;
+      continue;
+    }
+    const closeParen = text.indexOf(")", closeBracket + 2);
+    if (closeParen < 0) break;
+    let trimEnd = i;
+    while (trimEnd > cursor && /\s/u.test(text[trimEnd - 1]!)) trimEnd -= 1;
+    out += text.slice(cursor, trimEnd);
+    cursor = closeParen + 1;
+    i = closeParen;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+
+/** Unwraps `[label](target)` links to `label` in linear time. */
+function unwrapMarkdownLinks(text: string): string {
+  let out = "";
+  let cursor = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] !== "[") continue;
+    const closeBracket = text.indexOf("]", i + 1);
+    if (closeBracket < 0) break;
+    if (closeBracket === i + 1 || text[closeBracket + 1] !== "(") {
+      i = closeBracket;
+      continue;
+    }
+    const closeParen = text.indexOf(")", closeBracket + 2);
+    if (closeParen < 0) break;
+    out += text.slice(cursor, i) + text.slice(i + 1, closeBracket);
+    cursor = closeParen + 1;
+    i = closeParen;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
 
 /**
  * Reads a meeting's Session page from the fixed sections every Session page
@@ -95,7 +151,7 @@ export function dailyReport(
     if (!kind) continue;
     for (const item of topBullets(section.text)) {
       if (kind === "focus" && item.startsWith(suggestedFocus)) continue;
-      const text = clean(item.replace(sourceLink, ""));
+      const text = clean(stripSourceLinks(item));
       if (!text) continue;
       items.push({
         kind,
@@ -183,9 +239,7 @@ function fieldItems(
 }
 
 function clean(text: string) {
-  return text
-    .replace(/\[R\d+\]/gu, "")
-    .replace(/\[([^\]]+)\]\([^)]*\)/gu, "$1")
+  return unwrapMarkdownLinks(text.replace(/\[R\d+\]/gu, ""))
     .replace(/\*\*/gu, "")
     .replace(/\s+/gu, " ")
     .trim();

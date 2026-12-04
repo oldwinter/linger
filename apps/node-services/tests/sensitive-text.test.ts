@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { redactSensitiveText } from "../src/sensitive-text.js";
+import {
+  truncateUtf16,
+  truncateUtf16WithEllipsis,
+} from "../src/text-truncate.js";
 
 describe("redactSensitiveText", () => {
   it("redacts PEM private keys, Bearer/Basic auth headers, and full cookie headers", () => {
@@ -75,5 +79,51 @@ describe("redactSensitiveText", () => {
     expect(redactSensitiveText("Set-Cookie: Basic bar; HttpOnly")).toBe(
       "Set-Cookie: [Redacted]",
     );
+  });
+
+  it("redacts JSON array cookie/authorization values and non-HTTP or empty-user credential URLs", () => {
+    const token = "secret" + "-header-" + "999";
+    const jsonPayload = JSON.stringify({
+      "set-cookie": ["sid=abc; HttpOnly", "csrf=xyz"],
+      "proxy-authorization": ["Basic " + "dXNlcjpwYXNz"],
+      authorization: ["Bearer " + token],
+    });
+    const redactedJson = redactSensitiveText(jsonPayload);
+    expect(redactedJson).not.toContain("sid=abc");
+    expect(redactedJson).not.toContain("csrf=xyz");
+    expect(redactedJson).not.toContain("dXNlcjpwYXNz");
+    expect(redactedJson).not.toContain(token);
+
+    const pgUrl =
+      "postgres://" + "admin" + ":" + "p4ssw0rd" + "@db.internal:5432/app";
+    const wssUrl = "wss://" + "svc" + ":" + "wssecret" + "@relay.internal/ws";
+    const patUrl =
+      "https://" + ":" + "pat_value_123" + "@git.example.test/repo.git";
+    const redactedUrls = redactSensitiveText(`${pgUrl} ${wssUrl} ${patUrl}`);
+    expect(redactedUrls).toBe(
+      "postgres://[Redacted]:[Redacted]@db.internal:5432/app wss://[Redacted]:[Redacted]@relay.internal/ws https://[Redacted]:[Redacted]@git.example.test/repo.git",
+    );
+
+    // Pathological unclosed bracketed value stays strictly linear.
+    const startedAt = performance.now();
+    const unclosed = `"set-cookie": [` + "a".repeat(30_000);
+    expect(redactSensitiveText(unclosed)).toContain('"set-cookie"');
+    expect(performance.now() - startedAt).toBeLessThan(200);
+  });
+});
+
+describe("UTF-16 surrogate-safe truncation", () => {
+  it("never leaves a trailing lone high surrogate at truncation boundaries", () => {
+    const emoji = "😀";
+    const text = `ab${emoji}cd`;
+    // Index 2 is high surrogate, index 3 is low surrogate.
+    expect(truncateUtf16(text, 3)).toBe("ab");
+    expect(truncateUtf16(text, 4)).toBe(`ab${emoji}`);
+    expect(truncateUtf16(text, 0)).toBe("");
+
+    expect(truncateUtf16WithEllipsis(text, 4)).toBe("ab…");
+    expect(truncateUtf16WithEllipsis(text, 5)).toBe(`ab${emoji}…`);
+    expect(truncateUtf16WithEllipsis(text, 1)).toBe("…");
+    expect(truncateUtf16WithEllipsis(text, 0)).toBe("");
   });
 });

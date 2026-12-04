@@ -6,6 +6,7 @@ import {
   PERSONAL_WIKI_ENTITY_TYPES,
   type PersonalWikiNodeTypeId,
 } from "./personal-wiki-node-types.js";
+import { truncateUtf16WithEllipsis } from "../text-truncate.js";
 
 /**
  * A read-only index of the existing durable pages: routing tasks see it (or
@@ -138,9 +139,7 @@ function text(value: unknown): string {
 }
 
 function clip(value: string): string {
-  return value.length > MAX_SUMMARY_CHARS
-    ? `${value.slice(0, MAX_SUMMARY_CHARS - 1)}…`
-    : value;
+  return truncateUtf16WithEllipsis(value, MAX_SUMMARY_CHARS);
 }
 
 function escapeRegExp(value: string): string {

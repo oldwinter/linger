@@ -625,6 +625,54 @@ describe("TeamHub Execution Context store", () => {
       ).not.toThrow();
     }
   });
+
+  it("chains a fresh read when claimByKey(key, true, 'work', stateRevision) collides with an older pending bind", async () => {
+    let releaseFirst!: (value: RuntimeContext) => void;
+    let calls = 0;
+    const store = await startedStore({
+      getContext: vi.fn(async () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise<RuntimeContext>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return { ...runtimeContext("active"), state_revision: "2" };
+      }),
+    });
+    try {
+      const key = runtimeContext("active").context_key;
+      const firstClaim = store.claimByKey(key);
+      await vi.waitFor(() => expect(releaseFirst).toBeDefined());
+      const secondClaim = store.claimByKey(key, true, "work", "2");
+      releaseFirst({ ...runtimeContext("suspended"), state_revision: "1" });
+      await firstClaim;
+      const refreshed = await secondClaim;
+      expect(refreshed?.targetResidency).toBe("active");
+      expect(calls).toBe(2);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("does not repopulate cache when setTargetResidency settles after close()", async () => {
+    let releaseUpdate!: (value: RuntimeContext) => void;
+    const store = await startedStore({
+      getContext: vi.fn(async () => runtimeContext("suspended")),
+      setContextResidency: vi.fn(
+        () =>
+          new Promise<RuntimeContext>((resolve) => {
+            releaseUpdate = resolve;
+          }),
+      ),
+    });
+    const updating = store.setTargetResidency(roomRef, "active");
+    await vi.waitFor(() => expect(releaseUpdate).toBeDefined());
+    await store.close();
+    releaseUpdate(runtimeContext("active"));
+    await updating;
+    expect(store.cached(roomRef)).toBeNull();
+  });
 });
 
 const startedStore = async (

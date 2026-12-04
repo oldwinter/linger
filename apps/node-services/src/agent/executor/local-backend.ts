@@ -437,8 +437,15 @@ async function activateLocalContextRuntime(
     // the View between choosing it and the Computer admitting it.
     let viewTail = Promise.resolve();
     const viewController = new AbortController();
+    cleanup.push({
+      run: async () => {
+        if (activeRelayRun) options.mcpRelay.revoke(activeRelayRun);
+        activeRelayRun = null;
+        activeRunContext = null;
+      },
+    });
     const withContextView = <T>(
-      operation: () => Promise<T>,
+      operation: (queuedSignal: AbortSignal) => Promise<T>,
       signal?: AbortSignal,
     ): Promise<T> => {
       const queuedSignal = AbortSignal.any([
@@ -450,7 +457,7 @@ async function activateLocalContextRuntime(
         .catch(() => undefined)
         .then(() => {
           queuedSignal.throwIfAborted();
-          return operation();
+          return operation(queuedSignal);
         });
       viewTail = queued.then(
         () => undefined,
@@ -463,8 +470,7 @@ async function activateLocalContextRuntime(
       viewPlan: RuntimeViewPlan,
       signal?: AbortSignal,
     ): Promise<void> =>
-      withContextView(async () => {
-        const synchronizeSignal = signal ?? request.signal;
+      withContextView(async (synchronizeSignal) => {
         const startedAt = now();
         // CLI files and the View snapshot are independent. Drain both
         // branches before returning, including when either one fails.
@@ -526,10 +532,16 @@ async function activateLocalContextRuntime(
         }
       }, signal);
     const runResources: RemoteContextRunResourceResolver = {
-      withContextView,
+      withContextView: (operation, signal) =>
+        withContextView(() => operation(), signal),
       currentContextViewRef: contextViewRef,
       async resolve(context, signal): Promise<LocalRunResources> {
-        signal?.throwIfAborted();
+        const resolveSignal = AbortSignal.any([
+          request.signal,
+          viewController.signal,
+          ...(signal ? [signal] : []),
+        ]);
+        resolveSignal.throwIfAborted();
         if (
           !activeRunContext ||
           activeRunContext.runId !== context.executionRunRef
@@ -538,7 +550,10 @@ async function activateLocalContextRuntime(
             "Local Context Run resources require the active Shell Run",
           );
         }
-        if (activeRelayRun) options.mcpRelay.revoke(activeRelayRun);
+        if (activeRelayRun) {
+          options.mcpRelay.revoke(activeRelayRun);
+          activeRelayRun = null;
+        }
         const relayRun = contextRunIdentity(
           contextIdentity,
           context.executionRunRef,
@@ -547,8 +562,17 @@ async function activateLocalContextRuntime(
           request.ref.agentId,
           externalHttpMcps,
           options.teamhubFiles,
-          signal,
+          resolveSignal,
         );
+        resolveSignal.throwIfAborted();
+        if (
+          !activeRunContext ||
+          activeRunContext.runId !== context.executionRunRef
+        ) {
+          throw new Error(
+            "Local Context Run resources require the active Shell Run",
+          );
+        }
         const descriptors: readonly LocalMcpRelayDescriptor[] =
           relayServers.length === 0
             ? []
@@ -556,19 +580,12 @@ async function activateLocalContextRuntime(
                 run: relayRun,
                 expiresAt: new Date(now() + relayCapabilityTtlMs).toISOString(),
                 servers: relayServers,
-                signal,
+                signal: resolveSignal,
               });
         activeRelayRun = relayServers.length === 0 ? null : relayRun;
         return { mcp_servers: [...descriptors] };
       },
     };
-    cleanup.push({
-      run: async () => {
-        if (activeRelayRun) options.mcpRelay.revoke(activeRelayRun);
-        activeRelayRun = null;
-        activeRunContext = null;
-      },
-    });
 
     const runtime: RuntimeConfig = {
       type: request.runtime.placement.runtimeType,

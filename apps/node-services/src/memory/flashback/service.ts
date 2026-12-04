@@ -1,6 +1,11 @@
+import { isNodeError, isRecord } from "@linger/service-kit";
 import { loadWikiGraphSubjectsForActor } from "../collector.js";
 import { withDirectoryLock } from "../filesystem-lock.js";
-import { markMemoryChanged, readJsonFile, writeJsonFile } from "../fs-utils.js";
+import {
+  markMemoryChanged,
+  readJsonFile,
+  writeAtomicJsonFile,
+} from "../fs-utils.js";
 import { buildWikiGraph, type StoredWikiGraph } from "../graph/build.js";
 import { entityNamePatterns } from "../graph/inferred-edges.js";
 import { indexedWikiRevision, readIndexedWiki } from "../wiki-index.js";
@@ -23,6 +28,39 @@ import {
 const HISTORY_FILE = "flashback-history.json";
 const HISTORY_DAYS = 30;
 const SUBJECT_TTL_MS = 5 * 60_000;
+const MAX_CACHE_ENTRIES = 128;
+
+function parseFlashbackHistory(value: unknown): FlashbackRecord[] {
+  if (!Array.isArray(value)) return [];
+  const records: FlashbackRecord[] = [];
+  for (const item of value) {
+    if (
+      !isRecord(item) ||
+      typeof item.episode !== "string" ||
+      typeof item.at !== "string" ||
+      !Number.isFinite(Date.parse(item.at))
+    ) {
+      continue;
+    }
+    records.push({
+      episode: item.episode,
+      at: item.at,
+      ...(typeof item.cue === "string" ? { cue: item.cue } : {}),
+      ...(typeof item.roomId === "string" ? { roomId: item.roomId } : {}),
+    });
+  }
+  return records;
+}
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
+  if (map.has(key)) map.delete(key);
+  while (map.size >= max) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  map.set(key, value);
+}
 
 /**
  * Serves flashback suggestions for one represented Human. The graph is built
@@ -88,9 +126,11 @@ export class FlashbackService implements Flashback {
     if (!subject) return { reason: "no_graph" };
     const loaded = await this.#graph(request.tenant_id, request.owner_actor_id);
     if (!loaded) return { reason: "no_graph" };
-    const history = await readJsonFile<FlashbackRecord[]>(
-      memoryFilePath(this.dataRoot, subject.subjectKey, HISTORY_FILE),
-    ).catch(() => []);
+    const history = parseFlashbackHistory(
+      await readJsonFile<unknown>(
+        memoryFilePath(this.dataRoot, subject.subjectKey, HISTORY_FILE),
+      ).catch(() => []),
+    );
     const result = suggestFlashback({
       graph: loaded.graph,
       aliases: loaded.aliases,
@@ -132,12 +172,16 @@ export class FlashbackService implements Flashback {
     await withDirectoryLock(
       agentWorkspaceRoot(this.dataRoot, subject.agentId),
       async () => {
-        const history = await readJsonFile<FlashbackRecord[]>(
-          historyPath,
-        ).catch(() => []);
+        const rawHistory = await readJsonFile<unknown>(historyPath).catch(
+          (error: unknown) => {
+            if (isNodeError(error, "ENOENT")) return [];
+            throw error;
+          },
+        );
+        const history = parseFlashbackHistory(rawHistory);
         const cutoff = now.getTime() - HISTORY_DAYS * 86_400_000;
         // The history sits in the Agent's memory directory.
-        await writeJsonFile(historyPath, [
+        await writeAtomicJsonFile(historyPath, [
           ...history.filter((record) => Date.parse(record.at) >= cutoff),
           {
             episode: request.episode,
@@ -155,7 +199,10 @@ export class FlashbackService implements Flashback {
   async #subject(tenantId: string, ownerActorId: string) {
     const cacheKey = `${tenantId}\n${ownerActorId}`;
     const cached = this.#subjects.get(cacheKey);
-    if (cached && Date.now() - cached.at < SUBJECT_TTL_MS) return cached.key;
+    if (cached && Date.now() - cached.at < SUBJECT_TTL_MS) {
+      setBounded(this.#subjects, cacheKey, cached, MAX_CACHE_ENTRIES);
+      return cached.key;
+    }
     const subject = (
       await (this.options.loadSubjects ?? loadWikiGraphSubjectsForActor)(
         ownerActorId,
@@ -167,7 +214,12 @@ export class FlashbackService implements Flashback {
           subjectKey: subject.memorySubjectKey,
         }
       : undefined;
-    this.#subjects.set(cacheKey, { at: Date.now(), key });
+    setBounded(
+      this.#subjects,
+      cacheKey,
+      { at: Date.now(), key },
+      MAX_CACHE_ENTRIES,
+    );
     return key;
   }
 
@@ -184,14 +236,22 @@ export class FlashbackService implements Flashback {
         ownerActorId,
       ),
     ]);
-    if (!wikiRevision) return undefined;
-    if (cached?.revision === `${wikiRevision}\n${dailyRevision ?? ""}`)
+    if (!wikiRevision) {
+      this.#graphs.delete(cacheKey);
+      return undefined;
+    }
+    if (cached?.revision === `${wikiRevision}\n${dailyRevision ?? ""}`) {
+      setBounded(this.#graphs, cacheKey, cached, MAX_CACHE_ENTRIES);
       return cached;
+    }
     const [wiki, dailies] = await Promise.all([
       (this.options.readWiki ?? readIndexedWiki)(tenantId, ownerActorId),
       (this.options.readDailies ?? readIndexedDailies)(tenantId, ownerActorId),
     ]);
-    if (!wiki.revision || !wiki.pages.length) return undefined;
+    if (!wiki.revision || !wiki.pages.length) {
+      this.#graphs.delete(cacheKey);
+      return undefined;
+    }
     const { graph, aliases } = buildWikiGraph(wiki.pages, wiki.revision);
     const names = entityNamePatterns(graph.nodes, aliases);
     const loaded = {
@@ -200,7 +260,7 @@ export class FlashbackService implements Flashback {
       aliases,
       dailies: dailies.reports.map((report) => dailyReport(report, names)),
     };
-    this.#graphs.set(cacheKey, loaded);
+    setBounded(this.#graphs, cacheKey, loaded, MAX_CACHE_ENTRIES);
     return loaded;
   }
 }

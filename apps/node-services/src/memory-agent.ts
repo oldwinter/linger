@@ -6,6 +6,7 @@ import path from "node:path";
 import { isRecord } from "@linger/service-kit";
 
 import { packageRoot } from "./paths.js";
+import { truncateUtf16 } from "./text-truncate.js";
 import {
   ModelBudgetSpentError,
   schemaProblem,
@@ -259,6 +260,7 @@ export async function runAgentTask(request: {
     const tools = actions.filter((action) => action.kind === "tool");
     const toolResults = await Promise.all(
       tools.map(async (action): Promise<AgentObservation> => {
+        signal.throwIfAborted();
         const call = `${action.name} ${JSON.stringify(action.args)}`;
         const earlier = ran.get(call);
         if (earlier !== undefined)
@@ -267,14 +269,18 @@ export async function runAgentTask(request: {
             content: `Same as in step ${earlier + 1}; its result is above.`,
           };
         ran.set(call, index);
-        return environment.runTool(action.name, action.args, signal).catch(
-          (error: unknown): AgentObservation => ({
-            ok: false,
-            content: errorText(error),
-          }),
-        );
+        return environment
+          .runTool(action.name, action.args, signal)
+          .catch((error: unknown): AgentObservation => {
+            if (signal.aborted) throw signal.reason;
+            return {
+              ok: false,
+              content: errorText(error),
+            };
+          });
       }),
     );
+    signal.throwIfAborted();
     tools.forEach((action, position) => {
       calls.push(`${action.name} ${JSON.stringify(action.args)}`);
       results.push(toolResults[position]!);
@@ -282,14 +288,17 @@ export async function runAgentTask(request: {
     });
     for (const action of actions) {
       if (action.kind !== "propose") continue;
+      signal.throwIfAborted();
       const result = await environment
         .propose(action.object, action.target, action.payload)
-        .catch(
-          (error: unknown): AgentObservation => ({
+        .catch((error: unknown): AgentObservation => {
+          if (signal.aborted) throw signal.reason;
+          return {
             ok: false,
             content: errorText(error),
-          }),
-        );
+          };
+        });
+      signal.throwIfAborted();
       if (result.ok) accepted += 1;
       else rejected += 1;
       calls.push(`propose ${action.object} ${action.target}`);
@@ -529,14 +538,14 @@ function fitResults(
 ): AgentObservation[] {
   if (results.length === 0) return [];
   const each = Math.max(400, Math.floor(maxChars / results.length));
-  return results.map((result) =>
-    result.content.length <= each
-      ? result
-      : {
-          ...result,
-          content: `${result.content.slice(0, each)}\n…[${result.content.length - each} more characters cut; read a narrower range]`,
-        },
-  );
+  return results.map((result) => {
+    if (result.content.length <= each) return result;
+    const head = truncateUtf16(result.content, each);
+    return {
+      ...result,
+      content: `${head}\n…[${result.content.length - head.length} more characters cut; read a narrower range]`,
+    };
+  });
 }
 
 function indent(text: string): string {

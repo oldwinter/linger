@@ -9,6 +9,7 @@ import { walkFiles } from "./fs-utils.js";
 import { parseMemoryMarkdown, stringValue } from "./markdown.js";
 import { agentMemoryRoot } from "./paths.js";
 import { browseMeetings } from "./meeting-browser.js";
+import { truncateUtf16 } from "../text-truncate.js";
 
 const maxContentChars = 200_000;
 const defaultLimit = 50;
@@ -44,6 +45,11 @@ export async function listMemoryEntries(input: {
   limit?: number;
 }): Promise<MemoryEntryPage> {
   if (input.kind === "meeting") return browseMeetings(input);
+  const offset = parseCursor(input.cursor);
+  const limit = input.limit ?? defaultLimit;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+    throw new TypeError("Memory entry limit is invalid");
+  }
   const subject = await resolveSubject(input);
   const files = await collectMemoryFiles(
     input.dataRoot,
@@ -52,8 +58,6 @@ export async function listMemoryEntries(input: {
   const filtered = input.kind
     ? files.filter((file) => file.kind === input.kind)
     : files;
-  const offset = parseCursor(input.cursor);
-  const limit = input.limit ?? defaultLimit;
   const page = filtered.slice(offset, offset + limit);
   const nextOffset = offset + page.length;
 
@@ -88,7 +92,7 @@ export async function getMemoryEntry(input: {
   if (!file) throw new MemoryBrowserNotFoundError("Memory entry was not found");
   const content = await fs.readFile(file.absolutePath, "utf8");
   return {
-    ...toEntry(file, content.slice(0, maxContentChars)),
+    ...toEntry(file, truncateUtf16(content, maxContentChars)),
   };
 }
 

@@ -28,6 +28,8 @@ import { memoryDatabase } from "./database.js";
 import { localDateWindow } from "./date.js";
 import { memoryLogger } from "./run-telemetry.js";
 import { sha256Hex } from "@linger/service-kit/node";
+import { redactSensitiveText } from "../sensitive-text.js";
+import { truncateUtf16 } from "../text-truncate.js";
 
 /** Facts each recall branch contributes before fusion. Hindsight reads up to
  * 1,000 per arm at its high budget; facts are short, so 100 stays cheap. */
@@ -112,14 +114,15 @@ export function sessionFactText(
   const when = present(fact.when);
   const who = present(fact.who);
   const why = present(fact.why);
-  return [
-    fact.what.trim(),
-    ...(when ? [`When: ${when}`] : []),
-    ...(who ? [`Involving: ${who}`] : []),
-    ...(why ? [why] : []),
-  ]
-    .join(" | ")
-    .slice(0, 1000);
+  return truncateUtf16(
+    [
+      fact.what.trim(),
+      ...(when ? [`When: ${when}`] : []),
+      ...(who ? [`Involving: ${who}`] : []),
+      ...(why ? [why] : []),
+    ].join(" | "),
+    1000,
+  );
 }
 
 /**
@@ -188,6 +191,8 @@ export class SessionFactIndex {
   readonly #concurrency: number;
   // One sync per Agent at a time, so repeated triggers never extract twice.
   readonly #agents = new Map<string, Promise<unknown>>();
+  readonly #controller = new AbortController();
+  #closed = false;
   // Process-local observations, not a persisted inventory of pending windows.
   readonly #observedSince = new Date().toISOString();
   readonly #failures = new Map<string, SessionFactFailure>();
@@ -206,9 +211,29 @@ export class SessionFactIndex {
 
   /** Extract new windows of an Agent's fact sources and drop changed ones. */
   syncAgent(agentId: string): Promise<FactSyncResult> {
+    if (this.#closed) {
+      return Promise.resolve({
+        sources: 0,
+        windows: 0,
+        extracted: 0,
+        facts: 0,
+        failed: 0,
+      });
+    }
     const run = (this.#agents.get(agentId) ?? Promise.resolve())
       .catch(() => undefined)
-      .then(() => this.#syncAgent(agentId))
+      .then(() => {
+        if (this.#closed) {
+          return {
+            sources: 0,
+            windows: 0,
+            extracted: 0,
+            facts: 0,
+            failed: 0,
+          };
+        }
+        return this.#syncAgent(agentId);
+      })
       .catch((error: unknown) => {
         this.#failures.set(agentId, {
           agent_id: agentId,
@@ -218,9 +243,24 @@ export class SessionFactIndex {
             error instanceof ModelCallError ? error.kind : "unknown",
         });
         throw error;
+      })
+      .finally(() => {
+        if (this.#agents.get(agentId) === run) {
+          this.#agents.delete(agentId);
+        }
       });
     this.#agents.set(agentId, run);
     return run;
+  }
+
+  async close(): Promise<void> {
+    this.#closed = true;
+    this.#controller.abort();
+    while (this.#agents.size > 0) {
+      await Promise.all(
+        [...this.#agents.values()].map((run) => run.catch(() => undefined)),
+      );
+    }
   }
 
   /** Latest failed syncs observed by this process; success clears only that Agent. */
@@ -348,6 +388,7 @@ export class SessionFactIndex {
     let offline = false;
     let lastErrorKind = "unknown";
     const runBatch = async (batch: readonly PendingWindow[]) => {
+      if (this.#closed || this.#controller.signal.aborted) return;
       if (offline) {
         result.failed += batch.length;
         return;
@@ -376,23 +417,43 @@ export class SessionFactIndex {
         return;
       }
       for (const { source, item } of batch) {
+        if (this.#closed || this.#controller.signal.aborted) return;
         const facts = extracted.get(item.window.sha256);
         if (!facts) {
           result.failed += 1;
           lastErrorKind = "invalid_output";
           continue;
         }
-        await this.#store(source, item.window, facts);
-        result.extracted += 1;
-        result.facts += facts.length;
+        try {
+          await this.#store(source, item.window, facts);
+          result.extracted += 1;
+          result.facts += facts.length;
+        } catch (error) {
+          result.failed += 1;
+          lastErrorKind = "storage_error";
+          memoryLogger().log("error", "memory.session_fact_store_failed", {
+            error: redactSensitiveText(
+              error instanceof Error ? error.message : String(error),
+            ),
+            agent_id: agentId,
+            source_id: source.id,
+            window_sha256: item.window.sha256,
+          });
+        }
       }
     };
     let next = 0;
-    await Promise.all(
+    await Promise.allSettled(
       Array.from(
         { length: Math.min(this.#concurrency, batches.length) },
         async () => {
-          while (next < batches.length) await runBatch(batches[next++]!);
+          while (
+            !this.#closed &&
+            !this.#controller.signal.aborted &&
+            next < batches.length
+          ) {
+            await runBatch(batches[next++]!);
+          }
         },
       ),
     );

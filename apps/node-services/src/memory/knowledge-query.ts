@@ -20,6 +20,7 @@ import {
   type RawOriginKind,
 } from "./search/source-store.js";
 import { agentWorkspaceRoot } from "./paths.js";
+import { truncateUtf16 } from "../text-truncate.js";
 
 const MAX_DIRECTORY_ITEMS = 64;
 // One search returns two separately ranked lists, so long derived reports
@@ -201,7 +202,10 @@ export async function queryPersonalKnowledge(
     });
   // Earlier pages are laid out again and their entries skipped, so a page
   // continues exactly where the previous one stopped.
-  const page = Math.min(Math.max(1, input.page ?? 1), MAX_PAGE);
+  const requestedPage = Number.isFinite(input.page)
+    ? Math.trunc(input.page!)
+    : 1;
+  const page = Math.min(Math.max(1, requestedPage), MAX_PAGE);
   let remaining: Record<ListName, ListEntry[]> = {
     items: groupBySource(itemResult.matches, MAX_ENTRIES.items),
     summaries: groupBySource(summaryResult.matches, MAX_ENTRIES.summaries),
@@ -441,7 +445,7 @@ function entrySections(
     .sort((a, b) => a - b)
     .map((index) => ({
       sectionId: chunks[index]!.id,
-      title: chunks[index]!.heading.slice(0, 512),
+      title: truncateUtf16(chunks[index]!.heading, 512),
     }));
 }
 
@@ -468,7 +472,7 @@ function rawDirectory(chunks: SourceChunk[]) {
   return chunks.slice(0, MAX_DIRECTORY_ITEMS).map((chunk) => ({
     id: chunk.id,
     level: 2,
-    title: chunk.heading.slice(0, 512),
+    title: truncateUtf16(chunk.heading, 512),
   }));
 }
 
@@ -503,7 +507,12 @@ async function readRawEvidence(
   const pages = input.section_requests.flatMap((request) => {
     const chunk = chunks.find((entry) => entry.id === request.section_id);
     const offset = request.offset ?? 0;
-    return chunk && offset <= chunk.content.length ? [{ chunk, offset }] : [];
+    return chunk &&
+      Number.isSafeInteger(offset) &&
+      offset >= 0 &&
+      offset <= chunk.content.length
+      ? [{ chunk, offset }]
+      : [];
   });
   const missingSections = input.section_requests
     .filter(
@@ -538,7 +547,7 @@ async function readRawEvidence(
       const truncated = offset + content.length < chunk.content.length;
       return {
         id: chunk.id,
-        title: chunk.heading.slice(0, 512),
+        title: truncateUtf16(chunk.heading, 512),
         level: 2,
         offset,
         content,

@@ -26,6 +26,8 @@ import {
 } from "./wiki-session-source.js";
 import { sha256Hex } from "@linger/service-kit/node";
 import type { AnotherMeActor } from "../runtime-model-call.js";
+import { redactSensitiveText } from "../sensitive-text.js";
+import { truncateUtf16 } from "../text-truncate.js";
 
 type CandidateResult =
   components["schemas"]["WikiRefreshCandidateGenerationResult"];
@@ -152,11 +154,28 @@ export class WikiRefreshCandidateService {
     signal?: AbortSignal,
     onPreviewPage?: LlmWikiGenerateRequest["onPreviewPage"],
   ): Promise<CandidateResult> {
+    if (this.#stopping) {
+      throw new WikiRefreshCandidateError(
+        "WIKI_SERVICE_STOPPING",
+        "retryable",
+        503,
+        "The LLM Wiki service is stopping",
+      );
+    }
     const request = parseCandidateRequest(wikiRefreshId, value);
     const controller = new AbortController();
     const abort = (): void => controller.abort();
     signal?.addEventListener("abort", abort, { once: true });
     if (signal?.aborted) controller.abort();
+    if (this.#stopping) {
+      signal?.removeEventListener("abort", abort);
+      throw new WikiRefreshCandidateError(
+        "WIKI_SERVICE_STOPPING",
+        "retryable",
+        503,
+        "The LLM Wiki service is stopping",
+      );
+    }
     const settled = this.#generate(request, controller.signal, onPreviewPage);
     const operation = { controller, settled };
     this.#operations.add(operation);
@@ -173,8 +192,18 @@ export class WikiRefreshCandidateService {
     signal: AbortSignal,
     onPreviewPage?: LlmWikiGenerateRequest["onPreviewPage"],
   ): Promise<CandidateResult> {
+    if (this.#stopping) {
+      throw new WikiRefreshCandidateError(
+        "WIKI_SERVICE_STOPPING",
+        "retryable",
+        503,
+        "The LLM Wiki service is stopping",
+      );
+    }
+    signal.throwIfAborted();
     const operation = await this.#state.createOperation();
     try {
+      signal.throwIfAborted();
       const inputsDirectory = join(operation.directory, "inputs");
       const outputDirectory = join(operation.directory, "candidate", "wiki");
       const added = await this.#materializeSources(
@@ -194,6 +223,15 @@ export class WikiRefreshCandidateService {
         request.basePages,
         existingOutputDirectory,
       );
+      if (this.#stopping) {
+        throw new WikiRefreshCandidateError(
+          "WIKI_SERVICE_STOPPING",
+          "retryable",
+          503,
+          "The LLM Wiki service is stopping",
+        );
+      }
+      signal.throwIfAborted();
       const baseline = new Map(
         request.basePages.map((page) => [
           page.pageKey,
@@ -475,13 +513,10 @@ function generationErrorLabel(error: unknown): string {
           : "unknown";
   const detail =
     error instanceof Error && error.message.trim()
-      ? error.message
-          .replace(
-            /(?:sk|Bearer)_[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._~-]+/gu,
-            "[redacted]",
-          )
-          .replace(/\s+/gu, " ")
-          .slice(0, 300)
+      ? truncateUtf16(
+          redactSensitiveText(error.message).replace(/\s+/gu, " ").trim(),
+          300,
+        )
       : undefined;
   return detail && detail !== code ? `${code}: ${detail}` : code;
 }
@@ -515,8 +550,21 @@ function parseCandidateRequest(
     throw invalidRequest();
   }
   const basePages = request.base_pages.map((page) => parseBasePage(page));
+  const basePageKeys = new Set<string>();
+  const baseDirPrefixes = new Set<string>();
+  for (const page of basePages) {
+    const normalizedKey = page.pageKey.toLowerCase();
+    if (basePageKeys.has(normalizedKey)) throw invalidRequest();
+    basePageKeys.add(normalizedKey);
+    const parts = normalizedKey.split("/");
+    for (let index = 1; index < parts.length; index += 1) {
+      baseDirPrefixes.add(parts.slice(0, index).join("/"));
+    }
+  }
+  for (const key of basePageKeys) {
+    if (baseDirPrefixes.has(key)) throw invalidRequest();
+  }
   if (
-    new Set(basePages.map((page) => page.pageKey)).size !== basePages.length ||
     (request.mode === "initialize" && basePages.length !== 0) ||
     (request.mode === "update" && basePages.length === 0)
   ) {
@@ -534,17 +582,21 @@ function parseCandidateRequest(
   }
   const documentIds = new Set<string>();
   const versionIds = new Set<string>();
+  const assetKeys = new Set<string>();
   for (const { source, session } of [...changes.added, ...changes.modified]) {
     // A Session's version is its text digest, which two Sessions with the
     // same text share; Document versions are unique.
+    const assetKey = assetKeyOf(source).toLowerCase();
     if (
       documentIds.has(source.document_id) ||
-      (!session && versionIds.has(source.document_version_id))
+      (!session && versionIds.has(source.document_version_id)) ||
+      assetKeys.has(assetKey)
     ) {
       throw invalidRequest();
     }
     documentIds.add(source.document_id);
     if (!session) versionIds.add(source.document_version_id);
+    assetKeys.add(assetKey);
   }
   return {
     wikiRefreshId,
@@ -699,7 +751,7 @@ function parseSession(value: unknown): WikiSessionDescriptor {
   if (
     session.kind !== (room ? "room" : "recording") ||
     typeof session.date !== "string" ||
-    !/^\d{4}-\d{2}-\d{2}$/u.test(session.date) ||
+    !isValidCalendarDate(session.date) ||
     !isId(session.session_id) ||
     !isId(session.room_id) ||
     !isId(session.represented_human_actor_id) ||
@@ -755,6 +807,15 @@ function isExactObject(
   return (
     keys.length === expectedKeys.length &&
     keys.every((key, index) => key === expectedKeys[index])
+  );
+}
+
+function isValidCalendarDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/u.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00Z`);
+  return (
+    Number.isFinite(parsed.getTime()) &&
+    parsed.toISOString().slice(0, 10) === value
   );
 }
 

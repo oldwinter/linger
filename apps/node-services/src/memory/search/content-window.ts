@@ -1,4 +1,5 @@
 import { tokenizeSearchText } from "../../bm25.js";
+import { truncateUtf16WithEllipsis } from "../../text-truncate.js";
 
 /**
  * The paragraphs of a long chunk from its best query match on, after the Room
@@ -10,16 +11,26 @@ export function contentWindow(
   terms: ReadonlySet<string>,
   maxChars: number,
 ): string {
+  if (maxChars <= 0) return "";
   if (content.length <= maxChars) return content;
   const paragraphs = [...content.matchAll(/[^\n]+(?:\n(?!\n)[^\n]*)*/gu)].map(
     (match) => ({ text: match[0], start: match.index }),
   );
-  const hits = paragraphs.map(
-    ({ text }) =>
-      new Set(tokenizeSearchText(text).filter((term) => terms.has(term))).size,
-  );
-  const best = hits.indexOf(Math.max(0, ...hits));
-  if (best < 0 || hits[best] === 0) return `${content.slice(0, maxChars - 1)}…`;
+  let best = -1;
+  let bestHits = 0;
+  for (let index = 0; index < paragraphs.length; index += 1) {
+    const count = new Set(
+      tokenizeSearchText(paragraphs[index]!.text).filter((term) =>
+        terms.has(term),
+      ),
+    ).size;
+    if (count > bestHits) {
+      bestHits = count;
+      best = index;
+    }
+  }
+  if (best < 0 || bestHits === 0)
+    return truncateUtf16WithEllipsis(content, maxChars);
   let heading = -1;
   for (let index = best; index >= 0; index -= 1)
     if (paragraphs[index]!.text.startsWith("## ")) {
@@ -37,7 +48,8 @@ export function contentWindow(
     index += 1;
   }
   let window = parts.join("\n\n");
-  if (window.length > maxChars) window = `${window.slice(0, maxChars - 1)}…`;
+  if (window.length > maxChars)
+    window = truncateUtf16WithEllipsis(window, maxChars);
   else if (index < paragraphs.length) window += "\n\n…";
   return (heading >= 0 ? paragraphs[heading]! : paragraphs[best]!).start > 0
     ? `…\n\n${window}`

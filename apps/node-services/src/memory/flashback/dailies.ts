@@ -20,13 +20,13 @@ export async function indexedDailyRevision(
   sql: postgres.Sql = memoryDatabase(),
 ): Promise<string | undefined> {
   const rows = await sql<{ date: string; sha256: string }[]>`
-    SELECT DISTINCT ON (metadata->>'period_start')
+    SELECT DISTINCT ON ((metadata->>'period_start') COLLATE "C")
       metadata->>'period_start' AS date, active_sha256 AS sha256
     FROM memory_index.sources
     WHERE tenant_id = ${tenantId} AND owner_id = ${ownerId}
       AND origin_kind = 'period_summary' AND metadata->>'collection' = 'daily'
       AND active_sha256 IS NOT NULL
-    ORDER BY metadata->>'period_start', updated_at DESC
+    ORDER BY (metadata->>'period_start') COLLATE "C", updated_at DESC, id
   `;
   return dailyRevision(rows);
 }
@@ -40,7 +40,7 @@ export async function readIndexedDailies(
   const rows = await sql<
     { date: string; sha256: string; title: string; content: string }[]
   >`
-    SELECT DISTINCT ON (source.metadata->>'period_start')
+    SELECT DISTINCT ON ((source.metadata->>'period_start') COLLATE "C")
       source.metadata->>'period_start' AS date, source.active_sha256 AS sha256,
       source.title, version.content
     FROM memory_index.sources source
@@ -49,7 +49,7 @@ export async function readIndexedDailies(
     WHERE source.tenant_id = ${tenantId} AND source.owner_id = ${ownerId}
       AND source.origin_kind = 'period_summary'
       AND source.metadata->>'collection' = 'daily'
-    ORDER BY source.metadata->>'period_start', source.updated_at DESC
+    ORDER BY (source.metadata->>'period_start') COLLATE "C", source.updated_at DESC, source.id
   `;
   return {
     revision: dailyRevision(rows),

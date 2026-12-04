@@ -816,19 +816,20 @@ export class ExecutorRegistry<
     claim: () => Promise<ExecutionContextRecord | null>,
     admitsRuntime: (runtime: Readonly<TRuntimeSettings>) => boolean,
   ): Promise<ContextPreparationOutcome> {
-    this.#assertOpen();
-    const target = Object.freeze({ ...ref }) as Readonly<ExecutionContextRef>;
-    const queuedAt = Date.now();
-    return this.#agentLifecycle.runContext(target, async () => {
-      const record = await claim();
-      if (!record) return { status: "skipped" };
-      return this.#prepareContext(
-        record.ref,
-        queuedAt,
-        "restart_restore",
-        admitsRuntime,
-      );
-    });
+    return this.#duringOpen(() => {
+      const target = Object.freeze({ ...ref }) as Readonly<ExecutionContextRef>;
+      const queuedAt = Date.now();
+      return this.#agentLifecycle.runContext(target, async () => {
+        const record = await claim();
+        if (!record) return { status: "skipped" };
+        return this.#prepareContext(
+          record.ref,
+          queuedAt,
+          "restart_restore",
+          admitsRuntime,
+        );
+      });
+    }, ref);
   }
 
   scheduleContextPreparation(ref: Readonly<ExecutionContextRef>): void {
@@ -1051,6 +1052,8 @@ export class ExecutorRegistry<
       await this.#contextStore.remove(ref);
       this.#contexts.delete(key);
       this.#unboundStopAttempts.delete(key);
+      this.#preparationContextKeys.delete(key);
+      this.#bootstrapHints.delete(key);
     });
   }
 
@@ -1449,6 +1452,12 @@ export class ExecutorRegistry<
     try {
       await context.open();
       await context.bindSources();
+      if (this.#closePromise) {
+        throw new AgentManagerError(
+          "invalid_state",
+          `Executor registry closed while creating Execution Context ${key}`,
+        );
+      }
       this.#clearDetachedMaintenanceTimers(key);
       this.#contexts.set(key, context);
       context.publish();
@@ -1540,6 +1549,13 @@ export class ExecutorRegistry<
     ) {
       if (record.targetResidency === "suspended")
         await this.#releaseIdleContext(record.ref);
+      return { status: "skipped" };
+    }
+    if (
+      this.#closePromise ||
+      this.#deletingAgents.has(ref.agentId) ||
+      this.#terminalContextKeys.has(key)
+    ) {
       return { status: "skipped" };
     }
     const bootstrap = source === "room_preparation" ? "new" : "restored";
@@ -1730,14 +1746,16 @@ export class ExecutorRegistry<
     error: unknown,
     retryAttempt: number,
   ): Promise<void> {
+    const key = encodeExecutionContextRef(record.ref);
     if (
       this.#closePromise ||
       this.#deletingAgents.has(record.ref.agentId) ||
-      (record.targetResidency !== "active" && !isActivationPending(error))
+      (record.targetResidency !== "active" &&
+        !isActivationPending(error) &&
+        !this.#unboundContextKeys.has(key))
     ) {
       return;
     }
-    const key = encodeExecutionContextRef(record.ref);
     retryAttempt = Math.max(
       retryAttempt,
       this.#unboundStopAttempts.get(key) ?? 0,
@@ -2344,6 +2362,8 @@ export class ExecutorRegistry<
       this.#unboundStopAttempts.delete(key);
       this.#heldWakes.delete(key);
       this.#lazyRestoreReasons.delete(key);
+      this.#preparationContextKeys.delete(key);
+      this.#bootstrapHints.delete(key);
       this.#clearRestoreRetry(record.ref);
       this.#clearDetachedMaintenanceTimers(key);
       await this.#stopTerminalContext(record.ref, record.terminalReason);
@@ -2533,8 +2553,7 @@ export class ExecutorRegistry<
         record &&
         ghost &&
         record.terminalReason === undefined &&
-        record.targetResidency === "active" &&
-        (held || failures.length > 0)
+        (failures.length > 0 || (record.targetResidency === "active" && held))
       ) {
         await this.#scheduleRestoreRetry(
           record,

@@ -26,6 +26,8 @@ import {
   type ModelCall,
   type ModelChain,
 } from "../runtime-model-call.js";
+import { redactSensitiveText } from "../sensitive-text.js";
+import { truncateUtf16 } from "../text-truncate.js";
 import type {
   LlmWikiBackend,
   LlmWikiGenerateRequest,
@@ -269,7 +271,9 @@ export class AgentWikiBackend implements LlmWikiBackend {
     const startedAt = Date.now();
     const runId = randomUUID();
     let isolatedRoot: string | undefined;
+    let generation: Generation | undefined;
     try {
+      request.signal?.throwIfAborted();
       const modelCall = this.#modelCall();
       if (!modelCall)
         throw new ActorAssetError(
@@ -296,7 +300,7 @@ export class AgentWikiBackend implements LlmWikiBackend {
         { anotherMe: request.generator },
         request.signal,
       );
-      const generation = await Generation.prepare(
+      generation = await Generation.prepare(
         request,
         directory,
         taskTokens(contextWindow),
@@ -313,11 +317,12 @@ export class AgentWikiBackend implements LlmWikiBackend {
             kind: "wiki",
             key: `${key}/${step}`,
             anotherMe: request.generator,
-            signal: generation.signal,
+            signal: generation!.signal,
           },
           body,
         ),
       );
+      request.signal?.throwIfAborted();
       if (await pathExists(request.outputDirectory))
         throw new Error(
           `Wiki candidate output already exists: ${request.outputDirectory}`,
@@ -349,6 +354,7 @@ export class AgentWikiBackend implements LlmWikiBackend {
       );
       throw mapped;
     } finally {
+      generation?.dispose();
       if (isolatedRoot)
         await rm(isolatedRoot, { recursive: true, force: true });
     }
@@ -375,6 +381,7 @@ class Generation {
    * them pending without counting a try. */
   readonly #deferred = new Set<string>();
   readonly #abort = new AbortController();
+  readonly #onParentAbort?: () => void;
   readonly #batchInstructionTokens = new Map<string, number>();
   #chain: WikiChain | undefined;
 
@@ -389,10 +396,22 @@ class Generation {
     readonly existingUrls: ReadonlyMap<string, string[]>,
     readonly entities: readonly WikiEntityEntry[],
   ) {
-    if (request.signal?.aborted) this.#abort.abort();
-    request.signal?.addEventListener("abort", () => this.#abort.abort(), {
-      once: true,
-    });
+    if (request.signal) {
+      if (request.signal.aborted) {
+        this.#abort.abort(request.signal.reason);
+      } else {
+        this.#onParentAbort = () => this.#abort.abort(request.signal?.reason);
+        request.signal.addEventListener("abort", this.#onParentAbort, {
+          once: true,
+        });
+      }
+    }
+  }
+
+  dispose(): void {
+    if (this.#onParentAbort) {
+      this.request.signal?.removeEventListener("abort", this.#onParentAbort);
+    }
   }
 
   static async prepare(
@@ -434,6 +453,7 @@ class Generation {
   }
 
   async run(chain: WikiChain): Promise<LlmWikiGenerateResult> {
+    this.signal.throwIfAborted();
     this.#chain = chain;
     const routedAt = Date.now();
     await this.#routeAll();
@@ -881,12 +901,8 @@ ${transcript}`,
           skip((error as ModelCallError).kind);
           return;
         }
-        if (!tooLarge(error) || splits >= MAX_SPLITS) {
-          if (!tooLarge(error) || this.signal.aborted) throw error;
-          skip(error.kind);
-          return;
-        }
-        if (evidenceTokens > MIN_EVIDENCE_TOKENS) {
+        if (!tooLarge(error) || this.signal.aborted) throw error;
+        if (splits < MAX_SPLITS && evidenceTokens > MIN_EVIDENCE_TOKENS) {
           evidenceTokens = Math.max(
             MIN_EVIDENCE_TOKENS,
             Math.floor(evidenceTokens / 2),
@@ -1071,17 +1087,28 @@ ${renderExcerpts(
     const agentTask = meetingTask(task.definition);
     this.#meetings.set(task.path, task);
     const meeting = task.sources[0]!;
-    const skip = (reason: string) =>
+    const previous = this.#previous(task.path);
+    const published = this.#current(task.path);
+    const skip = async (reason: string) => {
+      const target = join(this.directory, task.path);
+      if (previous !== undefined) {
+        await mkdir(dirname(target), { recursive: true });
+        await writeFile(target, previous);
+      } else {
+        await rm(target, { force: true });
+      }
+      this.request.onPreviewPage?.(task.path, null);
+      if (bucket) bucket.length = 0;
+      this.#meetings.delete(task.path);
       this.#unsettle("wiki_meeting_skipped", [meeting], {
         page: task.path,
         reason,
       });
+    };
     if (this.#expired()) {
-      skip("budget");
+      await skip("budget");
       return;
     }
-    const previous = this.#previous(task.path);
-    const published = this.#current(task.path);
     const limits = LIMITS.meeting;
     const issuesSuffix = issues?.trim()
       ? `\n\n# Issues to fix\n\n${issues.trim()}`
@@ -1116,7 +1143,7 @@ ${renderExcerpts(
           });
           this.#logTask(agentTask.name, result, startedAt);
           if (!result.finished && this.#expired()) {
-            skip("budget");
+            await skip("budget");
             return;
           }
         }
@@ -1136,7 +1163,7 @@ ${renderExcerpts(
         // Like a skipped batch: the meeting waits for a later refresh and the
         // other sources still publish.
         if (!skippable(error) || this.signal.aborted) throw error;
-        skip((error as ModelCallError).kind);
+        await skip((error as ModelCallError).kind);
         return;
       }
     }
@@ -1151,6 +1178,7 @@ ${renderExcerpts(
   /** Validates the candidate, corrects the pages it rejects once, then
    * restores or omits what still fails. */
   async #finish(): Promise<number> {
+    this.signal.throwIfAborted();
     const validatedAt = Date.now();
     let issues = await this.#inspect();
     const owned = issues.filter(
@@ -1238,7 +1266,7 @@ ${renderExcerpts(
           issues: issues.slice(0, 20).map(({ code, page, detail }) => ({
             code,
             page,
-            detail: detail.slice(0, 300),
+            detail: truncateUtf16(redactSensitiveText(detail), 300),
           })),
         },
         "ERROR",
@@ -1261,7 +1289,10 @@ ${renderExcerpts(
         {
           run_id: this.runId,
           issues: [
-            { code: "invalid_publication", detail: detail.slice(0, 300) },
+            {
+              code: "invalid_publication",
+              detail: truncateUtf16(redactSensitiveText(detail), 300),
+            },
           ],
         },
         "ERROR",
@@ -1422,7 +1453,7 @@ ${renderExcerpts(
     const listing = fresh
       .map(
         ([, todo], index) =>
-          `- [${index + 1}] ${todo.type} "${todo.name}" (slug ${todo.slug ?? "none"}, ${todo.refs.size} sources): ${(normalizedNotes(todo.notes)[0] ?? "").replace(/\s+/gu, " ").slice(0, 240)}`,
+          `- [${index + 1}] ${todo.type} "${todo.name}" (slug ${todo.slug ?? "none"}, ${todo.refs.size} sources): ${truncateUtf16((normalizedNotes(todo.notes)[0] ?? "").replace(/\s+/gu, " "), 240)}`,
       )
       .join("\n");
     const registry = renderEntityRegistry(
@@ -1462,7 +1493,17 @@ ${renderExcerpts(
       failed = true;
       writeWikiLog(
         "wiki_consolidate_skipped",
-        { run_id: this.runId, type, attempt, error: String(error) },
+        {
+          run_id: this.runId,
+          type,
+          attempt,
+          error: truncateUtf16(
+            redactSensitiveText(
+              error instanceof Error ? error.message : String(error),
+            ),
+            500,
+          ),
+        },
         "ERROR",
       );
     }
@@ -1570,7 +1611,9 @@ ${renderExcerpts(
     const refs = Array.isArray(args.refs)
       ? args.refs.filter((ref): ref is string => typeof ref === "string")
       : [];
-    const unknown = refs.filter((ref) => !allowed.has(ref));
+    const unknown = refs.filter(
+      (ref) => !allowed.has(ref) || !this.references.has(ref),
+    );
     if (!refs.length || unknown.length)
       return {
         ok: false,
@@ -1659,10 +1702,19 @@ ${renderExcerpts(
 
   #newPagePath(todo: EntityTodo, taken: ReadonlySet<string>): string {
     const directory = PERSONAL_WIKI_NODE_TYPES.get(todo.type)!.directory;
-    const base = todo.slug ?? "entity";
+    const rawBase = todo.slug ?? "entity";
+    const base = RESERVED_BASENAMES.has(rawBase.toLowerCase())
+      ? `${rawBase}-entity`
+      : rawBase;
     for (let index = 1; ; index += 1) {
-      const path = `${directory}/${index === 1 ? base : `${base}-${index}`}.md`;
-      if (!taken.has(path) && !this.baseline.has(path) && isWikiPageKey(path))
+      const candidate = index === 1 ? base : `${base}-${index}`;
+      const path = `${directory}/${candidate}.md`;
+      if (
+        !RESERVED_BASENAMES.has(candidate.toLowerCase()) &&
+        !taken.has(path) &&
+        !this.baseline.has(path) &&
+        isWikiPageKey(path)
+      )
         return path;
     }
   }
@@ -2094,16 +2146,23 @@ async function readEvidence(
       ),
     };
   }
+  const allowedChatRefs = new Set(
+    input.session.citations.map(rawSourceReference),
+  );
   const units = body
     .split(/^(?=## )/mu)
     .map((text) => text.trim())
     .filter(Boolean)
-    .map((text) => ({
-      refs: [...text.matchAll(/\[\[source:(raw:S[0-9a-f]+)\]\]/gu)].map(
-        (match) => match[1]!,
-      ),
-      text,
-    }));
+    .map((text) => {
+      const headerRef =
+        /^## [^\n]*\n\nCitation: \[\[source:(raw:S[0-9a-f]+)\]\]$/mu.exec(
+          text.split("\n").slice(0, 3).join("\n"),
+        )?.[1];
+      return {
+        refs: headerRef && allowedChatRefs.has(headerRef) ? [headerRef] : [],
+        text,
+      };
+    });
   return { ...base, kind: "chat", units };
 }
 
@@ -2135,13 +2194,22 @@ function renderSource(source: EvidenceSource): string {
   return `${sourceHeader(source)}\n${renderUnits(source, source.units)}\n</source>`;
 }
 
+const RESERVED_BASENAMES = new Set(["index", "log", "_plan", "instructions"]);
+
+function sanitizeSourceFence(text: string): string {
+  return text.replace(/<(\/?source)(?=[\s>/]|$)/giu, "&lt;$1");
+}
+
 function renderUnits(
   source: EvidenceSource,
   units: readonly EvidenceUnit[],
 ): string {
+  const rendered = units
+    .map((unit) => sanitizeSourceFence(unit.text))
+    .join("\n\n");
   return source.kind === "chat"
-    ? units.map((unit) => unit.text).join("\n\n")
-    : `Citation: [[source:${units[0]?.refs[0] ?? ""}]]\n\n${units.map((unit) => unit.text).join("\n\n")}`;
+    ? rendered
+    : `Citation: [[source:${units[0]?.refs[0] ?? ""}]]\n\n${rendered}`;
 }
 
 /** The source cut into parts of at most `maxChars` characters, for `read_source`. */

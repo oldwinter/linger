@@ -2,7 +2,7 @@ import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join, posix } from "node:path";
 import { parseOkfFrontmatter } from "@linger/knowledge-format";
 import type { WikiCandidateIssue } from "./wiki-candidate-validation.js";
-import { isRecord } from "@linger/service-kit";
+import { isNodeError, isRecord } from "@linger/service-kit";
 
 export function isWikiQualityWarning(issue: WikiCandidateIssue): boolean {
   return (
@@ -28,6 +28,7 @@ export async function recoverOptionalWikiPages(input: {
       (issue) =>
         !issue.page ||
         required.has(issue.page) ||
+        isIndexPage(issue.page) ||
         issue.page.split("/").includes("..") ||
         issue.page.startsWith("/") ||
         !issue.page.endsWith(".md"),
@@ -38,12 +39,20 @@ export async function recoverOptionalWikiPages(input: {
   const omitted: string[] = [];
   for (const page of new Set(issues.map((issue) => issue.page!))) {
     if (input.baseline.has(page)) {
+      let priorBytes: Buffer;
+      try {
+        priorBytes = await readFile(join(input.baselineDirectory, page));
+      } catch (error) {
+        if (isNodeError(error, "ENOENT")) {
+          await rm(join(input.directory, page), { force: true });
+          omitted.push(page);
+          continue;
+        }
+        throw error;
+      }
       const target = join(input.directory, page);
       await mkdir(dirname(target), { recursive: true });
-      await writeFile(
-        target,
-        await readFile(join(input.baselineDirectory, page)),
-      );
+      await writeFile(target, priorBytes);
       restored.push(page);
     } else {
       await rm(join(input.directory, page), { force: true });

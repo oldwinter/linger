@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   COMPUTER_OFFLINE_MESSAGE,
   createRuntimeModelCall,
+  createTeamHubAnotherMePlacementSource,
   createTeamHubBackgroundOutcomeReporter,
   createTeamHubModelCallUsageReporter,
   isComputerOffline,
@@ -2112,5 +2113,204 @@ describe("Model call usage accounting", () => {
     });
     await settled();
     expect(fetch).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("runtime-model-call reliability hardening", () => {
+  it("rethrows caller abort and post-close abort from contextWindow instead of returning undefined", async () => {
+    const controller = new AbortController();
+    const { modelCall } = setup();
+    controller.abort(new Error("caller-aborted"));
+    await expect(
+      modelCall.contextWindow!({ owner: alice }, controller.signal),
+    ).rejects.toThrow("caller-aborted");
+
+    modelCall.close();
+    await expect(modelCall.contextWindow!({ owner: alice })).rejects.toThrow(
+      COMPUTER_OFFLINE_MESSAGE,
+    );
+  });
+
+  it("evicts cached placement on computer_offline in contextWindow and chain acquire/invoke", async () => {
+    let modelsAvailable = true;
+    let placementCalls = 0;
+    const placements = vi.fn(async () => {
+      placementCalls += 1;
+      return [
+        {
+          ...alice,
+          computerId: placementCalls === 1 ? "computer_old" : "computer_new",
+        },
+      ];
+    });
+    const invokeModel = vi.fn<Invoke>(async (computerId) => {
+      if (computerId === "computer_old") {
+        return { outcome: "unavailable", reason: "offline", duration_ms: 1 };
+      }
+      return completed('{"answer":"ok"}');
+    });
+    const acquireModelCall = vi.fn<RuntimeModelGateway["acquireModelCall"]>(
+      async () => ({
+        release: () => {},
+        borrow: () => ({ release: () => {} }),
+        suspend: () => {},
+        resume: () => {},
+      }),
+    );
+    const modelCall = createRuntimeModelCall({
+      gateway: {
+        invokeModel,
+        supportsModelInvoke: () => true,
+        runtimeModels: () =>
+          modelsAvailable
+            ? [
+                {
+                  id: "gpt-5",
+                  runtimeModel: "gpt-5",
+                  default: true,
+                  contextWindow: 128_000,
+                },
+              ]
+            : undefined,
+        acquireModelCall,
+      },
+      placements,
+    });
+
+    // Populate cache via contextWindow.
+    expect(await modelCall.contextWindow!({ owner: alice })).toBe(128_000);
+    expect(placements).toHaveBeenCalledTimes(1);
+
+    // Offline contextWindow evicts cache so subsequent lookup refreshes.
+    modelsAvailable = false;
+    await expect(
+      modelCall.contextWindow!({ owner: alice }),
+    ).rejects.toMatchObject({ kind: "computer_offline" });
+    modelsAvailable = true;
+    expect(await modelCall.contextWindow!({ owner: alice })).toBe(128_000);
+    expect(placements).toHaveBeenCalledTimes(2);
+
+    // Chain invoke returning computer_offline also evicts cache.
+    placementCalls = 0;
+    modelCall.close();
+
+    let chainPlacementCalls = 0;
+    const chainPlacements = vi.fn(async () => {
+      chainPlacementCalls += 1;
+      return [
+        {
+          ...alice,
+          computerId:
+            chainPlacementCalls === 1 ? "computer_stale" : "computer_fresh",
+        },
+      ];
+    });
+    const chainAcquire = vi.fn<RuntimeModelGateway["acquireModelCall"]>(
+      async ({ computerId }) => {
+        if (computerId === "computer_stale") {
+          throw new ModelCallError(
+            "computer_offline",
+            "stale computer offline",
+          );
+        }
+        return {
+          release: () => {},
+          borrow: () => ({ release: () => {} }),
+          suspend: () => {},
+          resume: () => {},
+        };
+      },
+    );
+    const chainModelCall = createRuntimeModelCall({
+      gateway: {
+        invokeModel: vi.fn(async () => completed('{"answer":"fresh"}')),
+        supportsModelInvoke: () => true,
+        runtimeModels: () => [],
+        acquireModelCall: chainAcquire,
+      },
+      placements: chainPlacements,
+    });
+    await expect(
+      chainModelCall.chain(
+        { kind: "memory", key: "k1", owner: alice },
+        async () => "never",
+      ),
+    ).rejects.toMatchObject({ kind: "computer_offline" });
+    const recovered = await chainModelCall.chain(
+      { kind: "memory", key: "k2", owner: alice },
+      async (chain) =>
+        (
+          await chain.call({
+            step: "s1",
+            input: "hi",
+            schemaName: "a",
+            outputSchema: schema,
+          })
+        ).output,
+    );
+    expect(recovered).toEqual({ answer: "fresh" });
+    expect(chainPlacements).toHaveBeenCalledTimes(2);
+  });
+
+  it("handles more than 128 distinct output schemas with bounded validator compilation", async () => {
+    const { modelCall } = setup({
+      invoke: async () => completed('{"answer":"ok"}'),
+    });
+    for (let index = 0; index < 140; index += 1) {
+      const distinctSchema = {
+        type: "object",
+        additionalProperties: false,
+        required: ["answer"],
+        properties: {
+          answer: { type: "string", description: `schema-${index}` },
+        },
+      };
+      const result = await modelCall.call({
+        kind: "memory",
+        key: `schema-key-${index}`,
+        owner: alice,
+        input: "prompt",
+        schemaName: "answer",
+        outputSchema: distinctSchema,
+      });
+      expect(result.output).toEqual({ answer: "ok" });
+    }
+  });
+
+  it("times out stalled TeamHub placement lookups and cancels error response bodies", async () => {
+    const cancelSpy = vi.fn(async () => undefined);
+    const errorFetch = vi.fn<typeof fetch>(async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        cancel: cancelSpy,
+      });
+      return new Response(stream, { status: 503 });
+    });
+    const errorSource = createTeamHubAnotherMePlacementSource({
+      baseUrl: "http://teamhub.test",
+      serviceToken: "tok",
+      fetch: errorFetch,
+    });
+    await expect(errorSource(alice)).rejects.toThrow("503");
+    await vi.waitFor(() => expect(cancelSpy).toHaveBeenCalledOnce());
+
+    const stalledFetch = vi.fn<typeof fetch>(
+      async (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(init.signal?.reason),
+            { once: true },
+          );
+        }),
+    );
+    const timeoutSource = createTeamHubAnotherMePlacementSource({
+      baseUrl: "http://teamhub.test",
+      serviceToken: "tok",
+      fetch: stalledFetch,
+      timeoutMs: 25,
+    });
+    await expect(timeoutSource(alice)).rejects.toMatchObject({
+      name: "TimeoutError",
+    });
   });
 });

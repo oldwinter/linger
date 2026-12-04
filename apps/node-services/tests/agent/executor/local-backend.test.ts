@@ -1002,4 +1002,83 @@ describe("Local Context Runtime backend", () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it("aborts in-flight external MCP relay resolution on deactivate() without registering a leaked relay", async () => {
+    let fetchAborted = false;
+    let releaseFetch!: () => void;
+    const fetchStarted = new Promise<void>((resolve) => {
+      releaseFetch = resolve;
+    });
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (_input, init) => {
+        releaseFetch();
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              fetchAborted = true;
+              reject(
+                init.signal?.reason ??
+                  new DOMException("aborted", "AbortError"),
+              );
+            },
+            { once: true },
+          );
+        });
+      });
+
+    try {
+      const relay = {
+        register: vi.fn(),
+        rebind: vi.fn(),
+        revoke: vi.fn(),
+      };
+      const backend = createLocalContextRuntimeBackend({
+        gateway: {
+          requireLocalPlacement: () => ({
+            id: "codex-default",
+            label: "Codex default",
+          }),
+          ensureReadyLocalAgentRunner: async () => 7,
+          readReadyLocalAgentRunnerRevision: () => 7,
+          async startOperation() {
+            throw new Error("should not reach startOperation");
+          },
+        },
+        teamhubFiles: {
+          baseUrl: "http://teamhub.test",
+          serviceToken: "service-token",
+        },
+        contextViewContent: viewContent(FIRST).content,
+        mcpRelay: relay,
+      });
+
+      const activation = await backend.activate({
+        ...requestFixture(),
+        resources: {
+          skills: [],
+          mcpServers: [
+            {
+              mcpId: "mcp_srv_abort",
+              name: "github-ext",
+              transport: "streamable_http",
+              url: "https://mcp.github.example/v1",
+              allowedTools: [],
+              manifestVersion: "1",
+              hasCredentials: true,
+            },
+          ],
+        },
+      });
+      const running = runOnce(activation, "run-abort-mcp").catch((e) => e);
+      await fetchStarted;
+      await activation.deactivate();
+      await running;
+      expect(fetchAborted).toBe(true);
+      expect(relay.register).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
 import { createJsonLogger, type JsonLogger } from "@linger/service-kit/node";
+import { redactSensitiveText } from "../sensitive-text.js";
 
 // eslint-disable-next-line @typescript-eslint/consistent-type-definitions -- needs an implicit index signature
 export type MemorySubjectFailure = {
@@ -32,7 +33,9 @@ export function describeSubjectFailure(
 ): MemorySubjectFailure {
   return {
     memory_subject_key: subject,
-    error: error instanceof Error ? error.message : String(error),
+    error: redactSensitiveText(
+      error instanceof Error ? error.message : String(error),
+    ),
     ...(error instanceof DailyModelDeadlineError
       ? { daily_evidence_bytes: error.evidenceBytes }
       : {}),

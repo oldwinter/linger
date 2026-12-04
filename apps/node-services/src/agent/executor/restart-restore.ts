@@ -96,23 +96,43 @@ export const restoreRecentlyUsedContexts = async (
   const parked = new Map<string, Map<string, Readonly<ExecutionContextRef>>>();
   let unsubscribe: (() => void) | undefined;
   let expiry: ReturnType<typeof setTimeout> | undefined;
+  let initialPassDone = false;
+  let pendingDeferred = 0;
+  let abortListening = false;
   const releaseSubscription = () => {
     unsubscribe?.();
     unsubscribe = undefined;
     clearTimeout(expiry);
     expiry = undefined;
   };
+  const removeAbortListener = () => {
+    if (!abortListening) return;
+    abortListening = false;
+    signal.removeEventListener("abort", stop);
+  };
+  const ensureAbortListener = () => {
+    if (abortListening || signal.aborted) return;
+    abortListening = true;
+    signal.addEventListener("abort", stop, { once: true });
+  };
   const stop = () => {
     releaseSubscription();
     parked.clear();
+    removeAbortListener();
+  };
+  const releaseIfIdle = () => {
+    if (parked.size !== 0) return;
+    releaseSubscription();
+    if (initialPassDone && pendingDeferred === 0) removeAbortListener();
   };
   const ensureSubscription = () => {
+    ensureAbortListener();
     unsubscribe ??= deps.subscribeLocalComputerReady(onComputerReady);
     if (expiry) return;
     expiry = setTimeout(stop, windowMs - (performance.now() - startedAt));
     expiry.unref?.();
   };
-  signal.addEventListener("abort", stop, { once: true });
+  ensureAbortListener();
 
   const attempt = async (
     ref: Readonly<ExecutionContextRef>,
@@ -186,9 +206,10 @@ export const restoreRecentlyUsedContexts = async (
     if (!waiting || signal.aborted) return;
     // Removed before dispatch: a later reconnect never repeats this restore.
     parked.delete(computerId);
-    if (parked.size === 0) releaseSubscription();
+    releaseIfIdle();
     const deferredStartedAt = performance.now();
     const deferred = [...waiting.values()];
+    pendingDeferred += 1;
     // One dispatch per ready event: a Context still offline here is parked
     // again under its current Computer and waits for the next ready event.
     // attempt never throws: it logs and reports each Context's failure.
@@ -196,21 +217,27 @@ export const restoreRecentlyUsedContexts = async (
       deferred.map((ref) =>
         limiter.run(async () => settle(ref, await attempt(ref))),
       ),
-    ).then(
-      (outcomes) => {
-        if (signal.aborted) return;
-        logger.log("info", "manager.restart_restore_deferred_restored", {
-          computerId,
-          count: deferred.length,
-          restoredCount: outcomes.filter((o) => o.status === "restored").length,
-          failedCount: outcomes.filter((o) => o.status === "failed").length,
-          durationMs: performance.now() - deferredStartedAt,
-        });
-      },
-      (error: unknown) => {
-        logger.log("error", "manager.restart_restore_crashed", { error });
-      },
-    );
+    )
+      .then(
+        (outcomes) => {
+          if (signal.aborted) return;
+          logger.log("info", "manager.restart_restore_deferred_restored", {
+            computerId,
+            count: deferred.length,
+            restoredCount: outcomes.filter((o) => o.status === "restored")
+              .length,
+            failedCount: outcomes.filter((o) => o.status === "failed").length,
+            durationMs: performance.now() - deferredStartedAt,
+          });
+        },
+        (error: unknown) => {
+          logger.log("error", "manager.restart_restore_crashed", { error });
+        },
+      )
+      .finally(() => {
+        pendingDeferred -= 1;
+        releaseIfIdle();
+      });
   }
 
   try {
@@ -223,7 +250,8 @@ export const restoreRecentlyUsedContexts = async (
       ),
     );
   } finally {
-    if (parked.size === 0) releaseSubscription();
+    initialPassDone = true;
+    releaseIfIdle();
   }
   if (signal.aborted) return;
   logger.log("info", "manager.restart_restore_completed", {

@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { Ajv } from "ajv";
+import { Ajv, type ValidateFunction } from "ajv";
 import { parseOkfFrontmatter } from "@linger/knowledge-format";
 import {
   EMPTY_SECTION_TEXT,
@@ -20,6 +20,7 @@ import {
 } from "./personal-wiki-node-types.js";
 import { isRecord } from "@linger/service-kit";
 import { isRawSourceUrl, rawSourceReference } from "./personal-wiki-policy.js";
+import { truncateUtf16WithEllipsis } from "../text-truncate.js";
 
 /**
  * A page JSON the model must repair. The code tells the correction loop whether
@@ -44,6 +45,8 @@ function evidenceError(message: string): WikiPageAuthoringError {
 }
 
 const ajv = new Ajv({ allErrors: true });
+const entitySectionValidators = new Map<string, ValidateFunction>();
+const pageValidators = new Map<string, ValidateFunction>();
 const text = { type: "string", minLength: 1, pattern: "\\S" };
 const list = { type: "array", items: text, uniqueItems: true };
 const itemId = { type: "string", pattern: "^i[1-9]\\d*$" };
@@ -428,9 +431,14 @@ function renderAuthoredEntitySection(
   heading: string,
   value: unknown,
 ): string | undefined {
-  const schema = entityAuthoringSchema(definition, heading);
-  if (!schema) return undefined;
-  const check = ajv.compile(schema);
+  const cacheKey = `${definition.id}\0${heading}`;
+  let check = entitySectionValidators.get(cacheKey);
+  if (!check) {
+    const schema = entityAuthoringSchema(definition, heading);
+    if (!schema) return undefined;
+    check = ajv.compile(schema);
+    entitySectionValidators.set(cacheKey, check);
+  }
   if (!check(value))
     throw structureError(
       `Wiki page schema: ${heading}: ${ajv.errorsText(check.errors)}`,
@@ -749,8 +757,12 @@ function validate(
   references: ReadonlyMap<string, string>,
   persisted = false,
 ): asserts page is Page {
-  const schema = wikiPageSchema(definition, [...references.keys()], persisted);
-  const check = ajv.compile(schema);
+  const cacheKey = `${definition.id}\0${persisted ? "1" : "0"}`;
+  let check = pageValidators.get(cacheKey);
+  if (!check) {
+    check = ajv.compile(wikiPageSchema(definition, undefined, persisted));
+    pageValidators.set(cacheKey, check);
+  }
   if (!check(page)) {
     const message = `Wiki page schema: ${ajv.errorsText(check.errors, { separator: "; " })}`;
     throw check.errors?.some((error) =>
@@ -758,6 +770,14 @@ function validate(
     )
       ? evidenceError(message)
       : structureError(message);
+  }
+  const unknownRefs = (page as Page).source_refs.filter(
+    (ref) => !references.has(ref),
+  );
+  if (unknownRefs.length > 0) {
+    throw evidenceError(
+      `Wiki page schema: data/source_refs must be equal to one of the allowed values (${unknownRefs.join(", ")})`,
+    );
   }
 }
 
@@ -1388,9 +1408,7 @@ function writtenLength(text: string): number {
 const LOG_ENTRY_LIMIT = 200;
 
 function clipLogEntry(entry: string): string {
-  return entry.length > LOG_ENTRY_LIMIT
-    ? `${entry.slice(0, LOG_ENTRY_LIMIT - 1)}…`
-    : entry;
+  return truncateUtf16WithEllipsis(entry, LOG_ENTRY_LIMIT);
 }
 
 /** Change Log entries, keeping each entry's continuation lines with it. */

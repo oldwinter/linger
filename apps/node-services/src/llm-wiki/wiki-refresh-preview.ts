@@ -16,21 +16,36 @@ export function streamWikiCandidateResponse(
   const pages = new Map<string, string>();
   const encoder = new TextEncoder();
   let dirty = false;
+  let closed = false;
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
-      const send = (frame: unknown) =>
+      const send = (frame: unknown) => {
+        if (closed || stop.signal.aborted) return;
         controller.enqueue(encoder.encode(JSON.stringify(frame) + "\n"));
+      };
       let previewed = false;
       const preview = () => {
-        if (dirty && !signal.aborted && (controller.desiredSize ?? 0) > 0) {
-          send({ kind: "preview", pages: Object.fromEntries(pages) });
-          dirty = false;
-          previewed = true;
+        if (
+          !closed &&
+          dirty &&
+          !signal.aborted &&
+          (controller.desiredSize ?? 0) > 0
+        ) {
+          try {
+            send({ kind: "preview", pages: Object.fromEntries(pages) });
+            dirty = false;
+            previewed = true;
+          } catch {
+            closed = true;
+            stop.abort();
+          }
         }
       };
       const timer = setInterval(preview, 3 * 60_000);
+      timer.unref?.();
       try {
         const result = await generate(signal, (path, content) => {
+          if (closed || signal.aborted) return;
           if (content === null) {
             if (pages.delete(path)) dirty = true;
           } else if (pages.get(path) !== content) {
@@ -39,23 +54,32 @@ export function streamWikiCandidateResponse(
           }
           if (!previewed) preview();
         });
-        if (!signal.aborted) {
+        if (!closed && !signal.aborted) {
           send({
             kind: "final",
             status: result.status,
             body: await result.json(),
           });
-          controller.close();
-        } else if (!stop.signal.aborted) {
+          if (!closed) {
+            closed = true;
+            controller.close();
+          }
+        } else if (!closed && !stop.signal.aborted) {
+          closed = true;
           controller.error(signal.reason);
         }
       } catch (error) {
-        controller.error(error);
+        if (!closed && !stop.signal.aborted) {
+          closed = true;
+          controller.error(error);
+        }
       } finally {
+        closed = true;
         clearInterval(timer);
       }
     },
     cancel() {
+      closed = true;
       stop.abort();
     },
   });

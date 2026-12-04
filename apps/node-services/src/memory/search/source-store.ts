@@ -15,6 +15,7 @@ import { localIsoString } from "../date.js";
 import { markMemoryChanged } from "../fs-utils.js";
 import { agentWorkspaceRoot } from "../paths.js";
 import type { AnotherMeSubject, SessionlyCollection } from "../types.js";
+import { truncateUtf16 } from "../../text-truncate.js";
 
 export interface RawSourceReference {
   sourceId: string;
@@ -262,7 +263,7 @@ export function documentRawSource(input: DocumentRawSourceInput): RawSource {
     anchorPath,
     anchorHash: contentHash(anchor),
     contentHash: markdownHash,
-    title: input.title.slice(0, 512),
+    title: truncateUtf16(input.title, 512),
     sourceUri:
       input.textSourceKind === "file_version"
         ? `teamhub://documents/${input.documentId}/versions/${input.textSourceId}`
@@ -276,14 +277,51 @@ export function documentRawSource(input: DocumentRawSourceInput): RawSource {
   };
 }
 
+const EVIDENCE_PREFIX = `${SESSION_ITEM_LABELS.evidence}: `;
 const citationLabelPart = String.raw`[ \t]*R\d+(?:[ \t]*(?:[-–—~,;，；、]|and|&)[ \t]*R?\d+)*[ \t]*`;
 const citationLabel = String.raw`(?:\\?\[${citationLabelPart}\\?\](?![(:])|[(（]${citationLabelPart}[)）])`;
-const citationLabels = new RegExp(
-  String.raw`[ \t\u3000]*(?:${SESSION_ITEM_LABELS.evidence}: )?${citationLabel}(?:[ \t]*[,，、;；]?[ \t]*${citationLabel})*`,
-  "gu",
+const citationChainSticky = new RegExp(
+  String.raw`${citationLabel}(?:(?:[ \t]*[,，、;；])?[ \t]*${citationLabel})*`,
+  "yu",
 );
 
 const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n)*/u;
+
+function stripCitationLabels(text: string): string {
+  let out = "";
+  let cursor = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    let labelStart = -1;
+    if (
+      ch === "[" ||
+      ch === "(" ||
+      ch === "（" ||
+      (ch === "\\" && text[i + 1] === "[")
+    ) {
+      labelStart = i;
+    } else if (
+      ch === EVIDENCE_PREFIX[0] &&
+      text.startsWith(EVIDENCE_PREFIX, i)
+    ) {
+      labelStart = i + EVIDENCE_PREFIX.length;
+    }
+    if (labelStart < 0) continue;
+    citationChainSticky.lastIndex = labelStart;
+    const match = citationChainSticky.exec(text);
+    if (!match) continue;
+    let trimEnd = i;
+    while (trimEnd > cursor) {
+      const prev = text[trimEnd - 1]!;
+      if (prev === " " || prev === "\t" || prev === "\u3000") trimEnd -= 1;
+      else break;
+    }
+    out += text.slice(cursor, trimEnd);
+    cursor = citationChainSticky.lastIndex;
+    i = cursor - 1;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
 
 /**
  * The text of a Wiki page that search chunks and reads: its body without the
@@ -294,9 +332,8 @@ const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n)*/u;
  */
 export function wikiPageSearchText(markdown: string): string {
   const match = frontmatter.exec(markdown);
-  const body = (match ? markdown.slice(match[0].length) : markdown).replace(
-    citationLabels,
-    "",
+  const body = stripCitationLabels(
+    match ? markdown.slice(match[0].length) : markdown,
   );
   const lines = match ? describedBy(match[1]!) : [];
   if (!lines.length) return body;
@@ -378,7 +415,7 @@ export function wikiPageRawSource(input: {
       `${JSON.stringify({ page_key: input.pageKey, document_version_id: input.documentVersionId })}\n`,
     ),
     contentHash: contentHash(input.markdown),
-    title: (input.title.trim() || input.pageKey).slice(0, 512),
+    title: truncateUtf16(input.title.trim() || input.pageKey, 512),
     sourceUri: `teamhub://documents/${input.documentId}/versions/${input.documentVersionId}`,
     date,
     sourceKind: "wiki_page",
@@ -420,7 +457,7 @@ export function periodReportSource(input: {
     anchorPath,
     anchorHash: contentHash(`${JSON.stringify({ report: key })}\n`),
     contentHash: contentHash(input.markdown),
-    title: (input.title.trim() || key).slice(0, 512),
+    title: truncateUtf16(input.title.trim() || key, 512),
     sourceUri: `teamhub://memory/${input.collection}/${input.periodStart}`,
     date: input.periodStart,
     sourceKind: "period_report",
@@ -511,11 +548,21 @@ export function sessionSourceText(collection: SessionlyCollection): string {
 }
 
 /**
- * Only Session Raw's own message headings start a line with `## `, so a
- * message body cannot pose as another message and name its metadata.
+ * Only Session Raw's own message and attachment headings start a line with
+ * `## ` or `### `, and any unclosed code fence in a message is closed so it
+ * cannot swallow subsequent message headings during chunking.
  */
 function escapeMessageHeadings(text: string): string {
-  return text.replace(/^## /gmu, "\\## ");
+  const escaped = text.replace(/^([ \t]{0,3})(#{2,3})(?=[ \t])/gmu, "$1\\$2");
+  let fence: string | undefined;
+  for (const line of escaped.split(/\r?\n/u)) {
+    const marker = /^\s{0,3}(`{3,}|~{3,})/u.exec(line)?.[1];
+    if (!marker) continue;
+    if (!fence) fence = marker;
+    else if (marker[0] === fence[0] && marker.length >= fence.length)
+      fence = undefined;
+  }
+  return fence ? `${escaped}\n${fence}` : escaped;
 }
 
 async function writeSessionSource(
@@ -556,11 +603,10 @@ async function writeSessionSource(
     anchorPath,
     anchorHash: contentHash(anchor),
     contentHash: contentHash(content),
-    title:
-      `${collection.date} ${collection.recording ? collection.recording.title?.trim() || `Recording ${collection.recording.captureId}` : room.roomName}`.slice(
-        0,
-        512,
-      ),
+    title: truncateUtf16(
+      `${collection.date} ${collection.recording ? collection.recording.title?.trim() || `Recording ${collection.recording.captureId}` : room.roomName}`,
+      512,
+    ),
     sourceUri: sessionSourceUri(collection),
     date: collection.date,
     sourceKind: collection.recording ? "recording_transcript" : "room_message",

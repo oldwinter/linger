@@ -71,23 +71,33 @@ export interface ModelCallUsageReport {
   readonly usage: NonNullable<ModelInvoked["usage"]>;
 }
 
+/** How long a placement lookup may wait before failing as unavailable. */
+const PLACEMENT_TIMEOUT_MS = 10_000;
+
 /** Active Another Me placements read from TeamHub. */
 export function createTeamHubAnotherMePlacementSource(options: {
   readonly baseUrl: string;
   readonly serviceToken: string;
   readonly fetch?: typeof fetch;
+  readonly timeoutMs?: number;
 }): AnotherMePlacementSource {
+  const timeoutMs = options.timeoutMs ?? PLACEMENT_TIMEOUT_MS;
   const client = createTeamHubAgentRuntimeStateClient({
     baseUrl: options.baseUrl,
     serviceToken: options.serviceToken,
     ...(options.fetch ? { fetch: options.fetch } : {}),
   });
   return async (owner, signal) => {
-    const response = await client.listAnotherMePlacements(owner, signal);
-    if (!response.ok)
+    const requestSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+      : AbortSignal.timeout(timeoutMs);
+    const response = await client.listAnotherMePlacements(owner, requestSignal);
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
       throw new Error(
         `TeamHub Another Me placements request failed (${response.status})`,
       );
+    }
     const body: unknown = await response.json();
     return (isRecord(body) && Array.isArray(body.items) ? body.items : [])
       .filter(isPlacementItem)

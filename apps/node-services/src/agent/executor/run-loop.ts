@@ -669,6 +669,17 @@ export class RunLoop {
         active.controller.abort(new LocalRunCancellationRequestedError());
       }
     }
+    if (
+      (status === "canceled" || status === "already_terminal") &&
+      active?.runId !== runId
+    ) {
+      this.#unstartedRequeues.delete(runId);
+      this.#openedRuntimeStatusSessions.delete(runId);
+      this.#preStartStatusRunIds.delete(runId);
+      this.#pendingPreStartStatusSessions.delete(runId);
+      this.#recoveryAbortErrors.delete(runId);
+      this.#pendingCancellationRunIds.delete(runId);
+    }
     if (status === "canceled" && !this.#state.hasQueuedRuns())
       this.#capacityWait.abort();
     this.#notifyActivityChanged();
@@ -882,6 +893,16 @@ export class RunLoop {
         if (!this.#state.hasQueuedRuns()) {
           // A notification arriving during refresh must not be consumed by an older snapshot.
           if (this.#workStateRefreshRequested) continue;
+          if (
+            !this.#activeRunIntent &&
+            !this.#activeExecution &&
+            this.#pendingPreStartStatusSessions.size === 0
+          ) {
+            this.#unstartedRequeues.clear();
+            this.#openedRuntimeStatusSessions.clear();
+            this.#preStartStatusRunIds.clear();
+            this.#recoveryAbortErrors.clear();
+          }
           return;
         }
         // Session compaction owns the native session; it restarts the loop.
@@ -1019,53 +1040,65 @@ export class RunLoop {
           }
           const claimMs = Math.round(performance.now() - claimStartedAt);
           if (!claimed) return;
-          this.#pendingPreStartStatusSessions.delete(claimed.runId);
-          if (this.#pendingPreStartStatusSessions.size > 0) {
-            void this.#revertPendingPreStartStatus(claimed.runId);
-          }
           if (!intent)
             throw new Error("Claimed Local Run has no execution intent");
-          if (this.#retiredPreparationFailure) this.#drainRequested = true;
           const executionIntent = intent as ActiveRunIntent;
+          let executionEntered = false;
           try {
-            this.#onRunClaimed?.(claimed.runId, claimed.messages);
-          } catch (error) {
-            this.#logger.log("warn", "local_run.claim_observer_failed", {
-              runId: claimed.runId,
-              error,
-            });
-          }
-          this.#activeOperations += 1;
-          this.#notifyActivityChanged();
-          const recoveryAbortError = this.#recoveryAbortErrors.get(
-            claimed.runId,
-          );
-          if (recoveryAbortError !== undefined) {
-            this.#recoveryAbortErrors.delete(claimed.runId);
-            preparationFailure = { error: recoveryAbortError };
-          }
-          try {
-            await this.#execute(
-              claimed.runId,
-              claimed.attemptCount,
-              claimed.messages,
-              executionIntent,
-              claimed.cancellationRequested,
-              preparationFailure,
-              claimed.acceptedAtMonotonicMs,
-              claimed.inputReceivedAtMs,
-              claimMs,
-              claimed.continuesContext,
-              claimed.recentMessages,
-              claimed.profileUpdate,
-            );
-          } catch (error) {
-            this.#executionFailure = { error };
-            executionIntent.rejectFinished(error);
-            throw error;
-          } finally {
-            this.#activeOperations -= 1;
+            this.#pendingPreStartStatusSessions.delete(claimed.runId);
+            if (this.#pendingPreStartStatusSessions.size > 0) {
+              void this.#revertPendingPreStartStatus(claimed.runId);
+            }
+            if (this.#retiredPreparationFailure) this.#drainRequested = true;
+            try {
+              this.#onRunClaimed?.(claimed.runId, claimed.messages);
+            } catch (error) {
+              this.#logger.log("warn", "local_run.claim_observer_failed", {
+                runId: claimed.runId,
+                error,
+              });
+            }
+            this.#activeOperations += 1;
             this.#notifyActivityChanged();
+            const recoveryAbortError = this.#recoveryAbortErrors.get(
+              claimed.runId,
+            );
+            if (recoveryAbortError !== undefined) {
+              this.#recoveryAbortErrors.delete(claimed.runId);
+              preparationFailure = { error: recoveryAbortError };
+            }
+            try {
+              executionEntered = true;
+              await this.#execute(
+                claimed.runId,
+                claimed.attemptCount,
+                claimed.messages,
+                executionIntent,
+                claimed.cancellationRequested,
+                preparationFailure,
+                claimed.acceptedAtMonotonicMs,
+                claimed.inputReceivedAtMs,
+                claimMs,
+                claimed.continuesContext,
+                claimed.recentMessages,
+                claimed.profileUpdate,
+              );
+            } catch (error) {
+              this.#executionFailure = { error };
+              executionIntent.rejectFinished(error);
+              throw error;
+            } finally {
+              this.#activeOperations -= 1;
+              this.#notifyActivityChanged();
+            }
+          } finally {
+            if (!executionEntered) {
+              executionIntent.resolveProviderReady(null);
+              executionIntent.resolveActivation(null);
+              if (this.#activeRunIntent?.runId === claimed.runId) {
+                this.#activeRunIntent = null;
+              }
+            }
           }
         } finally {
           releaseCapacity?.();
@@ -1119,81 +1152,84 @@ export class RunLoop {
     profileUpdate?: ProfileUpdate,
   ): Promise<void> {
     const { controller } = intent;
-    if (claimedCancellationRequested) {
-      controller.abort(new LocalRunCancellationRequestedError());
-    }
-    const startedAt = Date.now();
-    const startedAtMonotonic = performance.now();
-    const provenance = provenanceOf(messages);
-    const kind = runKind(this.#executionContextRef, messages);
-    // An earlier attempt may have started and done work before it stopped.
-    const resumesAttempt =
-      attemptCount > 1 && !this.#unstartedRequeues.delete(runId);
-    const executionEpoch = this.#state.executionEpoch?.();
-    // In-memory adapters may omit this claim field.
-    let cancellationRequested = claimedCancellationRequested;
-    let cancellationLookupMs: number | undefined;
-    if (cancellationRequested === undefined) {
-      const lookupStartedAt = performance.now();
-      cancellationRequested = (await this.#state.getLocalRun(runId))
-        ?.cancellationRequested;
-      cancellationLookupMs = Math.round(performance.now() - lookupStartedAt);
-    }
-    const runContext: ProviderRunContext = Object.freeze({
-      executionRunRef: runId,
-      executionAttemptCount: attemptCount,
-      ...(executionEpoch ? { executionEpoch } : {}),
-      cancellationRequested,
-      messageIds: invocationMessageIds(messages),
-      ...documentReferenceContext(messages),
-      sourceInboxIds: Object.freeze([...provenance.sourceInboxIds]),
-    });
-    this.#reportActiveRunContext(toolRunContext(runId, provenance));
-    const execution: LocalRunExecution = {
-      runId,
-      attemptCount,
-      messages,
-      intent,
-      controller,
-      startedAt,
-      startedAtMonotonic,
-      provenance,
-      kind,
-      resumesAttempt,
-      runContext,
-      initializesRuntimeSession: runtimeSessionAwaitsFirstRun(
-        this.#runtimeSession,
-      ),
-      preparationFailure,
-      acceptedAtMonotonicMs,
-      inputReceivedAtMs,
-      claimMs,
-      cancellationLookupMs,
-      continuesContext,
-      recentMessages,
-      profileUpdate,
-      startedFreshSession: this.#firstSessionRun,
-      priorAttemptInterrupted:
-        this.#firstSessionRun &&
-        Boolean(this.#consumePartialWorkRecovery?.(runId)),
-      hadPriorProgress: false,
-      run: null,
-      runtimeStatus: null,
-      runtimeStatusOpening: null,
-      preStartStatusPublish: null,
-      preStartStatusActive: this.#preStartStatusRunIds.has(runId),
-      runtimeStatusEvents: null,
-      removeAbortListener: undefined,
-      upstreamCanceled: false,
-      providerSucceeded: false,
-      hasYielded: false,
-      observedMessages: [...messages],
-      stopHook: { replyConfirmed: false, blocked: false },
-    };
+    let execution: LocalRunExecution | undefined;
     try {
-      await this.#runExecution(execution);
-    } catch (error) {
-      await this.#failExecution(execution, error);
+      if (claimedCancellationRequested) {
+        controller.abort(new LocalRunCancellationRequestedError());
+      }
+      const startedAt = Date.now();
+      const startedAtMonotonic = performance.now();
+      const provenance = provenanceOf(messages);
+      const kind = runKind(this.#executionContextRef, messages);
+      // An earlier attempt may have started and done work before it stopped.
+      const resumesAttempt =
+        attemptCount > 1 && !this.#unstartedRequeues.delete(runId);
+      const executionEpoch = this.#state.executionEpoch?.();
+      // In-memory adapters may omit this claim field.
+      let cancellationRequested = claimedCancellationRequested;
+      let cancellationLookupMs: number | undefined;
+      if (cancellationRequested === undefined) {
+        const lookupStartedAt = performance.now();
+        cancellationRequested = (await this.#state.getLocalRun(runId))
+          ?.cancellationRequested;
+        cancellationLookupMs = Math.round(performance.now() - lookupStartedAt);
+      }
+      const runContext: ProviderRunContext = Object.freeze({
+        executionRunRef: runId,
+        executionAttemptCount: attemptCount,
+        ...(executionEpoch ? { executionEpoch } : {}),
+        cancellationRequested,
+        messageIds: invocationMessageIds(messages),
+        ...documentReferenceContext(messages),
+        sourceInboxIds: Object.freeze([...provenance.sourceInboxIds]),
+      });
+      this.#reportActiveRunContext(toolRunContext(runId, provenance));
+      execution = {
+        runId,
+        attemptCount,
+        messages,
+        intent,
+        controller,
+        startedAt,
+        startedAtMonotonic,
+        provenance,
+        kind,
+        resumesAttempt,
+        runContext,
+        initializesRuntimeSession: runtimeSessionAwaitsFirstRun(
+          this.#runtimeSession,
+        ),
+        preparationFailure,
+        acceptedAtMonotonicMs,
+        inputReceivedAtMs,
+        claimMs,
+        cancellationLookupMs,
+        continuesContext,
+        recentMessages,
+        profileUpdate,
+        startedFreshSession: this.#firstSessionRun,
+        priorAttemptInterrupted:
+          this.#firstSessionRun &&
+          Boolean(this.#consumePartialWorkRecovery?.(runId)),
+        hadPriorProgress: false,
+        run: null,
+        runtimeStatus: null,
+        runtimeStatusOpening: null,
+        preStartStatusPublish: null,
+        preStartStatusActive: this.#preStartStatusRunIds.has(runId),
+        runtimeStatusEvents: null,
+        removeAbortListener: undefined,
+        upstreamCanceled: false,
+        providerSucceeded: false,
+        hasYielded: false,
+        observedMessages: [...messages],
+        stopHook: { replyConfirmed: false, blocked: false },
+      };
+      try {
+        await this.#runExecution(execution);
+      } catch (error) {
+        await this.#failExecution(execution, error);
+      }
     } finally {
       if (!this.#unstartedRequeues.has(runId)) {
         this.#openedRuntimeStatusSessions.delete(runId);
@@ -1201,7 +1237,7 @@ export class RunLoop {
       }
       intent.resolveProviderReady(null);
       intent.resolveActivation(null);
-      execution.removeAbortListener?.();
+      execution?.removeAbortListener?.();
       this.#pendingCancellationRunIds.delete(runId);
       if (this.#activeExecution?.runId === runId) {
         this.#activeExecution = null;
@@ -1408,6 +1444,8 @@ export class RunLoop {
         execution.hadPriorProgress = true;
       },
     );
+    // Settled after run.wait(); suppress premature unhandled rejection if it fails first.
+    void execution.runtimeStatusEvents.catch(() => undefined);
     const result = await run.wait();
     const providerCompletedAt = performance.now();
     this.#logger.log("info", "local_run.provider_completed", {
@@ -2166,9 +2204,20 @@ export class RunLoop {
             try {
               await statusSession.publish(batch);
             } catch (error) {
-              if (await reconcileRevocation(error)) {
-                revoked = true;
-                continue;
+              try {
+                if (await reconcileRevocation(error)) {
+                  revoked = true;
+                  continue;
+                }
+              } catch (reconcileError) {
+                this.#logger.log(
+                  "warn",
+                  "runtime_status.revocation_reconcile_failed",
+                  {
+                    runId,
+                    error: reconcileError,
+                  },
+                );
               }
               this.#logger.log("warn", "runtime_status.event_offer_failed", {
                 runId,

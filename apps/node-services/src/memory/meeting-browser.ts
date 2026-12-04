@@ -2,7 +2,9 @@ import fs from "node:fs/promises";
 import { agentWorkspaceRoot } from "./paths.js";
 import crypto from "node:crypto";
 import path from "node:path";
+import { isRecord } from "@linger/service-kit";
 import { parseOkfFrontmatter } from "@linger/knowledge-format";
+import { truncateUtf16 } from "../text-truncate.js";
 import type { components } from "@linger/wire-contracts/node-services-internal/types";
 import { loadWikiGraphSubjectsForActor } from "./collector.js";
 import { queryReadyMeetings, type MeetingRow } from "./ready-meetings.js";
@@ -98,6 +100,12 @@ export async function readMeetingSummary(
 export async function browseMeetings(
   input: Request,
 ): Promise<components["schemas"]["MemoryEntryPage"]> {
+  const offset = Number(input.cursor ?? 0);
+  if (!Number.isSafeInteger(offset) || offset < 0)
+    throw new TypeError("Memory cursor is invalid");
+  const limit = input.limit ?? 50;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100)
+    throw new TypeError("Memory entry limit is invalid");
   const rows = await queryReadyMeetings(input.tenantId, input.ownerActorId);
   const subject = (
     await loadWikiGraphSubjectsForActor(input.ownerActorId)
@@ -107,14 +115,11 @@ export async function browseMeetings(
     const name = meetingDisplayPath(row.started_at);
     names.set(name, (names.get(name) ?? 0) + 1);
   }
-  const offset = Number(input.cursor ?? 0);
-  if (!Number.isSafeInteger(offset) || offset < 0)
-    throw new TypeError("Memory cursor is invalid");
   const selected = input.entryId
     ? rows.filter(
         (row) => idForMeeting(input.tenantId, row.id) === input.entryId,
       )
-    : rows.slice(offset, offset + (input.limit ?? 50));
+    : rows.slice(offset, offset + limit);
   const wikiPages = new Map(
     subject && selected.length
       ? (
@@ -129,21 +134,13 @@ export async function browseMeetings(
         ).pages.map((page) => [page.key, page.content])
       : [],
   );
-  const filenames: Record<string, string> =
+  const filenames =
     subject && wikiPages.size
-      ? JSON.parse(
-          await fs
-            .readFile(
-              path.join(
-                agentWorkspaceRoot(input.dataRoot, subject.agentManagementId),
-                "memory-state/wiki-file-paths.json",
-              ),
-              "utf8",
-            )
-            .catch((error: NodeJS.ErrnoException) => {
-              if (error.code !== "ENOENT") throw error;
-              return "{}";
-            }),
+      ? await readWikiFilePaths(
+          path.join(
+            agentWorkspaceRoot(input.dataRoot, subject.agentManagementId),
+            "memory-state/wiki-file-paths.json",
+          ),
         )
       : {};
   const items: Entry[] = [];
@@ -174,7 +171,9 @@ export async function browseMeetings(
       summary: "",
       date: basePath.split("/").slice(1, 4).join("-"),
       updated_at: row.updated_at.toISOString(),
-      content: input.entryId ? (summary?.content ?? "").slice(0, 200_000) : "",
+      content: input.entryId
+        ? truncateUtf16(summary?.content ?? "", 200_000)
+        : "",
       meeting: {
         capture_id: row.id,
         started_at: row.started_at.toISOString(),
@@ -198,4 +197,28 @@ export async function browseMeetings(
       ? { next_cursor: String(next) }
       : {}),
   };
+}
+
+async function readWikiFilePaths(
+  filePath: string,
+): Promise<Record<string, string>> {
+  let raw: string;
+  try {
+    raw = await fs.readFile(filePath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw error;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {};
+  }
+  if (!isRecord(parsed)) return {};
+  const result: Record<string, string> = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    if (typeof value === "string") result[key] = value;
+  }
+  return result;
 }

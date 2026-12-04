@@ -1309,10 +1309,14 @@ export class ContextExecutor<TRuntimeSettings> {
         continue;
       }
       await this.#discardStaleRuntimeSession();
+      if (this.#stopped || this.#activationAborted)
+        throw new ActivationCancelledError();
       const mode =
         (await this.#requireState().getRuntimeSession()) === null
           ? "start"
           : "resume";
+      if (this.#stopped || this.#activationAborted)
+        throw new ActivationCancelledError();
       await this.#beginActivation(mode, options);
       return;
     }
@@ -1336,7 +1340,7 @@ export class ContextExecutor<TRuntimeSettings> {
       requireIdle: true,
     });
     if (!suspended) {
-      this.#desiredRuntimeState = "active";
+      if (!this.#stopped) this.#desiredRuntimeState = "active";
       throw runtimeError("busy", "Context Runtime became busy");
     }
   }
@@ -1360,7 +1364,7 @@ export class ContextExecutor<TRuntimeSettings> {
       cancelActive: false,
       requireIdle: true,
     });
-    if (!suspended) this.#desiredRuntimeState = "active";
+    if (!suspended && !this.#stopped) this.#desiredRuntimeState = "active";
     return suspended ? { status: "suspended" } : { status: "not_idle" };
   }
 
@@ -1526,6 +1530,7 @@ export class ContextExecutor<TRuntimeSettings> {
     if (this.#stopPromise) return this.#stopPromise;
     this.#stopped = true;
     this.#desiredRuntimeState = "stopped";
+    this.#activationAborted = true;
     this.#activationAbortController?.abort();
     const gracePeriodMs = options.gracePeriodMs ?? 0;
     const resumable = options.resumeActiveRun === true;
@@ -1561,7 +1566,13 @@ export class ContextExecutor<TRuntimeSettings> {
         });
       }
       try {
-        await this.#deactivate({ cancelActive: true, requireIdle: false });
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const deactivated = await this.#deactivate({
+            cancelActive: true,
+            requireIdle: false,
+          });
+          if (deactivated || this.#activatedRuntime === null) break;
+        }
       } catch (error) {
         failures.push(error);
       }
@@ -1748,7 +1759,7 @@ export class ContextExecutor<TRuntimeSettings> {
     if (this.#activationCleanupFailure)
       return Promise.reject(this.#activationCleanupFailure);
     if (this.#activationPromise) return this.#activationPromise;
-    if (this.#activationAborted)
+    if (this.#activationAborted || this.#stopped)
       return Promise.reject(new ActivationCancelledError());
     const abortController = new AbortController();
     this.#activationAbortController = abortController;
@@ -1854,6 +1865,7 @@ export class ContextExecutor<TRuntimeSettings> {
           }
         : undefined;
     try {
+      if (signal.aborted || this.#stopped) throw new ActivationCancelledError();
       // Preflight may wait for a Local Computer to reconnect.
       await this.#services.activator.preflight?.({
         ref: this.ref,
@@ -2383,6 +2395,8 @@ export class ContextExecutor<TRuntimeSettings> {
     if (
       failures.length === 0 &&
       options.requireIdle &&
+      !this.#stopped &&
+      this.#desiredRuntimeState !== "stopped" &&
       this.#providerReady &&
       this.#requireState().hasPendingWork()
     ) {

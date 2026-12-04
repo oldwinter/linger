@@ -163,13 +163,30 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
     const pending = this.#binds.get(contextKey);
     if (pending) {
       // A hint can resolve without binding an explicit request.
-      return mode !== "changed" && pending.mode === "changed"
-        ? pending.promise.then(
-            (record) =>
-              record ??
-              this.claimByKey(contextKey, refreshRecord, mode, stateRevision),
-          )
-        : pending.promise;
+      if (mode !== "changed" && pending.mode === "changed") {
+        return pending.promise.then((record) => {
+          if (this.#closed) return null;
+          return (
+            record ??
+            this.claimByKey(contextKey, refreshRecord, mode, stateRevision)
+          );
+        });
+      }
+      if (refreshRecord) {
+        return pending.promise.then((record) => {
+          if (this.#closed) return null;
+          const heldRevision = this.#contexts.get(contextKey)?.state_revision;
+          const satisfiesRevision =
+            stateRevision !== undefined &&
+            heldRevision !== undefined &&
+            BigInt(heldRevision) >= BigInt(stateRevision);
+          if (satisfiesRevision) return record;
+          // A concurrent refresh or newer state_revision must not be dropped by
+          // an older in-flight bind or a non-refreshing work claim.
+          return this.claimByKey(contextKey, true, mode, stateRevision);
+        });
+      }
+      return pending.promise;
     }
     const entry = {
       mode,
@@ -458,6 +475,7 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
           expected_revision: revision,
           target_residency: targetResidency,
         });
+        if (this.#closed) return "updated";
         this.#remember(
           updated,
           this.#held.has(contextKey) || targetResidency === "active",
