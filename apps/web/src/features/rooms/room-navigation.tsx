@@ -1,4 +1,12 @@
-import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type Ref,
+} from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useParams } from "react-router";
 
@@ -81,6 +89,7 @@ export function RoomNavigation({
   const spaceName = t(navigationMessages.space, { name: username });
   const [expanded, setExpanded] = useState(false);
   const [actionCenterOpen, setActionCenterOpen] = useState(false);
+  const actionCenterButtonRef = useRef<HTMLButtonElement>(null);
   // Width also changes when the Room list is dragged wider; animating only while
   // the rail is toggling keeps the drag following the pointer with no lag.
   const [railToggling, setRailToggling] = useState(false);
@@ -135,9 +144,14 @@ export function RoomNavigation({
     !wikiVisible &&
     (effectivePathname.startsWith(`${tenantPrefix}/library`) ||
       effectivePathname.startsWith(`${tenantPrefix}/documents/`));
+  // Stay subscribed across every signed-in route so the primary rail badge
+  // never goes blind outside /rooms, throttling slightly while off /rooms.
   const { failedRoomIds, runningRoomIds } = useRoomActivity(
     tenant.id,
-    (roomNavigationVisible || actionCenterOpen) && rooms.length > 0,
+    Boolean(tenant.id) && rooms.length > 0,
+    {
+      intervalMs: roomNavigationVisible || actionCenterOpen ? 5_000 : 15_000,
+    },
   );
   const needsYouInbox = useNeedsYouInbox(tenant.id, Boolean(tenant.id));
   const liveOpsCount =
@@ -284,6 +298,7 @@ export function RoomNavigation({
                 needsYouInbox.data.counts.needs_you === 0
               }
               onClick={() => setActionCenterOpen((open) => !open)}
+              ref={actionCenterButtonRef}
             />
             <RailSearchButton
               expanded={railExpanded}
@@ -300,6 +315,7 @@ export function RoomNavigation({
                 failedRoomIds={failedRoomIds}
                 onClose={() => setActionCenterOpen(false)}
                 onNavigate={onCloseMobile}
+                returnFocusTo={actionCenterButtonRef}
                 rooms={rooms}
                 runningRoomIds={runningRoomIds}
                 tenantId={tenant.id}
@@ -388,12 +404,14 @@ function RailActionCenterButton({
   expanded,
   hasRunning,
   onClick,
+  ref,
 }: {
   active: boolean;
   count: number;
   expanded: boolean;
   hasRunning: boolean;
   onClick: () => void;
+  ref?: Ref<HTMLButtonElement>;
 }) {
   const t = useT();
   const label = t(navigationMessages.actionCenter);
@@ -408,6 +426,7 @@ function RailActionCenterButton({
         active ? "text-app-ink" : "text-app-muted"
       }`}
       onClick={onClick}
+      ref={ref}
       title={ariaLabel}
       type="button"
     >
@@ -446,7 +465,6 @@ function countLiveOpsRooms(
   const failedSet = new Set(failedRoomIds);
   const flagged = new Set<string>();
   for (const room of rooms) {
-    if (room.kind === "thread") continue;
     if (
       runningSet.has(room.id) ||
       failedSet.has(room.id) ||

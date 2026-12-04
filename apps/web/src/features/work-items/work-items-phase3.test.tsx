@@ -50,6 +50,7 @@ function renderDashboard(
       </TeamHubRuntimeProvider>
     </QueryClientProvider>,
   );
+  return { queryClient };
 }
 
 function LocationProbe() {
@@ -395,5 +396,223 @@ describe("Work Items Dashboard Phase 3 features", () => {
         state: "in_progress",
       },
     ]);
+  });
+
+  it("preserves unsaved drafts across background version bumps, confirms Escape discard, and surfaces transition failures after PATCH", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const human = runtime.seed.identity.actors[0]!;
+    let current = makeItem(human, {
+      description: "Initial notes",
+      id: "workitem-draft",
+      number: 41,
+      priority: "medium",
+      state: "open",
+      title: "Draft resilience",
+      version: 1,
+    });
+    runtime.seed.workItems = [current];
+
+    let failTransition = true;
+    const patchVersions: number[] = [];
+    runtime.server
+      .on("GET", "/v0/work-items/{workItemId}", () => current)
+      .on("PATCH", "/v0/work-items/{workItemId}", ({ body }) => {
+        const payload = body as {
+          description?: string;
+          expected_version: number;
+          priority?: TeamHubWorkItem["priority"];
+          title?: string;
+        };
+        patchVersions.push(payload.expected_version);
+        current = {
+          ...current,
+          description: payload.description ?? current.description,
+          priority: payload.priority ?? current.priority,
+          title: payload.title ?? current.title,
+          version: payload.expected_version + 1,
+        };
+        runtime.seed.workItems = [current];
+        return current;
+      })
+      .on("POST", "/v0/work-items/{workItemId}/transitions", ({ body }) => {
+        if (failTransition) {
+          return teamHubErrorResponse(
+            422,
+            "INVALID_TRANSITION",
+            "Cannot move this item right now.",
+          );
+        }
+        const payload = body as {
+          expected_version: number;
+          state: TeamHubWorkItem["state"];
+        };
+        current = {
+          ...current,
+          state: payload.state,
+          version: payload.expected_version + 1,
+        };
+        runtime.seed.workItems = [current];
+        return current;
+      });
+
+    const { queryClient } = renderDashboard(
+      runtime,
+      "/t/tenant-northstar/dashboard/workitem-draft",
+    );
+
+    const detail = await screen.findByRole("complementary", {
+      name: "Work Item details",
+    });
+    fireEvent.click(
+      within(detail).getByRole("button", { name: "Edit Work Item" }),
+    );
+    const descriptionInput = within(detail).getByLabelText("Description");
+    fireEvent.change(descriptionInput, {
+      target: { value: "Long carefully written draft." },
+    });
+
+    // Simulate a background collaborator update incrementing item.version.
+    current = {
+      ...current,
+      description: "Remote edit",
+      version: 2,
+    };
+    runtime.seed.workItems = [current];
+    await queryClient.invalidateQueries({
+      queryKey: ["teamhub", "tenant-northstar", "work-items"],
+    });
+
+    // The draft survives the version bump and surfaces the concurrent-change banner.
+    expect(
+      await within(detail).findByText(translate(vm.concurrentUpdateNotice)),
+    ).toBeVisible();
+    expect(descriptionInput).toHaveValue("Long carefully written draft.");
+
+    // Escape while dirty opens a discard confirmation dialog instead of wiping edits.
+    fireEvent.keyDown(window, { key: "Escape" });
+    const discardDialog = await screen.findByRole("dialog", {
+      name: "Discard unsaved work?",
+    });
+    fireEvent.click(
+      within(discardDialog).getByRole("button", { name: "Continue editing" }),
+    );
+    expect(within(detail).getByLabelText("Description")).toHaveValue(
+      "Long carefully written draft.",
+    );
+
+    // Choose a new status and save over the latest version: PATCH succeeds (v2 -> v3),
+    // transition fails — the form MUST stay mounted and show the transition error!
+    fireEvent.click(within(detail).getByLabelText("Status"));
+    fireEvent.click(await screen.findByRole("option", { name: "In progress" }));
+    fireEvent.click(
+      within(detail).getByRole("button", {
+        name: translate(vm.saveOverLatest),
+      }),
+    );
+
+    expect(await within(detail).findByRole("alert")).toHaveTextContent(
+      "Cannot move this item right now.",
+    );
+    expect(patchVersions).toEqual([2]);
+    // Metadata already succeeded and synced into baseline; retrying runs transition only.
+    failTransition = false;
+    fireEvent.click(within(detail).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(
+        within(detail).getByText("Long carefully written draft."),
+      ).toBeVisible(),
+    );
+    expect(patchVersions).toEqual([2]);
+  });
+
+  it("supports assignee editing, archiving, and mutual exclusion with WorkItemPeek in WorkItemDetailDrawer", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const human = runtime.seed.identity.actors[0]!;
+    let firstItem = makeItem(human, {
+      id: "workitem-first",
+      number: 51,
+      origin_room_id: "room-all",
+      title: "Newly created issue",
+      version: 1,
+    });
+    const secondItem = makeItem(human, {
+      id: "workitem-second",
+      number: 52,
+      origin_room_id: "room-all",
+      title: "Second board card",
+      version: 1,
+    });
+    runtime.seed.workItems = [firstItem, secondItem];
+
+    runtime.server
+      .on(
+        "PUT",
+        "/v0/work-items/{workItemId}/assignments/{actorId}",
+        ({ params }) => {
+          const actor =
+            runtime.seed.actors.find(
+              (candidate) => candidate.id === params.actorId,
+            ) ?? human;
+          firstItem = {
+            ...firstItem,
+            assignees: [
+              {
+                actor,
+                assigned_at: "2026-07-31T00:00:00Z",
+                assigned_by: human,
+              },
+            ],
+            version: firstItem.version + 1,
+          };
+          runtime.seed.workItems = runtime.seed.workItems.map((entry) =>
+            entry.id === params.workItemId ? firstItem : entry,
+          );
+          return firstItem;
+        },
+      )
+      .on("POST", "/v0/work-items/{workItemId}/archive", ({ params }) => {
+        firstItem = {
+          ...firstItem,
+          archived_at: "2026-07-31T01:00:00Z",
+          version: firstItem.version + 1,
+        };
+        runtime.seed.workItems = runtime.seed.workItems.map((entry) =>
+          entry.id === params.workItemId ? firstItem : entry,
+        );
+        return firstItem;
+      });
+
+    renderDashboard(runtime, "/t/tenant-northstar/dashboard/workitem-first");
+
+    const detail = await screen.findByRole("complementary", {
+      name: "Work Item details",
+    });
+    // Interactive assignee & archive controls are available right in the drawer.
+    fireEvent.click(
+      within(detail).getByRole("button", { name: "Assign to me" }),
+    );
+    expect(
+      await within(detail).findByRole("button", { name: "Unassign me" }),
+    ).toBeVisible();
+    expect(
+      within(detail).getByRole("button", { name: "Archive" }),
+    ).toBeVisible();
+    expect(
+      within(detail).getByRole("region", { name: "Timeline" }),
+    ).toBeVisible();
+
+    // Clicking another board card opens Peek and closes the drawer (mutual exclusion).
+    fireEvent.click(screen.getByRole("link", { name: /Second board card/ }));
+    const peekDialog = await screen.findByRole("dialog", {
+      name: "Second board card",
+    });
+    expect(peekDialog).toBeVisible();
+    expect(
+      screen.queryByRole("complementary", { name: "Work Item details" }),
+    ).toBeNull();
+    // Peek also exposes Origin Room link for parity with the drawer.
+    expect(
+      within(peekDialog).getByRole("link", { name: "#all" }),
+    ).toBeVisible();
   });
 });

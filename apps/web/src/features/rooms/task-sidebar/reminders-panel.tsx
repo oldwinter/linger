@@ -7,7 +7,7 @@ import {
   Delete02Icon,
   PlusSignIcon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -46,6 +46,7 @@ import { laterTodayRunAt } from "./later-today";
 import {
   joinedRoutineInstruction,
   routinesInTheSameMinute,
+  type SameMinuteRoutines,
 } from "./routine-same-minute";
 import { deleteRoomRoutine, RoutineDialog } from "./routine-dialog";
 import { PanelLoading } from "./panel-loading";
@@ -199,55 +200,57 @@ function RoutineAgenda({
       });
     },
   });
-  const joinedMinute = useRef<string | undefined>(undefined);
+  const [dismissedMergeKeys, setDismissedMergeKeys] = useState<string[]>([]);
   const enabled = routines.filter(
     (routine): routine is TeamHubScheduledRoutine =>
       isScheduled(routine) && routine.enabled && Boolean(routine.next_run_at),
   );
-  const minuteKey = enabled
-    .map(
-      (routine) =>
-        `${routine.id}:${routine.next_run_at}:${routine.instruction}`,
-    )
-    .join("|");
-  useEffect(() => {
-    const group = routinesInTheSameMinute(enabled);
-    if (!group) return;
-    const key = `${group.keep.id}:${group.drop.map((routine) => routine.id).join(",")}`;
-    if (joinedMinute.current === key) return;
-    joinedMinute.current = key;
-    const instruction = joinedRoutineInstruction(group.keep, group.drop);
-    void (async () => {
-      try {
-        if (instruction !== group.keep.instruction.trim()) {
-          await teamHubData(
-            client.api.PATCH("/v0/routines/{routineId}", {
-              params: { path: { routineId: group.keep.id } },
-              body: {
-                expected_revision: group.keep.revision,
-                instruction,
-              },
-            }),
-          );
-        }
-        for (const extra of group.drop) {
-          await teamHubDone(
-            client.api.DELETE("/v0/routines/{routineId}", {
-              params: {
-                path: { routineId: extra.id },
-                query: { expected_revision: extra.revision },
-              },
-            }),
-          );
-        }
-        await queryClient.invalidateQueries({
-          queryKey: roomRoutinesQueryKey(tenantId, group.keep.room_id),
-        });
-      } catch {
-        joinedMinute.current = undefined;
+  const mergeCandidate = routinesInTheSameMinute(enabled);
+  const mergeCandidateKey = mergeCandidate
+    ? `${mergeCandidate.keep.id}:${mergeCandidate.drop.map((routine) => routine.id).join(",")}`
+    : null;
+  const showMergeNotice =
+    mergeCandidate !== undefined &&
+    mergeCandidateKey !== null &&
+    !dismissedMergeKeys.includes(mergeCandidateKey);
+  const mergeRoutines = useMutation({
+    mutationFn: async (group: SameMinuteRoutines) => {
+      const instruction = joinedRoutineInstruction(group.keep, group.drop);
+      if (instruction !== group.keep.instruction.trim()) {
+        await teamHubData(
+          client.api.PATCH("/v0/routines/{routineId}", {
+            params: { path: { routineId: group.keep.id } },
+            body: {
+              expected_revision: group.keep.revision,
+              instruction,
+            },
+          }),
+        );
       }
-    })();
-  }, [client, enabled, minuteKey, queryClient, tenantId]);
+      for (const extra of group.drop) {
+        await teamHubDone(
+          client.api.DELETE("/v0/routines/{routineId}", {
+            params: {
+              path: { routineId: extra.id },
+              query: { expected_revision: extra.revision },
+            },
+          }),
+        );
+      }
+    },
+    onMutate: () => setActionError(null),
+    onError: (cause) =>
+      setActionError(
+        cause instanceof Error && cause.message
+          ? cause.message
+          : t(m.mergeFailed),
+      ),
+    onSettled: async (_data, _error, group) => {
+      await queryClient.invalidateQueries({
+        queryKey: roomRoutinesQueryKey(tenantId, group.keep.room_id),
+      });
+    },
+  });
   useEffect(() => {
     // Hold the countdown while an undo is in flight, so its failure shows.
     if (!offer || undo.isPending) return;
@@ -320,6 +323,49 @@ function RoutineAgenda({
         <p className="px-1.5 text-sm text-destructive" role="alert">
           {actionError}
         </p>
+      ) : null}
+      {showMergeNotice && mergeCandidate && mergeCandidateKey ? (
+        <div
+          className="mx-1.5 flex flex-col gap-2 rounded-xl border border-app-border bg-app-surface-soft px-3 py-2.5 text-xs text-foreground"
+          role="status"
+        >
+          <p className="leading-5">
+            {t(m.sameMinuteMergeNotice, {
+              count: mergeCandidate.drop.length + 1,
+              time: formatTimeOfDay(mergeCandidate.keep.next_run_at ?? ""),
+            })}
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              data-voice-risk="confirm"
+              disabled={mergeRoutines.isPending}
+              loading={mergeRoutines.isPending}
+              onClick={() => mergeRoutines.mutate(mergeCandidate)}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {mergeRoutines.isPending
+                ? t(m.mergingRoutines)
+                : t(m.mergeRoutines)}
+            </Button>
+            <Button
+              disabled={mergeRoutines.isPending}
+              onClick={() =>
+                setDismissedMergeKeys((current) =>
+                  current.includes(mergeCandidateKey)
+                    ? current
+                    : [...current, mergeCandidateKey],
+                )
+              }
+              size="compact"
+              tone="ghost"
+              type="button"
+            >
+              {t(m.dismissMergeNotice)}
+            </Button>
+          </div>
+        </div>
       ) : null}
       {scheduled.length === 0 && listeners.length === 0 ? (
         <SettingsGroup ariaLabel={t(m.noRoutines)}>

@@ -449,4 +449,65 @@ describe("WorkItemStoryPage", () => {
     ).toBeVisible();
     expect(getItem).toHaveBeenCalledTimes(2);
   });
+
+  it("preserves view mode and filter query parameters in the Back to dashboard link", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const human = runtime.seed.identity.actors[0]!;
+    runtime.seed.workItems = [
+      {
+        assignees: [],
+        created_at: "2026-11-14T01:00:00Z",
+        created_by: human,
+        description: "Keep filters on return.",
+        explicit_access_grants: [],
+        id: "workitem-return",
+        kind: "issue",
+        number: 9,
+        priority: "high",
+        referenced_actors: [],
+        state: "open",
+        tenant_id: "tenant-northstar",
+        title: "Preserve filters",
+        updated_at: "2026-11-14T01:00:00Z",
+        updated_by: human,
+        version: 1,
+      },
+    ];
+    runtime.server.on("GET", "/v0/work-items/{workItemId}/timeline", () => ({
+      items: [],
+      page: { has_more: false },
+    }));
+    const router = createMemoryRouter(
+      [
+        {
+          element: <WorkItemStoryPage />,
+          path: "/t/:tenantId/work-items/:workItemId",
+        },
+      ],
+      {
+        initialEntries: [
+          "/t/tenant-northstar/work-items/workitem-return?view=list&priority=high&q=bug",
+        ],
+      },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const backLink = await screen.findByRole("link", {
+      name: "Back to the Dashboard",
+    });
+    expect(backLink).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/dashboard/workitem-return?view=list&priority=high&q=bug",
+    );
+  });
 });

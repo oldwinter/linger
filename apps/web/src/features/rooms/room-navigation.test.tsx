@@ -589,6 +589,47 @@ describe("Room navigation", () => {
     await waitFor(() =>
       expect(screen.queryByTestId("action-center-drawer")).toBeNull(),
     );
+    await waitFor(() => expect(trigger).toHaveFocus());
+  });
+
+  it("keeps Action Center activity badge alive off /rooms and counts active Threads", async () => {
+    const fixture = await navigationFixture();
+    const parent = fixture.rooms[0]!;
+    const activeThread = {
+      ...parent,
+      id: "room-thread-live",
+      kind: "thread" as const,
+      name: "Live deploy thread",
+      parent_room_id: parent.id,
+      root_message_id: "msg-root-1",
+      unread_mention_count: 0,
+      unread_message_count: 0,
+    };
+    fixture.rooms = [...fixture.rooms, activeThread];
+    fixture.runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/room-activity",
+      () => ({
+        failed_room_ids: [],
+        running_room_ids: [activeThread.id],
+      }),
+    );
+
+    // Render on Library (off /rooms) — badge must remain accurate and include the active Thread.
+    renderNavigation(
+      fixture,
+      new QueryClient(),
+      `/t/${fixture.tenant.id}/library`,
+    );
+
+    const primary = screen.getByRole("navigation", {
+      name: "Primary navigation",
+    });
+    // Fixture has 1 room with unread_mention_count > 0 plus 1 running thread => at least 2.
+    const trigger = await within(primary).findByRole("button", {
+      name: /^Action center \(([2-9]|\d{2,})\)$/,
+    });
+    expect(trigger).toBeVisible();
   });
 });
 

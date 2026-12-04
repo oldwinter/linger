@@ -91,7 +91,7 @@ describe("Global search dialog", () => {
     ).toBeNull();
     expect(screen.getByText("Search in")).toBeVisible();
     expect(
-      results()
+      within(screen.getByRole("region", { name: "Search in" }))
         .getAllByRole("option")
         .map((card) => card.textContent),
     ).toEqual([
@@ -638,7 +638,7 @@ describe("Global search dialog", () => {
     expect(store.queries).toEqual(["Freeze"]);
   });
 
-  it("opens a thread hit through the parent Room thread parameter without a highlight", async () => {
+  it("opens a thread hit through the parent Room thread, message, and highlight parameters", async () => {
     const harness = await renderDialog();
     const { message } = await harness.samples();
     harness.searchMessages.mockReturnValue({
@@ -668,10 +668,9 @@ describe("Global search dialog", () => {
     fireEvent.click(row);
     await waitFor(() =>
       expect(screen.getByTestId("location")).toHaveTextContent(
-        `/t/${TENANT}/rooms/room-all/chat?thread=message-root-1`,
+        `/t/${TENANT}/rooms/room-all/chat?thread=message-root-1&message=message-thread-reply&highlight=rollout`,
       ),
     );
-    expect(screen.getByTestId("location")).not.toHaveTextContent("highlight");
   });
 
   it("opens an Agent from Members into its Direct Room and lists that Room nowhere else", async () => {
@@ -966,7 +965,10 @@ describe("Global search dialog", () => {
     expect(screen.getByText("Recent")).toBeVisible();
     expect(screen.queryByText("Frequently used")).not.toBeInTheDocument();
     const rows = results().getAllByRole("option");
-    expect(rows.slice(4).map((row) => row.textContent)).toEqual([
+    const recentRows = within(
+      screen.getByRole("region", { name: "Recent" }),
+    ).getAllByRole("option");
+    expect(recentRows.map((row) => row.textContent)).toEqual([
       expect.stringContaining("deploy"),
       expect.stringContaining("freeze"),
     ]);
@@ -1016,7 +1018,9 @@ describe("Global search dialog", () => {
     await renderDialog();
     const input = screen.getByRole("combobox", { name: INPUT_NAME });
 
-    const rows = results().getAllByRole("option").slice(4);
+    const rows = within(
+      screen.getByRole("region", { name: "Recent" }),
+    ).getAllByRole("option");
     expect(rows.map((row) => row.textContent)).toEqual(queries.slice(0, 8));
 
     fireEvent.click(rows[0]!);
@@ -1155,9 +1159,9 @@ describe("Global search dialog", () => {
     expect(readGlobalSearchStore(TENANT).queries).toEqual([]);
     expect(screen.queryByText("Recent")).toBeNull();
     const options = results().getAllByRole("option");
-    expect(options).toHaveLength(4);
-    // The highlight clamps to the last remaining row.
-    expect(input).toHaveAttribute("aria-activedescendant", options[3]!.id);
+    expect(options).toHaveLength(14);
+    // The highlight advances onto the next option (first quick navigation item).
+    expect(input).toHaveAttribute("aria-activedescendant", options[4]!.id);
   });
 
   it("leaves Delete to the field while it holds text", async () => {
@@ -1245,8 +1249,8 @@ describe("Global search dialog", () => {
       const input = screen.getByRole("combobox", { name: INPUT_NAME });
       fireEvent.change(input, { target: { value: query } });
 
-      const row = await results().findByRole("option", { name: rowPattern });
-      expect(results().getByText("Places")).toBeVisible();
+      expect(await results().findByText("Places")).toBeVisible();
+      const row = results().getByRole("option", { name: rowPattern });
       fireEvent.click(row);
 
       await waitFor(() =>
@@ -1343,18 +1347,18 @@ describe("Global search dialog", () => {
         "Who is awake",
       ]) {
         expect(
-          within(quickNav).getByRole("button", { name: label }),
+          within(quickNav).getByRole("option", { name: label }),
         ).toBeVisible();
       }
 
       const quickActions = screen.getByRole("region", {
         name: "Quick actions",
       });
-      const toggleThemeButton = within(quickActions).getByRole("button", {
+      const toggleThemeButton = within(quickActions).getByRole("option", {
         name: /Toggle appearance \(Dark \/ Light\)/,
       });
       expect(
-        within(quickActions).getByRole("button", {
+        within(quickActions).getByRole("option", {
           name: /Jump to Catch up/,
         }),
       ).toBeVisible();
@@ -1362,6 +1366,62 @@ describe("Global search dialog", () => {
       fireEvent.click(toggleThemeButton);
       expect(themeListener).toHaveBeenCalledTimes(1);
       expect(harness.onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener("linger:cycle-theme", themeListener);
+    }
+  });
+
+  it("reaches empty-state quick navigation and quick actions via keyboard without trapping Tab", async () => {
+    const themeListener = vi.fn();
+    window.addEventListener("linger:cycle-theme", themeListener);
+    try {
+      const harness = await renderDialog();
+      const input = screen.getByRole("combobox", { name: INPUT_NAME });
+
+      // 4 scope cards (0..3) come first, then Quick navigation starts at index 4 (Library).
+      for (let step = 0; step < 4; step += 1) {
+        fireEvent.keyDown(input, { key: "ArrowDown" });
+      }
+      const libraryOption = results().getByRole("option", { name: "Library" });
+      expect(libraryOption).toHaveAttribute("aria-selected", "true");
+      // Tab on a start-view quick command does not hijack into Places scope.
+      expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(true);
+      expect(
+        screen.queryByRole("button", { name: /Remove .* scope/ }),
+      ).toBeNull();
+
+      // Enter activates the selected quick navigation item.
+      fireEvent.keyDown(input, { key: "Enter" });
+      await waitFor(() =>
+        expect(screen.getByTestId("location")).toHaveTextContent(
+          `/t/${TENANT}/library`,
+        ),
+      );
+      expect(harness.onClose).toHaveBeenCalledTimes(1);
+
+      // ArrowUp from the top wraps directly into Quick actions.
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      // Reset to index 0 by walking back to Messages, then ArrowUp twice hits Toggle appearance.
+      const allOptions = results().getAllByRole("option");
+      const toggleIndex = allOptions.findIndex((el) =>
+        /Toggle appearance \(Dark \/ Light\)/.test(el.textContent ?? ""),
+      );
+      expect(toggleIndex).toBeGreaterThan(4);
+      const currentSelected = allOptions.findIndex(
+        (el) => el.getAttribute("aria-selected") === "true",
+      );
+      const steps =
+        (toggleIndex - currentSelected + allOptions.length) % allOptions.length;
+      for (let step = 0; step < steps; step += 1) {
+        fireEvent.keyDown(input, { key: "ArrowDown" });
+      }
+      expect(
+        results().getByRole("option", {
+          name: /Toggle appearance \(Dark \/ Light\)/,
+        }),
+      ).toHaveAttribute("aria-selected", "true");
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(themeListener).toHaveBeenCalledTimes(1);
     } finally {
       window.removeEventListener("linger:cycle-theme", themeListener);
     }

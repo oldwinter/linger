@@ -417,7 +417,15 @@ function RoomSurfaceContent({
   const [reportedActiveTabId, setReportedActiveTabId] = useState<string | null>(
     null,
   );
+  const resolveThreadTitle = useCallback(
+    (messageId: string) =>
+      messageHistory.pages
+        .flatMap((page) => page.items)
+        .find((message) => message.id === messageId)?.raw_message,
+    [messageHistory.pages],
+  );
   const {
+    clearThreadSearchParams,
     closePanel,
     focusMessageId,
     onActiveMessageChange,
@@ -431,6 +439,7 @@ function RoomSurfaceContent({
     togglePanel,
   } = useRoomPanelSidebar({
     profileOpen: Boolean(legacyProfileActor),
+    resolveThreadTitle,
     scope,
     searchParams,
     setSearchParams,
@@ -634,6 +643,7 @@ function RoomSurfaceContent({
                   onActiveMessageChange={onActiveMessageChange}
                   onActiveTabChange={setReportedActiveTabId}
                   onCollapse={closePanel}
+                  onThreadTabClosed={clearThreadSearchParams}
                   onExitAnimationEnd={onPanelExitAnimationEnd}
                   onOpenProfile={openProfile}
                   onOpenRoomSettings={

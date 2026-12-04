@@ -150,7 +150,47 @@ async function openRoutine(name: string | RegExp) {
 }
 
 describe("RemindersPanel", () => {
-  it("joins routines that would fire in the same minute", async () => {
+  it("never automatically modifies or deletes same-minute routines on render", async () => {
+    const at = inDays(1, 9);
+    const daily: TeamHubRoutine = {
+      ...reminder,
+      created_at: "2026-09-01T00:00:00Z",
+      id: "routine_daily",
+      instruction: "Write the daily brief",
+      mention_actor_id: AGENT,
+      name: "Daily brief",
+      next_run_at: at,
+    };
+    const onceOtherAgent: TeamHubRoutine = {
+      ...reminder,
+      cadence: { kind: "once", timezone: "UTC", run_at: at },
+      created_at: "2026-09-02T00:00:00Z",
+      id: "routine_once_other",
+      instruction: "Remind Agent B once",
+      mention_actor_id: "agent-2",
+      name: "One-off follow up",
+      next_run_at: at,
+      revision: 2,
+    };
+    const updateRoutine = vi.fn<TestRouteHandler>();
+    const deleteRoutine = vi.fn<TestRouteHandler>();
+    renderPanel(
+      {
+        deleteRoutine,
+        listRoomRoutines: list([daily, onceOtherAgent]),
+        updateRoutine,
+      },
+      false,
+    );
+    expect(await screen.findByText("Daily brief")).toBeVisible();
+    expect(screen.getByText("One-off follow up")).toBeVisible();
+    // Different cadence and target must not even offer a merge prompt.
+    expect(screen.queryByRole("button", { name: "Merge" })).toBeNull();
+    expect(updateRoutine).not.toHaveBeenCalled();
+    expect(deleteRoutine).not.toHaveBeenCalled();
+  });
+
+  it("offers an explicit dismissible merge for identical same-minute schedules without mutating on render", async () => {
     const at = inDays(1, 9);
     const older: TeamHubRoutine = {
       ...reminder,
@@ -180,7 +220,16 @@ describe("RemindersPanel", () => {
       listRoomRoutines: list([newer, older]),
       updateRoutine,
     });
-    await waitFor(() => expect(updateRoutine).toHaveBeenCalled());
+    expect(await screen.findByText("Brief")).toBeVisible();
+    expect(screen.getByText("Notes")).toBeVisible();
+    expect(updateRoutine).not.toHaveBeenCalled();
+    expect(deleteRoutine).not.toHaveBeenCalled();
+
+    const mergeButton = screen.getByRole("button", { name: "Merge" });
+    expect(mergeButton).toBeVisible();
+    fireEvent.click(mergeButton);
+
+    await waitFor(() => expect(updateRoutine).toHaveBeenCalledTimes(1));
     expect(sentBody(updateRoutine, 0)).toMatchObject({
       expected_revision: 1,
       instruction: "Write the brief\n\nSend the notes",
@@ -188,6 +237,44 @@ describe("RemindersPanel", () => {
     await waitFor(() =>
       expect(deletedRoutines(deleteRoutine)).toEqual([["routine_newer", 2]]),
     );
+  });
+
+  it("lets the user dismiss the same-minute merge notice without any server writes", async () => {
+    const at = inDays(1, 9);
+    const first: TeamHubRoutine = {
+      ...reminder,
+      cadence: { kind: "once", timezone: "UTC", run_at: at },
+      created_at: "2026-09-01T00:00:00Z",
+      id: "routine_m1",
+      instruction: "Follow up on design",
+      name: "Meeting item 1",
+      next_run_at: at,
+    };
+    const second: TeamHubRoutine = {
+      ...reminder,
+      cadence: { kind: "once", timezone: "UTC", run_at: at },
+      created_at: "2026-09-02T00:00:00Z",
+      id: "routine_m2",
+      instruction: "Send contract",
+      name: "Meeting item 2",
+      next_run_at: at,
+      revision: 2,
+    };
+    const updateRoutine = vi.fn<TestRouteHandler>();
+    const deleteRoutine = vi.fn<TestRouteHandler>();
+    renderPanel({
+      deleteRoutine,
+      listRoomRoutines: list([first, second]),
+      updateRoutine,
+    });
+    expect(await screen.findByText("Meeting item 1")).toBeVisible();
+    expect(screen.getByText("Meeting item 2")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Keep separate" }));
+    expect(screen.queryByRole("button", { name: "Merge" })).toBeNull();
+    expect(screen.getByText("Meeting item 1")).toBeVisible();
+    expect(screen.getByText("Meeting item 2")).toBeVisible();
+    expect(updateRoutine).not.toHaveBeenCalled();
+    expect(deleteRoutine).not.toHaveBeenCalled();
   });
 
   it("names each routine and says when it only posts a message", async () => {

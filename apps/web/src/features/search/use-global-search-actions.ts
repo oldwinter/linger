@@ -116,11 +116,9 @@ export function useOpenResult({
         return;
       }
       const keyword = query.trim().slice(0, HIGHLIGHT_MAX_LENGTH);
-      // Ordinary Room messages carry the keyword so the timeline can highlight it.
+      // Both Room and Thread message hits carry the keyword so the timeline can highlight it.
       const path =
-        result.kind === "message" &&
-        result.hit.room.kind !== "thread" &&
-        keyword
+        result.kind === "message" && keyword
           ? `${destination}&highlight=${encodeURIComponent(keyword)}`
           : destination;
       if (debouncedRaw)
@@ -198,7 +196,9 @@ export function useVoiceSearchBridge({
         },
         results: () =>
           voiceRef.current.rows.flatMap((row) =>
-            row.kind === "query" || row.kind === "scope"
+            row.kind === "query" ||
+            row.kind === "scope" ||
+            (row.kind === "command" && row.startView)
               ? []
               : [
                   {

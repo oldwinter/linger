@@ -110,17 +110,24 @@ export function useRoomChatNavigation(
       });
     }
 
+    const threadRootId = searchParams.get("thread") || null;
+
     return {
       closeLinkedMessage() {
         const next = new URLSearchParams(searchParams);
+        next.delete("thread");
         next.delete("message");
         next.delete("highlight");
         setSearchParams(next);
       },
-      linkedMessageId: messageLinkId(location.search),
+      // When ?thread= is active, ?message= names a reply inside the Thread,
+      // while the parent Room timeline should focus the thread's root message.
+      linkedMessageId: threadRootId ?? messageLinkId(location.search),
       // Global search hands over the keyword it matched so the linked Message
-      // can show it as selected text.
-      linkedMessageHighlight: searchParams.get("highlight"),
+      // can show it as selected text. Thread hits highlight inside ThreadPanel.
+      linkedMessageHighlight: threadRootId
+        ? null
+        : searchParams.get("highlight"),
       openLiveActivity(
         agent: { display_name: string; id: string },
         runStatusId: string,

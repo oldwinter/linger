@@ -55,6 +55,7 @@ interface RoomTaskSidebarImplProps {
   onActiveMessageChange?: (messageId: string | null) => void;
   onActiveTabChange?: (tabId: string | null) => void;
   onCollapse: () => void;
+  onThreadTabClosed?: (anchorMessageId: string) => void;
   onReady?: () => void;
   onExitAnimationEnd?: () => void;
   onOpenProfile: (actorId: string) => void;
@@ -76,6 +77,7 @@ export function RoomTaskSidebarImpl({
   onActiveMessageChange,
   onActiveTabChange,
   onCollapse,
+  onThreadTabClosed,
   onReady,
   onExitAnimationEnd,
   onOpenProfile,
@@ -295,8 +297,12 @@ export function RoomTaskSidebarImpl({
         setTabState(movePanelTab(scope, tabId, targetId))
       }
       onCloseTab={(tabId) => {
+        const closedTab = tabState.tabs[tabId];
         dismissedTabIdsRef.current.add(tabId);
         closePanelTab(scope, tabId);
+        if (closedTab?.kind === "thread" && closedTab.anchorMessageId) {
+          onThreadTabClosed?.(closedTab.anchorMessageId);
+        }
         const next = ensureDefaultAgentInfoTab(
           scope,
           directPeer?.kind === "agent" ? directPeer : undefined,

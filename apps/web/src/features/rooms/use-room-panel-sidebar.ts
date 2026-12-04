@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import type { SetURLSearchParams } from "react-router";
 
 import type { OpenPanelTabInput } from "./room-connectivity";
@@ -8,11 +8,13 @@ import type { PanelTabScope } from "./task-sidebar/panel-tab-types";
 
 export function useRoomPanelSidebar({
   profileOpen,
+  resolveThreadTitle,
   scope,
   searchParams,
   setSearchParams,
 }: {
   profileOpen: boolean;
+  resolveThreadTitle?: (messageId: string) => string | undefined;
   scope: PanelTabScope;
   searchParams: URLSearchParams;
   setSearchParams: SetURLSearchParams;
@@ -72,10 +74,45 @@ export function useRoomPanelSidebar({
     [scope, searchParams, setSearchParams],
   );
 
+  const threadParam = searchParams.get("thread") || null;
+  const threadQueryKey = threadParam
+    ? `${threadParam}\u0000${searchParams.get("message") ?? ""}\u0000${searchParams.get("highlight") ?? ""}`
+    : null;
+  const lastHandledThreadKeyRef = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (!threadParam || !threadQueryKey) {
+      lastHandledThreadKeyRef.current = null;
+      return;
+    }
+    if (lastHandledThreadKeyRef.current === threadQueryKey) return;
+    lastHandledThreadKeyRef.current = threadQueryKey;
+    const title = resolveThreadTitle?.(threadParam) ?? threadParam;
+    openPanelTab({
+      kind: "thread",
+      anchorMessageId: threadParam,
+      title: panelTabTitle(title),
+    });
+  }, [openPanelTab, resolveThreadTitle, threadParam, threadQueryKey]);
+
+  const clearThreadSearchParams = useCallback(
+    (anchorMessageId?: string) => {
+      const currentThread = searchParams.get("thread");
+      if (!currentThread) return;
+      if (anchorMessageId && currentThread !== anchorMessageId) return;
+      const next = new URLSearchParams(searchParams);
+      next.delete("thread");
+      next.delete("message");
+      next.delete("highlight");
+      setSearchParams(next, { replace: true });
+    },
+    [searchParams, setSearchParams],
+  );
+
   const closePanel = useCallback(() => {
     setPanelOpen(false);
     setInitialActiveMessageId(null);
-  }, []);
+    clearThreadSearchParams();
+  }, [clearThreadSearchParams]);
 
   const onActiveMessageChange = useCallback((messageId: string | null) => {
     setFocusMessageId(messageId);
@@ -86,6 +123,7 @@ export function useRoomPanelSidebar({
   }, []);
 
   return {
+    clearThreadSearchParams,
     closePanel,
     focusMessageId,
     onActiveMessageChange,

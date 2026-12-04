@@ -45,4 +45,8 @@ export const workItemsViewMessages = defineMessages("workItemsView", {
   subscriptionStatusActive: "Active",
   subscriptionStatusDroppedByOwner: "Unsubscribed by you",
   subscriptionStatusDroppedByAnotherMe: "Unsubscribed by Another Me",
+  concurrentUpdateNotice:
+    "This item changed elsewhere. Load the latest version or save over it with your draft.",
+  loadLatest: "Load latest",
+  saveOverLatest: "Save over latest",
 });

@@ -140,7 +140,13 @@ export interface SearchCommand {
 
 export type SearchResult =
   | { id: string; kind: "agent"; agent: TeamHubTenantAgent }
-  | { id: string; kind: "command"; command: SearchCommand }
+  | {
+      id: string;
+      kind: "command";
+      command: SearchCommand;
+      /** Surfaced on the empty start view rather than inside a search group. */
+      startView?: boolean;
+    }
   | { id: string; kind: "document"; document: TeamHubDocument }
   | { id: string; kind: "message"; hit: TeamHubMessageSearchHit }
   | { id: string; kind: "place"; place: JumpPlace }
@@ -355,8 +361,8 @@ export interface ResultSection {
   items: SearchResult[];
   key: string;
   label: string;
-  /** Scope cards for the empty field, rows for everything else. */
-  layout: "rows" | "scopes";
+  /** Scope cards and quick-navigation chips for the empty field, rows for everything else. */
+  layout: "chips" | "rows" | "scopes";
   /** A backend group still on its way: drawn as skeleton rows. */
   loading?: boolean;
   seeAll?: GroupTab;
@@ -381,6 +387,7 @@ export function rowScope(row: SearchResult | undefined): GroupTab | undefined {
     case "agent":
       return "people";
     case "command":
+      return row.startView ? undefined : "places";
     case "place":
       return "places";
     case "room":
@@ -447,8 +454,13 @@ function threadPath(
   tenantId: string,
   parentRoomId: string,
   rootMessageId: string,
+  replyMessageId?: string,
 ) {
-  return `${roomChatPath(tenantId, parentRoomId)}?thread=${encodeURIComponent(rootMessageId)}`;
+  const params = new URLSearchParams({ thread: rootMessageId });
+  if (replyMessageId && replyMessageId !== rootMessageId) {
+    params.set("message", replyMessageId);
+  }
+  return `${roomChatPath(tenantId, parentRoomId)}?${params.toString()}`;
 }
 
 function actorTarget(actor: {
@@ -481,7 +493,12 @@ export function resultTarget(
         kind: "message",
         path:
           room.kind === "thread" && room.parent_room_id && room.root_message_id
-            ? threadPath(tenantId, room.parent_room_id, room.root_message_id)
+            ? threadPath(
+                tenantId,
+                room.parent_room_id,
+                room.root_message_id,
+                message.id,
+              )
             : `${roomChatPath(tenantId, room.id)}?message=${encodeURIComponent(message.id)}`,
         roomLabel: messageRoomLabel(room, roomNames),
         text: markdownPlainText(message.raw_message).slice(

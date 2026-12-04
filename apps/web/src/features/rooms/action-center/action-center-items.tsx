@@ -17,6 +17,7 @@ import type {
   TeamHubNeedsYouDecisionItem,
   TeamHubNeedsYouHerdrTerminalItem,
   TeamHubNeedsYouWorkItemEntry,
+  TeamHubRoomListItem,
   TeamHubWorkItemExternalLink,
 } from "@/features/teamhub/teamhub-types";
 import { formatLocale } from "@/i18n/language";
@@ -190,6 +191,7 @@ export function InboxDecisionCardRow({
   onSnooze,
   onUnsnooze,
   pending,
+  roomsById,
   tenantId,
 }: {
   currentActorId?: string;
@@ -198,6 +200,7 @@ export function InboxDecisionCardRow({
   onSnooze?: (preset: SnoozePresetId) => Promise<void>;
   onUnsnooze?: () => Promise<void>;
   pending?: boolean;
+  roomsById?: ReadonlyMap<string, TeamHubRoomListItem>;
   tenantId: string;
 }) {
   const { language, t } = useTranslation();
@@ -233,7 +236,13 @@ export function InboxDecisionCardRow({
     await controller.decide(action);
   };
 
-  const roomMessageHref = `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(item.room_id)}/chat?message=${encodeURIComponent(item.message_id)}`;
+  const targetRoom = roomsById?.get(item.room_id);
+  const roomMessageHref =
+    targetRoom?.kind === "thread" &&
+    targetRoom.parent_room_id &&
+    targetRoom.root_message_id
+      ? `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(targetRoom.parent_room_id)}/chat?thread=${encodeURIComponent(targetRoom.root_message_id)}&message=${encodeURIComponent(item.message_id)}`
+      : `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(item.room_id)}/chat?message=${encodeURIComponent(item.message_id)}`;
 
   return (
     <li className="rounded-xl border border-border bg-card p-3 transition-colors hover:border-border-hover">
