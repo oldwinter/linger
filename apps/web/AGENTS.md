@@ -160,7 +160,12 @@ PolyStrata` over largest footprint, `ModelFacts` surfaces `model.description`,
   OS-labelled local Open/Reveal controls only when `isLocalDesktop` and
   `window.lingerDesktop.localModelsStorage` are present. The Models page itself
   shows only a `Model storage` row that opens the folder, and only on the local
-  Desktop once the folder exists.
+  Desktop once the folder exists. On the `Local model` tab,
+  `DownloadSourceControl` sits opposite `ModelSourceTabs` in the same row as a
+  right-aligned split dropdown showing the active preference (and resolved
+  mirror from `effective_region` while in `Auto` mode) with a portal popover
+  and an inline `Re-detect` trigger, hiding on `BYOK` and `Voice` without
+  shifting the tabs.
   Opening the page or
   reconnecting an offline Computer auto-refreshes `model-source` and triggers a
   fresh `POST .../local-models` memory snapshot for the owner, while
@@ -562,6 +567,8 @@ PolyStrata` over largest footprint, `ModelFacts` surfaces `model.description`,
 - Input hints use `--app-placeholder` / `text-app-placeholder` across native
   fields, chat composers, select prompts, and editable empty states. Keep
   entered text and adjacent labels on their own text tokens.
+- Chat Markdown ends bare URLs at CJK prose punctuation without changing
+  explicit links, email autolinks, or code spans.
 - The Room and Thread composers keep the last 50 sent messages of up to
   2,000 characters per draft scope in this browser's `localStorage`
   (`room-drafts.ts`); a full quota drops older entries, and local sign-out

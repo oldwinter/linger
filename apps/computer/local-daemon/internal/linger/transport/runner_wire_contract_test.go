@@ -264,6 +264,8 @@ func runnerWireDaemonEvents(t *testing.T) []protocol.Event {
 	capability(protocol.EventCapabilityLocalTtsStreamFailed, "local_tts_stream", "failed", map[string]any{"error_code": "STREAM_CANCELLED", "error_message": "local TTS stream canceled", "retryable": false})
 	capability(protocol.EventCapabilityModelSourceSucceeded, "model_source", "succeeded", map[string]any{"action": "test", "test_result": map[string]any{"ok": true, "protocol": "anthropic", "url": "https://api.example.com/v1/messages", "model_id": "vendor/model", "context_window": 200000}})
 	capability(protocol.EventCapabilityModelSourceFailed, "model_source", "failed", map[string]any{"action": "apply", "error": failure})
+	capability(protocol.EventCapabilityDownloadSourceSucceeded, "download_source", "succeeded", map[string]any{"action": "status", "download_source": map[string]any{"preference": "auto", "env_forced": false}})
+	capability(protocol.EventCapabilityDownloadSourceFailed, "download_source", "failed", map[string]any{"action": "set", "error": failure})
 	telemetrySnapshot := map[string]any{
 		"observed_at": "2026-11-27T00:00:00Z",
 		"hardware": map[string]any{

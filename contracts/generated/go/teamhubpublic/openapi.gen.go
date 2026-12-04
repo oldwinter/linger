@@ -2018,6 +2018,69 @@ func (e DocumentVersionSource) Valid() bool {
 	}
 }
 
+// Defines values for DownloadSourceMethod.
+const (
+	DownloadSourceMethodEnv      DownloadSourceMethod = "env"
+	DownloadSourceMethodFallback DownloadSourceMethod = "fallback"
+	DownloadSourceMethodProbe    DownloadSourceMethod = "probe"
+	DownloadSourceMethodUser     DownloadSourceMethod = "user"
+)
+
+// Valid indicates whether the value is a known member of the DownloadSourceMethod enum.
+func (e DownloadSourceMethod) Valid() bool {
+	switch e {
+	case DownloadSourceMethodEnv:
+		return true
+	case DownloadSourceMethodFallback:
+		return true
+	case DownloadSourceMethodProbe:
+		return true
+	case DownloadSourceMethodUser:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for DownloadSourcePreference.
+const (
+	DownloadSourcePreferenceAuto   DownloadSourcePreference = "auto"
+	DownloadSourcePreferenceCn     DownloadSourcePreference = "cn"
+	DownloadSourcePreferenceGlobal DownloadSourcePreference = "global"
+)
+
+// Valid indicates whether the value is a known member of the DownloadSourcePreference enum.
+func (e DownloadSourcePreference) Valid() bool {
+	switch e {
+	case DownloadSourcePreferenceAuto:
+		return true
+	case DownloadSourcePreferenceCn:
+		return true
+	case DownloadSourcePreferenceGlobal:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for DownloadSourceRegion.
+const (
+	DownloadSourceRegionCn     DownloadSourceRegion = "cn"
+	DownloadSourceRegionGlobal DownloadSourceRegion = "global"
+)
+
+// Valid indicates whether the value is a known member of the DownloadSourceRegion enum.
+func (e DownloadSourceRegion) Valid() bool {
+	switch e {
+	case DownloadSourceRegionCn:
+		return true
+	case DownloadSourceRegionGlobal:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ExternalAccessRequestDecisionViewProvider.
 const (
 	ExternalAccessRequestDecisionViewProviderGithub ExternalAccessRequestDecisionViewProvider = "github"
@@ -10035,6 +10098,36 @@ type DocumentVersionUploadRequest struct {
 	RepresentationFormat     string  `json:"representation_format"`
 }
 
+// DownloadSourceMethod defines model for DownloadSourceMethod.
+type DownloadSourceMethod string
+
+// DownloadSourcePreference Auto detects the download source. cn prefers ModelScope. global prefers Hugging Face.
+type DownloadSourcePreference string
+
+// DownloadSourcePreferenceRequest defines model for DownloadSourcePreferenceRequest.
+type DownloadSourcePreferenceRequest struct {
+	// Preference Auto detects the download source. cn prefers ModelScope. global prefers Hugging Face.
+	Preference DownloadSourcePreference `json:"preference"`
+}
+
+// DownloadSourceRegion defines model for DownloadSourceRegion.
+type DownloadSourceRegion string
+
+// DownloadSourceView defines model for DownloadSourceView.
+type DownloadSourceView struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId      Id                    `json:"computer_id"`
+	EffectiveRegion *DownloadSourceRegion `json:"effective_region,omitempty"`
+	EnvForced       bool                  `json:"env_forced"`
+	Method          *DownloadSourceMethod `json:"method,omitempty"`
+	Online          bool                  `json:"online"`
+
+	// Preference Auto detects the download source. cn prefers ModelScope. global prefers Hugging Face.
+	Preference    DownloadSourcePreference `json:"preference"`
+	ResolvedAt    *time.Time               `json:"resolved_at,omitempty"`
+	ViewerIsOwner bool                     `json:"viewer_is_owner"`
+}
+
 // EmailChangeRequest defines model for EmailChangeRequest.
 type EmailChangeRequest struct {
 	CurrentPassword *string `json:"current_password,omitempty"`
@@ -11532,10 +11625,13 @@ type LocalModelDegradationReason string
 
 // LocalModelDownloadProgress defines model for LocalModelDownloadProgress.
 type LocalModelDownloadProgress struct {
-	BytesPerSecond *int64                         `json:"bytes_per_second,omitempty"`
-	DoneBytes      int64                          `json:"done_bytes"`
-	Step           LocalModelDownloadProgressStep `json:"step"`
-	TotalBytes     int64                          `json:"total_bytes"`
+	BytesPerSecond *int64 `json:"bytes_per_second,omitempty"`
+	DoneBytes      int64  `json:"done_bytes"`
+
+	// Source Download source the kit is using, such as modelscope, huggingface, or custom.
+	Source     *string                        `json:"source,omitempty"`
+	Step       LocalModelDownloadProgressStep `json:"step"`
+	TotalBytes int64                          `json:"total_bytes"`
 }
 
 // LocalModelDownloadProgressStep defines model for LocalModelDownloadProgress.Step.
@@ -13135,7 +13231,7 @@ type PersonalProfile struct {
 	History       []PersonalProfileRevision `json:"history"`
 }
 
-// PersonalProfileBackground The Background module; it needs a non-blank overview, a point, or a timeline entry.
+// PersonalProfileBackground The Background module; may be empty on partial profiles when another module carries content.
 type PersonalProfileBackground struct {
 	Overview string                 `json:"overview"`
 	Points   []PersonalProfilePoint `json:"points"`
@@ -13144,22 +13240,22 @@ type PersonalProfileBackground struct {
 	Timeline []PersonalProfileTimelineEntry `json:"timeline"`
 }
 
-// PersonalProfileDocument The structured Personal Profile. Text fields are plain text: no line may start with "#", and scripts and images are rejected. TeamHub renders the Markdown. Invalid documents are rejected with profile_document_invalid or profile_module_empty and an issue naming the field.
+// PersonalProfileDocument The structured Personal Profile. Text fields are plain text: no line may start with "#", and scripts and images are rejected. Individual modules may be empty, while at least one module must carry content. TeamHub renders the Markdown (omitting empty modules). Invalid documents are rejected with profile_document_invalid or profile_module_empty and an issue naming the field.
 type PersonalProfileDocument struct {
-	// Background The Background module; it needs a non-blank overview, a point, or a timeline entry.
+	// Background The Background module; may be empty on partial profiles when another module carries content.
 	Background PersonalProfileBackground `json:"background"`
 
-	// CommunicationStyle One Profile module; it needs a non-blank overview or at least one point.
+	// CommunicationStyle One Profile module; individual modules may be empty, while the Profile as a whole needs at least one non-empty module.
 	CommunicationStyle PersonalProfileModule `json:"communication_style"`
 	Name               string                `json:"name"`
 
-	// Preferences One Profile module; it needs a non-blank overview or at least one point.
+	// Preferences One Profile module; individual modules may be empty, while the Profile as a whole needs at least one non-empty module.
 	Preferences PersonalProfileModule `json:"preferences"`
 
-	// WorkingStyle One Profile module; it needs a non-blank overview or at least one point.
+	// WorkingStyle One Profile module; individual modules may be empty, while the Profile as a whole needs at least one non-empty module.
 	WorkingStyle PersonalProfileModule `json:"working_style"`
 
-	// WritingStyle One Profile module; it needs a non-blank overview or at least one point.
+	// WritingStyle One Profile module; individual modules may be empty, while the Profile as a whole needs at least one non-empty module.
 	WritingStyle PersonalProfileModule `json:"writing_style"`
 }
 
@@ -13236,7 +13332,7 @@ type PersonalProfileGenerationSourceInput struct {
 // PersonalProfileGenerationStatus defines model for PersonalProfileGenerationStatus.
 type PersonalProfileGenerationStatus string
 
-// PersonalProfileModule One Profile module; it needs a non-blank overview or at least one point.
+// PersonalProfileModule One Profile module; individual modules may be empty, while the Profile as a whole needs at least one non-empty module.
 type PersonalProfileModule struct {
 	Overview string                 `json:"overview"`
 	Points   []PersonalProfilePoint `json:"points"`
@@ -13269,7 +13365,7 @@ type PersonalProfileRevision struct {
 	// Markdown The Markdown TeamHub rendered from profile.
 	Markdown string `json:"markdown"`
 
-	// Profile The structured Personal Profile. Text fields are plain text: no line may start with "#", and scripts and images are rejected. TeamHub renders the Markdown. Invalid documents are rejected with profile_document_invalid or profile_module_empty and an issue naming the field.
+	// Profile The structured Personal Profile. Text fields are plain text: no line may start with "#", and scripts and images are rejected. Individual modules may be empty, while at least one module must carry content. TeamHub renders the Markdown (omitting empty modules). Invalid documents are rejected with profile_document_invalid or profile_module_empty and an issue naming the field.
 	Profile       PersonalProfileDocument `json:"profile"`
 	PromptVersion string                  `json:"prompt_version"`
 
@@ -17565,6 +17661,9 @@ type PutLocalComputerBrowserConnectionJSONRequestBody = BrowserConnectionConfigu
 
 // PostLocalComputerBrowserPairingJSONRequestBody defines body for PostLocalComputerBrowserPairing for application/json ContentType.
 type PostLocalComputerBrowserPairingJSONRequestBody = BrowserPairingStartRequest
+
+// SetLocalComputerDownloadSourceJSONRequestBody defines body for SetLocalComputerDownloadSource for application/json ContentType.
+type SetLocalComputerDownloadSourceJSONRequestBody = DownloadSourcePreferenceRequest
 
 // ActOnLocalComputerModelJSONRequestBody defines body for ActOnLocalComputerModel for application/json ContentType.
 type ActOnLocalComputerModelJSONRequestBody = LocalModelActionRequest

@@ -131,6 +131,7 @@ const (
 	CommandCapabilityLocalTtsSynthesize   = wire.TypeExecute + ":" + wire.KindLocalTtsSynthesize
 	CommandCapabilityLocalTtsStream       = wire.TypeExecute + ":" + wire.KindLocalTtsStream
 	CommandCapabilityModelSource          = wire.TypeExecute + ":" + wire.KindModelSource
+	CommandCapabilityDownloadSource       = wire.TypeExecute + ":" + wire.KindDownloadSource
 	CommandCapabilitySystemTelemetry      = wire.TypeExecute + ":" + wire.KindSystemTelemetry
 	CommandCapabilityLocalAiControl       = wire.TypeExecute + ":" + wire.KindLocalAiControl
 	CommandCapabilitySubscriptionPoolSync = wire.TypeExecute + ":" + wire.KindSubscriptionPoolSync
@@ -187,6 +188,8 @@ const (
 	EventCapabilityLocalTtsStreamFailed          = wire.TypeExecuted + ":" + wire.KindLocalTtsStream + ":" + wire.OutcomeFailed
 	EventCapabilityModelSourceSucceeded          = wire.TypeExecuted + ":" + wire.KindModelSource + ":" + wire.OutcomeSucceeded
 	EventCapabilityModelSourceFailed             = wire.TypeExecuted + ":" + wire.KindModelSource + ":" + wire.OutcomeFailed
+	EventCapabilityDownloadSourceSucceeded       = wire.TypeExecuted + ":" + wire.KindDownloadSource + ":" + wire.OutcomeSucceeded
+	EventCapabilityDownloadSourceFailed          = wire.TypeExecuted + ":" + wire.KindDownloadSource + ":" + wire.OutcomeFailed
 	EventCapabilitySystemTelemetrySucceeded      = wire.TypeExecuted + ":" + wire.KindSystemTelemetry + ":" + wire.OutcomeSucceeded
 	EventCapabilitySystemTelemetryFailed         = wire.TypeExecuted + ":" + wire.KindSystemTelemetry + ":" + wire.OutcomeFailed
 	EventCapabilityLocalAiControlSucceeded       = wire.TypeExecuted + ":" + wire.KindLocalAiControl + ":" + wire.OutcomeSucceeded

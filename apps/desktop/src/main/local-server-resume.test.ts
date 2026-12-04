@@ -553,14 +553,12 @@ describe("LocalServerModule resume coordination", () => {
     await f.host.stop("quit");
   });
 
-  it("notifies the Computer Daemon once when resume restores local models with an unchanged runtime environment", async () => {
+  it("does not emit computer.runtime when runtimeEnvironment is unchanged on resume", async () => {
     const f = setupResumeFixture(`
       process.stdout.write(JSON.stringify({
         code: 0,
         details: {
           origin: "http://localhost:3000",
-          localModelsRestored: true,
-          restoredLocalModels: ["spark-x2.6-4b:Q4_K_M"],
         },
       }) + "\\n");
     `);
@@ -570,27 +568,16 @@ describe("LocalServerModule resume coordination", () => {
     await f.host.start();
 
     await waitForInstaller(() => expect(f.module.status().phase).toBe("ready"));
-    expect(runtimeEvents).toHaveBeenCalledTimes(1);
-    expect(
-      f.logs.find(
-        (entry) => entry.event === "local_server.local_models_restored",
-      ),
-    ).toEqual({
-      level: "info",
-      event: "local_server.local_models_restored",
-      fields: { models: ["spark-x2.6-4b:Q4_K_M"] },
-    });
+    expect(runtimeEvents).not.toHaveBeenCalled();
     await f.host.stop("quit");
   });
 
-  it("does not emit computer.runtime twice when resume both updates runtimeEnvironment and restores local models", async () => {
+  it("emits computer.runtime once when resume updates runtimeEnvironment", async () => {
     const f = setupResumeFixture(`
       process.stdout.write(JSON.stringify({
         code: 0,
         details: {
           origin: "http://localhost:3000",
-          localModelsRestored: true,
-          restoredLocalModels: ["spark-x2.6-4b:Q4_K_M"],
         },
         runtime: {
           setupChoice: "claude",
@@ -1270,7 +1257,7 @@ describe("LocalServerModule resume coordination", () => {
       await f.host.stop("quit");
     });
 
-    it("keeps resume_ready on warm resume even when localModelsRestored is true", async () => {
+    it("keeps resume_ready on warm resume", async () => {
       const probe = vi.fn(
         async () => new Response(null, { status: 200 }),
       ) as typeof fetch;
@@ -1280,8 +1267,6 @@ describe("LocalServerModule resume coordination", () => {
             code: 0,
             details: {
               origin: "http://localhost:3000",
-              localModelsRestored: true,
-              restoredLocalModels: ["model-a"],
             },
             resumeTimings: {
               path: "warm",
@@ -1966,8 +1951,6 @@ describe("LocalServerModule warm restart fast path", () => {
             code: 0,
             details: {
               origin: "http://localhost:3000",
-              localModelsRestored: true,
-              restoredLocalModels: ["qwen-3"],
             },
             runtime: {
               environment: {
@@ -2075,7 +2058,7 @@ describe("LocalServerModule warm restart fast path", () => {
       logs.find((entry) => entry.event === "local_server.resume_succeeded"),
     ).toBeUndefined();
 
-    // Release background reconcile and verify runtime update + localModelsRestored.
+    // Release background reconcile and verify runtime update.
     writeFileSync(gateFile, "go");
     await waitForInstaller(() =>
       expect(
@@ -2413,7 +2396,7 @@ describe("LocalServerModule warm restart fast path", () => {
     await updateHost.stop("quit");
   });
 
-  it("emits computer.runtime on background localModelsRestored even when runtimeEnvironment is unchanged", async () => {
+  it("does not restart ComputerDaemon on background resume when runtimeEnvironment is unchanged", async () => {
     const root = tempDirectory();
     const repo = createValidRepo(root);
     const unchangedEnv = { LINGER_LOCALMODELS_BIN: "/tools/localmodels" };
@@ -2424,8 +2407,6 @@ describe("LocalServerModule warm restart fast path", () => {
             code: 0,
             details: {
               origin: "http://localhost:3000",
-              localModelsRestored: true,
-              restoredLocalModels: ["qwen-3"],
             },
             runtime: {
               environment: ${JSON.stringify(unchangedEnv)},
@@ -2463,7 +2444,7 @@ describe("LocalServerModule warm restart fast path", () => {
         f.logs.find((entry) => entry.event === "local_server.resume_succeeded"),
       ).toMatchObject({ fields: { background: true } }),
     );
-    expect(runtimeEvents).toHaveBeenCalledTimes(1);
+    expect(runtimeEvents).not.toHaveBeenCalled();
     await f.host.stop("quit");
   });
 

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1369,5 +1370,309 @@ func TestModelSourceManagedPiDirForPureByokWithoutKit(t *testing.T) {
 	}
 	if got := ms.ManagedPiDirFor("localmodels-lib-qwen3-4b/Qwen3-4B"); got != "" {
 		t.Fatalf("ManagedPiDirFor(local) on ModelSource = %q, want empty", got)
+	}
+}
+
+func TestSyncLocalPiProfileQwen4ReasoningEffortsAndDefaults(t *testing.T) {
+	stateDir := t.TempDir()
+	piDir := ManagedPiDir(stateDir)
+	qwen4 := DirectPiModelSpec{
+		Provider:      "localmodels-lib-qwen4-35b-a3b",
+		Model:         "Qwen4-35B-A3B",
+		PiModel:       "localmodels-lib-qwen4-35b-a3b/Qwen4-35B-A3B",
+		Name:          "Qwen4 35B A3B",
+		BaseURL:       "http://127.0.0.1:18200/v1",
+		ContextTokens: 65536,
+		Efforts:       []string{"none", "low", "high", "xhigh"},
+		DefaultEffort: "",
+	}
+	other := DirectPiModelSpec{
+		Provider:      "localmodels-lib-qwen3-6-35b",
+		Model:         "Qwen3.6-35B",
+		PiModel:       "localmodels-lib-qwen3-6-35b/Qwen3.6-35B",
+		Name:          "Qwen3.6 35B",
+		BaseURL:       "http://127.0.0.1:18201/v1",
+		ContextTokens: 65536,
+		Efforts:       []string{"low", "medium", "high"},
+		DefaultEffort: "medium",
+	}
+
+	// Sync with Qwen4 preferred and omitted DefaultEffort: models.json must map
+	// "off" -> "none" and disable "medium", while settings.json must default to "low".
+	if _, gotDefault, err := syncLocalPiProfileWithMode(stateDir, []DirectPiModelSpec{other, qwen4}, qwen4.PiModel, false); err != nil {
+		t.Fatalf("syncLocalPiProfileWithMode: %v", err)
+	} else if gotDefault != qwen4.PiModel {
+		t.Fatalf("defaultPiModel = %q, want %q", gotDefault, qwen4.PiModel)
+	}
+
+	providers := readManagedPiModels(piDir)
+	qwenEntry := providers[qwen4.Provider]
+	if len(qwenEntry.Models) != 1 || !qwenEntry.Models[0].Reasoning {
+		t.Fatalf("qwen4 models.json entry = %+v", qwenEntry)
+	}
+	tmap := qwenEntry.Models[0].ThinkingLevelMap
+	if tmap["off"] == nil || *tmap["off"] != "none" {
+		t.Fatalf("qwen4 thinkingLevelMap[off] = %v, want \"none\"", tmap["off"])
+	}
+	if tmap["medium"] != nil || tmap["minimal"] != nil || tmap["max"] != nil {
+		t.Fatalf("qwen4 unsupported levels must be null, got %+v", tmap)
+	}
+	for _, supported := range []string{"low", "high", "xhigh"} {
+		if tmap[supported] == nil || *tmap[supported] != supported {
+			t.Fatalf("qwen4 thinkingLevelMap[%s] = %v, want %q", supported, tmap[supported], supported)
+		}
+	}
+	// A model whose efforts omit "none" keeps "off" omitted from thinkingLevelMap.
+	if _, hasOff := providers[other.Provider].Models[0].ThinkingLevelMap["off"]; hasOff {
+		t.Fatalf("other model without none should omit off from thinkingLevelMap: %+v", providers[other.Provider].Models[0].ThinkingLevelMap)
+	}
+
+	settings := readManagedPiSettings(piDir)
+	if settings.DefaultThinkingLevel != "low" {
+		t.Fatalf("defaultThinkingLevel = %q, want low", settings.DefaultThinkingLevel)
+	}
+	if settings.ModelThinkingLevels[qwen4.PiModel] != "low" || settings.ModelThinkingLevels[other.PiModel] != "medium" {
+		t.Fatalf("modelThinkingLevels = %+v, want qwen4=low and other=medium", settings.ModelThinkingLevels)
+	}
+
+	// Unsupported default_effort="medium" on Qwen4 must clamp down to "low",
+	// and managedPiMatchesLocalSpec must detect stale models.json/settings.json.
+	qwen4StaleMedium := qwen4
+	qwen4StaleMedium.DefaultEffort = "medium"
+	if !managedPiMatchesLocalSpec(stateDir, qwen4StaleMedium) {
+		t.Fatal("expected managedPiMatchesLocalSpec == true when synced profile matches resolved low default")
+	}
+	if err := writeManagedPiSettings(piDir, piSettingsFile{
+		DefaultProvider:      qwen4.Provider,
+		DefaultModel:         qwen4.Model,
+		DefaultThinkingLevel: "medium",
+		ModelThinkingLevels:  map[string]string{"external/model": "high"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if managedPiMatchesLocalSpec(stateDir, qwen4) {
+		t.Fatal("expected managedPiMatchesLocalSpec == false when settings.json has stale medium default")
+	}
+	if _, _, err := syncLocalPiProfileWithMode(stateDir, []DirectPiModelSpec{other, qwen4StaleMedium}, "", false); err != nil {
+		t.Fatal(err)
+	}
+	repaired := readManagedPiSettings(piDir)
+	if repaired.DefaultThinkingLevel != "low" {
+		t.Fatalf("repaired defaultThinkingLevel = %q, want low", repaired.DefaultThinkingLevel)
+	}
+	if repaired.ModelThinkingLevels["external/model"] != "high" || repaired.ModelThinkingLevels[qwen4.PiModel] != "low" {
+		t.Fatalf("repaired modelThinkingLevels = %+v, want external preserved and qwen4=low", repaired.ModelThinkingLevels)
+	}
+
+	// Explicit default_effort="none" writes valid Pi token "off".
+	qwen4None := qwen4
+	qwen4None.DefaultEffort = "none"
+	if _, _, err := syncLocalPiProfileWithMode(stateDir, []DirectPiModelSpec{qwen4None}, qwen4None.PiModel, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := readManagedPiSettings(piDir).DefaultThinkingLevel; got != "off" {
+		t.Fatalf("explicit none defaultThinkingLevel = %q, want off", got)
+	}
+}
+
+func TestResolveLocalSpecAndAgentRuntimeModelQwen4Efforts(t *testing.T) {
+	spec := DirectPiModelSpec{
+		Provider:      "localmodels-lib-qwen4-35b-a3b",
+		Model:         "Qwen4-35B-A3B",
+		PiModel:       "localmodels-lib-qwen4-35b-a3b/Qwen4-35B-A3B",
+		Efforts:       []string{"none", "low", "high", "xhigh"},
+		DefaultEffort: "",
+	}
+	for requested, want := range map[string]string{
+		"":        "low",
+		"medium":  "low",
+		"minimal": "low",
+		"none":    "none",
+		"off":     "none",
+		"low":     "low",
+		"high":    "high",
+		"xhigh":   "xhigh",
+		"max":     "xhigh",
+	} {
+		if got := ResolveLocalSpecThinkingLevel(spec, requested); got != want {
+			t.Fatalf("ResolveLocalSpecThinkingLevel(qwen4, %q) = %q, want %q", requested, got, want)
+		}
+	}
+
+	// agentRuntimeModel must select "low" (not AllowedReasoningEffort[0]="none")
+	// when DefaultReasoningEffort is omitted for Qwen4.
+	model, effort := agentRuntimeModel("local", "pi", spec.PiModel, []RuntimeModelOption{
+		{
+			ID:                     spec.PiModel,
+			AllowedReasoningEffort: []string{"none", "low", "high", "xhigh"},
+		},
+	}, true)
+	if model != spec.PiModel || effort != "low" {
+		t.Fatalf("agentRuntimeModel(qwen4) = (%q, %q), want (%q, \"low\")", model, effort, spec.PiModel)
+	}
+
+	// Disk fallback with catalog_entry.reasoning_efforts preserves Qwen4 efforts
+	// without defaulting to unsupported "medium".
+	raw := []byte(`{
+		"schema": "localmodels.library.record/v1",
+		"id": "qwen4-35b-a3b:Q4_K_M",
+		"state": "loaded",
+		"pi_model": "localmodels-lib-qwen4-35b-a3b/Qwen4-35B-A3B",
+		"catalog_entry": {"reasoning_efforts": ["none", "low", "high", "xhigh"]},
+		"plan": {
+			"endpoint": {"base_url": "http://127.0.0.1:18200/v1", "model": "Qwen4-35B-A3B"},
+			"launch": {"window": 65536}
+		}
+	}`)
+	rec, ok := parseDiskModelRecord(raw)
+	if !ok {
+		t.Fatal("parseDiskModelRecord failed")
+	}
+	diskSpec, ok := rec.toDirectPiSpec()
+	if !ok {
+		t.Fatal("toDirectPiSpec failed")
+	}
+	if !slices.Equal(diskSpec.Efforts, []string{"none", "low", "high", "xhigh"}) || diskSpec.DefaultEffort != "low" {
+		t.Fatalf("diskSpec efforts=%v default=%q, want [none low high xhigh] / low", diskSpec.Efforts, diskSpec.DefaultEffort)
+	}
+}
+
+func TestModelSourceApplyPersistsAndFiltersRuntimePaths(t *testing.T) {
+	home := t.TempDir()
+	stateDir := filepath.Join(home, "runtime", "localmodels", "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeExec := func(rel ...string) string {
+		t.Helper()
+		p := filepath.Join(append([]string{home}, rel...)...)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	customCodex := writeExec("custom", "codex")
+	customPi := writeExec("custom", "pi")
+	customClaude := writeExec("custom", "claude")
+	harnessPi := writeExec("runtime", "harness", "tools", "pi", "1.0.0", "pi")
+	bundledPi := writeExec("runtime", "bundled-pi", "bin", "pi")
+	appBundledPi := writeExec("app", "resources", "cli", "computer-tools", "bin", "pi")
+
+	// Pre-seed model-source.json with one valid non-harness path, one harness
+	// path, and one missing path.
+	writeModelSourceJSON(t, stateDir, map[string]any{
+		"schema":        modelSourceSchema,
+		"mode":          "subscription",
+		"runtime":       "claude",
+		"runtime_model": "",
+		"gateway_url":   nil,
+		"environment":   map[string]string{},
+		"runtime_paths": map[string]string{
+			"codex":  customCodex,
+			"pi":     harnessPi,
+			"claude": filepath.Join(home, "deleted", "claude"),
+		},
+	})
+
+	ms := NewModelSource(ModelSourceOptions{
+		StateDirectory: stateDir,
+		JobDirectory:   t.TempDir(),
+	})
+	defer ms.Close()
+
+	// 1. Apply subscription with a valid custom claude path: keeps customCodex,
+	// persists customClaude, drops harnessPi and missing claude.
+	if _, err := ms.Apply(t.Context(), ModelSourceApply{
+		Mode:         "subscription",
+		Runtime:      "claude",
+		RuntimePaths: map[string]string{"claude": customClaude},
+	}); err != nil {
+		t.Fatalf("Apply 1: %v", err)
+	}
+	overlay := ReadOverlay(stateDir)
+	if overlay == nil {
+		t.Fatal("expected overlay after Apply 1")
+	}
+	if overlay.RuntimePaths["codex"] != customCodex || overlay.RuntimePaths["claude"] != customClaude {
+		t.Fatalf("unexpected runtime_paths after Apply 1: %+v", overlay.RuntimePaths)
+	}
+	if _, hasPi := overlay.RuntimePaths["pi"]; hasPi {
+		t.Fatalf("harness pi must not be persisted, got %+v", overlay.RuntimePaths)
+	}
+
+	// 2. Apply with valid custom Pi path: persists customPi alongside codex/claude.
+	if _, err := ms.Apply(t.Context(), ModelSourceApply{
+		Mode:         "subscription",
+		Runtime:      "pi",
+		RuntimePaths: map[string]string{"pi": customPi},
+	}); err != nil {
+		t.Fatalf("Apply 2: %v", err)
+	}
+	overlay = ReadOverlay(stateDir)
+	if overlay.RuntimePaths["pi"] != customPi {
+		t.Fatalf("expected customPi persisted, got %+v", overlay.RuntimePaths)
+	}
+
+	// 3. Passing harness Pi clears previously saved customPi rather than keeping stale pi.
+	if _, err := ms.Apply(t.Context(), ModelSourceApply{
+		Mode:         "subscription",
+		Runtime:      "pi",
+		RuntimePaths: map[string]string{"pi": harnessPi},
+	}); err != nil {
+		t.Fatalf("Apply 3: %v", err)
+	}
+	overlay = ReadOverlay(stateDir)
+	if _, hasPi := overlay.RuntimePaths["pi"]; hasPi {
+		t.Fatalf("expected harness pi to clear previous pi entry, got %+v", overlay.RuntimePaths)
+	}
+
+	// 4. Passing <home>/runtime/bundled-pi or explicit BundledPiPaths drops pi.
+	for _, excluded := range []struct {
+		name    string
+		piPath  string
+		bundled []string
+	}{
+		{name: "home bundled-pi", piPath: bundledPi},
+		{name: "explicit bundled pi", piPath: appBundledPi, bundled: []string{appBundledPi}},
+	} {
+		t.Run(excluded.name, func(t *testing.T) {
+			if _, err := ms.Apply(t.Context(), ModelSourceApply{
+				Mode:           "subscription",
+				Runtime:        "pi",
+				RuntimePaths:   map[string]string{"pi": excluded.piPath},
+				BundledPiPaths: excluded.bundled,
+			}); err != nil {
+				t.Fatalf("Apply (%s): %v", excluded.name, err)
+			}
+			got := ReadOverlay(stateDir)
+			if _, hasPi := got.RuntimePaths["pi"]; hasPi {
+				t.Fatalf("expected %s excluded from runtime_paths, got %+v", excluded.name, got.RuntimePaths)
+			}
+		})
+	}
+
+	// 5. Removing remaining executables omits runtime_paths entirely on next apply.
+	_ = os.Remove(customCodex)
+	_ = os.Remove(customClaude)
+	if _, err := ms.Apply(t.Context(), ModelSourceApply{
+		Mode:    "subscription",
+		Runtime: "claude",
+	}); err != nil {
+		t.Fatalf("Apply 5: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(stateDir, "model-source.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := doc["runtime_paths"]; exists {
+		t.Fatalf("expected runtime_paths omitted when empty, got %s", string(raw))
 	}
 }

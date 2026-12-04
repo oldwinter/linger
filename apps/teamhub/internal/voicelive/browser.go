@@ -27,7 +27,7 @@ var BrowserTool = Tool{
 		"Use it when the user wants to open, browse, search or read a website together with you or asks what is on that page; a site the user names is opened here, not answered with web search. " +
 		"action: open (url), look (read the page as text with refs), click (ref), type (ref, text, submit to press Enter), back, close (close this tab and return to the page it came from, when the user wants a page closed). Every result is the page as text with refs; read it before you click or type and never guess what a page says. " +
 		"A long page comes in parts (part 1 of parts): to see what is further down, such as more search results or the rest of an article, look with part 2 and so on, or look with find set to words you expect there (a title, a heading). " +
-		"Before the first call of a request, tell the user in one natural sentence what you are opening or looking for; after that say only what you found and what comes next, never each step. A login, QR code or CAPTCHA is the user's: stop and ask them to take over on their own desktop, then look again when they say they are done. " +
+		"Before the first call of a request, tell the user in one natural sentence what you are opening or looking for; after that say only what you found and what comes next, never each step. A login, QR code, CAPTCHA, bot_wall, browser_route_humanlike or browser_site_cooldown is the user's: stop immediately and wait for them instead of retrying, replaying or starting a background task. " +
 		"Set commits=true on a click that sends, submits, posts, pays, orders, transfers, confirms or deletes something in the user's name, judged by what it does in any language; it and every Enter return needs_confirmation: restate it, and call again with confirmed=true only after the user says yes. " +
 		"If a few tries make no progress (an element that will not respond, a page that will not load), stop and tell the user where it is stuck. Long work across many pages or that ends in a document is start_task: say in its goal what is done and the page to go on from. still_working means a slow step goes on while you keep talking; you are told when its page arrives.",
 	Parameters: objectSchema([]string{"action", "commits"}, map[string]any{
@@ -49,9 +49,9 @@ const browserConnectionSteps = "Keep it brief: tell them to open Settings, Compu
 
 // BrowserConnectionDetail tells the live model what to say when a browser
 // call ran nothing: the owner's Chrome is not connected, was disconnected,
-// failed to answer through the extension, or is busy, which the user fixes
-// under Settings, Computers, or by handing the work to a background task; or
-// the computer has no browser to drive at all.
+// failed to answer through the extension, is busy, the target site requires
+// the zero-CDP anti-bot browser route or is in cooldown, or the computer has
+// no browser to drive at all.
 func BrowserConnectionDetail(code string) (string, bool) {
 	switch code {
 	case "browser_connection_required":
@@ -66,8 +66,23 @@ func BrowserConnectionDetail(code string) (string, bool) {
 		return "Nothing was done: this computer has no browser you can drive. Tell the user so in one sentence and that installing Google Chrome on it fixes this. A background task uses the same browser, so do not offer start_task for this. Never call this tool again in this call until they say it is installed.", true
 	case "browser_busy":
 		return "Nothing was done: a background task is using the user's Chrome right now. Tell them so in one sentence and offer to try again when that task finishes; do not call this tool again right away.", true
+	case "browser_route_humanlike":
+		return "Nothing was done: this site is restricted from the live browser. Stop using computer_browser on this site, tell the user briefly, and wait for them to take over on their desktop or tell you what to do next. Do not retry or start a background task on your own.", true
+	case "browser_site_cooldown":
+		return "Nothing was done: this site recently rate-limited requests and is on a temporary cooldown. Tell the user briefly to wait before trying this site again, and do not retry computer_browser or start a background task for this site.", true
 	}
 	return "", false
+}
+
+// BrowserBotWallDetail tells the live model how to react when a page hit a
+// structured anti-bot challenge after an action on either the user's connected
+// Chrome or the local CDP browser. It never claims an earlier action had no
+// side effect and never instructs automatic replay or background delegation.
+func BrowserBotWallDetail(channel string) string {
+	if channel == "user_chrome_extension" {
+		return "This page hit an anti-bot or verification check in the user's Chrome. Stop interacting with this page immediately: tell the user to take over on their desktop and confirm the current state before doing anything else. Do not retry, replay the action, claim it did not take effect, or start a background task on your own."
+	}
+	return "This page hit an anti-bot or verification check on the local browser, and this site is now restricted from the live browser. Stop using computer_browser on this site immediately: tell the user to take over and confirm the current state before doing anything else. Do not retry, replay the action, claim it did not take effect, or start a background task on your own."
 }
 
 // BrowserArguments holds one browser action and its explicit confirmation.

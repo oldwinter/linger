@@ -41,6 +41,7 @@ import {
   registerLocalComputerBrowserSkipRoute,
   registerLocalComputerCompatibilityRoutes,
   registerLocalComputerModelRoutes,
+  registerLocalComputerDownloadSourceRoutes,
   registerLocalComputerModelSourceRoutes,
   registerLocalComputerPermissionRoutes,
   registerLocalComputerSpeechRoutes,
@@ -844,6 +845,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
   registerLocalTtsStreamRoute(app, handlers);
   registerLocalComputerTtsRoutes(app, handlers);
   registerLocalComputerModelSourceRoutes(app, handlers);
+  registerLocalComputerDownloadSourceRoutes(app, handlers);
   registerLocalComputerSystemTelemetryRoutes(app, handlers);
   registerLocalComputerAiControlRoutes(app, handlers);
   registerLocalComputerSubscriptionPoolRoutes(app, handlers);
