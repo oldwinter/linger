@@ -274,9 +274,9 @@ type resolvedSpecialist struct {
 }
 
 // resolveSponsorSpecialistInTx enforces the strict cross-Agent Sponsor boundary:
-// 1. Caller's Sponsor MUST be an active member of authorization.RoomID.
-// 2. Target must be an active "general" Agent owned by the exact same Sponsor
-//    (created_by_actor_id == authorization.SponsorActorID) in the same Tenant.
+//  1. Caller's Sponsor MUST be an active member of authorization.RoomID.
+//  2. Target must be an active "general" Agent owned by the exact same Sponsor
+//     (created_by_actor_id == authorization.SponsorActorID) in the same Tenant.
 func resolveSponsorSpecialistInTx(
 	ctx context.Context,
 	queries *store.Queries,
