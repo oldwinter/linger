@@ -25,6 +25,7 @@ type Service struct {
 	pool      *pgxpool.Pool
 	judge     EventJudge
 	guideline GuidelineSource
+	reminders *reminder.Service
 	now       func() time.Time
 }
 
@@ -37,6 +38,12 @@ func New(pool *pgxpool.Pool, judge EventJudge, guideline GuidelineSource) *Servi
 	return &Service{pool: pool, judge: judge, guideline: guideline, now: time.Now}
 }
 
+// SetReminderService connects the Routine service so matching once_wait
+// Routines fire immediately when an inbound external event arrives.
+func (s *Service) SetReminderService(reminders *reminder.Service) {
+	s.reminders = reminders
+}
+
 // WithClock returns the Service judging as if now were the given time.
 func (s *Service) WithClock(now func() time.Time) *Service {
 	clocked := *s
@@ -46,10 +53,11 @@ func (s *Service) WithClock(now func() time.Time) *Service {
 
 // Outcome is what one candidate came to.
 type Outcome struct {
-	Candidate   Candidate                     `json:"candidate"`
-	MessageID   string                        `json:"message_id,omitempty"`
-	Skipped     string                        `json:"skipped,omitempty"`
-	RoutedTasks []SubscriptionDeliveryOutcome `json:"routed_tasks,omitempty"`
+	Candidate          Candidate                        `json:"candidate"`
+	MessageID          string                           `json:"message_id,omitempty"`
+	Skipped            string                           `json:"skipped,omitempty"`
+	RoutedTasks        []SubscriptionDeliveryOutcome    `json:"routed_tasks,omitempty"`
+	TriggeredOnceWaits []reminder.OnceWaitTriggerResult `json:"triggered_once_waits,omitempty"`
 }
 
 // ErrNoDirectRoom means the Human has no ready AnotherMe direct Room.

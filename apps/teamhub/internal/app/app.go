@@ -69,6 +69,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicekey"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicemedia"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicequicknotes"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/webhook"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/websearch"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
 )
@@ -147,6 +148,7 @@ type App struct {
 	readTaskProgress               func(context.Context, string) (taskexecution.CoordinatorProgress, error)
 	permissionReviews              *permissionreview.Service
 	proactive                      *proactive.Service
+	webhooks                       *webhook.Service
 	voiceCaptureAnswerer           voicecaptureqa.Answerer
 	voiceQuickNotes                voicequicknotes.Writer
 	agentRuntimeState              *agentruntimestate.Service
@@ -222,6 +224,9 @@ type Deps struct {
 	PersonalInsight     personalinsight.Generator
 	ProactiveEventJudge proactive.EventJudge
 	PermissionJudge     permissionreview.Judge
+	// ReminderPrecheckRunner evaluates a Routine's optional precheck command
+	// before waking an Agent.
+	ReminderPrecheckRunner reminder.PrecheckRunner
 	// RealtimeBroker lets a test watch committed-event wakes.
 	RealtimeBroker *realtime.Broker
 	// QueryTracer observes TeamHub database queries.
@@ -535,6 +540,9 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	}
 	a.urlPreview = urlpreview.New()
 	a.reminders = reminder.New(a.pool)
+	if deps.ReminderPrecheckRunner != nil {
+		a.reminders.SetPrecheckRunner(deps.ReminderPrecheckRunner)
+	}
 	agentAuthorization := a.registerAgentAuthorization()
 	if err := a.registerExternalApps(ctx, cfg.ExternalApps, deps.Composio, agentAuthorization); err != nil {
 		return err
@@ -544,6 +552,9 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	a.registerTasks()
 	a.registerPersonalData(cfg, deps, core.models)
 	if err := a.registerProactive(cfg, deps); err != nil {
+		return err
+	}
+	if err := a.registerWebhooks(cfg); err != nil {
 		return err
 	}
 	a.registerVoiceCaptureAnswerer(core.models)
@@ -616,6 +627,7 @@ func (a *App) registerProactive(cfg config.Config, deps Deps) error {
 		eventJudge = proactive.AgentEventJudge(gateway.JudgeProactiveEvent)
 	}
 	a.proactive = proactive.New(a.pool, eventJudge, nil)
+	a.proactive.SetReminderService(a.reminders)
 	return nil
 }
 

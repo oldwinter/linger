@@ -58,7 +58,8 @@ func taskContextBlocked(tool string) bool {
 	case "send_message", "send_message_sequence", "send_direct_message", "hand_off_to_room", "send_emoji", "ask_user", "show_fragment",
 		"create_document", "create_room", "create_team_md",
 		"create_task", "check_task", "send_task", "stop_task", "update_task",
-		"list_proactive_subscriptions", "drop_proactive_subscription":
+		"list_proactive_subscriptions", "drop_proactive_subscription",
+		"create_webhook", "list_webhooks", "get_webhook", "update_webhook", "rotate_webhook_secret", "delete_webhook", "list_webhook_deliveries":
 		return true
 	}
 	return false
@@ -224,7 +225,8 @@ func businessAction(action string) bool {
 		"add_room_member", "create_agent", "get_agent", "update_agent", "list_connected_apps", "search_app_tools", "execute_app_tool", "manage_auto_reminders",
 		"get_personal_profile", "write_personal_profile", "start_personal_profile_build", "get_account_profile", "update_account_profile",
 		"request_browser_connection", "read_computer_permissions", "request_computer_permission", "web_search",
-		"record_shadow_divergence", "act_under_mandate", "list_proactive_subscriptions", "drop_proactive_subscription", "ask_herdr_pane", "ask_herdr_core_terminal", "call_herdr_core":
+		"record_shadow_divergence", "act_under_mandate", "list_proactive_subscriptions", "drop_proactive_subscription", "ask_herdr_pane", "ask_herdr_core_terminal", "call_herdr_core",
+		"create_webhook", "list_webhooks", "get_webhook", "update_webhook", "rotate_webhook_secret", "delete_webhook", "list_webhook_deliveries":
 		return true
 	}
 	return knowledgeAction(action)
@@ -278,6 +280,9 @@ func businessCapability(i Authorization, action string) bool {
 		return i.ParticipantTaskID == "" && i.Target.Kind == "room" && i.RoomID != ""
 	case "create_task", "check_task", "send_task", "stop_task", "update_task", "create_room", "create_team_md", "show_fragment":
 		return i.ParticipantTaskID == "" && i.Target.Kind != "document"
+	case "create_webhook", "list_webhooks", "get_webhook", "update_webhook", "rotate_webhook_secret", "delete_webhook", "list_webhook_deliveries":
+		// Webhook endpoints belong to the Agent's Human owner and are managed from Meta.
+		return i.ParticipantTaskID == "" && i.UserArtifactOwnerActorID != "" && i.Target.Kind != "document"
 	case "get_document_comment_thread", "reply_document_comment", "replace_document_comment_text":
 		return i.Target.Kind == "document"
 	case "apply_document_semantic_mutation":

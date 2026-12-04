@@ -51,7 +51,7 @@ func (q *Queries) DelayRoutineListenerPoll(ctx context.Context, arg DelayRoutine
 const deleteRoomRemindersByID = `-- name: DeleteRoomRemindersByID :many
 DELETE FROM room_reminders
 WHERE id=ANY($1::text[])
-RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes
+RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail
 `
 
 func (q *Queries) DeleteRoomRemindersByID(ctx context.Context, ids []string) ([]RoomReminder, error) {
@@ -88,6 +88,15 @@ func (q *Queries) DeleteRoomRemindersByID(ctx context.Context, ids []string) ([]
 			&i.TrackingItemID,
 			&i.TrackingPurpose,
 			&i.IntervalMinutes,
+			&i.CronExpression,
+			&i.ModelOverride,
+			&i.PrecheckCommand,
+			&i.WaitEventSource,
+			&i.WaitEventKey,
+			&i.WaitEventKinds,
+			&i.LastFireStatus,
+			&i.LastFireAt,
+			&i.LastFireDetail,
 		); err != nil {
 			return nil, err
 		}

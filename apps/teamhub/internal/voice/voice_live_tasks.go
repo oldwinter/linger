@@ -520,7 +520,16 @@ func (s *Service) LiveTasks(ctx context.Context, voiceSessionID string) (teamhub
 		if wake.Source != reminder.SourceEvent || wake.AgentActorID != session.Agent.ID || wake.TenantID != session.TenantID {
 			continue
 		}
-		authorized, err := reminder.WakeAuthorized(ctx, s.queries, wake.Source, wake.TenantID, wake.AuthorActorID, wake.AgentActorID, wake.ConnectionGrant, wake.LocalComputerID)
+		authorized, err := reminder.CheckPendingWakeAuthorized(ctx, s.queries, store.ProactivePendingWake{
+			ID:                wake.ID,
+			Source:            wake.Source,
+			TenantID:          wake.TenantID,
+			AuthorActorID:     wake.AuthorActorID,
+			AgentActorID:      wake.AgentActorID,
+			ConnectionGrant:   wake.ConnectionGrant,
+			LocalComputerID:   wake.LocalComputerID,
+			WebhookEndpointID: wake.WebhookEndpointID,
+		})
 		if err != nil {
 			return teamhubinternal.VoiceLiveTaskList{}, fmt.Errorf("authorize live alert: %w", err)
 		}

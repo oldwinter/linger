@@ -25,6 +25,7 @@ import { gmailCanvasCommandDefinitions } from "./connector-gmail-canvas.js";
 import { calendarCommandDefinitions } from "./connector-calendar.js";
 import { outlookCalendarCommandDefinitions } from "./connector-outlook-calendar.js";
 import { webCommandDefinitions } from "./web-commands.js";
+import { webhookCommandDefinitions } from "./webhook-commands.js";
 import { publicBusinessSchemas } from "./business-schemas.js";
 import { CliError } from "./errors.js";
 
@@ -44,6 +45,7 @@ export const commandDefinitions: readonly CommandDefinition[] = [
   ...calendarCommandDefinitions,
   ...outlookCalendarCommandDefinitions,
   ...webCommandDefinitions,
+  ...webhookCommandDefinitions,
 ];
 export interface DomainCommand {
   readonly route: "commands" | "schema" | "help";
@@ -170,6 +172,7 @@ export function domainHelp(prefix: readonly string[] = []): string {
       "fal",
       "higgsfield",
       "web",
+      "webhook",
     ].includes(prefix[0]!)
   ) {
     const children = new Map<string, string>();

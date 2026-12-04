@@ -316,3 +316,89 @@ func TestClassifyEventActorConservativeHumanOnlyPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeLinearAndWebhookSubscriptionKeys(t *testing.T) {
+	forms := []string{
+		"ENG-42",
+		"  eng-0042  ",
+		"https://linear.app/acme/issue/ENG-42/fix-webhook",
+		"linear.app/acme/issue/eng-42",
+	}
+	for _, raw := range forms {
+		got, err := NormalizeSubscriptionKey(SourceLinear, "", raw)
+		if err != nil {
+			t.Fatalf("NormalizeSubscriptionKey(linear, %q) err=%v", raw, err)
+		}
+		if got.SourceType != SubscriptionSourceLinear || got.NormalizedKey != "eng-42" {
+			t.Fatalf("NormalizeSubscriptionKey(linear, %q) = %+v, want eng-42", raw, got)
+		}
+	}
+	for _, bad := range []string{"", "ENG", "ENG-0", "ENG--4", "123-42", "https://evil.example/issue/ENG-42"} {
+		if _, err := NormalizeSubscriptionKey(SourceLinear, "", bad); !errors.Is(err, ErrInvalidSubscriptionKey) {
+			t.Errorf("linear %q expected ErrInvalidSubscriptionKey, got %v", bad, err)
+		}
+	}
+
+	linEv, err := LinearEvent(LinearEventInput{
+		WebhookEndpointID: "wh_0123456789abcdef0123456789abcdef",
+		TenantID:          "t",
+		OwnerActorID:      "o",
+		TeamKey:           "ENG",
+		Number:            42,
+		EventType:         "comment.create",
+		Summary:           "Human comment",
+		Actor:             &EventActor{Kind: EventActorHuman, DisplayName: "Bob"},
+	})
+	if err != nil {
+		t.Fatalf("LinearEvent: %v", err)
+	}
+	linKey, ok, err := SubscriptionKeyFromEvent(linEv)
+	if err != nil || !ok || linKey.SourceType != SubscriptionSourceLinear || linKey.NormalizedKey != "eng-42" {
+		t.Fatalf("SubscriptionKeyFromEvent(linEv) = %+v ok=%v err=%v", linKey, ok, err)
+	}
+	if !IsHumanAuthoredEvent(linEv) {
+		t.Fatalf("expected human LinearEvent to be classified human")
+	}
+
+	// WebhookEvent with subject_from folding key.
+	whEv, err := WebhookEvent(WebhookEventInput{
+		WebhookEndpointID: "wh_0123456789abcdef0123456789abcdef",
+		TenantID:          "t",
+		OwnerActorID:      "o",
+		Adapter:           "pagerduty",
+		EventType:         "incident.triggered",
+		SubjectKey:        "INC-999",
+		DeliveryID:        "deliv_1",
+		Summary:           "Incident",
+		Urgent:            true,
+	})
+	if err != nil {
+		t.Fatalf("WebhookEvent: %v", err)
+	}
+	whKey, ok, err := SubscriptionKeyFromEvent(whEv)
+	if err != nil || !ok || whKey.SourceType != SubscriptionSourceWebhook || whKey.NormalizedKey != "wh_0123456789abcdef0123456789abcdef:inc-999" {
+		t.Fatalf("SubscriptionKeyFromEvent(whEv) = %+v ok=%v err=%v", whKey, ok, err)
+	}
+	if IsHumanAuthoredEvent(whEv) {
+		t.Fatalf("expected automated WebhookEvent to be non-human")
+	}
+
+	// GitHubEvent authorized via WebhookEndpointID (no Composio grant required).
+	ghEv, err := GitHubEvent(GitHubEventInput{
+		WebhookEndpointID: "wh_0123456789abcdef0123456789abcdef",
+		TenantID:          "t",
+		OwnerActorID:      "o",
+		Owner:             "OldWinter",
+		Repo:              "Linger",
+		Number:            99,
+		EventType:         "pull_request_review",
+		Summary:           "LGTM",
+		Actor:             &EventActor{Kind: EventActorHuman, Handle: "alice"},
+	})
+	if err != nil {
+		t.Fatalf("GitHubEvent via webhook: %v", err)
+	}
+	if ghEv.WebhookEndpointID != "wh_0123456789abcdef0123456789abcdef" || ghEv.ExternalID != "oldwinter/linger#99" {
+		t.Fatalf("unexpected GitHubEvent: %+v", ghEv)
+	}
+}

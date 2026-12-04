@@ -3,6 +3,7 @@ package reminder
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -19,6 +20,43 @@ const unfinishedOccurrenceTTL = 24 * time.Hour
 // fireOccurrence delivers one scheduled occurrence and enqueues the next one in
 // the same transaction. found is false when the occurrence is stale or skipped.
 func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt time.Time) (ScheduleResult, bool, error) {
+	// Evaluate an optional precheck command outside the row lock so slow
+	// external checks never hold PostgreSQL locks.
+	var precheckRan bool
+	var precheckPassed bool
+	var precheckDetail string
+	var precheckCmd string
+	peek, err := store.New(s.pool).GetDueRoomReminderOccurrence(ctx, store.GetDueRoomReminderOccurrenceParams{
+		ID: reminderID, DueAt: requiredTimestamptz(dueAt),
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ScheduleResult{}, false, nil
+	}
+	if err != nil {
+		return ScheduleResult{}, false, err
+	}
+	if peek.PrecheckCommand.Valid && strings.TrimSpace(peek.PrecheckCommand.String) != "" {
+		precheckRan = true
+		precheckCmd = peek.PrecheckCommand.String
+		if s.precheck == nil {
+			precheckPassed = false
+			precheckDetail = "precheck runner is not configured"
+		} else {
+			res, runErr := s.precheck(ctx, reminderFromRecord(peek))
+			if runErr != nil {
+				return ScheduleResult{}, false, runErr
+			}
+			precheckPassed = res.Passed
+			if !res.Passed {
+				if strings.TrimSpace(res.Detail) != "" {
+					precheckDetail = res.Detail
+				} else {
+					precheckDetail = fmt.Sprintf("precheck exited with status %d", res.ExitCode)
+				}
+			}
+		}
+	}
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return ScheduleResult{}, false, err
@@ -45,6 +83,11 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	}
 	// No active Agent speaks for this copy: skip the occurrence, keep the schedule.
 	if status != "active" {
+		if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
+			ID: record.ID, LastFireStatus: "skipped_inactive", LastFireAt: requiredTimestamptz(now), LastFireDetail: "",
+		}); err != nil {
+			return ScheduleResult{}, false, err
+		}
 		return ScheduleResult{}, false, tx.Commit(ctx)
 	}
 	// The matter this Routine serves is finished: move on without waking anyone.
@@ -54,6 +97,11 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 			return ScheduleResult{}, false, err
 		}
 		if closed {
+			if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
+				ID: record.ID, LastFireStatus: "skipped_closed", LastFireAt: requiredTimestamptz(now), LastFireDetail: "",
+			}); err != nil {
+				return ScheduleResult{}, false, err
+			}
 			return ScheduleResult{}, false, tx.Commit(ctx)
 		}
 	}
@@ -65,9 +113,44 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 		return ScheduleResult{}, false, err
 	}
 	if isPreviousOccurrenceUnfinished(occurrenceState, now) {
+		if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
+			ID: record.ID, LastFireStatus: "skipped_overlap", LastFireAt: requiredTimestamptz(now), LastFireDetail: "",
+		}); err != nil {
+			return ScheduleResult{}, false, err
+		}
 		return ScheduleResult{}, false, tx.Commit(ctx)
 	}
-	seq, messageID, dropped, err := deliverReminder(ctx, tx, queries, record, true)
+	if record.PrecheckCommand.Valid && strings.TrimSpace(record.PrecheckCommand.String) != "" {
+		if !precheckRan || record.PrecheckCommand.String != precheckCmd || !precheckPassed {
+			detail := formatFireDetail(precheckDetail)
+			if detail == "" {
+				detail = "precheck did not pass"
+			}
+			if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
+				ID: record.ID, LastFireStatus: "skipped_precheck", LastFireAt: requiredTimestamptz(now), LastFireDetail: detail,
+			}); err != nil {
+				return ScheduleResult{}, false, err
+			}
+			return ScheduleResult{
+				ReminderID: record.ID, ScheduledFor: dueAt, NextRunAt: nextRunAtTime,
+				RoomID: record.RoomID, FireStatus: "skipped_precheck",
+			}, false, tx.Commit(ctx)
+		}
+	}
+	fireStatus := "fired"
+	fireDetail := ""
+	extraContext := ""
+	if record.CadenceKind.String == "once_wait" {
+		fireStatus = "deadline_triggered"
+		fireDetail = "deadline reached without matching event"
+		extraContext = "[Once-wait deadline reached without matching event]\n"
+	}
+	if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
+		ID: record.ID, LastFireStatus: fireStatus, LastFireAt: requiredTimestamptz(now), LastFireDetail: fireDetail,
+	}); err != nil {
+		return ScheduleResult{}, false, err
+	}
+	seq, messageID, dropped, err := deliverReminderWithExtra(ctx, tx, queries, record, true, extraContext)
 	if err != nil {
 		return ScheduleResult{}, false, err
 	}
@@ -77,6 +160,7 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	return ScheduleResult{
 		ReminderID: record.ID, MessageID: messageID, ScheduledFor: dueAt,
 		NextRunAt: nextRunAtTime, RoomID: record.RoomID, RoomSeq: seq, MentionDropped: dropped,
+		ModelOverride: record.ModelOverride.String, FireStatus: fireStatus,
 	}, true, nil
 }
 
@@ -119,10 +203,10 @@ func (s *Service) skipOccurrence(ctx context.Context, reminderID string, dueAt t
 }
 
 // advanceOccurrenceTx moves a locked Reminder to its next occurrence and enqueues
-// that occurrence in the caller's transaction. A one-shot Routine is done after
-// its occurrence: it is disabled and nothing more is scheduled.
+// that occurrence in the caller's transaction. A one-shot or once_wait Routine
+// is done after its occurrence: it is disabled and nothing more is scheduled.
 func advanceOccurrenceTx(ctx context.Context, tx pgx.Tx, queries *store.Queries, record store.RoomReminder, dueAt, now time.Time) (time.Time, error) {
-	if record.CadenceKind.String == "once" {
+	if record.CadenceKind.String == "once" || record.CadenceKind.String == "once_wait" {
 		_, err := queries.FinishRoomReminderSchedule(ctx, store.FinishRoomReminderScheduleParams{
 			ID: record.ID, ExpectedNextRunAt: record.NextRunAt,
 		})
@@ -179,6 +263,10 @@ func requireTemplateAgentActive(ctx context.Context, queries *store.Queries, rec
 // queue instead (queue), so it never interrupts a conversation; a manual run
 // goes out at once.
 func deliverReminder(ctx context.Context, tx pgx.Tx, queries *store.Queries, record store.RoomReminder, queue bool) (int64, string, bool, error) {
+	return deliverReminderWithExtra(ctx, tx, queries, record, queue, "")
+}
+
+func deliverReminderWithExtra(ctx context.Context, tx pgx.Tx, queries *store.Queries, record store.RoomReminder, queue bool, extraContext string) (int64, string, bool, error) {
 	creator, err := queries.GetActor(ctx, store.GetActorParams{ID: record.CreatedByActorID, TenantID: record.TenantID})
 	if err != nil {
 		return 0, "", false, err
@@ -188,7 +276,7 @@ func deliverReminder(ctx context.Context, tx pgx.Tx, queries *store.Queries, rec
 	if err != nil {
 		return 0, "", dropped, err
 	}
-	instruction := wakeInstruction(record)
+	instruction := extraContext + wakeInstruction(record)
 	origin := &messagecreation.FiredRoutine{ID: record.ID, Instruction: strings.TrimSpace(instruction)}
 	seq := func() (int64, error) {
 		return appendChangedWithName(ctx, queries, Authority{
@@ -237,10 +325,15 @@ func deliverReminder(ctx context.Context, tx pgx.Tx, queries *store.Queries, rec
 	return value, created.Message.ID, dropped, nil
 }
 
-// wakeInstruction is what a fired Routine tells its Agent: the tracking note,
-// if any, then the Routine's own instruction.
+// wakeInstruction is what a fired Routine tells its Agent: optional model
+// override metadata, the tracking note if any, then the Routine's own
+// instruction.
 func wakeInstruction(record store.RoomReminder) string {
-	return trackingNote(record) + record.Instruction
+	prefix := ""
+	if record.ModelOverride.Valid && strings.TrimSpace(record.ModelOverride.String) != "" {
+		prefix = "[Model override: " + strings.TrimSpace(record.ModelOverride.String) + "]\n"
+	}
+	return prefix + trackingNote(record) + record.Instruction
 }
 
 // trackingNote names the Tracking Item a Routine serves and how to carry out

@@ -26,10 +26,26 @@ type Service struct {
 	pool       *pgxpool.Pool
 	now        func() time.Time
 	feishuMail FeishuMailFeed
+	precheck   PrecheckRunner
 }
 
 func New(pool *pgxpool.Pool) *Service {
 	return &Service{pool: pool, now: time.Now}
+}
+
+// SetPrecheckRunner configures the controlled precheck hook invoked before a
+// scheduled Routine with precheck_command wakes an Agent.
+func (s *Service) SetPrecheckRunner(runner PrecheckRunner) {
+	s.precheck = runner
+}
+
+// SetClock overrides the clock used by Service for deterministic testing.
+func (s *Service) SetClock(now func() time.Time) {
+	if now == nil {
+		s.now = time.Now
+		return
+	}
+	s.now = now
 }
 
 func (s *Service) currentTime() time.Time {
@@ -109,7 +125,19 @@ func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string,
 	if err != nil {
 		return Result{}, err
 	}
+	if input.Cadence.Kind == "once_wait" && input.Cadence.RunAt == nil {
+		deadline := s.currentTime().Add(DefaultOnceWaitTTL).Truncate(time.Second)
+		input.Cadence.RunAt = &deadline
+	}
 	cadence, err := validateCadence(input.Cadence)
+	if err != nil {
+		return Result{}, err
+	}
+	modelOverride, err := normalizeModelOverride(input.ModelOverride)
+	if err != nil {
+		return Result{}, err
+	}
+	precheckCommand, err := normalizePrecheckCommand(input.PrecheckCommand)
 	if err != nil {
 		return Result{}, err
 	}
@@ -138,7 +166,7 @@ func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string,
 				return Result{}, notFound(err)
 			}
 		}
-		next, err := upcomingRun(cadence, enabled)
+		next, err := upcomingRun(cadence, enabled, s.currentTime())
 		if err != nil {
 			return Result{}, err
 		}
@@ -147,9 +175,15 @@ func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string,
 			CreatedByActorID: authority.ActorID, Name: name, Instruction: instruction, MentionActorID: optionalText(input.MentionActorID),
 			CadenceKind: optionalText(&cadence.Kind), Timezone: routineTimezone(cadence), Hour: optionalInt4(cadence.Hour),
 			Minute: optionalInt4(cadence.Minute), Weekdays: cadence.Weekdays,
-			IntervalMinutes: optionalInt4(cadence.IntervalMinutes), RunAt: optionalTimestamptz(cadence.RunAt), Enabled: enabled,
-			NextRunAt:      optionalTimestamptz(next),
-			TrackingItemID: trackingID, TrackingPurpose: trackingPurpose,
+			IntervalMinutes: optionalInt4(cadence.IntervalMinutes), RunAt: optionalTimestamptz(cadence.RunAt),
+			CronExpression: optionalNonEmptyText(cadence.CronExpression),
+			ModelOverride:  optionalText(modelOverride), PrecheckCommand: optionalText(precheckCommand),
+			WaitEventSource: optionalNonEmptyText(cadence.WaitEventSource),
+			WaitEventKey:    optionalNonEmptyText(cadence.WaitEventKey),
+			WaitEventKinds:  cadence.WaitEventKinds,
+			Enabled:         enabled,
+			NextRunAt:       optionalTimestamptz(next),
+			TrackingItemID:  trackingID, TrackingPurpose: trackingPurpose,
 		})
 		if err != nil {
 			return Result{}, err
@@ -181,8 +215,24 @@ func (s *Service) Update(ctx context.Context, caller Caller, routineID, key stri
 			return Result{}, err
 		}
 	}
+	var modelOverride *string
+	var precheckCommand *string
 	if input.Cadence != nil {
+		if input.Cadence.Kind == "once_wait" && input.Cadence.RunAt == nil {
+			deadline := s.currentTime().Add(DefaultOnceWaitTTL).Truncate(time.Second)
+			input.Cadence.RunAt = &deadline
+		}
 		if cadence, err = validateCadence(*input.Cadence); err != nil {
+			return Result{}, err
+		}
+	}
+	if input.ModelOverride != nil {
+		if modelOverride, err = normalizeModelOverride(*input.ModelOverride); err != nil {
+			return Result{}, err
+		}
+	}
+	if input.PrecheckCommand != nil {
+		if precheckCommand, err = normalizePrecheckCommand(*input.PrecheckCommand); err != nil {
 			return Result{}, err
 		}
 	}
@@ -191,7 +241,7 @@ func (s *Service) Update(ctx context.Context, caller Caller, routineID, key stri
 			return Result{}, ErrConflict
 		}
 		listener := len(current.Trigger) > 0
-		if listener && (input.Name != nil || input.Instruction != nil || input.Cadence != nil || input.MentionActorID != nil) {
+		if listener && (input.Name != nil || input.Instruction != nil || input.Cadence != nil || input.MentionActorID != nil || input.ModelOverride != nil || input.PrecheckCommand != nil) {
 			return Result{}, ErrAppListener
 		}
 		value := reminderFromRecord(current)
@@ -203,6 +253,12 @@ func (s *Service) Update(ctx context.Context, caller Caller, routineID, key stri
 		}
 		if input.Cadence != nil {
 			value.Cadence = cadence
+		}
+		if input.ModelOverride != nil {
+			value.ModelOverride = modelOverride
+		}
+		if input.PrecheckCommand != nil {
+			value.PrecheckCommand = precheckCommand
 		}
 		if input.Enabled != nil {
 			value.Enabled = *input.Enabled
@@ -226,7 +282,7 @@ func (s *Service) Update(ctx context.Context, caller Caller, routineID, key stri
 		if listener || !value.Enabled {
 			next = nil
 		} else if input.Cadence != nil || input.Enabled != nil || next == nil {
-			if next, err = upcomingRun(value.Cadence, true); err != nil {
+			if next, err = upcomingRun(value.Cadence, true, s.currentTime()); err != nil {
 				return Result{}, err
 			}
 		}
@@ -235,7 +291,13 @@ func (s *Service) Update(ctx context.Context, caller Caller, routineID, key stri
 			CadenceKind: optionalText(&value.Cadence.Kind), Timezone: value.Cadence.Timezone,
 			Hour: optionalInt4(value.Cadence.Hour), Minute: optionalInt4(value.Cadence.Minute),
 			Weekdays: value.Cadence.Weekdays, IntervalMinutes: optionalInt4(value.Cadence.IntervalMinutes), RunAt: optionalTimestamptz(value.Cadence.RunAt),
-			Enabled: value.Enabled, NextRunAt: optionalTimestamptz(next),
+			CronExpression:  optionalNonEmptyText(value.Cadence.CronExpression),
+			ModelOverride:   optionalText(value.ModelOverride),
+			PrecheckCommand: optionalText(value.PrecheckCommand),
+			WaitEventSource: optionalNonEmptyText(value.Cadence.WaitEventSource),
+			WaitEventKey:    optionalNonEmptyText(value.Cadence.WaitEventKey),
+			WaitEventKinds:  value.Cadence.WaitEventKinds,
+			Enabled:         value.Enabled, NextRunAt: optionalTimestamptz(next),
 			ID: routineID, TenantID: authority.TenantID, RoomID: authority.RoomID,
 			ExpectedRevision: current.Revision,
 		})
@@ -399,15 +461,22 @@ func changed(ctx context.Context, queries *store.Queries, authority Authority, r
 }
 
 // upcomingRun is the first occurrence of an enabled Routine from now.
-func upcomingRun(cadence Cadence, enabled bool) (*time.Time, error) {
+func upcomingRun(cadence Cadence, enabled bool, now time.Time) (*time.Time, error) {
 	if !enabled {
 		return nil, nil
 	}
-	next, err := nextRunAt(cadence, time.Now().UTC())
+	next, err := nextRunAt(cadence, now.UTC())
 	if err != nil {
 		return nil, err
 	}
 	return &next, nil
+}
+
+func optionalNonEmptyText(value string) pgtype.Text {
+	if value == "" {
+		return pgtype.Text{}
+	}
+	return pgtype.Text{String: value, Valid: true}
 }
 
 func scheduleTx(ctx context.Context, tx pgx.Tx, routineID string, next *time.Time) error {
@@ -455,7 +524,7 @@ func appendChangedWithName(ctx context.Context, queries *store.Queries, authorit
 // checkLimits bounds a Room's Routines when a write makes one count: a
 // recurring Routine counts while it exists and a one-shot one until it fires.
 func checkLimits(ctx context.Context, queries *store.Queries, authority Authority, before *store.RoomReminder, kind string, enabled bool) error {
-	counts := func(kind string, enabled bool) bool { return kind != "once" || enabled }
+	counts := func(kind string, enabled bool) bool { return (kind != "once" && kind != "once_wait") || enabled }
 	if counts(kind, enabled) && (before == nil || !counts(before.CadenceKind.String, before.Enabled)) {
 		count, err := queries.CountRoomReminders(ctx, store.CountRoomRemindersParams{
 			RoomID: authority.RoomID, TenantID: authority.TenantID,

@@ -3087,6 +3087,110 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/hooks/v1/{hookId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        hookId: components["schemas"]["WebhookId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Receive and verify an inbound webhook delivery.
+     * @description Public inbound webhook gateway endpoint. Verifies the raw request body (at most 1 MiB) using the endpoint's adapter HMAC-SHA256 signature and timestamp replay window, enforces hourly rate limits, evaluates where/pick filters and subject_from folding, fences untrusted payload data, and routes matching events into Task Subscriptions, once_wait Routines, target Rooms, or the proactive pipeline.
+     */
+    post: operations["receiveInboundWebhook"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/webhooks": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** List inbound webhook endpoints owned by the signed-in Human. */
+    get: operations["listTenantWebhooks"];
+    put?: never;
+    /** Create an inbound webhook endpoint and mint its signing secret. */
+    post: operations["createTenantWebhook"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/webhooks/{hookId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        hookId: components["schemas"]["WebhookId"];
+      };
+      cookie?: never;
+    };
+    /** Get one inbound webhook endpoint owned by the signed-in Human. */
+    get: operations["getTenantWebhook"];
+    put?: never;
+    post?: never;
+    /** Delete an owned webhook endpoint and its delivery history. */
+    delete: operations["deleteTenantWebhook"];
+    options?: never;
+    head?: never;
+    /** Update settings, filters, rate limit, or enabled state of an owned webhook endpoint. */
+    patch: operations["updateTenantWebhook"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/webhooks/{hookId}/rotate-secret": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        hookId: components["schemas"]["WebhookId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Rotate the signing secret of an owned webhook endpoint. */
+    post: operations["rotateTenantWebhookSecret"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/webhooks/{hookId}/deliveries": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        hookId: components["schemas"]["WebhookId"];
+      };
+      cookie?: never;
+    };
+    /** List recent deliveries (up to 7 days retention) for an owned webhook endpoint. */
+    get: operations["listTenantWebhookDeliveries"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/work-items/{workItemId}/documents/uploads": {
     parameters: {
       query?: never;
@@ -8756,7 +8860,9 @@ export interface components {
       | "weekly"
       | "every_n_hours"
       | "every_n_minutes"
-      | "once";
+      | "once"
+      | "cron"
+      | "once_wait";
     /** @enum {string} */
     RoutineWeekday:
       | "monday"
@@ -8766,6 +8872,8 @@ export interface components {
       | "friday"
       | "saturday"
       | "sunday";
+    /** @enum {string} */
+    RoutineWaitEventSource: "github" | "linear" | "webhook";
     RoutineCadence: {
       kind: components["schemas"]["RoutineCadenceKind"];
       /** @description IANA timezone used to evaluate the cadence. */
@@ -8782,9 +8890,16 @@ export interface components {
       interval_minutes?: number;
       /**
        * Format: date-time
-       * @description The one moment a once cadence fires; the Routine is done (disabled) afterwards.
+       * @description The one moment a once cadence fires, or the deadline of a once_wait cadence; the Routine is done (disabled) afterwards.
        */
       run_at?: string;
+      /** @description Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone. */
+      cron_expression?: string;
+      wait_event_source?: components["schemas"]["RoutineWaitEventSource"];
+      /** @description Normalized external event subject key watched by a once_wait Routine. */
+      wait_event_key?: string;
+      /** @description Optional event kind allowlist for a once_wait Routine. */
+      wait_event_kinds?: string[];
     };
     RoutineListener: {
       /**
@@ -8799,6 +8914,15 @@ export interface components {
         | "slack"
         | "feishu_mail";
     };
+    /** @enum {string} */
+    RoutineFireStatus:
+      | "fired"
+      | "skipped_precheck"
+      | "skipped_overlap"
+      | "skipped_inactive"
+      | "skipped_closed"
+      | "event_triggered"
+      | "deadline_triggered";
     /** @description A Routine has exactly one of cadence and listener. A listener Routine is AnotherMe's app listener; it can only be paused and resumed, and goes away when the Human revokes AnotherMe's access to the app. */
     Routine: {
       id: components["schemas"]["Id"];
@@ -8810,6 +8934,13 @@ export interface components {
       mention_actor_id?: components["schemas"]["Id"];
       cadence?: components["schemas"]["RoutineCadence"];
       listener?: components["schemas"]["RoutineListener"];
+      /** @description Optional model or tier override requested when this Routine fires. */
+      model_override?: string;
+      /** @description Optional shell precheck command evaluated before waking an Agent. */
+      precheck_command?: string;
+      last_fire_status?: components["schemas"]["RoutineFireStatus"];
+      last_fire_at?: components["schemas"]["Timestamp"];
+      last_fire_detail?: string;
       enabled: boolean;
       next_run_at?: components["schemas"]["Timestamp"];
       /** Format: int64 */
@@ -8826,6 +8957,10 @@ export interface components {
       instruction: string;
       mention_actor_id?: components["schemas"]["Id"];
       cadence: components["schemas"]["RoutineCadence"];
+      /** @description Optional model or tier override requested when this Routine fires. */
+      model_override?: string;
+      /** @description Optional shell precheck command evaluated before waking an Agent. */
+      precheck_command?: string;
       /** @description Defaults to true when omitted. */
       enabled?: boolean;
     };
@@ -8837,6 +8972,10 @@ export interface components {
       /** @description Set to an Agent Actor ID, or null to clear the mention. */
       mention_actor_id?: string | null;
       cadence?: components["schemas"]["RoutineCadence"];
+      /** @description Set a model or tier override, or null to clear it. */
+      model_override?: string | null;
+      /** @description Set a precheck command, or null to clear it. */
+      precheck_command?: string | null;
       enabled?: boolean;
     };
     /**
@@ -10486,6 +10625,130 @@ export interface components {
       default_search: components["schemas"]["WebSearchSearchBackend"];
       chosen_default_search?: components["schemas"]["WebSearchSearchBackend"];
     };
+    /** @description Stable inbound webhook endpoint identifier. */
+    WebhookId: string;
+    /** @description Stable inbound webhook delivery log identifier. */
+    WebhookDeliveryId: string;
+    /** @enum {string} */
+    WebhookDeliveryStatus:
+      | "accepted"
+      | "routed_subscription"
+      | "routed_proactive"
+      | "routed_room"
+      | "routed_once_wait"
+      | "filtered_out"
+      | "signature_failed"
+      | "rate_limited"
+      | "disabled"
+      | "payload_invalid"
+      | "delivery_failed";
+    WebhookReceiveResponse: {
+      delivery_id: components["schemas"]["WebhookDeliveryId"];
+      status: components["schemas"]["WebhookDeliveryStatus"];
+      event_type?: string;
+      subject_key?: string;
+      matched_task_ids?: string[];
+      triggered_routine_id?: string;
+      message_id?: string;
+      duplicate?: boolean;
+    };
+    /**
+     * @description Signature verification and payload adapter for an inbound webhook endpoint.
+     * @enum {string}
+     */
+    WebhookAdapter:
+      | "standard"
+      | "github"
+      | "sentry"
+      | "linear"
+      | "pagerduty"
+      | "stripe";
+    /**
+     * @description Comparison operator evaluated on a dot-separated JSON payload path.
+     * @enum {string}
+     */
+    WebhookWhereOp: "eq" | "neq" | "in" | "contains" | "exists" | "not_exists";
+    WebhookWhereRule: {
+      /** @description Dot-separated JSON path in the webhook payload. */
+      path: string;
+      op: components["schemas"]["WebhookWhereOp"];
+      /** @description Expected scalar value for eq, neq, or contains operators. */
+      value?: unknown;
+      /** @description Candidate values for the in operator. */
+      values?: unknown[];
+    };
+    WebhookFilters: {
+      /** @description Declarative predicates that must all match for the delivery to route. */
+      where?: components["schemas"]["WebhookWhereRule"][];
+      /** @description Optional dot-separated JSON paths retained in the delivery summary and fenced payload. */
+      pick?: string[];
+      /** @description Optional dot-separated JSON path used to extract a stable folding key. */
+      subject_from?: string;
+    };
+    WebhookEndpoint: {
+      id: components["schemas"]["WebhookId"];
+      tenant_id: components["schemas"]["Id"];
+      owner_actor_id: components["schemas"]["Id"];
+      name: string;
+      target_room_id?: components["schemas"]["Id"];
+      target_agent_id?: components["schemas"]["Id"];
+      adapter: components["schemas"]["WebhookAdapter"];
+      /**
+       * Format: int64
+       * @description Monotonic secret rotation counter.
+       */
+      secret_epoch: number;
+      filters: components["schemas"]["WebhookFilters"];
+      rate_limit_per_hour: number;
+      enabled: boolean;
+      created_by_actor_id: components["schemas"]["Id"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+      /** @description Relative public HTTP path (POST /hooks/v1/{hookId}) receiving external webhook requests. */
+      ingest_path: string;
+    };
+    WebhookEndpointList: {
+      items: components["schemas"]["WebhookEndpoint"][];
+    };
+    WebhookCreateRequest: {
+      name: string;
+      adapter: components["schemas"]["WebhookAdapter"];
+      target_room_id?: components["schemas"]["Id"];
+      target_agent_id?: components["schemas"]["Id"];
+      filters?: components["schemas"]["WebhookFilters"];
+      rate_limit_per_hour?: number;
+      enabled?: boolean;
+    };
+    WebhookEndpointWithSecret: {
+      endpoint: components["schemas"]["WebhookEndpoint"];
+      /** @description Plaintext signing secret returned once on creation or rotation. */
+      secret: string;
+    };
+    WebhookUpdateRequest: {
+      name?: string;
+      target_room_id?: string | null;
+      target_agent_id?: string | null;
+      filters?: components["schemas"]["WebhookFilters"];
+      rate_limit_per_hour?: number;
+      enabled?: boolean;
+    };
+    WebhookDelivery: {
+      id: components["schemas"]["WebhookDeliveryId"];
+      webhook_id: components["schemas"]["WebhookId"];
+      adapter: components["schemas"]["WebhookAdapter"];
+      event_type?: string;
+      subject_key?: string;
+      status: components["schemas"]["WebhookDeliveryStatus"];
+      http_status: number;
+      payload_summary: {
+        [key: string]: unknown;
+      };
+      error_code?: string;
+      received_at: components["schemas"]["Timestamp"];
+    };
+    WebhookDeliveryList: {
+      items: components["schemas"]["WebhookDelivery"][];
+    };
     DocumentMetadataUpdateRequest: {
       title: string;
     };
@@ -10947,7 +11210,12 @@ export interface components {
      * @description External thread source family routed to a delegated Task.
      * @enum {string}
      */
-    TaskSubscriptionSourceType: "mail" | "herdr" | "github";
+    TaskSubscriptionSourceType:
+      | "mail"
+      | "herdr"
+      | "github"
+      | "linear"
+      | "webhook";
     /** @enum {string} */
     TaskSubscriptionStatus: "active" | "dropped";
     /** @enum {string} */
@@ -17518,6 +17786,228 @@ export interface operations {
         };
       };
       401: components["responses"]["Unauthenticated"];
+    };
+  };
+  receiveInboundWebhook: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        hookId: components["schemas"]["WebhookId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": {
+          [key: string]: unknown;
+        };
+      };
+    };
+    responses: {
+      /** @description The webhook delivery was verified and processed or filtered out. */
+      202: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WebhookReceiveResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+      429: components["responses"]["TooManyRequests"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listTenantWebhooks: {
+    parameters: {
+      query?: {
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Owned webhook endpoints (signing secrets are never returned). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WebhookEndpointList"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createTenantWebhook: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["WebhookCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description Created webhook endpoint and its one-time plaintext signing secret. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WebhookEndpointWithSecret"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getTenantWebhook: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        hookId: components["schemas"]["WebhookId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The webhook endpoint metadata. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WebhookEndpoint"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  deleteTenantWebhook: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        hookId: components["schemas"]["WebhookId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The webhook endpoint was deleted. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateTenantWebhook: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        hookId: components["schemas"]["WebhookId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["WebhookUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description The updated webhook endpoint. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WebhookEndpoint"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  rotateTenantWebhookSecret: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        hookId: components["schemas"]["WebhookId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The updated endpoint with incremented secret_epoch and new one-time plaintext secret. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WebhookEndpointWithSecret"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listTenantWebhookDeliveries: {
+    parameters: {
+      query?: {
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        hookId: components["schemas"]["WebhookId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Recent webhook delivery records, newest first. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WebhookDeliveryList"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
     };
   };
   uploadWorkItemDocument: {

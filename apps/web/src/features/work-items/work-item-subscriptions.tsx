@@ -22,7 +22,9 @@ const sourceLabel: Record<
 > = {
   github: vm.subscriptionSourceGitHub,
   herdr: vm.subscriptionSourceHerdr,
+  linear: vm.subscriptionSourceLinear,
   mail: vm.subscriptionSourceMail,
+  webhook: vm.subscriptionSourceWebhook,
 };
 
 export function workItemSubscriptionsQueryKey(

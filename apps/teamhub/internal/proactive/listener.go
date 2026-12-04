@@ -185,7 +185,8 @@ func RouteListenerEvents(ctx context.Context, tx pgx.Tx, record store.RoomRemind
 var listenerAppNames = map[string]string{
 	reminder.ListenerGmail: "Gmail", reminder.ListenerOutlook: "Outlook Mail",
 	reminder.ListenerGCal: "Google Calendar", reminder.ListenerOutlookCalendar: "Outlook Calendar",
-	reminder.ListenerSlack: "Slack",
+	reminder.ListenerSlack: "Slack", reminder.ListenerFeishuMail: "Feishu Mail",
+	SourceGitHub: "GitHub", SourceLinear: "Linear", SourceWebhook: "Webhook",
 }
 
 func appName(source string) string {

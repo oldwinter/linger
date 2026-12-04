@@ -12,11 +12,28 @@ func reminderFromRecord(record store.RoomReminder) Reminder {
 	value := Reminder{
 		ID: record.ID, RoomID: record.RoomID, CreatedByActorID: record.CreatedByActorID,
 		Name: record.Name, Instruction: record.Instruction, Cadence: cadenceFromRecord(record), Enabled: record.Enabled,
-		Revision: record.Revision, CreatedAt: record.CreatedAt.Time, UpdatedAt: record.UpdatedAt.Time,
+		LastFireDetail: record.LastFireDetail,
+		Revision:       record.Revision, CreatedAt: record.CreatedAt.Time, UpdatedAt: record.UpdatedAt.Time,
 	}
 	if record.MentionActorID.Valid {
 		mention := record.MentionActorID.String
 		value.MentionActorID = &mention
+	}
+	if record.ModelOverride.Valid {
+		model := record.ModelOverride.String
+		value.ModelOverride = &model
+	}
+	if record.PrecheckCommand.Valid {
+		cmd := record.PrecheckCommand.String
+		value.PrecheckCommand = &cmd
+	}
+	if record.LastFireStatus.Valid {
+		status := record.LastFireStatus.String
+		value.LastFireStatus = &status
+	}
+	if record.LastFireAt.Valid {
+		firedAt := record.LastFireAt.Time.UTC()
+		value.LastFireAt = &firedAt
 	}
 	if record.NextRunAt.Valid {
 		next := record.NextRunAt.Time.UTC()
@@ -33,7 +50,12 @@ func reminderFromRecord(record store.RoomReminder) Reminder {
 }
 
 func cadenceFromRecord(record store.RoomReminder) Cadence {
-	cadence := Cadence{Kind: record.CadenceKind.String, Timezone: record.Timezone, Weekdays: record.Weekdays}
+	cadence := Cadence{
+		Kind:           record.CadenceKind.String,
+		Timezone:       record.Timezone,
+		Weekdays:       record.Weekdays,
+		WaitEventKinds: record.WaitEventKinds,
+	}
 	if record.Hour.Valid {
 		hour := int(record.Hour.Int32)
 		cadence.Hour = &hour
@@ -49,6 +71,15 @@ func cadenceFromRecord(record store.RoomReminder) Cadence {
 	if record.RunAt.Valid {
 		runAt := record.RunAt.Time.UTC()
 		cadence.RunAt = &runAt
+	}
+	if record.CronExpression.Valid {
+		cadence.CronExpression = record.CronExpression.String
+	}
+	if record.WaitEventSource.Valid {
+		cadence.WaitEventSource = record.WaitEventSource.String
+	}
+	if record.WaitEventKey.Valid {
+		cadence.WaitEventKey = record.WaitEventKey.String
 	}
 	return cadence
 }

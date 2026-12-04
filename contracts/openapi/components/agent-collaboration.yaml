@@ -1546,7 +1546,16 @@ components:
       properties:
         kind:
           type: string
-          enum: [daily, weekly, every_n_minutes, every_n_hours, once]
+          enum:
+            [
+              daily,
+              weekly,
+              every_n_minutes,
+              every_n_hours,
+              once,
+              cron,
+              once_wait,
+            ]
         time:
           type: string
           description: Local 24-hour clock as HH:MM. Required for daily and weekly.
@@ -1578,7 +1587,30 @@ components:
         run_at:
           type: string
           format: date-time
-          description: The one moment a once Routine fires (RFC 3339 with offset). It must be in the future; the Routine is done (disabled) after it fires. Timezone is optional and only used for display.
+          description: The one moment a once Routine fires, or the deadline of a once_wait Routine (RFC 3339 with offset). It must be in the future; the Routine is done (disabled) after it fires. Timezone is optional and only used for display.
+        cron_expression:
+          type: string
+          minLength: 9
+          maxLength: 120
+          description: Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone (defaults to UTC).
+        wait_event_source:
+          type: string
+          enum: [github, linear, webhook]
+          description: Event source family watched by a once_wait Routine.
+        wait_event_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: Normalized external event subject key watched by a once_wait Routine (for example owner/repo#42 or eng-123).
+        wait_event_kinds:
+          type: array
+          minItems: 1
+          maxItems: 32
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+          description: Optional list of event kinds that satisfy a once_wait Routine.
     AgentRoutineListener:
       type: object
       additionalProperties: false
@@ -1619,6 +1651,31 @@ components:
           $ref: "#/components/schemas/AgentRoutineSchedule"
         listener:
           $ref: "#/components/schemas/AgentRoutineListener"
+        model_override:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Optional model or tier override requested when this Routine runs.
+        precheck_command:
+          type: string
+          minLength: 1
+          maxLength: 1000
+          description: Optional shell precheck command; non-zero exit records skipped_precheck without waking an Agent.
+        last_fire_status:
+          type: string
+          enum:
+            - fired
+            - skipped_precheck
+            - skipped_overlap
+            - skipped_inactive
+            - skipped_closed
+            - event_triggered
+            - deadline_triggered
+        last_fire_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        last_fire_detail:
+          type: string
+          maxLength: 500
         enabled:
           type: boolean
         next_run_at:
@@ -1659,6 +1716,16 @@ components:
           description: Omit for plain text. self wakes the calling Agent. Any other value must be an Agent actor still in this room.
         schedule:
           $ref: "#/components/schemas/AgentRoutineSchedule"
+        model_override:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Optional model or tier override requested when this Routine fires.
+        precheck_command:
+          type: string
+          minLength: 1
+          maxLength: 1000
+          description: Optional shell precheck command evaluated before waking an Agent.
         tracking_item_id:
           type: string
           pattern: "^ti_[a-f0-9]{32}$"
@@ -1702,6 +1769,18 @@ components:
           description: Omit to keep the mention. self wakes the calling Agent, any other value must be an Agent actor still in this room, and null clears it.
         schedule:
           $ref: "#/components/schemas/AgentRoutineSchedule"
+        model_override:
+          type: string
+          nullable: true
+          minLength: 1
+          maxLength: 128
+          description: Omit to keep, set to override the model/tier, or null to clear.
+        precheck_command:
+          type: string
+          nullable: true
+          minLength: 1
+          maxLength: 1000
+          description: Omit to keep, set a precheck command, or null to clear.
         enabled:
           type: boolean
     AgentRoutineIdRequest:

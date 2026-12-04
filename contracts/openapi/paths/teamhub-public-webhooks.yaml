@@ -1,0 +1,180 @@
+inbound:
+  post:
+    tags: [External Sources]
+    operationId: receiveInboundWebhook
+    security: []
+    summary: Receive and verify an inbound webhook delivery.
+    description: >-
+      Public inbound webhook gateway endpoint. Verifies the raw request body
+      (at most 1 MiB) using the endpoint's adapter HMAC-SHA256 signature and
+      timestamp replay window, enforces hourly rate limits, evaluates where/pick
+      filters and subject_from folding, fences untrusted payload data, and
+      routes matching events into Task Subscriptions, once_wait Routines,
+      target Rooms, or the proactive pipeline.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: true
+    responses:
+      "202":
+        description: The webhook delivery was verified and processed or filtered out.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/webhooks.yaml#/components/schemas/WebhookReceiveResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "413":
+        $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
+      "429":
+        $ref: "../components/common.yaml#/components/responses/TooManyRequests"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+collection:
+  get:
+    tags: [External Sources]
+    operationId: listTenantWebhooks
+    summary: List inbound webhook endpoints owned by the signed-in Human.
+    parameters:
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+    responses:
+      "200":
+        description: Owned webhook endpoints (signing secrets are never returned).
+        content:
+          application/json:
+            schema:
+              $ref: "../components/webhooks.yaml#/components/schemas/WebhookEndpointList"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  post:
+    tags: [External Sources]
+    operationId: createTenantWebhook
+    summary: Create an inbound webhook endpoint and mint its signing secret.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/webhooks.yaml#/components/schemas/WebhookCreateRequest"
+    responses:
+      "201":
+        description: Created webhook endpoint and its one-time plaintext signing secret.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/webhooks.yaml#/components/schemas/WebhookEndpointWithSecret"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+item:
+  get:
+    tags: [External Sources]
+    operationId: getTenantWebhook
+    summary: Get one inbound webhook endpoint owned by the signed-in Human.
+    responses:
+      "200":
+        description: The webhook endpoint metadata.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/webhooks.yaml#/components/schemas/WebhookEndpoint"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  patch:
+    tags: [External Sources]
+    operationId: updateTenantWebhook
+    summary: Update settings, filters, rate limit, or enabled state of an owned webhook endpoint.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/webhooks.yaml#/components/schemas/WebhookUpdateRequest"
+    responses:
+      "200":
+        description: The updated webhook endpoint.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/webhooks.yaml#/components/schemas/WebhookEndpoint"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  delete:
+    tags: [External Sources]
+    operationId: deleteTenantWebhook
+    summary: Delete an owned webhook endpoint and its delivery history.
+    responses:
+      "204":
+        description: The webhook endpoint was deleted.
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+rotateSecret:
+  post:
+    tags: [External Sources]
+    operationId: rotateTenantWebhookSecret
+    summary: Rotate the signing secret of an owned webhook endpoint.
+    responses:
+      "200":
+        description: The updated endpoint with incremented secret_epoch and new one-time plaintext secret.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/webhooks.yaml#/components/schemas/WebhookEndpointWithSecret"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+deliveries:
+  get:
+    tags: [External Sources]
+    operationId: listTenantWebhookDeliveries
+    summary: List recent deliveries (up to 7 days retention) for an owned webhook endpoint.
+    parameters:
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+    responses:
+      "200":
+        description: Recent webhook delivery records, newest first.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/webhooks.yaml#/components/schemas/WebhookDeliveryList"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"

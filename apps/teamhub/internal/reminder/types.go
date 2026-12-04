@@ -1,6 +1,7 @@
 package reminder
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -29,6 +30,17 @@ var (
 	// ErrIntervalInvalid is a repeat interval outside 10 to 10080 minutes or not
 	// a multiple of 10 minutes.
 	ErrIntervalInvalid = fmt.Errorf("%w: interval", ErrInvalid)
+	// ErrCronInvalid is a malformed or unschedulable 5-field cron expression.
+	ErrCronInvalid = fmt.Errorf("%w: cron", ErrInvalid)
+	// ErrWaitEventInvalid is a malformed once_wait event specification.
+	ErrWaitEventInvalid = fmt.Errorf("%w: once_wait", ErrInvalid)
+	// ErrModelOverrideInvalid is an invalid model_override identifier.
+	ErrModelOverrideInvalid = fmt.Errorf("%w: model_override", ErrInvalid)
+	// ErrPrecheckInvalid is an invalid precheck_command specification.
+	ErrPrecheckInvalid = fmt.Errorf("%w: precheck_command", ErrInvalid)
+	// ErrWebhookRevoked reports that the webhook endpoint behind queued data is
+	// deleted, disabled, or no longer owned by the Human.
+	ErrWebhookRevoked = errors.New("webhook endpoint is no longer authorized")
 	// ErrTemplateAgentUnavailable is a template copy whose Agent is not active,
 	// so the copy cannot run or be enabled now.
 	ErrTemplateAgentUnavailable = fmt.Errorf("%w: template Agent unavailable", ErrConflict)
@@ -46,8 +58,17 @@ type Schedule struct {
 	Weekdays        []string
 	IntervalMinutes *int
 	IntervalHours   *int
-	// RunAt is the one moment a "once" Routine fires.
+	// RunAt is the one moment a "once" Routine fires, or the deadline of a
+	// "once_wait" Routine.
 	RunAt *time.Time
+	// CronExpression is a standard 5-field cron expression for "cron" Routines.
+	CronExpression string
+	// WaitEventSource, WaitEventKey, and WaitEventKinds configure a "once_wait"
+	// Routine that fires on the first matching event or at RunAt, whichever comes
+	// first.
+	WaitEventSource string
+	WaitEventKey    string
+	WaitEventKinds  []string
 }
 
 type Authority struct {
@@ -66,7 +87,23 @@ type Cadence struct {
 	Weekdays        []string   `json:"weekdays,omitempty"`
 	IntervalMinutes *int       `json:"interval_minutes,omitempty"`
 	RunAt           *time.Time `json:"run_at,omitempty"`
+	CronExpression  string     `json:"cron_expression,omitempty"`
+	WaitEventSource string     `json:"wait_event_source,omitempty"`
+	WaitEventKey    string     `json:"wait_event_key,omitempty"`
+	WaitEventKinds  []string   `json:"wait_event_kinds,omitempty"`
 }
+
+// PrecheckResult reports the outcome of running a Routine's precheck command.
+type PrecheckResult struct {
+	Passed   bool
+	ExitCode int
+	Detail   string
+}
+
+// PrecheckRunner runs a Routine's optional precheck command before waking an
+// Agent. Returning Passed=false records skipped_precheck without waking any
+// Agent.
+type PrecheckRunner func(ctx context.Context, routine Reminder) (PrecheckResult, error)
 
 // Reminder is a Routine: it runs on Cadence, or, as an app listener, it has
 // Listener instead.
@@ -79,6 +116,11 @@ type Reminder struct {
 	MentionActorID   *string    `json:"mention_actor_id,omitempty"`
 	Cadence          Cadence    `json:"cadence"`
 	Listener         *Listener  `json:"listener,omitempty"`
+	ModelOverride    *string    `json:"model_override,omitempty"`
+	PrecheckCommand  *string    `json:"precheck_command,omitempty"`
+	LastFireStatus   *string    `json:"last_fire_status,omitempty"`
+	LastFireAt       *time.Time `json:"last_fire_at,omitempty"`
+	LastFireDetail   string     `json:"last_fire_detail,omitempty"`
 	Enabled          bool       `json:"enabled"`
 	NextRunAt        *time.Time `json:"next_run_at,omitempty"`
 	TrackingItemID   *string    `json:"tracking_item_id,omitempty"`
@@ -94,11 +136,13 @@ type Listener struct {
 }
 
 type CreateInput struct {
-	Name           string
-	Instruction    string
-	MentionActorID *string
-	Cadence        Cadence
-	Enabled        *bool
+	Name            string
+	Instruction     string
+	MentionActorID  *string
+	Cadence         Cadence
+	ModelOverride   *string
+	PrecheckCommand *string
+	Enabled         *bool
 	// TrackingItemID ties an Agent Routine to a Tracking Item of the Human it
 	// represents; Purpose says what the Routine does for that item.
 	TrackingItemID  string
@@ -112,6 +156,8 @@ type UpdateInput struct {
 	Instruction      *string
 	MentionActorID   **string
 	Cadence          *Cadence
+	ModelOverride    **string
+	PrecheckCommand  **string
 	Enabled          *bool
 }
 
@@ -136,4 +182,6 @@ type ScheduleResult struct {
 	RoomID         string
 	RoomSeq        int64
 	MentionDropped bool
+	ModelOverride  string
+	FireStatus     string
 }

@@ -4708,16 +4708,20 @@ func (e RoomSnapshotPayloadKind) Valid() bool {
 
 // Defines values for RoutineCadenceKind.
 const (
+	RoutineCadenceKindCron          RoutineCadenceKind = "cron"
 	RoutineCadenceKindDaily         RoutineCadenceKind = "daily"
 	RoutineCadenceKindEveryNHours   RoutineCadenceKind = "every_n_hours"
 	RoutineCadenceKindEveryNMinutes RoutineCadenceKind = "every_n_minutes"
 	RoutineCadenceKindOnce          RoutineCadenceKind = "once"
+	RoutineCadenceKindOnceWait      RoutineCadenceKind = "once_wait"
 	RoutineCadenceKindWeekly        RoutineCadenceKind = "weekly"
 )
 
 // Valid indicates whether the value is a known member of the RoutineCadenceKind enum.
 func (e RoutineCadenceKind) Valid() bool {
 	switch e {
+	case RoutineCadenceKindCron:
+		return true
 	case RoutineCadenceKindDaily:
 		return true
 	case RoutineCadenceKindEveryNHours:
@@ -4725,6 +4729,8 @@ func (e RoutineCadenceKind) Valid() bool {
 	case RoutineCadenceKindEveryNMinutes:
 		return true
 	case RoutineCadenceKindOnce:
+		return true
+	case RoutineCadenceKindOnceWait:
 		return true
 	case RoutineCadenceKindWeekly:
 		return true
@@ -4735,22 +4741,55 @@ func (e RoutineCadenceKind) Valid() bool {
 
 // Defines values for RoutineChangedPayloadChangeKind.
 const (
-	Created RoutineChangedPayloadChangeKind = "created"
-	Deleted RoutineChangedPayloadChangeKind = "deleted"
-	Fired   RoutineChangedPayloadChangeKind = "fired"
-	Updated RoutineChangedPayloadChangeKind = "updated"
+	RoutineChangedPayloadChangeKindCreated RoutineChangedPayloadChangeKind = "created"
+	RoutineChangedPayloadChangeKindDeleted RoutineChangedPayloadChangeKind = "deleted"
+	RoutineChangedPayloadChangeKindFired   RoutineChangedPayloadChangeKind = "fired"
+	RoutineChangedPayloadChangeKindUpdated RoutineChangedPayloadChangeKind = "updated"
 )
 
 // Valid indicates whether the value is a known member of the RoutineChangedPayloadChangeKind enum.
 func (e RoutineChangedPayloadChangeKind) Valid() bool {
 	switch e {
-	case Created:
+	case RoutineChangedPayloadChangeKindCreated:
 		return true
-	case Deleted:
+	case RoutineChangedPayloadChangeKindDeleted:
 		return true
-	case Fired:
+	case RoutineChangedPayloadChangeKindFired:
 		return true
-	case Updated:
+	case RoutineChangedPayloadChangeKindUpdated:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoutineFireStatus.
+const (
+	RoutineFireStatusDeadlineTriggered RoutineFireStatus = "deadline_triggered"
+	RoutineFireStatusEventTriggered    RoutineFireStatus = "event_triggered"
+	RoutineFireStatusFired             RoutineFireStatus = "fired"
+	RoutineFireStatusSkippedClosed     RoutineFireStatus = "skipped_closed"
+	RoutineFireStatusSkippedInactive   RoutineFireStatus = "skipped_inactive"
+	RoutineFireStatusSkippedOverlap    RoutineFireStatus = "skipped_overlap"
+	RoutineFireStatusSkippedPrecheck   RoutineFireStatus = "skipped_precheck"
+)
+
+// Valid indicates whether the value is a known member of the RoutineFireStatus enum.
+func (e RoutineFireStatus) Valid() bool {
+	switch e {
+	case RoutineFireStatusDeadlineTriggered:
+		return true
+	case RoutineFireStatusEventTriggered:
+		return true
+	case RoutineFireStatusFired:
+		return true
+	case RoutineFireStatusSkippedClosed:
+		return true
+	case RoutineFireStatusSkippedInactive:
+		return true
+	case RoutineFireStatusSkippedOverlap:
+		return true
+	case RoutineFireStatusSkippedPrecheck:
 		return true
 	default:
 		return false
@@ -4781,6 +4820,27 @@ func (e RoutineListenerApp) Valid() bool {
 	case RoutineListenerAppOutlookCalendar:
 		return true
 	case RoutineListenerAppSlack:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoutineWaitEventSource.
+const (
+	Github  RoutineWaitEventSource = "github"
+	Linear  RoutineWaitEventSource = "linear"
+	Webhook RoutineWaitEventSource = "webhook"
+)
+
+// Valid indicates whether the value is a known member of the RoutineWaitEventSource enum.
+func (e RoutineWaitEventSource) Valid() bool {
+	switch e {
+	case Github:
+		return true
+	case Linear:
+		return true
+	case Webhook:
 		return true
 	default:
 		return false
@@ -5392,9 +5452,11 @@ func (e TaskSubscriptionDroppedByKind) Valid() bool {
 
 // Defines values for TaskSubscriptionSourceType.
 const (
-	TaskSubscriptionSourceGitHub TaskSubscriptionSourceType = "github"
-	TaskSubscriptionSourceHerdr  TaskSubscriptionSourceType = "herdr"
-	TaskSubscriptionSourceMail   TaskSubscriptionSourceType = "mail"
+	TaskSubscriptionSourceGitHub  TaskSubscriptionSourceType = "github"
+	TaskSubscriptionSourceHerdr   TaskSubscriptionSourceType = "herdr"
+	TaskSubscriptionSourceLinear  TaskSubscriptionSourceType = "linear"
+	TaskSubscriptionSourceMail    TaskSubscriptionSourceType = "mail"
+	TaskSubscriptionSourceWebhook TaskSubscriptionSourceType = "webhook"
 )
 
 // Valid indicates whether the value is a known member of the TaskSubscriptionSourceType enum.
@@ -5404,7 +5466,11 @@ func (e TaskSubscriptionSourceType) Valid() bool {
 		return true
 	case TaskSubscriptionSourceHerdr:
 		return true
+	case TaskSubscriptionSourceLinear:
+		return true
 	case TaskSubscriptionSourceMail:
+		return true
+	case TaskSubscriptionSourceWebhook:
 		return true
 	default:
 		return false
@@ -6224,6 +6290,111 @@ func (e WebSearchSearchBackend) Valid() bool {
 	case WebSearchSearchBackendTavily:
 		return true
 	case WebSearchSearchBackendYou:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WebhookAdapter.
+const (
+	WebhookAdapterGitHub    WebhookAdapter = "github"
+	WebhookAdapterLinear    WebhookAdapter = "linear"
+	WebhookAdapterPagerDuty WebhookAdapter = "pagerduty"
+	WebhookAdapterSentry    WebhookAdapter = "sentry"
+	WebhookAdapterStandard  WebhookAdapter = "standard"
+	WebhookAdapterStripe    WebhookAdapter = "stripe"
+)
+
+// Valid indicates whether the value is a known member of the WebhookAdapter enum.
+func (e WebhookAdapter) Valid() bool {
+	switch e {
+	case WebhookAdapterGitHub:
+		return true
+	case WebhookAdapterLinear:
+		return true
+	case WebhookAdapterPagerDuty:
+		return true
+	case WebhookAdapterSentry:
+		return true
+	case WebhookAdapterStandard:
+		return true
+	case WebhookAdapterStripe:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WebhookDeliveryStatus.
+const (
+	Accepted           WebhookDeliveryStatus = "accepted"
+	DeliveryFailed     WebhookDeliveryStatus = "delivery_failed"
+	Disabled           WebhookDeliveryStatus = "disabled"
+	FilteredOut        WebhookDeliveryStatus = "filtered_out"
+	PayloadInvalid     WebhookDeliveryStatus = "payload_invalid"
+	RateLimited        WebhookDeliveryStatus = "rate_limited"
+	RoutedOnceWait     WebhookDeliveryStatus = "routed_once_wait"
+	RoutedProactive    WebhookDeliveryStatus = "routed_proactive"
+	RoutedRoom         WebhookDeliveryStatus = "routed_room"
+	RoutedSubscription WebhookDeliveryStatus = "routed_subscription"
+	SignatureFailed    WebhookDeliveryStatus = "signature_failed"
+)
+
+// Valid indicates whether the value is a known member of the WebhookDeliveryStatus enum.
+func (e WebhookDeliveryStatus) Valid() bool {
+	switch e {
+	case Accepted:
+		return true
+	case DeliveryFailed:
+		return true
+	case Disabled:
+		return true
+	case FilteredOut:
+		return true
+	case PayloadInvalid:
+		return true
+	case RateLimited:
+		return true
+	case RoutedOnceWait:
+		return true
+	case RoutedProactive:
+		return true
+	case RoutedRoom:
+		return true
+	case RoutedSubscription:
+		return true
+	case SignatureFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WebhookWhereOp.
+const (
+	WebhookWhereOpContains  WebhookWhereOp = "contains"
+	WebhookWhereOpEq        WebhookWhereOp = "eq"
+	WebhookWhereOpExists    WebhookWhereOp = "exists"
+	WebhookWhereOpIn        WebhookWhereOp = "in"
+	WebhookWhereOpNeq       WebhookWhereOp = "neq"
+	WebhookWhereOpNotExists WebhookWhereOp = "not_exists"
+)
+
+// Valid indicates whether the value is a known member of the WebhookWhereOp enum.
+func (e WebhookWhereOp) Valid() bool {
+	switch e {
+	case WebhookWhereOpContains:
+		return true
+	case WebhookWhereOpEq:
+		return true
+	case WebhookWhereOpExists:
+		return true
+	case WebhookWhereOpIn:
+		return true
+	case WebhookWhereOpNeq:
+		return true
+	case WebhookWhereOpNotExists:
 		return true
 	default:
 		return false
@@ -12150,17 +12321,28 @@ type Routine struct {
 	Enabled          bool `json:"enabled"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	Id          Id               `json:"id"`
-	Instruction string           `json:"instruction"`
-	Listener    *RoutineListener `json:"listener,omitempty"`
+	Id          Id     `json:"id"`
+	Instruction string `json:"instruction"`
+
+	// LastFireAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastFireAt     *Timestamp         `json:"last_fire_at,omitempty"`
+	LastFireDetail *string            `json:"last_fire_detail,omitempty"`
+	LastFireStatus *RoutineFireStatus `json:"last_fire_status,omitempty"`
+	Listener       *RoutineListener   `json:"listener,omitempty"`
 
 	// MentionActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	MentionActorId *Id    `json:"mention_actor_id,omitempty"`
-	Name           string `json:"name"`
+	MentionActorId *Id `json:"mention_actor_id,omitempty"`
+
+	// ModelOverride Optional model or tier override requested when this Routine fires.
+	ModelOverride *string `json:"model_override,omitempty"`
+	Name          string  `json:"name"`
 
 	// NextRunAt UTC timestamp in RFC 3339 format with an explicit offset.
 	NextRunAt *Timestamp `json:"next_run_at,omitempty"`
-	Revision  int64      `json:"revision"`
+
+	// PrecheckCommand Optional shell precheck command evaluated before waking an Agent.
+	PrecheckCommand *string `json:"precheck_command,omitempty"`
+	Revision        int64   `json:"revision"`
 
 	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	RoomId Id `json:"room_id"`
@@ -12171,6 +12353,9 @@ type Routine struct {
 
 // RoutineCadence defines model for RoutineCadence.
 type RoutineCadence struct {
+	// CronExpression Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone.
+	CronExpression *string `json:"cron_expression,omitempty"`
+
 	// Hour Local hour for daily and weekly cadences.
 	Hour *int `json:"hour,omitempty"`
 
@@ -12184,11 +12369,18 @@ type RoutineCadence struct {
 	// Minute Local minute for daily and weekly cadences.
 	Minute *int `json:"minute,omitempty"`
 
-	// RunAt The one moment a once cadence fires; the Routine is done (disabled) afterwards.
+	// RunAt The one moment a once cadence fires, or the deadline of a once_wait cadence; the Routine is done (disabled) afterwards.
 	RunAt *time.Time `json:"run_at,omitempty"`
 
 	// Timezone IANA timezone used to evaluate the cadence.
 	Timezone string `json:"timezone"`
+
+	// WaitEventKey Normalized external event subject key watched by a once_wait Routine.
+	WaitEventKey *string `json:"wait_event_key,omitempty"`
+
+	// WaitEventKinds Optional event kind allowlist for a once_wait Routine.
+	WaitEventKinds  *[]string               `json:"wait_event_kinds,omitempty"`
+	WaitEventSource *RoutineWaitEventSource `json:"wait_event_source,omitempty"`
 
 	// Weekdays Selected local weekdays for weekly cadences, ordered Monday through Sunday in responses. Required for weekly cadences.
 	Weekdays *[]RoutineWeekday `json:"weekdays,omitempty"`
@@ -12222,9 +12414,18 @@ type RoutineCreateRequest struct {
 	Instruction string `json:"instruction"`
 
 	// MentionActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	MentionActorId *Id    `json:"mention_actor_id,omitempty"`
-	Name           string `json:"name"`
+	MentionActorId *Id `json:"mention_actor_id,omitempty"`
+
+	// ModelOverride Optional model or tier override requested when this Routine fires.
+	ModelOverride *string `json:"model_override,omitempty"`
+	Name          string  `json:"name"`
+
+	// PrecheckCommand Optional shell precheck command evaluated before waking an Agent.
+	PrecheckCommand *string `json:"precheck_command,omitempty"`
 }
+
+// RoutineFireStatus defines model for RoutineFireStatus.
+type RoutineFireStatus string
 
 // RoutineListener defines model for RoutineListener.
 type RoutineListener struct {
@@ -12250,8 +12451,17 @@ type RoutineUpdateRequest struct {
 
 	// MentionActorId Set to an Agent Actor ID, or null to clear the mention.
 	MentionActorId *string `json:"mention_actor_id,omitempty"`
-	Name           *string `json:"name,omitempty"`
+
+	// ModelOverride Set a model or tier override, or null to clear it.
+	ModelOverride *string `json:"model_override,omitempty"`
+	Name          *string `json:"name,omitempty"`
+
+	// PrecheckCommand Set a precheck command, or null to clear it.
+	PrecheckCommand *string `json:"precheck_command,omitempty"`
 }
+
+// RoutineWaitEventSource defines model for RoutineWaitEventSource.
+type RoutineWaitEventSource string
 
 // RoutineWeekday defines model for RoutineWeekday.
 type RoutineWeekday string
@@ -13862,6 +14072,166 @@ type WebSearchQuotaUnit string
 // WebSearchSearchBackend A backend that runs searches.
 type WebSearchSearchBackend string
 
+// WebhookAdapter Signature verification and payload adapter for an inbound webhook endpoint.
+type WebhookAdapter string
+
+// WebhookCreateRequest defines model for WebhookCreateRequest.
+type WebhookCreateRequest struct {
+	// Adapter Signature verification and payload adapter for an inbound webhook endpoint.
+	Adapter          WebhookAdapter  `json:"adapter"`
+	Enabled          *bool           `json:"enabled,omitempty"`
+	Filters          *WebhookFilters `json:"filters,omitempty"`
+	Name             string          `json:"name"`
+	RateLimitPerHour *int            `json:"rate_limit_per_hour,omitempty"`
+
+	// TargetAgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetAgentId *Id `json:"target_agent_id,omitempty"`
+
+	// TargetRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetRoomId *Id `json:"target_room_id,omitempty"`
+}
+
+// WebhookDelivery defines model for WebhookDelivery.
+type WebhookDelivery struct {
+	// Adapter Signature verification and payload adapter for an inbound webhook endpoint.
+	Adapter    WebhookAdapter `json:"adapter"`
+	ErrorCode  *string        `json:"error_code,omitempty"`
+	EventType  *string        `json:"event_type,omitempty"`
+	HttpStatus int            `json:"http_status"`
+
+	// Id Stable inbound webhook delivery log identifier.
+	Id             WebhookDeliveryId      `json:"id"`
+	PayloadSummary map[string]interface{} `json:"payload_summary"`
+
+	// ReceivedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ReceivedAt Timestamp             `json:"received_at"`
+	Status     WebhookDeliveryStatus `json:"status"`
+	SubjectKey *string               `json:"subject_key,omitempty"`
+
+	// WebhookId Stable inbound webhook endpoint identifier.
+	WebhookId WebhookId `json:"webhook_id"`
+}
+
+// WebhookDeliveryId Stable inbound webhook delivery log identifier.
+type WebhookDeliveryId = string
+
+// WebhookDeliveryList defines model for WebhookDeliveryList.
+type WebhookDeliveryList struct {
+	Items []WebhookDelivery `json:"items"`
+}
+
+// WebhookDeliveryStatus defines model for WebhookDeliveryStatus.
+type WebhookDeliveryStatus string
+
+// WebhookEndpoint defines model for WebhookEndpoint.
+type WebhookEndpoint struct {
+	// Adapter Signature verification and payload adapter for an inbound webhook endpoint.
+	Adapter WebhookAdapter `json:"adapter"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// CreatedByActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CreatedByActorId Id             `json:"created_by_actor_id"`
+	Enabled          bool           `json:"enabled"`
+	Filters          WebhookFilters `json:"filters"`
+
+	// Id Stable inbound webhook endpoint identifier.
+	Id WebhookId `json:"id"`
+
+	// IngestPath Relative public HTTP path (POST /hooks/v1/{hookId}) receiving external webhook requests.
+	IngestPath string `json:"ingest_path"`
+	Name       string `json:"name"`
+
+	// OwnerActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OwnerActorId     Id  `json:"owner_actor_id"`
+	RateLimitPerHour int `json:"rate_limit_per_hour"`
+
+	// SecretEpoch Monotonic secret rotation counter.
+	SecretEpoch int64 `json:"secret_epoch"`
+
+	// TargetAgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetAgentId *Id `json:"target_agent_id,omitempty"`
+
+	// TargetRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetRoomId *Id `json:"target_room_id,omitempty"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id `json:"tenant_id"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// WebhookEndpointList defines model for WebhookEndpointList.
+type WebhookEndpointList struct {
+	Items []WebhookEndpoint `json:"items"`
+}
+
+// WebhookEndpointWithSecret defines model for WebhookEndpointWithSecret.
+type WebhookEndpointWithSecret struct {
+	Endpoint WebhookEndpoint `json:"endpoint"`
+
+	// Secret Plaintext signing secret returned once on creation or rotation.
+	Secret string `json:"secret"`
+}
+
+// WebhookFilters defines model for WebhookFilters.
+type WebhookFilters struct {
+	// Pick Optional dot-separated JSON paths retained in the delivery summary and fenced payload.
+	Pick *[]string `json:"pick,omitempty"`
+
+	// SubjectFrom Optional dot-separated JSON path used to extract a stable folding key.
+	SubjectFrom *string `json:"subject_from,omitempty"`
+
+	// Where Declarative predicates that must all match for the delivery to route.
+	Where *[]WebhookWhereRule `json:"where,omitempty"`
+}
+
+// WebhookId Stable inbound webhook endpoint identifier.
+type WebhookId = string
+
+// WebhookReceiveResponse defines model for WebhookReceiveResponse.
+type WebhookReceiveResponse struct {
+	// DeliveryId Stable inbound webhook delivery log identifier.
+	DeliveryId         WebhookDeliveryId     `json:"delivery_id"`
+	Duplicate          *bool                 `json:"duplicate,omitempty"`
+	EventType          *string               `json:"event_type,omitempty"`
+	MatchedTaskIds     *[]string             `json:"matched_task_ids,omitempty"`
+	MessageId          *string               `json:"message_id,omitempty"`
+	Status             WebhookDeliveryStatus `json:"status"`
+	SubjectKey         *string               `json:"subject_key,omitempty"`
+	TriggeredRoutineId *string               `json:"triggered_routine_id,omitempty"`
+}
+
+// WebhookUpdateRequest defines model for WebhookUpdateRequest.
+type WebhookUpdateRequest struct {
+	Enabled          *bool           `json:"enabled,omitempty"`
+	Filters          *WebhookFilters `json:"filters,omitempty"`
+	Name             *string         `json:"name,omitempty"`
+	RateLimitPerHour *int            `json:"rate_limit_per_hour,omitempty"`
+	TargetAgentId    *string         `json:"target_agent_id,omitempty"`
+	TargetRoomId     *string         `json:"target_room_id,omitempty"`
+}
+
+// WebhookWhereOp Comparison operator evaluated on a dot-separated JSON payload path.
+type WebhookWhereOp string
+
+// WebhookWhereRule defines model for WebhookWhereRule.
+type WebhookWhereRule struct {
+	// Op Comparison operator evaluated on a dot-separated JSON payload path.
+	Op WebhookWhereOp `json:"op"`
+
+	// Path Dot-separated JSON path in the webhook payload.
+	Path string `json:"path"`
+
+	// Value Expected scalar value for eq, neq, or contains operators.
+	Value interface{} `json:"value,omitempty"`
+
+	// Values Candidate values for the in operator.
+	Values *[]interface{} `json:"values,omitempty"`
+}
+
 // WorkItem defines model for WorkItem.
 type WorkItem struct {
 	// ArchivedAt UTC timestamp in RFC 3339 format with an explicit offset.
@@ -14399,6 +14769,9 @@ type ListHerdrCoreWorktreeTreeParams struct {
 	Q       *string `form:"q,omitempty" json:"q,omitempty"`
 }
 
+// ReceiveInboundWebhookJSONBody defines parameters for ReceiveInboundWebhook.
+type ReceiveInboundWebhookJSONBody map[string]interface{}
+
 // DownloadDocumentVersionParams defines parameters for DownloadDocumentVersion.
 type DownloadDocumentVersionParams struct {
 	// Range A single RFC 9110 byte range. Multipart ranges are not supported.
@@ -14725,6 +15098,16 @@ type ListSkillManifestsParams struct {
 	Limit  *Limit  `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// ListTenantWebhooksParams defines parameters for ListTenantWebhooks.
+type ListTenantWebhooksParams struct {
+	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// ListTenantWebhookDeliveriesParams defines parameters for ListTenantWebhookDeliveries.
+type ListTenantWebhookDeliveriesParams struct {
+	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
 // ListWorkItemsParams defines parameters for ListWorkItems.
 type ListWorkItemsParams struct {
 	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -14913,6 +15296,9 @@ type PruneHerdrCoreWorktreesJSONRequestBody = HerdrCoreWorktreePruneRequest
 
 // RemoveHerdrCoreWorktreeJSONRequestBody defines body for RemoveHerdrCoreWorktree for application/json ContentType.
 type RemoveHerdrCoreWorktreeJSONRequestBody = HerdrCoreWorktreeRemoveRequest
+
+// ReceiveInboundWebhookJSONRequestBody defines body for ReceiveInboundWebhook for application/json ContentType.
+type ReceiveInboundWebhookJSONRequestBody ReceiveInboundWebhookJSONBody
 
 // ChangeEmailJSONRequestBody defines body for ChangeEmail for application/json ContentType.
 type ChangeEmailJSONRequestBody = EmailChangeRequest
@@ -15231,6 +15617,12 @@ type CreateRoomJSONRequestBody = HumanRoomCreateRequest
 
 // UpdateVoiceSettingsJSONRequestBody defines body for UpdateVoiceSettings for application/json ContentType.
 type UpdateVoiceSettingsJSONRequestBody = UpdateVoiceSettingsRequest
+
+// CreateTenantWebhookJSONRequestBody defines body for CreateTenantWebhook for application/json ContentType.
+type CreateTenantWebhookJSONRequestBody = WebhookCreateRequest
+
+// UpdateTenantWebhookJSONRequestBody defines body for UpdateTenantWebhook for application/json ContentType.
+type UpdateTenantWebhookJSONRequestBody = WebhookUpdateRequest
 
 // CreateWorkItemJSONRequestBody defines body for CreateWorkItem for application/json ContentType.
 type CreateWorkItemJSONRequestBody = WorkItemCreateRequest

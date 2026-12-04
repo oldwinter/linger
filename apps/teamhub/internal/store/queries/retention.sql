@@ -29,7 +29,7 @@ WHERE (routine_id, source, upstream_event_id) IN (
 -- A one-shot Routine is done once it is disabled; it cannot be enabled again.
 DELETE FROM room_reminders WHERE id IN (
   SELECT id FROM room_reminders
-  WHERE cadence_kind='once' AND NOT enabled AND updated_at<now()-interval '7 days'
+  WHERE cadence_kind IN ('once', 'once_wait') AND NOT enabled AND updated_at<now()-interval '7 days'
   LIMIT sqlc.arg(row_limit)::int);
 
 -- name: DeleteRevokedAgentMemories :execrows
@@ -66,4 +66,11 @@ WHERE (capture_session_id, event_id) IN (
   SELECT uncertainty.capture_session_id, uncertainty.event_id FROM capture_sessions capture
   JOIN voice_transcript_uncertainties uncertainty ON uncertainty.capture_session_id=capture.id
   WHERE capture.status IN ('finalized','failed') AND capture.updated_at<now()-interval '7 days'
+  LIMIT sqlc.arg(row_limit)::int);
+
+-- name: DeleteExpiredWebhookDeliveries :execrows
+-- Webhook delivery logs stay for seven days for debugging and audit.
+DELETE FROM webhook_deliveries WHERE id IN (
+  SELECT id FROM webhook_deliveries
+  WHERE received_at < now() - interval '7 days'
   LIMIT sqlc.arg(row_limit)::int);

@@ -352,7 +352,7 @@ func (q *Queries) ListVoiceLivePendingApprovals(ctx context.Context, arg ListVoi
 }
 
 const listVoiceLiveRoomPendingWakes = `-- name: ListVoiceLiveRoomPendingWakes :many
-SELECT id,source,body,connection_grant,local_computer_id,author_actor_id,agent_actor_id,tenant_id FROM proactive_pending_wakes
+SELECT id,source,body,connection_grant,local_computer_id,webhook_endpoint_id,author_actor_id,agent_actor_id,tenant_id FROM proactive_pending_wakes
 WHERE room_id=$1::text AND delivered_at IS NULL
   AND (deliver_at IS NULL OR deliver_at<=clock_timestamp())
 ORDER BY created_at
@@ -360,14 +360,15 @@ LIMIT 20
 `
 
 type ListVoiceLiveRoomPendingWakesRow struct {
-	ID              string      `json:"id"`
-	Source          string      `json:"source"`
-	Body            string      `json:"body"`
-	ConnectionGrant []byte      `json:"connection_grant"`
-	LocalComputerID pgtype.Text `json:"local_computer_id"`
-	AuthorActorID   string      `json:"author_actor_id"`
-	AgentActorID    string      `json:"agent_actor_id"`
-	TenantID        string      `json:"tenant_id"`
+	ID                string      `json:"id"`
+	Source            string      `json:"source"`
+	Body              string      `json:"body"`
+	ConnectionGrant   []byte      `json:"connection_grant"`
+	LocalComputerID   pgtype.Text `json:"local_computer_id"`
+	WebhookEndpointID pgtype.Text `json:"webhook_endpoint_id"`
+	AuthorActorID     string      `json:"author_actor_id"`
+	AgentActorID      string      `json:"agent_actor_id"`
+	TenantID          string      `json:"tenant_id"`
 }
 
 // Proactive wakes ready to tell during a live call in this Room, oldest first.
@@ -386,6 +387,7 @@ func (q *Queries) ListVoiceLiveRoomPendingWakes(ctx context.Context, roomID stri
 			&i.Body,
 			&i.ConnectionGrant,
 			&i.LocalComputerID,
+			&i.WebhookEndpointID,
 			&i.AuthorActorID,
 			&i.AgentActorID,
 			&i.TenantID,

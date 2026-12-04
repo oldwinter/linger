@@ -1,0 +1,203 @@
+create:
+  post:
+    operationId: createAgentWebhook
+    tags: [Agent Business API]
+    security: [{ agentBearer: [] }]
+    summary: Create an inbound webhook endpoint for the Agent's owner and return its signing secret once.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/webhooks.yaml#/components/schemas/WebhookCreateRequest"
+    responses:
+      "201":
+        description: Created webhook endpoint and one-time plaintext signing secret.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/webhooks.yaml#/components/schemas/WebhookEndpointWithSecret"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+list:
+  post:
+    operationId: listAgentWebhooks
+    tags: [Agent Business API]
+    security: [{ agentBearer: [] }]
+    summary: List inbound webhook endpoints owned by the Agent's owner.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/webhooks.yaml#/components/schemas/AgentWebhookListRequest"
+    responses:
+      "200":
+        description: Owned webhook endpoints.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/webhooks.yaml#/components/schemas/WebhookEndpointList"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+get:
+  post:
+    operationId: getAgentWebhook
+    tags: [Agent Business API]
+    security: [{ agentBearer: [] }]
+    summary: Read metadata of one owned inbound webhook endpoint.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/webhooks.yaml#/components/schemas/AgentWebhookIdRequest"
+    responses:
+      "200":
+        description: The webhook endpoint metadata.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/webhooks.yaml#/components/schemas/WebhookEndpoint"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+update:
+  post:
+    operationId: updateAgentWebhook
+    tags: [Agent Business API]
+    security: [{ agentBearer: [] }]
+    summary: Update an owned inbound webhook endpoint.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/webhooks.yaml#/components/schemas/AgentWebhookUpdateRequest"
+    responses:
+      "200":
+        description: The updated webhook endpoint.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/webhooks.yaml#/components/schemas/WebhookEndpoint"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+rotateSecret:
+  post:
+    operationId: rotateAgentWebhookSecret
+    tags: [Agent Business API]
+    security: [{ agentBearer: [] }]
+    summary: Rotate the signing secret of an owned inbound webhook endpoint.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/webhooks.yaml#/components/schemas/AgentWebhookIdRequest"
+    responses:
+      "200":
+        description: Updated webhook endpoint and new one-time plaintext signing secret.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/webhooks.yaml#/components/schemas/WebhookEndpointWithSecret"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+delete:
+  post:
+    operationId: deleteAgentWebhook
+    tags: [Agent Business API]
+    security: [{ agentBearer: [] }]
+    summary: Delete an owned inbound webhook endpoint and its deliveries.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/webhooks.yaml#/components/schemas/AgentWebhookIdRequest"
+    responses:
+      "200":
+        description: Deletion receipt.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/webhooks.yaml#/components/schemas/AgentWebhookDeleteResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+deliveries:
+  post:
+    operationId: listAgentWebhookDeliveries
+    tags: [Agent Business API]
+    security: [{ agentBearer: [] }]
+    summary: List recent deliveries for an owned inbound webhook endpoint.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/webhooks.yaml#/components/schemas/AgentWebhookDeliveriesRequest"
+    responses:
+      "200":
+        description: Recent webhook deliveries, newest first.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/webhooks.yaml#/components/schemas/WebhookDeliveryList"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

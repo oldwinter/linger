@@ -2,7 +2,21 @@ components:
   schemas:
     RoutineCadenceKind:
       type: string
-      enum: [daily, weekly, every_n_hours, every_n_minutes, once]
+      enum:
+        [daily, weekly, every_n_hours, every_n_minutes, once, cron, once_wait]
+    RoutineWaitEventSource:
+      type: string
+      enum: [github, linear, webhook]
+    RoutineFireStatus:
+      type: string
+      enum:
+        - fired
+        - skipped_precheck
+        - skipped_overlap
+        - skipped_inactive
+        - skipped_closed
+        - event_triggered
+        - deadline_triggered
     RoutineWeekday:
       type: string
       enum: [monday, tuesday, wednesday, thursday, friday, saturday, sunday]
@@ -50,7 +64,28 @@ components:
         run_at:
           type: string
           format: date-time
-          description: The one moment a once cadence fires; the Routine is done (disabled) afterwards.
+          description: The one moment a once cadence fires, or the deadline of a once_wait cadence; the Routine is done (disabled) afterwards.
+        cron_expression:
+          type: string
+          minLength: 9
+          maxLength: 120
+          description: Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone.
+        wait_event_source:
+          $ref: "#/components/schemas/RoutineWaitEventSource"
+        wait_event_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: Normalized external event subject key watched by a once_wait Routine.
+        wait_event_kinds:
+          type: array
+          minItems: 1
+          maxItems: 32
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+          description: Optional event kind allowlist for a once_wait Routine.
     RoutineListener:
       type: object
       additionalProperties: false
@@ -106,6 +141,23 @@ components:
           $ref: "#/components/schemas/RoutineCadence"
         listener:
           $ref: "#/components/schemas/RoutineListener"
+        model_override:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Optional model or tier override requested when this Routine fires.
+        precheck_command:
+          type: string
+          minLength: 1
+          maxLength: 1000
+          description: Optional shell precheck command evaluated before waking an Agent.
+        last_fire_status:
+          $ref: "#/components/schemas/RoutineFireStatus"
+        last_fire_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        last_fire_detail:
+          type: string
+          maxLength: 500
         enabled:
           type: boolean
         next_run_at:
@@ -146,6 +198,16 @@ components:
           $ref: "./common.yaml#/components/schemas/Id"
         cadence:
           $ref: "#/components/schemas/RoutineCadence"
+        model_override:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Optional model or tier override requested when this Routine fires.
+        precheck_command:
+          type: string
+          minLength: 1
+          maxLength: 1000
+          description: Optional shell precheck command evaluated before waking an Agent.
         enabled:
           type: boolean
           description: Defaults to true when omitted.
@@ -175,6 +237,18 @@ components:
           description: Set to an Agent Actor ID, or null to clear the mention.
         cadence:
           $ref: "#/components/schemas/RoutineCadence"
+        model_override:
+          type: string
+          nullable: true
+          minLength: 1
+          maxLength: 128
+          description: Set a model or tier override, or null to clear it.
+        precheck_command:
+          type: string
+          nullable: true
+          minLength: 1
+          maxLength: 1000
+          description: Set a precheck command, or null to clear it.
         enabled:
           type: boolean
     RoutineChangedPayload:

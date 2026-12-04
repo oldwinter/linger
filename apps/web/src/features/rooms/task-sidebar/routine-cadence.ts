@@ -18,7 +18,10 @@ export const WEEKDAYS = [
 ] as const;
 
 export type CadenceKind = TeamHubRoutineCadence["kind"];
-export type EditableCadenceKind = Exclude<CadenceKind, "every_n_minutes">;
+export type EditableCadenceKind = Exclude<
+  CadenceKind,
+  "every_n_minutes" | "cron" | "once_wait"
+>;
 
 export interface RoutineDraft {
   instruction: string;
@@ -48,13 +51,21 @@ export function isScheduled(
 }
 
 export function isEditableRoutine(routine: TeamHubScheduledRoutine): boolean {
-  return routine.cadence.kind !== "every_n_minutes";
+  return (
+    routine.cadence.kind !== "every_n_minutes" &&
+    routine.cadence.kind !== "cron" &&
+    routine.cadence.kind !== "once_wait"
+  );
 }
 
 export function draftFromRoutine(
   routine: TeamHubScheduledRoutine,
 ): RoutineDraft {
-  if (routine.cadence.kind === "every_n_minutes") {
+  if (
+    routine.cadence.kind === "every_n_minutes" ||
+    routine.cadence.kind === "cron" ||
+    routine.cadence.kind === "once_wait"
+  ) {
     throw new Error(translate(m.minuteIntervalAgentOnly));
   }
   const hour = String(routine.cadence.hour ?? 9).padStart(2, "0");
@@ -130,6 +141,18 @@ export function cadenceLabel(
     return cadence.run_at
       ? t(m.onceAt, { when: formatWhen(cadence.run_at) })
       : t(m.once);
+  }
+  if (cadence.kind === "cron") {
+    return t(m.cronSchedule, {
+      expression: cadence.cron_expression ?? "* * * * *",
+    });
+  }
+  if (cadence.kind === "once_wait") {
+    const source = cadence.wait_event_source ?? "webhook";
+    const key = cadence.wait_event_key ?? "";
+    return cadence.run_at
+      ? t(m.onceWaitBy, { source, key, when: formatWhen(cadence.run_at) })
+      : t(m.onceWait, { source, key });
   }
   const time = formatClock(cadence.hour ?? 0, cadence.minute ?? 0);
   if (cadence.kind === "daily") return t(m.dailyAt, { time });

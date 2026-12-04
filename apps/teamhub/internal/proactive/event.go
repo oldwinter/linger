@@ -22,12 +22,14 @@ import (
 // besides the job and the day's records.
 type Event struct {
 	// The authority that admitted the event, exactly one of: Grant, the app
-	// connection grant generation, or ComputerID, the enrolled Local Computer
-	// of OwnerActorID that observed it.
-	Grant        *reminder.GrantReference `json:"grant,omitempty"`
-	ComputerID   string                   `json:"computer_id,omitempty"`
-	TenantID     string                   `json:"tenant_id"`
-	OwnerActorID string                   `json:"owner_actor_id"`
+	// connection grant generation; ComputerID, the enrolled Local Computer
+	// of OwnerActorID that observed it; or WebhookEndpointID, an enabled
+	// inbound webhook endpoint owned by OwnerActorID.
+	Grant             *reminder.GrantReference `json:"grant,omitempty"`
+	ComputerID        string                   `json:"computer_id,omitempty"`
+	WebhookEndpointID string                   `json:"webhook_endpoint_id,omitempty"`
+	TenantID          string                   `json:"tenant_id"`
+	OwnerActorID      string                   `json:"owner_actor_id"`
 	// Source and ExternalID name the thing in its own system, e.g. gmail and a
 	// thread ID. State is its current status (a delay length, a gate): a new
 	// state is judged again the same day, a repeated one is not.
@@ -46,6 +48,10 @@ type Event struct {
 	HerdrCore *HerdrCoreTerminalRef `json:"herdr_core,omitempty"`
 	// GitHub names the issue or pull request of a GitHub event.
 	GitHub *GitHubRef `json:"github,omitempty"`
+	// Linear names the issue of a Linear event.
+	Linear *LinearRef `json:"linear,omitempty"`
+	// Webhook names the endpoint and folding subject of an inbound webhook event.
+	Webhook *WebhookRef `json:"webhook,omitempty"`
 	// Actor carries structured origin metadata so Subscription routing can
 	// distinguish verified human follow-ups from bot, CI, automated, or system
 	// events before deciding whether to resume an ended Task.
@@ -60,23 +66,40 @@ const (
 // ErrInvalidEvent means an event lacks what is needed to judge it.
 var ErrInvalidEvent = errors.New("proactive event is invalid")
 
+func (e Event) authorityCount() int {
+	count := 0
+	if e.Grant != nil {
+		count++
+	}
+	if e.ComputerID != "" {
+		count++
+	}
+	if e.WebhookEndpointID != "" {
+		count++
+	}
+	return count
+}
+
 func (e Event) validate() error {
 	for _, value := range []string{e.TenantID, e.OwnerActorID, e.Source, e.ExternalID, e.Kind, e.Summary} {
 		if strings.TrimSpace(value) == "" {
 			return ErrInvalidEvent
 		}
 	}
-	if utf8.RuneCountInString(e.Summary) > maxEventSummaryRunes || e.Grant != nil && e.ComputerID != "" {
+	if utf8.RuneCountInString(e.Summary) > maxEventSummaryRunes || e.authorityCount() > 1 {
 		return ErrInvalidEvent
 	}
 	return nil
 }
 
-// authorize returns reminder.ErrGrantRevoked or reminder.ErrComputerRemoved
-// unless the authority that admitted the event still does.
+// authorize returns reminder.ErrGrantRevoked, reminder.ErrComputerRemoved, or
+// reminder.ErrWebhookRevoked unless the authority that admitted the event still does.
 func (e Event) authorize(ctx context.Context, queries *store.Queries) error {
 	if e.ComputerID != "" {
 		return reminder.CheckComputer(ctx, queries, e.TenantID, e.OwnerActorID, e.ComputerID)
+	}
+	if e.WebhookEndpointID != "" {
+		return reminder.CheckWebhookEndpoint(ctx, queries, e.TenantID, e.OwnerActorID, e.WebhookEndpointID)
 	}
 	if e.Grant == nil || e.Grant.TenantID != e.TenantID {
 		return reminder.ErrGrantRevoked
@@ -85,7 +108,9 @@ func (e Event) authorize(ctx context.Context, queries *store.Queries) error {
 }
 
 func revoked(err error) bool {
-	return errors.Is(err, reminder.ErrGrantRevoked) || errors.Is(err, reminder.ErrComputerRemoved)
+	return errors.Is(err, reminder.ErrGrantRevoked) ||
+		errors.Is(err, reminder.ErrComputerRemoved) ||
+		errors.Is(err, reminder.ErrWebhookRevoked)
 }
 
 // EventArgs carries one event through River.
@@ -104,7 +129,7 @@ func EnqueueEventTx(ctx context.Context, tx pgx.Tx, event Event) error {
 	if err := event.validate(); err != nil {
 		return err
 	}
-	if event.Grant == nil && event.ComputerID == "" {
+	if event.authorityCount() != 1 {
 		return reminder.ErrGrantRevoked
 	}
 	return jobs.InsertTx(ctx, tx, EventArgs{Event: event}, nil)
@@ -144,6 +169,63 @@ func (w *eventWorker) Work(ctx context.Context, job *river.Job[EventArgs]) error
 // cannot be handed to AnotherMe.
 var ErrNoJudge = errors.New("proactive event judge is unavailable")
 
+// FastRouteOutcome reports synchronous subscription and once_wait routing
+// performed without invoking the asynchronous proactive LLM judge.
+type FastRouteOutcome struct {
+	RoutedTasks          []SubscriptionDeliveryOutcome
+	TriggeredOnceWaits   []reminder.OnceWaitTriggerResult
+	DeliveredTasks       int
+	SkippedNonHumanEnded int
+	Revoked              bool
+}
+
+// RouteEventFast synchronously checks active once_wait Routines and active
+// Task Subscriptions for an already-validated inbound Event. Callers that
+// receive no match can enqueue the event into River for asynchronous proactive
+// judgment.
+func (s *Service) RouteEventFast(ctx context.Context, event Event) (FastRouteOutcome, error) {
+	if err := event.validate(); err != nil {
+		return FastRouteOutcome{}, err
+	}
+	owner := Owner{TenantID: event.TenantID, ActorID: event.OwnerActorID}
+	now := s.now()
+	queries := store.New(s.pool)
+	if err := event.authorize(ctx, queries); revoked(err) {
+		return FastRouteOutcome{Revoked: true}, nil
+	} else if err != nil {
+		return FastRouteOutcome{}, err
+	}
+	var outcome FastRouteOutcome
+	if s.reminders != nil {
+		if key, ok := matchableSubscriptionKey(event); ok {
+			triggered, err := s.reminders.TriggerOnceWait(ctx, reminder.OnceWaitEvent{
+				TenantID:     owner.TenantID,
+				OwnerActorID: owner.ActorID,
+				Source:       string(key.SourceType),
+				Key:          key.NormalizedKey,
+				EventKind:    event.Kind,
+				Summary:      event.Summary,
+			})
+			if err != nil {
+				return FastRouteOutcome{}, err
+			}
+			outcome.TriggeredOnceWaits = triggered
+		}
+	}
+	routed, err := s.routeSubscribedEvent(ctx, owner, event, "", now)
+	if revoked(err) {
+		outcome.Revoked = true
+		return outcome, nil
+	}
+	if err != nil {
+		return FastRouteOutcome{}, err
+	}
+	outcome.RoutedTasks = routed.outcomes
+	outcome.DeliveredTasks = routed.delivered
+	outcome.SkippedNonHumanEnded = routed.skippedNonHumanEnded
+	return outcome, nil
+}
+
 // HandleEvent wakes the Human's AnotherMe with one new event and the rules it
 // judges it by: remind them, record or update a Tracking Item without
 // replying, or stay silent. An event queued while an earlier event's wake still
@@ -175,6 +257,23 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 			return Outcome{}, err
 		}
 	}
+	var triggeredOnceWaits []reminder.OnceWaitTriggerResult
+	if s.reminders != nil {
+		if key, ok := matchableSubscriptionKey(event); ok {
+			triggered, waitErr := s.reminders.TriggerOnceWait(ctx, reminder.OnceWaitEvent{
+				TenantID:     owner.TenantID,
+				OwnerActorID: owner.ActorID,
+				Source:       string(key.SourceType),
+				Key:          key.NormalizedKey,
+				EventKind:    event.Kind,
+				Summary:      event.Summary,
+			})
+			if waitErr != nil {
+				return Outcome{}, waitErr
+			}
+			triggeredOnceWaits = triggered
+		}
+	}
 	routed, err := s.routeSubscribedEvent(ctx, owner, event, accountLabel, now)
 	if revoked(err) {
 		return Outcome{Candidate: candidate, Skipped: "authorization_revoked"}, nil
@@ -183,7 +282,20 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 		return Outcome{}, err
 	}
 	if routed.delivered > 0 {
-		return Outcome{Candidate: candidate, Skipped: "routed_to_subscription", RoutedTasks: routed.outcomes}, nil
+		return Outcome{
+			Candidate:          candidate,
+			Skipped:            "routed_to_subscription",
+			RoutedTasks:        routed.outcomes,
+			TriggeredOnceWaits: triggeredOnceWaits,
+		}, nil
+	}
+	if len(triggeredOnceWaits) > 0 {
+		return Outcome{
+			Candidate:          candidate,
+			Skipped:            "routed_to_once_wait",
+			RoutedTasks:        routed.outcomes,
+			TriggeredOnceWaits: triggeredOnceWaits,
+		}, nil
 	}
 	if routed.skippedNonHumanEnded > 0 {
 		return Outcome{Candidate: candidate, Skipped: "subscription_skipped_non_human_ended", RoutedTasks: routed.outcomes}, nil
@@ -320,7 +432,7 @@ func (s *Service) wake(ctx context.Context, owner Owner, candidate Candidate, bo
 		return err
 	}
 	if err := reminder.EnqueueTx(ctx, tx, reminder.Wake{
-		Grant: event.Grant, ComputerID: event.ComputerID, Source: reminder.SourceEvent, TenantID: owner.TenantID, RoomID: chat.RoomID.String,
+		Grant: event.Grant, ComputerID: event.ComputerID, WebhookEndpointID: event.WebhookEndpointID, Source: reminder.SourceEvent, TenantID: owner.TenantID, RoomID: chat.RoomID.String,
 		Author: human, Agent: agent, Body: body, DeliverAt: deliverAt, Urgent: urgent,
 	}); err != nil {
 		return err

@@ -1,0 +1,802 @@
+package webhook
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+)
+
+// Agent API business actions owned by the webhook gateway.
+const (
+	ActionCreateWebhook     = "create_webhook"
+	ActionListWebhooks      = "list_webhooks"
+	ActionGetWebhook        = "get_webhook"
+	ActionUpdateWebhook     = "update_webhook"
+	ActionRotateWebhook     = "rotate_webhook_secret"
+	ActionDeleteWebhook     = "delete_webhook"
+	ActionWebhookDeliveries = "list_webhook_deliveries"
+)
+
+// Service owns webhook endpoint persistence, encrypted secret management,
+// cryptographic inbound verification, rate limiting, filtering, and routing.
+type Service struct {
+	pool         *pgxpool.Pool
+	box          *secretbox.Box
+	proactive    *proactive.Service
+	now          func() time.Time
+	replayWindow time.Duration
+}
+
+// New constructs a webhook Service backed by pool, secret encryption box, and
+// the proactive event service.
+func New(pool *pgxpool.Pool, box *secretbox.Box, proactiveService *proactive.Service) *Service {
+	return &Service{
+		pool:         pool,
+		box:          box,
+		proactive:    proactiveService,
+		now:          time.Now,
+		replayWindow: DefaultReplayWindow,
+	}
+}
+
+// SetClock overrides the clock used for timestamp replay and rate-limit checks.
+func (s *Service) SetClock(now func() time.Time) {
+	if now == nil {
+		s.now = time.Now
+		return
+	}
+	s.now = now
+}
+
+// HumanAuthority resolves the signed-in Human's webhook management authority in
+// tenantID.
+func (s *Service) HumanAuthority(ctx context.Context, accountID, tenantID string) (Authority, error) {
+	row, err := store.New(s.pool).ResolveWebhookHumanAuthority(ctx, store.ResolveWebhookHumanAuthorityParams{
+		TenantID:  tenantID,
+		AccountID: accountID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Authority{}, ErrNotFound
+	}
+	if err != nil {
+		return Authority{}, err
+	}
+	return Authority{
+		TenantID:         row.TenantID,
+		OwnerActorID:     row.ActorID,
+		CreatedByActorID: row.ActorID,
+	}, nil
+}
+
+// AgentAuthority authorizes an Agent CLI caller to manage webhooks owned by its
+// represented Human (Another Me) or sponsor Human (General Agent).
+func (s *Service) AgentAuthority(ctx context.Context, authz agentauth.Authorizer, token, action string) (Authority, error) {
+	auth, err := authz.Authorize(ctx, token, action)
+	if err != nil {
+		return Authority{}, err
+	}
+	if auth.Principal == nil || auth.UserArtifactOwnerActorID == "" {
+		return Authority{}, agentauth.ErrForbidden
+	}
+	return Authority{
+		TenantID:         auth.TenantID,
+		OwnerActorID:     auth.UserArtifactOwnerActorID,
+		CreatedByActorID: auth.AgentActorID,
+	}, nil
+}
+
+// Create creates a new webhook endpoint with a freshly generated signing secret
+// sealed in PostgreSQL via AES-256-GCM.
+func (s *Service) Create(ctx context.Context, auth Authority, input CreateInput) (EndpointWithSecret, error) {
+	if s.box == nil {
+		return EndpointWithSecret{}, ErrSecretStorageUnavailable
+	}
+	name, err := normalizeEndpointName(input.Name)
+	if err != nil {
+		return EndpointWithSecret{}, err
+	}
+	adapter := Adapter(strings.ToLower(strings.TrimSpace(string(input.Adapter))))
+	if !ValidAdapter(adapter) {
+		return EndpointWithSecret{}, ErrInvalid
+	}
+	filters, err := NormalizeFilterConfig(input.Filters)
+	if err != nil {
+		return EndpointWithSecret{}, err
+	}
+	rateLimit := DefaultRateLimitPerHour
+	if input.RateLimitPerHour != nil {
+		if *input.RateLimitPerHour < MinRateLimitPerHour || *input.RateLimitPerHour > MaxRateLimitPerHour {
+			return EndpointWithSecret{}, ErrInvalid
+		}
+		rateLimit = *input.RateLimitPerHour
+	}
+	enabled := input.Enabled == nil || *input.Enabled
+	filtersBytes, err := json.Marshal(filters)
+	if err != nil {
+		return EndpointWithSecret{}, err
+	}
+	plaintextSecret, err := generateWebhookSecret()
+	if err != nil {
+		return EndpointWithSecret{}, err
+	}
+	ciphertext, err := s.box.Seal([]byte(plaintextSecret))
+	if err != nil {
+		return EndpointWithSecret{}, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return EndpointWithSecret{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	queries := store.New(tx)
+
+	targetRoom, targetAgent, err := validateTargets(ctx, queries, auth, input.TargetRoomID, input.TargetAgentID)
+	if err != nil {
+		return EndpointWithSecret{}, err
+	}
+	row, err := queries.CreateWebhookEndpoint(ctx, store.CreateWebhookEndpointParams{
+		ID:               ids.New("wh"),
+		TenantID:         auth.TenantID,
+		OwnerActorID:     auth.OwnerActorID,
+		Name:             name,
+		TargetRoomID:     targetRoom,
+		TargetAgentID:    targetAgent,
+		Adapter:          string(adapter),
+		SecretCiphertext: ciphertext,
+		SecretEpoch:      1,
+		FiltersJson:      filtersBytes,
+		RateLimitPerHour: int32(rateLimit),
+		Enabled:          enabled,
+		CreatedByActorID: auth.CreatedByActorID,
+	})
+	if err != nil {
+		return EndpointWithSecret{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return EndpointWithSecret{}, err
+	}
+	ep, err := endpointFromStore(row)
+	if err != nil {
+		return EndpointWithSecret{}, err
+	}
+	return EndpointWithSecret{Endpoint: ep, Secret: plaintextSecret}, nil
+}
+
+// List returns the webhook endpoints owned by auth.OwnerActorID in auth.TenantID.
+func (s *Service) List(ctx context.Context, auth Authority, limit int) ([]Endpoint, error) {
+	limit = clampListLimit(limit)
+	rows, err := store.New(s.pool).ListWebhookEndpointsForOwner(ctx, store.ListWebhookEndpointsForOwnerParams{
+		TenantID:     auth.TenantID,
+		OwnerActorID: auth.OwnerActorID,
+		ListLimit:    int32(limit),
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Endpoint, 0, len(rows))
+	for _, row := range rows {
+		ep, err := endpointFromStore(row)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ep)
+	}
+	return out, nil
+}
+
+// Get fetches one webhook endpoint owned by auth.OwnerActorID in auth.TenantID.
+func (s *Service) Get(ctx context.Context, auth Authority, hookID string) (Endpoint, error) {
+	if !hookIDPattern.MatchString(strings.TrimSpace(hookID)) {
+		return Endpoint{}, ErrNotFound
+	}
+	row, err := store.New(s.pool).GetWebhookEndpointForOwner(ctx, store.GetWebhookEndpointForOwnerParams{
+		ID:           hookID,
+		TenantID:     auth.TenantID,
+		OwnerActorID: auth.OwnerActorID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Endpoint{}, ErrNotFound
+	}
+	if err != nil {
+		return Endpoint{}, err
+	}
+	return endpointFromStore(row)
+}
+
+// Update modifies mutable settings of an owner's webhook endpoint.
+func (s *Service) Update(ctx context.Context, auth Authority, hookID string, input UpdateInput) (Endpoint, error) {
+	if !hookIDPattern.MatchString(strings.TrimSpace(hookID)) {
+		return Endpoint{}, ErrNotFound
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Endpoint{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	queries := store.New(tx)
+	current, err := queries.LockWebhookEndpointForOwner(ctx, store.LockWebhookEndpointForOwnerParams{
+		ID:           hookID,
+		TenantID:     auth.TenantID,
+		OwnerActorID: auth.OwnerActorID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Endpoint{}, ErrNotFound
+	}
+	if err != nil {
+		return Endpoint{}, err
+	}
+	ep, err := endpointFromStore(current)
+	if err != nil {
+		return Endpoint{}, err
+	}
+	if input.Name != nil {
+		name, err := normalizeEndpointName(*input.Name)
+		if err != nil {
+			return Endpoint{}, err
+		}
+		ep.Name = name
+	}
+	if input.TargetRoomID != nil {
+		ep.TargetRoomID = *input.TargetRoomID
+	}
+	if input.TargetAgentID != nil {
+		ep.TargetAgentID = *input.TargetAgentID
+	}
+	if input.Filters != nil {
+		normalized, err := NormalizeFilterConfig(*input.Filters)
+		if err != nil {
+			return Endpoint{}, err
+		}
+		ep.Filters = normalized
+	}
+	if input.RateLimitPerHour != nil {
+		if *input.RateLimitPerHour < MinRateLimitPerHour || *input.RateLimitPerHour > MaxRateLimitPerHour {
+			return Endpoint{}, ErrInvalid
+		}
+		ep.RateLimitPerHour = *input.RateLimitPerHour
+	}
+	if input.Enabled != nil {
+		ep.Enabled = *input.Enabled
+	}
+	targetRoom, targetAgent, err := validateTargets(ctx, queries, auth, ep.TargetRoomID, ep.TargetAgentID)
+	if err != nil {
+		return Endpoint{}, err
+	}
+	filtersBytes, err := json.Marshal(ep.Filters)
+	if err != nil {
+		return Endpoint{}, err
+	}
+	updated, err := queries.UpdateWebhookEndpoint(ctx, store.UpdateWebhookEndpointParams{
+		ID:               hookID,
+		TenantID:         auth.TenantID,
+		OwnerActorID:     auth.OwnerActorID,
+		Name:             ep.Name,
+		TargetRoomID:     targetRoom,
+		TargetAgentID:    targetAgent,
+		FiltersJson:      filtersBytes,
+		RateLimitPerHour: int32(ep.RateLimitPerHour),
+		Enabled:          ep.Enabled,
+	})
+	if err != nil {
+		return Endpoint{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Endpoint{}, err
+	}
+	return endpointFromStore(updated)
+}
+
+// RotateSecret replaces the endpoint's signing secret, increments secret_epoch,
+// and returns the new secret once.
+func (s *Service) RotateSecret(ctx context.Context, auth Authority, hookID string) (EndpointWithSecret, error) {
+	if s.box == nil {
+		return EndpointWithSecret{}, ErrSecretStorageUnavailable
+	}
+	if !hookIDPattern.MatchString(strings.TrimSpace(hookID)) {
+		return EndpointWithSecret{}, ErrNotFound
+	}
+	plaintextSecret, err := generateWebhookSecret()
+	if err != nil {
+		return EndpointWithSecret{}, err
+	}
+	ciphertext, err := s.box.Seal([]byte(plaintextSecret))
+	if err != nil {
+		return EndpointWithSecret{}, err
+	}
+	updated, err := store.New(s.pool).RotateWebhookEndpointSecret(ctx, store.RotateWebhookEndpointSecretParams{
+		ID:               hookID,
+		TenantID:         auth.TenantID,
+		OwnerActorID:     auth.OwnerActorID,
+		SecretCiphertext: ciphertext,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return EndpointWithSecret{}, ErrNotFound
+	}
+	if err != nil {
+		return EndpointWithSecret{}, err
+	}
+	ep, err := endpointFromStore(updated)
+	if err != nil {
+		return EndpointWithSecret{}, err
+	}
+	return EndpointWithSecret{Endpoint: ep, Secret: plaintextSecret}, nil
+}
+
+// Delete removes a webhook endpoint and its delivery logs.
+func (s *Service) Delete(ctx context.Context, auth Authority, hookID string) error {
+	if !hookIDPattern.MatchString(strings.TrimSpace(hookID)) {
+		return ErrNotFound
+	}
+	_, err := store.New(s.pool).DeleteWebhookEndpoint(ctx, store.DeleteWebhookEndpointParams{
+		ID:           hookID,
+		TenantID:     auth.TenantID,
+		OwnerActorID: auth.OwnerActorID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
+// ListDeliveries returns recent delivery records (within the 7-day retention
+// window) for an owner's webhook endpoint.
+func (s *Service) ListDeliveries(ctx context.Context, auth Authority, hookID string, limit int) ([]Delivery, error) {
+	if !hookIDPattern.MatchString(strings.TrimSpace(hookID)) {
+		return nil, ErrNotFound
+	}
+	if _, err := s.Get(ctx, auth, hookID); err != nil {
+		return nil, err
+	}
+	limit = clampListLimit(limit)
+	rows, err := store.New(s.pool).ListWebhookDeliveriesForOwner(ctx, store.ListWebhookDeliveriesForOwnerParams{
+		WebhookID:    hookID,
+		TenantID:     auth.TenantID,
+		OwnerActorID: auth.OwnerActorID,
+		ListLimit:    int32(limit),
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Delivery, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, deliveryFromStore(row))
+	}
+	return out, nil
+}
+
+// Receive processes one public inbound webhook HTTP request: checks size,
+// endpoint state, cryptographic signature + replay protection, per-hook hourly
+// rate limit, JSON validity, where/pick/subject_from rules, and dispatches into
+// Task Subscriptions, once_wait Routines, target Rooms, or proactive events.
+func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResult, error) {
+	if len(input.RawBody) > MaxInboundBodyBytes {
+		return ReceiveResult{}, ErrPayloadTooLarge
+	}
+	hookID := strings.TrimSpace(input.HookID)
+	if !hookIDPattern.MatchString(hookID) {
+		return ReceiveResult{}, ErrNotFound
+	}
+	queries := store.New(s.pool)
+	row, err := queries.GetWebhookEndpointByID(ctx, hookID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ReceiveResult{}, ErrNotFound
+	}
+	if err != nil {
+		return ReceiveResult{}, err
+	}
+	ep, err := endpointFromStore(row)
+	if err != nil {
+		return ReceiveResult{}, err
+	}
+	now := s.now().UTC()
+	deliveryID := ids.New("whd")
+
+	if !ep.Enabled {
+		_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "disabled", http.StatusForbidden, map[string]any{}, "webhook_disabled", now)
+		return ReceiveResult{DeliveryID: deliveryID, Status: "disabled"}, ErrDisabled
+	}
+	if s.box == nil {
+		return ReceiveResult{}, ErrSecretStorageUnavailable
+	}
+	secretBytes, err := s.box.Open(row.SecretCiphertext)
+	if err != nil {
+		return ReceiveResult{}, ErrSecretStorageUnavailable
+	}
+	if sigErr := VerifySignature(ep.Adapter, string(secretBytes), input.Headers, input.RawBody, now, s.replayWindow); sigErr != nil {
+		code := "signature_invalid"
+		if errors.Is(sigErr, ErrTimestampReplay) {
+			code = "timestamp_replay"
+		}
+		_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "signature_failed", http.StatusUnauthorized, map[string]any{}, code, now)
+		return ReceiveResult{DeliveryID: deliveryID, Status: "signature_failed"}, sigErr
+	}
+
+	windowStart := now.Add(-time.Hour)
+	count, err := queries.CountWebhookDeliveriesInWindow(ctx, store.CountWebhookDeliveriesInWindowParams{
+		WebhookID: ep.ID,
+		Since:     pgtype.Timestamptz{Time: windowStart, Valid: true},
+	})
+	if err != nil {
+		return ReceiveResult{}, err
+	}
+	if count >= int64(ep.RateLimitPerHour) {
+		_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "rate_limited", http.StatusTooManyRequests, map[string]any{}, "rate_limit_exceeded", now)
+		return ReceiveResult{DeliveryID: deliveryID, Status: "rate_limited"}, ErrRateLimited
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(input.RawBody, &doc); err != nil || doc == nil {
+		_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "payload_invalid", http.StatusBadRequest, map[string]any{}, "invalid_json_object", now)
+		return ReceiveResult{DeliveryID: deliveryID, Status: "payload_invalid"}, ErrPayloadInvalid
+	}
+
+	if !MatchWhere(doc, ep.Filters.Where) {
+		summary := ApplyPick(doc, ep.Filters.Pick)
+		subject := ExtractSubject(doc, ep.Filters.SubjectFrom)
+		if err := s.recordDelivery(ctx, queries, ep, deliveryID, "", subject, "", "filtered_out", http.StatusAccepted, summary, "", now); err != nil {
+			return ReceiveResult{}, err
+		}
+		return ReceiveResult{DeliveryID: deliveryID, Status: "filtered_out", SubjectKey: subject}, nil
+	}
+
+	summary := ApplyPick(doc, ep.Filters.Pick)
+	parsed, err := buildEvent(ep, input.Headers, doc, summary, deliveryID)
+	if err != nil {
+		_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "payload_invalid", http.StatusBadRequest, summary, "event_build_failed", now)
+		return ReceiveResult{DeliveryID: deliveryID, Status: "payload_invalid"}, ErrPayloadInvalid
+	}
+
+	if parsed.DedupeKey != "" {
+		dup, err := queries.HasRecentWebhookDeliveryByDedupeKey(ctx, store.HasRecentWebhookDeliveryByDedupeKeyParams{
+			WebhookID: ep.ID,
+			DedupeKey: parsed.DedupeKey,
+			Since:     pgtype.Timestamptz{Time: now.Add(-DedupeWindow), Valid: true},
+		})
+		if err != nil {
+			return ReceiveResult{}, err
+		}
+		if dup {
+			return ReceiveResult{
+				DeliveryID: deliveryID,
+				Status:     "accepted",
+				EventType:  parsed.EventType,
+				SubjectKey: parsed.SubjectKey,
+				Duplicate:  true,
+			}, nil
+		}
+	}
+
+	// Fast synchronous path: route into matching once_wait Routines and active
+	// Task Subscriptions (preserving anti-bot-loop boundaries).
+	var fast proactive.FastRouteOutcome
+	if s.proactive != nil {
+		fast, err = s.proactive.RouteEventFast(ctx, parsed.Event)
+		if err != nil {
+			_ = s.recordDelivery(ctx, queries, ep, deliveryID, parsed.EventType, parsed.SubjectKey, parsed.DedupeKey, "delivery_failed", http.StatusInternalServerError, summary, "routing_error", now)
+			return ReceiveResult{}, err
+		}
+		if fast.Revoked {
+			_ = s.recordDelivery(ctx, queries, ep, deliveryID, parsed.EventType, parsed.SubjectKey, parsed.DedupeKey, "disabled", http.StatusForbidden, summary, "webhook_disabled", now)
+			return ReceiveResult{DeliveryID: deliveryID, Status: "disabled"}, ErrDisabled
+		}
+	}
+
+	if fast.DeliveredTasks > 0 {
+		matched := make([]string, 0, len(fast.RoutedTasks))
+		for _, item := range fast.RoutedTasks {
+			if item.Outcome == "routed" || item.Outcome == "resumed" || item.Outcome == "already_delivered" {
+				matched = append(matched, item.TaskID)
+			}
+		}
+		if err := s.recordDelivery(ctx, queries, ep, deliveryID, parsed.EventType, parsed.SubjectKey, parsed.DedupeKey, "routed_subscription", http.StatusAccepted, summary, "", now); err != nil {
+			return ReceiveResult{}, err
+		}
+		result := ReceiveResult{
+			DeliveryID:     deliveryID,
+			Status:         "routed_subscription",
+			EventType:      parsed.EventType,
+			SubjectKey:     parsed.SubjectKey,
+			MatchedTaskIDs: matched,
+		}
+		if len(fast.TriggeredOnceWaits) > 0 {
+			result.TriggeredRoutineID = fast.TriggeredOnceWaits[0].RoutineID
+		}
+		return result, nil
+	}
+
+	if len(fast.TriggeredOnceWaits) > 0 {
+		if err := s.recordDelivery(ctx, queries, ep, deliveryID, parsed.EventType, parsed.SubjectKey, parsed.DedupeKey, "routed_once_wait", http.StatusAccepted, summary, "", now); err != nil {
+			return ReceiveResult{}, err
+		}
+		return ReceiveResult{
+			DeliveryID:         deliveryID,
+			Status:             "routed_once_wait",
+			EventType:          parsed.EventType,
+			SubjectKey:         parsed.SubjectKey,
+			TriggeredRoutineID: fast.TriggeredOnceWaits[0].RoutineID,
+			MessageID:          fast.TriggeredOnceWaits[0].MessageID,
+		}, nil
+	}
+
+	if fast.SkippedNonHumanEnded > 0 {
+		if err := s.recordDelivery(ctx, queries, ep, deliveryID, parsed.EventType, parsed.SubjectKey, parsed.DedupeKey, "filtered_out", http.StatusAccepted, summary, "subscription_skipped_non_human_ended", now); err != nil {
+			return ReceiveResult{}, err
+		}
+		return ReceiveResult{
+			DeliveryID: deliveryID,
+			Status:     "filtered_out",
+			EventType:  parsed.EventType,
+			SubjectKey: parsed.SubjectKey,
+		}, nil
+	}
+
+	// Explicit target Room wake path: post a fenced untrusted webhook message
+	// authored by the owner into TargetRoomID, mentioning TargetAgentID when set.
+	if ep.TargetRoomID != nil && strings.TrimSpace(*ep.TargetRoomID) != "" {
+		msgID, err := s.deliverToTargetRoom(ctx, ep, deliveryID, parsed, summary, now)
+		if err != nil {
+			_ = s.recordDelivery(ctx, queries, ep, deliveryID, parsed.EventType, parsed.SubjectKey, parsed.DedupeKey, "delivery_failed", http.StatusInternalServerError, summary, "room_delivery_failed", now)
+			return ReceiveResult{}, err
+		}
+		return ReceiveResult{
+			DeliveryID: deliveryID,
+			Status:     "routed_room",
+			EventType:  parsed.EventType,
+			SubjectKey: parsed.SubjectKey,
+			MessageID:  msgID,
+		}, nil
+	}
+
+	// Default path: enqueue into the proactive River event pipeline inside the
+	// same transaction that records the delivery.
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ReceiveResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	txQueries := store.New(tx)
+	if err := proactive.EnqueueEventTx(ctx, tx, parsed.Event); err != nil {
+		return ReceiveResult{}, err
+	}
+	if err := s.recordDelivery(ctx, txQueries, ep, deliveryID, parsed.EventType, parsed.SubjectKey, parsed.DedupeKey, "routed_proactive", http.StatusAccepted, summary, "", now); err != nil {
+		return ReceiveResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ReceiveResult{}, err
+	}
+	return ReceiveResult{
+		DeliveryID: deliveryID,
+		Status:     "routed_proactive",
+		EventType:  parsed.EventType,
+		SubjectKey: parsed.SubjectKey,
+	}, nil
+}
+
+func (s *Service) deliverToTargetRoom(ctx context.Context, ep Endpoint, deliveryID string, parsed parsedWebhook, summary map[string]any, now time.Time) (string, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	queries := store.New(tx)
+
+	if _, err := queries.ValidateWebhookTargetRoom(ctx, store.ValidateWebhookTargetRoomParams{
+		RoomID:       *ep.TargetRoomID,
+		TenantID:     ep.TenantID,
+		OwnerActorID: ep.OwnerActorID,
+	}); err != nil {
+		return "", err
+	}
+	author, err := queries.GetActor(ctx, store.GetActorParams{ID: ep.OwnerActorID, TenantID: ep.TenantID})
+	if err != nil {
+		return "", err
+	}
+	segments := []messagecreation.Segment{}
+	kind := "conversation"
+	if ep.TargetAgentID != nil && strings.TrimSpace(*ep.TargetAgentID) != "" {
+		agent, agentErr := queries.GetActor(ctx, store.GetActorParams{ID: *ep.TargetAgentID, TenantID: ep.TenantID})
+		if agentErr == nil && agent.Kind == "agent" {
+			segments = append(segments,
+				messagecreation.Segment{Type: "reference", Content: "@" + agent.DisplayName, Target: agent.ID, TargetType: "agent"},
+				messagecreation.Segment{Type: "text", Content: " [Inbound webhook event]\n" + parsed.Event.Summary},
+			)
+			kind = "agent_runtime"
+		}
+	}
+	if len(segments) == 0 {
+		segments = []messagecreation.Segment{
+			{Type: "text", Content: "[Inbound webhook event]\n" + parsed.Event.Summary},
+		}
+	}
+	content, err := messagecreation.Normalize(segments)
+	if err != nil {
+		return "", err
+	}
+	created, err := messagecreation.Create(ctx, queries, messagecreation.Draft{
+		TenantID: ep.TenantID,
+		RoomID:   *ep.TargetRoomID,
+		Author:   author,
+		Content:  content,
+		Kind:     kind,
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := s.recordDelivery(ctx, queries, ep, deliveryID, parsed.EventType, parsed.SubjectKey, parsed.DedupeKey, "routed_room", http.StatusAccepted, summary, "", now); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return created.Message.ID, nil
+}
+
+func (s *Service) recordDelivery(
+	ctx context.Context,
+	queries *store.Queries,
+	ep Endpoint,
+	deliveryID, eventType, subjectKey, dedupeKey, status string,
+	httpStatus int,
+	summary map[string]any,
+	errorCode string,
+	receivedAt time.Time,
+) error {
+	if summary == nil {
+		summary = map[string]any{}
+	}
+	encoded, err := json.Marshal(summary)
+	if err != nil {
+		encoded = []byte("{}")
+	}
+	_, err = queries.InsertWebhookDelivery(ctx, store.InsertWebhookDeliveryParams{
+		ID:             deliveryID,
+		WebhookID:      ep.ID,
+		TenantID:       ep.TenantID,
+		OwnerActorID:   ep.OwnerActorID,
+		Adapter:        string(ep.Adapter),
+		EventType:      truncateString(eventType, 200),
+		SubjectKey:     truncateString(subjectKey, 512),
+		DedupeKey:      truncateString(dedupeKey, 256),
+		Status:         status,
+		HttpStatus:     int32(httpStatus),
+		PayloadSummary: encoded,
+		ErrorCode:      truncateString(errorCode, 128),
+		ReceivedAt:     pgtype.Timestamptz{Time: receivedAt.UTC(), Valid: true},
+	})
+	return err
+}
+
+func validateTargets(ctx context.Context, queries *store.Queries, auth Authority, roomID, agentID *string) (pgtype.Text, pgtype.Text, error) {
+	var outRoom, outAgent pgtype.Text
+	if roomID != nil && strings.TrimSpace(*roomID) != "" {
+		trimmed := strings.TrimSpace(*roomID)
+		if _, err := queries.ValidateWebhookTargetRoom(ctx, store.ValidateWebhookTargetRoomParams{
+			RoomID:       trimmed,
+			TenantID:     auth.TenantID,
+			OwnerActorID: auth.OwnerActorID,
+		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return pgtype.Text{}, pgtype.Text{}, ErrInvalid
+			}
+			return pgtype.Text{}, pgtype.Text{}, err
+		}
+		outRoom = pgtype.Text{String: trimmed, Valid: true}
+	}
+	if agentID != nil && strings.TrimSpace(*agentID) != "" {
+		trimmed := strings.TrimSpace(*agentID)
+		if _, err := queries.ValidateWebhookTargetAgent(ctx, store.ValidateWebhookTargetAgentParams{
+			AgentActorID: trimmed,
+			TenantID:     auth.TenantID,
+			RoomID:       outRoom,
+		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return pgtype.Text{}, pgtype.Text{}, ErrInvalid
+			}
+			return pgtype.Text{}, pgtype.Text{}, err
+		}
+		outAgent = pgtype.Text{String: trimmed, Valid: true}
+	}
+	return outRoom, outAgent, nil
+}
+
+func normalizeEndpointName(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || utf8.RuneCountInString(trimmed) > MaxNameRunes {
+		return "", ErrInvalid
+	}
+	return trimmed, nil
+}
+
+func generateWebhookSecret() (string, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	return "whsec_" + base64.StdEncoding.EncodeToString(raw), nil
+}
+
+func clampListLimit(limit int) int {
+	if limit <= 0 {
+		return DefaultListLimit
+	}
+	if limit > MaxListLimit {
+		return MaxListLimit
+	}
+	return limit
+}
+
+func endpointFromStore(row store.WebhookEndpoint) (Endpoint, error) {
+	var filters FilterConfig
+	if len(row.FiltersJson) > 0 {
+		if err := json.Unmarshal(row.FiltersJson, &filters); err != nil {
+			return Endpoint{}, err
+		}
+	}
+	ep := Endpoint{
+		ID:               row.ID,
+		TenantID:         row.TenantID,
+		OwnerActorID:     row.OwnerActorID,
+		Name:             row.Name,
+		Adapter:          Adapter(row.Adapter),
+		SecretEpoch:      row.SecretEpoch,
+		Filters:          filters,
+		RateLimitPerHour: int(row.RateLimitPerHour),
+		Enabled:          row.Enabled,
+		CreatedByActorID: row.CreatedByActorID,
+		CreatedAt:        row.CreatedAt.Time.UTC(),
+		UpdatedAt:        row.UpdatedAt.Time.UTC(),
+	}
+	if row.TargetRoomID.Valid {
+		v := row.TargetRoomID.String
+		ep.TargetRoomID = &v
+	}
+	if row.TargetAgentID.Valid {
+		v := row.TargetAgentID.String
+		ep.TargetAgentID = &v
+	}
+	return ep, nil
+}
+
+func deliveryFromStore(row store.WebhookDelivery) Delivery {
+	summary := map[string]any{}
+	if len(row.PayloadSummary) > 0 {
+		_ = json.Unmarshal(row.PayloadSummary, &summary)
+	}
+	return Delivery{
+		ID:             row.ID,
+		WebhookID:      row.WebhookID,
+		Adapter:        Adapter(row.Adapter),
+		EventType:      row.EventType,
+		SubjectKey:     row.SubjectKey,
+		Status:         row.Status,
+		HTTPStatus:     int(row.HttpStatus),
+		PayloadSummary: summary,
+		ErrorCode:      row.ErrorCode,
+		ReceivedAt:     row.ReceivedAt.Time.UTC(),
+	}
+}
+
+func truncateString(s string, maxLen int) string {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) <= maxLen {
+		return trimmed
+	}
+	return trimmed[:maxLen]
+}

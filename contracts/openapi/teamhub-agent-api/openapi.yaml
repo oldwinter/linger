@@ -1301,6 +1301,20 @@ paths:
     $ref: "../paths/agent-web-search.yaml#/backends"
   /api/agent/v1/web/connect:
     $ref: "../paths/agent-web-search.yaml#/connect"
+  /api/agent/v1/webhooks:
+    $ref: "../paths/agent-webhooks.yaml#/create"
+  /api/agent/v1/webhooks/query:
+    $ref: "../paths/agent-webhooks.yaml#/list"
+  /api/agent/v1/webhooks/get:
+    $ref: "../paths/agent-webhooks.yaml#/get"
+  /api/agent/v1/webhooks/updates:
+    $ref: "../paths/agent-webhooks.yaml#/update"
+  /api/agent/v1/webhooks/rotate-secret:
+    $ref: "../paths/agent-webhooks.yaml#/rotateSecret"
+  /api/agent/v1/webhooks/deletion:
+    $ref: "../paths/agent-webhooks.yaml#/delete"
+  /api/agent/v1/webhooks/deliveries:
+    $ref: "../paths/agent-webhooks.yaml#/deliveries"
   /api/agent/v1/computer/browser-connection:
     $ref: "../paths/agent-browser-connection.yaml#/request"
   /api/agent/v1/computer/permissions/status:

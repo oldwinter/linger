@@ -1049,6 +1049,125 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/webhooks": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Create an inbound webhook endpoint for the Agent's owner and return its signing secret once. */
+    post: operations["createAgentWebhook"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/webhooks/query": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** List inbound webhook endpoints owned by the Agent's owner. */
+    post: operations["listAgentWebhooks"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/webhooks/get": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Read metadata of one owned inbound webhook endpoint. */
+    post: operations["getAgentWebhook"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/webhooks/updates": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Update an owned inbound webhook endpoint. */
+    post: operations["updateAgentWebhook"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/webhooks/rotate-secret": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Rotate the signing secret of an owned inbound webhook endpoint. */
+    post: operations["rotateAgentWebhookSecret"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/webhooks/deletion": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Delete an owned inbound webhook endpoint and its deliveries. */
+    post: operations["deleteAgentWebhook"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/webhooks/deliveries": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** List recent deliveries for an owned inbound webhook endpoint. */
+    post: operations["listAgentWebhookDeliveries"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/agent/v1/computer/browser-connection": {
     parameters: {
       query?: never;
@@ -2164,7 +2283,12 @@ export interface components {
      * @description External thread source family routed to a delegated Task.
      * @enum {string}
      */
-    TaskSubscriptionSourceType: "mail" | "herdr" | "github";
+    TaskSubscriptionSourceType:
+      | "mail"
+      | "herdr"
+      | "github"
+      | "linear"
+      | "webhook";
     /** @enum {string} */
     TaskSubscriptionStatus: "active" | "dropped";
     /** @enum {string} */
@@ -2827,7 +2951,14 @@ export interface components {
       | "sunday";
     AgentRoutineSchedule: {
       /** @enum {string} */
-      kind: "daily" | "weekly" | "every_n_minutes" | "every_n_hours" | "once";
+      kind:
+        | "daily"
+        | "weekly"
+        | "every_n_minutes"
+        | "every_n_hours"
+        | "once"
+        | "cron"
+        | "once_wait";
       /** @description Local 24-hour clock as HH:MM. Required for daily and weekly. */
       time?: string;
       /** @description IANA timezone. Required for daily and weekly. */
@@ -2840,9 +2971,20 @@ export interface components {
       interval_hours?: number;
       /**
        * Format: date-time
-       * @description The one moment a once Routine fires (RFC 3339 with offset). It must be in the future; the Routine is done (disabled) after it fires. Timezone is optional and only used for display.
+       * @description The one moment a once Routine fires, or the deadline of a once_wait Routine (RFC 3339 with offset). It must be in the future; the Routine is done (disabled) after it fires. Timezone is optional and only used for display.
        */
       run_at?: string;
+      /** @description Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone (defaults to UTC). */
+      cron_expression?: string;
+      /**
+       * @description Event source family watched by a once_wait Routine.
+       * @enum {string}
+       */
+      wait_event_source?: "github" | "linear" | "webhook";
+      /** @description Normalized external event subject key watched by a once_wait Routine (for example owner/repo#42 or eng-123). */
+      wait_event_key?: string;
+      /** @description Optional list of event kinds that satisfy a once_wait Routine. */
+      wait_event_kinds?: string[];
     };
     AgentCreateRoutineRequest: {
       invocation_id: components["schemas"]["AgentInvocationId"];
@@ -2851,6 +2993,10 @@ export interface components {
       /** @description Omit for plain text. self wakes the calling Agent. Any other value must be an Agent actor still in this room. */
       mention_actor_id?: components["schemas"]["Id"];
       schedule: components["schemas"]["AgentRoutineSchedule"];
+      /** @description Optional model or tier override requested when this Routine fires. */
+      model_override?: string;
+      /** @description Optional shell precheck command evaluated before waking an Agent. */
+      precheck_command?: string;
       /** @description Tracking Item of the represented Human this Routine serves. Deleting the item deletes the Routine. */
       tracking_item_id?: string;
       /** @description What this Routine checks or reminds for its Tracking Item. Required with tracking_item_id. */
@@ -2878,6 +3024,21 @@ export interface components {
       mention_actor_id?: components["schemas"]["Id"];
       schedule?: components["schemas"]["AgentRoutineSchedule"];
       listener?: components["schemas"]["AgentRoutineListener"];
+      /** @description Optional model or tier override requested when this Routine runs. */
+      model_override?: string;
+      /** @description Optional shell precheck command; non-zero exit records skipped_precheck without waking an Agent. */
+      precheck_command?: string;
+      /** @enum {string} */
+      last_fire_status?:
+        | "fired"
+        | "skipped_precheck"
+        | "skipped_overlap"
+        | "skipped_inactive"
+        | "skipped_closed"
+        | "event_triggered"
+        | "deadline_triggered";
+      last_fire_at?: components["schemas"]["Timestamp"];
+      last_fire_detail?: string;
       enabled: boolean;
       next_run_at?: components["schemas"]["Timestamp"];
       /** @description Tracking Item this Routine serves, when it serves one. */
@@ -2904,6 +3065,10 @@ export interface components {
       /** @description Omit to keep the mention. self wakes the calling Agent, any other value must be an Agent actor still in this room, and null clears it. */
       mention_actor_id?: string | null;
       schedule?: components["schemas"]["AgentRoutineSchedule"];
+      /** @description Omit to keep, set to override the model/tier, or null to clear. */
+      model_override?: string | null;
+      /** @description Omit to keep, set a precheck command, or null to clear. */
+      precheck_command?: string | null;
       enabled?: boolean;
     };
     AgentRoutineCommandRequest: Record<string, never>;
@@ -3216,6 +3381,136 @@ export interface components {
       room_id?: string;
       message_id?: string;
       interaction_id?: string;
+    };
+    /**
+     * @description Signature verification and payload adapter for an inbound webhook endpoint.
+     * @enum {string}
+     */
+    WebhookAdapter:
+      | "standard"
+      | "github"
+      | "sentry"
+      | "linear"
+      | "pagerduty"
+      | "stripe";
+    /**
+     * @description Comparison operator evaluated on a dot-separated JSON payload path.
+     * @enum {string}
+     */
+    WebhookWhereOp: "eq" | "neq" | "in" | "contains" | "exists" | "not_exists";
+    WebhookWhereRule: {
+      /** @description Dot-separated JSON path in the webhook payload. */
+      path: string;
+      op: components["schemas"]["WebhookWhereOp"];
+      /** @description Expected scalar value for eq, neq, or contains operators. */
+      value?: unknown;
+      /** @description Candidate values for the in operator. */
+      values?: unknown[];
+    };
+    WebhookFilters: {
+      /** @description Declarative predicates that must all match for the delivery to route. */
+      where?: components["schemas"]["WebhookWhereRule"][];
+      /** @description Optional dot-separated JSON paths retained in the delivery summary and fenced payload. */
+      pick?: string[];
+      /** @description Optional dot-separated JSON path used to extract a stable folding key. */
+      subject_from?: string;
+    };
+    WebhookCreateRequest: {
+      name: string;
+      adapter: components["schemas"]["WebhookAdapter"];
+      target_room_id?: components["schemas"]["Id"];
+      target_agent_id?: components["schemas"]["Id"];
+      filters?: components["schemas"]["WebhookFilters"];
+      rate_limit_per_hour?: number;
+      enabled?: boolean;
+    };
+    /** @description Stable inbound webhook endpoint identifier. */
+    WebhookId: string;
+    WebhookEndpoint: {
+      id: components["schemas"]["WebhookId"];
+      tenant_id: components["schemas"]["Id"];
+      owner_actor_id: components["schemas"]["Id"];
+      name: string;
+      target_room_id?: components["schemas"]["Id"];
+      target_agent_id?: components["schemas"]["Id"];
+      adapter: components["schemas"]["WebhookAdapter"];
+      /**
+       * Format: int64
+       * @description Monotonic secret rotation counter.
+       */
+      secret_epoch: number;
+      filters: components["schemas"]["WebhookFilters"];
+      rate_limit_per_hour: number;
+      enabled: boolean;
+      created_by_actor_id: components["schemas"]["Id"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+      /** @description Relative public HTTP path (POST /hooks/v1/{hookId}) receiving external webhook requests. */
+      ingest_path: string;
+    };
+    WebhookEndpointWithSecret: {
+      endpoint: components["schemas"]["WebhookEndpoint"];
+      /** @description Plaintext signing secret returned once on creation or rotation. */
+      secret: string;
+    };
+    AgentWebhookListRequest: {
+      limit?: number;
+    };
+    WebhookEndpointList: {
+      items: components["schemas"]["WebhookEndpoint"][];
+    };
+    AgentWebhookIdRequest: {
+      webhook_id: components["schemas"]["WebhookId"];
+    };
+    AgentWebhookUpdateRequest: {
+      webhook_id: components["schemas"]["WebhookId"];
+      name?: string;
+      target_room_id?: string | null;
+      target_agent_id?: string | null;
+      filters?: components["schemas"]["WebhookFilters"];
+      rate_limit_per_hour?: number;
+      enabled?: boolean;
+    };
+    AgentWebhookDeleteResponse: {
+      /** @constant */
+      deleted: true;
+      webhook_id: components["schemas"]["WebhookId"];
+    };
+    AgentWebhookDeliveriesRequest: {
+      webhook_id: components["schemas"]["WebhookId"];
+      limit?: number;
+    };
+    /** @description Stable inbound webhook delivery log identifier. */
+    WebhookDeliveryId: string;
+    /** @enum {string} */
+    WebhookDeliveryStatus:
+      | "accepted"
+      | "routed_subscription"
+      | "routed_proactive"
+      | "routed_room"
+      | "routed_once_wait"
+      | "filtered_out"
+      | "signature_failed"
+      | "rate_limited"
+      | "disabled"
+      | "payload_invalid"
+      | "delivery_failed";
+    WebhookDelivery: {
+      id: components["schemas"]["WebhookDeliveryId"];
+      webhook_id: components["schemas"]["WebhookId"];
+      adapter: components["schemas"]["WebhookAdapter"];
+      event_type?: string;
+      subject_key?: string;
+      status: components["schemas"]["WebhookDeliveryStatus"];
+      http_status: number;
+      payload_summary: {
+        [key: string]: unknown;
+      };
+      error_code?: string;
+      received_at: components["schemas"]["Timestamp"];
+    };
+    WebhookDeliveryList: {
+      items: components["schemas"]["WebhookDelivery"][];
     };
     /**
      * @description The app macOS grants the permission to. linger is the Linger desktop app, which owns shell commands such as screencapture; computer_use is CuaDriver, which owns the computer-use tools.
@@ -5322,6 +5617,209 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  createAgentWebhook: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["WebhookCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description Created webhook endpoint and one-time plaintext signing secret. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WebhookEndpointWithSecret"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentWebhooks: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["AgentWebhookListRequest"];
+      };
+    };
+    responses: {
+      /** @description Owned webhook endpoints. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WebhookEndpointList"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentWebhook: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentWebhookIdRequest"];
+      };
+    };
+    responses: {
+      /** @description The webhook endpoint metadata. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WebhookEndpoint"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  updateAgentWebhook: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentWebhookUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description The updated webhook endpoint. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WebhookEndpoint"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  rotateAgentWebhookSecret: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentWebhookIdRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated webhook endpoint and new one-time plaintext signing secret. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WebhookEndpointWithSecret"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  deleteAgentWebhook: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentWebhookIdRequest"];
+      };
+    };
+    responses: {
+      /** @description Deletion receipt. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentWebhookDeleteResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentWebhookDeliveries: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentWebhookDeliveriesRequest"];
+      };
+    };
+    responses: {
+      /** @description Recent webhook deliveries, newest first. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WebhookDeliveryList"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
       default: components["responses"]["InternalError"];
     };
   };

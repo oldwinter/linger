@@ -82,6 +82,13 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/web/connect", nil, a.connectAgentWebBackend),
 		route(http.MethodPost, "/api/agent/v1/web/open", nil, a.openAgentWebPage),
 		route(http.MethodPost, "/api/agent/v1/web/search", nil, a.searchAgentWeb),
+		route(http.MethodPost, "/api/agent/v1/webhooks", nil, a.createAgentWebhook),
+		route(http.MethodPost, "/api/agent/v1/webhooks/query", nil, a.listAgentWebhooks),
+		route(http.MethodPost, "/api/agent/v1/webhooks/get", nil, a.getAgentWebhook),
+		route(http.MethodPost, "/api/agent/v1/webhooks/updates", nil, a.updateAgentWebhook),
+		route(http.MethodPost, "/api/agent/v1/webhooks/rotate-secret", nil, a.rotateAgentWebhookSecret),
+		route(http.MethodPost, "/api/agent/v1/webhooks/deletion", nil, a.deleteAgentWebhook),
+		route(http.MethodPost, "/api/agent/v1/webhooks/deliveries", nil, a.listAgentWebhookDeliveries),
 	}
 }
 

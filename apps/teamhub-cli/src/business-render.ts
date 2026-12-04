@@ -46,6 +46,10 @@ function schedule(routine: Json): string {
   if (item.kind === "every_n_hours")
     return `every ${String(item.interval_hours)} hours`;
   if (item.kind === "once") return `once at ${String(item.run_at)}`;
+  if (item.kind === "cron")
+    return `cron ${displayText(item.cron_expression)}${item.timezone ? ` (${displayText(item.timezone)})` : ""}`;
+  if (item.kind === "once_wait")
+    return `once_wait ${displayText(item.wait_event_source)} ${displayText(item.wait_event_key)} by ${displayText(item.run_at)}`;
   return `${String(item.kind)} ${Array.isArray(item.weekdays) ? `${item.weekdays.join(", ")} ` : ""}${String(item.time)} ${String(item.timezone)}`;
 }
 function knowledge(command: string, result: Json): string {
@@ -408,12 +412,16 @@ export function renderBusinessResult(command: string, result: Json): string {
     const routine = result.routine as Json;
     const action = command.slice("routine ".length);
     return [
-      `${action === "run" ? "Posted routine instruction" : action === "create" ? "Created routine" : action === "pause" ? "Paused routine" : action === "update" ? "Updated routine" : "Enabled routine"} ${String(routine.id)}`,
+      `${action === "run" ? "Posted routine instruction" : action === "create" || action === "watch-pr" ? "Created routine" : action === "pause" ? "Paused routine" : action === "update" ? "Updated routine" : "Enabled routine"} ${String(routine.id)}`,
       `Name: ${String(routine.name)}`,
       `Enabled: ${String(routine.enabled)}`,
       `Schedule: ${schedule(routine)}`,
       ...optionalLine("Next run", routine.next_run_at),
       ...optionalLine("Mention Actor ID", routine.mention_actor_id),
+      ...optionalLine("Model override", routine.model_override),
+      ...optionalLine("Precheck command", routine.precheck_command),
+      ...optionalLine("Last fire status", routine.last_fire_status),
+      ...optionalLine("Last fire at", routine.last_fire_at),
       `Instruction: ${String(routine.instruction)}`,
     ].join("\n");
   }
