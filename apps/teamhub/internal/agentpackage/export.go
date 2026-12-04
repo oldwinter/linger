@@ -346,11 +346,14 @@ func packageFilename(name string) string {
 }
 
 func marshalPrettyJSON(v any) ([]byte, error) {
-	encoded, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
 		return nil, err
 	}
-	return append(encoded, '\n'), nil
+	return buf.Bytes(), nil
 }
 
 func sortedUniqueStrings(values []string) []string {
@@ -399,7 +402,7 @@ func normalizeMemoryFilePath(raw string) (string, error) {
 }
 
 func normalizeSafeRelativePath(name string) (string, error) {
-	if name == "" || strings.Contains(name, `\`) || path.IsAbs(name) {
+	if name == "" || strings.ContainsAny(name, `\:`) || path.IsAbs(name) {
 		return "", fmt.Errorf("%w: %q", ErrUnsafeArchivePath, name)
 	}
 	for i := range len(name) {
@@ -408,20 +411,14 @@ func normalizeSafeRelativePath(name string) (string, error) {
 		}
 	}
 	trimmed := strings.TrimSuffix(name, "/")
-	if trimmed == "" || (len(trimmed) >= 3 && isASCIILetter(trimmed[0]) && trimmed[1] == ':' && trimmed[2] == '/') {
-		return "", fmt.Errorf("%w: %q", ErrUnsafeArchivePath, name)
-	}
-	if path.Clean(trimmed) != trimmed || strings.HasPrefix(trimmed, "../") || trimmed == ".." || len(trimmed) > 512 {
+	if trimmed == "" || len(trimmed) > 512 || path.Clean(trimmed) != trimmed || strings.HasPrefix(trimmed, "../") || trimmed == ".." {
 		return "", fmt.Errorf("%w: %q", ErrUnsafeArchivePath, name)
 	}
 	for _, seg := range strings.Split(trimmed, "/") {
-		if seg == "" || seg == "." || seg == ".." {
+		if seg == "" || seg == "." || seg == ".." ||
+			strings.HasPrefix(seg, " ") || strings.HasSuffix(seg, " ") || strings.HasSuffix(seg, ".") {
 			return "", fmt.Errorf("%w: %q", ErrUnsafeArchivePath, name)
 		}
 	}
 	return trimmed, nil
-}
-
-func isASCIILetter(b byte) bool {
-	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
 }

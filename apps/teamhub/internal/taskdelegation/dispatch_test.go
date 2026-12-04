@@ -2,6 +2,8 @@ package taskdelegation
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -39,15 +41,49 @@ func TestResolveTargetAgentID(t *testing.T) {
 }
 
 func TestHashCreateRequestDistinguishesSpecialistTarget(t *testing.T) {
-	selfHash, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord")
+	selfEmpty, err := hashCreateRequest("Audit", "Check repo", "actor_coord", resolveTargetAgentID("actor_coord", ""))
 	if err != nil {
 		t.Fatal(err)
 	}
-	specHash, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_spec")
+	selfExplicit, err := hashCreateRequest("Audit", "Check repo", "actor_coord", resolveTargetAgentID("actor_coord", "self"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Equal(selfHash, specHash) {
+	selfActor, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord")
+	if err != nil {
+		t.Fatal(err)
+	}
+	specA, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_spec_a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	specB, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_spec_b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(selfEmpty, selfExplicit) || !bytes.Equal(selfEmpty, selfActor) {
+		t.Fatal("equivalent self delegation targets must share an idempotency hash")
+	}
+	if bytes.Equal(selfEmpty, specA) {
 		t.Fatal("self and specialist delegation requests must hash differently")
+	}
+	if bytes.Equal(specA, specB) {
+		t.Fatal("distinct specialist targets must hash differently")
+	}
+}
+
+func TestDispatchRejectsSelfLiteralInAllModes(t *testing.T) {
+	svc := New(nil, nil)
+	validInv := "agent-invocation-sha256:" + strings.Repeat("a", 64)
+	for _, mode := range []string{"", DispatchModeDirect, DispatchModeTask} {
+		_, err := svc.Dispatch(context.Background(), "token", DispatchInput{
+			InvocationID: validInv,
+			AgentID:      "self",
+			Mode:         mode,
+			Content:      "Run audit",
+		})
+		if !errors.Is(err, ErrInvalid) {
+			t.Fatalf("Dispatch(mode=%q, agent_id=self) err=%v, want ErrInvalid", mode, err)
+		}
 	}
 }

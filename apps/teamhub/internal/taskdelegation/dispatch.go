@@ -80,6 +80,7 @@ func (s *Service) Dispatch(
 		input.Mode = DispatchModeDirect
 	}
 	if !invocationPattern.MatchString(input.InvocationID) ||
+		input.AgentID == "self" ||
 		!actorIDPattern.MatchString(input.AgentID) ||
 		input.Content == "" || utf8.RuneCountInString(input.Content) > 20000 ||
 		(input.Mode != DispatchModeDirect && input.Mode != DispatchModeTask) ||
@@ -100,8 +101,8 @@ func (s *Service) Dispatch(
 	if preflight.Target.Kind != "room" || preflight.RoomID == "" || preflight.ParticipantTaskID != "" {
 		return DispatchResult{}, ErrForbidden
 	}
-	if input.Mode == DispatchModeDirect && input.AgentID == preflight.AgentActorID {
-		return DispatchResult{}, fmt.Errorf("%w: direct dispatch requires targeting another specialist Agent", ErrInvalid)
+	if input.AgentID == preflight.AgentActorID {
+		return DispatchResult{}, fmt.Errorf("%w: dispatch requires targeting another specialist Agent", ErrInvalid)
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {

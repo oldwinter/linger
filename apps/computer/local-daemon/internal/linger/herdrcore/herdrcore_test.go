@@ -65,14 +65,28 @@ type fakeAttachPeer struct {
 	closed     chan struct{}
 }
 
-func newFakeCoreServer(t *testing.T) *fakeCoreServer {
+// shortSocketDir returns a 0700 temporary directory whose path leaves enough
+// headroom for a Unix socket filename under macOS's 104-byte sockaddr_un limit.
+// When os.TempDir() would exceed the safe bound (for example under a deep
+// sandbox TMPDIR), it creates and cleans up a short directory under /tmp on Unix.
+func shortSocketDir(t *testing.T) string {
 	t.Helper()
-	// Unix socket paths are bounded to 103 bytes on macOS; os.MkdirTemp uses /tmp.
-	dir, err := os.MkdirTemp("", "hc")
+	const maxSocketDirLen = 76
+	base := ""
+	if runtime.GOOS != "windows" && len(os.TempDir())+len("/hc1234567890") > maxSocketDirLen {
+		base = "/tmp"
+	}
+	dir, err := os.MkdirTemp(base, "hc")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("create short Unix socket temp dir: %v", err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+func newFakeCoreServer(t *testing.T) *fakeCoreServer {
+	t.Helper()
+	dir := shortSocketDir(t)
 	srv := &fakeCoreServer{
 		t:                  t,
 		socket:             filepath.Join(dir, "d.sock"),
@@ -999,7 +1013,7 @@ func TestSocketValidationAndSessionNameSanitization(t *testing.T) {
 	}
 
 	// Symlink pointing to a real socket must be rejected.
-	linkPath := filepath.Join(t.TempDir(), "link.sock")
+	linkPath := filepath.Join(shortSocketDir(t), "link.sock")
 	if err := os.Symlink(srv.socket, linkPath); err != nil {
 		t.Fatal(err)
 	}
@@ -1014,7 +1028,7 @@ func TestSocketValidationAndSessionNameSanitization(t *testing.T) {
 	}
 
 	// Regular file must be rejected.
-	regularFile := filepath.Join(t.TempDir(), "regular.sock")
+	regularFile := filepath.Join(shortSocketDir(t), "regular.sock")
 	if err := os.WriteFile(regularFile, []byte("not-a-socket"), 0o600); err != nil {
 		t.Fatal(err)
 	}

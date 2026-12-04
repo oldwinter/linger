@@ -3,12 +3,14 @@ package agentpackage
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io/fs"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func int32Ptr(v int32) *int32 { return &v }
@@ -371,4 +373,160 @@ func TestParseAndValidateArchiveSecurityGuards(t *testing.T) {
 			t.Fatalf("expected schedule enabled forced false, got %+v", parsed.Schedules)
 		}
 	})
+
+	t.Run("rejects spoofed central-directory uncompressed size zip bomb", func(t *testing.T) {
+		t.Parallel()
+		// Highly compressible 40 KiB of 'A' compresses to < 100 bytes (>400:1 ratio).
+		huge := bytes.Repeat([]byte("A"), 40*1024)
+		data := makeZip([]struct {
+			name string
+			mode fs.FileMode
+			body []byte
+		}{
+			{name: ManifestFilename, body: validManifest},
+			{name: SoulFilename, body: huge},
+		})
+		// Patch SOUL.md central directory header uncompressed size (offset +24
+		// from PK\x01\x02 signature) to a spoofed 16 bytes so header-only ratio
+		// checks would be bypassed.
+		patched := append([]byte(nil), data...)
+		cdSig := []byte{'P', 'K', 1, 2}
+		search := patched
+		offset := 0
+		patchedCount := 0
+		for {
+			idx := bytes.Index(search, cdSig)
+			if idx < 0 {
+				break
+			}
+			pos := offset + idx
+			nameLen := int(binary.LittleEndian.Uint16(patched[pos+28 : pos+30]))
+			entryName := string(patched[pos+46 : pos+46+nameLen])
+			if entryName == SoulFilename {
+				binary.LittleEndian.PutUint32(patched[pos+24:pos+28], 16)
+				patchedCount++
+			}
+			offset = pos + 4
+			search = patched[offset:]
+		}
+		if patchedCount != 1 {
+			t.Fatalf("expected to patch 1 central directory entry, patched %d", patchedCount)
+		}
+		limits := DefaultLimits()
+		limits.MaxCompressionRatio = 50
+		if _, err := ParseAndValidateArchive(patched, limits); !errors.Is(err, ErrArchiveTooLarge) {
+			t.Fatalf("expected ErrArchiveTooLarge for spoofed zip bomb, got %v", err)
+		}
+	})
+
+	t.Run("rejects adversarial unicode, control, backslash, ADS, and trailing dot/space paths", func(t *testing.T) {
+		t.Parallel()
+		badNames := []string{
+			"skills/demo/bad\x00name.md",
+			"skills/demo/bad\x07bell.md",
+			"skills/demo/SOUL\u202emd",
+			`skills\demo\SKILL.md`,
+			"C:evil.md",
+			"skills/demo/SKILL.md:Zone.Identifier",
+			"skills/demo/.env ",
+			"skills/demo/key.pem.",
+			"skills/demo/ leading.md",
+		}
+		for _, badName := range badNames {
+			data := makeZip([]struct {
+				name string
+				mode fs.FileMode
+				body []byte
+			}{
+				{name: ManifestFilename, body: validManifest},
+				{name: SoulFilename, body: []byte("Be helpful.")},
+				{name: badName, body: []byte("payload")},
+			})
+			if _, err := ParseAndValidateArchive(data, DefaultLimits()); !errors.Is(err, ErrUnsafeArchivePath) {
+				t.Fatalf("path %q: expected ErrUnsafeArchivePath, got %v", badName, err)
+			}
+		}
+	})
+
+	t.Run("rejects sensitive directory entries and invalid zip magic cross-combinations", func(t *testing.T) {
+		t.Parallel()
+		data := makeZip([]struct {
+			name string
+			mode fs.FileMode
+			body []byte
+		}{
+			{name: ManifestFilename, body: validManifest},
+			{name: SoulFilename, body: []byte("Be helpful.")},
+			{name: "skills/demo/.ssh/", mode: fs.ModeDir | 0o755, body: nil},
+		})
+		if _, err := ParseAndValidateArchive(data, DefaultLimits()); !errors.Is(err, ErrUnsafeArchivePath) {
+			t.Fatalf("expected ErrUnsafeArchivePath for sensitive directory entry, got %v", err)
+		}
+		for _, badMagic := range [][]byte{{'P', 'K', 3, 6, 0, 0}, {'P', 'K', 5, 4, 0, 0}} {
+			if looksLikeZIP(badMagic) {
+				t.Fatalf("looksLikeZIP accepted invalid magic %v", badMagic)
+			}
+		}
+	})
+
+	t.Run("rejects camelCase and kebab-case secret-bearing JSON keys", func(t *testing.T) {
+		t.Parallel()
+		for _, badMCP := range [][]byte{
+			[]byte(`[{"name":"x","transport":"streamable_http","url":"https://mcp.example.com","secretHeaders":{"X-Key":"abc"}}]`),
+			[]byte(`[{"name":"x","transport":"streamable_http","url":"https://mcp.example.com","apiKey":"abc"}]`),
+			[]byte(`[{"name":"x","transport":"streamable_http","url":"https://mcp.example.com","auth-token":"abc"}]`),
+		} {
+			data := makeZip([]struct {
+				name string
+				mode fs.FileMode
+				body []byte
+			}{
+				{name: ManifestFilename, body: validManifest},
+				{name: SoulFilename, body: []byte("Be helpful.")},
+				{name: MCPServersFilename, body: badMCP},
+			})
+			if _, err := ParseAndValidateArchive(data, DefaultLimits()); !errors.Is(err, ErrSecretBearingField) {
+				t.Fatalf("payload %s: expected ErrSecretBearingField, got %v", string(badMCP), err)
+			}
+		}
+	})
+}
+
+func TestBuildArchiveBlocksSecondQueryParamSecretInMCPURL(t *testing.T) {
+	t.Parallel()
+	src := sampleCleanExportSource()
+	secretVal := "prod_mcp_tok_" + "9876543210abcdef"
+	src.MCPServers = []RawMCPServer{
+		{
+			Name:      "query-secret-mcp",
+			Transport: "streamable_http",
+			URL:       "https://mcp.example.com/sse?org=acme&api_key=" + secretVal,
+		},
+	}
+	res, err := BuildArchive(src)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !res.Blocked || res.Archive != nil {
+		t.Fatalf("expected BuildArchive to block MCP URL with second query secret parameter")
+	}
+	for _, f := range res.Findings {
+		if strings.Contains(f.MaskedLocation, secretVal) {
+			t.Fatalf("finding leaked secret value: %q", f.MaskedLocation)
+		}
+	}
+}
+
+func TestComposeImportedMemoryPreservesUTF8Boundaries(t *testing.T) {
+	t.Parallel()
+	// 3-byte UTF-8 characters repeated past MaxMemoryBytes to ensure truncation
+	// never splits a rune mid-sequence.
+	chunk := strings.Repeat("\u2603", MaxMemoryBytes/3+50)
+	out := composeImportedMemory(chunk, nil)
+	if len(out) > MaxMemoryBytes {
+		t.Fatalf("len(out)=%d exceeds MaxMemoryBytes=%d", len(out), MaxMemoryBytes)
+	}
+	if !utf8.ValidString(out) {
+		t.Fatal("composeImportedMemory produced invalid UTF-8 after truncation")
+	}
 }

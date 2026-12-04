@@ -1,6 +1,8 @@
 package agentpackage
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net/url"
@@ -8,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 type secretRule struct {
@@ -20,12 +23,12 @@ var secretRules = []secretRule{
 	{
 		name:     "pem_private_key",
 		severity: "critical",
-		pattern:  regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*(?:PRIVATE KEY|OPENSSH PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----`),
+		pattern:  regexp.MustCompile(`(?i)-----BEGIN [A-Z0-9 _-]*(?:PRIVATE KEY|OPENSSH PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----|PuTTY-User-Key-File-[23]:`),
 	},
 	{
 		name:     "url_credentials",
 		severity: "critical",
-		pattern:  regexp.MustCompile(`(?i)\b(?:https?|postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqps?|ftps?|ssh)://[^/\s:@"'` + "`" + `]+:[^/\s@"'` + "`" + `]+@`),
+		pattern:  regexp.MustCompile(`(?i)\b(?:https?|wss?|postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqps?|ftps?|sftp|ssh|smtps?|imaps?|ldaps?)://[^/\s:@"'` + "`" + `]+:[^/\s@"'` + "`" + `]+@`),
 	},
 	{
 		name:     "anthropic_api_key",
@@ -130,19 +133,28 @@ var secretRules = []secretRule{
 	{
 		name:     "env_secret_assignment",
 		severity: "high",
-		pattern:  regexp.MustCompile(`(?i)(?:^|[\s,{])["']?(?:[A-Z0-9_-]*?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|session[_-]?token|client[_-]?secret|app[_-]?secret|webhook[_-]?secret|signing[_-]?secret|private[_-]?key|secret[_-]?key|secret[_-]?access[_-]?key|password|passwd|pgpassword|bearer[_-]?token))["']?\s*[:=]\s*(?:"([^"\r\n]{8,})"|'([^'\r\n]{8,})'|([^\s"'\x60,;)}\]]{8,}))`),
+		pattern:  regexp.MustCompile(`(?i)(?:^|[\s,{])["']?(?:[A-Z0-9_-]*?(?:api[_-]?key|api[_-]?token|api[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|oauth[_-]?(?:token|secret)|bot[_-]?token|session[_-]?token|client[_-]?secret|app[_-]?secret|webhook[_-]?secret|signing[_-]?secret|signing[_-]?key|encryption[_-]?key|master[_-]?key|private[_-]?key|secret[_-]?key|secret[_-]?access[_-]?key|password|passwd|pgpassword|bearer[_-]?token))["']?\s*[:=]\s*(?:"([^"\r\n]{8,})"|'([^'\r\n]{8,})'|([^\s"'\x60,;)}\]]{8,}))`),
 	},
 }
 
 var (
-	urlExtractorPattern         = regexp.MustCompile(`https?://[^\s"'` + "`" + `<>)\]]+`)
-	candidateTokenPattern       = regexp.MustCompile(`[A-Za-z0-9+/_-]{24,}=*`)
-	uuidPattern                 = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	pureHexPattern              = regexp.MustCompile(`(?i)^[0-9a-f]+$`)
-	secretQueryKeyFragments     = []string{"api_key", "apikey", "token", "secret", "password", "passwd", "auth", "sig", "signature", "access_key", "private_key", "key"}
+	urlExtractorPattern     = regexp.MustCompile(`(?i)(?:https?|wss?|postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqps?|ftps?|sftp)://[^\s"'` + "`" + `<>)\]]+`)
+	candidateTokenPattern   = regexp.MustCompile(`[A-Za-z0-9+/_-]{24,}=*`)
+	base64CandidatePattern  = regexp.MustCompile(`[A-Za-z0-9+/_-]{20,}={0,2}`)
+	percentEncodedPattern   = regexp.MustCompile(`[^\s"'` + "`" + `<>)\]]*%[0-9A-Fa-f]{2}[^\s"'` + "`" + `<>)\]]*`)
+	uuidPattern             = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	pureHexPattern          = regexp.MustCompile(`(?i)^[0-9a-f]+$`)
+	secretQueryKeyFragments = []string{"api_key", "apikey", "token", "secret", "password", "passwd", "auth", "sig", "signature", "access_key", "private_key", "key"}
+	exactBenignPlaceholders = map[string]bool{
+		"unset": true,
+		"none":  true,
+		"null":  true,
+		"false": true,
+		"true":  true,
+	}
 	benignPlaceholderSubstrings = []string{
 		"redacted", "placeholder", "example", "changeme", "your_", "your-",
-		"replace_me", "replace-me", "dummy", "sample", "unset", "none", "null", "false", "true",
+		"replace_me", "replace-me", "dummy", "sample",
 	}
 )
 
@@ -186,10 +198,9 @@ func ScanContent(file, content string) []SecretFinding {
 		})
 	}
 
-	for idx, lineText := range lines {
-		lineNo := idx + 1
+	scanLine := func(lineNo int, lineText string, allowEncoded, allowHighEntropy bool) {
 		if strings.TrimSpace(lineText) == "" {
-			continue
+			return
 		}
 		lineHasRuleMatch := false
 
@@ -222,7 +233,7 @@ func ScanContent(file, content string) []SecretFinding {
 			}
 		}
 
-		// 2. Credential-bearing URL query parameters (e.g. ?api_key=... or &token=...).
+		// 2. Credential-bearing URL userinfo, query parameters, and #fragment parameters.
 		for _, loc := range urlExtractorPattern.FindAllStringIndex(lineText, -1) {
 			rawURL := strings.TrimRight(lineText[loc[0]:loc[1]], ".,;:")
 			parsed, err := url.Parse(rawURL)
@@ -247,10 +258,45 @@ func ScanContent(file, content string) []SecretFinding {
 					}
 				}
 			}
+			if strings.Contains(parsed.Fragment, "=") {
+				if fragVals, fragErr := url.ParseQuery(parsed.Fragment); fragErr == nil {
+					for key, vals := range fragVals {
+						if !isSecretQueryKey(key) {
+							continue
+						}
+						for _, val := range vals {
+							trimmed := strings.TrimSpace(val)
+							if len(trimmed) >= 8 && !isBenignPlaceholder(trimmed) {
+								record(lineNo, loc[0]+1, "url_secret_query_param", "high", len(trimmed))
+								lineHasRuleMatch = true
+							}
+						}
+					}
+				}
+			}
 		}
 
-		// 3. High-entropy secret detection for opaque unlabeled credentials.
-		if !lineHasRuleMatch {
+		// 3. Percent-encoded and Base64-encoded credentials (checked against concrete
+		//    secret rules only, avoiding false positives on benign opaque text).
+		if allowEncoded {
+			for _, loc := range percentEncodedPattern.FindAllStringIndex(lineText, -1) {
+				tok := lineText[loc[0]:loc[1]]
+				if decoded, err := url.QueryUnescape(tok); err == nil && decoded != tok && matchesConcreteSecret(decoded) {
+					record(lineNo, loc[0]+1, "encoded_secret", "critical", loc[1]-loc[0])
+					lineHasRuleMatch = true
+				}
+			}
+			for _, loc := range base64CandidatePattern.FindAllStringIndex(lineText, -1) {
+				tok := lineText[loc[0]:loc[1]]
+				if decoded, ok := decodePrintableBase64(tok); ok && matchesConcreteSecret(decoded) {
+					record(lineNo, loc[0]+1, "encoded_secret", "critical", loc[1]-loc[0])
+					lineHasRuleMatch = true
+				}
+			}
+		}
+
+		// 4. High-entropy secret detection for opaque unlabeled credentials.
+		if allowHighEntropy && !lineHasRuleMatch {
 			for _, loc := range candidateTokenPattern.FindAllStringIndex(lineText, -1) {
 				token := lineText[loc[0]:loc[1]]
 				if isHighEntropySecretCandidate(lineText, loc[0], loc[1], token) {
@@ -260,7 +306,137 @@ func ScanContent(file, content string) []SecretFinding {
 		}
 	}
 
+	for idx, lineText := range lines {
+		scanLine(idx+1, lineText, true, true)
+	}
+
+	// 5. Scan decoded JSON strings and key=value pairs so JSON Unicode/backslash
+	//    escapes (such as \u0026, \u002d, \u005f, or \/) cannot evade scanning.
+	trimmedContent := strings.TrimSpace(content)
+	if strings.HasPrefix(trimmedContent, "{") || strings.HasPrefix(trimmedContent, "[") {
+		var parsed any
+		if json.Unmarshal([]byte(trimmedContent), &parsed) == nil {
+			for _, decodedLine := range collectDecodedJSONScanLines(parsed) {
+				scanLine(1, decodedLine, true, true)
+			}
+		}
+	}
+
 	return findings
+}
+
+func matchesConcreteSecret(text string) bool {
+	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		for _, rule := range secretRules {
+			if rule.name == "env_secret_assignment" {
+				for _, match := range rule.pattern.FindAllStringSubmatchIndex(line, -1) {
+					if val := extractSubmatch(line, match, 1, 2, 3); !isBenignPlaceholder(val) {
+						return true
+					}
+				}
+				continue
+			}
+			for _, match := range rule.pattern.FindAllStringIndex(line, -1) {
+				matched := line[match[0]:match[1]]
+				if rule.name == "bearer_token" || rule.name == "basic_auth_header" {
+					parts := strings.Fields(matched)
+					if len(parts) >= 2 && isBenignPlaceholder(parts[1]) {
+						continue
+					}
+				}
+				return true
+			}
+		}
+		for _, loc := range urlExtractorPattern.FindAllStringIndex(line, -1) {
+			rawURL := strings.TrimRight(line[loc[0]:loc[1]], ".,;:")
+			parsed, err := url.Parse(rawURL)
+			if err != nil {
+				continue
+			}
+			if parsed.User != nil {
+				if _, hasPass := parsed.User.Password(); hasPass {
+					return true
+				}
+			}
+			for key, vals := range parsed.Query() {
+				if !isSecretQueryKey(key) {
+					continue
+				}
+				for _, val := range vals {
+					if trimmed := strings.TrimSpace(val); len(trimmed) >= 8 && !isBenignPlaceholder(trimmed) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func decodePrintableBase64(token string) (string, bool) {
+	if len(token) < 20 || len(token) > 8192 {
+		return "", false
+	}
+	encodings := []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	}
+	for _, enc := range encodings {
+		decoded, err := enc.DecodeString(token)
+		if err != nil || len(decoded) < 12 || !utf8.Valid(decoded) {
+			continue
+		}
+		printable := true
+		for _, r := range string(decoded) {
+			if r != '\n' && r != '\r' && r != '\t' && !unicode.IsPrint(r) {
+				printable = false
+				break
+			}
+		}
+		if printable {
+			return string(decoded), true
+		}
+	}
+	return "", false
+}
+
+func collectDecodedJSONScanLines(value any) []string {
+	var out []string
+	var walk func(v any)
+	walk = func(v any) {
+		switch node := v.(type) {
+		case map[string]any:
+			keys := make([]string, 0, len(node))
+			for k := range node {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			for _, k := range keys {
+				child := node[k]
+				if strVal, ok := child.(string); ok {
+					out = append(out, strings.Split(strings.ReplaceAll(strVal, "\r\n", "\n"), "\n")...)
+					if !strings.ContainsAny(strVal, "\r\n") && strings.TrimSpace(k) != "" {
+						out = append(out, k+"="+strVal)
+					}
+					continue
+				}
+				walk(child)
+			}
+		case []any:
+			for _, child := range node {
+				walk(child)
+			}
+		case string:
+			out = append(out, strings.Split(strings.ReplaceAll(node, "\r\n", "\n"), "\n")...)
+		}
+	}
+	walk(value)
+	return out
 }
 
 func extractSubmatch(s string, loc []int, groups ...int) string {
@@ -300,9 +476,16 @@ func isBenignPlaceholder(value string) bool {
 		return true
 	}
 	lower := strings.ToLower(trimmed)
-	for _, benign := range benignPlaceholderSubstrings {
-		if strings.Contains(lower, benign) {
-			return true
+	if exactBenignPlaceholders[lower] {
+		return true
+	}
+	// Avoid letting a real high-entropy credential bypass detection simply
+	// because it happens to contain a placeholder word like "example".
+	if !looksLikeHighEntropyToken(trimmed) {
+		for _, benign := range benignPlaceholderSubstrings {
+			if strings.Contains(lower, benign) {
+				return true
+			}
 		}
 	}
 	// Repeated single character like "xxxxxxxxxxxx" or "000000000000".
@@ -310,6 +493,25 @@ func isBenignPlaceholder(value string) bool {
 		return true
 	}
 	return false
+}
+
+func looksLikeHighEntropyToken(token string) bool {
+	if len(token) < 28 || strings.ContainsAny(token, " \t\r\n") {
+		return false
+	}
+	var hasUpper, hasLower bool
+	digitCount := 0
+	for _, r := range token {
+		switch {
+		case unicode.IsUpper(r):
+			hasUpper = true
+		case unicode.IsLower(r):
+			hasLower = true
+		case unicode.IsDigit(r):
+			digitCount++
+		}
+	}
+	return hasUpper && hasLower && digitCount >= 3 && shannonEntropy(token) >= 4.0
 }
 
 func allSameRune(s string) bool {

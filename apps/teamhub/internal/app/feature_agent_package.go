@@ -43,6 +43,11 @@ func (a *App) exportTenantAgentPackage(c *gin.Context) {
 	if c.Request.Body != nil && c.Request.ContentLength != 0 {
 		var req httpapi.AgentPackageExportRequest
 		if err := decodeJSON(c, &req); err != nil && !errors.Is(err, io.EOF) {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				a.writeError(c, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Agent package export request exceeds maximum size")
+				return
+			}
 			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Agent package export options are invalid")
 			return
 		}
@@ -142,12 +147,12 @@ func (a *App) exportAgentCliPackage(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var req api.AgentPackageCliExportRequest
-	if !a.decodeAgentRequest(c, &req) {
-		return
-	}
 	auth, err := a.agentAuth.Authorize(c.Request.Context(), token, exportAgentPackageAction)
 	if a.writeAgentAuthError(c, "authorize export Agent package", err) {
+		return
+	}
+	var req api.AgentPackageCliExportRequest
+	if !a.decodeAgentRequest(c, &req) {
 		return
 	}
 	accountID, err := a.agentPackages.SponsorAccountForActor(c.Request.Context(), auth.TenantID, auth.SponsorActorID)
@@ -196,6 +201,12 @@ func (a *App) importAgentCliPackage(c *gin.Context) {
 	if !ok {
 		return
 	}
+	// Authorize before buffering up to 24 MiB of base64 JSON payload so
+	// unauthenticated requests cannot amplify memory or CPU usage.
+	auth, err := a.agentAuth.Authorize(c.Request.Context(), token, importAgentPackageAction)
+	if a.writeAgentAuthError(c, "authorize import Agent package", err) {
+		return
+	}
 	var req api.AgentPackageCliImportRequest
 	body := http.MaxBytesReader(c.Writer, c.Request.Body, maxAgentCLIImportBytes)
 	if err := decodeStrictJSON(body, &req, "request body must contain one JSON object"); err != nil {
@@ -207,16 +218,23 @@ func (a *App) importAgentCliPackage(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Agent package import request is invalid")
 		return
 	}
-	auth, err := a.agentAuth.Authorize(c.Request.Context(), token, importAgentPackageAction)
-	if a.writeAgentAuthError(c, "authorize import Agent package", err) {
+	encodedArchive := strings.TrimSpace(req.ArchiveBase64)
+	if encodedArchive == "" {
+		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "archive_base64 must be valid base64-encoded ZIP bytes")
 		return
 	}
-	archiveBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(req.ArchiveBase64))
+	maxArchiveBytes := agentpackage.DefaultLimits().MaxArchiveBytes
+	// Guard decoded allocation size before base64 decoding.
+	if int64(base64.StdEncoding.DecodedLen(len(encodedArchive))) > maxArchiveBytes+2 {
+		a.writeAgentAPIError(c, http.StatusRequestEntityTooLarge, api.AgentApiErrorCodePayloadTooLarge, "Agent package archive exceeds maximum size")
+		return
+	}
+	archiveBytes, err := base64.StdEncoding.DecodeString(encodedArchive)
 	if err != nil || len(archiveBytes) == 0 {
 		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "archive_base64 must be valid base64-encoded ZIP bytes")
 		return
 	}
-	if int64(len(archiveBytes)) > agentpackage.DefaultLimits().MaxArchiveBytes {
+	if int64(len(archiveBytes)) > maxArchiveBytes {
 		a.writeAgentAPIError(c, http.StatusRequestEntityTooLarge, api.AgentApiErrorCodePayloadTooLarge, "Agent package archive exceeds maximum size")
 		return
 	}
@@ -281,7 +299,9 @@ func parsePublicAgentPackageMultipart(
 		}
 		return nil, agentpackage.ImportOptions{}, errors.New("upload must be multipart/form-data with a package file")
 	}
-	defer c.Request.MultipartForm.RemoveAll()
+	if c.Request.MultipartForm != nil {
+		defer c.Request.MultipartForm.RemoveAll()
+	}
 
 	file, header, err := c.Request.FormFile("package")
 	if err != nil {
@@ -293,6 +313,10 @@ func parsePublicAgentPackageMultipart(
 	}
 	content, err := io.ReadAll(io.LimitReader(file, limits.MaxArchiveBytes+1))
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return nil, agentpackage.ImportOptions{}, agentpackage.ErrArchiveTooLarge
+		}
 		return nil, agentpackage.ImportOptions{}, err
 	}
 	if int64(len(content)) > limits.MaxArchiveBytes {
