@@ -1116,6 +1116,7 @@ function WorkItemDrawerEditForm({
                     />
                     <Button
                       aria-label={t(vm.removeExternalLink)}
+                      data-voice-risk="never"
                       disabled={saving}
                       onClick={() =>
                         dispatch({ id: link.id, type: "removeExternalLink" })
