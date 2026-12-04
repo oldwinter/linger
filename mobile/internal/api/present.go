@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/oldwinter/linger/mobile/internal/i18n"
@@ -117,7 +118,7 @@ func PresentErrorDetail(err error) string {
 		if apiErr.IsPairingError() || apiErr.IsUnauthenticated() || apiErr.IsConflict() {
 			return ""
 		}
-		return strings.TrimSpace(apiErr.Message)
+		return redactSensitiveErrorText(strings.TrimSpace(apiErr.Message))
 	}
 	if isImplementationDetail(err) {
 		return ""
@@ -153,7 +154,30 @@ func PresentErrorDetail(err error) string {
 	if errors.As(err, &dnsErr) {
 		return ""
 	}
-	return strings.TrimSpace(err.Error())
+	return redactSensitiveErrorText(strings.TrimSpace(err.Error()))
+}
+
+var (
+	redactBearerRe    = regexp.MustCompile(`(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}`)
+	redactCookieRe    = regexp.MustCompile(`(?i)\b(teamhub_session=)[^\s;,"']+`)
+	redactCompanionRe = regexp.MustCompile(`\blmc_[A-Za-z0-9_-]{8,}\b`)
+	redactURLCredRe   = regexp.MustCompile(`\b(https?|wss?)://[^/\s:@]+:[^/\s@]+@`)
+	redactParamCredRe = regexp.MustCompile(`(?i)([?&](?:token|access_token|api_key|apikey|password|secret|code)=)[^&\s"']+`)
+)
+
+// redactSensitiveErrorText scrubs bearer tokens, session cookies, companion
+// tokens, embedded URL credentials, and sensitive query parameters from error
+// diagnostics before surfacing them in APIError or UI banners.
+func redactSensitiveErrorText(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = redactBearerRe.ReplaceAllString(s, "${1}[REDACTED]")
+	s = redactCookieRe.ReplaceAllString(s, "${1}[REDACTED]")
+	s = redactCompanionRe.ReplaceAllString(s, "[REDACTED]")
+	s = redactURLCredRe.ReplaceAllString(s, "${1}://[REDACTED]@")
+	s = redactParamCredRe.ReplaceAllString(s, "${1}[REDACTED]")
+	return s
 }
 
 // isImplementationDetail reports errors whose text describes local decoding or

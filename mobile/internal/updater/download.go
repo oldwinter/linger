@@ -81,25 +81,30 @@ func DownloadAndVerifyAPK(ctx context.Context, opts DownloadOptions) (DownloadRe
 	}
 	finalPath := TargetAPKPath(opts.CacheDir, opts.Version, opts.AssetName)
 
-	// Reuse an already-downloaded APK when its on-disk SHA-256 matches the expected digest.
+	// Reuse an already-downloaded regular APK (never following symlinks) when its
+	// on-disk SHA-256 matches the expected digest.
 	if expectedSHA != "" {
-		if info, err := os.Stat(finalPath); err == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxBytes {
-			if actual, hashErr := FileSHA256(finalPath); hashErr == nil && actual == expectedSHA {
-				if opts.OnProgress != nil {
-					opts.OnProgress(DownloadProgress{
-						DownloadedBytes: info.Size(),
-						TotalBytes:      info.Size(),
-						Percent:         100,
-					})
+		if info, err := os.Lstat(finalPath); err == nil {
+			if info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxBytes {
+				if actual, hashErr := FileSHA256(finalPath); hashErr == nil && actual == expectedSHA {
+					if opts.OnProgress != nil {
+						opts.OnProgress(DownloadProgress{
+							DownloadedBytes: info.Size(),
+							TotalBytes:      info.Size(),
+							Percent:         100,
+						})
+					}
+					return DownloadResult{
+						FilePath: finalPath,
+						SHA256:   actual,
+						Size:     info.Size(),
+						Reused:   true,
+					}, nil
 				}
-				return DownloadResult{
-					FilePath: finalPath,
-					SHA256:   actual,
-					Size:     info.Size(),
-					Reused:   true,
-				}, nil
 			}
-			_ = os.Remove(finalPath)
+			if !info.IsDir() {
+				_ = os.Remove(finalPath)
+			}
 		}
 	}
 
@@ -130,6 +135,7 @@ func DownloadAndVerifyAPK(ctx context.Context, opts DownloadOptions) (DownloadRe
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return DownloadResult{}, newUpdateError(ErrCodeNetwork, fmt.Sprintf("APK download returned HTTP %d", resp.StatusCode), nil)
 	}
 

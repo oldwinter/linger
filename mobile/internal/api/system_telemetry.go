@@ -232,17 +232,23 @@ func (c *Client) StreamLocalComputerSystemTelemetry(ctx context.Context, tenantI
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 32*1024), 1<<20)
 
-	var eventType string
-	var dataLines []string
+	const maxTelemetryEventBytes = 2 << 20
+	var (
+		eventType string
+		dataLines []string
+		dataBytes int
+	)
 	flush := func() bool {
 		if len(dataLines) == 0 {
 			eventType = ""
+			dataBytes = 0
 			return true
 		}
 		payload := strings.Join(dataLines, "\n")
 		ev := eventType
 		eventType = ""
 		dataLines = dataLines[:0]
+		dataBytes = 0
 		if ev != "" && ev != "telemetry" {
 			return true
 		}
@@ -270,13 +276,15 @@ func (c *Client) StreamLocalComputerSystemTelemetry(ctx context.Context, tenantI
 		if !ok {
 			continue
 		}
-		if strings.HasPrefix(val, " ") {
-			val = val[1:]
-		}
+		val = strings.TrimPrefix(val, " ")
 		switch field {
 		case "event":
 			eventType = val
 		case "data":
+			dataBytes += len(val) + 1
+			if dataBytes > maxTelemetryEventBytes {
+				return fmt.Errorf("api: telemetry SSE event exceeds safety limit (%d bytes)", maxTelemetryEventBytes)
+			}
 			dataLines = append(dataLines, val)
 		}
 	}

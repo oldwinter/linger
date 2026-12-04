@@ -69,6 +69,9 @@ type APIError struct {
 }
 
 func (e *APIError) Error() string {
+	if e == nil {
+		return ""
+	}
 	if e.Code != "" && e.Message != "" {
 		return fmt.Sprintf("api %d %s: %s", e.StatusCode, e.Code, e.Message)
 	}
@@ -268,22 +271,42 @@ func VerifySPKIPin(expectedFP string) func(rawCerts [][]byte, verifiedChains [][
 	expectedBytes, expectedErr := discovery.ValidateFingerprint(expectedFP)
 	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 		if expectedErr != nil {
-			return fmt.Errorf("%w: %v", ErrTLSFingerprintMismatch, expectedErr)
+			return fmt.Errorf("%w: %w", ErrTLSFingerprintMismatch, expectedErr)
 		}
 		if len(rawCerts) == 0 {
 			return fmt.Errorf("%w: peer presented no certificate", ErrTLSFingerprintMismatch)
 		}
 		leaf, err := x509.ParseCertificate(rawCerts[0])
 		if err != nil {
-			return fmt.Errorf("%w: parse leaf certificate: %v", ErrTLSFingerprintMismatch, err)
+			return fmt.Errorf("%w: parse leaf certificate: %w", ErrTLSFingerprintMismatch, err)
 		}
-		sum := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
-		if subtle.ConstantTimeCompare(sum[:], expectedBytes) != 1 {
-			gotFP := base64.RawURLEncoding.EncodeToString(sum[:])
-			return fmt.Errorf("%w: got %s, want %s", ErrTLSFingerprintMismatch, gotFP, expectedFP)
-		}
-		return nil
+		return verifyLeafSPKI(leaf, expectedBytes, expectedFP)
 	}
+}
+
+// VerifySPKIConnection returns a tls.Config.VerifyConnection verifier that checks
+// the leaf certificate's SubjectPublicKeyInfo SHA-256 on both fresh and resumed
+// TLS sessions using constant-time comparison.
+func VerifySPKIConnection(expectedFP string) func(cs tls.ConnectionState) error {
+	expectedBytes, expectedErr := discovery.ValidateFingerprint(expectedFP)
+	return func(cs tls.ConnectionState) error {
+		if expectedErr != nil {
+			return fmt.Errorf("%w: %w", ErrTLSFingerprintMismatch, expectedErr)
+		}
+		if len(cs.PeerCertificates) == 0 {
+			return fmt.Errorf("%w: peer presented no certificate", ErrTLSFingerprintMismatch)
+		}
+		return verifyLeafSPKI(cs.PeerCertificates[0], expectedBytes, expectedFP)
+	}
+}
+
+func verifyLeafSPKI(leaf *x509.Certificate, expectedBytes []byte, expectedFP string) error {
+	sum := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+	if subtle.ConstantTimeCompare(sum[:], expectedBytes) != 1 {
+		gotFP := base64.RawURLEncoding.EncodeToString(sum[:])
+		return fmt.Errorf("%w: got %s, want %s", ErrTLSFingerprintMismatch, gotFP, expectedFP)
+	}
+	return nil
 }
 
 // NewClient constructs a configured API client supporting Companion/Direct HTTP
@@ -399,9 +422,23 @@ func sameOriginURL(reqURL *url.URL, rawBase string) bool {
 }
 
 func validateEndpointPolicy(rawURL string, allowPlainHTTP bool) error {
+	for i := 0; i < len(rawURL); i++ {
+		if rawURL[i] <= 0x20 || rawURL[i] == 0x7f {
+			return fmt.Errorf("api: invalid URL %q: contains control or whitespace characters", redactSensitiveErrorText(rawURL))
+		}
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return fmt.Errorf("api: invalid URL %q: %w", rawURL, err)
+		return fmt.Errorf("api: invalid URL %q: %w", redactSensitiveErrorText(rawURL), err)
+	}
+	if u.User != nil {
+		return errors.New("api: endpoint URL must not contain embedded credentials")
+	}
+	if u.Host == "" || strings.TrimSpace(u.Hostname()) == "" {
+		return errors.New("api: endpoint URL must specify a host")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("api: endpoint base URL must not contain query or fragment")
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "https":
@@ -424,12 +461,14 @@ func newPinnedTransport(spkiFingerprint string) *http.Transport {
 	if spkiFingerprint != "" {
 		// Pin the leaf SubjectPublicKeyInfo SHA-256 directly over TLS 1.3.
 		// InsecureSkipVerify disables default CA chain validation because
-		// Desktop issues a self-signed per-host certificate; VerifyPeerCertificate
-		// enforces exact constant-time SPKI pin validation on every handshake.
+		// Desktop issues a self-signed per-host certificate; VerifyConnection
+		// enforces exact constant-time SPKI pin validation on both fresh and
+		// resumed handshakes.
 		tr.TLSClientConfig = &tls.Config{
 			MinVersion:            tls.VersionTLS13,
-			InsecureSkipVerify:    true, //nolint:gosec // Enforced via VerifyPeerCertificate SPKI pin
+			InsecureSkipVerify:    true, //nolint:gosec // Enforced via VerifyConnection and VerifyPeerCertificate SPKI pin
 			VerifyPeerCertificate: VerifySPKIPin(spkiFingerprint),
+			VerifyConnection:      VerifySPKIConnection(spkiFingerprint),
 		}
 	} else {
 		tr.TLSClientConfig = &tls.Config{
@@ -441,12 +480,20 @@ func newPinnedTransport(spkiFingerprint string) *http.Transport {
 
 // CloseIdleConnections releases idle HTTP connections.
 func (c *Client) CloseIdleConnections() {
+	if c == nil || c.transport == nil {
+		return
+	}
 	c.transport.CloseIdleConnections()
 }
 
 // Close releases idle HTTP connections and terminates any live Noise_XK Relay session.
 func (c *Client) Close() error {
-	c.transport.CloseIdleConnections()
+	if c == nil {
+		return nil
+	}
+	if c.transport != nil {
+		c.transport.CloseIdleConnections()
+	}
 	if c.relayTransport != nil {
 		return c.relayTransport.Close()
 	}
@@ -629,6 +676,29 @@ func (c *Client) buildRequest(ctx context.Context, method, fullURL string, body 
 	return req, nil
 }
 
+func (c *Client) resolveRequestURL(path string) (string, error) {
+	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || strings.HasPrefix(path, "/\\") {
+		return "", fmt.Errorf("api: request path must be an absolute path starting with '/' (got %q)", redactSensitiveErrorText(path))
+	}
+	for i := 0; i < len(path); i++ {
+		if path[i] < 0x20 || path[i] == 0x7f {
+			return "", errors.New("api: request path contains control characters")
+		}
+	}
+	base := c.BaseURL()
+	fullURL := base + path
+	parsed, err := url.Parse(fullURL)
+	if err != nil || !sameOriginURL(parsed, base) {
+		return "", errors.New("api: request path escaped client origin")
+	}
+	return fullURL, nil
+}
+
+const (
+	maxJSONResponseBytes  int64 = 16 << 20
+	maxBytesResponseBytes int64 = 32 << 20
+)
+
 // DoJSON sends a JSON HTTP request and decodes the response into out (if non-nil).
 func (c *Client) DoJSON(ctx context.Context, method, path string, reqBody any, out any) error {
 	return c.DoJSONWithHeaders(ctx, method, path, reqBody, nil, out)
@@ -650,7 +720,10 @@ func (c *Client) DoJSONWithHeaders(ctx context.Context, method, path string, req
 		mergedHeaders["Content-Type"] = "application/json"
 	}
 
-	fullURL := c.BaseURL() + path
+	fullURL, err := c.resolveRequestURL(path)
+	if err != nil {
+		return err
+	}
 	req, err := c.buildRequest(ctx, method, fullURL, bodyReader, mergedHeaders)
 	if err != nil {
 		return err
@@ -673,9 +746,12 @@ func (c *Client) DoJSONWithHeaders(ctx context.Context, method, path string, req
 		c.captureSessionCookie(resp)
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxJSONResponseBytes+1))
 	if err != nil {
 		return fmt.Errorf("api: read response: %w", err)
+	}
+	if int64(len(raw)) > maxJSONResponseBytes {
+		return fmt.Errorf("api: response exceeds maximum allowed size (%d bytes)", maxJSONResponseBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return parseAPIError(resp.StatusCode, raw)
@@ -692,7 +768,11 @@ func (c *Client) DoJSONWithHeaders(ctx context.Context, method, path string, req
 // DoBytes performs an authenticated GET (or specified method) and returns raw
 // bytes and Content-Type (used for screenshots, avatars, and document downloads).
 func (c *Client) DoBytes(ctx context.Context, method, path string, body io.Reader, headers map[string]string) ([]byte, string, error) {
-	req, err := c.buildRequest(ctx, method, c.BaseURL()+path, body, headers)
+	fullURL, err := c.resolveRequestURL(path)
+	if err != nil {
+		return nil, "", err
+	}
+	req, err := c.buildRequest(ctx, method, fullURL, body, headers)
 	if err != nil {
 		return nil, "", err
 	}
@@ -709,9 +789,12 @@ func (c *Client) DoBytes(ctx context.Context, method, path string, body io.Reade
 	c.lastRTT = rtt
 	c.mu.Unlock()
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytesResponseBytes+1))
 	if err != nil {
 		return nil, "", err
+	}
+	if int64(len(data)) > maxBytesResponseBytes {
+		return nil, "", fmt.Errorf("api: binary response exceeds maximum allowed size (%d bytes)", maxBytesResponseBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, "", parseAPIError(resp.StatusCode, data)
@@ -722,7 +805,11 @@ func (c *Client) DoBytes(ctx context.Context, method, path string, body io.Reade
 // OpenSSE opens a long-lived Server-Sent Events stream using the shared TLS-pinned
 // transport without the request timeout.
 func (c *Client) OpenSSE(ctx context.Context, path string) (*http.Response, error) {
-	req, err := c.buildRequest(ctx, http.MethodGet, c.BaseURL()+path, nil, map[string]string{
+	fullURL, err := c.resolveRequestURL(path)
+	if err != nil {
+		return nil, err
+	}
+	req, err := c.buildRequest(ctx, http.MethodGet, fullURL, nil, map[string]string{
 		"Accept":        "text/event-stream",
 		"Cache-Control": "no-cache",
 	})
@@ -756,11 +843,13 @@ func parseAPIError(statusCode int, raw []byte) *APIError {
 	}
 	if err := json.Unmarshal(raw, &envelope); err == nil && envelope.Error != nil {
 		envelope.Error.StatusCode = statusCode
+		envelope.Error.Message = redactSensitiveErrorText(envelope.Error.Message)
 		return envelope.Error
 	}
-	msg := strings.TrimSpace(string(raw))
-	if len(msg) > 240 {
-		msg = msg[:240]
+	msg := redactSensitiveErrorText(strings.TrimSpace(string(raw)))
+	runes := []rune(msg)
+	if len(runes) > 240 {
+		msg = string(runes[:240])
 	}
 	return &APIError{
 		StatusCode: statusCode,

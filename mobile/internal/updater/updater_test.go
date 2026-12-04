@@ -727,3 +727,275 @@ func TestOnAppResumedAutoInstallsAfterExternalPermissionGrant(t *testing.T) {
 		t.Fatalf("expected auto-install on resume, got %d installs", len(plat.installedPaths))
 	}
 }
+
+func TestValidateURLAndHTTPSRedirectDowngradeRejection(t *testing.T) {
+	badURLs := []string{
+		"",
+		"https://",
+		"https:///path/app.apk",
+		"https://user:pass@github.com/oldwinter/linger/releases/download/v1.0.0/app.apk",
+		"https://github.com/app.apk\r\nX-Injected: 1",
+		"https://github.com/app with space.apk",
+		"javascript:alert(1)",
+		"file:///etc/passwd",
+		"http://github.com/app.apk",
+	}
+	for _, raw := range badURLs {
+		if err := ValidateURL(raw, false); CodeOf(err) != ErrCodeInsecureURL {
+			t.Errorf("ValidateURL(%q, false) = %v (code=%q), want insecure_url", raw, err, CodeOf(err))
+		}
+	}
+	// Even with allowHTTP=true, empty host, userinfo, and control chars must be rejected.
+	for _, raw := range []string{"http://", "http://user:secret@127.0.0.1/app.apk", "http://127.0.0.1/a\nb"} {
+		if err := ValidateURL(raw, true); CodeOf(err) != ErrCodeInsecureURL {
+			t.Errorf("ValidateURL(%q, true) = %v, want insecure_url", raw, err)
+		}
+	}
+
+	// HTTPS -> HTTP redirect downgrade must be rejected even when AllowHTTP is true.
+	plainTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("downgraded-apk-bytes"))
+	}))
+	defer plainTarget.Close()
+
+	tlsRedirector := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plainTarget.URL+"/app.apk", http.StatusFound)
+	}))
+	defer tlsRedirector.Close()
+
+	_, err := DownloadAndVerifyAPK(context.Background(), DownloadOptions{
+		Client:    tlsRedirector.Client(),
+		URL:       tlsRedirector.URL + "/app.apk",
+		AssetName: "app.apk",
+		Version:   "0.6.0",
+		CacheDir:  t.TempDir(),
+		AllowHTTP: true,
+	})
+	if CodeOf(err) != ErrCodeInsecureURL {
+		t.Fatalf("expected ErrCodeInsecureURL on HTTPS->HTTP redirect downgrade, got %v", err)
+	}
+
+	// Malicious html_url in release JSON falls back to DefaultReleasePageURL.
+	var srvURL string
+	badHTMLSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name": "v0.6.0",
+			"html_url": "javascript:alert(1)",
+			"assets": []map[string]any{
+				{"name": "LingerX-0.6.0-android-arm64.apk", "size": 10, "browser_download_url": srvURL + "/apk"},
+			},
+		})
+	}))
+	defer badHTMLSrv.Close()
+	srvURL = badHTMLSrv.URL
+
+	res, err := FetchLatestRelease(context.Background(), nil, badHTMLSrv.URL, "0.5.0", "", nil, []string{"arm64-v8a"}, true, true)
+	if err != nil {
+		t.Fatalf("FetchLatestRelease: %v", err)
+	}
+	if res.Release.HTMLURL != DefaultReleasePageURL {
+		t.Fatalf("HTMLURL = %q, want %q", res.Release.HTMLURL, DefaultReleasePageURL)
+	}
+}
+
+func TestParseSHA256SumsPathTraversalDuplicatesAndLongLines(t *testing.T) {
+	hashA := strings.Repeat("a", 64)
+	hashB := strings.Repeat("b", 64)
+
+	// Path traversal and subdirectory entries must NEVER match a bare asset name.
+	traversalSums := fmt.Sprintf(`
+%s  ../evil/LingerX-0.4.0-android-arm64.apk
+%s  nested/LingerX-0.4.0-android-arm64.apk
+%s  ..\LingerX-0.4.0-android-arm64.apk
+`, hashA, hashA, hashA)
+	if got, ok := ParseSHA256Sums(traversalSums, "LingerX-0.4.0-android-arm64.apk"); ok {
+		t.Fatalf("expected path-traversal checksum entries rejected, got %q", got)
+	}
+	// Asset names containing path traversal must also be rejected.
+	if got, ok := ParseSHA256Sums(hashA+"  LingerX.apk\n", "../LingerX.apk"); ok {
+		t.Fatalf("expected traversal assetName rejected, got %q", got)
+	}
+
+	// Conflicting duplicate entries for the same asset must fail closed.
+	conflicting := fmt.Sprintf("%s  LingerX-0.4.0-android-arm64.apk\n%s  ./LingerX-0.4.0-android-arm64.apk\n", hashA, hashB)
+	if got, ok := ParseSHA256Sums(conflicting, "LingerX-0.4.0-android-arm64.apk"); ok {
+		t.Fatalf("expected conflicting duplicate checksums rejected, got %q", got)
+	}
+
+	// Identical duplicate entries (different hex case) succeed cleanly.
+	identical := fmt.Sprintf("%s  LingerX-0.4.0-android-arm64.apk\n%s *./LingerX-0.4.0-android-arm64.apk\n", strings.ToUpper(hashA), hashA)
+	if got, ok := ParseSHA256Sums(identical, "LingerX-0.4.0-android-arm64.apk"); !ok || got != hashA {
+		t.Fatalf("expected identical duplicates accepted, got (%q, %v)", got, ok)
+	}
+
+	// Entries following a >64 KiB comment line must still be parsed.
+	longComment := "# " + strings.Repeat("x", 80*1024) + "\n" + hashB + "  LingerX-0.4.0-android-arm64.apk\n"
+	if got, ok := ParseSHA256Sums(longComment, "LingerX-0.4.0-android-arm64.apk"); !ok || got != hashB {
+		t.Fatalf("expected entry after >64KiB line parsed, got (%q, %v)", got, ok)
+	}
+}
+
+func TestDownloadAndVerifyAPKRejectsSymlinkReuse(t *testing.T) {
+	apkBytes := []byte("real-verified-apk-payload")
+	apkDigest := sha256Hex(apkBytes)
+
+	var dlCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		dlCount.Add(1)
+		_, _ = w.Write(apkBytes)
+	}))
+	defer srv.Close()
+
+	cacheDir := t.TempDir()
+	outsideFile := filepath.Join(t.TempDir(), "outside.apk")
+	if err := os.WriteFile(outsideFile, apkBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(UpdatesDir(cacheDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := TargetAPKPath(cacheDir, "0.6.1", "LingerX-0.6.1-android-arm64.apk")
+	if err := os.Symlink(outsideFile, target); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	res, err := DownloadAndVerifyAPK(context.Background(), DownloadOptions{
+		URL:            srv.URL + "/apk",
+		AssetName:      "LingerX-0.6.1-android-arm64.apk",
+		Version:        "0.6.1",
+		ExpectedSHA256: apkDigest,
+		CacheDir:       cacheDir,
+		AllowHTTP:      true,
+	})
+	if err != nil {
+		t.Fatalf("DownloadAndVerifyAPK: %v", err)
+	}
+	if res.Reused || dlCount.Load() != 1 {
+		t.Fatalf("symlink must not be reused; reused=%v dlCount=%d", res.Reused, dlCount.Load())
+	}
+	info, err := os.Lstat(target)
+	if err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("expected regular file after replacing symlink, got info=%v err=%v", info, err)
+	}
+}
+
+func TestManagerConcurrentCheckDownloadSkipAndPrefsRaceSafe(t *testing.T) {
+	apkBytes := bytes.Repeat([]byte("APK-RACE-SAFE-PAYLOAD-"), 512)
+	apkDigest := sha256Hex(apkBytes)
+
+	var (
+		dlCount    atomic.Int32
+		checkCount atomic.Int32
+		serverURL  string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest":
+			checkCount.Add(1)
+			time.Sleep(15 * time.Millisecond)
+			w.Header().Set("ETag", `"etag-race"`)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v0.9.0",
+				"html_url": "https://github.com/oldwinter/linger/releases/tag/v0.9.0",
+				"assets": []map[string]any{
+					{"name": "LingerX-0.9.0-android-arm64.apk", "size": len(apkBytes), "browser_download_url": serverURL + "/apk"},
+					{"name": "SHA256SUMS.txt", "size": 100, "browser_download_url": serverURL + "/sums"},
+				},
+			})
+		case "/sums":
+			_, _ = fmt.Fprintf(w, "%s  LingerX-0.9.0-android-arm64.apk\n", apkDigest)
+		case "/apk":
+			dlCount.Add(1)
+			time.Sleep(25 * time.Millisecond)
+			_, _ = w.Write(apkBytes)
+		}
+	}))
+	defer srv.Close()
+	serverURL = srv.URL
+
+	cacheDir := t.TempDir()
+	var prefsMu sync.Mutex
+	prefs := config.UpdatePreferences{}
+	plat := &fakePlatform{
+		appInfo: AppInfo{
+			VersionName:    "0.3.1",
+			PrimaryABI:     "arm64-v8a",
+			SupportedABIs:  []string{"arm64-v8a"},
+			CacheDir:       cacheDir,
+			CanSelfInstall: true,
+		},
+		canInstall: true,
+	}
+	mgr := NewManager(Options{
+		Platform:          plat,
+		EndpointURL:       srv.URL + "/releases/latest",
+		AllowInsecureHTTP: true,
+		CacheDir:          cacheDir,
+		LoadPrefs: func() config.UpdatePreferences {
+			prefsMu.Lock()
+			defer prefsMu.Unlock()
+			return prefs
+		},
+		SavePrefs: func(p config.UpdatePreferences) error {
+			time.Sleep(2 * time.Millisecond)
+			prefsMu.Lock()
+			prefs = p
+			prefsMu.Unlock()
+			return nil
+		},
+	})
+
+	// 1. Concurrent CheckBackground + CheckNow must serialize without overlapping HTTP checks.
+	var checkWG sync.WaitGroup
+	for range 6 {
+		checkWG.Add(1)
+		go func() {
+			defer checkWG.Done()
+			mgr.CheckBackground(context.Background())
+		}()
+	}
+	checkWG.Wait()
+	if snap := mgr.Snapshot(); snap.Status != StatusAvailable || snap.Release == nil || snap.Release.Version != "0.9.0" {
+		t.Fatalf("unexpected snapshot after concurrent checks: %+v", snap)
+	}
+	if got := checkCount.Load(); got != 1 {
+		t.Fatalf("expected 1 serialized release check, got %d", got)
+	}
+
+	// 2. Concurrent DownloadAndInstall calls must NOT run duplicate downloads.
+	var dlWG sync.WaitGroup
+	for range 6 {
+		dlWG.Add(1)
+		go func() {
+			defer dlWG.Done()
+			mgr.DownloadAndInstall(context.Background())
+		}()
+	}
+	dlWG.Wait()
+	if got := dlCount.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 APK download across concurrent DownloadAndInstall calls, got %d", got)
+	}
+	if snap := mgr.Snapshot(); snap.Status != StatusReadyToInstall {
+		t.Fatalf("expected StatusReadyToInstall, got %+v", snap)
+	}
+
+	// 3. Concurrent SkipCurrentRelease + SetAutoCheckEnabled must preserve both preference writes.
+	var prefWG sync.WaitGroup
+	prefWG.Add(2)
+	go func() {
+		defer prefWG.Done()
+		_ = mgr.SkipCurrentRelease()
+	}()
+	go func() {
+		defer prefWG.Done()
+		_ = mgr.SetAutoCheckEnabled(false)
+	}()
+	prefWG.Wait()
+
+	prefsMu.Lock()
+	finalPrefs := prefs
+	prefsMu.Unlock()
+	if finalPrefs.SkippedVersion != "0.9.0" || !finalPrefs.AutoCheckDisabled {
+		t.Fatalf("lost preference update under concurrent writes: %+v", finalPrefs)
+	}
+}

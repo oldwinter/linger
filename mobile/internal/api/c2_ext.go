@@ -548,6 +548,8 @@ func (c *Client) UploadTenantDocument(ctx context.Context, tenantID, filename, r
 	if mediaType == "" {
 		mediaType = "application/octet-stream"
 	}
+	safeFilename := sanitizeMultipartHeaderValue(filename)
+	safeMediaType := sanitizeMultipartHeaderValue(mediaType)
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	if err := mw.WriteField("filename", filename); err != nil {
@@ -556,7 +558,7 @@ func (c *Client) UploadTenantDocument(ctx context.Context, tenantID, filename, r
 	if err := mw.WriteField("representation_format", reprFormat); err != nil {
 		return Document{}, err
 	}
-	if err := mw.WriteField("media_type", mediaType); err != nil {
+	if err := mw.WriteField("media_type", safeMediaType); err != nil {
 		return Document{}, err
 	}
 	if parentID != nil && *parentID != "" {
@@ -565,8 +567,8 @@ func (c *Client) UploadTenantDocument(ctx context.Context, tenantID, filename, r
 		}
 	}
 	h := make(textproto.MIMEHeader)
-	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="content"; filename="%s"`, strings.ReplaceAll(filename, `"`, `_`)))
-	h.Set("Content-Type", mediaType)
+	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="content"; filename="%s"`, safeFilename))
+	h.Set("Content-Type", safeMediaType)
 	part, err := mw.CreatePart(h)
 	if err != nil {
 		return Document{}, err

@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Captures 48 kHz mono PCM16 using VOICE_COMMUNICATION with hardware AEC & NS.
  */
 class VoiceMicPlugin : MyGoPlugin {
+    private val stateLock = Any()
     private val running = AtomicBoolean(false)
     private var worker: Thread? = null
     private var recorder: AudioRecord? = null
@@ -40,92 +41,100 @@ class VoiceMicPlugin : MyGoPlugin {
     }
 
     private fun startCapture(rate: Int, channels: Int, frameSamples: Int, reply: PluginReply) {
-        stopCapture()
+        synchronized(stateLock) {
+            stopCaptureLocked()
 
-        val ctx = PluginHost.context
-        if (ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            reply.failure(PluginFailure("PermissionDenied", "RECORD_AUDIO permission not granted"))
-            return
-        }
-
-        val channelConfig = if (channels == 2) AudioFormat.CHANNEL_IN_STEREO else AudioFormat.CHANNEL_IN_MONO
-        val minBuf = AudioRecord.getMinBufferSize(rate, channelConfig, AudioFormat.ENCODING_PCM_16BIT)
-        val frameBytes = frameSamples * channels * 2
-        if (minBuf <= 0) {
-            reply.failure(PluginFailure("AudioUnavailable", "Unsupported AudioRecord format ($minBuf)"))
-            return
-        }
-
-        try {
-            val rec = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                rate,
-                channelConfig,
-                AudioFormat.ENCODING_PCM_16BIT,
-                maxOf(minBuf, frameBytes * 4)
-            )
-            if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                rec.release()
-                reply.failure(PluginFailure("CaptureError", "AudioRecord failed to initialize"))
-                return
+            val ctx = PluginHost.context
+            if (ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                reply.failure(PluginFailure("PermissionDenied", "RECORD_AUDIO permission not granted"))
+                return@synchronized
             }
 
-            if (AcousticEchoCanceler.isAvailable()) {
-                aec = AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true }
-            }
-            if (NoiseSuppressor.isAvailable()) {
-                ns = NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true }
+            val channelConfig = if (channels == 2) AudioFormat.CHANNEL_IN_STEREO else AudioFormat.CHANNEL_IN_MONO
+            val minBuf = AudioRecord.getMinBufferSize(rate, channelConfig, AudioFormat.ENCODING_PCM_16BIT)
+            val frameBytes = frameSamples * channels * 2
+            if (minBuf <= 0) {
+                reply.failure(PluginFailure("AudioUnavailable", "Unsupported AudioRecord format ($minBuf)"))
+                return@synchronized
             }
 
-            recorder = rec
-            running.set(true)
-            rec.startRecording()
-
-            val t = Thread({
-                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-                val buf = ByteArray(frameBytes)
-                while (running.get()) {
-                    var offset = 0
-                    while (offset < frameBytes && running.get()) {
-                        val read = rec.read(buf, offset, frameBytes - offset)
-                        if (read < 0) {
-                            if (running.getAndSet(false)) {
-                                PluginHost.emit(
-                                    "linger_voice_mic",
-                                    "error",
-                                    JSONObject().put("code", "Interrupted").put("message", "AudioRecord read failed ($read)")
-                                )
-                            }
-                            return@Thread
-                        }
-                        if (read == 0) continue
-                        offset += read
-                    }
-                    if (!running.get() || offset < frameBytes) break
-                    val encoded = Base64.encodeToString(buf, Base64.NO_WRAP)
-                    PluginHost.emit(
-                        "linger_voice_mic",
-                        "frame",
-                        JSONObject()
-                            .put("pcm", encoded)
-                            .put("rate", rate)
-                            .put("channels", channels)
-                    )
+            try {
+                val rec = AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    rate,
+                    channelConfig,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    maxOf(minBuf, frameBytes * 4)
+                )
+                if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                    rec.release()
+                    reply.failure(PluginFailure("CaptureError", "AudioRecord failed to initialize"))
+                    return@synchronized
                 }
-            }, "linger-voice-mic")
-            worker = t
-            t.start()
-            reply.success(null)
-        } catch (e: SecurityException) {
-            stopCapture()
-            reply.failure(PluginFailure("PermissionDenied", e.message ?: "Microphone permission denied"))
-        } catch (e: Exception) {
-            stopCapture()
-            reply.failure(PluginFailure("CaptureError", e.message ?: e.toString()))
+
+                if (AcousticEchoCanceler.isAvailable()) {
+                    aec = AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true }
+                }
+                if (NoiseSuppressor.isAvailable()) {
+                    ns = NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true }
+                }
+
+                recorder = rec
+                running.set(true)
+                rec.startRecording()
+
+                val t = Thread({
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+                    val buf = ByteArray(frameBytes)
+                    while (running.get()) {
+                        var offset = 0
+                        while (offset < frameBytes && running.get()) {
+                            val read = rec.read(buf, offset, frameBytes - offset)
+                            if (read < 0) {
+                                if (running.getAndSet(false)) {
+                                    PluginHost.emit(
+                                        "linger_voice_mic",
+                                        "error",
+                                        JSONObject().put("code", "Interrupted").put("message", "AudioRecord read failed ($read)")
+                                    )
+                                }
+                                return@Thread
+                            }
+                            if (read == 0) continue
+                            offset += read
+                        }
+                        if (!running.get() || offset < frameBytes) break
+                        val encoded = Base64.encodeToString(buf, Base64.NO_WRAP)
+                        PluginHost.emit(
+                            "linger_voice_mic",
+                            "frame",
+                            JSONObject()
+                                .put("pcm", encoded)
+                                .put("rate", rate)
+                                .put("channels", channels)
+                        )
+                    }
+                }, "linger-voice-mic")
+                worker = t
+                t.start()
+                reply.success(null)
+            } catch (e: SecurityException) {
+                stopCaptureLocked()
+                reply.failure(PluginFailure("PermissionDenied", e.message ?: "Microphone permission denied"))
+            } catch (e: Exception) {
+                stopCaptureLocked()
+                reply.failure(PluginFailure("CaptureError", e.message ?: e.toString()))
+            }
         }
     }
 
     private fun stopCapture() {
+        synchronized(stateLock) {
+            stopCaptureLocked()
+        }
+    }
+
+    private fun stopCaptureLocked() {
         running.set(false)
         val rec = recorder
         recorder = null

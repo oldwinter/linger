@@ -342,6 +342,9 @@ func AutoDiscoverLocalBridge(ctx context.Context, candidates ...BridgeCandidate)
 	attempts := make([]BridgeProbeAttempt, len(outcomes))
 	for i := range outcomes {
 		attempts[i] = outcomes[i].attempt
+		if i != winnerIdx && outcomes[i].engine != nil {
+			outcomes[i].engine.Close()
+		}
 	}
 	if winnerIdx >= 0 {
 		win := outcomes[winnerIdx]

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -97,9 +98,18 @@ func NormalizeModelState(raw string) (ModelState, bool) {
 // ValidateLoopbackBridgeURL ensures rawURL targets loopback (127.0.0.1, ::1,
 // localhost) or a unix:// socket path. Empty rawURL is allowed (disables bridge).
 func ValidateLoopbackBridgeURL(rawURL string) (string, error) {
-	uStr := strings.TrimRight(strings.TrimSpace(rawURL), "/")
-	if uStr == "" {
+	trimmed := strings.Trim(rawURL, " ")
+	if trimmed == "" {
 		return "", nil
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+			return "", ErrBridgeNotLoopback
+		}
+	}
+	uStr := strings.TrimRight(trimmed, "/")
+	if uStr == "" {
+		return "", ErrBridgeNotLoopback
 	}
 	if strings.HasPrefix(strings.ToLower(uStr), "unix://") {
 		sock := strings.TrimSpace(uStr[len("unix://"):])
@@ -115,7 +125,7 @@ func ValidateLoopbackBridgeURL(rawURL string) (string, error) {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return "", ErrBridgeNotLoopback
 	}
-	if u.User != nil {
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return "", ErrBridgeNotLoopback
 	}
 	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
@@ -203,6 +213,14 @@ func dialLoopbackOnly(ctx context.Context, network, addr string) (net.Conn, erro
 		}
 	}
 	return nil, ErrBridgeNotLoopback
+}
+
+// Close releases idle HTTP/Unix-socket connections held by this bridge engine.
+func (e *LocalBridgeEngine) Close() {
+	if e == nil || e.httpClient == nil {
+		return
+	}
+	e.httpClient.CloseIdleConnections()
 }
 
 // SetBearerToken configures or clears the optional per-process Bearer token.
@@ -542,6 +560,7 @@ func (e *LocalBridgeEngine) GenerateText(ctx context.Context, req TextRequest) (
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return TextResponse{}, fmt.Errorf("edgemodel: bridge generate HTTP %d", resp.StatusCode)
 	}
 	var out struct {
@@ -593,6 +612,7 @@ func (e *LocalBridgeEngine) Embed(ctx context.Context, texts []string) ([][]floa
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("edgemodel: bridge embed HTTP %d", resp.StatusCode)
 	}
 	var out struct {
@@ -608,14 +628,30 @@ func (e *LocalBridgeEngine) Embed(ctx context.Context, texts []string) ([][]floa
 		return nil, fmt.Errorf("edgemodel: bridge returned %d embeddings for %d inputs", len(out.Data), len(texts))
 	}
 	vecs := make([][]float32, len(texts))
+	seen := make([]bool, len(texts))
+	expectedDim := 0
 	for i, item := range out.Data {
 		idx := item.Index
 		if idx < 0 || idx >= len(vecs) {
 			idx = i
 		}
+		if seen[idx] {
+			return nil, fmt.Errorf("edgemodel: bridge returned duplicate embedding index %d", idx)
+		}
 		if len(item.Embedding) == 0 {
 			return nil, errors.New("edgemodel: bridge returned empty embedding vector")
 		}
+		if expectedDim == 0 {
+			expectedDim = len(item.Embedding)
+		} else if len(item.Embedding) != expectedDim {
+			return nil, fmt.Errorf("edgemodel: bridge returned mismatched embedding dimensions (%d vs %d)", len(item.Embedding), expectedDim)
+		}
+		for _, v := range item.Embedding {
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				return nil, errors.New("edgemodel: bridge returned non-finite embedding value")
+			}
+		}
+		seen[idx] = true
 		vecs[idx] = item.Embedding
 	}
 	return vecs, nil

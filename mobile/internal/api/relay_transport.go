@@ -313,6 +313,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 	}
 
 	directHTTP := &http.Client{Transport: c.transport, Timeout: c.http.Timeout, CheckRedirect: disallowRedirects}
+	var probedRelayEP string
 
 	res, err := discovery.ResolveThreeTierEndpoint(
 		ctx,
@@ -330,9 +331,7 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 					return err
 				}
 				if ep != "" {
-					c.mu.Lock()
-					c.activeEndpoint = ep
-					c.mu.Unlock()
+					probedRelayEP = ep
 				}
 				return nil
 			}
@@ -364,7 +363,11 @@ func (c *Client) probeThreeTier(ctx context.Context, lanTimeout time.Duration) (
 		if c.baseURL == "" {
 			c.baseURL = "https://mobile.invalid"
 		}
-		if _, ep := relayTr.ActiveRoute(); ep != "" {
+		ep := probedRelayEP
+		if _, activeEP := relayTr.ActiveRoute(); activeEP != "" {
+			ep = activeEP
+		}
+		if ep != "" {
 			res.Target.URL = ep
 			c.activeEndpoint = ep
 		}

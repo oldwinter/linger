@@ -13,6 +13,12 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+const (
+	pluginID            = "linger_qr_scanner"
+	maxPendingSessionID = 64
+	maxDisposedIDs      = 256
+)
+
 type nativeReadyEvent struct {
 	ID       int  `json:"id"`
 	HasTorch bool `json:"hasTorch"`
@@ -40,31 +46,27 @@ type queuedNativeEvent struct {
 }
 
 type nativeEventRouter struct {
+	wireOnce sync.Once
 	mu       sync.Mutex
-	wired    bool
 	handlers map[int]SessionCallbacks
 	pending  map[int][]queuedNativeEvent
+	disposed map[int]struct{}
 }
 
 var defaultRouter = &nativeEventRouter{
 	handlers: map[int]SessionCallbacks{},
 	pending:  map[int][]queuedNativeEvent{},
+	disposed: map[int]struct{}{},
 }
 
 func (r *nativeEventRouter) ensureWired() {
-	r.mu.Lock()
-	if r.wired {
-		r.mu.Unlock()
-		return
-	}
-	r.wired = true
-	r.mu.Unlock()
-
-	p := mygo.Native(pluginID)
-	p.On("ready", func(data []byte) { r.dispatch("ready", data) })
-	p.On("qr", func(data []byte) { r.dispatch("qr", data) })
-	p.On("permission_denied", func(data []byte) { r.dispatch("permission_denied", data) })
-	p.On("error", func(data []byte) { r.dispatch("error", data) })
+	r.wireOnce.Do(func() {
+		p := mygo.Native(pluginID)
+		p.On("ready", func(data []byte) { r.dispatch("ready", data) })
+		p.On("qr", func(data []byte) { r.dispatch("qr", data) })
+		p.On("permission_denied", func(data []byte) { r.dispatch("permission_denied", data) })
+		p.On("error", func(data []byte) { r.dispatch("error", data) })
+	})
 }
 
 func (r *nativeEventRouter) dispatch(kind string, data []byte) {
@@ -77,11 +79,18 @@ func (r *nativeEventRouter) dispatch(kind string, data []byte) {
 	r.mu.Lock()
 	cb, ok := r.handlers[envelope.ID]
 	if !ok {
-		// Buffer early native events emitted before NewPluginView returns pv.ID.
-		cp := append([]byte(nil), data...)
-		q := r.pending[envelope.ID]
-		if len(q) < 16 {
-			r.pending[envelope.ID] = append(q, queuedNativeEvent{kind: kind, data: cp})
+		if _, wasDisposed := r.disposed[envelope.ID]; wasDisposed {
+			r.mu.Unlock()
+			return
+		}
+		// Buffer early native events emitted before NewPluginView returns pv.ID,
+		// bounded to prevent unbounded map growth from stray view IDs.
+		if _, exists := r.pending[envelope.ID]; exists || len(r.pending) < maxPendingSessionID {
+			q := r.pending[envelope.ID]
+			if len(q) < 16 {
+				cp := append([]byte(nil), data...)
+				r.pending[envelope.ID] = append(q, queuedNativeEvent{kind: kind, data: cp})
+			}
 		}
 		r.mu.Unlock()
 		return
@@ -92,6 +101,7 @@ func (r *nativeEventRouter) dispatch(kind string, data []byte) {
 
 func (r *nativeEventRouter) register(id int, cb SessionCallbacks) {
 	r.mu.Lock()
+	delete(r.disposed, id)
 	r.handlers[id] = cb
 	queued := r.pending[id]
 	delete(r.pending, id)
@@ -106,6 +116,10 @@ func (r *nativeEventRouter) unregister(id int) {
 	r.mu.Lock()
 	delete(r.handlers, id)
 	delete(r.pending, id)
+	if len(r.disposed) >= maxDisposedIDs {
+		clear(r.disposed)
+	}
+	r.disposed[id] = struct{}{}
 	r.mu.Unlock()
 }
 

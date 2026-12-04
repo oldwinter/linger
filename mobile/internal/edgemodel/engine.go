@@ -40,6 +40,7 @@ type EdgeModel struct {
 	prefs              config.EdgeAIPreferences
 	builtin            *BuiltinEngine
 	bridge             Engine
+	bridgeGen          uint64
 	bridgeURL          string
 	bridgeReachable    bool
 	bridgeBackend      BackendKind
@@ -76,11 +77,18 @@ func (m *EdgeModel) SetTelemetryProvider(p TelemetryProvider) {
 	m.telemetry = p
 }
 
+func closeBridgeIfLocal(eng Engine) {
+	if lb, ok := eng.(*LocalBridgeEngine); ok && lb != nil {
+		lb.Close()
+	}
+}
+
 // SetBridgeEngine injects a custom Engine implementation as the local bridge
 // (used by tests or native platform IPC plugins).
 func (m *EdgeModel) SetBridgeEngine(eng Engine) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	prev := m.bridge
+	m.bridgeGen++
 	m.bridge = eng
 	if eng == nil {
 		m.bridgeReachable = false
@@ -92,6 +100,10 @@ func (m *EdgeModel) SetBridgeEngine(eng Engine) {
 	} else {
 		m.bridgeBackend = eng.Name()
 	}
+	m.mu.Unlock()
+	if prev != eng {
+		closeBridgeIfLocal(prev)
+	}
 }
 
 // Configure applies updated EdgeAIPreferences and reconfigures the loopback bridge
@@ -99,12 +111,14 @@ func (m *EdgeModel) SetBridgeEngine(eng Engine) {
 func (m *EdgeModel) Configure(prefs config.EdgeAIPreferences) {
 	norm := config.NormalizeEdgeAIPreferences(prefs)
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	var prevBridge Engine
 	prevURL := m.bridgeURL
 	prevBackend := m.prefs.Backend
 	m.prefs = norm
 	m.bridgeURL = norm.BridgeURL
 	if norm.BridgeURL != prevURL || norm.Backend != prevBackend {
+		prevBridge = m.bridge
+		m.bridgeGen++
 		m.bridgeReachable = false
 		m.bridgeModels = nil
 		m.bridgeModelDetails = nil
@@ -126,6 +140,8 @@ func (m *EdgeModel) Configure(prefs config.EdgeAIPreferences) {
 			}
 		}
 	}
+	m.mu.Unlock()
+	closeBridgeIfLocal(prevBridge)
 }
 
 // Preferences returns the current normalized EdgeAIPreferences snapshot.
@@ -142,20 +158,29 @@ func (m *EdgeModel) ProbeBridge(ctx context.Context) EngineStatus {
 	bridge := m.bridge
 	bridgeURL := m.bridgeURL
 	prefBackend := BackendKind(m.prefs.Backend)
+	gen := m.bridgeGen
 	m.mu.RUnlock()
 
 	if bridge == nil && bridgeURL != "" {
 		if eng, err := NewLocalBridgeEngine(prefBackend, bridgeURL); err == nil {
-			bridge = eng
 			m.mu.Lock()
-			m.bridge = eng
-			m.mu.Unlock()
+			if m.bridgeGen == gen && m.bridge == nil {
+				m.bridge = eng
+				bridge = eng
+				m.mu.Unlock()
+			} else {
+				m.mu.Unlock()
+				eng.Close()
+				return m.Status()
+			}
 		} else {
 			m.mu.Lock()
-			m.bridgeReachable = false
-			m.bridgeModels = nil
-			m.lastProbeAt = time.Now().UTC()
-			m.lastProbeErr = err.Error()
+			if m.bridgeGen == gen {
+				m.bridgeReachable = false
+				m.bridgeModels = nil
+				m.lastProbeAt = time.Now().UTC()
+				m.lastProbeErr = err.Error()
+			}
 			m.mu.Unlock()
 			return m.Status()
 		}
@@ -163,20 +188,24 @@ func (m *EdgeModel) ProbeBridge(ctx context.Context) EngineStatus {
 
 	if bridge == nil {
 		m.mu.Lock()
-		m.bridgeReachable = false
-		m.bridgeModels = nil
-		m.bridgeModelDetails = nil
-		m.bridgeHealth = nil
-		m.bridgeHealthSynced = time.Time{}
-		m.lastProbeAt = time.Now().UTC()
-		m.lastProbeErr = ""
+		if m.bridgeGen == gen {
+			m.bridgeReachable = false
+			m.bridgeModels = nil
+			m.bridgeModelDetails = nil
+			m.bridgeHealth = nil
+			m.bridgeHealthSynced = time.Time{}
+			m.lastProbeAt = time.Now().UTC()
+			m.lastProbeErr = ""
+		}
 		m.mu.Unlock()
 		return m.Status()
 	}
 
 	res, err := bridge.Probe(ctx)
 	m.mu.Lock()
-	m.applyProbeResultLocked(res, err)
+	if m.bridgeGen == gen {
+		m.applyProbeResultLocked(res, err)
+	}
 	m.mu.Unlock()
 	return m.Status()
 }
@@ -185,8 +214,17 @@ func (m *EdgeModel) ProbeBridge(ctx context.Context) EngineStatus {
 // candidates (or DefaultPlatformBridgeCandidates when omitted), attaches the
 // winning local bridge engine to EdgeModel, and syncs its /v1/health telemetry.
 func (m *EdgeModel) DiscoverBridge(ctx context.Context, candidates ...BridgeCandidate) (EngineStatus, error) {
+	m.mu.RLock()
+	gen := m.bridgeGen
+	m.mu.RUnlock()
+
 	disc, err := AutoDiscoverLocalBridge(ctx, candidates...)
 	m.mu.Lock()
+	if m.bridgeGen != gen {
+		m.mu.Unlock()
+		closeBridgeIfLocal(disc.Engine)
+		return m.Status(), err
+	}
 	if err != nil || disc.Engine == nil {
 		m.bridgeReachable = false
 		m.bridgeModels = nil
@@ -202,10 +240,15 @@ func (m *EdgeModel) DiscoverBridge(ctx context.Context, candidates ...BridgeCand
 		m.mu.Unlock()
 		return m.Status(), err
 	}
+	prev := m.bridge
+	m.bridgeGen++
 	m.bridge = disc.Engine
 	m.bridgeURL = disc.Candidate.URL
 	m.applyProbeResultLocked(disc.Probe, nil)
 	m.mu.Unlock()
+	if prev != disc.Engine {
+		closeBridgeIfLocal(prev)
+	}
 	return m.Status(), nil
 }
 
@@ -379,11 +422,6 @@ func (m *EdgeModel) EvaluateBudget(modelID ModelID) BudgetDecision {
 	}
 	_, dec, _ := m.evaluateGuardrailsLocked(m.prefs.Enabled, modelBytes)
 	return dec
-}
-
-func evaluateBudgetPolicy(enabled bool, policy BudgetPolicy, tel DeviceTelemetry, requestedModelBytes int64) BudgetDecision {
-	batterySafe := tel.Charging || tel.BatteryPercent <= 0 || tel.BatteryPercent >= policy.MinBatteryPercent
-	return evaluateBudgetPolicyWithBattery(enabled, policy, tel, batterySafe, requestedModelBytes)
 }
 
 func evaluateBudgetPolicyWithBattery(enabled bool, policy BudgetPolicy, tel DeviceTelemetry, batterySafe bool, requestedModelBytes int64) BudgetDecision {
@@ -581,8 +619,17 @@ func (m *EdgeModel) EmbedTexts(ctx context.Context, texts []string) ([][]float32
 		bCtx, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
 		vecs, err := bridge.Embed(bCtx, texts)
 		cancel()
-		if err == nil && len(vecs) == len(texts) && len(vecs[0]) > 0 {
-			return vecs, nil
+		if err == nil && len(vecs) == len(texts) {
+			valid := true
+			for _, v := range vecs {
+				if len(v) == 0 {
+					valid = false
+					break
+				}
+			}
+			if valid {
+				return vecs, nil
+			}
 		}
 	}
 	return m.builtin.Embed(ctx, texts)

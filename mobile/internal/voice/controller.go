@@ -106,17 +106,15 @@ type activeCall struct {
 type Controller struct {
 	deps Dependencies
 
-	mu             sync.Mutex
-	opGen          uint64
-	closed         bool
-	suspended      bool
-	snap           Snapshot
-	active         *activeCall
-	lastLevelEmit  time.Time
-	commitSeq      uint64
-	seenTurnIDs    map[string]bool
-	lastReplyTurn  string
-	lastSpeechText string
+	mu            sync.Mutex
+	opGen         uint64
+	closed        bool
+	suspended     bool
+	snap          Snapshot
+	active        *activeCall
+	lastLevelEmit time.Time
+	commitSeq     uint64
+	seenTurnIDs   map[string]bool
 }
 
 const (
@@ -127,6 +125,9 @@ const (
 	speakingOutputThreshold      = 0.06
 	levelNotifyThrottle          = 80 * time.Millisecond
 	maxTranscriptEntries         = 120
+	maxSeenTurnIDs               = 1024
+	maxReplySubtitleBytes        = 32 * 1024
+	maxAccumPCMFrames            = 25
 )
 
 // NewController builds a Voice Controller with real system/LiveKit defaults for any nil dependency.
@@ -227,6 +228,10 @@ func (c *Controller) PrepareRoom(ctx context.Context, roomID, roomName string) {
 	}
 
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
 	if perm != PermissionUnknown {
 		c.snap.Permission = perm
 	}
@@ -276,16 +281,22 @@ func (c *Controller) RequestPermission(ctx context.Context) (PermissionStatus, e
 
 	st, err := c.deps.Permissions.Request(ctx)
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return st, err
+	}
 	c.snap.Permission = st
-	if err != nil {
-		c.snap.Phase = PhasePermissionDenied
-		c.snap.ErrorMessage = err.Error()
-	} else if st == PermissionGranted {
-		c.snap.Phase = PhaseIdle
-		c.snap.ErrorCode = ""
-		c.snap.ErrorMessage = ""
-	} else {
-		c.snap.Phase = PhasePermissionDenied
+	if c.active == nil && c.snap.Phase == PhaseRequestingPermission {
+		if err != nil {
+			c.snap.Phase = PhasePermissionDenied
+			c.snap.ErrorMessage = err.Error()
+		} else if st == PermissionGranted {
+			c.snap.Phase = PhaseIdle
+			c.snap.ErrorCode = ""
+			c.snap.ErrorMessage = ""
+		} else {
+			c.snap.Phase = PhasePermissionDenied
+		}
 	}
 	c.mu.Unlock()
 	c.notify()
@@ -599,6 +610,19 @@ func (c *Controller) Connect(ctx context.Context, roomID, roomName, purpose stri
 	}
 	call.room = roomSess
 
+	// Register all background loop WaitGroup counts BEFORE publishing c.active
+	// so a concurrent Disconnect/Close/OnDisconnected cannot call call.wg.Wait()
+	// concurrently with call.wg.Add(1).
+	runRefresher := !cred.ExpiresAt.IsZero()
+	runDictationSSE := purpose == api.VoicePurposeChatDictation || purpose == api.VoicePurposeHardwareControl
+	loopCount := 2
+	if runRefresher {
+		loopCount++
+	}
+	if runDictationSSE {
+		loopCount++
+	}
+
 	// Commit active call atomically if still current and not suspended/closed.
 	c.mu.Lock()
 	if c.closed || c.suspended || c.opGen != myGen {
@@ -612,6 +636,7 @@ func (c *Controller) Connect(ctx context.Context, roomID, roomName, purpose stri
 		cleanupSession()
 		return context.Canceled
 	}
+	call.wg.Add(loopCount)
 	c.active = call
 	c.snap.Phase = PhaseConnected
 	c.snap.SessionID = sess.ID
@@ -621,25 +646,18 @@ func (c *Controller) Connect(ctx context.Context, roomID, roomName, purpose stri
 	c.snap.ErrorCode = ""
 	c.snap.ErrorMessage = ""
 	c.mu.Unlock()
-	c.notify()
 
 	// 6. Start tracked background loops (mic Opus publish, readiness watch, credential refresh, dictation SSE).
-	call.wg.Add(1)
 	go c.runCapturePublishLoop(call)
-
-	call.wg.Add(1)
 	go c.runReadinessWatcher(call, cl)
-
-	if !cred.ExpiresAt.IsZero() {
-		call.wg.Add(1)
+	if runRefresher {
 		go c.runCredentialRefresher(call, cl, cred.ExpiresAt)
 	}
-
-	if purpose == api.VoicePurposeChatDictation || purpose == api.VoicePurposeHardwareControl {
-		call.wg.Add(1)
+	if runDictationSSE {
 		go c.runDictationSSELoop(call, cl)
 	}
 
+	c.notify()
 	return nil
 }
 
@@ -719,7 +737,7 @@ func (c *Controller) CommitDictationTurn(ctx context.Context) error {
 // Disconnect cleanly stops microphone capture, playback, LiveKit WebRTC, SSE streams,
 // waits for all call goroutines to exit, and closes the TeamHub VoiceSession.
 func (c *Controller) Disconnect(ctx context.Context) {
-	c.teardown(ctx, PhaseIdle, "", "", false)
+	c.teardown(ctx, nil, PhaseIdle, "", "", false)
 }
 
 // SetSuspended handles OS background/suspend transitions. Entering background/suspend
@@ -732,7 +750,7 @@ func (c *Controller) SetSuspended(suspended bool) {
 	c.mu.Unlock()
 
 	if suspended && !prev && hasActive {
-		c.teardown(context.Background(), PhaseIdle, "", "", true)
+		c.teardown(context.Background(), nil, PhaseIdle, "", "", true)
 	}
 }
 
@@ -741,11 +759,15 @@ func (c *Controller) Close() {
 	c.mu.Lock()
 	c.closed = true
 	c.mu.Unlock()
-	c.teardown(context.Background(), PhaseIdle, "", "", false)
+	c.teardown(context.Background(), nil, PhaseIdle, "", "", false)
 }
 
-func (c *Controller) teardown(ctx context.Context, nextPhase SessionPhase, errCode, errMsg string, suspendedNotice bool) {
+func (c *Controller) teardown(ctx context.Context, expectedCall *activeCall, nextPhase SessionPhase, errCode, errMsg string, suspendedNotice bool) {
 	c.mu.Lock()
+	if expectedCall != nil && c.active != expectedCall {
+		c.mu.Unlock()
+		return
+	}
 	c.opGen++
 	call := c.active
 	c.active = nil
@@ -854,11 +876,20 @@ func (c *Controller) runCapturePublishLoop(call *activeCall) {
 		if frame.SampleRate != SampleRate || frame.Channels != Channels {
 			samples = adaptPCM(samples, frame.SampleRate, frame.Channels, SampleRate, Channels)
 		}
+		const maxAccumSamples = FrameSamples * maxAccumPCMFrames
+		if len(samples) > maxAccumSamples {
+			samples = samples[len(samples)-maxAccumSamples:]
+		}
+		if len(accum)+len(samples) > maxAccumSamples {
+			accum = accum[:0]
+		}
 		accum = append(accum, samples...)
 
 		for len(accum) >= FrameSamples {
-			chunk := accum[:FrameSamples]
-			accum = accum[FrameSamples:]
+			var chunk [FrameSamples]float32
+			copy(chunk[:], accum[:FrameSamples])
+			rem := copy(accum, accum[FrameSamples:])
+			accum = accum[:rem]
 
 			c.mu.Lock()
 			muted := c.snap.Muted
@@ -873,10 +904,10 @@ func (c *Controller) runCapturePublishLoop(call *activeCall) {
 				continue
 			}
 
-			level := ComputeRMSLevel(chunk)
+			level := ComputeRMSLevel(chunk[:])
 			c.updateInputLevel(call, level, level >= speakingInputThreshold)
 
-			pkt, encErr := enc.EncodeFloat32(chunk)
+			pkt, encErr := enc.EncodeFloat32(chunk[:])
 			if encErr != nil || len(pkt) == 0 {
 				continue
 			}
@@ -982,10 +1013,7 @@ func (c *Controller) handleDataPacket(call *activeCall, topic, senderIdentity st
 		c.snap.PartialTranscript = ev.Text
 	case "user_turn":
 		c.snap.PartialTranscript = ""
-		if strings.TrimSpace(ev.Text) != "" && (ev.TurnID == "" || !c.seenTurnIDs[ev.TurnID]) {
-			if ev.TurnID != "" {
-				c.seenTurnIDs[ev.TurnID] = true
-			}
+		if strings.TrimSpace(ev.Text) != "" && (ev.TurnID == "" || c.markTurnSeenLocked(ev.TurnID)) {
 			c.appendEntryLocked(TranscriptEntry{
 				ID:        ev.TurnID,
 				Role:      "user",
@@ -996,7 +1024,14 @@ func (c *Controller) handleDataPacket(call *activeCall, topic, senderIdentity st
 	case "speech_started":
 		c.snap.ReplySubtitle = ""
 	case "reply_delta":
-		c.snap.ReplySubtitle += ev.Text
+		if len(c.snap.ReplySubtitle) < maxReplySubtitleBytes {
+			remaining := maxReplySubtitleBytes - len(c.snap.ReplySubtitle)
+			if len(ev.Text) > remaining {
+				c.snap.ReplySubtitle += truncateUTF8Bytes(ev.Text, remaining)
+			} else {
+				c.snap.ReplySubtitle += ev.Text
+			}
+		}
 	case "reply_done":
 		reply := strings.TrimSpace(c.snap.ReplySubtitle)
 		if reply == "" {
@@ -1077,16 +1112,16 @@ func (c *Controller) handleParticipantAttributes(call *activeCall, identity stri
 	if !isAgent {
 		return
 	}
-	wantGen := strconv.FormatInt(call.generation, 10)
-	ready := attrs[attrVoiceReadyGen] == wantGen
-	dictFail := attrs[attrDictationFailure] != "" && attrs[attrDictationFailGen] == wantGen
-	failCode := attrs[attrDictationFailCode]
 
 	c.mu.Lock()
 	if c.active != call {
 		c.mu.Unlock()
 		return
 	}
+	wantGen := strconv.FormatInt(call.generation, 10)
+	ready := attrs[attrVoiceReadyGen] == wantGen
+	dictFail := attrs[attrDictationFailure] != "" && attrs[attrDictationFailGen] == wantGen
+	failCode := attrs[attrDictationFailCode]
 	if ready || dictFail {
 		call.runtimeIdentity = identity
 	}
@@ -1134,13 +1169,13 @@ func (c *Controller) handleUnexpectedDisconnect(call *activeCall, reason string)
 }
 
 func (c *Controller) teardownIfCurrent(call *activeCall, nextPhase SessionPhase, code, msg string) {
+	c.teardown(context.Background(), call, nextPhase, code, msg, false)
+}
+
+func (c *Controller) callGeneration(call *activeCall) int64 {
 	c.mu.Lock()
-	if c.active != call {
-		c.mu.Unlock()
-		return
-	}
-	c.mu.Unlock()
-	c.teardown(context.Background(), nextPhase, code, msg, false)
+	defer c.mu.Unlock()
+	return call.generation
 }
 
 func (c *Controller) runReadinessWatcher(call *activeCall, cl *api.Client) {
@@ -1151,7 +1186,8 @@ func (c *Controller) runReadinessWatcher(call *activeCall, cl *api.Client) {
 	defer ticker.Stop()
 
 	for {
-		if ready, known, provReady := call.room.CheckRuntimeReadiness(call.generation); ready {
+		gen := c.callGeneration(call)
+		if ready, known, provReady := call.room.CheckRuntimeReadiness(gen); ready {
 			c.mu.Lock()
 			if c.active == call {
 				c.snap.RuntimeReady = true
@@ -1172,7 +1208,8 @@ func (c *Controller) runReadinessWatcher(call *activeCall, cl *api.Client) {
 				go c.teardownIfCurrent(call, PhaseError, code, fmt.Sprintf("Voice runtime unavailable (%s)", code))
 				return
 			}
-			if sess.InputReadyGeneration >= call.generation && call.generation > 0 {
+			curGen := c.callGeneration(call)
+			if sess.InputReadyGeneration >= curGen && curGen > 0 {
 				c.mu.Lock()
 				if c.active == call {
 					c.snap.RuntimeReady = true
@@ -1253,11 +1290,8 @@ func (c *Controller) runDictationSSELoop(call *activeCall, cl *api.Client) {
 					continue
 				}
 				tr := *item.Transcript
-				if tr.ID != "" && c.seenTurnIDs[tr.ID] {
+				if tr.ID != "" && !c.markTurnSeenLocked(tr.ID) {
 					continue
-				}
-				if tr.ID != "" {
-					c.seenTurnIDs[tr.ID] = true
 				}
 				txt := strings.TrimSpace(tr.Text)
 				if txt == "" {
@@ -1303,6 +1337,34 @@ func (c *Controller) runDictationSSELoop(call *activeCall, cl *api.Client) {
 	})
 
 	_ = stream.RunOnce(call.ctx)
+}
+
+func (c *Controller) markTurnSeenLocked(id string) bool {
+	if c.seenTurnIDs[id] {
+		return false
+	}
+	if len(c.seenTurnIDs) >= maxSeenTurnIDs {
+		clear(c.seenTurnIDs)
+	}
+	c.seenTurnIDs[id] = true
+	return true
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) == 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		cut = i
+	}
+	return s[:cut]
 }
 
 func (c *Controller) appendEntryLocked(entry TranscriptEntry) {

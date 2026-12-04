@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +10,7 @@ import (
 	"net/http"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/discovery"
@@ -176,21 +176,24 @@ func ProbeCompanionTOFU(ctx context.Context, baseURL string, allowPlainHTTP bool
 		return TOFUProbeResult{}, err
 	}
 
-	var observedFP string
+	var (
+		fpMu       sync.Mutex
+		observedFP string
+	)
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	if strings.HasPrefix(strings.ToLower(baseURL), "https://") {
 		tr.TLSClientConfig = &tls.Config{
-			MinVersion:         tls.VersionTLS13,
-			InsecureSkipVerify: true, //nolint:gosec // TOFU probe captures leaf SPKI for human verification
-			VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-				if len(rawCerts) == 0 {
+			MinVersion:             tls.VersionTLS13,
+			InsecureSkipVerify:     true, //nolint:gosec // TOFU probe captures leaf SPKI for human verification
+			SessionTicketsDisabled: true,
+			VerifyConnection: func(cs tls.ConnectionState) error {
+				if len(cs.PeerCertificates) == 0 {
 					return errors.New("api: TOFU probe received no peer certificate")
 				}
-				leaf, err := x509.ParseCertificate(rawCerts[0])
-				if err != nil {
-					return fmt.Errorf("api: TOFU probe parse certificate: %w", err)
-				}
-				observedFP = discovery.ComputeSPKIFingerprint(leaf.RawSubjectPublicKeyInfo)
+				fp := discovery.ComputeSPKIFingerprint(cs.PeerCertificates[0].RawSubjectPublicKeyInfo)
+				fpMu.Lock()
+				observedFP = fp
+				fpMu.Unlock()
 				return nil
 			},
 		}
@@ -218,9 +221,13 @@ func ProbeCompanionTOFU(ctx context.Context, baseURL string, allowPlainHTTP bool
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	const maxTOFUInfoBytes int64 = 1 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxTOFUInfoBytes+1))
 	if err != nil {
 		return TOFUProbeResult{}, err
+	}
+	if int64(len(raw)) > maxTOFUInfoBytes {
+		return TOFUProbeResult{}, errors.New("api: companion info response exceeds safety limit")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return TOFUProbeResult{}, parseAPIError(resp.StatusCode, raw)
@@ -229,6 +236,15 @@ func ProbeCompanionTOFU(ctx context.Context, baseURL string, allowPlainHTTP bool
 	var info CompanionInfo
 	if err := json.Unmarshal(raw, &info); err != nil {
 		return TOFUProbeResult{}, fmt.Errorf("api: decode companion info: %w", err)
+	}
+
+	if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
+		observedFP = discovery.ComputeSPKIFingerprint(resp.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo)
+	} else {
+		fpMu.Lock()
+		fp := observedFP
+		fpMu.Unlock()
+		observedFP = fp
 	}
 
 	if observedFP != "" {

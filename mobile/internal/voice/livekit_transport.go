@@ -69,11 +69,24 @@ type RoomTransport interface {
 }
 
 // ValidateLiveKitEndpoint checks that endpoint is a valid ws:// or wss:// URI
-// and detects unreachable loopback endpoints when talking to a remote TeamHub host.
+// without embedded credentials or control characters, and detects unreachable
+// loopback endpoints when talking to a remote TeamHub host.
 func ValidateLiveKitEndpoint(endpoint, apiBaseURL string) error {
-	parsed, err := url.Parse(strings.TrimSpace(endpoint))
-	if err != nil || parsed.Host == "" {
+	trimmed := strings.TrimSpace(endpoint)
+	if trimmed == "" {
 		return fmt.Errorf("voice: invalid LiveKit endpoint %q", endpoint)
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] <= 0x20 || trimmed[i] == 0x7f {
+			return errors.New("voice: LiveKit endpoint contains invalid control or whitespace characters")
+		}
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" || strings.TrimSpace(parsed.Hostname()) == "" {
+		return fmt.Errorf("voice: invalid LiveKit endpoint %q", endpoint)
+	}
+	if parsed.User != nil {
+		return errors.New("voice: LiveKit endpoint must not contain embedded credentials")
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	if scheme != "ws" && scheme != "wss" {
@@ -129,7 +142,7 @@ func (LiveKitTransport) Connect(ctx context.Context, cfg RoomConnectConfig, cb R
 		cb:             cb,
 		ctx:            sessCtx,
 		cancel:         sessCancel,
-		trackCancels:   map[string]context.CancelFunc{},
+		trackCancels:   map[string]trackCancelEntry{},
 	}
 
 	roomCB := &lksdk.RoomCallback{
@@ -277,6 +290,11 @@ func (LiveKitTransport) Connect(ctx context.Context, cfg RoomConnectConfig, cb R
 	return sess, nil
 }
 
+type trackCancelEntry struct {
+	gen    uint64
+	cancel context.CancelFunc
+}
+
 type liveKitRoomSession struct {
 	cfg            RoomConnectConfig
 	replyTrackName string
@@ -289,7 +307,8 @@ type liveKitRoomSession struct {
 	room         *lksdk.Room
 	localTrack   *lksdk.LocalTrack
 	localPub     *lksdk.LocalTrackPublication
-	trackCancels map[string]context.CancelFunc
+	trackGen     uint64
+	trackCancels map[string]trackCancelEntry
 	closed       bool
 
 	wg        sync.WaitGroup
@@ -340,14 +359,16 @@ func (s *liveKitRoomSession) handleTrackSubscribed(track *webrtc.TrackRemote, pu
 		return
 	}
 	if prev, ok := s.trackCancels[trackID]; ok {
-		prev()
+		prev.cancel()
 	}
+	s.trackGen++
+	myGen := s.trackGen
 	tCtx, tCancel := context.WithCancel(s.ctx)
-	s.trackCancels[trackID] = tCancel
+	s.trackCancels[trackID] = trackCancelEntry{gen: myGen, cancel: tCancel}
 	s.wg.Add(1)
 	s.mu.Unlock()
 
-	go s.readRemoteAudioTrack(tCtx, trackID, track)
+	go s.readRemoteAudioTrack(tCtx, trackID, myGen, track)
 }
 
 func (s *liveKitRoomSession) stopTrackReader(trackID string) {
@@ -355,16 +376,28 @@ func (s *liveKitRoomSession) stopTrackReader(trackID string) {
 		return
 	}
 	s.mu.Lock()
-	if cancel, ok := s.trackCancels[trackID]; ok {
+	if entry, ok := s.trackCancels[trackID]; ok {
 		delete(s.trackCancels, trackID)
-		cancel()
+		entry.cancel()
 	}
 	s.mu.Unlock()
 }
 
-func (s *liveKitRoomSession) readRemoteAudioTrack(ctx context.Context, trackID string, track *webrtc.TrackRemote) {
+func (s *liveKitRoomSession) stopTrackReaderGen(trackID string, gen uint64) {
+	if trackID == "" {
+		return
+	}
+	s.mu.Lock()
+	if entry, ok := s.trackCancels[trackID]; ok && entry.gen == gen {
+		delete(s.trackCancels, trackID)
+		entry.cancel()
+	}
+	s.mu.Unlock()
+}
+
+func (s *liveKitRoomSession) readRemoteAudioTrack(ctx context.Context, trackID string, gen uint64, track *webrtc.TrackRemote) {
 	defer s.wg.Done()
-	defer s.stopTrackReader(trackID)
+	defer s.stopTrackReaderGen(trackID, gen)
 
 	dec, err := NewOpusDecoder()
 	if err != nil {
@@ -389,7 +422,7 @@ func (s *liveKitRoomSession) readRemoteAudioTrack(ctx context.Context, trackID s
 			return
 		}
 		if hasSeq {
-			gap := int(uint16(pkt.SequenceNumber - lastSeq))
+			gap := int(pkt.SequenceNumber - lastSeq)
 			if gap > 1 && gap <= maxConsecutivePLCFrames+1 {
 				for missing := 1; missing < gap; missing++ {
 					if plc, pErr := dec.DecodePLC(FrameSamples); pErr == nil && len(plc) > 0 && s.cb.OnRemoteAudioPCM != nil {
@@ -495,8 +528,8 @@ func (s *liveKitRoomSession) Disconnect() error {
 		s.closed = true
 		room := s.room
 		pub := s.localPub
-		for id, cancel := range s.trackCancels {
-			cancel()
+		for id, entry := range s.trackCancels {
+			entry.cancel()
 			delete(s.trackCancels, id)
 		}
 		s.mu.Unlock()

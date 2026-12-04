@@ -50,9 +50,9 @@ func (e *BuiltinEngine) GenerateText(_ context.Context, req TextRequest) (TextRe
 	start := time.Now()
 	cleaned := strings.Join(strings.Fields(strings.TrimSpace(req.Prompt)), " ")
 	if req.MaxTokens > 0 {
-		maxChars := req.MaxTokens * 4
-		if len(cleaned) > maxChars {
-			cleaned = strings.TrimSpace(cleaned[:maxChars]) + "..."
+		maxRunes := req.MaxTokens * 4
+		if runes := []rune(cleaned); len(runes) > maxRunes {
+			cleaned = strings.TrimSpace(string(runes[:maxRunes])) + "..."
 		}
 	}
 	return TextResponse{

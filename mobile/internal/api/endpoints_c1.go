@@ -43,17 +43,39 @@ func (c *Client) GetRunActivities(ctx context.Context, roomID, runID string) (js
 	return out, err
 }
 
+func sanitizeMultipartHeaderValue(v string) string {
+	var b strings.Builder
+	b.Grow(len(v))
+	for i := 0; i < len(v); i++ {
+		ch := v[i]
+		if ch == '\r' || ch == '\n' || ch == 0 {
+			continue
+		}
+		if ch == '"' || ch == '\\' {
+			b.WriteByte('_')
+			continue
+		}
+		b.WriteByte(ch)
+	}
+	return b.String()
+}
+
 // UploadMessageAttachment uploads a photo or file via multipart/form-data to
 // POST /v0/rooms/:roomId/message-attachment-uploads with Idempotency-Key.
 // Matches TeamHub's strict form schema: fields "filename" + "media_type", file "content".
 func (c *Client) UploadMessageAttachment(ctx context.Context, roomID, filename, mediaType string, content []byte, idempotencyKey string) (MessageAttachmentUpload, error) {
+	safeFilename := sanitizeMultipartHeaderValue(filename)
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
-	_ = mw.WriteField("filename", filename)
-	if mediaType != "" {
-		_ = mw.WriteField("media_type", mediaType)
+	if err := mw.WriteField("filename", filename); err != nil {
+		return MessageAttachmentUpload{}, err
 	}
-	part, err := mw.CreateFormFile("content", filename)
+	if mediaType != "" {
+		if err := mw.WriteField("media_type", sanitizeMultipartHeaderValue(mediaType)); err != nil {
+			return MessageAttachmentUpload{}, err
+		}
+	}
+	part, err := mw.CreateFormFile("content", safeFilename)
 	if err != nil {
 		return MessageAttachmentUpload{}, err
 	}

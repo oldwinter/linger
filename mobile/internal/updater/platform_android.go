@@ -14,6 +14,8 @@ import (
 	"github.com/egoist/mygo"
 )
 
+const pluginID = "linger_android_updater"
+
 type androidPlatform struct{}
 
 // NewDefaultPlatform returns the Android native updater bridge backed by
