@@ -179,6 +179,66 @@ describe("design-system guardrails", () => {
     }
   });
 
+  it("calibrates success and danger status tokens for WCAG AA contrast on diff surfaces in both Light and Town Dark", async () => {
+    const visualTheme = await readFile(
+      join(srcRoot, "app/visual-theme.css"),
+      "utf8",
+    );
+    const darkSplit = visualTheme.indexOf(':root[data-theme="dark"]');
+    expect(darkSplit).toBeGreaterThan(0);
+    const lightCss = visualTheme.slice(0, darkSplit);
+    const darkCss = visualTheme.slice(darkSplit);
+
+    const lightBg = parseHslTriplet(readCssVar(lightCss, "--town-background"));
+    const lightSuccess = parseHslTriplet(
+      readCssVar(lightCss, "--town-success"),
+    );
+    const lightDanger = parseHslTriplet(
+      readCssVar(lightCss, "--town-destructive"),
+    );
+    const lightSuccessSurface = blendRgb(lightSuccess, lightBg, 0.1);
+    const lightDangerSurface = blendRgb(lightDanger, lightBg, 0.08);
+
+    expect(
+      contrastRatio(lightSuccess, lightSuccessSurface),
+      "Light --app-status-success-text on --app-status-success-surface",
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      contrastRatio(lightDanger, lightDangerSurface),
+      "Light --app-status-danger-text on --app-status-danger-surface",
+    ).toBeGreaterThanOrEqual(4.5);
+
+    const darkBg = parseHslTriplet(readCssVar(darkCss, "--town-background"));
+    const darkCard = parseHslTriplet(readCssVar(darkCss, "--town-card"));
+    const darkSuccess = parseHslTriplet(readCssVar(darkCss, "--town-success"));
+    const darkDestructive = parseHslTriplet(
+      readCssVar(darkCss, "--town-destructive"),
+    );
+    const darkDangerTextValue = readOptionalCssVar(
+      darkCss,
+      "--app-status-danger-text",
+    );
+    const darkDangerText = darkDangerTextValue
+      ? parseHslFunction(darkDangerTextValue)
+      : darkDestructive;
+    const darkSuccessSurface = blendRgb(darkSuccess, darkBg, 0.14);
+    const darkDangerSurface = blendRgb(darkDestructive, darkBg, 0.14);
+    const darkDangerCardSurface = blendRgb(darkDestructive, darkCard, 0.14);
+
+    expect(
+      contrastRatio(darkSuccess, darkSuccessSurface),
+      "Dark --app-status-success-text on --app-status-success-surface",
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      contrastRatio(darkDangerText, darkDangerSurface),
+      "Dark --app-status-danger-text on --app-status-danger-surface (bg)",
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      contrastRatio(darkDangerText, darkDangerCardSurface),
+      "Dark --app-status-danger-text on --app-status-danger-surface (card)",
+    ).toBeGreaterThanOrEqual(4.5);
+  });
+
   it("gates every infinite Tailwind animation behind motion-safe or motion-reduce:animate-none", async () => {
     const violations = await scanFiles(srcRoot, /\.tsx?$/u, (file, text) =>
       findUngatedInfiniteAnimations(text).map((line) => `${file}:${line}`),
@@ -580,4 +640,37 @@ function contrastRatio(
   const l1 = relativeLuminance(first);
   const l2 = relativeLuminance(second);
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+function readOptionalCssVar(css: string, name: string): string | null {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  const match = new RegExp(`${escaped}\\s*:\\s*([^;]+);`, "u").exec(css);
+  return match ? match[1]!.trim() : null;
+}
+
+function readCssVar(css: string, name: string): string {
+  const value = readOptionalCssVar(css, name);
+  if (!value) throw new Error(`Missing CSS variable ${name}`);
+  return value;
+}
+
+function parseHslFunction(expr: string): readonly [number, number, number] {
+  const match = /^hsl\(\s*([^)]+)\s*\)$/u.exec(expr.trim());
+  if (!match) throw new Error(`Expected hsl(...) expression, got ${expr}`);
+  return parseHslTriplet(match[1]!);
+}
+
+function parseHslTriplet(triplet: string): readonly [number, number, number] {
+  const match = /^([0-9.]+)\s+([0-9.]+)%\s+([0-9.]+)%$/u.exec(triplet.trim());
+  if (!match) throw new Error(`Invalid HSL triplet: ${triplet}`);
+  const h = Number(match[1]);
+  const s = Number(match[2]) / 100;
+  const l = Number(match[3]) / 100;
+  const k = (n: number) => (n + h / 30) % 12;
+  const a = s * Math.min(l, 1 - l);
+  const channel = (n: number) =>
+    Math.round(
+      255 * (l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)))),
+    );
+  return [channel(0), channel(8), channel(4)];
 }

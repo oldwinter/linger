@@ -17,7 +17,7 @@
   --town-destructive: 14 89% 41%;
   --town-destructive-foreground: 0 0% 100%;
   --town-info: 207 92% 42%;
-  --town-success: 98 48% 35%;
+  --town-success: 98 48% 30%;
   --town-model-accuracy: 227 44% 44%;
   --town-model-efficiency: 95 36% 29%;
   --town-model-multilingual: 270 30% 46%;
@@ -296,6 +296,7 @@
   --app-status-success-border: hsl(var(--town-success) / 0.35);
   --app-status-danger-surface: hsl(var(--town-destructive) / 0.14);
   --app-status-danger-border: hsl(var(--town-destructive) / 0.35);
+  --app-status-danger-text: hsl(12 85% 65%);
   --app-card-info-surface: hsl(var(--town-info) / 0.12);
   --app-card-info-border: hsl(var(--town-info) / 0.35);
   --app-card-feedback-surface: hsl(var(--town-destructive) / 0.12);
