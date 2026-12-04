@@ -54,6 +54,15 @@ describe("CI outputs", () => {
       "contracts/generated/typescript/src/index.ts",
     ],
     contracts: ["contracts/openapi/components/example.yaml"],
+    "node-services": [
+      "apps/node-services/src/main.ts",
+      "apps/teamhub-cli/src/main.ts",
+      "packages/service-kit/src/index.ts",
+      "contracts/generated/typescript/src/index.ts",
+      "contracts/runner-gateway/fixtures/example.json",
+      "apps/teamhub/internal/typedcard/decisions.go",
+      "apps/teamhub/internal/permissionreview/service.go",
+    ],
     teamhub: [
       "apps/teamhub/internal/app/app.go",
       "skills/builtin/catalog.yaml",
@@ -116,6 +125,7 @@ describe("CI outputs", () => {
     "installer",
     "desktop",
     "contracts",
+    "node-services",
   ];
 
   it("lists the CI output keys", () => {
@@ -161,6 +171,16 @@ describe("CI outputs", () => {
       "check-docs",
       "check-relay",
     ]);
+  });
+
+  it("scopes Node Services changes to check (node-services)", () => {
+    const outputs = ci(["apps/node-services/src/main.ts"]);
+    expect(outputs["node-services"]).toBe("true");
+    expect(outputs.teamhub).toBe("false");
+    expect(outputs.web).toBe("false");
+    expect(outputs.desktop).toBe("false");
+    expect(outputs.packages).toBe("false");
+    expect(outputs.relay).toBe("false");
   });
 
   it("skips the fresh migration job for other TeamHub changes", () => {
