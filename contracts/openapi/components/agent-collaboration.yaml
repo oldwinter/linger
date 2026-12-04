@@ -1609,7 +1609,7 @@ components:
           description: Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone (defaults to UTC).
         wait_event_source:
           type: string
-          enum: [github, linear, webhook]
+          enum: [github, linear, webhook, quota_reset]
           description: Event source family watched by a once_wait Routine.
         wait_event_key:
           type: string

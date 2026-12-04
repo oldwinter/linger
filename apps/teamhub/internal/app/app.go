@@ -63,6 +63,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomdocument"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/skill"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/subscriptionpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskdelegation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskexecution"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
@@ -146,6 +147,7 @@ type App struct {
 	localSessionNonces             *localidentity.NonceCache
 	workItems                      *workitem.Service
 	reminders                      *reminder.Service
+	subscriptionAccounts           *subscriptionpool.Service
 	taskExecutions                 *taskexecution.Service
 	readTaskProgress               func(context.Context, string) (taskexecution.CoordinatorProgress, error)
 	permissionReviews              *permissionreview.Service
@@ -560,6 +562,7 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	a.reminders.SetFeishuMailFeed(a.externalSources)
 	a.registerTasks()
 	a.registerLookAround(deps)
+	a.registerSubscriptionAccounts()
 	a.registerPersonalData(cfg, deps, core.models)
 	if err := a.registerProactive(cfg, deps); err != nil {
 		return err
@@ -586,6 +589,24 @@ func (a *App) registerAgentAuthorization() *agentauth.Service {
 func (a *App) registerTasks() {
 	a.workItems = workitem.New(a.pool)
 	taskExecutionService := taskexecution.New(a.pool)
+	if a.reminders != nil {
+		taskExecutionService.SetQuotaWaitScheduler(func(ctx context.Context, tx pgx.Tx, req taskexecution.QuotaWaitRequest) error {
+			_, err := a.reminders.ScheduleQuotaWaitTx(ctx, tx, reminder.QuotaWaitScheduleRequest{
+				TenantID:         req.TenantID,
+				RoomID:           req.RoomID,
+				CreatedByActorID: req.CreatedByActorID,
+				MentionActorID:   req.MentionActorID,
+				TaskID:           req.TaskID,
+				TaskTitle:        req.TaskTitle,
+				Runtime:          req.Runtime,
+				ResetsAt:         req.ResetsAt,
+				ResumeAt:         req.ResumeAt,
+				WaitReason:       req.WaitReason,
+			})
+			return err
+		})
+		a.reminders.SetQuotaTaskResumer(taskexecution.ResumeQuotaWaitingTaskTx)
+	}
 	a.taskExecutions = taskExecutionService
 	a.readTaskProgress = func(ctx context.Context, contextKey string) (taskexecution.CoordinatorProgress, error) {
 		return taskexecution.ReadCoordinatorProgress(ctx, a.queries, contextKey)

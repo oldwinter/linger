@@ -574,6 +574,7 @@ export class RunnerConnections {
               "browser_pairing",
               "direct_pi_model_source",
               "local_models_catalog_v2",
+              "quota_limit_metadata",
             ],
           }
         : {}),

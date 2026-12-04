@@ -2424,6 +2424,13 @@ export interface components {
       runtime_version?: string;
       /** @description Optional redacted, single-line diagnostic detail explaining why the Run failed, for display in the Activity log. Must contain no credentials or control characters. */
       detail?: string;
+      /**
+       * Format: date-time
+       * @description Optional RFC 3339 UTC timestamp indicating when a rate-limited subscription quota resets.
+       */
+      quota_resets_at?: string;
+      /** @description Optional subscription account profile identifier associated with the failure. */
+      profile_id?: string;
     };
     AgentRuntimeSessionCheckpoint: {
       expected_revision: components["schemas"]["AgentRuntimeInt64"];

@@ -78,6 +78,9 @@ interface ParticipantTerminal {
   readonly status: "succeeded" | "failed" | "canceled";
   readonly terminal_code?: string;
   readonly terminal_message?: string;
+  readonly runtime_type?: string;
+  readonly quota_resets_at?: string;
+  readonly profile_id?: string;
 }
 
 interface SubmitAgentTurnPayload {
@@ -1131,6 +1134,15 @@ const parseAgentTurnObservation = (value: unknown): AgentTurnObservation => {
         ...(optionalString(terminal.terminal_message)
           ? { terminal_message: optionalString(terminal.terminal_message) }
           : {}),
+        ...(optionalString(terminal.runtime_type)
+          ? { runtime_type: optionalString(terminal.runtime_type) }
+          : {}),
+        ...(optionalString(terminal.quota_resets_at)
+          ? { quota_resets_at: optionalString(terminal.quota_resets_at) }
+          : {}),
+        ...(optionalString(terminal.profile_id)
+          ? { profile_id: optionalString(terminal.profile_id) }
+          : {}),
       });
     },
   );
@@ -1166,12 +1178,22 @@ const toParticipantTerminal = (
   switch (terminal.type) {
     case "succeeded":
       return Object.freeze({ agent_run_ref: agentRunRef, status: "succeeded" });
-    case "failed":
+    case "failed": {
+      const failure = terminal.failure;
       return Object.freeze({
         agent_run_ref: agentRunRef,
         status: "failed",
-        terminal_message: terminal.error,
+        ...(failure?.code ? { terminal_code: failure.code } : {}),
+        terminal_message: failure?.detail ?? terminal.error,
+        ...(failure?.runtime_type
+          ? { runtime_type: failure.runtime_type }
+          : {}),
+        ...(failure?.quota_resets_at
+          ? { quota_resets_at: failure.quota_resets_at }
+          : {}),
+        ...(failure?.profile_id ? { profile_id: failure.profile_id } : {}),
       });
+    }
     case "canceled":
       return Object.freeze({ agent_run_ref: agentRunRef, status: "canceled" });
   }

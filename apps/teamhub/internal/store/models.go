@@ -1049,6 +1049,30 @@ type LocalComputerSpeechSnapshot struct {
 	UpdatedAt  pgtype.Timestamptz `json:"updated_at"`
 }
 
+type LocalComputerSubscriptionAccount struct {
+	ID              string             `json:"id"`
+	ComputerID      string             `json:"computer_id"`
+	TenantID        string             `json:"tenant_id"`
+	OwnerActorID    string             `json:"owner_actor_id"`
+	Runtime         string             `json:"runtime"`
+	Label           string             `json:"label"`
+	HomeDir         string             `json:"home_dir"`
+	ConfigRef       string             `json:"config_ref"`
+	Priority        int32              `json:"priority"`
+	Enabled         bool               `json:"enabled"`
+	Status          string             `json:"status"`
+	CooldownUntil   pgtype.Timestamptz `json:"cooldown_until"`
+	LastError       string             `json:"last_error"`
+	InputTokens     int64              `json:"input_tokens"`
+	OutputTokens    int64              `json:"output_tokens"`
+	CacheReadTokens int64              `json:"cache_read_tokens"`
+	RequestsCount   int64              `json:"requests_count"`
+	WindowResetAt   pgtype.Timestamptz `json:"window_reset_at"`
+	UsageUpdatedAt  pgtype.Timestamptz `json:"usage_updated_at"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
 type LocalComputerTtsSnapshot struct {
 	ComputerID string             `json:"computer_id"`
 	Snapshot   []byte             `json:"snapshot"`

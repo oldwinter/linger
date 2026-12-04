@@ -20,6 +20,8 @@ type RuntimeExecutionFailure struct {
 	RuntimeType    string `json:"runtime_type"`
 	RuntimeVersion string `json:"runtime_version,omitempty"`
 	Detail         string `json:"detail,omitempty"`
+	QuotaResetsAt  string `json:"quota_resets_at,omitempty"`
+	ProfileID      string `json:"profile_id,omitempty"`
 }
 
 // A CLI reports its version as a whole line, and every CLI decorates it

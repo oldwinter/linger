@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -98,6 +99,10 @@ type Options struct {
 	SystemTelemetry SystemTelemetryProvider
 	// TelemetryTracker records privacy-safe numeric inference call metadata.
 	TelemetryTracker *telemetry.Tracker
+	// SubscriptionPool manages multi-subscription account failover and usage
+	// telemetry. When nil and StateDirectory is set, Daemon initializes a
+	// default pool under <StateDirectory>/subscription-accounts.json.
+	SubscriptionPool *provider.SubscriptionPool
 }
 
 // HerdrPanes types the owner's answer into a herdr agent pane that is still
@@ -214,6 +219,10 @@ type Daemon struct {
 	// runtimeFailureDetail holds whether the current Agent Service declared
 	// serviceFeatureRuntimeFailureDetail in its welcome.
 	runtimeFailureDetail atomic.Bool
+	// quotaLimitMetadata holds whether the current Agent Service declared
+	// serviceFeatureQuotaLimitMetadata in its welcome.
+	quotaLimitMetadata atomic.Bool
+	subscriptionPool   *provider.SubscriptionPool
 	// operationBackgroundWait holds whether the current Agent Service declared
 	// serviceFeatureOperationBackgroundWait in its welcome.
 	operationBackgroundWait atomic.Bool
@@ -380,10 +389,23 @@ func New(options Options) (*Daemon, error) {
 	if options.Ledger == nil || options.Registrations == nil || options.Assignments == nil {
 		return nil, errors.New("daemon requires Operation, Registration and Assignment stores")
 	}
+	subPool := options.SubscriptionPool
+	if subPool == nil && options.StateDirectory != "" {
+		var poolErr error
+		subPool, poolErr = provider.NewSubscriptionPool(filepath.Join(options.StateDirectory, provider.SubscriptionAccountsFilename), nil)
+		if poolErr != nil {
+			slog.Warn("subscription_pool.init_failed", "error", poolErr)
+		}
+	}
+	executor := options.Executor
+	if executor.SubscriptionPool == nil && subPool != nil {
+		executor.SubscriptionPool = subPool
+	}
 	return &Daemon{
 		controlPlane:          options.ControlPlane,
 		identityStore:         options.IdentityStore,
-		executor:              options.Executor,
+		executor:              executor,
+		subscriptionPool:      subPool,
 		protocolVersion:       protocol.Version,
 		computerID:            options.ComputerID,
 		operationResolver:     options.OperationResolver,

@@ -3493,7 +3493,13 @@ type AgentRuntimeExecutionFailure struct {
 	Code AgentRuntimeExecutionFailureCode `json:"code"`
 
 	// Detail Optional redacted, single-line diagnostic detail explaining why the Run failed, for display in the Activity log. Must contain no credentials or control characters.
-	Detail         *string           `json:"detail,omitempty"`
+	Detail *string `json:"detail,omitempty"`
+
+	// ProfileId Optional subscription account profile identifier associated with the failure.
+	ProfileId *string `json:"profile_id,omitempty"`
+
+	// QuotaResetsAt Optional RFC 3339 UTC timestamp indicating when a rate-limited subscription quota resets.
+	QuotaResetsAt  *time.Time        `json:"quota_resets_at,omitempty"`
 	RuntimeType    *LocalRuntimeType `json:"runtime_type,omitempty"`
 	RuntimeVersion *string           `json:"runtime_version,omitempty"`
 }

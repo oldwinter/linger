@@ -28,6 +28,7 @@ import { webCommandDefinitions } from "./web-commands.js";
 import { webhookCommandDefinitions } from "./webhook-commands.js";
 import { mcpCommandDefinitions } from "./mcp-commands.js";
 import { lookAroundCommandDefinitions } from "./look-around-commands.js";
+import { computerAccountsCommandDefinitions } from "./computer-accounts-commands.js";
 import { publicBusinessSchemas } from "./business-schemas.js";
 import { CliError } from "./errors.js";
 
@@ -50,6 +51,7 @@ export const commandDefinitions: readonly CommandDefinition[] = [
   ...webhookCommandDefinitions,
   ...mcpCommandDefinitions,
   ...lookAroundCommandDefinitions,
+  ...computerAccountsCommandDefinitions,
 ];
 export interface DomainCommand {
   readonly route: "commands" | "schema" | "help";

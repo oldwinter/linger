@@ -4532,6 +4532,8 @@ type RuntimeExecutionFailure struct {
 	RuntimeType    string `json:"runtime_type"`
 	RuntimeVersion string `json:"runtime_version,omitempty"`
 	Detail         string `json:"detail,omitempty"`
+	QuotaResetsAt  string `json:"quota_resets_at,omitempty"`
+	ProfileID      string `json:"profile_id,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RuntimeExecutionFailure.

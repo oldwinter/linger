@@ -60,7 +60,8 @@ func taskContextBlocked(tool string) bool {
 		"create_task", "check_task", "send_task", "stop_task", "update_task",
 		"list_proactive_subscriptions", "drop_proactive_subscription",
 		"create_webhook", "list_webhooks", "get_webhook", "update_webhook", "rotate_webhook_secret", "delete_webhook", "list_webhook_deliveries",
-		"update_look_around_config":
+		"update_look_around_config",
+		"add_subscription_account", "update_subscription_account", "remove_subscription_account", "reset_subscription_account_cooldown":
 		return true
 	}
 	return false
@@ -228,7 +229,8 @@ func businessAction(action string) bool {
 		"request_browser_connection", "read_computer_permissions", "request_computer_permission", "web_search", "list_mcp_servers",
 		"record_shadow_divergence", "act_under_mandate", "list_proactive_subscriptions", "drop_proactive_subscription", "ask_herdr_pane", "ask_herdr_core_terminal", "call_herdr_core",
 		"create_webhook", "list_webhooks", "get_webhook", "update_webhook", "rotate_webhook_secret", "delete_webhook", "list_webhook_deliveries",
-		"get_look_around_config", "update_look_around_config", "list_look_around_suggestions", "create_look_around_suggestion":
+		"get_look_around_config", "update_look_around_config", "list_look_around_suggestions", "create_look_around_suggestion",
+		"list_subscription_accounts", "add_subscription_account", "update_subscription_account", "remove_subscription_account", "reset_subscription_account_cooldown", "read_subscription_accounts_usage":
 		return true
 	}
 	return knowledgeAction(action)
@@ -290,6 +292,11 @@ func businessCapability(i Authorization, action string) bool {
 		return i.ParticipantTaskID == "" && i.Target.Kind != "document"
 	case "get_look_around_config", "list_look_around_suggestions", "create_look_around_suggestion":
 		// Reading Look Around state and recording suggestions are allowed during read-only sweeps and Meta runs.
+		return i.Target.Kind != "document"
+	case "add_subscription_account", "update_subscription_account", "remove_subscription_account", "reset_subscription_account_cooldown":
+		// Mutating a Computer's subscription account pool requires a Meta context.
+		return i.ParticipantTaskID == "" && i.Target.Kind != "document"
+	case "list_subscription_accounts", "read_subscription_accounts_usage":
 		return i.Target.Kind != "document"
 	case "get_document_comment_thread", "reply_document_comment", "replace_document_comment_text":
 		return i.Target.Kind == "document"

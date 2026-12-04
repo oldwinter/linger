@@ -704,11 +704,13 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
           continue;
         }
         // An older TeamHub rejects unknown properties on terminal.failure.
-        // Drop the optional detail once and retry so rolling upgrades keep
-        // settling failed Runs.
+        // Drop optional detail and quota metadata once and retry so rolling
+        // upgrades keep settling failed Runs.
         if (
           body?.terminal.type === "failed" &&
-          body.terminal.failure?.detail !== undefined &&
+          (body.terminal.failure?.detail !== undefined ||
+            body.terminal.failure?.quota_resets_at !== undefined ||
+            body.terminal.failure?.profile_id !== undefined) &&
           error instanceof TeamHubRuntimeStateError &&
           error.status === 400
         ) {
@@ -717,13 +719,17 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
             writeAttempt,
             error,
           });
-          const { detail: _rejectedDetail, ...failureWithoutDetail } =
-            body.terminal.failure;
+          const {
+            detail: _rejectedDetail,
+            quota_resets_at: _rejectedQuotaResetsAt,
+            profile_id: _rejectedProfileId,
+            ...failureWithoutOptionalFields
+          } = body.terminal.failure;
           body = {
             ...body,
             terminal: {
               ...body.terminal,
-              failure: failureWithoutDetail,
+              failure: failureWithoutOptionalFields,
             },
           };
           continue;

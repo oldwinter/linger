@@ -107,7 +107,8 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 		"scheduler_yield_requested", yieldRequested, "failure_code", result.FailureCode,
 		"error", receiptReason(redact.Text(result.Error)))
 	includeDetail := d.runtimeFailureDetail.Load()
-	payload := terminalPayloadFor(spec, result, includeDetail, canonicalUsageProviderFeatures)
+	includeQuotaMetadata := d.quotaLimitMetadata.Load()
+	payload := terminalPayloadForWithQuota(spec, result, includeDetail, includeQuotaMetadata, canonicalUsageProviderFeatures)
 	if terminalType == protocol.EventOperationCancelled {
 		payload = terminalWithUsage(map[string]any{"reason": reason}, spec, result, canonicalUsageProviderFeatures)
 	}
@@ -305,13 +306,30 @@ func operationIdentity(command protocol.Command) OperationIdentity {
 }
 
 func terminalPayloadFor(spec provider.OperationSpec, result provider.Result, includeDetail bool, features usageProviderFeatures) json.RawMessage {
+	return terminalPayloadForWithQuota(spec, result, includeDetail, false, features)
+}
+
+func terminalPayloadForWithQuota(spec provider.OperationSpec, result provider.Result, includeDetail, includeQuotaMetadata bool, features usageProviderFeatures) json.RawMessage {
 	if result.CleanupUnconfirmed {
 		return terminalWithUsage(map[string]any{"code": cleanupUnconfirmedCode, "message": cleanupUnconfirmedMessage, "retryable": false}, spec, result, features)
 	}
 	if result.Status != "completed" {
 		failure := provider.ClassifyExecutionFailure(spec.Provider, spec.CodexVersion, result.Status, result.FailureCode, result.Diagnostics)
+		if result.QuotaLimit != nil {
+			if failure.Code == "" || failure.Code == "execution_failed" {
+				failure.Code = "rate_limited"
+			}
+			if includeQuotaMetadata {
+				failure.QuotaResetsAt = result.QuotaLimit.ResetsAt.UTC().Format(time.RFC3339)
+				failure.ProfileID = result.QuotaLimit.ProfileID
+			}
+		}
 		if includeDetail {
-			failure.Detail = provider.FormatFailureDetail(result.PublicDetail, result.Diagnostics)
+			detailSource := result.PublicDetail
+			if detailSource == "" && result.QuotaLimit != nil {
+				detailSource = provider.FormatQuotaWaitReason(spec.Provider, result.QuotaLimit.ResetsAt)
+			}
+			failure.Detail = provider.FormatFailureDetail(detailSource, result.Diagnostics)
 		}
 		payload := map[string]any{"code": "RUNTIME_EXECUTION_FAILED", "message": "Runtime execution failed", "retryable": false, "failure": failure}
 		if diagnostics := result.Diagnostics.Sanitized(); diagnostics != nil {

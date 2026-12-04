@@ -826,9 +826,10 @@ func (e AgentRoutineScheduleKind) Valid() bool {
 
 // Defines values for AgentRoutineScheduleWaitEventSource.
 const (
-	Github  AgentRoutineScheduleWaitEventSource = "github"
-	Linear  AgentRoutineScheduleWaitEventSource = "linear"
-	Webhook AgentRoutineScheduleWaitEventSource = "webhook"
+	Github     AgentRoutineScheduleWaitEventSource = "github"
+	Linear     AgentRoutineScheduleWaitEventSource = "linear"
+	QuotaReset AgentRoutineScheduleWaitEventSource = "quota_reset"
+	Webhook    AgentRoutineScheduleWaitEventSource = "webhook"
 )
 
 // Valid indicates whether the value is a known member of the AgentRoutineScheduleWaitEventSource enum.
@@ -837,6 +838,8 @@ func (e AgentRoutineScheduleWaitEventSource) Valid() bool {
 	case Github:
 		return true
 	case Linear:
+		return true
+	case QuotaReset:
 		return true
 	case Webhook:
 		return true
@@ -1520,6 +1523,63 @@ func (e ReferenceSegmentTargetType) Valid() bool {
 	case ReferenceSegmentTargetTypeAgent:
 		return true
 	case ReferenceSegmentTargetTypeUser:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SubscriptionAccountRuntime.
+const (
+	SubscriptionAccountRuntimeAntigravity SubscriptionAccountRuntime = "antigravity"
+	SubscriptionAccountRuntimeClaude      SubscriptionAccountRuntime = "claude"
+	SubscriptionAccountRuntimeCodex       SubscriptionAccountRuntime = "codex"
+	SubscriptionAccountRuntimeCursor      SubscriptionAccountRuntime = "cursor"
+	SubscriptionAccountRuntimeGemini      SubscriptionAccountRuntime = "gemini"
+	SubscriptionAccountRuntimeHermes      SubscriptionAccountRuntime = "hermes"
+	SubscriptionAccountRuntimeOpencode    SubscriptionAccountRuntime = "opencode"
+)
+
+// Valid indicates whether the value is a known member of the SubscriptionAccountRuntime enum.
+func (e SubscriptionAccountRuntime) Valid() bool {
+	switch e {
+	case SubscriptionAccountRuntimeAntigravity:
+		return true
+	case SubscriptionAccountRuntimeClaude:
+		return true
+	case SubscriptionAccountRuntimeCodex:
+		return true
+	case SubscriptionAccountRuntimeCursor:
+		return true
+	case SubscriptionAccountRuntimeGemini:
+		return true
+	case SubscriptionAccountRuntimeHermes:
+		return true
+	case SubscriptionAccountRuntimeOpencode:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SubscriptionAccountStatus.
+const (
+	SubscriptionAccountStatusAuthExpired SubscriptionAccountStatus = "auth_expired"
+	SubscriptionAccountStatusDisabled    SubscriptionAccountStatus = "disabled"
+	SubscriptionAccountStatusRateLimited SubscriptionAccountStatus = "rate_limited"
+	SubscriptionAccountStatusReady       SubscriptionAccountStatus = "ready"
+)
+
+// Valid indicates whether the value is a known member of the SubscriptionAccountStatus enum.
+func (e SubscriptionAccountStatus) Valid() bool {
+	switch e {
+	case SubscriptionAccountStatusAuthExpired:
+		return true
+	case SubscriptionAccountStatusDisabled:
+		return true
+	case SubscriptionAccountStatusRateLimited:
+		return true
+	case SubscriptionAccountStatusReady:
 		return true
 	default:
 		return false
@@ -4602,6 +4662,91 @@ type SkillSegment struct {
 	Type   string `json:"type"`
 }
 
+// SubscriptionAccount One named subscription account profile managed for a Local Computer runtime.
+type SubscriptionAccount struct {
+	ComputerId    string     `json:"computer_id"`
+	ConfigRef     *string    `json:"config_ref,omitempty"`
+	CooldownUntil *time.Time `json:"cooldown_until,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	Enabled       bool       `json:"enabled"`
+	HomeDir       *string    `json:"home_dir,omitempty"`
+	Id            string     `json:"id"`
+	Label         string     `json:"label"`
+	LastError     *string    `json:"last_error,omitempty"`
+	Priority      int        `json:"priority"`
+
+	// Runtime Subscription-capable Agent runtime supported by the multi-subscription account pool.
+	Runtime SubscriptionAccountRuntime `json:"runtime"`
+
+	// Status Operational health state of a subscription account profile.
+	Status    SubscriptionAccountStatus `json:"status"`
+	UpdatedAt time.Time                 `json:"updated_at"`
+
+	// Usage Cumulative token and request usage telemetry for a subscription account profile.
+	Usage SubscriptionAccountUsage `json:"usage"`
+}
+
+// SubscriptionAccountCreateRequest Request payload to add a subscription account profile to a Local Computer's pool.
+type SubscriptionAccountCreateRequest struct {
+	ConfigRef *string `json:"config_ref,omitempty"`
+	Enabled   *bool   `json:"enabled,omitempty"`
+	HomeDir   *string `json:"home_dir,omitempty"`
+	Label     string  `json:"label"`
+	Priority  *int    `json:"priority,omitempty"`
+
+	// Runtime Subscription-capable Agent runtime supported by the multi-subscription account pool.
+	Runtime SubscriptionAccountRuntime `json:"runtime"`
+}
+
+// SubscriptionAccountPoolSummary Aggregate health counts and token telemetry across a subscription account pool.
+type SubscriptionAccountPoolSummary struct {
+	AuthExpiredProfiles  int        `json:"auth_expired_profiles"`
+	DisabledProfiles     int        `json:"disabled_profiles"`
+	EarliestResetAt      *time.Time `json:"earliest_reset_at,omitempty"`
+	RateLimitedProfiles  int        `json:"rate_limited_profiles"`
+	ReadyProfiles        int        `json:"ready_profiles"`
+	TotalCacheReadTokens int64      `json:"total_cache_read_tokens"`
+	TotalInputTokens     int64      `json:"total_input_tokens"`
+	TotalOutputTokens    int64      `json:"total_output_tokens"`
+	TotalProfiles        int        `json:"total_profiles"`
+	TotalRequests        int64      `json:"total_requests"`
+}
+
+// SubscriptionAccountPoolView Subscription account pool view for a Local Computer.
+type SubscriptionAccountPoolView struct {
+	Accounts   []SubscriptionAccount `json:"accounts"`
+	ComputerId string                `json:"computer_id"`
+
+	// Summary Aggregate health counts and token telemetry across a subscription account pool.
+	Summary       SubscriptionAccountPoolSummary `json:"summary"`
+	ViewerIsOwner bool                           `json:"viewer_is_owner"`
+}
+
+// SubscriptionAccountRuntime Subscription-capable Agent runtime supported by the multi-subscription account pool.
+type SubscriptionAccountRuntime string
+
+// SubscriptionAccountStatus Operational health state of a subscription account profile.
+type SubscriptionAccountStatus string
+
+// SubscriptionAccountUsage Cumulative token and request usage telemetry for a subscription account profile.
+type SubscriptionAccountUsage struct {
+	CacheReadTokens int64      `json:"cache_read_tokens"`
+	InputTokens     int64      `json:"input_tokens"`
+	OutputTokens    int64      `json:"output_tokens"`
+	Requests        int64      `json:"requests"`
+	UpdatedAt       *time.Time `json:"updated_at,omitempty"`
+	WindowResetAt   *time.Time `json:"window_reset_at,omitempty"`
+}
+
+// SubscriptionAccountUsageView Usage and cooldown telemetry view for a Local Computer's subscription accounts.
+type SubscriptionAccountUsageView struct {
+	Accounts   []SubscriptionAccount `json:"accounts"`
+	ComputerId string                `json:"computer_id"`
+
+	// Summary Aggregate health counts and token telemetry across a subscription account pool.
+	Summary SubscriptionAccountPoolSummary `json:"summary"`
+}
+
 // TaskSubscription Durable link routing later activity on a normalized external thread (mail, herdr/herdr-core, or GitHub issue/PR) to the delegated Task Another Me started. Active tasks receive matching follow-ups directly; ended tasks resume only on human-authored messages.
 type TaskSubscription struct {
 	CreatedAt           time.Time                      `json:"created_at"`
@@ -5202,6 +5347,38 @@ type BindConnectorToolsJSONBody struct {
 	ToolVersion  string   `json:"tool_version"`
 }
 
+// ListAgentComputerSubscriptionAccountsJSONBody defines parameters for ListAgentComputerSubscriptionAccounts.
+type ListAgentComputerSubscriptionAccountsJSONBody struct {
+	// Runtime Subscription-capable Agent runtime supported by the multi-subscription account pool.
+	Runtime *SubscriptionAccountRuntime `json:"runtime,omitempty"`
+}
+
+// RemoveAgentComputerSubscriptionAccountJSONBody defines parameters for RemoveAgentComputerSubscriptionAccount.
+type RemoveAgentComputerSubscriptionAccountJSONBody struct {
+	AccountId string `json:"account_id"`
+}
+
+// ResetAgentComputerSubscriptionAccountCooldownJSONBody defines parameters for ResetAgentComputerSubscriptionAccountCooldown.
+type ResetAgentComputerSubscriptionAccountCooldownJSONBody struct {
+	AccountId string `json:"account_id"`
+}
+
+// UpdateAgentComputerSubscriptionAccountJSONBody defines parameters for UpdateAgentComputerSubscriptionAccount.
+type UpdateAgentComputerSubscriptionAccountJSONBody struct {
+	AccountId string  `json:"account_id"`
+	ConfigRef *string `json:"config_ref,omitempty"`
+	Enabled   *bool   `json:"enabled,omitempty"`
+	HomeDir   *string `json:"home_dir,omitempty"`
+	Label     *string `json:"label,omitempty"`
+	Priority  *int    `json:"priority,omitempty"`
+}
+
+// GetAgentComputerSubscriptionAccountsUsageJSONBody defines parameters for GetAgentComputerSubscriptionAccountsUsage.
+type GetAgentComputerSubscriptionAccountsUsageJSONBody struct {
+	// Runtime Subscription-capable Agent runtime supported by the multi-subscription account pool.
+	Runtime *SubscriptionAccountRuntime `json:"runtime,omitempty"`
+}
+
 // RequestAgentBrowserConnectionJSONBody defines parameters for RequestAgentBrowserConnection.
 type RequestAgentBrowserConnectionJSONBody = map[string]interface{}
 
@@ -5338,6 +5515,24 @@ type SearchAgentConnectedAppToolsJSONRequestBody = AgentSearchAppToolsRequest
 
 // ListAvailableAgentsJSONRequestBody defines body for ListAvailableAgents for application/json ContentType.
 type ListAvailableAgentsJSONRequestBody = AgentListAvailableAgentsRequest
+
+// AddAgentComputerSubscriptionAccountJSONRequestBody defines body for AddAgentComputerSubscriptionAccount for application/json ContentType.
+type AddAgentComputerSubscriptionAccountJSONRequestBody = SubscriptionAccountCreateRequest
+
+// ListAgentComputerSubscriptionAccountsJSONRequestBody defines body for ListAgentComputerSubscriptionAccounts for application/json ContentType.
+type ListAgentComputerSubscriptionAccountsJSONRequestBody ListAgentComputerSubscriptionAccountsJSONBody
+
+// RemoveAgentComputerSubscriptionAccountJSONRequestBody defines body for RemoveAgentComputerSubscriptionAccount for application/json ContentType.
+type RemoveAgentComputerSubscriptionAccountJSONRequestBody RemoveAgentComputerSubscriptionAccountJSONBody
+
+// ResetAgentComputerSubscriptionAccountCooldownJSONRequestBody defines body for ResetAgentComputerSubscriptionAccountCooldown for application/json ContentType.
+type ResetAgentComputerSubscriptionAccountCooldownJSONRequestBody ResetAgentComputerSubscriptionAccountCooldownJSONBody
+
+// UpdateAgentComputerSubscriptionAccountJSONRequestBody defines body for UpdateAgentComputerSubscriptionAccount for application/json ContentType.
+type UpdateAgentComputerSubscriptionAccountJSONRequestBody UpdateAgentComputerSubscriptionAccountJSONBody
+
+// GetAgentComputerSubscriptionAccountsUsageJSONRequestBody defines body for GetAgentComputerSubscriptionAccountsUsage for application/json ContentType.
+type GetAgentComputerSubscriptionAccountsUsageJSONRequestBody GetAgentComputerSubscriptionAccountsUsageJSONBody
 
 // RequestAgentBrowserConnectionJSONRequestBody defines body for RequestAgentBrowserConnection for application/json ContentType.
 type RequestAgentBrowserConnectionJSONRequestBody = RequestAgentBrowserConnectionJSONBody

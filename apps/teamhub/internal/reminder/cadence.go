@@ -68,7 +68,7 @@ func normalizePrecheckCommand(value *string) (*string, error) {
 func normalizeWaitEventSource(raw string) (string, error) {
 	source := strings.ToLower(strings.TrimSpace(raw))
 	switch source {
-	case "github", "linear", "webhook":
+	case "github", "linear", "webhook", "quota_reset":
 		return source, nil
 	default:
 		return "", ErrWaitEventInvalid

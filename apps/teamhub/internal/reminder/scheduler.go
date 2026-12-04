@@ -137,6 +137,33 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 			}, false, tx.Commit(ctx)
 		}
 	}
+	// Automated quota_reset once_wait Routines directly resume their waiting
+	// Task atomically instead of posting a duplicate chat message.
+	if record.CadenceKind.String == "once_wait" && record.WaitEventSource.String == QuotaWaitEventSource && s.quotaTaskResumer != nil {
+		taskID := strings.TrimSpace(record.WaitEventKey.String)
+		resumed, resumeErr := s.quotaTaskResumer(ctx, tx, taskID, "Subscription quota reset window reached; automatically resuming task.")
+		if resumeErr != nil {
+			return ScheduleResult{}, false, resumeErr
+		}
+		fireStatus := "skipped_closed"
+		fireDetail := "task is no longer waiting for quota reset"
+		if resumed {
+			fireStatus = "deadline_triggered"
+			fireDetail = "resumed quota-waiting task automatically"
+		}
+		if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
+			ID: record.ID, LastFireStatus: fireStatus, LastFireAt: requiredTimestamptz(now), LastFireDetail: fireDetail,
+		}); err != nil {
+			return ScheduleResult{}, false, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return ScheduleResult{}, false, err
+		}
+		return ScheduleResult{
+			ReminderID: record.ID, ScheduledFor: dueAt, NextRunAt: nextRunAtTime,
+			RoomID: record.RoomID, FireStatus: fireStatus,
+		}, resumed, nil
+	}
 	fireStatus := "fired"
 	fireDetail := ""
 	extraContext := ""

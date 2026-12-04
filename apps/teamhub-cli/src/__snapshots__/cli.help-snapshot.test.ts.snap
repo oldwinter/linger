@@ -353,6 +353,119 @@ When it posts the card, end your turn. The card result wakes you when the owner 
 {"command":["browser","connect"],"description":"Ask the owner of this Computer to connect their everyday Chrome: posts a browser connection card in this chat unless Chrome is already connected.","read_only":true,"input_schema":{"type":"object","properties":{},"additionalProperties":false},"output_schema":{"type":"object","required":["status"],"properties":{"status":{"enum":["ready","connection_requested"]},"message_id":{"type":"string"},"interaction_id":{"type":"string"}}},"cli":{"usage":["teamhub browser connect"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Run this when a browser tool returns BROWSER_CONNECTION_REQUIRED or BROWSER_CONNECTION_INVALID. Never ask for the extension token in a message.","When it posts the card, end your turn. The card result wakes you when the owner connects Chrome or declines."]}}
 ",
   },
+  "computer accounts add": {
+    "help": "exit 0
+teamhub computer accounts add --runtime RUNTIME --label LABEL [--home-dir PATH] [--config-ref REF] [--priority N] [--disabled]
+Add a named subscription account profile to this Agent's Local Computer failover pool.
+
+Options:
+  --runtime <value>  Subscription runtime (claude, codex, antigravity, gemini, cursor, opencode, hermes).
+  --label <value>  Unique display label for this account profile.
+  --home-dir <value>  Optional isolated config/home directory for this account (e.g. ~/.claude-work).
+  --config-ref <value>  Optional profile/config reference tag.
+  --priority <value>  Failover priority (1-1000; lower number is tried first).
+  --disabled  Create the profile in disabled state.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+",
+    "schema": "exit 0
+{"command":["computer","accounts","add"],"description":"Add a named subscription account profile to this Agent's Local Computer failover pool.","read_only":false,"input_schema":{"type":"object","required":["runtime","label"],"properties":{"runtime":{"enum":["claude","codex","antigravity","gemini","cursor","opencode","hermes"]},"label":{"type":"string","minLength":1,"maxLength":120},"home_dir":{"type":"string","maxLength":1024},"config_ref":{"type":"string","maxLength":256},"priority":{"type":"integer","minimum":1,"maximum":1000},"enabled":{"type":"boolean"}},"additionalProperties":false},"output_schema":{"type":"object","required":["id","computer_id","runtime","label","priority","enabled","status","usage","created_at","updated_at"],"properties":{"id":{"type":"string"},"computer_id":{"type":"string"},"runtime":{"enum":["claude","codex","antigravity","gemini","cursor","opencode","hermes"]},"label":{"type":"string"},"home_dir":{"type":"string"},"config_ref":{"type":"string"},"priority":{"type":"integer"},"enabled":{"type":"boolean"},"status":{"enum":["ready","rate_limited","auth_expired","disabled"]},"cooldown_until":{"type":"string","format":"date-time"},"last_error":{"type":"string"},"usage":{"type":"object","required":["input_tokens","output_tokens","cache_read_tokens","requests"],"properties":{"input_tokens":{"type":"integer"},"output_tokens":{"type":"integer"},"cache_read_tokens":{"type":"integer"},"requests":{"type":"integer"},"window_reset_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}},"cli":{"usage":["teamhub computer accounts add --runtime RUNTIME --label LABEL [--home-dir PATH] [--config-ref REF] [--priority N] [--disabled]"],"arguments":[],"options":{"--runtime":{"description":"Subscription runtime (claude, codex, antigravity, gemini, cursor, opencode, hermes)."},"--label":{"description":"Unique display label for this account profile."},"--home-dir":{"description":"Optional isolated config/home directory for this account (e.g. ~/.claude-work)."},"--config-ref":{"description":"Optional profile/config reference tag."},"--priority":{"description":"Failover priority (1-1000; lower number is tried first)."},"--disabled":{"description":"Create the profile in disabled state.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "computer accounts list": {
+    "help": "exit 0
+teamhub computer accounts list [--runtime RUNTIME]
+List configured subscription account profiles and failover health for this Agent's Local Computer.
+
+Options:
+  --runtime <value>  Optional runtime filter (claude, codex, antigravity, gemini, cursor, opencode, hermes).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+",
+    "schema": "exit 0
+{"command":["computer","accounts","list"],"description":"List configured subscription account profiles and failover health for this Agent's Local Computer.","read_only":true,"input_schema":{"type":"object","properties":{"runtime":{"enum":["claude","codex","antigravity","gemini","cursor","opencode","hermes"]}},"additionalProperties":false},"output_schema":{"type":"object","required":["computer_id","viewer_is_owner","accounts","summary"],"properties":{"computer_id":{"type":"string"},"viewer_is_owner":{"type":"boolean"},"accounts":{"type":"array","items":{"type":"object","required":["id","computer_id","runtime","label","priority","enabled","status","usage","created_at","updated_at"],"properties":{"id":{"type":"string"},"computer_id":{"type":"string"},"runtime":{"enum":["claude","codex","antigravity","gemini","cursor","opencode","hermes"]},"label":{"type":"string"},"home_dir":{"type":"string"},"config_ref":{"type":"string"},"priority":{"type":"integer"},"enabled":{"type":"boolean"},"status":{"enum":["ready","rate_limited","auth_expired","disabled"]},"cooldown_until":{"type":"string","format":"date-time"},"last_error":{"type":"string"},"usage":{"type":"object","required":["input_tokens","output_tokens","cache_read_tokens","requests"],"properties":{"input_tokens":{"type":"integer"},"output_tokens":{"type":"integer"},"cache_read_tokens":{"type":"integer"},"requests":{"type":"integer"},"window_reset_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}}},"summary":{"type":"object","required":["total_profiles","ready_profiles","rate_limited_profiles","auth_expired_profiles","disabled_profiles","total_input_tokens","total_output_tokens","total_cache_read_tokens","total_requests"],"properties":{"total_profiles":{"type":"integer"},"ready_profiles":{"type":"integer"},"rate_limited_profiles":{"type":"integer"},"auth_expired_profiles":{"type":"integer"},"disabled_profiles":{"type":"integer"},"earliest_reset_at":{"type":"string","format":"date-time"},"total_input_tokens":{"type":"integer"},"total_output_tokens":{"type":"integer"},"total_cache_read_tokens":{"type":"integer"},"total_requests":{"type":"integer"}}}}},"cli":{"usage":["teamhub computer accounts list [--runtime RUNTIME]"],"arguments":[],"options":{"--runtime":{"description":"Optional runtime filter (claude, codex, antigravity, gemini, cursor, opencode, hermes)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "computer accounts remove": {
+    "help": "exit 0
+teamhub computer accounts remove <account-id>
+Remove a subscription account profile from this Agent's Local Computer pool.
+
+Arguments:
+  <account-id>  Subscription account profile ID to remove.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+",
+    "schema": "exit 0
+{"command":["computer","accounts","remove"],"description":"Remove a subscription account profile from this Agent's Local Computer pool.","read_only":false,"input_schema":{"type":"object","required":["account_id"],"properties":{"account_id":{"type":"string","minLength":1,"maxLength":64}},"additionalProperties":false},"output_schema":{"type":"object","required":["account_id","removed"],"properties":{"account_id":{"type":"string"},"removed":{"type":"boolean"}}},"cli":{"usage":["teamhub computer accounts remove <account-id>"],"arguments":["<account-id>  Subscription account profile ID to remove."],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "computer accounts reset-cooldown": {
+    "help": "exit 0
+teamhub computer accounts reset-cooldown <account-id>
+Clear rate-limit or auth-expired cooldown state on a subscription account profile and wake quota-waiting tasks.
+
+Arguments:
+  <account-id>  Subscription account profile ID.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+",
+    "schema": "exit 0
+{"command":["computer","accounts","reset-cooldown"],"description":"Clear rate-limit or auth-expired cooldown state on a subscription account profile and wake quota-waiting tasks.","read_only":false,"input_schema":{"type":"object","required":["account_id"],"properties":{"account_id":{"type":"string","minLength":1,"maxLength":64}},"additionalProperties":false},"output_schema":{"type":"object","required":["id","computer_id","runtime","label","priority","enabled","status","usage","created_at","updated_at"],"properties":{"id":{"type":"string"},"computer_id":{"type":"string"},"runtime":{"enum":["claude","codex","antigravity","gemini","cursor","opencode","hermes"]},"label":{"type":"string"},"home_dir":{"type":"string"},"config_ref":{"type":"string"},"priority":{"type":"integer"},"enabled":{"type":"boolean"},"status":{"enum":["ready","rate_limited","auth_expired","disabled"]},"cooldown_until":{"type":"string","format":"date-time"},"last_error":{"type":"string"},"usage":{"type":"object","required":["input_tokens","output_tokens","cache_read_tokens","requests"],"properties":{"input_tokens":{"type":"integer"},"output_tokens":{"type":"integer"},"cache_read_tokens":{"type":"integer"},"requests":{"type":"integer"},"window_reset_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}},"cli":{"usage":["teamhub computer accounts reset-cooldown <account-id>"],"arguments":["<account-id>  Subscription account profile ID."],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "computer accounts update": {
+    "help": "exit 0
+teamhub computer accounts update <account-id> [--label LABEL] [--home-dir PATH] [--config-ref REF] [--priority N] [--enable|--disable]
+Update a subscription account profile's priority, label, home directory, or enabled state.
+
+Arguments:
+  <account-id>  Subscription account profile ID.
+
+Options:
+  --label <value>  New display label.
+  --home-dir <value>  Updated isolated home/config directory.
+  --config-ref <value>  Updated config reference tag.
+  --priority <value>  New failover priority (1-1000; lower number is tried first).
+  --enable  Enable this profile for failover selection.
+  --disable  Disable this profile from failover selection.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+",
+    "schema": "exit 0
+{"command":["computer","accounts","update"],"description":"Update a subscription account profile's priority, label, home directory, or enabled state.","read_only":false,"input_schema":{"type":"object","required":["account_id"],"properties":{"account_id":{"type":"string","minLength":1,"maxLength":64},"label":{"type":"string","minLength":1,"maxLength":120},"home_dir":{"type":"string","maxLength":1024},"config_ref":{"type":"string","maxLength":256},"priority":{"type":"integer","minimum":1,"maximum":1000},"enabled":{"type":"boolean"}},"additionalProperties":false},"output_schema":{"type":"object","required":["id","computer_id","runtime","label","priority","enabled","status","usage","created_at","updated_at"],"properties":{"id":{"type":"string"},"computer_id":{"type":"string"},"runtime":{"enum":["claude","codex","antigravity","gemini","cursor","opencode","hermes"]},"label":{"type":"string"},"home_dir":{"type":"string"},"config_ref":{"type":"string"},"priority":{"type":"integer"},"enabled":{"type":"boolean"},"status":{"enum":["ready","rate_limited","auth_expired","disabled"]},"cooldown_until":{"type":"string","format":"date-time"},"last_error":{"type":"string"},"usage":{"type":"object","required":["input_tokens","output_tokens","cache_read_tokens","requests"],"properties":{"input_tokens":{"type":"integer"},"output_tokens":{"type":"integer"},"cache_read_tokens":{"type":"integer"},"requests":{"type":"integer"},"window_reset_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}},"cli":{"usage":["teamhub computer accounts update <account-id> [--label LABEL] [--home-dir PATH] [--config-ref REF] [--priority N] [--enable|--disable]"],"arguments":["<account-id>  Subscription account profile ID."],"options":{"--label":{"description":"New display label."},"--home-dir":{"description":"Updated isolated home/config directory."},"--config-ref":{"description":"Updated config reference tag."},"--priority":{"description":"New failover priority (1-1000; lower number is tried first)."},"--enable":{"description":"Enable this profile for failover selection.","boolean":true},"--disable":{"description":"Disable this profile from failover selection.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "computer accounts usage": {
+    "help": "exit 0
+teamhub computer accounts usage [--runtime RUNTIME]
+Inspect cumulative token, request, and quota reset telemetry for this Agent's Local Computer subscription accounts.
+
+Options:
+  --runtime <value>  Optional runtime filter (claude, codex, antigravity, gemini, cursor, opencode, hermes).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+",
+    "schema": "exit 0
+{"command":["computer","accounts","usage"],"description":"Inspect cumulative token, request, and quota reset telemetry for this Agent's Local Computer subscription accounts.","read_only":true,"input_schema":{"type":"object","properties":{"runtime":{"enum":["claude","codex","antigravity","gemini","cursor","opencode","hermes"]}},"additionalProperties":false},"output_schema":{"type":"object","required":["computer_id","accounts","summary"],"properties":{"computer_id":{"type":"string"},"accounts":{"type":"array","items":{"type":"object","required":["id","computer_id","runtime","label","priority","enabled","status","usage","created_at","updated_at"],"properties":{"id":{"type":"string"},"computer_id":{"type":"string"},"runtime":{"enum":["claude","codex","antigravity","gemini","cursor","opencode","hermes"]},"label":{"type":"string"},"home_dir":{"type":"string"},"config_ref":{"type":"string"},"priority":{"type":"integer"},"enabled":{"type":"boolean"},"status":{"enum":["ready","rate_limited","auth_expired","disabled"]},"cooldown_until":{"type":"string","format":"date-time"},"last_error":{"type":"string"},"usage":{"type":"object","required":["input_tokens","output_tokens","cache_read_tokens","requests"],"properties":{"input_tokens":{"type":"integer"},"output_tokens":{"type":"integer"},"cache_read_tokens":{"type":"integer"},"requests":{"type":"integer"},"window_reset_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}}}},"summary":{"type":"object","required":["total_profiles","ready_profiles","rate_limited_profiles","auth_expired_profiles","disabled_profiles","total_input_tokens","total_output_tokens","total_cache_read_tokens","total_requests"],"properties":{"total_profiles":{"type":"integer"},"ready_profiles":{"type":"integer"},"rate_limited_profiles":{"type":"integer"},"auth_expired_profiles":{"type":"integer"},"disabled_profiles":{"type":"integer"},"earliest_reset_at":{"type":"string","format":"date-time"},"total_input_tokens":{"type":"integer"},"total_output_tokens":{"type":"integer"},"total_cache_read_tokens":{"type":"integer"},"total_requests":{"type":"integer"}}}}},"cli":{"usage":["teamhub computer accounts usage [--runtime RUNTIME]"],"arguments":[],"options":{"--runtime":{"description":"Optional runtime filter (claude, codex, antigravity, gemini, cursor, opencode, hermes)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
   "computer hc ask": {
     "help": "exit 0
 teamhub computer hc ask --address <addr> --turn <n> --status-ms <ms> --question <text> (--option <choice> | --option-keys <label=k1,k2>) [...]
@@ -5402,6 +5515,83 @@ Options:
 Only for a herdr-core blocked event in your owner's chat. Asking again for the same address, turn, and status_ms returns the same card.
 When your owner picks an --option-keys choice, TeamHub sends that key sequence; otherwise TeamHub sends their chosen or written text once while the terminal is still blocked on that state.
 An event gated by quiet hours or daily reminders is refused with herdr_ask_gated: keep the address, turn, and status_ms in a Tracking Item and ask when its follow-up comes.
+
+teamhub computer accounts list [--runtime RUNTIME]
+List configured subscription account profiles and failover health for this Agent's Local Computer.
+
+Options:
+  --runtime <value>  Optional runtime filter (claude, codex, antigravity, gemini, cursor, opencode, hermes).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+
+teamhub computer accounts add --runtime RUNTIME --label LABEL [--home-dir PATH] [--config-ref REF] [--priority N] [--disabled]
+Add a named subscription account profile to this Agent's Local Computer failover pool.
+
+Options:
+  --runtime <value>  Subscription runtime (claude, codex, antigravity, gemini, cursor, opencode, hermes).
+  --label <value>  Unique display label for this account profile.
+  --home-dir <value>  Optional isolated config/home directory for this account (e.g. ~/.claude-work).
+  --config-ref <value>  Optional profile/config reference tag.
+  --priority <value>  Failover priority (1-1000; lower number is tried first).
+  --disabled  Create the profile in disabled state.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+
+teamhub computer accounts update <account-id> [--label LABEL] [--home-dir PATH] [--config-ref REF] [--priority N] [--enable|--disable]
+Update a subscription account profile's priority, label, home directory, or enabled state.
+
+Arguments:
+  <account-id>  Subscription account profile ID.
+
+Options:
+  --label <value>  New display label.
+  --home-dir <value>  Updated isolated home/config directory.
+  --config-ref <value>  Updated config reference tag.
+  --priority <value>  New failover priority (1-1000; lower number is tried first).
+  --enable  Enable this profile for failover selection.
+  --disable  Disable this profile from failover selection.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+
+teamhub computer accounts remove <account-id>
+Remove a subscription account profile from this Agent's Local Computer pool.
+
+Arguments:
+  <account-id>  Subscription account profile ID to remove.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+
+teamhub computer accounts reset-cooldown <account-id>
+Clear rate-limit or auth-expired cooldown state on a subscription account profile and wake quota-waiting tasks.
+
+Arguments:
+  <account-id>  Subscription account profile ID.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+
+teamhub computer accounts usage [--runtime RUNTIME]
+Inspect cumulative token, request, and quota reset telemetry for this Agent's Local Computer subscription accounts.
+
+Options:
+  --runtime <value>  Optional runtime filter (claude, codex, antigravity, gemini, cursor, opencode, hermes).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
 ",
   "docs": "exit 0
 teamhub docs create --title <text> (--content <text> | --file <path|->) [flags]

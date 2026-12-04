@@ -76,6 +76,11 @@ const serviceFeatureModelGatewayUnavailable = "model_gateway_unavailable"
 // object, so the Daemon omits detail when absent.
 const serviceFeatureRuntimeFailureDetail = "runtime_failure_detail"
 
+// serviceFeatureQuotaLimitMetadata in runner.welcome's service_features says
+// the Agent Service accepts optional quota_resets_at and profile_id properties
+// on RuntimeExecutionFailure.
+const serviceFeatureQuotaLimitMetadata = "quota_limit_metadata"
+
 // serviceFeatureOperationBackgroundWait in runner.welcome's service_features
 // says the Agent Service accepts run.background_waiting and
 // run.background_resumed Operation events.

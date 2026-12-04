@@ -196,6 +196,7 @@ WHERE registration.agent_management_id=sqlc.arg(agent_management_id)::text
 
 -- name: LockTaskExecutionSnapshot :one
 SELECT item.id AS task_id,item.tenant_id,item.title,item.state AS work_item_state,item.resolution,item.version,
+       item.wait_reason,item.wake_source,
        item.archived_at,item.quiet,item.task_source_key,item.task_execution_generation,
        item.task_execution_status,item.task_execution_revision,item.task_execution_reason_code,
        item.task_desired_control,item.task_control_revision,item.task_control_settled_revision,
@@ -297,8 +298,8 @@ WHERE id=$1 AND task_id=$2 AND generation=$3;
 UPDATE work_items
 SET state=sqlc.arg(work_item_state)::text,
     resolution=sqlc.narg(resolution)::text,
-    wait_reason=CASE WHEN sqlc.arg(work_item_state)::text='waiting' THEN wait_reason ELSE NULL END,
-    wake_source=CASE WHEN sqlc.arg(work_item_state)::text='waiting' THEN wake_source ELSE NULL END,
+    wait_reason=CASE WHEN sqlc.arg(work_item_state)::text='waiting' THEN COALESCE(sqlc.narg(wait_reason)::text, wait_reason) ELSE NULL END,
+    wake_source=CASE WHEN sqlc.arg(work_item_state)::text='waiting' THEN COALESCE(sqlc.narg(wake_source)::text, wake_source) ELSE NULL END,
     task_execution_status=sqlc.arg(next_status)::text,
     task_execution_reason_code=sqlc.narg(reason_code)::text,
     task_execution_revision=task_execution_revision+1,

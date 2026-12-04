@@ -15,25 +15,27 @@ const advanceTaskExecutionStatus = `-- name: AdvanceTaskExecutionStatus :one
 UPDATE work_items
 SET state=$1::text,
     resolution=$2::text,
-    wait_reason=CASE WHEN $1::text='waiting' THEN wait_reason ELSE NULL END,
-    wake_source=CASE WHEN $1::text='waiting' THEN wake_source ELSE NULL END,
-    task_execution_status=$3::text,
-    task_execution_reason_code=$4::text,
+    wait_reason=CASE WHEN $1::text='waiting' THEN COALESCE($3::text, wait_reason) ELSE NULL END,
+    wake_source=CASE WHEN $1::text='waiting' THEN COALESCE($4::text, wake_source) ELSE NULL END,
+    task_execution_status=$5::text,
+    task_execution_reason_code=$6::text,
     task_execution_revision=task_execution_revision+1,
     task_execution_updated_at=clock_timestamp(),
     task_next_reconcile_at=clock_timestamp()
-WHERE id=$5::text
-  AND tenant_id=$6::text
-  AND task_execution_generation=$7::bigint
-  AND task_execution_revision=$8::bigint
-  AND task_control_revision=$9::bigint
-  AND task_execution_status=$10::text
+WHERE id=$7::text
+  AND tenant_id=$8::text
+  AND task_execution_generation=$9::bigint
+  AND task_execution_revision=$10::bigint
+  AND task_control_revision=$11::bigint
+  AND task_execution_status=$12::text
 RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version, created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at, task_source_key, task_execution_generation, task_execution_status, task_execution_revision, task_execution_reason_code, task_desired_control, task_control_revision, task_control_settled_revision, task_control_outcome, task_control_source_kind, task_control_source_id, task_control_requested_by_actor_id, task_control_requested_at, task_control_payload, task_execution_updated_at, task_next_reconcile_at, task_worker_id, task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet, wait_reason, wake_source, snoozed_until, external_links
 `
 
 type AdvanceTaskExecutionStatusParams struct {
 	WorkItemState             string      `json:"work_item_state"`
 	Resolution                pgtype.Text `json:"resolution"`
+	WaitReason                pgtype.Text `json:"wait_reason"`
+	WakeSource                pgtype.Text `json:"wake_source"`
 	NextStatus                string      `json:"next_status"`
 	ReasonCode                pgtype.Text `json:"reason_code"`
 	TaskID                    string      `json:"task_id"`
@@ -48,6 +50,8 @@ func (q *Queries) AdvanceTaskExecutionStatus(ctx context.Context, arg AdvanceTas
 	row := q.db.QueryRow(ctx, advanceTaskExecutionStatus,
 		arg.WorkItemState,
 		arg.Resolution,
+		arg.WaitReason,
+		arg.WakeSource,
 		arg.NextStatus,
 		arg.ReasonCode,
 		arg.TaskID,
@@ -1045,6 +1049,7 @@ func (q *Queries) LockHumanTaskInputTargetByWorkRoom(ctx context.Context, arg Lo
 
 const lockTaskExecutionSnapshot = `-- name: LockTaskExecutionSnapshot :one
 SELECT item.id AS task_id,item.tenant_id,item.title,item.state AS work_item_state,item.resolution,item.version,
+       item.wait_reason,item.wake_source,
        item.archived_at,item.quiet,item.task_source_key,item.task_execution_generation,
        item.task_execution_status,item.task_execution_revision,item.task_execution_reason_code,
        item.task_desired_control,item.task_control_revision,item.task_control_settled_revision,
@@ -1072,6 +1077,8 @@ type LockTaskExecutionSnapshotRow struct {
 	WorkItemState              string             `json:"work_item_state"`
 	Resolution                 pgtype.Text        `json:"resolution"`
 	Version                    int64              `json:"version"`
+	WaitReason                 pgtype.Text        `json:"wait_reason"`
+	WakeSource                 pgtype.Text        `json:"wake_source"`
 	ArchivedAt                 pgtype.Timestamptz `json:"archived_at"`
 	Quiet                      bool               `json:"quiet"`
 	TaskSourceKey              pgtype.Text        `json:"task_source_key"`
@@ -1105,6 +1112,8 @@ func (q *Queries) LockTaskExecutionSnapshot(ctx context.Context, taskID string) 
 		&i.WorkItemState,
 		&i.Resolution,
 		&i.Version,
+		&i.WaitReason,
+		&i.WakeSource,
 		&i.ArchivedAt,
 		&i.Quiet,
 		&i.TaskSourceKey,
