@@ -79,12 +79,13 @@ type Server struct {
 	silenceTimeout time.Duration
 	closeGrace     time.Duration
 
-	mu      sync.Mutex
-	hosts   map[string]*host
-	links   map[string]int
-	pending map[string]*pendingLink
-	sockets map[*socket]struct{}
-	open    sync.WaitGroup
+	mu           sync.Mutex
+	shuttingDown bool
+	hosts        map[string]*host
+	links        map[string]int
+	pending      map[string]*pendingLink
+	sockets      map[*socket]struct{}
+	open         sync.WaitGroup
 }
 
 type host struct {
@@ -93,8 +94,10 @@ type host struct {
 	// spares is set when the host's hello offered to hold a spare data
 	// socket; spare is the one it holds now, which a phone takes at once
 	// instead of waiting for an open and a fresh dial.
-	spares bool
-	spare  *socket
+	spares       bool
+	spare        *socket
+	spareClaimed chan struct{}
+	offering     bool
 }
 
 // pendingLink is a phone waiting for its host's data socket.
@@ -167,16 +170,23 @@ func (s *Server) Handler() http.Handler {
 // track upgraded connections.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
+	s.shuttingDown = true
 	sockets := make([]*socket, 0, len(s.sockets))
 	for k := range s.sockets {
 		sockets = append(sockets, k)
 	}
 	s.mu.Unlock()
+	var closeWG sync.WaitGroup
 	for _, k := range sockets {
-		k.close(websocket.CloseGoingAway)
+		closeWG.Add(1)
+		go func(sock *socket) {
+			defer closeWG.Done()
+			sock.close(websocket.CloseGoingAway)
+		}(k)
 	}
 	done := make(chan struct{})
 	go func() {
+		closeWG.Wait()
 		s.open.Wait()
 		close(done)
 	}()
@@ -188,11 +198,15 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 }
 
-func (s *Server) track(k *socket) {
+func (s *Server) track(k *socket) bool {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.shuttingDown {
+		return false
+	}
 	s.sockets[k] = struct{}{}
 	s.open.Add(1)
-	s.mu.Unlock()
+	return true
 }
 
 func (s *Server) untrack(k *socket) {
@@ -256,6 +270,8 @@ func (s *Server) handleHost(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = json.Unmarshal(m.data, &hello)
+	case <-control.closing:
+		return
 	case <-timer.C:
 	}
 	hostKey, keyErr := base64.RawURLEncoding.DecodeString(hello.HostKey)
@@ -270,18 +286,41 @@ func (s *Server) handleHost(w http.ResponseWriter, r *http.Request) {
 
 	h := &host{id: hostID(hostKey), control: control, spares: hello.Spares}
 	s.mu.Lock()
+	if s.shuttingDown {
+		s.mu.Unlock()
+		control.close(websocket.CloseGoingAway)
+		return
+	}
 	previous := s.hosts[h.id]
+	var prevSpare *socket
+	if previous != nil {
+		prevSpare = previous.spare
+		previous.spare = nil
+		if previous.spareClaimed != nil {
+			close(previous.spareClaimed)
+			previous.spareClaimed = nil
+		}
+	}
 	s.hosts[h.id] = h
 	s.mu.Unlock()
 	if previous != nil {
 		previous.control.close(closeReplacedHost)
+		if prevSpare != nil {
+			prevSpare.close(websocket.CloseGoingAway)
+		}
 	}
 	if err := control.writeJSON(controlMessage{Type: "ready"}); err != nil {
 		control.close(websocket.CloseGoingAway)
+		s.mu.Lock()
+		if s.hosts[h.id] == h {
+			delete(s.hosts, h.id)
+		}
+		s.mu.Unlock()
+		return
 	}
 	s.logger.Info("relay.host_online", "host_id", h.id, "replaced", previous != nil, "spares", h.spares)
 	if h.spares {
-		go s.offerSpare(h)
+		s.scheduleSpareOffer(h, 0)
 	}
 
 	// The host sends nothing after its hello; reading keeps pings, pongs and
@@ -294,6 +333,10 @@ func (s *Server) handleHost(w http.ResponseWriter, r *http.Request) {
 	}
 	spare := h.spare
 	h.spare = nil
+	if h.spareClaimed != nil {
+		close(h.spareClaimed)
+		h.spareClaimed = nil
+	}
 	s.mu.Unlock()
 	if spare != nil {
 		spare.close(websocket.CloseGoingAway)
@@ -301,10 +344,51 @@ func (s *Server) handleHost(w http.ResponseWriter, r *http.Request) {
 	s.logger.Info("relay.host_offline", "host_id", h.id)
 }
 
+func (s *Server) clearOffering(h *host) {
+	s.mu.Lock()
+	h.offering = false
+	s.mu.Unlock()
+}
+
+// scheduleSpareOffer launches at most one spare offer or retry timer per host
+// and tracks it under s.open so Shutdown waits for clean termination.
+func (s *Server) scheduleSpareOffer(h *host, delay time.Duration) {
+	s.mu.Lock()
+	if s.shuttingDown || s.hosts[h.id] != h || !h.spares || h.spare != nil || h.offering {
+		s.mu.Unlock()
+		return
+	}
+	h.offering = true
+	s.open.Add(1)
+	s.mu.Unlock()
+	go func() {
+		defer s.open.Done()
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-h.control.closing:
+				timer.Stop()
+				s.clearOffering(h)
+				return
+			}
+			timer.Stop()
+		}
+		s.offerSpare(h)
+	}()
+}
+
 // offerSpare asks a host that offered spares to dial one more data socket
 // and holds it for the next phone. It is offered again when that phone takes
 // it or when it dies, so a host keeps at most one.
 func (s *Server) offerSpare(h *host) {
+	retry := false
+	defer func() {
+		s.clearOffering(h)
+		if retry {
+			s.scheduleSpareOffer(h, spareRetryDelay)
+		}
+	}()
 	connID := hex.EncodeToString(randomBytes(16))
 	link := &pendingLink{
 		ticket: base64.RawURLEncoding.EncodeToString(randomBytes(32)),
@@ -312,7 +396,7 @@ func (s *Server) offerSpare(h *host) {
 		gone:   make(chan struct{}),
 	}
 	s.mu.Lock()
-	if s.hosts[h.id] != h || h.spare != nil {
+	if s.shuttingDown || s.hosts[h.id] != h || h.spare != nil {
 		s.mu.Unlock()
 		return
 	}
@@ -334,46 +418,53 @@ func (s *Server) offerSpare(h *host) {
 	case data = <-link.data:
 	case <-timer.C:
 		// A host that was slow once may be quick later: ask again, slowly.
-		go s.offerSpareAfter(h, spareRetryDelay)
+		retry = true
 		return
 	case <-h.control.closing:
 		return
 	}
+	claimed := make(chan struct{})
 	s.mu.Lock()
-	if s.hosts[h.id] != h || h.spare != nil {
+	if s.shuttingDown || s.hosts[h.id] != h || h.spare != nil {
 		s.mu.Unlock()
 		data.close(websocket.CloseGoingAway)
 		return
 	}
 	h.spare = data
+	h.spareClaimed = claimed
+	s.open.Add(1)
 	s.mu.Unlock()
-	go s.watchSpare(h, data)
+	go func() {
+		defer s.open.Done()
+		s.watchSpare(h, data, claimed)
+	}()
 }
 
-// watchSpare offers a new spare when an unused one dies.
-func (s *Server) watchSpare(h *host, data *socket) {
-	<-data.closing
+// watchSpare offers a new spare when an unused one dies, and exits immediately
+// once the spare is claimed or cleared.
+func (s *Server) watchSpare(h *host, data *socket, claimed <-chan struct{}) {
+	select {
+	case <-claimed:
+		return
+	case <-data.closing:
+	}
 	s.mu.Lock()
 	unused := h.spare == data
 	if unused {
 		h.spare = nil
+		if h.spareClaimed != nil {
+			close(h.spareClaimed)
+			h.spareClaimed = nil
+		}
 	}
 	s.mu.Unlock()
 	if unused {
-		s.offerSpareAfter(h, time.Second)
+		s.scheduleSpareOffer(h, time.Second)
 	}
 }
 
 // spareRetryDelay spaces the offers to a host that let one time out.
 const spareRetryDelay = 30 * time.Second
-
-func (s *Server) offerSpareAfter(h *host, delay time.Duration) {
-	select {
-	case <-time.After(delay):
-		s.offerSpare(h)
-	case <-h.control.closing:
-	}
-}
 
 // handleHostData accepts the data socket a host dials for one announced phone.
 // The match happens before the upgrade so an unknown or used ticket costs no
@@ -433,8 +524,22 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.links[id]++
-	spare := h.spare
-	h.spare = nil
+	var spare *socket
+	var discardedDeadSpare bool
+	if h.spare != nil {
+		candidate := h.spare
+		h.spare = nil
+		if h.spareClaimed != nil {
+			close(h.spareClaimed)
+			h.spareClaimed = nil
+		}
+		select {
+		case <-candidate.closing:
+			discardedDeadSpare = true
+		default:
+			spare = candidate
+		}
+	}
 	if spare == nil {
 		s.pending[connID] = link
 	}
@@ -450,9 +555,12 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	if spare != nil {
 		close(link.gone)
-		go s.offerSpare(h)
+		s.scheduleSpareOffer(h, 0)
 		s.splice(id, connID, phone, spare, nil)
 		return
+	}
+	if discardedDeadSpare {
+		s.scheduleSpareOffer(h, time.Second)
 	}
 	data, held := s.awaitData(h, phone, connID, link)
 	close(link.gone)
@@ -477,6 +585,8 @@ func (s *Server) awaitData(h *host, phone *socket, connID string, link *pendingL
 		select {
 		case data := <-link.data:
 			return data, held
+		case <-phone.closing:
+			return nil, nil
 		case m, ok := <-phone.messages:
 			if !ok {
 				return nil, nil
@@ -548,11 +658,19 @@ func forward(src, dst *socket) int64 {
 			}
 			if m.kind != websocket.BinaryMessage {
 				src.close(websocket.CloseProtocolError)
-				continue
+				dst.close(src.endCode())
+				return copied
 			}
 			if err := dst.writeBinary(m.data); err != nil {
-				src.close(websocket.CloseGoingAway)
-				continue
+				code := websocket.CloseGoingAway
+				select {
+				case <-dst.closing:
+					code = dst.endCode()
+				default:
+				}
+				src.close(code)
+				dst.close(code)
+				return copied
 			}
 			copied += int64(len(m.data))
 		}

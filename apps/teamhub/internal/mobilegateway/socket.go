@@ -3,7 +3,10 @@ package mobilegateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -39,7 +42,14 @@ func (s *session) dispatchSocket(st *stream, raw []byte) {
 		_ = s.emitJSON(st.ctx, frameReset, st.id, resetPayload{Code: "VOICE_UNAVAILABLE"})
 		return
 	}
-	defer conn.Close()
+	var closeOnce sync.Once
+	closeConn := func() {
+		closeOnce.Do(func() {
+			_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), deadline(time.Second))
+			_ = conn.Close()
+		})
+	}
+	defer closeConn()
 	conn.SetReadLimit(maxFramePayload)
 	switched, _ := json.Marshal(responseHead{Status: http.StatusSwitchingProtocols, Headers: map[string][]string{}})
 	if err := s.emitUrgent(st.ctx, frameResponse, st.id, switched); err != nil {
@@ -47,14 +57,23 @@ func (s *session) dispatchSocket(st *stream, raw []byte) {
 	}
 
 	ctx, cancel := context.WithCancel(st.ctx)
-	defer cancel()
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		closeConn()
+		wg.Wait()
+	}()
 	// Bridge to phone.
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		defer cancel()
 		for {
 			kind, message, err := conn.ReadMessage()
 			if err != nil {
-				_ = s.emitUrgent(s.ctx, frameEnd, st.id, nil)
+				if !errors.Is(context.Cause(st.ctx), errStreamReset) {
+					_ = s.emitUrgent(s.ctx, frameEnd, st.id, nil)
+				}
 				return
 			}
 			frameKind := frameData
@@ -66,19 +85,17 @@ func (s *session) dispatchSocket(st *stream, raw []byte) {
 			}
 		}
 	}()
-	// Phone to bridge.
+	// Phone to bridge closer: wakes st.next and unblocks conn I/O when ctx ends.
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		<-ctx.Done()
-		// The loop below may be waiting for the phone; wake it so the stream
-		// is released when the bridge ends first.
 		st.abort(context.Canceled)
-		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), deadline(writeTimeout))
-		_ = conn.Close()
+		closeConn()
 	}()
 	for {
 		item, err := st.next()
 		if err != nil {
-			cancel()
 			return
 		}
 		kind := websocket.BinaryMessage
@@ -87,7 +104,6 @@ func (s *session) dispatchSocket(st *stream, raw []byte) {
 		}
 		_ = conn.SetWriteDeadline(deadline(writeTimeout))
 		if err := conn.WriteMessage(kind, item.data); err != nil {
-			cancel()
 			return
 		}
 	}

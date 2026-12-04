@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,17 +21,20 @@ import (
 // pipeWire is an in-memory wire: one end is the Gateway, the other the test
 // phone.
 type pipeWire struct {
-	in     chan []byte
-	out    chan []byte
-	closed chan struct{}
-	code   chan int
+	in        chan []byte
+	out       chan []byte
+	closed    chan struct{}
+	closeOnce *sync.Once
+	code      chan int
 }
 
 func newPipe() (*pipeWire, *pipeWire) {
 	ab, ba := make(chan []byte, 64), make(chan []byte, 64)
 	closed := make(chan struct{})
+	closeOnce := &sync.Once{}
 	code := make(chan int, 2)
-	return &pipeWire{in: ab, out: ba, closed: closed, code: code}, &pipeWire{in: ba, out: ab, closed: closed, code: code}
+	return &pipeWire{in: ab, out: ba, closed: closed, closeOnce: closeOnce, code: code},
+		&pipeWire{in: ba, out: ab, closed: closed, closeOnce: closeOnce, code: code}
 }
 
 func (p *pipeWire) Read(ctx context.Context) ([]byte, error) {
@@ -67,11 +71,9 @@ func (p *pipeWire) Close(code int, _ string) {
 	case p.code <- code:
 	default:
 	}
-	select {
-	case <-p.closed:
-	default:
+	p.closeOnce.Do(func() {
 		close(p.closed)
-	}
+	})
 }
 
 type fakePhones struct {

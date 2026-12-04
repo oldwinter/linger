@@ -1,6 +1,7 @@
 package connectoringress
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -101,33 +103,43 @@ type hostState struct {
 	routes  map[string]struct{}
 	notify  chan struct{}
 	wsConn  *hostSocket
+	pollers int
 	updated time.Time
 }
 
 type hostSocket struct {
 	conn    *websocket.Conn
 	writeMu sync.Mutex
+	notify  chan struct{}
 	closed  chan struct{}
 	once    sync.Once
 }
 
 func (hs *hostSocket) closeWithCode(code int, reason string) {
 	hs.once.Do(func() {
-		hs.writeMu.Lock()
+		close(hs.closed)
 		_ = hs.conn.WriteControl(
 			websocket.CloseMessage,
 			websocket.FormatCloseMessage(code, reason),
 			time.Now().Add(time.Second),
 		)
 		_ = hs.conn.Close()
-		hs.writeMu.Unlock()
-		close(hs.closed)
 	})
 }
 
 func (hs *hostSocket) writeJSON(v any) error {
+	select {
+	case <-hs.closed:
+		return websocket.ErrCloseSent
+	default:
+	}
 	hs.writeMu.Lock()
 	defer hs.writeMu.Unlock()
+	select {
+	case <-hs.closed:
+		return websocket.ErrCloseSent
+	default:
+	}
 	if err := hs.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout)); err != nil {
 		return err
 	}
@@ -135,8 +147,11 @@ func (hs *hostSocket) writeJSON(v any) error {
 }
 
 func (hs *hostSocket) writePing() error {
-	hs.writeMu.Lock()
-	defer hs.writeMu.Unlock()
+	select {
+	case <-hs.closed:
+		return websocket.ErrCloseSent
+	default:
+	}
 	return hs.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(wsWriteTimeout))
 }
 
@@ -157,12 +172,13 @@ type Service struct {
 	controlLimiter        *rateLimiter
 	upgrader              websocket.Upgrader
 
-	mu       sync.Mutex
-	routes   map[string]routeEntry
-	hosts    map[string]*hostState
-	sockets  map[*hostSocket]struct{}
-	shutdown bool
-	wg       sync.WaitGroup
+	mu         sync.Mutex
+	routes     map[string]routeEntry
+	hosts      map[string]*hostState
+	sockets    map[*hostSocket]struct{}
+	shutdown   bool
+	shutdownCh chan struct{}
+	wg         sync.WaitGroup
 }
 
 // New constructs a connector-ingress Service with bounded in-memory queues and
@@ -234,9 +250,10 @@ func New(opts Options) (*Service, error) {
 			WriteBufferSize: 16 * 1024,
 			CheckOrigin:     func(*http.Request) bool { return true },
 		},
-		routes:  make(map[string]routeEntry),
-		hosts:   make(map[string]*hostState),
-		sockets: make(map[*hostSocket]struct{}),
+		routes:     make(map[string]routeEntry),
+		hosts:      make(map[string]*hostState),
+		sockets:    make(map[*hostSocket]struct{}),
+		shutdownCh: make(chan struct{}),
 	}, nil
 }
 
@@ -254,18 +271,27 @@ func (s *Service) Register(mux *http.ServeMux) {
 // goroutines to finish or ctx to expire.
 func (s *Service) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
-	s.shutdown = true
+	if !s.shutdown {
+		s.shutdown = true
+		close(s.shutdownCh)
+	}
 	socks := make([]*hostSocket, 0, len(s.sockets))
 	for hs := range s.sockets {
 		socks = append(socks, hs)
 	}
 	s.mu.Unlock()
 
+	var closeWG sync.WaitGroup
 	for _, hs := range socks {
-		hs.closeWithCode(websocket.CloseGoingAway, "relay shutting down")
+		closeWG.Add(1)
+		go func(sock *hostSocket) {
+			defer closeWG.Done()
+			sock.closeWithCode(websocket.CloseGoingAway, "relay shutting down")
+		}(hs)
 	}
 	done := make(chan struct{})
 	go func() {
+		closeWG.Wait()
 		s.wg.Wait()
 		close(done)
 	}()
@@ -369,6 +395,12 @@ func (s *Service) handleIngress(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	currentRoute, stillExists := s.routes[routeID]
+	if !stillExists || currentRoute.hostID != route.hostID || currentRoute.provider != provider {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusNotFound, "route_not_found", "connector route not found")
+		return
+	}
 	host := s.ensureHostLocked(route.hostID, now)
 	if host == nil {
 		s.mu.Unlock()
@@ -376,9 +408,12 @@ func (s *Service) handleIngress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	enqueued, enqueueErr := host.queue.enqueue(env, now)
-	var notify chan struct{}
+	var hostNotify, wsNotify chan struct{}
 	if enqueueErr == nil && enqueued {
-		notify = host.notify
+		hostNotify = host.notify
+		if host.wsConn != nil {
+			wsNotify = host.wsConn.notify
+		}
 	}
 	s.mu.Unlock()
 
@@ -396,12 +431,8 @@ func (s *Service) handleIngress(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "enqueue_failed", "failed to buffer webhook envelope")
 		return
 	}
-	if notify != nil {
-		select {
-		case notify <- struct{}{}:
-		default:
-		}
-	}
+	signalChannel(hostNotify)
+	signalChannel(wsNotify)
 
 	s.logger.Info("connector_ingress.accepted",
 		"host_id", route.hostID,
@@ -587,6 +618,11 @@ func (s *Service) handleHostPoll(w http.ResponseWriter, r *http.Request) {
 
 	now := s.now().UTC()
 	s.mu.Lock()
+	if s.shutdown {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"envelopes": []Envelope{}})
+		return
+	}
 	host := s.ensureHostLocked(hostID, now)
 	if host == nil {
 		s.mu.Unlock()
@@ -595,19 +631,31 @@ func (s *Service) handleHostPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	envelopes := host.queue.lease(limit, now)
 	notify := host.notify
+	waiting := len(envelopes) == 0 && wait > 0
+	if waiting {
+		host.pollers++
+	}
 	s.mu.Unlock()
 
-	if len(envelopes) == 0 && wait > 0 {
+	if waiting {
+		defer func() {
+			s.mu.Lock()
+			host.pollers--
+			s.mu.Unlock()
+		}()
 		timer := time.NewTimer(wait)
 		defer timer.Stop()
 		select {
 		case <-notify:
 			s.mu.Lock()
-			if h, exists := s.hosts[hostID]; exists {
-				envelopes = h.queue.lease(limit, s.now().UTC())
+			if !s.shutdown {
+				if h, exists := s.hosts[hostID]; exists {
+					envelopes = h.queue.lease(limit, s.now().UTC())
+				}
 			}
 			s.mu.Unlock()
 		case <-timer.C:
+		case <-s.shutdownCh:
 		case <-r.Context().Done():
 			return
 		}
@@ -666,7 +714,11 @@ func (s *Service) handleHostWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	hs := &hostSocket{conn: conn, closed: make(chan struct{})}
+	hs := &hostSocket{
+		conn:   conn,
+		notify: make(chan struct{}, 1),
+		closed: make(chan struct{}),
+	}
 	now := s.now().UTC()
 
 	s.mu.Lock()
@@ -684,7 +736,6 @@ func (s *Service) handleHostWS(w http.ResponseWriter, r *http.Request) {
 	replaced := host.wsConn
 	host.wsConn = hs
 	s.sockets[hs] = struct{}{}
-	notify := host.notify
 	s.wg.Add(1)
 	s.mu.Unlock()
 
@@ -714,7 +765,7 @@ func (s *Service) handleHostWS(w http.ResponseWriter, r *http.Request) {
 	pumpDone := make(chan struct{})
 	go func() {
 		defer close(pumpDone)
-		s.pumpHostWS(hostID, hs, notify)
+		s.pumpHostWS(hostID, hs)
 	}()
 
 	for {
@@ -735,26 +786,51 @@ func (s *Service) handleHostWS(w http.ResponseWriter, r *http.Request) {
 		case "ack":
 			acked := s.ackEnvelopes(hostID, frame.EnvelopeIDs)
 			if acked > 0 {
-				select {
-				case notify <- struct{}{}:
-				default:
-				}
+				signalChannel(hs.notify)
 			}
 		case "register_routes":
 			registered, regErr := s.registerRoutesForHost(hostID, frame.Routes)
+			var writeErr error
 			if regErr != nil {
-				_ = hs.writeJSON(map[string]any{"type": "error", "message": regErr.Error()})
+				writeErr = hs.writeJSON(map[string]any{"type": "error", "message": regErr.Error()})
 			} else {
-				_ = hs.writeJSON(map[string]any{"type": "routes_registered", "registered": registered})
+				writeErr = hs.writeJSON(map[string]any{"type": "routes_registered", "registered": registered})
+			}
+			if writeErr != nil {
+				hs.closeWithCode(websocket.CloseGoingAway, "write failed")
+				goto done
 			}
 		case "ping":
-			_ = hs.writeJSON(map[string]any{"type": "pong"})
+			if err := hs.writeJSON(map[string]any{"type": "pong"}); err != nil {
+				hs.closeWithCode(websocket.CloseGoingAway, "write failed")
+				goto done
+			}
 		}
 	}
+done:
 	<-pumpDone
 }
 
-func (s *Service) pumpHostWS(hostID string, hs *hostSocket, notify <-chan struct{}) {
+func (s *Service) releaseLeases(hostID string, leaseID uint64, ids []string, failed *hostSocket) {
+	if leaseID == 0 || len(ids) == 0 {
+		return
+	}
+	var hostNotify, wsNotify chan struct{}
+	s.mu.Lock()
+	if h, exists := s.hosts[hostID]; exists {
+		if h.queue.releaseLease(leaseID, ids) > 0 {
+			hostNotify = h.notify
+			if h.wsConn != nil && h.wsConn != failed {
+				wsNotify = h.wsConn.notify
+			}
+		}
+	}
+	s.mu.Unlock()
+	signalChannel(hostNotify)
+	signalChannel(wsNotify)
+}
+
+func (s *Service) pumpHostWS(hostID string, hs *hostSocket) {
 	pingTicker := time.NewTicker(wsPingInterval)
 	defer pingTicker.Stop()
 	// Check immediately on connect for any offline-buffered envelopes, then on
@@ -765,21 +841,34 @@ func (s *Service) pumpHostWS(hostID string, hs *hostSocket, notify <-chan struct
 
 	flush := func() bool {
 		for {
+			select {
+			case <-hs.closed:
+				return false
+			default:
+			}
 			s.mu.Lock()
 			h, exists := s.hosts[hostID]
-			var batch []Envelope
+			var (
+				batch   []Envelope
+				leaseID uint64
+			)
 			if exists && h.wsConn == hs {
-				batch = h.queue.lease(DefaultMaxPollLimit, s.now().UTC())
+				batch, leaseID = h.queue.leaseWithID(DefaultMaxPollLimit, s.now().UTC())
 			}
 			s.mu.Unlock()
 			if len(batch) == 0 {
 				return true
 			}
-			for _, env := range batch {
+			for i, env := range batch {
 				if err := hs.writeJSON(map[string]any{
 					"type":     "envelope",
 					"envelope": env,
 				}); err != nil {
+					unsent := make([]string, 0, len(batch)-i)
+					for _, rem := range batch[i:] {
+						unsent = append(unsent, rem.EnvelopeID)
+					}
+					s.releaseLeases(hostID, leaseID, unsent, hs)
 					hs.closeWithCode(websocket.CloseGoingAway, "write failed")
 					return false
 				}
@@ -794,7 +883,7 @@ func (s *Service) pumpHostWS(hostID string, hs *hostSocket, notify <-chan struct
 		select {
 		case <-hs.closed:
 			return
-		case <-notify:
+		case <-hs.notify:
 			if !flush() {
 				return
 			}
@@ -811,15 +900,26 @@ func (s *Service) pumpHostWS(hostID string, hs *hostSocket, notify <-chan struct
 	}
 }
 
+func signalChannel(ch chan struct{}) {
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
 func (s *Service) ensureHostLocked(hostID string, now time.Time) *hostState {
 	if h, ok := s.hosts[hostID]; ok {
 		h.updated = now
 		return h
 	}
 	if len(s.hosts) >= MaxHosts {
-		// Evict idle offline hosts that hold no routes and no queued envelopes.
+		// Evict idle offline hosts that hold no routes, no active pollers, and
+		// no queued envelopes.
 		for id, h := range s.hosts {
-			if h.wsConn == nil && len(h.routes) == 0 && h.queue.stats(now).Count == 0 {
+			if h.wsConn == nil && h.pollers == 0 && len(h.routes) == 0 && h.queue.stats(now).Count == 0 {
 				delete(s.hosts, id)
 				if len(s.hosts) < MaxHosts {
 					break
@@ -935,11 +1035,14 @@ func writeJSONError(w http.ResponseWriter, status int, code, message string) {
 	})
 }
 
+const defaultMaxRateLimitBuckets = 16384
+
 type rateLimiter struct {
-	perMinute float64
-	mu        sync.Mutex
-	buckets   map[string]*tokenBucket
-	lastSweep time.Time
+	perMinute  float64
+	maxBuckets int
+	mu         sync.Mutex
+	buckets    map[string]*tokenBucket
+	lastSweep  time.Time
 }
 
 type tokenBucket struct {
@@ -948,30 +1051,86 @@ type tokenBucket struct {
 }
 
 func newRateLimiter(perMinute int) *rateLimiter {
+	return newBoundedRateLimiter(perMinute, defaultMaxRateLimitBuckets)
+}
+
+func newBoundedRateLimiter(perMinute, maxBuckets int) *rateLimiter {
+	if maxBuckets <= 0 {
+		maxBuckets = defaultMaxRateLimitBuckets
+	}
 	return &rateLimiter{
-		perMinute: float64(perMinute),
-		buckets:   make(map[string]*tokenBucket),
+		perMinute:  float64(perMinute),
+		maxBuckets: maxBuckets,
+		buckets:    make(map[string]*tokenBucket),
+	}
+}
+
+func (l *rateLimiter) sweepExpiredLocked(now time.Time) {
+	for k, b := range l.buckets {
+		if now.Sub(b.updated) >= time.Minute {
+			delete(l.buckets, k)
+		}
+	}
+	l.lastSweep = now
+}
+
+func (l *rateLimiter) evictExcessLocked() {
+	target := (l.maxBuckets * 3) / 4
+	if target >= l.maxBuckets {
+		target = l.maxBuckets - 1
+	}
+	threshold := max(l.perMinute-1, 1)
+	for k, b := range l.buckets {
+		if len(l.buckets) <= target {
+			return
+		}
+		if b.tokens >= threshold {
+			delete(l.buckets, k)
+		}
+	}
+	if len(l.buckets) <= target {
+		return
+	}
+	type agedBucket struct {
+		key     string
+		updated time.Time
+	}
+	aged := make([]agedBucket, 0, len(l.buckets))
+	for k, b := range l.buckets {
+		aged = append(aged, agedBucket{key: k, updated: b.updated})
+	}
+	slices.SortFunc(aged, func(a, b agedBucket) int {
+		return cmp.Compare(a.updated.UnixNano(), b.updated.UnixNano())
+	})
+	drop := len(l.buckets) - target
+	for i := range drop {
+		delete(l.buckets, aged[i].key)
 	}
 }
 
 func (l *rateLimiter) allow(key string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if now.Sub(l.lastSweep) >= time.Minute {
-		for k, b := range l.buckets {
-			if now.Sub(b.updated) >= time.Minute {
-				delete(l.buckets, k)
-			}
-		}
+	if l.lastSweep.IsZero() {
 		l.lastSweep = now
+	} else if now.Sub(l.lastSweep) >= time.Minute {
+		l.sweepExpiredLocked(now)
 	}
 	b, ok := l.buckets[key]
 	if !ok {
+		if len(l.buckets) >= l.maxBuckets {
+			l.sweepExpiredLocked(now)
+			if len(l.buckets) >= l.maxBuckets {
+				l.evictExcessLocked()
+			}
+		}
 		b = &tokenBucket{tokens: l.perMinute, updated: now}
 		l.buckets[key] = b
 	}
-	b.tokens = min(l.perMinute, b.tokens+now.Sub(b.updated).Minutes()*l.perMinute)
-	b.updated = now
+	if elapsed := now.Sub(b.updated); elapsed > 0 {
+		b.tokens = min(l.perMinute, b.tokens+elapsed.Minutes()*l.perMinute)
+		b.updated = now
+	}
 	if b.tokens < 1 {
 		return false
 	}

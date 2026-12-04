@@ -17,6 +17,9 @@ const (
 	// DefaultDeliveryLease bounds how long a leased envelope waits for ACK
 	// before becoming eligible for redelivery.
 	DefaultDeliveryLease = 30 * time.Second
+	// defaultMaxDedupePerHost bounds recent delivery-ID dedupe entries tracked
+	// per host so online high-throughput hosts never grow memory unboundedly.
+	defaultMaxDedupePerHost = 1024
 )
 
 // ErrQueueFull reports that a host's bounded offline queue has reached its
@@ -48,25 +51,80 @@ type queuedEnvelope struct {
 	env         Envelope
 	bytes       int
 	leasedUntil time.Time
+	leaseID     uint64
+}
+
+type dedupeEntry struct {
+	key       string
+	expiresAt time.Time
 }
 
 type hostQueue struct {
-	maxCount int
-	maxBytes int
-	leaseTTL time.Duration
+	maxCount  int
+	maxBytes  int
+	maxDedupe int
+	leaseTTL  time.Duration
 
+	nextLeaseID  uint64
 	items        []queuedEnvelope
 	totalBytes   int
 	recentDedupe map[string]time.Time
+	dedupeOrder  []dedupeEntry
+	dedupeHead   int
 }
 
 func newHostQueue(maxCount, maxBytes int, leaseTTL time.Duration) *hostQueue {
 	return &hostQueue{
 		maxCount:     maxCount,
 		maxBytes:     maxBytes,
+		maxDedupe:    max(maxCount*4, defaultMaxDedupePerHost),
 		leaseTTL:     leaseTTL,
 		recentDedupe: make(map[string]time.Time),
 	}
+}
+
+func (q *hostQueue) compactDedupeOrder() {
+	if q.dedupeHead == 0 {
+		return
+	}
+	if q.dedupeHead >= len(q.dedupeOrder) {
+		q.dedupeOrder = nil
+		q.dedupeHead = 0
+		return
+	}
+	if q.dedupeHead*2 >= len(q.dedupeOrder) {
+		remaining := copy(q.dedupeOrder, q.dedupeOrder[q.dedupeHead:])
+		clear(q.dedupeOrder[remaining:])
+		q.dedupeOrder = q.dedupeOrder[:remaining]
+		q.dedupeHead = 0
+	}
+}
+
+func (q *hostQueue) recordDedupe(key string, expiresAt, now time.Time) {
+	if _, exists := q.recentDedupe[key]; !exists && len(q.recentDedupe) >= q.maxDedupe {
+		for k, exp := range q.recentDedupe {
+			if !exp.After(now) {
+				delete(q.recentDedupe, k)
+			}
+		}
+		for len(q.recentDedupe) >= q.maxDedupe && q.dedupeHead < len(q.dedupeOrder) {
+			front := q.dedupeOrder[q.dedupeHead]
+			q.dedupeOrder[q.dedupeHead] = dedupeEntry{}
+			q.dedupeHead++
+			if cur, ok := q.recentDedupe[front.key]; ok && cur.Equal(front.expiresAt) {
+				delete(q.recentDedupe, front.key)
+			}
+		}
+		for k := range q.recentDedupe {
+			if len(q.recentDedupe) < q.maxDedupe {
+				break
+			}
+			delete(q.recentDedupe, k)
+		}
+		q.compactDedupeOrder()
+	}
+	q.recentDedupe[key] = expiresAt
+	q.dedupeOrder = append(q.dedupeOrder, dedupeEntry{key: key, expiresAt: expiresAt})
 }
 
 func (q *hostQueue) purgeExpired(now time.Time) int {
@@ -87,11 +145,18 @@ func (q *hostQueue) purgeExpired(now time.Time) int {
 	if q.totalBytes < 0 {
 		q.totalBytes = 0
 	}
-	for k, exp := range q.recentDedupe {
-		if !exp.After(now) {
-			delete(q.recentDedupe, k)
+	for q.dedupeHead < len(q.dedupeOrder) {
+		front := q.dedupeOrder[q.dedupeHead]
+		if front.expiresAt.After(now) {
+			break
 		}
+		if cur, ok := q.recentDedupe[front.key]; ok && !cur.After(now) {
+			delete(q.recentDedupe, front.key)
+		}
+		q.dedupeOrder[q.dedupeHead] = dedupeEntry{}
+		q.dedupeHead++
 	}
+	q.compactDedupeOrder()
 	return removed
 }
 
@@ -120,7 +185,7 @@ func (q *hostQueue) enqueue(env Envelope, now time.Time) (bool, error) {
 	q.totalBytes += size
 	if env.DeliveryID != "" {
 		dedupeKey := env.RouteID + "\x00" + env.DeliveryID
-		q.recentDedupe[dedupeKey] = env.ExpiresAt
+		q.recordDedupe(dedupeKey, env.ExpiresAt, now)
 	}
 	return true, nil
 }
@@ -128,10 +193,20 @@ func (q *hostQueue) enqueue(env Envelope, now time.Time) (bool, error) {
 // lease returns up to limit unleased (or lease-expired) envelopes and marks
 // them leased until now+leaseTTL.
 func (q *hostQueue) lease(limit int, now time.Time) []Envelope {
+	out, _ := q.leaseWithID(limit, now)
+	return out
+}
+
+// leaseWithID leases up to limit envelopes under a unique lease identifier so
+// failed deliveries can release only their own unsent leases without clobbering
+// a newer connection's lease.
+func (q *hostQueue) leaseWithID(limit int, now time.Time) ([]Envelope, uint64) {
 	q.purgeExpired(now)
 	if limit <= 0 {
 		limit = 1
 	}
+	q.nextLeaseID++
+	leaseID := q.nextLeaseID
 	out := make([]Envelope, 0, min(limit, len(q.items)))
 	for i := range q.items {
 		if len(out) >= limit {
@@ -141,9 +216,39 @@ func (q *hostQueue) lease(limit int, now time.Time) []Envelope {
 			continue
 		}
 		q.items[i].leasedUntil = now.Add(q.leaseTTL)
+		q.items[i].leaseID = leaseID
 		out = append(out, cloneEnvelope(q.items[i].env))
 	}
-	return out
+	return out, leaseID
+}
+
+// releaseLease clears active leases matching leaseID for the specified
+// envelope IDs so another host connection can deliver them immediately.
+func (q *hostQueue) releaseLease(leaseID uint64, ids []string) int {
+	if leaseID == 0 || len(ids) == 0 || len(q.items) == 0 {
+		return 0
+	}
+	idSet := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			idSet[id] = struct{}{}
+		}
+	}
+	if len(idSet) == 0 {
+		return 0
+	}
+	released := 0
+	for i := range q.items {
+		if q.items[i].leaseID != leaseID {
+			continue
+		}
+		if _, ok := idSet[q.items[i].env.EnvelopeID]; ok {
+			q.items[i].leasedUntil = time.Time{}
+			q.items[i].leaseID = 0
+			released++
+		}
+	}
+	return released
 }
 
 // ack removes all acknowledged envelopes by envelope ID.

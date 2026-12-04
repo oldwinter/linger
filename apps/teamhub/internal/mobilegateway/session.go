@@ -73,8 +73,9 @@ type session struct {
 	cancel context.CancelCauseFunc
 	// out carries request frames; urgent carries socket and control frames,
 	// which the writer sends first so a download never delays audio.
-	out    chan []byte
-	urgent chan []byte
+	out         chan []byte
+	urgent      chan []byte
+	asyncResets chan struct{}
 
 	mu      sync.Mutex
 	streams map[uint32]*stream
@@ -149,10 +150,12 @@ func (g *Gateway) serve(parent context.Context, w wire, route string) {
 		gateway: g, phone: phone, wire: w, recv: recv, send: send,
 		logger: g.logger.With("phone_id", phone.ID, "route", route),
 		ctx:    sessionCtx, cancel: sessionCancel,
-		out:     make(chan []byte, sendQueueDepth),
-		urgent:  make(chan []byte, sendQueueDepth),
-		streams: map[uint32]*stream{},
+		out:         make(chan []byte, sendQueueDepth),
+		urgent:      make(chan []byte, sendQueueDepth),
+		asyncResets: make(chan struct{}, maxOpenStreams),
+		streams:     map[uint32]*stream{},
 	}
+	defer s.shutdown(io.EOF)
 	g.track(s)
 	defer g.untrack(s)
 	// A removal or approval that landed between admission and track found no
@@ -160,12 +163,13 @@ func (g *Gateway) serve(parent context.Context, w wire, route string) {
 	latest, err := g.phones.Resume(parent, phoneKey)
 	switch {
 	case errors.Is(err, ErrPhoneRevoked) || errors.Is(err, ErrUnknownPhone):
+		s.shutdown(err)
 		s.wire.Close(closeRefused, "PHONE_REMOVED")
 		return
 	case err == nil && phone.Pending && !latest.Pending:
 		s.approve(latest.SessionDigest)
 	}
-	s.logger.Info("mobile.session_opened", "pending", phone.Pending)
+	s.logger.Info("mobile.session_opened", "pending", s.pending())
 	s.run()
 	s.logger.Info("mobile.session_closed", "reason", context.Cause(sessionCtx))
 }
@@ -243,8 +247,13 @@ func (s *session) shutdown(cause error) {
 
 func (s *session) writeLoop() {
 	for {
+		if s.ctx.Err() != nil {
+			return
+		}
 		var plaintext []byte
 		select {
+		case <-s.ctx.Done():
+			return
 		case plaintext = <-s.urgent:
 		default:
 			select {
@@ -253,6 +262,9 @@ func (s *session) writeLoop() {
 			case plaintext = <-s.urgent:
 			case plaintext = <-s.out:
 			}
+		}
+		if s.ctx.Err() != nil {
+			return
 		}
 		{
 			ciphertext, err := s.send.Encrypt(nil, nil, plaintext)
@@ -308,6 +320,12 @@ func (s *session) emitUrgent(ctx context.Context, kind frameType, streamID uint3
 }
 
 func (s *session) enqueue(ctx context.Context, queue chan []byte, kind frameType, streamID uint32, payload []byte) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if s.ctx.Err() != nil {
+		return context.Cause(s.ctx)
+	}
 	encoded, err := encodeFrame(kind, streamID, payload)
 	if err != nil {
 		return err
@@ -319,6 +337,43 @@ func (s *session) enqueue(ctx context.Context, queue chan []byte, kind frameType
 		return context.Cause(ctx)
 	case <-s.ctx.Done():
 		return context.Cause(s.ctx)
+	}
+}
+
+func (s *session) tryEnqueue(queue chan []byte, kind frameType, streamID uint32, payload []byte) bool {
+	if s.ctx.Err() != nil {
+		return false
+	}
+	encoded, err := encodeFrame(kind, streamID, payload)
+	if err != nil {
+		return false
+	}
+	select {
+	case queue <- encoded:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *session) emitResetAsync(streamID uint32, value any) {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return
+	}
+	if s.tryEnqueue(s.out, frameReset, streamID, encoded) || s.ctx.Err() != nil {
+		return
+	}
+	if s.asyncResets == nil {
+		return
+	}
+	select {
+	case s.asyncResets <- struct{}{}:
+		go func() {
+			defer func() { <-s.asyncResets }()
+			_ = s.emit(s.ctx, frameReset, streamID, encoded)
+		}()
+	default:
 	}
 }
 
@@ -340,7 +395,9 @@ func (s *session) handle(f frame) error {
 			return errMalformedFrame
 		}
 		if message.Type == "ping" {
-			go func() { _ = s.emitControl(controlMessage{Type: "pong"}) }()
+			if encoded, err := json.Marshal(controlMessage{Type: "pong"}); err == nil {
+				s.tryEnqueue(s.urgent, frameControl, controlStream, encoded)
+			}
 		}
 		return nil
 	}
@@ -348,9 +405,7 @@ func (s *session) handle(f frame) error {
 		if f.kind != frameRequest && f.kind != frameSocket {
 			return nil
 		}
-		go func() {
-			_ = s.emitJSON(s.ctx, frameReset, f.stream, resetPayload{Code: "PAIRING_PENDING"})
-		}()
+		s.emitResetAsync(f.stream, resetPayload{Code: "PAIRING_PENDING"})
 		return nil
 	}
 	switch f.kind {
@@ -401,7 +456,7 @@ func (s *session) currentPhone() Phone {
 // approve turns a pending session into a working one.
 func (s *session) approve(digest []byte) {
 	s.mu.Lock()
-	if !s.phone.Pending {
+	if !s.phone.Pending || s.closing {
 		s.mu.Unlock()
 		return
 	}
@@ -427,15 +482,17 @@ func (s *session) open(f frame) error {
 		s.mu.Unlock()
 		return nil
 	}
+	if err := s.ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
 	if _, exists := s.streams[f.stream]; exists {
 		s.mu.Unlock()
 		return errMalformedFrame
 	}
 	if len(s.streams) >= maxOpenStreams {
 		s.mu.Unlock()
-		go func() {
-			_ = s.emitJSON(s.ctx, frameReset, f.stream, controlMessage{Type: "reset", Code: "TOO_MANY_STREAMS"})
-		}()
+		s.emitResetAsync(f.stream, controlMessage{Type: "reset", Code: "TOO_MANY_STREAMS"})
 		return nil
 	}
 	st := newStream(s, f.stream)

@@ -79,6 +79,14 @@ func (s *session) dispatchRequest(st *stream, raw []byte) {
 	if length := request.Header.Get("Content-Length"); length == "" {
 		request.ContentLength = -1
 	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			if err, ok := recovered.(error); !ok || !errors.Is(err, http.ErrAbortHandler) {
+				s.logger.Error("mobile.dispatch_panic", "stream_id", st.id, "panic", recovered)
+			}
+			_ = s.emitJSON(s.ctx, frameReset, st.id, resetPayload{Code: "ABORTED"})
+		}
+	}()
 	s.gateway.handler.ServeHTTP(writer, request)
 	writer.end()
 }
@@ -150,11 +158,11 @@ func (w *responseWriter) CloseNotify() <-chan bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closeNotify == nil {
-		w.closeNotify = make(chan bool, 1)
-		go func(ctx context.Context, notify chan bool) {
-			<-ctx.Done()
+		notify := make(chan bool, 1)
+		w.closeNotify = notify
+		context.AfterFunc(w.stream.ctx, func() {
 			notify <- true
-		}(w.stream.ctx, w.closeNotify)
+		})
 	}
 	return w.closeNotify
 }
@@ -164,7 +172,7 @@ func (w *responseWriter) end() {
 	defer w.mu.Unlock()
 	w.writeHeaderLocked(http.StatusOK)
 	if w.failed != nil {
-		if !errors.Is(w.failed, context.Canceled) {
+		if !errors.Is(w.failed, context.Canceled) && !errors.Is(w.failed, errStreamReset) {
 			_ = w.session.emitJSON(w.session.ctx, frameReset, w.stream.id, resetPayload{Code: "ABORTED"})
 		}
 		return

@@ -52,10 +52,13 @@ func (l *lanLimits) admit(remoteAddr string) (release func(), ok bool) {
 		return nil, false
 	}
 	l.open++
+	var releaseOnce sync.Once
 	return func() {
-		l.mu.Lock()
-		l.open--
-		l.mu.Unlock()
+		releaseOnce.Do(func() {
+			l.mu.Lock()
+			l.open--
+			l.mu.Unlock()
+		})
 	}, true
 }
 
@@ -82,8 +85,10 @@ func (r *rateLimiter) Allow() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := r.now()
-	r.tokens = min(r.capacity, r.tokens+float64(now.Sub(r.last).Nanoseconds())*r.perNanos)
-	r.last = now
+	if elapsed := now.Sub(r.last); elapsed > 0 {
+		r.tokens = min(r.capacity, r.tokens+float64(elapsed.Nanoseconds())*r.perNanos)
+		r.last = now
+	}
 	if r.tokens < 1 {
 		return false
 	}
