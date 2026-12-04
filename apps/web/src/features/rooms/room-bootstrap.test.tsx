@@ -17,9 +17,9 @@ import {
   RouterProvider,
   useParams,
 } from "react-router";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { createAppRoutes } from "@/app/router";
+import { createAppRoutes, waitForPendingRoomPreloads } from "@/app/router";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import {
   teamHubErrorResponse,
@@ -177,6 +177,10 @@ describe("Room cached presentation during bootstrap", () => {
   beforeEach(() => {
     subscriptions.starts.mockClear();
     subscriptions.stops.mockClear();
+  });
+
+  afterEach(async () => {
+    await waitForPendingRoomPreloads();
   });
 
   it.each([401, 403, 404])(
