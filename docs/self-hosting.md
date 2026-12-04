@@ -53,6 +53,9 @@ To collect the desktop app's diagnostics from your people, run a receiver
 for [Diagnostics upload](diagnostics-upload.md) and set its address as
 `diagnosticsUploadUrl` in each app's `config.json`.
 
+To run a Local Computer Daemon unattended on a headless Linux VPS or always-on
+Mac, see [Always-On Daemon & Headless VPS Service](headless-service.md).
+
 ## Troubleshooting
 
 | Problem                                            | What to try                                                                                                                                                      |

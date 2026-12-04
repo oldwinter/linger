@@ -19,6 +19,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/localtools"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/serviceinstall"
 )
 
 // productNodeVersion is the bundled Node that runs the teamhub CLI and the
@@ -131,10 +132,13 @@ func formatDoctorReport(report doctorReport) string {
 	lines := make([]string, 0, len(report.Checks))
 	for _, check := range report.Checks {
 		status := "FAIL"
-		if check.Status == "pass" {
+		switch check.Status {
+		case "pass":
 			status = "PASS"
-		} else if check.Status == "warn" {
+		case "warn":
 			status = "WARN"
+		case "info":
+			status = "INFO"
 		}
 		lines = append(lines, status+"\t"+check.Name+"\t"+check.Detail)
 	}
@@ -294,6 +298,102 @@ func herdrCoreCheck(installation herdrcore.Installation, version string, status 
 	}
 	detail := found + " at " + installation.Executable + "; its server is not running for session " + installation.Session + ", so there are no terminals to watch yet"
 	return doctorCheck{Name: "herdr-core", Category: categoryConfiguration, Status: "pass", Detail: detail}
+}
+
+// inspectDaemonService reports whether the always-on OS service for the daemon
+// is installed and healthy. It never fails doctor when uninstalled; instead it
+// emits an info-level check and only warns when an installed unit is inactive,
+// missing its binary, or lacks Linux systemd user lingering.
+func inspectDaemonService(ctx context.Context, goos, homeDirectory string, environment map[string]string, runner serviceinstall.Runner, commandName string) (doctorCheck, bool) {
+	opts := serviceinstall.Options{
+		Platform:    goos,
+		HomeDir:     homeDirectory,
+		Environment: environment,
+		Runner:      runner,
+	}
+	if goos != serviceinstall.PlatformDarwin && goos != serviceinstall.PlatformLinux {
+		return doctorCheck{
+			Name:     "service",
+			Category: categoryDaemonLifecycle,
+			Status:   "info",
+			Detail:   fmt.Sprintf("Always-on OS service automation is not enabled on %s; run %s service install --dry-run to preview a Task Scheduler XML manifest", goos, commandName),
+		}, true
+	}
+	exists, unitPath, err := serviceinstall.UnitFileExists(opts)
+	if err != nil {
+		return doctorCheck{}, false
+	}
+	if !exists {
+		return doctorCheck{
+			Name:     "service",
+			Category: categoryDaemonLifecycle,
+			Status:   "info",
+			Detail:   fmt.Sprintf("Always-on OS service is not installed (%s); run %s service install to keep the daemon running across reboots", unitPath, commandName),
+		}, true
+	}
+	status, err := serviceinstall.Status(ctx, opts)
+	if err != nil {
+		return doctorCheck{
+			Name:     "service",
+			Category: categoryDaemonLifecycle,
+			Status:   "warn",
+			Detail:   fmt.Sprintf("Always-on OS service at %s could not be queried: %v", unitPath, err),
+		}, true
+	}
+	return serviceDoctorCheck(status, commandName), true
+}
+
+func serviceDoctorCheck(status serviceinstall.StatusResult, commandName string) doctorCheck {
+	if !status.Supported {
+		return doctorCheck{
+			Name:     "service",
+			Category: categoryDaemonLifecycle,
+			Status:   "info",
+			Detail:   fmt.Sprintf("Always-on OS service automation is not enabled on %s; run %s service install --dry-run to preview a manifest", status.Platform, commandName),
+		}
+	}
+	if !status.Installed {
+		return doctorCheck{
+			Name:     "service",
+			Category: categoryDaemonLifecycle,
+			Status:   "info",
+			Detail:   fmt.Sprintf("Always-on OS service is not installed (%s); run %s service install to keep the daemon running across reboots", status.UnitPath, commandName),
+		}
+	}
+	if status.BinaryPath != "" && !status.BinaryExists {
+		return doctorCheck{
+			Name:     "service",
+			Category: categoryDaemonLifecycle,
+			Status:   "warn",
+			Detail:   fmt.Sprintf("Service %s (%s) points to missing binary %s; rerun %s service install --force", status.Label, status.UnitPath, status.BinaryPath, commandName),
+		}
+	}
+	if status.Active {
+		pidSuffix := ""
+		if status.PID > 0 {
+			pidSuffix = fmt.Sprintf(" (pid=%d)", status.PID)
+		}
+		if status.Platform == serviceinstall.PlatformLinux && status.LingerEnabled != nil && !*status.LingerEnabled {
+			return doctorCheck{
+				Name:     "service",
+				Category: categoryDaemonLifecycle,
+				Status:   "warn",
+				Detail:   fmt.Sprintf("Service %s is active%s at %s, but systemd user lingering is disabled; run loginctl enable-linger so the daemon survives SSH logout", status.Label, pidSuffix, status.UnitPath),
+			}
+		}
+		return doctorCheck{
+			Name:     "service",
+			Category: categoryDaemonLifecycle,
+			Status:   "pass",
+			Detail:   fmt.Sprintf("Service %s is installed and active%s at %s", status.Label, pidSuffix, status.UnitPath),
+		}
+	}
+	return doctorCheck{
+		Name:     "service",
+		Category: categoryDaemonLifecycle,
+		Status:   "warn",
+		Detail:   fmt.Sprintf("Service %s is installed at %s but not active (state=%s); run %s service restart", status.Label, status.UnitPath, status.State, commandName),
+	}
 }
 
 // playwrightExtensionID identifies the Playwright Extension in Chrome profiles.

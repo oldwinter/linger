@@ -16,10 +16,10 @@ func TestTopLevelHelpListsOnlyTheMainCommands(t *testing.T) {
 	if got := f.stdout.String(); got != generalHelp {
 		t.Fatalf("help=%q", got)
 	}
-	for _, command := range []string{"login", "auth status", "daemon start|stop|restart", "daemon status", "daemon logs [-f]", "runtime check [name]", "doctor", "version"} {
+	for _, command := range []string{"login", "auth status", "daemon start|stop|restart", "daemon status", "daemon logs [-f]", "service install|status", "runtime check [name]", "doctor", "version"} {
 		contains(t, generalHelp, command)
 	}
-	if regexp.MustCompile(`--token|--gateway-url|provision|runners|service`).MatchString(generalHelp) {
+	if regexp.MustCompile(`--token|--gateway-url|provision|runners|daemon service`).MatchString(generalHelp) {
 		t.Fatal("top-level help lists subcommand options")
 	}
 	for _, args := range [][]string{{}, {"help"}, {"-h"}} {
@@ -33,19 +33,27 @@ func TestTopLevelHelpListsOnlyTheMainCommands(t *testing.T) {
 func TestSubcommandHelpTopics(t *testing.T) {
 	f := newFixture(t)
 	for args, topic := range map[string]string{
-		"daemon --help":         "daemon",
-		"daemon":                "daemon",
-		"help daemon":           "daemon",
-		"help daemon start":     "daemon start",
-		"daemon start --help":   "daemon start",
-		"daemon runners -h":     "daemon runners",
-		"login --help":          "login",
-		"auth":                  "auth",
-		"help auth status":      "auth status",
-		"runtime check --help":  "runtime check",
-		"doctor -h":             "doctor",
-		"version --help":        "version",
-		"daemon service --help": "daemon service",
+		"daemon --help":          "daemon",
+		"daemon":                 "daemon",
+		"help daemon":            "daemon",
+		"help daemon start":      "daemon start",
+		"daemon start --help":    "daemon start",
+		"daemon runners -h":      "daemon runners",
+		"login --help":           "login",
+		"auth":                   "auth",
+		"help auth status":       "auth status",
+		"runtime check --help":   "runtime check",
+		"doctor -h":              "doctor",
+		"version --help":         "version",
+		"daemon service --help":  "daemon service",
+		"service":                "service",
+		"service --help":         "service",
+		"help service":           "service",
+		"service install --help": "service install",
+		"service uninstall -h":   "service uninstall",
+		"service status --help":  "service status",
+		"service restart --help": "service restart",
+		"help service install":   "service install",
 	} {
 		f.clear()
 		if code := f.run(strings.Fields(args)...); code != 0 {
