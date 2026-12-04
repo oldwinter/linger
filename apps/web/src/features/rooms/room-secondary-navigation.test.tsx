@@ -1010,7 +1010,7 @@ describe("Another Me card", () => {
   it("omits inline --am-text overrides in Town Dark so dark CSS ink stays readable", () => {
     const record = vi
       .spyOn(avatarImages, "useAgentAvatarRecord")
-      .mockReturnValue({ avatarKey: "figure:lion:6E3CED" });
+      .mockReturnValue({ avatarKey: "figure:fox:6E3CED" });
     setThemePreference("dark");
     try {
       const anotherMe = { ...deletedDirectRoom(), direct_peer_active: true };

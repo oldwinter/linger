@@ -463,7 +463,7 @@ func TestAnotherMeMoveToAnotherComputerLeavesStarterAgentsInPlace(t *testing.T) 
 // while leaving customized starter Agents alone.
 func TestAgentFollowsAnotherMeRuntimeMigrationBackfill(t *testing.T) {
 	allowParallelIntegrationTest(t)
-	data, err := migrations.Files.ReadFile("00910_agent_follows_another_me_runtime.sql")
+	data, err := migrations.Files.ReadFile("00916_agent_follows_another_me_runtime.sql")
 	if err != nil {
 		t.Fatal(err)
 	}

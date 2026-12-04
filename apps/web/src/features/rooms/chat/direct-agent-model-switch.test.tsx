@@ -297,7 +297,7 @@ describe("Direct Agent runtime settings", () => {
     );
 
     const trigger = await screen.findByRole("button", {
-      name: "Inkling 2 Mini (UD-Q4_K_XL) · PolyStrata",
+      name: "Switch model (current: Inkling 2 Mini (UD-Q4_K_XL))",
     });
     expect(trigger).toBeVisible();
     const labelSpan = within(trigger).getByText("Inkling 2 Mini (UD-Q4_K_XL)");
@@ -439,11 +439,13 @@ describe("Direct Agent runtime settings", () => {
         </MemoryRouter>,
       );
 
-      expect(
-        await screen.findByRole("button", {
-          name: "Inkling 2 Mini (UD-Q4_K_XL) · PolyStrata",
-        }),
-      ).toBeVisible();
+      const trigger = await screen.findByRole("button", {
+        name: "Switch model (current: Inkling 2 Mini (UD-Q4_K_XL))",
+      });
+      expect(trigger).toBeVisible();
+      expect(trigger).toHaveTextContent(
+        "Inkling 2 Mini (UD-Q4_K_XL) · PolyStrata",
+      );
     },
   );
 
@@ -538,8 +540,9 @@ describe("Direct Agent runtime settings", () => {
     );
 
     const trigger = await screen.findByRole("button", {
-      name: "Inkling 2 Mini · PolyStrata Medium",
+      name: "Switch model (current: Inkling 2 Mini)",
     });
+    expect(trigger).toHaveTextContent("Inkling 2 Mini · PolyStrata Medium");
     expect(within(trigger).getByText("Inkling 2 Mini")).toHaveClass(
       "agent-model-switch-trigger-label",
     );

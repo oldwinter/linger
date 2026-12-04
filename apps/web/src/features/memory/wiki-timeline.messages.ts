@@ -38,10 +38,6 @@ export const wikiTimelineMessages = defineMessages("wikiTimeline", {
   noMatchingReports: "No reports match “{query}”.",
   clearSearch: "Clear search",
   loadMoreReports: "Show more",
-  searchReports: "Search reports",
-  searchReportsPlaceholder: "Search by date or text",
-  clearReportSearch: "Clear report search",
-  noReportsMatch: "No reports match.",
   copyReport: "Copy report",
   alsoOnThisDay: "Also on this day",
   copyFailedSelectReport:

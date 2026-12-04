@@ -142,7 +142,8 @@ describe("WikiGraphPage", () => {
     expect(first).not.toHaveTextContent("internal-only");
     expect(first).not.toHaveTextContent("Private source scaffolding");
     expect(first).not.toHaveTextContent("Hidden session details");
-    expect(screen.getByRole("dialog", { name: /^Daily report/ })).toBeVisible();
+    const panel = screen.getByRole("dialog", { name: /^Daily report/ });
+    expect(panel).toBeVisible();
     // Contents opens on demand.
     fireEvent.click(
       screen.getByRole("button", { name: "Toggle Daily contents" }),
@@ -579,27 +580,36 @@ describe("WikiGraphPage report search", () => {
     ).mockResolvedValue(embeddedGraph());
     runtime.server.on("GET", "/v0/tenants/{tenantId}/memory", () => ({
       items: [
-        dailyEntry(
-          "2026-09-01",
-          "# Daily 2026-09-01\n\n## Work\n\nShipped the timeline.\n",
-        ),
-        dailyEntry(
-          "2026-09-02",
-          "# Daily 2026-09-02\n\n## Work\n\nReviewed the flashback.\n",
-        ),
+        {
+          ...dailyEntry(
+            "2026-09-01",
+            "# Daily 2026-09-01\n\n## Work\n\nShipped the timeline.\n",
+          ),
+          summary: "Shipped the timeline.",
+        },
+        {
+          ...dailyEntry(
+            "2026-09-02",
+            "# Daily 2026-09-02\n\n## Work\n\nReviewed the flashback.\n",
+          ),
+          summary: "Reviewed the flashback.",
+        },
       ],
     }));
 
     renderPage(runtime);
 
     const search = await screen.findByRole("searchbox", {
-      name: translate(m.searchReports),
+      name: translate(m.searchDaily),
+    });
+    const stream = await screen.findByRole("region", {
+      name: translate(m.dailyStream),
     });
     expect(
-      await screen.findByRole("button", { name: "Open Daily for 2026-09-01" }),
+      within(stream).getByRole("button", { name: "Open Daily for 2026-09-01" }),
     ).toBeVisible();
     expect(
-      screen.getByRole("button", { name: "Open Daily for 2026-09-02" }),
+      within(stream).getByRole("button", { name: "Open Daily for 2026-09-02" }),
     ).toBeVisible();
 
     fireEvent.change(search, { target: { value: "flashback" } });
@@ -613,21 +623,31 @@ describe("WikiGraphPage report search", () => {
     ).toBeVisible();
 
     fireEvent.change(search, { target: { value: "nothing like this" } });
-    expect(await screen.findByText(translate(m.noReportsMatch))).toBeVisible();
+    const noMatch = translate(m.noMatchingReports, {
+      query: "nothing like this",
+    });
+    expect(await screen.findByText(noMatch)).toBeVisible();
     expect(
       screen.queryByRole("button", { name: "Open Daily for 2026-09-02" }),
     ).toBeNull();
 
     fireEvent.click(
-      screen.getByRole("button", { name: translate(m.clearReportSearch) }),
+      screen.getByRole("button", { name: translate(m.clearSearch) }),
     );
+    const restoredStream = await screen.findByRole("region", {
+      name: translate(m.dailyStream),
+    });
     expect(
-      await screen.findByRole("button", { name: "Open Daily for 2026-09-01" }),
+      within(restoredStream).getByRole("button", {
+        name: "Open Daily for 2026-09-01",
+      }),
     ).toBeVisible();
     expect(
-      screen.getByRole("button", { name: "Open Daily for 2026-09-02" }),
+      within(restoredStream).getByRole("button", {
+        name: "Open Daily for 2026-09-02",
+      }),
     ).toBeVisible();
-    expect(screen.queryByText(translate(m.noReportsMatch))).toBeNull();
+    expect(screen.queryByText(noMatch)).toBeNull();
   });
 
   it("keeps the report search in Chinese for a Chinese reader", async () => {
@@ -641,14 +661,20 @@ describe("WikiGraphPage report search", () => {
     ).mockResolvedValue(embeddedGraph());
     runtime.server.on("GET", "/v0/tenants/{tenantId}/memory", () => ({
       items: [
-        dailyEntry(
-          "2026-09-01",
-          "# Daily 2026-09-01\n\n## Work\n\nShipped the timeline.\n",
-        ),
-        dailyEntry(
-          "2026-09-02",
-          "# Daily 2026-09-02\n\n## Work\n\nReviewed the flashback.\n",
-        ),
+        {
+          ...dailyEntry(
+            "2026-09-01",
+            "# Daily 2026-09-01\n\n## Work\n\nShipped the timeline.\n",
+          ),
+          summary: "Shipped the timeline.",
+        },
+        {
+          ...dailyEntry(
+            "2026-09-02",
+            "# Daily 2026-09-02\n\n## Work\n\nReviewed the flashback.\n",
+          ),
+          summary: "Reviewed the flashback.",
+        },
       ],
     }));
 
@@ -658,29 +684,36 @@ describe("WikiGraphPage report search", () => {
     const openDaily = (day: string) =>
       zhCN.wiki.openDaily.replace("{day}", day);
     const search = await screen.findByRole("searchbox", {
-      name: words.searchReports,
+      name: words.searchDaily,
     });
-    expect(search).toHaveAttribute(
-      "placeholder",
-      words.searchReportsPlaceholder,
-    );
+    expect(search).toHaveAttribute("placeholder", words.searchDaily);
+    const stream = await screen.findByRole("region", {
+      name: words.dailyStream,
+    });
     expect(
-      await screen.findByRole("button", { name: openDaily("2026-09-01") }),
+      within(stream).getByRole("button", { name: openDaily("2026-09-01") }),
     ).toBeVisible();
 
     fireEvent.change(search, { target: { value: "nothing like this" } });
-    expect(await screen.findByText(words.noReportsMatch)).toBeVisible();
+    const noMatch = words.noMatchingReports.replace(
+      "{query}",
+      "nothing like this",
+    );
+    expect(await screen.findByText(noMatch)).toBeVisible();
     expect(
       screen.queryByRole("button", { name: openDaily("2026-09-02") }),
     ).toBeNull();
 
-    fireEvent.click(
-      screen.getByRole("button", { name: words.clearReportSearch }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: words.clearSearch }));
+    const restoredStream = await screen.findByRole("region", {
+      name: words.dailyStream,
+    });
     expect(
-      await screen.findByRole("button", { name: openDaily("2026-09-01") }),
+      within(restoredStream).getByRole("button", {
+        name: openDaily("2026-09-01"),
+      }),
     ).toBeVisible();
-    expect(screen.queryByText(words.noReportsMatch)).toBeNull();
+    expect(screen.queryByText(noMatch)).toBeNull();
   });
 });
 
@@ -749,7 +782,7 @@ describe("WikiGraphPage flashback", () => {
 
     renderPage(runtime);
 
-    await screen.findByRole("region", { name: "Daily timeline" });
+    await screen.findByRole("region", { name: "Daily reports" });
     const dayLabel = formatReportDay("2026-10-15");
     expect(
       screen.queryByRole("button", {

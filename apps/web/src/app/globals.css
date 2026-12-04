@@ -30,6 +30,8 @@
   --color-app-info-hover: var(--app-info-hover);
   --color-app-focus: var(--app-focus);
   --color-app-danger: var(--app-danger);
+  --color-app-danger-border: var(--app-danger-border);
+  --color-app-status-danger-surface: var(--app-status-danger-surface);
   --color-app-voice-island: var(--app-voice-island);
   --color-app-voice-island-ink: var(--app-voice-island-ink);
   --color-app-voice-island-control: var(--app-voice-island-control);
