@@ -31,6 +31,7 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { ActorAvatar } from "../members/actor-avatar";
@@ -196,7 +197,13 @@ export function ActionCenterDrawer({
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
-        if (document.querySelector("dialog[open]")) return;
+        if (
+          event.defaultPrevented ||
+          document.querySelector("dialog[open]") ||
+          dialog?.querySelector('[data-snooze-preset-open="true"]')
+        ) {
+          return;
+        }
         event.preventDefault();
         handleClose();
         return;
@@ -517,6 +524,13 @@ export function ActionCenterDrawer({
       await runInboxAction(() => inbox.unsnoozeItem(itemKind, itemId));
     };
 
+  const showDedicatedInboxError = Boolean(
+    inbox.error &&
+    ((activeTab === "needs-you" && needsYouCount === 0 && runningCount === 0) ||
+      (activeTab === "waiting" && activeWaitingItems.length === 0) ||
+      (activeTab === "snoozed" && snoozedCount === 0)),
+  );
+
   const tabs: ReadonlyArray<{
     count: number;
     id: ActionCenterTab;
@@ -592,7 +606,7 @@ export function ActionCenterDrawer({
                     {roomRunning && runtime ? (
                       <button
                         aria-label={t(m.stopRunAria, { name })}
-                        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border bg-card px-2 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                        className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 [@media(pointer:coarse)]:min-h-10"
                         data-voice-risk="confirm"
                         disabled={stopping}
                         onClick={() => void handleStopRoomRuns(room.id)}
@@ -606,7 +620,7 @@ export function ActionCenterDrawer({
                     ) : null}
                     <Link
                       aria-label={t(m.openRoomAria, { name })}
-                      className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-10"
                       onClick={handleRoomJump}
                       to={roomChatHref(tenantId, room)}
                     >
@@ -652,7 +666,7 @@ export function ActionCenterDrawer({
                                 aria-label={t(m.stopRunAria, {
                                   name: threadName,
                                 })}
-                                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                                className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 [@media(pointer:coarse)]:min-h-10"
                                 data-voice-risk="confirm"
                                 disabled={threadStopping}
                                 onClick={() =>
@@ -672,7 +686,7 @@ export function ActionCenterDrawer({
                               aria-label={t(m.openRoomAria, {
                                 name: threadName,
                               })}
-                              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                              className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-10"
                               onClick={handleRoomJump}
                               to={roomChatHref(tenantId, thread)}
                             >
@@ -764,7 +778,7 @@ export function ActionCenterDrawer({
             return (
               <button
                 aria-selected={selected}
-                className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                className={`inline-flex min-h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-10 ${
                   selected
                     ? "bg-card text-foreground shadow-xs ring-1 ring-border"
                     : "text-app-muted hover:bg-app-hover hover:text-foreground"
@@ -792,21 +806,50 @@ export function ActionCenterDrawer({
         </div>
 
         <div className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto px-4 py-4">
-          {inbox.error || actionError ? (
+          {actionError ? (
             <div
               className="mb-3 rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-3 py-2 text-xs text-(--app-status-danger-text)"
               role="alert"
             >
-              {actionError ?? t(m.loadFailed)}
+              {actionError}
+            </div>
+          ) : null}
+
+          {inbox.error && !showDedicatedInboxError ? (
+            <div
+              className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-3 py-2 text-xs text-(--app-status-danger-text)"
+              role="alert"
+            >
+              <span>{t(m.loadFailed)}</span>
+              <button
+                className="inline-flex min-h-8 shrink-0 items-center rounded-lg border border-(--app-status-danger-border) bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 [@media(pointer:coarse)]:min-h-10"
+                disabled={inbox.isRefreshing}
+                onClick={() => void inbox.refresh()}
+                type="button"
+              >
+                {inbox.isRefreshing ? t(m.retrying) : t(commonMessages.retry)}
+              </button>
             </div>
           ) : null}
 
           {activeTab === "needs-you" ? (
             needsYouCount === 0 && runningCount === 0 ? (
-              <CalmEmptyState
-                description={t(m.emptyDescription)}
-                title={t(m.emptyTitle)}
-              />
+              inbox.error ? (
+                <InboxErrorState
+                  description={t(m.loadFailedDescription)}
+                  onRetry={() => void inbox.refresh()}
+                  retrying={inbox.isRefreshing}
+                  retryLabel={
+                    inbox.isRefreshing ? t(m.retrying) : t(commonMessages.retry)
+                  }
+                  title={t(m.loadFailedTitle)}
+                />
+              ) : (
+                <CalmEmptyState
+                  description={t(m.emptyDescription)}
+                  title={t(m.emptyTitle)}
+                />
+              )
             ) : (
               <div className="space-y-5">
                 {activeDecisions.length > 0 ? (
@@ -955,7 +998,7 @@ export function ActionCenterDrawer({
                                   {canMarkRead ? (
                                     <button
                                       aria-label={t(m.markAsReadAria, { name })}
-                                      className="inline-flex h-7 shrink-0 items-center rounded-lg border border-border bg-card px-2 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                                      className="inline-flex min-h-8 shrink-0 items-center rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 [@media(pointer:coarse)]:min-h-10"
                                       disabled={markingRead}
                                       onClick={() =>
                                         void handleMarkRoomRead(room)
@@ -969,7 +1012,7 @@ export function ActionCenterDrawer({
                                   ) : null}
                                   <Link
                                     aria-label={t(m.openRoomAria, { name })}
-                                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                    className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-10"
                                     onClick={handleRoomJump}
                                     to={roomChatHref(tenantId, room)}
                                   >
@@ -1025,7 +1068,7 @@ export function ActionCenterDrawer({
                                               aria-label={t(m.markAsReadAria, {
                                                 name: childName,
                                               })}
-                                              className="inline-flex h-7 shrink-0 items-center rounded-lg border border-border bg-card px-2 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                                              className="inline-flex min-h-8 shrink-0 items-center rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 [@media(pointer:coarse)]:min-h-10"
                                               disabled={childMarking}
                                               onClick={() =>
                                                 void handleMarkRoomRead(
@@ -1043,7 +1086,7 @@ export function ActionCenterDrawer({
                                             aria-label={t(m.openRoomAria, {
                                               name: childName,
                                             })}
-                                            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border bg-card px-2 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                            className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-10"
                                             onClick={handleRoomJump}
                                             to={roomChatHref(
                                               tenantId,
@@ -1075,10 +1118,22 @@ export function ActionCenterDrawer({
 
           {activeTab === "waiting" ? (
             activeWaitingItems.length === 0 ? (
-              <CalmEmptyState
-                description={t(m.emptyWaitingDescription)}
-                title={t(m.emptyWaitingTitle)}
-              />
+              inbox.error ? (
+                <InboxErrorState
+                  description={t(m.loadFailedDescription)}
+                  onRetry={() => void inbox.refresh()}
+                  retrying={inbox.isRefreshing}
+                  retryLabel={
+                    inbox.isRefreshing ? t(m.retrying) : t(commonMessages.retry)
+                  }
+                  title={t(m.loadFailedTitle)}
+                />
+              ) : (
+                <CalmEmptyState
+                  description={t(m.emptyWaitingDescription)}
+                  title={t(m.emptyWaitingTitle)}
+                />
+              )
             ) : (
               <section aria-label={t(m.waitingWorkItemsTitle)}>
                 <SectionHeading
@@ -1139,10 +1194,22 @@ export function ActionCenterDrawer({
 
           {activeTab === "snoozed" ? (
             snoozedCount === 0 ? (
-              <CalmEmptyState
-                description={t(m.emptySnoozedDescription)}
-                title={t(m.emptySnoozedTitle)}
-              />
+              inbox.error ? (
+                <InboxErrorState
+                  description={t(m.loadFailedDescription)}
+                  onRetry={() => void inbox.refresh()}
+                  retrying={inbox.isRefreshing}
+                  retryLabel={
+                    inbox.isRefreshing ? t(m.retrying) : t(commonMessages.retry)
+                  }
+                  title={t(m.loadFailedTitle)}
+                />
+              ) : (
+                <CalmEmptyState
+                  description={t(m.emptySnoozedDescription)}
+                  title={t(m.emptySnoozedTitle)}
+                />
+              )
             ) : (
               <section aria-label={t(m.snoozedItemsTitle)}>
                 <SectionHeading
@@ -1236,6 +1303,43 @@ function SectionHeading({
       <span className="text-2xs font-medium text-app-subtle tabular-nums">
         {count}
       </span>
+    </div>
+  );
+}
+
+function InboxErrorState({
+  description,
+  onRetry,
+  retrying,
+  retryLabel,
+  title,
+}: {
+  description: string;
+  onRetry: () => void;
+  retrying: boolean;
+  retryLabel: string;
+  title: string;
+}) {
+  return (
+    <div
+      className="flex flex-col items-center justify-center rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-5 py-10 text-center"
+      role="alert"
+    >
+      <span className="flex size-9 items-center justify-center rounded-full bg-card text-(--app-status-danger-text)">
+        <Icon icon={AlertCircleIcon} size={18} />
+      </span>
+      <p className="mt-3 text-sm font-medium text-foreground">{title}</p>
+      <p className="mt-1 max-w-xs text-xs leading-5 text-(--app-status-danger-text)">
+        {description}
+      </p>
+      <button
+        className="mt-4 inline-flex min-h-8 items-center rounded-lg border border-(--app-status-danger-border) bg-card px-3 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 [@media(pointer:coarse)]:min-h-10"
+        disabled={retrying}
+        onClick={onRetry}
+        type="button"
+      >
+        {retryLabel}
+      </button>
     </div>
   );
 }

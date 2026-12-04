@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { describe, expect, it } from "vitest";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
@@ -274,9 +280,30 @@ describe("GoogleDirectOAuthSection", () => {
       screen.getByText("Both active (Local Direct OAuth preferred)"),
     ).toBeVisible();
 
-    // Disconnect clears Direct OAuth configuration.
+    // Disconnect requires confirmation before revoking credentials.
     fireEvent.click(
       screen.getByRole("button", { name: "Disconnect Direct OAuth" }),
+    );
+    expect(deleted).toBe(false);
+    const cancelDialog = screen.getByRole("dialog", {
+      name: "Disconnect Direct Google OAuth?",
+    });
+    fireEvent.click(
+      within(cancelDialog).getByRole("button", { name: "Cancel" }),
+    );
+    expect(deleted).toBe(false);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Disconnect Direct OAuth" }),
+    );
+    const confirmDialog = screen.getByRole("dialog", {
+      name: "Disconnect Direct Google OAuth?",
+    });
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", {
+        name: "Disconnect Direct OAuth",
+      }),
     );
     await waitFor(() => expect(deleted).toBe(true));
     expect(

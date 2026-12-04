@@ -33,6 +33,11 @@ export const externalChannelsMessages = defineMessages("externalChannels", {
   savingAsker: "Granting...",
   revokeAsker: "Revoke",
   revokeAskerLabel: "Revoke access for {name}",
+  revokeAskerConfirmTitle: "Revoke access for {name}?",
+  revokeAskerConfirmDescription:
+    "{name} ({provider} · {workspace}) will no longer be able to trigger this Agent externally. You can grant access again later.",
+  revokeAskerConfirmAction: "Revoke access",
+  revokeAskerSuccess: "Access revoked for {name}.",
   askerStatusActive: "Active",
   askerStatusRevoked: "Revoked",
   askerWorkspaceRequired: "Enter a workspace or repository ID.",
@@ -71,6 +76,11 @@ export const externalChannelsMessages = defineMessages("externalChannels", {
   bindingDisableAction: "Disable {workspace}",
   bindingRemoveAction: "Disconnect {workspace}",
   bindingRemove: "Remove",
+  bindingRemoveConfirmTitle: "Remove {workspace}?",
+  bindingRemoveConfirmDescription:
+    "Removes the {provider} channel connection and its saved webhook signing secret. Existing linked threads stop receiving updates until you reconnect.",
+  bindingRemoveConfirmAction: "Remove connection",
+  bindingRemoveSuccess: "Removed {workspace} connection.",
   bindingWorkspaceRequired: "Enter a workspace, repository, or org ID.",
 
   // Linked external threads
@@ -84,6 +94,11 @@ export const externalChannelsMessages = defineMessages("externalChannels", {
   threadMutedBadge: "Muted",
   threadLeave: "Leave thread",
   threadLeaveAction: "Leave and mute thread {thread}",
+  threadLeaveConfirmTitle: "Leave external thread?",
+  threadLeaveConfirmDescription:
+    "Mutes {provider} thread {thread} so this Agent stops replying there automatically.",
+  threadLeaveConfirmAction: "Leave thread",
+  threadLeaveSuccess: "Left and muted thread {thread}.",
   openInLinger: "Open in LingerX",
 
   // external_access_request Typed Card view

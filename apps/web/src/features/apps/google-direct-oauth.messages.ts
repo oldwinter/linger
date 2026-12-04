@@ -60,6 +60,10 @@ export const googleDirectOAuthMessages = defineMessages("googleDirectOAuth", {
   startLocalOAuth: "Start local OAuth",
   disconnect: "Disconnect Direct OAuth",
   disconnecting: "Disconnecting...",
+  disconnectConfirmTitle: "Disconnect Direct Google OAuth?",
+  disconnectConfirmDescription:
+    "Removes the saved Google Cloud OAuth Client ID, Client Secret, and local token status for this workspace. Existing Composio connections remain untouched.",
+  disconnectConfirmAction: "Disconnect Direct OAuth",
   disconnectedNotice:
     "Direct Google OAuth disconnected. Existing Composio connections remain untouched.",
   validationClientIdRequired: "Enter a Google Cloud OAuth Client ID.",

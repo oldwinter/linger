@@ -4,6 +4,7 @@ import { useParams } from "react-router";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { StatusPill } from "@/components/ui/status-pill";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -172,6 +173,9 @@ export function GoogleDirectOAuthSection({
   const [feedbackNotice, setFeedbackNotice] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
+  const [confirmDisconnectOpen, setConfirmDisconnectOpen] = useState(false);
+  const [disconnectError, setDisconnectError] = useState<string | null>(null);
+  const sectionRef = useRef<HTMLElement>(null);
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -253,14 +257,16 @@ export function GoogleDirectOAuthSection({
         }),
       ),
     onError: (err) => {
+      const message = err instanceof Error ? err.message : t(m.actionFailed);
       setFeedbackNotice(null);
-      setValidationError(
-        err instanceof Error ? err.message : t(m.actionFailed),
-      );
+      setValidationError(message);
+      setDisconnectError(message);
     },
     onSuccess: async () => {
       setDraft(null);
       setValidationError(null);
+      setDisconnectError(null);
+      setConfirmDisconnectOpen(false);
       setFeedbackNotice(t(m.disconnectedNotice));
       await queryClient.invalidateQueries({
         queryKey: googleDirectOAuthQueryKey(tenantId),
@@ -325,6 +331,7 @@ export function GoogleDirectOAuthSection({
         "rounded-xl border border-border bg-card/60 p-4",
         className,
       )}
+      ref={sectionRef}
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
@@ -565,11 +572,14 @@ export function GoogleDirectOAuthSection({
                 </Button>
                 {data.configured ? (
                   <Button
-                    data-voice-risk="confirm"
+                    data-voice-risk="never"
                     disabled={
                       disconnectMutation.isPending || saveMutation.isPending
                     }
-                    onClick={() => disconnectMutation.mutate()}
+                    onClick={() => {
+                      setDisconnectError(null);
+                      setConfirmDisconnectOpen(true);
+                    }}
                     size="compact"
                     tone="secondary"
                     type="button"
@@ -594,6 +604,33 @@ export function GoogleDirectOAuthSection({
             {t(m.guardrailNotice)}
           </p>
         </>
+      ) : null}
+
+      {confirmDisconnectOpen ? (
+        <ConfirmDialog
+          confirmLabel={
+            disconnectMutation.isPending
+              ? t(m.disconnecting)
+              : t(m.disconnectConfirmAction)
+          }
+          description={t(m.disconnectConfirmDescription)}
+          error={disconnectError}
+          onCancel={() => {
+            setDisconnectError(null);
+            setConfirmDisconnectOpen(false);
+          }}
+          onConfirm={() => {
+            setDisconnectError(null);
+            disconnectMutation.mutate();
+          }}
+          pending={disconnectMutation.isPending}
+          returnFocusTo={() =>
+            sectionRef.current?.querySelector<HTMLElement>(
+              "button:not([disabled])",
+            ) ?? null
+          }
+          title={t(m.disconnectConfirmTitle)}
+        />
       ) : null}
     </section>
   );

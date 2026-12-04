@@ -9,7 +9,14 @@ import {
   SplitIcon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
@@ -38,6 +45,11 @@ import {
   type RelationshipVisibility,
 } from "./team-graph";
 import { roomTeamMdQueryOptions } from "./team-md-query";
+
+const VIEW_TABS = [
+  ["protocol", tm.tabProtocol],
+  ["topology", tm.tabLiveTopology],
+] as const;
 
 const patternIcons: Record<
   TeamHubTeamMdDocument["collaborate_pattern"],
@@ -69,6 +81,10 @@ export function CollaborationPanel({
   const { client } = useTeamHubRuntime();
   const { insertComposerDraft, openProfile } = useRoomOutletContext();
   const [viewMode, setViewMode] = useState<"protocol" | "topology">("protocol");
+  const tabBaseId = useId();
+  const tabRefs = useRef<
+    Partial<Record<"protocol" | "topology", HTMLButtonElement | null>>
+  >({});
   const resolvedOpenProfile = onOpenProfile ?? openProfile;
   // team_md.published refreshes this query, so it does not poll.
   const query = useQuery({
@@ -108,6 +124,39 @@ export function CollaborationPanel({
       () => setPromptFeedback("failed"),
     );
   }
+  function selectTab(nextMode: "protocol" | "topology") {
+    setViewMode(nextMode);
+    tabRefs.current[nextMode]?.focus();
+  }
+
+  function handleTabKeyDown(
+    event: KeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) {
+    switch (event.key) {
+      case "ArrowRight":
+        event.preventDefault();
+        selectTab(VIEW_TABS[(index + 1) % VIEW_TABS.length]![0]);
+        break;
+      case "ArrowLeft":
+        event.preventDefault();
+        selectTab(
+          VIEW_TABS[(index - 1 + VIEW_TABS.length) % VIEW_TABS.length]![0],
+        );
+        break;
+      case "Home":
+        event.preventDefault();
+        selectTab(VIEW_TABS[0][0]);
+        break;
+      case "End":
+        event.preventDefault();
+        selectTab(VIEW_TABS[VIEW_TABS.length - 1]![0]);
+        break;
+    }
+  }
+
+  const activeTabId = `${tabBaseId}-tab-${viewMode}`;
+  const activePanelId = `${tabBaseId}-panel-${viewMode}`;
   const patternIcon = query.data
     ? patternIcons[query.data.collaborate_pattern]
     : null;
@@ -177,23 +226,26 @@ export function CollaborationPanel({
             className="mx-3 mt-2.5 mb-2 inline-flex w-fit items-center gap-1 rounded-lg bg-app-sidebar p-0.5 text-xs"
             role="tablist"
           >
-            {(
-              [
-                ["protocol", tm.tabProtocol],
-                ["topology", tm.tabLiveTopology],
-              ] as const
-            ).map(([mode, label]) => {
+            {VIEW_TABS.map(([mode, label], index) => {
               const selected = viewMode === mode;
+              const tabId = `${tabBaseId}-tab-${mode}`;
+              const panelId = `${tabBaseId}-panel-${mode}`;
               return (
                 <button
+                  aria-controls={panelId}
                   aria-selected={selected}
-                  className={`rounded-md px-2.5 py-1 font-medium transition-colors focus-visible:outline-2 focus-visible:outline-app-focus ${
+                  className={`inline-flex min-h-7 items-center rounded-md px-2.5 py-1 font-medium transition-colors focus-visible:outline-2 focus-visible:outline-app-focus [@media(pointer:coarse)]:min-h-10 ${
                     selected
                       ? "bg-app-surface text-app-ink shadow-xs"
                       : "text-app-muted hover:text-app-ink"
                   }`}
+                  id={tabId}
                   key={mode}
                   onClick={() => setViewMode(mode)}
+                  onKeyDown={(event) => handleTabKeyDown(event, index)}
+                  ref={(el) => {
+                    tabRefs.current[mode] = el;
+                  }}
                   role="tab"
                   tabIndex={selected ? 0 : -1}
                   type="button"
@@ -203,23 +255,30 @@ export function CollaborationPanel({
               );
             })}
           </div>
-          {viewMode === "topology" ? (
-            <LiveTopologyView
-              actors={actors}
-              document={query.data}
-              hidden={hidden}
-              key={`topology:${roomId}`}
-              onOpenProfile={resolvedOpenProfile}
-              roomId={roomId}
-              tenantId={tenantId}
-            />
-          ) : (
-            <CollaborationGraph
-              actors={actors}
-              document={query.data}
-              key={roomId}
-            />
-          )}
+          <div
+            aria-labelledby={activeTabId}
+            className="flex min-w-0 flex-1 flex-col"
+            id={activePanelId}
+            role="tabpanel"
+          >
+            {viewMode === "topology" ? (
+              <LiveTopologyView
+                actors={actors}
+                document={query.data}
+                hidden={hidden}
+                key={`topology:${roomId}`}
+                onOpenProfile={resolvedOpenProfile}
+                roomId={roomId}
+                tenantId={tenantId}
+              />
+            ) : (
+              <CollaborationGraph
+                actors={actors}
+                document={query.data}
+                key={roomId}
+              />
+            )}
+          </div>
         </>
       ) : (
         <div className="px-6 py-12 text-center">

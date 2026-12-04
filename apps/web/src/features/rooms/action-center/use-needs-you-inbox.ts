@@ -58,6 +58,7 @@ export interface NeedsYouInboxController {
   error: Error | null;
   isAvailable: boolean;
   isLoading: boolean;
+  isRefreshing: boolean;
   pendingKeys: ReadonlySet<string>;
   refresh: () => Promise<void>;
   resumeWorkItem: (
@@ -139,12 +140,11 @@ export function useNeedsYouInbox(
     [],
   );
 
+  const { refetch } = query;
   const refresh = useCallback(async () => {
-    if (!queryClient) return;
-    await queryClient.invalidateQueries({
-      queryKey: needsYouInboxQueryKey(tenantId),
-    });
-  }, [queryClient, tenantId]);
+    if (!connected) return;
+    await refetch();
+  }, [connected, refetch]);
 
   const snoozeItem = useCallback(
     async (
@@ -277,6 +277,7 @@ export function useNeedsYouInbox(
     error: connected && query.error instanceof Error ? query.error : null,
     isAvailable: connected,
     isLoading: connected ? query.isLoading : false,
+    isRefreshing: connected ? query.isFetching : false,
     pendingKeys,
     refresh,
     resumeWorkItem,

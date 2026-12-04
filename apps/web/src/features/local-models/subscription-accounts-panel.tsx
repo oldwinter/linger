@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { appNames } from "@/features/local-computer/computer-readiness";
 import { RuntimeLogo } from "@/features/local-computer/runtime-logo";
@@ -94,12 +95,17 @@ export function SubscriptionAccountsPanel({
   const runtimeFieldId = useId();
   const labelFieldId = useId();
   const homeDirFieldId = useId();
+  const panelRef = useRef<HTMLDivElement>(null);
 
   const [adding, setAdding] = useState(false);
   const [runtime, setRuntime] = useState<SubscriptionAccountRuntime>("claude");
   const [label, setLabel] = useState("");
   const [homeDir, setHomeDir] = useState("");
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [pendingRemoveAccount, setPendingRemoveAccount] =
+    useState<SubscriptionAccount | null>(null);
+  const [removeError, setRemoveError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const query = useQuery({
@@ -212,13 +218,20 @@ export function SubscriptionAccountsPanel({
   });
 
   const deleteMutation = useMutation({
-    mutationFn: (accountId: string) =>
-      deleteSubscriptionAccount(client, tenantId, computerId!, accountId),
+    mutationFn: (account: SubscriptionAccount) =>
+      deleteSubscriptionAccount(client, tenantId, computerId!, account.id),
     onError: (error) => {
-      setFeedbackError(errorMessage(error, t(m.subscriptionPoolActionFailed)));
+      const message = errorMessage(error, t(m.subscriptionPoolActionFailed));
+      setFeedbackError(message);
+      setRemoveError(message);
     },
-    onSuccess: async () => {
+    onSuccess: async (_data, account) => {
       setFeedbackError(null);
+      setRemoveError(null);
+      setPendingRemoveAccount(null);
+      setStatusNotice(
+        t(m.subscriptionPoolRemovedNotice, { label: account.label }),
+      );
       await invalidatePool();
     },
   });
@@ -268,7 +281,10 @@ export function SubscriptionAccountsPanel({
   };
 
   return (
-    <div className="rounded-2xl bg-card p-4 shadow-outline sm:p-5">
+    <div
+      className="rounded-2xl bg-card p-4 shadow-outline sm:p-5"
+      ref={panelRef}
+    >
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
           <h3 className="text-base font-medium text-foreground">
@@ -428,6 +444,16 @@ export function SubscriptionAccountsPanel({
         </div>
       ) : null}
 
+      {statusNotice ? (
+        <p
+          aria-live="polite"
+          className="mt-3 text-xs text-(--app-status-success-text)"
+          role="status"
+        >
+          {statusNotice}
+        </p>
+      ) : null}
+
       {query.isLoading ? (
         <p className="mt-4 text-sm text-muted-foreground" role="status">
           {t(m.subscriptionPoolLoading)}
@@ -581,9 +607,16 @@ export function SubscriptionAccountsPanel({
                           : t(m.subscriptionPoolEnable)}
                       </Button>
                       <Button
+                        aria-label={t(m.subscriptionPoolRemoveAria, {
+                          label: account.label,
+                        })}
                         data-voice-risk="never"
                         disabled={isMutating}
-                        onClick={() => deleteMutation.mutate(account.id)}
+                        onClick={() => {
+                          setRemoveError(null);
+                          setStatusNotice(null);
+                          setPendingRemoveAccount(account);
+                        }}
                         size="compact"
                         tone="ghost"
                         type="button"
@@ -603,6 +636,34 @@ export function SubscriptionAccountsPanel({
           })}
         </div>
       )}
+
+      {pendingRemoveAccount ? (
+        <ConfirmDialog
+          confirmLabel={t(m.subscriptionPoolRemoveConfirmAction)}
+          description={t(m.subscriptionPoolRemoveConfirmDescription, {
+            label: pendingRemoveAccount.label,
+            runtime: appNames[pendingRemoveAccount.runtime],
+          })}
+          error={removeError}
+          onCancel={() => {
+            setRemoveError(null);
+            setPendingRemoveAccount(null);
+          }}
+          onConfirm={() => {
+            setRemoveError(null);
+            deleteMutation.mutate(pendingRemoveAccount);
+          }}
+          pending={deleteMutation.isPending}
+          returnFocusTo={() =>
+            panelRef.current?.querySelector<HTMLElement>(
+              "button:not([disabled])",
+            ) ?? null
+          }
+          title={t(m.subscriptionPoolRemoveConfirmTitle, {
+            label: pendingRemoveAccount.label,
+          })}
+        />
+      ) : null}
     </div>
   );
 }

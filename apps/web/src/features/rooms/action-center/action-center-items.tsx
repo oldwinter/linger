@@ -7,7 +7,14 @@ import {
   ComputerTerminal01Icon,
 } from "@hugeicons/core-free-icons";
 import { QueryClientContext } from "@tanstack/react-query";
-import { useContext, useMemo, useState } from "react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Link } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
@@ -20,6 +27,8 @@ import type {
   TeamHubRoomListItem,
   TeamHubWorkItemExternalLink,
 } from "@/features/teamhub/teamhub-types";
+import { WorkItemSpecialistBadge } from "@/features/work-items/work-item-delegated-specialist";
+import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { formatDateTime } from "@/lib/date-format";
@@ -53,6 +62,155 @@ function snoozePresetLabel(
   }
 }
 
+const ROW_ACTION_HEIGHT =
+  "min-h-8 [@media(pointer:coarse)]:min-h-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+
+function humanizeToken(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .replaceAll(/[_-]+/gu, " ")
+    .replaceAll(/\s+/gu, " ");
+  if (!cleaned) return "";
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
+/** Localizes structured herdr-core blocked sub-kinds (`permission`, `question`, `auth`). */
+function formatTerminalBlockKind(
+  blockKind: string,
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  switch (blockKind.trim().toLowerCase()) {
+    case "permission":
+      return t(m.blockKindPermission);
+    case "question":
+      return t(m.blockKindQuestion);
+    case "auth":
+      return t(m.blockKindAuth);
+    default:
+      return humanizeToken(blockKind);
+  }
+}
+
+/** Localizes structured external link status tokens (`checks_pending`, `merged`, etc.). */
+function formatExternalLinkStatus(
+  status: string,
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  switch (status.trim().toLowerCase()) {
+    case "checks_pending":
+      return t(m.linkStatusChecksPending);
+    case "checks_passed":
+    case "passed":
+    case "passing":
+      return t(m.linkStatusChecksPassed);
+    case "checks_failed":
+    case "failed":
+    case "failing":
+      return t(m.linkStatusChecksFailed);
+    case "open":
+      return t(m.linkStatusOpen);
+    case "closed":
+      return t(m.linkStatusClosed);
+    case "merged":
+      return t(m.linkStatusMerged);
+    case "draft":
+      return t(m.linkStatusDraft);
+    case "blocked":
+      return t(m.linkStatusBlocked);
+    case "running":
+      return t(m.linkStatusRunning);
+    case "pending":
+      return t(m.linkStatusPending);
+    case "in_progress":
+      return t(m.linkStatusInProgress);
+    case "ready":
+      return t(m.linkStatusReady);
+    case "waiting":
+      return t(m.linkStatusWaiting);
+    case "approved":
+      return t(m.linkStatusApproved);
+    case "changes_requested":
+      return t(m.linkStatusChangesRequested);
+    default:
+      return humanizeToken(status);
+  }
+}
+
+function formatWakeSourceRef(
+  rawRef: string,
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  const trimmed = rawRef.trim();
+  const prMatch = /^pr[#/](.+)$/iu.exec(trimmed);
+  if (prMatch) return `${t(m.linkKindPr)} #${prMatch[1]}`;
+  const issueMatch = /^issue[#/](.+)$/iu.exec(trimmed);
+  if (issueMatch) return `${t(m.linkKindIssue)} #${issueMatch[1]}`;
+  return trimmed;
+}
+
+/** Localizes structured Work Item wake sources (e.g. `quota_reset`, `github:pr#402`). */
+function formatWakeSource(
+  source: string,
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  const trimmed = source.trim();
+  if (!trimmed) return "";
+
+  const normalized = trimmed.toLowerCase();
+  const providerLabel = (token: string): string | undefined => {
+    switch (token) {
+      case "quota_reset":
+        return t(m.wakeSourceQuotaReset);
+      case "approval":
+      case "decision":
+        return t(m.wakeSourceApproval);
+      case "manual":
+        return t(m.wakeSourceManual);
+      case "schedule":
+      case "timer":
+      case "routine":
+        return t(m.wakeSourceSchedule);
+      case "webhook":
+        return t(m.wakeSourceWebhook);
+      case "email":
+      case "mail":
+        return t(m.wakeSourceEmail);
+      case "terminal":
+      case "herdr":
+      case "herdr_core":
+      case "herdr_terminal":
+        return t(m.wakeSourceTerminal);
+      case "github":
+        return "GitHub";
+      case "linear":
+        return "Linear";
+      case "slack":
+        return "Slack";
+      case "gmail":
+        return "Gmail";
+      default:
+        return undefined;
+    }
+  };
+
+  const direct = providerLabel(normalized);
+  if (direct) return direct;
+
+  const colonIndex = trimmed.indexOf(":");
+  if (colonIndex > 0) {
+    const prefix = trimmed.slice(0, colonIndex).trim().toLowerCase();
+    const rest = trimmed.slice(colonIndex + 1).trim();
+    const provider = providerLabel(prefix) ?? humanizeToken(prefix);
+    if (!rest) return provider;
+    return t(m.wakeSourceProviderRef, {
+      provider,
+      ref: formatWakeSourceRef(rest, t),
+    });
+  }
+
+  return humanizeToken(trimmed);
+}
+
 export function SnoozePresetBar({
   disabled,
   onSnooze,
@@ -62,13 +220,70 @@ export function SnoozePresetBar({
 }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const firstPresetRef = useRef<HTMLButtonElement>(null);
+  const restoreFocusRef = useRef(false);
+
+  const dismiss = useCallback((restoreFocus: boolean) => {
+    restoreFocusRef.current = restoreFocus;
+    setOpen(false);
+  }, []);
+
+  useEffect(() => {
+    if (open) {
+      firstPresetRef.current?.focus();
+      return;
+    }
+    if (restoreFocusRef.current) {
+      restoreFocusRef.current = false;
+      triggerRef.current?.focus();
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        dismiss(true);
+      }
+    };
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (
+        target instanceof Node &&
+        containerRef.current &&
+        !containerRef.current.contains(target)
+      ) {
+        const clickedInteractive =
+          target instanceof Element &&
+          Boolean(
+            target.closest(
+              'button, a[href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+            ),
+          );
+        dismiss(!clickedInteractive);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown, true);
+    document.addEventListener("pointerdown", handlePointerDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown, true);
+      document.removeEventListener("pointerdown", handlePointerDown);
+    };
+  }, [dismiss, open]);
 
   if (!open) {
     return (
       <button
-        className="inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-card px-2 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground disabled:opacity-50"
+        aria-expanded={false}
+        className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground disabled:opacity-50`}
         disabled={disabled}
         onClick={() => setOpen(true)}
+        ref={triggerRef}
         type="button"
       >
         <Icon icon={AlarmClockIcon} size={12} />
@@ -81,27 +296,38 @@ export function SnoozePresetBar({
     <div
       aria-label={t(m.snooze)}
       className="flex flex-wrap items-center gap-1"
+      data-snooze-preset-open="true"
+      ref={containerRef}
       role="group"
     >
-      {SNOOZE_PRESETS.map((preset) => {
+      {SNOOZE_PRESETS.map((preset, index) => {
         const label = snoozePresetLabel(preset, t);
         return (
           <button
             aria-label={t(m.snoozeFor, { preset: label })}
-            className="inline-flex h-7 items-center rounded-lg border border-border bg-app-surface-soft px-2 text-xs font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50"
+            className={`inline-flex ${ROW_ACTION_HEIGHT} items-center rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50`}
             data-voice-risk="confirm"
             disabled={disabled}
             key={preset}
             onClick={() => {
-              setOpen(false);
+              dismiss(false);
               void onSnooze(preset);
             }}
+            ref={index === 0 ? firstPresetRef : undefined}
             type="button"
           >
             {label}
           </button>
         );
       })}
+      <button
+        className={`inline-flex ${ROW_ACTION_HEIGHT} items-center rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground disabled:opacity-50`}
+        disabled={disabled}
+        onClick={() => dismiss(true)}
+        type="button"
+      >
+        {t(commonMessages.cancel)}
+      </button>
     </div>
   );
 }
@@ -145,7 +371,7 @@ export function ExternalLinkChips({
             </span>
             {link.status ? (
               <span className="rounded bg-app-surface-soft px-1 py-0.5 text-[10px] text-app-muted">
-                {link.status}
+                {formatExternalLinkStatus(link.status, t)}
               </span>
             ) : null}
             {safeUrl ? (
@@ -262,7 +488,7 @@ export function InboxDecisionCardRow({
         <div className="flex flex-wrap items-center gap-1.5">
           {item.snoozed && onUnsnooze ? (
             <button
-              className="inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2 text-xs font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50"
+              className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50`}
               disabled={pending}
               onClick={() => void onUnsnooze()}
               type="button"
@@ -275,7 +501,7 @@ export function InboxDecisionCardRow({
           ) : null}
           <Link
             aria-label={t(m.openRoomAria, { name: item.room_name })}
-            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover`}
             onClick={onNavigate}
             to={roomMessageHref}
           >
@@ -354,7 +580,9 @@ export function InboxHerdrTerminalRow({
                 : t(m.terminalOffline)}
             </StatusPill>
             {item.block_kind ? (
-              <StatusPill tone="warning">{item.block_kind}</StatusPill>
+              <StatusPill tone="warning">
+                {formatTerminalBlockKind(item.block_kind, t)}
+              </StatusPill>
             ) : null}
           </div>
           <p className="mt-0.5 truncate text-xs text-app-muted">
@@ -365,7 +593,7 @@ export function InboxHerdrTerminalRow({
         <div className="flex flex-wrap items-center gap-1.5">
           {item.snoozed && onUnsnooze ? (
             <button
-              className="inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2 text-xs font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50"
+              className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50`}
               disabled={pending}
               onClick={() => void onUnsnooze()}
               type="button"
@@ -381,7 +609,7 @@ export function InboxHerdrTerminalRow({
               aria-label={t(m.openRoomAria, {
                 name: item.room_name ?? item.room_id,
               })}
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2 text-xs font-medium text-foreground transition-colors hover:bg-app-hover"
+              className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover`}
               onClick={onNavigate}
               to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(item.room_id)}/chat`}
             >
@@ -419,7 +647,7 @@ export function InboxHerdrTerminalRow({
         >
           <input
             aria-label={t(m.terminalReplyPlaceholder)}
-            className="h-8 min-w-0 flex-1 rounded-lg border border-border bg-app-surface px-2.5 text-xs text-foreground placeholder:text-app-placeholder focus:border-ring focus:outline-none disabled:opacity-50"
+            className="min-h-8 min-w-0 flex-1 rounded-lg border border-border bg-app-surface px-2.5 text-xs text-foreground placeholder:text-app-placeholder focus:border-ring focus:outline-none disabled:opacity-50 [@media(pointer:coarse)]:min-h-10"
             disabled={!item.computer_online || pending}
             onChange={(event) => setReplyText(event.target.value)}
             placeholder={t(m.terminalReplyPlaceholder)}
@@ -427,7 +655,7 @@ export function InboxHerdrTerminalRow({
             value={replyText}
           />
           <button
-            className="inline-flex h-8 shrink-0 items-center rounded-lg bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+            className="inline-flex min-h-8 shrink-0 items-center rounded-lg bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 [@media(pointer:coarse)]:min-h-10"
             data-voice-risk="never"
             disabled={!item.computer_online || pending || !replyText.trim()}
             type="submit"
@@ -484,6 +712,7 @@ export function InboxWaitingWorkItemRow({
                 ? t(m.waitingForApprovalBadge)
                 : t(m.waitingBadge)}
             </StatusPill>
+            <WorkItemSpecialistBadge item={item} />
           </div>
           {item.wait_reason ? (
             <p className="mt-1 text-xs leading-5 text-app-body">
@@ -493,7 +722,11 @@ export function InboxWaitingWorkItemRow({
           {item.wake_source ? (
             <p className="mt-0.5 flex items-center gap-1 text-2xs text-app-muted">
               <Icon icon={Clock01Icon} size={11} />
-              <span>{t(m.wakeSourceLabel, { source: item.wake_source })}</span>
+              <span>
+                {t(m.wakeSourceLabel, {
+                  source: formatWakeSource(item.wake_source, t),
+                })}
+              </span>
             </p>
           ) : null}
           {entry.snoozed && item.snoozed_until ? (
@@ -511,7 +744,7 @@ export function InboxWaitingWorkItemRow({
         <div className="flex flex-wrap items-center gap-1.5">
           {canResume ? (
             <button
-              className="inline-flex h-7 items-center rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50"
+              className={`inline-flex ${ROW_ACTION_HEIGHT} items-center rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50`}
               disabled={pending}
               onClick={() => void onResume?.()}
               type="button"
@@ -521,7 +754,7 @@ export function InboxWaitingWorkItemRow({
           ) : null}
           {entry.snoozed && onUnsnooze ? (
             <button
-              className="inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2 text-xs font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50"
+              className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50`}
               disabled={pending}
               onClick={() => void onUnsnooze()}
               type="button"
@@ -539,7 +772,7 @@ export function InboxWaitingWorkItemRow({
               aria-label={t(m.openRoomAria, {
                 name: entry.origin_room_name ?? item.origin_room_id,
               })}
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border bg-card px-2 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground"
+              className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground`}
               onClick={onNavigate}
               to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(item.origin_room_id)}/chat`}
             >
@@ -547,7 +780,7 @@ export function InboxWaitingWorkItemRow({
             </Link>
           ) : null}
           <Link
-            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2 text-xs font-medium text-foreground transition-colors hover:bg-app-hover"
+            className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover`}
             onClick={onNavigate}
             to={`/t/${encodeURIComponent(tenantId)}/work-items/${encodeURIComponent(item.id)}`}
           >

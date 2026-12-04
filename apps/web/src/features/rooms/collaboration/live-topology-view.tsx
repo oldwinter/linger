@@ -2,12 +2,22 @@ import {
   Activity01Icon,
   Alert02Icon,
   ArrowRight01Icon,
+  ArrowUpRight01Icon,
   Clock01Icon,
   GitForkIcon,
+  MinusSignIcon,
+  PlusSignIcon,
   UserIcon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { type KeyboardEvent, useLayoutEffect, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -25,8 +35,10 @@ import { ActorAvatar } from "../members/actor-avatar";
 import { useRoomRunStatusCollection } from "../runtime-status/use-room-run-statuses";
 import {
   buildLiveTopologyGraph,
+  isSafeExternalHttpUrl,
   liveTopologyStateLabels,
   type LiveTopologyEdgeKind,
+  type LiveTopologyExternalLink,
   type LiveTopologyNode,
   type LiveTopologyNodeState,
   type LiveTopologyTaskSummary,
@@ -67,6 +79,11 @@ function edgeStroke(kind: LiveTopologyEdgeKind, active: boolean): string {
       : "var(--app-border-strong)";
 }
 
+const MIN_ZOOM_SCALE = 0.5;
+const MAX_ZOOM_SCALE = 1.25;
+const ZOOM_STEP = 0.15;
+const MIN_FIT_SCALE = 0.45;
+
 export function LiveTopologyView({
   actors,
   document,
@@ -86,6 +103,14 @@ export function LiveTopologyView({
   const { client } = useTeamHubRuntime();
   const [selectedActorId, setSelectedActorId] = useState<string | null>(null);
   const [canvasWidth, setCanvasWidth] = useState(380);
+  const [zoomMode, setZoomMode] = useState<"actual" | "fit" | "custom">(
+    "actual",
+  );
+  const [customScale, setCustomScale] = useState(1);
+  const [scrollOverflow, setScrollOverflow] = useState({
+    canScrollLeft: false,
+    canScrollRight: false,
+  });
   const containerRef = useRef<HTMLDivElement>(null);
   const nodeButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
 
@@ -156,6 +181,52 @@ export function LiveTopologyView({
 
   const selectedNode =
     topology.nodes.find((node) => node.actorId === selectedActorId) ?? null;
+
+  const fitScale =
+    topology.width > canvasWidth && canvasWidth > 0
+      ? Math.max(
+          MIN_FIT_SCALE,
+          Math.min(1, Number((canvasWidth / topology.width).toFixed(3))),
+        )
+      : 1;
+  const scale =
+    zoomMode === "fit" ? fitScale : zoomMode === "custom" ? customScale : 1;
+  const scaledWidth = Math.ceil(topology.width * scale);
+  const scaledHeight = Math.ceil(topology.height * scale);
+  const isOverflowing = scaledWidth > canvasWidth + 1;
+  const zoomPercent = Math.round(scale * 100);
+
+  const updateScrollOverflow = useCallback(() => {
+    const el = containerRef.current;
+    if (!el) {
+      setScrollOverflow({
+        canScrollLeft: false,
+        canScrollRight: isOverflowing,
+      });
+      return;
+    }
+    const effectiveClient = el.clientWidth > 0 ? el.clientWidth : canvasWidth;
+    const effectiveScroll = Math.max(el.scrollWidth, scaledWidth);
+    const overflows = effectiveScroll > effectiveClient + 1;
+    setScrollOverflow({
+      canScrollLeft: overflows && el.scrollLeft > 2,
+      canScrollRight:
+        overflows && el.scrollLeft + effectiveClient < effectiveScroll - 2,
+    });
+  }, [canvasWidth, isOverflowing, scaledWidth]);
+
+  useEffect(() => {
+    updateScrollOverflow();
+  }, [updateScrollOverflow]);
+
+  function stepZoom(delta: number) {
+    const next = Math.max(
+      MIN_ZOOM_SCALE,
+      Math.min(MAX_ZOOM_SCALE, Number((scale + delta).toFixed(2))),
+    );
+    setCustomScale(next);
+    setZoomMode(Math.abs(next - 1) < 0.01 ? "actual" : "custom");
+  }
 
   const telemetryLoading =
     !hidden && (workItemsQuery.isLoading || needsYouQuery.isLoading);
@@ -265,6 +336,78 @@ export function LiveTopologyView({
 
       {/* Responsive SVG + interactive HTML node topology canvas */}
       <div className="mx-3 overflow-hidden rounded-xl border border-app-border">
+        {topology.nodes.length > 0 ? (
+          <div
+            aria-label={t(m.zoomControlsLabel)}
+            className="flex flex-wrap items-center justify-between gap-1.5 border-b border-app-border/70 bg-app-surface-soft/40 px-2.5 py-1.5 text-[11px] text-app-muted"
+            role="toolbar"
+          >
+            <div className="min-w-0 flex-1">
+              {scrollOverflow.canScrollLeft || scrollOverflow.canScrollRight ? (
+                <span
+                  className="inline-flex items-center gap-1 text-[11px] text-app-muted"
+                  data-testid="live-topology-overflow-hint"
+                >
+                  <span>{t(m.scrollOverflowHint)}</span>
+                  <Icon aria-hidden icon={ArrowRight01Icon} size={11} />
+                </span>
+              ) : null}
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                aria-label={t(m.zoomOut)}
+                className="inline-flex min-h-7 min-w-7 items-center justify-center rounded-md border border-app-border bg-app-surface text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-2 focus-visible:outline-app-focus disabled:opacity-40 [@media(pointer:coarse)]:min-h-10 [@media(pointer:coarse)]:min-w-10"
+                disabled={scale <= MIN_ZOOM_SCALE + 0.001}
+                onClick={() => stepZoom(-ZOOM_STEP)}
+                type="button"
+              >
+                <Icon icon={MinusSignIcon} size={12} />
+              </button>
+              <button
+                aria-label={t(m.actualSizeAria)}
+                aria-pressed={zoomMode === "actual"}
+                className={`inline-flex min-h-7 items-center justify-center rounded-md border px-1.5 font-mono text-[11px] tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-app-focus [@media(pointer:coarse)]:min-h-10 ${
+                  zoomMode === "actual"
+                    ? "border-app-border-strong bg-app-surface font-medium text-app-ink"
+                    : "border-app-border bg-app-surface text-app-muted hover:bg-app-hover hover:text-app-ink"
+                }`}
+                onClick={() => {
+                  setCustomScale(1);
+                  setZoomMode("actual");
+                }}
+                type="button"
+              >
+                {zoomPercent}%
+              </button>
+              <button
+                aria-label={t(m.zoomIn)}
+                className="inline-flex min-h-7 min-w-7 items-center justify-center rounded-md border border-app-border bg-app-surface text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-2 focus-visible:outline-app-focus disabled:opacity-40 [@media(pointer:coarse)]:min-h-10 [@media(pointer:coarse)]:min-w-10"
+                disabled={scale >= MAX_ZOOM_SCALE - 0.001}
+                onClick={() => stepZoom(ZOOM_STEP)}
+                type="button"
+              >
+                <Icon icon={PlusSignIcon} size={12} />
+              </button>
+              <button
+                aria-label={t(m.fitToWidthAria)}
+                aria-pressed={zoomMode === "fit"}
+                className={`inline-flex min-h-7 items-center justify-center rounded-md border px-2 text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-app-focus [@media(pointer:coarse)]:min-h-10 ${
+                  zoomMode === "fit"
+                    ? "border-app-ink bg-app-ink text-app-surface"
+                    : "border-app-border bg-app-surface text-app-ink hover:bg-app-hover"
+                }`}
+                onClick={() =>
+                  setZoomMode((current) =>
+                    current === "fit" ? "actual" : "fit",
+                  )
+                }
+                type="button"
+              >
+                {t(m.fitToWidth)}
+              </button>
+            </div>
+          </div>
+        ) : null}
         {topology.nodes.length === 0 ? (
           <p
             className="px-4 py-8 text-center text-xs text-app-muted"
@@ -274,130 +417,166 @@ export function LiveTopologyView({
           </p>
         ) : (
           <div
-            aria-label={t(m.canvasLabel)}
-            className="workspace-scrollbar overflow-x-auto overflow-y-hidden"
-            ref={containerRef}
-            role="group"
+            className="relative"
+            data-scroll-overflow={
+              scrollOverflow.canScrollLeft || scrollOverflow.canScrollRight
+                ? "true"
+                : "false"
+            }
           >
-            <div
-              className="relative mx-auto"
-              data-testid="live-topology-canvas"
-              style={{ width: topology.width, height: topology.height }}
-            >
-              <svg
+            {scrollOverflow.canScrollLeft ? (
+              <div
                 aria-hidden
-                className="pointer-events-none absolute inset-0 overflow-visible"
-                fill="none"
-                height={topology.height}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                viewBox={`0 0 ${topology.width} ${topology.height}`}
-                width={topology.width}
+                className="pointer-events-none absolute inset-y-0 left-0 z-10 w-6 bg-linear-to-r from-app-surface/90 to-transparent"
+                data-testid="live-topology-overflow-left"
+              />
+            ) : null}
+            {scrollOverflow.canScrollRight ? (
+              <div
+                aria-hidden
+                className="pointer-events-none absolute inset-y-0 right-0 z-10 w-6 bg-linear-to-l from-app-surface/90 to-transparent"
+                data-testid="live-topology-overflow-right"
+              />
+            ) : null}
+            <div
+              aria-label={t(m.canvasLabel)}
+              className="workspace-scrollbar overflow-x-auto overflow-y-hidden"
+              onScroll={updateScrollOverflow}
+              ref={containerRef}
+              role="group"
+            >
+              <div
+                className="relative mx-auto"
+                data-scale={String(scale)}
+                data-testid="live-topology-canvas"
+                style={{ width: scaledWidth, height: scaledHeight }}
               >
-                {topology.paths.map((edge) => {
-                  const focused =
-                    !selectedNode ||
-                    edge.from === selectedNode.actorId ||
-                    edge.to === selectedNode.actorId;
-                  return (
-                    <g
-                      data-edge-active={edge.active ? "true" : undefined}
-                      data-edge-kind={edge.kind}
-                      key={edge.id}
-                      opacity={focused ? (edge.active ? 1 : 0.72) : 0.2}
-                      stroke={edgeStroke(edge.kind, edge.active)}
-                      strokeWidth={edge.active ? 1.75 : 1.25}
-                    >
-                      <path
-                        d={edge.d}
-                        strokeDasharray={
-                          edge.kind === "report"
-                            ? "3 3.5"
-                            : edge.kind === "sponsor"
-                              ? "2 2.5"
-                              : undefined
-                        }
-                      />
-                      <path d={edge.arrow} strokeWidth={1.4} />
-                    </g>
-                  );
-                })}
-              </svg>
-
-              {topology.nodes.map((node, index) => {
-                const selected = selectedNode?.actorId === node.actorId;
-                const statusLabel = t(liveTopologyStateLabels[node.state]);
-                return (
-                  <button
-                    aria-label={t(m.nodeAriaLabel, {
-                      name: node.name,
-                      role: node.roleLabel,
-                      status: statusLabel,
-                    })}
-                    aria-pressed={selected}
-                    className={`absolute flex flex-col justify-between rounded-xl border px-2.5 py-2 text-left transition-shadow focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus ${STATE_RING_CLASSES[node.state]} ${
-                      selected
-                        ? "shadow-[0_0_0_2px_var(--app-ink)]"
-                        : "hover:shadow-[0_0_0_1.5px_var(--app-border-strong)]"
-                    }`}
-                    data-actor-id={node.actorId}
-                    data-live-state={node.state}
-                    key={node.actorId}
-                    onClick={() =>
-                      setSelectedActorId(selected ? null : node.actorId)
-                    }
-                    onKeyDown={(event) => handleNodeKeyDown(event, index)}
-                    ref={(el) => {
-                      if (el) {
-                        nodeButtonRefs.current.set(node.actorId, el);
-                      } else {
-                        nodeButtonRefs.current.delete(node.actorId);
-                      }
-                    }}
-                    style={{
-                      left: node.x - topology.nodeWidth / 2,
-                      top: node.y - topology.nodeHeight / 2,
-                      width: topology.nodeWidth,
-                      height: topology.nodeHeight,
-                    }}
-                    type="button"
+                <div
+                  className="relative"
+                  style={{
+                    width: topology.width,
+                    height: topology.height,
+                    transform: scale === 1 ? undefined : `scale(${scale})`,
+                    transformOrigin: "top left",
+                  }}
+                >
+                  <svg
+                    aria-hidden
+                    className="pointer-events-none absolute inset-0 overflow-visible"
+                    fill="none"
+                    height={topology.height}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    viewBox={`0 0 ${topology.width} ${topology.height}`}
+                    width={topology.width}
                   >
-                    <div className="flex items-center gap-2">
-                      <ActorAvatar
-                        actorId={node.actorId}
-                        kind={node.kind}
-                        name={node.name}
-                        size="xs"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate text-xs font-semibold leading-tight text-app-ink">
-                          {node.name}
-                        </p>
-                        <p className="truncate text-[10px] leading-tight text-app-muted">
-                          {node.roleLabel}
-                        </p>
-                      </div>
-                    </div>
-                    <div className="flex items-center justify-between gap-1 text-[10px]">
-                      <span className="inline-flex items-center gap-1 truncate font-medium text-app-body">
-                        <span
-                          aria-hidden
-                          className={`size-1.5 shrink-0 rounded-full ${STATE_DOT_CLASSES[node.state]}`}
-                        />
-                        {statusLabel}
-                      </span>
-                      {node.activeTaskCount > 0 || node.worktreeCount > 0 ? (
-                        <span className="shrink-0 rounded bg-background/80 px-1 py-px font-mono text-[10px] text-app-muted">
-                          {node.activeTaskCount}
-                          {node.worktreeCount > 0
-                            ? `/${node.worktreeCount}w`
-                            : ""}
-                        </span>
-                      ) : null}
-                    </div>
-                  </button>
-                );
-              })}
+                    {topology.paths.map((edge) => {
+                      const focused =
+                        !selectedNode ||
+                        edge.from === selectedNode.actorId ||
+                        edge.to === selectedNode.actorId;
+                      return (
+                        <g
+                          data-edge-active={edge.active ? "true" : undefined}
+                          data-edge-kind={edge.kind}
+                          key={edge.id}
+                          opacity={focused ? (edge.active ? 1 : 0.72) : 0.2}
+                          stroke={edgeStroke(edge.kind, edge.active)}
+                          strokeWidth={edge.active ? 1.75 : 1.25}
+                        >
+                          <path
+                            d={edge.d}
+                            strokeDasharray={
+                              edge.kind === "report"
+                                ? "3 3.5"
+                                : edge.kind === "sponsor"
+                                  ? "2 2.5"
+                                  : undefined
+                            }
+                          />
+                          <path d={edge.arrow} strokeWidth={1.4} />
+                        </g>
+                      );
+                    })}
+                  </svg>
+
+                  {topology.nodes.map((node, index) => {
+                    const selected = selectedNode?.actorId === node.actorId;
+                    const statusLabel = t(liveTopologyStateLabels[node.state]);
+                    return (
+                      <button
+                        aria-label={t(m.nodeAriaLabel, {
+                          name: node.name,
+                          role: node.roleLabel,
+                          status: statusLabel,
+                        })}
+                        aria-pressed={selected}
+                        className={`absolute flex flex-col justify-between rounded-xl border px-2.5 py-2 text-left transition-shadow focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus ${STATE_RING_CLASSES[node.state]} ${
+                          selected
+                            ? "shadow-[0_0_0_2px_var(--app-ink)]"
+                            : "hover:shadow-[0_0_0_1.5px_var(--app-border-strong)]"
+                        }`}
+                        data-actor-id={node.actorId}
+                        data-live-state={node.state}
+                        key={node.actorId}
+                        onClick={() =>
+                          setSelectedActorId(selected ? null : node.actorId)
+                        }
+                        onKeyDown={(event) => handleNodeKeyDown(event, index)}
+                        ref={(el) => {
+                          if (el) {
+                            nodeButtonRefs.current.set(node.actorId, el);
+                          } else {
+                            nodeButtonRefs.current.delete(node.actorId);
+                          }
+                        }}
+                        style={{
+                          left: node.x - topology.nodeWidth / 2,
+                          top: node.y - topology.nodeHeight / 2,
+                          width: topology.nodeWidth,
+                          height: topology.nodeHeight,
+                        }}
+                        type="button"
+                      >
+                        <div className="flex items-center gap-2">
+                          <ActorAvatar
+                            actorId={node.actorId}
+                            kind={node.kind}
+                            name={node.name}
+                            size="xs"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-xs font-semibold leading-tight text-app-ink">
+                              {node.name}
+                            </p>
+                            <p className="truncate text-[10px] leading-tight text-app-muted">
+                              {node.roleLabel}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-between gap-1 text-[10px]">
+                          <span className="inline-flex items-center gap-1 truncate font-medium text-app-body">
+                            <span
+                              aria-hidden
+                              className={`size-1.5 shrink-0 rounded-full ${STATE_DOT_CLASSES[node.state]}`}
+                            />
+                            {statusLabel}
+                          </span>
+                          {node.activeTaskCount > 0 ||
+                          node.worktreeCount > 0 ? (
+                            <span className="shrink-0 rounded bg-background/80 px-1 py-px font-mono text-[10px] text-app-muted">
+                              {node.activeTaskCount}
+                              {node.worktreeCount > 0
+                                ? `/${node.worktreeCount}w`
+                                : ""}
+                            </span>
+                          ) : null}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
           </div>
         )}
@@ -574,7 +753,7 @@ function TopologyNodeInspector({
               return (
                 <button
                   aria-label={t(m.selectNeighborNode, { name: targetName })}
-                  className="rounded-md bg-app-sidebar px-1.5 py-0.5 text-app-body transition-colors hover:bg-app-hover focus-visible:outline-2 focus-visible:outline-app-focus"
+                  className="inline-flex min-h-7 items-center rounded-md bg-app-sidebar px-2 py-0.5 text-app-body transition-colors hover:bg-app-hover focus-visible:outline-2 focus-visible:outline-app-focus [@media(pointer:coarse)]:min-h-10"
                   key={`in-${edge.from}-${edge.kind}`}
                   onClick={() => onSelectActor?.(edge.from)}
                   type="button"
@@ -595,7 +774,7 @@ function TopologyNodeInspector({
               return (
                 <button
                   aria-label={t(m.selectNeighborNode, { name: targetName })}
-                  className="rounded-md bg-app-sidebar px-1.5 py-0.5 text-app-body transition-colors hover:bg-app-hover focus-visible:outline-2 focus-visible:outline-app-focus"
+                  className="inline-flex min-h-7 items-center rounded-md bg-app-sidebar px-2 py-0.5 text-app-body transition-colors hover:bg-app-hover focus-visible:outline-2 focus-visible:outline-app-focus [@media(pointer:coarse)]:min-h-10"
                   key={`out-${edge.to}-${edge.kind}`}
                   onClick={() => onSelectActor?.(edge.to)}
                   type="button"
@@ -638,6 +817,34 @@ function TopologyNodeInspector({
   );
 }
 
+function resolveSafeTaskLinks(
+  task: LiveTopologyTaskSummary,
+  fallbackLabel: string,
+): LiveTopologyExternalLink[] {
+  const safeLinks: LiveTopologyExternalLink[] = [];
+  const seen = new Set<string>();
+  for (const link of task.externalLinks ?? []) {
+    if (!isSafeExternalHttpUrl(link.url)) continue;
+    const url = link.url.trim();
+    if (seen.has(url)) continue;
+    seen.add(url);
+    safeLinks.push({
+      kind: link.kind,
+      label: link.label.trim() || fallbackLabel,
+      url,
+    });
+  }
+  if (safeLinks.length === 0 && isSafeExternalHttpUrl(task.externalUrl)) {
+    const url = task.externalUrl.trim();
+    safeLinks.push({
+      kind: "url",
+      label: fallbackLabel,
+      url,
+    });
+  }
+  return safeLinks;
+}
+
 function TaskSummaryRow({ task }: { task: LiveTopologyTaskSummary }) {
   const t = useT();
   const stateLabel =
@@ -648,6 +855,7 @@ function TaskSummaryRow({ task }: { task: LiveTopologyTaskSummary }) {
         : task.state === "resolved"
           ? t(m.taskStateResolved)
           : t(m.taskStateOpen);
+  const safeExternalLinks = resolveSafeTaskLinks(task, t(m.openExternalLink));
   return (
     <li className="rounded-lg border border-app-border bg-app-surface px-2.5 py-1.5">
       <div className="flex items-center justify-between gap-2">
@@ -661,7 +869,7 @@ function TaskSummaryRow({ task }: { task: LiveTopologyTaskSummary }) {
           {t(m.waitReasonLabel, { reason: task.waitReason })}
         </p>
       ) : null}
-      {task.worktrees.length > 0 ? (
+      {task.worktrees.length > 0 || safeExternalLinks.length > 0 ? (
         <div className="mt-1 flex flex-wrap gap-1">
           {task.worktrees.map((wt) => (
             <span
@@ -671,6 +879,25 @@ function TaskSummaryRow({ task }: { task: LiveTopologyTaskSummary }) {
               <Icon icon={GitForkIcon} size={10} />
               {wt}
             </span>
+          ))}
+          {safeExternalLinks.map((link) => (
+            <a
+              aria-label={t(m.openExternalLinkAria, { label: link.label })}
+              className="inline-flex min-h-6 max-w-full items-center gap-1 rounded border border-app-border bg-app-surface-soft/70 px-1.5 py-0.5 text-[10px] font-medium text-app-ink transition-colors hover:border-app-border-strong hover:bg-app-hover focus-visible:outline-2 focus-visible:outline-app-focus [@media(pointer:coarse)]:min-h-8"
+              href={link.url}
+              key={link.url}
+              rel="noopener noreferrer"
+              target="_blank"
+              title={link.url}
+            >
+              <span className="truncate">{link.label}</span>
+              <Icon
+                aria-hidden
+                className="shrink-0 text-app-muted"
+                icon={ArrowUpRight01Icon}
+                size={10}
+              />
+            </a>
           ))}
         </div>
       ) : null}
