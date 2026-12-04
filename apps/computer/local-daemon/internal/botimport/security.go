@@ -177,14 +177,13 @@ func SafeReadWithinRoot(rootDir, targetPath string, maxBytes int64) ([]byte, err
 	}
 	realRoot = filepath.Clean(realRoot)
 
-	// Check logical relative path before resolving symlinks.
-	if logicalRel, err := filepath.Rel(filepath.Clean(rootDir), filepath.Clean(targetPath)); err == nil {
-		if escapesRoot(logicalRel) {
-			return nil, ErrSymlinkEscapeBlocked
-		}
-		if IsSensitivePath(logicalRel) {
-			return nil, ErrSensitivePathBlocked
-		}
+	// Check logical relative path before resolving symlinks (fail closed).
+	logicalRel, relErr := filepath.Rel(filepath.Clean(rootDir), filepath.Clean(targetPath))
+	if relErr != nil || escapesRoot(logicalRel) {
+		return nil, ErrSymlinkEscapeBlocked
+	}
+	if IsSensitivePath(logicalRel) {
+		return nil, ErrSensitivePathBlocked
 	}
 
 	// Check lstat and resolve symlinks to block escapes and symlinked secrets.
@@ -197,14 +196,26 @@ func SafeReadWithinRoot(rootDir, targetPath string, maxBytes int64) ([]byte, err
 	}
 	realTarget = filepath.Clean(realTarget)
 	realRel, err := filepath.Rel(realRoot, realTarget)
-	if err != nil || escapesRoot(realRel) {
+	if err != nil || escapesRoot(realRel) || realRel == "." {
 		return nil, ErrSymlinkEscapeBlocked
 	}
 	if IsSensitivePath(realRel) || IsSensitivePath(filepath.Base(realTarget)) {
 		return nil, ErrSensitivePathBlocked
 	}
 
-	info, err := os.Stat(realTarget)
+	root, err := os.OpenRoot(realRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
+	file, err := root.Open(filepath.ToSlash(realRel))
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	info, err := file.Stat()
 	if err != nil {
 		return nil, err
 	}
@@ -214,12 +225,6 @@ func SafeReadWithinRoot(rootDir, targetPath string, maxBytes int64) ([]byte, err
 	if info.Size() > maxBytes {
 		return nil, ErrFileTooLarge
 	}
-
-	file, err := os.Open(realTarget)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
 
 	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
 	if err != nil {
@@ -249,27 +254,43 @@ type secretDetector struct {
 var secretDetectors = []secretDetector{
 	{
 		kind:    "pem_private_key",
-		pattern: regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
+		pattern: regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`),
+	},
+	{
+		kind:    "pem_private_key_unclosed",
+		pattern: regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\r?\n[A-Za-z0-9+/= \t:-]{8,})+`),
 	},
 	{
 		kind:    "pem_private_key_header",
-		pattern: regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`),
+		pattern: regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`),
+	},
+	{
+		kind:    "url_credentials",
+		pattern: regexp.MustCompile(`(?i)\b(?:postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqps?|https?)://[^/\s:@"'` + "`" + `]+:[^/\s@"'` + "`" + `]+@`),
 	},
 	{
 		kind:    "anthropic_key",
-		pattern: regexp.MustCompile(`\bsk-ant-[A-Za-z0-9_-]{12,}\b`),
+		pattern: regexp.MustCompile(`\bsk-ant-[A-Za-z0-9_-]{12,}`),
 	},
 	{
 		kind:    "openai_key",
-		pattern: regexp.MustCompile(`\bsk-(?:proj-)?[A-Za-z0-9_-]{16,}\b`),
+		pattern: regexp.MustCompile(`\bsk-(?:proj-)?[A-Za-z0-9_-]{16,}`),
+	},
+	{
+		kind:    "stripe_key",
+		pattern: regexp.MustCompile(`\b(?:sk_live_|rk_live_|whsec_)[A-Za-z0-9_]{12,}`),
 	},
 	{
 		kind:    "github_token",
-		pattern: regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b`),
+		pattern: regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}`),
+	},
+	{
+		kind:    "gitlab_token",
+		pattern: regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{16,}`),
 	},
 	{
 		kind:    "slack_token",
-		pattern: regexp.MustCompile(`\b(?:xox[bpeao]|xapp)-[A-Za-z0-9-]{10,}\b`),
+		pattern: regexp.MustCompile(`\b(?:xox[bpeaors]|xapp)-[A-Za-z0-9-]{10,}`),
 	},
 	{
 		kind:    "aws_access_key",
@@ -277,19 +298,27 @@ var secretDetectors = []secretDetector{
 	},
 	{
 		kind:    "google_api_key",
-		pattern: regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`),
+		pattern: regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}`),
+	},
+	{
+		kind:    "telegram_bot_token",
+		pattern: regexp.MustCompile(`\b\d{8,10}:[A-Za-z0-9_-]{35}`),
 	},
 	{
 		kind:    "jwt",
-		pattern: regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`),
+		pattern: regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`),
 	},
 	{
 		kind:    "bearer_token",
 		pattern: regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*`),
 	},
 	{
+		kind:    "basic_auth",
+		pattern: regexp.MustCompile(`(?i)\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}`),
+	},
+	{
 		kind:    "inline_secret_assignment",
-		pattern: regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|password)\s*[:=]\s*["']?[^\s"'\x60]{8,}["']?`),
+		pattern: regexp.MustCompile(`(?i)["']?(?:(?:[A-Za-z0-9_-]*?_)?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|session[_-]?token|client[_-]?secret|app[_-]?secret|webhook[_-]?secret|signing[_-]?secret|private[_-]?key|secret[_-]?key|secret[_-]?access[_-]?key|password|passwd)|pgpassword)["']?\s*[:=]\s*(?:"[^"\r\n]{8,}"|'[^'\r\n]{8,}'|[^\s"'\x60,;]{8,})`),
 	},
 }
 

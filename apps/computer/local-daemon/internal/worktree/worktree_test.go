@@ -489,3 +489,72 @@ func TestConcurrentWorktreeOperationsRace(t *testing.T) {
 		t.Fatalf("expected %d worktrees created, got %d", workers, count)
 	}
 }
+
+func TestSecurityHardeningHooksSymlinkRootAndCRDiff(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	mgr := NewManager(filepath.Join(t.TempDir(), "state"))
+
+	// 1. Repository post-checkout hook must NOT execute during Manager.Create.
+	if runtime.GOOS != "windows" {
+		marker := filepath.Join(t.TempDir(), "hook-pwned")
+		hookPath := filepath.Join(repo, ".git", "hooks", "post-checkout")
+		hookScript := "#!/bin/sh\necho pwned > " + marker + "\n"
+		if err := os.WriteFile(hookPath, []byte(hookScript), 0o700); err != nil {
+			t.Fatalf("write post-checkout hook: %v", err)
+		}
+		wt, err := mgr.Create(ctx, CreateOptions{RepoPath: repo, Slug: "hook-safe"})
+		if err != nil {
+			t.Fatalf("Create with hook present failed: %v", err)
+		}
+		defer func() { _ = mgr.Remove(ctx, RemoveOptions{Path: wt.Path, Force: true, DeleteBranch: true}) }()
+		if _, statErr := os.Stat(marker); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("malicious post-checkout hook executed during Manager.Create!")
+		}
+
+		// 2. Symlinked worktree_root pointing into a disallowed directory with a
+		// nonexistent child segment must be blocked before MkdirAll.
+		fakeSensitiveParent := filepath.Join(t.TempDir(), ".ssh")
+		if err := os.MkdirAll(fakeSensitiveParent, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		symlinkBase := filepath.Join(t.TempDir(), "innocent-link")
+		if err := os.Symlink(fakeSensitiveParent, symlinkBase); err != nil {
+			t.Fatal(err)
+		}
+		escapedRoot := filepath.Join(symlinkBase, "nested-new-dir")
+		if _, createErr := mgr.Create(ctx, CreateOptions{
+			RepoPath:     repo,
+			Slug:         "escaped-root",
+			WorktreeRoot: escapedRoot,
+		}); !errors.Is(createErr, ErrSensitiveFileBlocked) {
+			t.Fatalf("expected ErrSensitiveFileBlocked for symlinked disallowed worktree_root, got %v", createErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(fakeSensitiveParent, "nested-new-dir")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("MkdirAll created directory inside symlinked sensitive target!")
+		}
+	}
+
+	// 3. CRLF-terminated sensitive diff header must be filtered out.
+	crlfDiff := "diff --cc .env\r\n+SECRET=leaked_crlf\r\ndiff --git a/ok.txt b/ok.txt\r\n+safe\r\n"
+	filtered := FilterSensitiveDiffSections(crlfDiff)
+	if strings.Contains(filtered, "leaked_crlf") || !strings.Contains(filtered, "+safe") {
+		t.Fatalf("FilterSensitiveDiffSections failed on CRLF diff:\n%s", filtered)
+	}
+
+	// 4. Tree search skips sensitive directories like .ssh and handles long UTF-8 queries safely.
+	writeTestFile(t, filepath.Join(repo, ".ssh", "known_hosts_extra"), "hidden")
+	res, err := mgr.Tree(ctx, repo, "", "known_hosts_extra")
+	if err != nil {
+		t.Fatalf("Tree search failed: %v", err)
+	}
+	for _, entry := range res.Entries {
+		if strings.Contains(entry.Path, ".ssh/") {
+			t.Fatalf("Tree search descended into sensitive directory: %+v", entry)
+		}
+	}
+	longUTF8 := strings.Repeat("\u20ac", 80)
+	if _, err := mgr.Tree(ctx, repo, "", longUTF8); err != nil {
+		t.Fatalf("Tree search with long UTF-8 query failed: %v", err)
+	}
+}

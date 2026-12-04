@@ -175,3 +175,73 @@ func TestVerifySignatureAllSixAdapters(t *testing.T) {
 		}
 	})
 }
+
+func TestVerifySignatureAdversarialHardening(t *testing.T) {
+	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	plainSecret := "adversarial-webhook-signing-key"
+
+	t.Run("linear malformed webhookTimestamp fails closed", func(t *testing.T) {
+		for _, badBody := range [][]byte{
+			[]byte(`{"action":"create","webhookTimestamp":"not-a-number"}`),
+			[]byte(`{"action":"create","webhookTimestamp":12345.67}`),
+			[]byte(`{"action":"create","webhookTimestamp":0}`),
+			[]byte(`{"action":"create","webhookTimestamp":-5}`),
+		} {
+			hdr := http.Header{}
+			hdr.Set("Linear-Signature", signHex(plainSecret, badBody))
+			if err := VerifySignature(AdapterLinear, plainSecret, hdr, badBody, now, DefaultReplayWindow); !errors.Is(err, ErrTimestampReplay) {
+				t.Errorf("Linear body=%s err=%v, want ErrTimestampReplay", string(badBody), err)
+			}
+		}
+	})
+
+	t.Run("stripe duplicate timestamp rejected", func(t *testing.T) {
+		body := []byte(`{"id":"evt_1"}`)
+		ts := strconv.FormatInt(now.Unix(), 10)
+		staleTS := strconv.FormatInt(now.Add(-10*time.Minute).Unix(), 10)
+		sig := signHex(plainSecret, []byte(ts+"."+string(body)))
+		hdr := http.Header{}
+		hdr.Set("Stripe-Signature", "t="+staleTS+",t="+ts+",v1="+sig)
+		if err := VerifySignature(AdapterStripe, plainSecret, hdr, body, now, DefaultReplayWindow); !errors.Is(err, ErrSignatureInvalid) {
+			t.Fatalf("duplicate Stripe t= err=%v, want ErrSignatureInvalid", err)
+		}
+	})
+
+	t.Run("excessive signature parts rejected across adapters", func(t *testing.T) {
+		body := []byte(`{"ok":true}`)
+		ts := strconv.FormatInt(now.Unix(), 10)
+		manySigs := ""
+		for range maxSignatureHeaderParts + 1 {
+			if manySigs != "" {
+				manySigs += " "
+			}
+			manySigs += "v1,AAAA"
+		}
+		stdHdr := http.Header{}
+		stdHdr.Set("webhook-id", "msg_flood")
+		stdHdr.Set("webhook-timestamp", ts)
+		stdHdr.Set("webhook-signature", manySigs)
+		if err := VerifySignature(AdapterStandard, plainSecret, stdHdr, body, now, DefaultReplayWindow); !errors.Is(err, ErrSignatureInvalid) {
+			t.Fatalf("excessive standard signatures err=%v, want ErrSignatureInvalid", err)
+		}
+
+		pdMany := ""
+		for range maxSignatureHeaderParts + 1 {
+			if pdMany != "" {
+				pdMany += ","
+			}
+			pdMany += "v1=0000000000000000000000000000000000000000000000000000000000000000"
+		}
+		pdHdr := http.Header{}
+		pdHdr.Set("X-PagerDuty-Signature", pdMany)
+		if err := VerifySignature(AdapterPagerDuty, plainSecret, pdHdr, body, now, DefaultReplayWindow); !errors.Is(err, ErrSignatureInvalid) {
+			t.Fatalf("excessive PagerDuty signatures err=%v, want ErrSignatureInvalid", err)
+		}
+
+		stripeHdr := http.Header{}
+		stripeHdr.Set("Stripe-Signature", "t="+ts+","+pdMany)
+		if err := VerifySignature(AdapterStripe, plainSecret, stripeHdr, body, now, DefaultReplayWindow); !errors.Is(err, ErrSignatureInvalid) {
+			t.Fatalf("excessive Stripe parts err=%v, want ErrSignatureInvalid", err)
+		}
+	})
+}

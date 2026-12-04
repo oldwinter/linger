@@ -727,6 +727,9 @@ export class RunnerOperationState {
    * is asked to cancel it once.
    */
   async abandon(code: string, message: string): Promise<void> {
+    // Release any push() blocked on event-queue backpressure before entering
+    // #serialize so abandonment cannot deadlock the Operation or WebSocket drain.
+    this.#events.close();
     await this.#serialize(async () => {
       if (this.#terminal) return;
       this.#complete(() =>
@@ -742,6 +745,7 @@ export class RunnerOperationState {
   // The Operation fails explicitly instead of closing the connection, because
   // the Daemon would replay the same event on every reconnect.
   async failInvalidEvent(sequence: number): Promise<void> {
+    this.#events.close();
     await this.#serialize(async () => {
       if (this.#terminal) return;
       this.#lastSequence = Math.max(this.#lastSequence, sequence);
@@ -1099,6 +1103,9 @@ export class RunnerOperationState {
 
   async #cancel(reason: string): Promise<void> {
     const message = `Runner operation "${this.start.operation_id}" cancellation was not confirmed`;
+    // Unblock any #receive() stalled on AsyncValueQueue backpressure so
+    // cancellation can enter #serialize and send operation.cancel immediately.
+    this.#events.close();
     const command = await this.#serialize(async () => {
       if (this.#terminal) return undefined;
       this.retainCancellation(reason);
@@ -1408,15 +1415,13 @@ class AsyncValueQueue<T> implements AsyncIterable<T> {
   #claimed = false;
 
   async push(value: T): Promise<void> {
-    if (this.#closed) {
-      throw new RunnerGatewayProtocolError("Operation event queue is closed");
-    }
     const bytes = encodedBytes(value);
     if (bytes > MAX_QUEUED_EVENT_BYTES) {
       throw new RunnerGatewayProtocolError(
         "Operation event exceeds the Agent buffer limit",
       );
     }
+    if (this.#closed) return;
     while (
       !this.#closed &&
       (this.#values.length >= MAX_QUEUED_EVENTS ||
@@ -1424,9 +1429,7 @@ class AsyncValueQueue<T> implements AsyncIterable<T> {
     ) {
       await new Promise<void>((resolve) => this.#spaceWaiters.push(resolve));
     }
-    if (this.#closed) {
-      throw new RunnerGatewayProtocolError("Operation event queue is closed");
-    }
+    if (this.#closed) return;
     this.#values.push({ value, bytes });
     this.#bytes += bytes;
     this.#notify();

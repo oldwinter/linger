@@ -42,6 +42,8 @@ func (s *Set) AddLocal(binding LocalBinding) error {
 	if s == nil || binding.Name == "" || binding.URL == "" || binding.Close == nil || binding.WaitReady == nil {
 		return errors.New("incomplete local MCP binding")
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var config struct {
 		Servers map[string]json.RawMessage `json:"mcpServers"`
 	}
@@ -76,6 +78,8 @@ func (s *Set) LocalToolNames() []string {
 	if s == nil {
 		return nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var names []string
 	for _, binding := range s.local {
 		if s.hidden[binding.URL] {
@@ -94,7 +98,11 @@ func (s *Set) LocalAllowed(tool, input string) bool {
 	if s == nil {
 		return false
 	}
-	if s.ui != nil && (tool == "mcp__computer__ui_exec" || tool == "mcp__computer__ui_reset") {
+	s.mu.Lock()
+	hasUI := s.ui != nil
+	locals := append([]LocalBinding(nil), s.local...)
+	s.mu.Unlock()
+	if hasUI && (tool == "mcp__computer__ui_exec" || tool == "mcp__computer__ui_reset") {
 		// Only orchestration is allowed here. Every nested action is reviewed.
 		return true
 	}
@@ -102,7 +110,7 @@ func (s *Set) LocalAllowed(tool, input string) bool {
 	if !ok {
 		return false
 	}
-	for _, binding := range s.local {
+	for _, binding := range locals {
 		if binding.Name == server && binding.Allowed != nil {
 			return binding.Allowed(name, json.RawMessage(input))
 		}
@@ -120,7 +128,10 @@ func (s *Set) LocalEvidence(ctx context.Context, tool, input string) *permission
 	if !ok {
 		return nil
 	}
-	for _, binding := range s.local {
+	s.mu.Lock()
+	locals := append([]LocalBinding(nil), s.local...)
+	s.mu.Unlock()
+	for _, binding := range locals {
 		if binding.Name == server && binding.Evidence != nil {
 			return binding.Evidence(ctx, name, json.RawMessage(input))
 		}
@@ -134,6 +145,8 @@ func (s *Set) HasComputerTargetResolver() bool {
 	if s == nil {
 		return false
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, binding := range s.local {
 		if binding.ResolveTarget != nil {
 			return true
@@ -152,7 +165,10 @@ func (s *Set) ResolveComputerTarget(ctx context.Context, tool, input string) *pe
 	if !ok {
 		return nil
 	}
-	for _, binding := range s.local {
+	s.mu.Lock()
+	locals := append([]LocalBinding(nil), s.local...)
+	s.mu.Unlock()
+	for _, binding := range locals {
 		if binding.Name == server && binding.ResolveTarget != nil {
 			return binding.ResolveTarget(ctx, name, json.RawMessage(input))
 		}

@@ -14,10 +14,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 )
+
+var validCredentialServerIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 
 const (
 	defaultCredentialSessionTTL = 12 * time.Hour
@@ -177,7 +180,7 @@ func (p *CredentialProxy) Register(spec CredentialServerSpec) (ProxyEndpoint, er
 		return ProxyEndpoint{}, errors.New("credential proxy is nil")
 	}
 	id := strings.TrimSpace(spec.ID)
-	if id == "" || strings.ContainsAny(id, "/\\?# ") {
+	if !validCredentialServerIDPattern.MatchString(id) {
 		return ProxyEndpoint{}, errors.New("external MCP server ID is invalid")
 	}
 	if err := ValidateMCPServerName(spec.Name); err != nil {
@@ -216,8 +219,14 @@ func (p *CredentialProxy) Register(spec CredentialServerSpec) (ProxyEndpoint, er
 		p.mu.Unlock()
 		return ProxyEndpoint{}, errors.New("credential proxy is closed")
 	}
-	if prev := p.routes[id]; prev != nil {
-		prev.cancel()
+	// Evict any expired routes on registration so stale upstream secrets do
+	// not accumulate in memory.
+	var evicted []*credentialRoute
+	for existingID, existing := range p.routes {
+		if existingID == id || !existing.expiresAt.After(now) {
+			evicted = append(evicted, existing)
+			delete(p.routes, existingID)
+		}
 	}
 	routeCtx, cancel := context.WithCancel(p.rootCtx)
 	p.routes[id] = &credentialRoute{
@@ -233,6 +242,9 @@ func (p *CredentialProxy) Register(spec CredentialServerSpec) (ProxyEndpoint, er
 		slots:       make(chan struct{}, maxActiveRequests),
 	}
 	p.mu.Unlock()
+	for _, old := range evicted {
+		old.cancel()
+	}
 
 	return ProxyEndpoint{
 		ID:           id,
@@ -287,6 +299,7 @@ func (p *CredentialProxy) Close() error {
 		r.cancel()
 	}
 	p.cancelAll()
+	p.client.CloseIdleConnections()
 	err := p.server.Close()
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
@@ -375,11 +388,15 @@ func (p *CredentialProxy) serveHTTP(writer http.ResponseWriter, request *http.Re
 		upstreamCtx, timeoutCancel = context.WithTimeout(upstreamCtx, p.cfg.requestTimeout)
 		defer timeoutCancel()
 	}
-	if remaining := time.Until(route.expiresAt); remaining > 0 {
-		var expCancel context.CancelFunc
-		upstreamCtx, expCancel = context.WithDeadline(upstreamCtx, route.expiresAt)
-		defer expCancel()
+	remaining := route.expiresAt.Sub(p.cfg.now())
+	if remaining <= 0 {
+		p.Revoke(serverID)
+		writer.WriteHeader(http.StatusUnauthorized)
+		return
 	}
+	var expCancel context.CancelFunc
+	upstreamCtx, expCancel = context.WithTimeout(upstreamCtx, remaining)
+	defer expCancel()
 
 	targetURL := *route.upstream
 	if request.URL.RawQuery != "" {
@@ -481,6 +498,8 @@ func (s *Set) AddCredentialEndpoint(endpoint ProxyEndpoint) error {
 	if s == nil || endpoint.Name == "" || endpoint.LocalURL == "" || endpoint.SessionToken == "" {
 		return errors.New("incomplete credential proxy endpoint")
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var doc struct {
 		Servers map[string]json.RawMessage `json:"mcpServers"`
 	}

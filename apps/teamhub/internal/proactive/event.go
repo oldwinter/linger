@@ -480,7 +480,8 @@ func eventText(label string, event Event, accountLabel string, receivedAt time.T
 		lines = append(lines, "Priority: urgent")
 	}
 	lines = append(lines, strings.TrimSpace(event.Summary))
-	text := label + "\n<event>\n" + strings.Join(lines, "\n") + "\n</event>\n" + reminder.Prompt(reminder.EventData, nil)
+	inner := neutralizeEventFenceTags(strings.Join(lines, "\n"))
+	text := label + "\n<event>\n" + inner + "\n</event>\n" + reminder.Prompt(reminder.EventData, nil)
 	if event.Herdr != nil && event.Kind == HerdrAgentBlocked {
 		text += "\n" + reminder.Prompt(reminder.HerdrBlocked, map[string]string{
 			"pane_id": event.Herdr.PaneID, "state": strconv.FormatInt(event.Herdr.StateChangeSeq, 10),

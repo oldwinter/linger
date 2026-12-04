@@ -118,6 +118,9 @@ func (a *App) deleteTenantSharedMcpServer(c *gin.Context) {
 }
 
 func (a *App) resolveAgentMcpServerCredentials(c *gin.Context) {
+	if !a.authenticateMcpAgentService(c) {
+		return
+	}
 	resolved, err := a.mcpServers.ResolveInternalCredentials(c.Request.Context(), c.Param("agentId"))
 	switch {
 	case err == nil:

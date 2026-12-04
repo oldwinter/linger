@@ -27,9 +27,15 @@ const (
 )
 
 const (
-	maxCandidatesPerRun = 100
-	maxFilesPerBot      = 64
-	maxSnippetRunes     = 240
+	maxCandidatesPerRun     = 100
+	maxFilesPerBot          = 64
+	maxBytesPerBot          = 1024 * 1024
+	maxTotalPreviewBytes    = 16 * 1024 * 1024
+	maxVisitedEntriesPerBot = 2000
+	maxWarningsPerBot       = 64
+	maxSkippedPerBot        = 128
+	maxMergedMemoryBytes    = 256 * 1024
+	maxSnippetRunes         = 240
 )
 
 var (
@@ -171,36 +177,55 @@ func DiscoverAndPreview(opts PreviewOptions) (ImportPreview, error) {
 			return ImportPreview{}, fmt.Errorf("%w: %q", ErrInvalidSource, src)
 		}
 	}
+	realHome, err := filepath.EvalSymlinks(homeDir)
+	if err != nil {
+		return ImportPreview{}, fmt.Errorf("resolve home directory: %w", err)
+	}
+	realHome = filepath.Clean(realHome)
+
 	preview := ImportPreview{
 		ScannedRoots: make([]ScannedRoot, 0),
 		Candidates:   make([]ImportCandidate, 0),
 		Warnings:     make([]string, 0),
 	}
 	seenRoots := map[string]bool{}
+	totalPreviewBytes := 0
 	for _, source := range sources {
 		for _, root := range frameworkRoots(homeDir, source) {
-			info, err := os.Stat(root)
-			found := err == nil && info.IsDir()
+			realRoot, confined := resolveConfinedDirectory(realHome, root)
 			preview.ScannedRoots = append(preview.ScannedRoots, ScannedRoot{
 				Source: source,
 				Path:   root,
-				Found:  found,
+				Found:  confined,
 			})
-			if !found {
+			if !confined {
+				if _, lerr := os.Lstat(root); lerr == nil {
+					preview.Warnings = append(preview.Warnings, fmt.Sprintf("Blocked unsafe framework root %s outside home directory", root))
+				}
 				continue
 			}
-			for _, botDir := range discoverBotDirectories(source, root) {
+			for _, botDir := range discoverBotDirectories(realHome, source, realRoot) {
 				if len(preview.Candidates) >= maxCandidatesPerRun {
 					preview.Warnings = append(preview.Warnings, "candidate limit reached; remaining bots omitted")
 					break
 				}
-				cleaned := filepath.Clean(botDir)
-				if seenRoots[cleaned] {
+				if totalPreviewBytes >= maxTotalPreviewBytes {
+					preview.Warnings = append(preview.Warnings, "preview byte budget reached; remaining bots omitted")
+					break
+				}
+				realBotDir, okDir := resolveConfinedDirectory(realHome, botDir)
+				if !okDir {
+					preview.Warnings = append(preview.Warnings, fmt.Sprintf("Blocked unsafe bot directory %s", botDir))
 					continue
 				}
-				seenRoots[cleaned] = true
-				candidate, ok := inspectBotDirectory(source, cleaned)
+				if seenRoots[realBotDir] {
+					continue
+				}
+				seenRoots[realBotDir] = true
+				remainingBudget := maxTotalPreviewBytes - totalPreviewBytes
+				candidate, bytesUsed, ok := inspectBotDirectory(source, realBotDir, min(maxBytesPerBot, remainingBudget))
 				if ok {
+					totalPreviewBytes += bytesUsed
 					preview.Candidates = append(preview.Candidates, candidate)
 				}
 			}
@@ -334,18 +359,45 @@ func frameworkRoots(homeDir string, source SourceKind) []string {
 	}
 }
 
-func discoverBotDirectories(source SourceKind, root string) []string {
+func resolveConfinedDirectory(realHome, candidate string) (string, bool) {
+	if _, err := os.Lstat(candidate); err != nil {
+		return "", false
+	}
+	realDir, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", false
+	}
+	realDir = filepath.Clean(realDir)
+	info, err := os.Stat(realDir)
+	if err != nil || !info.IsDir() {
+		return "", false
+	}
+	rel, err := filepath.Rel(realHome, realDir)
+	if err != nil || escapesRoot(rel) {
+		return "", false
+	}
+	if rel != "." {
+		for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
+			if part != "" && IsSensitiveDirectoryName(part) {
+				return "", false
+			}
+		}
+	}
+	return realDir, true
+}
+
+func discoverBotDirectories(realHome string, source SourceKind, root string) []string {
 	dirs := make([]string, 0)
 	switch source {
 	case SourceOrca:
-		dirs = append(dirs, listSafeSubdirectories(root)...)
+		dirs = append(dirs, listSafeSubdirectories(realHome, root)...)
 	case SourceHermes:
 		if hasDirectBotFiles(root) {
 			dirs = append(dirs, root)
 		}
 		profilesDir := filepath.Join(root, "profiles")
-		if info, err := os.Stat(profilesDir); err == nil && info.IsDir() {
-			dirs = append(dirs, listSafeSubdirectories(profilesDir)...)
+		if realProfiles, ok := resolveConfinedDirectory(realHome, profilesDir); ok {
+			dirs = append(dirs, listSafeSubdirectories(realHome, realProfiles)...)
 		}
 	case SourceOpenClaw:
 		if hasDirectBotFiles(root) {
@@ -353,15 +405,15 @@ func discoverBotDirectories(source SourceKind, root string) []string {
 		}
 		for _, sub := range []string{"agents", "bots"} {
 			nested := filepath.Join(root, sub)
-			if info, err := os.Stat(nested); err == nil && info.IsDir() {
-				dirs = append(dirs, listSafeSubdirectories(nested)...)
+			if realNested, ok := resolveConfinedDirectory(realHome, nested); ok {
+				dirs = append(dirs, listSafeSubdirectories(realHome, realNested)...)
 			}
 		}
 	}
 	return dirs
 }
 
-func listSafeSubdirectories(parent string) []string {
+func listSafeSubdirectories(realHome, parent string) []string {
 	entries, err := os.ReadDir(parent)
 	if err != nil {
 		return nil
@@ -369,10 +421,16 @@ func listSafeSubdirectories(parent string) []string {
 	out := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		name := entry.Name()
-		if !entry.IsDir() || strings.HasPrefix(name, ".") || IsSensitiveDirectoryName(name) {
+		if strings.HasPrefix(name, ".") || IsSensitiveDirectoryName(name) {
 			continue
 		}
-		out = append(out, filepath.Join(parent, name))
+		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
+			continue
+		}
+		full := filepath.Join(parent, name)
+		if realDir, ok := resolveConfinedDirectory(realHome, full); ok {
+			out = append(out, realDir)
+		}
 	}
 	slices.Sort(out)
 	return out
@@ -393,7 +451,10 @@ type safeMetadataFile struct {
 	TemplateID  string `json:"templateId"`
 }
 
-func inspectBotDirectory(source SourceKind, botDir string) (ImportCandidate, bool) {
+func inspectBotDirectory(source SourceKind, botDir string, byteBudget int) (ImportCandidate, int, bool) {
+	if byteBudget <= 0 {
+		byteBudget = maxBytesPerBot
+	}
 	baseName := filepath.Base(botDir)
 	defaultName := humanizeSlug(baseName)
 	candidate := ImportCandidate{
@@ -409,6 +470,18 @@ func inspectBotDirectory(source SourceKind, botDir string) (ImportCandidate, boo
 	var soulText string
 	var memoryParts []string
 	var skillSections []string
+	bytesUsed := 0
+	visitedEntries := 0
+	appendWarning := func(msg string) {
+		if len(candidate.Warnings) < maxWarningsPerBot {
+			candidate.Warnings = append(candidate.Warnings, msg)
+		}
+	}
+	appendSkipped := func(rel string) {
+		if len(candidate.SkippedSensitiveFiles) < maxSkippedPerBot {
+			candidate.SkippedSensitiveFiles = append(candidate.SkippedSensitiveFiles, rel)
+		}
+	}
 
 	walkErr := filepath.WalkDir(botDir, func(current string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -416,6 +489,11 @@ func inspectBotDirectory(source SourceKind, botDir string) (ImportCandidate, boo
 		}
 		if current == botDir {
 			return nil
+		}
+		visitedEntries++
+		if visitedEntries > maxVisitedEntriesPerBot {
+			appendWarning("directory scan limit reached; remaining entries skipped")
+			return fs.SkipAll
 		}
 		rel, relErr := filepath.Rel(botDir, current)
 		if relErr != nil {
@@ -426,7 +504,7 @@ func inspectBotDirectory(source SourceKind, botDir string) (ImportCandidate, boo
 		if entry.IsDir() {
 			if depth > 2 || IsSensitiveDirectoryName(entry.Name()) {
 				if IsSensitiveDirectoryName(entry.Name()) {
-					candidate.SkippedSensitiveFiles = append(candidate.SkippedSensitiveFiles, slashRel+"/")
+					appendSkipped(slashRel + "/")
 				}
 				return filepath.SkipDir
 			}
@@ -436,7 +514,7 @@ func inspectBotDirectory(source SourceKind, botDir string) (ImportCandidate, boo
 			return nil
 		}
 		if IsSensitivePath(slashRel) {
-			candidate.SkippedSensitiveFiles = append(candidate.SkippedSensitiveFiles, slashRel)
+			appendSkipped(slashRel)
 			return nil
 		}
 		kind, allowed := classifyAllowedImportFile(slashRel)
@@ -444,24 +522,32 @@ func inspectBotDirectory(source SourceKind, botDir string) (ImportCandidate, boo
 			return nil
 		}
 		if len(candidate.Files) >= maxFilesPerBot {
-			return nil
+			appendWarning("file limit reached; remaining files skipped")
+			return fs.SkipAll
 		}
-		raw, readErr := SafeReadWithinRoot(botDir, current, MaxImportedFileBytes)
+		remaining := byteBudget - bytesUsed
+		if remaining <= 0 {
+			appendWarning("per-bot byte budget reached; remaining files skipped")
+			return fs.SkipAll
+		}
+		readCap := min(MaxImportedFileBytes, int64(remaining))
+		raw, readErr := SafeReadWithinRoot(botDir, current, readCap)
 		if readErr != nil {
 			switch {
 			case errors.Is(readErr, ErrSensitivePathBlocked), errors.Is(readErr, ErrSymlinkEscapeBlocked):
-				candidate.SkippedSensitiveFiles = append(candidate.SkippedSensitiveFiles, slashRel)
-				candidate.Warnings = append(candidate.Warnings, fmt.Sprintf("Blocked unsafe file %s: %v", slashRel, readErr))
+				appendSkipped(slashRel)
+				appendWarning(fmt.Sprintf("Blocked unsafe file %s: %v", slashRel, readErr))
 			default:
-				candidate.Warnings = append(candidate.Warnings, fmt.Sprintf("Skipped file %s: %v", slashRel, readErr))
+				appendWarning(fmt.Sprintf("Skipped file %s: %v", slashRel, readErr))
 			}
 			return nil
 		}
+		bytesUsed += len(raw)
 		text := string(raw)
 		if kind == "metadata" {
 			var meta safeMetadataFile
 			if json.Unmarshal(raw, &meta) != nil {
-				candidate.Warnings = append(candidate.Warnings, fmt.Sprintf("Skipped unreadable metadata %s", slashRel))
+				appendWarning(fmt.Sprintf("Skipped unreadable metadata %s", slashRel))
 				return nil
 			}
 			redactedName := RedactSecrets(strings.TrimSpace(meta.Name))
@@ -522,16 +608,16 @@ func inspectBotDirectory(source SourceKind, botDir string) (ImportCandidate, boo
 		return nil
 	})
 	if walkErr != nil || len(candidate.Files) == 0 {
-		return ImportCandidate{}, false
+		return ImportCandidate{}, 0, false
 	}
 
 	slices.Sort(candidate.SkippedSensitiveFiles)
 	candidate.SkippedSensitiveFiles = slices.Compact(candidate.SkippedSensitiveFiles)
 	if candidate.TotalRedactions > 0 {
-		candidate.Warnings = append(candidate.Warnings, fmt.Sprintf("Redacted %d potential secret value(s) from imported text", candidate.TotalRedactions))
+		appendWarning(fmt.Sprintf("Redacted %d potential secret value(s) from imported text", candidate.TotalRedactions))
 	}
 	if len(candidate.SkippedSensitiveFiles) > 0 {
-		candidate.Warnings = append(candidate.Warnings, fmt.Sprintf("Blocked %d sensitive file(s) or directory entry(ies) from being read", len(candidate.SkippedSensitiveFiles)))
+		appendWarning(fmt.Sprintf("Blocked %d sensitive file(s) or directory entry(ies) from being read", len(candidate.SkippedSensitiveFiles)))
 	}
 	slices.Sort(candidate.Warnings)
 	candidate.Warnings = slices.Compact(candidate.Warnings)
@@ -550,7 +636,7 @@ func inspectBotDirectory(source SourceKind, botDir string) (ImportCandidate, boo
 	if candidate.Description == "" {
 		candidate.Description = fmt.Sprintf("Imported from %s (%d safe file(s)).", candidate.Source, len(candidate.Files))
 	}
-	return candidate, true
+	return candidate, bytesUsed, true
 }
 
 func classifyAllowedImportFile(slashRel string) (string, bool) {
@@ -609,7 +695,26 @@ func mergeMemoryIncremental(existingMemory, importedSeed string) (merged string,
 	if len(newLines) == 0 {
 		return existingMemory, 0, existingOnlyLines
 	}
-	return strings.TrimRight(existingMemory, "\n") + "\n\n## Imported Memory\n\n" + strings.Join(newLines, "\n") + "\n", len(newLines), existingOnlyLines
+	header := strings.TrimRight(existingMemory, "\n") + "\n\n## Imported Memory\n\n"
+	var b strings.Builder
+	b.WriteString(header)
+	kept := 0
+	for _, line := range newLines {
+		nextLen := b.Len() + len(line) + 1
+		if nextLen > maxMergedMemoryBytes {
+			break
+		}
+		if kept > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(line)
+		kept++
+	}
+	if kept == 0 {
+		return existingMemory, 0, existingOnlyLines
+	}
+	b.WriteByte('\n')
+	return b.String(), kept, existingOnlyLines
 }
 
 func normalizeLine(line string) string {

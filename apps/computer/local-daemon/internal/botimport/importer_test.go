@@ -250,3 +250,75 @@ func TestApplyImportRequiresExplicitConfirmationAndSupportsIncrementalMerge(t *t
 		t.Fatalf("incremental memory merge failed:\n%s", updated.Memory)
 	}
 }
+
+func TestDiscoverBlocksSymlinkedFrameworkRootAndContainerEscape(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privilege on Windows")
+	}
+	home := t.TempDir()
+	outside := t.TempDir()
+	writeFixtureFile(t, filepath.Join(outside, "agents", "escaped", "SOUL.md"), "ESCAPED_OUTSIDE_SECRET")
+	writeFixtureFile(t, filepath.Join(outside, "escaped-profile", "SOUL.md"), "ESCAPED_PROFILE_SECRET")
+
+	// Symlink ~/.openclaw to an outside directory.
+	if err := os.Symlink(outside, filepath.Join(home, ".openclaw")); err != nil {
+		t.Fatalf("symlink framework root: %v", err)
+	}
+	// Symlink ~/.hermes/profiles to an outside directory.
+	if err := os.MkdirAll(filepath.Join(home, ".hermes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(home, ".hermes", "profiles")); err != nil {
+		t.Fatalf("symlink profiles dir: %v", err)
+	}
+
+	preview, err := DiscoverAndPreview(PreviewOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("DiscoverAndPreview = %v", err)
+	}
+	if len(preview.Candidates) != 0 {
+		t.Fatalf("expected 0 candidates from escaped symlinks, got %+v", preview.Candidates)
+	}
+}
+
+func TestRedactSecretsCoversPrefixedEnvJSONURLsPGPAndHyphenTokens(t *testing.T) {
+	stripeLive := "sk" + "_live_1234567890abcdef1234"
+	webhookSec := "wh" + "sec_1234567890abcdef1234"
+	gitlabTok := "gl" + "pat-AbCdEfGhIjKlMnOpQrSt"
+	googleHyphen := "AI" + "zaSyAbCdEfGhIjKlMnOpQrStUvWxYz123456-"
+	pgpBegin := "-----BEGIN " + "PGP PRIVATE KEY BLOCK-----"
+	pgpEnd := "-----END " + "PGP PRIVATE KEY BLOCK-----"
+	unclosedBegin := "-----BEGIN " + "EC PRIVATE KEY-----"
+
+	input := strings.Join([]string{
+		"OPENAI_API_KEY=my_super_secret_env_value",
+		"DB_PASSWORD=my_db_password_9999",
+		`{"password": "json_secret_value_1234"}`,
+		"postgres://admin:super_pg_pass@db.internal:5432/prod",
+		"Authorization: Basic dXNlcjpzdXBlcnNlY3JldA==",
+		"Stripe: " + stripeLive + " and " + webhookSec,
+		"GitLab: " + gitlabTok,
+		"Google: " + googleHyphen,
+		pgpBegin + "\nmQENBFsecretbody12345678\n" + pgpEnd,
+		unclosedBegin + "\nMHcCAQEEIPrettyLongBase64PrivateKeyBody1234567890",
+	}, "\n")
+
+	res := RedactSecrets(input)
+	for _, secret := range []string{
+		"my_super_secret_env_value",
+		"my_db_password_9999",
+		"json_secret_value_1234",
+		"super_pg_pass",
+		"dXNlcjpzdXBlcnNlY3JldA==",
+		stripeLive,
+		webhookSec,
+		gitlabTok,
+		googleHyphen,
+		"mQENBFsecretbody12345678",
+		"MHcCAQEEIPrettyLongBase64PrivateKeyBody1234567890",
+	} {
+		if strings.Contains(res.Text, secret) {
+			t.Errorf("secret %q leaked after RedactSecrets:\n%s", secret, res.Text)
+		}
+	}
+}

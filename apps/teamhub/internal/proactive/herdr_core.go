@@ -284,7 +284,7 @@ func syncHerdrCoreTerminalAlert(
 	tenantID, ownerActorID string,
 	report HerdrCoreReport,
 ) error {
-	address := strings.TrimSpace(report.Address)
+	address := truncateRunes(strings.TrimSpace(report.Address), 256)
 	isBlocked := report.Kind == HerdrCoreAgentBlocked ||
 		(report.Status != nil && strings.EqualFold(strings.TrimSpace(report.Status.State), "blocked"))
 	if !isBlocked {

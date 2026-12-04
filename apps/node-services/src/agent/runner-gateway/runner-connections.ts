@@ -868,6 +868,7 @@ export class RunnerConnections {
     }
     if (isLocalSkillOutcome(envelope)) {
       if (
+        envelope.runner_id !== connection.runnerId ||
         envelope.connection_epoch !== connection.connectionEpoch ||
         connection.tenantOwners.get(envelope.tenant_id) !==
           envelope.owner_actor_id
@@ -876,7 +877,7 @@ export class RunnerConnections {
           "Runner Local Skill outcome identity mismatch",
         );
       }
-      this.owners.capabilities().receiveLocalSkillOutcome(envelope);
+      this.owners.capabilities().receiveLocalSkillOutcome(connection, envelope);
       return;
     }
     if (envelope.type === "runner.local_models") {

@@ -3,7 +3,10 @@ import { once } from "node:events";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { LocalMcpRelay } from "../../../src/agent/runner-gateway/local-mcp-relay.js";
+import {
+  isPublicIpAddress,
+  LocalMcpRelay,
+} from "../../../src/agent/runner-gateway/local-mcp-relay.js";
 import {
   setAgentLogOptions,
   type AgentLogger,
@@ -1044,6 +1047,161 @@ describe("LocalMcpRelay", () => {
     expect(JSON.stringify(audit.log.mock.calls)).not.toContain(
       "ghp_secret_token_xyz",
     );
+    await relay.close();
+  });
+
+  it("blocks expanded IPv6, 6to4, Teredo, SIIT, zone-ID, multi-dot, and alternative IPv4 SSRF bypasses", async () => {
+    const relay = new LocalMcpRelay({
+      publicOrigin: "http://10.0.0.5:31046",
+      authorizer: { authorizeLocalMcpRelay: () => undefined },
+    });
+    const nonPublicIps = [
+      "0:0:0:0:0:0:0:1",
+      "0000::1",
+      "0:0:0:0:0:0:0:0",
+      "::127.0.0.1",
+      "0:0:0:0:0:ffff:127.0.0.1",
+      "::ffff:7f00:1",
+      "::ffff:0:127.0.0.1",
+      "0064:ff9b::127.0.0.1",
+      "64:ff9b:1::1",
+      "100::1",
+      "2001::1",
+      "2001:2::1",
+      "2001:10::1",
+      "2001:20::1",
+      "2001:db8::1",
+      "2002:7f00:1::",
+      "fe80::1%eth0",
+      "192.88.99.1",
+    ];
+    for (const ip of nonPublicIps) {
+      expect(isPublicIpAddress(ip), `expected ${ip} to be non-public`).toBe(
+        false,
+      );
+    }
+    expect(isPublicIpAddress("1.1.1.1")).toBe(true);
+    expect(isPublicIpAddress("2606:4700:4700::1111")).toBe(true);
+
+    for (const url of [
+      "https://localhost../mcp",
+      "https://2130706433/mcp",
+      "https://0x7f000001/mcp",
+      "https://0177.0.0.1/mcp",
+      "https://127.1/mcp",
+      "https://[0:0:0:0:0:0:0:1]/mcp",
+      "https://[2002:7f00:1::]/mcp",
+      "https://[::ffff:7f00:1]/mcp",
+    ]) {
+      expect(() =>
+        relay.register({
+          run: localRun("run-ssrf-adv"),
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          servers: [{ name: "ext", url, toolNames: [], enforceSsrf: true }],
+        }),
+      ).toThrow();
+    }
+    await relay.close();
+  });
+
+  it("rejects malformed JSON bodies before dispatch, strips Connection-nominated headers, and caps per-authority concurrency", async () => {
+    let seenHeaders: Record<string, string | string[] | undefined> = {};
+    const upstreamRequests = vi.fn();
+    const upstream = createServer((request, response) => {
+      upstreamRequests();
+      seenHeaders = request.headers;
+      response.writeHead(200, {
+        "content-type": "application/json",
+        connection: "x-upstream-hop",
+        "x-upstream-hop": "drop",
+        "x-linger-internal": "drop",
+        "set-cookie": "session=secret",
+      });
+      response.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }));
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    servers.push(upstream);
+    const address = upstream.address();
+    if (!address || typeof address === "string") throw new Error("No address");
+
+    const relay = new LocalMcpRelay({
+      publicOrigin: "http://10.0.0.5:31046",
+      authorizer: { authorizeLocalMcpRelay: () => undefined },
+      maxActiveRequestsPerOperation: 1,
+      maxActiveRequests: 4,
+    });
+    const [descriptor] = relay.register({
+      run: localRun("run-adv"),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      servers: [
+        {
+          name: "strict-tools",
+          url: `http://127.0.0.1:${address.port}/mcp`,
+          toolNames: ["allowed_tool"],
+        },
+      ],
+    });
+    if (!descriptor) throw new Error("No descriptor");
+    const relayId = new URL(descriptor.relay_url).pathname.split("/").at(-1)!;
+
+    // Leading UTF-8 BOM or invalid JSON must fail closed 400 without hitting upstream.
+    const bomPayload = `\uFEFF${JSON.stringify(toolCall(1, "forbidden_tool"))}`;
+    const bomRes = await relay.handle(
+      relayId,
+      new Request("http://agent.test/v1/local-mcp-relay/relay", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${descriptor.relay_token}`,
+          "content-type": "application/json",
+          "x-linger-operation-id": "op-1",
+          "x-linger-execution-lease-id": "lease-1",
+        },
+        body: bomPayload,
+      }),
+    );
+    expect(bomRes.status).toBe(400);
+    expect(upstreamRequests).not.toHaveBeenCalled();
+
+    // RFC 9110 Connection-nominated headers and x-linger-* headers are stripped.
+    const okRes = await relay.handle(
+      relayId,
+      new Request("http://agent.test/v1/local-mcp-relay/relay", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${descriptor.relay_token}`,
+          "content-type": "application/json",
+          connection: "x-hop-smuggle",
+          "x-hop-smuggle": "secret",
+          "x-linger-custom": "smuggled",
+          "x-linger-operation-id": "op-1",
+          "x-linger-execution-lease-id": "lease-1",
+        },
+        body: JSON.stringify(toolCall(1, "allowed_tool")),
+      }),
+    );
+    expect(okRes.status).toBe(200);
+    expect(seenHeaders["x-hop-smuggle"]).toBeUndefined();
+    expect(seenHeaders["x-linger-custom"]).toBeUndefined();
+    expect(okRes.headers.get("x-upstream-hop")).toBeNull();
+    expect(okRes.headers.get("x-linger-internal")).toBeNull();
+    expect(okRes.headers.get("set-cookie")).toBeNull();
+
+    // Forged distinct operation IDs under the same bearer authority cannot exceed per-authority limit.
+    const stalled = streamingRelayRequest(descriptor.relay_token);
+    const stalledPromise = relay.handle(relayId, stalled.request);
+    const forgedOpRes = await relay.handle(
+      relayId,
+      relayRequest(
+        descriptor.relay_token,
+        "lease-forged",
+        "allowed_tool",
+        "op-forged",
+      ),
+    );
+    expect(forgedOpRes.status).toBe(429);
+    stalled.abort.abort();
+    await stalledPromise;
     await relay.close();
   });
 });

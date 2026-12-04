@@ -93,8 +93,7 @@ func (s *Service) Review(ctx context.Context, input ReviewInput) (Outcome, error
 		return s.reviewComputerApp(ctx, input, authority, digest)
 	}
 	if input.Action.Surface == "computer" && strings.EqualFold(input.Environment.Platform, "darwin") &&
-		(input.Evidence.Desktop == nil || strings.TrimSpace(input.Evidence.Desktop.BundleID) == "") &&
-		s.Judge == nil {
+		(input.Evidence.Desktop == nil || strings.TrimSpace(input.Evidence.Desktop.BundleID) == "") {
 		return Outcome{
 			Decision: DecisionDeny,
 			Message:  "COMPUTER_TARGET_REQUIRED: could not identify the target macOS application for this action; pass pid or element_token from a window read.",
@@ -181,16 +180,31 @@ func (s *Service) Review(ctx context.Context, input ReviewInput) (Outcome, error
 }
 
 // ActionDigest is the identity an approval binds to: the exact tool call plus
-// the content it would run. A changed script or patch is a new action.
+// the content and resolved browser/desktop/delegation targets it would act on.
+// A changed script, patch, browser target/URL, desktop target, or delegation is
+// a new action so single-use approvals cannot be replayed across contexts.
 func ActionDigest(action Action, evidence Evidence) string {
+	type canonicalBrowser struct {
+		URL        string `json:"url,omitempty"`
+		TargetRole string `json:"target_role,omitempty"`
+		TargetName string `json:"target_name,omitempty"`
+	}
+	type canonicalDesktop struct {
+		BundleID    string          `json:"bundle_id,omitempty"`
+		WindowTitle string          `json:"window_title,omitempty"`
+		Targets     []DesktopTarget `json:"targets,omitempty"`
+	}
 	canonical := struct {
-		Surface   string `json:"surface"`
-		Tool      string `json:"tool"`
-		Command   string `json:"command"`
-		Input     any    `json:"input"`
-		Script    string `json:"script"`
-		ScriptSHA string `json:"script_sha256"`
-		Patch     string `json:"patch"`
+		Surface     string               `json:"surface"`
+		Tool        string               `json:"tool"`
+		Command     string               `json:"command"`
+		Input       any                  `json:"input"`
+		Script      string               `json:"script"`
+		ScriptSHA   string               `json:"script_sha256"`
+		Patch       string               `json:"patch"`
+		Browser     *canonicalBrowser    `json:"browser,omitempty"`
+		Desktop     *canonicalDesktop    `json:"desktop,omitempty"`
+		Delegations []DelegationEvidence `json:"delegations,omitempty"`
 	}{Surface: action.Surface, Tool: action.Tool, Command: action.Command, Patch: evidence.Patch}
 	// Re-encode the native input so key order and spacing do not matter.
 	var input any
@@ -201,6 +215,28 @@ func ActionDigest(action Action, evidence Evidence) string {
 	}
 	if evidence.Script != nil {
 		canonical.Script, canonical.ScriptSHA = evidence.Script.Body, evidence.Script.SHA256
+	}
+	if b := evidence.Browser; b != nil {
+		url := strings.TrimSpace(b.URL)
+		role := strings.TrimSpace(b.TargetRole)
+		name := strings.TrimSpace(b.TargetName)
+		if url != "" || role != "" || name != "" {
+			canonical.Browser = &canonicalBrowser{URL: url, TargetRole: role, TargetName: name}
+		}
+	}
+	if d := evidence.Desktop; d != nil {
+		bundleID := strings.ToLower(strings.TrimSpace(d.BundleID))
+		winTitle := strings.TrimSpace(d.WindowTitle)
+		if bundleID != "" || winTitle != "" || len(d.Targets) > 0 {
+			canonical.Desktop = &canonicalDesktop{
+				BundleID:    bundleID,
+				WindowTitle: winTitle,
+				Targets:     d.Targets,
+			}
+		}
+	}
+	if len(evidence.Delegations) > 0 {
+		canonical.Delegations = evidence.Delegations
 	}
 	encoded, _ := json.Marshal(canonical)
 	sum := sha256.Sum256(encoded)
@@ -316,6 +352,7 @@ func (s *Service) authorizations(ctx context.Context, a authority) ([]Authorizat
 	type firedRoutine struct {
 		index             int
 		roomID, routineID string
+		contaminatedEvent bool
 	}
 	var newestFirst []AuthorizationMessage
 	var routines []firedRoutine
@@ -326,29 +363,27 @@ func (s *Service) authorizations(ctx context.Context, a authority) ([]Authorizat
 		if err := rows.Scan(&id, &authorID, &author, &authorKind, &body, &kind, &roomID, &created, &routineID, &instruction); err != nil {
 			return nil, err
 		}
-		role := "room_member"
-		switch {
-		case kind == "agent_runtime":
-			// Hidden runtime messages count only as the routine that woke the
-			// Agent, posted in the sponsor's name. The scheduler records the
-			// origin on the Message; the body is never trusted for it.
-			if routineID == "" || authorID != a.sponsorActorID {
-				continue
-			}
-			role, body = "routine", instruction
-			routines = append(routines, firedRoutine{index: len(newestFirst), roomID: roomID, routineID: routineID})
-		case authorID == a.sponsorActorID:
-			role = "sponsor"
-		case authorKind == "agent":
-			role = "agent"
+		role, text, canAuthorize, contaminated, include := classifyAuthorizationMessage(
+			kind, authorID, authorKind, body, routineID, instruction, a.sponsorActorID,
+		)
+		if !include {
+			continue
 		}
-		body = truncateRunes(body, maxAuthorizationRunes)
-		if total += utf8.RuneCountInString(body); total > maxAuthorizationTotal {
+		if role == "routine" {
+			routines = append(routines, firedRoutine{
+				index:             len(newestFirst),
+				roomID:            roomID,
+				routineID:         routineID,
+				contaminatedEvent: contaminated,
+			})
+		}
+		text = truncateRunes(text, maxAuthorizationRunes)
+		if total += utf8.RuneCountInString(text); total > maxAuthorizationTotal {
 			break
 		}
 		newestFirst = append(newestFirst, AuthorizationMessage{
-			ID: id, Author: author, Role: role, CanAuthorize: role == "sponsor",
-			At: created.UTC().Format(time.RFC3339Nano), Text: body,
+			ID: id, Author: author, Role: role, CanAuthorize: canAuthorize,
+			At: created.UTC().Format(time.RFC3339Nano), Text: text,
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -359,8 +394,13 @@ func (s *Service) authorizations(ctx context.Context, a authority) ([]Authorizat
 		if routine.index >= len(newestFirst) {
 			continue
 		}
-		if newestFirst[routine.index].CanAuthorize, err = s.routineAuthorizes(ctx, a, routine.roomID, routine.routineID); err != nil {
+		canAuth, savedInstruction, err := s.routineAuthorizes(ctx, a, routine.roomID, routine.routineID)
+		if err != nil {
 			return nil, err
+		}
+		newestFirst[routine.index].CanAuthorize = canAuth
+		if routine.contaminatedEvent && strings.TrimSpace(savedInstruction) != "" {
+			newestFirst[routine.index].Text = truncateRunes(strings.TrimSpace(savedInstruction), maxAuthorizationRunes)
 		}
 	}
 	messages := make([]AuthorizationMessage, 0, len(newestFirst))
@@ -370,22 +410,82 @@ func (s *Service) authorizations(ctx context.Context, a authority) ([]Authorizat
 	return messages, nil
 }
 
+func classifyAuthorizationMessage(kind, authorID, authorKind, body, routineID, instruction, sponsorActorID string) (role, text string, canAuthorize, contaminatedEvent, include bool) {
+	switch {
+	case kind == "agent_runtime":
+		// Hidden runtime messages count only as the routine that woke the
+		// Agent, posted in the sponsor's name. The scheduler records the
+		// origin on the Message; the body is never trusted for it.
+		if routineID == "" || authorID != sponsorActorID {
+			return "", "", false, false, false
+		}
+		cleaned, hadEvent := stripUntrustedEventPreamble(instruction)
+		return "routine", cleaned, false, hadEvent, true
+	case authorID == sponsorActorID:
+		// Inbound webhook and once-wait Room messages are posted under the
+		// owner's actor ID for delivery, but carry untrusted external data and
+		// must never grant sponsor authorization.
+		if isUntrustedExternalEventBody(body) {
+			return "external_event", body, false, true, true
+		}
+		return "sponsor", body, true, false, true
+	case authorKind == "agent":
+		return "agent", body, false, false, true
+	default:
+		return "room_member", body, false, false, true
+	}
+}
+
+func isUntrustedExternalEventBody(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	return strings.HasPrefix(trimmed, "[Inbound webhook event]") ||
+		strings.HasPrefix(trimmed, "[Once-wait event matched]") ||
+		strings.Contains(body, "<untrusted_webhook_payload>") ||
+		strings.Contains(body, "</untrusted_webhook_payload>") ||
+		strings.Contains(body, "[Once-wait event matched]\n")
+}
+
+// stripUntrustedEventPreamble removes any prepended external event block from a
+// fired routine instruction so untrusted webhook/once-wait payloads never enter
+// routine authorization text.
+func stripUntrustedEventPreamble(instruction string) (string, bool) {
+	trimmed := strings.TrimSpace(instruction)
+	hasOnceWait := strings.HasPrefix(trimmed, "[Once-wait event matched]")
+	hasWebhookFence := strings.Contains(trimmed, "<untrusted_webhook_payload>") || strings.Contains(trimmed, "</untrusted_webhook_payload>")
+	if !hasOnceWait && !hasWebhookFence {
+		return instruction, false
+	}
+	if idx := strings.LastIndex(trimmed, "</event>"); idx >= 0 {
+		rest := strings.TrimLeft(trimmed[idx+len("</event>"):], "\r\n")
+		// Drop the trailing single-line EventData system notice inserted by
+		// formatOnceWaitEventContext when present.
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			candidate := strings.TrimSpace(rest[nl+1:])
+			if candidate != "" && !strings.Contains(candidate, "<untrusted_webhook_payload>") {
+				return candidate, true
+			}
+		}
+	}
+	return "", true
+}
+
 // routineAuthorizes reports whether a fired routine speaks for the sponsor:
 // the sponsor saved it, or the product provisioned it from a template. A
 // routine the Agent created for itself stays context only, or an injected
-// instruction could later authorize itself.
-func (s *Service) routineAuthorizes(ctx context.Context, a authority, roomID, routineID string) (bool, error) {
-	var creator string
+// instruction could later authorize itself. It also returns the saved
+// instruction text so event-triggered fires can exclude untrusted event blocks.
+func (s *Service) routineAuthorizes(ctx context.Context, a authority, roomID, routineID string) (bool, string, error) {
+	var creator, savedInstruction string
 	var template bool
-	err := s.Pool.QueryRow(ctx, `SELECT created_by_actor_id, template_routine_key IS NOT NULL FROM room_reminders
- WHERE tenant_id=$1 AND id=$2 AND room_id=$3`, a.tenantID, routineID, roomID).Scan(&creator, &template)
+	err := s.Pool.QueryRow(ctx, `SELECT created_by_actor_id, template_routine_key IS NOT NULL, instruction FROM room_reminders
+ WHERE tenant_id=$1 AND id=$2 AND room_id=$3`, a.tenantID, routineID, roomID).Scan(&creator, &template, &savedInstruction)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
+		return false, "", nil
 	}
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
-	return creator == a.sponsorActorID || template, nil
+	return creator == a.sponsorActorID || template, savedInstruction, nil
 }
 
 func (s *Service) priorDecisions(ctx context.Context, contextKey, digest string) ([]PriorDecision, error) {

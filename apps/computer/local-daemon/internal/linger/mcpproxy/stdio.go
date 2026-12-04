@@ -59,34 +59,86 @@ var interpreterCommands = map[string]bool{
 }
 
 var forbiddenInterpreterFlags = map[string]bool{
-	"-c":      true,
-	"-e":      true,
-	"--eval":  true,
-	"-p":      true,
-	"--print": true,
+	"-c":                    true,
+	"-e":                    true,
+	"--eval":                true,
+	"-p":                    true,
+	"--print":               true,
+	"-r":                    true,
+	"--require":             true,
+	"--import":              true,
+	"--loader":              true,
+	"--experimental-loader": true,
+	"--preload":             true,
+}
+
+var forbiddenInterpreterFlagPrefixes = []string{
+	"--eval=",
+	"--print=",
+	"--require=",
+	"--import=",
+	"--loader=",
+	"--experimental-loader=",
+	"--preload=",
 }
 
 var forbiddenDockerFlags = map[string]bool{
 	"--privileged":   true,
-	"--pid=host":     true,
-	"--net=host":     true,
-	"--network=host": true,
 	"-v":             true,
 	"--volume":       true,
+	"--volumes-from": true,
 	"--mount":        true,
+	"--cap-add":      true,
+	"--security-opt": true,
+	"--device":       true,
+	"--host":         true,
+}
+
+var restrictedDockerNamespaceFlags = map[string]bool{
+	"--pid":      true,
+	"--net":      true,
+	"--network":  true,
+	"--ipc":      true,
+	"--uts":      true,
+	"--userns":   true,
+	"--cgroupns": true,
 }
 
 var forbiddenStdioEnvKeys = map[string]bool{
-	"LD_PRELOAD":            true,
-	"LD_LIBRARY_PATH":       true,
-	"DYLD_INSERT_LIBRARIES": true,
-	"DYLD_LIBRARY_PATH":     true,
-	"NODE_OPTIONS":          true,
-	"PYTHONPATH":            true,
-	"PYTHONSTARTUP":         true,
-	"BASH_ENV":              true,
-	"ENV":                   true,
-	"ZDOTDIR":               true,
+	"PATH":                       true,
+	"LD_PRELOAD":                 true,
+	"LD_LIBRARY_PATH":            true,
+	"LD_AUDIT":                   true,
+	"LD_DEBUG_OUTPUT":            true,
+	"DYLD_INSERT_LIBRARIES":      true,
+	"DYLD_LIBRARY_PATH":          true,
+	"DYLD_FRAMEWORK_PATH":        true,
+	"DYLD_FALLBACK_LIBRARY_PATH": true,
+	"NODE_OPTIONS":               true,
+	"NODE_PATH":                  true,
+	"NODE_EXTRA_CA_CERTS":        true,
+	"PYTHONPATH":                 true,
+	"PYTHONSTARTUP":              true,
+	"PYTHONINSPECT":              true,
+	"PYTHONUSERBASE":             true,
+	"PERL5OPT":                   true,
+	"RUBYOPT":                    true,
+	"GCONV_PATH":                 true,
+	"IFS":                        true,
+	"BASH_ENV":                   true,
+	"ENV":                        true,
+	"ZDOTDIR":                    true,
+	"DOCKER_HOST":                true,
+	"DOCKER_CONFIG":              true,
+	"HTTP_PROXY":                 true,
+	"HTTPS_PROXY":                true,
+	"ALL_PROXY":                  true,
+	"NO_PROXY":                   true,
+	"SSL_CERT_FILE":              true,
+	"SSL_CERT_DIR":               true,
+	"NPM_CONFIG_REGISTRY":        true,
+	"PIP_INDEX_URL":              true,
+	"UV_INDEX_URL":               true,
 }
 
 var safeBaseEnvKeys = map[string]bool{
@@ -148,20 +200,40 @@ func ValidateStdioServer(spec StdioServerSpec) error {
 	if len(spec.Args) > 32 {
 		return fmt.Errorf("%w: too many stdio arguments", ErrStdioPolicyViolation)
 	}
-	for _, arg := range spec.Args {
+	pendingDockerNamespaceFlag := ""
+	for i, arg := range spec.Args {
 		if len(arg) > 1024 || containsControlRune(arg) {
 			return fmt.Errorf("%w: stdio argument is invalid", ErrStdioPolicyViolation)
 		}
-		lowerArg := strings.ToLower(strings.TrimSpace(arg))
-		if interpreterCommands[lowerCmd] {
-			if forbiddenInterpreterFlags[lowerArg] || strings.HasPrefix(lowerArg, "--eval=") {
-				return fmt.Errorf("%w: inline execution flag %q is forbidden for %q", ErrStdioPolicyViolation, arg, command)
-			}
+		trimmedArg := strings.TrimSpace(arg)
+		lowerArg := strings.ToLower(trimmedArg)
+		if interpreterCommands[lowerCmd] && isForbiddenStdioInterpreterArg(lowerCmd, i, lowerArg) {
+			return fmt.Errorf("%w: inline execution flag %q is forbidden for %q", ErrStdioPolicyViolation, arg, command)
+		}
+		if lowerCmd == "npx" && isForbiddenStdioNpxArg(lowerArg) {
+			return fmt.Errorf("%w: inline execution flag %q is forbidden for %q", ErrStdioPolicyViolation, arg, command)
 		}
 		if lowerCmd == "docker" {
-			flagName, _, _ := strings.Cut(lowerArg, "=")
-			if forbiddenDockerFlags[lowerArg] || forbiddenDockerFlags[flagName] {
+			if pendingDockerNamespaceFlag != "" {
+				if isDangerousStdioDockerNamespace(lowerArg) {
+					return fmt.Errorf("%w: docker flag %s %q is forbidden for stdio MCP", ErrStdioPolicyViolation, pendingDockerNamespaceFlag, arg)
+				}
+				pendingDockerNamespaceFlag = ""
+			}
+			flagName, flagVal, hasEq := strings.Cut(lowerArg, "=")
+			if forbiddenDockerFlags[lowerArg] || forbiddenDockerFlags[flagName] ||
+				(strings.HasPrefix(lowerArg, "-v") && len(lowerArg) > 2) ||
+				trimmedArg == "-H" || (strings.HasPrefix(trimmedArg, "-H") && len(trimmedArg) > 2) {
 				return fmt.Errorf("%w: docker flag %q is forbidden for stdio MCP", ErrStdioPolicyViolation, arg)
+			}
+			if restrictedDockerNamespaceFlags[flagName] {
+				if hasEq {
+					if isDangerousStdioDockerNamespace(flagVal) {
+						return fmt.Errorf("%w: docker flag %q is forbidden for stdio MCP", ErrStdioPolicyViolation, arg)
+					}
+				} else {
+					pendingDockerNamespaceFlag = flagName
+				}
 			}
 		}
 	}
@@ -212,4 +284,45 @@ func containsControlRune(value string) bool {
 		}
 	}
 	return false
+}
+
+func isForbiddenStdioInterpreterArg(lowerCmd string, idx int, lowerArg string) bool {
+	if forbiddenInterpreterFlags[lowerArg] {
+		return true
+	}
+	for _, prefix := range forbiddenInterpreterFlagPrefixes {
+		if strings.HasPrefix(lowerArg, prefix) {
+			return true
+		}
+	}
+	if (lowerCmd == "deno" || lowerCmd == "bun") && idx == 0 && lowerArg == "eval" {
+		return true
+	}
+	if strings.HasPrefix(lowerArg, "-") && !strings.HasPrefix(lowerArg, "--") && len(lowerArg) > 1 {
+		if strings.HasPrefix(lowerArg, "-c") || strings.HasPrefix(lowerArg, "-e") ||
+			strings.HasPrefix(lowerArg, "-p") || strings.HasPrefix(lowerArg, "-r") {
+			return true
+		}
+		cluster := lowerArg[1:]
+		allAlpha := true
+		for i := 0; i < len(cluster); i++ {
+			if cluster[i] < 'a' || cluster[i] > 'z' {
+				allAlpha = false
+				break
+			}
+		}
+		if allAlpha && strings.ContainsAny(cluster, "cepr") {
+			return true
+		}
+	}
+	return false
+}
+
+func isForbiddenStdioNpxArg(lowerArg string) bool {
+	return lowerArg == "-c" || lowerArg == "--call" || strings.HasPrefix(lowerArg, "--call=") ||
+		(strings.HasPrefix(lowerArg, "-c") && len(lowerArg) > 2)
+}
+
+func isDangerousStdioDockerNamespace(val string) bool {
+	return val == "host" || strings.HasPrefix(val, "container:")
 }

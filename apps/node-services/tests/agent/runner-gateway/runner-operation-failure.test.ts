@@ -270,3 +270,87 @@ it("keeps Daemon-supplied failure.detail without re-appending diagnostics", asyn
   expect(error).toBeInstanceOf(RuntimeExecutionError);
   expect(error.failure.detail).toBe("Quota exceeded (HTTP 429)");
 });
+
+it("does not deadlock when abandoning an Operation whose event queue is full under backpressure", async () => {
+  const operation = new RunnerOperationState({
+    target: {
+      tenantId: fixture.tenant_id,
+      runnerId: fixture.runner_id,
+      agentId: fixture.agent_id,
+      executionContextKey: fixture.execution_context_key,
+      runtimeInstanceId: fixture.runtime_instance_id,
+      contextViewRef: fixture.context_view_ref,
+      workspaceGrantId: fixture.workspace_grant_id,
+      request: {
+        kind: "run.start",
+        runtime: { type: "codex" },
+        session: { threadId: "thread-bp" },
+        session_options: { thread_name: "Backpressure" },
+        input: { type: "text", text: "hello" },
+        run_context: { execution_run_ref: "run-bp", source_inbox_ids: [] },
+        run_resources: { mcp_servers: [] },
+      },
+    },
+    connectionEpoch: fixture.connection_epoch,
+    runnerRevision: fixture.runner_revision,
+    createId: () => randomUUID(),
+    runtimeAssignment: {
+      registrationId: fixture.registration_id,
+      assignmentRevision: fixture.assignment_revision,
+    },
+    send: async () => {},
+    cancelTimeoutMs: 500,
+  });
+  const outcome = operation.handle().result.catch((error) => error);
+  const { error: _failure, stage: _stage, ...identity } = fixture;
+  const accepted = parseDaemonToAgentEnvelope({
+    ...identity,
+    operation_id: operation.start.operation_id,
+    execution_lease_id: operation.start.execution_lease_id,
+    type: "operation.accepted",
+    command_id: operation.start.command_id,
+    seq: 1,
+    runner_pid: 123,
+  });
+  if (accepted.type !== "operation.accepted") throw new Error("Unexpected");
+  await operation.receive(accepted);
+
+  // Fill the 64-item AsyncValueQueue without pulling operation.handle().events.
+  for (let seq = 2; seq <= 65; seq += 1) {
+    const evt = parseDaemonToAgentEnvelope({
+      ...identity,
+      operation_id: operation.start.operation_id,
+      execution_lease_id: operation.start.execution_lease_id,
+      type: "operation.event",
+      seq,
+      event: {
+        type: "message.delta",
+        message_id: "msg-bp",
+        delta: `chunk-${seq}`,
+      },
+    });
+    if (evt.type !== "operation.event") throw new Error("Unexpected");
+    await operation.receive(evt);
+  }
+  // 65th event blocks on AsyncValueQueue backpressure inside #serialize.
+  const blockedEvt = parseDaemonToAgentEnvelope({
+    ...identity,
+    operation_id: operation.start.operation_id,
+    execution_lease_id: operation.start.execution_lease_id,
+    type: "operation.event",
+    seq: 66,
+    event: {
+      type: "message.delta",
+      message_id: "msg-bp",
+      delta: "blocked-chunk",
+    },
+  });
+  if (blockedEvt.type !== "operation.event") throw new Error("Unexpected");
+  const blockedReceive = operation.receive(blockedEvt);
+
+  // Abandoning must unblock #serialize and resolve promptly without deadlock.
+  await operation.abandon("revoked", "Agent moved");
+  await blockedReceive;
+  const err = await outcome;
+  expect(err).toBeInstanceOf(Error);
+});

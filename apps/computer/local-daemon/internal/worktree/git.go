@@ -18,6 +18,7 @@ import (
 const (
 	defaultGitTimeout = 10 * time.Second
 	defaultPRTimeout  = 3 * time.Second
+	defaultWaitDelay  = 2 * time.Second
 	maxGitStdoutBytes = 1024 * 1024
 )
 
@@ -26,6 +27,8 @@ var hardenedGitPrefixArgs = []string{
 	"--literal-pathspecs",
 	"-c", "core.quotepath=false",
 	"-c", "core.fsmonitor=false",
+	"-c", "core.hooksPath=" + os.DevNull,
+	"-c", "protocol.ext.allow=never",
 	"-c", "status.relativePaths=true",
 	"-c", "diff.external=",
 	"-c", "diff.mnemonicPrefix=false",
@@ -34,8 +37,24 @@ var hardenedGitPrefixArgs = []string{
 
 var branchAheadBehindPattern = regexp.MustCompile(`\+(\d+)\s+-(\d+)`)
 
+var strippedGitEnvKeys = map[string]struct{}{
+	"GIT_DIR":         {},
+	"GIT_WORK_TREE":   {},
+	"GIT_COMMON_DIR":  {},
+	"GIT_INDEX_FILE":  {},
+	"GIT_SSH_COMMAND": {},
+}
+
 func hardenedGitEnv() []string {
-	env := os.Environ()
+	raw := os.Environ()
+	env := make([]string, 0, len(raw)+2)
+	for _, entry := range raw {
+		key, _, _ := strings.Cut(entry, "=")
+		if _, strip := strippedGitEnvKeys[strings.ToUpper(key)]; strip {
+			continue
+		}
+		env = append(env, entry)
+	}
 	env = append(env, "GIT_TERMINAL_PROMPT=0", "GIT_LITERAL_PATHSPECS=1")
 	return env
 }
@@ -51,6 +70,7 @@ func runGit(ctx context.Context, cwd string, args ...string) (string, string, er
 	cmd := exec.CommandContext(runCtx, "git", fullArgs...)
 	cmd.Dir = cwd
 	cmd.Env = hardenedGitEnv()
+	cmd.WaitDelay = defaultWaitDelay
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &limitedBuffer{buf: &stdout, limit: maxGitStdoutBytes}
@@ -71,6 +91,7 @@ func runGitDiffBounded(ctx context.Context, cwd string, maxCaptureBytes int, arg
 	cmd := exec.CommandContext(runCtx, "git", fullArgs...)
 	cmd.Dir = cwd
 	cmd.Env = hardenedGitEnv()
+	cmd.WaitDelay = defaultWaitDelay
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
@@ -104,6 +125,10 @@ func runGitDiffBounded(ctx context.Context, cwd string, maxCaptureBytes int, arg
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {
 				break
+			}
+			_ = stdoutPipe.Close()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
 			}
 			_ = cmd.Wait()
 			return "", false, readErr
@@ -404,15 +429,28 @@ func parseNumstatMap(stdout string) map[string]numstat {
 }
 
 func defaultDetectPR(timeout time.Duration, dirReal string) *PRInfo {
+	return defaultDetectPRCtx(context.Background(), timeout, dirReal)
+}
+
+func defaultDetectPRCtx(parent context.Context, timeout time.Duration, dirReal string) *PRInfo {
 	if _, err := exec.LookPath("gh"); err != nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "gh", "pr", "view", "--json", "number,title,url,state,headRefName,baseRefName,isDraft")
 	cmd.Dir = dirReal
-	cmd.Env = append(os.Environ(), "GH_PROMPT_DISABLED=1", "NO_COLOR=1")
+	cmd.WaitDelay = defaultWaitDelay
+	cmd.Env = append(hardenedGitEnv(),
+		"GH_PROMPT_DISABLED=1",
+		"NO_COLOR=1",
+		"GIT_CONFIG_COUNT=2",
+		"GIT_CONFIG_KEY_0=core.fsmonitor",
+		"GIT_CONFIG_VALUE_0=false",
+		"GIT_CONFIG_KEY_1=core.hooksPath",
+		"GIT_CONFIG_VALUE_1="+os.DevNull,
+	)
 
 	var stdout bytes.Buffer
 	cmd.Stdout = &limitedBuffer{buf: &stdout, limit: 32 * 1024}

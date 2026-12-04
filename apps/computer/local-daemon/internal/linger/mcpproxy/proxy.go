@@ -143,11 +143,12 @@ func (s *Set) Close() error {
 		s.closeToolReviewer()
 		s.mu.Lock()
 		proxies := append([]*proxy(nil), s.proxies...)
+		locals := append([]LocalBinding(nil), s.local...)
 		s.mu.Unlock()
 		var closeErrors []error
 		// The public tool owns callers of the drivers bound before it.
-		for i := len(s.local) - 1; i >= 0; i-- {
-			binding := s.local[i]
+		for i := len(locals) - 1; i >= 0; i-- {
+			binding := locals[i]
 			if err := binding.Close(); err != nil {
 				closeErrors = append(closeErrors, err)
 			}
@@ -211,6 +212,7 @@ func openProxy(ctx context.Context, descriptor Descriptor, operation OperationId
 
 func (p *proxy) close() error {
 	p.cancel()
+	p.client.CloseIdleConnections()
 	err := p.server.Close()
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
@@ -386,17 +388,35 @@ func mediaType(value string) string {
 }
 
 func copyHeaders(target, source http.Header) {
+	nominated := connectionNominatedHeaders(source)
 	for name, values := range source {
 		lower := strings.ToLower(name)
-		if lower == "x-linger-relay-not-dispatched" || lower == "host" || lower == "authorization" || lower == "content-length" ||
+		if lower == "host" || lower == "authorization" || lower == "content-length" ||
 			lower == "cookie" || lower == "set-cookie" || lower == "forwarded" || lower == "via" ||
-			strings.HasPrefix(lower, "x-forwarded-") || isHopByHopHeader(lower) {
+			strings.HasPrefix(lower, "x-forwarded-") || strings.HasPrefix(lower, "x-linger-") ||
+			isHopByHopHeader(lower) || nominated[lower] {
 			continue
 		}
 		for _, value := range values {
 			target.Add(name, value)
 		}
 	}
+}
+
+func connectionNominatedHeaders(source http.Header) map[string]bool {
+	values := source.Values("Connection")
+	if len(values) == 0 {
+		return nil
+	}
+	out := make(map[string]bool)
+	for _, value := range values {
+		for _, token := range strings.Split(value, ",") {
+			if name := strings.ToLower(strings.TrimSpace(token)); name != "" {
+				out[name] = true
+			}
+		}
+	}
+	return out
 }
 
 func isHopByHopHeader(name string) bool {

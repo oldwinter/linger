@@ -881,7 +881,15 @@ class AttachRelaySession {
 
   #sendDaemonControl(payload: Record<string, unknown>): void {
     if (!this.#daemonWs || this.#daemonWs.readyState !== WebSocket.OPEN) return;
-    this.#daemonWs.send(JSON.stringify(payload), (err) => {
+    const encoded = JSON.stringify(payload);
+    if (
+      this.#daemonWs.bufferedAmount + Buffer.byteLength(encoded, "utf8") >=
+      DEFAULT_DAEMON_HARD_LIMIT_BYTES
+    ) {
+      this.closeWithReason("daemon_backpressure");
+      return;
+    }
+    this.#daemonWs.send(encoded, (err) => {
       if (err) this.closeWithReason("daemon_write_error");
     });
   }
@@ -910,10 +918,18 @@ class AttachRelaySession {
       this.#daemonPaused = false;
       socketOf(this.#daemonWs)?.resume();
     }
+    const terminateAfterGrace = (ws: WebSocket): void => {
+      const timer = setTimeout(() => {
+        if (ws.readyState !== WebSocket.CLOSED) ws.terminate();
+      }, 2_000);
+      timer.unref();
+      ws.once("close", () => clearTimeout(timer));
+    };
     if (
       this.#clientWs.readyState === WebSocket.OPEN ||
       this.#clientWs.readyState === WebSocket.CONNECTING
     ) {
+      terminateAfterGrace(this.#clientWs);
       this.#clientWs.close(
         reason === "slow_consumer" ? 1008 : 1000,
         reason.slice(0, 120),
@@ -924,6 +940,7 @@ class AttachRelaySession {
       (this.#daemonWs.readyState === WebSocket.OPEN ||
         this.#daemonWs.readyState === WebSocket.CONNECTING)
     ) {
+      terminateAfterGrace(this.#daemonWs);
       this.#daemonWs.close(1000, reason.slice(0, 120));
     }
     this.#onClosed();

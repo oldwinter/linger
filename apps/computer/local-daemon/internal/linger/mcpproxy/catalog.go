@@ -35,13 +35,15 @@ func (s *Set) WaitReady(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
-	listed := s.proxies
+	s.mu.Lock()
+	listed := append([]*proxy(nil), s.proxies...)
 	var local []LocalBinding
 	for _, binding := range s.local {
 		if !s.hidden[binding.URL] {
 			local = append(local, binding)
 		}
 	}
+	s.mu.Unlock()
 	if len(listed)+len(local) == 0 {
 		return nil
 	}

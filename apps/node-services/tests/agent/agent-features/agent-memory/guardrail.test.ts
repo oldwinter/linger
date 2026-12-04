@@ -167,6 +167,12 @@ describe("Agent memory anti-silent-delete guardrail", () => {
         "agent_memory.silent_delete_restored",
         expect.objectContaining({ restoredCount: 1 }),
       );
+      const warnFields = logger.log.mock.calls.find(
+        ([level, name]) =>
+          level === "warn" && name === "agent_memory.silent_delete_restored",
+      )?.[2] as Record<string, unknown> | undefined;
+      expect(warnFields?.restoredLines).toBeUndefined();
+      expect(JSON.stringify(warnFields)).not.toContain("Never push to origin");
 
       // Now authorize an explicit forget and remove the line: must stay removed.
       guard.recordExplicitForget(context.ref.agentId, {

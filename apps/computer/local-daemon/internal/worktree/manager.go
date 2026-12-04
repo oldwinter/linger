@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -15,7 +16,10 @@ import (
 	"time"
 )
 
-const ledgerFileName = "worktrees.json"
+const (
+	ledgerFileName = "worktrees.json"
+	maxLedgerBytes = 4 * 1024 * 1024
+)
 
 type ledgerState struct {
 	Version int             `json:"version"`
@@ -25,11 +29,12 @@ type ledgerState struct {
 // Manager coordinates isolated Git worktrees, persistent metadata linkage,
 // and confined read-only workspace / diff inspection.
 type Manager struct {
-	stateDir   string
-	mu         sync.Mutex
-	gitOpMu    sync.Mutex
-	prDetector func(timeout time.Duration, dirReal string) *PRInfo
-	now        func() time.Time
+	stateDir         string
+	mu               sync.Mutex
+	gitOpMu          sync.Mutex
+	prDetector       func(timeout time.Duration, dirReal string) *PRInfo
+	customPRDetector bool
+	now              func() time.Time
 }
 
 // NewManager creates a Manager storing its worktree ledger and default managed
@@ -79,6 +84,9 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Info, error) 
 		return Info{}, newError(CodeGitFailed, ErrGitFailed, "create managed worktree root: %v", err)
 	}
 	worktreeRootReal := tryEvalPath(worktreeRoot)
+	if IsDisallowedWorkspaceRoot(worktreeRootReal) {
+		return Info{}, newError(CodeSensitiveFileBlocked, ErrSensitiveFileBlocked, "resolved worktree_root is not permitted")
+	}
 
 	dirSlug := SanitizeSlug(strings.TrimPrefix(branch, DefaultBranchPrefix))
 	if dirSlug == "" {
@@ -133,6 +141,10 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Info, error) 
 	}
 
 	if err := m.upsertLedgerEntry(info); err != nil {
+		_, _, _ = runGit(ctx, repoReal, "worktree", "remove", "--force", "--", destReal)
+		if strings.HasPrefix(branch, DefaultBranchPrefix) {
+			_, _, _ = runGit(ctx, repoReal, "branch", "-D", "--", branch)
+		}
 		return Info{}, err
 	}
 	return info, nil
@@ -251,12 +263,13 @@ func (m *Manager) Remove(ctx context.Context, opts RemoveOptions) error {
 	}
 
 	if !opts.Force {
-		statusOut, _, statusErr := runGit(ctx, matched.Path, "status", "--porcelain=v2", "--", ".")
-		if statusErr == nil {
-			parsed := parsePorcelainV2Status(statusOut)
-			if len(parsed.Files) > 0 {
-				return newError(CodeWorktreeDirty, ErrWorktreeDirty, "worktree has %d uncommitted change(s); confirm force removal to proceed", len(parsed.Files))
-			}
+		statusOut, stderr, statusErr := runGit(ctx, matched.Path, "status", "--porcelain=v2", "--", ".")
+		if statusErr != nil {
+			return newError(CodeGitFailed, ErrGitFailed, "unable to verify worktree cleanliness before removal: %s", stderr)
+		}
+		parsed := parsePorcelainV2Status(statusOut)
+		if len(parsed.Files) > 0 {
+			return newError(CodeWorktreeDirty, ErrWorktreeDirty, "worktree has %d uncommitted change(s); confirm force removal to proceed", len(parsed.Files))
 		}
 	}
 
@@ -319,7 +332,14 @@ func (m *Manager) Prune(ctx context.Context, repoPath string) (PruneResult, erro
 	}
 	slices.Sort(result.PrunedRepos)
 
-	removed, err := m.pruneMissingLedgerEntries(repoPath)
+	ledgerFilter := ""
+	if strings.TrimSpace(repoPath) != "" {
+		for repo := range repoSet {
+			ledgerFilter = repo
+			break
+		}
+	}
+	removed, err := m.pruneMissingLedgerEntries(ledgerFilter)
 	if err != nil {
 		return PruneResult{}, err
 	}
@@ -377,9 +397,12 @@ func (m *Manager) FindByPath(targetPath string) (Info, bool) {
 	return lookupLedgerByPath(m.loadLedgerSnapshot(), tryEvalPath(trimmed))
 }
 
-func (m *Manager) detectPR(dirReal string) *PRInfo {
-	if m.prDetector == nil {
+func (m *Manager) detectPR(ctx context.Context, dirReal string) *PRInfo {
+	if m.prDetector == nil || ctx.Err() != nil {
 		return nil
+	}
+	if !m.customPRDetector {
+		return defaultDetectPRCtx(ctx, defaultPRTimeout, dirReal)
 	}
 	return m.prDetector(defaultPRTimeout, dirReal)
 }
@@ -513,8 +536,13 @@ func (m *Manager) readLedgerLocked() ledgerState {
 	if p == "" {
 		return state
 	}
-	data, err := os.ReadFile(p)
+	f, err := os.Open(p)
 	if err != nil {
+		return state
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxLedgerBytes+1))
+	if err != nil || len(data) > maxLedgerBytes {
 		return state
 	}
 	var parsed ledgerState

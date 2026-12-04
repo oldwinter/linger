@@ -278,6 +278,7 @@ class FileSystemAgentContextHost implements AgentContextHost {
           );
           const mappings: RuntimeViewMapping[] = [];
           if (ref.kind === "document") {
+            assertSafeId(ref.documentId, "documentId");
             const viewId = createHash("sha256")
               .update(contextKey)
               .digest("hex");
@@ -318,6 +319,7 @@ class FileSystemAgentContextHost implements AgentContextHost {
                 ? ref.documentId
                 : ref.roomId;
           if (scopeId) {
+            assertSafeId(scopeId, "scopeId");
             await ensureOwnedDirectory(
               playgroundSourcePath,
               path.join(playgroundSourcePath, scopeId),
@@ -387,8 +389,17 @@ const ensureOwnedDirectory = async (
   canonicalParent: string,
   candidate: string,
 ): Promise<string> => {
-  await mkdir(candidate, { recursive: true, mode: 0o700 });
-  return ownedDirectory(canonicalParent, candidate);
+  const resolvedCandidate = path.resolve(candidate);
+  const lexicalRel = path.relative(canonicalParent, resolvedCandidate);
+  if (
+    lexicalRel === ".." ||
+    lexicalRel.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(lexicalRel)
+  ) {
+    throw new Error("Agent Context directory path escapes its root");
+  }
+  await mkdir(resolvedCandidate, { recursive: true, mode: 0o700 });
+  return ownedDirectory(canonicalParent, resolvedCandidate);
 };
 
 /** The canonical path of a real directory inside its parent. */
