@@ -20,6 +20,13 @@ export const LOCAL_INSTANCE = "desktop";
 export interface Module {
   readonly name: string;
   readonly dependsOn: readonly string[];
+  // Optional modules this module should start after when they are registered
+  // in the same host (unknown names are ignored so isolated unit tests only
+  // need required `dependsOn` peers). Does not add a reverse stop constraint.
+  readonly startAfter?: readonly string[];
+  // Additional modules this module must stop before during teardown without
+  // blocking on them during startup (unknown names are ignored).
+  readonly stopDependsOn?: readonly string[];
   start(ctx: ModuleContext): Promise<void>;
   stop(reason: StopReason): Promise<void>;
 }
@@ -93,15 +100,56 @@ export interface ModuleContext {
   readonly config: ConfigStore;
   readonly log: Logger;
   readonly bus: EventBus;
+  // Aborted as soon as `ModuleHost.abortStart()` or `ModuleHost.stop()` runs
+  // so modules with async startup I/O can bail out cleanly without leaking
+  // timers, listeners, or child processes.
+  readonly signal?: AbortSignal;
   get<T extends Module>(name: string): T;
 }
 
 const STOP_TIMEOUT_MS = 5_000;
 
-// Groups modules into layers: every module starts after all of its
-// dependencies, and modules in the same layer start in parallel.
-export const startLayers = (
+const startDepsOf = (
+  module: Module,
+  byName: ReadonlyMap<string, Module>,
+): readonly string[] => {
+  if (!module.startAfter || module.startAfter.length === 0)
+    return module.dependsOn;
+  const seen = new Set(module.dependsOn);
+  const deps = [...module.dependsOn];
+  for (const name of module.startAfter) {
+    if (byName.has(name) && !seen.has(name)) {
+      seen.add(name);
+      deps.push(name);
+    }
+  }
+  return deps;
+};
+
+const stopDepsOf = (
+  module: Module,
+  byName: ReadonlyMap<string, Module>,
+): readonly string[] => {
+  if (!module.stopDependsOn || module.stopDependsOn.length === 0)
+    return module.dependsOn;
+  const seen = new Set(module.dependsOn);
+  const deps = [...module.dependsOn];
+  for (const name of module.stopDependsOn) {
+    if (byName.has(name) && !seen.has(name)) {
+      seen.add(name);
+      deps.push(name);
+    }
+  }
+  return deps;
+};
+
+const topologicalLayers = (
   modules: readonly Module[],
+  depsOf: (
+    module: Module,
+    byName: ReadonlyMap<string, Module>,
+  ) => readonly string[],
+  cycleLabel: string,
 ): readonly (readonly Module[])[] => {
   const byName = new Map(modules.map((m) => [m.name, m]));
   if (byName.size !== modules.length) throw new Error("Duplicate module name");
@@ -115,13 +163,13 @@ export const startLayers = (
   const placed = new Set<string>();
   while (placed.size < modules.length) {
     const layer = modules.filter(
-      (m) => !placed.has(m.name) && m.dependsOn.every((d) => placed.has(d)),
+      (m) =>
+        !placed.has(m.name) &&
+        depsOf(m, byName).every((dep) => placed.has(dep)),
     );
     if (layer.length === 0) {
       const rest = modules.filter((m) => !placed.has(m.name));
-      throw new Error(
-        `Module dependency cycle: ${rest.map((m) => m.name).join(", ")}`,
-      );
+      throw new Error(`${cycleLabel}: ${rest.map((m) => m.name).join(", ")}`);
     }
     for (const m of layer) placed.add(m.name);
     layers.push(layer);
@@ -129,10 +177,29 @@ export const startLayers = (
   return layers;
 };
 
+// Groups modules into startup layers: every module starts after all of its
+// `dependsOn` and present `startAfter` peers.
+export const startLayers = (
+  modules: readonly Module[],
+): readonly (readonly Module[])[] =>
+  topologicalLayers(modules, startDepsOf, "Module dependency cycle");
+
+// Groups modules into teardown layers: dependents stop before their
+// `dependsOn` and present `stopDependsOn` targets, regardless of `startAfter`.
+export const stopLayers = (
+  modules: readonly Module[],
+): readonly (readonly Module[])[] =>
+  [
+    ...topologicalLayers(modules, stopDepsOf, "Module stop dependency cycle"),
+  ].reverse();
+
 export class ModuleHost {
-  readonly #layers: readonly (readonly Module[])[];
+  readonly #modules: readonly Module[];
+  readonly #stopLayers: readonly (readonly Module[])[];
   readonly #byName: Map<string, Module>;
   readonly #started = new Set<Module>();
+  readonly #inFlightStarts = new Set<Promise<void>>();
+  readonly #abortController = new AbortController();
   readonly #log: Logger;
   #stopping = false;
   #stopReason: StopReason | undefined;
@@ -141,12 +208,19 @@ export class ModuleHost {
   #stopPromise: Promise<void> | undefined;
   readonly ctx: ModuleContext;
 
-  constructor(modules: readonly Module[], shared: Omit<ModuleContext, "get">) {
-    this.#layers = startLayers(modules);
+  constructor(
+    modules: readonly Module[],
+    shared: Omit<ModuleContext, "get" | "signal">,
+  ) {
+    // Validate both start and stop dependency graphs up front.
+    startLayers(modules);
+    this.#modules = [...modules];
+    this.#stopLayers = stopLayers(modules);
     this.#byName = new Map(modules.map((m) => [m.name, m]));
     this.#log = shared.log;
     this.ctx = {
       ...shared,
+      signal: this.#abortController.signal,
       get: <T extends Module>(name: string): T => {
         const m = this.#byName.get(name);
         if (!m) throw new Error(`Unknown module ${name}`);
@@ -155,64 +229,121 @@ export class ModuleHost {
     };
   }
 
-  // Prevents any remaining dependency layers from starting when quit begins
-  // before `stop()` runs.
+  // Prevents any remaining modules from starting when quit begins before
+  // `stop()` runs, and signals in-flight startup I/O to abort.
   abortStart(): void {
     this.#stopping = true;
+    this.#abortController.abort();
   }
 
   start(): Promise<void> {
     if (this.#stopping) return Promise.resolve();
-    const run = this.#startLayers().finally(() => {
+    const run = this.#startGraph().finally(() => {
       if (this.#starting === run) this.#starting = undefined;
     });
     this.#starting = run;
     return run;
   }
 
-  // Reverse dependency layers: peers in a layer stop concurrently, and a
+  // Reverse stop-dependency layers: peers in a layer stop concurrently, and a
   // module that does not stop in time is abandoned so quit and update are never
   // blocked by one stuck module.
   stop(reason: StopReason): Promise<void> {
     this.#stopping = true;
+    this.#abortController.abort();
     this.#stopReason ??= reason;
     this.#stopPromise ??= this.#stop(this.#stopReason);
     return this.#stopPromise;
   }
 
-  async #startLayers(): Promise<void> {
-    for (const layer of this.#layers) {
-      if (this.#stopping) return;
-      await Promise.all(
-        layer.map(async (m) => {
-          await m.start(this.ctx);
+  // Starts each module as soon as its own start dependencies resolve so fast
+  // UI/IPC/tray branches never wait behind unrelated slow I/O modules.
+  #startGraph(): Promise<void> {
+    if (this.#modules.length === 0 || this.#stopping) return Promise.resolve();
+    return new Promise<void>((resolve, reject) => {
+      const pending = new Map<Module, number>();
+      const dependents = new Map<Module, Module[]>();
+      for (const m of this.#modules) {
+        const deps = startDepsOf(m, this.#byName);
+        pending.set(m, deps.length);
+        for (const depName of deps) {
+          const dep = this.#byName.get(depName)!;
+          const list = dependents.get(dep);
+          if (list) list.push(m);
+          else dependents.set(dep, [m]);
+        }
+      }
+
+      let settled = false;
+      let failed = false;
+      let active = 0;
+
+      const finishIfDone = (): void => {
+        if (!settled && active === 0) {
+          settled = true;
+          resolve();
+        }
+      };
+
+      const launch = (m: Module): void => {
+        if (this.#stopping || failed) return;
+        active += 1;
+        const run = (async () => {
+          try {
+            await m.start(this.ctx);
+          } catch (error) {
+            failed = true;
+            if (!settled) {
+              settled = true;
+              reject(error);
+            }
+            return;
+          }
           if (this.#stopPassStarted && this.#stopReason) {
             await this.#stopModule(m, this.#stopReason);
             return;
           }
           this.#started.add(m);
           this.#log.info("module.started", { module: m.name });
-        }),
-      );
-      if (this.#stopping) return;
-    }
+          if (this.#stopping || failed) return;
+          for (const next of dependents.get(m) ?? []) {
+            const remaining = (pending.get(next) ?? 1) - 1;
+            pending.set(next, remaining);
+            if (remaining === 0) launch(next);
+          }
+        })().finally(() => {
+          this.#inFlightStarts.delete(run);
+          active -= 1;
+          finishIfDone();
+        });
+        this.#inFlightStarts.add(run);
+      };
+
+      for (const m of this.#modules) {
+        if (pending.get(m) === 0) launch(m);
+      }
+      finishIfDone();
+    });
   }
 
   async #stop(reason: StopReason): Promise<void> {
-    const starting = this.#starting;
-    if (starting) {
+    if (this.#inFlightStarts.size > 0) {
       let timer: NodeJS.Timeout | undefined;
       const timeout = new Promise<void>((resolve) => {
         timer = setTimeout(resolve, STOP_TIMEOUT_MS);
+        timer.unref?.();
       });
       try {
-        await Promise.race([starting.catch(() => undefined), timeout]);
+        await Promise.race([
+          Promise.allSettled([...this.#inFlightStarts]),
+          timeout,
+        ]);
       } finally {
         clearTimeout(timer);
       }
     }
     this.#stopPassStarted = true;
-    for (const layer of [...this.#layers].reverse()) {
+    for (const layer of this.#stopLayers) {
       const active = layer.filter((m) => this.#started.has(m));
       if (active.length === 0) continue;
       await Promise.all(active.map((m) => this.#stopModule(m, reason)));
@@ -223,6 +354,7 @@ export class ModuleHost {
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<"timeout">((resolve) => {
       timer = setTimeout(() => resolve("timeout"), STOP_TIMEOUT_MS);
+      timer.unref?.();
     });
     try {
       const outcome = await Promise.race([m.stop(reason), timeout]);

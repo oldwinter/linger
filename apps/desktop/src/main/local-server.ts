@@ -698,6 +698,9 @@ interface PrestageTask {
 export class LocalServerModule implements Module {
   readonly name = "LocalServer";
   readonly dependsOn = ["WindowManager", "Enrollment"];
+  // Wait for ReleaseOrchestrator when hosted together so `beforeResume()`
+  // crash recovery always observes an initialized orchestrator context.
+  readonly startAfter = ["ReleaseOrchestrator"];
   readonly #options: LocalServerOptions;
   #ctx: ModuleContext | undefined;
   #phase: LocalServerPhase = "idle";
@@ -761,6 +764,7 @@ export class LocalServerModule implements Module {
   #offDaemon: (() => void) | undefined;
   #offDaemonConnection: (() => void) | undefined;
   #offComputerChanged: (() => void) | undefined;
+  #offHostAbort: (() => void) | undefined;
   #daemonFailure: string | undefined;
   #daemonConnection: string | undefined;
   #signIn: RuntimeSignIn | undefined;
@@ -812,12 +816,28 @@ export class LocalServerModule implements Module {
 
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
+    if (this.#abort.signal.aborted && !ctx.signal?.aborted) {
+      this.#abort = new AbortController();
+    }
+    this.#offHostAbort?.();
+    this.#offHostAbort = undefined;
+    if (ctx.signal) {
+      if (ctx.signal.aborted) {
+        this.#abort.abort();
+        return;
+      }
+      const onHostAbort = (): void => this.#abort.abort();
+      ctx.signal.addEventListener("abort", onHostAbort, { once: true });
+      this.#offHostAbort = () =>
+        ctx.signal?.removeEventListener("abort", onHostAbort);
+    }
     // After a reboot the local services are gone; start them again while the
     // window still points at them. A record of a Quick Install that stopped
     // before this computer connected (the app quit or the computer went off
     // during its last steps) is not resumed: setup shows instead, and its
     // Install finishes that installation.
     let record = await this.#readRecord();
+    if (this.#abort.signal.aborted) return;
     // The record stays in the default home, but the installation it names
     // may be in a location the person chose; that home converts too, and
     // only its own instance holds the app back.
@@ -829,6 +849,7 @@ export class LocalServerModule implements Module {
         failure: await this.#migrateLegacyHome(ctx, home),
       })),
     );
+    if (this.#abort.signal.aborted) return;
     const migrationFailure = migrationResults.find(
       (entry) => entry.home === inUse,
     )?.failure;
@@ -844,12 +865,13 @@ export class LocalServerModule implements Module {
       !migrationFailure &&
       (await this.#isOrphanedLocalServer(config))
     ) {
+      if (this.#abort.signal.aborted) return;
       ctx.log.warn("local_server.orphaned_config_reset", {
         server_url: config.serverUrl,
       });
       await this.#reset();
     }
-    this.#started = true;
+    if (this.#abort.signal.aborted) return;
     let beforeResumeFailure: string | undefined;
     if (this.#options.beforeResume) {
       try {
@@ -864,6 +886,8 @@ export class LocalServerModule implements Module {
         });
       }
     }
+    if (this.#abort.signal.aborted) return;
+    this.#started = true;
     const startFailure = migrationFailure ?? beforeResumeFailure;
     if (startFailure) {
       // Resume would either fail on a legacy record or boot V1 against an
@@ -961,6 +985,8 @@ export class LocalServerModule implements Module {
     this.#offDaemonConnection = undefined;
     this.#offComputerChanged?.();
     this.#offComputerChanged = undefined;
+    this.#offHostAbort?.();
+    this.#offHostAbort = undefined;
     // Stop in-process work right away (setup runtime installs/sign-ins,
     // prestage, background model downloads, and any in-flight resume/reconcile).
     // On explicit Quit, `index.ts` calls `stopLocalServicesOnQuit()` after
@@ -3005,8 +3031,8 @@ export class LocalServerModule implements Module {
   // regardless of startup phase (installing, preparing/resuming, or ready),
   // unlike servesWindow(), which also requires readiness and TeamHub proof
   // before posting the owner password.
-  async ownsWindow(): Promise<boolean> {
-    const serverUrl = this.#ctx?.config.get().serverUrl;
+  async ownsWindow(expectedServerUrl?: string): Promise<boolean> {
+    const serverUrl = this.#ctx?.config.get().serverUrl ?? expectedServerUrl;
     if (!serverUrl) return false;
     if (this.#origin && sameOrigin(this.#origin, serverUrl)) return true;
     const record = await this.#readRecord();
@@ -3374,12 +3400,21 @@ export class LocalServerModule implements Module {
   // Signs the window in to the installed Linger with its owner account.
   // Prefers passwordless local identity sign-in (POST /v0/local/session) and
   // falls back to local-account.json on 404 for older TeamHub builds.
-  async signInWithAccount(): Promise<void> {
+  async signInWithAccount(expectedServerUrl?: string): Promise<void> {
     const record = await this.#windowRecord();
-    if (!record)
+    if (!record) {
+      if (
+        (!this.#started || this.#resuming) &&
+        (await this.ownsWindow(expectedServerUrl))
+      ) {
+        throw new Error(
+          "LingerX on this computer is still starting. Try again in a moment.",
+        );
+      }
       throw new Error(
         "This window is not showing the LingerX on this computer.",
       );
+    }
     if (this.#options.signInLocal) {
       try {
         const signedIn = await this.#options.signInLocal(
@@ -3776,10 +3811,23 @@ export class LocalServerModule implements Module {
       child.stderr.on("data", (chunk: Buffer) => {
         error = (error + chunk.toString("utf8")).slice(-2000);
       });
+      const finish = (result: LegacyMigrationRun): void => {
+        this.#abort.signal.removeEventListener("abort", onAbort);
+        resolve(result);
+      };
+      const onAbort = (): void => {
+        child.kill();
+      };
+      if (this.#abort.signal.aborted) {
+        child.kill();
+        resolve({ code: null, output, error: "Aborted" });
+        return;
+      }
+      this.#abort.signal.addEventListener("abort", onAbort, { once: true });
       child.once("error", (failure) =>
-        resolve({ code: null, output, error: failure.message }),
+        finish({ code: null, output, error: failure.message }),
       );
-      child.once("close", (code) => resolve({ code, output, error }));
+      child.once("close", (code) => finish({ code, output, error }));
     });
     const { failure, skipped } = legacyMigrationResult(outcome, LOCAL_INSTANCE);
     for (const entry of skipped)

@@ -142,11 +142,11 @@ export class MobileCompanionModule implements Module {
   readonly dependsOn = [
     "Config",
     "Language",
-    "LocalServer",
     "Status",
     "ComputerDaemon",
     "PowerGuard",
   ];
+  readonly stopDependsOn = ["LocalServer"];
 
   readonly #options: MobileCompanionOptions;
   readonly #companionDir: string;
@@ -157,6 +157,7 @@ export class MobileCompanionModule implements Module {
   #tlsMaterial: TlsMaterial | undefined;
   #pairing: PairingManager | undefined;
   #gateway: CompanionGateway | undefined;
+  #pendingGateway: CompanionGateway | undefined;
   #mdns: MdnsResponder | undefined;
   #localEndpoints: ResolvedLocalEndpoints | undefined;
   #lastError: string | undefined;
@@ -164,7 +165,11 @@ export class MobileCompanionModule implements Module {
   #lastErrorPort: number | undefined;
   #pairingExpiryTimer: NodeJS.Timeout | undefined;
   #cleanupWindowTheme: (() => void) | undefined;
+  #started = false;
+  #pendingShow = false;
   #stopping = false;
+  #stopAbort = new AbortController();
+  #reconciling = false;
   #reconcileChain: Promise<void> = Promise.resolve();
   readonly #unsubscribe: (() => void)[] = [];
 
@@ -177,8 +182,8 @@ export class MobileCompanionModule implements Module {
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
     this.#stopping = false;
+    this.#stopAbort = new AbortController();
     this.#hostId = ensureHostId(this.#companionDir);
-    await this.#refreshLocalEndpoints();
 
     this.#pairing = new PairingManager({
       directory: this.#companionDir,
@@ -254,27 +259,62 @@ export class MobileCompanionModule implements Module {
       }),
     );
 
-    if (this.#config().enabled) {
-      try {
-        await this.#startGateway();
-      } catch (error) {
-        for (const off of this.#unsubscribe.splice(0)) off();
-        throw error;
+    if (ctx.signal) {
+      const onHostAbort = (): void => {
+        this.#stopping = true;
+        this.#stopAbort.abort();
+      };
+      if (ctx.signal.aborted) {
+        onHostAbort();
+      } else {
+        ctx.signal.addEventListener("abort", onHostAbort, { once: true });
+        this.#unsubscribe.push(() =>
+          ctx.signal?.removeEventListener("abort", onHostAbort),
+        );
       }
+    }
+
+    this.#started = true;
+    if (this.#pendingShow && !this.#stopping) {
+      this.#pendingShow = false;
+      this.show();
+    }
+
+    // Move local-instance discovery, TLS setup, TCP gateway binding, and UDP
+    // mDNS startup off the synchronous `start()` critical path so DesktopIpc,
+    // Tray, and WindowManager start immediately without waiting on LAN I/O.
+    if (!this.#stopping) {
+      void this.#enqueueReconcile(async () => {
+        await this.#bootstrapInBackground();
+      });
     }
   }
 
   async stop(): Promise<void> {
     this.#stopping = true;
+    this.#started = false;
+    this.#pendingShow = false;
+    this.#stopAbort.abort();
     for (const off of this.#unsubscribe.splice(0)) off();
     this.#clearPairingTimer();
     this.#pairing?.closePairingWindow();
     try {
-      await this.#reconcileChain.catch(() => undefined);
-      await this.#stopGateway();
+      const timeoutMs = this.#options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
+      const deadline = Date.now() + timeoutMs;
+      if (this.#reconciling) {
+        await this.#awaitBounded(
+          this.#reconcileChain.catch(() => undefined),
+          timeoutMs,
+        );
+      }
+      const remainingMs = Math.max(0, deadline - Date.now());
+      await this.#stopGateway(
+        remainingMs > 0 ? remainingMs : Math.min(timeoutMs, 100),
+      );
     } finally {
       this.#clearPairingTimer();
       this.#pairing?.flush();
+      this.#localEndpoints = undefined;
       this.#cleanupWindowTheme?.();
       this.#cleanupWindowTheme = undefined;
       this.#window?.destroy();
@@ -284,6 +324,10 @@ export class MobileCompanionModule implements Module {
 
   show(): void {
     if (this.#stopping) return;
+    if (!this.#started) {
+      this.#pendingShow = true;
+      return;
+    }
     if (this.#window && !this.#window.isDestroyed()) {
       this.#window.show();
       this.#window.focus();
@@ -347,6 +391,14 @@ export class MobileCompanionModule implements Module {
 
   async runCommand(rawCommand: unknown): Promise<MobileCompanionState> {
     const parsed = commandSchema.parse(rawCommand) as MobileCompanionCommand;
+    if (this.#stopping) {
+      throw new Error("Mobile Companion is stopping.");
+    }
+    if (!this.#started) {
+      throw new Error(
+        "Mobile Companion is still starting. Try again in a moment.",
+      );
+    }
     await this.#runCommand(parsed);
     return this.state();
   }
@@ -447,11 +499,25 @@ export class MobileCompanionModule implements Module {
           ...(customHost ? { customHost } : {}),
         };
         this.#ctx?.config.update({ mobileCompanion: next });
-        await this.#reconcileGateway();
+        void this.#reconcileGateway();
+        await this.#waitForReconcileOrStop();
+        if (this.#stopping) {
+          throw new Error("Mobile Companion is stopping.");
+        }
         this.#pushState();
         return;
       }
       case "pairing.open": {
+        if (
+          this.#reconciling &&
+          this.#config().enabled &&
+          !this.#gateway?.running()
+        ) {
+          await this.#waitForReconcileOrStop();
+        }
+        if (this.#stopping) {
+          throw new Error("Mobile Companion is stopping.");
+        }
         if (!this.#gateway?.running()) {
           throw new Error(
             this.#ctx
@@ -503,26 +569,87 @@ export class MobileCompanionModule implements Module {
     }
   }
 
-  #reconcileGateway(): Promise<void> {
+  #enqueueReconcile(task: () => Promise<void>): Promise<void> {
+    this.#reconciling = true;
     const run = this.#reconcileChain
       .catch(() => undefined)
       .then(async () => {
         if (this.#stopping) return;
-        const cfg = this.#config();
-        if (!cfg.enabled) {
-          this.#pairing?.closePairingWindow();
-          await this.#stopGateway();
-          this.#lastError = undefined;
-          this.#lastErrorCode = undefined;
-          this.#lastErrorPort = undefined;
-          return;
+        await task();
+      })
+      .finally(() => {
+        if (this.#reconcileChain === run) {
+          this.#reconciling = false;
         }
-        await this.#stopGateway();
-        if (this.#stopping) return;
-        await this.#startGateway();
       });
     this.#reconcileChain = run;
     return run;
+  }
+
+  async #bootstrapInBackground(): Promise<void> {
+    if (this.#stopping) return;
+    await this.#refreshLocalEndpoints();
+    if (this.#stopping) return;
+    if (!this.#config().enabled) return;
+    await this.#startGateway();
+    if (!this.#stopping) {
+      this.#pushState();
+    }
+  }
+
+  async #waitForReconcileOrStop(): Promise<void> {
+    if (this.#stopping) return;
+    const signal = this.#stopAbort.signal;
+    if (signal.aborted) return;
+    let onAbort: (() => void) | undefined;
+    try {
+      await Promise.race([
+        this.#reconcileChain.catch(() => undefined),
+        new Promise<void>((resolve) => {
+          onAbort = () => resolve();
+          signal.addEventListener("abort", onAbort, { once: true });
+        }),
+      ]);
+    } finally {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  async #awaitBounded(task: Promise<void>, timeoutMs: number): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const outcome = await Promise.race([
+        task.then(() => "done" as const),
+        new Promise<"timeout">((resolve) => {
+          timer = setTimeout(() => resolve("timeout"), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+      if (outcome === "timeout") {
+        this.#ctx?.log.warn("companion.stop_timeout", {
+          timeout_ms: timeoutMs,
+        });
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  #reconcileGateway(): Promise<void> {
+    return this.#enqueueReconcile(async () => {
+      const cfg = this.#config();
+      if (!cfg.enabled) {
+        this.#pairing?.closePairingWindow();
+        await this.#stopGateway();
+        this.#lastError = undefined;
+        this.#lastErrorCode = undefined;
+        this.#lastErrorPort = undefined;
+        return;
+      }
+      await this.#stopGateway();
+      if (this.#stopping) return;
+      await this.#startGateway();
+    });
   }
 
   async #startGateway(): Promise<void> {
@@ -532,10 +659,20 @@ export class MobileCompanionModule implements Module {
     this.#lastErrorCode = undefined;
     this.#lastErrorPort = undefined;
     if (cfg.tls) {
-      this.#tlsMaterial = ensureTlsMaterial(this.#companionDir, {
-        hostname: os.hostname(),
-        ...(cfg.customHost ? { customHost: cfg.customHost } : {}),
-      });
+      try {
+        this.#tlsMaterial = ensureTlsMaterial(this.#companionDir, {
+          hostname: os.hostname(),
+          ...(cfg.customHost ? { customHost: cfg.customHost } : {}),
+        });
+      } catch (error) {
+        this.#lastError =
+          error instanceof Error ? error.message : String(error);
+        this.#ctx?.log.warn("companion.start_failed", {
+          port: cfg.port,
+          error: this.#lastError,
+        });
+        return;
+      }
     }
 
     const gatewayOptions: CompanionGatewayOptions = {
@@ -571,14 +708,18 @@ export class MobileCompanionModule implements Module {
       ? this.#options.gatewayFactory(gatewayOptions)
       : new CompanionGateway(gatewayOptions);
 
+    this.#pendingGateway = gateway;
     try {
       await gateway.start();
+      if (this.#pendingGateway === gateway) this.#pendingGateway = undefined;
       if (this.#stopping) {
         await gateway.stop().catch(() => undefined);
         return;
       }
       this.#gateway = gateway;
     } catch (error) {
+      if (this.#pendingGateway === gateway) this.#pendingGateway = undefined;
+      if (this.#stopping) return;
       this.#lastError = error instanceof Error ? error.message : String(error);
       const errno =
         typeof error === "object" && error !== null && "code" in error
@@ -605,25 +746,34 @@ export class MobileCompanionModule implements Module {
       if (announcement) {
         try {
           await mdns.start(announcement);
-          if (this.#stopping && this.#mdns === mdns) {
-            this.#mdns = undefined;
+          if (this.#stopping) {
+            if (this.#mdns === mdns) this.#mdns = undefined;
             await mdns.stop().catch(() => undefined);
           }
         } catch (error) {
           if (this.#mdns === mdns) this.#mdns = undefined;
-          this.#ctx?.log.warn("companion.mdns_start_failed", {
-            error: error instanceof Error ? error.message : String(error),
-          });
+          if (!this.#stopping) {
+            this.#ctx?.log.warn("companion.mdns_start_failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
         }
       }
     }
   }
 
-  async #stopGateway(): Promise<void> {
+  async #stopGateway(
+    timeoutMs: number = this.#options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS,
+  ): Promise<void> {
     const mdns = this.#mdns;
     this.#mdns = undefined;
     const gw = this.#gateway;
     this.#gateway = undefined;
+    const pendingGw = this.#pendingGateway;
+    this.#pendingGateway = undefined;
+    const gateways = new Set<CompanionGateway>();
+    if (gw) gateways.add(gw);
+    if (pendingGw) gateways.add(pendingGw);
     const tasks: Promise<void>[] = [];
     if (mdns) {
       tasks.push(
@@ -636,10 +786,10 @@ export class MobileCompanionModule implements Module {
           }),
       );
     }
-    if (gw) {
+    for (const activeGateway of gateways) {
       tasks.push(
         Promise.resolve()
-          .then(() => gw.stop())
+          .then(() => activeGateway.stop())
           .catch((error: unknown) => {
             this.#ctx?.log.warn("companion.gateway_stop_failed", {
               error: error instanceof Error ? error.message : String(error),
@@ -648,24 +798,10 @@ export class MobileCompanionModule implements Module {
       );
     }
     if (tasks.length === 0) return;
-    const timeoutMs = this.#options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      const outcome = await Promise.race([
-        Promise.all(tasks).then(() => "done" as const),
-        new Promise<"timeout">((resolve) => {
-          timer = setTimeout(() => resolve("timeout"), timeoutMs);
-          timer.unref?.();
-        }),
-      ]);
-      if (outcome === "timeout") {
-        this.#ctx?.log.warn("companion.stop_timeout", {
-          timeout_ms: timeoutMs,
-        });
-      }
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+    await this.#awaitBounded(
+      Promise.all(tasks).then(() => undefined),
+      timeoutMs,
+    );
   }
 
   #discoverAddresses(): DiscoveredAddresses {
@@ -804,6 +940,7 @@ export class MobileCompanionModule implements Module {
     try {
       const home = local.status().location.path;
       const instance = await loadInstance({ name: LOCAL_INSTANCE, home });
+      if (this.#stopping) return;
       const ports = instance?.source?.ports;
       if (instance && ports) {
         this.#localEndpoints = {

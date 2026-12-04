@@ -167,15 +167,24 @@ export class DesktopIpcModule implements Module {
   readonly name = "DesktopIpc";
   readonly dependsOn = [
     "Enrollment",
-    "LocalServer",
     "PowerGuard",
     "ComputerDaemon",
     "Diagnostics",
-    "WindowManager",
     "WorkspaceGrants",
-    "Tray",
     "Updater",
     "Language",
+  ];
+  readonly stopDependsOn = [
+    "WindowManager",
+    "Tray",
+    "LocalServer",
+    "MobileCompanion",
+    "BundleStore",
+    "BundleUpdater",
+    "ReleaseOrchestrator",
+    "HerdrCoreBridge",
+    "AmbientSentinel",
+    "ScreenRecall",
   ];
   readonly #badge: DesktopBadgeHost | undefined;
   readonly #defaultDisplayName: string;
@@ -224,12 +233,19 @@ export class DesktopIpcModule implements Module {
   }
 
   async start(ctx: ModuleContext): Promise<void> {
+    const optionalModule = <T extends Module>(name: string): T | undefined => {
+      try {
+        return ctx.get<T>(name);
+      } catch {
+        return undefined;
+      }
+    };
     const daemon = ctx.get<ComputerDaemonModule>("ComputerDaemon");
     const enrollment = ctx.get<EnrollmentModule>("Enrollment");
     const grants = ctx.get<WorkspaceGrantsModule>("WorkspaceGrants");
     const windows = ctx.get<WindowManagerModule>("WindowManager");
     const power = ctx.get<PowerGuardModule>("PowerGuard");
-    const localServer = ctx.get<LocalServerModule>("LocalServer");
+    const localServer = optionalModule<LocalServerModule>("LocalServer");
     const updater = ctx.get<UpdaterModule>("Updater");
     const language = ctx.get<LanguageModule>("Language");
     const diagnostics = ctx.get<DiagnosticsModule>("Diagnostics");
@@ -330,11 +346,25 @@ export class DesktopIpcModule implements Module {
 
     // The handler already checked that the caller is the window's server, so
     // only the window's server needs to be the installed one.
-    handle(IPC.localAccountAvailable, () => localServer.servesWindow());
-    handle(IPC.localServerOwned, () => localServer.ownsWindow());
+    handle(
+      IPC.localAccountAvailable,
+      () => localServer?.servesWindow() ?? Promise.resolve(false),
+    );
+    handle(
+      IPC.localServerOwned,
+      () =>
+        localServer?.ownsWindow(ctx.config.get().serverUrl) ??
+        Promise.resolve(false),
+    );
     handle(IPC.localAccountSignIn, async (): Promise<LocalAccountSignIn> => {
+      if (!localServer) {
+        return {
+          ok: false,
+          message: "This window is not showing the LingerX on this computer.",
+        };
+      }
       try {
-        await localServer.signInWithAccount();
+        await localServer.signInWithAccount(ctx.config.get().serverUrl);
         ctx.log.info("local_server.account_signed_in", {});
         return { ok: true };
       } catch (error) {
@@ -344,6 +374,7 @@ export class DesktopIpcModule implements Module {
       }
     });
     handle(IPC.localAccountSyncEmail, async (): Promise<void> => {
+      if (!localServer) return;
       try {
         await localServer.syncAccountEmail();
       } catch (error) {
@@ -356,7 +387,7 @@ export class DesktopIpcModule implements Module {
     handle(
       IPC.localAccountSyncPassword,
       async (password: unknown): Promise<void> => {
-        if (typeof password !== "string" || !password) return;
+        if (!localServer || typeof password !== "string" || !password) return;
         try {
           await localServer.syncAccountPassword(password);
         } catch (error) {
@@ -398,13 +429,6 @@ export class DesktopIpcModule implements Module {
         throw error;
       }
     });
-    const optionalModule = <T extends Module>(name: string): T | undefined => {
-      try {
-        return ctx.get<T>(name);
-      } catch {
-        return undefined;
-      }
-    };
     const bundleStore = optionalModule<BundleStoreModule>("BundleStore");
     const bundleUpdater = optionalModule<BundleUpdaterModule>("BundleUpdater");
     const orchestrator = optionalModule<ReleaseOrchestratorModule>(
@@ -663,14 +687,20 @@ export class DesktopIpcModule implements Module {
       });
     }
 
+    const sendToWindow = (channel: string, payload: unknown): void => {
+      const contents = windows.webContents();
+      if (contents && !contents.isDestroyed?.()) {
+        contents.send(channel, payload);
+      }
+    };
     const push = (): void => {
-      windows.webContents()?.send(IPC.computerStatusEvent, status());
+      sendToWindow(IPC.computerStatusEvent, status());
     };
     const pushUpdate = (): void => {
-      windows.webContents()?.send(IPC.updateStateEvent, mergedUpdateState());
+      sendToWindow(IPC.updateStateEvent, mergedUpdateState());
     };
     const pushSettings = (): void => {
-      windows.webContents()?.send(IPC.settingsEvent, settings());
+      sendToWindow(IPC.settingsEvent, settings());
     };
     this.#unsubscribe.push(
       ctx.bus.on("computer.connection", push),
@@ -687,21 +717,20 @@ export class DesktopIpcModule implements Module {
       ...(driverUpdater
         ? [
             ctx.bus.on("driver-update.changed", () =>
-              windows
-                .webContents()
-                ?.send(
-                  IPC.driverUpdateInstallStateEvent,
-                  driverUpdater.installState(),
-                ),
+              sendToWindow(
+                IPC.driverUpdateInstallStateEvent,
+                driverUpdater.installState(),
+              ),
             ),
           ]
         : []),
       ...(mobileCompanion
         ? [
             ctx.bus.on("mobile-companion.changed", () =>
-              windows
-                .webContents()
-                ?.send(IPC.mobileCompanionStateEvent, mobileCompanion.state()),
+              sendToWindow(
+                IPC.mobileCompanionStateEvent,
+                mobileCompanion.state(),
+              ),
             ),
           ]
         : []),

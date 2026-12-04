@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { startLayers, type Module } from "./modules.js";
+import { startLayers, stopLayers, type Module } from "./modules.js";
 import { stubModule, testHost } from "./test-support.js";
 
 const names = (layers: readonly (readonly Module[])[]): string[][] =>
@@ -330,5 +330,220 @@ describe("module host", () => {
     await Promise.all([first, second]);
     expect(stopSpy).toHaveBeenCalledTimes(1);
     expect(stopSpy).toHaveBeenCalledWith("quit");
+  });
+
+  it("splits startAfter ordering from stopDependsOn teardown ordering and ignores absent optional names", async () => {
+    const events: string[] = [];
+    const tracked = (
+      name: string,
+      deps: {
+        dependsOn?: readonly string[];
+        startAfter?: readonly string[];
+        stopDependsOn?: readonly string[];
+      } = {},
+    ): Module => ({
+      name,
+      dependsOn: deps.dependsOn ?? [],
+      ...(deps.startAfter ? { startAfter: deps.startAfter } : {}),
+      ...(deps.stopDependsOn ? { stopDependsOn: deps.stopDependsOn } : {}),
+      start: async () => {
+        events.push(`start:${name}`);
+      },
+      stop: async () => {
+        events.push(`stop:${name}`);
+      },
+    });
+
+    const modules = [
+      tracked("Config"),
+      tracked("DesktopIpc", {
+        dependsOn: ["Config"],
+        stopDependsOn: ["WindowManager", "Tray", "LocalServer", "AbsentModule"],
+      }),
+      tracked("Tray", {
+        dependsOn: ["Config"],
+        stopDependsOn: ["WindowManager", "LocalServer"],
+      }),
+      tracked("WindowManager", {
+        dependsOn: ["Config"],
+        startAfter: ["DesktopIpc", "MissingOptional"],
+      }),
+      tracked("LocalServer", {
+        dependsOn: ["WindowManager"],
+      }),
+    ];
+
+    expect(names(startLayers(modules))).toEqual([
+      ["Config"],
+      ["DesktopIpc", "Tray"],
+      ["WindowManager"],
+      ["LocalServer"],
+    ]);
+    expect(names(stopLayers(modules))).toEqual([
+      ["DesktopIpc"],
+      ["Tray"],
+      ["LocalServer"],
+      ["WindowManager"],
+      ["Config"],
+    ]);
+
+    const host = testHost(modules);
+    await host.start();
+    await host.stop("quit");
+
+    // Start: DesktopIpc runs before WindowManager, which runs before LocalServer.
+    expect(events.indexOf("start:DesktopIpc")).toBeLessThan(
+      events.indexOf("start:WindowManager"),
+    );
+    expect(events.indexOf("start:WindowManager")).toBeLessThan(
+      events.indexOf("start:LocalServer"),
+    );
+    // Stop: DesktopIpc stops before Tray, LocalServer, and WindowManager.
+    expect(events.indexOf("stop:DesktopIpc")).toBeLessThan(
+      events.indexOf("stop:Tray"),
+    );
+    expect(events.indexOf("stop:Tray")).toBeLessThan(
+      events.indexOf("stop:LocalServer"),
+    );
+    expect(events.indexOf("stop:LocalServer")).toBeLessThan(
+      events.indexOf("stop:WindowManager"),
+    );
+
+    // Stop dependency cycles are rejected up front.
+    expect(() =>
+      stopLayers([
+        { ...stubModule("A"), stopDependsOn: ["B"] },
+        { ...stubModule("B"), stopDependsOn: ["A"] },
+      ]),
+    ).toThrow(/stop dependency cycle: A, B/i);
+  });
+
+  it("starts independent fast branches without waiting for unrelated slow peers and aborts ctx.signal on stop", async () => {
+    const events: string[] = [];
+    let slowEntered!: () => void;
+    const slowEnteredPromise = new Promise<void>((resolve) => {
+      slowEntered = resolve;
+    });
+    let fastLeafStarted!: () => void;
+    const fastLeafStartedPromise = new Promise<void>((resolve) => {
+      fastLeafStarted = resolve;
+    });
+    let signalAborted = false;
+
+    const host = testHost([
+      stubModule("Config"),
+      {
+        ...stubModule("SlowIo", ["Config"]),
+        start: async (ctx) => {
+          events.push("start:SlowIo");
+          slowEntered();
+          await new Promise<void>((resolve) => {
+            ctx.signal?.addEventListener(
+              "abort",
+              () => {
+                signalAborted = true;
+                events.push("abort:SlowIo");
+                resolve();
+              },
+              { once: true },
+            );
+          });
+        },
+        stop: async () => {
+          events.push("stop:SlowIo");
+        },
+      },
+      {
+        ...stubModule("SlowDependent", ["SlowIo"]),
+        start: async () => {
+          events.push("start:SlowDependent");
+        },
+        stop: async () => {
+          events.push("stop:SlowDependent");
+        },
+      },
+      {
+        ...stubModule("FastBase", ["Config"]),
+        start: async () => {
+          events.push("start:FastBase");
+        },
+        stop: async () => {
+          events.push("stop:FastBase");
+        },
+      },
+      {
+        name: "FastLeaf",
+        dependsOn: ["FastBase"],
+        stopDependsOn: ["SlowIo"],
+        start: async () => {
+          events.push("start:FastLeaf");
+          fastLeafStarted();
+        },
+        stop: async () => {
+          events.push("stop:FastLeaf");
+        },
+      },
+    ]);
+
+    const starting = host.start();
+    await Promise.all([slowEnteredPromise, fastLeafStartedPromise]);
+
+    // FastLeaf completed even though SlowIo is still blocked in start().
+    expect(events).toContain("start:FastLeaf");
+    expect(events).not.toContain("start:SlowDependent");
+
+    await host.stop("quit");
+    await starting;
+
+    expect(signalAborted).toBe(true);
+    expect(events).not.toContain("start:SlowDependent");
+    expect(events.indexOf("stop:FastLeaf")).toBeLessThan(
+      events.indexOf("stop:SlowIo"),
+    );
+    expect(events.indexOf("stop:FastLeaf")).toBeLessThan(
+      events.indexOf("stop:FastBase"),
+    );
+  });
+
+  it("does not launch dependents after a peer fails in start and tears down started peers cleanly", async () => {
+    const events: string[] = [];
+    const host = testHost([
+      stubModule("Config"),
+      {
+        ...stubModule("Healthy", ["Config"]),
+        start: async () => {
+          events.push("start:Healthy");
+        },
+        stop: async () => {
+          events.push("stop:Healthy");
+        },
+      },
+      {
+        ...stubModule("Broken", ["Config"]),
+        start: async () => {
+          events.push("start:Broken");
+          throw new Error("broken start");
+        },
+        stop: async () => {
+          events.push("stop:Broken");
+        },
+      },
+      {
+        ...stubModule("BrokenChild", ["Broken"]),
+        start: async () => {
+          events.push("start:BrokenChild");
+        },
+        stop: async () => {
+          events.push("stop:BrokenChild");
+        },
+      },
+    ]);
+
+    await expect(host.start()).rejects.toThrow("broken start");
+    await host.stop("quit");
+
+    expect(events).not.toContain("start:BrokenChild");
+    expect(events).toContain("stop:Healthy");
+    expect(events).not.toContain("stop:Broken");
   });
 });

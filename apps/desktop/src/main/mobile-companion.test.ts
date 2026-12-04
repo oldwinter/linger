@@ -834,4 +834,203 @@ describe("MobileCompanionModule", () => {
     expect(fake.theme.listenerCount("updated")).toBe(0);
     expect(fake.windows.at(-1)?.destroy).toHaveBeenCalledOnce();
   });
+
+  it("completes start() without waiting for pending gateway/mDNS I/O, queues show() before start(), and pushes state once ready", async () => {
+    let releaseGatewayStart!: (port: number) => void;
+    let gatewayRunning = false;
+    const gatewayStart = vi.fn(
+      () =>
+        new Promise<number>((resolve) => {
+          releaseGatewayStart = (port) => {
+            gatewayRunning = true;
+            resolve(port);
+          };
+        }),
+    );
+    const gatewayStop = vi.fn(async () => {
+      gatewayRunning = false;
+    });
+    const mdnsStart = vi.fn(async () => true);
+    const mdnsStop = vi.fn(async () => {});
+
+    const userData = tempDirectory();
+    const language = new LanguageModule({ systemLanguages: () => ["en-US"] });
+    const module = new MobileCompanionModule({
+      preload: "/preload/mobile-companion.cjs",
+      userData,
+      version: "0.16.20",
+      defaultHostName: "Dev Mac",
+      sessionCookie: async () => "teamhub_session=web_cookie_123",
+      discoverAddresses: () => ({
+        lan: ["192.168.1.50"],
+        tailscale: [],
+        allIps: ["192.168.1.50"],
+      }),
+      gatewayFactory: () =>
+        ({
+          start: gatewayStart,
+          stop: gatewayStop,
+          running: () => gatewayRunning,
+          port: () => (gatewayRunning ? 48212 : undefined),
+          activeConnectionsForDevice: () => ({ sse: 0, total: 0 }),
+          revokeDeviceConnections: () => {},
+        }) as unknown as CompanionGateway,
+      mdnsFactory: () =>
+        ({
+          active: vi.fn(() => true),
+          start: mdnsStart,
+          update: vi.fn(),
+          stop: mdnsStop,
+        }) as unknown as MdnsResponder,
+    });
+
+    // Calling runCommand() before start() fails honestly instead of crashing,
+    // and calling show() before start() queues the window until handlers exist.
+    expect(module.state().running).toBe(false);
+    await expect(module.runCommand({ op: "pairing.open" })).rejects.toThrow(
+      /still starting/i,
+    );
+    module.show();
+    expect(fake.windows).toHaveLength(0);
+
+    const host = testHost(
+      [
+        stubModule("Config"),
+        language,
+        stubModule("Status"),
+        stubModule("ComputerDaemon"),
+        stubModule("PowerGuard"),
+        module,
+      ],
+      {
+        serverUrl: "http://127.0.0.1:3000",
+        mobileCompanion: {
+          enabled: true,
+          port: 48212,
+          advertiseMdns: true,
+          tls: false,
+        },
+      },
+    );
+
+    const changedStates: boolean[] = [];
+    host.ctx.bus.on("mobile-companion.changed", () => {
+      changedStates.push(module.state().running);
+    });
+
+    // host.start() resolves immediately even though gateway.start() is still pending.
+    await host.start();
+    expect(fake.windows).toHaveLength(1);
+    expect(module.state()).toMatchObject({
+      running: false,
+      config: { enabled: true, port: 48212 },
+    });
+
+    // Pairing command arriving while gateway is still binding waits cleanly for it.
+    const opening = module.runCommand({ op: "pairing.open" });
+    releaseGatewayStart(48212);
+    const opened = await opening;
+    expect(opened.running).toBe(true);
+    expect(opened.listenPort).toBe(48212);
+    expect(opened.pairing).toBeDefined();
+    expect(changedStates).toContain(true);
+    expect(mdnsStart).toHaveBeenCalledOnce();
+
+    await host.stop("quit");
+    expect(mdnsStop).toHaveBeenCalledOnce();
+    expect(gatewayStop).toHaveBeenCalledOnce();
+    expect(fake.theme.listenerCount("updated")).toBe(0);
+    expect(fake.handlers.size).toBe(0);
+  });
+
+  it("handles stop() cleanly mid-startup while gateway.start() is pending or hung without leaking handles or timers", async () => {
+    let releaseGatewayStart!: (port: number) => void;
+    let gatewayStarted = false;
+    const gatewayStart = vi.fn(
+      () =>
+        new Promise<number>((resolve) => {
+          gatewayStarted = true;
+          releaseGatewayStart = resolve;
+        }),
+    );
+    const gatewayStop = vi.fn(async () => {});
+    const mdnsStart = vi.fn(async () => true);
+    const mdnsStop = vi.fn(async () => {});
+
+    const userData = tempDirectory();
+    const language = new LanguageModule({ systemLanguages: () => ["en-US"] });
+    const module = new MobileCompanionModule({
+      preload: "/preload/mobile-companion.cjs",
+      userData,
+      version: "0.16.20",
+      defaultHostName: "Dev Mac",
+      sessionCookie: async () => "teamhub_session=web_cookie_123",
+      stopTimeoutMs: 25,
+      gatewayFactory: () =>
+        ({
+          start: gatewayStart,
+          stop: gatewayStop,
+          running: () => false,
+          port: () => undefined,
+          activeConnectionsForDevice: () => ({ sse: 0, total: 0 }),
+          revokeDeviceConnections: () => {},
+        }) as unknown as CompanionGateway,
+      mdnsFactory: () =>
+        ({
+          active: vi.fn(() => false),
+          start: mdnsStart,
+          update: vi.fn(),
+          stop: mdnsStop,
+        }) as unknown as MdnsResponder,
+    });
+
+    const host = testHost(
+      [
+        stubModule("Config"),
+        language,
+        stubModule("Status"),
+        stubModule("ComputerDaemon"),
+        stubModule("PowerGuard"),
+        module,
+      ],
+      {
+        serverUrl: "http://127.0.0.1:3000",
+        mobileCompanion: {
+          enabled: true,
+          port: 48213,
+          advertiseMdns: true,
+          tls: false,
+        },
+      },
+    );
+
+    await host.start();
+    module.show();
+    await vi.waitFor(() => expect(gatewayStarted).toBe(true));
+
+    // A pairing command waiting on the pending gateway wakes up cleanly on stop.
+    const pendingPairing = expect(
+      module.runCommand({ op: "pairing.open" }),
+    ).rejects.toThrow(/stopping/i);
+    await host.stop("quit");
+    await pendingPairing;
+
+    expect(fake.theme.listenerCount("updated")).toBe(0);
+    expect(fake.handlers.size).toBe(0);
+    expect(fake.windows.at(-1)?.destroy).toHaveBeenCalledOnce();
+    expect(mdnsStart).not.toHaveBeenCalled();
+
+    // When the late gateway bind eventually resolves after stop(), it is
+    // immediately torn down and never starts mDNS or emits state updates.
+    const emittedAfterStop: string[] = [];
+    host.ctx.bus.on("mobile-companion.changed", () => {
+      emittedAfterStop.push("changed");
+    });
+    releaseGatewayStart(48213);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(gatewayStop).toHaveBeenCalled();
+    expect(mdnsStart).not.toHaveBeenCalled();
+    expect(emittedAfterStop).toEqual([]);
+  });
 });

@@ -196,13 +196,8 @@ export interface AppMenuOptions {
 
 export class AppMenuModule implements Module {
   readonly name = "AppMenu";
-  readonly dependsOn = [
-    "Language",
-    "Updater",
-    "QuickNote",
-    "MobileCompanion",
-    "Diagnostics",
-  ];
+  readonly dependsOn = ["Language", "Updater", "QuickNote", "Diagnostics"];
+  readonly stopDependsOn = ["MobileCompanion"];
   readonly #options: AppMenuOptions;
   #ctx: ModuleContext | undefined;
   readonly #unsubscribe: (() => void)[] = [];
@@ -282,7 +277,7 @@ export class AppMenuModule implements Module {
         },
         newNote: () => ctx.get<QuickNoteModule>("QuickNote").show(),
         mobileCompanion: () =>
-          ctx.get<MobileCompanionModule>("MobileCompanion").show(),
+          this.#optional<MobileCompanionModule>("MobileCompanion")?.show(),
         showLogs: () =>
           void diagnostics.openLogs().catch((error: unknown) =>
             ctx.log.warn("app_menu.diagnostics_failed", {
