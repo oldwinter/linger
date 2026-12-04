@@ -249,8 +249,8 @@ func TestPocketNoteConflictSurvivesRefreshAndReloadLatest(t *testing.T) {
 	if err != nil || len(cachedNotes) == 0 || cachedNotes[0].Body != "My unsaved mobile edit" {
 		t.Fatalf("Refresh overwrote SQLite draft cache: %+v (%v)", cachedNotes, err)
 	}
-	if srv.PocketNotes[0].Text != "Desktop version T2" {
-		t.Fatalf("server text changed unexpectedly: %q", srv.PocketNotes[0].Text)
+	if srv.PocketNoteText(0) != "Desktop version T2" {
+		t.Fatalf("server text changed unexpectedly: %q", srv.PocketNoteText(0))
 	}
 
 	// Clicking "Reload Latest" explicitly resolves conflict with Desktop's text and updates SQLite cache.
@@ -360,8 +360,8 @@ func TestPocketNoteRestartedOfflineConflictPreservesDraftForKeepMine(t *testing.
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if srv.PocketNotes[0].Text != "CRITICAL OFFLINE DRAFT" {
-		t.Fatalf("Keep My Version saved wrong text: got %q, want %q", srv.PocketNotes[0].Text, "CRITICAL OFFLINE DRAFT")
+	if srv.PocketNoteText(0) != "CRITICAL OFFLINE DRAFT" {
+		t.Fatalf("Keep My Version saved wrong text: got %q, want %q", srv.PocketNoteText(0), "CRITICAL OFFLINE DRAFT")
 	}
 }
 
@@ -431,8 +431,8 @@ func TestPocketNoteConflictRefreshDoesNotClobberDesktopOnNextKeystroke(t *testin
 	if st, _ := scr.CurrentPocketState(); st != work.PocketStateConflict {
 		t.Fatalf("Path C regression: typing in conflicted editor cleared conflict (state=%v)", st)
 	}
-	if srv.PocketNotes[0].Text != "Desktop critical edit T2" {
-		t.Fatalf("Path C regression: typing in conflicted editor clobbered Desktop: server=%q", srv.PocketNotes[0].Text)
+	if srv.PocketNoteText(0) != "Desktop critical edit T2" {
+		t.Fatalf("Path C regression: typing in conflicted editor clobbered Desktop: server=%q", srv.PocketNoteText(0))
 	}
 }
 
@@ -483,8 +483,8 @@ func TestPocketNoteEmptyDayPreconditionDetectsConcurrentCreate(t *testing.T) {
 	if st, _ := scr.CurrentPocketState(); st != work.PocketStateConflict {
 		t.Fatalf("expected PocketStateConflict on empty-day race, got %v", st)
 	}
-	if srv.PocketNotes[0].Text != "Desktop created today first" {
-		t.Fatalf("empty-day save blindly overwrote Desktop's first note: server=%q", srv.PocketNotes[0].Text)
+	if srv.PocketNoteText(0) != "Desktop created today first" {
+		t.Fatalf("empty-day save blindly overwrote Desktop's first note: server=%q", srv.PocketNoteText(0))
 	}
 }
 
@@ -843,8 +843,8 @@ func TestPocketNoteRefreshDoesNotAdvanceServerUpdatedAtBeforeUIDrain(t *testing.
 	if st, pending := scr.CurrentPocketState(); st != work.PocketStateConflict || pending != 1 {
 		t.Fatalf("pre-UI-drain Refresh race failed to trigger conflict: state=%v pending=%d", st, pending)
 	}
-	if srv.PocketNotes[0].Text != "Desktop T2 update" {
-		t.Fatalf("pre-UI-drain Refresh race clobbered Desktop T2: server=%q", srv.PocketNotes[0].Text)
+	if srv.PocketNoteText(0) != "Desktop T2 update" {
+		t.Fatalf("pre-UI-drain Refresh race clobbered Desktop T2: server=%q", srv.PocketNoteText(0))
 	}
 
 	// Step 4: Draining UI now must keep the user's dirty draft and conflict banner intact.
@@ -875,7 +875,7 @@ func TestPocketNoteRefreshDoesNotAdvanceServerUpdatedAtBeforeUIDrain(t *testing.
 	scr.SavePocketNoteDraft("Mobile edit on T2 -> T3")
 	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if st, pending := scr.CurrentPocketState(); st == work.PocketStateSaved && pending == 0 && srv.PocketNotes[0].Text == "Mobile edit on T2 -> T3" {
+		if st, pending := scr.CurrentPocketState(); st == work.PocketStateSaved && pending == 0 && srv.PocketNoteText(0) == "Mobile edit on T2 -> T3" {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -889,13 +889,13 @@ func TestPocketNoteRefreshDoesNotAdvanceServerUpdatedAtBeforeUIDrain(t *testing.
 	scr.SavePocketNoteDraft("Mobile follow-up on T3 -> T4")
 	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if st, pending := scr.CurrentPocketState(); st == work.PocketStateSaved && pending == 0 && srv.PocketNotes[0].Text == "Mobile follow-up on T3 -> T4" {
+		if st, pending := scr.CurrentPocketState(); st == work.PocketStateSaved && pending == 0 && srv.PocketNoteText(0) == "Mobile follow-up on T3 -> T4" {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 	if st, pending := scr.CurrentPocketState(); st != work.PocketStateSaved || pending != 0 {
-		t.Fatalf("stale Refresh closure regressed pocketServerUpdatedAt: state=%v pending=%d server=%q", st, pending, srv.PocketNotes[0].Text)
+		t.Fatalf("stale Refresh closure regressed pocketServerUpdatedAt: state=%v pending=%d server=%q", st, pending, srv.PocketNoteText(0))
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -87,6 +88,7 @@ func focusField(t *testing.T, tt *ui.Tester, label string) {
 }
 
 type settingsHarness struct {
+	mu            sync.Mutex
 	srv           *testutil.C2FakeServer
 	cfg           *config.Store
 	store         *state.AppStore
@@ -151,26 +153,38 @@ func newSettingsHarness(t *testing.T, bioKind biometrics.Kind, bioErr error) *se
 		Cache:    cs,
 		TenantID: srv.TenantID,
 		OnOpenConnect: func() {
+			h.mu.Lock()
 			h.connectOpened = true
+			h.mu.Unlock()
 		},
 		OnThemeChanged: func(pref config.ThemePreference) {
+			h.mu.Lock()
 			h.themes = append(h.themes, pref)
+			h.mu.Unlock()
 		},
 		OnBiometricChanged: func(on bool) {
+			h.mu.Lock()
 			h.biometrics = append(h.biometrics, on)
+			h.mu.Unlock()
 		},
 		OnSignOut: func() {
+			h.mu.Lock()
 			h.signedOut = true
+			h.mu.Unlock()
 		},
 		OnClearCache: func(_ context.Context) error {
+			h.mu.Lock()
 			h.cacheCleared = true
+			h.mu.Unlock()
 			return nil
 		},
 		CheckBiometrics: func(_ context.Context) (biometrics.Kind, error) {
 			return h.bioKind, h.bioErr
 		},
 		Share: func(o mygo.ShareOptions) error {
+			h.mu.Lock()
 			h.shared = append(h.shared, o)
+			h.mu.Unlock()
 			return nil
 		},
 	})
@@ -321,6 +335,7 @@ func TestPreferencesPersistenceBiometricOffSubtitleAndInlineCacheError(t *testin
 	store := state.NewAppStore(state.Options{ConfigStore: cfg, DataDir: t.TempDir()})
 	defer store.Disconnect()
 
+	var prefMu sync.Mutex
 	failClear := true
 	var errorToasts []string
 	scr := settings.New(settings.Deps{
@@ -329,13 +344,18 @@ func TestPreferencesPersistenceBiometricOffSubtitleAndInlineCacheError(t *testin
 		Cache:    cs,
 		TenantID: srv.TenantID,
 		OnClearCache: func(ctx context.Context) error {
-			if failClear {
+			prefMu.Lock()
+			shouldFail := failClear
+			prefMu.Unlock()
+			if shouldFail {
 				return errors.New("disk busy")
 			}
 			return cs.Clear(ctx)
 		},
 		ShowErrorToast: func(msg string) {
+			prefMu.Lock()
 			errorToasts = append(errorToasts, msg)
+			prefMu.Unlock()
 		},
 		CheckBiometrics: func(_ context.Context) (biometrics.Kind, error) {
 			return biometrics.FaceID, nil
@@ -392,12 +412,17 @@ func TestPreferencesPersistenceBiometricOffSubtitleAndInlineCacheError(t *testin
 		settle(tt)
 		return tt.HasText("disk busy")
 	})
-	if len(errorToasts) == 0 {
+	prefMu.Lock()
+	toastCount := len(errorToasts)
+	prefMu.Unlock()
+	if toastCount == 0 {
 		t.Fatal("expected OnErrorToast on clear cache failure")
 	}
 
 	// 4. Clear Cache success preserves pending outbox row and announces preserved count.
+	prefMu.Lock()
 	failClear = false
+	prefMu.Unlock()
 	clickOrScroll(t, tt, "Clear Local Cache")
 	clickOrScroll(t, tt, "Clear Cache")
 	waitUntil(t, 5*time.Second, func() bool {
@@ -445,9 +470,15 @@ func TestSettingsExternalConnectionsWebSearchAndVoiceKeysMasked(t *testing.T) {
 	clickOrScroll(t, tt, "Always Ask")
 	waitUntil(t, 2*time.Second, func() bool {
 		settle(tt)
-		return h.srv.ConnAgentGrants["conn_1"][0].WritePolicy == "always_ask"
+		grants := h.srv.ConnAgentGrantSnapshot("conn_1")
+		return len(grants) > 0 && grants[0].WritePolicy == "always_ask"
 	})
 	clickOrScroll(t, tt, "Grant Another Me")
+	waitUntil(t, 2*time.Second, func() bool {
+		settle(tt)
+		grants := h.srv.ConnAgentGrantSnapshot("conn_1")
+		return len(grants) > 1 && grants[1].Granted
+	})
 	// Close agent grants sheet via Escape
 	tt.Key(0, ui.KeyEscape)
 	settle(tt)
@@ -462,8 +493,8 @@ func TestSettingsExternalConnectionsWebSearchAndVoiceKeysMasked(t *testing.T) {
 		settle(tt)
 		return tt.HasText("Saved API key for tavily")
 	})
-	if h.srv.SavedSearchKeys["tavily"] != secretSearchKey {
-		t.Fatalf("server saved search key = %q, want %q", h.srv.SavedSearchKeys["tavily"], secretSearchKey)
+	if got := h.srv.SavedSearchKey("tavily"); got != secretSearchKey {
+		t.Fatalf("server saved search key = %q, want %q", got, secretSearchKey)
 	}
 	joined := strings.Join(tt.Texts(), " ")
 	if strings.Contains(joined, secretSearchKey) {
@@ -480,8 +511,8 @@ func TestSettingsExternalConnectionsWebSearchAndVoiceKeysMasked(t *testing.T) {
 		settle(tt)
 		return tt.HasText("Validated and saved SONIOX key")
 	})
-	if h.srv.SavedVoiceKeys["soniox"] != secretVoiceKey {
-		t.Fatalf("server saved voice key = %q, want %q", h.srv.SavedVoiceKeys["soniox"], secretVoiceKey)
+	if got := h.srv.SavedVoiceKey("soniox"); got != secretVoiceKey {
+		t.Fatalf("server saved voice key = %q, want %q", got, secretVoiceKey)
 	}
 	joinedAfter := strings.Join(tt.Texts(), " ")
 	if strings.Contains(joinedAfter, secretVoiceKey) {
@@ -525,7 +556,10 @@ func TestSettingsProfileInsightsBiometricsThemeAndHostControls(t *testing.T) {
 	clickOrScroll(t, tt, "Clear Cache")
 	waitUntil(t, 2*time.Second, func() bool {
 		tt.Frame()
-		return h.cacheCleared
+		h.mu.Lock()
+		cleared := h.cacheCleared
+		h.mu.Unlock()
+		return cleared
 	})
 
 	// Profile & Insights: Account Profile + Insight Prune
@@ -547,22 +581,34 @@ func TestSettingsProfileInsightsBiometricsThemeAndHostControls(t *testing.T) {
 	h.screen.SelectSection(settings.SectionOverview)
 	tt.Frame()
 	clickOrScroll(t, tt, "Manage Hosts / Pair New Desktop")
-	if !h.connectOpened {
+	h.mu.Lock()
+	opened := h.connectOpened
+	h.mu.Unlock()
+	if !opened {
 		t.Fatal("expected OnOpenConnect callback")
 	}
 	clickOrScroll(t, tt, "Export Diagnostics")
 	waitUntil(t, 2*time.Second, func() bool {
 		tt.Frame()
-		return len(h.shared) == 1
+		h.mu.Lock()
+		n := len(h.shared)
+		h.mu.Unlock()
+		return n == 1
 	})
-	if strings.Contains(h.shared[0].Text, h.srv.ValidToken) {
+	h.mu.Lock()
+	sharedText := h.shared[0].Text
+	h.mu.Unlock()
+	if strings.Contains(sharedText, h.srv.CurrentValidToken()) {
 		t.Fatal("diagnostics leaked bearer token")
 	}
 	clickOrScroll(t, tt, "Unpair / Sign Out")
 	clickOrScroll(t, tt, "Unpair & Sign Out")
 	waitUntil(t, 2*time.Second, func() bool {
 		tt.Frame()
-		return h.signedOut
+		h.mu.Lock()
+		out := h.signedOut
+		h.mu.Unlock()
+		return out
 	})
 }
 

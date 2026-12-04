@@ -19,6 +19,7 @@ import {
 } from "@/components/ui/settings-group";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { externalChannelsMessages as m } from "./external-channels.messages";
@@ -104,6 +105,12 @@ export function AgentExternalChannelsSection({
   const [bindingSigningSecret, setBindingSigningSecret] = useState("");
   const [bindingMirrorOwner, setBindingMirrorOwner] = useState(true);
   const [bindingError, setBindingError] = useState<string | null>(null);
+  const [threadError, setThreadError] = useState<string | null>(null);
+
+  const errorText = (error: unknown) =>
+    error instanceof Error && error.message.trim()
+      ? error.message
+      : t(m.actionFailed);
 
   const askersKey = externalAskersQueryKey(tenantId, agentId);
   const bindingsKey = externalChannelBindingsQueryKey(tenantId, agentId);
@@ -163,6 +170,9 @@ export function AgentExternalChannelsSection({
       setAskerError(null);
       setShowAddAsker(false);
     },
+    onError: (error) => {
+      setAskerError(errorText(error));
+    },
   });
 
   const revokeAsker = useMutation({
@@ -173,7 +183,13 @@ export function AgentExternalChannelsSection({
           { params: { path: { tenantId, agentId, askerId } } },
         ),
       ),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: askersKey }),
+    onSuccess: () => {
+      setAskerError(null);
+      return queryClient.invalidateQueries({ queryKey: askersKey });
+    },
+    onError: (error) => {
+      setAskerError(errorText(error));
+    },
   });
 
   const createBinding = useMutation({
@@ -198,6 +214,9 @@ export function AgentExternalChannelsSection({
       setBindingError(null);
       setShowAddBinding(false);
     },
+    onError: (error) => {
+      setBindingError(errorText(error));
+    },
   });
 
   const toggleBinding = useMutation({
@@ -217,7 +236,13 @@ export function AgentExternalChannelsSection({
           },
         ),
       ),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: bindingsKey }),
+    onSuccess: () => {
+      setBindingError(null);
+      return queryClient.invalidateQueries({ queryKey: bindingsKey });
+    },
+    onError: (error) => {
+      setBindingError(errorText(error));
+    },
   });
 
   const deleteBinding = useMutation({
@@ -228,7 +253,13 @@ export function AgentExternalChannelsSection({
           { params: { path: { tenantId, agentId, bindingId } } },
         ),
       ),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: bindingsKey }),
+    onSuccess: () => {
+      setBindingError(null);
+      return queryClient.invalidateQueries({ queryKey: bindingsKey });
+    },
+    onError: (error) => {
+      setBindingError(errorText(error));
+    },
   });
 
   const leaveThread = useMutation({
@@ -239,7 +270,13 @@ export function AgentExternalChannelsSection({
           { params: { path: { tenantId, agentId, linkId } } },
         ),
       ),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: linksKey }),
+    onSuccess: () => {
+      setThreadError(null);
+      return queryClient.invalidateQueries({ queryKey: linksKey });
+    },
+    onError: (error) => {
+      setThreadError(errorText(error));
+    },
   });
 
   function handleAllowAskerSubmit(event: FormEvent) {
@@ -321,7 +358,11 @@ export function AgentExternalChannelsSection({
             title={t(m.askersTitle)}
           />
           <Button
-            onClick={() => setShowAddAsker((open) => !open)}
+            aria-expanded={showAddAsker}
+            onClick={() => {
+              setAskerError(null);
+              setShowAddAsker((open) => !open);
+            }}
             size="compact"
             tone="secondary"
             type="button"
@@ -342,7 +383,7 @@ export function AgentExternalChannelsSection({
                   {t(m.askerProviderLabel)}
                 </span>
                 <select
-                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   id={`${formId}-ap`}
                   onChange={(e) =>
                     setAskerProvider(e.target.value as ExternalChannelProvider)
@@ -362,7 +403,7 @@ export function AgentExternalChannelsSection({
                   {t(m.askerWorkspaceLabel)}
                 </span>
                 <input
-                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   id={`${formId}-aw`}
                   onChange={(e) => setAskerWorkspace(e.target.value)}
                   placeholder={t(m.askerWorkspacePlaceholder)}
@@ -376,7 +417,7 @@ export function AgentExternalChannelsSection({
                   {t(m.askerUserIdLabel)}
                 </span>
                 <input
-                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   id={`${formId}-au`}
                   onChange={(e) => setAskerUserId(e.target.value)}
                   placeholder={t(m.askerUserIdPlaceholder)}
@@ -390,7 +431,7 @@ export function AgentExternalChannelsSection({
                   {t(m.askerDisplayNameLabel)}
                 </span>
                 <input
-                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   id={`${formId}-an`}
                   onChange={(e) => setAskerDisplayName(e.target.value)}
                   placeholder={t(m.askerDisplayNamePlaceholder)}
@@ -418,8 +459,34 @@ export function AgentExternalChannelsSection({
           </form>
         ) : null}
 
+        {!showAddAsker && askerError ? (
+          <p
+            className="border-t border-border/60 px-3 py-2 text-xs text-app-danger"
+            role="alert"
+          >
+            {askerError}
+          </p>
+        ) : null}
+
         {askersQuery.isLoading ? (
-          <div className="p-3 text-xs text-app-muted">{t(m.askersLoading)}</div>
+          <div className="p-3 text-xs text-app-muted" role="status">
+            {t(m.askersLoading)}
+          </div>
+        ) : askersQuery.isError ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 p-3 text-xs text-app-danger"
+            role="alert"
+          >
+            <span>{t(m.askersLoadError)}</span>
+            <Button
+              onClick={() => void askersQuery.refetch()}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {t(commonMessages.retry)}
+            </Button>
+          </div>
         ) : askers.length === 0 ? (
           <div className="p-3 text-xs text-app-muted">{t(m.askersEmpty)}</div>
         ) : (
@@ -439,7 +506,11 @@ export function AgentExternalChannelsSection({
         <SettingsRow>
           <SettingsRowText title={t(m.bindingsTitle)} />
           <Button
-            onClick={() => setShowAddBinding((open) => !open)}
+            aria-expanded={showAddBinding}
+            onClick={() => {
+              setBindingError(null);
+              setShowAddBinding((open) => !open);
+            }}
             size="compact"
             tone="secondary"
             type="button"
@@ -460,7 +531,7 @@ export function AgentExternalChannelsSection({
                   {t(m.bindingProviderLabel)}
                 </span>
                 <select
-                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   id={`${formId}-bp`}
                   onChange={(e) =>
                     setBindingProvider(
@@ -482,7 +553,7 @@ export function AgentExternalChannelsSection({
                   {t(m.bindingWorkspaceIdLabel)}
                 </span>
                 <input
-                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   id={`${formId}-bw`}
                   onChange={(e) => setBindingWorkspaceId(e.target.value)}
                   placeholder={t(m.bindingWorkspaceIdPlaceholder)}
@@ -496,7 +567,7 @@ export function AgentExternalChannelsSection({
                   {t(m.bindingWorkspaceNameLabel)}
                 </span>
                 <input
-                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   id={`${formId}-bwn`}
                   onChange={(e) => setBindingWorkspaceName(e.target.value)}
                   placeholder={t(m.bindingWorkspaceNamePlaceholder)}
@@ -510,7 +581,7 @@ export function AgentExternalChannelsSection({
                   {t(m.bindingBotIdLabel)}
                 </span>
                 <input
-                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   id={`${formId}-bbid`}
                   onChange={(e) => setBindingBotId(e.target.value)}
                   placeholder={t(m.bindingBotIdPlaceholder)}
@@ -524,7 +595,7 @@ export function AgentExternalChannelsSection({
                   {t(m.bindingBotHandleLabel)}
                 </span>
                 <input
-                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   id={`${formId}-bh`}
                   onChange={(e) => setBindingBotHandle(e.target.value)}
                   placeholder={t(m.bindingBotHandlePlaceholder)}
@@ -538,7 +609,7 @@ export function AgentExternalChannelsSection({
                   {t(m.bindingOwnerUserLabel)}
                 </span>
                 <input
-                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   id={`${formId}-bow`}
                   onChange={(e) => setBindingOwnerUser(e.target.value)}
                   placeholder={t(m.bindingOwnerUserPlaceholder)}
@@ -554,7 +625,7 @@ export function AgentExternalChannelsSection({
               </span>
               <input
                 autoComplete="off"
-                className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 id={`${formId}-bs`}
                 onChange={(e) => setBindingSigningSecret(e.target.value)}
                 placeholder={t(m.bindingSigningSecretPlaceholder)}
@@ -597,9 +668,33 @@ export function AgentExternalChannelsSection({
           </form>
         ) : null}
 
+        {!showAddBinding && bindingError ? (
+          <p
+            className="border-t border-border/60 px-3 py-2 text-xs text-app-danger"
+            role="alert"
+          >
+            {bindingError}
+          </p>
+        ) : null}
+
         {bindingsQuery.isLoading ? (
-          <div className="p-3 text-xs text-app-muted">
+          <div className="p-3 text-xs text-app-muted" role="status">
             {t(m.bindingsLoading)}
+          </div>
+        ) : bindingsQuery.isError ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 p-3 text-xs text-app-danger"
+            role="alert"
+          >
+            <span>{t(m.bindingsLoadError)}</span>
+            <Button
+              onClick={() => void bindingsQuery.refetch()}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {t(commonMessages.retry)}
+            </Button>
           </div>
         ) : bindings.length === 0 ? (
           <div className="p-3 text-xs text-app-muted">{t(m.bindingsEmpty)}</div>
@@ -626,9 +721,32 @@ export function AgentExternalChannelsSection({
         <SettingsRow>
           <SettingsRowText title={t(m.threadsTitle)} />
         </SettingsRow>
+        {threadError ? (
+          <p
+            className="border-t border-border/60 px-3 py-2 text-xs text-app-danger"
+            role="alert"
+          >
+            {threadError}
+          </p>
+        ) : null}
         {linksQuery.isLoading ? (
-          <div className="p-3 text-xs text-app-muted">
+          <div className="p-3 text-xs text-app-muted" role="status">
             {t(m.threadsLoading)}
+          </div>
+        ) : linksQuery.isError ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 p-3 text-xs text-app-danger"
+            role="alert"
+          >
+            <span>{t(m.threadsLoadError)}</span>
+            <Button
+              onClick={() => void linksQuery.refetch()}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {t(commonMessages.retry)}
+            </Button>
           </div>
         ) : links.length === 0 ? (
           <div className="p-3 text-xs text-app-muted">{t(m.threadsEmpty)}</div>
@@ -664,7 +782,7 @@ function AskerRow({
         description={`${providerLabel(asker.provider, t)} · ${asker.workspace_id} · ${asker.external_user_id}`}
         title={label}
       />
-      <div className="flex shrink-0 items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground">
           {asker.status === "active"
             ? t(m.askerStatusActive)
@@ -716,7 +834,7 @@ function BindingRow({
   return (
     <SettingsRow>
       <SettingsRowText description={details} title={workspaceLabel} />
-      <div className="flex shrink-0 items-center gap-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
         <Button
           aria-label={
             binding.enabled
@@ -768,7 +886,7 @@ function ThreadLinkRow({
   return (
     <SettingsRow>
       <SettingsRowText description={origin} title={coords} />
-      <div className="flex shrink-0 items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         {link.muted_at ? (
           <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground">
             {t(m.threadMutedBadge)}
@@ -790,6 +908,8 @@ function ThreadLinkRow({
           <a
             className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
             href={link.deep_link.url}
+            rel="noopener noreferrer"
+            target="_blank"
           >
             <Icon icon={LinkSquare02Icon} size={12} />
             {t(m.openInLinger)}

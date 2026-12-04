@@ -330,7 +330,7 @@ func (s *Screen) viewAgentGrantsSheet(c *ui.Context) {
 					ag := ag
 					ui.Column(c.Key(ag.AgentActorID)).FillWidth().Padding(10, 12).Gap(8).Radius(10).
 						Background(t.Surface).Border(1, t.Border).Children(func() {
-						ui.Row(c).FillWidth().MinHeight(36).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+						ui.Row(c).FillWidth().MinHeight(theme.TouchTarget).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
 							ui.Text(c, ag.AgentDisplayName).FontSize(14).FontWeight(600).TextColor(t.Text)
 							granted := ag.Granted
 							sw := mobile.Switch(c, &granted).Label(i18n.Tf("settings.integrations.grant_a11y", map[string]any{"name": ag.AgentDisplayName}))

@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type FormEvent, useEffect, useId, useState } from "react";
+import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -7,6 +7,7 @@ import { appNames } from "@/features/local-computer/computer-readiness";
 import { RuntimeLogo } from "@/features/local-computer/runtime-logo";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -111,17 +112,43 @@ export function SubscriptionAccountsPanel({
   const viewerIsOwner = query.data?.viewer_is_owner ?? false;
   const canMutate = Boolean(computerId && viewerIsOwner && !disabled);
 
-  const hasActiveCooldown = accounts.some(
-    (acct) => acct.status === "rate_limited" && Boolean(acct.cooldown_until),
+  const activeCooldownRemainingMs = accounts.reduce<number | null>(
+    (minRemaining, acct) => {
+      if (acct.status !== "rate_limited" || !acct.cooldown_until) {
+        return minRemaining;
+      }
+      const targetMs = Date.parse(acct.cooldown_until);
+      if (!Number.isFinite(targetMs)) return minRemaining;
+      const remaining = targetMs - nowMs;
+      if (remaining <= 0) return minRemaining;
+      return minRemaining === null
+        ? remaining
+        : Math.min(minRemaining, remaining);
+    },
+    null,
   );
+  const hasActiveCooldown = activeCooldownRemainingMs !== null;
+  const fastCountdownTick =
+    activeCooldownRemainingMs !== null && activeCooldownRemainingMs < 3_600_000;
+  const hadActiveCooldownRef = useRef(false);
 
   useEffect(() => {
-    if (!hasActiveCooldown) return;
+    if (!hasActiveCooldown) {
+      if (hadActiveCooldownRef.current && computerId) {
+        hadActiveCooldownRef.current = false;
+        void queryClient.invalidateQueries({
+          queryKey: subscriptionAccountsQueryKey(tenantId, computerId),
+        });
+      }
+      return;
+    }
+    hadActiveCooldownRef.current = true;
+    const tickMs = fastCountdownTick ? 1_000 : 30_000;
     const interval = window.setInterval(() => {
       setNowMs(Date.now());
-    }, 30_000);
+    }, tickMs);
     return () => window.clearInterval(interval);
-  }, [hasActiveCooldown]);
+  }, [computerId, fastCountdownTick, hasActiveCooldown, queryClient, tenantId]);
 
   const invalidatePool = () =>
     computerId
@@ -241,7 +268,7 @@ export function SubscriptionAccountsPanel({
   };
 
   return (
-    <div className="rounded-2xl bg-card p-5 shadow-outline">
+    <div className="rounded-2xl bg-card p-4 shadow-outline sm:p-5">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
           <h3 className="text-base font-medium text-foreground">
@@ -253,6 +280,7 @@ export function SubscriptionAccountsPanel({
         </div>
         {canMutate ? (
           <Button
+            aria-expanded={adding}
             disabled={isMutating}
             onClick={() => {
               setFeedbackError(null);
@@ -260,6 +288,7 @@ export function SubscriptionAccountsPanel({
             }}
             size="compact"
             tone={adding ? "secondary" : "primary"}
+            type="button"
           >
             {adding
               ? t(m.subscriptionPoolCancelAdd)
@@ -400,14 +429,22 @@ export function SubscriptionAccountsPanel({
       ) : null}
 
       {query.isLoading ? (
-        <p className="mt-4 text-sm text-muted-foreground">
+        <p className="mt-4 text-sm text-muted-foreground" role="status">
           {t(m.subscriptionPoolLoading)}
         </p>
       ) : query.isError ? (
-        <div className="mt-4">
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
           <FormFeedback tone="danger">
             {t(m.subscriptionPoolLoadFailed)}
           </FormFeedback>
+          <Button
+            onClick={() => void query.refetch()}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {t(commonMessages.retry)}
+          </Button>
         </div>
       ) : accounts.length === 0 ? (
         <p className="mt-4 rounded-xl border border-dashed border-border/70 px-4 py-4 text-sm text-muted-foreground">
@@ -463,7 +500,9 @@ export function SubscriptionAccountsPanel({
                       </div>
                       <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
                         {account.home_dir ? (
-                          <span className="font-mono">{account.home_dir}</span>
+                          <span className="break-all font-mono">
+                            {account.home_dir}
+                          </span>
                         ) : null}
                         <span>
                           {t(m.subscriptionPoolUsageLine, {
@@ -481,7 +520,7 @@ export function SubscriptionAccountsPanel({
                   </div>
 
                   {canMutate ? (
-                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                       {siblings.length > 1 ? (
                         <>
                           <Button
@@ -492,6 +531,7 @@ export function SubscriptionAccountsPanel({
                             onClick={() => reorderAccount(account, -1)}
                             size="compact"
                             tone="ghost"
+                            type="button"
                           >
                             {t(m.subscriptionPoolPriorityUp)}
                           </Button>
@@ -505,6 +545,7 @@ export function SubscriptionAccountsPanel({
                             onClick={() => reorderAccount(account, 1)}
                             size="compact"
                             tone="ghost"
+                            type="button"
                           >
                             {t(m.subscriptionPoolPriorityDown)}
                           </Button>
@@ -518,6 +559,7 @@ export function SubscriptionAccountsPanel({
                           onClick={() => resetMutation.mutate(account.id)}
                           size="compact"
                           tone="secondary"
+                          type="button"
                         >
                           {t(m.subscriptionPoolResetCooldown)}
                         </Button>
@@ -532,6 +574,7 @@ export function SubscriptionAccountsPanel({
                         }
                         size="compact"
                         tone="ghost"
+                        type="button"
                       >
                         {account.enabled
                           ? t(m.subscriptionPoolDisable)
@@ -543,6 +586,7 @@ export function SubscriptionAccountsPanel({
                         onClick={() => deleteMutation.mutate(account.id)}
                         size="compact"
                         tone="ghost"
+                        type="button"
                       >
                         {t(m.subscriptionPoolRemove)}
                       </Button>
@@ -550,7 +594,7 @@ export function SubscriptionAccountsPanel({
                   ) : null}
                 </div>
                 {account.last_error ? (
-                  <p className="rounded-lg bg-muted/45 px-3 py-2 text-xs text-muted-foreground">
+                  <p className="rounded-lg bg-muted/45 px-3 py-2 text-xs text-muted-foreground [overflow-wrap:anywhere]">
                     {account.last_error}
                   </p>
                 ) : null}

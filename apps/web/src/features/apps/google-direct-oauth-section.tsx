@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type FormEvent, useId, useState } from "react";
+import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { useParams } from "react-router";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
@@ -171,6 +171,16 @@ export function GoogleDirectOAuthSection({
   const [validationError, setValidationError] = useState<string | null>(null);
   const [feedbackNotice, setFeedbackNotice] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const clientIdInputId = useId();
   const clientSecretInputId = useId();
@@ -278,12 +288,23 @@ export function GoogleDirectOAuthSection({
   }
 
   async function handleCopyCommand(command: string) {
+    setCopyError(null);
     try {
-      await navigator.clipboard?.writeText(command);
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("clipboard unavailable");
+      }
+      await navigator.clipboard.writeText(command);
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopied(false);
+        copyTimerRef.current = null;
+      }, 2000);
     } catch {
       setCopied(false);
+      setCopyError(t(m.copyFailed));
     }
   }
 
@@ -321,9 +342,14 @@ export function GoogleDirectOAuthSection({
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
           <Button
-            onClick={() => setShowGuide((prev) => !prev)}
+            aria-expanded={showGuide}
+            onClick={() => {
+              setCopyError(null);
+              setShowGuide((prev) => !prev);
+            }}
             size="compact"
             tone="secondary"
+            type="button"
           >
             {t(m.startLocalOAuth)}
           </Button>
@@ -333,6 +359,7 @@ export function GoogleDirectOAuthSection({
             onClick={() => setExpanded((prev) => !prev)}
             size="compact"
             tone="secondary"
+            type="button"
           >
             {expanded ? t(m.configureToggleClose) : t(m.configureToggleOpen)}
           </Button>
@@ -352,6 +379,7 @@ export function GoogleDirectOAuthSection({
             onClick={() => void configQuery.refetch()}
             size="compact"
             tone="secondary"
+            type="button"
           >
             {t(commonMessages.retry)}
           </Button>
@@ -371,6 +399,7 @@ export function GoogleDirectOAuthSection({
             <SetupGuidePanel
               cliCommand={cliCommand}
               copied={copied}
+              copyError={copyError}
               onCopy={() => void handleCopyCommand(cliCommand)}
               redirectPattern={data.loopback_redirect_pattern}
               t={t}
@@ -391,6 +420,9 @@ export function GoogleDirectOAuthSection({
                     {t(m.clientIdLabel)}
                   </label>
                   <input
+                    aria-invalid={
+                      Boolean(validationError) && !currentForm.clientId.trim()
+                    }
                     autoComplete="off"
                     className="mt-1 h-8 w-full rounded-md border border-border bg-background px-2.5 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     id={clientIdInputId}
@@ -438,7 +470,7 @@ export function GoogleDirectOAuthSection({
                   {t(m.authModeLabel)}
                 </label>
                 <select
-                  className="mt-1 h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="mt-1 h-8 w-full rounded-md border border-border bg-background px-2.5 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring sm:w-auto"
                   id={authModeSelectId}
                   onChange={(event) =>
                     updateDraft({
@@ -457,8 +489,13 @@ export function GoogleDirectOAuthSection({
               </div>
 
               <fieldset>
-                <legend className="text-xs font-medium text-foreground">
-                  {t(m.scopesLabel)}
+                <legend className="flex flex-wrap items-center gap-2 text-xs font-medium text-foreground">
+                  <span>{t(m.scopesLabel)}</span>
+                  <span className="font-normal text-muted-foreground">
+                    {t(m.scopesSelectedCount, {
+                      count: currentForm.scopes.length,
+                    })}
+                  </span>
                 </legend>
                 <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {data.available_scopes.map((scope) => {
@@ -518,7 +555,9 @@ export function GoogleDirectOAuthSection({
 
               <div className="flex flex-wrap items-center gap-2">
                 <Button
-                  disabled={saveMutation.isPending}
+                  disabled={
+                    saveMutation.isPending || disconnectMutation.isPending
+                  }
                   size="compact"
                   type="submit"
                 >
@@ -527,7 +566,9 @@ export function GoogleDirectOAuthSection({
                 {data.configured ? (
                   <Button
                     data-voice-risk="confirm"
-                    disabled={disconnectMutation.isPending}
+                    disabled={
+                      disconnectMutation.isPending || saveMutation.isPending
+                    }
                     onClick={() => disconnectMutation.mutate()}
                     size="compact"
                     tone="secondary"
@@ -591,7 +632,9 @@ function TokenHealthRow({
         </span>
       ) : null}
       {config.last_error ? (
-        <span className="text-app-danger">{config.last_error}</span>
+        <span className="text-app-danger [overflow-wrap:anywhere]" role="alert">
+          {config.last_error}
+        </span>
       ) : null}
     </div>
   );
@@ -632,12 +675,14 @@ function ServiceCoexistenceGrid({
 function SetupGuidePanel({
   cliCommand,
   copied,
+  copyError,
   onCopy,
   redirectPattern,
   t,
 }: {
   cliCommand: string;
   copied: boolean;
+  copyError: string | null;
   onCopy: () => void;
   redirectPattern: string;
   t: Translate;
@@ -649,20 +694,25 @@ function SetupGuidePanel({
         <li>{t(m.setupGuideStep1)}</li>
         <li>
           <span>{t(m.setupGuideStep2)} </span>
-          <code className="rounded bg-accent px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+          <code className="break-all rounded bg-accent px-1.5 py-0.5 font-mono text-[11px] text-foreground">
             {redirectPattern}
           </code>
         </li>
         <li>{t(m.setupGuideStep3)}</li>
       </ol>
       <div className="mt-2 flex flex-wrap items-center gap-2">
-        <code className="min-w-0 flex-1 overflow-x-auto rounded bg-accent px-2.5 py-1.5 font-mono text-[11px] text-foreground">
+        <code className="min-w-0 flex-1 overflow-x-auto break-all rounded bg-accent px-2.5 py-1.5 font-mono text-[11px] text-foreground">
           {cliCommand}
         </code>
         <Button onClick={onCopy} size="compact" tone="secondary" type="button">
           {copied ? t(m.copiedCommand) : t(m.copyCommand)}
         </Button>
       </div>
+      {copyError ? (
+        <p className="mt-1.5 text-xs text-app-danger" role="alert">
+          {copyError}
+        </p>
+      ) : null}
     </div>
   );
 }

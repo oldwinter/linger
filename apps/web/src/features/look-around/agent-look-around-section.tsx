@@ -17,6 +17,7 @@ import {
 } from "@/components/ui/settings-group";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { commonMessages } from "@/i18n/common.messages";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 
@@ -259,9 +260,13 @@ export function AgentLookAroundSection({
       setNotice(t(m.savedNotice));
       await queryClient.invalidateQueries({ queryKey: configKey });
     },
-    onError: () => {
+    onError: (err) => {
       setNotice(null);
-      setActionError(t(m.saveError));
+      setActionError(
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : t(m.saveError),
+      );
     },
   });
 
@@ -281,9 +286,13 @@ export function AgentLookAroundSection({
       setNotice(t(m.runDispatched));
       await invalidateAll();
     },
-    onError: () => {
+    onError: (err) => {
       setNotice(null);
-      setActionError(t(m.runFailed));
+      setActionError(
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : t(m.runFailed),
+      );
     },
   });
 
@@ -305,8 +314,12 @@ export function AgentLookAroundSection({
       setActionError(null);
       await invalidateAll();
     },
-    onError: () => {
-      setActionError(t(m.actionFailed));
+    onError: (err) => {
+      setActionError(
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : t(m.actionFailed),
+      );
     },
   });
 
@@ -325,8 +338,12 @@ export function AgentLookAroundSection({
       setActionError(null);
       await invalidateAll();
     },
-    onError: () => {
-      setActionError(t(m.actionFailed));
+    onError: (err) => {
+      setActionError(
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : t(m.actionFailed),
+      );
     },
   });
 
@@ -344,8 +361,12 @@ export function AgentLookAroundSection({
       setActionError(null);
       await invalidateAll();
     },
-    onError: () => {
-      setActionError(t(m.actionFailed));
+    onError: (err) => {
+      setActionError(
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : t(m.actionFailed),
+      );
     },
   });
 
@@ -368,6 +389,16 @@ export function AgentLookAroundSection({
     const activeHoursStart = Number.parseInt(draft.activeHoursStart, 10);
     const activeHoursEnd = Number.parseInt(draft.activeHoursEnd, 10);
     const maxDurationSec = Number.parseInt(draft.maxDurationSec, 10);
+
+    if (
+      Number.isFinite(activeHoursStart) &&
+      Number.isFinite(activeHoursEnd) &&
+      activeHoursStart >= activeHoursEnd
+    ) {
+      setNotice(null);
+      setActionError(t(m.windowRangeError));
+      return;
+    }
 
     updateConfigMutation.mutate({
       cadence_preset: draft.cadencePreset,
@@ -441,9 +472,20 @@ export function AgentLookAroundSection({
           {t(m.loading)}
         </p>
       ) : configQuery.isError || !config || !draft ? (
-        <p className="px-2 py-3 text-xs text-app-danger" role="alert">
-          {t(m.loadError)}
-        </p>
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-app-danger/30 bg-app-danger/8 px-3 py-2 text-xs text-app-danger"
+          role="alert"
+        >
+          <span>{t(m.loadError)}</span>
+          <Button
+            onClick={() => void configQuery.refetch()}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {t(commonMessages.retry)}
+          </Button>
+        </div>
       ) : (
         <>
           {config.last_status === "auto_disabled" ||
@@ -538,7 +580,7 @@ export function AgentLookAroundSection({
                   {t(m.cadenceLabel)}
                 </span>
                 <select
-                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground"
+                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   id={`${formId}-preset`}
                   onChange={(event) =>
                     patchDraft({
@@ -559,7 +601,7 @@ export function AgentLookAroundSection({
                   {t(m.timezoneLabel)}
                 </span>
                 <input
-                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground"
+                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   id={`${formId}-timezone`}
                   onChange={(event) =>
                     patchDraft({ timezone: event.target.value })
@@ -575,7 +617,7 @@ export function AgentLookAroundSection({
                     {t(m.intervalHoursLabel)}
                   </span>
                   <input
-                    className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground"
+                    className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     max={168}
                     min={1}
                     onChange={(event) =>
@@ -592,7 +634,7 @@ export function AgentLookAroundSection({
                   {t(m.maxDurationLabel)}
                 </span>
                 <input
-                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground"
+                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   max={1800}
                   min={60}
                   onChange={(event) =>
@@ -608,7 +650,7 @@ export function AgentLookAroundSection({
                   {t(m.windowStartLabel)}
                 </span>
                 <input
-                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground"
+                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   max={23}
                   min={0}
                   onChange={(event) =>
@@ -624,7 +666,7 @@ export function AgentLookAroundSection({
                   {t(m.windowEndLabel)}
                 </span>
                 <input
-                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground"
+                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   max={24}
                   min={1}
                   onChange={(event) =>
@@ -642,7 +684,7 @@ export function AgentLookAroundSection({
                   {t(m.scopeReposLabel)}
                 </span>
                 <input
-                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground"
+                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   onChange={(event) =>
                     patchDraft({ scopeReposText: event.target.value })
                   }
@@ -656,7 +698,7 @@ export function AgentLookAroundSection({
                   {t(m.scopeChannelsLabel)}
                 </span>
                 <input
-                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground"
+                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   onChange={(event) =>
                     patchDraft({ scopeChannelsText: event.target.value })
                   }
@@ -667,10 +709,13 @@ export function AgentLookAroundSection({
               </label>
             </div>
 
-            <div className="flex items-center justify-between gap-2 pt-1">
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <div className="min-h-4 text-xs">
                 {notice ? (
-                  <span className="text-emerald-700 dark:text-emerald-300">
+                  <span
+                    className="text-emerald-700 dark:text-emerald-300"
+                    role="status"
+                  >
                     {notice}
                   </span>
                 ) : actionError ? (
@@ -709,11 +754,16 @@ export function AgentLookAroundSection({
               </span>
             ) : null}
           </div>
-          <div className="flex flex-wrap gap-1">
+          <div
+            aria-label={t(m.filterGroupLabel)}
+            className="flex flex-wrap gap-1"
+            role="group"
+          >
             {STATUS_FILTERS.map(([key, label]) => (
               <button
+                aria-pressed={statusFilter === key}
                 key={key}
-                className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                className={`min-h-7 rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                   statusFilter === key
                     ? "bg-foreground text-background"
                     : "bg-sidebar-muted/70 text-muted-foreground hover:text-foreground"
@@ -727,10 +777,25 @@ export function AgentLookAroundSection({
           </div>
         </div>
 
-        {suggestionsQuery.isError ? (
-          <p className="px-2 py-3 text-xs text-app-danger" role="alert">
-            {t(m.suggestionsLoadError)}
+        {suggestionsQuery.isLoading ? (
+          <p className="px-2 py-3 text-xs text-muted-foreground" role="status">
+            {t(m.suggestionsLoading)}
           </p>
+        ) : suggestionsQuery.isError ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-app-danger/30 bg-app-danger/8 px-3 py-2 text-xs text-app-danger"
+            role="alert"
+          >
+            <span>{t(m.suggestionsLoadError)}</span>
+            <Button
+              onClick={() => void suggestionsQuery.refetch()}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {t(commonMessages.retry)}
+            </Button>
+          </div>
         ) : items.length === 0 ? (
           <p
             className="rounded-xl border border-dashed border-border/80 px-4 py-6 text-center text-xs text-muted-foreground"
@@ -747,9 +812,12 @@ export function AgentLookAroundSection({
                 openOrdinal += 1;
               }
               const busy =
-                promoteMutation.isPending ||
-                snoozeMutation.isPending ||
-                dismissMutation.isPending;
+                (promoteMutation.isPending &&
+                  promoteMutation.variables === item.id) ||
+                (snoozeMutation.isPending &&
+                  snoozeMutation.variables === item.id) ||
+                (dismissMutation.isPending &&
+                  dismissMutation.variables === item.id);
               const workItemNumber = promotedNumbers[item.id];
               return (
                 <li

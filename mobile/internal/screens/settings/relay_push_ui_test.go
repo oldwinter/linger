@@ -2,6 +2,7 @@ package settings_test
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 
 	"github.com/egoist/mygo/plugins/biometrics"
@@ -41,10 +42,14 @@ func TestSettingsRelayOverviewAndPushPreferencesCardBilingual(t *testing.T) {
 		}
 		_ = cfgStore.SetActiveHost("relay_settings_host")
 
+		var storeNotifies atomic.Int32
 		store := state.NewAppStore(state.Options{
 			ConfigStore:      cfgStore,
 			DataDir:          t.TempDir(),
 			LanguageOverride: &lang,
+			OnNotify: func() {
+				storeNotifies.Add(1)
+			},
 		})
 		scr := settings.New(settings.Deps{
 			Store: store,
@@ -76,6 +81,13 @@ func TestSettingsRelayOverviewAndPushPreferencesCardBilingual(t *testing.T) {
 		}
 		if !tt.HasText(i18n.T("settings.relay.title")) {
 			t.Errorf("locale %s: expected Relay & Background Push card in Preferences", lang)
+		}
+
+		// Store.Notify fallback: switching section invokes Store OnNotify even when Screen.Deps.OnNotify is nil.
+		before := storeNotifies.Load()
+		scr.SelectSection(settings.SectionOverview)
+		if storeNotifies.Load() <= before {
+			t.Errorf("locale %s: expected Settings screen enqueueUI to fall back to Store.Notify()", lang)
 		}
 		store.Disconnect()
 	}

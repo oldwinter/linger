@@ -115,6 +115,90 @@ describe("CollaborationPanel Live Topology View", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open Agent profile" }));
     expect(onOpenProfile).toHaveBeenCalledWith(coordinatorId);
 
+    // Keyboard navigation moves focus/selection across nodes and Escape clears selection.
+    leadButton.focus();
+    fireEvent.keyDown(leadButton, { key: "ArrowRight" });
+    const verifierButton = screen.getByRole("button", {
+      name: /Verifier Bot · Room Agent · Idle/i,
+    });
+    expect(verifierButton).toHaveAttribute("aria-pressed", "true");
+    fireEvent.keyDown(verifierButton, { key: "Escape" });
+    expect(verifierButton).toHaveAttribute("aria-pressed", "false");
+
+    // Edge-kind legend renders alongside status dots.
+    expect(screen.getByText("Handoff")).toBeInTheDocument();
+    expect(screen.getByText("Report")).toBeInTheDocument();
+    expect(screen.getByText("Sponsor")).toBeInTheDocument();
+
+    queryClient.clear();
+  });
+
+  it("shows a non-blocking alert with retry when live telemetry fails to load", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let failWorkItems = true;
+    runtime.server.on("GET", "/v0/rooms/{roomId}/team-md", () => seedTeamMd);
+    runtime.server.on("GET", "/v0/rooms/{roomId}/background-tasks", () => ({
+      items: [],
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/work-items", () => {
+      if (failWorkItems) {
+        return new Response(JSON.stringify({ message: "timeout" }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return { items: [], page: { has_more: false } };
+    });
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+      generated_at: "2026-12-04T10:00:00Z",
+      counts: { needs_you: 0, waiting: 0, snoozed: 0 },
+      decisions: [],
+      waiting_work_items: [],
+      herdr_terminals: [],
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <CollaborationPanel
+            actors={[
+              {
+                id: seedTeamMd.orchestrator.actor_id,
+                tenant_id: "tenant-1",
+                kind: "agent",
+                display_name: "Codex Lead",
+              },
+            ]}
+            hidden={false}
+            roomId="room-1"
+            tenantId="tenant-1"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByText(seedTeamMd.task_goal);
+    fireEvent.click(screen.getByRole("tab", { name: "Live topology" }));
+    expect(
+      await screen.findByText(
+        "Live task or approval overlay could not be refreshed.",
+      ),
+    ).toBeInTheDocument();
+
+    failWorkItems = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByText(
+          "Live task or approval overlay could not be refreshed.",
+        ),
+      ).not.toBeInTheDocument(),
+    );
+
     queryClient.clear();
   });
 });

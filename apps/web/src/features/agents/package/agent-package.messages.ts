@@ -15,6 +15,8 @@ export const agentPackageMessages = defineMessages("agentPackage", {
     "Validates archive safety and previews everything that will be imported or stripped before creating an Agent.",
   backToTemplates: "Back to templates",
   selectAgentLabel: "Agent to export",
+  loadingAgents: "Loading Sponsor-owned Agents…",
+  loadAgentsError: "Could not load Agents for export.",
   noExportableAgents: "No Sponsor-owned Agents are available to export yet.",
   includeMemory: "Include curated working memory (MEMORY.md)",
   includeSkills: "Include bound Skill packages",

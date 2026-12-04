@@ -42,9 +42,15 @@ export function ExternalAccessRequestDecisionView({
 }) {
   const t = useT();
   const externalHref = safeHttpUrl(view.external_url);
-  const workspaceLabel = view.workspace_name
-    ? `${view.workspace_name} (${view.workspace_id})`
-    : view.workspace_id;
+  const workspaceLabel =
+    view.workspace_name && view.workspace_name !== view.workspace_id
+      ? `${view.workspace_name} (${view.workspace_id})`
+      : view.workspace_name || view.workspace_id;
+  const requesterLabel =
+    view.external_display_name &&
+    view.external_display_name !== view.external_user_id
+      ? `${view.external_display_name} (${view.external_user_id})`
+      : view.external_display_name || view.external_user_id;
   const threadCoords = [view.channel_id, view.thread_id]
     .filter(Boolean)
     .join(" · ");
@@ -55,9 +61,7 @@ export function ExternalAccessRequestDecisionView({
         <dt className="font-medium text-app-body">
           {t(m.accessRequestRequesterLabel)}
         </dt>
-        <dd className="[overflow-wrap:anywhere]">
-          {view.external_display_name} ({view.external_user_id})
-        </dd>
+        <dd className="[overflow-wrap:anywhere]">{requesterLabel}</dd>
         <dt className="font-medium text-app-body">
           {t(m.accessRequestProviderLabel)}
         </dt>

@@ -352,5 +352,12 @@ describe("GoogleDirectOAuthSection", () => {
     expect(
       await screen.findByText("Enter a Google Cloud OAuth Client ID."),
     ).toBeVisible();
+    expect(clientIdInput).toHaveAttribute("aria-invalid", "true");
+    expect(screen.getByText("1 scope selected")).toBeVisible();
+
+    const guideBtn = screen.getByRole("button", { name: "Start local OAuth" });
+    expect(guideBtn).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(guideBtn);
+    expect(guideBtn).toHaveAttribute("aria-expanded", "true");
   });
 });

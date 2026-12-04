@@ -661,7 +661,17 @@ func (s *Screen) viewRelayAndPushCard(c *ui.Context) {
 				nextRoute = config.RoutePreferenceRelay
 			}
 			go func(id, r string) {
-				_ = s.deps.Store.SetHostPreferredRoute(context.Background(), id, r)
+				if err := s.deps.Store.SetHostPreferredRoute(context.Background(), id, r); err != nil {
+					presented := api.PresentError(err)
+					s.enqueueUI(func() {
+						s.prefsError = presented
+						s.errorToast(presented)
+					})
+					return
+				}
+				s.enqueueUI(func() {
+					s.prefsError = ""
+				})
 			}(ah.ID, nextRoute)
 		}
 
@@ -685,21 +695,21 @@ func (s *Screen) viewRelayAndPushCard(c *ui.Context) {
 		})
 
 		if pushOn {
-			ui.Row(c).FillWidth().MinHeight(40).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+			ui.Row(c).FillWidth().MinHeight(theme.TouchTarget).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 				ui.Text(c, i18n.T("settings.push.decisions_label")).FontSize(13).TextColor(t.Text).Grow(1).Basis(0)
 				sw := mobile.Switch(c, &decisionsOn).Label(i18n.T("settings.push.decisions_a11y"))
 				if sw.Changed() {
 					s.syncHostPushAsync(ah.ID, pushOn, repliesOn, decisionsOn, whenActiveOn, s.pushServiceDraft, "")
 				}
 			})
-			ui.Row(c).FillWidth().MinHeight(40).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+			ui.Row(c).FillWidth().MinHeight(theme.TouchTarget).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 				ui.Text(c, i18n.T("settings.push.replies_label")).FontSize(13).TextColor(t.Text).Grow(1).Basis(0)
 				sw := mobile.Switch(c, &repliesOn).Label(i18n.T("settings.push.replies_a11y"))
 				if sw.Changed() {
 					s.syncHostPushAsync(ah.ID, pushOn, repliesOn, decisionsOn, whenActiveOn, s.pushServiceDraft, "")
 				}
 			})
-			ui.Row(c).FillWidth().MinHeight(40).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+			ui.Row(c).FillWidth().MinHeight(theme.TouchTarget).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 				ui.Text(c, i18n.T("settings.push.when_active_label")).FontSize(13).TextColor(t.Text).Grow(1).Basis(0)
 				sw := mobile.Switch(c, &whenActiveOn).Label(i18n.T("settings.push.when_active_a11y"))
 				if sw.Changed() {

@@ -537,10 +537,72 @@ func (s *C2FakeServer) NewClient() (*api.Client, error) {
 	return api.NewClient(api.ClientConfig{
 		BaseURL:        s.URL,
 		Mode:           api.AuthModeCompanion,
-		Token:          s.ValidToken,
+		Token:          s.CurrentValidToken(),
 		TLSFingerprint: s.Fingerprint,
 		AllowPlainHTTP: !s.TLS,
 	})
+}
+
+// CurrentValidToken returns the active bearer token with mutex synchronization.
+func (s *C2FakeServer) CurrentValidToken() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ValidToken
+}
+
+// ConnAgentGrantSnapshot returns a cloned slice of agent grants for connID with mutex synchronization.
+func (s *C2FakeServer) ConnAgentGrantSnapshot(connID string) []api.ExternalConnectionAgentAccess {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]api.ExternalConnectionAgentAccess(nil), s.ConnAgentGrants[connID]...)
+}
+
+// SavedSearchKey returns the stored web search API key for backendID with mutex synchronization.
+func (s *C2FakeServer) SavedSearchKey(backendID string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.SavedSearchKeys[backendID]
+}
+
+// SavedVoiceKey returns the stored voice provider API key for provider with mutex synchronization.
+func (s *C2FakeServer) SavedVoiceKey(provider string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.SavedVoiceKeys[provider]
+}
+
+// WorkItemCommentsSnapshot returns a cloned slice of comments for workItemID with mutex synchronization.
+func (s *C2FakeServer) WorkItemCommentsSnapshot(workItemID string) []api.WorkItemComment {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	src := s.WorkItemComments[workItemID]
+	out := make([]api.WorkItemComment, len(src))
+	copy(out, src)
+	return out
+}
+
+// PocketNoteText returns the text of PocketNotes[index] with mutex synchronization, or "" if out of range.
+func (s *C2FakeServer) PocketNoteText(index int) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if index < 0 || index >= len(s.PocketNotes) {
+		return ""
+	}
+	return s.PocketNotes[index].Text
+}
+
+// SetFailPocketNotePut updates FailPocketNotePut with mutex synchronization.
+func (s *C2FakeServer) SetFailPocketNotePut(fail bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.FailPocketNotePut = fail
+}
+
+// SetRoutineSaveGate updates RoutineSaveGate with mutex synchronization.
+func (s *C2FakeServer) SetRoutineSaveGate(gate chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.RoutineSaveGate = gate
 }
 
 // PushVoiceSSE pushes a live frame to active /v0/voice-sessions/:id/events/stream subscribers.
@@ -858,6 +920,7 @@ func (s *C2FakeServer) ServeC2Route(w http.ResponseWriter, r *http.Request) bool
 	case p == "/v0/tenants/"+s.TenantID+"/me/proactive-rules" && r.Method == http.MethodGet:
 		s.mu.Lock()
 		book := s.ProactiveRules
+		book.Rules = append([]api.ProactiveRule(nil), s.ProactiveRules.Rules...)
 		s.mu.Unlock()
 		writeJSON(w, http.StatusOK, book)
 	case strings.HasPrefix(p, "/v0/tenants/"+s.TenantID+"/me/proactive-rules/"):
@@ -912,6 +975,7 @@ func (s *C2FakeServer) ServeC2Route(w http.ResponseWriter, r *http.Request) bool
 	case p == "/v0/web-search/backends" && r.Method == http.MethodGet:
 		s.mu.Lock()
 		ws := s.WebSearch
+		ws.Backends = append([]api.WebSearchBackend(nil), s.WebSearch.Backends...)
 		s.mu.Unlock()
 		writeJSON(w, http.StatusOK, ws)
 	case strings.HasPrefix(p, "/v0/web-search/backends/") && strings.HasSuffix(p, "/key"):
@@ -921,6 +985,18 @@ func (s *C2FakeServer) ServeC2Route(w http.ResponseWriter, r *http.Request) bool
 	case p == "/v0/tenants/"+s.TenantID+"/voice-media-policy" && r.Method == http.MethodGet:
 		s.mu.Lock()
 		vp := s.VoicePolicy
+		if vp.SonioxKey != nil {
+			cp := *vp.SonioxKey
+			vp.SonioxKey = &cp
+		}
+		if vp.XaiKey != nil {
+			cp := *vp.XaiKey
+			vp.XaiKey = &cp
+		}
+		if vp.LiveEnabled != nil {
+			cp := *vp.LiveEnabled
+			vp.LiveEnabled = &cp
+		}
 		s.mu.Unlock()
 		writeJSON(w, http.StatusOK, vp)
 	case strings.HasPrefix(p, "/v0/voice-provider-keys/") && r.Method == http.MethodPut:
@@ -1990,7 +2066,7 @@ func (s *C2FakeServer) handleExternalConnMutation(w http.ResponseWriter, r *http
 			WritePolicy *string `json:"write_policy"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		grants := s.ConnAgentGrants[connID]
+		grants := append([]api.ExternalConnectionAgentAccess(nil), s.ConnAgentGrants[connID]...)
 		for i := range grants {
 			if grants[i].AgentActorID == actorID {
 				grants[i].Granted = req.Granted

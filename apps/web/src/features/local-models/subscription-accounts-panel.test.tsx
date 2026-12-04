@@ -335,4 +335,37 @@ describe("SubscriptionAccountsPanel", () => {
       screen.queryByRole("button", { name: "Remove" }),
     ).not.toBeInTheDocument();
   });
+
+  it("renders retry action on load error and toggles aria-expanded on Add account", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let failGet = true;
+    runtime.server.on("GET", collectionPath, () => {
+      if (failGet) {
+        return new Response(JSON.stringify({ message: "unavailable" }), {
+          status: 503,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return buildPoolView([], true);
+    });
+
+    renderPanel(runtime);
+
+    expect(
+      await screen.findByText(/Couldn't load the subscription account pool/i),
+    ).toBeInTheDocument();
+
+    failGet = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByText(/No extra subscription profiles yet/i),
+    ).toBeInTheDocument();
+
+    const addBtn = screen.getByRole("button", { name: "Add account" });
+    expect(addBtn).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(addBtn);
+    expect(
+      screen.getAllByRole("button", { name: "Cancel" })[0],
+    ).toHaveAttribute("aria-expanded", "true");
+  });
 });

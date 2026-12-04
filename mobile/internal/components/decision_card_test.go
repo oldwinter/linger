@@ -616,4 +616,52 @@ func TestExternalAccessRequestDecisionCardRenderActionsSanitizationAndError(t *t
 	if !ttZh.HasText(wantGrantZh) || !ttZh.HasText(wantDeclineZh) {
 		t.Fatalf("expected zh-Hans Grant/Decline labels (%q / %q), texts=%v", wantGrantZh, wantDeclineZh, ttZh.Texts())
 	}
+
+	// Safe HTTPS ExternalURL renders an Open source thread button; unsafe scheme is omitted.
+	i18n.SetPreference(config.LanguageEN)
+	withSafeURL := zhCard
+	withSafeURL.DecisionID = "dec_ext_url_ok"
+	withSafeURL.ExternalAccessRequest = rawJSON(api.ExternalAccessRequestDecisionView{
+		Prompt:              "Allow Bob?",
+		AgentActorID:        "ag_1",
+		AgentDisplayName:    "Scout",
+		Provider:            "github",
+		WorkspaceID:         "acme/core",
+		ExternalUserID:      "bob",
+		ExternalDisplayName: "Bob",
+		ExternalURL:         "https://github.com/acme/core/pull/9",
+	})
+	ttSafe := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ui.Column(c).FillWidth().Padding(10, 10).Children(func() {
+			components.DecisionCardView(c, "room_1", "Room", withSafeURL, &components.DecisionCardState{}, components.DecisionCardCallbacks{})
+		})
+	}, testutil.StandardMobileViewports[1])
+	ttSafe.Frame()
+	if !ttSafe.HasText("Open source thread") {
+		t.Fatalf("expected Open source thread CTA for https ExternalURL, texts=%v", ttSafe.Texts())
+	}
+
+	withUnsafeURL := zhCard
+	withUnsafeURL.DecisionID = "dec_ext_url_bad"
+	withUnsafeURL.ExternalAccessRequest = rawJSON(api.ExternalAccessRequestDecisionView{
+		Prompt:              "Allow Bob?",
+		AgentActorID:        "ag_1",
+		AgentDisplayName:    "Scout",
+		Provider:            "github",
+		WorkspaceID:         "acme/core",
+		ExternalUserID:      "bob",
+		ExternalDisplayName: "Bob",
+		ExternalURL:         "javascript:alert(1)",
+	})
+	ttUnsafe := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ui.Column(c).FillWidth().Padding(10, 10).Children(func() {
+			components.DecisionCardView(c, "room_1", "Room", withUnsafeURL, &components.DecisionCardState{}, components.DecisionCardCallbacks{})
+		})
+	}, testutil.StandardMobileViewports[1])
+	ttUnsafe.Frame()
+	if ttUnsafe.HasText("Open source thread") {
+		t.Fatalf("unsafe javascript ExternalURL must not render Open source thread button, texts=%v", ttUnsafe.Texts())
+	}
 }
