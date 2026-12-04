@@ -15,6 +15,8 @@ const advanceTaskExecutionStatus = `-- name: AdvanceTaskExecutionStatus :one
 UPDATE work_items
 SET state=$1::text,
     resolution=$2::text,
+    wait_reason=CASE WHEN $1::text='waiting' THEN wait_reason ELSE NULL END,
+    wake_source=CASE WHEN $1::text='waiting' THEN wake_source ELSE NULL END,
     task_execution_status=$3::text,
     task_execution_reason_code=$4::text,
     task_execution_revision=task_execution_revision+1,
@@ -26,7 +28,7 @@ WHERE id=$5::text
   AND task_execution_revision=$8::bigint
   AND task_control_revision=$9::bigint
   AND task_execution_status=$10::text
-RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version, created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at, task_source_key, task_execution_generation, task_execution_status, task_execution_revision, task_execution_reason_code, task_desired_control, task_control_revision, task_control_settled_revision, task_control_outcome, task_control_source_kind, task_control_source_id, task_control_requested_by_actor_id, task_control_requested_at, task_control_payload, task_execution_updated_at, task_next_reconcile_at, task_worker_id, task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet
+RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version, created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at, task_source_key, task_execution_generation, task_execution_status, task_execution_revision, task_execution_reason_code, task_desired_control, task_control_revision, task_control_settled_revision, task_control_outcome, task_control_source_kind, task_control_source_id, task_control_requested_by_actor_id, task_control_requested_at, task_control_payload, task_execution_updated_at, task_next_reconcile_at, task_worker_id, task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet, wait_reason, wake_source, snoozed_until, external_links
 `
 
 type AdvanceTaskExecutionStatusParams struct {
@@ -93,6 +95,10 @@ func (q *Queries) AdvanceTaskExecutionStatus(ctx context.Context, arg AdvanceTas
 		&i.TaskLeaseGeneration,
 		&i.TaskLeaseExpiresAt,
 		&i.Quiet,
+		&i.WaitReason,
+		&i.WakeSource,
+		&i.SnoozedUntil,
+		&i.ExternalLinks,
 	)
 	return i, err
 }
@@ -1172,6 +1178,8 @@ const promoteTaskToManagedExecution = `-- name: PromoteTaskToManagedExecution :o
 UPDATE work_items
 SET state=$1::text,
     resolution=NULL,
+    wait_reason=CASE WHEN $1::text='waiting' THEN wait_reason ELSE NULL END,
+    wake_source=CASE WHEN $1::text='waiting' THEN wake_source ELSE NULL END,
     task_source_key=$2::text,
     quiet=$3::boolean,
     task_execution_generation=$4::bigint,
@@ -1189,7 +1197,7 @@ WHERE id=$7::text
   AND tenant_id=$8::text
   AND kind='task'
   AND task_execution_generation IS NULL
-RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version, created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at, task_source_key, task_execution_generation, task_execution_status, task_execution_revision, task_execution_reason_code, task_desired_control, task_control_revision, task_control_settled_revision, task_control_outcome, task_control_source_kind, task_control_source_id, task_control_requested_by_actor_id, task_control_requested_at, task_control_payload, task_execution_updated_at, task_next_reconcile_at, task_worker_id, task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet
+RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version, created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at, task_source_key, task_execution_generation, task_execution_status, task_execution_revision, task_execution_reason_code, task_desired_control, task_control_revision, task_control_settled_revision, task_control_outcome, task_control_source_kind, task_control_source_id, task_control_requested_by_actor_id, task_control_requested_at, task_control_payload, task_execution_updated_at, task_next_reconcile_at, task_worker_id, task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet, wait_reason, wake_source, snoozed_until, external_links
 `
 
 type PromoteTaskToManagedExecutionParams struct {
@@ -1252,6 +1260,10 @@ func (q *Queries) PromoteTaskToManagedExecution(ctx context.Context, arg Promote
 		&i.TaskLeaseGeneration,
 		&i.TaskLeaseExpiresAt,
 		&i.Quiet,
+		&i.WaitReason,
+		&i.WakeSource,
+		&i.SnoozedUntil,
+		&i.ExternalLinks,
 	)
 	return i, err
 }

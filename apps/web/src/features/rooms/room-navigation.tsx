@@ -31,6 +31,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { dashboardPath } from "@/features/work-items/work-item-routes";
 
+import { useNeedsYouInbox } from "./action-center/use-needs-you-inbox";
 import { navigationMessages } from "./room-navigation.messages";
 import { useRoomActivity } from "./use-room-activity";
 
@@ -138,7 +139,10 @@ export function RoomNavigation({
     tenant.id,
     (roomNavigationVisible || actionCenterOpen) && rooms.length > 0,
   );
-  const liveOpsCount = countLiveOpsRooms(rooms, runningRoomIds, failedRoomIds);
+  const needsYouInbox = useNeedsYouInbox(tenant.id, Boolean(tenant.id));
+  const liveOpsCount =
+    countLiveOpsRooms(rooms, runningRoomIds, failedRoomIds) +
+    needsYouInbox.data.counts.needs_you;
   return (
     <NavigationDrawer
       ariaLabel={t(navigationMessages.roomNavigation)}
@@ -275,7 +279,10 @@ export function RoomNavigation({
               active={actionCenterOpen}
               count={liveOpsCount}
               expanded={railExpanded}
-              hasRunning={runningRoomIds.length > 0}
+              hasRunning={
+                runningRoomIds.length > 0 &&
+                needsYouInbox.data.counts.needs_you === 0
+              }
               onClick={() => setActionCenterOpen((open) => !open)}
             />
             <RailSearchButton
@@ -289,6 +296,7 @@ export function RoomNavigation({
           {actionCenterOpen ? (
             <Suspense fallback={null}>
               <ActionCenterDrawer
+                currentActorId={actorId}
                 failedRoomIds={failedRoomIds}
                 onClose={() => setActionCenterOpen(false)}
                 onNavigate={onCloseMobile}

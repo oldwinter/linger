@@ -64,6 +64,9 @@ func (a *App) createAgentWorkItem(c *gin.Context) {
 	if request.OriginRoomId != nil {
 		input.OriginRoomID = *request.OriginRoomId
 	}
+	if request.ExternalLinks != nil {
+		input.ExternalLinks = internalExternalLinksToDomain(*request.ExternalLinks)
+	}
 	result, err := a.workItems.CreateForAgent(c.Request.Context(), c.Param("agentId"), key, input)
 	if a.writeWorkItemError(c, "create Agent Work Item", err) {
 		return
@@ -89,7 +92,12 @@ func (a *App) transitionAgentWorkItem(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Agent Work Item transition is invalid")
 		return
 	}
-	input := workitem.TransitionInput{ExpectedVersion: request.ExpectedVersion, State: string(request.State)}
+	input := workitem.TransitionInput{
+		ExpectedVersion: request.ExpectedVersion,
+		State:           string(request.State),
+		WaitReason:      request.WaitReason,
+		WakeSource:      request.WakeSource,
+	}
 	if request.Resolution != nil {
 		value := string(*request.Resolution)
 		input.Resolution = &value
@@ -228,6 +236,21 @@ func agentWorkItemModel(item workitem.Item) teamhubinternal.AgentWorkItem {
 		value := teamhubinternal.WorkItemResolution(*item.Resolution)
 		model.Resolution = &value
 	}
+	model.WaitReason = item.WaitReason
+	model.WakeSource = item.WakeSource
+	model.SnoozedUntil = item.SnoozedUntil
+	externalLinks := make([]teamhubinternal.WorkItemExternalLink, 0, len(item.ExternalLinks))
+	for _, link := range item.ExternalLinks {
+		externalLinks = append(externalLinks, teamhubinternal.WorkItemExternalLink{
+			Kind:    teamhubinternal.WorkItemExternalLinkKind(link.Kind),
+			Label:   link.Label,
+			Url:     optionalNonEmptyString(link.URL),
+			Ref:     optionalNonEmptyString(link.Ref),
+			Status:  optionalNonEmptyString(link.Status),
+			Summary: optionalNonEmptyString(link.Summary),
+		})
+	}
+	model.ExternalLinks = &externalLinks
 	model.OriginRoomId = agentIDPointer(item.OriginRoomID)
 	model.OriginMessageId = agentIDPointer(item.OriginMessageID)
 	model.WorkRoomId = agentIDPointer(item.WorkRoomID)
@@ -237,6 +260,30 @@ func agentWorkItemModel(item workitem.Item) teamhubinternal.AgentWorkItem {
 
 func agentActorModel(actor workitem.Actor) teamhubinternal.AgentActorRef {
 	return teamhubinternal.AgentActorRef{Id: actor.ID, Kind: teamhubinternal.ActorKind(actor.Kind), DisplayName: actor.DisplayName}
+}
+
+func internalExternalLinksToDomain(links []teamhubinternal.WorkItemExternalLink) []workitem.ExternalLink {
+	values := make([]workitem.ExternalLink, 0, len(links))
+	for _, link := range links {
+		item := workitem.ExternalLink{
+			Kind:  string(link.Kind),
+			Label: link.Label,
+		}
+		if link.Url != nil {
+			item.URL = *link.Url
+		}
+		if link.Ref != nil {
+			item.Ref = *link.Ref
+		}
+		if link.Status != nil {
+			item.Status = *link.Status
+		}
+		if link.Summary != nil {
+			item.Summary = *link.Summary
+		}
+		values = append(values, item)
+	}
+	return values
 }
 
 func agentCommentInput(body string, segments []teamhubinternal.WorkItemCommentSegment) (workitem.CommentInput, error) {

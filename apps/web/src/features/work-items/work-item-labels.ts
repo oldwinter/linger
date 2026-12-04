@@ -14,6 +14,7 @@ const workItemStateMessages: Record<
   in_progress: m.stateInProgress,
   open: m.stateOpen,
   resolved: m.stateResolved,
+  waiting: m.stateWaiting,
 };
 
 const workItemPriorityMessages: Record<
@@ -40,6 +41,7 @@ export const workItemStateLabels: Record<TeamHubWorkItem["state"], string> = {
   in_progress: "In progress",
   open: "Open",
   resolved: "Resolved",
+  waiting: "Waiting",
 };
 
 /** The state chip's label, with the resolution that closed a resolved Item. */

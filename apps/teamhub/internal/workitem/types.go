@@ -46,6 +46,17 @@ type TaskExecutionSummary struct {
 	ExecutionUpdatedAt     time.Time `json:"execution_updated_at"`
 }
 
+// ExternalLink describes an external artifact or session linked to a Work Item.
+type ExternalLink struct {
+	Kind    string `json:"kind"`
+	Label   string `json:"label"`
+	URL     string `json:"url,omitempty"`
+	Ref     string `json:"ref,omitempty"`
+	Status  string `json:"status,omitempty"`
+	Summary string `json:"summary,omitempty"`
+}
+
+// Item is the canonical projection of a Work Item returned by TeamHub services.
 type Item struct {
 	ID                   string                `json:"id"`
 	TenantID             string                `json:"tenant_id"`
@@ -57,6 +68,10 @@ type Item struct {
 	Priority             string                `json:"priority"`
 	State                string                `json:"state"`
 	Resolution           *string               `json:"resolution,omitempty"`
+	WaitReason           *string               `json:"wait_reason,omitempty"`
+	WakeSource           *string               `json:"wake_source,omitempty"`
+	SnoozedUntil         *time.Time            `json:"snoozed_until,omitempty"`
+	ExternalLinks        []ExternalLink        `json:"external_links"`
 	Version              int64                 `json:"version"`
 	CreatedBy            Actor                 `json:"created_by"`
 	UpdatedBy            Actor                 `json:"updated_by"`
@@ -100,29 +115,40 @@ type ListFilter struct {
 	IncludeArchived bool
 }
 
+// CreateInput defines fields accepted when creating a Work Item.
 type CreateInput struct {
-	Kind                string   `json:"kind"`
-	Title               string   `json:"title"`
-	Description         string   `json:"description"`
-	ReferencedActorIDs  []string `json:"referenced_actor_ids"`
-	Priority            string   `json:"priority"`
-	AssigneeActorIDs    []string `json:"assignee_actor_ids"`
-	AssigneeActorIDsSet bool     `json:"-"`
-	OriginRoomID        string   `json:"origin_room_id,omitempty"`
+	Kind                string         `json:"kind"`
+	Title               string         `json:"title"`
+	Description         string         `json:"description"`
+	ReferencedActorIDs  []string       `json:"referenced_actor_ids"`
+	Priority            string         `json:"priority"`
+	AssigneeActorIDs    []string       `json:"assignee_actor_ids"`
+	AssigneeActorIDsSet bool           `json:"-"`
+	OriginRoomID        string         `json:"origin_room_id,omitempty"`
+	ExternalLinks       []ExternalLink `json:"external_links,omitempty"`
 }
 
+// UpdateInput defines mutable metadata fields accepted when updating a Work Item.
 type UpdateInput struct {
-	ExpectedVersion    int64     `json:"expected_version"`
-	Title              *string   `json:"title,omitempty"`
-	Description        *string   `json:"description,omitempty"`
-	ReferencedActorIDs *[]string `json:"referenced_actor_ids,omitempty"`
-	Priority           *string   `json:"priority,omitempty"`
+	ExpectedVersion    int64           `json:"expected_version"`
+	Title              *string         `json:"title,omitempty"`
+	Description        *string         `json:"description,omitempty"`
+	ReferencedActorIDs *[]string       `json:"referenced_actor_ids,omitempty"`
+	Priority           *string         `json:"priority,omitempty"`
+	WaitReason         *string         `json:"wait_reason,omitempty"`
+	WakeSource         *string         `json:"wake_source,omitempty"`
+	SnoozedUntil       *time.Time      `json:"snoozed_until,omitempty"`
+	ClearSnooze        bool            `json:"clear_snooze,omitempty"`
+	ExternalLinks      *[]ExternalLink `json:"external_links,omitempty"`
 }
 
+// TransitionInput defines target state and optional metadata for a Work Item state transition.
 type TransitionInput struct {
 	ExpectedVersion int64   `json:"expected_version"`
 	State           string  `json:"state"`
 	Resolution      *string `json:"resolution,omitempty"`
+	WaitReason      *string `json:"wait_reason,omitempty"`
+	WakeSource      *string `json:"wake_source,omitempty"`
 }
 
 type TaskExecutionControlInput struct {

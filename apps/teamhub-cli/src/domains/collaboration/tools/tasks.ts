@@ -18,6 +18,37 @@ const reason = () =>
   z
     .string()
     .describe("Why the Task failed (an error code) or was canceled (stopped).");
+const workItemState = () =>
+  z
+    .enum(["open", "in_progress", "waiting", "resolved"])
+    .describe("Work Item lifecycle state.");
+const externalLinkSchema = z
+  .object({
+    kind: z
+      .enum(["pr", "issue", "worktree", "herdr_terminal", "url"])
+      .describe("Kind of linked external resource."),
+    label: z.string().min(1).max(200).describe("Short display label."),
+    url: z.string().max(2048).optional().describe("Optional http/https URL."),
+    ref: z
+      .string()
+      .max(256)
+      .optional()
+      .describe(
+        "Structured identifier such as owner/repo#42 or computerId/address.",
+      ),
+    status: z
+      .string()
+      .max(64)
+      .optional()
+      .describe("Optional cached status badge."),
+    summary: z
+      .string()
+      .max(300)
+      .optional()
+      .describe("Optional single-line status summary."),
+  })
+  .strict()
+  .describe("Structured external link attached to a Task.");
 
 const taskSummarySchema = z
   .object({
@@ -25,6 +56,23 @@ const taskSummarySchema = z
     name: taskName(),
     status: taskStatus(),
     reason: reason().optional(),
+    state: workItemState().optional(),
+    wait_reason: z
+      .string()
+      .max(500)
+      .optional()
+      .describe("Why the Task is waiting when state is waiting."),
+    wake_source: z
+      .string()
+      .max(200)
+      .optional()
+      .describe("Structured wake source when state is waiting."),
+    snoozed_until: timestamp("When snooze expires").optional(),
+    external_links: z
+      .array(externalLinkSchema)
+      .max(20)
+      .optional()
+      .describe("Structured external links attached to the Task."),
     created_at: timestamp("When the Task was created"),
     updated_at: timestamp("When the Task last changed"),
   })
@@ -37,6 +85,23 @@ const taskDetailSchema = z
     name: taskName(),
     status: taskStatus(),
     reason: reason().optional(),
+    state: workItemState().optional(),
+    wait_reason: z
+      .string()
+      .max(500)
+      .optional()
+      .describe("Why the Task is waiting when state is waiting."),
+    wake_source: z
+      .string()
+      .max(200)
+      .optional()
+      .describe("Structured wake source when state is waiting."),
+    snoozed_until: timestamp("When snooze expires").optional(),
+    external_links: z
+      .array(externalLinkSchema)
+      .max(20)
+      .optional()
+      .describe("Structured external links attached to the Task."),
     origin_room_id: teamHubIdSchema.describe("The Room that delegated it."),
     work_room_id: z
       .string()
@@ -172,4 +237,73 @@ export const stopTaskSchema = {
     })
     .strict()
     .describe("Task stop receipt."),
+};
+
+export const updateTaskSchema = {
+  input: z
+    .object({
+      task_id: taskId(),
+      state: z
+        .enum(["in_progress", "waiting"])
+        .optional()
+        .describe(
+          "Switch the Task between active (in_progress) and waiting on an external dependency.",
+        ),
+      wait_reason: z
+        .string()
+        .max(500)
+        .optional()
+        .describe(
+          "Explains what the Task is waiting on when state is waiting. Pass an empty string to clear.",
+        ),
+      wake_source: z
+        .string()
+        .max(200)
+        .optional()
+        .describe(
+          "Structured wake reference such as a PR or terminal when state is waiting. Pass an empty string to clear.",
+        ),
+      external_links: z
+        .array(externalLinkSchema)
+        .max(20)
+        .optional()
+        .describe("Replaces the Task's structured external links."),
+    })
+    .strict()
+    .refine(
+      (value) =>
+        value.state !== undefined ||
+        value.wait_reason !== undefined ||
+        value.wake_source !== undefined ||
+        value.external_links !== undefined,
+      "At least one of state, wait_reason, wake_source, or external_links must be provided.",
+    )
+    .describe(
+      "Update a delegated Task's waiting-state metadata and structured external links.",
+    ),
+  output: z
+    .object({
+      accepted: z.literal(true).describe("TeamHub updated the Task."),
+      task_id: taskId(),
+      state: workItemState(),
+      wait_reason: z
+        .string()
+        .max(500)
+        .optional()
+        .describe("Why the Task is waiting when state is waiting."),
+      wake_source: z
+        .string()
+        .max(200)
+        .optional()
+        .describe("Structured wake source when state is waiting."),
+      external_links: z
+        .array(externalLinkSchema)
+        .max(20)
+        .describe("Updated structured external links attached to the Task."),
+      duplicate_request: z
+        .boolean()
+        .describe("True only when TeamHub recovered a prior committed call."),
+    })
+    .strict()
+    .describe("Task update receipt."),
 };

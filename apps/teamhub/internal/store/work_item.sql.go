@@ -36,9 +36,9 @@ func (q *Queries) AllocateTenantWorkItemNumber(ctx context.Context, tenantID str
 const createWorkItem = `-- name: CreateWorkItem :one
 INSERT INTO work_items(
     id, tenant_id, number, kind, title, description, priority, state,
-    resolution, version, created_by_actor_id, updated_by_actor_id
+    resolution, version, created_by_actor_id, updated_by_actor_id, external_links
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, 'open', NULL, 1, $8, $8)
+VALUES ($1, $2, $3, $4, $5, $6, $7, 'open', NULL, 1, $8, $8, $9::jsonb)
 RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version,
           created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at,
           task_source_key, task_execution_generation, task_execution_status,
@@ -47,7 +47,8 @@ RETURNING id, tenant_id, number, kind, title, description, priority, state, reso
           task_control_source_kind, task_control_source_id, task_control_requested_by_actor_id,
           task_control_requested_at, task_control_payload,
           task_execution_updated_at, task_next_reconcile_at, task_worker_id,
-          task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet
+          task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet,
+          wait_reason, wake_source, snoozed_until, external_links
 `
 
 type CreateWorkItemParams struct {
@@ -59,6 +60,7 @@ type CreateWorkItemParams struct {
 	Description      string `json:"description"`
 	Priority         string `json:"priority"`
 	CreatedByActorID string `json:"created_by_actor_id"`
+	ExternalLinks    []byte `json:"external_links"`
 }
 
 func (q *Queries) CreateWorkItem(ctx context.Context, arg CreateWorkItemParams) (WorkItem, error) {
@@ -71,6 +73,7 @@ func (q *Queries) CreateWorkItem(ctx context.Context, arg CreateWorkItemParams) 
 		arg.Description,
 		arg.Priority,
 		arg.CreatedByActorID,
+		arg.ExternalLinks,
 	)
 	var i WorkItem
 	err := row.Scan(
@@ -110,6 +113,10 @@ func (q *Queries) CreateWorkItem(ctx context.Context, arg CreateWorkItemParams) 
 		&i.TaskLeaseGeneration,
 		&i.TaskLeaseExpiresAt,
 		&i.Quiet,
+		&i.WaitReason,
+		&i.WakeSource,
+		&i.SnoozedUntil,
+		&i.ExternalLinks,
 	)
 	return i, err
 }
@@ -388,7 +395,8 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_source_kind, wi.task_control_source_id, wi.task_control_requested_by_actor_id,
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
-       wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet
+       wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links
 FROM work_items wi
 WHERE wi.id=$1::text
   AND EXISTS (
@@ -444,6 +452,10 @@ func (q *Queries) GetWorkItemForHuman(ctx context.Context, arg GetWorkItemForHum
 		&i.TaskLeaseGeneration,
 		&i.TaskLeaseExpiresAt,
 		&i.Quiet,
+		&i.WaitReason,
+		&i.WakeSource,
+		&i.SnoozedUntil,
+		&i.ExternalLinks,
 	)
 	return i, err
 }
@@ -458,7 +470,8 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_source_kind, wi.task_control_source_id, wi.task_control_requested_by_actor_id,
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
-       wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet
+       wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links
 FROM work_items wi
 WHERE wi.id=$1::text
   AND EXISTS (
@@ -515,6 +528,10 @@ func (q *Queries) GetWorkItemForHumanForUpdate(ctx context.Context, arg GetWorkI
 		&i.TaskLeaseGeneration,
 		&i.TaskLeaseExpiresAt,
 		&i.Quiet,
+		&i.WaitReason,
+		&i.WakeSource,
+		&i.SnoozedUntil,
+		&i.ExternalLinks,
 	)
 	return i, err
 }
@@ -709,7 +726,8 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_source_kind, wi.task_control_source_id, wi.task_control_requested_by_actor_id,
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
-       wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet
+       wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links
 FROM work_items wi
 WHERE wi.tenant_id=$1::text
   AND EXISTS (
@@ -865,6 +883,10 @@ func (q *Queries) ListWorkItemsForHuman(ctx context.Context, arg ListWorkItemsFo
 			&i.TaskLeaseGeneration,
 			&i.TaskLeaseExpiresAt,
 			&i.Quiet,
+			&i.WaitReason,
+			&i.WakeSource,
+			&i.SnoozedUntil,
+			&i.ExternalLinks,
 		); err != nil {
 			return nil, err
 		}
@@ -891,7 +913,8 @@ RETURNING id, tenant_id, number, kind, title, description, priority, state, reso
           task_control_source_kind, task_control_source_id, task_control_requested_by_actor_id,
           task_control_requested_at, task_control_payload,
           task_execution_updated_at, task_next_reconcile_at, task_worker_id,
-          task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet
+          task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet,
+          wait_reason, wake_source, snoozed_until, external_links
 `
 
 type SetWorkItemArchivedParams struct {
@@ -946,8 +969,33 @@ func (q *Queries) SetWorkItemArchived(ctx context.Context, arg SetWorkItemArchiv
 		&i.TaskLeaseGeneration,
 		&i.TaskLeaseExpiresAt,
 		&i.Quiet,
+		&i.WaitReason,
+		&i.WakeSource,
+		&i.SnoozedUntil,
+		&i.ExternalLinks,
 	)
 	return i, err
+}
+
+const setWorkItemSnoozedUntil = `-- name: SetWorkItemSnoozedUntil :execrows
+UPDATE work_items
+SET snoozed_until=$1,
+    updated_at=now()
+WHERE id=$2::text AND tenant_id=$3::text
+`
+
+type SetWorkItemSnoozedUntilParams struct {
+	SnoozedUntil pgtype.Timestamptz `json:"snoozed_until"`
+	ID           string             `json:"id"`
+	TenantID     string             `json:"tenant_id"`
+}
+
+func (q *Queries) SetWorkItemSnoozedUntil(ctx context.Context, arg SetWorkItemSnoozedUntilParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setWorkItemSnoozedUntil, arg.SnoozedUntil, arg.ID, arg.TenantID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const touchWorkItem = `-- name: TouchWorkItem :exec
@@ -971,10 +1019,13 @@ const transitionWorkItem = `-- name: TransitionWorkItem :one
 UPDATE work_items
 SET state=$1,
     resolution=$2,
-    updated_by_actor_id=$3,
+    wait_reason=$3,
+    wake_source=$4,
+    snoozed_until=NULL,
+    updated_by_actor_id=$5,
     version=version+1,
     updated_at=now()
-WHERE id=$4::text AND tenant_id=$5::text
+WHERE id=$6::text AND tenant_id=$7::text
 RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version,
           created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at,
           task_source_key, task_execution_generation, task_execution_status,
@@ -983,12 +1034,15 @@ RETURNING id, tenant_id, number, kind, title, description, priority, state, reso
           task_control_source_kind, task_control_source_id, task_control_requested_by_actor_id,
           task_control_requested_at, task_control_payload,
           task_execution_updated_at, task_next_reconcile_at, task_worker_id,
-          task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet
+          task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet,
+          wait_reason, wake_source, snoozed_until, external_links
 `
 
 type TransitionWorkItemParams struct {
 	State            string      `json:"state"`
 	Resolution       pgtype.Text `json:"resolution"`
+	WaitReason       pgtype.Text `json:"wait_reason"`
+	WakeSource       pgtype.Text `json:"wake_source"`
 	UpdatedByActorID string      `json:"updated_by_actor_id"`
 	ID               string      `json:"id"`
 	TenantID         string      `json:"tenant_id"`
@@ -998,6 +1052,8 @@ func (q *Queries) TransitionWorkItem(ctx context.Context, arg TransitionWorkItem
 	row := q.db.QueryRow(ctx, transitionWorkItem,
 		arg.State,
 		arg.Resolution,
+		arg.WaitReason,
+		arg.WakeSource,
 		arg.UpdatedByActorID,
 		arg.ID,
 		arg.TenantID,
@@ -1040,6 +1096,61 @@ func (q *Queries) TransitionWorkItem(ctx context.Context, arg TransitionWorkItem
 		&i.TaskLeaseGeneration,
 		&i.TaskLeaseExpiresAt,
 		&i.Quiet,
+		&i.WaitReason,
+		&i.WakeSource,
+		&i.SnoozedUntil,
+		&i.ExternalLinks,
+	)
+	return i, err
+}
+
+const updateDelegatedTaskStateAndLinks = `-- name: UpdateDelegatedTaskStateAndLinks :one
+UPDATE work_items
+SET state=$1::text,
+    wait_reason=$2::text,
+    wake_source=$3::text,
+    snoozed_until=CASE WHEN state<>$1::text THEN NULL ELSE snoozed_until END,
+    external_links=$4::jsonb,
+    updated_by_actor_id=$5::text,
+    version=version+1,
+    updated_at=now()
+WHERE id=$6::text AND tenant_id=$7::text
+RETURNING state, wait_reason, wake_source, external_links
+`
+
+type UpdateDelegatedTaskStateAndLinksParams struct {
+	State            string      `json:"state"`
+	WaitReason       pgtype.Text `json:"wait_reason"`
+	WakeSource       pgtype.Text `json:"wake_source"`
+	ExternalLinks    []byte      `json:"external_links"`
+	UpdatedByActorID string      `json:"updated_by_actor_id"`
+	ID               string      `json:"id"`
+	TenantID         string      `json:"tenant_id"`
+}
+
+type UpdateDelegatedTaskStateAndLinksRow struct {
+	State         string      `json:"state"`
+	WaitReason    pgtype.Text `json:"wait_reason"`
+	WakeSource    pgtype.Text `json:"wake_source"`
+	ExternalLinks []byte      `json:"external_links"`
+}
+
+func (q *Queries) UpdateDelegatedTaskStateAndLinks(ctx context.Context, arg UpdateDelegatedTaskStateAndLinksParams) (UpdateDelegatedTaskStateAndLinksRow, error) {
+	row := q.db.QueryRow(ctx, updateDelegatedTaskStateAndLinks,
+		arg.State,
+		arg.WaitReason,
+		arg.WakeSource,
+		arg.ExternalLinks,
+		arg.UpdatedByActorID,
+		arg.ID,
+		arg.TenantID,
+	)
+	var i UpdateDelegatedTaskStateAndLinksRow
+	err := row.Scan(
+		&i.State,
+		&i.WaitReason,
+		&i.WakeSource,
+		&i.ExternalLinks,
 	)
 	return i, err
 }
@@ -1049,10 +1160,14 @@ UPDATE work_items
 SET title=$1,
     description=$2,
     priority=$3,
-    updated_by_actor_id=$4,
+    wait_reason=$4,
+    wake_source=$5,
+    snoozed_until=$6,
+    external_links=$7::jsonb,
+    updated_by_actor_id=$8,
     version=version+1,
     updated_at=now()
-WHERE id=$5::text AND tenant_id=$6::text
+WHERE id=$9::text AND tenant_id=$10::text
 RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version,
           created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at,
           task_source_key, task_execution_generation, task_execution_status,
@@ -1061,16 +1176,21 @@ RETURNING id, tenant_id, number, kind, title, description, priority, state, reso
           task_control_source_kind, task_control_source_id, task_control_requested_by_actor_id,
           task_control_requested_at, task_control_payload,
           task_execution_updated_at, task_next_reconcile_at, task_worker_id,
-          task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet
+          task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet,
+          wait_reason, wake_source, snoozed_until, external_links
 `
 
 type UpdateWorkItemMetadataParams struct {
-	Title            string `json:"title"`
-	Description      string `json:"description"`
-	Priority         string `json:"priority"`
-	UpdatedByActorID string `json:"updated_by_actor_id"`
-	ID               string `json:"id"`
-	TenantID         string `json:"tenant_id"`
+	Title            string             `json:"title"`
+	Description      string             `json:"description"`
+	Priority         string             `json:"priority"`
+	WaitReason       pgtype.Text        `json:"wait_reason"`
+	WakeSource       pgtype.Text        `json:"wake_source"`
+	SnoozedUntil     pgtype.Timestamptz `json:"snoozed_until"`
+	ExternalLinks    []byte             `json:"external_links"`
+	UpdatedByActorID string             `json:"updated_by_actor_id"`
+	ID               string             `json:"id"`
+	TenantID         string             `json:"tenant_id"`
 }
 
 func (q *Queries) UpdateWorkItemMetadata(ctx context.Context, arg UpdateWorkItemMetadataParams) (WorkItem, error) {
@@ -1078,6 +1198,10 @@ func (q *Queries) UpdateWorkItemMetadata(ctx context.Context, arg UpdateWorkItem
 		arg.Title,
 		arg.Description,
 		arg.Priority,
+		arg.WaitReason,
+		arg.WakeSource,
+		arg.SnoozedUntil,
+		arg.ExternalLinks,
 		arg.UpdatedByActorID,
 		arg.ID,
 		arg.TenantID,
@@ -1120,6 +1244,10 @@ func (q *Queries) UpdateWorkItemMetadata(ctx context.Context, arg UpdateWorkItem
 		&i.TaskLeaseGeneration,
 		&i.TaskLeaseExpiresAt,
 		&i.Quiet,
+		&i.WaitReason,
+		&i.WakeSource,
+		&i.SnoozedUntil,
+		&i.ExternalLinks,
 	)
 	return i, err
 }

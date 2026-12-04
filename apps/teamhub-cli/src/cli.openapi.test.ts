@@ -180,6 +180,23 @@ async function respond(request: Request): Promise<Response> {
       status: "canceled",
       duplicate_request: false,
     });
+  if (endpoint.endsWith("/tasks/update"))
+    return Response.json({
+      accepted: true,
+      task_id: "task_one",
+      state: "waiting",
+      wait_reason: "Waiting on CI checks",
+      wake_source: "github:pr#42",
+      external_links: [
+        {
+          kind: "pr",
+          label: "PR #42",
+          url: "https://github.com/example/repo/pull/42",
+          status: "open",
+        },
+      ],
+      duplicate_request: false,
+    });
   if (endpoint.endsWith("/messages/search"))
     return Response.json({ messages: [historyMessage], has_more: false });
   if (endpoint.endsWith("/api/agent/v1/tasks"))

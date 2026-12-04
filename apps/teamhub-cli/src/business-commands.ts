@@ -1522,6 +1522,54 @@ const taskStop = definition(
     unavailableInTask: reportInFinalReply,
   },
 );
+const taskUpdate = definition(
+  ["task", "update"],
+  "update_task",
+  "Update a delegated Task's waiting state, wait metadata, or structured external links.",
+  {
+    "--task-id": flag("Task to update."),
+    "--state": flag("Lifecycle state: in_progress or waiting."),
+    "--wait-reason": flag(
+      "Why the Task is waiting; accepted when state is waiting. Pass an empty string to clear.",
+    ),
+    "--wake-source": flag(
+      "Wake source reference such as github:pr#42; accepted when state is waiting.",
+    ),
+    "--external-links": flag(
+      "JSON array of external links ({kind,label,url?,ref?,status?,summary?}).",
+    ),
+    "--external-links-file": flag(
+      "Read the external_links JSON array from a UTF-8 file, or - for stdin.",
+    ),
+  },
+  async (args, reader) => {
+    assertPositionals(args, 0);
+    const state = option(args, "--state");
+    const waitReason = option(args, "--wait-reason");
+    const wakeSource = option(args, "--wake-source");
+    const externalLinks = await jsonSource(
+      args,
+      reader,
+      "--external-links",
+      "--external-links-file",
+    );
+    return {
+      input: await validate("update_task", {
+        task_id: requiredOption(args, "--task-id"),
+        ...(state === undefined ? {} : { state }),
+        ...(waitReason === undefined ? {} : { wait_reason: waitReason }),
+        ...(wakeSource === undefined ? {} : { wake_source: wakeSource }),
+        ...(externalLinks === undefined
+          ? {}
+          : { external_links: externalLinks }),
+      }),
+    };
+  },
+  {
+    defaultTarget: "room",
+    unavailableInTask: reportInFinalReply,
+  },
+);
 
 async function schedule(
   args: CommandArguments,
@@ -2069,6 +2117,7 @@ export const businessCommandDefinitions: readonly CommandDefinition[] = [
   taskCheck,
   taskSend,
   taskStop,
+  taskUpdate,
   ...routines,
   routineUpdate,
 ];

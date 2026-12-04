@@ -32,6 +32,7 @@ import type {
   TeamHubRoomEvent,
 } from "@/features/teamhub/teamhub-types";
 
+import { needsYouInboxQueryKey } from "./action-center/use-needs-you-inbox";
 import {
   anotherMeQueryKey,
   isTenantTeamHubQuery,
@@ -116,7 +117,11 @@ async function applyRoomEvent(
     event.event_type === "agent_run.status_changed"
       ? refreshActiveQueries(queryClient, [
           tenantRoomActivityQueryKey(tenantId),
+          needsYouInboxQueryKey(tenantId),
         ])
+      : undefined,
+    event.event_type === "card.changed"
+      ? refreshActiveQueries(queryClient, [needsYouInboxQueryKey(tenantId)])
       : undefined,
     event.event_type === "work_item.changed"
       ? refreshWorkItems(queryClient, tenantId)
@@ -172,6 +177,12 @@ async function applyInvalidation(
     case "room-run-status":
       await refreshActiveQueries(queryClient, [
         tenantRoomActivityQueryKey(tenantId),
+        needsYouInboxQueryKey(tenantId),
+      ]);
+      return;
+    case "herdr-core":
+      await refreshActiveQueries(queryClient, [
+        needsYouInboxQueryKey(tenantId),
       ]);
       return;
     case "agents":
@@ -267,11 +278,12 @@ function refreshAgentStatus(queryClient: QueryClient, tenantId: string) {
   ]);
 }
 
-// The Work Item dashboard, details, and Task lists of the Tenant.
+// The Work Item dashboard, details, Task lists, and Needs You inbox of the Tenant.
 function refreshWorkItems(queryClient: QueryClient, tenantId: string) {
   return refreshActiveQueries(queryClient, [
     ["teamhub", tenantId, "work-items"],
     ["teamhub", tenantId, "tasks"],
+    needsYouInboxQueryKey(tenantId),
   ]);
 }
 

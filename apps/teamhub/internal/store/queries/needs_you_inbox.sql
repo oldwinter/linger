@@ -1,0 +1,373 @@
+-- name: ListOpenInboxDecisionsForHuman :many
+-- Lists open Typed Card decisions the signed-in Human is authorized to decide
+-- in this Tenant, together with Room context and per-Human snooze state.
+SELECT decision.id AS decision_id,
+       decision.message_id,
+       decision.room_id,
+       CASE
+           WHEN room.direct_agent_actor_id IS NOT NULL THEN 'direct'
+           WHEN room.parent_room_id IS NOT NULL THEN 'thread'
+           ELSE 'room'
+       END::text AS room_kind,
+       room.name AS room_name,
+       room.parent_room_id,
+       coalesce(
+           CASE WHEN room.direct_agent_actor_id IS NOT NULL THEN (
+               SELECT peer_actor.display_name
+               FROM actors peer_actor
+               WHERE peer_actor.tenant_id = room.tenant_id
+                 AND peer_actor.id = CASE
+                     WHEN room.direct_human_actor_id = sqlc.arg(caller_actor_id)::text THEN room.direct_agent_actor_id
+                     ELSE room.direct_human_actor_id
+                 END
+               LIMIT 1
+           ) END,
+           ''
+       )::text AS direct_peer_name,
+       coalesce(decision.alter_ego_task_id, '')::text AS alter_ego_task_id,
+       decision.created_at,
+       snooze.snoozed_until,
+       (decision.kind = 'room_creation' AND coalesce(registration.visibility_scope, '') = 'workspace')::boolean AS room_member_decision_allowed
+FROM decisions decision
+JOIN message_cards mc
+  ON mc.message_id = decision.message_id
+ AND mc.tenant_id = decision.tenant_id
+ AND mc.intent = 'decision_requested'
+JOIN rooms room
+  ON room.id = decision.room_id
+ AND room.tenant_id = decision.tenant_id
+ AND room.deleted_at IS NULL
+ AND room.deletion_started_at IS NULL
+JOIN active_room_members membership
+  ON membership.room_id = collaboration_membership_room_id(decision.room_id)
+ AND membership.actor_id = sqlc.arg(caller_actor_id)::text
+LEFT JOIN agent_registrations registration
+  ON registration.actor_id = decision.requested_by_actor_id
+ AND registration.tenant_id = decision.tenant_id
+LEFT JOIN needs_you_inbox_snoozes snooze
+  ON snooze.tenant_id = decision.tenant_id
+ AND snooze.actor_id = sqlc.arg(caller_actor_id)::text
+ AND snooze.item_kind = 'decision'
+ AND snooze.item_id = decision.id
+WHERE decision.tenant_id = sqlc.arg(tenant_id)::text
+  AND (decision.status = 'pending' OR (decision.kind = 'connection_auth' AND decision.status = 'authorizing'))
+  AND (decision.expires_at IS NULL OR decision.expires_at > clock_timestamp())
+  AND decision.kind = ANY (ARRAY[
+      'connector_write'::text,
+      'agent_change'::text,
+      'question'::text,
+      'runtime_permission'::text,
+      'profile_setup_apps'::text,
+      'profile_setup_sources'::text,
+      'connection_auth'::text,
+      'provider_key'::text,
+      'browser_connection'::text,
+      'room_creation'::text,
+      'computer_permission'::text,
+      'search_key'::text
+  ])
+  AND (
+      decision.decider_actor_id = sqlc.arg(caller_actor_id)::text
+      OR (decision.kind = 'room_creation' AND coalesce(registration.visibility_scope, '') = 'workspace')
+  )
+ORDER BY decision.created_at DESC, decision.id DESC
+LIMIT sqlc.arg(page_limit)::int;
+
+-- name: ListWaitingWorkItemsForHuman :many
+-- Lists non-archived Work Items in waiting state or delegated Tasks waiting for
+-- approval, restricted to items visible to the signed-in Human in this Tenant.
+SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.priority,
+       wi.state, wi.resolution, wi.version, wi.created_by_actor_id, wi.updated_by_actor_id,
+       wi.archived_at, wi.created_at, wi.updated_at,
+       wi.task_source_key, wi.task_execution_generation, wi.task_execution_status,
+       wi.task_execution_revision, wi.task_execution_reason_code, wi.task_desired_control,
+       wi.task_control_revision, wi.task_control_settled_revision, wi.task_control_outcome,
+       wi.task_control_source_kind, wi.task_control_source_id, wi.task_control_requested_by_actor_id,
+       wi.task_control_requested_at, wi.task_control_payload,
+       wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
+       wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links
+FROM work_items wi
+WHERE wi.tenant_id = sqlc.arg(tenant_id)::text
+  AND wi.archived_at IS NULL
+  AND wi.state <> 'resolved'
+  AND (wi.state = 'waiting' OR wi.task_execution_status = 'waiting_for_approval')
+  AND (
+      wi.created_by_actor_id = sqlc.arg(caller_actor_id)::text
+      OR EXISTS (
+          SELECT 1 FROM work_item_assignments assignment
+          WHERE assignment.work_item_id = wi.id
+            AND assignment.actor_id = sqlc.arg(caller_actor_id)::text
+      )
+      OR EXISTS (
+          SELECT 1
+          FROM work_item_assignments sponsored_assignment
+          JOIN agent_registrations registration
+            ON registration.actor_id = sponsored_assignment.actor_id
+           AND registration.tenant_id = wi.tenant_id
+          WHERE sponsored_assignment.work_item_id = wi.id
+            AND registration.created_by_actor_id = sqlc.arg(caller_actor_id)::text
+      )
+      OR EXISTS (
+          SELECT 1 FROM message_cards card
+          WHERE card.work_item_id = wi.id
+            AND card.decision_owner_actor_id = sqlc.arg(caller_actor_id)::text
+      )
+      OR EXISTS (
+          SELECT 1
+          FROM work_item_room_links origin_link
+          JOIN active_room_members membership
+            ON membership.room_id = collaboration_membership_room_id(origin_link.room_id)
+           AND membership.actor_id = sqlc.arg(caller_actor_id)::text
+          WHERE origin_link.work_item_id = wi.id
+            AND origin_link.link_type = 'origin'
+      )
+      OR NOT EXISTS (
+          SELECT 1 FROM work_item_room_links origin_link
+          WHERE origin_link.work_item_id = wi.id
+            AND origin_link.link_type = 'origin'
+      )
+  )
+ORDER BY wi.updated_at DESC, wi.id DESC
+LIMIT sqlc.arg(page_limit)::int;
+
+-- name: ListOpenDecisionIDsByAlterEgoTasks :many
+SELECT decision.alter_ego_task_id::text AS task_id,
+       decision.id AS decision_id
+FROM decisions decision
+JOIN message_cards mc
+  ON mc.message_id = decision.message_id
+ AND mc.tenant_id = decision.tenant_id
+ AND mc.intent = 'decision_requested'
+JOIN rooms room
+  ON room.id = decision.room_id
+ AND room.tenant_id = decision.tenant_id
+ AND room.deleted_at IS NULL
+ AND room.deletion_started_at IS NULL
+JOIN active_room_members membership
+  ON membership.room_id = collaboration_membership_room_id(decision.room_id)
+ AND membership.actor_id = sqlc.arg(caller_actor_id)::text
+LEFT JOIN agent_registrations registration
+  ON registration.actor_id = decision.requested_by_actor_id
+ AND registration.tenant_id = decision.tenant_id
+WHERE decision.tenant_id = sqlc.arg(tenant_id)::text
+  AND decision.alter_ego_task_id = ANY(sqlc.arg(task_ids)::text[])
+  AND (decision.status = 'pending' OR (decision.kind = 'connection_auth' AND decision.status = 'authorizing'))
+  AND (decision.expires_at IS NULL OR decision.expires_at > clock_timestamp())
+  AND (
+      decision.decider_actor_id = sqlc.arg(caller_actor_id)::text
+      OR (decision.kind = 'room_creation' AND coalesce(registration.visibility_scope, '') = 'workspace')
+  )
+ORDER BY decision.created_at DESC, decision.id DESC;
+
+-- name: ListInboxRoomDisplayNames :many
+SELECT room.id,
+       CASE
+           WHEN room.direct_agent_actor_id IS NOT NULL THEN 'direct'
+           WHEN room.parent_room_id IS NOT NULL THEN 'thread'
+           ELSE 'room'
+       END::text AS room_kind,
+       room.name,
+       coalesce(
+           CASE WHEN room.direct_agent_actor_id IS NOT NULL THEN (
+               SELECT peer_actor.display_name
+               FROM actors peer_actor
+               WHERE peer_actor.tenant_id = room.tenant_id
+                 AND peer_actor.id = CASE
+                     WHEN room.direct_human_actor_id = sqlc.arg(caller_actor_id)::text THEN room.direct_agent_actor_id
+                     ELSE room.direct_human_actor_id
+                 END
+               LIMIT 1
+           ) END,
+           ''
+       )::text AS direct_peer_name
+FROM rooms room
+WHERE room.tenant_id = sqlc.arg(tenant_id)::text
+  AND room.id = ANY(sqlc.arg(room_ids)::text[])
+  AND room.deleted_at IS NULL;
+
+-- name: UpsertHerdrCoreTerminalAlert :exec
+INSERT INTO herdr_core_terminal_alerts (
+    computer_id, address, tenant_id, owner_actor_id, machine, turn, status_ms,
+    app, name, cwd, title, room_id, work_item_id, block_kind, block_reason, tail, updated_at
+)
+VALUES (
+    sqlc.arg(computer_id)::text,
+    sqlc.arg(address)::text,
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(owner_actor_id)::text,
+    sqlc.arg(machine)::text,
+    sqlc.arg(turn)::bigint,
+    sqlc.arg(status_ms)::bigint,
+    sqlc.arg(app)::text,
+    sqlc.arg(name)::text,
+    sqlc.arg(cwd)::text,
+    sqlc.arg(title)::text,
+    sqlc.arg(room_id)::text,
+    sqlc.arg(work_item_id)::text,
+    sqlc.arg(block_kind)::text,
+    sqlc.arg(block_reason)::text,
+    sqlc.arg(tail)::text,
+    clock_timestamp()
+)
+ON CONFLICT (computer_id, address) DO UPDATE
+SET tenant_id = EXCLUDED.tenant_id,
+    owner_actor_id = EXCLUDED.owner_actor_id,
+    machine = EXCLUDED.machine,
+    turn = EXCLUDED.turn,
+    status_ms = EXCLUDED.status_ms,
+    app = EXCLUDED.app,
+    name = EXCLUDED.name,
+    cwd = EXCLUDED.cwd,
+    title = EXCLUDED.title,
+    room_id = EXCLUDED.room_id,
+    work_item_id = EXCLUDED.work_item_id,
+    block_kind = EXCLUDED.block_kind,
+    block_reason = EXCLUDED.block_reason,
+    tail = EXCLUDED.tail,
+    updated_at = clock_timestamp();
+
+-- name: DeleteHerdrCoreTerminalAlert :exec
+DELETE FROM herdr_core_terminal_alerts
+WHERE computer_id = sqlc.arg(computer_id)::text
+  AND address = sqlc.arg(address)::text;
+
+-- name: ListHerdrCoreTerminalAlertsForHuman :many
+SELECT alert.computer_id,
+       computer.display_name AS computer_name,
+       computer.status AS computer_status,
+       computer.last_seen_at AS computer_last_seen_at,
+       alert.address,
+       alert.machine,
+       alert.turn,
+       alert.status_ms,
+       alert.app,
+       alert.name,
+       alert.cwd,
+       alert.title,
+       alert.room_id,
+       alert.work_item_id,
+       alert.block_kind,
+       alert.block_reason,
+       alert.tail,
+       alert.updated_at,
+       snooze.snoozed_until
+FROM herdr_core_terminal_alerts alert
+JOIN local_computers computer
+  ON computer.computer_id = alert.computer_id
+ AND computer.removed_at IS NULL
+ AND computer.owner_tenant_id = alert.tenant_id
+ AND computer.owner_actor_id = alert.owner_actor_id
+LEFT JOIN needs_you_inbox_snoozes snooze
+  ON snooze.tenant_id = alert.tenant_id
+ AND snooze.actor_id = sqlc.arg(caller_actor_id)::text
+ AND snooze.item_kind = 'herdr_terminal'
+ AND snooze.item_id = (alert.computer_id || '/' || alert.address)
+WHERE alert.tenant_id = sqlc.arg(tenant_id)::text
+  AND alert.owner_actor_id = sqlc.arg(caller_actor_id)::text
+ORDER BY alert.updated_at DESC, alert.computer_id, alert.address
+LIMIT sqlc.arg(page_limit)::int;
+
+-- name: GetInboxDecisionAccess :one
+SELECT decision.id,
+       (
+           decision.decider_actor_id = sqlc.arg(caller_actor_id)::text
+           OR (decision.kind = 'room_creation' AND coalesce(registration.visibility_scope, '') = 'workspace')
+       )::boolean AS can_decide
+FROM decisions decision
+JOIN message_cards mc
+  ON mc.message_id = decision.message_id
+ AND mc.tenant_id = decision.tenant_id
+ AND mc.intent = 'decision_requested'
+JOIN rooms room
+  ON room.id = decision.room_id
+ AND room.tenant_id = decision.tenant_id
+ AND room.deleted_at IS NULL
+ AND room.deletion_started_at IS NULL
+JOIN active_room_members membership
+  ON membership.room_id = collaboration_membership_room_id(decision.room_id)
+ AND membership.actor_id = sqlc.arg(caller_actor_id)::text
+LEFT JOIN agent_registrations registration
+  ON registration.actor_id = decision.requested_by_actor_id
+ AND registration.tenant_id = decision.tenant_id
+WHERE decision.tenant_id = sqlc.arg(tenant_id)::text
+  AND decision.id = sqlc.arg(decision_id)::text;
+
+-- name: CheckInboxWorkItemAccess :one
+SELECT wi.id
+FROM work_items wi
+WHERE wi.tenant_id = sqlc.arg(tenant_id)::text
+  AND wi.id = sqlc.arg(work_item_id)::text
+  AND wi.archived_at IS NULL
+  AND (
+      wi.created_by_actor_id = sqlc.arg(caller_actor_id)::text
+      OR EXISTS (
+          SELECT 1 FROM work_item_assignments assignment
+          WHERE assignment.work_item_id = wi.id
+            AND assignment.actor_id = sqlc.arg(caller_actor_id)::text
+      )
+      OR EXISTS (
+          SELECT 1
+          FROM work_item_assignments sponsored_assignment
+          JOIN agent_registrations registration
+            ON registration.actor_id = sponsored_assignment.actor_id
+           AND registration.tenant_id = wi.tenant_id
+          WHERE sponsored_assignment.work_item_id = wi.id
+            AND registration.created_by_actor_id = sqlc.arg(caller_actor_id)::text
+      )
+      OR EXISTS (
+          SELECT 1 FROM message_cards card
+          WHERE card.work_item_id = wi.id
+            AND card.decision_owner_actor_id = sqlc.arg(caller_actor_id)::text
+      )
+      OR EXISTS (
+          SELECT 1
+          FROM work_item_room_links origin_link
+          JOIN active_room_members membership
+            ON membership.room_id = collaboration_membership_room_id(origin_link.room_id)
+           AND membership.actor_id = sqlc.arg(caller_actor_id)::text
+          WHERE origin_link.work_item_id = wi.id
+            AND origin_link.link_type = 'origin'
+      )
+      OR NOT EXISTS (
+          SELECT 1 FROM work_item_room_links origin_link
+          WHERE origin_link.work_item_id = wi.id
+            AND origin_link.link_type = 'origin'
+      )
+  );
+
+-- name: CheckInboxHerdrTerminalAccess :one
+SELECT (alert.computer_id || '/' || alert.address)::text AS item_id
+FROM herdr_core_terminal_alerts alert
+JOIN local_computers computer
+  ON computer.computer_id = alert.computer_id
+ AND computer.removed_at IS NULL
+ AND computer.owner_tenant_id = alert.tenant_id
+ AND computer.owner_actor_id = alert.owner_actor_id
+WHERE alert.tenant_id = sqlc.arg(tenant_id)::text
+  AND alert.owner_actor_id = sqlc.arg(caller_actor_id)::text
+  AND (alert.computer_id || '/' || alert.address) = sqlc.arg(item_id)::text;
+
+-- name: UpsertNeedsYouInboxSnooze :exec
+INSERT INTO needs_you_inbox_snoozes (
+    tenant_id, actor_id, item_kind, item_id, snoozed_until, created_at, updated_at
+)
+VALUES (
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(actor_id)::text,
+    sqlc.arg(item_kind)::text,
+    sqlc.arg(item_id)::text,
+    sqlc.arg(snoozed_until)::timestamptz,
+    clock_timestamp(),
+    clock_timestamp()
+)
+ON CONFLICT (tenant_id, actor_id, item_kind, item_id) DO UPDATE
+SET snoozed_until = EXCLUDED.snoozed_until,
+    updated_at = clock_timestamp();
+
+-- name: DeleteNeedsYouInboxSnooze :exec
+DELETE FROM needs_you_inbox_snoozes
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND actor_id = sqlc.arg(actor_id)::text
+  AND item_kind = sqlc.arg(item_kind)::text
+  AND item_id = sqlc.arg(item_id)::text;

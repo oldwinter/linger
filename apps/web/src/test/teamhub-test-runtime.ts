@@ -811,6 +811,43 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
       failed_room_ids: [],
       running_room_ids: [],
     }))
+    .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+      counts: {
+        needs_you: 0,
+        snoozed: 0,
+        waiting: 0,
+      },
+      decisions: [],
+      generated_at: "2026-11-26T10:00:00Z",
+      herdr_terminals: [],
+      waiting_work_items: [],
+    }))
+    .on("POST", "/v0/tenants/{tenantId}/inbox/needs-you/snooze", ({ body }) => {
+      const input = body as {
+        item_id: string;
+        item_kind: "decision" | "herdr_terminal" | "work_item";
+        snoozed_until: string;
+      };
+      return {
+        item_id: input.item_id,
+        item_kind: input.item_kind,
+        snoozed_until: input.snoozed_until,
+      };
+    })
+    .on(
+      "POST",
+      "/v0/tenants/{tenantId}/inbox/needs-you/unsnooze",
+      ({ body }) => {
+        const input = body as {
+          item_id: string;
+          item_kind: "decision" | "herdr_terminal" | "work_item";
+        };
+        return {
+          item_id: input.item_id,
+          item_kind: input.item_kind,
+        };
+      },
+    )
     .on("GET", "/v0/tenants/{tenantId}/rooms", ({ params }) => {
       const actorId = seed.identity.actors.find(
         (actor) => actor.tenant_id === params.tenantId,

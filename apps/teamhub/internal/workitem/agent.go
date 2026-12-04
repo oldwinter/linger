@@ -14,10 +14,11 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
+// ListForAgent returns a page of Work Items visible to the authenticated Agent.
 func (s *Service) ListForAgent(ctx context.Context, agentManagementID string, filter ListFilter) (Page, error) {
 	if filter.Limit < 1 || filter.Limit > 200 || len(filter.Cursor) > 512 ||
 		!validOptional(filter.Kind, "issue", "task") ||
-		!validOptional(filter.State, "open", "in_progress", "resolved") {
+		!validOptional(filter.State, "open", "in_progress", "waiting", "resolved") {
 		return Page{}, ErrInvalid
 	}
 	cursorTime, cursorID, err := decodePageCursor(filter.Cursor)
@@ -157,10 +158,14 @@ func createAgentItem(ctx context.Context, queries *store.Queries, actor store.Ac
 	if err != nil {
 		return Result[Item]{}, err
 	}
+	externalLinksJSON, err := EncodeExternalLinks(normalized.ExternalLinks)
+	if err != nil {
+		return Result[Item]{}, err
+	}
 	record, err := queries.CreateWorkItem(ctx, store.CreateWorkItemParams{
 		ID: idgen.New("workitem"), TenantID: tenantID, Number: number, Kind: normalized.Kind,
 		Title: normalized.Title, Description: normalized.Description, Priority: normalized.Priority,
-		CreatedByActorID: actor.ID,
+		CreatedByActorID: actor.ID, ExternalLinks: externalLinksJSON,
 	})
 	if err != nil {
 		return Result[Item]{}, err
@@ -225,12 +230,11 @@ func resolveAgentCreateAssignees(
 	return actors, nil
 }
 
+// TransitionForAgent transitions an assigned Work Item's lifecycle state on behalf of an Agent.
 func (s *Service) TransitionForAgent(ctx context.Context, agentManagementID, workItemID, key string, input TransitionInput) (Result[Item], error) {
-	if input.ExpectedVersion < 1 || !validRequired(input.State, "open", "in_progress", "resolved") {
-		return Result[Item]{}, ErrInvalid
-	}
-	if input.State != "resolved" && input.Resolution != nil || input.Resolution != nil && !validRequired(*input.Resolution, "completed", "failed", "not_planned", "duplicate") {
-		return Result[Item]{}, ErrInvalid
+	normalized, err := normalizeTransition(input)
+	if err != nil {
+		return Result[Item]{}, err
 	}
 	command, err := s.beginAgentCommentCommand(ctx, agentManagementID, workItemID)
 	if err != nil {
@@ -238,7 +242,7 @@ func (s *Service) TransitionForAgent(ctx context.Context, agentManagementID, wor
 	}
 	defer command.tx.Rollback(ctx)
 	operation := "transition:" + workItemID
-	hash := requestHash(input)
+	hash := requestHash(normalized)
 	if err := idempotency.Lock(ctx, command.tx, idempotency.ActorKey(command.actor.ID, operation, key)); err != nil {
 		return Result[Item]{}, err
 	}
@@ -259,16 +263,28 @@ func (s *Service) TransitionForAgent(ctx context.Context, agentManagementID, wor
 	if command.item.Kind == "task" && command.item.TaskExecutionGeneration.Valid {
 		return Result[Item]{}, ErrConflict
 	}
-	if command.item.Version != input.ExpectedVersion || !transitionAllowed(command.item.State, input.State) {
+	if command.item.Version != normalized.ExpectedVersion || !transitionAllowed(command.item.State, normalized.State) {
 		return Result[Item]{}, ErrConflict
 	}
 	resolution := pgtype.Text{}
-	if input.State == "resolved" && input.Resolution != nil {
-		resolution = optionalText(*input.Resolution)
+	if normalized.State == "resolved" && normalized.Resolution != nil {
+		resolution = optionalText(*normalized.Resolution)
+	}
+	waitReason := pgtype.Text{}
+	wakeSource := pgtype.Text{}
+	if normalized.State == "waiting" {
+		if normalized.WaitReason != nil {
+			waitReason = optionalText(*normalized.WaitReason)
+		}
+		if normalized.WakeSource != nil {
+			wakeSource = optionalText(*normalized.WakeSource)
+		}
 	}
 	record, err := command.queries.TransitionWorkItem(ctx, store.TransitionWorkItemParams{
-		State: input.State, Resolution: resolution, UpdatedByActorID: command.actor.ID,
-		ID: workItemID, TenantID: command.item.TenantID,
+		State: normalized.State, Resolution: resolution,
+		WaitReason: waitReason, WakeSource: wakeSource,
+		UpdatedByActorID: command.actor.ID,
+		ID:               workItemID, TenantID: command.item.TenantID,
 	})
 	if err != nil {
 		return Result[Item]{}, err
@@ -278,7 +294,7 @@ func (s *Service) TransitionForAgent(ctx context.Context, agentManagementID, wor
 	); err != nil {
 		return Result[Item]{}, err
 	}
-	if err := createActivity(ctx, command.queries, workItemID, command.item.TenantID, "state_transitioned", command.actor.ID, command.item.State, input.State, ""); err != nil {
+	if err := createActivity(ctx, command.queries, workItemID, command.item.TenantID, "state_transitioned", command.actor.ID, command.item.State, normalized.State, ""); err != nil {
 		return Result[Item]{}, err
 	}
 	result, err := itemCommandResult(ctx, command.queries, record, command.actor.ID)

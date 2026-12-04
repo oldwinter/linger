@@ -34,6 +34,7 @@ func lockDeliveryScope(ctx context.Context, tx pgx.Tx, queries *store.Queries, i
 	return document.LockTaskBoundDocuments(ctx, tx, item.TenantID, item.ID)
 }
 
+// UpdateForHuman updates mutable metadata, snooze timing, waiting metadata, and external links on a Work Item.
 func (s *Service) UpdateForHuman(ctx context.Context, accountID, workItemID, key string, input UpdateInput) (Result[Item], error) {
 	normalized, err := normalizeUpdate(input)
 	if err != nil {
@@ -69,6 +70,37 @@ func (s *Service) UpdateForHuman(ctx context.Context, accountID, workItemID, key
 	}
 	if normalized.Priority != nil {
 		priority = *normalized.Priority
+	}
+	waitReason := command.item.WaitReason
+	wakeSource := command.item.WakeSource
+	if normalized.WaitReason != nil {
+		if *normalized.WaitReason != "" && command.item.State != "waiting" {
+			return Result[Item]{}, ErrConflict
+		}
+		waitReason = optionalText(*normalized.WaitReason)
+	}
+	if normalized.WakeSource != nil {
+		if *normalized.WakeSource != "" && command.item.State != "waiting" {
+			return Result[Item]{}, ErrConflict
+		}
+		wakeSource = optionalText(*normalized.WakeSource)
+	}
+	snoozedUntil := command.item.SnoozedUntil
+	if normalized.ClearSnooze {
+		snoozedUntil = pgtype.Timestamptz{}
+	} else if normalized.SnoozedUntil != nil {
+		snoozedUntil = pgtype.Timestamptz{Time: normalized.SnoozedUntil.UTC(), Valid: true}
+	}
+	externalLinksJSON := command.item.ExternalLinks
+	if len(externalLinksJSON) == 0 {
+		externalLinksJSON = []byte("[]")
+	}
+	if normalized.ExternalLinks != nil {
+		encodedLinks, encodeErr := EncodeExternalLinks(*normalized.ExternalLinks)
+		if encodeErr != nil {
+			return Result[Item]{}, encodeErr
+		}
+		externalLinksJSON = encodedLinks
 	}
 	var referenceActors map[string]store.Actor
 	var affectedReferenceAgentIDs []string
@@ -107,6 +139,8 @@ func (s *Service) UpdateForHuman(ctx context.Context, accountID, workItemID, key
 	}
 	record, err := command.queries.UpdateWorkItemMetadata(ctx, store.UpdateWorkItemMetadataParams{
 		Title: title, Description: description, Priority: priority,
+		WaitReason: waitReason, WakeSource: wakeSource, SnoozedUntil: snoozedUntil,
+		ExternalLinks:    externalLinksJSON,
 		UpdatedByActorID: command.actor.ID, ID: workItemID, TenantID: command.item.TenantID,
 	})
 	if err != nil {
@@ -140,15 +174,14 @@ func (s *Service) UpdateForHuman(ctx context.Context, accountID, workItemID, key
 	return result, commitResult(ctx, command.tx, result)
 }
 
+// TransitionForHuman transitions a Work Item's lifecycle state on behalf of a signed-in Human.
 func (s *Service) TransitionForHuman(ctx context.Context, accountID, workItemID, key string, input TransitionInput) (Result[Item], error) {
-	if input.ExpectedVersion < 1 || !validRequired(input.State, "open", "in_progress", "resolved") {
-		return Result[Item]{}, ErrInvalid
-	}
-	if input.State != "resolved" && input.Resolution != nil || input.Resolution != nil && !validRequired(*input.Resolution, "completed", "failed", "not_planned", "duplicate") {
-		return Result[Item]{}, ErrInvalid
+	normalized, err := normalizeTransition(input)
+	if err != nil {
+		return Result[Item]{}, err
 	}
 	operation := "transition:" + workItemID
-	hash := requestHash(input)
+	hash := requestHash(normalized)
 	command, err := s.beginHumanItemCommand(ctx, accountID, workItemID)
 	if err != nil {
 		return Result[Item]{}, err
@@ -165,16 +198,28 @@ func (s *Service) TransitionForHuman(ctx context.Context, accountID, workItemID,
 	if command.item.Kind == "task" && command.item.TaskExecutionGeneration.Valid {
 		return Result[Item]{}, ErrConflict
 	}
-	if command.item.Version != input.ExpectedVersion || !transitionAllowed(command.item.State, input.State) {
+	if command.item.Version != normalized.ExpectedVersion || !transitionAllowed(command.item.State, normalized.State) {
 		return Result[Item]{}, ErrConflict
 	}
 	resolution := pgtype.Text{}
-	if input.State == "resolved" && input.Resolution != nil {
-		resolution = optionalText(*input.Resolution)
+	if normalized.State == "resolved" && normalized.Resolution != nil {
+		resolution = optionalText(*normalized.Resolution)
+	}
+	waitReason := pgtype.Text{}
+	wakeSource := pgtype.Text{}
+	if normalized.State == "waiting" {
+		if normalized.WaitReason != nil {
+			waitReason = optionalText(*normalized.WaitReason)
+		}
+		if normalized.WakeSource != nil {
+			wakeSource = optionalText(*normalized.WakeSource)
+		}
 	}
 	record, err := command.queries.TransitionWorkItem(ctx, store.TransitionWorkItemParams{
-		State: input.State, Resolution: resolution, UpdatedByActorID: command.actor.ID,
-		ID: workItemID, TenantID: command.item.TenantID,
+		State: normalized.State, Resolution: resolution,
+		WaitReason: waitReason, WakeSource: wakeSource,
+		UpdatedByActorID: command.actor.ID,
+		ID:               workItemID, TenantID: command.item.TenantID,
 	})
 	if err != nil {
 		return Result[Item]{}, err
@@ -184,7 +229,7 @@ func (s *Service) TransitionForHuman(ctx context.Context, accountID, workItemID,
 	); err != nil {
 		return Result[Item]{}, err
 	}
-	if err := createActivity(ctx, command.queries, workItemID, command.item.TenantID, "state_transitioned", command.actor.ID, command.item.State, input.State, ""); err != nil {
+	if err := createActivity(ctx, command.queries, workItemID, command.item.TenantID, "state_transitioned", command.actor.ID, command.item.State, normalized.State, ""); err != nil {
 		return Result[Item]{}, err
 	}
 	result, err := itemCommandResult(ctx, command.queries, record, command.actor.ID)
@@ -292,7 +337,15 @@ func itemCommandResult(ctx context.Context, queries *store.Queries, record store
 }
 
 func normalizeUpdate(input UpdateInput) (UpdateInput, error) {
-	if input.ExpectedVersion < 1 || input.Title == nil && input.Description == nil && input.ReferencedActorIDs == nil && input.Priority == nil {
+	if input.ExpectedVersion < 1 {
+		return UpdateInput{}, ErrInvalid
+	}
+	if input.SnoozedUntil != nil && input.ClearSnooze {
+		return UpdateInput{}, ErrInvalid
+	}
+	if input.Title == nil && input.Description == nil && input.ReferencedActorIDs == nil &&
+		input.Priority == nil && input.WaitReason == nil && input.WakeSource == nil &&
+		input.SnoozedUntil == nil && !input.ClearSnooze && input.ExternalLinks == nil {
 		return UpdateInput{}, ErrInvalid
 	}
 	if input.Title != nil {
@@ -315,15 +368,65 @@ func normalizeUpdate(input UpdateInput) (UpdateInput, error) {
 		}
 		input.ReferencedActorIDs = &normalized
 	}
+	if input.WaitReason != nil {
+		normalized, err := NormalizeWaitReason(*input.WaitReason)
+		if err != nil {
+			return UpdateInput{}, err
+		}
+		input.WaitReason = &normalized
+	}
+	if input.WakeSource != nil {
+		normalized, err := NormalizeWakeSource(*input.WakeSource)
+		if err != nil {
+			return UpdateInput{}, err
+		}
+		input.WakeSource = &normalized
+	}
+	if input.ExternalLinks != nil {
+		normalized, err := NormalizeExternalLinks(*input.ExternalLinks)
+		if err != nil {
+			return UpdateInput{}, err
+		}
+		input.ExternalLinks = &normalized
+	}
+	return input, nil
+}
+
+func normalizeTransition(input TransitionInput) (TransitionInput, error) {
+	if input.ExpectedVersion < 1 || !validRequired(input.State, "open", "in_progress", "waiting", "resolved") {
+		return TransitionInput{}, ErrInvalid
+	}
+	if input.State != "resolved" && input.Resolution != nil || input.Resolution != nil && !validRequired(*input.Resolution, "completed", "failed", "not_planned", "duplicate") {
+		return TransitionInput{}, ErrInvalid
+	}
+	if input.State != "waiting" && (input.WaitReason != nil || input.WakeSource != nil) {
+		return TransitionInput{}, ErrInvalid
+	}
+	if input.WaitReason != nil {
+		normalized, err := NormalizeWaitReason(*input.WaitReason)
+		if err != nil {
+			return TransitionInput{}, err
+		}
+		input.WaitReason = &normalized
+	}
+	if input.WakeSource != nil {
+		normalized, err := NormalizeWakeSource(*input.WakeSource)
+		if err != nil {
+			return TransitionInput{}, err
+		}
+		input.WakeSource = &normalized
+	}
 	return input, nil
 }
 
 func transitionAllowed(from, to string) bool {
 	switch from {
 	case "open":
-		return to == "in_progress" || to == "resolved"
+		return to == "in_progress" || to == "waiting" || to == "resolved"
 	case "in_progress":
-		return to == "open" || to == "resolved"
+		return to == "open" || to == "waiting" || to == "resolved"
+	case "waiting":
+		return to == "open" || to == "in_progress" || to == "resolved"
 	case "resolved":
 		return to == "open"
 	default:

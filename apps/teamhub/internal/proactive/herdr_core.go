@@ -253,6 +253,9 @@ func (s *Service) EnqueueHerdrCoreEvent(ctx context.Context, report HerdrCoreRep
 	if err != nil {
 		return err
 	}
+	if err := syncHerdrCoreTerminalAlert(ctx, queries, computer.OwnerTenantID, computer.OwnerActorID, report); err != nil {
+		return err
+	}
 	if err := realtime.Invalidate(ctx, queries, realtime.Invalidation{
 		TenantID: computer.OwnerTenantID,
 		Resource: realtime.InvalidateHerdrCore,
@@ -273,6 +276,69 @@ func validHerdrCoreEventKind(kind string) bool {
 		kind == HerdrCoreAgentFinished ||
 		kind == HerdrCoreAgentError ||
 		kind == HerdrCoreTerminalChanged
+}
+
+func syncHerdrCoreTerminalAlert(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID, ownerActorID string,
+	report HerdrCoreReport,
+) error {
+	address := strings.TrimSpace(report.Address)
+	isBlocked := report.Kind == HerdrCoreAgentBlocked ||
+		(report.Status != nil && strings.EqualFold(strings.TrimSpace(report.Status.State), "blocked"))
+	if !isBlocked {
+		return queries.DeleteHerdrCoreTerminalAlert(ctx, store.DeleteHerdrCoreTerminalAlertParams{
+			ComputerID: report.ComputerID,
+			Address:    address,
+		})
+	}
+	blockKind := ""
+	blockReason := ""
+	if report.Status != nil {
+		blockKind = strings.TrimSpace(report.Status.Kind)
+		blockReason = strings.TrimSpace(report.Status.Msg)
+	}
+	roomID := ""
+	workItemID := ""
+	if report.Labels != nil {
+		roomID = strings.TrimSpace(report.Labels[HerdrCoreLabelRoom])
+		workItemID = strings.TrimSpace(report.Labels[HerdrCoreLabelWorkItem])
+	}
+	return queries.UpsertHerdrCoreTerminalAlert(ctx, store.UpsertHerdrCoreTerminalAlertParams{
+		ComputerID:   report.ComputerID,
+		Address:      truncateRunes(address, 256),
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+		Machine:      truncateRunes(strings.TrimSpace(report.Machine), 128),
+		Turn:         report.Turn,
+		StatusMs:     report.StatusMs,
+		App:          truncateRunes(report.App(), 120),
+		Name:         truncateRunes(strings.TrimSpace(report.Name), 200),
+		Cwd:          truncateRunes(strings.TrimSpace(report.Cwd), 4096),
+		Title:        truncateRunes(strings.TrimSpace(report.Title), 500),
+		RoomID:       truncateRunes(roomID, 128),
+		WorkItemID:   truncateRunes(workItemID, 128),
+		BlockKind:    truncateRunes(blockKind, 120),
+		BlockReason:  truncateRunes(blockReason, 2000),
+		Tail:         truncateTailRunes(report.Tail, 16000),
+	})
+}
+
+func truncateRunes(value string, limit int) string {
+	if limit <= 0 || utf8.RuneCountInString(value) <= limit {
+		return value
+	}
+	runes := []rune(value)
+	return string(runes[:limit])
+}
+
+func truncateTailRunes(value string, limit int) string {
+	if limit <= 0 || utf8.RuneCountInString(value) <= limit {
+		return value
+	}
+	runes := []rune(value)
+	return string(runes[len(runes)-limit:])
 }
 
 // HerdrCoreEvent builds the proactive Event for a herdr-core report. Each

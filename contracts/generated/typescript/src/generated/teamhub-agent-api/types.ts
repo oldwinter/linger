@@ -604,6 +604,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/tasks/update": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Update a delegated Task's waiting state metadata or external links
+     * @description Resolves the Agent from the opaque Bearer token and the Room from the caller's Room Context header. Only the Meta of the Task's origin Room sees and manages a Task: a Task of another Agent or another origin Room is reported as not found, and a Task Context is forbidden.
+     */
+    post: operations["updateAgentTask"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/agent/v1/tasks/stop": {
     parameters: {
       query?: never;
@@ -2605,6 +2625,27 @@ export interface components {
       at: string;
       body: string;
     };
+    /** @enum {string} */
+    WorkItemState: "open" | "in_progress" | "waiting" | "resolved";
+    /** @enum {string} */
+    WorkItemExternalLinkKind:
+      | "pr"
+      | "issue"
+      | "worktree"
+      | "herdr_terminal"
+      | "url";
+    WorkItemExternalLink: {
+      kind: components["schemas"]["WorkItemExternalLinkKind"];
+      label: string;
+      /** @description Optional http or https URL for this external link. */
+      url?: string;
+      /** @description Structured identifier such as owner/repo#42, branch name, or computerId/address. */
+      ref?: string;
+      /** @description Optional cached status badge such as open, merged, ci_failed, or blocked. */
+      status?: string;
+      /** @description Optional single-line status summary. */
+      summary?: string;
+    };
     AgentTaskDetail: {
       task_id: components["schemas"]["AgentTaskId"];
       name: string;
@@ -2628,6 +2669,12 @@ export interface components {
       last_report?: components["schemas"]["AgentTaskReport"];
       /** @description Messages waiting behind the running turn. */
       queued_message_count: number;
+      state?: components["schemas"]["WorkItemState"];
+      wait_reason?: string;
+      wake_source?: string;
+      /** Format: date-time */
+      snoozed_until?: string;
+      external_links?: components["schemas"]["WorkItemExternalLink"][];
     };
     AgentTaskSummary: {
       task_id: components["schemas"]["AgentTaskId"];
@@ -2635,6 +2682,12 @@ export interface components {
       status: components["schemas"]["AgentTaskStatus"];
       /** @description Why the Task is failed (an error code) or canceled (stopped). */
       reason?: string;
+      state?: components["schemas"]["WorkItemState"];
+      wait_reason?: string;
+      wake_source?: string;
+      /** Format: date-time */
+      snoozed_until?: string;
+      external_links?: components["schemas"]["WorkItemExternalLink"][];
       /** Format: date-time */
       created_at: string;
       /** Format: date-time */
@@ -2667,6 +2720,33 @@ export interface components {
        * @enum {string}
        */
       delivery: "started" | "queued" | "steered";
+      /** @description True only when TeamHub recovered a prior committed invocation. */
+      duplicate_request: boolean;
+    };
+    /** @description Update a delegated Task's waiting state metadata or structured external links. */
+    AgentUpdateTaskRequest: {
+      invocation_id: components["schemas"]["AgentInvocationId"];
+      task_id: components["schemas"]["AgentTaskId"];
+      /**
+       * @description Switch the Task between active (in_progress) and waiting on an external dependency.
+       * @enum {string}
+       */
+      state?: "in_progress" | "waiting";
+      /** @description Explains what the Task is waiting on; accepted when state is waiting. An empty string clears it. */
+      wait_reason?: string;
+      /** @description Optional structured wake reference such as a PR or terminal; accepted when state is waiting. An empty string clears it. */
+      wake_source?: string;
+      /** @description Replaces the Task's structured external links. */
+      external_links?: components["schemas"]["WorkItemExternalLink"][];
+    };
+    AgentUpdateTaskResponse: {
+      /** @constant */
+      accepted: true;
+      task_id: components["schemas"]["AgentTaskId"];
+      state: components["schemas"]["WorkItemState"];
+      wait_reason?: string;
+      wake_source?: string;
+      external_links: components["schemas"]["WorkItemExternalLink"][];
       /** @description True only when TeamHub recovered a prior committed invocation. */
       duplicate_request: boolean;
     };
@@ -4472,6 +4552,37 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["AgentSendTaskResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  updateAgentTask: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentUpdateTaskRequest"];
+      };
+    };
+    responses: {
+      /** @description The updated Task state and links. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentUpdateTaskResponse"];
         };
       };
       400: components["responses"]["BadRequest"];

@@ -24,6 +24,7 @@ export const workItemsViewMessages = defineMessages("workItemsView", {
   statusLabel: "Status",
   statusTodo: "Todo",
   statusInProgress: "In progress",
+  statusWaiting: "Waiting",
   statusDone: "Done",
   statusClosedNotPlanned: "Closed · Not planned",
   statusClosedFailed: "Closed · Failed",

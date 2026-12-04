@@ -3641,11 +3641,30 @@ export interface components {
     /** @description Opaque pagination cursor. Clients must not parse or modify it. */
     Cursor: string;
     /** @enum {string} */
-    WorkItemState: "open" | "in_progress" | "resolved";
+    WorkItemState: "open" | "in_progress" | "waiting" | "resolved";
     /** @enum {string} */
     WorkItemKind: "issue" | "task";
     /** @enum {string} */
     WorkItemPriority: "low" | "medium" | "high" | "urgent";
+    /** @enum {string} */
+    WorkItemExternalLinkKind:
+      | "pr"
+      | "issue"
+      | "worktree"
+      | "herdr_terminal"
+      | "url";
+    WorkItemExternalLink: {
+      kind: components["schemas"]["WorkItemExternalLinkKind"];
+      label: string;
+      /** @description Optional http or https URL for this external link. */
+      url?: string;
+      /** @description Structured identifier such as owner/repo#42, branch name, or computerId/address. */
+      ref?: string;
+      /** @description Optional cached status badge such as open, merged, ci_failed, or blocked. */
+      status?: string;
+      /** @description Optional single-line status summary. */
+      summary?: string;
+    };
     /** @enum {string} */
     WorkItemResolution: "completed" | "failed" | "not_planned" | "duplicate";
     AgentWorkItemAssignment: {
@@ -3668,6 +3687,10 @@ export interface components {
       referenced_actors: components["schemas"]["AgentActorRef"][];
       priority: components["schemas"]["WorkItemPriority"];
       state: components["schemas"]["WorkItemState"];
+      wait_reason?: string;
+      wake_source?: string;
+      snoozed_until?: components["schemas"]["Timestamp"];
+      external_links?: components["schemas"]["WorkItemExternalLink"][];
       resolution?: components["schemas"]["WorkItemResolution"];
       /** Format: int64 */
       version: number;
@@ -3707,6 +3730,7 @@ export interface components {
       /** @description Initial assignees. When present, origin_room_id is required and every assignee must be a current member of that Origin Room in the rebound Agent's Tenant. */
       assignee_actor_ids?: components["schemas"]["Id"][];
       origin_room_id?: components["schemas"]["Id"];
+      external_links?: components["schemas"]["WorkItemExternalLink"][];
     };
     /** @description Managed Task identity derived from the current frozen participant snapshot. It is not a projection of mutable Work Item Assignment or access relations. */
     AgentParticipantTaskResolution: {
@@ -3719,6 +3743,10 @@ export interface components {
       /** Format: int64 */
       expected_version: number;
       state: components["schemas"]["WorkItemState"];
+      /** @description Accepted only when entering waiting; leaving waiting clears it. */
+      wait_reason?: string;
+      /** @description Accepted only when entering waiting; leaving waiting clears it. */
+      wake_source?: string;
       /** @description Accepted only when entering resolved; reopening clears it. */
       resolution?: components["schemas"]["WorkItemResolution"];
     };

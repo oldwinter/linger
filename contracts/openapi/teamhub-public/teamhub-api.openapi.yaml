@@ -1802,6 +1802,12 @@ paths:
             application/json:
               schema:
                 $ref: '../components/common.yaml#/components/schemas/ErrorResponse'
+  /v0/tenants/{tenantId}/inbox/needs-you:
+    $ref: '../paths/teamhub-public-needs-you-inbox.yaml#/needsYouInbox'
+  /v0/tenants/{tenantId}/inbox/needs-you/snooze:
+    $ref: '../paths/teamhub-public-needs-you-inbox.yaml#/needsYouInboxSnooze'
+  /v0/tenants/{tenantId}/inbox/needs-you/unsnooze:
+    $ref: '../paths/teamhub-public-needs-you-inbox.yaml#/needsYouInboxUnsnooze'
   /v0/tenants/{tenantId}/room-activity:
     $ref: '../paths/room-run-control.yaml#/tenantRoomActivity'
   /v0/rooms/{roomId}/background-tasks:

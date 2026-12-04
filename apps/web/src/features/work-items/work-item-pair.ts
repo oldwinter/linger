@@ -11,6 +11,7 @@ const stateLabel: Record<string, string> = {
   in_progress: "in progress",
   open: "open",
   resolved: "resolved",
+  waiting: "waiting",
 };
 
 /** The fields the side-by-side reading compares. Display only. */

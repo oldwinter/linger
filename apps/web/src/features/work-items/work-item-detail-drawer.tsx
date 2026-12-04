@@ -192,6 +192,89 @@ export function WorkItemDetailDrawer({
             </>
           ) : null}
 
+          {item.wait_reason ? (
+            <>
+              <dt className="text-muted-foreground">{t(m.waitReason)}</dt>
+              <dd className="min-w-0 font-medium text-foreground [overflow-wrap:anywhere]">
+                {item.wait_reason}
+              </dd>
+            </>
+          ) : null}
+
+          {item.wake_source ? (
+            <>
+              <dt className="text-muted-foreground">{t(m.wakeSource)}</dt>
+              <dd className="min-w-0 font-medium text-foreground [overflow-wrap:anywhere]">
+                {item.wake_source}
+              </dd>
+            </>
+          ) : null}
+
+          {item.snoozed_until ? (
+            <>
+              <dt className="text-muted-foreground">{t(m.snoozedUntil)}</dt>
+              <dd className="text-foreground">
+                <time dateTime={item.snoozed_until}>
+                  {formatWorkItemDate(item.snoozed_until, locale)}
+                </time>
+              </dd>
+            </>
+          ) : null}
+
+          {item.external_links?.length ? (
+            <>
+              <dt className="text-muted-foreground">{t(m.externalLinks)}</dt>
+              <dd className="min-w-0">
+                <ul className="flex flex-wrap gap-1.5">
+                  {item.external_links.map((link, index) => {
+                    const key = `${link.kind}:${link.ref ?? link.url ?? link.label}:${index}`;
+                    const safeUrl =
+                      link.url && /^https?:\/\//i.test(link.url)
+                        ? link.url
+                        : undefined;
+                    const inner = (
+                      <>
+                        <span className="font-semibold uppercase text-app-subtle">
+                          {link.kind}
+                        </span>
+                        <span className="truncate font-medium text-foreground">
+                          {link.label}
+                        </span>
+                        {link.status ? (
+                          <span className="rounded bg-app-surface-soft px-1 py-0.5 text-[10px] text-app-muted">
+                            {link.status}
+                          </span>
+                        ) : null}
+                      </>
+                    );
+                    return (
+                      <li className="max-w-full" key={key}>
+                        {safeUrl ? (
+                          <a
+                            className="inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-card px-2 py-0.5 text-2xs transition-colors hover:border-border-hover hover:bg-app-hover"
+                            href={safeUrl}
+                            rel="noopener noreferrer"
+                            target="_blank"
+                            title={link.summary ?? link.ref ?? link.label}
+                          >
+                            {inner}
+                          </a>
+                        ) : (
+                          <span
+                            className="inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-card px-2 py-0.5 text-2xs"
+                            title={link.summary ?? link.ref ?? link.label}
+                          >
+                            {inner}
+                          </span>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </dd>
+            </>
+          ) : null}
+
           <dt className="text-muted-foreground">{t(m.room)}</dt>
           <dd className="min-w-0 [overflow-wrap:anywhere]">
             {originRoom ? (

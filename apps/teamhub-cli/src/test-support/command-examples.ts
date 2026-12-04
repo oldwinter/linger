@@ -284,6 +284,18 @@ export const commandExamples: Record<string, string[]> = {
     "--steer",
   ],
   stop_task: ["--task-id", "task_one"],
+  update_task: [
+    "--task-id",
+    "task_one",
+    "--state",
+    "waiting",
+    "--wait-reason",
+    "Waiting on CI checks",
+    "--wake-source",
+    "github:pr#42",
+    "--external-links",
+    '[{"kind":"pr","label":"PR #42","url":"https://github.com/example/repo/pull/42","status":"open"}]',
+  ],
   create_routine: [
     "--name",
     "Review",

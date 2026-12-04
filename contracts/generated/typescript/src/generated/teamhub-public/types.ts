@@ -1169,6 +1169,66 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/inbox/needs-you": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Aggregate open decisions, waiting Work Items, and blocked herdr-core terminals for the signed-in Human
+     * @description Returns all open Typed Card decisions the signed-in Human may decide in this Tenant, non-archived waiting Work Items and waiting-for-approval Tasks visible to the Human, and blocked herdr-core terminals on Local Computers owned by the Human, together with snooze state and summary counts.
+     */
+    get: operations["getNeedsYouInbox"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/inbox/needs-you/snooze": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Snooze a decision card, waiting Work Item, or blocked herdr-core terminal until a future time */
+    post: operations["snoozeNeedsYouInboxItem"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/inbox/needs-you/unsnooze": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Clear the snooze timestamp on a decision card, waiting Work Item, or blocked herdr-core terminal */
+    post: operations["unsnoozeNeedsYouInboxItem"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/room-activity": {
     parameters: {
       query?: never;
@@ -8432,6 +8492,215 @@ export interface components {
       items: components["schemas"]["MessageSearchHit"][];
       page: components["schemas"]["PageMeta"];
     };
+    NeedsYouInboxCounts: {
+      /** @description Unsnoozed pending decisions plus unsnoozed blocked herdr-core terminals. */
+      needs_you: number;
+      /** @description Unsnoozed waiting Work Items and waiting-for-approval Tasks. */
+      waiting: number;
+      /** @description Total currently snoozed items across decisions, waiting Work Items, and herdr-core terminals. */
+      snoozed: number;
+    };
+    /** @enum {string} */
+    NeedsYouInboxRoomKind: "room" | "direct" | "thread";
+    /** @description An open Typed Card decision that the signed-in Human is authorized to decide in this Tenant, hydrated with the full DecisionRequestedMessageCard view so clients can act on it directly without opening the Room first. */
+    NeedsYouInboxDecisionItem: {
+      decision_id: components["schemas"]["Id"];
+      message_id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      room_name: string;
+      room_kind: components["schemas"]["NeedsYouInboxRoomKind"];
+      parent_room_id?: components["schemas"]["Id"];
+      alter_ego_task_id?: components["schemas"]["Id"];
+      created_at: components["schemas"]["Timestamp"];
+      snoozed_until?: components["schemas"]["Timestamp"];
+      snoozed: boolean;
+      /** @description True when any Room member may decide this workspace-scoped room_creation card. */
+      room_member_decision_allowed: boolean;
+      card: components["schemas"]["DecisionRequestedMessageCard"];
+    };
+    /** @enum {string} */
+    WorkItemKind: "issue" | "task";
+    /** @enum {string} */
+    WorkItemPriority: "low" | "medium" | "high" | "urgent";
+    /** @enum {string} */
+    WorkItemState: "open" | "in_progress" | "waiting" | "resolved";
+    /** @enum {string} */
+    WorkItemExternalLinkKind:
+      | "pr"
+      | "issue"
+      | "worktree"
+      | "herdr_terminal"
+      | "url";
+    WorkItemExternalLink: {
+      kind: components["schemas"]["WorkItemExternalLinkKind"];
+      label: string;
+      /** @description Optional http or https URL for this external link. */
+      url?: string;
+      /** @description Structured identifier such as owner/repo#42, branch name, or computerId/address. */
+      ref?: string;
+      /** @description Optional cached status badge such as open, merged, ci_failed, or blocked. */
+      status?: string;
+      /** @description Optional single-line status summary. */
+      summary?: string;
+    };
+    /** @enum {string} */
+    WorkItemResolution: "completed" | "failed" | "not_planned" | "duplicate";
+    WorkItemAssignment: {
+      actor: components["schemas"]["ActorRef"];
+      assigned_by: components["schemas"]["ActorRef"];
+      assigned_at: components["schemas"]["Timestamp"];
+    };
+    WorkItemAccessGrant: {
+      actor: components["schemas"]["ActorRef"];
+      granted_by: components["schemas"]["ActorRef"];
+      granted_at: components["schemas"]["Timestamp"];
+    };
+    /**
+     * @description A delegated Task's state. None is terminal: a Meta message wakes every state but running.
+     * @enum {string}
+     */
+    TaskExecutionStatus:
+      | "running"
+      | "waiting_for_approval"
+      | "idle"
+      | "failed"
+      | "canceled";
+    WorkItemTaskExecutionSummary: {
+      /** Format: int64 */
+      generation: number;
+      status: components["schemas"]["TaskExecutionStatus"];
+      /** Format: int64 */
+      execution_revision: number;
+      reason_code?: string;
+      /** @enum {string} */
+      desired_control: "run" | "pause" | "terminate";
+      /** Format: int64 */
+      control_revision: number;
+      /** Format: int64 */
+      control_settled_revision: number;
+      /** @description True while the desired control revision has not been settled. */
+      pending_control: boolean;
+      /** @enum {string} */
+      control_outcome?: "applied" | "superseded" | "rejected";
+      execution_updated_at: components["schemas"]["Timestamp"];
+    };
+    ProactiveRuleId: string;
+    /** @enum {string} */
+    ProactiveMandateStrength: "create" | "create_and_delegate";
+    /** @description The authority under which Another Me created a Work Item: one of its Human's active rules as it stood in the guideline version it judged by, and the outside event it acted on. The record never changes; revoked is true once the Human's current rules no longer grant its strength. */
+    WorkItemMandate: {
+      owner_actor_id: string;
+      rule_id: components["schemas"]["ProactiveRuleId"];
+      rule_text: string;
+      guideline_version: number;
+      event_source: string;
+      event_external_id: string;
+      strength: components["schemas"]["ProactiveMandateStrength"];
+      revoked: boolean;
+      /** Format: date-time */
+      recorded_at: string;
+    };
+    WorkItem: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      /**
+       * Format: int64
+       * @description Stable Tenant-scoped Work Item display number.
+       */
+      number: number;
+      kind: components["schemas"]["WorkItemKind"];
+      title: string;
+      description: string;
+      referenced_actors: components["schemas"]["ActorRef"][];
+      priority: components["schemas"]["WorkItemPriority"];
+      state: components["schemas"]["WorkItemState"];
+      /** @description Present when state is waiting and explains what external dependency or event the item is waiting on. */
+      wait_reason?: string;
+      /** @description Optional structured source or reference that can wake a waiting Work Item. */
+      wake_source?: string;
+      /** @description Optional timestamp until which this Work Item is snoozed in the Needs You inbox. */
+      snoozed_until?: components["schemas"]["Timestamp"];
+      /** @description Structured external links (PRs, issues, worktrees, herdr-core terminals, URLs) associated with this Work Item. */
+      external_links?: components["schemas"]["WorkItemExternalLink"][];
+      /** @description Present only while state is resolved. */
+      resolution?: components["schemas"]["WorkItemResolution"];
+      /** Format: int64 */
+      version: number;
+      created_by: components["schemas"]["ActorRef"];
+      updated_by: components["schemas"]["ActorRef"];
+      assignees: components["schemas"]["WorkItemAssignment"][];
+      explicit_access_grants: components["schemas"]["WorkItemAccessGrant"][];
+      origin_room_id?: components["schemas"]["Id"];
+      /** @description Present only with origin_room_id and bound to that Room. */
+      origin_message_id?: components["schemas"]["Id"];
+      work_room_id?: components["schemas"]["Id"];
+      /** @description Current PostgreSQL-authoritative execution projection for a Task. */
+      task_execution?: components["schemas"]["WorkItemTaskExecutionSummary"];
+      /** @description Set when Another Me created the Work Item under one of its Human's rules. */
+      mandate?: components["schemas"]["WorkItemMandate"];
+      archived_at?: components["schemas"]["Timestamp"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    /** @description An active Work Item in waiting state or a delegated Task waiting for approval, scoped to the signed-in Human's visibility in this Tenant. */
+    NeedsYouInboxWorkItemEntry: {
+      work_item: components["schemas"]["WorkItem"];
+      origin_room_name?: string;
+      /** @description True when task_execution.status is waiting_for_approval. */
+      needs_approval: boolean;
+      pending_decision_ids: components["schemas"]["Id"][];
+      snoozed: boolean;
+    };
+    /** @description A blocked herdr-core terminal reported by one of the signed-in Human's enrolled Local Computers. */
+    NeedsYouInboxHerdrTerminalItem: {
+      /** @description Stable terminal alert key in the form <computer_id>/<address>. */
+      id: string;
+      computer_id: string;
+      computer_name: string;
+      computer_online: boolean;
+      address: string;
+      machine?: string;
+      /** Format: int64 */
+      turn: number;
+      /** Format: int64 */
+      status_ms: number;
+      app?: string;
+      name?: string;
+      cwd?: string;
+      title?: string;
+      room_id?: components["schemas"]["Id"];
+      room_name?: string;
+      work_item_id?: components["schemas"]["Id"];
+      block_kind?: string;
+      block_reason?: string;
+      tail?: string;
+      updated_at: components["schemas"]["Timestamp"];
+      snoozed_until?: components["schemas"]["Timestamp"];
+      snoozed: boolean;
+    };
+    NeedsYouInboxResponse: {
+      generated_at: components["schemas"]["Timestamp"];
+      counts: components["schemas"]["NeedsYouInboxCounts"];
+      decisions: components["schemas"]["NeedsYouInboxDecisionItem"][];
+      waiting_work_items: components["schemas"]["NeedsYouInboxWorkItemEntry"][];
+      herdr_terminals: components["schemas"]["NeedsYouInboxHerdrTerminalItem"][];
+    };
+    /** @enum {string} */
+    NeedsYouInboxItemKind: "decision" | "work_item" | "herdr_terminal";
+    NeedsYouInboxSnoozeRequest: {
+      item_kind: components["schemas"]["NeedsYouInboxItemKind"];
+      item_id: string;
+      snoozed_until: components["schemas"]["Timestamp"];
+    };
+    NeedsYouInboxSnoozeResponse: {
+      item_kind: components["schemas"]["NeedsYouInboxItemKind"];
+      item_id: string;
+      snoozed_until?: components["schemas"]["Timestamp"];
+    };
+    NeedsYouInboxUnsnoozeRequest: {
+      item_kind: components["schemas"]["NeedsYouInboxItemKind"];
+      item_id: string;
+    };
     TenantRoomActivity: {
       /** @description Room IDs with at least one visible active (queued or running) Local Run in an active Room Agent membership that has not replied (see RoomRunStatus.replied). Work in a Thread counts for its parent Room. An empty array means no visible Room is working. */
       running_room_ids: string[];
@@ -9882,103 +10151,6 @@ export interface components {
       items: components["schemas"]["SkillManifest"][];
       page: components["schemas"]["PageMeta"];
     };
-    /** @enum {string} */
-    WorkItemKind: "issue" | "task";
-    /** @enum {string} */
-    WorkItemState: "open" | "in_progress" | "resolved";
-    /** @enum {string} */
-    WorkItemPriority: "low" | "medium" | "high" | "urgent";
-    /**
-     * @description A delegated Task's state. None is terminal: a Meta message wakes every state but running.
-     * @enum {string}
-     */
-    TaskExecutionStatus:
-      | "running"
-      | "waiting_for_approval"
-      | "idle"
-      | "failed"
-      | "canceled";
-    /** @enum {string} */
-    WorkItemResolution: "completed" | "failed" | "not_planned" | "duplicate";
-    WorkItemAssignment: {
-      actor: components["schemas"]["ActorRef"];
-      assigned_by: components["schemas"]["ActorRef"];
-      assigned_at: components["schemas"]["Timestamp"];
-    };
-    WorkItemAccessGrant: {
-      actor: components["schemas"]["ActorRef"];
-      granted_by: components["schemas"]["ActorRef"];
-      granted_at: components["schemas"]["Timestamp"];
-    };
-    WorkItemTaskExecutionSummary: {
-      /** Format: int64 */
-      generation: number;
-      status: components["schemas"]["TaskExecutionStatus"];
-      /** Format: int64 */
-      execution_revision: number;
-      reason_code?: string;
-      /** @enum {string} */
-      desired_control: "run" | "pause" | "terminate";
-      /** Format: int64 */
-      control_revision: number;
-      /** Format: int64 */
-      control_settled_revision: number;
-      /** @description True while the desired control revision has not been settled. */
-      pending_control: boolean;
-      /** @enum {string} */
-      control_outcome?: "applied" | "superseded" | "rejected";
-      execution_updated_at: components["schemas"]["Timestamp"];
-    };
-    ProactiveRuleId: string;
-    /** @enum {string} */
-    ProactiveMandateStrength: "create" | "create_and_delegate";
-    /** @description The authority under which Another Me created a Work Item: one of its Human's active rules as it stood in the guideline version it judged by, and the outside event it acted on. The record never changes; revoked is true once the Human's current rules no longer grant its strength. */
-    WorkItemMandate: {
-      owner_actor_id: string;
-      rule_id: components["schemas"]["ProactiveRuleId"];
-      rule_text: string;
-      guideline_version: number;
-      event_source: string;
-      event_external_id: string;
-      strength: components["schemas"]["ProactiveMandateStrength"];
-      revoked: boolean;
-      /** Format: date-time */
-      recorded_at: string;
-    };
-    WorkItem: {
-      id: components["schemas"]["Id"];
-      tenant_id: components["schemas"]["Id"];
-      /**
-       * Format: int64
-       * @description Stable Tenant-scoped Work Item display number.
-       */
-      number: number;
-      kind: components["schemas"]["WorkItemKind"];
-      title: string;
-      description: string;
-      referenced_actors: components["schemas"]["ActorRef"][];
-      priority: components["schemas"]["WorkItemPriority"];
-      state: components["schemas"]["WorkItemState"];
-      /** @description Present only while state is resolved. */
-      resolution?: components["schemas"]["WorkItemResolution"];
-      /** Format: int64 */
-      version: number;
-      created_by: components["schemas"]["ActorRef"];
-      updated_by: components["schemas"]["ActorRef"];
-      assignees: components["schemas"]["WorkItemAssignment"][];
-      explicit_access_grants: components["schemas"]["WorkItemAccessGrant"][];
-      origin_room_id?: components["schemas"]["Id"];
-      /** @description Present only with origin_room_id and bound to that Room. */
-      origin_message_id?: components["schemas"]["Id"];
-      work_room_id?: components["schemas"]["Id"];
-      /** @description Current PostgreSQL-authoritative execution projection for a Task. */
-      task_execution?: components["schemas"]["WorkItemTaskExecutionSummary"];
-      /** @description Set when Another Me created the Work Item under one of its Human's rules. */
-      mandate?: components["schemas"]["WorkItemMandate"];
-      archived_at?: components["schemas"]["Timestamp"];
-      created_at: components["schemas"]["Timestamp"];
-      updated_at: components["schemas"]["Timestamp"];
-    };
     WorkItemPage: {
       items: components["schemas"]["WorkItem"][];
       page: components["schemas"]["PageMeta"];
@@ -9994,6 +10166,7 @@ export interface components {
       priority: components["schemas"]["WorkItemPriority"];
       assignee_actor_ids?: components["schemas"]["Id"][];
       origin_room_id?: components["schemas"]["Id"];
+      external_links?: components["schemas"]["WorkItemExternalLink"][];
     };
     UnifiedDocumentActor: components["schemas"]["ActorRef"];
     /** @enum {string} */
@@ -10672,11 +10845,25 @@ export interface components {
       description?: string;
       referenced_actor_ids?: components["schemas"]["Id"][];
       priority?: components["schemas"]["WorkItemPriority"];
+      /** @description Updates the waiting reason while state is waiting; an empty string clears it. */
+      wait_reason?: string;
+      /** @description Updates the wake source while state is waiting; an empty string clears it. */
+      wake_source?: string;
+      /** @description Sets the snooze timestamp for the Needs You inbox. */
+      snoozed_until?: components["schemas"]["Timestamp"];
+      /** @description When true, clears snoozed_until on the Work Item. */
+      clear_snooze?: boolean;
+      /** @description Replaces the Work Item's structured external links. */
+      external_links?: components["schemas"]["WorkItemExternalLink"][];
     };
     WorkItemTransitionRequest: {
       /** Format: int64 */
       expected_version: number;
       state: components["schemas"]["WorkItemState"];
+      /** @description Accepted only when entering waiting; leaving waiting clears it. */
+      wait_reason?: string;
+      /** @description Accepted only when entering waiting; leaving waiting clears it. */
+      wake_source?: string;
       /** @description Accepted only when entering resolved; reopening clears it. */
       resolution?: components["schemas"]["WorkItemResolution"];
     };
@@ -14276,6 +14463,96 @@ export interface operations {
           "application/json": components["schemas"]["ErrorResponse"];
         };
       };
+    };
+  };
+  getNeedsYouInbox: {
+    parameters: {
+      query?: {
+        /** @description When false, omits currently snoozed items from the returned lists while still reporting snoozed count. Defaults to true. */
+        include_snoozed?: boolean;
+        /** @description Maximum items returned per category (1 to 200, default 100). */
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Aggregated Needs You and Waiting inbox snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["NeedsYouInboxResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  snoozeNeedsYouInboxItem: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["NeedsYouInboxSnoozeRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated snooze state for the target item. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["NeedsYouInboxSnoozeResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  unsnoozeNeedsYouInboxItem: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["NeedsYouInboxUnsnoozeRequest"];
+      };
+    };
+    responses: {
+      /** @description Cleared snooze state for the target item. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["NeedsYouInboxSnoozeResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
     };
   };
   getTenantRoomActivity: {

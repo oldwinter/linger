@@ -1,0 +1,111 @@
+needsYouInbox:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Work Items]
+    operationId: getNeedsYouInbox
+    summary: Aggregate open decisions, waiting Work Items, and blocked herdr-core terminals for the signed-in Human
+    description: >-
+      Returns all open Typed Card decisions the signed-in Human may decide in
+      this Tenant, non-archived waiting Work Items and waiting-for-approval
+      Tasks visible to the Human, and blocked herdr-core terminals on Local
+      Computers owned by the Human, together with snooze state and summary
+      counts.
+    parameters:
+      - name: include_snoozed
+        in: query
+        required: false
+        description: When false, omits currently snoozed items from the returned lists while still reporting snoozed count. Defaults to true.
+        schema:
+          type: boolean
+      - name: limit
+        in: query
+        required: false
+        description: Maximum items returned per category (1 to 200, default 100).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 200
+    responses:
+      "200":
+        description: Aggregated Needs You and Waiting inbox snapshot.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/needs-you-inbox.yaml#/components/schemas/NeedsYouInboxResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+needsYouInboxSnooze:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Work Items]
+    operationId: snoozeNeedsYouInboxItem
+    summary: Snooze a decision card, waiting Work Item, or blocked herdr-core terminal until a future time
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/needs-you-inbox.yaml#/components/schemas/NeedsYouInboxSnoozeRequest"
+    responses:
+      "200":
+        description: Updated snooze state for the target item.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/needs-you-inbox.yaml#/components/schemas/NeedsYouInboxSnoozeResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+needsYouInboxUnsnooze:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Work Items]
+    operationId: unsnoozeNeedsYouInboxItem
+    summary: Clear the snooze timestamp on a decision card, waiting Work Item, or blocked herdr-core terminal
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/needs-you-inbox.yaml#/components/schemas/NeedsYouInboxUnsnoozeRequest"
+    responses:
+      "200":
+        description: Cleared snooze state for the target item.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/needs-you-inbox.yaml#/components/schemas/NeedsYouInboxSnoozeResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"

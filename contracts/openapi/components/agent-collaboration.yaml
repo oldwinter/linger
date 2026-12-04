@@ -988,6 +988,24 @@ components:
         reason:
           type: string
           description: Why the Task is failed (an error code) or canceled (stopped).
+        state:
+          $ref: "./work-items.yaml#/components/schemas/WorkItemState"
+        wait_reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+        wake_source:
+          type: string
+          minLength: 1
+          maxLength: 200
+        snoozed_until:
+          type: string
+          format: date-time
+        external_links:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "./work-items.yaml#/components/schemas/WorkItemExternalLink"
         created_at:
           type: string
           format: date-time
@@ -1092,6 +1110,24 @@ components:
           type: integer
           minimum: 0
           description: Messages waiting behind the running turn.
+        state:
+          $ref: "./work-items.yaml#/components/schemas/WorkItemState"
+        wait_reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+        wake_source:
+          type: string
+          minLength: 1
+          maxLength: 200
+        snoozed_until:
+          type: string
+          format: date-time
+        external_links:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "./work-items.yaml#/components/schemas/WorkItemExternalLink"
     AgentCheckTaskResponse:
       type: object
       description: Exactly one of task (with task_id) or tasks (without).
@@ -1148,6 +1184,65 @@ components:
             started wakes a Task that was not running; queued runs after the current turn;
             steered was requested into the current turn and runs as the next turn when the
             turn cannot take it.
+        duplicate_request:
+          type: boolean
+          description: True only when TeamHub recovered a prior committed invocation.
+    AgentUpdateTaskRequest:
+      type: object
+      description: Update a delegated Task's waiting state metadata or structured external links.
+      additionalProperties: false
+      required: [invocation_id, task_id]
+      minProperties: 3
+      properties:
+        invocation_id:
+          $ref: "#/components/schemas/AgentInvocationId"
+        task_id:
+          $ref: "#/components/schemas/AgentTaskId"
+        state:
+          type: string
+          enum: [in_progress, waiting]
+          x-enum-varnames:
+            [AgentTaskWorkStateInProgress, AgentTaskWorkStateWaiting]
+          description: Switch the Task between active (in_progress) and waiting on an external dependency.
+        wait_reason:
+          type: string
+          maxLength: 500
+          description: Explains what the Task is waiting on; accepted when state is waiting. An empty string clears it.
+        wake_source:
+          type: string
+          maxLength: 200
+          description: Optional structured wake reference such as a PR or terminal; accepted when state is waiting. An empty string clears it.
+        external_links:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "./work-items.yaml#/components/schemas/WorkItemExternalLink"
+          description: Replaces the Task's structured external links.
+    AgentUpdateTaskResponse:
+      type: object
+      additionalProperties: false
+      required: [accepted, task_id, state, external_links, duplicate_request]
+      properties:
+        accepted:
+          type: boolean
+          const: true
+        task_id:
+          $ref: "#/components/schemas/AgentTaskId"
+        state:
+          $ref: "./work-items.yaml#/components/schemas/WorkItemState"
+        wait_reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+        wake_source:
+          type: string
+          minLength: 1
+          maxLength: 200
+        external_links:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "./work-items.yaml#/components/schemas/WorkItemExternalLink"
         duplicate_request:
           type: boolean
           description: True only when TeamHub recovered a prior committed invocation.

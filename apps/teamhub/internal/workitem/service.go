@@ -29,10 +29,11 @@ func New(pool *pgxpool.Pool) *Service {
 	return &Service{pool: pool}
 }
 
+// ListForHuman returns a page of Work Items visible to the signed-in Human in the Tenant.
 func (s *Service) ListForHuman(ctx context.Context, accountID, tenantID string, filter ListFilter) (Page, error) {
 	if filter.Limit < 1 || filter.Limit > 200 || len(filter.Cursor) > 512 ||
 		!validOptional(filter.Kind, "issue", "task") ||
-		!validOptional(filter.State, "open", "in_progress", "resolved") ||
+		!validOptional(filter.State, "open", "in_progress", "waiting", "resolved") ||
 		!validOptional(filter.Priority, "low", "medium", "high", "urgent") ||
 		!validOptional(filter.ExecutionStatus, "running", "waiting_for_approval", "idle", "failed", "canceled") {
 		return Page{}, ErrInvalid
@@ -90,6 +91,7 @@ func (s *Service) GetForHuman(ctx context.Context, accountID, workItemID string)
 	return items[0], nil
 }
 
+// CreateForHuman creates an Issue Work Item on behalf of a signed-in Human.
 func (s *Service) CreateForHuman(ctx context.Context, accountID, tenantID, key string, input CreateInput) (Result[Item], error) {
 	normalized, err := normalizeCreate(input)
 	if err != nil {
@@ -134,10 +136,14 @@ func (s *Service) CreateForHuman(ctx context.Context, accountID, tenantID, key s
 	if err != nil {
 		return Result[Item]{}, err
 	}
+	externalLinksJSON, err := EncodeExternalLinks(normalized.ExternalLinks)
+	if err != nil {
+		return Result[Item]{}, err
+	}
 	record, err := queries.CreateWorkItem(ctx, store.CreateWorkItemParams{
 		ID: idgen.New("workitem"), TenantID: tenantID, Number: number, Kind: normalized.Kind,
 		Title: normalized.Title, Description: normalized.Description, Priority: normalized.Priority,
-		CreatedByActorID: actor.ID,
+		CreatedByActorID: actor.ID, ExternalLinks: externalLinksJSON,
 	})
 	if err != nil {
 		return Result[Item]{}, err
@@ -238,6 +244,10 @@ func normalizeCreate(input CreateInput) (CreateInput, error) {
 		return CreateInput{}, err
 	}
 	input.AssigneeActorIDs, err = normalizedActorIDs(input.AssigneeActorIDs)
+	if err != nil {
+		return CreateInput{}, err
+	}
+	input.ExternalLinks, err = NormalizeExternalLinks(input.ExternalLinks)
 	if err != nil {
 		return CreateInput{}, err
 	}

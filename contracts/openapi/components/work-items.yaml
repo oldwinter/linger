@@ -5,7 +5,41 @@ components:
       enum: [issue, task]
     WorkItemState:
       type: string
-      enum: [open, in_progress, resolved]
+      enum: [open, in_progress, waiting, resolved]
+    WorkItemExternalLinkKind:
+      type: string
+      enum: [pr, issue, worktree, herdr_terminal, url]
+    WorkItemExternalLink:
+      type: object
+      additionalProperties: false
+      required: [kind, label]
+      properties:
+        kind:
+          $ref: "#/components/schemas/WorkItemExternalLinkKind"
+        label:
+          type: string
+          minLength: 1
+          maxLength: 200
+        url:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          description: Optional http or https URL for this external link.
+        ref:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Structured identifier such as owner/repo#42, branch name, or computerId/address.
+        status:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Optional cached status badge such as open, merged, ci_failed, or blocked.
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 300
+          description: Optional single-line status summary.
     WorkItemResolution:
       type: string
       enum: [completed, failed, not_planned, duplicate]
@@ -127,6 +161,25 @@ components:
           $ref: "#/components/schemas/WorkItemPriority"
         state:
           $ref: "#/components/schemas/WorkItemState"
+        wait_reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Present when state is waiting and explains what external dependency or event the item is waiting on.
+        wake_source:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Optional structured source or reference that can wake a waiting Work Item.
+        snoozed_until:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+          description: Optional timestamp until which this Work Item is snoozed in the Needs You inbox.
+        external_links:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/WorkItemExternalLink"
+          description: Structured external links (PRs, issues, worktrees, herdr-core terminals, URLs) associated with this Work Item.
         resolution:
           $ref: "#/components/schemas/WorkItemResolution"
           description: Present only while state is resolved.
@@ -212,6 +265,11 @@ components:
             $ref: "./common.yaml#/components/schemas/Id"
         origin_room_id:
           $ref: "./common.yaml#/components/schemas/Id"
+        external_links:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/WorkItemExternalLink"
     AgentWorkItemCreateRequest:
       type: object
       additionalProperties: false
@@ -249,6 +307,11 @@ components:
             $ref: "./common.yaml#/components/schemas/Id"
         origin_room_id:
           $ref: "./common.yaml#/components/schemas/Id"
+        external_links:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/WorkItemExternalLink"
     WorkItemUpdateRequest:
       type: object
       additionalProperties: false
@@ -274,6 +337,26 @@ components:
             $ref: "./common.yaml#/components/schemas/Id"
         priority:
           $ref: "#/components/schemas/WorkItemPriority"
+        wait_reason:
+          type: string
+          maxLength: 500
+          description: Updates the waiting reason while state is waiting; an empty string clears it.
+        wake_source:
+          type: string
+          maxLength: 200
+          description: Updates the wake source while state is waiting; an empty string clears it.
+        snoozed_until:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+          description: Sets the snooze timestamp for the Needs You inbox.
+        clear_snooze:
+          type: boolean
+          description: When true, clears snoozed_until on the Work Item.
+        external_links:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/WorkItemExternalLink"
+          description: Replaces the Work Item's structured external links.
     WorkItemTransitionRequest:
       type: object
       additionalProperties: false
@@ -285,6 +368,16 @@ components:
           minimum: 1
         state:
           $ref: "#/components/schemas/WorkItemState"
+        wait_reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Accepted only when entering waiting; leaving waiting clears it.
+        wake_source:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Accepted only when entering waiting; leaving waiting clears it.
         resolution:
           $ref: "#/components/schemas/WorkItemResolution"
           description: Accepted only when entering resolved; reopening clears it.
