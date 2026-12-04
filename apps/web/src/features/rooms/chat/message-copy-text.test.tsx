@@ -20,6 +20,7 @@ describe("Copy message text", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    restoreClipboard();
   });
 
   it("copies the readable body and confirms it", async () => {
@@ -112,9 +113,34 @@ function statusTexts() {
   return screen.getAllByRole("status").map((status) => status.textContent);
 }
 
+let hasSavedClipboardDescriptor = false;
+let originalClipboardDescriptor: PropertyDescriptor | undefined;
+
+function restoreClipboard() {
+  if (!hasSavedClipboardDescriptor) return;
+  if (originalClipboardDescriptor) {
+    Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
+  } else {
+    Reflect.deleteProperty(navigator, "clipboard");
+  }
+  hasSavedClipboardDescriptor = false;
+  originalClipboardDescriptor = undefined;
+}
+
 function stubClipboard(writeText: () => Promise<void>) {
+  if (!hasSavedClipboardDescriptor) {
+    originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    hasSavedClipboardDescriptor = true;
+  }
   const write = vi.fn(writeText);
-  Object.assign(navigator, { clipboard: { writeText: write } });
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: write },
+    writable: true,
+  });
   return write;
 }
 

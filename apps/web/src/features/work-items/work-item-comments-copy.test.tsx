@@ -9,7 +9,7 @@ import {
 } from "@testing-library/react";
 import { Suspense } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   createTestTeamHubRuntime,
@@ -187,9 +187,38 @@ function renderPage(runtime: TestTeamHubRuntime) {
   );
 }
 
+let hasSavedClipboardDescriptor = false;
+let originalClipboardDescriptor: PropertyDescriptor | undefined;
+
+function restoreClipboard() {
+  if (!hasSavedClipboardDescriptor) return;
+  if (originalClipboardDescriptor) {
+    Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
+  } else {
+    Reflect.deleteProperty(navigator, "clipboard");
+  }
+  hasSavedClipboardDescriptor = false;
+  originalClipboardDescriptor = undefined;
+}
+
+afterEach(() => {
+  restoreClipboard();
+});
+
 function stubClipboard(writeText: () => Promise<void>) {
+  if (!hasSavedClipboardDescriptor) {
+    originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    hasSavedClipboardDescriptor = true;
+  }
   const write = vi.fn(writeText);
-  Object.assign(navigator, { clipboard: { writeText: write } });
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: write },
+    writable: true,
+  });
   return write;
 }
 

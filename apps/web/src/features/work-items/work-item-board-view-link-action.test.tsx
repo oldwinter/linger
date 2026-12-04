@@ -3,7 +3,7 @@ import { defineGlobalProperty } from "@/test/global-properties";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { Suspense } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   createTestTeamHubRuntime,
@@ -19,7 +19,24 @@ import { WorkItemsPage } from "./work-items-page";
 const WORK_ITEMS_PATH = "/v0/tenants/{tenantId}/work-items";
 const BOARD_PATH = "/t/tenant-northstar/dashboard";
 
+let hasSavedClipboardDescriptor = false;
+let originalClipboardDescriptor: PropertyDescriptor | undefined;
+
+function restoreClipboard() {
+  if (!hasSavedClipboardDescriptor) return;
+  if (originalClipboardDescriptor) {
+    Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
+  } else {
+    Reflect.deleteProperty(navigator, "clipboard");
+  }
+  hasSavedClipboardDescriptor = false;
+  originalClipboardDescriptor = undefined;
+}
+
 describe("Copy the Work Items board's view link", () => {
+  afterEach(() => {
+    restoreClipboard();
+  });
   it("copies the filtered board's own link without refetching or moving", async () => {
     const writeText = stubClipboard(() => Promise.resolve());
     const runtime = await testRuntime();
@@ -123,8 +140,19 @@ describe("Copy the Work Items board's view link", () => {
 });
 
 function stubClipboard(writeText: () => Promise<void>) {
+  if (!hasSavedClipboardDescriptor) {
+    originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    hasSavedClipboardDescriptor = true;
+  }
   const write = vi.fn(writeText);
-  Object.assign(navigator, { clipboard: { writeText: write } });
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: write },
+    writable: true,
+  });
   return write;
 }
 

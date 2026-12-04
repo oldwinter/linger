@@ -770,6 +770,7 @@ describe("Message Markdown", () => {
             throw new DOMException("Denied", "NotAllowedError");
           }),
         },
+        writable: true,
       });
       Object.defineProperty(document, "execCommand", {
         configurable: true,
@@ -790,6 +791,7 @@ describe("Message Markdown", () => {
       Object.defineProperty(navigator, "clipboard", {
         configurable: true,
         value: undefined,
+        writable: true,
       });
       const execCopy = vi.fn(() => true);
       Object.defineProperty(document, "execCommand", {

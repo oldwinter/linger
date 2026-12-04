@@ -140,19 +140,41 @@ const checklistSummary = [
   "  - Confirm the room",
 ].join("\n");
 
+let hasSavedClipboardDescriptor = false;
+let originalClipboardDescriptor: PropertyDescriptor | undefined;
+
+function restoreClipboard() {
+  if (!hasSavedClipboardDescriptor) return;
+  if (originalClipboardDescriptor) {
+    Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
+  } else {
+    Reflect.deleteProperty(navigator, "clipboard");
+  }
+  hasSavedClipboardDescriptor = false;
+  originalClipboardDescriptor = undefined;
+}
+
 /** Gives the page a Clipboard API and returns its writeText double. */
 function stubClipboard(writeText: (value: string) => Promise<void>) {
+  if (!hasSavedClipboardDescriptor) {
+    originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    hasSavedClipboardDescriptor = true;
+  }
   const writeTextDouble = vi.fn(writeText);
   Object.defineProperty(navigator, "clipboard", {
     configurable: true,
     value: { writeText: writeTextDouble },
+    writable: true,
   });
   return writeTextDouble;
 }
 
 afterEach(() => {
   vi.restoreAllMocks();
-  Reflect.deleteProperty(navigator, "clipboard");
+  restoreClipboard();
   window.sessionStorage.clear();
   window.localStorage.clear();
   clearRoomDrafts();

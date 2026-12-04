@@ -9,7 +9,7 @@ import {
   within,
 } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   acceptRoomMessages,
@@ -48,7 +48,42 @@ import {
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 
+let hasSavedClipboardDescriptor = false;
+let originalClipboardDescriptor: PropertyDescriptor | undefined;
+
+function restoreClipboard() {
+  if (!hasSavedClipboardDescriptor) return;
+  if (originalClipboardDescriptor) {
+    Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
+  } else {
+    Reflect.deleteProperty(navigator, "clipboard");
+  }
+  hasSavedClipboardDescriptor = false;
+  originalClipboardDescriptor = undefined;
+}
+
+function stubClipboard(writeText: () => Promise<void>) {
+  if (!hasSavedClipboardDescriptor) {
+    originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    hasSavedClipboardDescriptor = true;
+  }
+  const write = vi.fn(writeText);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: write },
+    writable: true,
+  });
+  return write;
+}
+
 describe("ThreadPanel", () => {
+  afterEach(() => {
+    restoreClipboard();
+  });
+
   beforeEach(() => {
     openPanelTab.mockReset();
     openRoomSearch.mockReset();
@@ -1330,8 +1365,7 @@ describe("ThreadPanel", () => {
               snapshot_room_seq: 0,
             },
     );
-    const writeText = vi.fn(() => Promise.resolve());
-    Object.assign(navigator, { clipboard: { writeText } });
+    const writeText = stubClipboard(() => Promise.resolve());
     render(
       wrap(
         runtime,
@@ -1460,8 +1494,7 @@ describe("ThreadPanel", () => {
               snapshot_room_seq: 0,
             },
     );
-    const writeText = vi.fn(() => Promise.resolve());
-    Object.assign(navigator, { clipboard: { writeText } });
+    const writeText = stubClipboard(() => Promise.resolve());
     render(
       wrap(
         runtime,

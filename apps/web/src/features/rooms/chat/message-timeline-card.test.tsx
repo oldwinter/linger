@@ -44,34 +44,43 @@ import * as previewLoader from "../files/artifact-preview-loader";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 
-const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
-  navigator,
-  "clipboard",
-);
+let hasSavedClipboardDescriptor = false;
+let originalClipboardDescriptor: PropertyDescriptor | undefined;
 const originalExecCommand = document.execCommand;
+
+function restoreClipboard() {
+  if (!hasSavedClipboardDescriptor) return;
+  if (originalClipboardDescriptor) {
+    Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
+  } else {
+    Reflect.deleteProperty(navigator, "clipboard");
+  }
+  hasSavedClipboardDescriptor = false;
+  originalClipboardDescriptor = undefined;
+}
 
 /** Replaces the browser clipboard for one copy action. */
 function setClipboard(clipboard: {
   writeText: (value: string) => Promise<void>;
 }) {
+  if (!hasSavedClipboardDescriptor) {
+    originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    hasSavedClipboardDescriptor = true;
+  }
   Object.defineProperty(navigator, "clipboard", {
     configurable: true,
     value: clipboard,
+    writable: true,
   });
 }
 
 describe("Room Message timeline cards", () => {
   afterEach(() => {
     vi.useRealTimers();
-    if (originalClipboardDescriptor) {
-      Object.defineProperty(
-        navigator,
-        "clipboard",
-        originalClipboardDescriptor,
-      );
-    } else {
-      Reflect.deleteProperty(navigator, "clipboard");
-    }
+    restoreClipboard();
     document.execCommand = originalExecCommand;
   });
 

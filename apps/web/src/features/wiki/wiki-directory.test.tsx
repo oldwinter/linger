@@ -32,9 +32,23 @@ beforeAll(async () => {
   await import("./wiki-profile-page");
 }, 120_000);
 
+let hasSavedClipboardDescriptor = false;
+let originalClipboardDescriptor: PropertyDescriptor | undefined;
+
+function restoreClipboard() {
+  if (!hasSavedClipboardDescriptor) return;
+  if (originalClipboardDescriptor) {
+    Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
+  } else {
+    Reflect.deleteProperty(navigator, "clipboard");
+  }
+  hasSavedClipboardDescriptor = false;
+  originalClipboardDescriptor = undefined;
+}
+
 afterEach(() => {
   window.localStorage.clear();
-  Reflect.deleteProperty(navigator, "clipboard");
+  restoreClipboard();
   Reflect.deleteProperty(document, "execCommand");
   vi.restoreAllMocks();
 });
@@ -83,8 +97,19 @@ const moduleHeadings = [
   "Writing style",
 ];
 function stubClipboard(write: () => Promise<void>) {
+  if (!hasSavedClipboardDescriptor) {
+    originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    hasSavedClipboardDescriptor = true;
+  }
   const writeText = vi.fn(write);
-  Object.assign(navigator, { clipboard: { writeText } });
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+    writable: true,
+  });
   return writeText;
 }
 

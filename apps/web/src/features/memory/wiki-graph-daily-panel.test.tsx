@@ -53,8 +53,22 @@ const sharedText = [
 ].join("\n");
 const nativeShowModal = HTMLDialogElement.prototype.showModal;
 
+let hasSavedClipboardDescriptor = false;
+let originalClipboardDescriptor: PropertyDescriptor | undefined;
+
+function restoreClipboard() {
+  if (!hasSavedClipboardDescriptor) return;
+  if (originalClipboardDescriptor) {
+    Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
+  } else {
+    Reflect.deleteProperty(navigator, "clipboard");
+  }
+  hasSavedClipboardDescriptor = false;
+  originalClipboardDescriptor = undefined;
+}
+
 afterEach(() => {
-  Reflect.deleteProperty(navigator, "clipboard");
+  restoreClipboard();
   HTMLDialogElement.prototype.showModal = nativeShowModal;
 });
 
@@ -267,10 +281,18 @@ function sentMessage(roomId: string, index: number): TeamHubMessage {
 }
 
 function stubClipboard(writeText: () => Promise<void>) {
+  if (!hasSavedClipboardDescriptor) {
+    originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    hasSavedClipboardDescriptor = true;
+  }
   const spy = vi.fn(writeText);
   Object.defineProperty(navigator, "clipboard", {
     configurable: true,
     value: { writeText: spy },
+    writable: true,
   });
   return spy;
 }

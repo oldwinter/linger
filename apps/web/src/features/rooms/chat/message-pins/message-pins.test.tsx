@@ -108,10 +108,25 @@ function deferred() {
   return { promise, resolve };
 }
 
+let hasSavedClipboardDescriptor = false;
+let originalClipboardDescriptor: PropertyDescriptor | undefined;
+
+function restoreClipboard() {
+  if (!hasSavedClipboardDescriptor) return;
+  if (originalClipboardDescriptor) {
+    Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
+  } else {
+    Reflect.deleteProperty(navigator, "clipboard");
+  }
+  hasSavedClipboardDescriptor = false;
+  originalClipboardDescriptor = undefined;
+}
+
 describe("PinnedMessagesControl", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+    restoreClipboard();
   });
 
   it.each([
@@ -1024,8 +1039,19 @@ describe("Pinned messages copy", () => {
   }
 
   function mockClipboard(writeText: () => Promise<void>) {
+    if (!hasSavedClipboardDescriptor) {
+      originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
+        navigator,
+        "clipboard",
+      );
+      hasSavedClipboardDescriptor = true;
+    }
     const mock = vi.fn(writeText);
-    Object.assign(navigator, { clipboard: { writeText: mock } });
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: mock },
+      writable: true,
+    });
     return mock;
   }
 

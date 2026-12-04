@@ -73,9 +73,24 @@ function makeView(
   };
 }
 
+let hasSavedClipboardDescriptor = false;
+let originalClipboardDescriptor: PropertyDescriptor | undefined;
+
+function restoreClipboard() {
+  if (!hasSavedClipboardDescriptor) return;
+  if (originalClipboardDescriptor) {
+    Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
+  } else {
+    Reflect.deleteProperty(navigator, "clipboard");
+  }
+  hasSavedClipboardDescriptor = false;
+  originalClipboardDescriptor = undefined;
+}
+
 describe("UpdateDriverDialog", () => {
   afterEach(() => {
     delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+    restoreClipboard();
     vi.restoreAllMocks();
   });
 
@@ -169,7 +184,18 @@ describe("UpdateDriverDialog", () => {
 
   it("shows copyable distro commands on Linux and switches between Ubuntu and Fedora", async () => {
     const writeText = vi.fn(async () => {});
-    Object.assign(navigator, { clipboard: { writeText } });
+    if (!hasSavedClipboardDescriptor) {
+      originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
+        navigator,
+        "clipboard",
+      );
+      hasSavedClipboardDescriptor = true;
+    }
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+      writable: true,
+    });
     const view = makeView({ osLabel: "Ubuntu 24.04", platform: "linux" });
 
     render(
@@ -352,6 +378,7 @@ describe("UpdateDriverDialog", () => {
       Object.defineProperty(navigator, "clipboard", {
         configurable: true,
         value: undefined,
+        writable: true,
       });
       const execCopy = vi.fn(() => true);
       Object.defineProperty(document, "execCommand", {
