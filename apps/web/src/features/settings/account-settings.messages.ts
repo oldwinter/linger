@@ -132,7 +132,7 @@ export const accountSettingsMessages = defineMessages("accountSettings", {
   changeAccountTitle: "Change sign-in account",
   changeAccountDescription: "Replace the generated email with one you prefer.",
   changeAccountCustomDescription:
-    "Change the email address used to sign in to this Linger.",
+    "Change the email address used to sign in to this LingerX.",
   newSignInEmail: "New sign-in email",
   newSignInEmailPlaceholder: "name@example.com",
   showPassword: "Show password",

@@ -573,7 +573,7 @@ describe("EditAgentRuntimeDialog", () => {
       name: "Settings › Computers",
     });
     expect(link.closest("div")).toHaveTextContent(
-      "Old Mac needs a Linger update.",
+      "Old Mac needs a LingerX update.",
     );
     expect(screen.getByRole("button", { name: "Save Runtime" })).toBeDisabled();
   });
@@ -1170,7 +1170,7 @@ describe("EditAgentRuntimeDialog", () => {
       "/t/tenant-northstar/settings/computers",
     );
     expect(link.closest("div")).toHaveTextContent(
-      "Studio Mac needs a Linger update.",
+      "Studio Mac needs a LingerX update.",
     );
     expect(
       screen.queryByText(

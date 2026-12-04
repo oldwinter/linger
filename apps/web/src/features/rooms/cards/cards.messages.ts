@@ -144,7 +144,7 @@ export const cardsMessages = defineMessages("cards", {
   ownAnswer: "Your own answer",
 
   // The Another Me setup cards.
-  labelAnotherMeSetup: "AnotherMe setup",
+  labelAnotherMeSetup: "Another Me setup",
   linkCount: { one: "{count} link", other: "{count} links" },
   fileCount: { one: "{count} file", other: "{count} files" },
   sharedItems: "Shared {items}",
@@ -240,14 +240,14 @@ export const cardsMessages = defineMessages("cards", {
   stateNotRequested: "Not requested yet",
   stateUnknown: "Unknown",
   declined: "Declined",
-  relaunchLinger: "Relaunch Linger",
+  relaunchLinger: "Relaunch LingerX",
   relaunchCuaDriver: "Relaunch CuaDriver",
   request: "Request",
   openSettings: "Open Settings",
   stepDidNotRun: "The step did not run.",
   permissionsUnreadable: "The Mac's permissions could not be read.",
-  relaunchToApply: "Relaunch Linger to apply",
-  openLingerOnThatMac: "Open Linger on that Mac to grant these permissions.",
+  relaunchToApply: "Relaunch LingerX to apply",
+  openLingerOnThatMac: "Open LingerX on that Mac to grant these permissions.",
   opensOn: "Opens on {name}",
   opensOnThatMac: "Opens on that Mac",
 

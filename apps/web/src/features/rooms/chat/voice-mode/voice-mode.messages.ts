@@ -37,5 +37,5 @@ export const voiceModeMessages = defineMessages("voiceMode", {
   statusLoadingSpeech:
     "Loading speech model… Keep speaking; your words appear once it is ready",
   statusSilentMicrophone:
-    "No microphone audio detected · Check microphone permission or restart Linger",
+    "No microphone audio detected · Check microphone permission or restart LingerX",
 });

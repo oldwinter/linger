@@ -56,13 +56,13 @@ export const sidePanelMessages = defineMessages("sidePanel", {
   backToActivity: "Back to Activity",
   loadEarlierActivity: "Load earlier activity",
   retryEarlierActivity: "Retry loading earlier activity",
-  // The Anotherme draft panel.
+  // The Another Me draft panel.
   greeting: "Good afternoon",
   greetingWithName: "Good afternoon, {name}",
-  attachToAnotherme: "Attach to Anotherme message",
+  attachToAnotherme: "Attach to Another Me message",
   attach: "Attach",
-  messageAnotherme: "Message Anotherme",
-  sendAnothermeMessage: "Send Anotherme message",
+  messageAnotherme: "Message Another Me",
+  sendAnothermeMessage: "Send Another Me message",
   send: "Send",
   // Room info. The section and kind names are capitalized by the style sheet.
   editRoom: "Edit Room",

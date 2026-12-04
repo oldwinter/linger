@@ -141,7 +141,7 @@ describe("What an agent can do", () => {
     expect(screen.getByText("Always on")).toBeVisible();
     expect(
       screen.getByText(
-        "No custom skills added yet. Add custom skills in Agent Info to turn them on or off here.",
+        "No custom skills bound to this agent yet. Once a custom skill is bound, you can turn it on or off here.",
       ),
     ).toBeVisible();
   });

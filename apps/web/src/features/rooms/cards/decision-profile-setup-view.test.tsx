@@ -126,7 +126,7 @@ describe("AnotherMe setup card prompt", () => {
     renderCard(setupCard(form));
 
     const card = await screen.findByRole("region", {
-      name: "AnotherMe setup",
+      name: "Another Me setup",
     });
     expect(
       within(card).getByRole("heading", { level: 3, name: prompt }),

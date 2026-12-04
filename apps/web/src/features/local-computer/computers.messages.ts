@@ -69,13 +69,13 @@ export const computersMessages = defineMessages("computers", {
   advanced: "Advanced",
   update: "Update",
   updateTo: "Update to {version}",
-  updateLingerComputer: "Update Linger Computer",
+  updateLingerComputer: "Update LingerX Computer",
   updateInstructions:
     "Wait for running tasks to finish, then run this on {computer}. Your Agents stay connected.",
   checkAgain: "Check again",
   appVersion: "App {version}",
   lingerTooOld: "This app version is too old to run Agents",
-  lingerRunning: "The Linger app is running",
+  lingerRunning: "The LingerX app is running",
   connected: "Connected",
   agentsUseApp: "Agents use {app} here",
   appSignedOut: "{app} is installed",
@@ -91,8 +91,8 @@ export const computersMessages = defineMessages("computers", {
   reconnectHint: "For a reset or replaced computer.",
   add: "Add",
   notInstalled: "Not installed",
-  needsNewerLinger: "Needs a newer Linger",
-  needsNewerLingerHint: "Update Linger on {computer} to add {app}",
+  needsNewerLinger: "Needs a newer LingerX",
+  needsNewerLingerHint: "Update LingerX on {computer} to add {app}",
   lastSeenSignedOut: "Last seen signed out",
   lastCheckFailed: "Last check failed",
   lastSeenOutdated: "Last seen outdated",
@@ -145,7 +145,7 @@ export const computersMessages = defineMessages("computers", {
   whatComputerCanDo: "What {name} can do",
   thisComputerFallback: "this computer",
   canDoIntro:
-    "Screen Recording and Accessibility are granted on the Mac. A new grant applies after Linger relaunches.",
+    "Screen Recording and Accessibility are granted on the Mac. A new grant applies after LingerX relaunches.",
   checkingPermissions: "Checking permissions.",
   permissionsReadError: "Permissions could not be read.",
   noMacPermissions: "This computer does not use macOS privacy permissions.",
@@ -154,7 +154,7 @@ export const computersMessages = defineMessages("computers", {
   permissionAccessibility: "Accessibility",
   permissionScreenRecording: "Screen Recording",
   subjectComputerUse: "Computer use",
-  subjectLinger: "Linger",
+  subjectLinger: "LingerX",
   permissionDenied: "Not allowed",
   permissionGranted: "Granted",
   permissionNotDetermined: "Not requested yet",
@@ -300,10 +300,10 @@ export const computersMessages = defineMessages("computers", {
   confirmBrowserDisconnection: "Confirm browser disconnection",
   disconnectChrome: "Disconnect Chrome?",
   noLingerExtensionYet:
-    "No extension yet? <link>Install Linger Chrome Extension</link>",
+    "No extension yet? <link>Install LingerX Chrome Extension</link>",
   checkingBrowserStatus: "Checking browser status…",
   browserComputerOffline:
-    "This Computer is offline. Make sure it's on and running Linger Computer.",
+    "This Computer is offline. Make sure it's on and running LingerX Computer.",
   browserUnavailableOffline: "Unavailable while this computer is offline.",
   agentsCanUseChrome: "Agents can use your Chrome",
   chromeOptional: "Optional · let Agents use your Chrome",
@@ -321,7 +321,7 @@ export const computersMessages = defineMessages("computers", {
   chromeUnavailableLabel: "Open Chrome on this Computer, then reconnect.",
   extensionUnavailable: "Extension unavailable",
   extensionNotFound:
-    "Linger Chrome Extension wasn't found. Install and enable it in Chrome, then reconnect.",
+    "LingerX Chrome Extension wasn't found. Install and enable it in Chrome, then reconnect.",
   notConnected: "Not connected",
   notConnectedLabel:
     "Agent browser tasks wait until you connect your everyday Chrome.",
@@ -336,7 +336,7 @@ export const computersMessages = defineMessages("computers", {
   browserComputerNotFound:
     "Can't find this Computer. It may have been removed.",
   browserOutdated:
-    "Linger Computer on this Computer is out of date. Update it, then connect your browser.",
+    "LingerX Computer on this Computer is out of date. Update it, then connect your browser.",
   browserTimeout:
     "Connection timed out. Make sure Chrome is open and the extension is enabled, then try again.",
   chromeNotInstalled:
@@ -355,9 +355,9 @@ export const computersMessages = defineMessages("computers", {
   browserDisconnected:
     "Chrome was disconnected. Connect Chrome again to continue.",
   browserProfileMismatch:
-    "The Chrome profile didn't match the authorized Linger profile. Approve pairing in the active profile.",
+    "The Chrome profile didn't match the authorized LingerX profile. Approve pairing in the active profile.",
 
-  // Pairing Chrome through the Linger Chrome Extension.
+  // Pairing Chrome through the LingerX Chrome Extension.
   pairingCodeLabel: "Confirmation code",
   pairingWaitingForChrome: "Confirm this code in Chrome.",
   pairingVerifying: "Verifying Chrome connection…",
@@ -365,5 +365,5 @@ export const computersMessages = defineMessages("computers", {
   cancellingPairing: "Cancelling…",
   startPairingAgain: "Try again",
   fileAccessHint:
-    'To upload local files, enable "Allow access to file URLs" in the Linger extension settings.',
+    'To upload local files, enable "Allow access to file URLs" in the LingerX extension settings.',
 });

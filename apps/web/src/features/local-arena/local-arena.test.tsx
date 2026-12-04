@@ -370,7 +370,7 @@ describe("LocalArenaPage & SiliconLeaderboardPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: /Copy Rig Card/i }));
     await waitFor(() => {
       expect(writeText).toHaveBeenCalledWith(
-        expect.stringContaining("Linger Cyber Rig Benchmark Card"),
+        expect.stringContaining("LingerX Cyber Rig Benchmark Card"),
       );
     });
     expect(screen.getByText("Rig Card Copied")).toBeInTheDocument();

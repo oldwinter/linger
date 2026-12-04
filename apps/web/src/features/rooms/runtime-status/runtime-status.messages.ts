@@ -151,7 +151,7 @@ export const runtimeStatusMessages = defineMessages("runtimeStatus", {
   // Why a Run failed, by the failure code the Computer or TeamHub reports.
   failureSessionNotFound: "Couldn't restore its earlier session.",
   failureProtocolIncompatible:
-    "Its AI app version isn't supported. Update the app or Linger.",
+    "Its AI app version isn't supported. Update the app or LingerX.",
   failureAuthenticationRequired: "Its AI app needs you to sign in again.",
   failureNetworkError: "Couldn't reach the model service.",
   failureRateLimited: "Hit the model's rate limit or quota.",
@@ -176,7 +176,7 @@ export const runtimeStatusMessages = defineMessages("runtimeStatus", {
     "The run was interrupted. Check the result before asking again.",
   failureComputerUnavailable: "Its computer wasn't available.",
   failureCleanupUnconfirmed:
-    "Couldn't confirm it stopped. Check what it did, then restart Linger on its computer before retrying.",
+    "Couldn't confirm it stopped. Check what it did, then restart LingerX on its computer before retrying.",
   failureResponseTooLarge:
     "The reply was too long. Ask for a shorter answer or a file.",
   failureUnclassified: "Something went wrong. Try again.",

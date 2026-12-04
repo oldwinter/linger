@@ -1039,7 +1039,7 @@ describe("TaskSidebar", () => {
     const panel = screen.getByTestId("panel-tab-thread-draft");
     expect(panel).toHaveTextContent("No thread selected");
     expect(panel).not.toHaveTextContent("Good afternoon");
-    expect(panel).not.toHaveTextContent("Message Anotherme");
+    expect(panel).not.toHaveTextContent("Message Another Me");
   });
 
   it("opens a safe browser-like URL preview", () => {

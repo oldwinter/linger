@@ -1,4 +1,4 @@
-/** The Linger L and amber dot on the approved dark app tile. */
+/** The LingerX L and amber dot on the approved dark app tile. */
 export function BrandMark({
   className = "",
   decorative = false,
@@ -8,7 +8,7 @@ export function BrandMark({
 }) {
   return (
     <img
-      alt={decorative ? "" : "Linger"}
+      alt={decorative ? "" : "LingerX"}
       aria-hidden={decorative || undefined}
       className={`linger-brand-mark ${className}`}
       draggable={false}

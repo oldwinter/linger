@@ -469,7 +469,7 @@ describe("AmbientRecallPage", () => {
     renderPage();
 
     expect(
-      screen.getByText("Available in the Linger Desktop app"),
+      screen.getByText("Available in the LingerX Desktop app"),
     ).toBeVisible();
     expect(getItemSpy).not.toHaveBeenCalled();
     expect(setItemSpy).not.toHaveBeenCalled();

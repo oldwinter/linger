@@ -149,15 +149,15 @@ export const connectorMessages = defineMessages("connectors", {
 
   // Window the authorization returns to
   finishingAuthorization: "Finishing authorization…",
-  confirmingConnection: "Confirming your connection with Linger.",
+  confirmingConnection: "Confirming your connection with LingerX.",
   authorizationComplete: "Authorization complete",
   canCloseWindow: "You can close this window.",
   stillVerifyingAuthorization: "Still verifying authorization",
   returnToCheckConnection:
-    "Return to Linger to check your connection. You can close this window.",
+    "Return to LingerX to check your connection. You can close this window.",
   authorizationCouldNotBeConfirmed: "Authorization could not be confirmed",
   returnAndTryConnectingAgain:
-    "Return to Linger and try connecting again. You can close this window.",
+    "Return to LingerX and try connecting again. You can close this window.",
 
   // Steps when the Feishu app behind lark-cli lacks the mail permissions
   feishuScopesTitle:
@@ -182,11 +182,11 @@ export const connectorMessages = defineMessages("connectors", {
   feishuComputerOfflineTitle:
     "The Computer that runs your Another Me is offline",
   feishuComputerOfflineStepOpen:
-    "On that Computer, open Linger and make sure you are signed in.",
+    "On that Computer, open LingerX and make sure you are signed in.",
   feishuComputerUnavailableTitle:
     "The Computer that runs your Another Me could not check lark-cli",
   feishuComputerUnavailableStepCheck:
-    "Make sure Linger on that Computer is online and up to date.",
+    "Make sure LingerX on that Computer is online and up to date.",
 
   feishuCheckAgain: "Check again",
 

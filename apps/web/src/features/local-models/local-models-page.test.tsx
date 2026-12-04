@@ -634,11 +634,11 @@ describe("LocalModelsPage", () => {
   it.each([
     [
       "/home/ana/.local/share/localmodels/tools/gateway-home",
-      "It loaded, but Agents couldn't be given access to it: the folder /home/ana/.local/share/localmodels/tools/gateway-home belongs to another account. Quit Linger, rename that folder, then open Linger and load the model again.",
+      "It loaded, but Agents couldn't be given access to it: the folder /home/ana/.local/share/localmodels/tools/gateway-home belongs to another account. Quit LingerX, rename that folder, then open LingerX and load the model again.",
     ],
     [
       undefined,
-      "It loaded, but Agents couldn't be given access to it: a Linger folder on the computer belongs to another account.",
+      "It loaded, but Agents couldn't be given access to it: a LingerX folder on the computer belongs to another account.",
     ],
   ])(
     "explains a gateway folder another account owns (path %s)",
@@ -1248,7 +1248,7 @@ describe("LocalModelsPage", () => {
     [
       "NOT_REPORTED",
       "lab-118 hasn't reported local models yet",
-      "up-to-date Linger app",
+      "up-to-date LingerX app",
     ],
   ] as const)(
     "explains a Computer without a model library (%s)",
@@ -5052,7 +5052,7 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     const absentSpotlight = spotlightRegion();
     expect(absentSpotlight).toHaveAttribute("data-in-catalog", "false");
     expect(absentSpotlight).toHaveTextContent(
-      "Not in this computer's catalog yet. Update Linger to get it.",
+      "Not in this computer's catalog yet. Update LingerX to get it.",
     );
     expect(within(absentSpotlight).queryByRole("article")).toBeNull();
     expect(
@@ -6371,7 +6371,7 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     });
     await waitFor(() =>
       expect(empty).toHaveTextContent(
-        "Run Quick Install in the Linger desktop app or update Linger on that computer before configuring local models or BYOK.",
+        "Run Quick Install in the LingerX desktop app or update LingerX on that computer before configuring local models or BYOK.",
       ),
     );
     expect(
@@ -6405,7 +6405,7 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     });
     await waitFor(() =>
       expect(empty).toHaveTextContent(
-        "Install or update to an up-to-date Linger app on that computer before configuring local models or BYOK.",
+        "Install or update to an up-to-date LingerX app on that computer before configuring local models or BYOK.",
       ),
     );
     expect(

@@ -322,6 +322,18 @@ describe("Agent Info", () => {
     expect(toggle).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText("Local · Mac Studio · Codex")).toBeVisible();
   });
+
+  it("surfaces a Skills & capabilities link to the agent's can-do page from Details", async () => {
+    const { registration } = await setup();
+    const link = await screen.findByRole("link", {
+      name: /Skills & capabilities/i,
+    });
+    expect(link).toBeVisible();
+    expect(link).toHaveAttribute(
+      "href",
+      `/t/tenant-northstar/agents/${registration.actor.id}/can-do`,
+    );
+  });
 });
 
 function readTenantAgents(runtime: TestTeamHubRuntime) {

@@ -464,7 +464,7 @@ export function FullPageRouteErrorView({ tenantId }: { tenantId?: string }) {
 
   const handleCopyDiagnostics = useCallback(() => {
     const parts = [
-      "Linger Diagnostics",
+      "LingerX Diagnostics",
       `state=${visualStateRef.current}`,
       `endpoint=${endpoint}`,
       `code=${errorCode}`,
@@ -543,7 +543,7 @@ export function FullPageRouteErrorView({ tenantId }: { tenantId?: string }) {
         <header className="flex h-(--app-header-height) shrink-0 items-center justify-between border-b border-border/60 bg-app-sidebar px-4 md:hidden">
           <div className="flex items-center">
             <BrandMark className="size-8 rounded-[8px]" />
-            <span className="ml-3 text-sm font-medium">Linger</span>
+            <span className="ml-3 text-sm font-medium">LingerX</span>
           </div>
           <button
             aria-label={railSettingsTitle}

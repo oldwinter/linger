@@ -205,8 +205,8 @@ describe("Web app route contract", () => {
     }
 
     render(<InitialAppLoading />);
-    const main = screen.getByRole("main", { name: "Loading Linger" });
-    expect(main).toHaveTextContent("Loading Linger…");
+    const main = screen.getByRole("main", { name: "Loading LingerX" });
+    expect(main).toHaveTextContent("Loading LingerX…");
   });
 
   it("redirects legacy settings/security URLs to settings/account with query params", async () => {

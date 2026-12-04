@@ -74,7 +74,7 @@ function readDesktopBridges(): {
 
 function unavailableError(surface: string): Error {
   return new Error(
-    `${surface} is only available inside the Linger Desktop app.`,
+    `${surface} is only available inside the LingerX Desktop app.`,
   );
 }
 

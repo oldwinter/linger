@@ -24,7 +24,7 @@ export const computerPermissionNames: Record<PermissionId, string> = {
 
 export const computerSubjectNames: Record<Subject, string> = {
   computer_use: "Computer use",
-  linger: "Linger",
+  linger: "LingerX",
 };
 
 export const computerPermissionStates: Record<Entry["state"], string> = {

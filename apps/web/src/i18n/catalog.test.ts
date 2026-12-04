@@ -1,3 +1,7 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
 import { describe, expect, it } from "vitest";
 
 import { LANGUAGES, SOURCE_LANGUAGE } from "./language";
@@ -125,5 +129,90 @@ describe("message catalogs", () => {
         .map(([id]) => id);
       expect(wrong).toEqual([]);
     });
+  });
+
+  it("uses canonical LingerX branding and Another Me spelling across English and zh-CN catalogs", () => {
+    const legacyBrand = /\bLinger\b/u;
+    const anotherMeTypo = /\bAnotherme\b/iu;
+
+    const englishBrandOffenders = [...source.entries()]
+      .filter(([, text]) => forms(text).some((form) => legacyBrand.test(form)))
+      .map(([id]) => id);
+    expect(englishBrandOffenders).toEqual([]);
+
+    const englishAnotherMeOffenders = [...source.entries()]
+      .filter(([, text]) =>
+        forms(text).some((form) => anotherMeTypo.test(form)),
+      )
+      .map(([id]) => id);
+    expect(englishAnotherMeOffenders).toEqual([]);
+
+    const zhEntries = Object.entries(zhCN).flatMap(([namespace, messages]) =>
+      Object.entries(messages).map(
+        ([name, text]) => [`${namespace}.${name}`, text] as const,
+      ),
+    );
+    const zhBrandOffenders = zhEntries
+      .filter(([, text]) => forms(text).some((form) => legacyBrand.test(form)))
+      .map(([id]) => id);
+    expect(zhBrandOffenders).toEqual([]);
+
+    const zhAnotherMeOffenders = zhEntries
+      .filter(([, text]) =>
+        forms(text).some((form) => anotherMeTypo.test(form)),
+      )
+      .map(([id]) => id);
+    expect(zhAnotherMeOffenders).toEqual([]);
+
+    const webIndexHtml = readFileSync(
+      path.resolve(
+        path.dirname(fileURLToPath(import.meta.url)),
+        "../../index.html",
+      ),
+      "utf8",
+    );
+    expect(webIndexHtml).toContain("<title>LingerX</title>");
+    expect(webIndexHtml).not.toMatch(/\bLinger\b/u);
+  });
+
+  it("enforces cross-platform zh-CN glossary terminology and blocks English copy leaks", () => {
+    const disallowedZhPatterns: readonly [string, RegExp][] = [
+      ["Quick Note", /\bQuick\s+Note\b/iu],
+      ["Pocket Notes", /\bPocket\s+Notes?\b/iu],
+      [
+        "legacy Pocket Notes variant",
+        /\u4fbf\u7b3a|\u4eca\u5929\u7684\u7b14\u8bb0|\u65b0\u5efa\u7b14\u8bb0/u,
+      ],
+      ["untranslated Daily/Weekly report", /\b(?:Daily|Weekly)\s+report\b/iu],
+      ["untranslated Voice Mode", /\bVoice\s+Mode\b/iu],
+      ["untranslated Quick Install", /\bQuick\s+Install\b/iu],
+      ["untranslated Model label", /\bModel\s+\u4e0e\s+Runtime\b/u],
+      ["untranslated API key", /\b(?:API\s+[Kk]ey|xAI\s+Key)\b/u],
+      ["non-standard Room translation", /\u623f\u95f4/u],
+      ["non-standard Agent translation", /\u667a\u80fd\u4f53/u],
+      ["polite second-person pronoun", /\u60a8/u],
+      ["non-standard Revoke translation", /\u540a\u9500/u],
+      ["non-standard Mobile Companion label", /\u624b\u673a\u4f34\u4fa3/u],
+      ["non-standard Open Pairing label", /\u6253\u5f00\u914d\u5bf9/u],
+      ["raw TLS pinning badge", /TLS\s*\u5df2\u56fa\u5b9a/u],
+    ];
+
+    const offenders: string[] = [];
+    for (const [namespace, messages] of Object.entries(zhCN)) {
+      for (const [name, text] of Object.entries(messages)) {
+        const id = `${namespace}.${name}`;
+        for (const form of forms(text)) {
+          for (const [rule, pattern] of disallowedZhPatterns) {
+            if (pattern.test(form)) {
+              offenders.push(`${id} (${rule}): ${form}`);
+            }
+          }
+          if (namespace === "pocketNotes" && /\u7b14\u8bb0/u.test(form)) {
+            offenders.push(`${id} (bare note in pocketNotes): ${form}`);
+          }
+        }
+      }
+    }
+    expect(offenders).toEqual([]);
   });
 });

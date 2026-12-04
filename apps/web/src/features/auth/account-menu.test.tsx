@@ -104,7 +104,7 @@ describe("AccountMenu desktop update", () => {
     renderMenu();
     const menu = await openMenu();
     await vi.waitFor(() =>
-      expect(menu).toHaveTextContent("Downloading Linger 0.1.4…"),
+      expect(menu).toHaveTextContent("Downloading LingerX 0.1.4…"),
     );
     expect(screen.queryByRole("menuitem", { name: "Restart to Update" })).toBe(
       null,
@@ -112,7 +112,7 @@ describe("AccountMenu desktop update", () => {
     expect(screen.queryByTestId("account-update-dot")).toBeNull();
 
     push({ kind: "ready", version: "0.1.4" });
-    expect(menu).toHaveTextContent("Linger 0.1.4 is ready to install");
+    expect(menu).toHaveTextContent("LingerX 0.1.4 is ready to install");
     expect(screen.getByTestId("account-update-dot")).toBeInTheDocument();
     fireEvent.click(
       screen.getByRole("menuitem", { name: "Restart to Update" }),
@@ -126,7 +126,7 @@ describe("AccountMenu desktop update", () => {
     renderMenu();
     const menu = await openMenu();
     await vi.waitFor(() =>
-      expect(menu).toHaveTextContent("Linger 0.1.4 is available"),
+      expect(menu).toHaveTextContent("LingerX 0.1.4 is available"),
     );
     expect(screen.getByTestId("account-update-dot")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("menuitem", { name: "Download Update" }));
@@ -345,7 +345,7 @@ describe("AccountMenu unsaved document logout confirmation", () => {
 
     // Client major update (scope: "shell") keeps Restart to Update wording.
     push({ kind: "ready", version: "0.2.0", scope: "shell" });
-    expect(reopened).toHaveTextContent("Linger 0.2.0 is ready to install");
+    expect(reopened).toHaveTextContent("LingerX 0.2.0 is ready to install");
     expect(
       screen.getByRole("menuitem", { name: "Restart to Update" }),
     ).toBeInTheDocument();

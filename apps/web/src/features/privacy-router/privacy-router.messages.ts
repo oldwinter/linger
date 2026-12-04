@@ -3,7 +3,7 @@ import { defineMessages } from "@/i18n/messages";
 export const privacyRouterStrings = defineMessages("privacyRouter", {
   pageTitle: "Privacy Airlock & Hybrid Router",
   pageDescription:
-    "Keep sensitive context in volatile local RAM and route every Linger workload between local and cloud models.",
+    "Keep sensitive context in volatile local RAM and route every LingerX workload between local and cloud models.",
   refreshAction: "Refresh",
   tabRouting: "Hybrid routing",
   tabPrivacy: "Privacy airlock",
@@ -75,7 +75,7 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
   // Hybrid Routing Matrix
   routingHeading: "Task-granularity routing matrix",
   routingDescription:
-    "Assign each Linger workload to run strictly locally, start locally with automatic cloud escalation, or route to cloud through the Privacy Airlock.",
+    "Assign each LingerX workload to run strictly locally, start locally with automatic cloud escalation, or route to cloud through the Privacy Airlock.",
   routingTierAria: "Select routing tier for {workload}",
   tierLocalOnly: "Local only",
   tierLocalFirstEscalate: "Local first, escalate",

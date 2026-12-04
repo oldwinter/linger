@@ -299,7 +299,7 @@ describe("VoiceFocusSurface", () => {
         await screen.findByRole("heading", { name: "Recording did not start" }),
       ).toBeVisible();
       expect(screen.getByRole("alert")).toHaveTextContent(
-        "Linger can't use the microphone. Allow Linger in System Settings › Privacy & Security › Microphone, then try again.",
+        "LingerX can't use the microphone. Allow LingerX in System Settings › Privacy & Security › Microphone, then try again.",
       );
     } finally {
       delete desktop.lingerDesktop;
@@ -1401,7 +1401,7 @@ describe("VoiceFocusSurface", () => {
       );
 
       expect(screen.getByRole("alert")).toHaveTextContent(
-        "No microphone audio detected. Check macOS Microphone permission or restart Linger.",
+        "No microphone audio detected. Check macOS Microphone permission or restart LingerX.",
       );
       fireEvent.click(
         screen.getByRole("button", { name: "Microphone Settings" }),
@@ -1411,7 +1411,7 @@ describe("VoiceFocusSurface", () => {
         subject: "linger",
         permission: "microphone",
       });
-      fireEvent.click(screen.getByRole("button", { name: "Restart Linger" }));
+      fireEvent.click(screen.getByRole("button", { name: "Restart LingerX" }));
       expect(actDesktop).toHaveBeenCalledWith({
         action: "relaunch",
         subject: "linger",

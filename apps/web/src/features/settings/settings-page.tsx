@@ -43,16 +43,16 @@ export function SettingsLayout() {
     <div className="flex min-h-0 flex-1 flex-col md:flex-row">
       <aside
         aria-label={t(settingsMessages.navigation)}
-        className="flex shrink-0 flex-col border-b border-border px-3 py-4 md:w-[228px] md:border-r md:border-b-0"
+        className="flex shrink-0 flex-col border-b border-border px-3 py-2.5 md:w-[228px] md:border-r md:border-b-0 md:py-4"
       >
-        <div className="flex items-center pt-0.5 pb-3.5">
-          <p className="text-lg font-medium text-foreground">
+        <div className="flex items-center pt-0.5 pb-2 md:pb-3.5">
+          <p className="text-base font-medium text-foreground md:text-lg">
             {t(settingsMessages.title)}
           </p>
         </div>
         <nav
           aria-label={t(settingsMessages.sections)}
-          className="workspace-scrollbar flex min-h-0 flex-1 flex-wrap gap-1 md:flex-col md:flex-nowrap md:gap-0.5 md:overflow-y-auto"
+          className="workspace-scrollbar flex flex-nowrap items-center gap-1 overflow-x-auto pb-1 [scrollbar-width:thin] md:min-h-0 md:flex-1 md:flex-col md:items-stretch md:gap-0.5 md:overflow-x-visible md:overflow-y-auto md:pb-0"
         >
           <SettingsLink
             icon={<Icon icon={UserIcon} size={14} />}
@@ -99,11 +99,11 @@ export function SettingsLayout() {
             label={t(settingsMessages.language)}
             to="language"
           />
-          <div className="flex shrink-0 items-center md:mt-2 md:block md:border-t md:border-border/60 md:pt-2">
+          <div className="ml-1 flex shrink-0 items-center border-l border-border/60 pl-1.5 md:mt-2 md:ml-0 md:block md:border-t md:border-l-0 md:pt-2 md:pl-0">
             <button
               aria-expanded={showLocalAiLab}
               aria-label={t(settingsMessages.localAiLabToggleLabel)}
-              className="flex h-9 shrink-0 items-center justify-between gap-1.5 rounded-md px-2 py-1.5 text-[11px] font-medium tracking-wide text-app-muted uppercase transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:w-full"
+              className="flex h-9 shrink-0 items-center justify-between gap-1.5 whitespace-nowrap rounded-md px-2 py-1.5 text-[11px] font-medium tracking-wide text-app-muted uppercase transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:w-full"
               data-local-ai-lab-toggle="true"
               onClick={() => setLocalAiLabEnabled(!labOptedIn)}
               type="button"
@@ -121,7 +121,11 @@ export function SettingsLayout() {
             </button>
           </div>
           {showLocalAiLab ? (
-            <>
+            <div
+              aria-label={t(settingsMessages.localAiLab)}
+              className="flex shrink-0 items-center gap-1 md:flex-col md:items-stretch md:gap-0.5"
+              role="group"
+            >
               <SettingsLink
                 icon={<Icon icon={Award01Icon} size={14} />}
                 label={t(settingsMessages.localArena)}
@@ -147,12 +151,12 @@ export function SettingsLayout() {
                 label={t(settingsMessages.modelArena)}
                 to="model-arena"
               />
-            </>
+            </div>
           ) : null}
         </nav>
-        <SaveDiagnosticsButton />
+        <SaveDiagnosticsButton className="mt-2 md:mt-3" />
       </aside>
-      <main className="workspace-content-viewport workspace-scrollbar flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto px-6 py-6 [scrollbar-gutter:stable] md:px-8">
+      <main className="workspace-content-viewport workspace-scrollbar flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto px-4 py-4 [scrollbar-gutter:stable] md:px-8 md:py-6">
         <Suspense
           fallback={
             <SettingsSectionLoading
@@ -200,7 +204,7 @@ function SettingsLink({
   return (
     <NavLink
       className={({ isActive }) =>
-        `flex h-9 shrink-0 items-center gap-1.5 rounded-md px-2 py-1.5 text-[13px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none md:gap-2 md:text-sm ${
+        `flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-[13px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none md:gap-2 md:px-2 md:text-sm ${
           isActive
             ? "bg-app-hover text-app-ink"
             : "text-app-muted hover:bg-app-hover hover:text-app-ink"

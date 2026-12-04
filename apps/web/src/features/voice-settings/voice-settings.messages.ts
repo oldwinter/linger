@@ -315,7 +315,7 @@ export const voiceSettingsMessages = defineMessages("voiceSettings", {
   ttsPreviewLoading: "Synthesizing…",
   ttsPreviewPlaying: "Playing sample…",
   ttsPreviewPlayingDevice: "Playing sample ({device})…",
-  ttsPreviewSample: "Hello! This is a voice preview from Linger Read Aloud.",
+  ttsPreviewSample: "Hello! This is a voice preview from LingerX Read Aloud.",
   ttsPreviewNeedsDownload:
     "Download the selected TTS model first, or switch to System speech.",
   ttsPreviewNeedsOnlineComputer:

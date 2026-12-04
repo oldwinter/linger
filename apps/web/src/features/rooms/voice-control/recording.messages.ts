@@ -89,11 +89,11 @@ export const recordingMessages = defineMessages("recording", {
   statusMicrophoneMuted:
     "Microphone muted. Your voice is not recorded until you resume.",
   statusSilentMicrophoneMac:
-    "No microphone audio detected. Check macOS Microphone permission or restart Linger.",
+    "No microphone audio detected. Check macOS Microphone permission or restart LingerX.",
   statusSilentMicrophone:
     "No microphone audio detected. Check your microphone connection, mute switch, or permission settings.",
   openMicrophoneSettings: "Microphone Settings",
-  restartLinger: "Restart Linger",
+  restartLinger: "Restart LingerX",
   statusUnconfirmedAfterStop:
     "Some transcript segments are unconfirmed. Recovery will be attempted after stopping.",
   statusUnconfirmed:
@@ -145,7 +145,7 @@ export const recordingMessages = defineMessages("recording", {
   microphoneBusy: "The microphone is in use by another application.",
   microphoneDenied: "Microphone permission was denied",
   microphoneBlockedOnMac:
-    "Linger can't use the microphone. Allow Linger in System Settings › Privacy & Security › Microphone, then try again.",
+    "LingerX can't use the microphone. Allow LingerX in System Settings › Privacy & Security › Microphone, then try again.",
   microphoneInterrupted: "Microphone connection was interrupted",
   microphoneUnavailable: "Microphone access is unavailable",
   noAudioInput: "No audio input device is available",
@@ -190,7 +190,7 @@ export const recordingMessages = defineMessages("recording", {
     "Voice service is unavailable ({code}). Check the voice service and try again.",
   selectTargetAgain:
     "Select the recording target again in the Agent direct chat",
-  anotherMeNotReady: "Your AnotherMe is not ready for recording",
+  anotherMeNotReady: "Your Another Me is not ready for recording",
   switchingTarget: "Switching recording target. Please wait",
   stopBeforeSwitching: "Stop the current recording before switching targets",
   startInDirectChat: "Start recording in the Agent direct chat",

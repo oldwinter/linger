@@ -321,7 +321,7 @@ describe("UpdateDriverDialog", () => {
     });
     expect(
       await screen.findByText(
-        "NVIDIA driver 621.24 installed. Restart Windows to finish — when you reopen Linger, your GPU will be rechecked automatically.",
+        "NVIDIA driver 621.24 installed. Restart Windows to finish — when you reopen LingerX, your GPU will be rechecked automatically.",
       ),
     ).toBeVisible();
 

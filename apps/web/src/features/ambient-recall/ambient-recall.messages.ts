@@ -10,12 +10,12 @@ export const ambientRecallStrings = defineMessages("ambientRecall", {
   loading: "Loading local ambient settings",
   loadErrorTitle: "Could not load local ambient settings",
   loadErrorBody:
-    "Check that the Linger Desktop app is running on this computer, then try again.",
+    "Check that the LingerX Desktop app is running on this computer, then try again.",
   retry: "Retry",
   refresh: "Refresh",
-  desktopOnlyTitle: "Available in the Linger Desktop app",
+  desktopOnlyTitle: "Available in the LingerX Desktop app",
   desktopOnlyBody:
-    "Ambient Sentinel and 100% Local Screen Recall run strictly on this computer inside the Linger Desktop shell so sensitive signals never leave your device.",
+    "Ambient Sentinel and 100% Local Screen Recall run strictly on this computer inside the LingerX Desktop shell so sensitive signals never leave your device.",
 
   // Status badges
   statusActive: "Active",

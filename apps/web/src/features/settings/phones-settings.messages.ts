@@ -44,7 +44,7 @@ export const phonesMessages = defineMessages("phones", {
     "Keep LingerX set to open at login so your phone can reach this computer after a restart.",
   directTitle: "Direct connection",
   directDescription:
-    "When your phone can reach this computer over the same Wi-Fi or Tailscale, Linger connects directly without a Relay.",
+    "When your phone can reach this computer over the same Wi-Fi or Tailscale, LingerX connects directly without a Relay.",
   directLanTitle: "Same Wi-Fi",
   directReady: "Ready",
   directUnavailable: "Unavailable",
@@ -60,7 +60,7 @@ export const phonesMessages = defineMessages("phones", {
     "1. Install Tailscale on this computer and your phone, and sign in to the same account.",
   tailscaleStep2: "2. Turn Tailscale on on both devices.",
   tailscaleStep3:
-    "3. Return here — Linger detects your computer's 100.x.x.x address automatically and connects directly without a Relay.",
+    "3. Return here — LingerX detects your computer's 100.x.x.x address automatically and connects directly without a Relay.",
   relaysTitle: "Relay nodes",
   relaysDescription:
     "Away from this computer's network, phones connect through a Relay node and pick the fastest one themselves. This computer links to every node that is on; each forwards only end-to-end encrypted data.",

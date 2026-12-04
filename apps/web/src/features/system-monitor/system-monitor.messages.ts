@@ -9,7 +9,7 @@ export const systemMonitorMessages = defineMessages("systemMonitor", {
     "Connect a Computer in <link>Computers</link> to monitor live hardware and local inference telemetry.",
   computerOfflineTitle: "{name} is offline",
   computerOfflineBody:
-    "Start Linger on this Computer to stream live memory, GPU, thermal, and inference telemetry.",
+    "Start LingerX on this Computer to stream live memory, GPU, thermal, and inference telemetry.",
   ownerOnlyTitle: "Owner access required",
   ownerOnlyBody:
     "Live system telemetry for {name} is only available to its owner.",

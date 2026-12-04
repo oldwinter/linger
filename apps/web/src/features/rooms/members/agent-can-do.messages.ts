@@ -12,7 +12,7 @@ export const agentCanDoMessages = defineMessages("agentCanDo", {
   noSkills: "This agent has no skills to turn on or off.",
   configurableHeading: "Custom / configurable skills",
   noConfigurableSkills:
-    "No custom skills added yet. Add custom skills in Agent Info to turn them on or off here.",
+    "No custom skills bound to this agent yet. Once a custom skill is bound, you can turn it on or off here.",
   includedByDefaultHeading: "Included by default",
   includedByDefaultSummary: {
     one: "{count} built-in skill is always enabled for this agent.",
