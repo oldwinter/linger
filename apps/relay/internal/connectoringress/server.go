@@ -98,13 +98,15 @@ type routeEntry struct {
 }
 
 type hostState struct {
-	id      string
-	queue   *hostQueue
-	routes  map[string]struct{}
-	notify  chan struct{}
-	wsConn  *hostSocket
-	pollers int
-	updated time.Time
+	id        string
+	queue     *hostQueue
+	routes    map[string]struct{}
+	notify    chan struct{}
+	wsConn    *hostSocket
+	wsSeq     uint64
+	wsPending int
+	pollers   int
+	updated   time.Time
 }
 
 type hostSocket struct {
@@ -176,6 +178,7 @@ type Service struct {
 	routes     map[string]routeEntry
 	hosts      map[string]*hostState
 	sockets    map[*hostSocket]struct{}
+	nextWSSeq  uint64
 	shutdown   bool
 	shutdownCh chan struct{}
 	wg         sync.WaitGroup
@@ -705,11 +708,67 @@ type wsInboundMessage struct {
 	Routes      []RouteRegistration `json:"routes,omitempty"`
 }
 
+func isValidWSUpgradeRequest(r *http.Request) bool {
+	return websocket.IsWebSocketUpgrade(r) &&
+		strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key")) != "" &&
+		strings.TrimSpace(r.Header.Get("Sec-WebSocket-Version")) == "13"
+}
+
 func (s *Service) handleHostWS(w http.ResponseWriter, r *http.Request) {
 	hostID, ok := s.authenticateHost(w, r)
 	if !ok {
 		return
 	}
+	if !isValidWSUpgradeRequest(r) {
+		// Delegate malformed/non-upgrade requests to the upgrader for standard
+		// 400 error responses without disturbing an active host tunnel.
+		if conn, err := s.upgrader.Upgrade(w, r, nil); err == nil {
+			_ = conn.Close()
+		}
+		return
+	}
+
+	now := s.now().UTC()
+	s.mu.Lock()
+	if s.shutdown {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusServiceUnavailable, "relay_shutting_down", "relay shutting down")
+		return
+	}
+	host := s.ensureHostLocked(hostID, now)
+	if host == nil {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusServiceUnavailable, "host_capacity_exceeded", "relay host capacity exceeded")
+		return
+	}
+	// Reserve the monotonic tunnel generation and detach any prior socket
+	// before writing HTTP 101 so an earlier Upgrade goroutine can never race
+	// past a newer reconnect and evict the newer tunnel.
+	s.nextWSSeq++
+	seq := s.nextWSSeq
+	host.wsSeq = seq
+	host.wsPending++
+	replaced := host.wsConn
+	host.wsConn = nil
+	s.wg.Add(1)
+	s.mu.Unlock()
+
+	if replaced != nil {
+		replaced.closeWithCode(websocket.CloseNormalClosure, "replaced by newer host tunnel")
+	}
+
+	pendingReleased := false
+	defer func() {
+		if !pendingReleased {
+			s.mu.Lock()
+			if h, exists := s.hosts[hostID]; exists && h.wsPending > 0 {
+				h.wsPending--
+			}
+			s.mu.Unlock()
+		}
+		s.wg.Done()
+	}()
+
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
@@ -719,29 +778,26 @@ func (s *Service) handleHostWS(w http.ResponseWriter, r *http.Request) {
 		notify: make(chan struct{}, 1),
 		closed: make(chan struct{}),
 	}
-	now := s.now().UTC()
 
 	s.mu.Lock()
+	if h, exists := s.hosts[hostID]; exists && h.wsPending > 0 {
+		h.wsPending--
+	}
+	pendingReleased = true
 	if s.shutdown {
 		s.mu.Unlock()
 		hs.closeWithCode(websocket.CloseGoingAway, "relay shutting down")
 		return
 	}
-	host := s.ensureHostLocked(hostID, now)
-	if host == nil {
+	h, exists := s.hosts[hostID]
+	if !exists || h.wsSeq != seq {
 		s.mu.Unlock()
-		hs.closeWithCode(websocket.CloseTryAgainLater, "host capacity exceeded")
+		hs.closeWithCode(websocket.CloseNormalClosure, "replaced by newer host tunnel")
 		return
 	}
-	replaced := host.wsConn
-	host.wsConn = hs
+	h.wsConn = hs
 	s.sockets[hs] = struct{}{}
-	s.wg.Add(1)
 	s.mu.Unlock()
-
-	if replaced != nil {
-		replaced.closeWithCode(websocket.CloseNormalClosure, "replaced by newer host tunnel")
-	}
 
 	s.logger.Info("connector_ingress.host_connected", "host_id", hostID)
 	defer func() {
@@ -752,7 +808,6 @@ func (s *Service) handleHostWS(w http.ResponseWriter, r *http.Request) {
 			h.wsConn = nil
 		}
 		s.mu.Unlock()
-		s.wg.Done()
 		s.logger.Info("connector_ingress.host_disconnected", "host_id", hostID)
 	}()
 
@@ -847,12 +902,18 @@ func (s *Service) pumpHostWS(hostID string, hs *hostSocket) {
 			default:
 			}
 			s.mu.Lock()
+			select {
+			case <-hs.closed:
+				s.mu.Unlock()
+				return false
+			default:
+			}
 			h, exists := s.hosts[hostID]
 			var (
 				batch   []Envelope
 				leaseID uint64
 			)
-			if exists && h.wsConn == hs {
+			if !s.shutdown && exists && h.wsConn == hs {
 				batch, leaseID = h.queue.leaseWithID(DefaultMaxPollLimit, s.now().UTC())
 			}
 			s.mu.Unlock()
@@ -919,7 +980,7 @@ func (s *Service) ensureHostLocked(hostID string, now time.Time) *hostState {
 		// Evict idle offline hosts that hold no routes, no active pollers, and
 		// no queued envelopes.
 		for id, h := range s.hosts {
-			if h.wsConn == nil && h.pollers == 0 && len(h.routes) == 0 && h.queue.stats(now).Count == 0 {
+			if h.wsConn == nil && h.wsPending == 0 && h.pollers == 0 && len(h.routes) == 0 && h.queue.stats(now).Count == 0 {
 				delete(s.hosts, id)
 				if len(s.hosts) < MaxHosts {
 					break

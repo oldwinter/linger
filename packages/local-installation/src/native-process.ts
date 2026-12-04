@@ -486,6 +486,17 @@ export async function nativeConfigurationChanged(
 // failing an upgrade's resume that a manual Retry then completes.
 const SUPERVISOR_READY_MS = 30_000;
 const ROLLBACK_STOP_MS = 15_000;
+function disconnectChild(child: ChildProcess): void {
+  if (!child.connected) return;
+  try {
+    child.disconnect();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ERR_IPC_DISCONNECTED" && code !== "ERR_IPC_CHANNEL_CLOSED")
+      throw error;
+  }
+}
+
 export async function startNativeProcess(
   options: NativeConfiguration & {
     root: string;
@@ -561,6 +572,7 @@ export async function startNativeProcess(
       force: true,
     });
   }
+  options.signal?.throwIfAborted();
   await privateDirectory(path.dirname(location.record));
   await privateDirectory(path.dirname(location.log));
   const lease = randomBytes(32).toString("hex");
@@ -596,145 +608,170 @@ export async function startNativeProcess(
       ],
     }),
   );
-  const child = spawn(
-    process.execPath,
-    [...linuxNodeFdHygieneArgs(), supervisor.script, job],
-    {
-      cwd: options.cwd,
-      env: {
-        [leaseKey]: lease,
-        PATH: process.env.PATH,
-        // Windows processes cannot load system libraries without it.
-        ...(process.platform === "win32"
-          ? { SystemRoot: process.env.SystemRoot }
-          : {}),
-      },
-      detached: true,
-      windowsHide: true,
-      stdio: ["ignore", "ignore", "ignore", "ipc"],
-    },
-  );
-  let birth: string | undefined;
+  let childPid: number;
   try {
-    await new Promise<void>((resolve, reject) => {
-      let done = false;
-      const finish = (error?: Error) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        child.off("error", onError);
-        child.off("exit", onExit);
-        child.off("message", onMessage);
-        options.signal?.removeEventListener("abort", onAbort);
-        if (error) reject(error);
-        else resolve();
-      };
-      const onError = (error: Error) => finish(error);
-      const onExit = () =>
-        finish(new Error(`Native ${options.name} supervisor failed to start.`));
-      const onMessage = (message: unknown) =>
-        message === "ready"
-          ? finish()
-          : finish(new Error(`Native ${options.name} failed to start.`));
-      const onAbort = () =>
-        finish(
-          options.signal?.reason instanceof Error
-            ? options.signal.reason
-            : new DOMException("Interrupted", "AbortError"),
-        );
-      const timer = setTimeout(
-        () =>
-          finish(
-            new Error(`Native ${options.name} supervisor start timed out.`),
-          ),
-        SUPERVISOR_READY_MS,
-      );
-      child.once("error", onError);
-      child.once("exit", onExit);
-      child.once("message", onMessage);
-      if (options.signal?.aborted) onAbort();
-      else options.signal?.addEventListener("abort", onAbort, { once: true });
-    });
-    birth = await observed(child.pid!, lease);
-    if (!birth)
-      throw new Error(`Native ${options.name} identity could not be verified.`);
-    const record: Lease = {
-      schemaVersion: 1,
-      name: options.name,
-      pid: child.pid!,
-      birth,
-      lease,
-      configuration,
-      supervisor,
-      ...(options.releaseVersion
-        ? { releaseVersion: options.releaseVersion }
-        : {}),
-    };
-    await atomicPrivate(location.record, JSON.stringify(record) + "\n");
-    child.disconnect();
-    child.unref();
-    if (options.signal?.aborted) {
-      await stopNativeProcess(options.root, options.name);
-      options.signal.throwIfAborted();
-    }
-    return {
-      running: true,
-      pid: child.pid,
-      ...(options.releaseVersion
-        ? { releaseVersion: options.releaseVersion }
-        : {}),
-    };
-  } catch (error) {
-    // A failed record write or aborted startup must not leave an unmanageable
-    // owned group behind; request stop first so a restarting supervisor does
-    // not respawn its child while descendants are being terminated.
-    const rollbackStop = stopRequest(options.root, options.name, lease);
-    await requestStop(rollbackStop).catch(() => {});
+    options.signal?.throwIfAborted();
+    const child = spawn(
+      process.execPath,
+      [...linuxNodeFdHygieneArgs(), supervisor.script, job],
+      {
+        cwd: options.cwd,
+        env: {
+          [leaseKey]: lease,
+          PATH: process.env.PATH,
+          // Windows processes cannot load system libraries without it.
+          ...(process.platform === "win32"
+            ? { SystemRoot: process.env.SystemRoot }
+            : {}),
+        },
+        detached: true,
+        windowsHide: true,
+        stdio: ["ignore", "ignore", "ignore", "ipc"],
+      },
+    );
+    // Keep a fallback listener so stray async spawn/IPC errors emitted after
+    // startup wait finishes or aborts cannot crash the caller uncaught.
+    child.on("error", () => undefined);
+    let birth: string | undefined;
     try {
-      if (process.platform === "win32") {
-        await stopWindowsTree(options.name, lease).catch((failure: unknown) => {
-          throw new Error(
-            `Native ${options.name} failed to stop after identity persistence failed.`,
-            { cause: failure },
+      await new Promise<void>((resolve, reject) => {
+        let done = false;
+        const finish = (error?: Error) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          child.off("error", onError);
+          child.off("exit", onExit);
+          child.off("message", onMessage);
+          options.signal?.removeEventListener("abort", onAbort);
+          if (error) reject(error);
+          else resolve();
+        };
+        const onError = (error: Error) => finish(error);
+        const onExit = () =>
+          finish(
+            new Error(`Native ${options.name} supervisor failed to start.`),
           );
-        });
-        throw error;
-      }
-      // A listing on a heavily loaded host can itself outlast the deadline, so
-      // only a fresh one taken after a kill pass proves the rollback failed.
-      const deadline = Date.now() + ROLLBACK_STOP_MS;
-      for (let pass = 0; ; pass++) {
-        const owned = await nativeLeaseProcesses(lease);
-        if (!owned.length) break;
-        if (pass > 0 && Date.now() >= deadline)
-          throw new Error(
-            `Native ${options.name} failed to stop after identity persistence failed.`,
-            { cause: error },
+        const onMessage = (message: unknown) =>
+          message === "ready"
+            ? finish()
+            : finish(new Error(`Native ${options.name} failed to start.`));
+        const onAbort = () =>
+          finish(
+            options.signal?.reason instanceof Error
+              ? options.signal.reason
+              : new DOMException("Interrupted", "AbortError"),
           );
-        const descendants = owned.filter(
-          (candidate) => candidate.pid !== child.pid,
+        const timer = setTimeout(
+          () =>
+            finish(
+              new Error(`Native ${options.name} supervisor start timed out.`),
+            ),
+          SUPERVISOR_READY_MS,
         );
-        for (const candidate of descendants.length ? descendants : owned) {
-          await signalLeasedProcess(options.name, candidate, lease, "SIGKILL");
-        }
-        await delay(20);
-      }
-      throw error;
-    } finally {
-      if (process.platform !== "win32") {
-        // When the lease could not be proved, the supervisor this call spawned
-        // and has not reaped is still provably its own, and so is the group it
-        // leads: end them, or the service keeps its files (postmaster.pid) and
-        // ports against every retry.
-        await endUnreapedGroup(child).catch(() => {});
-      }
-      if (child.connected) child.disconnect();
+        child.once("error", onError);
+        child.once("exit", onExit);
+        child.once("message", onMessage);
+        if (options.signal?.aborted) onAbort();
+        else options.signal?.addEventListener("abort", onAbort, { once: true });
+      });
+      if (child.pid === undefined)
+        throw new Error(
+          `Native ${options.name} identity could not be verified.`,
+        );
+      birth = await observed(child.pid, lease);
+      if (!birth)
+        throw new Error(
+          `Native ${options.name} identity could not be verified.`,
+        );
+      options.signal?.throwIfAborted();
+      const record: Lease = {
+        schemaVersion: 1,
+        name: options.name,
+        pid: child.pid,
+        birth,
+        lease,
+        configuration,
+        supervisor,
+        ...(options.releaseVersion
+          ? { releaseVersion: options.releaseVersion }
+          : {}),
+      };
+      await atomicPrivate(location.record, JSON.stringify(record) + "\n");
+      disconnectChild(child);
       child.unref();
-      await rm(rollbackStop, { force: true }).catch(() => {});
+      childPid = child.pid;
+    } catch (error) {
+      // A failed record write or aborted startup must not leave an unmanageable
+      // owned group behind; request stop first so a restarting supervisor does
+      // not respawn its child while descendants are being terminated.
+      const rollbackStop = stopRequest(options.root, options.name, lease);
+      await requestStop(rollbackStop).catch(() => {});
+      disconnectChild(child);
+      try {
+        if (process.platform === "win32") {
+          await stopWindowsTree(options.name, lease).catch(
+            (failure: unknown) => {
+              throw new Error(
+                `Native ${options.name} failed to stop after identity persistence failed.`,
+                { cause: failure },
+              );
+            },
+          );
+          throw error;
+        }
+        // A listing on a heavily loaded host can itself outlast the deadline, so
+        // only a fresh one taken after a kill pass proves the rollback failed.
+        const deadline = Date.now() + ROLLBACK_STOP_MS;
+        for (let pass = 0; ; pass++) {
+          const owned = await nativeLeaseProcesses(lease);
+          if (!owned.length) break;
+          if (pass > 0 && Date.now() >= deadline)
+            throw new Error(
+              `Native ${options.name} failed to stop after identity persistence failed.`,
+              { cause: error },
+            );
+          const descendants = owned.filter(
+            (candidate) => candidate.pid !== child.pid,
+          );
+          for (const candidate of descendants.length ? descendants : owned) {
+            await signalLeasedProcess(
+              options.name,
+              candidate,
+              lease,
+              "SIGKILL",
+            );
+          }
+          await delay(20);
+        }
+        throw error;
+      } finally {
+        if (process.platform !== "win32") {
+          // When the lease could not be proved, the supervisor this call spawned
+          // and has not reaped is still provably its own, and so is the group it
+          // leads: end them, or the service keeps its files (postmaster.pid) and
+          // ports against every retry.
+          await endUnreapedGroup(child).catch(() => {});
+        }
+        disconnectChild(child);
+        child.unref();
+        await rm(rollbackStop, { force: true }).catch(() => {});
+      }
     }
   } finally {
     await rm(job, { force: true });
   }
+  if (options.signal?.aborted) {
+    await stopNativeProcess(options.root, options.name);
+    options.signal.throwIfAborted();
+  }
+  return {
+    running: true,
+    pid: childPid,
+    ...(options.releaseVersion
+      ? { releaseVersion: options.releaseVersion }
+      : {}),
+  };
 }
 
 /**
@@ -744,15 +781,30 @@ export async function startNativeProcess(
  */
 async function endUnreapedGroup(child: ChildProcess): Promise<void> {
   if (child.pid === undefined) return;
-  const exited = new Promise<void>((resolve) => child.once("exit", resolve));
   if (child.exitCode === null && child.signalCode === null) {
+    let onExit: (() => void) | undefined;
+    const exited = new Promise<void>((resolve) => {
+      onExit = resolve;
+      child.once("exit", resolve);
+    });
+    const waitController = new AbortController();
     try {
-      process.kill(-child.pid, "SIGKILL");
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "ESRCH" && code !== "EPERM") throw error;
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "ESRCH" && code !== "EPERM") throw error;
+      }
+      await Promise.race([
+        exited,
+        delay(5_000, undefined, { signal: waitController.signal }).catch(
+          () => undefined,
+        ),
+      ]);
+    } finally {
+      waitController.abort();
+      if (onExit) child.off("exit", onExit);
     }
-    await Promise.race([exited, delay(5_000)]);
   }
   // The leader's exit does not wait for the rest of its group.
   for (let count = 0; count < 50 && (await groupLive(child.pid)); count++) {
