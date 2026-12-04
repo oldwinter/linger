@@ -21,12 +21,14 @@ type Owner struct {
 // GuidelineSource returns a Human's current reminder guideline.
 type GuidelineSource func(context.Context, Owner) (Guideline, error)
 
+// Service judges proactive events, rules, windows, and herdr-core terminal alerts.
 type Service struct {
-	pool      *pgxpool.Pool
-	judge     EventJudge
-	guideline GuidelineSource
-	reminders *reminder.Service
-	now       func() time.Time
+	pool                        *pgxpool.Pool
+	judge                       EventJudge
+	guideline                   GuidelineSource
+	reminders                   *reminder.Service
+	blockedTerminalPushEnqueuer BlockedTerminalPushEnqueuer
+	now                         func() time.Time
 }
 
 // New returns the proactive Service. judge scores outside events; without one,

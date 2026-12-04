@@ -11,6 +11,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilepush"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
@@ -232,10 +234,74 @@ func matchWildcard(pattern, value string) bool {
 	return true
 }
 
+// BlockedTerminalPushEnqueuer enqueues a mobile push notification inside the
+// active database transaction when a herdr-core terminal transitions into
+// blocked state.
+type BlockedTerminalPushEnqueuer func(ctx context.Context, tx pgx.Tx, args mobilepush.TerminalBlockedArgs) error
+
+// SetBlockedTerminalPushEnqueuer connects the transactional mobile push
+// enqueuer used when a herdr-core terminal transitions into blocked state.
+// Leaving it nil disables blocked-terminal mobile push notifications.
+func (s *Service) SetBlockedTerminalPushEnqueuer(enqueuer BlockedTerminalPushEnqueuer) {
+	s.blockedTerminalPushEnqueuer = enqueuer
+}
+
+// HasBlockedTerminalPushEnqueuer reports whether blocked-terminal mobile push
+// notifications are enabled on this Service.
+func (s *Service) HasBlockedTerminalPushEnqueuer() bool {
+	return s != nil && s.blockedTerminalPushEnqueuer != nil
+}
+
+// HerdrCoreBlockedPushArgs builds the mobilepush.TerminalBlockedArgs payload
+// for a blocked herdr-core terminal report.
+func HerdrCoreBlockedPushArgs(tenantID string, report HerdrCoreReport) mobilepush.TerminalBlockedArgs {
+	address := truncateRunes(strings.TrimSpace(report.Address), 256)
+	roomID := ""
+	if report.Labels != nil {
+		roomID = truncateRunes(strings.TrimSpace(report.Labels[HerdrCoreLabelRoom]), 128)
+	}
+	return mobilepush.TerminalBlockedArgs{
+		TenantID:   strings.TrimSpace(tenantID),
+		RoomID:     roomID,
+		TerminalID: report.ComputerID + "/" + address,
+		EventID:    herdrCoreExternalID(report.ComputerID, address, report.Turn, report.StatusMs),
+		Turn:       "blocked",
+	}
+}
+
+// EnqueueBlockedTerminalPushTx enqueues one mobilepush.TerminalBlockedArgs
+// River job inside tx when at least one approved paired phone in args.TenantID
+// has an active push grant. Deployments without a push-enabled phone skip
+// insertion cleanly without failing the caller's transaction.
+func EnqueueBlockedTerminalPushTx(ctx context.Context, tx pgx.Tx, args mobilepush.TerminalBlockedArgs) error {
+	if strings.TrimSpace(args.TenantID) == "" || strings.TrimSpace(args.TerminalID) == "" {
+		return nil
+	}
+	var hasPushTarget bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1
+		FROM paired_phones p
+		JOIN actors human ON human.account_id = p.account_id AND human.kind = 'human'
+		WHERE human.tenant_id = $1
+		  AND p.removed_at IS NULL
+		  AND p.approved_at IS NOT NULL
+		  AND p.push_grant IS NOT NULL
+	)`, args.TenantID).Scan(&hasPushTarget); err != nil {
+		return err
+	}
+	if !hasPushTarget {
+		return nil
+	}
+	opts := args.InsertOpts()
+	opts.UniqueOpts = jobs.UniqueUnfinished
+	return jobs.InsertTx(ctx, tx, args, &opts)
+}
+
 // EnqueueHerdrCoreEvent records a herdr-core report from an enrolled Local
 // Computer. Every valid event broadcasts a real-time herdr-core SSE
 // invalidation hint for the owner's Tenant; agent_blocked, agent_finished, and
-// agent_error transitions are also queued for proactive judgment.
+// agent_error transitions are also queued for proactive judgment, and fresh
+// transitions into blocked state enqueue a mobile push job when configured.
 func (s *Service) EnqueueHerdrCoreEvent(ctx context.Context, report HerdrCoreReport) error {
 	if !validHerdrCoreEventKind(report.Kind) || strings.TrimSpace(report.Address) == "" || report.Turn < 0 || report.StatusMs < 0 {
 		return ErrInvalidEvent
@@ -253,8 +319,14 @@ func (s *Service) EnqueueHerdrCoreEvent(ctx context.Context, report HerdrCoreRep
 	if err != nil {
 		return err
 	}
-	if err := syncHerdrCoreTerminalAlert(ctx, queries, computer.OwnerTenantID, computer.OwnerActorID, report); err != nil {
+	enteredBlocked, err := syncHerdrCoreTerminalAlert(ctx, tx, queries, computer.OwnerTenantID, computer.OwnerActorID, report)
+	if err != nil {
 		return err
+	}
+	if enteredBlocked && s.blockedTerminalPushEnqueuer != nil {
+		if err := s.blockedTerminalPushEnqueuer(ctx, tx, HerdrCoreBlockedPushArgs(computer.OwnerTenantID, report)); err != nil {
+			return err
+		}
 	}
 	if err := realtime.Invalidate(ctx, queries, realtime.Invalidation{
 		TenantID: computer.OwnerTenantID,
@@ -278,17 +350,21 @@ func validHerdrCoreEventKind(kind string) bool {
 		kind == HerdrCoreTerminalChanged
 }
 
+func herdrCoreReportIsBlocked(report HerdrCoreReport) bool {
+	return report.Kind == HerdrCoreAgentBlocked ||
+		(report.Status != nil && strings.EqualFold(strings.TrimSpace(report.Status.State), "blocked"))
+}
+
 func syncHerdrCoreTerminalAlert(
 	ctx context.Context,
+	tx pgx.Tx,
 	queries *store.Queries,
 	tenantID, ownerActorID string,
 	report HerdrCoreReport,
-) error {
+) (bool, error) {
 	address := truncateRunes(strings.TrimSpace(report.Address), 256)
-	isBlocked := report.Kind == HerdrCoreAgentBlocked ||
-		(report.Status != nil && strings.EqualFold(strings.TrimSpace(report.Status.State), "blocked"))
-	if !isBlocked {
-		return queries.DeleteHerdrCoreTerminalAlert(ctx, store.DeleteHerdrCoreTerminalAlertParams{
+	if !herdrCoreReportIsBlocked(report) {
+		return false, queries.DeleteHerdrCoreTerminalAlert(ctx, store.DeleteHerdrCoreTerminalAlertParams{
 			ComputerID: report.ComputerID,
 			Address:    address,
 		})
@@ -305,24 +381,47 @@ func syncHerdrCoreTerminalAlert(
 		roomID = strings.TrimSpace(report.Labels[HerdrCoreLabelRoom])
 		workItemID = strings.TrimSpace(report.Labels[HerdrCoreLabelWorkItem])
 	}
-	return queries.UpsertHerdrCoreTerminalAlert(ctx, store.UpsertHerdrCoreTerminalAlertParams{
-		ComputerID:   report.ComputerID,
-		Address:      truncateRunes(address, 256),
-		TenantID:     tenantID,
-		OwnerActorID: ownerActorID,
-		Machine:      truncateRunes(strings.TrimSpace(report.Machine), 128),
-		Turn:         report.Turn,
-		StatusMs:     report.StatusMs,
-		App:          truncateRunes(report.App(), 120),
-		Name:         truncateRunes(strings.TrimSpace(report.Name), 200),
-		Cwd:          truncateRunes(strings.TrimSpace(report.Cwd), 4096),
-		Title:        truncateRunes(strings.TrimSpace(report.Title), 500),
-		RoomID:       truncateRunes(roomID, 128),
-		WorkItemID:   truncateRunes(workItemID, 128),
-		BlockKind:    truncateRunes(blockKind, 120),
-		BlockReason:  truncateRunes(blockReason, 2000),
-		Tail:         truncateTailRunes(report.Tail, 16000),
-	})
+	var enteredBlocked bool
+	err := tx.QueryRow(ctx, `INSERT INTO herdr_core_terminal_alerts (
+		computer_id, address, tenant_id, owner_actor_id, machine, turn, status_ms,
+		app, name, cwd, title, room_id, work_item_id, block_kind, block_reason, tail, updated_at
+	)
+	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, clock_timestamp())
+	ON CONFLICT (computer_id, address) DO UPDATE
+	SET tenant_id = EXCLUDED.tenant_id,
+		owner_actor_id = EXCLUDED.owner_actor_id,
+		machine = EXCLUDED.machine,
+		turn = EXCLUDED.turn,
+		status_ms = EXCLUDED.status_ms,
+		app = EXCLUDED.app,
+		name = EXCLUDED.name,
+		cwd = EXCLUDED.cwd,
+		title = EXCLUDED.title,
+		room_id = EXCLUDED.room_id,
+		work_item_id = EXCLUDED.work_item_id,
+		block_kind = EXCLUDED.block_kind,
+		block_reason = EXCLUDED.block_reason,
+		tail = EXCLUDED.tail,
+		updated_at = clock_timestamp()
+	RETURNING (xmax = 0)`,
+		report.ComputerID,
+		address,
+		tenantID,
+		ownerActorID,
+		truncateRunes(strings.TrimSpace(report.Machine), 128),
+		report.Turn,
+		report.StatusMs,
+		truncateRunes(report.App(), 120),
+		truncateRunes(strings.TrimSpace(report.Name), 200),
+		truncateRunes(strings.TrimSpace(report.Cwd), 4096),
+		truncateRunes(strings.TrimSpace(report.Title), 500),
+		truncateRunes(roomID, 128),
+		truncateRunes(workItemID, 128),
+		truncateRunes(blockKind, 120),
+		truncateRunes(blockReason, 2000),
+		truncateTailRunes(report.Tail, 16000),
+	).Scan(&enteredBlocked)
+	return enteredBlocked, err
 }
 
 func truncateRunes(value string, limit int) string {

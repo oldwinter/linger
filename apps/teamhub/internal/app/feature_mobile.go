@@ -11,6 +11,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilerelay"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/pairedphone"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
 )
 
 // registerMobile builds the Paired Phones store and, when TEAMHUB_MOBILE_ENABLED
@@ -42,6 +43,9 @@ func (a *App) registerMobile(cfg config.MobileConfig) {
 	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		a.handler.ServeHTTP(w, r)
 	}), a.pairedPhones, a.logger)
+	if a.proactive != nil {
+		a.proactive.SetBlockedTerminalPushEnqueuer(proactive.EnqueueBlockedTerminalPushTx)
+	}
 }
 
 // startMobileRelays adds the official and environment nodes to the stored

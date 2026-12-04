@@ -560,6 +560,144 @@ FROM avatar_mapping AS mapping
 WHERE split_part(reg.avatar_key, ':', 1) = 'figure'
   AND split_part(reg.avatar_key, ':', 2) = mapping.old_figure;
 
+-- Fork main-line 00901_group_room_agent_mention_routing.
+-- +goose StatementBegin
+CREATE OR REPLACE FUNCTION public.agent_inbox_message_disposition(p_tenant text, p_agent text, p_context text, p_inbox text, p_message text) RETURNS TABLE(disposition text, mentioned boolean)
+    LANGUAGE sql STABLE
+    AS $$
+ SELECT CASE
+   WHEN message.canceled
+     OR message.message_kind<>'conversation' AND (message.message_kind<>'agent_runtime' OR NOT message.mentioned)
+     OR runtime.request->>'context_key' IS DISTINCT FROM p_context AND runtime.id IS NOT NULL
+     THEN 'ignore'
+   WHEN runtime.request->>'kind'='native_question' THEN 'runtime_response'
+   WHEN message.author_kind='agent' AND message.author_actor_id=p_agent THEN 'skip'
+   WHEN message.mentioned THEN 'notify'
+   -- An Agent that receives every message hears each unaddressed Human Room or
+   -- Task message except a Human's decision result. A message that mentions
+   -- other Agent(s) wakes only the Agents it mentions, another Agent's message
+   -- wakes only the Agents it mentions, and a Thread wakes only the Agents its
+   -- Messages mention.
+   WHEN registration.receives_all_messages AND NOT message.in_thread
+     AND message.author_kind<>'agent'
+     AND NOT message.mentions_other_agent
+     AND NOT (message.message_kind='conversation' AND message.author_kind='human'
+       AND message.card_context_message_id IS NOT NULL) THEN 'notify'
+   ELSE 'skip' END,
+  message.mentioned
+ FROM (
+  SELECT message.id,message.author_actor_id,message.message_kind,message.card_context_message_id,author.kind AS author_kind,
+   coalesce(p_agent=ANY(message.mentioned_actor_ids),false)
+   -- A Human's own words in a direct chat, or a Thread under it, address its
+   -- Agent whether or not the client wrote the @: an API call or a forward
+   -- must wake it and hold it to a reply just as the composer does.
+   OR (message.message_kind='conversation' AND message.card_context_message_id IS NULL
+    AND EXISTS(SELECT 1 FROM rooms room JOIN rooms direct ON direct.id=coalesce(room.parent_room_id,room.id)
+     WHERE room.id=message.room_id AND direct.direct_agent_actor_id=p_agent
+      AND direct.direct_human_actor_id=message.author_actor_id)) AS mentioned,
+   message.mentioned_actor_ids<>'{}'
+    AND EXISTS(SELECT 1 FROM actors target
+     WHERE target.tenant_id=message.tenant_id AND target.id=ANY(message.mentioned_actor_ids)
+      AND target.kind='agent' AND target.id<>p_agent) AS mentions_other_agent,
+   EXISTS(SELECT 1 FROM room_agent_message_cancellations cancellation WHERE cancellation.agent_actor_id=p_agent
+     AND cancellation.message_id=message.id) AS canceled,
+   EXISTS(SELECT 1 FROM rooms thread WHERE thread.id=message.room_id AND thread.parent_room_id IS NOT NULL) AS in_thread
+  FROM messages message JOIN actors author ON author.id=message.author_actor_id AND author.tenant_id=message.tenant_id
+  WHERE message.id=p_message AND message.tenant_id=p_tenant
+    AND NOT starts_with(coalesce(p_inbox,''),'meta:') AND NOT starts_with(coalesce(p_inbox,''),'taskmeta:')
+ ) message
+ LEFT JOIN LATERAL (SELECT decision.id,decision.request->'runtime' AS request FROM decisions decision
+  WHERE decision.message_id=message.card_context_message_id AND decision.request ? 'runtime'
+    AND message.message_kind='agent_runtime') runtime ON true
+ LEFT JOIN agent_registrations registration ON registration.actor_id=p_agent AND registration.tenant_id=p_tenant
+ UNION ALL
+ -- A Task's alterEgo reads the private stream its coordinating Meta writes.
+ SELECT CASE WHEN EXISTS(SELECT 1 FROM agent_execution_contexts context
+   WHERE context.context_key=p_context AND context.context_kind='alter_ego') THEN 'notify' ELSE 'skip' END,
+  agent_inbox_directly_mentions(message.segments,p_agent)
+ FROM task_meta_messages message
+ WHERE starts_with(p_inbox,'meta:') AND message.id=p_message AND message.tenant_id=p_tenant
+ UNION ALL
+ -- A report from a Task a call started is the live voice's to tell while
+ -- its owner's call in that Room holds this Meta; it never wakes the Meta as
+ -- well. Another user's call leaves it to the Meta.
+ SELECT CASE WHEN EXISTS(SELECT 1 FROM voice_live_tasks task
+   JOIN voice_sessions voice ON voice.room_id=task.room_id AND voice.created_by_actor_id=task.owner_actor_id
+   JOIN agent_execution_contexts context ON context.context_key=p_context AND context.context_kind='meta'
+    AND context.tenant_id=voice.tenant_id AND context.agent_actor_id=voice.live_agent_actor_id
+   WHERE task.work_item_id=message.task_id AND voice.purpose='chat_live'
+    AND voice.status IN ('provisioning','connected','reconnecting') AND voice.live_lease_until>now()
+    AND (context.room_id=voice.room_id OR context.room_id=task.home_room_id))
+   THEN 'ignore' ELSE 'notify' END,
+  agent_inbox_directly_mentions(message.segments,p_agent)
+ FROM task_meta_callback_messages message
+ WHERE starts_with(p_inbox,'taskmeta:') AND message.id=p_message AND message.tenant_id=p_tenant;
+$$;
+-- +goose StatementEnd
+
+-- Fork main-line 00903_proactive_task_subscriptions.
+CREATE TABLE IF NOT EXISTS public.task_subscriptions (
+    id text PRIMARY KEY CHECK (id ~ '^tsub_[a-f0-9]{32}$'),
+    tenant_id text NOT NULL,
+    owner_actor_id text NOT NULL,
+    task_id text NOT NULL,
+    source_type text NOT NULL CHECK (source_type IN ('mail', 'herdr', 'github')),
+    normalized_source_key text NOT NULL CHECK (length(normalized_source_key) BETWEEN 1 AND 512),
+    display_label text NOT NULL DEFAULT '' CHECK (length(display_label) <= 256),
+    rule_id text CHECK (rule_id IS NULL OR rule_id ~ '^pr_[a-f0-9]{32}$'),
+    status text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'dropped')),
+    created_by_actor_id text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    dropped_at timestamptz,
+    dropped_by_kind text CHECK (dropped_by_kind IS NULL OR dropped_by_kind IN ('owner', 'another_me')),
+    dropped_by_actor_id text,
+    drop_reason text NOT NULL DEFAULT '' CHECK (length(drop_reason) <= 500),
+    CONSTRAINT task_subscriptions_dropped_shape CHECK (
+        (status = 'active' AND dropped_at IS NULL AND dropped_by_kind IS NULL AND dropped_by_actor_id IS NULL AND drop_reason = '')
+        OR
+        (status = 'dropped' AND dropped_at IS NOT NULL AND dropped_by_kind IS NOT NULL AND dropped_by_actor_id IS NOT NULL)
+    ),
+    CONSTRAINT task_subscriptions_task_fk FOREIGN KEY (task_id, tenant_id) REFERENCES public.work_items(id, tenant_id) ON DELETE CASCADE,
+    CONSTRAINT task_subscriptions_owner_fk FOREIGN KEY (owner_actor_id, tenant_id) REFERENCES public.actors(id, tenant_id) ON DELETE CASCADE,
+    CONSTRAINT task_subscriptions_created_by_fk FOREIGN KEY (created_by_actor_id, tenant_id) REFERENCES public.actors(id, tenant_id) ON DELETE RESTRICT,
+    CONSTRAINT task_subscriptions_dropped_by_fk FOREIGN KEY (dropped_by_actor_id, tenant_id) REFERENCES public.actors(id, tenant_id) ON DELETE RESTRICT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS task_subscriptions_active_unique_idx
+    ON public.task_subscriptions (tenant_id, owner_actor_id, source_type, normalized_source_key, task_id)
+    WHERE status = 'active';
+
+CREATE INDEX IF NOT EXISTS task_subscriptions_routing_idx
+    ON public.task_subscriptions (tenant_id, owner_actor_id, source_type, normalized_source_key)
+    WHERE status = 'active';
+
+CREATE INDEX IF NOT EXISTS task_subscriptions_task_idx
+    ON public.task_subscriptions (tenant_id, task_id, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS public.task_subscription_deliveries (
+    subscription_id text NOT NULL REFERENCES public.task_subscriptions(id) ON DELETE CASCADE,
+    tenant_id text NOT NULL,
+    task_id text NOT NULL,
+    event_dedupe_key text NOT NULL CHECK (length(event_dedupe_key) BETWEEN 1 AND 256),
+    event_source text NOT NULL CHECK (length(event_source) BETWEEN 1 AND 100),
+    event_external_id text NOT NULL CHECK (length(event_external_id) BETWEEN 1 AND 500),
+    event_state text NOT NULL DEFAULT '' CHECK (length(event_state) <= 500),
+    actor_kind text NOT NULL CHECK (actor_kind IN ('human', 'bot', 'ci', 'automated', 'system', 'unknown')),
+    outcome text NOT NULL CHECK (outcome IN ('routed', 'resumed', 'skipped_non_human_ended', 'skipped_task_closed', 'skipped_dropped')),
+    task_execution_revision bigint,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (subscription_id, event_dedupe_key),
+    CONSTRAINT task_subscription_deliveries_task_fk FOREIGN KEY (task_id, tenant_id) REFERENCES public.work_items(id, tenant_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS task_subscription_deliveries_task_idx
+    ON public.task_subscription_deliveries (tenant_id, task_id, created_at DESC);
+
+ALTER TABLE public.task_input_revisions DROP CONSTRAINT IF EXISTS task_input_revisions_cause_check;
+ALTER TABLE public.task_input_revisions ADD CONSTRAINT task_input_revisions_cause_check CHECK (
+    cause = ANY (ARRAY['creation'::text, 'human_message'::text, 'meta_message'::text, 'system'::text, 'subscription_event'::text])
+);
+
 -- +goose Down
 -- +goose StatementBegin
 DO $$ BEGIN RAISE EXCEPTION 'the mobile preview repair is forward-only'; END $$;

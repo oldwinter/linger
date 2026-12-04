@@ -537,6 +537,7 @@ describe("v2-db-backup helpers", () => {
 
       const capturedFile = path.join(home, "psql-stdin.txt");
       const markerFile = path.join(home, "psql-eof.txt");
+      const readyFile = path.join(home, "psql-ready.txt");
       const modeFile = path.join(home, "pg-restore-mode.txt");
 
       const pgRestoreStub = path.join(binDir, "pg_restore");
@@ -552,10 +553,21 @@ if (process.argv.includes("--list")) {
 const mode = fs.readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
 process.stdout.write("CREATE TABLE users (id int);\\n");
 if (mode === "fail") {
-  setTimeout(() => {
-    process.stderr.write("pg_restore: error: unexpected end of archive\\n");
-    process.exit(1);
-  }, 40);
+  const deadline = Date.now() + 10_000;
+  const failOncePsqlReady = () => {
+    if (fs.existsSync(${JSON.stringify(readyFile)})) {
+      process.stderr.write("pg_restore: error: unexpected end of archive\\n");
+      process.exit(1);
+      return;
+    }
+    if (Date.now() >= deadline) {
+      process.stderr.write("pg_restore stub timed out waiting for psql SIGTERM handler\\n");
+      process.exit(1);
+      return;
+    }
+    setTimeout(failOncePsqlReady, 10);
+  };
+  failOncePsqlReady();
 } else {
   process.stdout.write("INSERT INTO users VALUES (1);\\n");
   process.exit(0);
@@ -579,6 +591,7 @@ process.on("SIGTERM", () => {
   fs.writeFileSync(${JSON.stringify(markerFile)}, "ABORTED_SIGTERM", "utf8");
   process.exit(143);
 });
+fs.writeFileSync(${JSON.stringify(readyFile)}, "READY", "utf8");
 `,
         "utf8",
       );
@@ -606,6 +619,7 @@ process.on("SIGTERM", () => {
 
       // 2. Mid-stream pg_restore failure: psql MUST be terminated instead of receiving EOF.
       await rm(markerFile, { force: true });
+      await rm(readyFile, { force: true });
       await writeFile(modeFile, "fail", "utf8");
       await expect(hooks.restoreDatabase(dumpRel)).rejects.toThrow(
         "Database restore (pg_restore) failed: pg_restore: error: unexpected end of archive",
