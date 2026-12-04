@@ -248,6 +248,21 @@ export function renderBusinessResult(command: string, result: Json): string {
       ? `Created Agent ${singleLine(result.actor_id)}.`
       : `Created Agent ${singleLine(result.actor_id)} in Room ${singleLine(result.room_id)}. Wake it with an Agent reference in that Room.`;
   }
+  if (command === "agent templates") {
+    const items = result.items as Json[];
+    if (!items.length) return "No matching Agent templates.";
+    return list(
+      "template",
+      items,
+      [
+        ["ID", "id"],
+        ["CATEGORY", "category"],
+        ["NAME", "name"],
+        ["DESCRIPTION", "description"],
+      ],
+      undefined,
+    );
+  }
   if (command === "agent list") {
     const items = result.agents as Json[];
     if (!items.length)

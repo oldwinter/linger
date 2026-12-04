@@ -36,6 +36,13 @@ export interface LocalAgentTarget {
   computerId: string;
   workspaceGrantId: string;
   runtimeType: TeamHubLocalRuntimeType;
+  template?: {
+    id: string;
+    name: string;
+    description: string;
+    avatarKey: string;
+    prompt: string;
+  };
 }
 
 interface QuickCreateGeneralAgentProps {
@@ -123,8 +130,18 @@ function QuickCreateGeneralAgentFlow({
           runtimeType: localTarget.runtimeType,
         },
         agentType: "general",
-        instructions: GENERAL_AGENT_INSTRUCTIONS,
-        name: GENERAL_AGENT_DEFAULT_NAME,
+        ...(localTarget.template
+          ? {
+              templateId: localTarget.template.id,
+              name: localTarget.template.name,
+              description: localTarget.template.description,
+              avatarKey: localTarget.template.avatarKey,
+              instructions: localTarget.template.prompt,
+            }
+          : {
+              instructions: GENERAL_AGENT_INSTRUCTIONS,
+              name: GENERAL_AGENT_DEFAULT_NAME,
+            }),
         tenantId,
         visibilityScope: "sponsor",
       });
@@ -309,13 +326,15 @@ function AcceptedAgentChat({
 
 function quickCreateScope(tenantId: string, localTarget: LocalAgentTarget) {
   // A changed Local registration request must not reuse an earlier Actor.
-  return `${tenantId}:local:${JSON.stringify([
+  const base = [
     localTarget.computerId,
     localTarget.workspaceGrantId,
     localTarget.runtimeType,
     localTarget.model,
     localTarget.reasoningEffort ?? null,
-  ])}`;
+    ...(localTarget.template ? [localTarget.template.id] : []),
+  ];
+  return `${tenantId}:local:${JSON.stringify(base)}`;
 }
 
 function clearQuickCreateActor(scope: string, accountId: string) {

@@ -1973,6 +1973,10 @@ export interface components {
       revision: number;
       summary: string;
       memory: string;
+      /** @description Deterministic monthly work journals projected as agent-memory/journal/YYYY-MM.md. */
+      journals?: {
+        [key: string]: string;
+      };
       cursors: {
         [key: string]: {
           thread_id: string;

@@ -339,6 +339,33 @@ func (s *Service) executeTenantAgentRegistration(ctx context.Context, accountID,
 // insertTenantAgent creates an active Agent for its Sponsor in the caller's
 // transaction and returns its Actor ID and the created Agent's response body.
 func insertTenantAgent(ctx context.Context, tx pgx.Tx, queries *store.Queries, tenantID, creatorID string, request httpapi.TenantAgentCreateRequest, followsAnotherMeRuntime bool) (string, []byte, error) {
+	if request.TemplateId != nil && strings.TrimSpace(*request.TemplateId) != "" {
+		tpl, found, err := LookupTemplate(*request.TemplateId)
+		if err != nil {
+			return "", nil, err
+		}
+		if !found {
+			return "", nil, ErrAgentTemplateNotFound
+		}
+		if request.AvatarKey == nil && tpl.AvatarKey != "" {
+			avatarKey := tpl.AvatarKey
+			request.AvatarKey = &avatarKey
+		}
+		if request.Description == nil && tpl.Description != "" {
+			description := tpl.Description
+			request.Description = &description
+		}
+		if request.SkillBindings == nil && len(tpl.RecommendedSkills) > 0 {
+			bindings, err := currentStarterSkillBindings(ctx, queries, tenantID, creatorID, tpl.RecommendedSkills)
+			if err != nil {
+				return "", nil, err
+			}
+			request.SkillBindings = &bindings
+			if err := NormalizeAgentRegistrationBindings(&request); err != nil {
+				return "", nil, err
+			}
+		}
+	}
 	if *request.AgentType == httpapi.CreatableAgentTypeGeneral {
 		// The cap counts Agents created on the Web and by Agents alike.
 		count, err := queries.CountSponsorGeneralAgents(ctx, store.CountSponsorGeneralAgentsParams{

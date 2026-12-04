@@ -49,6 +49,9 @@ export async function loadAgentCommandSchema(
       return (
         await import("./domains/collaboration/tools/document-comment-tools.js")
       ).getDocumentCommentThreadSchema;
+    case "list_agent_templates":
+      return (await import("./domains/collaboration/tools/agents.js"))
+        .listAgentTemplatesSchema;
     case "list_available_agents":
       return (
         await import("./domains/collaboration/tools/list-available-agents.js")

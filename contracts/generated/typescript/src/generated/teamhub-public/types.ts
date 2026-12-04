@@ -435,6 +435,28 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/agent-templates": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * List built-in scenario Agent template packages.
+     * @description Returns structured Agent template packages with prompt seeds, recommended Skills, required connectors, disabled-by-default preset schedules, and report-first rules.
+     */
+    get: operations["listTenantAgentTemplates"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/agents": {
     parameters: {
       query?: never;
@@ -545,6 +567,67 @@ export interface paths {
      */
     put: operations["updateTenantAgentAvatar"];
     post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/memory": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    /** Read one Sponsor-owned Agent's working memory and monthly work journals. */
+    get: operations["getTenantAgentMemory"];
+    /** Edit one Sponsor-owned Agent's working memory with optimistic concurrency. */
+    put: operations["updateTenantAgentMemory"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/memory/history": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    /** List up to 90 days of memory change revisions for one Sponsor-owned Agent. */
+    get: operations["listTenantAgentMemoryHistory"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/memory/undo": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Conflict-aware undo of a recorded memory revision for one Sponsor-owned Agent. */
+    post: operations["undoTenantAgentMemory"];
     delete?: never;
     options?: never;
     head?: never;
@@ -6146,6 +6229,44 @@ export interface components {
       page: components["schemas"]["PageMeta"];
     };
     /**
+     * @description Functional domain grouping for a built-in Agent template package.
+     * @enum {string}
+     */
+    AgentTemplateCategory:
+      | "coding"
+      | "releases"
+      | "support"
+      | "planning"
+      | "ops"
+      | "personal";
+    AgentTemplatePresetSchedule: {
+      id: string;
+      name: string;
+      /** @description Human-readable schedule expression or cadence description. */
+      schedule: string;
+      prompt: string;
+      /** @description Built-in template preset schedules always default to false to prevent unintended runs. */
+      enabled: boolean;
+    };
+    AgentTemplatePackage: {
+      id: string;
+      name: string;
+      category: components["schemas"]["AgentTemplateCategory"];
+      description: string;
+      avatar_key: string;
+      /** @description Soul seed instructions applied when deploying an Agent from this template. */
+      prompt: string;
+      recommended_skills: string[];
+      required_connectors: string[];
+      preset_schedules: components["schemas"]["AgentTemplatePresetSchedule"][];
+      report_first_rules: string[];
+      /** @description True for starter workspace Agents provisioned automatically for new Humans. */
+      starter_default: boolean;
+    };
+    AgentTemplateListResponse: {
+      items: components["schemas"]["AgentTemplatePackage"][];
+    };
+    /**
      * @description Persisted Agent runtime type.
      * @enum {string}
      */
@@ -6238,6 +6359,8 @@ export interface components {
       visibility_scope?: components["schemas"]["AgentVisibilityScope"];
       /** @description Initial enabled Agent Skill bindings; skill_id values must be unique. Configuration defaults to an empty object and must satisfy each selected Manifest. */
       skill_bindings?: components["schemas"]["AgentSkillRegistration"][];
+      /** @description Optional built-in Agent template identifier. When supplied without explicit skill_bindings, TeamHub binds the template's available recommended Skills. */
+      template_id?: string;
     };
     /**
      * @description Runtime availability. Managed Task execution is represented by active_task_count.
@@ -6372,6 +6495,67 @@ export interface components {
       avatar_key: string;
       /** @description JPEG, PNG, or WebP data URL. An empty string removes the uploaded image; omitting it keeps the current image. */
       avatar_image?: string;
+    };
+    AgentMemoryJournalMonth: {
+      month: string;
+      markdown: string;
+      entry_count: number;
+    };
+    AgentMemoryState: {
+      agent_actor_id: components["schemas"]["Id"];
+      revision: number;
+      summary: string;
+      memory: string;
+      /** Format: date-time */
+      updated_at?: string;
+      journal_months: components["schemas"]["AgentMemoryJournalMonth"][];
+    };
+    AgentMemoryUpdateRequest: {
+      expected_revision: number;
+      memory: string;
+      summary?: string;
+      note?: string;
+    };
+    /** @enum {string} */
+    AgentMemoryRevisionSource:
+      | "runtime_consolidation"
+      | "human_edit"
+      | "undo"
+      | "journal"
+      | "import";
+    AgentMemoryRevision: {
+      id: string;
+      revision: number;
+      source: components["schemas"]["AgentMemoryRevisionSource"];
+      actor_id?: components["schemas"]["Id"];
+      note: string;
+      before_summary: string;
+      after_summary: string;
+      before_memory: string;
+      after_memory: string;
+      restored_from_revision_id?: string;
+      added_lines: number;
+      removed_lines: number;
+      /** Format: date-time */
+      created_at: string;
+    };
+    AgentMemoryUpdateResponse: {
+      state: components["schemas"]["AgentMemoryState"];
+      revision_entry: components["schemas"]["AgentMemoryRevision"];
+    };
+    AgentMemoryHistoryResponse: {
+      items: components["schemas"]["AgentMemoryRevision"][];
+      next_cursor?: string;
+      has_more: boolean;
+    };
+    AgentMemoryUndoRequest: {
+      expected_revision: number;
+      revision_id: string;
+    };
+    AgentMemoryUndoResponse: {
+      state: components["schemas"]["AgentMemoryState"];
+      revision_entry: components["schemas"]["AgentMemoryRevision"];
+      skipped_conflicts: string[];
     };
     TenantAgentUpdateRequest: {
       /** Format: int64 */
@@ -13342,6 +13526,34 @@ export interface operations {
       404: components["responses"]["NotFound"];
     };
   };
+  listTenantAgentTemplates: {
+    parameters: {
+      query?: {
+        category?: components["schemas"]["AgentTemplateCategory"];
+        q?: string;
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Matching built-in Agent template packages. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentTemplateListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
   listTenantAgents: {
     parameters: {
       query?: {
@@ -13517,6 +13729,126 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["TenantAgent"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  getTenantAgentMemory: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current Agent working memory, revision, and deterministic monthly work journals. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMemoryState"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateTenantAgentMemory: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMemoryUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Agent memory state and recorded history revision. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMemoryUpdateResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  listTenantAgentMemoryHistory: {
+    parameters: {
+      query?: {
+        cursor?: string;
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Memory revision history within the 90-day retention window. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMemoryHistoryResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  undoTenantAgentMemory: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMemoryUndoRequest"];
+      };
+    };
+    responses: {
+      /** @description Reverted Agent memory state, undo revision record, and any lines preserved due to later edits. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMemoryUndoResponse"];
         };
       };
       400: components["responses"]["BadRequest"];

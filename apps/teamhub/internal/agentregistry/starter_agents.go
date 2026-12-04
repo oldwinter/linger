@@ -22,11 +22,17 @@ import (
 // defaults; SkillIDs only adds explicit Skills on top of them, each bound at
 // its current version when the Agent is created.
 type starterAgent struct {
-	Name         string   `json:"name"`
-	Description  string   `json:"description"`
-	AvatarKey    string   `json:"avatar_key"`
-	Instructions string   `json:"instructions"`
-	SkillIDs     []string `json:"skill_ids"`
+	ID                 string                             `json:"id,omitempty"`
+	Category           string                             `json:"category,omitempty"`
+	StarterDefault     bool                               `json:"starter_default,omitempty"`
+	Name               string                             `json:"name"`
+	Description        string                             `json:"description"`
+	AvatarKey          string                             `json:"avatar_key"`
+	Instructions       string                             `json:"instructions"`
+	SkillIDs           []string                           `json:"skill_ids"`
+	RequiredConnectors []string                           `json:"required_connectors,omitempty"`
+	PresetSchedules    []templatePresetScheduleDefinition `json:"preset_schedules,omitempty"`
+	ReportFirstRules   []string                           `json:"report_first_rules,omitempty"`
 }
 
 var (

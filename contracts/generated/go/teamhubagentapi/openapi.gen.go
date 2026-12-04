@@ -893,6 +893,36 @@ func (e AgentTaskStatus) Valid() bool {
 	}
 }
 
+// Defines values for AgentTemplateCategory.
+const (
+	Coding   AgentTemplateCategory = "coding"
+	Ops      AgentTemplateCategory = "ops"
+	Personal AgentTemplateCategory = "personal"
+	Planning AgentTemplateCategory = "planning"
+	Releases AgentTemplateCategory = "releases"
+	Support  AgentTemplateCategory = "support"
+)
+
+// Valid indicates whether the value is a known member of the AgentTemplateCategory enum.
+func (e AgentTemplateCategory) Valid() bool {
+	switch e {
+	case Coding:
+		return true
+	case Ops:
+		return true
+	case Personal:
+		return true
+	case Planning:
+		return true
+	case Releases:
+		return true
+	case Support:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentUpdateTaskRequestState.
 const (
 	AgentTaskWorkStateInProgress AgentUpdateTaskRequestState = "in_progress"
@@ -2312,6 +2342,7 @@ type AgentCreateAgentRequest struct {
 	InvocationId AgentInvocationId `json:"invocation_id"`
 	Name         string            `json:"name"`
 	Prompt       string            `json:"prompt"`
+	TemplateId   *string           `json:"template_id,omitempty"`
 }
 
 // AgentCreateRoutineRequest defines model for AgentCreateRoutineRequest.
@@ -3565,6 +3596,54 @@ type AgentTeamMdResponse struct {
 	UpdatedAt *time.Time `json:"updated_at,omitempty"`
 }
 
+// AgentTemplateCategory Functional domain grouping for a built-in Agent template package.
+type AgentTemplateCategory string
+
+// AgentTemplateListRequest defines model for AgentTemplateListRequest.
+type AgentTemplateListRequest struct {
+	// Category Functional domain grouping for a built-in Agent template package.
+	Category *AgentTemplateCategory `json:"category,omitempty"`
+	Q        *string                `json:"q,omitempty"`
+}
+
+// AgentTemplateListResponse defines model for AgentTemplateListResponse.
+type AgentTemplateListResponse struct {
+	Items []AgentTemplatePackage `json:"items"`
+}
+
+// AgentTemplatePackage defines model for AgentTemplatePackage.
+type AgentTemplatePackage struct {
+	AvatarKey string `json:"avatar_key"`
+
+	// Category Functional domain grouping for a built-in Agent template package.
+	Category        AgentTemplateCategory         `json:"category"`
+	Description     string                        `json:"description"`
+	Id              string                        `json:"id"`
+	Name            string                        `json:"name"`
+	PresetSchedules []AgentTemplatePresetSchedule `json:"preset_schedules"`
+
+	// Prompt Soul seed instructions applied when deploying an Agent from this template.
+	Prompt             string   `json:"prompt"`
+	RecommendedSkills  []string `json:"recommended_skills"`
+	ReportFirstRules   []string `json:"report_first_rules"`
+	RequiredConnectors []string `json:"required_connectors"`
+
+	// StarterDefault True for starter workspace Agents provisioned automatically for new Humans.
+	StarterDefault bool `json:"starter_default"`
+}
+
+// AgentTemplatePresetSchedule defines model for AgentTemplatePresetSchedule.
+type AgentTemplatePresetSchedule struct {
+	// Enabled Built-in template preset schedules always default to false to prevent unintended runs.
+	Enabled bool   `json:"enabled"`
+	Id      string `json:"id"`
+	Name    string `json:"name"`
+	Prompt  string `json:"prompt"`
+
+	// Schedule Human-readable schedule expression or cadence description.
+	Schedule string `json:"schedule"`
+}
+
 // AgentTextMessageSegment Plain text segment. Include type: text and content.
 type AgentTextMessageSegment struct {
 	// Content User-visible text carried by this segment.
@@ -4771,6 +4850,9 @@ type CreateAgentJSONRequestBody = AgentCreateAgentRequest
 
 // GetAgentJSONRequestBody defines body for GetAgent for application/json ContentType.
 type GetAgentJSONRequestBody = AgentGetAgentRequest
+
+// ListAgentTemplatesJSONRequestBody defines body for ListAgentTemplates for application/json ContentType.
+type ListAgentTemplatesJSONRequestBody = AgentTemplateListRequest
 
 // UpdateAgentJSONRequestBody defines body for UpdateAgent for application/json ContentType.
 type UpdateAgentJSONRequestBody = AgentUpdateAgentRequest

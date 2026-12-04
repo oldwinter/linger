@@ -67,6 +67,10 @@ const notActions: Record<string, string> = {
     "diagnostic label ('Memory Bandwidth Ceiling'); contains 'bandwidth', not a moderation ban action",
   "/src/features/voice-companion/commute-podcast-player.tsx: voiceCompanion.styleDuo":
     "podcast dialogue style toggle ('Duo Banter'); contains 'banter', not a moderation ban action",
+  "/src/features/rooms/members/agent-memory-panel.tsx: agentMemory.hideDiffToggle":
+    "folds the inline memory diff preview in place; it closes nothing",
+  "/src/features/rooms/members/agent-memory-panel.tsx: agentMemory.hideChanges":
+    "folds the inline revision diff in place; it closes nothing",
 };
 
 type Need = "confirm" | "never" | "close";

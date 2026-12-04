@@ -19,6 +19,17 @@ export {
   type AgentMemoryFeatureDeps,
 } from "./feature.js";
 export {
+  applyExplicitForget,
+  MemoryTurnGuard,
+  normalizeMemoryLine,
+  reconcileSilentMemoryDeletions,
+  type ExplicitForgetOptions,
+  type ExplicitForgetResult,
+  type RestoredMemoryEntry,
+  type SilentDeleteEvent,
+  type SilentDeleteReconcileResult,
+} from "./guardrail.js";
+export {
   createAgentMemoryServices,
   type AgentMemoryMaintenance,
   type AgentMemoryServices,

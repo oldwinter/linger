@@ -46,6 +46,29 @@ export type TeamHubTenantAgentUpdateInput =
   components["schemas"]["TenantAgentUpdateRequest"];
 export type TeamHubAgentVisibilityScope =
   components["schemas"]["AgentVisibilityScope"];
+export type TeamHubAgentTemplateCategory =
+  components["schemas"]["AgentTemplateCategory"];
+export type TeamHubAgentTemplatePresetSchedule =
+  components["schemas"]["AgentTemplatePresetSchedule"];
+export type TeamHubAgentTemplatePackage =
+  components["schemas"]["AgentTemplatePackage"];
+export type TeamHubAgentTemplateListResponse =
+  components["schemas"]["AgentTemplateListResponse"];
+export type TeamHubAgentMemoryJournalMonth =
+  components["schemas"]["AgentMemoryJournalMonth"];
+export type TeamHubAgentMemoryState = components["schemas"]["AgentMemoryState"];
+export type TeamHubAgentMemoryRevisionSource =
+  components["schemas"]["AgentMemoryRevisionSource"];
+export type TeamHubAgentMemoryRevision =
+  components["schemas"]["AgentMemoryRevision"];
+export type TeamHubAgentMemoryUpdateRequest =
+  components["schemas"]["AgentMemoryUpdateRequest"];
+export type TeamHubAgentMemoryUpdateResponse =
+  components["schemas"]["AgentMemoryUpdateResponse"];
+export type TeamHubAgentMemoryHistoryResponse =
+  components["schemas"]["AgentMemoryHistoryResponse"];
+export type TeamHubAgentMemoryUndoResponse =
+  components["schemas"]["AgentMemoryUndoResponse"];
 export type TeamHubSkillManifest = components["schemas"]["SkillManifest"];
 export type TeamHubDocument = components["schemas"]["Document"];
 export type TeamHubDocumentContentRole =

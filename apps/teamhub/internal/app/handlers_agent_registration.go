@@ -138,6 +138,8 @@ func (a *App) createTenantAgent(c *gin.Context) {
 		a.writeError(c, http.StatusConflict, "AGENT_LIMIT_REACHED", "you already have 50 Agents; delete one before creating another")
 	case errors.Is(err, agentregistry.ErrAgentPlacementTargetUnavailable):
 		a.writeError(c, http.StatusConflict, "AGENT_PLACEMENT_TARGET_UNAVAILABLE", agentregistry.AgentPlacementTargetUnavailableMessage)
+	case errors.Is(err, agentregistry.ErrAgentTemplateNotFound):
+		a.writeError(c, http.StatusNotFound, "AGENT_TEMPLATE_NOT_FOUND", "referenced Agent template was not found")
 	case errors.Is(err, agentregistry.ErrAgentRegistrationManifestNotFound):
 		a.writeError(c, http.StatusNotFound, "REGISTRATION_MANIFEST_NOT_FOUND", "a referenced Skill Manifest was not found")
 	case errors.Is(err, agentregistry.ErrSkillManifestNotCurrent):

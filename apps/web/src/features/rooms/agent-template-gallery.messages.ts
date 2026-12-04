@@ -1,0 +1,53 @@
+import { defineMessages } from "@/i18n/messages";
+
+/** Scenario Agent template gallery labels, categories, and localized template names. */
+export const agentTemplateMessages = defineMessages("agentTemplates", {
+  galleryTitle: "Start from a template",
+  gallerySubtitle:
+    "Pick a ready-made specialist or start blank. All preset schedules begin disabled.",
+  searchPlaceholder: "Search templates, connectors, or skills...",
+  searchLabel: "Search Agent templates",
+  categoryAll: "All",
+  categoryCoding: "Coding",
+  categoryReleases: "Releases",
+  categorySupport: "Support",
+  categoryPlanning: "Planning",
+  categoryOps: "Ops",
+  categoryPersonal: "Personal",
+  blankAgentName: "Blank Agent",
+  blankAgentDescription:
+    "Start with an uninitialized Agent that learns its role from your first message.",
+  noMatches: "No templates match your filter.",
+  previewRole: "Prompt & responsibilities",
+  previewConnectors: "Required connectors",
+  previewNoConnectors: "No external connectors required",
+  previewSkills: "Recommended skills",
+  previewSchedules: "Preset schedules",
+  scheduleDisabledBadge: "Disabled by default",
+  previewReportFirst: "Report-first guardrails",
+  deployFromTemplate: "Create from template",
+  templateSelectedBadge: "Template: {name}",
+
+  // Localized template titles for the 21 built-in packages.
+  tplCodeReviewerName: "Code Reviewer",
+  tplPrReviewName: "PR Review Partner",
+  tplBugReproducerName: "Bug Reproducer",
+  tplDependencyWatchName: "Dependency Watch",
+  tplUpstreamForkSyncName: "Upstream Fork Sync",
+  tplCiTriageName: "CI Triage",
+  tplReleaseNotesName: "Release Notes",
+  tplReleaseReadinessName: "Release Readiness",
+  tplSupportTriageName: "Support Triage",
+  tplIssueTriageName: "Issue Triage",
+  tplCustomerFeedbackName: "Feedback Synthesizer",
+  tplResearchAnalystName: "Research Analyst",
+  tplLinearPlannerName: "Linear Planner",
+  tplDocGardenerName: "Doc Gardener",
+  tplWeeklyExecBriefName: "Weekly Exec Brief",
+  tplIncidentResponderName: "Incident Responder",
+  tplOncallHandoffName: "On-Call Handoff",
+  tplDailyStandupName: "Daily Standup",
+  tplEmailDigestName: "Email Digest",
+  tplMeetingPrepName: "Meeting Prep",
+  tplFeishuOfficeAssistantName: "Feishu Office Assistant",
+});

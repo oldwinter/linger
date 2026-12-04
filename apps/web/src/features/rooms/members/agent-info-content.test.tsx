@@ -78,7 +78,7 @@ async function setup(
 }
 
 describe("Agent Info", () => {
-  it("shows Details, Routines, and Connectors tabs", async () => {
+  it("shows Details, Routines, Connectors, and Memory tabs", async () => {
     await setup();
     expect(await screen.findByRole("tab", { name: "Details" })).toBeVisible();
     const tabs = within(
@@ -88,6 +88,7 @@ describe("Agent Info", () => {
       "Details",
       "Routines",
       "Connectors",
+      "Memory",
     ]);
     // Pills stay compact without stretching or clipping labels such as Connectors.
     for (const tab of tabs.getAllByRole("tab")) {

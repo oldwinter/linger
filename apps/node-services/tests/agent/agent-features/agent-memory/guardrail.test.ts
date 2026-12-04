@@ -1,0 +1,230 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  composeActivationFeatures,
+  composeContextFeatures,
+} from "../../../../src/agent/agent-features/compose.js";
+import {
+  applyExplicitForget,
+  MemoryTurnGuard,
+  reconcileSilentMemoryDeletions,
+  type SilentDeleteEvent,
+} from "../../../../src/agent/agent-features/agent-memory/guardrail.js";
+import { createAgentMemoryFeature } from "../../../../src/agent/agent-features/agent-memory/feature.js";
+import {
+  applyMemoryEdits,
+  extractExplicitForgetsFromEdits,
+} from "../../../../src/agent/agent-features/agent-memory/sections.js";
+import { createMemoryProjection } from "../../../../src/agent/agent-features/agent-memory/projection.js";
+import { makeTestActivationView, makeTestFeatureContext } from "../fixtures.js";
+
+const baseline = [
+  "# Agent memory",
+  "",
+  "## Preferences",
+  "",
+  "- Prefer concise diffs.",
+  "- Never push to origin.",
+  "",
+  "## Releases",
+  "",
+  "- Orchard ships lantern-482.",
+  "",
+].join("\n");
+
+describe("Agent memory anti-silent-delete guardrail", () => {
+  it("automatically restores silently deleted lines during section rewrites", () => {
+    const edited = applyMemoryEdits(baseline, [
+      {
+        op: "replace",
+        heading: "Preferences",
+        content: "- Prefer concise diffs.\n- Run tests before commit.",
+      },
+    ]);
+    const guarded = reconcileSilentMemoryDeletions(baseline, edited);
+    expect(guarded.restored).toBe(true);
+    expect(guarded.restoredEntries).toEqual([
+      { section: "Preferences", line: "- Never push to origin." },
+    ]);
+    expect(guarded.markdown).toContain("- Run tests before commit.");
+    expect(guarded.markdown).toContain("- Never push to origin.");
+    expect(guarded.markdown).toContain("- Orchard ships lantern-482.");
+  });
+
+  it("automatically restores an entire section silently deleted without explicit forget", () => {
+    const edited = applyMemoryEdits(baseline, [
+      { op: "delete", heading: "Releases", content: "" },
+    ]);
+    const guarded = reconcileSilentMemoryDeletions(baseline, edited);
+    expect(guarded.restored).toBe(true);
+    expect(guarded.restoredHeadings).toEqual(["Releases"]);
+    expect(guarded.markdown).toContain("## Releases");
+    expect(guarded.markdown).toContain("- Orchard ships lantern-482.");
+  });
+
+  it("allows explicit forget of specific lines or an entire section without triggering restoration", () => {
+    const edits = [
+      {
+        op: "forget",
+        heading: "Preferences",
+        content: "- Never push to origin.",
+      },
+      {
+        op: "forget",
+        heading: "Releases",
+        content: "*",
+      },
+    ];
+    const edited = applyMemoryEdits(baseline, edits);
+    const explicitForgets = extractExplicitForgetsFromEdits(edits);
+    const guarded = reconcileSilentMemoryDeletions(
+      baseline,
+      edited,
+      explicitForgets,
+    );
+    expect(guarded.restored).toBe(false);
+    expect(guarded.markdown).toContain("- Prefer concise diffs.");
+    expect(guarded.markdown).not.toContain("- Never push to origin.");
+    expect(guarded.markdown).not.toContain("## Releases");
+  });
+
+  it("supports direct applyExplicitForget for user/tool forget operations", () => {
+    const result = applyExplicitForget(baseline, {
+      forgottenLines: ["- Never push to origin."],
+    });
+    expect(result.removedEntries).toEqual([
+      { section: "Preferences", line: "- Never push to origin." },
+    ]);
+    expect(result.markdown).not.toContain("- Never push to origin.");
+    expect(result.markdown).toContain("- Prefer concise diffs.");
+  });
+
+  it("reconciles turn-level memory edits on run convergence, restores silent deletes, and records events", async () => {
+    const events: SilentDeleteEvent[] = [];
+    const logger = { log: vi.fn() };
+    const guard = new MemoryTurnGuard({
+      logger,
+      onSilentDeleteRestored: (event) => events.push(event),
+    });
+    let fileContent = baseline;
+    const memoryFileStore = {
+      read: vi.fn(async () => fileContent),
+      write: vi.fn(async (_agentId: string, next: string) => {
+        fileContent = next;
+      }),
+    };
+    const feature = createAgentMemoryFeature({
+      agentMemory: {
+        recordRun: vi.fn(async () => {}),
+        wake: vi.fn(async () => {}),
+      },
+      agentMemoryProjection: {
+        prepare: vi.fn(async () => ({
+          summary: "index",
+          mapping: {
+            kind: "memory" as const,
+            targetPath: "/workspace/agent-memory",
+            access: "read_only" as const,
+            inlineFiles: Object.freeze({
+              "summary.md": "index",
+              "MEMORY.md": baseline,
+            }),
+          },
+        })),
+      },
+      memoryTurnGuard: guard,
+      memoryFileStore,
+    });
+
+    const { context } = makeTestFeatureContext();
+    const composedContext = composeContextFeatures({
+      context,
+      features: [feature],
+    });
+    const composedActivation = composeActivationFeatures({
+      view: makeTestActivationView({ ref: context.ref }),
+      features: [feature],
+    });
+    try {
+      await composedActivation.prepare({
+        newSession: true,
+        signal: new AbortController().signal,
+      });
+
+      // Simulate an Agent turn silently deleting a durable line without `forget`.
+      fileContent = baseline.replace("- Never push to origin.\n", "");
+      composedContext.onRunTerminal({
+        runId: "run-silent",
+        terminal: { type: "succeeded" },
+      });
+      await vi.waitFor(() =>
+        expect(memoryFileStore.write).toHaveBeenCalledTimes(1),
+      );
+      expect(fileContent).toContain("- Never push to origin.");
+      expect(events).toHaveLength(1);
+      expect(events[0]!.restoredCount).toBe(1);
+      expect(logger.log).toHaveBeenCalledWith(
+        "warn",
+        "agent_memory.silent_delete_restored",
+        expect.objectContaining({ restoredCount: 1 }),
+      );
+
+      // Now authorize an explicit forget and remove the line: must stay removed.
+      guard.recordExplicitForget(context.ref.agentId, {
+        forgottenLines: ["- Never push to origin."],
+      });
+      fileContent = fileContent.replace("- Never push to origin.\n", "");
+      composedContext.onRunTerminal({
+        runId: "run-forget",
+        terminal: { type: "succeeded" },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(memoryFileStore.write).toHaveBeenCalledTimes(1);
+      expect(fileContent).not.toContain("- Never push to origin.");
+    } finally {
+      await composedActivation.release();
+      await composedContext.release();
+    }
+  });
+
+  it("projects deterministic monthly journals and rejects unsafe month keys", async () => {
+    const projection = createMemoryProjection({
+      read: async () => ({
+        revision: 0,
+        summary: "",
+        memory: "",
+        sessions: {},
+        cursors: {},
+        journals: {
+          "2026-12":
+            "# Work Journal 2026-12\n\n- 2026-12-04 [workitem #9] Done\n",
+        },
+      }),
+      commit: vi.fn(),
+    });
+    const prepared = await projection.prepare(
+      "agent-1",
+      new AbortController().signal,
+    );
+    expect(prepared.mapping?.inlineFiles?.["journal/2026-12.md"]).toContain(
+      "workitem #9",
+    );
+
+    const unsafeProjection = createMemoryProjection({
+      read: async () => ({
+        revision: 0,
+        summary: "",
+        memory: "",
+        sessions: {},
+        cursors: {},
+        journals: {
+          "../escape": "bad",
+        },
+      }),
+      commit: vi.fn(),
+    });
+    await expect(
+      unsafeProjection.prepare("agent-1", new AbortController().signal),
+    ).rejects.toThrow("Invalid memory journal month key");
+  });
+});

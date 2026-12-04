@@ -36,11 +36,16 @@ import { localModelsQueryOptions } from "@/features/local-models/local-models-qu
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubAgentReasoningEffort,
+  TeamHubAgentTemplatePackage,
   TeamHubLocalComputerPage,
   TeamHubLocalRuntimeType,
 } from "@/features/teamhub/teamhub-types";
 import { RichMessage, useT } from "@/i18n/use-translation";
 
+import {
+  AgentTemplateGallery,
+  tenantAgentTemplatesQueryOptions,
+} from "./agent-template-gallery";
 import {
   QuickCreateGeneralAgent,
   type LocalAgentTarget,
@@ -81,7 +86,13 @@ export function QuickCreateLocalAgentDialog({
   const [runtimeType, setRuntimeType] = useState<TeamHubLocalRuntimeType>();
   const [modelId, setModelId] = useState("");
   const [effort, setEffort] = useState<TeamHubAgentReasoningEffort>();
+  const [selectedTemplate, setSelectedTemplate] =
+    useState<TeamHubAgentTemplatePackage | null>(null);
   const [target, setTarget] = useState<LocalAgentTarget>();
+  const templatesQuery = useQuery(
+    tenantAgentTemplatesQueryOptions(client, tenantId),
+  );
+  const templates = templatesQuery.data?.items ?? [];
   const desktop = useDesktopComputer();
   const cliInstallAvailable = useCliInstallAvailable();
   const desktopComputerId = desktop?.status?.computerId;
@@ -234,7 +245,7 @@ export function QuickCreateLocalAgentDialog({
   return (
     <ModalDialog
       onClose={onClose}
-      size="md"
+      size={!setupOpen && templates.length > 0 ? "lg" : "md"}
       title={t(createAgentMessages.title)}
       footer={
         !pending ? (
@@ -276,6 +287,17 @@ export function QuickCreateLocalAgentDialog({
                     runtimeType: selectedRuntime.type,
                     model: selectedModel.id,
                     reasoningEffort: selectedEffort,
+                    ...(selectedTemplate
+                      ? {
+                          template: {
+                            id: selectedTemplate.id,
+                            name: selectedTemplate.name,
+                            description: selectedTemplate.description,
+                            avatarKey: selectedTemplate.avatar_key,
+                            prompt: selectedTemplate.prompt,
+                          },
+                        }
+                      : {}),
                   });
                 }}
               >
@@ -337,6 +359,15 @@ export function QuickCreateLocalAgentDialog({
           </>
         ) : (
           <>
+            {templates.length > 0 ? (
+              <div className="px-2 pt-2">
+                <AgentTemplateGallery
+                  onSelectTemplate={setSelectedTemplate}
+                  selectedTemplateId={selectedTemplate?.id ?? null}
+                  templates={templates}
+                />
+              </div>
+            ) : null}
             <SettingSelect
               aria-label={t(createAgentMessages.computer)}
               label={t(createAgentMessages.computer)}

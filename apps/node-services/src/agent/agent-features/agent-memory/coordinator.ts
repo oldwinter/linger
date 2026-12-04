@@ -18,9 +18,14 @@ import type { MemoryClient } from "./client.js";
 import { memoryInstructions, memoryOutputSchema } from "./prompts.js";
 import {
   applyMemoryEdits,
+  extractExplicitForgetsFromEdits,
   InvalidMemoryOutputError,
   memorySectionHeadings,
 } from "./sections.js";
+import {
+  reconcileSilentMemoryDeletions,
+  type SilentDeleteReconcileResult,
+} from "./guardrail.js";
 import { sha256Hex } from "@linger/service-kit/node";
 
 // A failed maintenance step waits before retrying: 1, 2, 4 ... 60 minutes.
@@ -1080,6 +1085,7 @@ export class AgentMemoryCoordinator {
         const attempt = pending.attempt ?? 0;
         let output: Record<string, unknown>;
         let consolidated: string;
+        let guardedResult: SilentDeleteReconcileResult | undefined;
         const { stage } = pending;
         const currentBudget = await budgetOf();
         const previous = document.memory;
@@ -1165,18 +1171,29 @@ export class AgentMemoryCoordinator {
           );
         }
         // Throws what the output schema cannot express; a consolidation
-        // returns the memory its edits produce.
-        const checked = (candidate: Record<string, unknown>): string => {
+        // returns the memory its edits produce after restoring any lines
+        // silently removed without an explicit `forget` edit.
+        const checked = (
+          candidate: Record<string, unknown>,
+        ): { markdown: string; guarded?: SilentDeleteReconcileResult } => {
           if (stage === "extract") {
             outputText(candidate, "session_summary", 32_000);
             outputText(candidate, "raw_memory", 32_000);
-            return "";
+            return { markdown: "" };
           }
           outputText(candidate, "summary", 8_000);
           const edited = applyMemoryEdits(previous, candidate.edits);
-          if (bytes(edited) > memoryLimit)
+          const explicitForgets = extractExplicitForgetsFromEdits(
+            candidate.edits,
+          );
+          const guarded = reconcileSilentMemoryDeletions(
+            previous,
+            edited,
+            explicitForgets,
+          );
+          if (bytes(guarded.markdown) > memoryLimit)
             throw new InvalidMemoryOutputError("Memory exceeds its limit");
-          return edited;
+          return { markdown: guarded.markdown, guarded };
         };
         try {
           ({ output } = await this.options.modelCall.call({
@@ -1202,7 +1219,9 @@ export class AgentMemoryCoordinator {
             },
             signal,
           }));
-          consolidated = checked(output);
+          const verified = checked(output);
+          consolidated = verified.markdown;
+          guardedResult = verified.guarded;
         } catch (error) {
           if (
             error instanceof ModelCallError &&
@@ -1430,6 +1449,20 @@ export class AgentMemoryCoordinator {
               ? waiting.slice(sent.length).trimStart()
               : "";
           sessions[key] = { ...session, raw_memory: remaining };
+        }
+        if (guardedResult?.restored) {
+          this.options.logger.log(
+            "warn",
+            "agent_memory.silent_delete_restored",
+            {
+              agentId,
+              restoredCount: guardedResult.restoredEntries.length,
+              restoredHeadings: guardedResult.restoredHeadings,
+              restoredLines: guardedResult.restoredEntries.map(
+                (entry) => entry.line,
+              ),
+            },
+          );
         }
         document = await memory.commit(
           agentId,
