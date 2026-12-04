@@ -58,4 +58,13 @@ export const liveTopologyMessages = defineMessages("collaborationTopology", {
   emptyTopology:
     "No members are listed in this Room's collaboration topology yet.",
   selectNeighborNode: "Inspect {name}",
+  zoomControlsLabel: "Topology view controls",
+  zoomOut: "Zoom out topology",
+  zoomIn: "Zoom in topology",
+  fitToWidth: "Fit",
+  fitToWidthAria: "Fit topology to width",
+  actualSizeAria: "Show topology at 100%",
+  scrollOverflowHint: "Scroll horizontally for more",
+  openExternalLink: "External link",
+  openExternalLinkAria: "Open {label} in a new tab",
 });

@@ -217,4 +217,79 @@ describe("Collaboration", () => {
     expect(onOpenRoomSettings).toHaveBeenCalledOnce();
     client.clear();
   });
+
+  it("supports WAI-ARIA tablist keyboard navigation (ArrowLeft/ArrowRight/Home/End) and aria-controls/aria-labelledby linkage", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/rooms/{roomId}/team-md", () => seedTeamMd);
+    runtime.server.on("GET", "/v0/rooms/{roomId}/background-tasks", () => ({
+      items: [],
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+      items: [],
+      page: { has_more: false },
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+      generated_at: "2026-12-04T10:00:00Z",
+      counts: { needs_you: 0, waiting: 0, snoozed: 0 },
+      decisions: [],
+      waiting_work_items: [],
+      herdr_terminals: [],
+    }));
+
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <CollaborationPanel
+            actors={[]}
+            hidden={false}
+            roomId="room-kb"
+            tenantId="tenant-a"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByText(seedTeamMd.task_goal);
+
+    const protocolTab = screen.getByRole("tab", { name: "Protocol" });
+    const topologyTab = screen.getByRole("tab", { name: "Live topology" });
+    const initialPanel = screen.getByRole("tabpanel");
+
+    expect(protocolTab).toHaveAttribute("aria-selected", "true");
+    expect(protocolTab).toHaveAttribute("tabIndex", "0");
+    expect(topologyTab).toHaveAttribute("aria-selected", "false");
+    expect(topologyTab).toHaveAttribute("tabIndex", "-1");
+    expect(protocolTab.getAttribute("aria-controls")).toBe(initialPanel.id);
+    expect(initialPanel.getAttribute("aria-labelledby")).toBe(protocolTab.id);
+
+    // ArrowRight activates and focuses the Live topology tab.
+    protocolTab.focus();
+    fireEvent.keyDown(protocolTab, { key: "ArrowRight" });
+    expect(topologyTab).toHaveAttribute("aria-selected", "true");
+    expect(topologyTab).toHaveAttribute("tabIndex", "0");
+    expect(topologyTab).toHaveFocus();
+    expect(await screen.findByTestId("live-topology-view")).toBeInTheDocument();
+    const topologyPanel = screen.getByRole("tabpanel");
+    expect(topologyTab.getAttribute("aria-controls")).toBe(topologyPanel.id);
+    expect(topologyPanel.getAttribute("aria-labelledby")).toBe(topologyTab.id);
+
+    // ArrowLeft wraps back to Protocol tab.
+    fireEvent.keyDown(topologyTab, { key: "ArrowLeft" });
+    expect(protocolTab).toHaveAttribute("aria-selected", "true");
+    expect(protocolTab).toHaveFocus();
+
+    // End jumps to Live topology, Home jumps back to Protocol.
+    fireEvent.keyDown(protocolTab, { key: "End" });
+    expect(topologyTab).toHaveAttribute("aria-selected", "true");
+    expect(topologyTab).toHaveFocus();
+
+    fireEvent.keyDown(topologyTab, { key: "Home" });
+    expect(protocolTab).toHaveAttribute("aria-selected", "true");
+    expect(protocolTab).toHaveFocus();
+
+    client.clear();
+  });
 });

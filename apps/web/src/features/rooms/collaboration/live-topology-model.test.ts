@@ -190,4 +190,81 @@ describe("buildLiveTopologyGraph", () => {
     expect(graph.edges.some((edge) => edge.kind === "report")).toBe(true);
     expect(graph.paths).toHaveLength(graph.edges.length);
   });
+
+  it("extracts safe http(s) external links on task summaries and ignores unsafe schemes", () => {
+    const workItems: TeamHubWorkItem[] = [
+      {
+        id: "wi-links",
+        tenant_id: "tenant-1",
+        number: 289,
+        kind: "task",
+        title: "Review PR #289",
+        description: "Verify links",
+        referenced_actors: [],
+        priority: "medium",
+        state: "in_progress",
+        external_links: [
+          {
+            kind: "url",
+            label: "Bad JS Link",
+            url: "javascript:alert(1)",
+          },
+          {
+            kind: "pr",
+            label: "PR #289",
+            ref: "oldwinter/linger#289",
+            url: "https://github.com/oldwinter/linger/pull/289",
+          },
+          {
+            kind: "issue",
+            label: "Issue #289",
+            ref: "oldwinter/linger#289",
+            url: "https://github.com/oldwinter/linger/issues/289",
+          },
+        ],
+        version: 1,
+        created_by: humanActor,
+        updated_by: humanActor,
+        assignees: [
+          {
+            actor: coordinatorActor,
+            assigned_by: humanActor,
+            assigned_at: "2026-12-04T10:00:00Z",
+          },
+        ],
+        explicit_access_grants: [],
+        origin_room_id: "room-1",
+        created_at: "2026-12-04T10:00:00Z",
+        updated_at: "2026-12-04T10:01:00Z",
+      },
+    ];
+
+    const graph = buildLiveTopologyGraph({
+      document: seedTeamMd,
+      actors: [humanActor, coordinatorActor, verifierActor],
+      runStatuses: [],
+      backgroundTasks: [],
+      workItems,
+      roomId: "room-1",
+      width: 600,
+    });
+
+    const lead = graph.nodes.find((n) => n.actorId === coordinatorActor.id)!;
+    expect(lead.tasks).toHaveLength(1);
+    expect(lead.tasks[0]?.externalUrl).toBe(
+      "https://github.com/oldwinter/linger/pull/289",
+    );
+    expect(lead.tasks[0]?.externalLinks).toEqual([
+      {
+        kind: "pr",
+        label: "PR #289",
+        url: "https://github.com/oldwinter/linger/pull/289",
+      },
+      {
+        kind: "issue",
+        label: "Issue #289",
+        url: "https://github.com/oldwinter/linger/issues/289",
+      },
+    ]);
+  });
 });

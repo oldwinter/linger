@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -305,15 +306,37 @@ describe("SubscriptionAccountsPanel", () => {
       ).not.toBeInTheDocument();
     });
 
-    // Remove second profile
-    const removeButtons = screen.getAllByRole("button", { name: "Remove" });
-    fireEvent.click(removeButtons[1]!);
+    // Remove second profile requires explicit confirmation dialog.
+    const removePersonalPro = screen.getByRole("button", {
+      name: "Remove Personal Pro",
+    });
+    fireEvent.click(removePersonalPro);
+    expect(deleteCalls).toEqual([]);
+    const cancelDialog = screen.getByRole("dialog", {
+      name: "Remove Personal Pro?",
+    });
+    fireEvent.click(
+      within(cancelDialog).getByRole("button", { name: "Cancel" }),
+    );
+    expect(deleteCalls).toEqual([]);
+    expect(screen.getByText("Personal Pro")).toBeInTheDocument();
+
+    fireEvent.click(removePersonalPro);
+    const confirmDialog = screen.getByRole("dialog", {
+      name: "Remove Personal Pro?",
+    });
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Remove account" }),
+    );
     await waitFor(() => {
       expect(deleteCalls).toEqual(["subacct_2"]);
     });
     await waitFor(() => {
       expect(screen.queryByText("Personal Pro")).not.toBeInTheDocument();
     });
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Removed Personal Pro from the subscription pool.",
+    );
   });
 
   it("hides mutation controls for non-owner viewers", async () => {
@@ -332,7 +355,7 @@ describe("SubscriptionAccountsPanel", () => {
       screen.queryByRole("button", { name: "Add account" }),
     ).not.toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: "Remove" }),
+      screen.queryByRole("button", { name: /Remove/i }),
     ).not.toBeInTheDocument();
   });
 

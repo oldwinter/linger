@@ -14,6 +14,8 @@ import type {
   TeamHubNeedsYouInbox,
   TeamHubRoomListItem,
 } from "@/features/teamhub/teamhub-types";
+import { setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import {
@@ -825,6 +827,293 @@ describe("ActionCenterDrawer", () => {
       await waitFor(() => expect(trigger).toHaveFocus());
     } finally {
       trigger.remove();
+    }
+  });
+
+  it("replaces CalmEmptyState with a dedicated error+Retry state when inbox fails to load and recovers on Retry", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const ownerActorId = runtime.seed.identity.actors[0]!.id;
+    let shouldFail = true;
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => {
+      if (shouldFail) {
+        return new Response(JSON.stringify({ message: "inbox unavailable" }), {
+          headers: { "content-type": "application/json" },
+          status: 503,
+        });
+      }
+      return makeSeededInbox(tenantId, ownerActorId);
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <ActionCenterDrawer
+              currentActorId={ownerActorId}
+              failedRoomIds={[]}
+              onClose={vi.fn()}
+              rooms={[]}
+              runningRoomIds={[]}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // Must NOT simultaneously show the calm "All quiet" empty state on load failure.
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Could not load the Needs You inbox");
+    expect(
+      screen.queryByText("All quiet — no active runs or alerts"),
+    ).not.toBeInTheDocument();
+
+    // Waiting and Snoozed tabs also show the error state instead of calm empty state.
+    fireEvent.click(screen.getByRole("tab", { name: /Waiting/ }));
+    expect(
+      screen.queryByText("Nothing waiting right now"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Could not load the Needs You inbox",
+    );
+
+    // Retry recovers cleanly and shows loaded items.
+    shouldFail = false;
+    fireEvent.click(
+      within(screen.getByRole("alert")).getByRole("button", { name: "Retry" }),
+    );
+    expect(await screen.findByText("Wait for PR #402 CI")).toBeVisible();
+  });
+
+  it("dismisses SnoozePresetBar via Cancel, Escape (without closing drawer), and outside pointerdown, restoring focus to trigger", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const ownerActorId = runtime.seed.identity.actors[0]!.id;
+    const onClose = vi.fn();
+    const snoozeCalls: string[] = [];
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () =>
+        makeSeededInbox(tenantId, ownerActorId),
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/inbox/needs-you/snooze",
+        ({ body }) => {
+          snoozeCalls.push((body as { item_id: string }).item_id);
+          return {
+            item_id: "dec-perm-1",
+            item_kind: "decision",
+            snoozed_until: "2026-12-05T09:00:00Z",
+          };
+        },
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <ActionCenterDrawer
+              currentActorId={ownerActorId}
+              failedRoomIds={[]}
+              onClose={onClose}
+              rooms={[]}
+              runningRoomIds={[]}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const decisionsRegion = await screen.findByRole("region", {
+      name: "Decisions waiting on you",
+    });
+
+    // 1. Open presets and dismiss via Cancel button; focus returns to trigger.
+    fireEvent.click(
+      within(decisionsRegion).getByRole("button", { name: "Snooze" }),
+    );
+    expect(
+      within(decisionsRegion).getByRole("button", {
+        name: "Snooze until 1 hour",
+      }),
+    ).toHaveFocus();
+    fireEvent.click(
+      within(decisionsRegion).getByRole("button", { name: "Cancel" }),
+    );
+    expect(
+      within(decisionsRegion).getByRole("button", { name: "Snooze" }),
+    ).toHaveFocus();
+
+    // 2. Open presets and press Escape: closes ONLY the preset bar, NOT the drawer.
+    fireEvent.click(
+      within(decisionsRegion).getByRole("button", { name: "Snooze" }),
+    );
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(
+      within(decisionsRegion).queryByRole("button", { name: "Cancel" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(decisionsRegion).getByRole("button", { name: "Snooze" }),
+    ).toHaveFocus();
+
+    // 3. Open presets and dismiss via outside pointerdown.
+    fireEvent.click(
+      within(decisionsRegion).getByRole("button", { name: "Snooze" }),
+    );
+    fireEvent.pointerDown(document.body);
+    expect(
+      within(decisionsRegion).queryByRole("button", { name: "Cancel" }),
+    ).not.toBeInTheDocument();
+    expect(snoozeCalls).toEqual([]);
+
+    // 4. Subsequent Escape with no open preset bar closes the drawer.
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("localizes block_kind, link.status, and wake_source, uses >=32px/coarse-40px touch classes, and renders delegated specialist badge on waiting Work Items", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const ownerActorId = runtime.seed.identity.actors[0]!.id;
+    const seeded = makeSeededInbox(tenantId, ownerActorId);
+    const coordinatorActor = {
+      display_name: "Command Center",
+      id: "actor-coordinator",
+      kind: "agent" as const,
+      tenant_id: tenantId,
+    };
+    const specialistActor = {
+      display_name: "Security Auditor",
+      id: "actor-specialist",
+      kind: "agent" as const,
+      tenant_id: tenantId,
+    };
+    seeded.waiting_work_items[0]!.work_item = {
+      ...seeded.waiting_work_items[0]!.work_item,
+      assignees: [
+        {
+          actor: specialistActor,
+          assigned_at: "2026-11-26T09:05:00Z",
+          assigned_by: coordinatorActor,
+        },
+      ],
+      created_by: coordinatorActor,
+      kind: "task",
+      wake_source: "quota_reset",
+    };
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+      ...seeded,
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <ActionCenterDrawer
+              currentActorId={ownerActorId}
+              failedRoomIds={[]}
+              onClose={vi.fn()}
+              rooms={[]}
+              runningRoomIds={[]}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const terminalRegion = await screen.findByRole("region", {
+      name: "Blocked terminals",
+    });
+    // Localized block_kind ("Permission", never raw lowercase "permission").
+    expect(within(terminalRegion).getByText("Permission")).toBeVisible();
+    expect(within(terminalRegion).queryByText("permission")).toBeNull();
+
+    // Row action controls use min-h-8 / coarse min-h-10 (never h-7).
+    const terminalSnooze = within(terminalRegion).getByRole("button", {
+      name: "Snooze",
+    });
+    expect(terminalSnooze.className).toContain("min-h-8");
+    expect(terminalSnooze.className).toContain(
+      "[@media(pointer:coarse)]:min-h-10",
+    );
+    expect(terminalSnooze.className).not.toContain("h-7");
+
+    // Waiting tab: localized link.status, localized wake_source, delegated specialist badge, and >=32px controls.
+    fireEvent.click(screen.getByRole("tab", { name: /Waiting/ }));
+    const waitingRegion = await screen.findByRole("region", {
+      name: "Waiting on external dependencies",
+    });
+    expect(within(waitingRegion).getByText("Checks pending")).toBeVisible();
+    expect(within(waitingRegion).queryByText("checks_pending")).toBeNull();
+    expect(
+      within(waitingRegion).getByText("Wake source: Quota reset"),
+    ).toBeVisible();
+    expect(within(waitingRegion).queryByText(/quota_reset/)).toBeNull();
+    expect(
+      within(waitingRegion).getByText("Executing Agent: Security Auditor"),
+    ).toBeVisible();
+
+    const resumeButton = within(waitingRegion).getByRole("button", {
+      name: "Resume",
+    });
+    expect(resumeButton.className).toContain("min-h-8");
+    expect(resumeButton.className).toContain(
+      "[@media(pointer:coarse)]:min-h-10",
+    );
+    expect(resumeButton.className).not.toContain("h-7");
+
+    // Verify zh-CN localization as well.
+    try {
+      await setLanguage("zh-CN");
+      view.rerender(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <ActionCenterDrawer
+                currentActorId={ownerActorId}
+                failedRoomIds={[]}
+                onClose={vi.fn()}
+                rooms={[]}
+                runningRoomIds={[]}
+                tenantId={tenantId}
+              />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      expect(
+        screen.getByText(zhCN.actionCenter.linkStatusChecksPending),
+      ).toBeVisible();
+      expect(
+        screen.getByText(
+          zhCN.actionCenter.wakeSourceLabel.replace(
+            "{source}",
+            zhCN.actionCenter.wakeSourceQuotaReset,
+          ),
+        ),
+      ).toBeVisible();
+    } finally {
+      await setLanguage("en");
     }
   });
 });

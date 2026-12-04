@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -47,11 +53,35 @@ describe("AgentExternalChannelsSection", () => {
     expect(await screen.findByText("Alice Smith")).toBeVisible();
     expect(screen.getByText("1 / 200 active")).toBeVisible();
 
+    // Single click opens confirmation dialog and does not revoke immediately.
     fireEvent.click(
       screen.getByRole("button", { name: "Revoke access for Alice Smith" }),
     );
+    const cancelDialog = screen.getByRole("dialog", {
+      name: "Revoke access for Alice Smith?",
+    });
+    expect(screen.getByText("Alice Smith")).toBeVisible();
+    fireEvent.click(
+      within(cancelDialog).getByRole("button", { name: "Cancel" }),
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByText("Alice Smith")).toBeVisible();
+
+    // Confirming revokes the external asker and announces completion.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Revoke access for Alice Smith" }),
+    );
+    const confirmDialog = screen.getByRole("dialog", {
+      name: "Revoke access for Alice Smith?",
+    });
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Revoke access" }),
+    );
     await waitFor(() =>
       expect(screen.queryByText("Alice Smith")).not.toBeInTheDocument(),
+    );
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Access revoked for Alice Smith.",
     );
   });
 
@@ -89,11 +119,129 @@ describe("AgentExternalChannelsSection", () => {
       await screen.findByRole("button", { name: "Enable Acme Core" }),
     ).toBeVisible();
 
+    // Single click opens confirmation dialog and keeps binding until confirmed.
     fireEvent.click(
       screen.getByRole("button", { name: "Disconnect Acme Core" }),
     );
+    const cancelBindingDialog = screen.getByRole("dialog", {
+      name: "Remove Acme Core?",
+    });
+    fireEvent.click(
+      within(cancelBindingDialog).getByRole("button", { name: "Cancel" }),
+    );
+    expect(screen.getByText("Acme Core")).toBeVisible();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Disconnect Acme Core" }),
+    );
+    const confirmBindingDialog = screen.getByRole("dialog", {
+      name: "Remove Acme Core?",
+    });
+    fireEvent.click(
+      within(confirmBindingDialog).getByRole("button", {
+        name: "Remove connection",
+      }),
+    );
     await waitFor(() =>
       expect(screen.queryByText("Acme Core")).not.toBeInTheDocument(),
+    );
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Removed Acme Core connection.",
+    );
+  });
+
+  it("requires confirmation before leaving and muting a linked external thread", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let muted = false;
+    let leaveCalls = 0;
+
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-threads",
+        () => ({
+          items: [
+            {
+              agent_id: "agent-codex",
+              channel_id: "C999",
+              created_at: "2026-12-04T09:00:00Z",
+              deep_link: {
+                room_id: "room-ext-1",
+                url: "https://linger.example.com/rooms/room-ext-1",
+              },
+              id: "link-thread-1",
+              ...(muted ? { muted_at: "2026-12-04T10:00:00Z" } : {}),
+              provider: "slack",
+              room_id: "room-ext-1",
+              tenant_id: "tenant-northstar",
+              thread_id: "1733300000.001",
+              trigger_display_name: "Alice",
+              trigger_external_user_id: "U99999",
+              triggered_by_owner: false,
+              updated_at: "2026-12-04T09:30:00Z",
+              workspace_id: "T012345",
+            },
+          ],
+        }),
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-threads/{linkId}/leave",
+        () => {
+          leaveCalls += 1;
+          muted = true;
+          return {
+            agent_id: "agent-codex",
+            channel_id: "C999",
+            created_at: "2026-12-04T09:00:00Z",
+            deep_link: {
+              room_id: "room-ext-1",
+              url: "https://linger.example.com/rooms/room-ext-1",
+            },
+            id: "link-thread-1",
+            muted_at: "2026-12-04T10:00:00Z",
+            provider: "slack",
+            room_id: "room-ext-1",
+            tenant_id: "tenant-northstar",
+            thread_id: "1733300000.001",
+            trigger_display_name: "Alice",
+            trigger_external_user_id: "U99999",
+            triggered_by_owner: false,
+            updated_at: "2026-12-04T10:00:00Z",
+            workspace_id: "T012345",
+          };
+        },
+      );
+
+    renderSection(runtime);
+
+    const leaveButton = await screen.findByRole("button", {
+      name: "Leave and mute thread 1733300000.001",
+    });
+
+    // Clicking Leave thread opens confirmation without calling POST immediately.
+    fireEvent.click(leaveButton);
+    expect(leaveCalls).toBe(0);
+    const cancelDialog = screen.getByRole("dialog", {
+      name: "Leave external thread?",
+    });
+    fireEvent.click(
+      within(cancelDialog).getByRole("button", { name: "Cancel" }),
+    );
+    expect(leaveCalls).toBe(0);
+
+    // Confirming calls POST /leave, updates badge to Muted, and announces status.
+    fireEvent.click(leaveButton);
+    const confirmDialog = screen.getByRole("dialog", {
+      name: "Leave external thread?",
+    });
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Leave thread" }),
+    );
+    await waitFor(() => expect(leaveCalls).toBe(1));
+    expect(await screen.findByText("Muted")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Left and muted thread 1733300000.001.",
     );
   });
 

@@ -261,7 +261,36 @@
     "waitingWorkItemsTitle": "等待外部依赖",
     "wakeSourceLabel": "唤醒来源：{source}",
     "workingFor": "工作中 · {duration}",
-    "workingNow": "工作中"
+    "workingNow": "工作中",
+    "loadFailedTitle": "无法加载待处理收件箱",
+    "loadFailedDescription": "暂时无法加载待决策事项、阻塞终端和等待中工作项，请重试刷新。",
+    "retrying": "正在重试…",
+    "wakeSourceQuotaReset": "配额重置",
+    "wakeSourceApproval": "审批",
+    "wakeSourceManual": "手动恢复",
+    "wakeSourceSchedule": "定时计划",
+    "wakeSourceEmail": "邮件",
+    "wakeSourceTerminal": "终端",
+    "wakeSourceWebhook": "Webhook",
+    "wakeSourceProviderRef": "{provider} · {ref}",
+    "blockKindPermission": "权限",
+    "blockKindQuestion": "提问",
+    "blockKindAuth": "认证",
+    "linkStatusChecksPending": "检查进行中",
+    "linkStatusChecksPassed": "检查已通过",
+    "linkStatusChecksFailed": "检查失败",
+    "linkStatusOpen": "开启",
+    "linkStatusClosed": "已关闭",
+    "linkStatusMerged": "已合并",
+    "linkStatusDraft": "草稿",
+    "linkStatusBlocked": "已阻塞",
+    "linkStatusRunning": "运行中",
+    "linkStatusPending": "待处理",
+    "linkStatusInProgress": "进行中",
+    "linkStatusReady": "就绪",
+    "linkStatusWaiting": "等待中",
+    "linkStatusApproved": "已批准",
+    "linkStatusChangesRequested": "需修改"
   },
   "activityPanel": {
     "activitiesLoadFailedDetail": "无法读取这条消息的活动记录。",
@@ -2454,7 +2483,19 @@
     "threadsLoadError": "无法加载已关联外部线程。",
     "threadsLoading": "正在加载外部线程…",
     "threadsTitle": "已关联的外部线程",
-    "actionFailed": "操作失败，请重试。"
+    "actionFailed": "操作失败，请重试。",
+    "revokeAskerConfirmTitle": "撤销 {name} 的外部提问权限？",
+    "revokeAskerConfirmDescription": "{name}（{provider} · {workspace}）将无法再从外部触发此 Agent。你随时可以重新授予权限。",
+    "revokeAskerConfirmAction": "撤销权限",
+    "revokeAskerSuccess": "已撤销 {name} 的外部提问权限。",
+    "bindingRemoveConfirmTitle": "移除 {workspace}？",
+    "bindingRemoveConfirmDescription": "将移除 {provider} 渠道连接及其已保存的 Webhook 签名密钥。重新连接前，已关联的外部线程将不再同步消息。",
+    "bindingRemoveConfirmAction": "移除连接",
+    "bindingRemoveSuccess": "已移除 {workspace} 的渠道连接。",
+    "threadLeaveConfirmTitle": "退出此外部线程？",
+    "threadLeaveConfirmDescription": "将静音 {provider} 线程 {thread}，此 Agent 将不再自动在该线程中回复。",
+    "threadLeaveConfirmAction": "退出线程",
+    "threadLeaveSuccess": "已退出并静音线程 {thread}。"
   },
   "filePreview": {
     "audio": "音频",
@@ -3801,7 +3842,12 @@
     "variantOptionDetail": "{label} · {detail}",
     "voiceFailedToLoad": "语音转文字模型加载失败",
     "waitForTurn": "等 {agent} 完成这一轮",
-    "willSwitch": "{model} 加载完成后，会把 {agents} 切换过去。"
+    "willSwitch": "{model} 加载完成后，会把 {agents} 切换过去。",
+    "subscriptionPoolRemoveAria": "移除 {label}",
+    "subscriptionPoolRemoveConfirmTitle": "移除 {label}？",
+    "subscriptionPoolRemoveConfirmDescription": "将从这台电脑的故障切换池中移除 {label}（{runtime}）。当前轮换会立即停止使用此账号配置，但磁盘上的本地配置文件不会被删除。",
+    "subscriptionPoolRemoveConfirmAction": "移除账号",
+    "subscriptionPoolRemovedNotice": "已从订阅账号池中移除 {label}。"
   },
   "localRuntimeMessage": {
     "computerNeedsUpdate": "{computer} 需要更新 LingerX。",
@@ -7229,7 +7275,10 @@
     "copyCommand": "复制命令",
     "copiedCommand": "已复制",
     "copyFailed": "无法复制到剪贴板，请从上方手动复制命令。",
-    "guardrailNotice": "4 级服务端写入护栏持续生效：发送邮件、创建或修改日历日程、共享 Drive 文件仍强制需要严格的确认卡片与 SHA-256 草稿锁定。"
+    "guardrailNotice": "4 级服务端写入护栏持续生效：发送邮件、创建或修改日历日程、共享 Drive 文件仍强制需要严格的确认卡片与 SHA-256 草稿锁定。",
+    "disconnectConfirmTitle": "断开直连 Google OAuth？",
+    "disconnectConfirmDescription": "将移除当前工作区保存的 Google Cloud OAuth Client ID、Client Secret 及本地令牌状态。已有的 Composio 连接不受影响。",
+    "disconnectConfirmAction": "断开直连 OAuth"
   },
   "agentPackage": {
     "exportButton": "导出 Agent 包（.linger-agent.zip）",
@@ -7327,6 +7376,15 @@
     "telemetryLoading": "正在加载实时任务与审批状态…",
     "telemetryLoadError": "实时任务或审批状态暂未刷新成功。",
     "emptyTopology": "此 Room 的协作拓扑中暂无成员。",
-    "selectNeighborNode": "查看 {name}"
+    "selectNeighborNode": "查看 {name}",
+    "zoomControlsLabel": "拓扑视图控制",
+    "zoomOut": "缩小拓扑图",
+    "zoomIn": "放大拓扑图",
+    "fitToWidth": "适应宽度",
+    "fitToWidthAria": "使拓扑图适应宽度",
+    "actualSizeAria": "以 100% 比例显示拓扑图",
+    "scrollOverflowHint": "横向滚动查看更多",
+    "openExternalLink": "外部链接",
+    "openExternalLinkAria": "在新标签页中打开 {label}"
   }
 }

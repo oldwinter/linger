@@ -201,4 +201,225 @@ describe("CollaborationPanel Live Topology View", () => {
 
     queryClient.clear();
   });
+
+  it("renders safe http(s) task externalUrl chips (blocking javascript:) and provides zoom, fit-to-width, and overflow indicators for large topologies", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const coordinatorId = seedTeamMd.orchestrator.actor_id;
+    const largeTeamMd = {
+      ...seedTeamMd,
+      members: [
+        {
+          actor_id: "agent-a",
+          name: "Agent A",
+          receive_from: [seedTeamMd.orchestrator.name],
+          report_to: [seedTeamMd.orchestrator.name],
+          role: "Stage 1",
+        },
+        {
+          actor_id: "agent-b",
+          name: "Agent B",
+          receive_from: ["Agent A"],
+          report_to: [seedTeamMd.orchestrator.name],
+          role: "Stage 2",
+        },
+        {
+          actor_id: "agent-c",
+          name: "Agent C",
+          receive_from: ["Agent B"],
+          report_to: [seedTeamMd.orchestrator.name],
+          role: "Stage 3",
+        },
+        {
+          actor_id: "agent-d",
+          name: "Agent D",
+          receive_from: ["Agent C"],
+          report_to: [seedTeamMd.orchestrator.name],
+          role: "Stage 4",
+        },
+      ],
+    };
+
+    runtime.server.on("GET", "/v0/rooms/{roomId}/team-md", () => largeTeamMd);
+    runtime.server.on("GET", "/v0/rooms/{roomId}/background-tasks", () => ({
+      items: [],
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+      items: [
+        {
+          id: "wi-ext-1",
+          tenant_id: "tenant-1",
+          number: 289,
+          kind: "task",
+          title: "Ship topology fixes",
+          description: "Inspect PR links",
+          referenced_actors: [],
+          priority: "high",
+          state: "in_progress",
+          external_links: [
+            {
+              kind: "worktree",
+              label: "wt/topology",
+              ref: "fix/topology",
+            },
+            {
+              kind: "pr",
+              label: "PR #289",
+              ref: "oldwinter/linger#289",
+              url: "https://github.com/oldwinter/linger/pull/289",
+            },
+            {
+              kind: "url",
+              label: "Unsafe link",
+              url: "javascript:alert(1)",
+            },
+          ],
+          version: 1,
+          created_by: {
+            id: "actor-human",
+            tenant_id: "tenant-1",
+            kind: "human",
+            display_name: "Alice",
+          },
+          updated_by: {
+            id: "actor-human",
+            tenant_id: "tenant-1",
+            kind: "human",
+            display_name: "Alice",
+          },
+          assignees: [
+            {
+              actor: {
+                id: coordinatorId,
+                tenant_id: "tenant-1",
+                kind: "agent",
+                display_name: "Codex Lead",
+              },
+              assigned_by: {
+                id: "actor-human",
+                tenant_id: "tenant-1",
+                kind: "human",
+                display_name: "Alice",
+              },
+              assigned_at: "2026-12-04T10:00:00Z",
+            },
+          ],
+          explicit_access_grants: [],
+          origin_room_id: "room-1",
+          created_at: "2026-12-04T10:00:00Z",
+          updated_at: "2026-12-04T10:01:00Z",
+        },
+      ],
+      page: { has_more: false },
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+      generated_at: "2026-12-04T10:00:00Z",
+      counts: { needs_you: 0, waiting: 0, snoozed: 0 },
+      decisions: [],
+      waiting_work_items: [],
+      herdr_terminals: [],
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <CollaborationPanel
+            actors={[
+              {
+                id: "actor-human",
+                tenant_id: "tenant-1",
+                kind: "human",
+                display_name: "Alice",
+              },
+              {
+                id: coordinatorId,
+                tenant_id: "tenant-1",
+                kind: "agent",
+                display_name: "Codex Lead",
+              },
+              {
+                id: "agent-a",
+                tenant_id: "tenant-1",
+                kind: "agent",
+                display_name: "Agent A",
+              },
+              {
+                id: "agent-b",
+                tenant_id: "tenant-1",
+                kind: "agent",
+                display_name: "Agent B",
+              },
+              {
+                id: "agent-c",
+                tenant_id: "tenant-1",
+                kind: "agent",
+                display_name: "Agent C",
+              },
+              {
+                id: "agent-d",
+                tenant_id: "tenant-1",
+                kind: "agent",
+                display_name: "Agent D",
+              },
+            ]}
+            hidden={false}
+            roomId="room-1"
+            tenantId="tenant-1"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByText(seedTeamMd.task_goal);
+    fireEvent.click(screen.getByRole("tab", { name: "Live topology" }));
+    await screen.findByTestId("live-topology-view");
+
+    // Large 6-column topology overflows the default narrow 380px viewport and shows scroll affordance.
+    expect(
+      screen.getByTestId("live-topology-overflow-hint"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByTestId("live-topology-overflow-right"),
+    ).toBeInTheDocument();
+
+    // Fit to width scales the canvas down.
+    const fitButton = screen.getByRole("button", {
+      name: "Fit topology to width",
+    });
+    expect(fitButton).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(fitButton);
+    expect(fitButton).toHaveAttribute("aria-pressed", "true");
+    const canvas = screen.getByTestId("live-topology-canvas");
+    expect(Number(canvas.getAttribute("data-scale"))).toBeLessThan(1);
+
+    // Clicking 100% returns to actual scale, and Zoom Out reduces scale.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Show topology at 100%" }),
+    );
+    expect(canvas.getAttribute("data-scale")).toBe("1");
+    fireEvent.click(screen.getByRole("button", { name: "Zoom out topology" }));
+    expect(Number(canvas.getAttribute("data-scale"))).toBeLessThan(1);
+
+    // Selecting the coordinator node renders the safe PR external link and blocks javascript: URLs.
+    const leadButton = screen.getByRole("button", {
+      name: /Codex Lead · Coordinator · Working/i,
+    });
+    fireEvent.click(leadButton);
+
+    const prLink = await screen.findByRole("link", {
+      name: "Open PR #289 in a new tab",
+    });
+    expect(prLink).toHaveAttribute(
+      "href",
+      "https://github.com/oldwinter/linger/pull/289",
+    );
+    expect(prLink).toHaveAttribute("target", "_blank");
+    expect(prLink).toHaveAttribute("rel", "noopener noreferrer");
+    expect(screen.queryByRole("link", { name: /Unsafe link/i })).toBeNull();
+
+    queryClient.clear();
+  });
 });

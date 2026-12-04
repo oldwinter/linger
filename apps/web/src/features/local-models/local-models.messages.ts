@@ -344,6 +344,12 @@ export const localModelsMessages = defineMessages("localModels", {
   subscriptionPoolEnable: "Enable",
   subscriptionPoolDisable: "Disable",
   subscriptionPoolRemove: "Remove",
+  subscriptionPoolRemoveAria: "Remove {label}",
+  subscriptionPoolRemoveConfirmTitle: "Remove {label}?",
+  subscriptionPoolRemoveConfirmDescription:
+    "Removes {label} ({runtime}) from this computer's failover pool. Active rotation stops using this profile immediately, while local config files on disk stay untouched.",
+  subscriptionPoolRemoveConfirmAction: "Remove account",
+  subscriptionPoolRemovedNotice: "Removed {label} from the subscription pool.",
   subscriptionPoolEmpty:
     "No extra subscription profiles yet. Add a second account so LingerX fails over automatically before pausing tasks for quota resets.",
   subscriptionPoolLoading: "Loading subscription account pool…",

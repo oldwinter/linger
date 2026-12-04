@@ -7,10 +7,11 @@ import {
   UserAdd01Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useId, useState, type FormEvent } from "react";
+import { useId, useRef, useState, type FormEvent } from "react";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
 import {
   SettingsGroup,
@@ -29,6 +30,11 @@ type ExternalAsker = components["schemas"]["ExternalAsker"];
 type ExternalChannelBinding = components["schemas"]["ExternalChannelBinding"];
 type ExternalConversationLink =
   components["schemas"]["ExternalConversationLink"];
+
+type PendingDestructiveAction =
+  | { kind: "revoke-asker"; asker: ExternalAsker }
+  | { kind: "delete-binding"; binding: ExternalChannelBinding }
+  | { kind: "leave-thread"; link: ExternalConversationLink };
 
 const PROVIDERS: readonly ExternalChannelProvider[] = [
   "slack",
@@ -83,6 +89,7 @@ export function AgentExternalChannelsSection({
   const queryClient = useQueryClient();
   const t = useT();
   const formId = useId();
+  const sectionRef = useRef<HTMLElement>(null);
 
   // Allowlist form state
   const [showAddAsker, setShowAddAsker] = useState(false);
@@ -106,6 +113,10 @@ export function AgentExternalChannelsSection({
   const [bindingMirrorOwner, setBindingMirrorOwner] = useState(true);
   const [bindingError, setBindingError] = useState<string | null>(null);
   const [threadError, setThreadError] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] =
+    useState<PendingDestructiveAction | null>(null);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
   const errorText = (error: unknown) =>
     error instanceof Error && error.message.trim()
@@ -176,19 +187,25 @@ export function AgentExternalChannelsSection({
   });
 
   const revokeAsker = useMutation({
-    mutationFn: (askerId: string) =>
+    mutationFn: (asker: ExternalAsker) =>
       teamHubData(
         client.api.DELETE(
           "/v0/tenants/{tenantId}/agents/{agentId}/external-askers/{askerId}",
-          { params: { path: { tenantId, agentId, askerId } } },
+          { params: { path: { tenantId, agentId, askerId: asker.id } } },
         ),
       ),
-    onSuccess: () => {
+    onSuccess: (_data, asker) => {
+      const label = asker.display_name || asker.external_user_id;
       setAskerError(null);
+      setConfirmError(null);
+      setPendingConfirm(null);
+      setStatusNotice(t(m.revokeAskerSuccess, { name: label }));
       return queryClient.invalidateQueries({ queryKey: askersKey });
     },
     onError: (error) => {
-      setAskerError(errorText(error));
+      const message = errorText(error);
+      setAskerError(message);
+      setConfirmError(message);
     },
   });
 
@@ -246,38 +263,76 @@ export function AgentExternalChannelsSection({
   });
 
   const deleteBinding = useMutation({
-    mutationFn: (bindingId: string) =>
+    mutationFn: (binding: ExternalChannelBinding) =>
       teamHubData(
         client.api.DELETE(
           "/v0/tenants/{tenantId}/agents/{agentId}/external-channels/{bindingId}",
-          { params: { path: { tenantId, agentId, bindingId } } },
+          { params: { path: { tenantId, agentId, bindingId: binding.id } } },
         ),
       ),
-    onSuccess: () => {
+    onSuccess: (_data, binding) => {
+      const workspace = binding.workspace_name || binding.workspace_id;
       setBindingError(null);
+      setConfirmError(null);
+      setPendingConfirm(null);
+      setStatusNotice(t(m.bindingRemoveSuccess, { workspace }));
       return queryClient.invalidateQueries({ queryKey: bindingsKey });
     },
     onError: (error) => {
-      setBindingError(errorText(error));
+      const message = errorText(error);
+      setBindingError(message);
+      setConfirmError(message);
     },
   });
 
   const leaveThread = useMutation({
-    mutationFn: (linkId: string) =>
+    mutationFn: (link: ExternalConversationLink) =>
       teamHubData(
         client.api.POST(
           "/v0/tenants/{tenantId}/agents/{agentId}/external-threads/{linkId}/leave",
-          { params: { path: { tenantId, agentId, linkId } } },
+          { params: { path: { tenantId, agentId, linkId: link.id } } },
         ),
       ),
-    onSuccess: () => {
+    onSuccess: (_data, link) => {
       setThreadError(null);
+      setConfirmError(null);
+      setPendingConfirm(null);
+      setStatusNotice(t(m.threadLeaveSuccess, { thread: link.thread_id }));
       return queryClient.invalidateQueries({ queryKey: linksKey });
     },
     onError: (error) => {
-      setThreadError(errorText(error));
+      const message = errorText(error);
+      setThreadError(message);
+      setConfirmError(message);
     },
   });
+
+  function openConfirm(action: PendingDestructiveAction) {
+    setConfirmError(null);
+    setStatusNotice(null);
+    setPendingConfirm(action);
+  }
+
+  function handleConfirmDestructiveAction() {
+    if (!pendingConfirm) return;
+    setConfirmError(null);
+    switch (pendingConfirm.kind) {
+      case "revoke-asker":
+        revokeAsker.mutate(pendingConfirm.asker);
+        break;
+      case "delete-binding":
+        deleteBinding.mutate(pendingConfirm.binding);
+        break;
+      case "leave-thread":
+        leaveThread.mutate(pendingConfirm.link);
+        break;
+    }
+  }
+
+  const confirmPending =
+    (pendingConfirm?.kind === "revoke-asker" && revokeAsker.isPending) ||
+    (pendingConfirm?.kind === "delete-binding" && deleteBinding.isPending) ||
+    (pendingConfirm?.kind === "leave-thread" && leaveThread.isPending);
 
   function handleAllowAskerSubmit(event: FormEvent) {
     event.preventDefault();
@@ -338,13 +393,26 @@ export function AgentExternalChannelsSection({
   const links = linksQuery.data?.items ?? [];
 
   return (
-    <section aria-label={t(m.sectionTitle)} className="mt-6 space-y-4 px-1.5">
+    <section
+      aria-label={t(m.sectionTitle)}
+      className="mt-6 space-y-4 px-1.5"
+      ref={sectionRef}
+    >
       <div className="space-y-1 px-1.5">
         <div className="flex items-center gap-1.5 text-xs font-semibold text-app-ink">
           <Icon icon={Shield01Icon} size={14} />
           <h3>{t(m.sectionTitle)}</h3>
         </div>
         <p className="text-xs text-app-muted">{t(m.sectionDescription)}</p>
+        {statusNotice ? (
+          <p
+            aria-live="polite"
+            className="text-xs text-(--app-status-success-text)"
+            role="status"
+          >
+            {statusNotice}
+          </p>
+        ) : null}
       </div>
 
       {/* Who can ask allowlist */}
@@ -495,7 +563,7 @@ export function AgentExternalChannelsSection({
               asker={asker}
               busy={revokeAsker.isPending}
               key={asker.id}
-              onRevoke={() => revokeAsker.mutate(asker.id)}
+              onRevoke={() => openConfirm({ kind: "revoke-asker", asker })}
             />
           ))
         )}
@@ -704,7 +772,7 @@ export function AgentExternalChannelsSection({
               binding={binding}
               busy={toggleBinding.isPending || deleteBinding.isPending}
               key={binding.id}
-              onDelete={() => deleteBinding.mutate(binding.id)}
+              onDelete={() => openConfirm({ kind: "delete-binding", binding })}
               onToggle={() =>
                 toggleBinding.mutate({
                   bindingId: binding.id,
@@ -756,11 +824,68 @@ export function AgentExternalChannelsSection({
               busy={leaveThread.isPending}
               key={link.id}
               link={link}
-              onLeave={() => leaveThread.mutate(link.id)}
+              onLeave={() => openConfirm({ kind: "leave-thread", link })}
             />
           ))
         )}
       </SettingsGroup>
+
+      {pendingConfirm ? (
+        <ConfirmDialog
+          confirmLabel={
+            pendingConfirm.kind === "revoke-asker"
+              ? t(m.revokeAskerConfirmAction)
+              : pendingConfirm.kind === "delete-binding"
+                ? t(m.bindingRemoveConfirmAction)
+                : t(m.threadLeaveConfirmAction)
+          }
+          description={
+            pendingConfirm.kind === "revoke-asker"
+              ? t(m.revokeAskerConfirmDescription, {
+                  name:
+                    pendingConfirm.asker.display_name ||
+                    pendingConfirm.asker.external_user_id,
+                  provider: providerLabel(pendingConfirm.asker.provider, t),
+                  workspace: pendingConfirm.asker.workspace_id,
+                })
+              : pendingConfirm.kind === "delete-binding"
+                ? t(m.bindingRemoveConfirmDescription, {
+                    provider: providerLabel(pendingConfirm.binding.provider, t),
+                  })
+                : t(m.threadLeaveConfirmDescription, {
+                    provider: providerLabel(pendingConfirm.link.provider, t),
+                    thread: pendingConfirm.link.thread_id,
+                  })
+          }
+          error={confirmError}
+          onCancel={() => {
+            setConfirmError(null);
+            setPendingConfirm(null);
+          }}
+          onConfirm={handleConfirmDestructiveAction}
+          pending={confirmPending}
+          returnFocusTo={() =>
+            sectionRef.current?.querySelector<HTMLElement>(
+              "button:not([disabled])",
+            ) ?? null
+          }
+          title={
+            pendingConfirm.kind === "revoke-asker"
+              ? t(m.revokeAskerConfirmTitle, {
+                  name:
+                    pendingConfirm.asker.display_name ||
+                    pendingConfirm.asker.external_user_id,
+                })
+              : pendingConfirm.kind === "delete-binding"
+                ? t(m.bindingRemoveConfirmTitle, {
+                    workspace:
+                      pendingConfirm.binding.workspace_name ||
+                      pendingConfirm.binding.workspace_id,
+                  })
+                : t(m.threadLeaveConfirmTitle)
+          }
+        />
+      ) : null}
     </section>
   );
 }

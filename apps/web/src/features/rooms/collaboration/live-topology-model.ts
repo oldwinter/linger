@@ -23,6 +23,12 @@ export type LiveTopologyNodeState =
 
 export type LiveTopologyEdgeKind = "sponsor" | Relationship;
 
+export interface LiveTopologyExternalLink {
+  kind: string;
+  label: string;
+  url: string;
+}
+
 export interface LiveTopologyTaskSummary {
   id: string;
   title: string;
@@ -30,6 +36,20 @@ export interface LiveTopologyTaskSummary {
   waitReason?: string;
   worktrees: string[];
   externalUrl?: string;
+  externalLinks?: LiveTopologyExternalLink[];
+}
+
+/** Accepts only explicit http(s) URLs so untrusted schemes cannot render as links. */
+export function isSafeExternalHttpUrl(url: string | undefined): url is string {
+  if (!url) return false;
+  const trimmed = url.trim();
+  if (!/^https?:\/\//iu.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 export interface LiveTopologyNode {
@@ -199,12 +219,25 @@ export function buildLiveTopologyGraph({
     seenWorkItemIds.add(item.id);
     const worktrees: string[] = [];
     let externalUrl: string | undefined;
+    const externalLinks: LiveTopologyExternalLink[] = [];
+    const seenLinkUrls = new Set<string>();
     for (const link of item.external_links ?? []) {
       if (link.kind === "worktree") {
         worktrees.push(link.label || link.ref || "worktree");
       }
-      if (!externalUrl && link.url) {
-        externalUrl = link.url;
+      if (isSafeExternalHttpUrl(link.url)) {
+        const normalizedUrl = link.url.trim();
+        if (!externalUrl) {
+          externalUrl = normalizedUrl;
+        }
+        if (!seenLinkUrls.has(normalizedUrl)) {
+          seenLinkUrls.add(normalizedUrl);
+          externalLinks.push({
+            kind: link.kind,
+            label: link.label?.trim() || link.ref?.trim() || normalizedUrl,
+            url: normalizedUrl,
+          });
+        }
       }
     }
     const summary: LiveTopologyTaskSummary = {
@@ -214,6 +247,7 @@ export function buildLiveTopologyGraph({
       waitReason: item.wait_reason,
       worktrees,
       externalUrl,
+      ...(externalLinks.length > 0 ? { externalLinks } : {}),
     };
     const targets =
       item.assignees.length > 0
