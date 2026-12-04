@@ -51,6 +51,7 @@ jobs:
       desktop: ${{ steps.filter.outputs.desktop }}
       contracts: ${{ steps.filter.outputs.contracts }}
       teamhub: ${{ steps.filter.outputs.teamhub }}
+      relay: ${{ steps.filter.outputs.relay }}
       computer-go: ${{ steps.filter.outputs.computer-go }}
       teamhub-migrations: ${{ steps.filter.outputs.teamhub-migrations }}
     steps:
@@ -249,6 +250,64 @@ jobs:
         with:
           app: teamhub
           changes-result: ${{ needs.changes.result }}
+
+  relay:
+    name: check (relay)
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) && (needs.changes.result != 'success' || needs.changes.outputs.relay == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Fail when the path filter failed
+        if: needs.changes.result != 'success'
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        run: |
+          echo "::error::The changes job did not succeed ($CHANGES_RESULT); no check can be skipped."
+          exit 1
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          node: false
+          install: false
+          go: true
+      - id: gomod
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-relay-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/relay/go.sum') }}
+          restore-keys: |
+            gomod-relay-${{ runner.os }}-${{ runner.arch }}-
+            gomod-${{ runner.os }}-${{ runner.arch }}-
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/go-build
+          key: go-relay-${{ runner.os }}-${{ hashFiles('apps/relay/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-relay-${{ runner.os }}-${{ hashFiles('apps/relay/go.sum') }}-
+            go-relay-${{ runner.os }}-
+      - if: github.event_name == 'push'
+        run: |
+          if [ -d ~/.cache/go-build ]; then
+            find ~/.cache/go-build -type f -exec touch -m -d '2 hours ago' {} +
+          fi
+      - name: Check and build Relay
+        run: make -C apps/relay check build
+      - if: success() && github.event_name == 'push'
+        run: |
+          if [ -d ~/.cache/go-build ]; then
+            find ~/.cache/go-build -type f -mmin +60 -delete
+          fi
+      - uses: actions/cache/save@v6
+        if: success() && github.event_name == 'push' && steps.gomod.outputs.cache-hit != 'true'
+        with:
+          path: ~/go/pkg/mod
+          key: ${{ steps.gomod.outputs.cache-primary-key }}
+      - uses: actions/cache/save@v6
+        if: ${{ !cancelled() && github.event_name == 'push' }}
+        with:
+          path: ~/.cache/go-build
+          key: go-relay-${{ runner.os }}-${{ hashFiles('apps/relay/go.sum') }}-${{ github.sha }}
 
   computer_go:
     name: check (computer-go)

@@ -5,10 +5,12 @@
 package pushbridge
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"strings"
@@ -17,6 +19,7 @@ import (
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
 
@@ -39,9 +42,30 @@ const (
 	TokenKindFCM     TokenKind = "fcm"
 )
 
+// TransportMode identifies the active push notification delivery transport.
+type TransportMode string
+
+// Supported push notification delivery transports.
+const (
+	TransportModeUnknown    TransportMode = ""
+	TransportModeDirectAPNs TransportMode = "direct_apns"
+	TransportModeDirectFCM  TransportMode = "direct_fcm"
+	TransportModeExpo       TransportMode = "expo"
+)
+
+// ErrCodeBackendNotConfigured matches Relay Push Service's 503 error code when
+// the requested push delivery backend is not enabled on the server.
+const ErrCodeBackendNotConfigured = "BACKEND_NOT_CONFIGURED"
+
+const (
+	minFCMTokenBytes = 8
+	maxFCMTokenBytes = 4096
+)
+
 var (
 	expoTokenRE = regexp.MustCompile(`^Expo(nent)?PushToken\[[A-Za-z0-9_\-]{8,128}\]$`)
 	apnsHexRE   = regexp.MustCompile(`^[0-9a-fA-F]{64,256}$`)
+	fcmTokenRE  = regexp.MustCompile(`^[A-Za-z0-9_\-:.]+$`)
 	hostIDRE    = regexp.MustCompile(`^[0-9a-f]{32}$`)
 )
 
@@ -51,6 +75,56 @@ var ErrTokenNotExpo = errors.New("pushbridge: native push token requires Expo pu
 
 // ErrMissingHostID indicates the host profile has no pinned Noise_XK host ID yet.
 var ErrMissingHostID = errors.New("pushbridge: host has no relay host ID")
+
+// ErrNoDeviceToken indicates neither Keychain nor the OS push plugin supplied a token.
+var ErrNoDeviceToken = errors.New("pushbridge: no device push token available")
+
+// ErrInvalidToken indicates the provided device push token does not match a valid
+// Expo, APNs hex, or FCM registration token format.
+var ErrInvalidToken = errors.New("pushbridge: invalid push token format")
+
+// ErrBackendNotConfigured indicates the configured Push Service does not have
+// credentials enabled for the requested push transport backend (HTTP 503).
+var ErrBackendNotConfigured = errors.New("pushbridge: push backend is not configured")
+
+// BackendNotConfiguredError carries structured context when a Push Service
+// refuses a grant because the matching backend (APNs, FCM, or Expo) is not enabled.
+type BackendNotConfiguredError struct {
+	Kind           TokenKind
+	ServiceURL     string
+	LegacyExpoOnly bool
+}
+
+// Error returns a sanitized diagnostic description without leaking tokens.
+func (e *BackendNotConfiguredError) Error() string {
+	if e == nil {
+		return ErrBackendNotConfigured.Error()
+	}
+	if e.LegacyExpoOnly {
+		return fmt.Sprintf("pushbridge: push service does not support direct %s push tokens (Expo-only)", e.Kind)
+	}
+	if e.Kind != "" && e.Kind != TokenKindUnknown {
+		return fmt.Sprintf("pushbridge: %s push backend is not configured on push service (%s)", e.Kind, ErrCodeBackendNotConfigured)
+	}
+	return ErrBackendNotConfigured.Error()
+}
+
+// Unwrap allows errors.Is matching against ErrBackendNotConfigured.
+func (e *BackendNotConfiguredError) Unwrap() error {
+	return ErrBackendNotConfigured
+}
+
+// CanonicalToken holds a validated push token normalized for Push Service grant requests.
+type CanonicalToken struct {
+	// Kind classifies the token as Expo, APNs, or FCM.
+	Kind TokenKind
+	// Canonical is the Push Service token form (ExpoPushToken[...], apns:<lowercase-hex>, or fcm:<reg-token>).
+	Canonical string
+	// Platform is the Push Service platform field ("expo", "ios", or "android").
+	Platform string
+	// Raw is the provider-native token value without apns:/fcm: routing prefixes.
+	Raw string
+}
 
 // PushHandle identifies the content-free alert handle delivered by Push Service.
 type PushHandle struct {
@@ -70,7 +144,7 @@ type Provider interface {
 }
 
 // TokenExchanger optionally exchanges a native APNs or FCM token for an
-// ExpoPushToken[...] accepted by the Relay Push Service.
+// ExpoPushToken[...] accepted by Expo-only Push Services.
 type TokenExchanger func(ctx context.Context, kind TokenKind, rawToken string) (string, error)
 
 // Status describes the current sanitized push registration state (never contains
@@ -80,26 +154,164 @@ type Status struct {
 	Supported      bool
 	GrantActive    bool
 	TokenKind      TokenKind
+	Transport      TransportMode
 	TokenPreview   string
 	ServiceURL     string
 	GrantExpiresAt string
 	LastError      string
+	LastErrorCode  string
+}
+
+// EffectiveTransport returns the active transport mode when known, or derives
+// the default transport for the stored device token kind.
+func (s Status) EffectiveTransport() TransportMode {
+	if s.Transport != TransportModeUnknown {
+		return s.Transport
+	}
+	return defaultTransportForKind(s.TokenKind)
+}
+
+func defaultTransportForKind(kind TokenKind) TransportMode {
+	switch kind {
+	case TokenKindAPNs:
+		return TransportModeDirectAPNs
+	case TokenKindFCM:
+		return TransportModeDirectFCM
+	case TokenKindExpo:
+		return TransportModeExpo
+	default:
+		return TransportModeUnknown
+	}
+}
+
+func isValidFCMToken(tok string) bool {
+	return len(tok) >= minFCMTokenBytes && len(tok) <= maxFCMTokenBytes && fcmTokenRE.MatchString(tok)
+}
+
+// ParseToken validates raw and normalizes it into the canonical form expected by
+// Relay Push Service (`apns:<lowercase-hex>`, `fcm:<reg-token>`, or `ExpoPushToken[...]`).
+func ParseToken(raw string) (CanonicalToken, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return CanonicalToken{}, false
+	}
+	if expoTokenRE.MatchString(trimmed) {
+		return CanonicalToken{
+			Kind:      TokenKindExpo,
+			Canonical: trimmed,
+			Platform:  "expo",
+			Raw:       trimmed,
+		}, true
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "apns:") {
+		hexTok := strings.TrimSpace(trimmed[len("apns:"):])
+		if len(hexTok)%2 != 0 || !apnsHexRE.MatchString(hexTok) {
+			return CanonicalToken{}, false
+		}
+		norm := strings.ToLower(hexTok)
+		return CanonicalToken{
+			Kind:      TokenKindAPNs,
+			Canonical: "apns:" + norm,
+			Platform:  "ios",
+			Raw:       norm,
+		}, true
+	}
+	if strings.HasPrefix(lower, "fcm:") {
+		regTok := strings.TrimSpace(trimmed[len("fcm:"):])
+		if !isValidFCMToken(regTok) {
+			return CanonicalToken{}, false
+		}
+		return CanonicalToken{
+			Kind:      TokenKindFCM,
+			Canonical: "fcm:" + regTok,
+			Platform:  "android",
+			Raw:       regTok,
+		}, true
+	}
+	if len(trimmed)%2 == 0 && apnsHexRE.MatchString(trimmed) {
+		norm := strings.ToLower(trimmed)
+		return CanonicalToken{
+			Kind:      TokenKindAPNs,
+			Canonical: "apns:" + norm,
+			Platform:  "ios",
+			Raw:       norm,
+		}, true
+	}
+	if isValidFCMToken(trimmed) {
+		return CanonicalToken{
+			Kind:      TokenKindFCM,
+			Canonical: "fcm:" + trimmed,
+			Platform:  "android",
+			Raw:       trimmed,
+		}, true
+	}
+	return CanonicalToken{}, false
 }
 
 // ClassifyToken identifies whether raw is an Expo Push Token, APNs hex token,
 // or FCM registration token.
 func ClassifyToken(raw string) TokenKind {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	parsed, ok := ParseToken(raw)
+	if !ok {
 		return TokenKindUnknown
 	}
-	if expoTokenRE.MatchString(trimmed) {
-		return TokenKindExpo
+	return parsed.Kind
+}
+
+// PresentError translates pushbridge and Push Service grant errors into
+// localized user-facing copy (including clear 503 BACKEND_NOT_CONFIGURED hints).
+func PresentError(err error) string {
+	if err == nil {
+		return ""
 	}
-	if apnsHexRE.MatchString(trimmed) {
-		return TokenKindAPNs
+	var bnc *BackendNotConfiguredError
+	if errors.As(err, &bnc) {
+		return backendNotConfiguredMessage(bnc.Kind)
 	}
-	return TokenKindFCM
+	if errors.Is(err, ErrBackendNotConfigured) || errors.Is(err, ErrTokenNotExpo) {
+		return i18n.T("settings.push.err_backend_not_configured")
+	}
+	if errors.Is(err, ErrMissingHostID) {
+		return i18n.T("settings.push.err_missing_host_id")
+	}
+	if errors.Is(err, ErrInvalidToken) {
+		return i18n.T("settings.push.err_invalid_token")
+	}
+	if errors.Is(err, errors.ErrUnsupported) || errors.Is(err, ErrNoDeviceToken) {
+		return i18n.T("settings.push.err_os_unsupported")
+	}
+	var apiErr *api.APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusServiceUnavailable &&
+		strings.EqualFold(strings.TrimSpace(apiErr.Code), ErrCodeBackendNotConfigured) {
+		return i18n.T("settings.push.err_backend_not_configured")
+	}
+	return api.PresentError(err)
+}
+
+// PresentStatusHint returns a localized inline hint for recoverable push grant
+// states (such as an Expo-only Push Service returning 503 BACKEND_NOT_CONFIGURED).
+func PresentStatusHint(st Status) string {
+	if st.GrantActive {
+		return ""
+	}
+	if st.LastErrorCode == ErrCodeBackendNotConfigured {
+		return backendNotConfiguredMessage(st.TokenKind)
+	}
+	return ""
+}
+
+func backendNotConfiguredMessage(kind TokenKind) string {
+	switch kind {
+	case TokenKindAPNs:
+		return i18n.T("settings.push.err_backend_not_configured_apns")
+	case TokenKindFCM:
+		return i18n.T("settings.push.err_backend_not_configured_fcm")
+	case TokenKindExpo:
+		return i18n.T("settings.push.err_backend_not_configured_expo")
+	default:
+		return i18n.T("settings.push.err_backend_not_configured")
+	}
 }
 
 // MaskToken returns a short, non-sensitive display preview of a push token.
@@ -212,6 +424,9 @@ func (m *Manager) refreshTokenStatusLocked() {
 		m.status.TokenKind = TokenKindUnknown
 		m.status.TokenPreview = ""
 	}
+	if !m.status.GrantActive || m.status.Transport == TransportModeUnknown {
+		m.status.Transport = defaultTransportForKind(m.status.TokenKind)
+	}
 	m.status.Supported = m.supported || m.status.TokenPreview != ""
 }
 
@@ -247,6 +462,7 @@ func (m *Manager) Start(onToken func(token string), onMessage func(PushHandle), 
 		}
 		m.mu.Lock()
 		m.supported = true
+		m.status.Transport = defaultTransportForKind(ClassifyToken(tok))
 		m.refreshTokenStatusLocked()
 		m.mu.Unlock()
 		if onToken != nil {
@@ -315,6 +531,7 @@ func (m *Manager) RegisterDevice(ctx context.Context, firebase *FirebaseConfig) 
 	}
 	m.mu.Lock()
 	m.supported = true
+	m.status.Transport = defaultTransportForKind(ClassifyToken(tok))
 	m.refreshTokenStatusLocked()
 	m.mu.Unlock()
 	return tok, nil
@@ -330,6 +547,7 @@ func (m *Manager) SaveToken(token string) error {
 		}
 	}
 	m.mu.Lock()
+	m.status.Transport = defaultTransportForKind(ClassifyToken(trimmed))
 	m.refreshTokenStatusLocked()
 	m.mu.Unlock()
 	return nil
@@ -351,7 +569,11 @@ func ResolveHostID(host config.HostProfile) string {
 
 // SyncHostGrant seals a push grant for host with the Push Service and registers
 // it on TeamHub via `PUT /v0/me/phone/push-grant` + `PUT /v0/me/phone/push-preferences`.
-// When host.PushEnabled is false, any active grant is revoked instead.
+// Native iOS APNs and Android FCM tokens are submitted directly (`apns:<hex>` /
+// `fcm:<reg>` plus `platform`) to self-hosted Relay Push Services, falling back
+// cleanly to an optional TokenExchanger or explicit Expo Push Token when the
+// Push Service only configures Expo delivery. When host.PushEnabled is false,
+// any active grant is revoked instead.
 func (m *Manager) SyncHostGrant(ctx context.Context, client *api.Client, host config.HostProfile, locale string) (Status, error) {
 	if client == nil {
 		return m.Status(), errors.New("pushbridge: API client is nil")
@@ -372,6 +594,7 @@ func (m *Manager) SyncHostGrant(ctx context.Context, client *api.Client, host co
 		m.status.GrantExpiresAt = ""
 		m.status.ServiceURL = serviceURL
 		m.status.LastError = ""
+		m.status.LastErrorCode = ""
 		m.refreshTokenStatusLocked()
 		st := m.status
 		m.mu.Unlock()
@@ -387,37 +610,80 @@ func (m *Manager) SyncHostGrant(ctx context.Context, client *api.Client, host co
 	if m.cfg != nil {
 		rawToken, _ = m.cfg.LoadDevicePushToken()
 	}
+	var regErr error
 	if rawToken == "" {
-		if regTok, err := m.RegisterDevice(ctx, nil); err == nil && regTok != "" {
+		regTok, err := m.RegisterDevice(ctx, nil)
+		if err == nil && regTok != "" {
 			rawToken = regTok
+		} else {
+			regErr = err
 		}
 	}
 	if rawToken == "" {
-		err := errors.New("pushbridge: no device push token available")
+		err := ErrNoDeviceToken
+		if regErr != nil {
+			err = regErr
+		}
 		return m.recordError(serviceURL, true, err), err
 	}
 
-	kind := ClassifyToken(rawToken)
-	expoToken := rawToken
-	if kind != TokenKindExpo {
-		if m.exchanger == nil {
-			return m.recordError(serviceURL, true, ErrTokenNotExpo), ErrTokenNotExpo
-		}
-		exchanged, err := m.exchanger(ctx, kind, rawToken)
+	parsed, ok := ParseToken(rawToken)
+	if !ok {
+		return m.recordError(serviceURL, true, ErrInvalidToken), ErrInvalidToken
+	}
+
+	lang := MapPushLanguage(locale)
+	var (
+		grantResp       api.PushGrantResponse
+		activeTransport TransportMode
+		err             error
+	)
+
+	switch parsed.Kind {
+	case TokenKindExpo:
+		grantResp, err = requestExpoPushGrant(ctx, m.httpClient, serviceURL, parsed.Canonical, hostID, lang)
 		if err != nil {
 			return m.recordError(serviceURL, true, err), err
 		}
-		if ClassifyToken(exchanged) != TokenKindExpo {
-			err := fmt.Errorf("%w: exchanger returned non-Expo token", ErrTokenNotExpo)
+		activeTransport = TransportModeExpo
+
+	case TokenKindAPNs, TokenKindFCM:
+		grantResp, err = requestDirectPushGrant(ctx, m.httpClient, serviceURL, parsed, hostID, lang)
+		if err == nil {
+			activeTransport = defaultTransportForKind(parsed.Kind)
+		} else if isDirectGrantFallbackError(err) {
+			if m.exchanger != nil {
+				exchanged, exErr := m.exchanger(ctx, parsed.Kind, parsed.Raw)
+				if exErr != nil {
+					return m.recordError(serviceURL, true, exErr), exErr
+				}
+				if ClassifyToken(exchanged) != TokenKindExpo {
+					exErr = fmt.Errorf("%w: exchanger returned non-Expo token", ErrTokenNotExpo)
+					return m.recordError(serviceURL, true, exErr), exErr
+				}
+				grantResp, err = requestExpoPushGrant(ctx, m.httpClient, serviceURL, exchanged, hostID, lang)
+				if err != nil {
+					return m.recordError(serviceURL, true, err), err
+				}
+				activeTransport = TransportModeExpo
+			} else {
+				if !errors.Is(err, ErrBackendNotConfigured) {
+					err = &BackendNotConfiguredError{
+						Kind:           parsed.Kind,
+						ServiceURL:     serviceURL,
+						LegacyExpoOnly: true,
+					}
+				}
+				return m.recordError(serviceURL, true, err), err
+			}
+		} else {
 			return m.recordError(serviceURL, true, err), err
 		}
-		expoToken = exchanged
+
+	default:
+		return m.recordError(serviceURL, true, ErrInvalidToken), ErrInvalidToken
 	}
 
-	grantResp, err := api.RequestPushGrant(ctx, m.httpClient, serviceURL, expoToken, hostID, MapPushLanguage(locale))
-	if err != nil {
-		return m.recordError(serviceURL, true, err), err
-	}
 	if err := client.PutPhonePushGrant(ctx, grantResp.Grant, serviceURL); err != nil {
 		return m.recordError(serviceURL, true, err), err
 	}
@@ -439,7 +705,9 @@ func (m *Manager) SyncHostGrant(ctx context.Context, client *api.Client, host co
 	m.status.ServiceURL = serviceURL
 	m.status.GrantExpiresAt = grantResp.ExpiresAt
 	m.status.LastError = ""
+	m.status.LastErrorCode = ""
 	m.refreshTokenStatusLocked()
+	m.status.Transport = activeTransport
 	st := m.status
 	m.mu.Unlock()
 	return st, nil
@@ -465,9 +733,141 @@ func (m *Manager) recordError(serviceURL string, enabled bool, err error) Status
 	m.status.ServiceURL = serviceURL
 	if err != nil {
 		m.status.LastError = err.Error()
+		m.status.LastErrorCode = extractPushErrorCode(err)
+	} else {
+		m.status.LastError = ""
+		m.status.LastErrorCode = ""
 	}
 	m.refreshTokenStatusLocked()
 	st := m.status
 	m.mu.Unlock()
 	return st
+}
+
+func extractPushErrorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, ErrBackendNotConfigured) {
+		return ErrCodeBackendNotConfigured
+	}
+	var apiErr *api.APIError
+	if errors.As(err, &apiErr) {
+		return strings.ToUpper(strings.TrimSpace(apiErr.Code))
+	}
+	return ""
+}
+
+func isDirectGrantFallbackError(err error) bool {
+	if errors.Is(err, ErrBackendNotConfigured) {
+		return true
+	}
+	var apiErr *api.APIError
+	if errors.As(err, &apiErr) {
+		code := strings.ToUpper(strings.TrimSpace(apiErr.Code))
+		if apiErr.StatusCode == http.StatusServiceUnavailable && code == ErrCodeBackendNotConfigured {
+			return true
+		}
+		if apiErr.StatusCode == http.StatusBadRequest && (code == "INVALID_REQUEST" || code == "") {
+			return true
+		}
+	}
+	return false
+}
+
+func requestExpoPushGrant(ctx context.Context, httpClient *http.Client, serviceURL, expoToken, hostID, language string) (api.PushGrantResponse, error) {
+	resp, err := api.RequestPushGrant(ctx, httpClient, serviceURL, expoToken, hostID, language)
+	if err != nil {
+		var apiErr *api.APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusServiceUnavailable &&
+			strings.EqualFold(strings.TrimSpace(apiErr.Code), ErrCodeBackendNotConfigured) {
+			return api.PushGrantResponse{}, &BackendNotConfiguredError{
+				Kind:       TokenKindExpo,
+				ServiceURL: strings.TrimRight(strings.TrimSpace(serviceURL), "/"),
+			}
+		}
+		return api.PushGrantResponse{}, err
+	}
+	return resp, nil
+}
+
+func requestDirectPushGrant(ctx context.Context, httpClient *http.Client, serviceURL string, tok CanonicalToken, hostID, language string) (api.PushGrantResponse, error) {
+	base := strings.TrimRight(strings.TrimSpace(serviceURL), "/")
+	if base == "" {
+		base = api.DefaultPushServiceURL
+	}
+	if tok.Canonical == "" || tok.Platform == "" {
+		return api.PushGrantResponse{}, ErrInvalidToken
+	}
+	if strings.TrimSpace(hostID) == "" {
+		return api.PushGrantResponse{}, ErrMissingHostID
+	}
+	payload, err := json.Marshal(map[string]string{
+		"token":    tok.Canonical,
+		"platform": tok.Platform,
+		"host_id":  strings.TrimSpace(hostID),
+		"language": strings.TrimSpace(language),
+	})
+	if err != nil {
+		return api.PushGrantResponse{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/push/grants", bytes.NewReader(payload))
+	if err != nil {
+		return api.PushGrantResponse{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", api.UserAgent)
+
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 15 * time.Second}
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return api.PushGrantResponse{}, err
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		return api.PushGrantResponse{}, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		apiErr := parsePushServiceError(resp.StatusCode, raw)
+		if resp.StatusCode == http.StatusServiceUnavailable &&
+			strings.EqualFold(strings.TrimSpace(apiErr.Code), ErrCodeBackendNotConfigured) {
+			return api.PushGrantResponse{}, &BackendNotConfiguredError{
+				Kind:       tok.Kind,
+				ServiceURL: base,
+			}
+		}
+		return api.PushGrantResponse{}, apiErr
+	}
+	var out api.PushGrantResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return api.PushGrantResponse{}, fmt.Errorf("pushbridge: decode push grant response: %w", err)
+	}
+	if strings.TrimSpace(out.Grant) == "" {
+		return api.PushGrantResponse{}, errors.New("pushbridge: push service returned empty grant")
+	}
+	return out, nil
+}
+
+func parsePushServiceError(statusCode int, raw []byte) *api.APIError {
+	var envelope struct {
+		Error *api.APIError `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err == nil && envelope.Error != nil {
+		envelope.Error.StatusCode = statusCode
+		return envelope.Error
+	}
+	msg := strings.TrimSpace(string(raw))
+	if len(msg) > 240 {
+		msg = msg[:240]
+	}
+	return &api.APIError{
+		StatusCode: statusCode,
+		Code:       http.StatusText(statusCode),
+		Message:    msg,
+	}
 }

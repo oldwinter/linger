@@ -6,10 +6,13 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/i18n"
 )
 
 type fakeProvider struct {
@@ -169,5 +172,333 @@ func TestManagerSyncHostGrantAndRevoke(t *testing.T) {
 	}
 	if _, err := cfgStore.LoadPushGrant(host.ID); !errors.Is(err, config.ErrSecretNotFound) {
 		t.Fatalf("expected local grant deleted, got %v", err)
+	}
+}
+
+func TestParseTokenNormalizationAndValidation(t *testing.T) {
+	upperAPNs := "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+	lowerAPNs := strings.ToLower(upperAPNs)
+	for _, input := range []string{upperAPNs, "apns:" + upperAPNs, "APNS:" + lowerAPNs} {
+		parsed, ok := ParseToken(input)
+		if !ok || parsed.Kind != TokenKindAPNs || parsed.Canonical != "apns:"+lowerAPNs || parsed.Platform != "ios" || parsed.Raw != lowerAPNs {
+			t.Fatalf("ParseToken(%q) = (%+v, %v), want canonical apns", input, parsed, ok)
+		}
+	}
+
+	rawFCM := "cX9androidToken_1234:APA91bHun4MxP5egoKMwt2KZFBaFUH-1RYqx"
+	for _, input := range []string{rawFCM, "fcm:" + rawFCM} {
+		parsed, ok := ParseToken(input)
+		if !ok || parsed.Kind != TokenKindFCM || parsed.Canonical != "fcm:"+rawFCM || parsed.Platform != "android" || parsed.Raw != rawFCM {
+			t.Fatalf("ParseToken(%q) = (%+v, %v), want canonical fcm", input, parsed, ok)
+		}
+	}
+
+	expo := "ExpoPush" + "Token[abcdefgh12345678]"
+	parsed, ok := ParseToken(expo)
+	if !ok || parsed.Kind != TokenKindExpo || parsed.Canonical != expo || parsed.Platform != "expo" || parsed.Raw != expo {
+		t.Fatalf("ParseToken(expo) = (%+v, %v)", parsed, ok)
+	}
+
+	for _, bad := range []string{"", "   ", "short", "apns:deadbeef", "apns:" + lowerAPNs[:63], "fcm:short", "bad token with spaces"} {
+		if got, ok := ParseToken(bad); ok {
+			t.Fatalf("ParseToken(%q) unexpectedly succeeded: %+v", bad, got)
+		}
+		if ClassifyToken(bad) != TokenKindUnknown {
+			t.Fatalf("ClassifyToken(%q) = %q, want unknown", bad, ClassifyToken(bad))
+		}
+	}
+}
+
+func TestManagerDirectAPNsAndFCMWithoutExchanger(t *testing.T) {
+	const hostID = "0123456789abcdef0123456789abcdef"
+	upperAPNs := "AABBCCDD0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF01234567"
+	lowerAPNs := strings.ToLower(upperAPNs)
+	fcmReg := "fcm_android_direct_token:APA91bDirectPushTest_987654321"
+
+	var mu sync.Mutex
+	var grantRequests []map[string]string
+
+	pushSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/push/grants" {
+			http.NotFound(w, r)
+			return
+		}
+		var req map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		grantRequests = append(grantRequests, req)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"grant":"sealed_direct_grant","expires_at":"2026-12-31T00:00:00Z"}`))
+	}))
+	defer pushSrv.Close()
+
+	teamhubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer teamhubSrv.Close()
+
+	client, err := api.NewClient(api.ClientConfig{
+		BaseURL:        teamhubSrv.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          "comp_" + "direct_unit_tok",
+		AllowPlainHTTP: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name          string
+		osToken       string
+		wantKind      TokenKind
+		wantTransport TransportMode
+		wantToken     string
+		wantPlatform  string
+	}{
+		{
+			name:          "direct_ios_apns",
+			osToken:       upperAPNs,
+			wantKind:      TokenKindAPNs,
+			wantTransport: TransportModeDirectAPNs,
+			wantToken:     "apns:" + lowerAPNs,
+			wantPlatform:  "ios",
+		},
+		{
+			name:          "direct_android_fcm",
+			osToken:       fcmReg,
+			wantKind:      TokenKindFCM,
+			wantTransport: TransportModeDirectFCM,
+			wantToken:     "fcm:" + fcmReg,
+			wantPlatform:  "android",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			grantRequests = nil
+			mu.Unlock()
+
+			cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+			prov := &fakeProvider{token: tc.osToken}
+			mgr := NewManager(Options{
+				ConfigStore: cfgStore,
+				Provider:    prov,
+				HTTPClient:  pushSrv.Client(),
+				// Exchanger intentionally nil: direct Relay push requires zero Expo bridge.
+			})
+			defer mgr.Close()
+
+			host := config.HostProfile{
+				ID:             "host_direct",
+				Name:           "Studio Mac",
+				PrimaryURL:     teamhubSrv.URL,
+				RelayHostID:    hostID,
+				PushServiceURL: pushSrv.URL,
+				PushEnabled:    true,
+			}
+
+			st, err := mgr.SyncHostGrant(context.Background(), client, host, "en-US")
+			if err != nil {
+				t.Fatalf("SyncHostGrant(%s): %v", tc.name, err)
+			}
+			if !st.GrantActive || st.TokenKind != tc.wantKind || st.Transport != tc.wantTransport {
+				t.Fatalf("status mismatch: got %+v", st)
+			}
+			mu.Lock()
+			reqs := append([]map[string]string(nil), grantRequests...)
+			mu.Unlock()
+			if len(reqs) != 1 {
+				t.Fatalf("expected 1 grant request, got %d", len(reqs))
+			}
+			if reqs[0]["token"] != tc.wantToken || reqs[0]["platform"] != tc.wantPlatform || reqs[0]["expo_token"] != "" || reqs[0]["host_id"] != hostID || reqs[0]["language"] != "en" {
+				t.Fatalf("unexpected direct grant payload: %+v", reqs[0])
+			}
+		})
+	}
+}
+
+func TestManagerExpoFallbackAndBackendNotConfiguredHints(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+	const hostID = "0123456789abcdef0123456789abcdef"
+	apnsHex := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	fcmReg := "fcm_android_token_fallback:APA91bExample1234567890"
+	expoTok := "ExpoPush" + "Token[expo_fallback_1234]"
+
+	// Expo-only Relay Push Service: rejects direct apns:/fcm: with 503 BACKEND_NOT_CONFIGURED,
+	// accepts expo_token.
+	var mu sync.Mutex
+	var received []map[string]string
+	expoOnlySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		received = append(received, req)
+		mu.Unlock()
+		if req["expo_token"] == "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":"BACKEND_NOT_CONFIGURED"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"grant":"sealed_expo_grant","expires_at":"2026-12-31T00:00:00Z"}`))
+	}))
+	defer expoOnlySrv.Close()
+
+	teamhubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer teamhubSrv.Close()
+
+	client, err := api.NewClient(api.ClientConfig{
+		BaseURL:        teamhubSrv.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          "comp_" + "fallback_tok",
+		AllowPlainHTTP: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	host := config.HostProfile{
+		ID:             "host_expo_only",
+		PrimaryURL:     teamhubSrv.URL,
+		RelayHostID:    hostID,
+		PushServiceURL: expoOnlySrv.URL,
+		PushEnabled:    true,
+	}
+
+	// 1. With TokenExchanger: direct APNs hits 503 BACKEND_NOT_CONFIGURED, falls back to Exchanger -> Expo Push!
+	cfgStore1 := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	var exchangedRaw string
+	mgr1 := NewManager(Options{
+		ConfigStore: cfgStore1,
+		Provider:    &fakeProvider{token: apnsHex},
+		HTTPClient:  expoOnlySrv.Client(),
+		Exchanger: func(_ context.Context, kind TokenKind, rawToken string) (string, error) {
+			if kind != TokenKindAPNs {
+				return "", errors.New("unexpected kind")
+			}
+			exchangedRaw = rawToken
+			return expoTok, nil
+		},
+	})
+	defer mgr1.Close()
+
+	st, err := mgr1.SyncHostGrant(context.Background(), client, host, "en")
+	if err != nil {
+		t.Fatalf("fallback SyncHostGrant failed: %v", err)
+	}
+	if !st.GrantActive || st.Transport != TransportModeExpo || exchangedRaw != apnsHex {
+		t.Fatalf("expected Expo fallback grant, got st=%+v exchangedRaw=%q", st, exchangedRaw)
+	}
+	mu.Lock()
+	if len(received) != 2 || received[0]["token"] != "apns:"+apnsHex || received[1]["expo_token"] != expoTok {
+		mu.Unlock()
+		t.Fatalf("expected direct attempt then expo fallback, got %+v", received)
+	}
+	mu.Unlock()
+
+	// 2. Without TokenExchanger: 503 BACKEND_NOT_CONFIGURED surfaces typed error & localized EN/zh-Hans hints!
+	cfgStore2 := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	mgr2 := NewManager(Options{
+		ConfigStore: cfgStore2,
+		Provider:    &fakeProvider{token: fcmReg},
+		HTTPClient:  expoOnlySrv.Client(),
+	})
+	defer mgr2.Close()
+
+	st2, err := mgr2.SyncHostGrant(context.Background(), client, host, "zh-Hans")
+	if !errors.Is(err, ErrBackendNotConfigured) {
+		t.Fatalf("expected ErrBackendNotConfigured, got %v", err)
+	}
+	if st2.GrantActive || st2.LastErrorCode != ErrCodeBackendNotConfigured || st2.TokenKind != TokenKindFCM {
+		t.Fatalf("unexpected failed status: %+v", st2)
+	}
+	for _, lang := range []config.LanguagePreference{config.LanguageEN, config.LanguageZhHans} {
+		i18n.SetPreference(lang)
+		want := i18n.T("settings.push.err_backend_not_configured_fcm")
+		if got := PresentError(err); got != want {
+			t.Errorf("locale %s: PresentError = %q, want %q", lang, got, want)
+		}
+		if got := PresentStatusHint(st2); got != want {
+			t.Errorf("locale %s: PresentStatusHint = %q, want %q", lang, got, want)
+		}
+	}
+
+	// 3. Explicit manual Expo token still works directly against Expo-only Push Service!
+	if err := mgr2.SaveToken(expoTok); err != nil {
+		t.Fatalf("SaveToken: %v", err)
+	}
+	st3, err := mgr2.SyncHostGrant(context.Background(), client, host, "en")
+	if err != nil {
+		t.Fatalf("manual Expo SyncHostGrant: %v", err)
+	}
+	if !st3.GrantActive || st3.TokenKind != TokenKindExpo || st3.Transport != TransportModeExpo || st3.LastErrorCode != "" {
+		t.Fatalf("unexpected manual Expo status: %+v", st3)
+	}
+}
+
+func TestManagerDirectOnlyRejectsExpoWithClearLocalizedHint(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+	const hostID = "0123456789abcdef0123456789abcdef"
+	expoTok := "ExpoPush" + "Token[expo_rejected_5678]"
+
+	directOnlySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"code":"BACKEND_NOT_CONFIGURED"}}`))
+	}))
+	defer directOnlySrv.Close()
+
+	teamhubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer teamhubSrv.Close()
+
+	client, err := api.NewClient(api.ClientConfig{
+		BaseURL:        teamhubSrv.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          "comp_" + "direct_only_tok",
+		AllowPlainHTTP: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	mgr := NewManager(Options{
+		ConfigStore: cfgStore,
+		HTTPClient:  directOnlySrv.Client(),
+	})
+	defer mgr.Close()
+	_ = mgr.SaveToken(expoTok)
+
+	host := config.HostProfile{
+		ID:             "host_direct_only",
+		PrimaryURL:     teamhubSrv.URL,
+		RelayHostID:    hostID,
+		PushServiceURL: directOnlySrv.URL,
+		PushEnabled:    true,
+	}
+
+	st, err := mgr.SyncHostGrant(context.Background(), client, host, "en")
+	if !errors.Is(err, ErrBackendNotConfigured) {
+		t.Fatalf("expected ErrBackendNotConfigured for rejected Expo token, got %v", err)
+	}
+	for _, lang := range []config.LanguagePreference{config.LanguageEN, config.LanguageZhHans} {
+		i18n.SetPreference(lang)
+		want := i18n.T("settings.push.err_backend_not_configured_expo")
+		if got := PresentError(err); got != want {
+			t.Errorf("locale %s: PresentError(expo 503) = %q, want %q", lang, got, want)
+		}
+		if got := PresentStatusHint(st); got != want {
+			t.Errorf("locale %s: PresentStatusHint(expo 503) = %q, want %q", lang, got, want)
+		}
 	}
 }
