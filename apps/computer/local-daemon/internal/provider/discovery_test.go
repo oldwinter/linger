@@ -526,6 +526,31 @@ func TestGatewayDiagnosticsLeaveOutAnAntigravityThatIsNotInstalled(t *testing.T)
 	}
 }
 
+func TestGatewayDiagnosticsLeaveOutNotInstalledOptionalACPRuntimes(t *testing.T) {
+	codex := RuntimeDiagnostic{Type: "codex", Status: "ready"}
+	missingBYOR := []RuntimeDiagnostic{
+		{Type: "gemini", Status: "not_installed"},
+		{Type: "cursor", Status: "not_installed"},
+		{Type: "opencode", Status: "not_installed"},
+		{Type: "hermes", Status: "not_installed"},
+	}
+	input := append([]RuntimeDiagnostic{codex}, missingBYOR...)
+	if got := GatewayDiagnostics(input); len(got) != 1 || got[0].Type != "codex" {
+		t.Fatalf("missing BYOR runtimes were sent: %+v", got)
+	}
+	installedBYOR := []RuntimeDiagnostic{
+		codex,
+		{Type: "gemini", Status: "not_installed"},
+		{Type: "cursor", Status: "error"},
+		{Type: "opencode", Status: "ready"},
+		{Type: "hermes", Status: "authentication_required"},
+	}
+	got := GatewayDiagnostics(installedBYOR)
+	if len(got) != 4 {
+		t.Fatalf("installed BYOR runtimes = %d, want 4: %+v", len(got), got)
+	}
+}
+
 func TestNormalizeRuntimeModelsRetainsDefaultBeyondWireCap(t *testing.T) {
 	catalog := make([]native.ModelOption, 0, 500)
 	for i := range 500 {

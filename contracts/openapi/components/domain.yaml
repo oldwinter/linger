@@ -310,7 +310,7 @@ components:
           description: Active Operations the Computer reported at its last heartbeat; 0 while it is offline.
         runtimes:
           type: array
-          maxItems: 4
+          maxItems: 8
           description: Runtimes and models as the Computer last reported them, kept while it is offline so an Agent can be placed there.
           items:
             $ref: "#/components/schemas/LocalComputerRuntime"

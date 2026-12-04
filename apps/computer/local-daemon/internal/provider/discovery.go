@@ -842,13 +842,16 @@ func compareNumericVersions(a, b string) int {
 	return 0
 }
 
-// GatewayDiagnostics drops the Antigravity diagnostic when `agy` is not
-// installed. An Agent Service released before Antigravity support rejects a
-// runner.hello that names it, so a Computer without `agy` stays able to
-// connect to one. The control API keeps the full list.
+// GatewayDiagnostics drops optional ACP runtime diagnostics when their CLI is
+// not installed. An Agent Service released before a newer ACP runtime existed
+// rejects a runner.hello that names it, so a Computer without those CLIs stays
+// able to connect. The control API keeps the full list.
 func GatewayDiagnostics(observations []RuntimeDiagnostic) []RuntimeDiagnostic {
 	kept := slices.DeleteFunc(slices.Clone(observations), func(observation RuntimeDiagnostic) bool {
-		return observation.Type == "antigravity" && observation.Status == "not_installed"
+		if observation.Status != "not_installed" {
+			return false
+		}
+		return observation.Type == "antigravity" || native.IsBYORACPRuntime(observation.Type)
 	})
 	// The hello requires at least one diagnostic.
 	if len(kept) == 0 {
