@@ -27,7 +27,10 @@ linger-computer login
 Daemon. A server connection token from the Web app works too:
 `linger-computer login --token-stdin`. Then use `linger-computer daemon status`,
 `linger-computer runtime check <codex|claude|pi|antigravity>`, and `linger-computer doctor`;
-`linger-computer --help` lists every command.
+`linger-computer --help` lists every command. To keep the Daemon running across
+reboots or headless SSH logouts via macOS LaunchAgent or Linux systemd user
+services, run `linger-computer service install` (see
+[Always-On Daemon & Headless VPS Service](../../docs/headless-service.md)).
 
 ## Runtimes
 

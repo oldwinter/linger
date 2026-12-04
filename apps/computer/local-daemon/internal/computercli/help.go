@@ -161,6 +161,61 @@ Discover non-sensitive Bot files (SOUL.md, MEMORY.md, skills/*.md) without readi
 
 Require explicit --confirm after preview to emit a sanitized Linger Agent payload.
 `,
+	"service": `Usage:
+  linger-computer service <command> [options]
+
+Commands:
+  install                      Install and start the always-on OS daemon service
+  uninstall                    Stop, disable, and remove the OS daemon service
+  status                       Show installation, active status, PID, and headless readiness
+  restart                      Restart the installed OS daemon service
+`,
+	"service install": `Usage:
+  linger-computer service install [--dry-run] [--json] [--label <id>] [--force] [--state-dir <path>] [--binary <path>] [--keep-awake] [--config <path>]
+
+Install a user-level macOS LaunchAgent or Linux systemd user unit so the
+daemon starts automatically and restarts on failure. On Windows, --dry-run
+renders a Task Scheduler XML manifest.
+
+Options:
+  --dry-run                    Render and print the manifest without writing files or invoking the OS supervisor
+  --json                       Print machine-readable results
+  --label <id>                 Use a custom service identifier (validated reverse-DNS or slug)
+  --force                      Overwrite and reload an existing service definition
+  --state-dir <path>           Override the daemon state and log directory
+  --binary <path>              Override the linger-computer-daemon executable path
+  --keep-awake                 Wrap the macOS LaunchAgent with /usr/bin/caffeinate -i -s
+` + configOption + "\n",
+	"service uninstall": `Usage:
+  linger-computer service uninstall [--json] [--label <id>] [--config <path>]
+
+Stop, unload or disable, and remove the OS daemon service definition.
+Idempotent when the service is already removed.
+
+Options:
+  --json                       Print machine-readable results
+  --label <id>                 Target a custom service identifier
+` + configOption + "\n",
+	"service status": `Usage:
+  linger-computer service status [--json] [--label <id>] [--state-dir <path>] [--config <path>]
+
+Report installation status, unit path, active state, PID, restart policy, and
+Linux systemd lingering readiness (loginctl).
+
+Options:
+  --json                       Print machine-readable results
+  --label <id>                 Inspect a custom service identifier
+  --state-dir <path>           Override the daemon state directory
+` + configOption + "\n",
+	"service restart": `Usage:
+  linger-computer service restart [--json] [--label <id>] [--config <path>]
+
+Gracefully restart the installed OS daemon service.
+
+Options:
+  --json                       Print machine-readable results
+  --label <id>                 Target a custom service identifier
+` + configOption + "\n",
 	"version": `Usage:
   linger-computer version
 `,
@@ -177,6 +232,7 @@ Commands:
   daemon start|stop|restart    Manage the background daemon
   daemon status                Show the connection and runtime summary
   daemon logs [-f]             Show daemon logs
+  service install|status       Manage the always-on OS service
   runtime check [name]         Check Codex, Claude Code, Pi, and Antigravity
   runtime login <name>         Open a runtime here to sign in to it
   bot-import preview|apply     Safely preview and import OpenClaw/Hermes/Orca bots

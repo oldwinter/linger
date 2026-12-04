@@ -15,6 +15,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/control"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/serviceinstall"
 )
 
 // fakeClient stands in for the Daemon control API with the fields the TS
@@ -96,7 +97,11 @@ type fixture struct {
 	// herdr is the doctor's herdr line; empty means herdr is not installed.
 	herdr doctorCheck
 	// herdrCore is the doctor's herdr-core line; empty means hc is not installed.
-	herdrCore        doctorCheck
+	herdrCore doctorCheck
+	// serviceCheck is the doctor's optional service line; empty omits it in unrelated tests.
+	serviceCheck     doctorCheck
+	serviceRunner    serviceinstall.Runner
+	daemonBinaryPath string
 	started          []string
 	inspected        []string
 	stopped          []string
@@ -130,6 +135,7 @@ func newFixture(t *testing.T) *fixture {
 	f.deps = deps{
 		environment: map[string]string{}, goos: "darwin", workingDirectory: root, homeDirectory: f.home, hostName: "Test Mac",
 		stdin: strings.NewReader(""), stdout: &f.stdout, stderr: &f.stderr,
+		serviceRunner:    fixtureServiceRunner{f: f},
 		rawTerminal:      func() (func(), bool, error) { return nil, false, nil },
 		checkUserSession: func() error { return nil },
 		interruptible:    func(ctx context.Context) (context.Context, context.CancelFunc) { return context.WithCancel(ctx) },
@@ -164,6 +170,13 @@ func newFixture(t *testing.T) *fixture {
 		productRuntime:   func() doctorCheck { return productRuntimeCheck(productNodeVersion) },
 		inspectHerdr:     func(context.Context) (doctorCheck, bool) { return f.herdr, f.herdr.Name != "" },
 		inspectHerdrCore: func(context.Context) (doctorCheck, bool) { return f.herdrCore, f.herdrCore.Name != "" },
+		inspectService:   func(context.Context, string) (doctorCheck, bool) { return f.serviceCheck, f.serviceCheck.Name != "" },
+		resolveDaemonBinary: func(environment map[string]string) (string, error) {
+			if f.daemonBinaryPath != "" {
+				return f.daemonBinaryPath, nil
+			}
+			return daemonExecutable(environment)
+		},
 		readLogs: func(_ context.Context, request logRequest, output io.Writer) error {
 			f.logRequests = append(f.logRequests, request)
 			_, err := io.WriteString(output, "redacted log\n")
@@ -219,6 +232,17 @@ func (f *fixture) runContext(ctx context.Context, args ...string) int {
 func (f *fixture) clear() {
 	f.stdout.Reset()
 	f.stderr.Reset()
+}
+
+type fixtureServiceRunner struct {
+	f *fixture
+}
+
+func (r fixtureServiceRunner) Run(ctx context.Context, name string, args ...string) (serviceinstall.CommandResult, error) {
+	if r.f.serviceRunner == nil {
+		return serviceinstall.CommandResult{}, errors.New("unexpected OS service supervisor call in test fixture: " + name)
+	}
+	return r.f.serviceRunner.Run(ctx, name, args...)
 }
 
 func writeFile(t *testing.T, path, content string) {

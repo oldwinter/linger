@@ -17,6 +17,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/control"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/serviceinstall"
 )
 
 const maxTokenBytes = 64 * 1024
@@ -51,7 +52,14 @@ type deps struct {
 	inspectHerdr func(ctx context.Context) (check doctorCheck, ok bool)
 	// inspectHerdrCore reports herdr-core (hc) when it is installed; ok is false without it.
 	inspectHerdrCore func(ctx context.Context) (check doctorCheck, ok bool)
-	readLogs         func(ctx context.Context, request logRequest, output io.Writer) error
+	// inspectService reports the always-on OS service in doctor; when nil, doctor
+	// inspects the default platform unit path directly.
+	inspectService func(ctx context.Context, configPath string) (check doctorCheck, ok bool)
+	// serviceRunner executes launchctl/systemctl/loginctl for OS service commands.
+	serviceRunner serviceinstall.Runner
+	// resolveDaemonBinary locates linger-computer-daemon for service install.
+	resolveDaemonBinary func(environment map[string]string) (string, error)
+	readLogs            func(ctx context.Context, request logRequest, output io.Writer) error
 	// runInteractive runs a Runtime on the CLI's terminal for sign-in.
 	runInteractive        func(cmd *exec.Cmd) (int, error)
 	setup                 func(ctx context.Context, options setupOptions) (setupResult, error)
@@ -157,6 +165,13 @@ func (c *cli) execute(ctx context.Context, parsed command) (int, error) {
 				report.Checks = append(report.Checks, check)
 			}
 		}
+		if c.deps.inspectService != nil {
+			if check, ok := c.deps.inspectService(ctx, parsed.configPath); ok {
+				report.Checks = append(report.Checks, check)
+			}
+		} else if check, ok := inspectDaemonService(ctx, c.deps.goos, c.deps.homeDirectory, c.deps.environment, c.deps.serviceRunner, c.command); ok {
+			report.Checks = append(report.Checks, check)
+		}
 		report.OK = allPass(report.Checks)
 		if parsed.json {
 			c.out(marshalReport(report))
@@ -181,6 +196,8 @@ func (c *cli) execute(ctx context.Context, parsed command) (int, error) {
 		return code, nil
 	case "service-list", "service-start", "service-stop":
 		return c.executeService(ctx, parsed)
+	case "service-install", "service-uninstall", "service-status", "service-restart":
+		return c.executeOSService(ctx, parsed)
 	case "bot-import-preview", "bot-import-apply":
 		return c.executeBotImport(parsed)
 	}

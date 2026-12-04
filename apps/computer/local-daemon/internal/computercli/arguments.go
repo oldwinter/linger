@@ -53,6 +53,14 @@ type command struct {
 	importHomeDir     string
 	importCandidateID string
 	importConfirm     bool
+
+	// service install|uninstall|status|restart
+	serviceLabel     string
+	serviceStateDir  string
+	serviceBinary    string
+	serviceDryRun    bool
+	serviceForce     bool
+	serviceKeepAwake bool
 }
 
 type parseOptions struct {
@@ -64,7 +72,7 @@ type parseOptions struct {
 	commandName      string
 }
 
-var groups = map[string]bool{"auth": true, "bot-import": true, "daemon": true, "runtime": true}
+var groups = map[string]bool{"auth": true, "bot-import": true, "daemon": true, "runtime": true, "service": true}
 
 func isHelpFlag(value string) bool { return value == "help" || value == "--help" || value == "-h" }
 
@@ -304,6 +312,84 @@ func parseArguments(rawArgs []string, options parseOptions) (command, error) {
 			return command{}, newError(categoryUsage, "bot-import apply requires --candidate <id>")
 		}
 		parsed.name = "bot-import-apply"
+		return parsed, requireEmpty()
+	case "service install":
+		if len(passthrough) > 0 {
+			return command{}, unknown()
+		}
+		if parsed.json, err = removeFlag(&args, "--json"); err != nil {
+			return command{}, err
+		}
+		if parsed.serviceDryRun, err = removeFlag(&args, "--dry-run"); err != nil {
+			return command{}, err
+		}
+		if parsed.serviceForce, err = removeFlag(&args, "--force"); err != nil {
+			return command{}, err
+		}
+		if parsed.serviceKeepAwake, err = removeFlag(&args, "--keep-awake"); err != nil {
+			return command{}, err
+		}
+		if parsed.serviceLabel, err = removeOption(&args, "--label"); err != nil {
+			return command{}, err
+		}
+		stateDir, err := removeOption(&args, "--state-dir")
+		if err != nil {
+			return command{}, err
+		}
+		if stateDir != "" {
+			parsed.serviceStateDir = resolvePath(options.workingDirectory, stateDir)
+		}
+		binaryPath, err := removeOption(&args, "--binary")
+		if err != nil {
+			return command{}, err
+		}
+		if binaryPath != "" {
+			parsed.serviceBinary = resolvePath(options.workingDirectory, binaryPath)
+		}
+		parsed.name = "service-install"
+		return parsed, requireEmpty()
+	case "service uninstall":
+		if len(passthrough) > 0 {
+			return command{}, unknown()
+		}
+		if parsed.json, err = removeFlag(&args, "--json"); err != nil {
+			return command{}, err
+		}
+		if parsed.serviceLabel, err = removeOption(&args, "--label"); err != nil {
+			return command{}, err
+		}
+		parsed.name = "service-uninstall"
+		return parsed, requireEmpty()
+	case "service status":
+		if len(passthrough) > 0 {
+			return command{}, unknown()
+		}
+		if parsed.json, err = removeFlag(&args, "--json"); err != nil {
+			return command{}, err
+		}
+		if parsed.serviceLabel, err = removeOption(&args, "--label"); err != nil {
+			return command{}, err
+		}
+		stateDir, err := removeOption(&args, "--state-dir")
+		if err != nil {
+			return command{}, err
+		}
+		if stateDir != "" {
+			parsed.serviceStateDir = resolvePath(options.workingDirectory, stateDir)
+		}
+		parsed.name = "service-status"
+		return parsed, requireEmpty()
+	case "service restart":
+		if len(passthrough) > 0 {
+			return command{}, unknown()
+		}
+		if parsed.json, err = removeFlag(&args, "--json"); err != nil {
+			return command{}, err
+		}
+		if parsed.serviceLabel, err = removeOption(&args, "--label"); err != nil {
+			return command{}, err
+		}
+		parsed.name = "service-restart"
 		return parsed, requireEmpty()
 	}
 	return command{}, unknown()
