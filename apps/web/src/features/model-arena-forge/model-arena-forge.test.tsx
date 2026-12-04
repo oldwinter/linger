@@ -451,6 +451,14 @@ function renderPage(
 }
 
 describe("ModelArenaForgePage", () => {
+  it("does not render its own main landmark when nested inside SettingsLayout", () => {
+    const client = createFakeClient();
+    renderPage(client, "cyber_debate");
+
+    expect(screen.queryByRole("main")).toBeNull();
+    expect(document.querySelectorAll("main")).toHaveLength(0);
+  });
+
   it("runs a multi-round Cyber Debate and renders transcript plus Consensus vs Divergence synthesis", async () => {
     const client = createFakeClient();
     renderPage(client, "cyber_debate");

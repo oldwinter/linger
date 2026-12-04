@@ -294,6 +294,7 @@ export function QuickCreateLocalAgentDialog({
       >
         <div className="px-5 py-4">
           <QuickCreateGeneralAgent
+            embedded
             tenantId={tenantId}
             localTarget={target}
             onCreated={onClose}

@@ -1432,4 +1432,15 @@ describe("VoiceSettingsPage", () => {
     expect(disconnectDevice).not.toHaveBeenCalled();
     expect(window.localStorage.getItem(deviceStorageKey(tenantId))).toBeNull();
   });
+
+  it("does not render a nested main landmark inside SettingsLayout", async () => {
+    const fixture = setupFixture();
+    renderVoicePage(fixture);
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Voice" }),
+    ).toBeVisible();
+    expect(screen.queryByRole("main")).toBeNull();
+    expect(document.querySelectorAll("main")).toHaveLength(0);
+  });
 });
