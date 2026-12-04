@@ -1,7 +1,10 @@
+import { useState } from "react";
+
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import type { TeamHubApi } from "@/features/teamhub/teamhub-api";
 import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
 
 import type { HerdrCoreClient } from "./api";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
@@ -12,6 +15,7 @@ export interface HerdrCoreComputerDialogProps {
   readonly computerName: string;
   readonly isDesktopLocalComputer: boolean;
   readonly initialAddress?: string;
+  readonly tenantId?: string;
   readonly client?: HerdrCoreClient;
   readonly teamHubApi?: TeamHubApi;
   readonly onClose: () => void;
@@ -20,20 +24,29 @@ export interface HerdrCoreComputerDialogProps {
 /**
  * Lazy-loaded modal workbench launched from Settings › Computers and
  * Settings › System so opening those pages never loads herdr-core workbench
- * or xterm upfront.
+ * or xterm upfront. Supports expanding to a full-viewport workspace for
+ * comfortable diff reviews.
  */
 export function HerdrCoreComputerDialog({
   computerId,
   computerName,
   isDesktopLocalComputer,
   initialAddress,
+  tenantId,
   client,
   teamHubApi,
   onClose,
 }: HerdrCoreComputerDialogProps) {
   const t = useT();
+  const [fullscreen, setFullscreen] = useState(false);
+
   return (
     <ModalDialog
+      className={
+        fullscreen
+          ? "h-[calc(100dvh-24px)] !max-h-[calc(100dvh-24px)] w-[calc(100vw-24px)] max-w-none"
+          : undefined
+      }
       description={computerName}
       footer={
         <Button data-voice-close onClick={onClose} tone="secondary">
@@ -41,18 +54,26 @@ export function HerdrCoreComputerDialog({
         </Button>
       }
       onClose={onClose}
-      size="xl"
+      size={fullscreen ? undefined : "xl"}
       title={t(m.workbenchTitle)}
     >
-      <div className="h-[min(78vh,700px)] min-h-[380px] w-full">
+      <div
+        className={cn(
+          "min-h-[380px] w-full",
+          fullscreen ? "h-[calc(100dvh-156px)]" : "h-[min(78vh,700px)]",
+        )}
+      >
         <HerdrCoreWorkbench
           client={client}
           computerId={computerId}
           embedded
+          fullscreen={fullscreen}
           initialAddress={initialAddress}
           isDesktopLocalComputer={isDesktopLocalComputer}
           key={computerId}
+          onToggleFullscreen={() => setFullscreen((prev) => !prev)}
           teamHubApi={teamHubApi}
+          tenantId={tenantId}
         />
       </div>
     </ModalDialog>

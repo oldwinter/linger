@@ -1,0 +1,257 @@
+import type { components } from "@linger/wire-contracts/teamhub-public/types";
+import { queryOptions } from "@tanstack/react-query";
+
+import { teamHubData, type TeamHubApi } from "@/features/teamhub/teamhub-api";
+import { resolveTeamHubBaseUrl } from "@/features/teamhub/teamhub-base-url";
+import type { Message } from "@/i18n/messages";
+
+import { webhooksMessages as m } from "./webhooks.messages";
+
+export type WebhookAdapter = components["schemas"]["WebhookAdapter"];
+export type WebhookDelivery = components["schemas"]["WebhookDelivery"];
+export type WebhookDeliveryStatus =
+  components["schemas"]["WebhookDeliveryStatus"];
+export type WebhookEndpoint = components["schemas"]["WebhookEndpoint"];
+export type WebhookEndpointWithSecret =
+  components["schemas"]["WebhookEndpointWithSecret"];
+export type WebhookFilters = components["schemas"]["WebhookFilters"];
+export type WebhookWhereOp = components["schemas"]["WebhookWhereOp"];
+export type WebhookWhereRule = components["schemas"]["WebhookWhereRule"];
+export type WebhookCreateRequest =
+  components["schemas"]["WebhookCreateRequest"];
+export type WebhookUpdateRequest =
+  components["schemas"]["WebhookUpdateRequest"];
+
+export const WEBHOOK_ADAPTERS: readonly WebhookAdapter[] = [
+  "github",
+  "linear",
+  "sentry",
+  "pagerduty",
+  "stripe",
+  "standard",
+];
+
+export const WEBHOOK_WHERE_OPS: readonly WebhookWhereOp[] = [
+  "eq",
+  "neq",
+  "in",
+  "contains",
+  "exists",
+  "not_exists",
+];
+
+export const WEBHOOK_ADAPTER_LABELS: Record<WebhookAdapter, Message> = {
+  github: m.adapterGitHub,
+  linear: m.adapterLinear,
+  pagerduty: m.adapterPagerDuty,
+  sentry: m.adapterSentry,
+  standard: m.adapterStandard,
+  stripe: m.adapterStripe,
+};
+
+export const WEBHOOK_ADAPTER_SIGNATURE_HINTS: Record<WebhookAdapter, Message> =
+  {
+    github: m.signatureHintGitHub,
+    linear: m.signatureHintLinear,
+    pagerduty: m.signatureHintPagerDuty,
+    sentry: m.signatureHintSentry,
+    standard: m.signatureHintStandard,
+    stripe: m.signatureHintStripe,
+  };
+
+export const WEBHOOK_WHERE_OP_LABELS: Record<WebhookWhereOp, Message> = {
+  contains: m.filterOpContains,
+  eq: m.filterOpEq,
+  exists: m.filterOpExists,
+  in: m.filterOpIn,
+  neq: m.filterOpNeq,
+  not_exists: m.filterOpNotExists,
+};
+
+export const DEFAULT_RATE_LIMIT_PER_HOUR = 200;
+export const MIN_RATE_LIMIT_PER_HOUR = 1;
+export const MAX_RATE_LIMIT_PER_HOUR = 10_000;
+
+const PATH_SEGMENT_PATTERN = /^[A-Za-z0-9_-]{1,64}$/u;
+const MAX_PATH_DEPTH = 8;
+const MAX_PATH_LENGTH = 128;
+
+export function webhooksQueryKey(tenantId: string) {
+  return ["teamhub", tenantId, "webhooks"] as const;
+}
+
+export function webhookDeliveriesQueryKey(tenantId: string, hookId: string) {
+  return ["teamhub", tenantId, "webhooks", hookId, "deliveries"] as const;
+}
+
+export function webhooksListQueryOptions(api: TeamHubApi, tenantId: string) {
+  return queryOptions({
+    enabled: tenantId.length > 0,
+    queryFn: () =>
+      teamHubData(
+        api.GET("/v0/tenants/{tenantId}/webhooks", {
+          params: { path: { tenantId }, query: { limit: 100 } },
+        }),
+      ),
+    queryKey: webhooksQueryKey(tenantId),
+    retry: false,
+  });
+}
+
+export function webhookDeliveriesQueryOptions(
+  api: TeamHubApi,
+  tenantId: string,
+  hookId: string,
+) {
+  return queryOptions({
+    enabled: tenantId.length > 0 && hookId.length > 0,
+    queryFn: () =>
+      teamHubData(
+        api.GET("/v0/tenants/{tenantId}/webhooks/{hookId}/deliveries", {
+          params: { path: { hookId, tenantId }, query: { limit: 50 } },
+        }),
+      ),
+    queryKey: webhookDeliveriesQueryKey(tenantId, hookId),
+    retry: false,
+  });
+}
+
+/**
+ * Resolves a full inbound callback URL from the endpoint's relative
+ * `ingest_path` (e.g. `/hooks/v1/wh_...`).
+ */
+export function buildWebhookCallbackUrl(
+  ingestPath: string,
+  configuredBaseUrl?: string,
+): string {
+  const normalizedPath = ingestPath.startsWith("/")
+    ? ingestPath
+    : `/${ingestPath}`;
+  return new URL(
+    normalizedPath,
+    resolveTeamHubBaseUrl(configuredBaseUrl),
+  ).toString();
+}
+
+export function isValidFilterPath(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_PATH_LENGTH) return false;
+  const segments = trimmed.split(".");
+  if (segments.length === 0 || segments.length > MAX_PATH_DEPTH) return false;
+  return segments.every((segment) => PATH_SEGMENT_PATTERN.test(segment));
+}
+
+export interface WhereRuleDraft {
+  readonly id: string;
+  readonly path: string;
+  readonly op: WebhookWhereOp;
+  readonly valueText: string;
+}
+
+function scalarToDisplayString(value: unknown): string {
+  if (value === undefined || value === null) return "";
+  if (
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "boolean" ||
+    typeof value === "bigint"
+  ) {
+    return String(value);
+  }
+  return JSON.stringify(value);
+}
+
+export function formatRuleValueForDraft(rule: WebhookWhereRule): string {
+  if (rule.op === "exists" || rule.op === "not_exists") return "";
+  if (rule.op === "in") {
+    return (rule.values ?? []).map(scalarToDisplayString).join(", ");
+  }
+  return scalarToDisplayString(rule.value);
+}
+
+export function parseScalarInput(raw: string): string | number | boolean {
+  const trimmed = raw.trim();
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/u.test(trimmed)) {
+    const num = Number(trimmed);
+    if (Number.isFinite(num)) return num;
+  }
+  return trimmed;
+}
+
+export function whereRulesToDrafts(
+  rules: readonly WebhookWhereRule[] | undefined,
+): WhereRuleDraft[] {
+  return (rules ?? []).map((rule, index) => ({
+    id: `rule-${index}-${rule.path}`,
+    op: rule.op,
+    path: rule.path,
+    valueText: formatRuleValueForDraft(rule),
+  }));
+}
+
+export function formatWhereRuleSummary(rule: WebhookWhereRule): string {
+  if (rule.op === "exists") return `${rule.path} exists`;
+  if (rule.op === "not_exists") return `${rule.path} !exists`;
+  if (rule.op === "in") {
+    const list = (rule.values ?? []).map(scalarToDisplayString).join(", ");
+    return `${rule.path} in [${list}]`;
+  }
+  const opToken =
+    rule.op === "eq" ? "=" : rule.op === "neq" ? "!=" : "contains";
+  return `${rule.path} ${opToken} ${scalarToDisplayString(rule.value)}`;
+}
+
+export function deliveryStatusPresentation(status: WebhookDeliveryStatus): {
+  label: Message;
+  tone: "danger" | "info" | "neutral" | "success" | "warning";
+} {
+  switch (status) {
+    case "routed_subscription":
+      return { label: m.deliveryStatusRoutedSubscription, tone: "success" };
+    case "routed_proactive":
+      return { label: m.deliveryStatusRoutedProactive, tone: "success" };
+    case "routed_room":
+      return { label: m.deliveryStatusRoutedRoom, tone: "success" };
+    case "routed_once_wait":
+      return { label: m.deliveryStatusRoutedOnceWait, tone: "success" };
+    case "accepted":
+      return { label: m.deliveryStatusAccepted, tone: "info" };
+    case "filtered_out":
+      return { label: m.deliveryStatusFilteredOut, tone: "neutral" };
+    case "rate_limited":
+      return { label: m.deliveryStatusRateLimited, tone: "warning" };
+    case "disabled":
+      return { label: m.deliveryStatusDisabled, tone: "warning" };
+    case "signature_failed":
+      return { label: m.deliveryStatusSignatureFailed, tone: "danger" };
+    case "payload_invalid":
+      return { label: m.deliveryStatusPayloadInvalid, tone: "danger" };
+    case "delivery_failed":
+      return { label: m.deliveryStatusDeliveryFailed, tone: "danger" };
+  }
+}
+
+export function deliveryErrorHint(errorCode?: string): Message | null {
+  switch (errorCode) {
+    case "signature_invalid":
+      return m.deliveryErrorSignatureInvalid;
+    case "timestamp_replay":
+      return m.deliveryErrorTimestampReplay;
+    case "rate_limit_exceeded":
+      return m.deliveryErrorRateLimitExceeded;
+    case "webhook_disabled":
+      return m.deliveryErrorWebhookDisabled;
+    case "invalid_json_object":
+    case "event_build_failed":
+      return m.deliveryErrorInvalidJson;
+    case "room_delivery_failed":
+      return m.deliveryErrorRoomDeliveryFailed;
+    case "routing_error":
+    case "proactive_enqueue_failed":
+      return m.deliveryErrorRoutingError;
+    default:
+      return null;
+  }
+}

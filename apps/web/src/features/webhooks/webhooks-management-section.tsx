@@ -1,0 +1,958 @@
+import {
+  Activity01Icon,
+  Add01Icon,
+  Cancel01Icon,
+  ClipboardCopyIcon,
+  Delete02Icon,
+  Key01Icon,
+  PencilEdit01Icon,
+  RefreshIcon,
+  RotateClockwiseIcon,
+  Tick02Icon,
+  WebhookIcon,
+} from "@hugeicons/core-free-icons";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useParams } from "react-router";
+
+import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { Icon } from "@/components/ui/icon";
+import { Skeleton } from "@/components/ui/skeleton";
+import { StatusPill } from "@/components/ui/status-pill";
+import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { commonMessages } from "@/i18n/common.messages";
+import { useT } from "@/i18n/use-translation";
+import { writeClipboardText } from "@/lib/clipboard";
+import { cn } from "@/lib/cn";
+import { formatUpdatedAt } from "@/lib/date-format";
+
+import { WebhookDeliveriesPanel } from "./webhook-deliveries-panel";
+import {
+  WebhookFormDialog,
+  type WebhookAgentOption,
+  type WebhookRoomOption,
+} from "./webhook-form-dialog";
+import {
+  buildWebhookCallbackUrl,
+  formatWhereRuleSummary,
+  WEBHOOK_ADAPTER_LABELS,
+  WEBHOOK_ADAPTER_SIGNATURE_HINTS,
+  webhooksListQueryOptions,
+  webhooksQueryKey,
+  type WebhookCreateRequest,
+  type WebhookEndpoint,
+  type WebhookEndpointWithSecret,
+  type WebhookUpdateRequest,
+} from "./webhook-queries";
+import { webhooksMessages as m } from "./webhooks.messages";
+
+export interface WebhooksManagementSectionProps {
+  readonly tenantId?: string;
+  readonly searchQuery?: string;
+  readonly enabledOnly?: boolean;
+  readonly className?: string;
+}
+
+interface RevealedSecretState {
+  readonly reason: "created" | "rotated";
+  readonly endpoint: WebhookEndpoint;
+  readonly secret: string;
+}
+
+interface SectionNotice {
+  readonly tone: "success" | "danger";
+  readonly text: string;
+}
+
+const EMPTY_WEBHOOK_ENDPOINTS: readonly WebhookEndpoint[] = [];
+
+export function WebhooksManagementSection({
+  tenantId: explicitTenantId,
+  searchQuery = "",
+  enabledOnly = false,
+  className,
+}: WebhooksManagementSectionProps) {
+  const { client } = useTeamHubRuntime();
+  const queryClient = useQueryClient();
+  const t = useT();
+  const params = useParams<{ tenantId?: string }>();
+  const routeTenantId = explicitTenantId ?? params.tenantId;
+
+  const tenantsQuery = useQuery({
+    enabled: !routeTenantId,
+    queryFn: () => teamHubData(client.api.GET("/v0/tenants")),
+    queryKey: ["teamhub", "tenants", "webhooks-fallback"],
+    retry: false,
+    staleTime: 60_000,
+  });
+  const tenantId = routeTenantId ?? tenantsQuery.data?.items[0]?.id ?? "";
+
+  const webhooksQuery = useQuery(
+    webhooksListQueryOptions(client.api, tenantId),
+  );
+
+  const roomsQuery = useQuery({
+    enabled: tenantId.length > 0,
+    queryFn: () =>
+      teamHubData(
+        client.api.GET("/v0/tenants/{tenantId}/rooms", {
+          params: { path: { tenantId }, query: { limit: 100 } },
+        }),
+      ),
+    queryKey: ["teamhub", tenantId, "webhooks", "rooms"],
+    retry: false,
+    staleTime: 60_000,
+  });
+
+  const agentsQuery = useQuery({
+    enabled: tenantId.length > 0,
+    queryFn: () =>
+      teamHubData(
+        client.api.GET("/v0/tenants/{tenantId}/agents", {
+          params: { path: { tenantId }, query: { limit: 100 } },
+        }),
+      ),
+    queryKey: ["teamhub", tenantId, "webhooks", "agents"],
+    retry: false,
+    staleTime: 60_000,
+  });
+
+  const rooms = useMemo<readonly WebhookRoomOption[]>(
+    () =>
+      (roomsQuery.data?.items ?? []).map((room) => ({
+        id: room.id,
+        name: room.name,
+      })),
+    [roomsQuery.data?.items],
+  );
+
+  const agents = useMemo<readonly WebhookAgentOption[]>(
+    () =>
+      (agentsQuery.data?.items ?? []).map((agent) => ({
+        displayName: agent.actor.display_name,
+        id: agent.actor.id,
+      })),
+    [agentsQuery.data?.items],
+  );
+
+  const roomNameById = useMemo(
+    () => new Map(rooms.map((room) => [room.id, room.name])),
+    [rooms],
+  );
+  const agentNameById = useMemo(
+    () => new Map(agents.map((agent) => [agent.id, agent.displayName])),
+    [agents],
+  );
+
+  const [createOpen, setCreateOpen] = useState(false);
+  const [editingEndpoint, setEditingEndpoint] =
+    useState<WebhookEndpoint | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [revealedSecret, setRevealedSecret] =
+    useState<RevealedSecretState | null>(null);
+  const [rotatingEndpoint, setRotatingEndpoint] =
+    useState<WebhookEndpoint | null>(null);
+  const [rotateError, setRotateError] = useState<string | null>(null);
+  const [deletingEndpoint, setDeletingEndpoint] =
+    useState<WebhookEndpoint | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [expandedDeliveriesId, setExpandedDeliveriesId] = useState<
+    string | null
+  >(null);
+  const [copiedTarget, setCopiedTarget] = useState<string | null>(null);
+  const [notice, setNotice] = useState<SectionNotice | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  async function copyWithFeedback(key: string, value: string) {
+    try {
+      await writeClipboardText(value);
+      setCopiedTarget(key);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedTarget((current) => (current === key ? null : current));
+      }, 2000);
+    } catch {
+      setNotice({ text: t(commonMessages.copyFailed), tone: "danger" });
+    }
+  }
+
+  function replaceCachedEndpoint(updated: WebhookEndpoint) {
+    queryClient.setQueryData<{ items: WebhookEndpoint[] }>(
+      webhooksQueryKey(tenantId),
+      (current) => {
+        if (!current) return { items: [updated] };
+        const exists = current.items.some((item) => item.id === updated.id);
+        return {
+          items: exists
+            ? current.items.map((item) =>
+                item.id === updated.id ? updated : item,
+              )
+            : [updated, ...current.items],
+        };
+      },
+    );
+  }
+
+  const createMutation = useMutation({
+    mutationFn: (body: WebhookCreateRequest) =>
+      teamHubData<WebhookEndpointWithSecret>(
+        client.api.POST("/v0/tenants/{tenantId}/webhooks", {
+          body,
+          params: { path: { tenantId } },
+        }),
+      ),
+    onError: (error) => {
+      setFormError(error instanceof Error ? error.message : t(m.actionFailed));
+    },
+    onSuccess: (created) => {
+      replaceCachedEndpoint(created.endpoint);
+      setCreateOpen(false);
+      setFormError(null);
+      setNotice(null);
+      setRevealedSecret({
+        endpoint: created.endpoint,
+        reason: "created",
+        secret: created.secret,
+      });
+    },
+  });
+
+  const updateMutation = useMutation({
+    mutationFn: (input: {
+      hookId: string;
+      body: WebhookUpdateRequest;
+      noticeText: string;
+    }) =>
+      teamHubData<WebhookEndpoint>(
+        client.api.PATCH("/v0/tenants/{tenantId}/webhooks/{hookId}", {
+          body: input.body,
+          params: { path: { hookId: input.hookId, tenantId } },
+        }),
+      ).then((endpoint) => ({ endpoint, noticeText: input.noticeText })),
+    onError: (error) => {
+      const message =
+        error instanceof Error ? error.message : t(m.actionFailed);
+      if (editingEndpoint) {
+        setFormError(message);
+      } else {
+        setNotice({ text: message, tone: "danger" });
+      }
+    },
+    onSuccess: ({ endpoint, noticeText }) => {
+      replaceCachedEndpoint(endpoint);
+      setEditingEndpoint(null);
+      setFormError(null);
+      setNotice({ text: noticeText, tone: "success" });
+    },
+  });
+
+  const rotateMutation = useMutation({
+    mutationFn: (hookId: string) =>
+      teamHubData<WebhookEndpointWithSecret>(
+        client.api.POST(
+          "/v0/tenants/{tenantId}/webhooks/{hookId}/rotate-secret",
+          {
+            params: { path: { hookId, tenantId } },
+          },
+        ),
+      ),
+    onError: (error) => {
+      setRotateError(
+        error instanceof Error ? error.message : t(m.actionFailed),
+      );
+    },
+    onSuccess: (rotated) => {
+      replaceCachedEndpoint(rotated.endpoint);
+      setRotatingEndpoint(null);
+      setRotateError(null);
+      setNotice(null);
+      setRevealedSecret({
+        endpoint: rotated.endpoint,
+        reason: "rotated",
+        secret: rotated.secret,
+      });
+    },
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: (hookId: string) =>
+      teamHubDone(
+        client.api.DELETE("/v0/tenants/{tenantId}/webhooks/{hookId}", {
+          params: { path: { hookId, tenantId } },
+        }),
+      ).then(() => hookId),
+    onError: (error) => {
+      setDeleteError(
+        error instanceof Error ? error.message : t(m.actionFailed),
+      );
+    },
+    onSuccess: (deletedId) => {
+      queryClient.setQueryData<{ items: WebhookEndpoint[] }>(
+        webhooksQueryKey(tenantId),
+        (current) =>
+          current
+            ? { items: current.items.filter((item) => item.id !== deletedId) }
+            : { items: [] },
+      );
+      setDeletingEndpoint(null);
+      setDeleteError(null);
+      setExpandedDeliveriesId((current) =>
+        current === deletedId ? null : current,
+      );
+      setRevealedSecret((current) =>
+        current?.endpoint.id === deletedId ? null : current,
+      );
+      setNotice({ text: t(m.webhookDeletedNotice), tone: "success" });
+    },
+  });
+
+  const allEndpoints = webhooksQuery.data?.items ?? EMPTY_WEBHOOK_ENDPOINTS;
+  const normalizedSearch = searchQuery.trim().toLowerCase();
+  const visibleEndpoints = useMemo(
+    () =>
+      allEndpoints.filter((endpoint) => {
+        if (enabledOnly && !endpoint.enabled) return false;
+        if (!normalizedSearch) return true;
+        const roomName = endpoint.target_room_id
+          ? (roomNameById.get(endpoint.target_room_id) ?? "")
+          : "";
+        const agentName = endpoint.target_agent_id
+          ? (agentNameById.get(endpoint.target_agent_id) ?? "")
+          : "";
+        return (
+          endpoint.name.toLowerCase().includes(normalizedSearch) ||
+          endpoint.adapter.toLowerCase().includes(normalizedSearch) ||
+          endpoint.ingest_path.toLowerCase().includes(normalizedSearch) ||
+          roomName.toLowerCase().includes(normalizedSearch) ||
+          agentName.toLowerCase().includes(normalizedSearch)
+        );
+      }),
+    [agentNameById, allEndpoints, enabledOnly, normalizedSearch, roomNameById],
+  );
+
+  function renderRoutingTarget(endpoint: WebhookEndpoint): string {
+    const roomLabel = endpoint.target_room_id
+      ? (roomNameById.get(endpoint.target_room_id) ?? endpoint.target_room_id)
+      : "";
+    const agentLabel = endpoint.target_agent_id
+      ? (agentNameById.get(endpoint.target_agent_id) ??
+        endpoint.target_agent_id)
+      : "";
+    if (roomLabel && agentLabel) {
+      return t(m.routingTargetRoomAndAgent, {
+        agent: agentLabel,
+        room: roomLabel,
+      });
+    }
+    if (roomLabel) {
+      return t(m.routingTargetRoom, { room: roomLabel });
+    }
+    if (agentLabel) {
+      return t(m.routingTargetAgent, { agent: agentLabel });
+    }
+    return t(m.routingPipelineDefault);
+  }
+
+  return (
+    <section
+      aria-label={t(m.sectionTitle)}
+      className={cn("flex flex-col gap-4", className)}
+      data-testid="webhooks-management-section"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <h2 className="text-base font-semibold text-foreground">
+            {t(m.sectionTitle)}
+          </h2>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            {t(m.sectionSubtitle)}
+          </p>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <Button
+            aria-label={t(m.refresh)}
+            loading={webhooksQuery.isFetching}
+            onClick={() => void webhooksQuery.refetch()}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            <Icon icon={RefreshIcon} size={13} />
+            <span>{t(m.refresh)}</span>
+          </Button>
+          <Button
+            data-testid="webhooks-create-btn"
+            disabled={!tenantId}
+            onClick={() => {
+              setFormError(null);
+              setCreateOpen(true);
+            }}
+            size="compact"
+            tone="primary"
+            type="button"
+          >
+            <Icon icon={Add01Icon} size={13} />
+            <span>{t(m.newWebhook)}</span>
+          </Button>
+        </div>
+      </div>
+
+      {/* One-time signing secret banner shown after creation or secret rotation */}
+      {revealedSecret ? (
+        <div
+          className="flex flex-col gap-2.5 rounded-xl border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] p-4 text-xs text-[var(--app-status-warning-text)]"
+          data-testid="webhook-secret-reveal-banner"
+          role="status"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2">
+              <Icon className="mt-0.5 shrink-0" icon={Key01Icon} size={15} />
+              <div>
+                <h3 className="text-sm font-semibold">
+                  {revealedSecret.reason === "created"
+                    ? t(m.secretBannerTitleCreated)
+                    : t(m.secretBannerTitleRotated)}
+                </h3>
+                <p className="mt-0.5 text-xs opacity-90">
+                  {t(m.secretBannerWarning)}
+                </p>
+              </div>
+            </div>
+            <Button
+              onClick={() => setRevealedSecret(null)}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {t(m.dismissSecret)}
+            </Button>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <div className="flex flex-col gap-1">
+              <span className="text-[11px] font-medium">
+                {t(m.callbackUrlLabel)}
+              </span>
+              <div className="flex items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1.5 text-foreground">
+                <code className="min-w-0 flex-1 truncate font-mono text-xs select-all">
+                  {buildWebhookCallbackUrl(revealedSecret.endpoint.ingest_path)}
+                </code>
+                <Button
+                  onClick={() =>
+                    void copyWithFeedback(
+                      `banner-url:${revealedSecret.endpoint.id}`,
+                      buildWebhookCallbackUrl(
+                        revealedSecret.endpoint.ingest_path,
+                      ),
+                    )
+                  }
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  <Icon
+                    icon={
+                      copiedTarget ===
+                      `banner-url:${revealedSecret.endpoint.id}`
+                        ? Tick02Icon
+                        : ClipboardCopyIcon
+                    }
+                    size={12}
+                  />
+                  <span>
+                    {copiedTarget === `banner-url:${revealedSecret.endpoint.id}`
+                      ? t(m.copiedUrl)
+                      : t(m.copyUrl)}
+                  </span>
+                </Button>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <span className="text-[11px] font-medium">
+                {t(m.secretLabel)}
+              </span>
+              <div className="flex items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1.5 text-foreground">
+                <code
+                  className="min-w-0 flex-1 truncate font-mono text-xs select-all"
+                  data-testid="webhook-revealed-secret-value"
+                >
+                  {revealedSecret.secret}
+                </code>
+                <Button
+                  data-testid="webhook-copy-secret-btn"
+                  onClick={() =>
+                    void copyWithFeedback(
+                      `banner-secret:${revealedSecret.endpoint.id}`,
+                      revealedSecret.secret,
+                    )
+                  }
+                  size="compact"
+                  tone="primary"
+                  type="button"
+                >
+                  <Icon
+                    icon={
+                      copiedTarget ===
+                      `banner-secret:${revealedSecret.endpoint.id}`
+                        ? Tick02Icon
+                        : ClipboardCopyIcon
+                    }
+                    size={12}
+                  />
+                  <span>
+                    {copiedTarget ===
+                    `banner-secret:${revealedSecret.endpoint.id}`
+                      ? t(m.copiedSecret)
+                      : t(m.copySecret)}
+                  </span>
+                </Button>
+              </div>
+            </div>
+          </div>
+
+          <p className="text-[11px] opacity-90">
+            {t(
+              WEBHOOK_ADAPTER_SIGNATURE_HINTS[revealedSecret.endpoint.adapter],
+            )}
+          </p>
+        </div>
+      ) : null}
+
+      {notice ? (
+        <div
+          className={cn(
+            "flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs",
+            notice.tone === "success"
+              ? "border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] text-[var(--app-status-success-text)]"
+              : "border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] text-[var(--app-status-danger-text)]",
+          )}
+          role={notice.tone === "danger" ? "alert" : "status"}
+        >
+          <span className="min-w-0 flex-1 break-words">{notice.text}</span>
+          <button
+            aria-label={t(commonMessages.close)}
+            className="shrink-0 rounded p-0.5 opacity-80 hover:opacity-100"
+            data-voice-close
+            onClick={() => setNotice(null)}
+            type="button"
+          >
+            <Icon icon={Cancel01Icon} size={12} />
+          </button>
+        </div>
+      ) : null}
+
+      {(!tenantId && tenantsQuery.isPending) || webhooksQuery.isPending ? (
+        <div
+          aria-busy="true"
+          aria-label={t(m.loadingWebhooks)}
+          className="flex flex-col gap-3"
+          role="status"
+        >
+          <Skeleton className="h-28 w-full rounded-xl" />
+          <Skeleton className="h-28 w-full rounded-xl" />
+        </div>
+      ) : webhooksQuery.error ? (
+        <div
+          className="flex flex-col items-center gap-3 rounded-xl border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-4 py-8 text-center"
+          role="alert"
+        >
+          <p className="text-sm text-[var(--app-status-danger-text)]">
+            {webhooksQuery.error instanceof Error
+              ? webhooksQuery.error.message
+              : t(m.webhooksUnavailable)}
+          </p>
+          <Button
+            onClick={() => void webhooksQuery.refetch()}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {t(commonMessages.retry)}
+          </Button>
+        </div>
+      ) : allEndpoints.length === 0 ? (
+        <div className="flex flex-col items-center gap-2.5 rounded-xl border border-dashed border-border bg-muted/15 px-6 py-12 text-center">
+          <span className="grid size-10 place-items-center rounded-xl bg-muted text-muted-foreground">
+            <Icon icon={WebhookIcon} size={20} />
+          </span>
+          <h3 className="text-sm font-semibold text-foreground">
+            {t(m.emptyTitle)}
+          </h3>
+          <p className="max-w-md text-xs text-muted-foreground">
+            {t(m.emptyBody)}
+          </p>
+          <Button
+            className="mt-1"
+            onClick={() => {
+              setFormError(null);
+              setCreateOpen(true);
+            }}
+            size="compact"
+            tone="primary"
+            type="button"
+          >
+            <Icon icon={Add01Icon} size={13} />
+            <span>{t(m.createFirstWebhook)}</span>
+          </Button>
+        </div>
+      ) : visibleEndpoints.length === 0 ? (
+        <p
+          className="py-10 text-center text-sm text-muted-foreground"
+          role="status"
+        >
+          {enabledOnly && !normalizedSearch
+            ? t(m.noEnabledWebhooks)
+            : t(m.noMatchingWebhooks)}
+        </p>
+      ) : (
+        <div className="flex flex-col gap-3">
+          {visibleEndpoints.map((endpoint) => {
+            const callbackUrl = buildWebhookCallbackUrl(endpoint.ingest_path);
+            const urlCopyKey = `url:${endpoint.id}`;
+            const whereRules = endpoint.filters.where ?? [];
+            const pickFields = endpoint.filters.pick ?? [];
+            const deliveriesOpen = expandedDeliveriesId === endpoint.id;
+            const togglingThis =
+              updateMutation.isPending &&
+              updateMutation.variables?.hookId === endpoint.id;
+
+            return (
+              <article
+                className="rounded-xl border border-border bg-card p-4 transition-colors"
+                data-testid={`webhook-card-${endpoint.id}`}
+                key={endpoint.id}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="truncate text-sm font-semibold text-foreground">
+                        {endpoint.name}
+                      </h3>
+                      <StatusPill
+                        tone={endpoint.enabled ? "success" : "neutral"}
+                      >
+                        {endpoint.enabled
+                          ? t(m.statusEnabled)
+                          : t(m.statusDisabled)}
+                      </StatusPill>
+                      <span className="rounded-md border border-border bg-muted/50 px-1.5 py-0.5 text-[11px] font-medium text-foreground">
+                        {t(WEBHOOK_ADAPTER_LABELS[endpoint.adapter])}
+                      </span>
+                      <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                        {t(m.secretEpochBadge, {
+                          epoch: endpoint.secret_epoch,
+                        })}
+                      </span>
+                      <span className="text-[11px] text-muted-foreground tabular-nums">
+                        {t(m.rateLimitSummary, {
+                          count: endpoint.rate_limit_per_hour,
+                        })}
+                      </span>
+                    </div>
+
+                    <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                      <span>{renderRoutingTarget(endpoint)}</span>
+                      <span>
+                        {whereRules.length > 0
+                          ? t(m.filterRulesCount, { count: whereRules.length })
+                          : t(m.filterRulesEmpty)}
+                      </span>
+                      {pickFields.length > 0 ? (
+                        <span>
+                          {t(m.pickFieldsCount, { count: pickFields.length })}
+                        </span>
+                      ) : null}
+                      {endpoint.filters.subject_from ? (
+                        <span className="font-mono text-[11px]">
+                          {t(m.subjectFromLabel, {
+                            path: endpoint.filters.subject_from,
+                          })}
+                        </span>
+                      ) : null}
+                      <span className="text-[11px]">
+                        {t(m.updatedLabel, {
+                          when: formatUpdatedAt(endpoint.updated_at),
+                        })}
+                      </span>
+                    </div>
+                  </div>
+
+                  <label className="inline-flex shrink-0 cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                    <span className="sr-only">
+                      {t(m.toggleEnabledLabel, { name: endpoint.name })}
+                    </span>
+                    <input
+                      aria-label={t(m.toggleEnabledLabel, {
+                        name: endpoint.name,
+                      })}
+                      checked={endpoint.enabled}
+                      className="agent-connector-switch"
+                      disabled={togglingThis}
+                      onChange={(event) => {
+                        const nextEnabled = event.target.checked;
+                        updateMutation.mutate({
+                          body: { enabled: nextEnabled },
+                          hookId: endpoint.id,
+                          noticeText: nextEnabled
+                            ? t(m.webhookEnabledNotice)
+                            : t(m.webhookDisabledNotice),
+                        });
+                      }}
+                      role="switch"
+                      type="checkbox"
+                    />
+                  </label>
+                </div>
+
+                {/* Callback URL bar */}
+                <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/30 px-2.5 py-1.5">
+                  <span className="shrink-0 text-[11px] font-medium text-muted-foreground">
+                    {t(m.callbackUrlLabel)}
+                  </span>
+                  <code className="min-w-0 flex-1 truncate font-mono text-xs text-foreground select-all">
+                    {callbackUrl}
+                  </code>
+                  <Button
+                    data-testid={`webhook-copy-url-${endpoint.id}`}
+                    onClick={() =>
+                      void copyWithFeedback(urlCopyKey, callbackUrl)
+                    }
+                    size="compact"
+                    tone="secondary"
+                    type="button"
+                  >
+                    <Icon
+                      icon={
+                        copiedTarget === urlCopyKey
+                          ? Tick02Icon
+                          : ClipboardCopyIcon
+                      }
+                      size={12}
+                    />
+                    <span>
+                      {copiedTarget === urlCopyKey
+                        ? t(m.copiedUrl)
+                        : t(m.copyUrl)}
+                    </span>
+                  </Button>
+                </div>
+
+                {/* Active declarative routing rules preview with quick-remove */}
+                {whereRules.length > 0 ? (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                    {whereRules.map((rule, ruleIdx) => (
+                      <span
+                        className="inline-flex items-center gap-1 rounded-md border border-border bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-foreground"
+                        key={`${rule.path}-${rule.op}-${ruleIdx}`}
+                      >
+                        <span>{formatWhereRuleSummary(rule)}</span>
+                        <button
+                          aria-label={t(m.removeRule, { path: rule.path })}
+                          className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                          data-voice-risk="never"
+                          disabled={togglingThis}
+                          onClick={() => {
+                            const nextRules = whereRules.filter(
+                              (_, idx) => idx !== ruleIdx,
+                            );
+                            updateMutation.mutate({
+                              body: {
+                                filters: {
+                                  ...(nextRules.length > 0
+                                    ? { where: nextRules }
+                                    : {}),
+                                  ...(pickFields.length > 0
+                                    ? { pick: pickFields }
+                                    : {}),
+                                  ...(endpoint.filters.subject_from
+                                    ? {
+                                        subject_from:
+                                          endpoint.filters.subject_from,
+                                      }
+                                    : {}),
+                                },
+                              },
+                              hookId: endpoint.id,
+                              noticeText: t(m.ruleRemovedNotice),
+                            });
+                          }}
+                          type="button"
+                        >
+                          <Icon icon={Cancel01Icon} size={10} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+
+                {/* Endpoint management actions */}
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      onClick={() => {
+                        setFormError(null);
+                        setEditingEndpoint(endpoint);
+                      }}
+                      size="compact"
+                      tone="secondary"
+                      type="button"
+                    >
+                      <Icon icon={PencilEdit01Icon} size={12} />
+                      <span>{t(m.editWebhook)}</span>
+                    </Button>
+                    <Button
+                      aria-expanded={deliveriesOpen}
+                      data-testid={`webhook-deliveries-toggle-${endpoint.id}`}
+                      data-voice-close
+                      onClick={() =>
+                        setExpandedDeliveriesId((current) =>
+                          current === endpoint.id ? null : endpoint.id,
+                        )
+                      }
+                      size="compact"
+                      tone="secondary"
+                      type="button"
+                    >
+                      <Icon icon={Activity01Icon} size={12} />
+                      <span>
+                        {deliveriesOpen
+                          ? t(m.hideDeliveries)
+                          : t(m.viewDeliveries)}
+                      </span>
+                    </Button>
+                    <Button
+                      data-testid={`webhook-rotate-${endpoint.id}`}
+                      onClick={() => {
+                        setRotateError(null);
+                        setRotatingEndpoint(endpoint);
+                      }}
+                      size="compact"
+                      tone="secondary"
+                      type="button"
+                    >
+                      <Icon icon={RotateClockwiseIcon} size={12} />
+                      <span>{t(m.rotateSecret)}</span>
+                    </Button>
+                  </div>
+
+                  <Button
+                    data-testid={`webhook-delete-${endpoint.id}`}
+                    data-voice-risk="never"
+                    onClick={() => {
+                      setDeleteError(null);
+                      setDeletingEndpoint(endpoint);
+                    }}
+                    size="compact"
+                    tone="danger"
+                    type="button"
+                  >
+                    <Icon icon={Delete02Icon} size={12} />
+                    <span>{t(m.deleteWebhook)}</span>
+                  </Button>
+                </div>
+
+                {deliveriesOpen ? (
+                  <WebhookDeliveriesPanel
+                    api={client.api}
+                    hookId={endpoint.id}
+                    tenantId={tenantId}
+                  />
+                ) : null}
+              </article>
+            );
+          })}
+        </div>
+      )}
+
+      {createOpen ? (
+        <WebhookFormDialog
+          agents={agents}
+          api={client.api}
+          error={formError}
+          key="create-webhook"
+          onClose={() => {
+            setCreateOpen(false);
+            setFormError(null);
+          }}
+          onCreate={(body) => createMutation.mutate(body)}
+          pending={createMutation.isPending}
+          rooms={rooms}
+          tenantId={tenantId}
+        />
+      ) : null}
+
+      {editingEndpoint ? (
+        <WebhookFormDialog
+          agents={agents}
+          api={client.api}
+          editing={editingEndpoint}
+          error={formError}
+          key={editingEndpoint.id}
+          onClose={() => {
+            setEditingEndpoint(null);
+            setFormError(null);
+          }}
+          onUpdate={(hookId, body) =>
+            updateMutation.mutate({
+              body,
+              hookId,
+              noticeText: t(m.webhookUpdatedNotice),
+            })
+          }
+          pending={updateMutation.isPending}
+          rooms={rooms}
+          tenantId={tenantId}
+        />
+      ) : null}
+
+      {rotatingEndpoint ? (
+        <ConfirmDialog
+          confirmLabel={t(m.rotateConfirmAction)}
+          confirmTone="danger"
+          description={t(m.rotateConfirmDescription, {
+            name: rotatingEndpoint.name,
+          })}
+          error={rotateError}
+          onCancel={() => {
+            setRotatingEndpoint(null);
+            setRotateError(null);
+          }}
+          onConfirm={() => rotateMutation.mutate(rotatingEndpoint.id)}
+          pending={rotateMutation.isPending}
+          title={t(m.rotateConfirmTitle)}
+        />
+      ) : null}
+
+      {deletingEndpoint ? (
+        <ConfirmDialog
+          confirmLabel={t(m.deleteConfirmAction)}
+          confirmTone="danger"
+          description={t(m.deleteConfirmDescription, {
+            name: deletingEndpoint.name,
+          })}
+          error={deleteError}
+          onCancel={() => {
+            setDeletingEndpoint(null);
+            setDeleteError(null);
+          }}
+          onConfirm={() => deleteMutation.mutate(deletingEndpoint.id)}
+          pending={deleteMutation.isPending}
+          title={t(m.deleteConfirmTitle)}
+        />
+      ) : null}
+    </section>
+  );
+}

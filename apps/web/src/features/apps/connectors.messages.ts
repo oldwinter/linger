@@ -193,6 +193,12 @@ export const connectorMessages = defineMessages("connectors", {
   // Web search backends, beside the app groups. Backend names, descriptions
   // and free tier text come from TeamHub.
   filterWebSearch: "Web search",
+  filterWebhooks: "Webhooks",
+  loadingWebhooks: "Loading webhooks…",
+  webhooksShortcutTitle: "Inbound Webhooks",
+  webhooksShortcutSummary:
+    "Receive signed GitHub, Linear, Sentry, PagerDuty, Stripe, or custom webhook events.",
+  openWebhooks: "Manage webhooks",
   loadingWebSearch: "Loading web search...",
   defaultBackend: "Default",
   searchKeyRejected: "Key rejected",

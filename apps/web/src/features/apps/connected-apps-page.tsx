@@ -1,7 +1,17 @@
-import { Cancel01Icon, Search01Icon } from "@hugeicons/core-free-icons";
+import {
+  Cancel01Icon,
+  Search01Icon,
+  WebhookIcon,
+} from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import { DesktopBarTitle } from "@/app/desktop-frame";
-import { type MouseEvent, type ReactNode, useState } from "react";
+import {
+  lazy,
+  type MouseEvent,
+  type ReactNode,
+  Suspense,
+  useState,
+} from "react";
 import { useSearchParams } from "react-router";
 
 import { ActionMenu } from "@/components/ui/action-menu";
@@ -30,6 +40,7 @@ import {
   appSummary,
   groupCatalogApps,
   WEB_SEARCH_FILTER,
+  WEBHOOKS_FILTER,
 } from "./app-groups";
 import {
   AppManageDialog,
@@ -54,6 +65,23 @@ import {
 import { WebSearchSection } from "./web-search-connectors";
 
 const APP_GRID_CLASS = "grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3";
+
+// Lazy-loaded so opening Connected Apps does not pull the webhooks management
+// chunk into the initial bundle until the user opens the Webhooks tab.
+const LazyWebhooksManagementSection = lazy(() =>
+  import("@/features/webhooks/webhooks-management-section").then((module) => ({
+    default: module.WebhooksManagementSection,
+  })),
+);
+
+function matchesWebhooksShortcutQuery(normalizedQuery: string): boolean {
+  if (!normalizedQuery) return false;
+  return (
+    "webhooks".includes(normalizedQuery) ||
+    "inbound webhook".includes(normalizedQuery) ||
+    normalizedQuery.includes("webhook")
+  );
+}
 
 function stopCardClick(event: MouseEvent) {
   event.stopPropagation();
@@ -106,11 +134,12 @@ export function ConnectedAppsPage() {
     );
   });
   // One filter row: "all" shows every section, a group id shows that group's
-  // apps, and Web search shows the search backends.
+  // apps, Web search shows the search backends, and Webhooks opens inbound webhooks.
   const filters = [
     { id: "all", label: t(m.filterAll) },
     ...groups.map(({ group }) => ({ id: group.id, label: t(group.title) })),
     { id: WEB_SEARCH_FILTER.id, label: t(WEB_SEARCH_FILTER.label) },
+    { id: WEBHOOKS_FILTER.id, label: t(WEBHOOKS_FILTER.label) },
   ];
   const activeGroupEntry = requestedTab
     ? groups.find((entry) => entry.group.id === requestedTab)
@@ -118,10 +147,13 @@ export function ConnectedAppsPage() {
   const effectiveFilter =
     requestedTab === WEB_SEARCH_FILTER.id
       ? WEB_SEARCH_FILTER.id
-      : activeGroupEntry
-        ? activeGroupEntry.group.id
-        : "all";
+      : requestedTab === WEBHOOKS_FILTER.id
+        ? WEBHOOKS_FILTER.id
+        : activeGroupEntry
+          ? activeGroupEntry.group.id
+          : "all";
   const searchFilter = effectiveFilter === WEB_SEARCH_FILTER.id;
+  const webhooksFilter = effectiveFilter === WEBHOOKS_FILTER.id;
   const trimmedQuery = searchQuery.trim();
   const normalizedQuery = trimmedQuery.toLowerCase();
   const hasSearch = normalizedQuery.length > 0;
@@ -156,13 +188,20 @@ export function ConnectedAppsPage() {
   // DuckDuckGo needs no key, so Connected only always keeps the section;
   // when searching across All, hide Web search if no backend matches.
   const showSearch =
-    searchFilter ||
-    (effectiveFilter === "all" && (!hasSearch || searchBackends.length > 0));
+    !webhooksFilter &&
+    (searchFilter ||
+      (effectiveFilter === "all" && (!hasSearch || searchBackends.length > 0)));
   const showDirectGoogle =
+    !webhooksFilter &&
     !searchFilter &&
     !connectedOnly &&
     (effectiveFilter === "all" || effectiveFilter === "mail-calendar") &&
     (!hasSearch || matchesGoogleDirectQuery(normalizedQuery));
+  const showWebhooksShortcut =
+    !webhooksFilter &&
+    effectiveFilter === "all" &&
+    hasSearch &&
+    matchesWebhooksShortcutQuery(normalizedQuery);
   const emptySearchTab =
     searchFilter &&
     hasSearch &&
@@ -170,9 +209,10 @@ export function ConnectedAppsPage() {
     !webSearch.error &&
     searchBackends.length === 0;
   const showApps =
+    !webhooksFilter &&
     !searchFilter &&
     (selectedGroupApps !== undefined ||
-      !showSearch ||
+      (!showSearch && !showWebhooksShortcut) ||
       !filteredApps ||
       filteredApps.length > 0);
   const emptyMessage = hasSearch
@@ -436,6 +476,51 @@ export function ConnectedAppsPage() {
             ) : null}
             {showDirectGoogle ? (
               <GoogleDirectOAuthSection className="mt-7" />
+            ) : null}
+            {showWebhooksShortcut ? (
+              <section
+                aria-label={t(m.webhooksShortcutTitle)}
+                className={cn(
+                  "flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3",
+                  showApps || showSearch || showDirectGoogle
+                    ? "mt-7"
+                    : undefined,
+                )}
+              >
+                <div className="flex min-w-0 flex-1 items-center gap-3">
+                  <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-muted text-foreground">
+                    <Icon icon={WebhookIcon} size={18} />
+                  </span>
+                  <div className="min-w-0">
+                    <h2 className="text-sm font-medium text-foreground">
+                      {t(m.webhooksShortcutTitle)}
+                    </h2>
+                    <p className="truncate text-xs text-muted-foreground">
+                      {t(m.webhooksShortcutSummary)}
+                    </p>
+                  </div>
+                </div>
+                <Button
+                  onClick={() => setFilter(WEBHOOKS_FILTER.id)}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  {t(m.openWebhooks)}
+                </Button>
+              </section>
+            ) : null}
+            {webhooksFilter ? (
+              <Suspense
+                fallback={
+                  <PageMessage busy>{t(m.loadingWebhooks)}</PageMessage>
+                }
+              >
+                <LazyWebhooksManagementSection
+                  enabledOnly={connectedOnly}
+                  searchQuery={trimmedQuery}
+                />
+              </Suspense>
             ) : null}
           </>
         )}

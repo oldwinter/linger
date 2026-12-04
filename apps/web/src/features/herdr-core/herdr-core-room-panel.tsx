@@ -118,6 +118,7 @@ export function HerdrCoreRoomPanel({
         onSendToRoomChat={insertComposerDraft}
         roomId={roomId}
         teamHubApi={client.api}
+        tenantId={tenantId}
       />
     </div>
   );

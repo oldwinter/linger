@@ -495,6 +495,11 @@ export function createAppRoutes(
           path: "apps",
         },
         {
+          path: "apps/webhooks",
+          loader: ({ params }) =>
+            redirect(`/t/${params.tenantId}/apps?tab=webhooks`),
+        },
+        {
           path: "computers",
           loader: ({ params, request }) =>
             redirect(

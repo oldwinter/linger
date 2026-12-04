@@ -259,7 +259,7 @@ describe("Connected apps", () => {
     expect(screen.getByRole("button", { name: "Connect Slack" })).toBeVisible();
     expect(screen.queryByText("jenny@linger.test")).not.toBeInTheDocument();
 
-    // One filter row: All, each app group, and Web search.
+    // One filter row: All, each app group, Web search, and Webhooks.
     const categories = screen.getByRole("group", {
       name: "Connector categories",
     });
@@ -276,6 +276,7 @@ describe("Connected apps", () => {
       "Productivity",
       "Messaging",
       "Web search",
+      "Webhooks",
     ]);
     expect(pill("All")).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByRole("region", { name: "Web search" })).toBeVisible();
@@ -1595,6 +1596,34 @@ describe("Connected apps", () => {
       expect.any(String),
       expect.any(String),
     );
+  });
+
+  it("lazy-loads Inbound Webhooks from the Webhooks tab and surfaces a search shortcut from All", async () => {
+    const runtime = await testRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+      items: [],
+    }));
+
+    renderPage(runtime);
+    expect(await screen.findByRole("button", { name: "Gmail" })).toBeVisible();
+
+    // Searching for "webhook" from All surfaces the shortcut without loading the lazy tab yet.
+    const searchInput = screen.getByRole("searchbox", {
+      name: "Search connectors",
+    });
+    fireEvent.change(searchInput, { target: { value: "webhook" } });
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Manage webhooks" }),
+    );
+
+    expect(
+      await screen.findByTestId("webhooks-management-section"),
+    ).toBeVisible();
+    expect(
+      new URLSearchParams(screen.getByTestId("location").textContent ?? "").get(
+        "tab",
+      ),
+    ).toBe("webhooks");
   });
 });
 
