@@ -350,4 +350,36 @@ describe("Agent identity HTTP resolver", () => {
       status: 200,
     });
   });
+
+  it.each([
+    ["TimeoutError", new DOMException("timed out", "TimeoutError")],
+    ["AbortError", new DOMException("aborted", "AbortError")],
+    ["TypeError", new TypeError("socket terminated mid-body")],
+  ] as const)(
+    "classifies mid-body %s failures during response.text() as transient",
+    async (_label, bodyError) => {
+      const resolver = createAgentIdentityHttpResolver({
+        baseUrl: "https://teamhub.example.test",
+        serviceToken: "service-token",
+        fetch: vi.fn(
+          async () =>
+            ({
+              ok: true,
+              status: 200,
+              text: async () => {
+                throw bodyError;
+              },
+            }) as unknown as Response,
+        ),
+      });
+
+      await expect(resolver.resolveIdentity("agent_123")).rejects.toMatchObject(
+        {
+          name: "AgentIdentityHttpError",
+          kind: "transient",
+          status: 200,
+        } satisfies Partial<AgentIdentityHttpError>,
+      );
+    },
+  );
 });

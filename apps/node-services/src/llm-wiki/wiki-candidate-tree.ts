@@ -12,6 +12,8 @@ import { parseFrontmatterFields } from "openwiki/dist/okf/frontmatter.js";
 import { isNodeError } from "@linger/service-kit";
 
 import { isComputerOffline, ModelCallError } from "../runtime-model-call.js";
+import { redactSensitiveText } from "../sensitive-text.js";
+import { truncateUtf16 } from "../text-truncate.js";
 import { checkpointTree } from "./actor-wiki/wiki-workspace.js";
 import { ActorAssetError } from "./actor-wiki/actor-asset-client.js";
 import { wikiLogger } from "./log.js";
@@ -111,7 +113,10 @@ export function generationInvocationError(error: unknown): ActorAssetError {
   if (error instanceof ActorAssetError) return error;
   const detail =
     error instanceof Error && error.message.trim()
-      ? error.message.replace(/\s+/gu, " ").slice(0, 500)
+      ? truncateUtf16(
+          redactSensitiveText(error.message).replace(/\s+/gu, " ").trim(),
+          500,
+        )
       : undefined;
   // A request too large for one invocation fails again on every retry.
   if (error instanceof ModelCallError && error.kind === "invalid_request")
@@ -173,13 +178,13 @@ export function logGenerationStep(
 
 export function safeRunError(error: unknown): string {
   if (error instanceof WikiCandidateValidationError) {
-    return `Wiki candidate validation failed: ${[...new Set(error.issues.map((issue) => issue.code))].join(", ")}`.slice(
-      0,
+    return truncateUtf16(
+      `Wiki candidate validation failed: ${[...new Set(error.issues.map((issue) => issue.code))].join(", ")}`,
       512,
     );
   }
   return error instanceof ActorAssetError
-    ? error.message.slice(0, 512)
+    ? truncateUtf16(redactSensitiveText(error.message), 512)
     : "Wiki generation failed";
 }
 

@@ -34,11 +34,11 @@ export function redactSensitiveText(value: string): string {
       `$1$2${REDACTED}`,
     )
     .replace(
-      /((?:"|')?(?:access[_-]?token|api[_-]?key|authorization|client[_-]?secret|cookie|password|private[_-]?key|refresh[_-]?token|service[_-]?token|secret|token)(?:"|')?\s*:\s*)(?!(?:Bearer|Basic)[ \t]+\[Redacted\])(?!\[Redacted\])(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,\s}\]]+)/gi,
+      /((?:"|')?(?:access[_-]?token|api[_-]?key|(?:proxy[_-])?authorization|client[_-]?secret|(?:set[_-])?cookie|password|private[_-]?key|refresh[_-]?token|service[_-]?token|secret|token)(?:"|')?\s*:\s*)(?!(?:Bearer|Basic)[ \t]+\[Redacted\])(?!\[Redacted\])(?:\[(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^"'[\]])*\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,\s}\]]+)/gi,
       `$1"${REDACTED}"`,
     )
     .replace(
-      /(\b(?:access[_-]?token|api[_-]?key|authorization|client[_-]?secret|cookie|password|private[_-]?key|refresh[_-]?token|service[_-]?token|secret|token)\s*=\s*)(?!\[Redacted\])(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&]+)/gi,
+      /(\b(?:access[_-]?token|api[_-]?key|(?:proxy[_-])?authorization|client[_-]?secret|(?:set[_-])?cookie|password|private[_-]?key|refresh[_-]?token|service[_-]?token|secret|token)\s*=\s*)(?!\[Redacted\])(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&]+)/gi,
       `$1${REDACTED}`,
     )
     .replace(
@@ -46,7 +46,7 @@ export function redactSensitiveText(value: string): string {
       `$1${REDACTED}`,
     )
     .replace(
-      /(https?:\/\/)[^\s/:@]+:[^\s/@]+@/gi,
+      /([a-z][a-z0-9+.-]*:\/\/)[^\s/:@]*:[^\s/@]+@/gi,
       `$1${REDACTED}:${REDACTED}@`,
     );
 }

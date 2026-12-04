@@ -7136,4 +7136,66 @@ describe("Execution Context Room presence preparation", () => {
     await vi.waitFor(() => expect(resumes(fake)).toHaveLength(2));
     expect(releaseIfIdle).not.toHaveBeenCalled();
   });
+
+  it("awaits an in-flight restoreContextAfterRestart() during close() without leaking newly created Contexts", async () => {
+    const gate = new Deferred();
+    const { ghostStore, contextStore, ref } = await seed("room-restore-close");
+    const harness = createHarness({ ghostStore, contextStore });
+    const restoring = harness.manager.restoreContextAfterRestart(
+      ref,
+      async () => {
+        await gate.promise;
+        return contextStore.get(ref);
+      },
+      () => true,
+    );
+    await Promise.resolve();
+    const closing = harness.manager.close();
+    let closeFinished = false;
+    void closing.then(() => {
+      closeFinished = true;
+    });
+    await Promise.resolve();
+    expect(closeFinished).toBe(false);
+    gate.resolve();
+    await Promise.allSettled([restoring, closing]);
+    expect(closeFinished).toBe(true);
+    expect(harness.fakes.size).toBe(0);
+  });
+
+  it("retries cleanup on a suspended unbound Context after a transient stop failure", async () => {
+    vi.useFakeTimers();
+    const ghostStore = createInMemoryGhostStore<TestRuntime>();
+    const contextStore = new PushContextStore();
+    const ref = roomMetaRef("room-unbound-suspended-retry");
+    await seedGhost(ghostStore, "agent-1");
+    await contextStore.ensure(ref, "active");
+    const harness = createHarness({ ghostStore, contextStore });
+    try {
+      await harness.manager.restore();
+      const key = encodeExecutionContextRef(ref);
+      const first = harness.fakes.get(key)!;
+      first.stopError = new Error("transient cleanup failure");
+      // Authoritatively suspend the record, then trigger unbind while stop fails.
+      await contextStore.setTargetResidency(ref, "suspended");
+      contextStore.publishLeaseLoss(ref);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(
+        first.calls.filter((c) => c === "stop").length,
+      ).toBeGreaterThanOrEqual(1);
+      const stopsAfterFirstFailure = first.calls.filter(
+        (c) => c === "stop",
+      ).length;
+      // Clear the transient failure; the scheduled retry must clean up the suspended unbound Context.
+      first.stopError = null;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(first.calls.filter((c) => c === "stop").length).toBeGreaterThan(
+        stopsAfterFirstFailure,
+      );
+      expect(await harness.manager.getContextStatus(ref)).toBeNull();
+    } finally {
+      await harness.manager.close();
+      vi.useRealTimers();
+    }
+  });
 });

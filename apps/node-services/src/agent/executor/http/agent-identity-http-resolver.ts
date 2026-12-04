@@ -230,8 +230,11 @@ const readJson = async (
   try {
     return (await response.json()) as unknown;
   } catch (error) {
+    const transient =
+      error instanceof Error &&
+      ["AbortError", "TimeoutError", "TypeError"].includes(error.name);
     throw new AgentIdentityHttpError(
-      "permanent",
+      transient ? "transient" : "permanent",
       response.status,
       identityUrl,
       `Invalid Agent identity response: ${errorMessage(error)}`,

@@ -15,6 +15,8 @@ import type {
   SessionFactIndex,
 } from "./session-fact-index.js";
 import { tokenizeSearchText } from "../bm25.js";
+import { redactSensitiveText } from "../sensitive-text.js";
+import { truncateUtf16 } from "../text-truncate.js";
 import { HYBRID_SEARCH_CANDIDATES, RRF_K } from "./search/rrf.js";
 import {
   LEXICAL_RERANK_POOL_FACTOR,
@@ -70,6 +72,7 @@ export interface ChunkSearchProvider {
   resolveRawSources?(
     identity: SourceIdentity,
     references: readonly RawSourceReference[],
+    options?: { originKinds?: readonly RawOriginKind[] },
   ): Promise<RawSource[]>;
   /** The text search chunked, which chunk IDs and offsets refer to. */
   readRawSource?(
@@ -137,6 +140,7 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
   afterAgentSync?: (agentId: string) => Promise<unknown>;
   readonly #sql: postgres.Sql;
   readonly #coordinator: ChunkSyncCoordinator;
+  readonly #pendingAfterSync = new Set<Promise<unknown>>();
   #queue = Promise.resolve<ChunkIndexSyncResult>({
     indexed: 0,
     retired: 0,
@@ -194,6 +198,9 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
   async close(): Promise<void> {
     await this.#queue.catch(() => undefined);
     await this.#coordinator.idle();
+    while (this.#pendingAfterSync.size > 0) {
+      await Promise.all([...this.#pendingAfterSync]);
+    }
   }
 
   syncAll(): Promise<ChunkIndexSyncResult> {
@@ -379,10 +386,14 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
   async resolveRawSources(
     identity: SourceIdentity,
     references: readonly RawSourceReference[],
+    options?: { originKinds?: readonly RawOriginKind[] },
   ): Promise<RawSource[]> {
     const sourceIds = [
       ...new Set(references.map((reference) => reference.sourceId)),
     ];
+    const originKinds = options?.originKinds
+      ? [...options.originKinds]
+      : undefined;
     // A short evidence ID carries a source ID prefix, not the full ID.
     const isPrefix = (sourceId: string) =>
       sourceId.length === RAW_EVIDENCE_PREFIX_LENGTH;
@@ -397,6 +408,7 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
       WHERE source.tenant_id = ${identity.tenant_id}
         AND source.owner_id = ${identity.user_artifact_owner_actor_id}
         AND source.agent_id = ${identity.agent_id}
+        AND (${originKinds === undefined} OR source.origin_kind = ANY(${originKinds ?? []}::text[]))
         AND (${sourceIds.length === 0}
           OR source.document_id = ANY(${fullIds}::text[])
           OR left(source.document_id, ${RAW_EVIDENCE_PREFIX_LENGTH}) = ANY(${prefixes}::text[]))
@@ -570,11 +582,15 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
           failures.push(
             error instanceof Error ? error : new Error(String(error)),
           );
-          const message =
-            error instanceof Error ? error.message : "Unknown indexing error";
+          const message = truncateUtf16(
+            redactSensitiveText(
+              error instanceof Error ? error.message : "Unknown indexing error",
+            ),
+            2048,
+          );
           await this.#sql`
             UPDATE memory_index.sources
-            SET last_index_error = ${message.slice(0, 2048)}, state = 'failed',
+            SET last_index_error = ${message}, state = 'failed',
                 updated_at = now()
             WHERE tenant_id = ${task.source.identity.tenant_id}
               AND owner_id = ${task.source.identity.user_artifact_owner_actor_id}
@@ -598,13 +614,20 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
       );
     }
     // Session facts follow indexed Raw without delaying chunk indexing.
-    if (this.afterAgentSync)
-      void this.afterAgentSync(agentId).catch((error: unknown) => {
-        memoryLogger().log("error", "memory.session_fact_sync_failed", {
-          agent_id: agentId,
-          error,
+    if (this.afterAgentSync) {
+      const followUp = Promise.resolve()
+        .then(() => this.afterAgentSync!(agentId))
+        .catch((error: unknown) => {
+          memoryLogger().log("error", "memory.session_fact_sync_failed", {
+            agent_id: agentId,
+            error,
+          });
+        })
+        .finally(() => {
+          this.#pendingAfterSync.delete(followUp);
         });
-      });
+      this.#pendingAfterSync.add(followUp);
+    }
     // A missing local projection is not an authoritative deletion. Only the
     // source owner's lifecycle deletes Raw: a TeamHub inventory without the
     // document, a deleted Room, a revoked Another Me.

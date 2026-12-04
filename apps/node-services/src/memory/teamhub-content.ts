@@ -26,7 +26,11 @@ export async function fetchTeamHubDocumentVersionContent(
   tenantId: string,
   documentVersionId: string,
   maxBytes = 1_000_000,
+  signal?: AbortSignal,
 ): Promise<Uint8Array> {
+  const requestSignal = signal
+    ? AbortSignal.any([signal, AbortSignal.timeout(120_000)])
+    : AbortSignal.timeout(120_000);
   let response: Response;
   try {
     response = await fetchTeamHubSession({
@@ -34,13 +38,15 @@ export async function fetchTeamHubDocumentVersionContent(
       documentVersionId,
       fetch: teamHubFetch(access.fetch),
       serviceToken: access.token,
-      signal: AbortSignal.timeout(120_000),
+      signal: requestSignal,
       tenantId,
     });
   } catch (error) {
+    if (signal?.aborted) throw signal.reason;
     throw new Error("TeamHub content read was interrupted", { cause: error });
   }
   if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
     throw new Error(`TeamHub content read failed with HTTP ${response.status}`);
   }
   if (!response.body) throw new Error("TeamHub content response has no body");
@@ -57,7 +63,7 @@ export async function fetchTeamHubDocumentVersionContent(
       chunks.push(Buffer.from(value));
     }
   } finally {
-    await reader.cancel();
+    await reader.cancel().catch(() => undefined);
   }
   return new Uint8Array(Buffer.concat(chunks, size));
 }

@@ -81,11 +81,13 @@ export async function indexedWikiRevision(
   sql: postgres.Sql = memoryDatabase(),
 ): Promise<string | undefined> {
   const rows = await sql<{ page_key: string; document_version_id: string }[]>`
-    SELECT DISTINCT metadata->>'page_key' AS page_key,
+    SELECT DISTINCT ON ((metadata->>'page_key') COLLATE "C")
+      metadata->>'page_key' AS page_key,
       metadata->>'document_version_id' AS document_version_id
     FROM memory_index.sources
     WHERE tenant_id = ${tenantId} AND owner_id = ${ownerId}
       AND origin_kind = 'wiki' AND active_sha256 IS NOT NULL
+    ORDER BY (metadata->>'page_key') COLLATE "C", updated_at DESC, id
   `;
   if (!rows.length) return undefined;
   return wikiRevision(
@@ -103,8 +105,16 @@ function wikiRevision(
     JSON.stringify(
       pages
         .map((page) => [page.key, page.metadata.document_version_id ?? ""])
-        .sort(([left], [right]) =>
-          left! < right! ? -1 : left! > right! ? 1 : 0,
+        .sort(([leftKey, leftVersion], [rightKey, rightVersion]) =>
+          leftKey! < rightKey!
+            ? -1
+            : leftKey! > rightKey!
+              ? 1
+              : leftVersion! < rightVersion!
+                ? -1
+                : leftVersion! > rightVersion!
+                  ? 1
+                  : 0,
         ),
     ),
   );
@@ -283,7 +293,13 @@ export class WikiIndex {
     for (const collection of collections) {
       if (collection === "wiki") {
         if (
-          await readPublishedWiki(this.access, subject.representedHumanActorId)
+          await readPublishedWiki(
+            this.access,
+            subject.representedHumanActorId,
+            {
+              signal: this.#controller.signal,
+            },
+          )
         )
           await this.indexWiki(
             subject.tenantId,
@@ -297,11 +313,29 @@ export class WikiIndex {
 
   /** Drops one owner's Wiki and report sources so a history rebuild starts empty. */
   async clearOwner(tenantId: string, ownerId: string): Promise<void> {
-    await this.sql`
-      DELETE FROM memory_index.sources
-      WHERE tenant_id = ${tenantId} AND owner_id = ${ownerId}
-        AND origin_kind IN ('wiki', 'period_summary')
-    `;
+    const subjects = (await this.loadSubjects()).filter(
+      (subject) =>
+        subject.tenantId === tenantId &&
+        subject.representedHumanActorId === ownerId,
+    );
+    const laneKeys = [
+      `${tenantId}\n${ownerId}\nwiki`,
+      ...subjects.flatMap((subject) => [
+        `${subject.agentManagementId}\ndaily`,
+        `${subject.agentManagementId}\nweekly`,
+      ]),
+    ].sort();
+    const runInLanes = (index: number): Promise<void> => {
+      if (index >= laneKeys.length) {
+        return this.sql`
+          DELETE FROM memory_index.sources
+          WHERE tenant_id = ${tenantId} AND owner_id = ${ownerId}
+            AND origin_kind IN ('wiki', 'period_summary')
+        `.then(() => undefined);
+      }
+      return this.#inLane(laneKeys[index]!, () => runInLanes(index + 1));
+    };
+    await runInLanes(0);
   }
 
   /**

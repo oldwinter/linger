@@ -505,6 +505,38 @@ describe("TeamHubRuntimeStateClient retries", () => {
       sleeps.every((entry) => entry.signal === callerController.signal),
     ).toBe(true);
   });
+
+  it("removes abort listeners from the request signal after each settled request", async () => {
+    const fetchRequest = vi.fn<typeof fetch>(async () =>
+      jsonResponse({
+        context_key: "context",
+        ref: { kind: "meta", agent_id: "agent-1", room_id: "room-1" },
+        tenant_id: "tenant-1",
+        agent_actor_id: "actor-1",
+        target_residency: "active",
+        state_revision: "1",
+        next_input_sequence: "0",
+      }),
+    );
+    const client = runtimeStateClient(fetchRequest);
+    const caller = new AbortController();
+    const addSpy = vi.spyOn(AbortSignal.prototype, "addEventListener");
+    const removeSpy = vi.spyOn(AbortSignal.prototype, "removeEventListener");
+    try {
+      for (let index = 0; index < 3; index += 1) {
+        await client.getContext("context", caller.signal);
+      }
+      const abortAdds = addSpy.mock.calls.filter(([type]) => type === "abort");
+      const abortRemoves = removeSpy.mock.calls.filter(
+        ([type]) => type === "abort",
+      );
+      expect(abortAdds.length).toBeGreaterThanOrEqual(6);
+      expect(abortRemoves.length).toBe(abortAdds.length);
+    } finally {
+      addSpy.mockRestore();
+      removeSpy.mockRestore();
+    }
+  });
 });
 
 const runtimeStateClient = (

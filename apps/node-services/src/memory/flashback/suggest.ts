@@ -195,6 +195,7 @@ export function suggestFlashback(input: {
   }
 
   let chosen: FlashbackSuggestion | undefined;
+  let bestScore = -Infinity;
   for (const [episode, candidate] of best) {
     const daily = dailies.get(episode);
     const date = daily?.date ?? sessionDate(episode)!;
@@ -202,7 +203,8 @@ export function suggestFlashback(input: {
       0,
       (now - Date.parse(`${date}T00:00:00Z`)) / 86_400_000,
     );
-    const forgotten = 1 - Math.exp(-days / settings.forgetDays);
+    const forgotten =
+      settings.forgetDays > 0 ? 1 - Math.exp(-days / settings.forgetDays) : 1;
     const card = daily
       ? dailyCard(
           daily.items.filter(
@@ -213,7 +215,8 @@ export function suggestFlashback(input: {
       : experienceCard(byId.get(episode)!.body);
     const score =
       candidate.strength * forgotten * (card.openItems.length ? 1.5 : 1);
-    if (chosen && score <= chosen.score) continue;
+    if (!Number.isFinite(score) || score <= bestScore) continue;
+    bestScore = score;
     chosen = {
       ...card,
       episode,

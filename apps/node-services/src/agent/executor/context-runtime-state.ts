@@ -396,6 +396,10 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   // Bumped whenever a committed TeamHub command proves queued work. A
   // work-state read that started before the bump may predate that commit.
   #queuedWorkMark = 0;
+  // Monotonic sequence for work-state reads and state-mutating commits so an
+  // older concurrent getWorkState response cannot overwrite newer state.
+  #workStateSeq = 0;
+  #appliedWorkStateSeq = 0;
   readonly #acceptedAt = new Map<string, number>();
   readonly #locallyQueuedRuns = new Map<string, readonly string[]>();
   #nextQueuedRun: QueuedLocalRunPreview | null = null;
@@ -626,6 +630,8 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
       epoch: this.#epoch,
       run_id: runId,
     });
+    this.#recordQueuedWork();
+    this.#appliedWorkStateSeq = ++this.#workStateSeq;
     await this.#refreshWorkState();
   }
 
@@ -793,6 +799,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
       this.#locallyQueuedRuns.delete(runId);
       if (this.#nextQueuedRun?.runId === runId) this.#nextQueuedRun = null;
     }
+    this.#appliedWorkStateSeq = ++this.#workStateSeq;
     await this.#refreshWorkState();
     return result.status;
   }
@@ -852,6 +859,8 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     });
     this.#recordAcceptedRun(result.run_id);
     this.#locallyQueuedRuns.set(result.run_id, collectSourceInboxIds(messages));
+    this.#recordQueuedWork();
+    this.#appliedWorkStateSeq = ++this.#workStateSeq;
     await this.#refreshWorkState();
     return result.run_id;
   }
@@ -879,6 +888,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
       run_id: runId,
       outcome,
     });
+    this.#appliedWorkStateSeq = ++this.#workStateSeq;
     await this.#refreshWorkState();
   }
 
@@ -1070,8 +1080,11 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   }
 
   async #refreshWorkState(): Promise<void> {
+    const seq = ++this.#workStateSeq;
     const mark = this.#queuedWorkMark;
     const state = await this.#client.getWorkState(this.#contextKey);
+    if (this.#closed || seq < this.#appliedWorkStateSeq) return;
+    this.#appliedWorkStateSeq = seq;
     // Queued work committed while this read was in flight stays visible; a
     // stale positive only costs one empty claim, which refreshes again.
     const queuedMeanwhile = mark !== this.#queuedWorkMark;
@@ -1079,6 +1092,9 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     this.#hasPendingWork = state.has_pending_work || queuedMeanwhile;
     if (!this.#hasQueuedRuns) {
       this.#locallyQueuedRuns.clear();
+    }
+    if (!this.#hasPendingWork && !queuedMeanwhile) {
+      this.#acceptedAt.clear();
     }
     this.#nextQueuedRun =
       !queuedMeanwhile && state.next_queued_run

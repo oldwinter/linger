@@ -1050,4 +1050,73 @@ describe("TeamHub Ghost missing registration cache", () => {
       await store.close();
     }
   });
+
+  it("prevents a stale cold-cache get() from resurrecting a removed agent or clobbering a newer refresh()", async () => {
+    let releaseStaleGet!: () => void;
+    const staleGate = new Promise<void>((resolve) => {
+      releaseStaleGet = resolve;
+    });
+    let call = 0;
+    const getConfig = vi.fn(async (agentId: string) => {
+      call += 1;
+      if (call === 1) {
+        await staleGate;
+        return {
+          agent_id: agentId,
+          actor_id: "actor-reviewer",
+          tenant_id: "tenant-acme",
+          configuration_revision: "1",
+          runtime_configuration_revision: "1",
+          content_hash: "a".repeat(64),
+          permission_review: false,
+          agent: { name: "Stale", instructions: "Old." },
+          runtime: {
+            type: "local" as const,
+            model: "gpt-5",
+            placement: wirePlacement,
+          },
+          resources: { skills: [], mcp_servers: [] },
+        };
+      }
+      return {
+        agent_id: agentId,
+        actor_id: "actor-reviewer",
+        tenant_id: "tenant-acme",
+        configuration_revision: "2",
+        runtime_configuration_revision: "2",
+        content_hash: "b".repeat(64),
+        permission_review: false,
+        agent: { name: "Fresh", instructions: "New." },
+        runtime: {
+          type: "local" as const,
+          model: "gpt-5",
+          placement: wirePlacement,
+        },
+        resources: { skills: [], mcp_servers: [] },
+      };
+    });
+    const store = createTeamHubGhostStore({
+      client: createTeamHubRuntimeStateClientFake({ getConfig }),
+      listAgentIds: async () => [],
+      parseRuntime: (value) => value as LocalRuntimeSettings,
+    });
+    try {
+      const staleGet = store.get("agent-reviewer");
+      await vi.waitFor(() => expect(getConfig).toHaveBeenCalledTimes(1));
+      await expect(store.refresh!("agent-reviewer")).resolves.toEqual({
+        revision: "2",
+        activationReady: true,
+      });
+      releaseStaleGet();
+      await staleGet;
+      // The newer revision 2 must remain in cache, not overwritten by stale revision 1.
+      await expect(store.get("agent-reviewer")).resolves.toMatchObject({
+        revision: "2",
+        agent: { name: "Fresh" },
+      });
+      expect(getConfig).toHaveBeenCalledTimes(2);
+    } finally {
+      await store.close();
+    }
+  });
 });

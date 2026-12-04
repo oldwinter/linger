@@ -62,22 +62,35 @@ export class ChunkSyncCoordinator {
   ): Promise<R[]> {
     const results = new Array<R>(sources.length);
     let next = 0;
+    let failed = false;
+    let firstError: unknown;
     const workers = Array.from(
       { length: Math.min(this.sourceConcurrency, sources.length) },
       async () => {
-        while (next < sources.length) {
+        while (!failed && next < sources.length) {
           const index = next;
           next += 1;
-          results[index] = await operation(sources[index]!, index);
+          try {
+            results[index] = await operation(sources[index]!, index);
+          } catch (error) {
+            if (!failed) {
+              failed = true;
+              firstError = error;
+            }
+            return;
+          }
         }
       },
     );
-    await Promise.all(workers);
+    await Promise.allSettled(workers);
+    if (failed) throw firstError;
     return results;
   }
 
   async idle(): Promise<void> {
-    await Promise.all([...this.#agents.values()].map(({ idle }) => idle));
+    while (this.#agents.size > 0) {
+      await Promise.all([...this.#agents.values()].map(({ idle }) => idle));
+    }
   }
 
   #newAgentQueue(agentId: string): AgentQueue {
@@ -106,8 +119,8 @@ export class ChunkSyncCoordinator {
     }
     state.running = true;
     state.queuedByKey.delete(job.key);
-    void job
-      .operation()
+    void Promise.resolve()
+      .then(() => job.operation())
       .then(job.resolve, job.reject)
       .finally(() => {
         state.running = false;

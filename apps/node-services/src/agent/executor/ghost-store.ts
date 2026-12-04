@@ -63,6 +63,10 @@ class TeamHubGhostStore implements GhostStore<LocalRuntimeSettings> {
   >();
   readonly #readinessReads = new Map<AgentId, Promise<RuntimeConfigSnapshot>>();
   readonly #notFoundUntil = new Map<AgentId, number>();
+  readonly #activeReads = new Map<
+    AgentId,
+    Set<{ invalidatedBy: "none" | "refresh" | "mutate" | "remove" }>
+  >();
   readonly #now: () => number;
   #closed = false;
 
@@ -126,6 +130,7 @@ class TeamHubGhostStore implements GhostStore<LocalRuntimeSettings> {
     this.#assertOpen();
     const pending = this.#refreshReads.get(agentId);
     if (options?.shareInFlight && pending?.shareable) return pending.promise;
+    this.#invalidateActiveReads(agentId, "refresh");
     const refreshToken = Symbol();
     // Install the fence before even a synchronously throwing client is invoked.
     const promise = Promise.resolve().then(() =>
@@ -234,18 +239,34 @@ class TeamHubGhostStore implements GhostStore<LocalRuntimeSettings> {
       if (this.#now() < notFoundUntil) return null;
       this.#notFoundUntil.delete(agentId);
     }
+    const tracker = this.#beginRead(agentId);
     try {
       const ghost = await this.#readSnapshot(agentId);
-      this.#updateCache(agentId, ghost);
-      return ghost;
+      if (this.#closed) this.#assertOpen();
+      if (
+        tracker.invalidatedBy === "none" &&
+        !this.#refreshReads.has(agentId)
+      ) {
+        this.#notFoundUntil.delete(agentId);
+        this.#cache.set(agentId, ghost);
+        return ghost;
+      }
+      if (tracker.invalidatedBy === "remove") {
+        return this.#cache.get(agentId) ?? null;
+      }
+      return this.#cache.get(agentId) ?? ghost;
     } catch (error) {
       if (isTeamHubNotFound(error)) {
-        this.#notFoundUntil.set(agentId, this.#now() + NOT_FOUND_CACHE_TTL_MS);
+        if (!this.#closed && tracker.invalidatedBy === "none") {
+          this.#recordNotFound(agentId);
+        }
         // A deletion callback can race the TeamHub registration transition;
         // retain only the in-process projection long enough for that saga.
         return this.#cache.get(agentId) ?? null;
       }
       throw error;
+    } finally {
+      this.#endRead(agentId, tracker);
     }
   }
 
@@ -265,15 +286,37 @@ class TeamHubGhostStore implements GhostStore<LocalRuntimeSettings> {
         ghosts.push(cached);
         continue;
       }
+      const tracker = this.#beginRead(agentId);
       try {
         const ghost = await this.#readSnapshot(agentId, undefined, signal);
-        this.#updateCache(agentId, ghost);
-        ghosts.push(ghost);
+        if (this.#closed) this.#assertOpen();
+        if (
+          tracker.invalidatedBy === "none" &&
+          !this.#refreshReads.has(agentId)
+        ) {
+          this.#notFoundUntil.delete(agentId);
+          this.#cache.set(agentId, ghost);
+          ghosts.push(ghost);
+        } else if (tracker.invalidatedBy === "remove") {
+          const current = this.#cache.get(agentId);
+          if (current) ghosts.push(current);
+        } else {
+          ghosts.push(this.#cache.get(agentId) ?? ghost);
+        }
       } catch (error) {
         signal?.throwIfAborted();
-        if (isTeamHubNotFound(error)) this.#updateCache(agentId);
-        else if (onReadFailure) onReadFailure(agentId, error);
+        if (isTeamHubNotFound(error)) {
+          if (
+            !this.#closed &&
+            tracker.invalidatedBy === "none" &&
+            !this.#refreshReads.has(agentId)
+          ) {
+            this.#cache.delete(agentId);
+          }
+        } else if (onReadFailure) onReadFailure(agentId, error);
         else throw error;
+      } finally {
+        this.#endRead(agentId, tracker);
       }
     }
     return ghosts;
@@ -341,10 +384,63 @@ class TeamHubGhostStore implements GhostStore<LocalRuntimeSettings> {
 
   async close(): Promise<void> {
     this.#closed = true;
+    for (const trackers of this.#activeReads.values()) {
+      for (const tracker of trackers) tracker.invalidatedBy = "remove";
+    }
+    this.#activeReads.clear();
     this.#cache.clear();
     this.#notFoundUntil.clear();
     this.#refreshReads.clear();
     this.#readinessReads.clear();
+  }
+
+  #beginRead(agentId: AgentId): {
+    invalidatedBy: "none" | "refresh" | "mutate" | "remove";
+  } {
+    const tracker = {
+      invalidatedBy: "none" as "none" | "refresh" | "mutate" | "remove",
+    };
+    let trackers = this.#activeReads.get(agentId);
+    if (!trackers) {
+      trackers = new Set();
+      this.#activeReads.set(agentId, trackers);
+    }
+    trackers.add(tracker);
+    return tracker;
+  }
+
+  #endRead(
+    agentId: AgentId,
+    tracker: { invalidatedBy: "none" | "refresh" | "mutate" | "remove" },
+  ): void {
+    const trackers = this.#activeReads.get(agentId);
+    if (!trackers) return;
+    trackers.delete(tracker);
+    if (trackers.size === 0) this.#activeReads.delete(agentId);
+  }
+
+  #invalidateActiveReads(
+    agentId: AgentId,
+    reason: "refresh" | "mutate" | "remove",
+  ): void {
+    const trackers = this.#activeReads.get(agentId);
+    if (!trackers) return;
+    for (const tracker of trackers) {
+      if (tracker.invalidatedBy !== "remove") tracker.invalidatedBy = reason;
+    }
+  }
+
+  #recordNotFound(agentId: AgentId): void {
+    const now = this.#now();
+    for (const [key, until] of this.#notFoundUntil) {
+      if (until <= now) this.#notFoundUntil.delete(key);
+    }
+    while (this.#notFoundUntil.size >= 2_048) {
+      const oldest = this.#notFoundUntil.keys().next().value;
+      if (oldest === undefined) break;
+      this.#notFoundUntil.delete(oldest);
+    }
+    this.#notFoundUntil.set(agentId, now + NOT_FOUND_CACHE_TTL_MS);
   }
 
   #updateCache(
@@ -353,6 +449,7 @@ class TeamHubGhostStore implements GhostStore<LocalRuntimeSettings> {
   ): void {
     if (ghost) this.#assertOpen();
     this.#refreshReads.delete(agentId);
+    this.#invalidateActiveReads(agentId, ghost ? "mutate" : "remove");
     if (ghost) {
       this.#notFoundUntil.delete(agentId);
       this.#cache.set(agentId, ghost);

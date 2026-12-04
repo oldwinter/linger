@@ -3113,4 +3113,63 @@ describe("ContextExecutor activation abort", () => {
     expect(activations).toEqual([]);
     await shell.stop();
   });
+
+  it("completes runtime deactivation when stop() coalesces onto an in-flight idle suspend", async () => {
+    const root = await mkdtemp(
+      path.join(os.tmpdir(), "context-shell-stop-suspend-"),
+    );
+    temporaryDirectories.push(root);
+    const deactivateSpy = vi.fn(async () => undefined);
+    let queuedWork = false;
+    const baseStateFactory = testRuntimeState(root);
+    const shell = await createStandaloneExecutor<TestRuntime>({
+      activator: {
+        async preflight() {
+          return undefined;
+        },
+        async activate() {
+          return {
+            ref: metaRef,
+            provider: new RecordingProvider(),
+            runtimeName: "codex",
+            runtimeSession: { threadId: "thread-stop-coalesce" },
+            sessionSpec: {
+              workingDirectory: root,
+              threadName: "stop-coalesce",
+              sandboxMode: "workspace-write",
+              resources: { mcpServers: [] },
+            },
+            setActiveRunContext: () => undefined,
+            deactivate: deactivateSpy,
+          };
+        },
+      },
+      stateFactory: async (input) => {
+        const state = await baseStateFactory(input);
+        const origHasPendingWork = state.hasPendingWork.bind(state);
+        state.hasPendingWork = () => queuedWork || origHasPendingWork();
+        const origHasQueuedRuns = state.hasQueuedRuns.bind(state);
+        state.hasQueuedRuns = () => queuedWork || origHasQueuedRuns();
+        return state;
+      },
+      options: {
+        ref: metaRef,
+        actorId: "actor-agent-1",
+        tenantId: "tenant-test",
+        agent: { name: "Agent One", instructions: "test" },
+        runtime: localRuntime,
+        resources: { skills: [], mcpServers: [] },
+        features: testFeaturePorts(metaRef),
+      },
+    });
+    await shell.start();
+    // trySuspendAfterIdle(0) enters #performDeactivation and yields at execution.drain().
+    const suspending = shell.trySuspendAfterIdle(0);
+    // Simulate new work arriving just before stop() coalesces onto the in-flight suspend.
+    queuedWork = true;
+    const stopping = shell.stop();
+    await Promise.all([suspending, stopping]);
+    expect(deactivateSpy).toHaveBeenCalledTimes(1);
+    expect(shell.isRuntimeReady()).toBe(false);
+  });
 });

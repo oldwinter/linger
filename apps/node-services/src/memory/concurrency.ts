@@ -7,6 +7,9 @@ export type ConcurrencyLimit = <T>(work: () => Promise<T>) => Promise<T>;
  * submitted in between cannot take the slot and exceed the limit.
  */
 export function concurrencyLimit(concurrency: number): ConcurrencyLimit {
+  if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
+    throw new TypeError("Concurrency must be a positive integer");
+  }
   const waiters: Array<() => void> = [];
   let active = 0;
   return async (work) => {

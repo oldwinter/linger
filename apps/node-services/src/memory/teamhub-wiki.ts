@@ -58,6 +58,14 @@ interface WikiReadCache {
   wiki?: PublishedWiki;
 }
 
+const MAX_WIKI_PAGE_BYTES = 32 * 1024 * 1024;
+
+async function cancelResponseBody(response: Response): Promise<void> {
+  if (!response.bodyUsed) {
+    await response.body?.cancel().catch(() => undefined);
+  }
+}
+
 export async function readPublishedWiki(
   access: TeamHubWikiAccess,
   actorId: string,
@@ -79,6 +87,7 @@ export async function readPublishedWiki(
       ifNoneMatch: options.cache?.etag,
     });
     if (response.status === 304) {
+      await cancelResponseBody(response);
       if (options.cache?.etag && options.cache.wiki) return options.cache.wiki;
       // An unsolicited 304 has no usable representation; recover once unconditionally.
       if (options.cache) {
@@ -94,10 +103,7 @@ export async function readPublishedWiki(
       );
     }
     if (response.status === 409) {
-      const body: unknown = await response
-        .clone()
-        .json()
-        .catch(() => null);
+      const body: unknown = await response.json().catch(() => null);
       if (
         isRecord(body) &&
         isRecord(body.error) &&
@@ -113,6 +119,7 @@ export async function readPublishedWiki(
       }
     }
     if (response.status === 404) {
+      await cancelResponseBody(response);
       if (options.cache) {
         delete options.cache.etag;
         delete options.cache.wiki;
@@ -120,6 +127,7 @@ export async function readPublishedWiki(
       return undefined;
     }
     if (!response.ok) {
+      await cancelResponseBody(response);
       const retryAfter = response.headers.get("retry-after");
       const retryAfterMs =
         retryAfter === null
@@ -146,6 +154,7 @@ export async function readPublishedWiki(
   } catch (error) {
     if (
       error instanceof TypeError ||
+      error instanceof SyntaxError ||
       (error instanceof Error && error.name === "TimeoutError")
     ) {
       throw new TeamHubWikiReadError(
@@ -166,32 +175,75 @@ export async function downloadPublishedWikiPage(
   page: WikiPage,
   signal?: AbortSignal,
 ): Promise<Uint8Array> {
-  const response = await getTeamHubPersonalWikiDocumentVersion({
-    actorId,
-    baseUrl: access.baseUrl,
-    documentId: page.documentId,
-    documentVersionId: page.documentVersionId,
-    fetch: teamHubFetch(access.fetch),
-    serviceToken: access.token,
-    signal: AbortSignal.any([
-      ...(signal ? [signal] : []),
-      AbortSignal.timeout(120_000),
-    ]),
-    wikiRevisionId: wikiRevision,
-  });
-  if (!response.ok) {
-    throw new TeamHubWikiReadError(
-      `TeamHub Wiki download failed with HTTP ${response.status}`,
-      [404, 408, 429, 500, 502, 503, 504].includes(response.status),
-    );
-  }
-  const content = new Uint8Array(await response.arrayBuffer());
   if (
-    content.byteLength !== page.sizeBytes ||
-    createHash("sha256").update(content).digest("hex") !== page.sha256
-  )
+    !Number.isSafeInteger(page.sizeBytes) ||
+    page.sizeBytes < 0 ||
+    page.sizeBytes > MAX_WIKI_PAGE_BYTES
+  ) {
     throw new Error(`TeamHub Wiki page integrity failed: ${page.path}`);
-  return content;
+  }
+  try {
+    const response = await getTeamHubPersonalWikiDocumentVersion({
+      actorId,
+      baseUrl: access.baseUrl,
+      documentId: page.documentId,
+      documentVersionId: page.documentVersionId,
+      fetch: teamHubFetch(access.fetch),
+      serviceToken: access.token,
+      signal: AbortSignal.any([
+        ...(signal ? [signal] : []),
+        AbortSignal.timeout(120_000),
+      ]),
+      wikiRevisionId: wikiRevision,
+    });
+    if (!response.ok) {
+      await cancelResponseBody(response);
+      throw new TeamHubWikiReadError(
+        `TeamHub Wiki download failed with HTTP ${response.status}`,
+        [404, 408, 429, 500, 502, 503, 504].includes(response.status),
+      );
+    }
+    let content: Uint8Array;
+    if (response.body) {
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > page.sizeBytes) {
+            throw new Error(`TeamHub Wiki page integrity failed: ${page.path}`);
+          }
+          chunks.push(value);
+        }
+      } finally {
+        await reader.cancel().catch(() => undefined);
+      }
+      content = new Uint8Array(Buffer.concat(chunks, total));
+    } else {
+      content = new Uint8Array(await response.arrayBuffer());
+    }
+    if (
+      content.byteLength !== page.sizeBytes ||
+      createHash("sha256").update(content).digest("hex") !== page.sha256
+    )
+      throw new Error(`TeamHub Wiki page integrity failed: ${page.path}`);
+    return content;
+  } catch (error) {
+    if (
+      error instanceof TypeError ||
+      (error instanceof Error && error.name === "TimeoutError")
+    ) {
+      throw new TeamHubWikiReadError(
+        `TeamHub Wiki download interrupted (${error.name})`,
+        true,
+        { cause: error },
+      );
+    }
+    throw error;
+  }
 }
 
 function parsePublishedWiki(value: unknown): PublishedWiki {
@@ -216,6 +268,7 @@ function parsePublishedWiki(value: unknown): PublishedWiki {
       candidate.media_type !== "text/markdown" ||
       !Number.isSafeInteger(candidate.size_bytes) ||
       Number(candidate.size_bytes) < 0 ||
+      Number(candidate.size_bytes) > MAX_WIKI_PAGE_BYTES ||
       typeof candidate.sha256 !== "string" ||
       !/^[a-f0-9]{64}$/u.test(candidate.sha256)
     ) {

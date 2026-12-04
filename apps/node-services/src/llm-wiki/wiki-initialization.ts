@@ -182,6 +182,7 @@ export async function generateWikiCandidate(
       (request.mode === "initialize" || request.changes.removed.length > 0)
     ) {
       if (lastSkip) throw lastSkip;
+      if (sources.length === 0) throw rejected;
       throw new ActorAssetError(
         "WIKI_OPERATION_RETRYABLE",
         "Wiki generation ran out of its budget before any run was accepted",

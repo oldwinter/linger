@@ -5383,4 +5383,51 @@ describe("RunLoop end-to-end latency", () => {
     expect(ready).toBeDefined();
     expect(ready).not.toHaveProperty("end_to_end_ms");
   });
+
+  it("clears active run intent and settles drain cleanly when pre-execution state read throws", async () => {
+    const harness = createHarness();
+    const runId = enqueue(harness.state, message("fail-before-exec"));
+    vi.spyOn(harness.state, "getLocalRun").mockImplementationOnce(() => {
+      throw new Error("corrupt state read");
+    });
+    harness.execution.start();
+    await vi.waitFor(() =>
+      expect(harness.state.getLocalRun(runId)).toBeDefined(),
+    );
+    // drain() must settle cleanly instead of hanging on an uncleaned active intent.
+    await expect(
+      harness.execution.drain({ cancelActive: true }),
+    ).resolves.toBeUndefined();
+    harness.state.close();
+  });
+
+  it("does not emit unhandled rejections when runtime status session revocation fails", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const statusPublisher = new RecordingRuntimeStatusPublisher();
+      vi.spyOn(statusPublisher, "open").mockRejectedValueOnce(
+        new Error("status open failed"),
+      );
+      const harness = createHarness(undefined, undefined, statusPublisher);
+      const run = new FakeRun();
+      harness.provider.runs.push(run);
+      const runId = enqueue(harness.state, message("status-failure"));
+      harness.execution.start();
+      await vi.waitFor(() => expect(harness.provider.starts).toHaveLength(1));
+      run.complete("done");
+      await vi.waitFor(() =>
+        expect(harness.state.getLocalRun(runId)?.status).toBe("succeeded"),
+      );
+      await harness.execution.drain({ cancelActive: false });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toEqual([]);
+      harness.state.close();
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });

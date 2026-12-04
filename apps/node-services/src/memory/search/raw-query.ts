@@ -5,6 +5,7 @@ import { searchBm25, tokenizeSearchText } from "../../bm25.js";
 import { rerankLexicalCandidates } from "./lexical-rerank.js";
 import { chunkSource, type SourceChunk } from "./chunks.js";
 import {
+  MAX_SOURCE_FILES,
   rawSourceOriginKind,
   type RawOriginKind,
   type RawSource,
@@ -35,11 +36,14 @@ export async function resolveSearchRawSources(
   identity: SourceIdentity,
   references: readonly RawSourceReference[],
   provider?: ChunkSearchProvider,
+  options?: { originKinds?: readonly RawOriginKind[] },
 ): Promise<{ sources: RawSource[]; storedSourceIds: Set<string> }> {
   if (!provider?.resolveRawSources || !provider.readRawSource)
     return { sources: [], storedSourceIds: new Set() };
   const sources = (
-    await provider.resolveRawSources(identity, references)
+    await (options
+      ? provider.resolveRawSources(identity, references, options)
+      : provider.resolveRawSources(identity, references))
   ).filter(
     (source) =>
       source.identity.tenant_id === identity.tenant_id &&
@@ -154,6 +158,7 @@ async function searchAvailableRawSources(
     input,
     references,
     chunkSearch,
+    originKinds ? { originKinds } : undefined,
   );
   // Referenced sources first; otherwise keep the database's newest-first order.
   const sources = resolved.sources
@@ -166,7 +171,9 @@ async function searchAvailableRawSources(
   // A missing derived chunk index can fall back to DB-backed Raw BM25, never local files.
   const documents: Array<{ value: Omit<RawMatch, "score">; text: string }> = [];
   let bytes = 0;
-  let limited = sources.length > RAW_BM25_FALLBACK_MAX_SOURCES;
+  let limited =
+    resolved.sources.length > MAX_SOURCE_FILES ||
+    sources.length > RAW_BM25_FALLBACK_MAX_SOURCES;
   for (const source of sources.slice(0, RAW_BM25_FALLBACK_MAX_SOURCES)) {
     const text = await chunkSearch?.readRawSource?.(input, source);
     if (text === undefined) continue;

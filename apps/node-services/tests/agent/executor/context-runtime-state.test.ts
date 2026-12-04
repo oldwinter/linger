@@ -1884,4 +1884,72 @@ describe("earliestInputReceivedAtMs", () => {
     expect(onSessionCleared).toHaveBeenCalledOnce();
     await state.close();
   });
+
+  it("ignores out-of-order refreshWorkState() responses so newer state and completed steers are not clobbered", async () => {
+    const resolvers: Array<
+      (value: {
+        has_pending_work: boolean;
+        has_queued_runs: boolean;
+        message_steers?: Array<{
+          input_id: string;
+          sequence: string;
+          source_kind: "inbox";
+          source_inbox_id: string;
+          status: "steering";
+          steer_group_id: string;
+          payload: Record<string, unknown>;
+        }>;
+      }) => void
+    > = [];
+    let initialDone = false;
+    const client = createTeamHubRuntimeStateClientFake({
+      getContext: async () => context("active"),
+      getWorkState: async () => {
+        if (!initialDone) {
+          initialDone = true;
+          return { has_pending_work: false, has_queued_runs: false };
+        }
+        return new Promise((resolve) => {
+          resolvers.push(resolve);
+        });
+      },
+      getSession: async () => ({ available: false }),
+    });
+    const state = await createTeamHubContextRuntimeState({
+      client,
+      ref: { kind: "meta", agentId: "agent-reviewer", roomId: "room-1" },
+      configurationRevision: "1",
+      providerKind: "codex",
+    });
+    try {
+      const olderRefresh = state.refreshWorkState!();
+      const newerRefresh = state.refreshWorkState!();
+      await vi.waitFor(() => expect(resolvers).toHaveLength(2));
+      // Newer refresh resolves first with queued runs = true.
+      resolvers[1]!({ has_pending_work: true, has_queued_runs: true });
+      await newerRefresh;
+      expect(state.hasQueuedRuns()).toBe(true);
+      // Older refresh resolves second with stale false + stale steer; must be discarded.
+      resolvers[0]!({
+        has_pending_work: false,
+        has_queued_runs: false,
+        message_steers: [
+          {
+            input_id: "input-stale",
+            sequence: "1",
+            source_kind: "inbox",
+            source_inbox_id: "room:one",
+            status: "steering",
+            steer_group_id: "stale-group",
+            payload: message("stale") as unknown as Record<string, unknown>,
+          },
+        ],
+      });
+      await olderRefresh;
+      expect(state.hasQueuedRuns()).toBe(true);
+      expect(state.takeMessageSteers!()).toEqual([]);
+    } finally {
+      await state.close();
+    }
+  });
 });

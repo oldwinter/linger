@@ -60,7 +60,7 @@ describe("architecture boundaries", () => {
     // Imports each leaf module may make inside the executor; every other
     // relative import would point back into a caller.
     const allowed: Record<string, readonly string[]> = {
-      "types.ts": [],
+      "types.ts": ["./provider.js"],
       "context-ref.ts": ["./types.js"],
       "ghost.ts": ["./context-ref.js", "./types.js"],
       "history.ts": [],

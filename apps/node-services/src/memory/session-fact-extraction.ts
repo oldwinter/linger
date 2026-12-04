@@ -140,10 +140,18 @@ Content:
 ${window.text}`;
 }
 
-const isoDay = (value: unknown) =>
-  typeof value === "string" && /^\d{4}-\d{2}-\d{2}/u.test(value)
-    ? value.slice(0, 10)
+const isoDay = (value: unknown): string | undefined => {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}/u.test(value))
+    return undefined;
+  const day = value.slice(0, 10);
+  const year = Number(day.slice(0, 4));
+  if (year < 1) return undefined;
+  const parsed = new Date(`${day}T00:00:00Z`);
+  return Number.isFinite(parsed.getTime()) &&
+    parsed.toISOString().slice(0, 10) === day
+    ? day
     : undefined;
+};
 
 /**
  * Hindsight's post-processing: only events keep dates, a point event ends
@@ -153,7 +161,8 @@ export function normalizeExtractedFacts(output: unknown): ExtractedFact[] {
   const facts = (output as { facts?: unknown } | null)?.facts;
   if (!Array.isArray(facts)) return [];
   return facts.flatMap((value) => {
-    const fact = value as Record<string, unknown>;
+    if (!isRecord(value)) return [];
+    const fact = value;
     if (typeof fact.what !== "string" || !fact.what.trim()) return [];
     const field = (key: string) =>
       typeof fact[key] === "string" && fact[key].trim()
@@ -226,6 +235,10 @@ const BATCH_RESPONSE_SCHEMA = {
   },
 };
 
+function escapeBatchWindowDelimiter(text: string): string {
+  return text.replace(/^([ \t]*)(===[ \t]*window_sha256:)/gmu, "$1\\$2");
+}
+
 /** Hindsight's user message for every window of a batch, each under its key. */
 export function factBatchMessage(batch: readonly FactBatchWindow[]): string {
   return `Extract facts from each of the following ${batch.length} chunks separately. Return one entry per chunk with its window_sha256 and only the facts stated in that chunk.
@@ -233,7 +246,13 @@ export function factBatchMessage(batch: readonly FactBatchWindow[]): string {
 ${batch
   .map(
     (item) =>
-      `=== window_sha256: ${item.window.sha256} ===\n${factUserMessage(item.window, item.index, item.total, item.eventDate, item.context)}`,
+      `=== window_sha256: ${item.window.sha256} ===\n${factUserMessage(
+        { text: escapeBatchWindowDelimiter(item.window.text) },
+        item.index,
+        item.total,
+        item.eventDate,
+        item.context,
+      )}`,
   )
   .join("\n\n")}`;
 }

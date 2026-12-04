@@ -20,6 +20,7 @@ import type postgres from "postgres";
 import { memoryDatabase } from "./database.js";
 import { requestMemoryStructuredOutput } from "./llm.js";
 import { promptRoot } from "./paths.js";
+import { truncateUtf16 } from "../text-truncate.js";
 
 export interface ProactiveOwner {
   tenantId: string;
@@ -245,6 +246,15 @@ export function nextGuideline(
   };
 }
 
+function isCalendarDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/u.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00Z`);
+  return (
+    Number.isFinite(parsed.getTime()) &&
+    parsed.toISOString().slice(0, 10) === value
+  );
+}
+
 /** One clue per matter and kind, recent ones first, none older than clueDays. */
 function keptClues(clues: readonly Clue[], today: string): Clue[] {
   const oldest = new Date(`${today}T00:00:00Z`);
@@ -252,17 +262,20 @@ function keptClues(clues: readonly Clue[], today: string): Clue[] {
   const cutoff = oldest.toISOString().slice(0, 10);
   const byThing = new Map<string, Clue>();
   for (const clue of clues) {
-    const lastSeen = /^\d{4}-\d{2}-\d{2}$/u.test(clue.last_seen)
+    const lastSeen = isCalendarDate(clue.last_seen)
       ? clue.last_seen > today
         ? today
         : clue.last_seen
       : today;
+    const seen = Number.isFinite(clue.seen)
+      ? Math.max(1, Math.floor(clue.seen))
+      : 1;
     const kept: Clue = {
       matter: clue.matter.trim(),
       kind: clue.kind.trim(),
       time: clue.time?.trim() || null,
       leaning: clue.leaning,
-      seen: Math.max(1, Math.floor(clue.seen)),
+      seen,
       last_seen: lastSeen,
     };
     if (!kept.matter || kept.last_seen < cutoff) continue;
@@ -313,7 +326,7 @@ export function exchangesFromRows(
       exchange.replies.push({
         author: row.author,
         authorKind: row.author_kind,
-        text: row.body.slice(0, 1_000),
+        text: truncateUtf16(row.body, 1_000),
         at: (row.at ?? row.output_at).toISOString(),
       });
   }
@@ -390,7 +403,7 @@ export async function dreamProactiveGuideline(
     reasoningEffort: "low",
   })) as DreamOutput;
   const next = nextGuideline(current, output, today, before);
-  await store.save(owner, next, output.change_note.slice(0, 2_000));
+  await store.save(owner, next, truncateUtf16(output.change_note, 2_000));
   await store.clear(owner, before);
   return {
     status: "updated",

@@ -10,6 +10,8 @@ import {
   type MemoryWikiRefresh,
 } from "./run-telemetry.js";
 import { isComputerOffline } from "../runtime-model-call.js";
+import { redactSensitiveText } from "../sensitive-text.js";
+import { truncateUtf16 } from "../text-truncate.js";
 
 export type MemoryScheduledTask =
   | {
@@ -95,6 +97,9 @@ const COMPUTER_OFFLINE_WAIT_LIMIT_MS = 24 * 3_600_000;
 
 /** The running scheduler cannot accept an operator rebuild in its current mode. */
 export class MemoryRebuildUnavailableError extends Error {}
+
+/** Invalid caller arguments passed to a rebuild request. */
+export class MemoryRebuildValidationError extends TypeError {}
 
 /** A calendar or rebuild task the scheduler keeps until it settles. */
 export type MemoryCalendarTask = DueTask;
@@ -291,7 +296,10 @@ export class MemoryScheduler {
     return {
       exhausted: [...this.#failed.values()].map((due) => ({
         ...view(due),
-        terminal_reason: (due.terminalReason ?? "").slice(0, 300),
+        terminal_reason: truncateUtf16(
+          redactSensitiveText(due.terminalReason ?? ""),
+          300,
+        ),
       })),
       pending_retries: [...this.#pending.values()]
         .filter((due) => (due.attempts ?? 0) > 0)
@@ -329,9 +337,10 @@ export class MemoryScheduler {
       (left, right) => depth.get(left)! - depth.get(right)!,
     );
     for (const key of revived) {
-      // A revived task starts over without its previous terminal reason.
-      const { terminalReason, ...due } = this.#failed.get(key)!;
+      // A revived task starts over without its previous terminal reason or offline wait clock.
+      const { terminalReason, offlineSince, ...due } = this.#failed.get(key)!;
       void terminalReason;
+      void offlineSince;
       this.#failed.delete(key);
       this.#pending.set(key, { ...due, attempts: 0, nextAttemptAt: this.#now });
     }
@@ -364,12 +373,14 @@ export class MemoryScheduler {
     const today = formatDate(zonedDate(now, this.#config.timeZone));
     const { memorySubjectKey: subject, from } = input;
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u.test(subject))
-      throw new TypeError("Rebuild subject is invalid");
+      throw new MemoryRebuildValidationError("Rebuild subject is invalid");
     if (
       (from !== undefined && (!isDate(from) || from > today)) ||
       !input.sessionDates.every(isDate)
     )
-      throw new TypeError("Rebuild from must be a date no later than today");
+      throw new MemoryRebuildValidationError(
+        "Rebuild from must be a date no later than today",
+      );
     const dates = [...new Set(input.sessionDates)]
       .filter((date) => (!from || date >= from) && date <= today)
       .sort();
@@ -389,11 +400,11 @@ export class MemoryScheduler {
         throw new MemoryRebuildUnavailableError(
           "A rebuild is still pending for this subject",
         );
+      await prepare?.();
       for (const key of existing) {
         this.#completed.delete(key);
         this.#failed.delete(key);
       }
-      await prepare?.();
       for (const due of chain) this.#pending.set(taskKey(due), due);
       await this.#persistCalendar();
       this.wake();
@@ -469,7 +480,10 @@ export class MemoryScheduler {
       failures: failed.slice(0, 200).map((due) => ({
         key: taskKey(due),
         attempts: due.attempts ?? 0,
-        terminal_reason: (due.terminalReason ?? "").slice(0, 300),
+        terminal_reason: truncateUtf16(
+          redactSensitiveText(due.terminalReason ?? ""),
+          300,
+        ),
       })),
     };
   }
@@ -520,18 +534,23 @@ export class MemoryScheduler {
         continue;
       entry.running = true;
       entry.lastRunAt = this.#now;
-      void entry.work
-        .run(now)
-        .catch(() => {
-          writeMemoryLog(
-            "memory_periodic_work_failed",
-            { work: entry.work.name },
-            "ERROR",
-          );
-        })
-        .finally(() => {
-          entry.running = false;
-        });
+      void this.#track(
+        Promise.resolve()
+          .then(() => entry.work.run(now))
+          .catch(() => {
+            writeMemoryLog(
+              "memory_periodic_work_failed",
+              { work: entry.work.name },
+              "ERROR",
+            );
+          })
+          .finally(() => {
+            entry.running = false;
+            this.#arm(
+              Math.max(MIN_PASS_INTERVAL_MS, this.nextDelayMs(new Date())),
+            );
+          }),
+      );
     }
     const local = zonedDate(now, this.#config.timeZone);
     if (this.#calendar) {
@@ -772,7 +791,9 @@ export class MemoryScheduler {
       return true;
     } catch (error) {
       attachRunTelemetry(run, subjectFailures);
-      run.error = error instanceof Error ? error.message : String(error);
+      run.error = redactSensitiveText(
+        error instanceof Error ? error.message : String(error),
+      );
       run.status = "failed";
       await this.#settleFailed(due, error, run.error, carried, subjectFailures);
       return false;
@@ -878,6 +899,7 @@ export class MemoryScheduler {
     if (due.reason !== "idle" && due.reason !== "recording")
       this.#completed.add(taskKey(due));
     this.#pending.delete(taskKey(due));
+    this.#scheduled.delete(taskKey(due));
     await this.#persistCalendar();
   }
 
@@ -961,9 +983,11 @@ export class MemoryScheduler {
       const deadline = subjectFailures.find(
         (failure) => failure.daily_evidence_bytes !== undefined,
       );
-      due.terminalReason = deadline
-        ? `${deadline.memory_subject_key}: ${deadline.error}`
-        : runError;
+      due.terminalReason = redactSensitiveText(
+        deadline
+          ? `${deadline.memory_subject_key}: ${deadline.error}`
+          : runError,
+      );
       this.#failed.set(taskKey(due), due);
       this.#pending.delete(taskKey(due));
       writeMemoryLog(

@@ -547,6 +547,72 @@ describe("runAgentTask", () => {
       /^x{2000}\n…\[3000 more characters cut/u,
     );
   });
+
+  it("stops before staging proposals when aborted during tool execution", async () => {
+    const controller = new AbortController();
+    const call = vi.fn(async () => ({
+      output: {
+        actions: [
+          { tool: "read", arguments: { source: "s1" } },
+          {
+            tool: "propose",
+            object: "note",
+            target: "n1",
+            payload: { text: "should-not-stage" },
+          },
+          { tool: "finish", summary: "done" },
+        ],
+      },
+      model: "test",
+    }));
+    const env = environment({
+      runTool: vi.fn(async () => {
+        controller.abort(new Error("task-aborted"));
+        return { ok: true, content: "ok" };
+      }),
+    });
+    await expect(
+      runAgentTask({
+        model: stubChain({ call }),
+        step: "test",
+        task,
+        input: "",
+        environment: env,
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow("task-aborted");
+    expect(env.propose).not.toHaveBeenCalled();
+  });
+
+  it("avoids splitting UTF-16 surrogate pairs when truncating oversized tool results", async () => {
+    const call = vi
+      .fn()
+      .mockResolvedValueOnce({
+        output: { actions: [{ tool: "read", arguments: { source: "emoji" } }] },
+        model: "test",
+      })
+      .mockResolvedValueOnce({
+        output: { actions: [{ tool: "finish", summary: "ok" }] },
+        model: "test",
+      });
+    // Place an emoji straddling index 1999-2000 (task.maxResultChars = 2000).
+    const payload = "a".repeat(1999) + "😀" + "b".repeat(100);
+    const result = await runAgentTask({
+      model: stubChain({ call }),
+      step: "test",
+      task,
+      input: "",
+      environment: environment({
+        runTool: async () => ({ ok: true, content: payload }),
+      }),
+    });
+    const content = result.steps[0]!.observations[0]!.content;
+    const prefix = content.split("\n")[0]!;
+    // Must not end with an unpaired high surrogate (0xD800..0xDBFF).
+    const lastCode = prefix.charCodeAt(prefix.length - 1);
+    expect(lastCode < 0xd800 || lastCode > 0xdbff).toBe(true);
+    expect(prefix).toBe("a".repeat(1999));
+  });
 });
 
 describe("budget", () => {

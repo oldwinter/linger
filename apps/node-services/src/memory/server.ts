@@ -32,6 +32,7 @@ import {
 import { memoryContextWindow } from "./llm.js";
 import {
   MemoryRebuildUnavailableError,
+  MemoryRebuildValidationError,
   type MemoryScheduler,
 } from "./scheduler.js";
 import { loadAnotherMeSubjects } from "./collector.js";
@@ -48,6 +49,8 @@ import {
 import type { ChunkSearchProvider, MemoryChunkIndex } from "./chunk-index.js";
 import type { SessionFactIndex } from "./session-fact-index.js";
 import { writeMemoryLog } from "./run-telemetry.js";
+
+class RequestValidationError extends TypeError {}
 
 export async function startMemoryServer(options: {
   /** The process listener shared with the other roles. */
@@ -82,7 +85,10 @@ export async function startMemoryServer(options: {
   const app = new Hono();
   app.notFound((context) => context.body(null, 404));
   app.onError((error, context) => {
-    if (error instanceof SyntaxError || error instanceof TypeError) {
+    if (
+      error instanceof RequestValidationError ||
+      error instanceof MemoryRebuildValidationError
+    ) {
       return respondError(context, 400, "invalid_request", error.message);
     }
     return respondError(context, 503, "query_unavailable", "Query unavailable");
@@ -202,7 +208,7 @@ export async function startMemoryServer(options: {
         );
         await options.onWikiPublished(publication);
       } catch (error) {
-        if (error instanceof SyntaxError || error instanceof TypeError) {
+        if (error instanceof RequestValidationError) {
           throw error;
         }
         return respondError(
@@ -504,7 +510,7 @@ function parseFailureRetryRequest(value: unknown): {
                 ),
             )))))
   ) {
-    throw new TypeError("Request body is invalid");
+    throw new RequestValidationError("Request body is invalid");
   }
   return input;
 }
@@ -536,20 +542,24 @@ function parseRebuildRequest(
       (typeof input.from !== "string" || !isDate(input.from))) ||
     (input.restart !== undefined && typeof input.restart !== "boolean")
   ) {
-    throw new TypeError("Request body is invalid");
+    throw new RequestValidationError("Request body is invalid");
   }
   return input;
 }
 
 async function readJsonBody(context: Context): Promise<unknown> {
   const body = await readBodyWithLimit(context.req.raw, 16_384);
-  if (!body) throw new TypeError("Request body is too large");
-  return JSON.parse(body.toString("utf8"));
+  if (!body) throw new RequestValidationError("Request body is too large");
+  try {
+    return JSON.parse(body.toString("utf8"));
+  } catch {
+    throw new RequestValidationError("Request body must be valid JSON");
+  }
 }
 
 function parseQueryRequest(value: unknown): PersonalKnowledgeQueryRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError("Request body must be an object");
+    throw new RequestValidationError("Request body must be an object");
   }
   const input = value as Record<string, unknown>;
   const requiredKeys = [
@@ -602,7 +612,7 @@ function parseQueryRequest(value: unknown): PersonalKnowledgeQueryRequest {
         (input.page as number) <= 10
       ))
   ) {
-    throw new TypeError("Request body is invalid");
+    throw new RequestValidationError("Request body is invalid");
   }
   return input as unknown as PersonalKnowledgeQueryRequest;
 }
@@ -626,7 +636,7 @@ function parseEvidenceReadRequest(
   value: unknown,
 ): PersonalKnowledgeEvidenceReadRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError("Request body must be an object");
+    throw new RequestValidationError("Request body must be an object");
   }
   const input = value as Record<string, unknown>;
   const keys = [
@@ -656,7 +666,7 @@ function parseEvidenceReadRequest(
       ),
     ).size !== sectionRequests.length
   ) {
-    throw new TypeError("Request body is invalid");
+    throw new RequestValidationError("Request body is invalid");
   }
   return input as unknown as PersonalKnowledgeEvidenceReadRequest;
 }
@@ -712,14 +722,14 @@ function parseMemoryEntryListRequest(search: URLSearchParams): {
     (kind !== undefined && !/^[A-Za-z][A-Za-z0-9_-]{0,31}$/u.test(kind)) ||
     (cursor !== undefined && !/^[0-9]{1,9}$/u.test(cursor))
   ) {
-    throw new TypeError("Memory entry list request is invalid");
+    throw new RequestValidationError("Memory entry list request is invalid");
   }
   const limit = limitValue === null ? undefined : Number(limitValue);
   if (
     limit !== undefined &&
     (!Number.isInteger(limit) || limit < 1 || limit > 100)
   ) {
-    throw new TypeError("Memory entry limit is invalid");
+    throw new RequestValidationError("Memory entry limit is invalid");
   }
   return {
     tenantId,
@@ -741,7 +751,7 @@ function parseMemoryEntryDetailRequest(
     !isId(ownerActorId) ||
     !/^(?:memory|meeting)_[a-f0-9]{24}$/u.test(entryId)
   ) {
-    throw new TypeError("Memory entry request is invalid");
+    throw new RequestValidationError("Memory entry request is invalid");
   }
   return { tenantId, ownerActorId, entryId };
 }
@@ -750,7 +760,7 @@ function parsePublishedWikiGraphUpdate(
   value: unknown,
 ): PublishedWikiGraphUpdateRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError("Request body must be an object");
+    throw new RequestValidationError("Request body must be an object");
   }
   const input = value as Record<string, unknown>;
   const keys = ["owner_actor_id", "wiki_revision_id", "tenant_id"];
@@ -760,7 +770,7 @@ function parsePublishedWikiGraphUpdate(
     !isId(input.wiki_revision_id) ||
     !isId(input.tenant_id)
   ) {
-    throw new TypeError("Request body is invalid");
+    throw new RequestValidationError("Request body is invalid");
   }
   return input as unknown as PublishedWikiGraphUpdateRequest;
 }
@@ -774,7 +784,7 @@ function parsePocketNoteTrackingRefresh(
   value: unknown,
 ): PocketNoteTrackingRefreshRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError("Request body must be an object");
+    throw new RequestValidationError("Request body must be an object");
   }
   const input = value as Record<string, unknown>;
   const keys = ["date", "owner_actor_id", "tenant_id"];
@@ -785,14 +795,14 @@ function parsePocketNoteTrackingRefresh(
     typeof input.date !== "string" ||
     !isDate(input.date)
   ) {
-    throw new TypeError("Request body is invalid");
+    throw new RequestValidationError("Request body is invalid");
   }
   return input as unknown as PocketNoteTrackingRefreshRequest;
 }
 
 function parseProfileMemorySync(value: unknown): ProfileMemorySyncRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError("Request body must be an object");
+    throw new RequestValidationError("Request body must be an object");
   }
   const input = value as Record<string, unknown>;
   if (
@@ -800,7 +810,7 @@ function parseProfileMemorySync(value: unknown): ProfileMemorySyncRequest {
     !isId(input.owner_actor_id) ||
     !isId(input.tenant_id)
   ) {
-    throw new TypeError("Request body is invalid");
+    throw new RequestValidationError("Request body is invalid");
   }
   return input as unknown as ProfileMemorySyncRequest;
 }
@@ -809,7 +819,7 @@ function parseGraphVisualizationRequest(
   value: unknown,
 ): PersonalKnowledgeGraphVisualizationRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new TypeError("Request body must be an object");
+    throw new RequestValidationError("Request body must be an object");
   }
   const input = value as Record<string, unknown>;
   const keys = ["owner_actor_id", "tenant_id"];
@@ -818,7 +828,7 @@ function parseGraphVisualizationRequest(
     !isId(input.owner_actor_id) ||
     !isId(input.tenant_id)
   ) {
-    throw new TypeError("Request body is invalid");
+    throw new RequestValidationError("Request body is invalid");
   }
   return input as unknown as PersonalKnowledgeGraphVisualizationRequest;
 }

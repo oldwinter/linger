@@ -321,4 +321,15 @@ describe("restart Context restore orchestration", () => {
     await restoreRecentlyUsedContexts(deps);
     expect(deps.restore).toHaveBeenCalledTimes(1);
   });
+
+  it("removes its abort listener once restore completes with no parked Contexts", async () => {
+    const { deps, controller } = harness({ keys: [keyOf("done-room")] });
+    const addSpy = vi.spyOn(controller.signal, "addEventListener");
+    const removeSpy = vi.spyOn(controller.signal, "removeEventListener");
+    await restoreRecentlyUsedContexts(deps);
+    expect(addSpy).toHaveBeenCalledWith("abort", expect.any(Function), {
+      once: true,
+    });
+    expect(removeSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+  });
 });
