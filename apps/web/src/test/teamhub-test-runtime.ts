@@ -1147,6 +1147,32 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
         };
       },
     )
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/subscription-accounts",
+      ({ params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        if (!computer) return notFound("LOCAL_COMPUTER_NOT_FOUND");
+        return {
+          accounts: [],
+          computer_id: computer.computer_id,
+          summary: {
+            auth_expired_profiles: 0,
+            disabled_profiles: 0,
+            rate_limited_profiles: 0,
+            ready_profiles: 0,
+            total_cache_read_tokens: 0,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            total_profiles: 0,
+            total_requests: 0,
+          },
+          viewer_is_owner: true,
+        };
+      },
+    )
     .on("GET", "/v0/tenants/{tenantId}/another-me", () => {
       const agent = seed.tenantAgents.find(
         (candidate) => candidate.agent_type === "anotherme",

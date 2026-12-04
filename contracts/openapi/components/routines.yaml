@@ -6,7 +6,7 @@ components:
         [daily, weekly, every_n_hours, every_n_minutes, once, cron, once_wait]
     RoutineWaitEventSource:
       type: string
-      enum: [github, linear, webhook]
+      enum: [github, linear, webhook, quota_reset]
     RoutineFireStatus:
       type: string
       enum:

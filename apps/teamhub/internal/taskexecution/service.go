@@ -24,7 +24,8 @@ import (
 )
 
 type Service struct {
-	pool *pgxpool.Pool
+	pool               *pgxpool.Pool
+	quotaWaitScheduler QuotaWaitScheduler
 }
 
 func New(pool *pgxpool.Pool) *Service {

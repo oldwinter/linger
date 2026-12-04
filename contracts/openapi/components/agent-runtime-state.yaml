@@ -1292,6 +1292,18 @@ components:
           description: >-
             Optional redacted, single-line diagnostic detail explaining why the Run failed,
             for display in the Activity log. Must contain no credentials or control characters.
+        quota_resets_at:
+          type: string
+          format: date-time
+          maxLength: 64
+          description: >-
+            Optional RFC 3339 UTC timestamp indicating when a rate-limited subscription quota resets.
+        profile_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: >-
+            Optional subscription account profile identifier associated with the failure.
     AgentRuntimeStoppedStatusChangedEvent:
       type: object
       additionalProperties: false

@@ -315,6 +315,7 @@ export const runnerGatewayEnvelopeSchema = {
         "direct_pi_model_source",
         "local_ai_control",
         "local_models_catalog_v2",
+        "quota_limit_metadata",
       ],
     },
     ReasoningEffort: {
@@ -9407,6 +9408,16 @@ export const runnerGatewayEnvelopeSchema = {
           type: "string",
           minLength: 1,
           maxLength: 500,
+        },
+        quota_resets_at: {
+          type: "string",
+          format: "date-time",
+          maxLength: 64,
+        },
+        profile_id: {
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
         },
       },
     },

@@ -1,0 +1,191 @@
+collection:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local Computers]
+    operationId: listLocalComputerSubscriptionAccounts
+    summary: List subscription account profiles and aggregate usage/cooldown health for a Local Computer.
+    parameters:
+      - name: runtime
+        in: query
+        required: false
+        schema:
+          $ref: "../components/subscription-accounts.yaml#/components/schemas/SubscriptionAccountRuntime"
+    responses:
+      "200":
+        description: Subscription account pool view.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/subscription-accounts.yaml#/components/schemas/SubscriptionAccountPoolView"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  post:
+    tags: [Local Computers]
+    operationId: createLocalComputerSubscriptionAccount
+    summary: Add a named subscription account profile to a Local Computer's multi-account pool.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/subscription-accounts.yaml#/components/schemas/SubscriptionAccountCreateRequest"
+    responses:
+      "201":
+        description: Created subscription account profile.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/subscription-accounts.yaml#/components/schemas/SubscriptionAccount"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+item:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: accountId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  patch:
+    tags: [Local Computers]
+    operationId: updateLocalComputerSubscriptionAccount
+    summary: Update a subscription account profile's priority, label, home directory, or enabled state.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/subscription-accounts.yaml#/components/schemas/SubscriptionAccountUpdateRequest"
+    responses:
+      "200":
+        description: Updated subscription account profile.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/subscription-accounts.yaml#/components/schemas/SubscriptionAccount"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+  delete:
+    tags: [Local Computers]
+    operationId: deleteLocalComputerSubscriptionAccount
+    summary: Remove a subscription account profile from a Local Computer's pool.
+    responses:
+      "204":
+        description: Subscription account profile removed.
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+resetCooldown:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: accountId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local Computers]
+    operationId: resetLocalComputerSubscriptionAccountCooldown
+    summary: Clear rate-limit or auth-expired cooldown state on a subscription profile and resume waiting quota tasks.
+    responses:
+      "200":
+        description: Reset subscription account profile.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/subscription-accounts.yaml#/components/schemas/SubscriptionAccount"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+usage:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local Computers]
+    operationId: getLocalComputerSubscriptionAccountsUsage
+    summary: Read aggregate usage and reset-window telemetry for a Local Computer's subscription accounts.
+    parameters:
+      - name: runtime
+        in: query
+        required: false
+        schema:
+          $ref: "../components/subscription-accounts.yaml#/components/schemas/SubscriptionAccountRuntime"
+    responses:
+      "200":
+        description: Subscription accounts usage telemetry view.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/subscription-accounts.yaml#/components/schemas/SubscriptionAccountUsageView"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"

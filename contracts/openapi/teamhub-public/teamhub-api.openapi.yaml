@@ -1368,6 +1368,14 @@ paths:
           $ref: '../components/local-tts.yaml#/components/responses/LocalTtsRefused'
         '504':
           $ref: '../components/local-tts.yaml#/components/responses/LocalTtsRefused'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/subscription-accounts:
+    $ref: '../paths/teamhub-public-subscription-accounts.yaml#/collection'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/subscription-accounts/usage:
+    $ref: '../paths/teamhub-public-subscription-accounts.yaml#/usage'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/subscription-accounts/{accountId}:
+    $ref: '../paths/teamhub-public-subscription-accounts.yaml#/item'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/subscription-accounts/{accountId}/reset-cooldown:
+    $ref: '../paths/teamhub-public-subscription-accounts.yaml#/resetCooldown'
   /v0/tenants/{tenantId}/local-computers/{computerId}/model-source:
     parameters:
       - $ref: '#/components/parameters/TenantId'

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
@@ -139,6 +140,18 @@ type Executor struct {
 	// ShellTextHook is the Daemon's own executable, which Runs start as
 	// shell-text-hook before a shell command; empty runs no hook.
 	ShellTextHook string
+	// SubscriptionPool manages multi-subscription account failover and usage
+	// telemetry when configured; nil keeps single-account behavior.
+	SubscriptionPool *SubscriptionPool
+	// Now overrides time.Now for deterministic quota reset parsing in tests.
+	Now func() time.Time
+}
+
+func (e Executor) currentTime() time.Time {
+	if e.Now != nil {
+		return e.Now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // SyncPiCompactionSettings updates Linger-managed Pi compaction overrides for
@@ -193,16 +206,29 @@ type Result struct {
 	TurnID             string
 	// PreparedParked reports whether a Provider prepare left its process parked.
 	PreparedParked bool
+	// QuotaLimit is populated when a subscription runtime hits quota/rate limits
+	// with no healthy failover profile remaining.
+	QuotaLimit *QuotaLimitEvent
+	// SubscriptionProfileID names the subscription pool profile used for this run.
+	SubscriptionProfileID string
 }
 
 type Execution struct {
 	interactions *native.HumanInteractionBridge
 	Result       <-chan Result
 	ready        chan struct{}
+	readyOnce    sync.Once
 	mu           sync.Mutex
 	inputMu      sync.Mutex
 	session      *native.Run
+	delegate     *Execution
 	done         bool
+}
+
+func (e *Execution) markReady() {
+	e.readyOnce.Do(func() {
+		close(e.ready)
+	})
 }
 
 type SteerError struct {
@@ -261,8 +287,11 @@ func (e *Execution) Respond(ctx context.Context, id string, payload json.RawMess
 		return err
 	}
 	e.mu.Lock()
-	bridge, done := e.interactions, e.done
+	delegate, bridge, done := e.delegate, e.interactions, e.done
 	e.mu.Unlock()
+	if delegate != nil {
+		return delegate.Respond(ctx, id, payload)
+	}
 	if bridge == nil || done {
 		return &native.SteerError{Effect: "definitely_not_applied", Reason: "no_active_turn", Message: "Runtime interaction is no longer pending"}
 	}
@@ -312,8 +341,11 @@ func (e *Execution) Input(ctx context.Context, request native.SteerRequest) (nat
 	case <-e.ready:
 	}
 	e.mu.Lock()
-	session, done := e.session, e.done
+	delegate, session, done := e.delegate, e.session, e.done
 	e.mu.Unlock()
+	if delegate != nil {
+		return delegate.Input(ctx, request)
+	}
 	if done || session == nil || session.Steer == nil {
 		return native.SteerAck{}, &SteerError{
 			Effect: "definitely_not_applied", Reason: "no_active_turn",
@@ -344,6 +376,184 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 	if spec.WorkingDirectory == "" {
 		return nil, errors.New("working directory is required")
 	}
+	if spec.OperationKind == "run.start" && e.SubscriptionPool != nil && IsSubscriptionRuntime(spec.Provider) && e.SubscriptionPool.HasProfiles(spec.Provider) {
+		return e.startWithSubscriptionPool(ctx, spec, emit)
+	}
+	return e.startSingle(ctx, spec, emit)
+}
+
+func (e Executor) startWithSubscriptionPool(ctx context.Context, spec OperationSpec, emit EmitFunc) (*Execution, error) {
+	logger := e.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	firstProfile, ok := e.SubscriptionPool.SelectHealthy(spec.Provider)
+	if !ok {
+		resultCh := make(chan Result, 1)
+		execution := &Execution{Result: resultCh, ready: make(chan struct{}), done: true}
+		execution.markReady()
+		if earliest, hasReset := e.SubscriptionPool.EarliestReset(spec.Provider); hasReset {
+			reason := FormatQuotaWaitReason(spec.Provider, *earliest)
+			resultCh <- Result{
+				Status:       "failed",
+				FailureCode:  "rate_limited",
+				Error:        reason,
+				PublicDetail: reason,
+				QuotaLimit: &QuotaLimitEvent{
+					Runtime:           spec.Provider,
+					ResetsAt:          *earliest,
+					ParsedResetTime:   true,
+					RawMessage:        reason,
+					FallbackAvailable: false,
+				},
+			}
+		} else {
+			resultCh <- Result{
+				Status:       "failed",
+				FailureCode:  "authentication_required",
+				Error:        "No healthy subscription profile is available for " + spec.Provider,
+				PublicDetail: "No healthy subscription profile is available for " + spec.Provider,
+			}
+		}
+		close(resultCh)
+		return execution, nil
+	}
+
+	resultCh := make(chan Result, 1)
+	execution := &Execution{Result: resultCh, ready: make(chan struct{})}
+	go func() {
+		defer close(resultCh)
+		defer execution.markReady()
+
+		tried := make([]string, 0, 4)
+		currentProfile := firstProfile
+		for attempt := 0; ; attempt++ {
+			attemptSpec := spec
+			attemptSpec.Environment = ApplyProfileEnvironment(spec.Provider, currentProfile, spec.Environment)
+			if attempt > 0 {
+				// Native sessions belong to the previous account; start a clean
+				// native thread on failover while keeping the workspace context.
+				attemptSpec.ResumeSessionID = ""
+				attemptSpec.CreateProviderSessionID = ""
+			}
+			var emittedText atomic.Bool
+			wrappedEmit := func(emitCtx context.Context, event protocol.Event) error {
+				if isAssistantResponseEvent(event) {
+					emittedText.Store(true)
+				}
+				return emit(emitCtx, event)
+			}
+			inner, startErr := e.startSingle(ctx, attemptSpec, wrappedEmit)
+			var result Result
+			if startErr != nil {
+				result = Result{Status: "failed", Error: startErr.Error()}
+			} else {
+				execution.mu.Lock()
+				execution.delegate = inner
+				execution.mu.Unlock()
+				select {
+				case <-inner.ready:
+					execution.markReady()
+				case <-ctx.Done():
+				}
+				var recvOK bool
+				result, recvOK = <-inner.Result
+				if !recvOK {
+					result = Result{Status: "failed", Error: "provider result channel closed without a result"}
+				}
+			}
+			result.SubscriptionProfileID = currentProfile.ID
+			if result.Status == "completed" {
+				_, _ = e.SubscriptionPool.RecordUsage(currentProfile.ID, result.Usage)
+				execution.mu.Lock()
+				execution.done = true
+				execution.mu.Unlock()
+				resultCh <- result
+				return
+			}
+			rawErr := firstNonEmpty(result.Error, result.PublicDetail)
+			var event QuotaLimitEvent
+			var isQuota bool
+			if result.QuotaLimit != nil {
+				event = *result.QuotaLimit
+				event.ProfileID = currentProfile.ID
+				isQuota = true
+			} else {
+				event, isQuota = ClassifyQuotaLimit(spec.Provider, currentProfile.ID, rawErr, result.Diagnostics, e.currentTime())
+			}
+			if isQuota {
+				_, fallbackAvail, _ := e.SubscriptionPool.MarkRateLimited(currentProfile.ID, event.ResetsAt, event.RawMessage)
+				tried = append(tried, currentProfile.ID)
+				if fallbackAvail && !emittedText.Load() && ctx.Err() == nil {
+					if nextProfile, hasNext := e.SubscriptionPool.SelectHealthy(spec.Provider, tried...); hasNext {
+						logger.Info("runtime.subscription.failover",
+							"runtime", spec.Provider,
+							"from_profile_id", currentProfile.ID,
+							"to_profile_id", nextProfile.ID,
+							"resets_at", event.ResetsAt.Format(time.RFC3339),
+						)
+						currentProfile = nextProfile
+						continue
+					}
+				}
+				if earliest, hasReset := e.SubscriptionPool.EarliestReset(spec.Provider); hasReset && earliest.Before(event.ResetsAt) {
+					event.ResetsAt = *earliest
+				}
+				event.FallbackAvailable = false
+				result.FailureCode = "rate_limited"
+				result.QuotaLimit = &event
+				result.PublicDetail = FormatQuotaWaitReason(spec.Provider, event.ResetsAt)
+				execution.mu.Lock()
+				execution.done = true
+				execution.mu.Unlock()
+				resultCh <- result
+				return
+			}
+			classified := ClassifyExecutionFailure(spec.Provider, spec.CodexVersion, result.Status, result.FailureCode, result.Diagnostics)
+			if classified.Code == "authentication_required" {
+				_, fallbackAvail, _ := e.SubscriptionPool.MarkAuthExpired(currentProfile.ID, rawErr)
+				tried = append(tried, currentProfile.ID)
+				if fallbackAvail && !emittedText.Load() && ctx.Err() == nil {
+					if nextProfile, hasNext := e.SubscriptionPool.SelectHealthy(spec.Provider, tried...); hasNext {
+						logger.Info("runtime.subscription.auth_failover",
+							"runtime", spec.Provider,
+							"from_profile_id", currentProfile.ID,
+							"to_profile_id", nextProfile.ID,
+						)
+						currentProfile = nextProfile
+						continue
+					}
+				}
+			}
+			execution.mu.Lock()
+			execution.done = true
+			execution.mu.Unlock()
+			resultCh <- result
+			return
+		}
+	}()
+	return execution, nil
+}
+
+func isAssistantResponseEvent(event protocol.Event) bool {
+	if event.Type != protocol.EventOperationEvent || len(event.Payload) == 0 {
+		return false
+	}
+	var head struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(event.Payload, &head) != nil {
+		return false
+	}
+	switch head.Type {
+	case "message.created", "message.updated", "message.completed", "response.delta", "response.completed":
+		return true
+	default:
+		return false
+	}
+}
+
+func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit EmitFunc) (*Execution, error) {
 	newBackend := e.NewBackend
 	logger := e.Logger
 	if logger == nil {
@@ -675,7 +885,7 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 			execution.mu.Lock()
 			execution.done = true
 			execution.mu.Unlock()
-			close(execution.ready)
+			execution.markReady()
 			failureCode := ""
 			publicDetail := ""
 			if errors.Is(err, native.ErrSessionNotFound) {
@@ -696,7 +906,7 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 		execution.mu.Lock()
 		execution.session = session
 		execution.mu.Unlock()
-		close(execution.ready)
+		execution.markReady()
 		var executionFailure string
 		if spec.OperationKind == "run.start" && !native.Supports(spec.Provider) {
 			payload, marshalErr := json.Marshal(map[string]any{
@@ -846,6 +1056,15 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 			CompactionCount:    providerResult.CompactionCount,
 			TurnID:             providerResult.TurnID,
 			PreparedParked:     providerResult.Parked,
+		}
+		if result.Status != "completed" && spec.OperationKind == "run.start" && IsSubscriptionRuntime(spec.Provider) {
+			if event, isQuota := ClassifyQuotaLimit(spec.Provider, "", firstNonEmpty(result.PublicDetail, result.Error), result.Diagnostics, e.currentTime()); isQuota {
+				result.FailureCode = "rate_limited"
+				result.QuotaLimit = &event
+				if strings.TrimSpace(result.PublicDetail) == "" {
+					result.PublicDetail = FormatQuotaWaitReason(spec.Provider, event.ResetsAt)
+				}
+			}
 		}
 		finish(result)
 	}()

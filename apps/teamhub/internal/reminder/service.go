@@ -23,10 +23,11 @@ import (
 )
 
 type Service struct {
-	pool       *pgxpool.Pool
-	now        func() time.Time
-	feishuMail FeishuMailFeed
-	precheck   PrecheckRunner
+	pool             *pgxpool.Pool
+	now              func() time.Time
+	feishuMail       FeishuMailFeed
+	precheck         PrecheckRunner
+	quotaTaskResumer QuotaTaskResumer
 }
 
 func New(pool *pgxpool.Pool) *Service {

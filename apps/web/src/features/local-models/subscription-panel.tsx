@@ -20,6 +20,7 @@ import { modelSourceRuntimeLabels } from "./local-models-copy";
 import { localModelsMessages as m } from "./local-models.messages";
 import type { ModelSourceSwitcher } from "./model-source-panel";
 import type { ModelSourceStatus } from "./model-source-queries";
+import { SubscriptionAccountsPanel } from "./subscription-accounts-panel";
 
 type InventoryComputer = TeamHubLocalComputerPage["items"][number];
 
@@ -211,6 +212,12 @@ export function SubscriptionPanel({
           </Link>
         </div>
       </div>
+
+      <SubscriptionAccountsPanel
+        computerId={computer?.computer_id}
+        disabled={disabled}
+        tenantId={tenantId}
+      />
     </section>
   );
 }

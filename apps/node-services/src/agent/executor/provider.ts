@@ -533,6 +533,10 @@ export interface RuntimeExecutionFailure {
   runtime_version?: string;
   /** Redacted, single-line diagnostic summary (at most 500 code points). */
   detail?: string;
+  /** Parsed RFC3339 subscription quota window reset time when code is rate_limited. */
+  quota_resets_at?: string;
+  /** Identifier of the subscription account profile that exhausted its quota. */
+  profile_id?: string;
 }
 
 const MAX_RUNTIME_FAILURE_DETAIL_CHARS = 500;

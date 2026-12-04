@@ -2278,4 +2278,98 @@ describe("Task Worker idle loop", () => {
       vi.useRealTimers();
     }
   });
+
+  it("propagates rate_limited quota reset metadata in record_agent_terminal", async () => {
+    const participants = [participant("actor-quota", "agent-quota")];
+    const submitted = {
+      ...submitEffect({
+        id: "effect-quota-fail",
+        recipients: ["actor-quota"],
+        inputManifest: { room_id: "room-task" },
+        messageId: "message-quota",
+        text: "Run heavy research",
+        routed: true,
+      }),
+      status: "succeeded",
+      observation: {
+        participant_runs: [
+          participantRun("actor-quota", "agent-quota", "run-quota-1"),
+        ],
+      },
+    } as TaskEffect;
+    const settled = {
+      ...submitted,
+      observation: {
+        ...submitted.observation,
+        participant_terminals: [
+          {
+            agent_run_ref: "run-quota-1",
+            status: "failed",
+            terminal_code: "rate_limited",
+            terminal_message:
+              "Claude subscription quota resets at 2026-12-04T20:00:00Z",
+            runtime_type: "claude",
+            quota_resets_at: "2026-12-04T20:00:00Z",
+            profile_id: "subacct_primary",
+          },
+        ],
+      },
+    } as TaskEffect;
+    const initial = execution({ participants, effects: [submitted] });
+    const scripted = scriptedClient(initial, [
+      step(
+        "record_agent_terminal",
+        execution({ participants, effects: [settled] }),
+      ),
+      step(
+        "schedule_reconcile",
+        execution({ participants, effects: [settled] }),
+        true,
+      ),
+    ]);
+    const worker = createTaskWorker({
+      workerId: "worker-quota-terminal",
+      client: scripted.client,
+      agentManager: {
+        steerActiveTurn: vi.fn(async () => null),
+        cancelLocalRun: cancelLocalRunMock(),
+        cancelTrustedTurn: cancelTrustedTurnMock(),
+        submitTrustedTurn: vi.fn(),
+        observeTurn: vi.fn(async (_target, runId) => ({
+          runId,
+          status: "failed" as const,
+          terminal: {
+            type: "failed" as const,
+            error: "claude execution failed (rate_limited)",
+            failure: {
+              code: "rate_limited" as const,
+              runtime_type: "claude" as const,
+              detail:
+                "Claude subscription quota resets at 2026-12-04T20:00:00Z",
+              quota_resets_at: "2026-12-04T20:00:00Z",
+              profile_id: "subacct_primary",
+            },
+          },
+        })),
+      },
+    });
+
+    await expect(worker.runOnce()).resolves.toBe(true);
+    expect(scripted.transitions[0]?.transition).toBe("record_agent_terminal");
+    expect(scripted.transitions[0]?.payload).toEqual({
+      effect_id: "effect-quota-fail",
+      participant_terminals: [
+        {
+          agent_run_ref: "run-quota-1",
+          status: "failed",
+          terminal_code: "rate_limited",
+          terminal_message:
+            "Claude subscription quota resets at 2026-12-04T20:00:00Z",
+          runtime_type: "claude",
+          quota_resets_at: "2026-12-04T20:00:00Z",
+          profile_id: "subacct_primary",
+        },
+      ],
+    });
+  });
 });

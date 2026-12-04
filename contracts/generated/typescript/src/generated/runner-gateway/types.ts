@@ -69,7 +69,8 @@ export type ServiceFeature =
   | "browser_pairing"
   | "direct_pi_model_source"
   | "local_ai_control"
-  | "local_models_catalog_v2";
+  | "local_models_catalog_v2"
+  | "quota_limit_metadata";
 export type JsonValue =
   | null
   | boolean
@@ -3789,6 +3790,8 @@ export interface RuntimeExecutionFailure {
     | "hermes";
   runtime_version?: string;
   detail?: string;
+  quota_resets_at?: string;
+  profile_id?: string;
 }
 export interface RuntimeFailureDiagnostics {
   exitCode?: number;

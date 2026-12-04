@@ -29,6 +29,7 @@ func (ParticipantRunFinishedArgs) InsertOpts() river.InsertOpts {
 // participant Run finishes, so every TeamHub process must register them.
 func AddJobWorkers(workers *river.Workers, pool *pgxpool.Pool) {
 	river.AddWorker(workers, &participantRunFinishedWorker{pool: pool})
+	river.AddWorker(workers, &quotaResumeWorker{pool: pool})
 }
 
 type participantRunFinishedWorker struct {
@@ -41,4 +42,22 @@ type participantRunFinishedWorker struct {
 func (w *participantRunFinishedWorker) Work(ctx context.Context, job *river.Job[ParticipantRunFinishedArgs]) error {
 	_, err := store.New(w.pool).MakeRunningTaskDue(ctx, job.Args.TaskID)
 	return err
+}
+
+type quotaResumeWorker struct {
+	river.WorkerDefaults[QuotaResumeArgs]
+	pool *pgxpool.Pool
+}
+
+// Work resumes a quota-waiting Task once its scheduled reset window passes.
+func (w *quotaResumeWorker) Work(ctx context.Context, job *river.Job[QuotaResumeArgs]) error {
+	tx, err := w.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := ResumeQuotaWaitingTaskTx(ctx, tx, job.Args.TaskID, "Subscription quota reset window reached; automatically resuming task."); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }

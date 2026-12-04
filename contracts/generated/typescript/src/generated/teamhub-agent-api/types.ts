@@ -1248,6 +1248,108 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/computer/accounts/list": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** List subscription account profiles configured for this Agent's Local Computer. */
+    post: operations["listAgentComputerSubscriptionAccounts"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/computer/accounts/add": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Add a subscription account profile to this Agent's Local Computer pool. */
+    post: operations["addAgentComputerSubscriptionAccount"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/computer/accounts/update": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Update a subscription account profile's priority, label, home directory, or enabled state. */
+    post: operations["updateAgentComputerSubscriptionAccount"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/computer/accounts/remove": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Remove a subscription account profile from this Agent's Local Computer pool. */
+    post: operations["removeAgentComputerSubscriptionAccount"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/computer/accounts/reset-cooldown": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Clear rate-limit or auth-expired cooldown state on a subscription profile. */
+    post: operations["resetAgentComputerSubscriptionAccountCooldown"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/computer/accounts/usage": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Read aggregate usage and quota reset telemetry for this Agent's Local Computer. */
+    post: operations["getAgentComputerSubscriptionAccountsUsage"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/agent/v1/computer/herdr/ask": {
     parameters: {
       query?: never;
@@ -3053,7 +3155,7 @@ export interface components {
        * @description Event source family watched by a once_wait Routine.
        * @enum {string}
        */
-      wait_event_source?: "github" | "linear" | "webhook";
+      wait_event_source?: "github" | "linear" | "webhook" | "quota_reset";
       /** @description Normalized external event subject key watched by a once_wait Routine (for example owner/repo#42 or eng-123). */
       wait_event_key?: string;
       /** @description Optional list of event kinds that satisfy a once_wait Routine. */
@@ -3670,6 +3772,102 @@ export interface components {
        */
       host: "desktop" | "standalone";
       subjects: components["schemas"]["ComputerPermissionSubjectStatus"][];
+    };
+    /**
+     * @description Subscription-capable Agent runtime supported by the multi-subscription account pool.
+     * @enum {string}
+     */
+    SubscriptionAccountRuntime:
+      | "claude"
+      | "codex"
+      | "antigravity"
+      | "gemini"
+      | "cursor"
+      | "opencode"
+      | "hermes";
+    /**
+     * @description Operational health state of a subscription account profile.
+     * @enum {string}
+     */
+    SubscriptionAccountStatus:
+      | "ready"
+      | "rate_limited"
+      | "auth_expired"
+      | "disabled";
+    /** @description Cumulative token and request usage telemetry for a subscription account profile. */
+    SubscriptionAccountUsage: {
+      /** Format: int64 */
+      input_tokens: number;
+      /** Format: int64 */
+      output_tokens: number;
+      /** Format: int64 */
+      cache_read_tokens: number;
+      /** Format: int64 */
+      requests: number;
+      /** Format: date-time */
+      window_reset_at?: string;
+      /** Format: date-time */
+      updated_at?: string;
+    };
+    /** @description One named subscription account profile managed for a Local Computer runtime. */
+    SubscriptionAccount: {
+      id: string;
+      computer_id: string;
+      runtime: components["schemas"]["SubscriptionAccountRuntime"];
+      label: string;
+      home_dir?: string;
+      config_ref?: string;
+      priority: number;
+      enabled: boolean;
+      status: components["schemas"]["SubscriptionAccountStatus"];
+      /** Format: date-time */
+      cooldown_until?: string;
+      last_error?: string;
+      usage: components["schemas"]["SubscriptionAccountUsage"];
+      /** Format: date-time */
+      created_at: string;
+      /** Format: date-time */
+      updated_at: string;
+    };
+    /** @description Aggregate health counts and token telemetry across a subscription account pool. */
+    SubscriptionAccountPoolSummary: {
+      total_profiles: number;
+      ready_profiles: number;
+      rate_limited_profiles: number;
+      auth_expired_profiles: number;
+      disabled_profiles: number;
+      /** Format: int64 */
+      total_input_tokens: number;
+      /** Format: int64 */
+      total_output_tokens: number;
+      /** Format: int64 */
+      total_cache_read_tokens: number;
+      /** Format: int64 */
+      total_requests: number;
+      /** Format: date-time */
+      earliest_reset_at?: string;
+    };
+    /** @description Subscription account pool view for a Local Computer. */
+    SubscriptionAccountPoolView: {
+      computer_id: string;
+      viewer_is_owner: boolean;
+      accounts: components["schemas"]["SubscriptionAccount"][];
+      summary: components["schemas"]["SubscriptionAccountPoolSummary"];
+    };
+    /** @description Request payload to add a subscription account profile to a Local Computer's pool. */
+    SubscriptionAccountCreateRequest: {
+      runtime: components["schemas"]["SubscriptionAccountRuntime"];
+      label: string;
+      home_dir?: string;
+      config_ref?: string;
+      priority?: number;
+      enabled?: boolean;
+    };
+    /** @description Usage and cooldown telemetry view for a Local Computer's subscription accounts. */
+    SubscriptionAccountUsageView: {
+      computer_id: string;
+      summary: components["schemas"]["SubscriptionAccountPoolSummary"];
+      accounts: components["schemas"]["SubscriptionAccount"][];
     };
     /** @description One owner-selectable option on a herdr-core question card. */
     HerdrCoreAskOption: {
@@ -6257,6 +6455,199 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       409: components["responses"]["Conflict"];
       503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentComputerSubscriptionAccounts: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": {
+          runtime?: components["schemas"]["SubscriptionAccountRuntime"];
+        };
+      };
+    };
+    responses: {
+      /** @description Subscription account pool view. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SubscriptionAccountPoolView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      409: components["responses"]["Conflict"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  addAgentComputerSubscriptionAccount: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["SubscriptionAccountCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description Created subscription account profile. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SubscriptionAccount"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      409: components["responses"]["Conflict"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  updateAgentComputerSubscriptionAccount: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": {
+          account_id: string;
+          label?: string;
+          home_dir?: string;
+          config_ref?: string;
+          priority?: number;
+          enabled?: boolean;
+        };
+      };
+    };
+    responses: {
+      /** @description Updated subscription account profile. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SubscriptionAccount"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  removeAgentComputerSubscriptionAccount: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": {
+          account_id: string;
+        };
+      };
+    };
+    responses: {
+      /** @description Removed subscription account confirmation. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            account_id: string;
+            removed: boolean;
+          };
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  resetAgentComputerSubscriptionAccountCooldown: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": {
+          account_id: string;
+        };
+      };
+    };
+    responses: {
+      /** @description Reset subscription account profile. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SubscriptionAccount"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentComputerSubscriptionAccountsUsage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": {
+          runtime?: components["schemas"]["SubscriptionAccountRuntime"];
+        };
+      };
+    };
+    responses: {
+      /** @description Subscription accounts usage telemetry view. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SubscriptionAccountUsageView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      409: components["responses"]["Conflict"];
       default: components["responses"]["InternalError"];
     };
   };

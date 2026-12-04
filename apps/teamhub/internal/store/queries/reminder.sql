@@ -369,3 +369,44 @@ SET enabled = false,
 WHERE id = sqlc.arg(id)::text
   AND enabled
 RETURNING *;
+
+-- name: LockActiveOnceWaitReminderBySourceKey :one
+-- Finds an already-active once_wait Routine matching the same Room, source,
+-- and key so automated quota-resume scheduling stays deduplicated.
+SELECT reminder.*
+FROM room_reminders reminder
+WHERE reminder.tenant_id = sqlc.arg(tenant_id)::text
+  AND reminder.room_id = sqlc.arg(room_id)::text
+  AND reminder.cadence_kind = 'once_wait'
+  AND reminder.enabled
+  AND reminder.wait_event_source = sqlc.arg(wait_event_source)::text
+  AND reminder.wait_event_key = sqlc.arg(wait_event_key)::text
+ORDER BY reminder.created_at ASC, reminder.id ASC
+LIMIT 1
+FOR UPDATE OF reminder;
+
+-- name: RescheduleOnceWaitReminder :one
+UPDATE room_reminders
+SET instruction = sqlc.arg(instruction)::text,
+    run_at = sqlc.arg(run_at)::timestamptz,
+    next_run_at = sqlc.arg(next_run_at)::timestamptz,
+    revision = revision + 1,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND enabled
+RETURNING *;
+
+-- name: ListActiveQuotaResetOnceWaitReminders :many
+SELECT reminder.*
+FROM room_reminders reminder
+JOIN rooms room
+  ON room.id = reminder.room_id
+ AND room.tenant_id = reminder.tenant_id
+ AND room.deleted_at IS NULL
+WHERE reminder.tenant_id = sqlc.arg(tenant_id)::text
+  AND reminder.cadence_kind = 'once_wait'
+  AND reminder.enabled
+  AND reminder.wait_event_source = 'quota_reset'
+  AND (sqlc.arg(wait_event_key)::text = '' OR reminder.wait_event_key = sqlc.arg(wait_event_key)::text)
+ORDER BY reminder.next_run_at ASC NULLS LAST, reminder.id ASC
+LIMIT 100;

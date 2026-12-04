@@ -44,6 +44,9 @@ type participantTerminal struct {
 	Status          string `json:"status"`
 	TerminalCode    string `json:"terminal_code,omitempty"`
 	TerminalMessage string `json:"terminal_message,omitempty"`
+	RuntimeType     string `json:"runtime_type,omitempty"`
+	QuotaResetsAt   string `json:"quota_resets_at,omitempty"`
+	ProfileID       string `json:"profile_id,omitempty"`
 }
 
 type recordAgentTerminalPayload struct {
@@ -194,7 +197,7 @@ func (s *Service) applyExecutionTransition(ctx context.Context, input WorkerTran
 	case "complete_runtime_cleanup":
 		releaseLease, err = completeRuntimeCleanup(ctx, queries, leaseRow, input)
 	case "reconcile_attempt":
-		releaseLease, err = reconcileTaskAttempt(ctx, queries, leaseRow, input)
+		releaseLease, err = reconcileTaskAttempt(ctx, tx, queries, leaseRow, input, s.quotaWaitScheduler)
 	case "schedule_reconcile":
 		err = scheduleTaskReconcile(ctx, queries, leaseRow, input)
 		releaseLease = err == nil
@@ -532,9 +535,18 @@ func recordAgentTerminal(ctx context.Context, queries *store.Queries, input Work
 	}
 	for _, terminal := range payload.ParticipantTerminals {
 		terminal.AgentRunRef = strings.TrimSpace(terminal.AgentRunRef)
+		terminal.RuntimeType = strings.TrimSpace(terminal.RuntimeType)
+		terminal.QuotaResetsAt = strings.TrimSpace(terminal.QuotaResetsAt)
+		terminal.ProfileID = strings.TrimSpace(terminal.ProfileID)
 		if _, ok := allowed[terminal.AgentRunRef]; !ok || terminal.Status != "succeeded" && terminal.Status != "failed" && terminal.Status != "canceled" ||
-			len(terminal.TerminalCode) > 255 || len(terminal.TerminalMessage) > 50000 {
+			len(terminal.TerminalCode) > 255 || len(terminal.TerminalMessage) > 50000 ||
+			len(terminal.RuntimeType) > 64 || len(terminal.QuotaResetsAt) > 64 || len(terminal.ProfileID) > 128 {
 			return ErrInvalid
+		}
+		if terminal.QuotaResetsAt != "" {
+			if _, parseErr := time.Parse(time.RFC3339, terminal.QuotaResetsAt); parseErr != nil {
+				return ErrInvalid
+			}
 		}
 		if old, ok := existing[terminal.AgentRunRef]; ok && old != terminal {
 			return ErrConflict

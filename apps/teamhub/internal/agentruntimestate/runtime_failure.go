@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"regexp"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -16,6 +17,8 @@ type PublicRuntimeFailure struct {
 	RuntimeType    string `json:"runtime_type,omitempty"`
 	RuntimeVersion string `json:"runtime_version,omitempty"`
 	Detail         string `json:"detail,omitempty"`
+	QuotaResetsAt  string `json:"quota_resets_at,omitempty"`
+	ProfileID      string `json:"profile_id,omitempty"`
 }
 
 var runtimeVersionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$`)
@@ -54,6 +57,19 @@ func terminalRuntimeFailure(raw json.RawMessage) (*PublicRuntimeFailure, error) 
 	}
 	if failure.Detail != "" {
 		if strings.TrimSpace(failure.Detail) == "" || utf8.RuneCountInString(failure.Detail) > maxRuntimeFailureDetailRunes || hasControlChar(failure.Detail) {
+			return nil, ErrInvalid
+		}
+	}
+	if failure.QuotaResetsAt != "" {
+		if len(failure.QuotaResetsAt) > 64 || hasControlChar(failure.QuotaResetsAt) {
+			return nil, ErrInvalid
+		}
+		if _, err := time.Parse(time.RFC3339, failure.QuotaResetsAt); err != nil {
+			return nil, ErrInvalid
+		}
+	}
+	if failure.ProfileID != "" {
+		if strings.TrimSpace(failure.ProfileID) == "" || len(failure.ProfileID) > 128 || hasControlChar(failure.ProfileID) {
 			return nil, ErrInvalid
 		}
 	}

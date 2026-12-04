@@ -2663,7 +2663,13 @@ const snapshotTerminal = (terminal: LocalTurnTerminal): LocalTurnTerminal =>
           : { finalResponse: terminal.finalResponse }),
       })
     : terminal.type === "failed"
-      ? Object.freeze({ type: "failed", error: terminal.error })
+      ? Object.freeze({
+          type: "failed",
+          error: terminal.error,
+          ...(terminal.failure
+            ? { failure: Object.freeze({ ...terminal.failure }) }
+            : {}),
+        })
       : Object.freeze({ type: "canceled" });
 
 const requirePersistedSession = async (state: ContextRuntimeStatePort) => {

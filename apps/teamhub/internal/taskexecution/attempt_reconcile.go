@@ -6,8 +6,10 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -18,6 +20,10 @@ type currentAttemptRuns struct {
 	allSucceeded   bool
 	failed         bool
 	failureMessage string
+	terminalCode   string
+	runtimeType    string
+	quotaResetsAt  string
+	profileID      string
 	canceled       bool
 	// lastRun is the Local Run whose reply reports the Task when it goes idle.
 	lastRun participantRun
@@ -26,14 +32,17 @@ type currentAttemptRuns struct {
 // reconcileTaskAttempt reduces only PostgreSQL-authoritative facts for the
 // current Attempt/InputRevision. When the current turn has ended,
 // the Task becomes idle and reports the Run's last reply to its Meta, waits
-// for the AlterEgo's approval cards, or fails and reports the error. Nothing
-// is retried and the generation never ends: a Meta message or an approval
-// result starts the next Attempt.
+// for the AlterEgo's approval cards, pauses in waiting state when subscription
+// quota is exhausted with an automatic resume trigger, or fails and reports
+// the error. Nothing is retried and the generation never ends: a Meta message,
+// quota reset, or approval result starts the next Attempt.
 func reconcileTaskAttempt(
 	ctx context.Context,
+	tx pgx.Tx,
 	queries *store.Queries,
 	lease store.WorkItem,
 	input WorkerTransitionInput,
+	quotaWaitScheduler QuotaWaitScheduler,
 ) (bool, error) {
 	var payload reconcileAttemptPayload
 	if decodeWorkerPayload(input.Payload, &payload) != nil || input.ExpectedControlRevision == nil ||
@@ -89,8 +98,8 @@ func reconcileTaskAttempt(
 	}
 
 	timedOut := current.DeadlineAt.Valid && !now.Time.Before(current.DeadlineAt.Time)
-	if outcome, stopped := classifyAttemptStop(timedOut, runs); stopped {
-		return false, stopTaskAttempt(ctx, queries, lease, snapshot, input, current, inputs, outcome)
+	if outcome, stopped := classifyAttemptStopAt(timedOut, runs, now.Time); stopped {
+		return false, stopTaskAttempt(ctx, tx, queries, lease, snapshot, input, current, inputs, outcome, now.Time, quotaWaitScheduler)
 	}
 	if runs.allTerminal && runs.allSucceeded {
 		return false, settleTaskTurn(ctx, queries, lease, snapshot, input, current, runs.lastRun)
@@ -102,8 +111,13 @@ const processInterruptedCode = "process_interrupted"
 
 type attemptStopOutcome struct {
 	status         string
+	workItemState  string
 	stopReason     string
 	failureMessage string
+	waitReason     string
+	wakeSource     string
+	quotaRuntime   string
+	quotaResetsAt  time.Time
 	notifyMeta     bool
 }
 
@@ -113,6 +127,10 @@ type attemptStopOutcome struct {
 // user or interrupted by a Daemon/service stop stays stopped on reopen instead
 // of prompting the Meta to re-dispatch it.
 func classifyAttemptStop(timedOut bool, runs currentAttemptRuns) (attemptStopOutcome, bool) {
+	return classifyAttemptStopAt(timedOut, runs, time.Now().UTC())
+}
+
+func classifyAttemptStopAt(timedOut bool, runs currentAttemptRuns, now time.Time) (attemptStopOutcome, bool) {
 	switch {
 	case timedOut:
 		return attemptStopOutcome{
@@ -120,6 +138,20 @@ func classifyAttemptStop(timedOut bool, runs currentAttemptRuns) (attemptStopOut
 			stopReason:     "attempt_timeout",
 			failureMessage: "the Run did not finish within its time limit",
 			notifyMeta:     true,
+		}, true
+	case runs.failed && runs.terminalCode == "rate_limited":
+		resetsAt := parseQuotaResetsAt(runs.quotaResetsAt, now)
+		waitReason := FormatQuotaWaitReason(runs.runtimeType, resetsAt)
+		return attemptStopOutcome{
+			status:         "idle",
+			workItemState:  "waiting",
+			stopReason:     QuotaStopReasonCode,
+			failureMessage: runs.failureMessage,
+			waitReason:     waitReason,
+			wakeSource:     QuotaWakeSource,
+			quotaRuntime:   runs.runtimeType,
+			quotaResetsAt:  resetsAt,
+			notifyMeta:     false,
 		}, true
 	case runs.failed:
 		return attemptStopOutcome{
@@ -228,9 +260,13 @@ func inspectCurrentAttemptRuns(input store.TaskInputRevision, effects []store.Ta
 		case "failed":
 			result.failed = true
 			result.allSucceeded = false
+			result.terminalCode = strings.TrimSpace(terminal.TerminalCode)
+			result.runtimeType = strings.TrimSpace(terminal.RuntimeType)
+			result.quotaResetsAt = strings.TrimSpace(terminal.QuotaResetsAt)
+			result.profileID = strings.TrimSpace(terminal.ProfileID)
 			result.failureMessage = strings.TrimSpace(terminal.TerminalMessage)
 			if result.failureMessage == "" {
-				result.failureMessage = strings.TrimSpace(terminal.TerminalCode)
+				result.failureMessage = result.terminalCode
 			}
 			if result.failureMessage == "" {
 				result.failureMessage = "the Run failed"
@@ -320,6 +356,7 @@ const quietTaskNote = "You started it during a proactive wake or a Routine that 
 
 func stopTaskAttempt(
 	ctx context.Context,
+	tx pgx.Tx,
 	queries *store.Queries,
 	lease store.WorkItem,
 	snapshot store.LockTaskExecutionSnapshotRow,
@@ -327,6 +364,8 @@ func stopTaskAttempt(
 	attempt store.TaskAttempt,
 	inputs []store.TaskInputRevision,
 	outcome attemptStopOutcome,
+	now time.Time,
+	quotaWaitScheduler QuotaWaitScheduler,
 ) error {
 	if updated, err := queries.StopTaskAttemptForReconcile(ctx, store.StopTaskAttemptForReconcileParams{
 		StopReasonCode: outcome.stopReason, AttemptID: attempt.ID, TaskID: input.TaskID,
@@ -352,9 +391,55 @@ func stopTaskAttempt(
 		}
 		reports = []string{report}
 	}
-	return settleTaskStatus(ctx, queries, lease, snapshot, input, outcome.status, outcome.stopReason, reports, map[string]any{
+	factPayload := map[string]any{
 		"attempt_id": attempt.ID, "attempt_number": attempt.AttemptNumber, "stop_reason_code": outcome.stopReason,
-	})
+	}
+	if outcome.wakeSource == QuotaWakeSource {
+		resumeAt := DeterministicQuotaResumeAt(input.TaskID, outcome.quotaResetsAt, now)
+		factPayload["wait_reason"] = outcome.waitReason
+		factPayload["wake_source"] = outcome.wakeSource
+		factPayload["quota_resets_at"] = outcome.quotaResetsAt.UTC().Format(time.RFC3339)
+		factPayload["resume_at"] = resumeAt.UTC().Format(time.RFC3339)
+		if outcome.quotaRuntime != "" {
+			factPayload["runtime"] = outcome.quotaRuntime
+		}
+		if tx != nil {
+			roomID := strings.TrimSpace(snapshot.OriginRoomID)
+			if roomID == "" {
+				roomID = strings.TrimSpace(snapshot.EventRoomID)
+			}
+			actorID := strings.TrimSpace(snapshot.CoordinatorActorID.String)
+			if actorID == "" {
+				actorID = strings.TrimSpace(snapshot.ResultAgentActorID)
+			}
+			if quotaWaitScheduler != nil && roomID != "" && actorID != "" {
+				if err := quotaWaitScheduler(ctx, tx, QuotaWaitRequest{
+					TenantID:         lease.TenantID,
+					RoomID:           roomID,
+					CreatedByActorID: actorID,
+					MentionActorID:   actorID,
+					TaskID:           input.TaskID,
+					TaskTitle:        snapshot.Title,
+					Runtime:          outcome.quotaRuntime,
+					ResetsAt:         outcome.quotaResetsAt,
+					ResumeAt:         resumeAt,
+					WaitReason:       outcome.waitReason,
+				}); err != nil {
+					return err
+				}
+			} else {
+				if err := enqueueQuotaResumeJobTx(ctx, tx, QuotaResumeArgs{
+					TaskID:            input.TaskID,
+					Generation:        input.ExecutionGeneration,
+					ExecutionRevision: input.ExpectedExecutionRevision + 1,
+					Runtime:           outcome.quotaRuntime,
+				}, resumeAt); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return settleTaskStatusWithWaiting(ctx, queries, lease, snapshot, input, outcome.workItemState, outcome.status, outcome.stopReason, outcome.waitReason, outcome.wakeSource, reports, factPayload)
 }
 
 // settleTaskStatus moves a running Task to the state its ended turn
@@ -370,6 +455,27 @@ func settleTaskStatus(
 	reports []string,
 	payload map[string]any,
 ) error {
+	return settleTaskStatusWithWaiting(ctx, queries, lease, snapshot, input, "in_progress", status, reason, "", "", reports, payload)
+}
+
+func settleTaskStatusWithWaiting(
+	ctx context.Context,
+	queries *store.Queries,
+	lease store.WorkItem,
+	snapshot store.LockTaskExecutionSnapshotRow,
+	input WorkerTransitionInput,
+	workItemState, status, reason, waitReason, wakeSource string,
+	reports []string,
+	payload map[string]any,
+) error {
+	if strings.TrimSpace(workItemState) == "" {
+		workItemState = "in_progress"
+	}
+	var waitReasonParam, wakeSourceParam pgtype.Text
+	if workItemState == "waiting" {
+		waitReasonParam = optionalText(waitReason)
+		wakeSourceParam = optionalText(wakeSource)
+	}
 	nextRevision := input.ExpectedExecutionRevision + 1
 	if err := insertFact(ctx, queries, factInput{
 		TaskID: input.TaskID, TenantID: lease.TenantID, Generation: input.ExecutionGeneration,
@@ -380,7 +486,8 @@ func settleTaskStatus(
 		return err
 	}
 	if _, err := queries.AdvanceTaskExecutionStatus(ctx, store.AdvanceTaskExecutionStatusParams{
-		WorkItemState: "in_progress", NextStatus: status, ReasonCode: optionalText(reason),
+		WorkItemState: workItemState, NextStatus: status, ReasonCode: optionalText(reason),
+		WaitReason: waitReasonParam, WakeSource: wakeSourceParam,
 		TaskID: input.TaskID, TenantID: lease.TenantID, Generation: input.ExecutionGeneration,
 		ExpectedExecutionRevision: input.ExpectedExecutionRevision,
 		ExpectedControlRevision:   *input.ExpectedControlRevision, ExpectedStatus: "running",

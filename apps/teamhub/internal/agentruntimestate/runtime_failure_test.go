@@ -34,6 +34,9 @@ func TestTerminalRuntimeFailure(t *testing.T) {
 		{"unknown Runtime", `{"type":"failed","failure":{"code":"timeout","runtime_type":"secret"}}`, false},
 		{"unknown code", `{"type":"failed","failure":{"code":"secret","runtime_type":"codex"}}`, false},
 		{"success", `{"type":"succeeded","failure":{"code":"execution_failed","runtime_type":"codex"}}`, false},
+		{"rate limited with quota reset and profile", `{"type":"failed","failure":{"code":"rate_limited","runtime_type":"claude","quota_resets_at":"2026-12-04T20:00:00Z","profile_id":"subacct_work","detail":"Claude subscription quota resets at 2026-12-04T20:00:00Z"}}`, true},
+		{"invalid quota_resets_at timestamp rejected", `{"type":"failed","failure":{"code":"rate_limited","runtime_type":"claude","quota_resets_at":"not-a-timestamp"}}`, false},
+		{"invalid profile_id control char rejected", `{"type":"failed","failure":{"code":"rate_limited","runtime_type":"claude","profile_id":"bad\nprofile"}}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := terminalRuntimeFailure(json.RawMessage(tc.raw))
