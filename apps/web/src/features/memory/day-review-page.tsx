@@ -4,18 +4,33 @@ import {
   Mic01Icon,
   Note01Icon,
 } from "@hugeicons/core-free-icons";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
-import { Link, useParams, useSearchParams } from "react-router";
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { useEffect, useState } from "react";
+import { Link, useBlocker, useParams, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { ModalDialog } from "@/components/ui/modal-dialog";
 import { LibrarySubpageShell } from "@/features/library/library-subpage-shell";
-import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import {
+  broadcastPocketNoteUpdated,
+  subscribePocketNoteUpdates,
+} from "@/features/rooms/pocket-notes/pocket-note-draft";
+import {
+  fetchTodayPocketNote,
+  isPocketNoteConflictError,
+  pocketNoteExpectedUpdatedAt,
   pocketNotesQueryKey,
+  pocketNotesQueryOptions,
   storeTodayPocketNote,
 } from "@/features/rooms/pocket-notes/pocket-note-queries";
+import { teamHubIdentityQueryOptions } from "@/features/rooms/room-queries";
+import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -60,7 +75,14 @@ export async function loadPocketDay(
     const today = page.today;
     const date = reviewDay(requested ?? null, today)!;
     const found = page.items.find((item) => item.date === date);
-    if (found) return { date, text: found.text, today };
+    if (found) {
+      return {
+        date,
+        text: found.text,
+        today,
+        updatedAt: pocketNoteExpectedUpdatedAt(found),
+      };
+    }
     const oldest = page.items.at(-1)?.date;
     const passed = Boolean(oldest && oldest < date);
     if (
@@ -70,7 +92,7 @@ export async function loadPocketDay(
       !page.page.next_cursor ||
       seen.has(page.page.next_cursor)
     ) {
-      return { date, text: "", today };
+      return { date, text: "", today, updatedAt: "" as string | undefined };
     }
     seen.add(page.page.next_cursor);
     cursor = page.page.next_cursor;
@@ -87,6 +109,18 @@ function heading(day: string, locale: string) {
   }).format(new Date(`${day}T00:00:00Z`));
 }
 
+interface TodayPocketDraft {
+  baseText: string;
+  baseUpdatedAt?: string;
+  date: string;
+  text: string;
+}
+
+interface TodayPocketConflict {
+  serverText: string;
+  serverUpdatedAt: string;
+}
+
 /** One day across Pocket, meetings, and the Daily Another Me wrote. */
 export function DayReviewPage() {
   const { language, t } = useTranslation();
@@ -94,198 +128,277 @@ export function DayReviewPage() {
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const [searchParams] = useSearchParams();
   const requested = searchParams.get("date");
+  const validRequested = isCalendarDay(requested) ? requested : undefined;
   const { client } = useTeamHubRuntime();
-  const pocketKey = [
-    "teamhub",
-    tenantId,
-    "day-review",
-    "pocket",
-    isCalendarDay(requested) ? requested : "",
-  ] as const;
-  const pocket = useQuery({
-    queryKey: pocketKey,
-    queryFn: () =>
-      loadPocketDay(
-        client,
-        tenantId,
-        isCalendarDay(requested) ? requested : undefined,
-      ),
+  const notes = useInfiniteQuery(pocketNotesQueryOptions(client, tenantId));
+  const loadedNotes = notes.data?.pages.flatMap((page) => page.items) ?? [];
+  const today = notes.data?.pages[0]?.today;
+  const day = reviewDay(requested, today);
+  const loadedMatch = day
+    ? loadedNotes.find((item) => item.date === day)
+    : undefined;
+  const oldestLoaded = loadedNotes.at(-1)?.date;
+  const needsPastLookup = Boolean(
+    validRequested &&
+    today &&
+    validRequested < today &&
+    !loadedMatch &&
+    notes.hasNextPage &&
+    (!oldestLoaded || validRequested < oldestLoaded),
+  );
+  const pastPocket = useQuery({
+    enabled: needsPastLookup,
+    queryFn: () => loadPocketDay(client, tenantId, validRequested),
+    queryKey: [
+      "teamhub",
+      tenantId,
+      "day-review",
+      "pocket",
+      validRequested ?? "",
+    ] as const,
   });
   const meetings = useMeetings(tenantId);
   const reports = usePeriodReports(tenantId, "daily");
-  const day = reviewDay(requested, pocket.data?.today);
-  const today = pocket.data?.today;
   const onDay = day ? (meetingsByDate(meetings.data ?? []).get(day) ?? []) : [];
   const report = reports.data?.find((entry) => reportDate(entry) === day);
   const library = `/t/${encodeURIComponent(tenantId)}/library`;
   const isToday = Boolean(day && today && day === today);
+  const todayText = isToday ? (loadedMatch?.text ?? "") : "";
+  const todayUpdatedAt = isToday
+    ? pocketNoteExpectedUpdatedAt(loadedMatch)
+    : undefined;
+  const pastText = loadedMatch?.text ?? pastPocket.data?.text ?? "";
+  const pocketPending =
+    notes.isPending || (needsPastLookup && pastPocket.isPending);
+  const pocketError = notes.isError || (needsPastLookup && pastPocket.isError);
+  const [pocketDraft, setPocketDraft] = useState<TodayPocketDraft | null>(null);
+  const activeDraft =
+    isToday && pocketDraft && pocketDraft.date === today ? pocketDraft : null;
+  const hasUnsavedPocketDraft = Boolean(
+    activeDraft && activeDraft.text !== todayText,
+  );
+
+  useEffect(() => {
+    if (!hasUnsavedPocketDraft) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [hasUnsavedPocketDraft]);
+
+  const blocker = useBlocker(({ currentLocation, nextLocation }) => {
+    if (!hasUnsavedPocketDraft) return false;
+    if (nextLocation.pathname === "/login") return false;
+    return (
+      currentLocation.pathname !== nextLocation.pathname ||
+      currentLocation.search !== nextLocation.search
+    );
+  });
 
   return (
-    <LibrarySubpageShell
-      backLabel={t(m.backToLibrary)}
-      backTo={library}
-      headerActions={
-        day ? (
-          <Link
-            className="text-sm text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            to={dayShapePath(tenantId, day)}
-          >
-            {isToday ? t(m.shapeOfToday) : t(m.shapeOfThisDay)}
-          </Link>
-        ) : null
-      }
-      headerExtra={
-        day && today ? (
-          <DayStepper day={day} today={today} tenantId={tenantId} />
-        ) : null
-      }
-      title={day ? heading(day, locale) : t(m.thisDay)}
-      viewTabs={
-        <MemoryTimelineTabs active="day" day={day} tenantId={tenantId} />
-      }
-    >
-      <section
-        aria-label={t(m.pocket)}
-        className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-5 shadow-xs"
-      >
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
-              <Icon icon={Note01Icon} size={16} />
-            </span>
-            <h2 className="text-sm font-semibold text-foreground">
-              {t(m.pocket)}
-            </h2>
-          </div>
-          <span className="rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
-            {isToday ? t(m.pocketEditable) : t(m.pocketReadOnly)}
-          </span>
-        </div>
-        {pocket.isPending ? (
-          <p className="text-sm text-muted-foreground">{t(m.loadingPocket)}</p>
-        ) : pocket.isError ? (
-          <p className="text-sm text-destructive" role="alert">
-            {t(m.pocketLoadFailed)}
-          </p>
-        ) : isToday ? (
-          <TodayPocket
-            initial={pocket.data.text}
-            pocketKey={pocketKey}
-            tenantId={tenantId}
-          />
-        ) : pocket.data?.text ? (
-          <p className="whitespace-pre-wrap rounded-xl border border-border/60 bg-app-surface px-4 py-3 text-sm leading-6 text-foreground">
-            {pocket.data.text}
-          </p>
-        ) : (
-          <p className="rounded-xl border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">
-            {t(m.nothingInPocket)}
-          </p>
-        )}
-      </section>
-
-      <section
-        aria-label={t(m.meetings)}
-        className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-5 shadow-xs"
-      >
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
-              <Icon icon={Mic01Icon} size={16} />
-            </span>
-            <h2 className="text-sm font-semibold text-foreground">
-              {t(m.meetings)}
-            </h2>
-          </div>
-          {!meetings.isPending && !meetings.isError ? (
-            <span className="rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium tabular-nums text-muted-foreground">
-              {onDay.length}
-            </span>
-          ) : null}
-        </div>
-        {meetings.isPending ? (
-          <p className="text-sm text-muted-foreground">
-            {t(m.loadingMeetings)}
-          </p>
-        ) : meetings.isError ? (
-          <p className="text-sm text-destructive" role="alert">
-            {t(m.meetingsLoadFailed)}
-          </p>
-        ) : onDay.length === 0 ? (
-          <p className="rounded-xl border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">
-            {t(m.noMeetings)}
-          </p>
-        ) : (
-          <ul className="flex flex-col gap-2">
-            {onDay.map((meeting) => (
-              <li
-                className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-app-surface px-3.5 py-2.5 transition-colors hover:border-border-hover"
-                key={meeting.id}
+    <>
+      {blocker.state === "blocked" ? (
+        <ModalDialog
+          description={t(m.discardUnsavedPocketDescription)}
+          footer={
+            <>
+              <Button onClick={() => blocker.reset()} tone="secondary">
+                {t(m.keepEditing)}
+              </Button>
+              <Button
+                data-voice-risk="never"
+                onClick={() => {
+                  setPocketDraft(null);
+                  blocker.proceed();
+                }}
+                tone="danger"
               >
-                <Link
-                  className="text-sm font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  to={meetingPath(tenantId, meeting.id)}
-                >
-                  {t(m.meetingNamed, {
-                    when: formatMeetingWhen(meeting.date, meeting.time),
-                  })}
-                </Link>
-                {meeting.recordingFilename ? (
-                  <span className="truncate text-xs text-muted-foreground">
-                    {meeting.recordingFilename}
-                  </span>
-                ) : null}
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-
-      <section
-        aria-label={t(m.dailyReport)}
-        className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-5 shadow-xs"
-      >
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
-              <Icon icon={BookOpen01Icon} size={16} />
-            </span>
-            <h2 className="text-sm font-semibold text-foreground">
-              {t(m.dailyReport)}
-            </h2>
-          </div>
-          {!reports.isPending && !reports.isError ? (
-            <span className="rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
-              {report ? t(m.reportReady) : t(m.reportPending)}
-            </span>
-          ) : null}
-        </div>
-        {reports.isPending ? (
-          <p className="text-sm text-muted-foreground">{t(m.loadingReport)}</p>
-        ) : reports.isError ? (
-          <p className="text-sm text-destructive" role="alert">
-            {t(m.reportLoadFailed)}
-          </p>
-        ) : report ? (
-          <div className="flex flex-col gap-3">
-            <p className="rounded-xl border border-border/60 bg-app-surface px-4 py-3 text-sm leading-6 text-foreground">
-              {report.summary || t(m.reportWrittenFallback)}
-            </p>
+                {t(m.discardChanges)}
+              </Button>
+            </>
+          }
+          onClose={() => blocker.reset()}
+          size="sm"
+          title={t(m.discardUnsavedPocketTitle)}
+        >
+          {null}
+        </ModalDialog>
+      ) : null}
+      <LibrarySubpageShell
+        backLabel={t(m.backToLibrary)}
+        backTo={library}
+        headerActions={
+          day ? (
             <Link
-              className="inline-flex w-fit items-center gap-1.5 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              to={`${library}/wiki/graph?day=${encodeURIComponent(day!)}`}
+              className="text-sm text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              to={dayShapePath(tenantId, day)}
             >
-              <span>{t(m.openOnTimeline)}</span>
-              <Icon icon={ArrowRight02Icon} size={14} />
+              {isToday ? t(m.shapeOfToday) : t(m.shapeOfThisDay)}
             </Link>
+          ) : null
+        }
+        headerExtra={
+          day && today ? (
+            <DayStepper day={day} today={today} tenantId={tenantId} />
+          ) : null
+        }
+        title={day ? heading(day, locale) : t(m.thisDay)}
+        viewTabs={
+          <MemoryTimelineTabs active="day" day={day} tenantId={tenantId} />
+        }
+      >
+        <section
+          aria-label={t(m.pocket)}
+          className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-5 shadow-xs"
+        >
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
+                <Icon icon={Note01Icon} size={16} />
+              </span>
+              <h2 className="text-sm font-semibold text-foreground">
+                {t(m.pocket)}
+              </h2>
+            </div>
+            <span className="rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
+              {isToday ? t(m.pocketEditable) : t(m.pocketReadOnly)}
+            </span>
           </div>
-        ) : (
-          <p className="rounded-xl border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">
-            {t(m.reportNotWritten)}
-          </p>
-        )}
-      </section>
-    </LibrarySubpageShell>
+          {pocketPending ? (
+            <p className="text-sm text-muted-foreground">
+              {t(m.loadingPocket)}
+            </p>
+          ) : pocketError ? (
+            <p className="text-sm text-destructive" role="alert">
+              {t(m.pocketLoadFailed)}
+            </p>
+          ) : isToday && today ? (
+            <TodayPocket
+              draft={activeDraft}
+              onDraftChange={setPocketDraft}
+              storedText={todayText}
+              storedUpdatedAt={todayUpdatedAt}
+              tenantId={tenantId}
+              today={today}
+            />
+          ) : pastText ? (
+            <p className="whitespace-pre-wrap rounded-xl border border-border/60 bg-app-surface px-4 py-3 text-sm leading-6 text-foreground">
+              {pastText}
+            </p>
+          ) : (
+            <p className="rounded-xl border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">
+              {t(m.nothingInPocket)}
+            </p>
+          )}
+        </section>
+
+        <section
+          aria-label={t(m.meetings)}
+          className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-5 shadow-xs"
+        >
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
+                <Icon icon={Mic01Icon} size={16} />
+              </span>
+              <h2 className="text-sm font-semibold text-foreground">
+                {t(m.meetings)}
+              </h2>
+            </div>
+            {!meetings.isPending && !meetings.isError ? (
+              <span className="rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium tabular-nums text-muted-foreground">
+                {onDay.length}
+              </span>
+            ) : null}
+          </div>
+          {meetings.isPending ? (
+            <p className="text-sm text-muted-foreground">
+              {t(m.loadingMeetings)}
+            </p>
+          ) : meetings.isError ? (
+            <p className="text-sm text-destructive" role="alert">
+              {t(m.meetingsLoadFailed)}
+            </p>
+          ) : onDay.length === 0 ? (
+            <p className="rounded-xl border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">
+              {t(m.noMeetings)}
+            </p>
+          ) : (
+            <ul className="flex flex-col gap-2">
+              {onDay.map((meeting) => (
+                <li
+                  className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-app-surface px-3.5 py-2.5 transition-colors hover:border-border-hover"
+                  key={meeting.id}
+                >
+                  <Link
+                    className="text-sm font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    to={meetingPath(tenantId, meeting.id)}
+                  >
+                    {t(m.meetingNamed, {
+                      when: formatMeetingWhen(meeting.date, meeting.time),
+                    })}
+                  </Link>
+                  {meeting.recordingFilename ? (
+                    <span className="truncate text-xs text-muted-foreground">
+                      {meeting.recordingFilename}
+                    </span>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+
+        <section
+          aria-label={t(m.dailyReport)}
+          className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-5 shadow-xs"
+        >
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
+                <Icon icon={BookOpen01Icon} size={16} />
+              </span>
+              <h2 className="text-sm font-semibold text-foreground">
+                {t(m.dailyReport)}
+              </h2>
+            </div>
+            {!reports.isPending && !reports.isError ? (
+              <span className="rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
+                {report ? t(m.reportReady) : t(m.reportPending)}
+              </span>
+            ) : null}
+          </div>
+          {reports.isPending ? (
+            <p className="text-sm text-muted-foreground">
+              {t(m.loadingReport)}
+            </p>
+          ) : reports.isError ? (
+            <p className="text-sm text-destructive" role="alert">
+              {t(m.reportLoadFailed)}
+            </p>
+          ) : report ? (
+            <div className="flex flex-col gap-3">
+              <p className="rounded-xl border border-border/60 bg-app-surface px-4 py-3 text-sm leading-6 text-foreground">
+                {report.summary || t(m.reportWrittenFallback)}
+              </p>
+              <Link
+                className="inline-flex w-fit items-center gap-1.5 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                to={`${library}/wiki/graph?day=${encodeURIComponent(day!)}`}
+              >
+                <span>{t(m.openOnTimeline)}</span>
+                <Icon icon={ArrowRight02Icon} size={14} />
+              </Link>
+            </div>
+          ) : (
+            <p className="rounded-xl border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">
+              {t(m.reportNotWritten)}
+            </p>
+          )}
+        </section>
+      </LibrarySubpageShell>
+    </>
   );
 }
 
@@ -326,55 +439,194 @@ function DayStepper({
 }
 
 function TodayPocket({
-  initial,
-  pocketKey,
+  draft,
+  onDraftChange,
+  storedText,
+  storedUpdatedAt,
   tenantId,
+  today,
 }: {
-  initial: string;
-  pocketKey: readonly unknown[];
+  draft: TodayPocketDraft | null;
+  onDraftChange: (next: TodayPocketDraft | null) => void;
+  storedText: string;
+  storedUpdatedAt?: string;
   tenantId: string;
+  today: string;
 }) {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
-  const [text, setText] = useState(initial);
+  const identity = useQuery(teamHubIdentityQueryOptions(client));
+  const accountId = identity.data?.account.id;
+  const [serverConflict, setServerConflict] =
+    useState<TodayPocketConflict | null>(null);
+
+  useEffect(() => {
+    if (!accountId) return;
+    return subscribePocketNoteUpdates(
+      { accountId, date: today, tenantId },
+      {
+        onNote: (note) => {
+          storeTodayPocketNote(queryClient, tenantId, note);
+        },
+        onRemoteChange: () => {
+          void queryClient.invalidateQueries({
+            queryKey: pocketNotesQueryKey(tenantId),
+          });
+        },
+      },
+    );
+  }, [accountId, queryClient, tenantId, today]);
+
+  const text = draft ? draft.text : storedText;
+  const isDirty = draft !== null && draft.text !== storedText;
   const save = useMutation({
-    mutationFn: (value: string) =>
+    mutationFn: (input: { expectedUpdatedAt?: string; text: string }) =>
       teamHubData(
         client.api.PUT("/v0/tenants/{tenantId}/me/pocket-notes/today", {
-          body: { text: value },
+          body: {
+            text: input.text,
+            ...(input.expectedUpdatedAt !== undefined
+              ? { expected_updated_at: input.expectedUpdatedAt }
+              : {}),
+          },
           params: { path: { tenantId } },
         }),
       ),
+    onError: async (error) => {
+      if (!isPocketNoteConflictError(error)) return;
+      try {
+        const latest = await fetchTodayPocketNote(
+          client,
+          queryClient,
+          tenantId,
+        );
+        setServerConflict({
+          serverText: latest.note?.text ?? "",
+          serverUpdatedAt: pocketNoteExpectedUpdatedAt(latest.note) ?? "",
+        });
+      } catch {
+        setServerConflict({
+          serverText: storedText,
+          serverUpdatedAt: storedUpdatedAt ?? "",
+        });
+      }
+    },
     onSuccess: (note) => {
+      setServerConflict(null);
+      onDraftChange(null);
       storeTodayPocketNote(queryClient, tenantId, note);
-      queryClient.setQueryData(pocketKey, {
-        date: note.date,
-        text: note.text,
-        today: note.date,
-      });
-      void queryClient.invalidateQueries({
-        queryKey: pocketNotesQueryKey(tenantId),
-      });
+      broadcastPocketNoteUpdated({ accountId, note, tenantId });
     },
   });
+
+  const externalConflict: TodayPocketConflict | null =
+    draft !== null &&
+    !save.isPending &&
+    draft.text !== storedText &&
+    (storedText !== draft.baseText || storedUpdatedAt !== draft.baseUpdatedAt)
+      ? {
+          serverText: storedText,
+          serverUpdatedAt: storedUpdatedAt ?? "",
+        }
+      : null;
+  const conflict = serverConflict ?? externalConflict;
+
+  function handleChange(value: string) {
+    if (save.isSuccess || save.isError) save.reset();
+    if (!serverConflict && value === storedText) {
+      onDraftChange(null);
+      return;
+    }
+    onDraftChange({
+      baseText: draft?.baseText ?? storedText,
+      baseUpdatedAt: draft?.baseUpdatedAt ?? storedUpdatedAt,
+      date: today,
+      text: value,
+    });
+  }
+
+  function handleReloadLatest() {
+    setServerConflict(null);
+    onDraftChange(null);
+    save.reset();
+    void queryClient.invalidateQueries({
+      queryKey: pocketNotesQueryKey(tenantId),
+    });
+  }
+
+  function handleOverwrite() {
+    if (!conflict) return;
+    save.mutate({
+      expectedUpdatedAt: conflict.serverUpdatedAt,
+      text,
+    });
+  }
+
   return (
     <form
       className="flex flex-col gap-3"
       onSubmit={(event) => {
         event.preventDefault();
-        save.mutate(text);
+        if (conflict) return;
+        save.mutate({
+          expectedUpdatedAt: draft?.baseUpdatedAt ?? storedUpdatedAt,
+          text,
+        });
       }}
     >
+      {conflict ? (
+        <div
+          aria-label={t(m.pocketConflictTitle)}
+          className="flex flex-col gap-2.5 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-3.5 text-xs"
+          role="alert"
+        >
+          <div>
+            <p className="font-semibold text-app-ink">
+              {t(m.pocketConflictTitle)}
+            </p>
+            <p className="mt-0.5 text-app-muted">{t(m.pocketConflictBody)}</p>
+          </div>
+          <div className="rounded-lg border border-border bg-card px-3 py-2">
+            <p className="text-[11px] font-medium text-muted-foreground">
+              {t(m.pocketConflictServerVersion)}
+            </p>
+            <p className="mt-1 max-h-24 overflow-y-auto whitespace-pre-wrap break-words text-xs text-foreground">
+              {conflict.serverText || t(m.pocketConflictEmptyServer)}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              disabled={save.isPending}
+              onClick={handleReloadLatest}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {t(m.pocketConflictReload)}
+            </Button>
+            <Button
+              data-voice-risk="never"
+              loading={save.isPending}
+              onClick={handleOverwrite}
+              size="compact"
+              tone="danger"
+              type="button"
+            >
+              {t(m.pocketConflictOverwrite)}
+            </Button>
+          </div>
+        </div>
+      ) : null}
       <textarea
         aria-label={t(m.todayPocketLabel)}
         className="min-h-28 w-full resize-y rounded-xl border border-border bg-app-surface px-3 py-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        onChange={(event) => setText(event.target.value)}
+        onChange={(event) => handleChange(event.target.value)}
         value={text}
       />
       <div className="flex flex-wrap items-center gap-3">
         <Button
-          disabled={save.isPending || text === initial}
+          disabled={save.isPending || !isDirty || Boolean(conflict)}
           tone="primary"
           type="submit"
         >
@@ -385,7 +637,7 @@ function TodayPocket({
             {t(m.pocketSaved)}
           </p>
         ) : null}
-        {save.isError ? (
+        {save.isError && !conflict ? (
           <p className="text-sm text-destructive" role="alert">
             {t(m.pocketNotSaved)}
           </p>

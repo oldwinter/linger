@@ -664,6 +664,7 @@ function RoomSurfaceContent({
                       ? room.direct_peer
                       : undefined
                   }
+                  isDirectRoom={isDirectRoom}
                   tenantId={tenantId}
                 />
               </Suspense>

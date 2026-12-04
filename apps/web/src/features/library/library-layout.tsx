@@ -1,8 +1,11 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
-import { Outlet, useLocation, useParams } from "react-router";
+import { Outlet, useLocation, useNavigate, useParams } from "react-router";
 
-import { myDocumentTreeQueryKey } from "./library-queries";
+import {
+  myDocumentTreeQueryKey,
+  sharedDocumentTreeQueryKey,
+} from "./library-queries";
 import { DesktopBarSlot } from "@/app/desktop-frame";
 import { isDesktopShell } from "@/app/desktop-shell";
 import { NavigationDrawer } from "@/components/ui/navigation-drawer";
@@ -29,6 +32,7 @@ export function LibraryLayout() {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const location = useLocation();
+  const navigate = useNavigate();
   const params = useParams();
   const t = useT();
   const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
@@ -67,6 +71,17 @@ export function LibraryLayout() {
       openDocument.data?.from.some(
         (source) => source.binding_kind === "wiki_page",
       ) === true);
+  const sharedTree = useQuery({
+    enabled: hasList && !holdsWikiPage && documentId !== undefined,
+    queryFn: () =>
+      teamHubData(
+        client.api.GET("/v0/tenants/{tenantId}/me/shared-document-tree", {
+          params: { path: { tenantId } },
+        }),
+      ),
+    queryKey: sharedDocumentTreeQueryKey(tenantId),
+    staleTime: 60_000,
+  });
   const content = (
     <RouteContentBoundary>
       <div
@@ -101,11 +116,16 @@ export function LibraryLayout() {
                     tenantId,
                     tree.data?.items ?? [],
                     documentId,
+                    {
+                      pathname: location.pathname,
+                      sharedItems: sharedTree.data?.items ?? [],
+                    },
                   )}
                   holdsOpenFile={holdsWikiPage ? "wiki" : null}
                   id={WORKSPACE_TREE_ID}
                   mobileOpen={treeOpen}
                   onMobileClose={() => setTreeOpenAt(null)}
+                  onNavigate={(to) => void navigate(to)}
                   tenantId={tenantId}
                 >
                   <MyDocumentsTree

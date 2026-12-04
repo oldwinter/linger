@@ -35,6 +35,12 @@ export const roomSettingsMessages = defineMessages("roomSettings", {
   loadingAgents: "Loading your agents...",
   everyoneAdded: "Every Tenant Actor is already in this Room.",
   everyoneInSpaceAdded: "Everyone in this space is already in this Room.",
+  searchAvailableMembers: "Search people and agents",
+  addedMember: "Added {name}.",
+  addedMembersCount: {
+    one: "{count} member added.",
+    other: "{count} members added.",
+  },
   copyMembers: "Copy members",
 
   addRoomMembers: "Add Room members",
@@ -47,7 +53,7 @@ export const roomSettingsMessages = defineMessages("roomSettings", {
   // <avatars> is replaced by the Room's member avatars; its text is their
   // accessible name and is not shown.
   skipPrompt:
-    "<strong>Skip adding members?</strong> You can add people and agents later using the member avatar list <avatars>Room member avatar list</avatars> at the top right of this room.",
+    "<strong>Skip adding members?</strong> You can add people and agents later by clicking the room header chip <avatars>Room members</avatars> at the top left of this room.",
 
   chooseExisting: "Choose existing members",
   roomOwner: "Room owner",

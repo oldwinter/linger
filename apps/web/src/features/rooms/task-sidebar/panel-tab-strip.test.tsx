@@ -228,6 +228,72 @@ describe("PanelTabStrip", () => {
     const menu = screen.getByRole("menu", { name: "Add panel view" });
     expect(Number.parseFloat(menu.style.left)).toBeGreaterThanOrEqual(720);
   });
+
+  it("hides Collaboration in the Add panel view menu for 1:1 direct rooms", () => {
+    const { rerender } = render(
+      <PanelTabStrip
+        activeTabId={tabs[0]!.id}
+        includeAgentInfo={false}
+        isDirectRoom={false}
+        launcherOpen={false}
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onCollapse={vi.fn()}
+        onCreate={vi.fn()}
+        onToggleMaximize={vi.fn()}
+        tabs={[tabs[0]!]}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Add panel view" }));
+    expect(
+      screen.getByRole("menuitem", { name: "Collaboration" }),
+    ).toBeVisible();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+    // 1:1 direct room with an Agent hides Collaboration and shows Agent info.
+    rerender(
+      <PanelTabStrip
+        activeTabId={tabs[0]!.id}
+        includeAgentInfo
+        isDirectRoom
+        launcherOpen={false}
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onCollapse={vi.fn()}
+        onCreate={vi.fn()}
+        onToggleMaximize={vi.fn()}
+        tabs={[tabs[0]!]}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Add panel view" }));
+    expect(
+      screen.queryByRole("menuitem", { name: "Collaboration" }),
+    ).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "Agent info" })).toBeVisible();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+    // 1:1 direct room with a Human hides both Collaboration and Agent info.
+    rerender(
+      <PanelTabStrip
+        activeTabId={tabs[0]!.id}
+        includeAgentInfo={false}
+        isDirectRoom
+        launcherOpen={false}
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onCollapse={vi.fn()}
+        onCreate={vi.fn()}
+        onToggleMaximize={vi.fn()}
+        tabs={[tabs[0]!]}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Add panel view" }));
+    expect(
+      screen.queryByRole("menuitem", { name: "Collaboration" }),
+    ).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Agent info" })).toBeNull();
+  });
 });
 
 it("scrolls with a mouse wheel and reorders only local tab drags", () => {

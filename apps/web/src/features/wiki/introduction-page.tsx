@@ -1,14 +1,27 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import {
+  useInfiniteQuery,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { useEffect, useState } from "react";
 import { useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { LibrarySubpageShell } from "@/features/library/library-subpage-shell";
 import { personalProfileQueryOptions } from "@/features/settings/personal-profile-queries";
 import {
+  broadcastPocketNoteUpdated,
+  subscribePocketNoteUpdates,
+} from "@/features/rooms/pocket-notes/pocket-note-draft";
+import {
+  fetchTodayPocketNote,
+  isPocketNoteConflictError,
+  pocketNoteExpectedUpdatedAt,
   pocketNotesQueryKey,
+  pocketNotesQueryOptions,
   storeTodayPocketNote,
 } from "@/features/rooms/pocket-notes/pocket-note-queries";
+import { teamHubIdentityQueryOptions } from "@/features/rooms/room-queries";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -39,51 +52,111 @@ export function IntroductionPage() {
   const t = useT();
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const profile = useQuery(personalProfileQueryOptions(client, tenantId));
-  const notes = useQuery({
-    queryFn: () =>
-      teamHubData(
-        client.api.GET("/v0/tenants/{tenantId}/me/pocket-notes", {
-          params: { path: { tenantId } },
-        }),
-      ),
-    queryKey: [...pocketNotesQueryKey(tenantId), "introduction"],
-  });
+  const identity = useQuery(teamHubIdentityQueryOptions(client));
+  const accountId = identity.data?.account.id;
+  const notes = useInfiniteQuery(pocketNotesQueryOptions(client, tenantId));
   const [lead, setLead] = useState<IntroductionLead>("person");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [conflict, setConflict] = useState<{
+    attemptedText: string;
+    serverUpdatedAt: string;
+  } | null>(null);
   const [kept, setKept] = useState(false);
   const current = profile.data?.current?.profile;
   const lines = current ? introductionLines(current) : undefined;
   const paragraphs = lines ? introductionParagraphs(lines, lead) : [];
   const note = paragraphs.length ? introductionNote(paragraphs) : "";
-  const today = notes.data?.today;
-  const todayText =
-    notes.data?.items.find((item) => item.date === today)?.text ?? "";
+  const firstPage = notes.data?.pages[0];
+  const today = firstPage?.today;
+  const todayNote = firstPage?.items.find((item) => item.date === today);
+  const todayText = todayNote?.text ?? "";
   const alreadyKept = Boolean(note) && todayText.includes(note.trim());
 
-  const keep = async () => {
-    if (!today || !note || pending || alreadyKept) return;
-    const next = noteWithIntroduction(todayText, note);
+  useEffect(() => {
+    if (!accountId || !today) return;
+    return subscribePocketNoteUpdates(
+      { accountId, date: today, tenantId },
+      {
+        onNote: (saved) => {
+          storeTodayPocketNote(queryClient, tenantId, saved);
+        },
+        onRemoteChange: () => {
+          void queryClient.invalidateQueries({
+            queryKey: pocketNotesQueryKey(tenantId),
+          });
+        },
+      },
+    );
+  }, [accountId, queryClient, tenantId, today]);
+
+  const keep = async (override?: {
+    expectedUpdatedAt?: string;
+    text: string;
+  }) => {
+    if (!today || !note || pending || (!override && alreadyKept)) return;
+    const next = override
+      ? override.text
+      : noteWithIntroduction(todayText, note);
     if (!next) {
       setError(t(m.noteFullError));
       return;
     }
+    const expectedUpdatedAt = override
+      ? override.expectedUpdatedAt
+      : pocketNoteExpectedUpdatedAt(todayNote);
     setPending(true);
     setError(null);
     try {
       const saved = await teamHubData(
         client.api.PUT("/v0/tenants/{tenantId}/me/pocket-notes/today", {
           params: { path: { tenantId } },
-          body: { text: next },
+          body: {
+            text: next,
+            ...(expectedUpdatedAt !== undefined
+              ? { expected_updated_at: expectedUpdatedAt }
+              : {}),
+          },
         }),
       );
       storeTodayPocketNote(queryClient, tenantId, saved);
+      broadcastPocketNoteUpdated({ accountId, note: saved, tenantId });
+      setConflict(null);
       setKept(true);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : t(m.noteUpdateFailed));
+      if (isPocketNoteConflictError(cause)) {
+        try {
+          const latest = await fetchTodayPocketNote(
+            client,
+            queryClient,
+            tenantId,
+          );
+          setConflict({
+            attemptedText: next,
+            serverUpdatedAt: pocketNoteExpectedUpdatedAt(latest.note) ?? "",
+          });
+        } catch {
+          setConflict({
+            attemptedText: next,
+            serverUpdatedAt: pocketNoteExpectedUpdatedAt(todayNote) ?? "",
+          });
+        }
+      } else {
+        setError(
+          cause instanceof Error ? cause.message : t(m.noteUpdateFailed),
+        );
+      }
     } finally {
       setPending(false);
     }
+  };
+
+  const reloadLatest = () => {
+    setConflict(null);
+    setError(null);
+    void queryClient.invalidateQueries({
+      queryKey: pocketNotesQueryKey(tenantId),
+    });
   };
 
   return (
@@ -129,6 +202,8 @@ export function IntroductionPage() {
                 onClick={() => {
                   setLead(item.id);
                   setKept(false);
+                  setConflict(null);
+                  setError(null);
                 }}
                 tone={lead === item.id ? "primary" : "secondary"}
                 type="button"
@@ -147,6 +222,46 @@ export function IntroductionPage() {
               </p>
             ))}
           </article>
+          {conflict ? (
+            <div
+              aria-label={t(m.noteConflictTitle)}
+              className="flex flex-col gap-2.5 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-3.5 text-xs"
+              role="alert"
+            >
+              <div>
+                <p className="font-semibold text-app-ink">
+                  {t(m.noteConflictTitle)}
+                </p>
+                <p className="mt-0.5 text-app-muted">{t(m.noteConflictBody)}</p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  disabled={pending}
+                  onClick={reloadLatest}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  {t(m.noteConflictReload)}
+                </Button>
+                <Button
+                  data-voice-risk="never"
+                  loading={pending}
+                  onClick={() =>
+                    void keep({
+                      expectedUpdatedAt: conflict.serverUpdatedAt,
+                      text: conflict.attemptedText,
+                    })
+                  }
+                  size="compact"
+                  tone="danger"
+                  type="button"
+                >
+                  {t(m.noteConflictOverwrite)}
+                </Button>
+              </div>
+            </div>
+          ) : null}
           {error ? (
             <p className="text-sm text-destructive" role="alert">
               {error}
@@ -159,7 +274,7 @@ export function IntroductionPage() {
           ) : (
             <Button
               data-voice-risk="never"
-              disabled={pending}
+              disabled={pending || Boolean(conflict)}
               onClick={() => void keep()}
               type="button"
             >

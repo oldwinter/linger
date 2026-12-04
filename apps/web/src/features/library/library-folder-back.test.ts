@@ -35,4 +35,52 @@ describe("libraryFolderBackPath", () => {
       "/t/tenant-northstar/library",
     );
   });
+
+  it("returns to the shared tab or shared folder for shared documents", () => {
+    expect(
+      libraryFolderBackPath("tenant-northstar", [], "doc-shared-nested", {
+        sharedItems: [
+          { node_kind: "folder" },
+          {
+            document_id: "doc-shared-nested",
+            node_kind: "document",
+            parent_id: "shared-folder-design",
+          },
+        ],
+      }),
+    ).toBe(
+      "/t/tenant-northstar/library?tab=shared&folder=shared-folder-design",
+    );
+
+    expect(
+      libraryFolderBackPath("tenant-northstar", [], "doc-shared-root", {
+        sharedItems: [
+          {
+            document_id: "doc-shared-root",
+            node_kind: "document",
+          },
+        ],
+      }),
+    ).toBe("/t/tenant-northstar/library?tab=shared");
+  });
+
+  it("returns to the meetings tab for meeting routes", () => {
+    expect(
+      libraryFolderBackPath("tenant-northstar", [], undefined, {
+        pathname: "/t/tenant-northstar/library/meetings",
+      }),
+    ).toBe("/t/tenant-northstar/library?tab=meetings");
+
+    expect(
+      libraryFolderBackPath("tenant-northstar", [], undefined, {
+        pathname: "/t/tenant-northstar/library/carry-decision",
+      }),
+    ).toBe("/t/tenant-northstar/library?tab=meetings");
+
+    expect(
+      libraryFolderBackPath("tenant-northstar", [], undefined, {
+        pathname: "/t/tenant-northstar/library/up-next",
+      }),
+    ).toBe("/t/tenant-northstar/library?tab=meetings");
+  });
 });

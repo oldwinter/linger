@@ -15,6 +15,7 @@ import {
   type TestRouteHandler,
 } from "@/test/teamhub-test-server";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { RoomChromeProvider } from "../room-connectivity";
 import { CollaborationGraph, CollaborationPanel } from "./collaboration-panel";
 
 describe("Collaboration", () => {
@@ -156,4 +157,64 @@ describe("Collaboration", () => {
       client.clear();
     },
   );
+
+  it("offers empty-state CTAs to draft a collaboration plan or open Room settings to add Agents", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/rooms/{roomId}/team-md", () =>
+      teamHubErrorResponse(404, "NOT_FOUND", "Missing"),
+    );
+    const insertComposerDraft = vi.fn(() => true);
+    const onOpenRoomSettings = vi.fn();
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RoomChromeProvider
+            value={{
+              focusPanelMessageId: null,
+              insertComposerDraft,
+              lastAppliedRoomSeq: 0,
+              messagePresentations: {},
+              openPanelTab: vi.fn(),
+              openProfile: vi.fn(),
+              recordMessagePresentation: vi.fn(),
+              status: "connected",
+            }}
+          >
+            <CollaborationPanel
+              actors={[
+                {
+                  display_name: "Codex",
+                  id: "actor-codex",
+                  kind: "agent",
+                  tenant_id: "tenant-a",
+                },
+              ]}
+              hidden={false}
+              onOpenRoomSettings={onOpenRoomSettings}
+              roomId="room-empty"
+              tenantId="tenant-a"
+            />
+          </RoomChromeProvider>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByText("No collaboration plan yet");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Draft collaboration plan" }),
+    );
+    expect(insertComposerDraft).toHaveBeenCalledWith(
+      expect.stringContaining("team.md"),
+    );
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Draft added to the chat composer. Send it to start.",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Add Agents" }));
+    expect(onOpenRoomSettings).toHaveBeenCalledOnce();
+    client.clear();
+  });
 });

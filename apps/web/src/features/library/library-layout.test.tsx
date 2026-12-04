@@ -252,6 +252,83 @@ describe("Library layout", () => {
     ).toHaveAttribute("aria-expanded", "true");
   });
 
+  it("preserves the shared folder and meetings tab in Back to Library", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/shared-document-tree",
+      () => ({
+        items: [
+          {
+            created_at: "2026-08-26T10:00:00.000Z",
+            id: "shared-folder-q3",
+            name: "Q3 Specs",
+            node_kind: "folder",
+            sort_key: "shared-folder-q3",
+            updated_at: "2026-08-26T10:00:00.000Z",
+          },
+          {
+            created_at: "2026-08-26T10:00:00.000Z",
+            document: {
+              capabilities: {
+                delete: false,
+                duplicate: true,
+                export: true,
+                manage_access: false,
+                move: true,
+                share: false,
+                write: false,
+              },
+              format: "markdown",
+              id: "doc-shared-q3",
+              owner: {
+                display_name: "Maya Chen",
+                id: "actor-maya",
+                kind: "human",
+                tenant_id: "tenant-northstar",
+              },
+              representation_format: "markdown",
+              status: "active",
+              title: "Q3 Spec.md",
+              updated_at: "2026-08-26T10:00:00.000Z",
+            },
+            document_id: "doc-shared-q3",
+            id: "shared-placement-q3",
+            node_kind: "document",
+            parent_id: "shared-folder-q3",
+            sort_key: "doc-shared-q3",
+            updated_at: "2026-08-26T10:00:00.000Z",
+          },
+        ],
+      }),
+    );
+
+    const shared = renderWorkspace(
+      "/t/tenant-northstar/documents/doc-shared-q3",
+      runtime,
+    );
+    const sharedSidebar = screen.getByRole("complementary", {
+      name: "Library sidebar",
+    });
+    await waitFor(() =>
+      expect(
+        within(sharedSidebar).getByRole("link", { name: "Back to Library" }),
+      ).toHaveAttribute(
+        "href",
+        "/t/tenant-northstar/library?tab=shared&folder=shared-folder-q3",
+      ),
+    );
+    shared.unmount();
+
+    renderWorkspace("/t/tenant-northstar/library/meetings?entry=meeting-1");
+    const meetingsSidebar = screen.getByRole("complementary", {
+      name: "Library sidebar",
+    });
+    expect(
+      within(meetingsSidebar).getByRole("link", { name: "Back to Library" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/library?tab=meetings");
+  });
+
   it("shows the desktop app the same Library as the browser", () => {
     const desktop = window as { lingerDesktop?: unknown };
     desktop.lingerDesktop = {};
@@ -282,8 +359,10 @@ describe("Library layout", () => {
   });
 });
 
-function renderWorkspace(initialEntry: string) {
-  const runtime = createTestTeamHubRuntime();
+function renderWorkspace(
+  initialEntry: string,
+  runtime = createTestTeamHubRuntime(),
+) {
   const router = createMemoryRouter(
     [
       {
@@ -291,6 +370,10 @@ function renderWorkspace(initialEntry: string) {
           {
             element: <TestLibrarySurface>Workspace home</TestLibrarySurface>,
             path: "library",
+          },
+          {
+            element: <TestLibrarySurface>Meeting page</TestLibrarySurface>,
+            path: "library/meetings",
           },
           {
             element: <TestLibrarySurface>Document page</TestLibrarySurface>,

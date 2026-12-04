@@ -76,6 +76,8 @@ export function RoomMembersSection({
   const t = useT();
   const queryClient = useQueryClient();
   const [addOpen, setAddOpen] = useState(false);
+  const [addedCount, setAddedCount] = useState(0);
+  const [lastAddedName, setLastAddedName] = useState<string | null>(null);
   const [removeTarget, setRemoveTarget] = useState<TeamHubActorRef | null>(
     null,
   );
@@ -195,6 +197,8 @@ export function RoomMembersSection({
           <SettingsGroupAction
             onClick={() => {
               putMember.reset();
+              setAddedCount(0);
+              setLastAddedName(null);
               setAddOpen(true);
             }}
           >
@@ -383,17 +387,26 @@ export function RoomMembersSection({
 
       {addOpen ? (
         <AddMemberDialog
+          addedCount={addedCount}
           agentDirectoryError={agentDirectory.isError}
           agentDirectoryLoading={agentDirectory.isPending}
           actors={availableActors}
           availabilityByActorId={availabilityByActorId}
           error={putMember.error?.message}
           isPending={putMember.isPending}
+          lastAddedName={lastAddedName}
           onAdd={(actor) =>
-            putMember.mutate(actor.id, { onSuccess: () => setAddOpen(false) })
+            putMember.mutate(actor.id, {
+              onSuccess: () => {
+                setLastAddedName(actor.display_name);
+                setAddedCount((count) => count + 1);
+              },
+            })
           }
           onClose={() => {
             putMember.reset();
+            setAddedCount(0);
+            setLastAddedName(null);
             setAddOpen(false);
           }}
           onRetryAgentDirectory={() => void agentDirectory.refetch()}
@@ -462,30 +475,96 @@ function RemoveMemberDialog({
 }
 
 function AddMemberDialog({
+  addedCount,
   agentDirectoryError,
   agentDirectoryLoading,
   actors,
   availabilityByActorId,
   error,
   isPending,
+  lastAddedName,
   onAdd,
   onClose,
   onRetryAgentDirectory,
 }: {
+  addedCount: number;
   agentDirectoryError: boolean;
   agentDirectoryLoading: boolean;
   actors: TeamHubActor[];
   availabilityByActorId: ReadonlyMap<string, AgentAvailability>;
   error?: string;
   isPending: boolean;
+  lastAddedName: string | null;
   onAdd: (actor: TeamHubActor) => void;
   onClose: () => void;
   onRetryAgentDirectory: () => void;
 }) {
   const t = useT();
+  const [searchQuery, setSearchQuery] = useState("");
+  const needle = searchQuery.trim().toLowerCase();
+  const filteredActors = useMemo(
+    () =>
+      needle
+        ? actors.filter((actor) =>
+            actor.display_name.toLowerCase().includes(needle),
+          )
+        : actors,
+    [actors, needle],
+  );
   return (
-    <ModalDialog onClose={onClose} size="md" title={t(m.addRoomMember)}>
+    <ModalDialog
+      footer={
+        <div className="flex w-full items-center justify-between gap-3">
+          <div className="min-w-0 text-xs text-muted-foreground" role="status">
+            {addedCount === 1 && lastAddedName
+              ? t(m.addedMember, { name: lastAddedName })
+              : addedCount > 1
+                ? t(m.addedMembersCount, { count: addedCount })
+                : null}
+          </div>
+          <Button onClick={onClose} tone="primary">
+            {t(commonMessages.done)}
+          </Button>
+        </div>
+      }
+      onCancel={() => {
+        if (searchQuery) {
+          setSearchQuery("");
+          return;
+        }
+        onClose();
+      }}
+      onClose={onClose}
+      size="md"
+      title={t(m.addRoomMember)}
+    >
       <div className="p-3">
+        {actors.length > 0 ? (
+          <div className="mb-3">
+            <label className="flex h-9 w-full items-center gap-2 rounded-lg border border-border bg-card px-2.5 text-muted-foreground transition-colors hover:border-border-hover focus-within:border-foreground focus-within:ring-2 focus-within:ring-ring/40">
+              <Icon icon={Search01Icon} size={14} />
+              <input
+                aria-label={t(m.searchAvailableMembers)}
+                className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-app-placeholder"
+                onChange={(event) => setSearchQuery(event.target.value)}
+                placeholder={t(m.searchMembersPlaceholder)}
+                role="searchbox"
+                type="text"
+                value={searchQuery}
+              />
+              {searchQuery ? (
+                <button
+                  aria-label={t(m.clearMemberSearch)}
+                  className="flex size-8 shrink-0 items-center justify-center rounded-full hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                  onClick={() => setSearchQuery("")}
+                  type="button"
+                >
+                  <Icon icon={Cancel01Icon} size={12} />
+                </button>
+              ) : null}
+            </label>
+          </div>
+        ) : null}
         {agentDirectoryError ? (
           <div
             className="mb-3 flex items-center justify-between gap-3 rounded-lg border border-border bg-muted/40 p-3"
@@ -516,8 +595,25 @@ function AddMemberDialog({
             {error}
           </p>
         ) : null}
-        {actors.length ? (
-          actors.map((actor) => (
+        {actors.length === 0 ? (
+          <p className="p-4 text-center text-sm text-muted-foreground">
+            {t(m.everyoneInSpaceAdded)}
+          </p>
+        ) : filteredActors.length === 0 ? (
+          <div className="flex flex-col items-center gap-2 px-2 py-6 text-center">
+            <p className="text-xs text-app-muted">
+              {t(m.noMembersMatch, { query: searchQuery.trim() })}
+            </p>
+            <Button
+              onClick={() => setSearchQuery("")}
+              size="compact"
+              tone="secondary"
+            >
+              {t(roomSurfaceMessages.clearSearch)}
+            </Button>
+          </div>
+        ) : (
+          filteredActors.map((actor) => (
             <button
               className="flex min-h-13 w-full items-center gap-3 rounded-lg px-2 text-left transition-colors duration-300 hover:bg-muted/70 focus-visible:outline-2 focus-visible:outline-app-focus disabled:opacity-50"
               disabled={isPending}
@@ -533,7 +629,10 @@ function AddMemberDialog({
               />
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-sm font-medium">
-                  {actor.display_name}
+                  <HighlightedText
+                    query={searchQuery}
+                    text={actor.display_name}
+                  />
                 </span>
                 <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
                   <span className="truncate">
@@ -561,10 +660,6 @@ function AddMemberDialog({
               />
             </button>
           ))
-        ) : (
-          <p className="p-4 text-center text-sm text-muted-foreground">
-            {t(m.everyoneInSpaceAdded)}
-          </p>
         )}
       </div>
     </ModalDialog>

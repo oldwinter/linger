@@ -50,6 +50,7 @@ interface RoomTaskSidebarImplProps {
   accountId: string;
   activeMessageId?: string | null;
   directPeer?: TeamHubActorRef;
+  isDirectRoom?: boolean;
   focusMessageId?: string | null;
   messagePresentations?: Record<string, TeamHubMessagePresentation>;
   onActiveMessageChange?: (messageId: string | null) => void;
@@ -72,6 +73,7 @@ export function RoomTaskSidebarImpl({
   accountId,
   activeMessageId,
   directPeer,
+  isDirectRoom = Boolean(directPeer),
   focusMessageId = null,
   messagePresentations = EMPTY_MESSAGE_PRESENTATIONS,
   onActiveMessageChange,
@@ -236,7 +238,12 @@ export function RoomTaskSidebarImpl({
     if (changed) setTabState(next);
   }, [actors.items, directPeer, panelTabRevision, scope]);
   function createChoice(choice: PanelCreateChoice) {
-    const next = openPanelCreationChoice(scope, choice, directPeer);
+    const next = openPanelCreationChoice(
+      scope,
+      choice,
+      directPeer,
+      isDirectRoom,
+    );
     if (!next) return;
     setTabState(next);
     onActiveMessageChange?.(null);
@@ -248,6 +255,7 @@ export function RoomTaskSidebarImpl({
       activeTabId={tabState.activeTabId}
       actors={actors.items}
       directPeer={directPeer}
+      isDirectRoom={isDirectRoom}
       documents={documents.items}
       currentActorId={currentActorId}
       lastActivatedAt={lastActivatedAt}
@@ -363,8 +371,15 @@ function openPanelCreationChoice(
   scope: PanelTabScope,
   choice: PanelCreateChoice,
   directPeer?: TeamHubActorRef,
+  isDirectRoom = Boolean(directPeer),
 ): PanelTabState | null {
-  if (!isPanelCreateChoiceEnabled(choice, directPeer?.kind === "agent"))
+  if (
+    !isPanelCreateChoiceEnabled(
+      choice,
+      directPeer?.kind === "agent",
+      isDirectRoom,
+    )
+  )
     return null;
   if (choice === "agentInfo") {
     if (directPeer?.kind !== "agent") return null;

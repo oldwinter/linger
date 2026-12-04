@@ -254,7 +254,7 @@ export function WikiReportStream({
       <div className="mb-5 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3">
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">
-            {t(daily ? m.dailyReport : m.weeklyReport)}
+            {t(wikiMessages.knowledgeGraph)}
           </h1>
           {headerNotice}
         </div>

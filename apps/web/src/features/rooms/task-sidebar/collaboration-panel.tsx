@@ -9,7 +9,7 @@ import {
   SplitIcon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
@@ -18,12 +18,14 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
+import { writeClipboardText } from "@/lib/clipboard";
 import type {
   TeamHubActorRef,
   TeamHubTeamMdDocument,
 } from "@/features/teamhub/teamhub-types";
 
 import { ActorAvatar } from "../members/actor-avatar";
+import { useRoomOutletContext } from "../room-connectivity";
 import { collaborationMessages as m } from "./collaboration.messages";
 import { PanelLoading } from "./panel-loading";
 import { sidePanelMessages } from "./side-panel.messages";
@@ -49,16 +51,19 @@ const patternIcons: Record<
 export function CollaborationPanel({
   actors,
   hidden,
+  onOpenRoomSettings,
   roomId,
   tenantId,
 }: {
   actors: TeamHubActorRef[];
   hidden: boolean;
+  onOpenRoomSettings?: () => void;
   roomId: string;
   tenantId: string;
 }) {
   const t = useT();
   const { client } = useTeamHubRuntime();
+  const { insertComposerDraft } = useRoomOutletContext();
   // team_md.published refreshes this query, so it does not poll.
   const query = useQuery({
     ...roomTeamMdQueryOptions(client, tenantId, roomId),
@@ -69,6 +74,34 @@ export function CollaborationPanel({
     (query.error.status === 403 || query.error.status === 401);
   // Background refetches stay silent; only an explicit refresh spins.
   const [refreshing, setRefreshing] = useState(false);
+  const [promptFeedback, setPromptFeedback] = useState<
+    "inserted" | "copied" | "failed" | null
+  >(null);
+  const feedbackTimerRef = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(feedbackTimerRef.current), []);
+  const agentCount = actors.filter((actor) => actor.kind === "agent").length;
+  function handleStartCollaboration() {
+    const prompt = t(m.emptySetupPrompt);
+    window.clearTimeout(feedbackTimerRef.current);
+    if (insertComposerDraft?.(prompt)) {
+      setPromptFeedback("inserted");
+      feedbackTimerRef.current = window.setTimeout(
+        () => setPromptFeedback(null),
+        4_000,
+      );
+      return;
+    }
+    void writeClipboardText(prompt).then(
+      () => {
+        setPromptFeedback("copied");
+        feedbackTimerRef.current = window.setTimeout(
+          () => setPromptFeedback(null),
+          4_000,
+        );
+      },
+      () => setPromptFeedback("failed"),
+    );
+  }
   const patternIcon = query.data
     ? patternIcons[query.data.collaborate_pattern]
     : null;
@@ -148,6 +181,37 @@ export function CollaborationPanel({
           <p className="mt-2 text-xs leading-5 text-app-muted">
             {t(m.emptyBody)}
           </p>
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+            <Button
+              onClick={handleStartCollaboration}
+              size="compact"
+              tone="primary"
+            >
+              {t(m.emptySetupCta)}
+            </Button>
+            {onOpenRoomSettings && agentCount < 2 ? (
+              <Button
+                onClick={onOpenRoomSettings}
+                size="compact"
+                tone="secondary"
+              >
+                {t(m.emptyAddAgentsCta)}
+              </Button>
+            ) : null}
+          </div>
+          {promptFeedback === "inserted" ? (
+            <p className="mt-3 text-xs text-app-muted" role="status">
+              {t(m.emptyPromptInserted)}
+            </p>
+          ) : promptFeedback === "copied" ? (
+            <p className="mt-3 text-xs text-app-muted" role="status">
+              {t(m.emptyPromptCopied)}
+            </p>
+          ) : promptFeedback === "failed" ? (
+            <p className="mt-3 text-xs text-app-danger" role="alert">
+              {t(commonMessages.copyFailed)}
+            </p>
+          ) : null}
         </div>
       )}
     </section>

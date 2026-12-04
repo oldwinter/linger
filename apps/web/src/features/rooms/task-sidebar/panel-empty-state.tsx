@@ -20,11 +20,13 @@ import { sidePanelMessages as m } from "./side-panel.messages";
 export function PanelEmptyState({
   agent,
   documentCount,
+  isDirectRoom = Boolean(agent),
   onCreate,
   onOpenAgentInfo,
 }: {
   agent?: TeamHubActorRef;
   documentCount: number;
+  isDirectRoom?: boolean;
   onCreate: (choice: PanelCreateChoice) => void;
   onOpenAgentInfo: () => void;
 }) {
@@ -132,32 +134,34 @@ export function PanelEmptyState({
               size={14}
             />
           </button>
-          <button
-            aria-label={t(m.collaboration)}
-            className={rowClassName}
-            onClick={() => onCreate("collaboration")}
-            type="button"
-          >
-            <span
-              aria-hidden
-              className="grid size-8 shrink-0 place-items-center rounded-lg bg-lavender-500 text-white"
+          {!isDirectRoom ? (
+            <button
+              aria-label={t(m.collaboration)}
+              className={rowClassName}
+              onClick={() => onCreate("collaboration")}
+              type="button"
             >
-              <Icon icon={HierarchyIcon} size={16} />
-            </span>
-            <span className="min-w-0 flex-1">
-              <span className="block text-sm font-semibold text-app-ink">
-                {t(m.collaboration)}
+              <span
+                aria-hidden
+                className="grid size-8 shrink-0 place-items-center rounded-lg bg-lavender-500 text-white"
+              >
+                <Icon icon={HierarchyIcon} size={16} />
               </span>
-              <span className="mt-0.5 block text-xs text-app-muted">
-                {t(m.collaborationHint)}
+              <span className="min-w-0 flex-1">
+                <span className="block text-sm font-semibold text-app-ink">
+                  {t(m.collaboration)}
+                </span>
+                <span className="mt-0.5 block text-xs text-app-muted">
+                  {t(m.collaborationHint)}
+                </span>
               </span>
-            </span>
-            <Icon
-              className="shrink-0 text-app-muted"
-              icon={ArrowUpRight01Icon}
-              size={14}
-            />
-          </button>
+              <Icon
+                className="shrink-0 text-app-muted"
+                icon={ArrowUpRight01Icon}
+                size={14}
+              />
+            </button>
+          ) : null}
           <button
             aria-label={t(m.terminals)}
             className={rowClassName}

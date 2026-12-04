@@ -41,6 +41,11 @@ export const wikiSubpagesMessages = defineMessages("wikiSubpages", {
   introArticleLabel: "Introduction",
   noteFullError: "Today's note is full, so this introduction does not fit.",
   noteUpdateFailed: "Today's note could not be updated.",
+  noteConflictTitle: "Today's Pocket Note was updated elsewhere.",
+  noteConflictBody:
+    "Reload the latest note before adding this introduction, or overwrite it with your version.",
+  noteConflictReload: "Reload latest",
+  noteConflictOverwrite: "Overwrite",
   onTodaysNote: "It is on today's note.",
   leavingOnNote: "Leaving it",
   leaveOnTodaysNote: "Leave this on today's note",

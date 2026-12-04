@@ -68,6 +68,14 @@ export function wikiCollection(
 }
 export type WikiDisplayDecisions = Record<string, "keep" | "delete">;
 
+function persistWikiDecisions(key: string, next: WikiDisplayDecisions) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(next));
+  } catch {
+    /* Keep session state when browser storage is unavailable. */
+  }
+}
+
 export function useWikiDisplayState(tenantId: string) {
   const { client } = useTeamHubRuntime();
   const identity = useQuery(teamHubIdentityQueryOptions(client));
@@ -98,13 +106,41 @@ export function useWikiDisplayState(tenantId: string) {
     ready: Boolean(accountId),
     decide(path: string, choice: "keep" | "delete") {
       if (!accountId) return;
-      const next = { ...decisions, [wikiPageKey(path)]: choice };
-      setDecisions(next);
-      try {
-        window.localStorage.setItem(key, JSON.stringify(next));
-      } catch {
-        /* Keep session state when browser storage is unavailable. */
-      }
+      const targetKey = wikiPageKey(path);
+      setDecisions((current) => {
+        if (current[targetKey] === choice) return current;
+        const next = { ...current, [targetKey]: choice };
+        persistWikiDecisions(key, next);
+        return next;
+      });
+    },
+    restore(path: string) {
+      if (!accountId) return;
+      const targetKey = wikiPageKey(path);
+      setDecisions((current) => {
+        if (current[targetKey] !== "delete") return current;
+        const next = { ...current };
+        delete next[targetKey];
+        persistWikiDecisions(key, next);
+        return next;
+      });
+    },
+    restoreMany(paths: readonly string[]) {
+      if (!accountId || paths.length === 0) return;
+      const targets = new Set(paths.map(wikiPageKey));
+      setDecisions((current) => {
+        let changed = false;
+        const next = { ...current };
+        for (const targetKey of targets) {
+          if (next[targetKey] === "delete") {
+            delete next[targetKey];
+            changed = true;
+          }
+        }
+        if (!changed) return current;
+        persistWikiDecisions(key, next);
+        return next;
+      });
     },
   };
 }
