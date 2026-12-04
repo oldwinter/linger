@@ -1,5 +1,6 @@
 import {
   type CSSProperties,
+  Fragment,
   type KeyboardEvent,
   type ReactNode,
   type RefObject,
@@ -23,6 +24,8 @@ import { suppressFollowUpClick } from "./suppress-follow-up-click";
 export interface SelectItemProps {
   children: ReactNode;
   disabled?: boolean;
+  /** Optional section heading rendered above contiguous items sharing this group label. */
+  group?: string;
   /** Compact label rendered in the trigger when selected; falls back to `children`. */
   triggerLabel?: ReactNode;
   value: string;
@@ -284,30 +287,46 @@ export function SelectPopup({
       role="listbox"
       style={style}
     >
-      {options.map((option, index) => (
-        <DropdownOption
-          aria-label={
-            typeof option.children === "string" ? option.children : undefined
-          }
-          aria-selected={option.value === value}
-          disabled={option.disabled}
-          key={option.value}
-          onClick={() => onChoose(option)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" || event.key === " ") {
-              event.preventDefault();
-              onChoose(option);
-            }
-          }}
-          ref={(node) => {
-            optionRefs.current[index] = node;
-          }}
-          role="option"
-          tabIndex={-1}
-        >
-          {option.children}
-        </DropdownOption>
-      ))}
+      {options.map((option, index) => {
+        const showGroup =
+          Boolean(option.group) && option.group !== options[index - 1]?.group;
+        return (
+          <Fragment key={option.value}>
+            {showGroup ? (
+              <div
+                className="px-2.5 pb-1 pt-2 text-[11px] font-medium text-muted-foreground first:pt-1"
+                data-select-group=""
+                role="presentation"
+              >
+                {option.group}
+              </div>
+            ) : null}
+            <DropdownOption
+              aria-label={
+                typeof option.children === "string"
+                  ? option.children
+                  : undefined
+              }
+              aria-selected={option.value === value}
+              disabled={option.disabled}
+              onClick={() => onChoose(option)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  onChoose(option);
+                }
+              }}
+              ref={(node) => {
+                optionRefs.current[index] = node;
+              }}
+              role="option"
+              tabIndex={-1}
+            >
+              {option.children}
+            </DropdownOption>
+          </Fragment>
+        );
+      })}
     </DropdownOptions>,
     portalRoot,
   );

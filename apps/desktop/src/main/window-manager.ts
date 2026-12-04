@@ -450,7 +450,7 @@ export class WindowManagerModule implements Module {
   }
 
   show(): void {
-    if (this.#quitting) return;
+    if (!this.#ctx || this.#quitting) return;
     if (this.#window) {
       this.#pendingShow = false;
       this.#clearRevealTimer();

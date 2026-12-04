@@ -12,7 +12,7 @@ const EditAgentRuntimeDialog = lazy(async () => ({
 }));
 import {
   reasoningEffortLabel,
-  useResolvedAgentModelLabel,
+  useResolvedAgentModelDisplay,
 } from "../members/use-agent-model-selection";
 import {
   anotherMeQueryKey,
@@ -42,7 +42,7 @@ function RuntimeSettingsEntry({ client, registration, tenantId, busy }: Props) {
   const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
   const effort = registration.runtime.reasoning_effort;
-  const label = useResolvedAgentModelLabel(
+  const { engineBadge, label, tooltip } = useResolvedAgentModelDisplay(
     client,
     tenantId,
     registration.runtime,
@@ -100,7 +100,7 @@ function RuntimeSettingsEntry({ client, registration, tenantId, busy }: Props) {
       <button
         aria-label={ariaLabel}
         className="agent-model-switch-trigger"
-        title={title}
+        title={tooltip || title}
         type="button"
         aria-haspopup="dialog"
         aria-expanded={open}
@@ -110,7 +110,19 @@ function RuntimeSettingsEntry({ client, registration, tenantId, busy }: Props) {
         }}
       >
         <span className="agent-model-switch-trigger-label">{label}</span>
-        {/* A long model label shortens with an ellipsis; the effort stays. */}
+        {/* A long model label shortens with an ellipsis; engine and effort stay. */}
+        {engineBadge ? (
+          <>
+            {" "}
+            <span
+              className="agent-model-switch-trigger-engine"
+              data-engine={engineBadge.engine}
+              title={tooltip ? undefined : engineBadge.title}
+            >
+              · {engineBadge.label}
+            </span>
+          </>
+        ) : null}
         {effort ? (
           <>
             {" "}

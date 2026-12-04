@@ -424,6 +424,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.localModelsExternalHolders.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsExternalHolders))
 	d.localModelsStorage.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsStorage))
 	d.localModelsAdmissionV2.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsAdmissionV2))
+	d.localModelsCatalogV2.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsCatalogV2))
 	d.localModelLoadingStatus.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelLoadingStatus))
 	d.modelInvokeOutcomes.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelInvokeOutcomes))
 	d.localModelUnavailable.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelUnavailable))
@@ -450,15 +451,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.setLocalSpeechStream(stream, localVoiceAsr)
 	d.setLocalTtsStream(stream, localVoiceTts)
 	go d.heartbeatLoop(connectionCtx, stream, command.HeartbeatIntervalMs)
-	if localModels {
-		d.refreshLocalModels(connectionCtx)
-	}
-	if localVoiceAsr {
-		d.refreshLocalSpeech(connectionCtx)
-	}
-	if localVoiceTts {
-		d.refreshLocalTts(connectionCtx)
-	}
+	d.bootstrapLocalCapabilities(connectionCtx, localModels, localVoiceAsr, localVoiceTts)
 	return nil
 }
 
@@ -650,6 +643,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.localModelsExternalHolders.Store(false)
 		d.localModelsStorage.Store(false)
 		d.localModelsAdmissionV2.Store(false)
+		d.localModelsCatalogV2.Store(false)
 		d.localModelUnavailable.Store(false)
 	}
 	if d.localSpeechStream == stream {

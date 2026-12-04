@@ -1,4 +1,6 @@
 import {
+  ArrowLeft01Icon,
+  ArrowRight01Icon,
   Copy01Icon,
   HashtagIcon,
   LeftToRightListBulletIcon,
@@ -33,6 +35,7 @@ import {
 } from "./report-share";
 
 import { sameCalendarDay } from "./on-this-day";
+import "./wiki-knowledge-graph.css";
 import {
   periodLabel,
   reportDate,
@@ -55,12 +58,17 @@ export function WikiGraphDailyPanel({
   tenantId,
   day,
   kind = "daily",
+  orderedDays,
+  onNavigate,
   onClose,
   onOpenDay,
 }: {
   tenantId: string;
   day: string;
   kind?: PeriodReportKind;
+  /** Newest first; defaults to every report of this kind. */
+  orderedDays?: readonly string[];
+  onNavigate?: (day: string) => void;
   onClose: () => void;
   /** Opens another year's Daily that falls on this month and day. */
   onOpenDay?: (day: string) => void;
@@ -78,6 +86,15 @@ export function WikiGraphDailyPanel({
       ? sameCalendarDay(reports.data ?? [], day).slice(0, 4)
       : [];
   const listedEntry = reports.data?.find((item) => reportDate(item) === day);
+  const days =
+    orderedDays ??
+    (reports.data ?? [])
+      .map(reportDate)
+      .filter((date): date is string => Boolean(date))
+      .sort((a, b) => b.localeCompare(a));
+  const index = days.indexOf(day);
+  const newerDay = index > 0 ? days[index - 1] : undefined;
+  const olderDay = index >= 0 ? days[index + 1] : undefined;
   const daily = usePeriodReport(tenantId, kind, day, listedEntry);
   const entry = daily.data;
   const { client } = useTeamHubRuntime();
@@ -211,6 +228,7 @@ export function WikiGraphDailyPanel({
       );
     }, 3_000);
   }
+  const hasNavigation = Boolean(onNavigate && (olderDay || newerDay));
 
   return (
     <ModalDialog
@@ -269,6 +287,34 @@ export function WikiGraphDailyPanel({
               />
             </>
           ) : null}
+          {hasNavigation ? (
+            <>
+              <Button
+                aria-label={t(m.previousReport)}
+                disabled={!olderDay}
+                onClick={() => {
+                  if (olderDay) onNavigate?.(olderDay);
+                }}
+                size="icon"
+                title={t(m.previousReport)}
+                tone="ghost"
+              >
+                <Icon icon={ArrowLeft01Icon} size={16} />
+              </Button>
+              <Button
+                aria-label={t(m.nextReport)}
+                disabled={!newerDay}
+                onClick={() => {
+                  if (newerDay) onNavigate?.(newerDay);
+                }}
+                size="icon"
+                title={t(m.nextReport)}
+                tone="ghost"
+              >
+                <Icon icon={ArrowRight01Icon} size={16} />
+              </Button>
+            </>
+          ) : null}
           <Button
             aria-expanded={tocOpen}
             aria-label={t(
@@ -284,8 +330,7 @@ export function WikiGraphDailyPanel({
         </>
       }
       onClose={onClose}
-      size="xl"
-      // The date is the visible title; the report kind names the dialog for
+      // The date is the visible title; the report kind names the drawer for
       // screen readers.
       title={
         <>

@@ -5,7 +5,7 @@ import {
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
-import { lazy, Suspense, useMemo } from "react";
+import { lazy, Suspense, useMemo, useState } from "react";
 import { useParams, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -20,6 +20,7 @@ import {
   filterWikiGraph,
   useWikiDisplayState,
 } from "@/features/wiki/wiki-display-state";
+import { WikiBack } from "@/features/wiki/wiki-home-page";
 import { usePersonalWikiRefresh } from "@/features/wiki/wiki-refresh";
 import { wikiPreviewPages } from "@/features/wiki/wiki-preview-pages";
 import { graphWithPagesBeingWritten } from "./graph-being-written";
@@ -29,22 +30,20 @@ import {
 } from "@/features/wiki/wiki-refresh-status";
 import { useAnotherMeActorId } from "@/features/wiki/wiki-working-card";
 import { isCalendarDay } from "./day-review";
-import { nodeMoments, parseEmbeddedWikiGraph } from "./wiki-graph-model";
-import { WikiBack } from "@/features/wiki/wiki-home-page";
 import { wikiMessages } from "@/features/wiki/wiki.messages";
 import { WikiFlashbackCard } from "./wiki-flashback-card";
-import { WikiKnowledgeGraph } from "./wiki-knowledge-graph";
+import {
+  nodeMoments,
+  parseEmbeddedWikiGraph,
+  type TimeGranularity,
+} from "./wiki-graph-model";
 import { usePeriodReports, type PeriodReportKind } from "./wiki-period-reports";
+import { WikiReportStream } from "./wiki-report-stream";
 import { wikiTimelineMessages as m } from "./wiki-timeline.messages";
 
 const DailyPanel = lazy(async () => {
   const { WikiGraphDailyPanel } = await import("./wiki-graph-daily-panel");
   return { default: WikiGraphDailyPanel };
-});
-
-const ReportCards = lazy(async () => {
-  const { WikiGraphReportCards } = await import("./wiki-graph-report-cards");
-  return { default: WikiGraphReportCards };
 });
 
 // TeamHub names this state with a code, so it can be worded in the language
@@ -70,6 +69,10 @@ export function WikiGraphPage() {
     : undefined;
   const reports = usePeriodReports(tenantId, "daily");
   const anotherMe = useAnotherMeActorId(tenantId);
+  const [granularity, setGranularity] = useState<TimeGranularity>("day");
+  const [orderedDaysByKind, setOrderedDaysByKind] = useState<
+    Partial<Record<PeriodReportKind, string[]>>
+  >({});
   const refresh = usePersonalWikiRefresh(tenantId);
   const graph = useQuery({
     enabled: refresh.hasPublishedWiki,
@@ -110,7 +113,14 @@ export function WikiGraphPage() {
   const timelineError =
     (statusFailed ? refresh.statusError : null) ?? graph.error;
 
-  function selectReport(kind: PeriodReportKind, day: string) {
+  function selectReport(
+    kind: PeriodReportKind,
+    day: string,
+    orderedDays?: string[],
+  ) {
+    if (orderedDays) {
+      setOrderedDaysByKind((current) => ({ ...current, [kind]: orderedDays }));
+    }
     setSearchParams((current) => {
       const next = new URLSearchParams(current);
       next.delete("day");
@@ -133,16 +143,41 @@ export function WikiGraphPage() {
     );
   }
 
+  const isLoading =
+    refresh.statusPending ||
+    (refresh.hasPublishedWiki && graph.isPending) ||
+    (refresh.initializing && !graph.data) ||
+    (graphBusy && !graph.data && !timelineError);
+
+  const showReportStream =
+    !isLoading &&
+    !timelineError &&
+    (refresh.hasPublishedWiki || Boolean(graph.data)) &&
+    Boolean(filteredGraph);
+
+  const failureNotice = (
+    <WikiRefreshFailureNotice {...refresh} tenantId={tenantId} />
+  );
+
   return (
-    <main className="wiki-graph-page flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-app-surface">
-      <header className="wiki-graph-page-header px-4 pt-4 pb-6">
+    <main className="workspace-content-viewport workspace-scrollbar flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-app-surface [scrollbar-gutter:stable]">
+      <div className="mx-auto flex w-full max-w-[820px] flex-1 flex-col px-4 pt-6 pb-16 md:px-8">
         <WikiBack />
-        <div className="flex items-center justify-between gap-3">
-          <h1 className="text-2xl text-foreground">{t(m.dailyReport)}</h1>
-          <WikiRefreshFailureNotice {...refresh} tenantId={tenantId} />
+
+        {!showReportStream ? (
+          <div className="mb-6 flex items-center justify-between gap-3">
+            <h1 className="text-2xl font-semibold tracking-tight text-foreground">
+              {t(m.dailyReport)}
+            </h1>
+            {failureNotice}
+          </div>
+        ) : null}
+
+        <div className="mb-4 empty:mb-0">
+          <WikiRefreshBanner {...refresh} agentActorId={anotherMe} />
         </div>
         {arriving ? (
-          <p className="mt-2 text-sm text-foreground" role="status">
+          <p className="mb-4 text-sm text-foreground" role="status">
             {arriving.day
               ? `${arriving.name} just landed on ${arriving.day}.`
               : `${arriving.name} just landed on the graph.`}
@@ -151,20 +186,11 @@ export function WikiGraphPage() {
               : ""}
           </p>
         ) : null}
-      </header>
 
-      <div className="px-3 md:px-4">
-        <WikiRefreshBanner {...refresh} agentActorId={anotherMe} />
-      </div>
-
-      <section className="min-h-0 flex-1 overflow-hidden p-3 md:p-4">
-        {refresh.statusPending ||
-        (refresh.hasPublishedWiki && graph.isPending) ||
-        (refresh.initializing && !graph.data) ||
-        (graphBusy && !graph.data && !timelineError) ? (
+        {isLoading ? (
           <div
             aria-busy="true"
-            className="flex h-full min-h-[480px] items-center justify-center gap-2 text-sm text-app-muted"
+            className="flex min-h-[360px] flex-1 items-center justify-center gap-2 text-sm text-app-muted"
           >
             <Icon
               icon={Loading03Icon}
@@ -182,7 +208,7 @@ export function WikiGraphPage() {
         ) : timelineError ? (
           <div
             aria-label={graphErrorText(timelineError, t)}
-            className="flex h-full min-h-[480px] flex-col items-center justify-center text-center"
+            className="flex min-h-[360px] flex-1 flex-col items-center justify-center text-center"
             role="alert"
           >
             <Icon
@@ -213,7 +239,7 @@ export function WikiGraphPage() {
             </Button>
           </div>
         ) : !refresh.hasPublishedWiki && !graph.data ? (
-          <div className="flex h-full min-h-[480px] flex-col items-center justify-center text-center">
+          <div className="flex min-h-[360px] flex-1 flex-col items-center justify-center text-center">
             <Icon
               icon={HierarchySquare01Icon}
               className="mb-3 text-app-muted"
@@ -222,71 +248,59 @@ export function WikiGraphPage() {
             <p className="text-sm text-app-muted">{t(m.emptyTimeline)}</p>
           </div>
         ) : filteredGraph ? (
-          <WikiKnowledgeGraph
-            graph={filteredGraph}
-            timelineMoments={timelineMoments}
-            key={`${tenantId}:${graph.dataUpdatedAt}`}
-            onReadingModeChange={closeReport}
-            renderTimeline={(pages, granularity, navigation) => (
-              <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-                <WikiFlashbackCard
-                  reports={reports.data}
-                  onOpen={(day) => selectReport("daily", day)}
-                />
-                <Suspense
-                  fallback={
-                    <p role="status" className="p-6 text-sm text-app-muted">
-                      {t(wikiMessages.loadingTimeline)}
-                    </p>
+          <>
+            <WikiFlashbackCard
+              reports={reports.data}
+              onOpen={(day) => selectReport("daily", day)}
+            />
+            <WikiReportStream
+              granularity={granularity}
+              headerNotice={failureNotice}
+              key={tenantId}
+              moments={timelineMoments!}
+              onGranularityChange={(next) => {
+                closeReport();
+                setGranularity(next);
+              }}
+              onSelectReport={selectReport}
+              pages={filteredGraph.nodes}
+              tenantId={tenantId}
+            />
+            {selectedReport ? (
+              // Nothing shows while the report's code loads, so the stream keeps
+              // its layout until the dialog opens over it.
+              <Suspense fallback={null}>
+                <DailyPanel
+                  day={selectedReport.day}
+                  key={tenantId}
+                  kind={selectedReport.kind}
+                  onClose={closeReport}
+                  onNavigate={(day) => selectReport(selectedReport.kind, day)}
+                  onOpenDay={
+                    selectedReport.kind === "daily"
+                      ? (next) => selectReport("daily", next)
+                      : undefined
                   }
-                >
-                  <ReportCards
-                    tenantId={tenantId}
-                    pages={pages}
-                    moments={timelineMoments!}
-                    granularity={granularity}
-                    focus={navigation.focus}
-                    onPeriodChange={navigation.onPeriodChange}
-                    onSelectReport={selectReport}
-                  />
-                </Suspense>
-              </div>
-            )}
-            dailyPanel={
-              selectedReport ? (
-                // Nothing shows while the report's code loads, so the
-                // timeline keeps its layout until the dialog opens over it.
-                <Suspense fallback={null}>
-                  <DailyPanel
-                    key={tenantId}
-                    day={selectedReport.day}
-                    kind={selectedReport.kind}
-                    tenantId={tenantId}
-                    onClose={closeReport}
-                    onOpenDay={
-                      selectedReport.kind === "daily"
-                        ? (next) => selectReport("daily", next)
-                        : undefined
-                    }
-                  />
-                </Suspense>
-              ) : null
-            }
-          />
+                  orderedDays={orderedDaysByKind[selectedReport.kind]}
+                  tenantId={tenantId}
+                />
+              </Suspense>
+            ) : null}
+          </>
         ) : Object.values(display.decisions).includes("delete") ? (
-          <p role="alert" className="p-4 text-sm text-app-muted">
+          <p role="alert" className="py-4 text-sm text-app-muted">
             {t(m.hiddenPreferences)}
           </p>
         ) : (
           <iframe
-            className="block h-full min-h-[480px] w-full border border-app-border bg-app-surface"
+            className="block min-h-[480px] w-full flex-1 border border-app-border bg-app-surface"
             key={tenantId}
             sandbox="allow-scripts"
             srcDoc={graph.data}
             title={t(m.graphFrame)}
           />
         )}
-      </section>
+      </div>
     </main>
   );
 }

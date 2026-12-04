@@ -70,6 +70,18 @@ import {
 } from "@linger/local-installation/source-checkout";
 import type { LegacyInstanceSkipped } from "@linger/local-installation/legacy-migration";
 import {
+  GROUP_ID_PATTERN,
+  SETUP_ENGINES,
+  SETUP_ENGINE_DISPLAY_NAMES,
+  SETUP_FITS,
+  SETUP_OFFLOAD_MODES,
+  SETUP_QUANT_FIDELITIES,
+  SETUP_QUANT_METHODS,
+  parseRecommendationReasons,
+  parseSetupModelEnum,
+  sanitizeBaselineComparison,
+} from "@linger/local-installation/setup-models";
+import {
   LIBRARY_MODEL_ID,
   type SetupChoice,
   type SetupMemory,
@@ -154,6 +166,7 @@ import type {
   SetupByokModels,
   SetupByokProtocol,
   SetupDetectedRuntime,
+  SetupLocationError,
   SetupModelCheck,
   SetupModelOption,
   SetupReason,
@@ -712,6 +725,7 @@ export class LocalServerModule implements Module {
   #home: string;
   #location: string | undefined;
   #locationError: string | undefined;
+  #locationErrorDetail: SetupLocationError | undefined;
   #locationRejectedPath: string | undefined;
   #locationFreeBytes: number | undefined;
   #locationChoiceSeq = 0;
@@ -1000,8 +1014,9 @@ export class LocalServerModule implements Module {
   // and uninstaller `--quit` pass `reason = "update"` and skip this so they
   // never race the updater or uninstaller.
   async #stopLocalServices(): Promise<void> {
+    const record = await this.#readRecord();
     const hasLocalState =
-      (await this.#readRecord()) !== undefined ||
+      record !== undefined ||
       this.#running !== undefined ||
       this.#hadRunningInstallAtStop ||
       this.#installer !== undefined;
@@ -1009,14 +1024,23 @@ export class LocalServerModule implements Module {
     if (!hasLocalState || !existsSync(this.#installerScript())) return;
     const extraHomes: string[] = [];
     const defaultHomeResolved = path.resolve(this.#options.home);
-    for (const candidate of [this.#location, this.#home, this.#installerHome]) {
+    for (const candidate of [
+      this.#location,
+      record?.home,
+      this.#home,
+      this.#installerHome,
+    ]) {
       if (!candidate) continue;
       const resolved = path.resolve(candidate);
       if (resolved !== defaultHomeResolved && !extraHomes.includes(resolved)) {
         extraHomes.push(resolved);
       }
     }
-    const directory = path.join(this.#options.home, "installer");
+    // Keep quit logs inside the active installation home so a custom install
+    // folder does not create files under the default home on quit.
+    const logHome =
+      this.#location ?? record?.home ?? this.#home ?? this.#options.home;
+    const directory = path.join(logHome, "installer");
     let output: number;
     try {
       await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -1366,6 +1390,9 @@ export class LocalServerModule implements Module {
         path: this.#location ?? this.#home,
         custom: this.#location !== undefined,
         ...(this.#locationError ? { error: this.#locationError } : {}),
+        ...(this.#locationErrorDetail
+          ? { errorDetail: this.#locationErrorDetail }
+          : {}),
         ...(this.#locationRejectedPath
           ? { rejectedPath: this.#locationRejectedPath }
           : {}),
@@ -1612,18 +1639,22 @@ export class LocalServerModule implements Module {
     const choiceSeq = ++this.#locationChoiceSeq;
     let nextLocation: string | undefined;
     let nextError: string | undefined;
+    let nextErrorDetail: SetupLocationError | undefined;
     let nextRejectedPath: string | undefined;
     let nextFreeBytes: number | undefined;
     let updateFreeBytes = false;
     if (picked === null) {
       nextLocation = undefined;
       nextError = undefined;
+      nextErrorDetail = undefined;
       nextRejectedPath = undefined;
       nextFreeBytes = await this.#probeLocationSpace(this.#home);
       updateFreeBytes = true;
     } else {
       const home = await installLocation(picked);
-      let locationError = await checkLocation(home, this.#freeBytes());
+      const checked = await checkLocationDetail(home, this.#freeBytes());
+      let locationError = checked?.message;
+      nextErrorDetail = checked?.detail;
       if (
         !locationError &&
         (this.#options.platform ?? process.platform) === "win32"
@@ -1633,6 +1664,7 @@ export class LocalServerModule implements Module {
         } catch (error) {
           locationError =
             error instanceof Error ? error.message : String(error);
+          nextErrorDetail = undefined;
         }
       }
       nextError = locationError;
@@ -1653,6 +1685,7 @@ export class LocalServerModule implements Module {
       return;
     const previous = this.#location;
     this.#locationError = nextError;
+    this.#locationErrorDetail = nextErrorDetail;
     this.#locationRejectedPath = nextRejectedPath;
     if (updateFreeBytes) {
       this.#location = nextLocation;
@@ -2076,6 +2109,7 @@ export class LocalServerModule implements Module {
         basis?: unknown;
         libraryModel?: unknown;
         models?: unknown;
+        selectedGpuIndex?: unknown;
         totalMemoryBytes?: unknown;
         availableMemoryBytes?: unknown;
         memory?: Record<string, unknown>;
@@ -2095,7 +2129,12 @@ export class LocalServerModule implements Module {
       hardware?: {
         totalMemoryBytes?: unknown;
         diskFreeBytes?: unknown;
-        gpus?: { name?: unknown }[];
+        gpus?: {
+          index?: unknown;
+          name?: unknown;
+          totalMemoryBytes?: unknown;
+          freeMemoryBytes?: unknown;
+        }[];
       };
     } | null;
     const hardware = report?.hardware;
@@ -2104,10 +2143,20 @@ export class LocalServerModule implements Module {
       typeof hardware?.totalMemoryBytes !== "number"
     )
       throw new Error("The installer could not check this computer");
-    const gpu = hardware.gpus?.[0]?.name;
+    const selectedGpuIndex =
+      typeof report.localModels.selectedGpuIndex === "number"
+        ? report.localModels.selectedGpuIndex
+        : null;
+    const selectedGpu =
+      (selectedGpuIndex !== null
+        ? hardware.gpus?.find((item) => item.index === selectedGpuIndex)
+        : undefined) ?? hardware.gpus?.[0];
+    const gpu = selectedGpu?.name;
     const estimate = report.localModels.estimate;
     const bytes = (value: unknown) =>
       typeof value === "number" && value >= 0 ? value : null;
+    const gpuTotalMemoryBytes = bytes(selectedGpu?.totalMemoryBytes);
+    const gpuFreeMemoryBytes = bytes(selectedGpu?.freeMemoryBytes);
     const name =
       typeof estimate?.model === "string" && estimate.model
         ? estimate.model
@@ -2239,6 +2288,12 @@ export class LocalServerModule implements Module {
           ? hardware.diskFreeBytes
           : null,
       ...(typeof gpu === "string" ? { gpu } : {}),
+      ...(gpuTotalMemoryBytes !== null && gpuTotalMemoryBytes > 0
+        ? { gpuTotalMemoryBytes }
+        : {}),
+      ...(gpuFreeMemoryBytes !== null && gpuTotalMemoryBytes
+        ? { gpuFreeMemoryBytes }
+        : {}),
       ...(blockedNow ? { blockedNow } : {}),
       ...(freeMemory ? { freeMemory } : {}),
       ...(eligible && name
@@ -2498,7 +2553,7 @@ export class LocalServerModule implements Module {
       }
       signal.throwIfAborted();
       const writableError = await checkLocationWritable(home);
-      if (writableError) throw new Error(`${home}: ${writableError}`);
+      if (writableError) throw new Error(`${home}: ${writableError.message}`);
       await this.#adoptSourceKeys(home);
       // Keep what runs now until this version replaces it, and keep an
       // in-flight pre-stage's .partial folder for this same home.
@@ -3414,6 +3469,26 @@ export class LocalServerModule implements Module {
       email,
     );
     this.#ctx?.log.info("local_server.account_email_synced");
+  }
+
+  // Updates local-account.json after a password change in Web settings, only
+  // once the installed TeamHub server verifies the new password.
+  async syncAccountPassword(password: string): Promise<void> {
+    const record = await this.#windowRecord();
+    if (!record) return;
+    const instance = {
+      root: path.join(record.home, "instances", LOCAL_INSTANCE),
+    };
+    const account = await readLocalLogin(instance);
+    const server = await this.#serverIdentity(record.home, record.origin);
+    await verifyLocalPassword(
+      server,
+      account.email,
+      password,
+      this.#options.fetch,
+    );
+    await writeLocalLoginPassword(instance, password);
+    this.#ctx?.log.info("local_server.account_password_synced");
   }
 
   // The installation the window shows while its services run.
@@ -7417,16 +7492,45 @@ export function setupModelOptions(value: unknown): SetupModelOption[] {
       !label(row.library, 200) ||
       !LIBRARY_MODEL_ID.test(row.library) ||
       !label(row.name, 120) ||
-      !label(row.quant, 60) ||
+      typeof row.quant !== "string" ||
+      row.quant.length > 60 ||
       !count(row.downloadBytes) ||
       !count(row.memoryBytes) ||
       typeof row.fits !== "boolean"
     )
       return [];
+    const engine = parseSetupModelEnum(row.engine, SETUP_ENGINES);
+    const engineDisplayName = parseSetupModelEnum(
+      row.engineDisplayName,
+      SETUP_ENGINE_DISPLAY_NAMES,
+    );
+    const fit = parseSetupModelEnum(row.fit, SETUP_FITS);
+    const offloadMode = parseSetupModelEnum(
+      row.offloadMode,
+      SETUP_OFFLOAD_MODES,
+    );
+    const quantMethod = parseSetupModelEnum(
+      row.quantMethod,
+      SETUP_QUANT_METHODS,
+    );
+    const quantFidelity = parseSetupModelEnum(
+      row.quantFidelity,
+      SETUP_QUANT_FIDELITIES,
+    );
+    const reasons = parseRecommendationReasons(row.recommendationReasons);
+    const baselineComparison = sanitizeBaselineComparison(
+      row.baselineComparison,
+    );
     return [
       {
         library: row.library,
         name: row.name,
+        ...(label(row.displayName, 120)
+          ? { displayName: row.displayName }
+          : {}),
+        ...(label(row.groupId, 120) && GROUP_ID_PATTERN.test(row.groupId)
+          ? { groupId: row.groupId }
+          : {}),
         quant: row.quant,
         ...(label(row.publisher, 80) ? { publisher: row.publisher } : {}),
         ...(label(row.family, 20) && /^[a-z0-9_-]+$/.test(row.family)
@@ -7437,6 +7541,35 @@ export function setupModelOptions(value: unknown): SetupModelOption[] {
         /^[a-z0-9][a-z0-9._-]*$/.test(row.sourceOrg)
           ? { sourceOrg: row.sourceOrg }
           : {}),
+        ...(engine ? { engine } : {}),
+        ...(label(row.engineLabel, 120)
+          ? { engineLabel: row.engineLabel }
+          : {}),
+        ...(engineDisplayName ? { engineDisplayName } : {}),
+        ...(count(row.hostRamBytes) && row.hostRamBytes > 0
+          ? { hostRamBytes: row.hostRamBytes }
+          : {}),
+        ...(count(row.contextTokens) && row.contextTokens > 0
+          ? { contextTokens: row.contextTokens }
+          : {}),
+        ...(fit ? { fit } : {}),
+        ...(offloadMode ? { offloadMode } : {}),
+        ...(typeof row.suitabilityRank === "number" &&
+        Number.isSafeInteger(row.suitabilityRank) &&
+        row.suitabilityRank >= 1
+          ? { suitabilityRank: row.suitabilityRank }
+          : {}),
+        ...(row.bestForHost === true ? { bestForHost: true as const } : {}),
+        ...(quantMethod ? { quantMethod } : {}),
+        ...(typeof row.bitsPerWeight === "number" &&
+        Number.isFinite(row.bitsPerWeight) &&
+        row.bitsPerWeight > 0 &&
+        row.bitsPerWeight <= 32
+          ? { bitsPerWeight: row.bitsPerWeight }
+          : {}),
+        ...(quantFidelity ? { quantFidelity } : {}),
+        ...(reasons ? { recommendationReasons: reasons } : {}),
+        ...(baselineComparison ? { baselineComparison } : {}),
         ...(count(row.quality) ? { quality: row.quality } : {}),
         ...(count(row.decodeTokS) ? { decodeTokS: row.decodeTokS } : {}),
         downloadBytes: row.downloadBytes,
@@ -7753,6 +7886,48 @@ export const signInWithPassword = async (
   for (const cookie of cookies) await setCookie(cookie);
 };
 
+// Confirms that the installed TeamHub server accepts `email` and `password`
+// before updating local-account.json after a Web settings password change, and
+// immediately logs out the throwaway verification session.
+async function verifyLocalPassword(
+  server: LocalServerIdentity,
+  email: string,
+  password: string,
+  fetcher: typeof fetch = fetch,
+): Promise<void> {
+  await proveLocalServer(server, fetcher);
+  const response = await fetcher(new URL("/v0/auth/login", server.teamhub), {
+    method: "POST",
+    headers: {
+      accept: "application/json",
+      "content-type": "application/json",
+      origin: server.origin,
+    },
+    body: JSON.stringify({ identifier: email, password }),
+    redirect: "error",
+    signal: AbortSignal.timeout(30_000),
+  });
+  await response.body?.cancel();
+  if (!response.ok) throw new SignInRejectedError(response.status);
+  const cookie = response.headers
+    .getSetCookie()
+    .flatMap((header) => {
+      const entry = parseSetCookie(header);
+      return entry?.value ? [`${entry.name}=${entry.value}`] : [];
+    })
+    .join("; ");
+  if (cookie) {
+    await fetcher(new URL("/v0/auth/logout", server.teamhub), {
+      method: "POST",
+      headers: { accept: "application/json", origin: server.origin, cookie },
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+    })
+      .then((logout) => logout.body?.cancel())
+      .catch(() => undefined);
+  }
+}
+
 // A password change TeamHub refused, with what the person can do about it.
 export class PasswordChangeError extends Error {
   readonly status: number;
@@ -7899,18 +8074,36 @@ export async function freeDiskBytes(
   }
 }
 
+interface LocationCheckFailure {
+  readonly message: string;
+  readonly detail: SetupLocationError;
+}
+
 // Why Linger cannot write to `directory`, or undefined when it can.
 async function checkLocationWritable(
   directory: string,
-): Promise<string | undefined> {
-  if (!path.isAbsolute(directory)) return "Choose a folder on this computer.";
+): Promise<LocationCheckFailure | undefined> {
+  if (!path.isAbsolute(directory)) {
+    return {
+      message: "Choose a folder on this computer.",
+      detail: { code: "not_local" },
+    };
+  }
   const existing = await nearestExistingDirectory(directory);
-  if (!existing) return "This folder can't be found.";
+  if (!existing) {
+    return {
+      message: "This folder can't be found.",
+      detail: { code: "not_found" },
+    };
+  }
   const probe = path.join(existing, `.linger-${randomUUID()}`);
   try {
     await writeFile(probe, "", { flag: "wx" });
   } catch {
-    return "LingerX can't write to this folder. Choose another one.";
+    return {
+      message: "LingerX can't write to this folder. Choose another one.",
+      detail: { code: "not_writable" },
+    };
   } finally {
     await rm(probe, { force: true });
   }
@@ -7918,18 +8111,50 @@ async function checkLocationWritable(
 }
 
 // Why `directory`'s disk lacks `neededBytes` free, or undefined when it fits.
+async function checkLocationSpaceDetail(
+  directory: string,
+  neededBytes: number,
+): Promise<LocationCheckFailure | undefined> {
+  if (!path.isAbsolute(directory)) {
+    return {
+      message: "Choose a folder on this computer.",
+      detail: { code: "not_local" },
+    };
+  }
+  const existing = await nearestExistingDirectory(directory);
+  if (!existing) {
+    return {
+      message: "This folder can't be found.",
+      detail: { code: "not_found" },
+    };
+  }
+  const disk = await statfs(existing);
+  const free = Number(disk.bavail) * Number(disk.bsize);
+  if (free < neededBytes) {
+    const neededGb = Math.ceil(neededBytes / GiB);
+    const freeGb = Math.floor(free / GiB);
+    return {
+      message: `Needs ${neededGb} GB free; this disk has ${freeGb} GB.`,
+      detail: { code: "space_low", neededGb, freeGb },
+    };
+  }
+  return undefined;
+}
+
 async function checkLocationSpace(
   directory: string,
   neededBytes: number,
 ): Promise<string | undefined> {
-  if (!path.isAbsolute(directory)) return "Choose a folder on this computer.";
-  const existing = await nearestExistingDirectory(directory);
-  if (!existing) return "This folder can't be found.";
-  const disk = await statfs(existing);
-  const free = Number(disk.bavail) * Number(disk.bsize);
-  if (free < neededBytes)
-    return `Needs ${Math.ceil(neededBytes / GiB)} GB free; this disk has ${Math.floor(free / GiB)} GB.`;
-  return undefined;
+  return (await checkLocationSpaceDetail(directory, neededBytes))?.message;
+}
+
+async function checkLocationDetail(
+  directory: string,
+  neededBytes: number,
+): Promise<LocationCheckFailure | undefined> {
+  const writableError = await checkLocationWritable(directory);
+  if (writableError) return writableError;
+  return checkLocationSpaceDetail(directory, neededBytes);
 }
 
 // Why Linger cannot install into `directory`, or undefined when it can: the
@@ -7938,11 +8163,8 @@ async function checkLocationSpace(
 export const checkLocation = async (
   directory: string,
   neededBytes: number,
-): Promise<string | undefined> => {
-  const writableError = await checkLocationWritable(directory);
-  if (writableError) return writableError;
-  return checkLocationSpace(directory, neededBytes);
-};
+): Promise<string | undefined> =>
+  (await checkLocationDetail(directory, neededBytes))?.message;
 
 const isDirectory = async (file: string): Promise<boolean> => {
   try {

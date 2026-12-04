@@ -8,6 +8,8 @@ Unicode true
 !include "FileFunc.nsh"
 
 Name "LingerX"
+Caption "$(SETUP_CAPTION)"
+BrandingText "LingerX ${VERSION}"
 OutFile "${OUTPUT}"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\LingerX"
 InstallDir "$LOCALAPPDATA\Programs\LingerX"
@@ -31,6 +33,12 @@ VIAddVersionKey "LegalCopyright" "LingerX"
 
 !define MUI_ICON "${STAGE}\resources\linger.ico"
 !define MUI_UNICON "${STAGE}\resources\linger.ico"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "linger-nsis-sidebar-164x314.bmp"
+!define MUI_WELCOMEFINISHPAGE_BITMAP_STRETCH "AspectFitHeight"
+!define MUI_HEADERIMAGE
+!define MUI_HEADERIMAGE_RIGHT
+!define MUI_HEADERIMAGE_BITMAP "linger-nsis-header-150x57.bmp"
+!define MUI_HEADERIMAGE_BITMAP_STRETCH "AspectFitHeight"
 ; The app's self-update runs this setup with /update /relaunch after it quit
 ; (updater.ts): the progress page alone, which closes when done (the finish
 ; page's MUI sets SetAutoClose true), then LingerX starts. Unlike /S, the
@@ -43,15 +51,54 @@ Var ForceFullStop
 ; Set once the install starts replacing files: the earlier app can no longer
 ; start after a failure.
 Var Replacing
-!define MUI_FINISHPAGE_RUN "$INSTDIR\LingerX.exe"
+; Detected in .onInit from existing binaries and Uninstall DisplayVersion:
+; "fresh", "upgrade", or "reinstall".
+Var InstallMode
+Var InstalledVersion
+
+!define MUI_WELCOMEPAGE_TITLE ""
+!define MUI_WELCOMEPAGE_TEXT ""
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipWhenUpdating
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW ShowWelcome
+!insertmacro MUI_PAGE_WELCOME
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW ShowProgress
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_TITLE ""
+!define MUI_FINISHPAGE_TEXT "$(FINISH_TEXT)"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\LingerX.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "$(FINISH_RUN_TEXT)"
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipWhenUpdating
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW ShowFinish
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
+
+LangString SETUP_CAPTION ${LANG_ENGLISH} "LingerX ${VERSION} Setup"
+LangString WELCOME_TITLE_FRESH ${LANG_ENGLISH} "Install LingerX ${VERSION}"
+LangString WELCOME_TEXT_FRESH ${LANG_ENGLISH} "LingerX will be installed for your user account. No administrator rights required.$\r$\n$\r$\nInstall location:$\r$\n$INSTDIR$\r$\n$\r$\nClick Install to continue, or Cancel to exit."
+LangString WELCOME_BTN_FRESH ${LANG_ENGLISH} "&Install"
+LangString WELCOME_TITLE_UPGRADE ${LANG_ENGLISH} "Update LingerX to ${VERSION}"
+LangString WELCOME_TEXT_UPGRADE ${LANG_ENGLISH} "LingerX $InstalledVersion is already installed. Continuing will close the running app and update it while keeping all local chats, files, and settings.$\r$\n$\r$\nInstall location:$\r$\n$INSTDIR$\r$\n$\r$\nClick Update to continue, or Cancel to exit."
+LangString WELCOME_TEXT_UPGRADE_UNKNOWN ${LANG_ENGLISH} "An existing installation of LingerX was detected. Continuing will close the running app and update it while keeping all local chats, files, and settings.$\r$\n$\r$\nInstall location:$\r$\n$INSTDIR$\r$\n$\r$\nClick Update to continue, or Cancel to exit."
+LangString WELCOME_BTN_UPGRADE ${LANG_ENGLISH} "&Update"
+LangString WELCOME_TITLE_REINSTALL ${LANG_ENGLISH} "Reinstall LingerX ${VERSION}"
+LangString WELCOME_TEXT_REINSTALL ${LANG_ENGLISH} "LingerX ${VERSION} is already installed. Continuing will close the running app and reinstall program files while keeping all local chats, files, and settings.$\r$\n$\r$\nInstall location:$\r$\n$INSTDIR$\r$\n$\r$\nClick Reinstall to continue, or Cancel to exit."
+LangString WELCOME_BTN_REINSTALL ${LANG_ENGLISH} "&Reinstall"
+LangString PROGRESS_TITLE_FRESH ${LANG_ENGLISH} "Installing LingerX"
+LangString PROGRESS_SUB_FRESH ${LANG_ENGLISH} "Please wait while LingerX ${VERSION} is being installed..."
+LangString PROGRESS_TITLE_UPDATING ${LANG_ENGLISH} "Updating LingerX"
+LangString PROGRESS_SUB_UPDATING ${LANG_ENGLISH} "Updating LingerX to ${VERSION}..."
+LangString PROGRESS_SUB_UPGRADING ${LANG_ENGLISH} "Please wait while LingerX updates to ${VERSION}..."
+LangString PROGRESS_TITLE_REINSTALL ${LANG_ENGLISH} "Reinstalling LingerX"
+LangString PROGRESS_SUB_REINSTALL ${LANG_ENGLISH} "Please wait while LingerX ${VERSION} is being reinstalled..."
+LangString FINISH_TITLE_FRESH ${LANG_ENGLISH} "LingerX ${VERSION} is installed"
+LangString FINISH_TITLE_UPGRADE ${LANG_ENGLISH} "LingerX updated to ${VERSION}"
+LangString FINISH_TITLE_REINSTALL ${LANG_ENGLISH} "LingerX ${VERSION} is reinstalled"
+LangString FINISH_TEXT ${LANG_ENGLISH} "LingerX is ready on your computer. Click Finish to close Setup."
+LangString FINISH_RUN_TEXT ${LANG_ENGLISH} "Launch LingerX"
+!include "win-installer-zh-CN.nsh"
 
 Function .onInit
   ${GetParameters} $0
@@ -63,11 +110,98 @@ Function .onInit
   ${GetOptions} $0 "/relaunch" $1
   IfErrors +2
   StrCpy $Relaunch 1
+
+  StrCpy $InstallMode "fresh"
+  StrCpy $InstalledVersion ""
+  IfFileExists "$INSTDIR\LingerX.exe" detect_current
+  Goto init_done
+
+  detect_current:
+  ClearErrors
+  ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"
+  IfErrors mark_upgrade_unknown
+  StrCmp $0 "$INSTDIR" 0 mark_upgrade_unknown
+  ClearErrors
+  ReadRegStr $InstalledVersion HKCU "${UNINSTALL_KEY}" "DisplayVersion"
+  IfErrors mark_upgrade_unknown
+  StrCmp $InstalledVersion "" mark_upgrade_unknown
+  StrCmp $InstalledVersion "${VERSION}" mark_reinstall
+  StrCpy $InstallMode "upgrade"
+  Goto init_done
+
+  mark_reinstall:
+  StrCpy $InstallMode "reinstall"
+  Goto init_done
+
+  mark_upgrade_unknown:
+  StrCpy $InstalledVersion ""
+  StrCpy $InstallMode "upgrade"
+
+  init_done:
+FunctionEnd
+
+Function ShowWelcome
+  GetDlgItem $0 $HWNDPARENT 1
+  StrCmp $InstallMode "reinstall" mode_reinstall
+  StrCmp $InstallMode "upgrade" mode_upgrade
+
+  SendMessage $mui.WelcomePage.Title ${WM_SETTEXT} 0 "STR:$(WELCOME_TITLE_FRESH)"
+  SendMessage $mui.WelcomePage.Text ${WM_SETTEXT} 0 "STR:$(WELCOME_TEXT_FRESH)"
+  SendMessage $0 ${WM_SETTEXT} 0 "STR:$(WELCOME_BTN_FRESH)"
+  Goto done
+
+  mode_upgrade:
+  SendMessage $mui.WelcomePage.Title ${WM_SETTEXT} 0 "STR:$(WELCOME_TITLE_UPGRADE)"
+  SendMessage $0 ${WM_SETTEXT} 0 "STR:$(WELCOME_BTN_UPGRADE)"
+  StrCmp $InstalledVersion "" upgrade_unknown
+  SendMessage $mui.WelcomePage.Text ${WM_SETTEXT} 0 "STR:$(WELCOME_TEXT_UPGRADE)"
+  Goto done
+
+  upgrade_unknown:
+  SendMessage $mui.WelcomePage.Text ${WM_SETTEXT} 0 "STR:$(WELCOME_TEXT_UPGRADE_UNKNOWN)"
+  Goto done
+
+  mode_reinstall:
+  SendMessage $mui.WelcomePage.Title ${WM_SETTEXT} 0 "STR:$(WELCOME_TITLE_REINSTALL)"
+  SendMessage $mui.WelcomePage.Text ${WM_SETTEXT} 0 "STR:$(WELCOME_TEXT_REINSTALL)"
+  SendMessage $0 ${WM_SETTEXT} 0 "STR:$(WELCOME_BTN_REINSTALL)"
+
+  done:
 FunctionEnd
 
 Function ShowProgress
-  StrCmp $Updating 1 0 done
-  !insertmacro MUI_HEADER_TEXT "Updating LingerX" "Updating LingerX to ${VERSION}..."
+  StrCmp $Updating 1 0 check_mode
+  !insertmacro MUI_HEADER_TEXT "$(PROGRESS_TITLE_UPDATING)" "$(PROGRESS_SUB_UPDATING)"
+  Goto done
+
+  check_mode:
+  StrCmp $InstallMode "reinstall" mode_reinstall
+  StrCmp $InstallMode "upgrade" mode_upgrade
+  !insertmacro MUI_HEADER_TEXT "$(PROGRESS_TITLE_FRESH)" "$(PROGRESS_SUB_FRESH)"
+  Goto done
+
+  mode_upgrade:
+  !insertmacro MUI_HEADER_TEXT "$(PROGRESS_TITLE_UPDATING)" "$(PROGRESS_SUB_UPGRADING)"
+  Goto done
+
+  mode_reinstall:
+  !insertmacro MUI_HEADER_TEXT "$(PROGRESS_TITLE_REINSTALL)" "$(PROGRESS_SUB_REINSTALL)"
+
+  done:
+FunctionEnd
+
+Function ShowFinish
+  StrCmp $InstallMode "reinstall" mode_reinstall
+  StrCmp $InstallMode "upgrade" mode_upgrade
+  SendMessage $mui.FinishPage.Title ${WM_SETTEXT} 0 "STR:$(FINISH_TITLE_FRESH)"
+  Goto done
+
+  mode_upgrade:
+  SendMessage $mui.FinishPage.Title ${WM_SETTEXT} 0 "STR:$(FINISH_TITLE_UPGRADE)"
+  Goto done
+
+  mode_reinstall:
+  SendMessage $mui.FinishPage.Title ${WM_SETTEXT} 0 "STR:$(FINISH_TITLE_REINSTALL)"
   done:
 FunctionEnd
 
@@ -76,16 +210,28 @@ Function SkipWhenUpdating
   Abort
 FunctionEnd
 
-; A running LingerX holds its files open. On Retry, install forces a full
-; --stop (even during /update) before retrying in case services or an earlier
-; release still hold LingerX.exe; uninstall always runs the full --stop.
+; A running LingerX or bundled Computer helper holds its files open. Probe
+; helpers non-destructively (append-mode open fails on running images without
+; deleting them) before deleting LingerX.exe, so canceling never breaks an
+; existing install and LingerX.exe stays available for fallback --stop.
+!define CUA_DRIVER_EXE "$INSTDIR\resources\cli\computer-tools\cua\cua-driver.exe"
+!define COMPUTER_DAEMON_EXE "$INSTDIR\resources\computer\linger-computer-daemon.exe"
 !macro CLOSE_LINGER UN
 Function ${UN}CloseLinger
   retry:
   ClearErrors
+  IfFileExists "${CUA_DRIVER_EXE}" 0 +4
+  FileOpen $3 "${CUA_DRIVER_EXE}" a
+  IfErrors locked
+  FileClose $3
+  IfFileExists "${COMPUTER_DAEMON_EXE}" 0 +4
+  FileOpen $3 "${COMPUTER_DAEMON_EXE}" a
+  IfErrors locked
+  FileClose $3
   IfFileExists "$INSTDIR\LingerX.exe" 0 done
   Delete "$INSTDIR\LingerX.exe"
   IfErrors 0 done
+  locked:
   MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "LingerX is running. Quit it from its icon in the notification area, then select Retry." IDRETRY again
   Abort
   again:
@@ -154,12 +300,23 @@ Function ${UN}StopLinger
 !if "${UN}" == ""
   wait_start:
 !endif
-  ; The app takes a moment to quit; CloseLinger asks after that.
+  ; The app takes a moment to quit; CloseLinger asks after that. Probe bundled
+  ; helpers non-destructively first so Linger.exe and helpers stay intact if
+  ; fallback --stop runs or the user cancels.
   StrCpy $1 0
   wait:
   ClearErrors
+  IfFileExists "${CUA_DRIVER_EXE}" 0 +4
+  FileOpen $3 "${CUA_DRIVER_EXE}" a
+  IfErrors wait_locked
+  FileClose $3
+  IfFileExists "${COMPUTER_DAEMON_EXE}" 0 +4
+  FileOpen $3 "${COMPUTER_DAEMON_EXE}" a
+  IfErrors wait_locked
+  FileClose $3
   Delete "$INSTDIR\LingerX.exe"
   IfErrors 0 done
+  wait_locked:
   IntOp $1 $1 + 1
 !if "${UN}" == ""
   IntCmp $1 20 wait_expired

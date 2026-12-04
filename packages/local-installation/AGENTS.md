@@ -379,7 +379,14 @@ before cancelling loads and unloading models into `idle`, merging with any
 remaining pending list from an interrupted restore, preserving a pending
 non-empty list across chained stops (such as Windows setup `--stop` after
 quit), and recording an empty list when downloaded models are all intentionally
-idle. `restoreLocalModels` (`local-models.ts`) brings back previously loaded
+idle. `stopLocalmodels` also cancels active speech/TTS jobs and stops live
+speech and TTS sidecars when `<state>/speech` exists or `<state>/tts` holds
+active runtime/job state (`runtime.json`, `server.pid`, or `jobs/*.json|pid`),
+treating an unsupported `tts` subcommand on older kits as a non-fatal no-op.
+Model ID validation across `localmodels-tool.ts`, `local-models.ts`,
+`setup-models.ts`, and Desktop setup commands shares
+`@linger/service-kit/local-model-id` (aligned with Go `ValidModelID`).
+`restoreLocalModels` (`local-models.ts`) brings back previously loaded
 library models on warm resume, cold resume, and app updates across every model
 source mode (`local`, `subscription`, `byok`, or unset) from `resume-models.json`
 and any on-disk `state: "loaded"` library records under
@@ -495,8 +502,12 @@ to no recorded service, with its wrappers up to its supervisor. Never by a
 program name alone, and never the installer or what started it. If the
 recorded PID and creation time still exist but the command line is missing,
 stop checks a fresh process listing: CIM can report that incomplete row once
-for an exiting process. If the same process remains without a matching lease,
-stop fails without signalling it and keeps the record. A start cannot replace
+for an exiting process. If the same process remains with an unreadable command
+line (for example an elevated launch stopped from an unelevated process), stop
+writes the lease-keyed `.stop` file and waits briefly so a Windows supervisor
+polling `.stop` can terminate its own child tree with its own token; if the
+process stays alive, stop removes `.stop`, fails without signalling it, and
+keeps the record. A start cannot replace
 it, and a PID reused by another process does not prevent discarding a stale
 record. Readiness on Windows also needs each
 port's listener inside that service's tree: an

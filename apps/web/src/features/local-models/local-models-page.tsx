@@ -167,7 +167,7 @@ function isModelSourceOffline(
 
 type Dialog =
   | { kind: "advanced" }
-  | { kind: "makeRoom"; modelId: string }
+  | { kind: "makeRoom"; modelId: string; switchSource?: boolean }
   | { kind: "remove"; modelId: string }
   | { kind: "unload"; modelId: string }
   | { kind: "updateDriver"; modelId?: string; reason: DriverUpdateReason };
@@ -778,6 +778,11 @@ function ComputerModels({
     setTab(next);
     setRefreshError(null);
     switcher.clearFeedback();
+    if (next === "local") {
+      void queryClient.invalidateQueries({
+        queryKey: localModelsQueryKey(tenantId, computerId),
+      });
+    }
   }
 
   const showHeaderUtilities = Boolean(view?.available) && shownTab === "local";
@@ -1223,8 +1228,13 @@ function Library({
   const [pendingSwitch, setPendingSwitch] = useState<{
     agentIds: string[];
     modelId: string;
+    switchSource?: boolean;
   } | null>(null);
   const completedSwitchKeyRef = useRef<string | null>(null);
+  const onUseForAgentsRef = useRef(onUseForAgents);
+  useEffect(() => {
+    onUseForAgentsRef.current = onUseForAgents;
+  }, [onUseForAgents]);
   // An action the Computer accepted, shown on its row until a snapshot moves
   // the model on: a different status, error, or a newer snapshot.
   const [accepted, setAccepted] = useState<
@@ -1506,7 +1516,17 @@ function Library({
       setPendingSwitch(null);
       return;
     }
-    if (target.status !== "loaded" || !target.model.pi_model) return;
+    if (target.status !== "loaded") return;
+    if (pendingSwitch.switchSource) {
+      const sourceKey = `source:${pendingSwitch.modelId}:${view.observed_at ?? ""}`;
+      if (completedSwitchKeyRef.current === sourceKey) return;
+      completedSwitchKeyRef.current = sourceKey;
+      const targetModelId = pendingSwitch.modelId;
+      setPendingSwitch(null);
+      onUseForAgentsRef.current(targetModelId);
+      return;
+    }
+    if (!target.model.pi_model) return;
     const key = `${pendingSwitch.modelId}:${view.observed_at ?? ""}:${pendingSwitch.agentIds.join(",")}`;
     if (completedSwitchKeyRef.current === key) return;
     completedSwitchKeyRef.current = key;
@@ -1644,6 +1664,19 @@ function Library({
     if (loadCheck(view, entry.model))
       setDialog({ kind: "makeRoom", modelId: entry.model.id });
     else act({ action: "load", modelId: entry.model.id });
+  }
+
+  function switchForAgents(entry: ModelEntry) {
+    if (entry.status === "idle" && loadCheck(view, entry.model)) {
+      setDialog({
+        kind: "makeRoom",
+        modelId: entry.model.id,
+        switchSource: true,
+      });
+      return;
+    }
+    setPendingSwitch(null);
+    onUseForAgents(entry.model.id);
   }
 
   function unload(entry: ModelEntry) {
@@ -1802,7 +1835,7 @@ function Library({
             : undefined
         }
         onUseForAgents={
-          canUseForAgents ? () => onUseForAgents(modelId) : undefined
+          canUseForAgents ? () => switchForAgents(entry) : undefined
         }
         rechecking={rechecking}
         requested={requests.get(modelId)}
@@ -1821,8 +1854,19 @@ function Library({
   }
 
   const showSpotlight = !blocker && !spotlightDismissed;
+  const spotlightEntry = sections.spotlight
+    ? ((selectedVariants[sections.spotlight.key]
+        ? sections.spotlight.variants.find(
+            (variant) =>
+              variant.model.id === selectedVariants[sections.spotlight!.key],
+          )
+        : undefined) ?? sections.spotlight.defaultEntry)
+    : undefined;
   const spotlightNode = showSpotlight ? (
-    <FeaturedModelSpotlight onDismiss={handleDismissSpotlight}>
+    <FeaturedModelSpotlight
+      model={spotlightEntry?.model}
+      onDismiss={handleDismissSpotlight}
+    >
       {sections.spotlight ? renderModelGroup(sections.spotlight, true) : null}
     </FeaturedModelSpotlight>
   ) : sections.spotlight ? (
@@ -2397,9 +2441,16 @@ function Library({
           onClose={() => setDialog(null)}
           onConfirm={(unloadFirst, switchAgentIds) => {
             completedSwitchKeyRef.current = null;
+            const switchSource =
+              dialog?.kind === "makeRoom" && Boolean(dialog.switchSource);
+            const nextAgentIds = canSwitchAgents ? switchAgentIds : [];
             setPendingSwitch(
-              canSwitchAgents && switchAgentIds.length
-                ? { agentIds: switchAgentIds, modelId: dialogEntry.model.id }
+              switchSource || nextAgentIds.length
+                ? {
+                    agentIds: nextAgentIds,
+                    modelId: dialogEntry.model.id,
+                    switchSource,
+                  }
                 : null,
             );
             act({
@@ -2410,9 +2461,16 @@ function Library({
           }}
           onForceLoad={(unloadFirst, switchAgentIds) => {
             completedSwitchKeyRef.current = null;
+            const switchSource =
+              dialog?.kind === "makeRoom" && Boolean(dialog.switchSource);
+            const nextAgentIds = canSwitchAgents ? switchAgentIds : [];
             setPendingSwitch(
-              canSwitchAgents && switchAgentIds.length
-                ? { agentIds: switchAgentIds, modelId: dialogEntry.model.id }
+              switchSource || nextAgentIds.length
+                ? {
+                    agentIds: nextAgentIds,
+                    modelId: dialogEntry.model.id,
+                    switchSource,
+                  }
                 : null,
             );
             act({
@@ -2424,6 +2482,10 @@ function Library({
           }}
           onRecheck={!offline && !readOnly ? onRefresh : undefined}
           rechecking={rechecking}
+          showEngineBadge={sections.showEngineBadge}
+          switchSource={
+            dialog?.kind === "makeRoom" && Boolean(dialog.switchSource)
+          }
           view={view}
         />
       ) : null}
@@ -2436,6 +2498,7 @@ function Library({
           onConfirm={() =>
             act({ action: "unload", modelId: dialogEntry.model.id })
           }
+          showEngineBadge={sections.showEngineBadge}
           view={view}
         />
       ) : null}
@@ -2448,6 +2511,7 @@ function Library({
           onConfirm={() =>
             act({ action: "remove", modelId: dialogEntry.model.id })
           }
+          showEngineBadge={sections.showEngineBadge}
           view={view}
         />
       ) : null}

@@ -42,7 +42,13 @@ Gateway and runs Agents. The daemon exits with the app.
 - `python3 packaging/win/package.py`: build
   `out/Linger-<version>-x64-setup.exe` (per-user NSIS installer) and
   `out/Linger-<version>-x64.zip` on Linux after `node build.mjs` with the
-  `win32-x64` daemon target. Needs the
+  `win32-x64` daemon target. Interactive runs show a 1-step confirmation
+  `MUI_PAGE_WELCOME` page (auto-detecting fresh install, upgrade including
+  legacy `Simplex`, and same-version reinstall; showing read-only `$INSTDIR`,
+  Install/Update/Reinstall primary verbs, 24-bit Linger sidebar/header bitmaps
+  with `AspectFitHeight` scaling, and English / `src/i18n/locales/win-installer-zh-CN.nsh`
+  bilingual `LangString`s), which `SkipWhenUpdating` skips on `/update /relaunch`
+  and NSIS skips on `/S`. Needs the
   `wintool` image from `packaging/win/Dockerfile`. Neither is
   Authenticode-signed. Installed Windows builds prefer the signed
   `win32-x64-archive` portable zip for background pre-staged self-updates (via
@@ -261,7 +267,14 @@ Gateway and runs Agents. The daemon exits with the app.
   the server, probing `POST /v0/local/session` for `identity.account.email`,
   and immediately logging that probe session out) to update `local-account.json`
   through `writeLocalLoginEmail` without trusting any renderer-supplied email
-  and logs `local_server.account_email_synced`. On a 401 from TeamHub, the SPA silently calls
+  and logs `local_server.account_email_synced`. After changing the password in
+  Settings (`POST /v0/account/password`), the SPA calls
+  `window.lingerDesktop.localAccount.syncPassword(newPassword)`
+  (`local-account.sync-password`), which verifies the new password directly
+  against the installed TeamHub server (`POST /v0/auth/login`, immediately
+  logging the verification session out) before updating `local-account.json`
+  through `writeLocalLoginPassword` and logging
+  `local_server.account_password_synced`. On a 401 from TeamHub, the SPA silently calls
   `localAccount.signIn()` (with a 30 s failure cooldown and concurrent
   deduplication) unless the person explicitly logged out (persisted in
   `localStorage` across app restarts and new windows until the user signs back
@@ -320,19 +333,29 @@ Gateway and runs Agents. The daemon exits with the app.
   settings, Back (or Escape) and Install. The install location shows only
   when the default one fails its check, with the error and Change inline;
   setup takes no app keys. The Local model installs Pi with the planned
-  model (`runtime: "local"`). Step 2 shows it as a card: name (as returned by
-  the kit), publisher,
-  why it was picked (the kit's `smartest`/`fastest` role), quality (the
-  peer `docs/local-inference.md` names for the three catalog models, else
-  a band of the kit's score), estimated speed, download size and a memory
-  bar of this computer's total. Change opens a sheet that slides up with
-  every model the kit lists here (`localModels.models`, from
-  `listSetupModels` in the local-installation package): name and publisher,
-  a size chip, Best fit on the recommended one and Fastest only
-  where the kit says so, and small Quality and Speed bars from the kit's
-  numbers; a model that cannot fit is dimmed with what it needs ("Needs
-  96 GB of memory", rounded up to a common memory size, of which a model
-  may use three quarters). Setup's words name no operating system except
+  model (`runtime: "local"`). Step 1 previews the eligible local model name and
+  `PolyStrata` engine in the Local model card subtitle when catalog metadata is
+  available. Step 2 shows it as a card: clean base name (`displayName` when
+  present, else the kit name with any redundant ` · <engine>` suffix stripped
+  when multiple engines exist), publisher (plus the inference engine suffix
+  when the picker lists 2+ distinct engines), structured `Recommended` /
+  `quantFidelity` / `PolyStrata` badges, `baselineComparison` savings line,
+  quality (keeping the peer `docs/local-inference.md` names for high-fidelity
+  builds while falling back to score bands for compact/ultra-compact builds),
+  estimated speed, context window when reported, and a memory bar that splits
+  discrete GPU VRAM from hybrid host System RAM on `fit === "gpu"` with
+  `hostRamBytes > 0` instead of plotting VRAM against System RAM. Change opens
+  a sheet that slides up with every model the kit lists here
+  (`localModels.models`, from `listSetupModels` in the local-installation
+  package), grouped cleanly by `groupId` when sibling builds share a family:
+  name, publisher/quant/context/savings, size, engine chip (`llama.cpp` /
+  `PolyStrata` / `Strata`, carrying `engineLabel` as its tooltip) whenever 2+
+  distinct engines appear or an accelerated engine is listed, Best fit / Fastest
+  / fidelity chips, and small Quality and Speed bars from the kit's numbers; a
+  model that cannot fit is dimmed with what it needs ("Needs 96 GB of memory",
+  rounded up to a common memory size, of which a model may use three quarters).
+  Step 3 names the accelerated engine (e.g. "Downloading PolyStrata engine")
+  while downloading it. Setup's words name no operating system except
   where a step is truly specific to one (the macOS permissions). A pick other than the kit's is priced again for
   this computer (`local.model.check`, the answer as state's `modelCheck`);
   Install waits for it and passes `model` only when one was picked. A check
@@ -731,7 +754,7 @@ Gateway and runs Agents. The daemon exits with the app.
   (`runtime/localmodels/state/library/models/*.json`), stack run records
   (`runtime/localmodels/state/stacks/*.run.json` and `.progress`), local
   deployment records (`runtime/localmodels/state/deployments/local/*.json`),
-  and deployment engine logs (`runtime/localmodels/models/deployments/*/server.log`),
+  and deployment engine logs (`runtime/localmodels/models/deployments/*/server.log` and `engine.log`),
   capped in count and byte size and excluding `byok.json`,
   `byok-credentials.json`, `api-key`, `*.key`, and model weights. It imports no
   Electron API, so it is tested with Windows paths on any platform.
@@ -777,7 +800,11 @@ Gateway and runs Agents. The daemon exits with the app.
   subscription runtime install/sign-in, Windows NVIDIA driver install, or visible
   main window is active; opening LingerX again (a second launch, the Dock, the
   tray) shows setup until the computer is enrolled (`app-window.ts`), the main
-  window after. The main window's server form
+  window after. `AppLifecycle` in `app-window.ts` queues `second-instance` and
+  `activate` requests arriving before `ModuleHost.start()` finishes and flushes
+  them once modules start (dropping them on quit or startup failure), and
+  `SetupWindowModule.showApp()` / `show()` ignore calls before start or after
+  stop. The main window's server form
   without a server says Back to Setup instead of Cancel.
   Main window loading policy (`windowLoadDecision` in `src/main/navigation.ts`):
   all server loads (`boot`, `local_ready`, `resume_ready`, `resume_revived`,
@@ -1057,7 +1084,18 @@ Gateway and runs Agents. The daemon exits with the app.
   Windows, `markStartMenuShortcut` (`src/main/start-menu-shortcut.ts`) updates
   `Linger.lnk` only when `LINGER_DESKTOP_USER_DATA` is unset and the shortcut
   already targets the current executable (after canonicalizing both absolute
-  paths); write failures log a warning without aborting startup. The
+  paths); write failures log a warning without aborting startup. On Linux,
+  `app.setDesktopName("linger.desktop")` runs before `ready`, and packaged
+  builds call `ensureLinuxDesktopEntry` (`src/main/linux-desktop-entry.ts`) to
+  atomically write/refresh `$XDG_DATA_HOME/applications/linger.desktop`
+  (falling back to `~/.local/share/applications/linger.desktop` when unset or
+  relative) with freedesktop-escaped `TryExec`/`Exec`, `Icon` (when
+  `resources/icon.png` exists), and `StartupWMClass=linger` (matching
+  `setDesktopName`). It skips isolated
+  dev/test sessions (`LINGER_DESKTOP_USER_DATA`, `LINGER_HOME`,
+  `LINGER_BRIDGE_STATE_DIR`, `LINGER_CHECKOUT`, `LINGER_COMPUTER_DAEMON`, or
+  `LINGER_ALLOW_LOOPBACK_TEST_FEED=1`), leaves symlinks untouched, skips
+  rewrites when unchanged, and logs write errors without aborting startup. The
   Windows setup installs into `%LOCALAPPDATA%\Programs\Linger`; on upgrade it
   closes and removes `%LOCALAPPDATA%\Programs\Simplex` and moves the
   "Open at login" Run value from `ai.simplex.desktop.preview` to the new id.
@@ -1070,7 +1108,7 @@ Gateway and runs Agents. The daemon exits with the app.
   left alone and it gives up after about two minutes. When the stop fails,
   the uninstaller offers Retry; Cancel (the default when silent) ends it with
   exit code 1 before anything is removed, so the uninstall can be run again.
-  The stop helper records its latest outcome in `<home>/installer/stop-latest.json`
+  The stop helper records its latest outcome in `<active home>/installer/stop-latest.json`
   and retains the first failure in `stop-first-failure.json`. These bounded
   records contain only allowlisted failure stages, codes and service names,
   never error text or paths; a successful retry keeps the first failure.
@@ -1117,7 +1155,7 @@ Gateway and runs Agents. The daemon exits with the app.
   outside `ModuleHost`'s 5 s module timeout. It waits briefly for any aborted
   `--resume` / fast-ready reconcile child to exit (`SIGTERM` with `SIGKILL`
   escalation), then runs `installer.js --home <default home> [--extra-home <custom>] --stop --instance desktop`
-  under `ELECTRON_RUN_AS_NODE` with output in `<home>/installer/quit-stop.log`.
+  under `ELECTRON_RUN_AS_NODE` with output in `<active home>/installer/quit-stop.log`.
   That stops every local background service (`teamhub`, `livekit`,
   `node-services`, `web`, `postgres`), unloads local models, and performs
   best-effort retirement of any legacy foundations controller. Desktop waits up

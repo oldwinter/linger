@@ -190,6 +190,9 @@ type Daemon struct {
 	// localModelsAdmissionV2 holds whether the current Agent Service declared
 	// serviceFeatureLocalModelsAdmissionV2 in its welcome.
 	localModelsAdmissionV2 atomic.Bool
+	// localModelsCatalogV2 holds whether the current Agent Service declared
+	// serviceFeatureLocalModelsCatalogV2 in its welcome.
+	localModelsCatalogV2 atomic.Bool
 	// localModelLoadingStatus holds whether the current Agent Service declared
 	// serviceFeatureLocalModelLoadingStatus in its welcome.
 	localModelLoadingStatus atomic.Bool
@@ -280,10 +283,15 @@ type Daemon struct {
 	localSpeechMu       sync.Mutex
 	localSpeechRevision uint64
 	// localTtsMu orders runner.local_tts sends with their revision.
-	localTtsMu              sync.Mutex
-	localTtsRevision        uint64
-	ttsStreamsMu            sync.Mutex
-	ttsStreams              map[string]context.CancelFunc
+	localTtsMu       sync.Mutex
+	localTtsRevision uint64
+	ttsStreamsMu     sync.Mutex
+	ttsStreams       map[string]context.CancelFunc
+	// welcomeBootstrapMu serializes and cancels overlapping welcome capability
+	// refreshes so reconnects never launch a 3-way parallel Python startup burst.
+	welcomeBootstrapMu      sync.Mutex
+	welcomeBootstrapCancel  context.CancelFunc
+	welcomeRefreshStagger   time.Duration
 	operationWG             sync.WaitGroup
 	inputWG                 sync.WaitGroup
 	preparationWG           sync.WaitGroup
@@ -395,6 +403,7 @@ func New(options Options) (*Daemon, error) {
 		systemTelemetry:       options.SystemTelemetry,
 		localAiControl:        NewLocalAiController(options.ComputerID),
 		telemetryTracker:      options.TelemetryTracker,
+		welcomeRefreshStagger: defaultWelcomeRefreshStagger,
 		contextDispatchLimit:  defaultContextDispatchLimit,
 		retryDelay:            defaultRetryDelay(options.RetryDelay),
 		stableConnection:      stableGatewayConnection,

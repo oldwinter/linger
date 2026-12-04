@@ -71,6 +71,8 @@ const notActions: Record<string, string> = {
     "folds the inline memory diff preview in place; it closes nothing",
   "/src/features/rooms/members/agent-memory-panel.tsx: agentMemory.hideChanges":
     "folds the inline revision diff in place; it closes nothing",
+  "/src/features/settings/direct-connection-section.tsx: phones.tailscaleHideGuide":
+    "folds the Tailscale setup guide in place; it closes nothing",
 };
 
 type Need = "confirm" | "never" | "close";

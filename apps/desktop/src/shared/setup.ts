@@ -9,6 +9,16 @@ import {
   type DesktopNvidiaAppKind,
 } from "@linger/service-kit/nvidia-driver";
 import type {
+  SetupModelBaselineComparison,
+  SetupModelEngine,
+  SetupModelEngineDisplayName,
+  SetupModelFit,
+  SetupModelOffloadMode,
+  SetupModelQuantFidelity,
+  SetupModelQuantMethod,
+  SetupModelRecommendationReason,
+} from "@linger/local-installation/setup-models";
+import type {
   SetupChoice,
   SetupMemory,
 } from "@linger/local-installation/setup-plan";
@@ -56,6 +66,7 @@ export interface SetupLocalServer {
     readonly path: string;
     readonly custom: boolean;
     readonly error?: string;
+    readonly errorDetail?: SetupLocationError;
     readonly rejectedPath?: string;
     readonly freeBytes?: number;
     readonly minFreeBytes?: number;
@@ -278,12 +289,26 @@ export interface SetupBackgroundModel {
   readonly message?: string;
 }
 
+export type {
+  SetupModelBaselineComparison,
+  SetupModelEngine,
+  SetupModelEngineDisplayName,
+  SetupModelFit,
+  SetupModelOffloadMode,
+  SetupModelQuantFidelity,
+  SetupModelQuantMethod,
+  SetupModelRecommendationReason,
+};
+
 // One model the picker offers, from the localmodels kit's own data: the
-// library report (name, publisher, sizes, whether it fits) and the hardware
-// report's estimates for this computer (quality score, decode speed).
+// library report (name, publisher, sizes, engine, quant metadata, whether it
+// fits) and the hardware report's estimates for this computer (quality score,
+// decode speed).
 export interface SetupModelOption {
   readonly library: string;
   readonly name: string;
+  readonly displayName?: string;
+  readonly groupId?: string;
   readonly publisher?: string;
   readonly quant: string;
   // The kit's model family, for its icon; the featured release has its own.
@@ -291,6 +316,20 @@ export interface SetupModelOption {
   readonly featured?: true;
   // The Hugging Face organization it comes from, for a publisher's logo.
   readonly sourceOrg?: string;
+  readonly engine?: SetupModelEngine;
+  readonly engineLabel?: string;
+  readonly engineDisplayName?: SetupModelEngineDisplayName;
+  readonly hostRamBytes?: number;
+  readonly contextTokens?: number;
+  readonly fit?: SetupModelFit;
+  readonly offloadMode?: SetupModelOffloadMode;
+  readonly suitabilityRank?: number;
+  readonly bestForHost?: true;
+  readonly quantMethod?: SetupModelQuantMethod;
+  readonly bitsPerWeight?: number;
+  readonly quantFidelity?: SetupModelQuantFidelity;
+  readonly recommendationReasons?: readonly SetupModelRecommendationReason[];
+  readonly baselineComparison?: SetupModelBaselineComparison;
   readonly quality?: number;
   readonly decodeTokS?: number;
   readonly downloadBytes: number;
@@ -345,6 +384,10 @@ export type SetupLocalModelsCheck =
       readonly memoryBytes: number;
       readonly diskFreeBytes: number | null;
       readonly gpu?: string;
+      // Discrete GPU VRAM total and free bytes for the selected card, so the
+      // setup memory bar separates VRAM from system RAM on hybrid offload.
+      readonly gpuTotalMemoryBytes?: number;
+      readonly gpuFreeMemoryBytes?: number;
       // The inference model to deploy, with what it needs; when eligible or
       // when a blocked-now report also included a plan.
       readonly model?: {
@@ -414,6 +457,14 @@ export type SetupDiagnosticsSend =
       readonly phase: "failed";
       readonly error: string;
       readonly retry: boolean;
+    };
+
+export type SetupLocationError =
+  | { readonly code: "not_local" | "not_found" | "not_writable" }
+  | {
+      readonly code: "space_low";
+      readonly neededGb: number;
+      readonly freeGb: number;
     };
 
 export interface SetupState {

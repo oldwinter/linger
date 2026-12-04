@@ -49,15 +49,12 @@ beforeEach(() => {
 });
 
 describe("WikiGraphPage", () => {
-  // These tests assert report interactions; prepare their real lazy modules first.
+  // These tests assert report interactions; prepare the lazy dialog first.
   beforeAll(async () => {
-    await Promise.all([
-      import("./wiki-graph-daily-panel"),
-      import("./wiki-graph-report-cards"),
-    ]);
+    await import("./wiki-graph-daily-panel");
   }, 30_000);
 
-  it("renders one dated Daily with sections, replaces it on selection, and closes it", async () => {
+  it("renders dated Daily and Weekly streams, opens and navigates reports in the dialog, and toggles contents", async () => {
     const runtime = await loggedInRuntime();
     serveWikiStatus(runtime).mockResolvedValue(wikiStatus());
     vi.spyOn(
@@ -119,49 +116,20 @@ describe("WikiGraphPage", () => {
         query: Object.fromEntries(request.query),
       }));
     renderPage(runtime);
-    const slider = await screen.findByRole("slider", {
-      name: "Timeline playhead",
-    });
     expect(screen.queryByRole("dialog", { name: /^Daily report/ })).toBeNull();
-    expect(screen.queryByRole("radio", { name: "Relations" })).toBeNull();
-    expect(screen.getByRole("radio", { name: "Day" })).toHaveAttribute(
-      "aria-checked",
+    expect(await screen.findByRole("tab", { name: "Day" })).toHaveAttribute(
+      "aria-selected",
       "true",
     );
-    expect(slider).toBeVisible();
     expect(
       screen.queryByText("Related date: 2026-09-03"),
     ).not.toBeInTheDocument();
-    await screen.findByRole("region", { name: "Daily timeline" });
-    // The timeline region exists while its paginated reports are still loading.
-    await screen.findByRole("button", { name: "Open Daily for 2026-09-01" });
-    const latest = slider.getAttribute("aria-valuemax")!;
-    expect(slider).toHaveAttribute("aria-valuenow", latest);
+    const stream = await screen.findByRole("region", { name: "Daily reports" });
     expect(
-      screen.getByRole("button", { name: "Jump to latest" }),
-    ).toHaveAttribute("data-hidden", "true");
-    fireEvent(
-      screen.getByLabelText("Daily cards", { exact: true }),
-      new Event("scrollend", { bubbles: true }),
-    );
-    expect(slider).toHaveAttribute("aria-valuenow", latest);
-    const scrollTo = vi.mocked(HTMLElement.prototype.scrollTo);
-    scrollTo.mockClear();
-    fireEvent.keyDown(slider, { key: "Home" });
-    expect(scrollTo).toHaveBeenCalledWith(
-      expect.objectContaining({ behavior: "smooth" }),
-    );
-    fireEvent.keyDown(slider, { key: "End" });
-    const rulerDate = slider.getAttribute("aria-valuetext");
-    fireEvent(
-      screen.getByLabelText("Daily cards", { exact: true }),
-      new Event("scrollend", { bubbles: true }),
-    );
-    expect(slider).toHaveAttribute("aria-valuetext", rulerDate);
-    fireEvent.keyDown(slider, { key: "Home" });
-    expect(screen.queryByRole("dialog", { name: /^Daily report/ })).toBeNull();
+      screen.getByRole("region", { name: "Daily report heatmap" }),
+    ).toBeVisible();
     fireEvent.click(
-      await screen.findByRole("button", { name: "Open Daily for 2026-09-01" }),
+      within(stream).getByRole("button", { name: "Open Daily for 2026-09-01" }),
     );
     const first = await screen.findByRole("article", {
       name: "2026-09-01 Daily content",
@@ -200,17 +168,13 @@ describe("WikiGraphPage", () => {
     expect(
       screen.queryByRole("navigation", { name: "Daily contents" }),
     ).toBeNull();
-    fireEvent.click(
-      screen.getByRole("button", { name: "Toggle Daily contents" }),
-    );
-    expect(screen.queryByRole("button", { name: "Expand Daily" })).toBeNull();
     expect(listRequests()).toContainEqual({
       params: { tenantId: "tenant-northstar" },
       query: { kind: "daily", limit: "100", cursor: "next" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    // Step to the newer report inside the dialog header.
     fireEvent.click(
-      screen.getByRole("button", { name: "Open Daily for 2026-09-02" }),
+      within(panel).getByRole("button", { name: "Newer report" }),
     );
     expect(
       await screen.findByRole("article", { name: "2026-09-02 Daily content" }),
@@ -228,33 +192,29 @@ describe("WikiGraphPage", () => {
       ),
     );
     expect(screen.queryByRole("dialog", { name: /^Daily report/ })).toBeNull();
-    // Reopen the same card without changing the selected period.
+
+    // Reopen the same report from the stream and close via backdrop click.
     fireEvent.click(
-      screen.getByRole("button", { name: "Open Daily for 2026-09-02" }),
+      within(stream).getByRole("button", { name: "Open Daily for 2026-09-02" }),
     );
     expect(
       await screen.findByRole("article", { name: "2026-09-02 Daily content" }),
     ).toBeVisible();
-    // Clicking the backdrop around the report closes it.
     fireEvent.click(screen.getByRole("dialog", { name: /^Daily report/ }));
     expect(screen.queryByRole("dialog", { name: /^Daily report/ })).toBeNull();
-    fireEvent.click(
-      screen.getByRole("button", { name: "Open Daily for 2026-09-03" }),
-    );
-    expect(
-      await within(
-        screen.getByRole("dialog", { name: /^Daily report/ }),
-      ).findByText("No Daily report for this day."),
-    ).toBeVisible();
     expect(get).toHaveBeenCalledTimes(2);
-    fireEvent.click(screen.getByRole("button", { name: "Close" }));
-    fireEvent.click(screen.getByRole("radio", { name: "Week" }));
-    expect(screen.queryByRole("dialog", { name: /^Daily report/ })).toBeNull();
+    // Switch to Week reports.
+    fireEvent.click(screen.getByRole("tab", { name: "Week" }));
+    const weeklyStream = await screen.findByRole("region", {
+      name: "Weekly reports",
+    });
     expect(
-      await screen.findByRole("region", { name: "Weekly timeline" }),
+      screen.getByRole("region", { name: "Weekly report heatmap" }),
     ).toBeVisible();
     fireEvent.click(
-      await screen.findByRole("button", { name: "Open Weekly for 2026-08-31" }),
+      within(weeklyStream).getByRole("button", {
+        name: "Open Weekly for 2026-08-31",
+      }),
     );
     const weekly = await screen.findByRole("article", {
       name: "2026-08-31 Weekly content",
@@ -271,12 +231,8 @@ describe("WikiGraphPage", () => {
       params: { tenantId: "tenant-northstar" },
       query: { kind: "weekly", limit: "100" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Close" }));
-    fireEvent.click(screen.getByRole("radio", { name: "Day" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Day" }));
     expect(screen.queryByRole("dialog", { name: /^Weekly report/ })).toBeNull();
-    expect(
-      screen.getByRole("slider", { name: "Timeline playhead" }),
-    ).toBeVisible();
   });
   it("keeps report selection aligned with deep links, dismissal, and browser history", async () => {
     const runtime = await loggedInRuntime();
@@ -308,8 +264,9 @@ describe("WikiGraphPage", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(router.state.location.search).toBe("?view=reading");
 
+    const stream = await screen.findByRole("region", { name: "Daily reports" });
     fireEvent.click(
-      screen.getByRole("button", { name: "Open Daily for 2026-09-02" }),
+      within(stream).getByRole("button", { name: "Open Daily for 2026-09-02" }),
     );
     expect(
       await screen.findByRole("dialog", {
@@ -343,6 +300,59 @@ describe("WikiGraphPage", () => {
       router.navigate("/t/tenant-northstar/library/wiki/graph?week=2026-99-99"),
     );
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("steps through Daily reports when one opens from a link", async () => {
+    const runtime = await loggedInRuntime();
+    serveWikiStatus(runtime).mockResolvedValue(wikiStatus());
+    vi.spyOn(
+      runtime.client,
+      "getPersonalKnowledgeGraphVisualization",
+    ).mockResolvedValue(
+      `const graph=${JSON.stringify({ types: [], nodes: [], edges: [] })};\n`,
+    );
+    const report = (day: string): TeamHubMemoryEntry => ({
+      id: day,
+      kind: "daily",
+      path: `timeline/daily/${day}.md`,
+      date: day,
+      title: `Daily ${day}`,
+      summary: `Summary ${day}`,
+      updated_at: `${day}T00:00:00Z`,
+      content: "",
+    });
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/memory", () => ({
+      items: ["2026-09-01", "2026-09-02", "2026-09-03"].map(report),
+    }));
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/memory/{entryId}",
+      ({ params: { entryId = "" } }) => ({
+        ...report(entryId),
+        content: `# Daily ${entryId}\n\nReport for ${entryId}.`,
+      }),
+    );
+    renderPage(
+      runtime,
+      "/t/tenant-northstar/library/wiki/graph?day=2026-09-02",
+    );
+
+    const panel = await screen.findByRole("dialog", { name: /^Daily report/ });
+    expect(
+      await screen.findByRole("article", { name: "2026-09-02 Daily content" }),
+    ).toBeVisible();
+    fireEvent.click(
+      within(panel).getByRole("button", { name: "Older report" }),
+    );
+    expect(
+      await screen.findByRole("article", { name: "2026-09-01 Daily content" }),
+    ).toBeVisible();
+    expect(
+      within(panel).getByRole("button", { name: "Older report" }),
+    ).toBeDisabled();
+    expect(
+      within(panel).getByRole("button", { name: "Newer report" }),
+    ).toBeEnabled();
   });
   it("keeps the existing graph while an update fails", async () => {
     const runtime = await loggedInRuntime();
