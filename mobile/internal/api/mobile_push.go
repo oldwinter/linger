@@ -1,0 +1,106 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// DefaultPushServiceURL matches TeamHub's default TEAMHUB_MOBILE_PUSH_SERVICE_URL.
+const DefaultPushServiceURL = "https://relay.heylinger.com"
+
+// PushGrantResponse is returned by the Relay Push Service (`POST /v1/push/grants`).
+type PushGrantResponse struct {
+	Grant     string `json:"grant"`
+	ExpiresAt string `json:"expires_at"`
+}
+
+// PushPreferences mirrors TeamHub's PUT /v0/me/phone/push-preferences payload.
+type PushPreferences struct {
+	Replies    bool `json:"replies"`
+	Decisions  bool `json:"decisions"`
+	WhenActive bool `json:"when_active"`
+}
+
+// RequestPushGrant exchanges a device push token (ExpoPushToken[...]) and
+// 32-char lowercase hex hostID with the Push Service for a sealed push grant.
+func RequestPushGrant(ctx context.Context, httpClient *http.Client, serviceURL, expoToken, hostID, language string) (PushGrantResponse, error) {
+	base := strings.TrimRight(strings.TrimSpace(serviceURL), "/")
+	if base == "" {
+		base = DefaultPushServiceURL
+	}
+	if strings.TrimSpace(expoToken) == "" {
+		return PushGrantResponse{}, errors.New("api: push token is required")
+	}
+	if strings.TrimSpace(hostID) == "" {
+		return PushGrantResponse{}, errors.New("api: host ID is required for push grant")
+	}
+	payload, err := json.Marshal(map[string]string{
+		"expo_token": strings.TrimSpace(expoToken),
+		"host_id":    strings.TrimSpace(hostID),
+		"language":   strings.TrimSpace(language),
+	})
+	if err != nil {
+		return PushGrantResponse{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/push/grants", bytes.NewReader(payload))
+	if err != nil {
+		return PushGrantResponse{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", UserAgent)
+
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 15 * time.Second}
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return PushGrantResponse{}, err
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		return PushGrantResponse{}, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return PushGrantResponse{}, parseAPIError(resp.StatusCode, raw)
+	}
+	var out PushGrantResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return PushGrantResponse{}, fmt.Errorf("api: decode push grant response: %w", err)
+	}
+	if strings.TrimSpace(out.Grant) == "" {
+		return PushGrantResponse{}, errors.New("api: push service returned empty grant")
+	}
+	return out, nil
+}
+
+// PutPhonePushGrant registers a sealed Push Service grant with TeamHub
+// (`PUT /v0/me/phone/push-grant`).
+func (c *Client) PutPhonePushGrant(ctx context.Context, grant, serviceURL string) error {
+	body := map[string]string{
+		"grant":       strings.TrimSpace(grant),
+		"service_url": strings.TrimRight(strings.TrimSpace(serviceURL), "/"),
+	}
+	return c.DoJSON(ctx, http.MethodPut, "/v0/me/phone/push-grant", body, nil)
+}
+
+// DeletePhonePushGrant revokes this phone's active push grant on TeamHub
+// (`DELETE /v0/me/phone/push-grant`).
+func (c *Client) DeletePhonePushGrant(ctx context.Context) error {
+	return c.DoJSON(ctx, http.MethodDelete, "/v0/me/phone/push-grant", nil, nil)
+}
+
+// PutPhonePushPreferences updates per-phone push notification switches on
+// TeamHub (`PUT /v0/me/phone/push-preferences`).
+func (c *Client) PutPhonePushPreferences(ctx context.Context, prefs PushPreferences) error {
+	return c.DoJSON(ctx, http.MethodPut, "/v0/me/phone/push-preferences", prefs, nil)
+}

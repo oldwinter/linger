@@ -160,6 +160,9 @@ func (s *Screen) viewPreferencesSection(c *ui.Context) {
 				// App Updates (GitHub Releases)
 				s.viewAppUpdatesCard(c, prefs)
 
+				// 3-Tier Relay Routing & Background Push Alerts
+				s.viewRelayAndPushCard(c)
+
 				// On-Device Small Models (Edge AI)
 				s.viewEdgeAIPreferencesCard(c, prefs)
 
@@ -584,6 +587,186 @@ func (s *Screen) reindexVectorsAsync() {
 			}
 			s.prefsError = ""
 			s.prefsNotice = i18n.Tf("edge.prefs.toast.reindexed", map[string]any{"count": n})
+		})
+	}()
+}
+
+func (s *Screen) viewRelayAndPushCard(c *ui.Context) {
+	if s.deps.Store == nil {
+		return
+	}
+	snap := s.deps.Store.Snapshot()
+	if snap.ActiveHost == nil {
+		return
+	}
+	t := c.Theme()
+	ah := *snap.ActiveHost
+	if s.pushDraftHostID != ah.ID {
+		s.pushDraftHostID = ah.ID
+		s.pushServiceDraft = ah.PushServiceURL
+		if strings.TrimSpace(s.pushServiceDraft) == "" {
+			s.pushServiceDraft = api.DefaultPushServiceURL
+		}
+		s.pushTokenDraft = ""
+	}
+
+	statusLbl := i18n.T("settings.push.status_off")
+	statusTone := components.ToneNeutral
+	if ah.PushEnabled {
+		if snap.PushStatus.GrantActive {
+			statusLbl = i18n.T("settings.push.status_active")
+			statusTone = components.ToneSuccess
+		} else {
+			statusLbl = i18n.T("settings.push.status_pending")
+			statusTone = components.ToneWarning
+		}
+	}
+
+	components.SectionCard(c, i18n.T("settings.relay.title"), i18n.T("settings.relay.subtitle"), func() {
+		components.StatusDotPill(c, statusLbl, statusTone)
+	}, func() {
+		tierName := i18n.T("connect.route_lan")
+		switch snap.ActiveRouteTier {
+		case "tailscale":
+			tierName = i18n.T("connect.route_tailscale")
+		case "relay":
+			tierName = i18n.T("connect.route_relay")
+		}
+		ui.Text(c, i18n.Tf("settings.relay.active_tier", map[string]any{"tier": tierName})).
+			FontSize(12.5).FontWeight(600).TextColor(t.Text)
+
+		ui.Text(c, i18n.T("connect.route_pref_label")).FontSize(12).FontWeight(600).TextColor(t.TextMuted)
+		routeIdx := 0
+		switch ah.EffectivePreferredRoute() {
+		case config.RoutePreferenceLAN:
+			routeIdx = 1
+		case config.RoutePreferenceTailscale:
+			routeIdx = 2
+		case config.RoutePreferenceRelay:
+			routeIdx = 3
+		}
+		if components.SegmentedControl(c, &routeIdx,
+			i18n.T("connect.route_auto"),
+			i18n.T("connect.route_lan"),
+			i18n.T("connect.route_tailscale"),
+			i18n.T("connect.route_relay")) {
+			components.HapticLight()
+			nextRoute := config.RoutePreferenceAuto
+			switch routeIdx {
+			case 1:
+				nextRoute = config.RoutePreferenceLAN
+			case 2:
+				nextRoute = config.RoutePreferenceTailscale
+			case 3:
+				nextRoute = config.RoutePreferenceRelay
+			}
+			go func(id, r string) {
+				_ = s.deps.Store.SetHostPreferredRoute(context.Background(), id, r)
+			}(ah.ID, nextRoute)
+		}
+
+		components.InsetDivider(c, 0)
+
+		pushOn := ah.PushEnabled
+		repliesOn := ah.PushRepliesEnabled()
+		decisionsOn := ah.PushDecisionsEnabled()
+		whenActiveOn := ah.PushWhenActive
+
+		ui.Row(c).FillWidth().MinHeight(44).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+			ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+				ui.Text(c, i18n.T("settings.push.enable_label")).FontSize(14).FontWeight(600).TextColor(t.Text)
+				ui.Text(c, i18n.T("settings.push.enable_sub")).FontSize(12).TextColor(t.TextMuted)
+			})
+			sw := mobile.Switch(c, &pushOn).Label(i18n.T("settings.push.enable_a11y"))
+			if sw.Changed() {
+				components.HapticLight()
+				s.syncHostPushAsync(ah.ID, pushOn, repliesOn, decisionsOn, whenActiveOn, s.pushServiceDraft, s.pushTokenDraft)
+			}
+		})
+
+		if pushOn {
+			ui.Row(c).FillWidth().MinHeight(40).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+				ui.Text(c, i18n.T("settings.push.decisions_label")).FontSize(13).TextColor(t.Text).Grow(1).Basis(0)
+				sw := mobile.Switch(c, &decisionsOn).Label(i18n.T("settings.push.decisions_a11y"))
+				if sw.Changed() {
+					s.syncHostPushAsync(ah.ID, pushOn, repliesOn, decisionsOn, whenActiveOn, s.pushServiceDraft, "")
+				}
+			})
+			ui.Row(c).FillWidth().MinHeight(40).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+				ui.Text(c, i18n.T("settings.push.replies_label")).FontSize(13).TextColor(t.Text).Grow(1).Basis(0)
+				sw := mobile.Switch(c, &repliesOn).Label(i18n.T("settings.push.replies_a11y"))
+				if sw.Changed() {
+					s.syncHostPushAsync(ah.ID, pushOn, repliesOn, decisionsOn, whenActiveOn, s.pushServiceDraft, "")
+				}
+			})
+			ui.Row(c).FillWidth().MinHeight(40).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+				ui.Text(c, i18n.T("settings.push.when_active_label")).FontSize(13).TextColor(t.Text).Grow(1).Basis(0)
+				sw := mobile.Switch(c, &whenActiveOn).Label(i18n.T("settings.push.when_active_a11y"))
+				if sw.Changed() {
+					s.syncHostPushAsync(ah.ID, pushOn, repliesOn, decisionsOn, whenActiveOn, s.pushServiceDraft, "")
+				}
+			})
+
+			components.FormField(c, i18n.T("settings.push.service_url_label"), i18n.T("settings.push.service_url_placeholder"), &s.pushServiceDraft, false)
+			components.FormField(c, i18n.T("settings.push.token_label"), i18n.T("settings.push.token_placeholder"), &s.pushTokenDraft, true)
+			if snap.PushStatus.TokenPreview != "" {
+				ui.Text(c, i18n.Tf("settings.push.token_saved", map[string]any{"preview": snap.PushStatus.TokenPreview})).
+					FontSize(11.5).TextColor(t.TextMuted)
+			}
+
+			ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
+				regBtn := components.SecondaryTouchButton(c, i18n.T("settings.push.register_os_btn"), s.pushSyncBusy)
+				regBtn.Grow(1).Basis(0)
+				if regBtn.Clicked() {
+					components.HapticLight()
+					s.registerOSPushAsync()
+				}
+				syncBtn := components.PrimaryTouchButton(c, i18n.T("settings.push.sync_btn"), s.pushSyncBusy)
+				syncBtn.Grow(1).Basis(0)
+				if syncBtn.Clicked() {
+					components.HapticLight()
+					s.syncHostPushAsync(ah.ID, true, repliesOn, decisionsOn, whenActiveOn, s.pushServiceDraft, s.pushTokenDraft)
+				}
+			})
+		}
+	})
+}
+
+func (s *Screen) registerOSPushAsync() {
+	if s.deps.Store == nil || s.pushSyncBusy {
+		return
+	}
+	s.pushSyncBusy = true
+	go func() {
+		err := s.deps.Store.RegisterOSPush(context.Background(), nil)
+		s.enqueueUI(func() {
+			s.pushSyncBusy = false
+			if err != nil {
+				s.prefsError = api.PresentError(err)
+				return
+			}
+			s.prefsError = ""
+			s.prefsNotice = i18n.T("settings.push.saved")
+		})
+	}()
+}
+
+func (s *Screen) syncHostPushAsync(hostID string, enabled, replies, decisions, whenActive bool, serviceURL, manualToken string) {
+	if s.deps.Store == nil || s.pushSyncBusy {
+		return
+	}
+	s.pushSyncBusy = true
+	go func() {
+		_, err := s.deps.Store.ConfigureHostPush(context.Background(), hostID, enabled, replies, decisions, whenActive, serviceURL, manualToken)
+		s.enqueueUI(func() {
+			s.pushSyncBusy = false
+			if err != nil {
+				s.prefsError = api.PresentError(err)
+				return
+			}
+			s.pushTokenDraft = ""
+			s.prefsError = ""
+			s.prefsNotice = i18n.T("settings.push.saved")
 		})
 	}()
 }

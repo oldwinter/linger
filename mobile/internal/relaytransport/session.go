@@ -1,0 +1,950 @@
+package relaytransport
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/flynn/noise"
+	"github.com/gorilla/websocket"
+)
+
+const (
+	defaultHandshakeTimeout  = 10 * time.Second
+	defaultWriteTimeout      = 30 * time.Second
+	defaultKeepaliveInterval = 25 * time.Second
+	sendQueueDepth           = 256
+)
+
+// HelloPayload is sent encrypted inside Noise_XK message 3 to either pair a
+// new phone with an invite or resume an already paired phone session.
+type HelloPayload struct {
+	Type     string `json:"type"`
+	Invite   string `json:"invite,omitempty"`
+	Name     string `json:"name,omitempty"`
+	Platform string `json:"platform,omitempty"`
+}
+
+// RelayEndpoint describes one Relay node advertised by the computer in a
+// pairing URI or WelcomePayload.
+type RelayEndpoint struct {
+	ID    string `json:"id"`
+	URL   string `json:"url"`
+	Label string `json:"label"`
+}
+
+// WelcomePayload is the computer's first encrypted transport message (nonce 0).
+type WelcomePayload struct {
+	Type    string          `json:"type"`
+	PhoneID string          `json:"phone_id,omitempty"`
+	Name    string          `json:"name,omitempty"`
+	LAN     []string        `json:"lan"`
+	Relay   string          `json:"relay,omitempty"`
+	Relays  []RelayEndpoint `json:"relays"`
+	Code    string          `json:"code,omitempty"`
+}
+
+// ControlMessage is exchanged on stream 0 (ControlStream).
+type ControlMessage struct {
+	Type string `json:"type"`
+	Code string `json:"code,omitempty"`
+}
+
+// RequestHead is the JSON payload of a FrameRequest frame.
+type RequestHead struct {
+	Method  string              `json:"method"`
+	Path    string              `json:"path"`
+	Headers map[string][]string `json:"headers"`
+}
+
+// ResponseHead is the JSON payload of a FrameResponse frame.
+type ResponseHead struct {
+	Status  int                 `json:"status"`
+	Headers map[string][]string `json:"headers"`
+}
+
+// ResetPayload is the JSON payload of a FrameReset frame.
+type ResetPayload struct {
+	Code string `json:"code"`
+}
+
+// RefusedError reports that the computer refused the Noise session in its
+// welcome message (for example PHONE_REMOVED, INVITE_INVALID, PAIRING_EXPIRED).
+type RefusedError struct {
+	Code string
+}
+
+// Error formats the session refusal code.
+func (e *RefusedError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return "mobile gateway refused session: " + e.Code
+}
+
+// StreamResetError reports that the computer reset a single HTTP stream
+// (for example PAIRING_PENDING, TOO_MANY_STREAMS, BAD_REQUEST, ABORTED).
+type StreamResetError struct {
+	Code string
+}
+
+// Error formats the stream reset code.
+func (e *StreamResetError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return "mobile gateway reset stream: " + e.Code
+}
+
+// ErrSessionClosed is returned when a request is attempted on a closed session.
+var ErrSessionClosed = errors.New("relay session closed")
+
+// DefaultPlatform returns a TeamHub-valid pairing platform ("ios" or "android").
+func DefaultPlatform() string {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
+		return "ios"
+	}
+	return "android"
+}
+
+// NormalizePlatform maps arbitrary OS names onto TeamHub's accepted phone
+// platform values ("ios" or "android").
+func NormalizePlatform(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "ios", "darwin", "macos":
+		return "ios"
+	case "android":
+		return "android"
+	default:
+		return DefaultPlatform()
+	}
+}
+
+// DialConfig configures a single Noise_XK session dial.
+type DialConfig struct {
+	// EndpointURL is the base WebSocket/HTTP URL (e.g. wss://relay.example or
+	// ws://192.168.1.20:7787) or full /v1/connect/<host_id> URL. Ignored if
+	// Wire is supplied.
+	EndpointURL string
+	// HostPublicKey is the pinned 32-byte X25519 static public key of the host.
+	HostPublicKey []byte
+	// PhoneKey is the phone's 32-byte X25519 static key pair.
+	PhoneKey KeyPair
+	// Hello is sent in handshake message 3. Defaults to {"type":"resume"}.
+	Hello HelloPayload
+	// Dialer overrides the default WebSocket dialer when Wire is nil.
+	Dialer *websocket.Dialer
+	// Wire injects a pre-opened transport for deterministic testing.
+	Wire Wire
+	// HandshakeTimeout bounds the 3-step handshake + welcome exchange.
+	HandshakeTimeout time.Duration
+	// KeepaliveInterval sets how often stream-0 pings are sent. Zero uses 25s;
+	// a negative value disables keepalives.
+	KeepaliveInterval time.Duration
+	// RouteLabel tags this session (e.g. "lan", "tailscale", "relay").
+	RouteLabel string
+	// OnApproved is invoked asynchronously if a pending session becomes approved.
+	OnApproved func()
+}
+
+// Session is one live, Noise_XK-encrypted multiplexed session with a TeamHub
+// Mobile Gateway. It implements http.RoundTripper and is safe for concurrent use.
+type Session struct {
+	wire       Wire
+	send       *noise.CipherState
+	recv       *noise.CipherState
+	welcome    WelcomePayload
+	routeLabel string
+	endpoint   string
+	onApproved func()
+
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	closed chan struct{}
+
+	out    chan []byte
+	urgent chan []byte
+
+	mu               sync.Mutex
+	nextStreamID     uint32
+	streams          map[uint32]*clientStream
+	closing          bool
+	pending          bool
+	confirmationCode string
+	approvedCh       chan struct{}
+	approvedOnce     sync.Once
+}
+
+// Dial opens a WebSocket (unless cfg.Wire is provided), completes the Noise_XK
+// handshake pinned to cfg.HostPublicKey, validates the encrypted welcome, and
+// starts the background read/write/keepalive loops.
+func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
+	if len(cfg.HostPublicKey) != 32 {
+		return nil, errors.New("host public key must be 32 bytes")
+	}
+	if len(cfg.PhoneKey.Private) != 32 || len(cfg.PhoneKey.Public) != 32 {
+		return nil, errors.New("phone key pair must be 32 bytes")
+	}
+	hello := cfg.Hello
+	if strings.TrimSpace(hello.Type) == "" {
+		hello.Type = "resume"
+	}
+	if hello.Type == "pair" {
+		hello.Platform = NormalizePlatform(hello.Platform)
+	}
+	helloBytes, err := json.Marshal(hello)
+	if err != nil {
+		return nil, fmt.Errorf("marshal hello: %w", err)
+	}
+
+	handshakeTimeout := cfg.HandshakeTimeout
+	if handshakeTimeout <= 0 {
+		handshakeTimeout = defaultHandshakeTimeout
+	}
+	hsCtx, hsCancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer hsCancel()
+
+	w := cfg.Wire
+	if w == nil {
+		hostID := HostIDOf(cfg.HostPublicKey)
+		w, err = DialWS(hsCtx, cfg.EndpointURL, hostID, cfg.Dialer)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	fail := func(code int, reason string, cause error) (*Session, error) {
+		w.Close(code, reason)
+		return nil, cause
+	}
+
+	initiator, err := NewInitiator(cfg.PhoneKey, cfg.HostPublicKey, nil)
+	if err != nil {
+		return fail(CloseProtocol, "handshake", err)
+	}
+	first, err := initiator.WriteFirst()
+	if err != nil {
+		return fail(CloseProtocol, "handshake", err)
+	}
+	if err := w.Write(hsCtx, first); err != nil {
+		return fail(CloseProtocol, "handshake", err)
+	}
+	second, err := w.Read(hsCtx)
+	if err != nil {
+		return fail(CloseProtocol, "handshake", err)
+	}
+	if err := initiator.ReadSecond(second); err != nil {
+		return fail(CloseProtocol, "handshake", err)
+	}
+	third, sendCipher, recvCipher, err := initiator.WriteThird(helloBytes)
+	if err != nil {
+		return fail(CloseProtocol, "handshake", err)
+	}
+	if err := w.Write(hsCtx, third); err != nil {
+		return fail(CloseProtocol, "handshake", err)
+	}
+
+	welcomeCiphertext, err := w.Read(hsCtx)
+	if err != nil {
+		return fail(CloseProtocol, "handshake", err)
+	}
+	welcomePlain, err := recvCipher.Decrypt(nil, nil, welcomeCiphertext)
+	if err != nil {
+		return fail(CloseProtocol, "handshake", fmt.Errorf("%w: decrypt welcome: %w", ErrHandshake, err))
+	}
+	var welcome WelcomePayload
+	if err := json.Unmarshal(welcomePlain, &welcome); err != nil {
+		return fail(CloseProtocol, "handshake", fmt.Errorf("%w: parse welcome: %w", ErrHandshake, err))
+	}
+	switch welcome.Type {
+	case "error":
+		code := strings.TrimSpace(welcome.Code)
+		if code == "" {
+			code = "REFUSED"
+		}
+		return fail(CloseRefused, code, &RefusedError{Code: code})
+	case "welcome", "pending":
+	default:
+		return fail(CloseProtocol, "handshake", fmt.Errorf("%w: unexpected welcome type %q", ErrHandshake, welcome.Type))
+	}
+
+	sessionCtx, sessionCancel := context.WithCancelCause(context.Background())
+	s := &Session{
+		wire:             w,
+		send:             sendCipher,
+		recv:             recvCipher,
+		welcome:          welcome,
+		routeLabel:       cfg.RouteLabel,
+		endpoint:         cfg.EndpointURL,
+		onApproved:       cfg.OnApproved,
+		ctx:              sessionCtx,
+		cancel:           sessionCancel,
+		closed:           make(chan struct{}),
+		out:              make(chan []byte, sendQueueDepth),
+		urgent:           make(chan []byte, sendQueueDepth),
+		nextStreamID:     1,
+		streams:          make(map[uint32]*clientStream),
+		pending:          welcome.Type == "pending",
+		confirmationCode: welcome.Code,
+		approvedCh:       make(chan struct{}),
+	}
+	if !s.pending {
+		s.approvedOnce.Do(func() { close(s.approvedCh) })
+	}
+
+	keepalive := cfg.KeepaliveInterval
+	if keepalive == 0 {
+		keepalive = defaultKeepaliveInterval
+	}
+	go s.run(keepalive)
+	return s, nil
+}
+
+// Welcome returns a defensive copy of the computer's WelcomePayload.
+func (s *Session) Welcome() WelcomePayload {
+	out := s.welcome
+	out.LAN = append([]string(nil), s.welcome.LAN...)
+	out.Relays = append([]RelayEndpoint(nil), s.welcome.Relays...)
+	return out
+}
+
+// RouteLabel returns the route tier label configured when dialing this session.
+func (s *Session) RouteLabel() string { return s.routeLabel }
+
+// Endpoint returns the dialed endpoint URL of this session.
+func (s *Session) Endpoint() string { return s.endpoint }
+
+// Pending reports whether this phone pairing is still waiting for approval on
+// the computer.
+func (s *Session) Pending() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pending
+}
+
+// ConfirmationCode returns the 6-digit confirmation code while pending, or "".
+func (s *Session) ConfirmationCode() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.confirmationCode
+}
+
+// WaitApproved blocks until the session is approved, closed, or ctx expires.
+func (s *Session) WaitApproved(ctx context.Context) error {
+	select {
+	case <-s.approvedCh:
+		return nil
+	case <-s.closed:
+		return s.Err()
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
+}
+
+// Closed returns a channel that closes when the session terminates.
+func (s *Session) Closed() <-chan struct{} { return s.closed }
+
+// Err returns the session termination cause once closed, or nil while open.
+func (s *Session) Err() error {
+	select {
+	case <-s.closed:
+		if cause := context.Cause(s.ctx); cause != nil {
+			return cause
+		}
+		return ErrSessionClosed
+	default:
+		return nil
+	}
+}
+
+// Close shuts down the session cleanly and waits for its transport loops to exit.
+func (s *Session) Close() error {
+	s.shutdown(ErrSessionClosed)
+	s.wire.Close(CloseNormal, "")
+	<-s.closed
+	return nil
+}
+
+// Ping sends a control-stream ping immediately.
+func (s *Session) Ping(ctx context.Context) error {
+	encoded, err := json.Marshal(ControlMessage{Type: "ping"})
+	if err != nil {
+		return err
+	}
+	return s.enqueue(ctx, s.urgent, FrameControl, ControlStream, encoded)
+}
+
+func (s *Session) run(keepalive time.Duration) {
+	defer close(s.closed)
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		s.writeLoop()
+	}()
+	if keepalive > 0 {
+		go s.keepaliveLoop(keepalive)
+	}
+	err := s.readLoop()
+	s.shutdown(err)
+	<-writeDone
+	s.wire.Close(CloseNormal, "")
+}
+
+func (s *Session) keepaliveLoop(interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			_ = s.Ping(s.ctx)
+		}
+	}
+}
+
+func (s *Session) shutdown(cause error) {
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		return
+	}
+	s.closing = true
+	streams := make([]*clientStream, 0, len(s.streams))
+	for _, st := range s.streams {
+		streams = append(streams, st)
+	}
+	s.streams = make(map[uint32]*clientStream)
+	s.mu.Unlock()
+
+	if cause == nil {
+		cause = ErrSessionClosed
+	}
+	s.cancel(cause)
+	for _, st := range streams {
+		st.abort(cause)
+	}
+}
+
+func (s *Session) writeLoop() {
+	for {
+		var plaintext []byte
+		select {
+		case plaintext = <-s.urgent:
+		default:
+			select {
+			case <-s.ctx.Done():
+				return
+			case plaintext = <-s.urgent:
+			case plaintext = <-s.out:
+			}
+		}
+		ciphertext, err := s.send.Encrypt(nil, nil, plaintext)
+		if err != nil {
+			s.shutdown(fmt.Errorf("encrypt frame: %w", err))
+			return
+		}
+		ctx, cancel := context.WithTimeout(s.ctx, defaultWriteTimeout)
+		err = s.wire.Write(ctx, ciphertext)
+		cancel()
+		if err != nil {
+			s.shutdown(fmt.Errorf("write frame: %w", err))
+			return
+		}
+	}
+}
+
+func (s *Session) readLoop() error {
+	for {
+		ciphertext, err := s.wire.Read(s.ctx)
+		if err != nil {
+			return err
+		}
+		plaintext, err := s.recv.Decrypt(nil, nil, ciphertext)
+		if err != nil {
+			return fmt.Errorf("decrypt frame: %w", err)
+		}
+		f, err := DecodeFrame(plaintext)
+		if err != nil {
+			return err
+		}
+		if err := s.handleFrame(f); err != nil {
+			return err
+		}
+	}
+}
+
+func (s *Session) handleFrame(f Frame) error {
+	if f.Stream == ControlStream {
+		if f.Kind != FrameControl {
+			return ErrMalformedFrame
+		}
+		var msg ControlMessage
+		if err := json.Unmarshal(f.Payload, &msg); err != nil {
+			return ErrMalformedFrame
+		}
+		switch msg.Type {
+		case "ping":
+			go func() {
+				encoded, _ := json.Marshal(ControlMessage{Type: "pong"})
+				_ = s.enqueue(s.ctx, s.urgent, FrameControl, ControlStream, encoded)
+			}()
+		case "approved":
+			s.markApproved()
+		}
+		return nil
+	}
+	st := s.lookupStream(f.Stream)
+	if st == nil {
+		return nil
+	}
+	switch f.Kind {
+	case FrameResponse:
+		var head ResponseHead
+		if err := json.Unmarshal(f.Payload, &head); err != nil {
+			st.abort(ErrMalformedFrame)
+			s.removeStream(f.Stream)
+			return ErrMalformedFrame
+		}
+		st.deliverResponse(head)
+	case FrameData:
+		st.deliverData(f.Payload)
+	case FrameEnd:
+		st.deliverEOF()
+		s.removeStream(f.Stream)
+	case FrameReset:
+		var reset ResetPayload
+		_ = json.Unmarshal(f.Payload, &reset)
+		code := strings.TrimSpace(reset.Code)
+		if code == "" {
+			code = "RESET"
+		}
+		st.abort(&StreamResetError{Code: code})
+		s.removeStream(f.Stream)
+	case FrameWindow:
+		inc, err := DecodeWindow(f.Payload)
+		if err != nil {
+			return err
+		}
+		st.addWindow(inc)
+	default:
+		// Ignore optional socket/text frames for now unless a stream expects them.
+	}
+	return nil
+}
+
+func (s *Session) markApproved() {
+	s.mu.Lock()
+	wasPending := s.pending
+	s.pending = false
+	s.confirmationCode = ""
+	cb := s.onApproved
+	s.mu.Unlock()
+	s.approvedOnce.Do(func() { close(s.approvedCh) })
+	if wasPending && cb != nil {
+		go cb()
+	}
+}
+
+func (s *Session) enqueue(ctx context.Context, queue chan []byte, kind FrameType, streamID uint32, payload []byte) error {
+	encoded, err := EncodeFrame(kind, streamID, payload)
+	if err != nil {
+		return err
+	}
+	select {
+	case queue <- encoded:
+		return nil
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case <-s.ctx.Done():
+		return context.Cause(s.ctx)
+	}
+}
+
+func (s *Session) openStream(reqCtx context.Context) (*clientStream, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return nil, s.Err()
+	}
+	if len(s.streams) >= MaxOpenStreams {
+		return nil, &StreamResetError{Code: "TOO_MANY_STREAMS"}
+	}
+	id := s.nextStreamID
+	s.nextStreamID += 2
+	st := newClientStream(reqCtx, s, id)
+	s.streams[id] = st
+	return st, nil
+}
+
+func (s *Session) lookupStream(id uint32) *clientStream {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.streams[id]
+}
+
+func (s *Session) removeStream(id uint32) {
+	s.mu.Lock()
+	delete(s.streams, id)
+	s.mu.Unlock()
+}
+
+// RoundTrip sends req over a fresh encrypted odd-numbered stream and returns
+// the streamed HTTP response.
+func (s *Session) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, errors.New("request or URL is nil")
+	}
+	reqCtx := req.Context()
+	if err := reqCtx.Err(); err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, context.Cause(reqCtx)
+	}
+
+	st, err := s.openStream(reqCtx)
+	if err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+
+	path := req.URL.RequestURI()
+	if path == "" || !strings.HasPrefix(path, "/") {
+		path = "/" + strings.TrimLeft(path, "/")
+	}
+	method := req.Method
+	if method == "" {
+		method = http.MethodGet
+	}
+	headers := make(map[string][]string, len(req.Header))
+	for name, vals := range req.Header {
+		headers[name] = append([]string(nil), vals...)
+	}
+	headBytes, err := json.Marshal(RequestHead{
+		Method:  method,
+		Path:    path,
+		Headers: headers,
+	})
+	if err != nil {
+		s.removeStream(st.id)
+		st.abort(err)
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+	if err := s.enqueue(reqCtx, s.out, FrameRequest, st.id, headBytes); err != nil {
+		s.removeStream(st.id)
+		st.abort(err)
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+
+	// Send request body respecting the gateway's 256 KiB stream flow-control window.
+	if req.Body != nil && req.Body != http.NoBody {
+		go s.sendRequestBody(reqCtx, st, req.Body)
+	} else {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		if err := s.enqueue(reqCtx, s.out, FrameEnd, st.id, nil); err != nil {
+			s.removeStream(st.id)
+			st.abort(err)
+			return nil, err
+		}
+	}
+
+	head, err := st.waitResponse(reqCtx)
+	if err != nil {
+		s.removeStream(st.id)
+		st.abort(err)
+		if reqCtx.Err() != nil {
+			s.sendResetAsync(st.id, "CANCELED")
+		}
+		return nil, err
+	}
+
+	respHeaders := make(http.Header, len(head.Headers))
+	for name, vals := range head.Headers {
+		for _, v := range vals {
+			respHeaders.Add(name, v)
+		}
+	}
+	body := newStreamBodyReader(reqCtx, s, st)
+	statusText := http.StatusText(head.Status)
+	statusLine := fmt.Sprintf("%d", head.Status)
+	if statusText != "" {
+		statusLine = fmt.Sprintf("%d %s", head.Status, statusText)
+	}
+	return &http.Response{
+		Status:        statusLine,
+		StatusCode:    head.Status,
+		Proto:         "HTTP/1.1",
+		ProtoMajor:    1,
+		ProtoMinor:    1,
+		Header:        respHeaders,
+		Body:          body,
+		ContentLength: -1,
+		Request:       req,
+	}, nil
+}
+
+func (s *Session) sendRequestBody(reqCtx context.Context, st *clientStream, body io.ReadCloser) {
+	defer func() { _ = body.Close() }()
+	buf := make([]byte, DataChunk)
+	for {
+		n, readErr := body.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			for len(chunk) > 0 {
+				allowed, err := st.takeWindow(reqCtx, len(chunk))
+				if err != nil {
+					s.sendResetAsync(st.id, "CANCELED")
+					return
+				}
+				part := append([]byte(nil), chunk[:allowed]...)
+				if err := s.enqueue(st.ctx, s.out, FrameData, st.id, part); err != nil {
+					return
+				}
+				chunk = chunk[allowed:]
+			}
+		}
+		if readErr == io.EOF {
+			_ = s.enqueue(st.ctx, s.out, FrameEnd, st.id, nil)
+			return
+		}
+		if readErr != nil {
+			s.sendResetAsync(st.id, "BODY_READ_ERROR")
+			return
+		}
+	}
+}
+
+func (s *Session) sendResetAsync(streamID uint32, code string) {
+	encoded, err := json.Marshal(ResetPayload{Code: code})
+	if err != nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(s.ctx, 2*time.Second)
+		defer cancel()
+		_ = s.enqueue(ctx, s.urgent, FrameReset, streamID, encoded)
+	}()
+}
+
+type clientStream struct {
+	session *Session
+	id      uint32
+	ctx     context.Context
+	cancel  context.CancelCauseFunc
+
+	respReady chan struct{}
+	respOnce  sync.Once
+	respHead  ResponseHead
+
+	mu         sync.Mutex
+	cond       *sync.Cond
+	chunks     [][]byte
+	eof        bool
+	err        error
+	sendWindow int
+}
+
+func newClientStream(reqCtx context.Context, s *Session, id uint32) *clientStream {
+	ctx, cancel := context.WithCancelCause(s.ctx)
+	st := &clientStream{
+		session:    s,
+		id:         id,
+		ctx:        ctx,
+		cancel:     cancel,
+		respReady:  make(chan struct{}),
+		sendWindow: StreamWindow,
+	}
+	st.cond = sync.NewCond(&st.mu)
+	if reqCtx != nil {
+		stop := context.AfterFunc(reqCtx, func() {
+			st.mu.Lock()
+			st.cond.Broadcast()
+			st.mu.Unlock()
+		})
+		context.AfterFunc(ctx, func() { _ = stop() })
+	}
+	return st
+}
+
+func (st *clientStream) deliverResponse(head ResponseHead) {
+	st.respOnce.Do(func() {
+		st.respHead = head
+		close(st.respReady)
+	})
+}
+
+func (st *clientStream) waitResponse(reqCtx context.Context) (ResponseHead, error) {
+	select {
+	case <-st.respReady:
+		return st.respHead, nil
+	case <-st.ctx.Done():
+		st.mu.Lock()
+		err := st.err
+		st.mu.Unlock()
+		if err != nil {
+			return ResponseHead{}, err
+		}
+		return ResponseHead{}, context.Cause(st.ctx)
+	case <-reqCtx.Done():
+		return ResponseHead{}, context.Cause(reqCtx)
+	}
+}
+
+func (st *clientStream) deliverData(payload []byte) {
+	st.mu.Lock()
+	if !st.eof && st.err == nil && len(payload) > 0 {
+		st.chunks = append(st.chunks, append([]byte(nil), payload...))
+		st.cond.Broadcast()
+	}
+	st.mu.Unlock()
+}
+
+func (st *clientStream) deliverEOF() {
+	st.mu.Lock()
+	st.eof = true
+	st.cond.Broadcast()
+	st.mu.Unlock()
+}
+
+func (st *clientStream) abort(cause error) {
+	st.mu.Lock()
+	if st.err == nil {
+		st.err = cause
+	}
+	st.cond.Broadcast()
+	st.mu.Unlock()
+	st.cancel(cause)
+}
+
+func (st *clientStream) addWindow(increment uint32) {
+	if increment == 0 {
+		return
+	}
+	st.mu.Lock()
+	st.sendWindow += int(increment)
+	st.cond.Broadcast()
+	st.mu.Unlock()
+}
+
+func (st *clientStream) takeWindow(reqCtx context.Context, want int) (int, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for st.sendWindow <= 0 && st.err == nil {
+		if reqCtx.Err() != nil {
+			return 0, context.Cause(reqCtx)
+		}
+		if st.ctx.Err() != nil {
+			return 0, context.Cause(st.ctx)
+		}
+		st.cond.Wait()
+	}
+	if st.err != nil {
+		return 0, st.err
+	}
+	if reqCtx.Err() != nil {
+		return 0, context.Cause(reqCtx)
+	}
+	take := want
+	if take > st.sendWindow {
+		take = st.sendWindow
+	}
+	st.sendWindow -= take
+	return take, nil
+}
+
+func (st *clientStream) nextChunk() ([]byte, error) {
+	st.mu.Lock()
+	for len(st.chunks) == 0 && !st.eof && st.err == nil {
+		st.cond.Wait()
+	}
+	if len(st.chunks) > 0 {
+		chunk := st.chunks[0]
+		st.chunks[0] = nil
+		st.chunks = st.chunks[1:]
+		st.mu.Unlock()
+		return chunk, nil
+	}
+	err := st.err
+	eof := st.eof
+	st.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if eof {
+		return nil, io.EOF
+	}
+	return nil, io.EOF
+}
+
+type streamBodyReader struct {
+	session   *Session
+	stream    *clientStream
+	leftover  []byte
+	stopCtx   func() bool
+	closeOnce sync.Once
+}
+
+func newStreamBodyReader(reqCtx context.Context, s *Session, st *clientStream) *streamBodyReader {
+	r := &streamBodyReader{session: s, stream: st}
+	if reqCtx != nil {
+		r.stopCtx = context.AfterFunc(reqCtx, func() {
+			r.abortAndReset(context.Cause(reqCtx), "CANCELED")
+		})
+	}
+	return r
+}
+
+func (r *streamBodyReader) Read(p []byte) (int, error) {
+	for len(r.leftover) == 0 {
+		chunk, err := r.stream.nextChunk()
+		if err != nil {
+			if errors.Is(err, io.EOF) && r.stopCtx != nil {
+				r.stopCtx()
+			}
+			return 0, err
+		}
+		r.leftover = chunk
+	}
+	n := copy(p, r.leftover)
+	r.leftover = r.leftover[n:]
+	return n, nil
+}
+
+func (r *streamBodyReader) abortAndReset(cause error, code string) {
+	r.closeOnce.Do(func() {
+		if r.stopCtx != nil {
+			r.stopCtx()
+		}
+		r.stream.mu.Lock()
+		finished := r.stream.eof || r.stream.err != nil
+		r.stream.mu.Unlock()
+		r.session.removeStream(r.stream.id)
+		if !finished {
+			r.stream.abort(cause)
+			r.session.sendResetAsync(r.stream.id, code)
+		}
+	})
+}
+
+func (r *streamBodyReader) Close() error {
+	r.abortAndReset(io.EOF, "CANCELED")
+	return nil
+}

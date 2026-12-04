@@ -70,7 +70,16 @@ func (s *Shell) viewHostSwitcherSheet(c *ui.Context, snap state.Snapshot) {
 				if snap.ActiveHost != nil {
 					ah := snap.ActiveHost
 					sub := ah.PrimaryURL
-					if snap.ActiveVia == "fallback" && ah.TailscaleURL != "" {
+					if sub == "" {
+						sub = ah.RelayURL
+					}
+					if snap.ActiveVia == "relay" || ah.Mode == config.HostModeRelay {
+						if snap.ActiveEndpoint != "" {
+							sub = snap.ActiveEndpoint
+						} else if ah.RelayURL != "" {
+							sub = ah.RelayURL
+						}
+					} else if snap.ActiveVia == "fallback" && ah.TailscaleURL != "" {
 						sub = ah.TailscaleURL
 					}
 					components.SectionCard(c, ah.Name, sub, func() {
@@ -159,6 +168,9 @@ func (s *Shell) viewHostSwitcherSheet(c *ui.Context, snap state.Snapshot) {
 											}
 											if host.TailscaleURL != "" {
 												components.StatusPill(c, i18n.T("switcher.tailscale_ready"), components.ToneInfo)
+											}
+											if host.HasRelayConfig() {
+												components.StatusPill(c, i18n.T("switcher.relay_ready"), components.ToneInfo)
 											}
 										})
 									})

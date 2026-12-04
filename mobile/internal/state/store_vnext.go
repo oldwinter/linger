@@ -40,27 +40,37 @@ func (s *AppStore) ProbeSavedHost(ctx context.Context, hostID string) HostProbeR
 	defer cancel()
 
 	token, _ := s.cfg.LoadSecret(hostID)
+	noisePriv, _ := s.cfg.LoadNoisePrivateKey(hostID)
 	mode := api.AuthModeCompanion
-	if prof.Mode == config.HostModeDirect {
+	switch prof.Mode {
+	case config.HostModeDirect:
 		mode = api.AuthModeDirect
+	case config.HostModeRelay:
+		mode = api.AuthModeRelay
 	}
 	client, err := api.NewClient(api.ClientConfig{
-		BaseURL:        prof.PrimaryURL,
-		FallbackURL:    prof.TailscaleURL,
-		Mode:           mode,
-		Token:          token,
-		TLSFingerprint: prof.TLSFingerprint,
-		AllowPlainHTTP: prof.AllowPlainHTTP,
-		Timeout:        3 * time.Second,
+		BaseURL:         prof.PrimaryURL,
+		FallbackURL:     prof.TailscaleURL,
+		RelayURL:        prof.RelayURL,
+		RelayURLs:       prof.RelayURLs,
+		LANNoiseURLs:    prof.LANNoiseURLs,
+		HostPublicKey:   prof.HostPublicKey,
+		PhonePrivateKey: noisePriv,
+		PreferredRoute:  prof.EffectivePreferredRoute(),
+		Mode:            mode,
+		Token:           token,
+		TLSFingerprint:  prof.TLSFingerprint,
+		AllowPlainHTTP:  prof.AllowPlainHTTP,
+		Timeout:         3 * time.Second,
 	})
 	if err != nil {
 		res.Error = api.PresentError(err)
 		s.storeHostProbe(res)
 		return res
 	}
-	defer client.CloseIdleConnections()
+	defer func() { _ = client.Close() }()
 
-	if prof.TailscaleURL != "" {
+	if prof.TailscaleURL != "" || prof.HasRelayConfig() || prof.Mode == config.HostModeRelay {
 		probeRes, pErr := client.ProbeAndSelectEndpoint(probeCtx, discovery.DefaultLANProbeTimeout)
 		if pErr != nil {
 			res.Error = api.PresentError(pErr)

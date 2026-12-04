@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/discovery"
+	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
 
 const (
@@ -38,6 +39,7 @@ const (
 	AuthModeNone      AuthMode = "none"
 	AuthModeCompanion AuthMode = "companion"
 	AuthModeDirect    AuthMode = "direct"
+	AuthModeRelay     AuthMode = "relay"
 )
 
 var (
@@ -215,33 +217,48 @@ func (e *APIError) IsConflict() bool {
 
 // ClientConfig configures a unified Linger Mobile API client.
 type ClientConfig struct {
-	BaseURL        string
-	FallbackURL    string
-	Mode           AuthMode
-	Token          string
-	TLSFingerprint string
-	AllowPlainHTTP bool
-	Timeout        time.Duration
-	OnTokenChanged func(newToken string)
+	BaseURL         string
+	FallbackURL     string
+	RelayURL        string
+	RelayURLs       []string
+	LANNoiseURLs    []string
+	HostPublicKey   string
+	PhonePrivateKey []byte
+	PreferredRoute  string
+	Mode            AuthMode
+	Token           string
+	TLSFingerprint  string
+	AllowPlainHTTP  bool
+	Timeout         time.Duration
+	OnTokenChanged  func(newToken string)
+	OnRouteChanged  func(via, endpoint string)
+	OnRelayWelcome  func(relaytransport.WelcomePayload)
+	OnRelayApproved func()
 }
 
-// Client is a thread-safe HTTP/SSE client for Companion Gateway and TeamHub.
+// Client is a thread-safe HTTP/SSE client for Companion Gateway, Direct TeamHub,
+// and Noise_XK E2EE Relay Mobile Gateway sessions.
 type Client struct {
 	mu             sync.RWMutex
 	baseURL        string
 	primaryURL     string
 	fallbackURL    string
+	relayURL       string
+	preferredRoute string
 	activeVia      string
+	activeEndpoint string
 	mode           AuthMode
 	token          string
 	tlsFingerprint string
 	allowPlainHTTP bool
 	onTokenChanged func(string)
+	onRouteChanged func(via, endpoint string)
 	lastRTT        time.Duration
 
-	transport *http.Transport
-	http      *http.Client
-	sseHTTP   *http.Client
+	transport      *http.Transport
+	relayTransport *relaytransport.Transport
+	http           *http.Client
+	sseHTTP        *http.Client
 }
 
 // VerifySPKIPin returns a tls.Config.VerifyPeerCertificate verifier that checks
@@ -269,14 +286,14 @@ func VerifySPKIPin(expectedFP string) func(rawCerts [][]byte, verifiedChains [][
 	}
 }
 
-// NewClient constructs a configured API client.
+// NewClient constructs a configured API client supporting Companion/Direct HTTP
+// and optional Noise_XK E2EE Relay failover.
 func NewClient(cfg ClientConfig) (*Client, error) {
 	primary := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
-	if primary == "" {
-		return nil, errors.New("api: base URL is required")
-	}
-	if err := validateEndpointPolicy(primary, cfg.AllowPlainHTTP); err != nil {
-		return nil, err
+	if primary != "" {
+		if err := validateEndpointPolicy(primary, cfg.AllowPlainHTTP); err != nil {
+			return nil, err
+		}
 	}
 	fallback := strings.TrimRight(strings.TrimSpace(cfg.FallbackURL), "/")
 	if fallback != "" {
@@ -290,6 +307,14 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		}
 	}
 
+	relayTr, relayPrimaryURL, err := buildRelayTransport(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if primary == "" && relayTr == nil {
+		return nil, errors.New("api: base URL is required")
+	}
+
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = 20 * time.Second
@@ -298,22 +323,44 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 
 	mode := cfg.Mode
 	if mode == "" {
-		mode = AuthModeNone
+		if primary == "" && relayTr != nil {
+			mode = AuthModeRelay
+		} else {
+			mode = AuthModeNone
+		}
 	}
-	return &Client{
-		baseURL:        primary,
+	baseURL := primary
+	activeVia := "primary"
+	activeEndpoint := primary
+	if baseURL == "" || mode == AuthModeRelay {
+		if baseURL == "" {
+			baseURL = "https://mobile.invalid"
+		}
+		activeVia = "relay"
+		activeEndpoint = relayPrimaryURL
+	}
+
+	c := &Client{
+		baseURL:        baseURL,
 		primaryURL:     primary,
 		fallbackURL:    fallback,
-		activeVia:      "primary",
+		relayURL:       relayPrimaryURL,
+		preferredRoute: relaytransport.NormalizePreferredRoute(cfg.PreferredRoute),
+		activeVia:      activeVia,
+		activeEndpoint: activeEndpoint,
 		mode:           mode,
 		token:          cfg.Token,
 		tlsFingerprint: cfg.TLSFingerprint,
 		allowPlainHTTP: cfg.AllowPlainHTTP,
 		onTokenChanged: cfg.OnTokenChanged,
+		onRouteChanged: cfg.OnRouteChanged,
 		transport:      transport,
-		http:           &http.Client{Transport: transport, Timeout: timeout, CheckRedirect: disallowRedirects},
-		sseHTTP:        &http.Client{Transport: transport, CheckRedirect: disallowRedirects},
-	}, nil
+		relayTransport: relayTr,
+	}
+	rt := &clientRoundTripper{client: c}
+	c.http = &http.Client{Transport: rt, Timeout: timeout, CheckRedirect: disallowRedirects}
+	c.sseHTTP = &http.Client{Transport: rt, CheckRedirect: disallowRedirects}
+	return c, nil
 }
 
 func disallowRedirects(*http.Request, []*http.Request) error {
@@ -397,6 +444,15 @@ func (c *Client) CloseIdleConnections() {
 	c.transport.CloseIdleConnections()
 }
 
+// Close releases idle HTTP connections and terminates any live Noise_XK Relay session.
+func (c *Client) Close() error {
+	c.transport.CloseIdleConnections()
+	if c.relayTransport != nil {
+		return c.relayTransport.Close()
+	}
+	return nil
+}
+
 type authRoundTripper struct {
 	client *Client
 	base   http.RoundTripper
@@ -413,7 +469,15 @@ func (a *authRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 	token := a.client.token
 	baseURL := a.client.baseURL
 	allowPlain := a.client.allowPlainHTTP
+	usingRelay := a.client.useRelayTransportLocked()
 	a.client.mu.RUnlock()
+
+	if usingRelay {
+		// Noise_XK sessions authenticate via the phone's static key, not headers.
+		cloned.Header.Del("Authorization")
+		cloned.Header.Del("Cookie")
+		return a.base.RoundTrip(cloned)
+	}
 
 	if cloned.URL != nil && strings.EqualFold(cloned.URL.Scheme, "http") && !allowPlain {
 		return nil, fmt.Errorf("%w (%s)", ErrPlainHTTPDisallowed, cloned.URL.String())
@@ -435,11 +499,11 @@ func (a *authRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 }
 
 // AuthenticatedHTTPClient returns an *http.Client sharing this client's
-// SPKI-pinned TLS transport and injecting live auth headers ONLY on same-origin
-// requests (for ui/netimage authenticated image loading).
+// SPKI-pinned TLS transport (or Noise_XK E2EE Relay transport when active) and
+// injecting live auth headers ONLY on same-origin requests.
 func (c *Client) AuthenticatedHTTPClient() *http.Client {
 	return &http.Client{
-		Transport: &authRoundTripper{client: c, base: c.transport},
+		Transport: &authRoundTripper{client: c, base: &clientRoundTripper{client: c}},
 		Timeout:   20 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
@@ -527,67 +591,11 @@ func (c *Client) TLSFingerprint() string {
 	return c.tlsFingerprint
 }
 
-// ProbeAndSelectEndpoint tests primary LAN URL first (1.5s timeout) and
-// switches automatically to FallbackURL (Tailscale) if primary is unreachable.
+// ProbeAndSelectEndpoint runs 3-tier transport selection: LAN direct ("primary")
+// -> Tailscale ("fallback") -> Noise_XK E2EE Relay ("relay"), respecting
+// PreferredRoute when pinned to one tier.
 func (c *Client) ProbeAndSelectEndpoint(ctx context.Context, lanTimeout time.Duration) (discovery.ReachableResult, error) {
-	c.mu.RLock()
-	primary := c.primaryURL
-	fallback := c.fallbackURL
-	fp := c.tlsFingerprint
-	allowHTTP := c.allowPlainHTTP
-	mode := c.mode
-	c.mu.RUnlock()
-
-	lanTarget := &discovery.EndpointTarget{
-		URL:            primary,
-		TLS:            strings.HasPrefix(primary, "https://"),
-		TLSFingerprint: fp,
-		AllowPlainHTTP: allowHTTP,
-		Via:            "primary",
-	}
-	var tsTarget *discovery.EndpointTarget
-	if fallback != "" {
-		tsTarget = &discovery.EndpointTarget{
-			URL:            fallback,
-			TLS:            strings.HasPrefix(fallback, "https://"),
-			TLSFingerprint: fp,
-			AllowPlainHTTP: allowHTTP,
-			Via:            "fallback",
-		}
-	}
-
-	probePath := "/companion/v1/info"
-	if mode == AuthModeDirect {
-		probePath = "/v0/session"
-	}
-
-	res, err := discovery.ResolveReachableEndpoint(ctx, lanTarget, tsTarget, func(pCtx context.Context, target discovery.EndpointTarget) error {
-		req, err := c.buildRequest(pCtx, http.MethodGet, target.URL+probePath, nil, nil)
-		if err != nil {
-			return err
-		}
-		resp, err := c.http.Do(req)
-		if err != nil {
-			return err
-		}
-		defer resp.Body.Close()
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
-		// Any valid HTTP response (even 401 on /v0/session) proves reachability + TLS pin match.
-		if resp.StatusCode >= 500 {
-			return fmt.Errorf("probe status %d", resp.StatusCode)
-		}
-		return nil
-	}, lanTimeout)
-	if err != nil {
-		return discovery.ReachableResult{}, err
-	}
-
-	c.mu.Lock()
-	c.baseURL = res.Target.URL
-	c.activeVia = res.Target.Via
-	c.lastRTT = res.RTT
-	c.mu.Unlock()
-	return res, nil
+	return c.probeThreeTier(ctx, lanTimeout)
 }
 
 func (c *Client) buildRequest(ctx context.Context, method, fullURL string, body io.Reader, extraHeaders map[string]string) (*http.Request, error) {

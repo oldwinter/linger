@@ -55,6 +55,9 @@ type Hub struct {
 	editHostID        string
 	editHostName      string
 	editHostTailscale string
+	editHostRelay     string
+	editHostPubKey    string
+	editHostRouteIdx  int
 	editHostErr       string
 
 	// PIN + TOFU verification Sheet state
@@ -308,7 +311,17 @@ func (h *Hub) viewConnectionOverviewCard(c *ui.Context, snap state.Snapshot) {
 		title = snap.ActiveHost.Name
 		hostName = snap.ActiveHost.Name
 		subtitle = snap.ActiveHost.PrimaryURL
-		if snap.ActiveVia == "fallback" && snap.ActiveHost.TailscaleURL != "" {
+		if subtitle == "" {
+			subtitle = snap.ActiveHost.RelayURL
+		}
+		switch {
+		case snap.ActiveVia == "relay" || snap.ActiveHost.Mode == config.HostModeRelay:
+			ep := snap.ActiveEndpoint
+			if ep == "" {
+				ep = snap.ActiveHost.RelayURL
+			}
+			subtitle = ep + i18n.T("connect.relay_failover")
+		case snap.ActiveVia == "fallback" && snap.ActiveHost.TailscaleURL != "":
 			subtitle = snap.ActiveHost.TailscaleURL + i18n.T("connect.tailscale_failover")
 		}
 	}
@@ -351,11 +364,16 @@ func (h *Hub) viewConnectionOverviewCard(c *ui.Context, snap state.Snapshot) {
 
 		ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
 			modeLabel := i18n.T("connect.mode.companion")
-			if snap.ActiveHost.Mode == config.HostModeDirect {
+			switch snap.ActiveHost.Mode {
+			case config.HostModeDirect:
 				modeLabel = i18n.T("connect.mode.direct")
+			case config.HostModeRelay:
+				modeLabel = i18n.T("connect.mode.relay")
 			}
 			components.StatusPill(c, modeLabel, components.ToneInfo)
-			if tlsPinned {
+			if snap.RelayEncrypted || snap.ActiveHost.Mode == config.HostModeRelay {
+				components.StatusDotPill(c, i18n.T("connect.relay_noise_badge"), components.ToneSuccess)
+			} else if tlsPinned {
 				if sf, err := discovery.ShortFingerprint(snap.ActiveHost.TLSFingerprint); err == nil {
 					components.StatusDotPill(c, i18n.Tf("connect.pin_short", map[string]any{"pin": sf[:9]}), components.ToneSuccess)
 				}
@@ -370,6 +388,9 @@ func (h *Hub) viewConnectionOverviewCard(c *ui.Context, snap state.Snapshot) {
 				return components.ToneNeutral
 			}())
 		})
+		if snap.RelayPendingCode != "" {
+			components.StatusBanner(c, components.ToneInfo, i18n.Tf("connect.relay_pending_code", map[string]any{"code": snap.RelayPendingCode}), "", nil)
+		}
 		if snap.CompanionStatus != nil {
 			ver := snap.CompanionStatus.DesktopVersion
 			if ver != "" && ver[0] >= '0' && ver[0] <= '9' {
@@ -456,9 +477,15 @@ func (h *Hub) viewSavedHosts(c *ui.Context, snap state.Snapshot, busy bool) {
 									components.StatusDotPill(c, i18n.T("common.active"), components.ToneSuccess)
 								}
 							})
-							ui.Text(c, host.PrimaryURL).FontSize(12).TextColor(t.TextMuted).MaxLines(1)
+							hostURL := host.PrimaryURL
+							if hostURL == "" {
+								hostURL = host.RelayURL
+							}
+							ui.Text(c, hostURL).FontSize(12).TextColor(t.TextMuted).MaxLines(1)
 							ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
-								if host.TLS && host.TLSFingerprint != "" {
+								if host.Mode == config.HostModeRelay {
+									components.StatusDotPill(c, i18n.T("connect.relay_noise_badge"), components.ToneSuccess)
+								} else if host.TLS && host.TLSFingerprint != "" {
 									components.StatusDotPill(c, i18n.T("conn.badge.tls_pinned"), components.ToneSuccess)
 								} else if !host.TLS {
 									components.StatusDotPill(c, i18n.T("conn.badge.plain_http"), components.ToneWarning)
@@ -476,6 +503,9 @@ func (h *Hub) viewSavedHosts(c *ui.Context, snap state.Snapshot, busy bool) {
 								}
 								if host.TailscaleURL != "" {
 									components.StatusPill(c, i18n.T("switcher.tailscale_ready"), components.ToneInfo)
+								}
+								if host.HasRelayConfig() && host.Mode != config.HostModeRelay {
+									components.StatusPill(c, i18n.T("switcher.relay_ready"), components.ToneInfo)
 								}
 							})
 						})
@@ -602,9 +632,24 @@ func (h *Hub) viewPairDesktop(c *ui.Context, snap state.Snapshot, busy bool) {
 			components.InsetDivider(c, 0)
 			components.FormField(c, i18n.T("connect.pairing_uri_label"), i18n.T("connect.pairing_uri_placeholder"), &h.pairURI, false)
 
-			// Live parsed preview + ShortFingerprint display.
+			// Live parsed preview + ShortFingerprint / Noise_XK Relay preview.
 			if trimmed := strings.TrimSpace(h.pairURI); trimmed != "" {
-				if parsed, err := discovery.ParsePairingURI(trimmed); err == nil {
+				if discovery.IsRelayPairingURI(trimmed) {
+					if relayParsed, err := discovery.ParseRelayPairingURI(trimmed); err == nil {
+						ep := ""
+						if relays := relayParsed.RelayURLs(); len(relays) > 0 {
+							ep = relays[0]
+						} else if len(relayParsed.LAN) > 0 {
+							ep = relayParsed.LAN[0]
+						}
+						ui.Column(c).FillWidth().Padding(8, 10).Radius(10).Background(ex.MutedBg).Gap(4).Children(func() {
+							ui.Text(c, i18n.Tf("connect.relay_parsed_host", map[string]any{"name": relayParsed.Name, "endpoint": ep})).FontSize(12).FontWeight(600).TextColor(t.Text)
+							components.StatusPill(c, i18n.T("connect.relay_noise_badge"), components.ToneSuccess)
+						})
+					} else {
+						ui.Text(c, api.PresentError(err)).FontSize(12).TextColor(t.Danger)
+					}
+				} else if parsed, err := discovery.ParsePairingURI(trimmed); err == nil {
 					shortFP := i18n.T("connect.plain_http_no_pin")
 					tone := components.ToneWarning
 					if parsed.TLS {
@@ -684,6 +729,9 @@ func (h *Hub) viewHostActionSheet(c *ui.Context, snap state.Snapshot) {
 				h.editHostID = host.ID
 				h.editHostName = host.Name
 				h.editHostTailscale = host.TailscaleURL
+				h.editHostRelay = host.RelayURL
+				h.editHostPubKey = host.HostPublicKey
+				h.editHostRouteIdx = routePrefToIndex(host.EffectivePreferredRoute())
 				h.editHostErr = ""
 				h.editHostOpen = true
 				h.mu.Unlock()
@@ -750,12 +798,25 @@ func (h *Hub) viewEditHostSheet(c *ui.Context) {
 				}
 				components.FormField(c, i18n.T("connect.edit_host_name_label"), i18n.T("connect.edit_host_name_placeholder"), &h.editHostName, false)
 				components.FormField(c, i18n.T("connect.edit_host_tailscale_label"), i18n.T("connect.edit_host_tailscale_placeholder"), &h.editHostTailscale, false)
+				components.FormField(c, i18n.T("connect.edit_host_relay_label"), i18n.T("connect.edit_host_relay_placeholder"), &h.editHostRelay, false)
+				components.FormField(c, i18n.T("connect.edit_host_pubkey_label"), i18n.T("connect.edit_host_pubkey_placeholder"), &h.editHostPubKey, false)
+				ui.Text(c, i18n.T("connect.route_pref_label")).FontSize(12).FontWeight(600).TextColor(t.TextMuted)
+				components.SegmentedControl(c, &h.editHostRouteIdx,
+					i18n.T("connect.route_auto"),
+					i18n.T("connect.route_lan"),
+					i18n.T("connect.route_tailscale"),
+					i18n.T("connect.route_relay"),
+				)
 
 				ui.Row(c).FillWidth().Gap(8).Children(func() {
 					saveBtn := components.PrimaryTouchButton(c, i18n.T("common.save"), strings.TrimSpace(h.editHostName) == "")
 					saveBtn.Grow(1).Basis(0)
 					if saveBtn.Clicked() {
 						if err := h.store.UpdateSavedHostMeta(hostID, h.editHostName, h.editHostTailscale); err != nil {
+							h.mu.Lock()
+							h.editHostErr = err.Error()
+							h.mu.Unlock()
+						} else if err := h.store.UpdateSavedHostRelay(hostID, h.editHostRelay, h.editHostPubKey, indexToRoutePref(h.editHostRouteIdx)); err != nil {
 							h.mu.Lock()
 							h.editHostErr = err.Error()
 							h.mu.Unlock()
@@ -1285,4 +1346,30 @@ func (h *Hub) unpairAsync(hostID string) {
 			h.mu.Unlock()
 		})
 	}()
+}
+
+func routePrefToIndex(pref string) int {
+	switch config.NormalizeRoutePreference(pref) {
+	case config.RoutePreferenceLAN:
+		return 1
+	case config.RoutePreferenceTailscale:
+		return 2
+	case config.RoutePreferenceRelay:
+		return 3
+	default:
+		return 0
+	}
+}
+
+func indexToRoutePref(idx int) string {
+	switch idx {
+	case 1:
+		return config.RoutePreferenceLAN
+	case 2:
+		return config.RoutePreferenceTailscale
+	case 3:
+		return config.RoutePreferenceRelay
+	default:
+		return config.RoutePreferenceAuto
+	}
 }

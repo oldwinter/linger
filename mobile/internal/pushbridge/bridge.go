@@ -1,0 +1,473 @@
+// Package pushbridge connects native APNs/FCM push registration (via MyGo's
+// push plugin) and Expo Push Tokens to TeamHub's Push Service grant lifecycle
+// (`POST /v1/push/grants`, `PUT /v0/me/phone/push-grant`, and
+// `PUT /v0/me/phone/push-preferences`).
+package pushbridge
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/relaytransport"
+)
+
+// FirebaseConfig carries optional runtime Firebase Messaging credentials for Android.
+type FirebaseConfig struct {
+	ProjectID string
+	AppID     string
+	APIKey    string
+	SenderID  string
+}
+
+// TokenKind classifies a device push registration token.
+type TokenKind string
+
+// Supported device push token classifications.
+const (
+	TokenKindUnknown TokenKind = "unknown"
+	TokenKindExpo    TokenKind = "expo"
+	TokenKindAPNs    TokenKind = "apns"
+	TokenKindFCM     TokenKind = "fcm"
+)
+
+var (
+	expoTokenRE = regexp.MustCompile(`^Expo(nent)?PushToken\[[A-Za-z0-9_\-]{8,128}\]$`)
+	apnsHexRE   = regexp.MustCompile(`^[0-9a-fA-F]{64,256}$`)
+	hostIDRE    = regexp.MustCompile(`^[0-9a-f]{32}$`)
+)
+
+// ErrTokenNotExpo indicates a native APNs/FCM token requires an Expo token bridge
+// or an explicit ExpoPushToken before requesting a Push Service grant.
+var ErrTokenNotExpo = errors.New("pushbridge: native push token requires Expo push token bridge")
+
+// ErrMissingHostID indicates the host profile has no pinned Noise_XK host ID yet.
+var ErrMissingHostID = errors.New("pushbridge: host has no relay host ID")
+
+// PushHandle identifies the content-free alert handle delivered by Push Service.
+type PushHandle struct {
+	Kind    string `json:"kind"`
+	HostID  string `json:"host_id"`
+	RoomID  string `json:"room_id"`
+	EventID string `json:"event_id"`
+}
+
+// Provider abstracts native OS push notification registration and callbacks.
+type Provider interface {
+	Configure(ctx context.Context, cfg FirebaseConfig) error
+	Register(ctx context.Context) (string, error)
+	OnToken(fn func(token string)) (off func())
+	OnMessage(fn func(data []byte)) (off func())
+	OnOpened(fn func(data []byte)) (off func())
+}
+
+// TokenExchanger optionally exchanges a native APNs or FCM token for an
+// ExpoPushToken[...] accepted by the Relay Push Service.
+type TokenExchanger func(ctx context.Context, kind TokenKind, rawToken string) (string, error)
+
+// Status describes the current sanitized push registration state (never contains
+// raw push tokens or sealed grants).
+type Status struct {
+	Enabled        bool
+	Supported      bool
+	GrantActive    bool
+	TokenKind      TokenKind
+	TokenPreview   string
+	ServiceURL     string
+	GrantExpiresAt string
+	LastError      string
+}
+
+// ClassifyToken identifies whether raw is an Expo Push Token, APNs hex token,
+// or FCM registration token.
+func ClassifyToken(raw string) TokenKind {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return TokenKindUnknown
+	}
+	if expoTokenRE.MatchString(trimmed) {
+		return TokenKindExpo
+	}
+	if apnsHexRE.MatchString(trimmed) {
+		return TokenKindAPNs
+	}
+	return TokenKindFCM
+}
+
+// MaskToken returns a short, non-sensitive display preview of a push token.
+func MaskToken(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if len(trimmed) <= 10 {
+		return "••••"
+	}
+	return trimmed[:4] + "…" + trimmed[len(trimmed)-4:]
+}
+
+// MapPushLanguage maps a mobile UI locale string onto Push Service alert languages.
+func MapPushLanguage(locale string) string {
+	lower := strings.ToLower(strings.TrimSpace(locale))
+	if strings.HasPrefix(lower, "zh") {
+		return "zh-CN"
+	}
+	return "en"
+}
+
+// ParsePushHandle extracts a PushHandle from either a flat JSON payload (FCM /
+// custom data) or an APNs payload nesting custom fields under "data".
+func ParsePushHandle(raw []byte) (PushHandle, bool) {
+	if len(raw) == 0 {
+		return PushHandle{}, false
+	}
+	var top map[string]any
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return PushHandle{}, false
+	}
+	extract := func(m map[string]any) PushHandle {
+		str := func(key string) string {
+			v, _ := m[key].(string)
+			return strings.TrimSpace(v)
+		}
+		return PushHandle{
+			Kind:    str("kind"),
+			HostID:  str("host_id"),
+			RoomID:  str("room_id"),
+			EventID: str("event_id"),
+		}
+	}
+	h := extract(top)
+	if h.Kind == "" && h.RoomID == "" && h.EventID == "" {
+		if nested, ok := top["data"].(map[string]any); ok {
+			h = extract(nested)
+		}
+	}
+	if h.Kind == "" && h.RoomID == "" && h.EventID == "" {
+		return PushHandle{}, false
+	}
+	return h, true
+}
+
+// Manager coordinates native push token registration, Push Service grant sealing,
+// and TeamHub push-grant/push-preferences synchronization.
+type Manager struct {
+	cfg        *config.Store
+	provider   Provider
+	httpClient *http.Client
+	exchanger  TokenExchanger
+
+	mu        sync.RWMutex
+	started   bool
+	unsubs    []func()
+	status    Status
+	supported bool
+}
+
+// Options configures a pushbridge Manager.
+type Options struct {
+	ConfigStore *config.Store
+	Provider    Provider
+	HTTPClient  *http.Client
+	Exchanger   TokenExchanger
+}
+
+// NewManager creates a Push Bridge Manager backed by cfgStore and provider.
+func NewManager(opts Options) *Manager {
+	prov := opts.Provider
+	if prov == nil {
+		prov = MyGoProvider{}
+	}
+	httpClient := opts.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 15 * time.Second}
+	}
+	m := &Manager{
+		cfg:        opts.ConfigStore,
+		provider:   prov,
+		httpClient: httpClient,
+		exchanger:  opts.Exchanger,
+		supported:  true,
+	}
+	m.refreshTokenStatusLocked()
+	return m
+}
+
+func (m *Manager) refreshTokenStatusLocked() {
+	if m.cfg == nil {
+		return
+	}
+	if tok, err := m.cfg.LoadDevicePushToken(); err == nil && tok != "" {
+		m.status.TokenKind = ClassifyToken(tok)
+		m.status.TokenPreview = MaskToken(tok)
+	} else {
+		m.status.TokenKind = TokenKindUnknown
+		m.status.TokenPreview = ""
+	}
+	m.status.Supported = m.supported || m.status.TokenPreview != ""
+}
+
+// Status returns a sanitized snapshot of current push registration state.
+func (m *Manager) Status() Status {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.status
+}
+
+// Start attaches OS token rotation, foreground message, and notification tap
+// listeners once.
+func (m *Manager) Start(onToken func(token string), onMessage func(PushHandle), onOpened func(PushHandle)) {
+	m.mu.Lock()
+	if m.started {
+		m.mu.Unlock()
+		return
+	}
+	m.started = true
+	prov := m.provider
+	m.mu.Unlock()
+
+	if prov == nil {
+		return
+	}
+	offToken := prov.OnToken(func(tok string) {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			return
+		}
+		if m.cfg != nil {
+			_ = m.cfg.SaveDevicePushToken(tok)
+		}
+		m.mu.Lock()
+		m.supported = true
+		m.refreshTokenStatusLocked()
+		m.mu.Unlock()
+		if onToken != nil {
+			onToken(tok)
+		}
+	})
+	offMsg := prov.OnMessage(func(data []byte) {
+		if h, ok := ParsePushHandle(data); ok && onMessage != nil {
+			onMessage(h)
+		}
+	})
+	offOpen := prov.OnOpened(func(data []byte) {
+		if h, ok := ParsePushHandle(data); ok && onOpened != nil {
+			onOpened(h)
+		}
+	})
+
+	m.mu.Lock()
+	m.unsubs = append(m.unsubs, offToken, offMsg, offOpen)
+	m.mu.Unlock()
+}
+
+// Close unsubscribes all native push provider listeners.
+func (m *Manager) Close() {
+	m.mu.Lock()
+	unsubs := m.unsubs
+	m.unsubs = nil
+	m.started = false
+	m.mu.Unlock()
+	for _, off := range unsubs {
+		if off != nil {
+			off()
+		}
+	}
+}
+
+// RegisterDevice requests OS notification permission and acquires a fresh
+// APNs/FCM device push token, storing it strictly in SecretsBackend.
+func (m *Manager) RegisterDevice(ctx context.Context, firebase *FirebaseConfig) (string, error) {
+	if m.provider == nil {
+		return "", errors.ErrUnsupported
+	}
+	if firebase != nil && strings.TrimSpace(firebase.ProjectID) != "" {
+		if err := m.provider.Configure(ctx, *firebase); err != nil && !errors.Is(err, errors.ErrUnsupported) {
+			return "", err
+		}
+	}
+	tok, err := m.provider.Register(ctx)
+	if err != nil {
+		if errors.Is(err, errors.ErrUnsupported) {
+			m.mu.Lock()
+			m.supported = false
+			m.refreshTokenStatusLocked()
+			m.mu.Unlock()
+		}
+		return "", err
+	}
+	tok = strings.TrimSpace(tok)
+	if tok == "" {
+		return "", errors.New("pushbridge: empty push token returned by OS")
+	}
+	if m.cfg != nil {
+		if err := m.cfg.SaveDevicePushToken(tok); err != nil {
+			return "", err
+		}
+	}
+	m.mu.Lock()
+	m.supported = true
+	m.refreshTokenStatusLocked()
+	m.mu.Unlock()
+	return tok, nil
+}
+
+// SaveToken persists an externally obtained push token (for example an
+// ExpoPushToken[...] bridge token) in SecretsBackend.
+func (m *Manager) SaveToken(token string) error {
+	trimmed := strings.TrimSpace(token)
+	if m.cfg != nil {
+		if err := m.cfg.SaveDevicePushToken(trimmed); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
+	m.refreshTokenStatusLocked()
+	m.mu.Unlock()
+	return nil
+}
+
+// ResolveHostID returns the 32-char lowercase hex Relay Host ID for host.
+func ResolveHostID(host config.HostProfile) string {
+	id := strings.ToLower(strings.TrimSpace(host.RelayHostID))
+	if hostIDRE.MatchString(id) {
+		return id
+	}
+	if strings.TrimSpace(host.HostPublicKey) != "" {
+		if pub, err := relaytransport.ParseKey(host.HostPublicKey); err == nil {
+			return relaytransport.HostIDOf(pub)
+		}
+	}
+	return ""
+}
+
+// SyncHostGrant seals a push grant for host with the Push Service and registers
+// it on TeamHub via `PUT /v0/me/phone/push-grant` + `PUT /v0/me/phone/push-preferences`.
+// When host.PushEnabled is false, any active grant is revoked instead.
+func (m *Manager) SyncHostGrant(ctx context.Context, client *api.Client, host config.HostProfile, locale string) (Status, error) {
+	if client == nil {
+		return m.Status(), errors.New("pushbridge: API client is nil")
+	}
+	serviceURL := strings.TrimRight(strings.TrimSpace(host.PushServiceURL), "/")
+	if serviceURL == "" {
+		serviceURL = api.DefaultPushServiceURL
+	}
+
+	if !host.PushEnabled {
+		_ = client.DeletePhonePushGrant(ctx)
+		if m.cfg != nil {
+			_ = m.cfg.DeletePushGrant(host.ID)
+		}
+		m.mu.Lock()
+		m.status.Enabled = false
+		m.status.GrantActive = false
+		m.status.GrantExpiresAt = ""
+		m.status.ServiceURL = serviceURL
+		m.status.LastError = ""
+		m.refreshTokenStatusLocked()
+		st := m.status
+		m.mu.Unlock()
+		return st, nil
+	}
+
+	hostID := ResolveHostID(host)
+	if hostID == "" {
+		return m.recordError(serviceURL, true, ErrMissingHostID), ErrMissingHostID
+	}
+
+	rawToken := ""
+	if m.cfg != nil {
+		rawToken, _ = m.cfg.LoadDevicePushToken()
+	}
+	if rawToken == "" {
+		if regTok, err := m.RegisterDevice(ctx, nil); err == nil && regTok != "" {
+			rawToken = regTok
+		}
+	}
+	if rawToken == "" {
+		err := errors.New("pushbridge: no device push token available")
+		return m.recordError(serviceURL, true, err), err
+	}
+
+	kind := ClassifyToken(rawToken)
+	expoToken := rawToken
+	if kind != TokenKindExpo {
+		if m.exchanger == nil {
+			return m.recordError(serviceURL, true, ErrTokenNotExpo), ErrTokenNotExpo
+		}
+		exchanged, err := m.exchanger(ctx, kind, rawToken)
+		if err != nil {
+			return m.recordError(serviceURL, true, err), err
+		}
+		if ClassifyToken(exchanged) != TokenKindExpo {
+			err := fmt.Errorf("%w: exchanger returned non-Expo token", ErrTokenNotExpo)
+			return m.recordError(serviceURL, true, err), err
+		}
+		expoToken = exchanged
+	}
+
+	grantResp, err := api.RequestPushGrant(ctx, m.httpClient, serviceURL, expoToken, hostID, MapPushLanguage(locale))
+	if err != nil {
+		return m.recordError(serviceURL, true, err), err
+	}
+	if err := client.PutPhonePushGrant(ctx, grantResp.Grant, serviceURL); err != nil {
+		return m.recordError(serviceURL, true, err), err
+	}
+	prefs := api.PushPreferences{
+		Replies:    host.PushRepliesEnabled(),
+		Decisions:  host.PushDecisionsEnabled(),
+		WhenActive: host.PushWhenActive,
+	}
+	if err := client.PutPhonePushPreferences(ctx, prefs); err != nil {
+		return m.recordError(serviceURL, true, err), err
+	}
+	if m.cfg != nil {
+		_ = m.cfg.SavePushGrant(host.ID, grantResp.Grant)
+	}
+
+	m.mu.Lock()
+	m.status.Enabled = true
+	m.status.GrantActive = true
+	m.status.ServiceURL = serviceURL
+	m.status.GrantExpiresAt = grantResp.ExpiresAt
+	m.status.LastError = ""
+	m.refreshTokenStatusLocked()
+	st := m.status
+	m.mu.Unlock()
+	return st, nil
+}
+
+// SyncHostPreferences updates only TeamHub's per-phone push switches without
+// re-requesting a Push Service grant.
+func (m *Manager) SyncHostPreferences(ctx context.Context, client *api.Client, host config.HostProfile) error {
+	if client == nil {
+		return errors.New("pushbridge: API client is nil")
+	}
+	return client.PutPhonePushPreferences(ctx, api.PushPreferences{
+		Replies:    host.PushRepliesEnabled(),
+		Decisions:  host.PushDecisionsEnabled(),
+		WhenActive: host.PushWhenActive,
+	})
+}
+
+func (m *Manager) recordError(serviceURL string, enabled bool, err error) Status {
+	m.mu.Lock()
+	m.status.Enabled = enabled
+	m.status.GrantActive = false
+	m.status.ServiceURL = serviceURL
+	if err != nil {
+		m.status.LastError = err.Error()
+	}
+	m.refreshTokenStatusLocked()
+	st := m.status
+	m.mu.Unlock()
+	return st
+}

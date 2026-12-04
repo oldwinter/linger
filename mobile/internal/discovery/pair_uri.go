@@ -7,12 +7,16 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
 
 const (
@@ -38,6 +42,276 @@ type PairingPayload struct {
 	Code           string
 	Name           string
 	TailscaleHost  string
+	RelayURL       string
+	HostKey        string
+}
+
+// RelayEndpoint describes one Relay node advertised in a Noise_XK pairing URI.
+type RelayEndpoint struct {
+	ID    string `json:"id"`
+	URL   string `json:"url"`
+	Label string `json:"label"`
+}
+
+// RelayPairingPayload represents TeamHub's Noise_XK pairing URI format
+// (`linger://pair?d=<base64url(JSON)>` or `lingerx://pair?d=<base64url(JSON)>`).
+type RelayPairingPayload struct {
+	Version   int             `json:"v"`
+	Name      string          `json:"name"`
+	HostKey   string          `json:"host_key"`
+	Invite    string          `json:"invite"`
+	ExpiresAt string          `json:"expires_at,omitempty"`
+	Relay     string          `json:"relay,omitempty"`
+	Relays    []RelayEndpoint `json:"relays,omitempty"`
+	LAN       []string        `json:"lan,omitempty"`
+}
+
+// PublicKeyBytes decodes the 32-byte X25519 computer static public key.
+func (p RelayPairingPayload) PublicKeyBytes() ([]byte, error) {
+	return relaytransport.ParseKey(p.HostKey)
+}
+
+// HostID returns the 32-char lowercase hex Relay Host ID for this computer.
+func (p RelayPairingPayload) HostID() string {
+	pub, err := p.PublicKeyBytes()
+	if err != nil {
+		return ""
+	}
+	return relaytransport.HostIDOf(pub)
+}
+
+// RelayURLs returns all unique advertised relay WebSocket URLs in priority order.
+func (p RelayPairingPayload) RelayURLs() []string {
+	seen := map[string]struct{}{}
+	var out []string
+	add := func(raw string) {
+		trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if trimmed == "" {
+			return
+		}
+		if _, dup := seen[trimmed]; dup {
+			return
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	for _, r := range p.Relays {
+		add(r.URL)
+	}
+	add(p.Relay)
+	return out
+}
+
+// LANEndpoints returns direct RFC 1918 / loopback LAN Noise WebSocket URLs.
+func (p RelayPairingPayload) LANEndpoints() []string {
+	var out []string
+	for _, raw := range p.LAN {
+		trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if trimmed == "" || isTailscaleHostURL(trimmed) {
+			continue
+		}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+// TailscaleEndpoints returns direct RFC 6598 (100.64.0.0/10) or *.ts.net Noise
+// WebSocket URLs from the pairing payload's lan list.
+func (p RelayPairingPayload) TailscaleEndpoints() []string {
+	var out []string
+	for _, raw := range p.LAN {
+		trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if trimmed != "" && isTailscaleHostURL(trimmed) {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+// Expired reports whether the pairing payload carries an expires_at timestamp
+// that has already elapsed relative to now.
+func (p RelayPairingPayload) Expired(now time.Time) bool {
+	if strings.TrimSpace(p.ExpiresAt) == "" {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339, p.ExpiresAt)
+	if err != nil {
+		return false
+	}
+	return now.After(t)
+}
+
+// IsRelayPairingURI reports whether raw looks like a TeamHub Noise_XK pairing
+// URI (`linger://pair?d=...` or `lingerx://pair?d=...`).
+func IsRelayPairingURI(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	if !strings.EqualFold(u.Scheme, PairingScheme) && !strings.EqualFold(u.Scheme, LegacyPairingScheme) {
+		return false
+	}
+	if !strings.EqualFold(u.Host, PairingHost) || (u.Path != "" && u.Path != "/") {
+		return false
+	}
+	return strings.TrimSpace(u.Query().Get("d")) != ""
+}
+
+// ParseRelayPairingURI parses and validates a TeamHub Noise_XK pairing URI
+// (`linger://pair?d=<base64url(JSON)>` or `lingerx://pair?d=...`).
+func ParseRelayPairingURI(raw string) (RelayPairingPayload, error) {
+	raw = strings.Trim(raw, " \t")
+	if raw == "" {
+		return RelayPairingPayload{}, errors.New("discovery: empty pairing URI")
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return RelayPairingPayload{}, errors.New("discovery: pairing URI contains control characters")
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return RelayPairingPayload{}, fmt.Errorf("discovery: invalid pairing URI: %w", err)
+	}
+	if !strings.EqualFold(u.Scheme, PairingScheme) && !strings.EqualFold(u.Scheme, LegacyPairingScheme) {
+		return RelayPairingPayload{}, fmt.Errorf("discovery: unsupported pairing scheme %q", u.Scheme)
+	}
+	if !strings.EqualFold(u.Host, PairingHost) || (u.Path != "" && u.Path != "/") {
+		return RelayPairingPayload{}, fmt.Errorf("discovery: invalid pairing URI target %q%s", u.Host, u.Path)
+	}
+	if u.User != nil {
+		return RelayPairingPayload{}, errors.New("discovery: pairing URI must not contain userinfo")
+	}
+	encoded := strings.TrimSpace(u.Query().Get("d"))
+	if encoded == "" {
+		return RelayPairingPayload{}, errors.New("discovery: missing relay pairing data parameter d")
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		if alt, altErr := base64.URLEncoding.DecodeString(encoded); altErr == nil {
+			decoded = alt
+		} else {
+			return RelayPairingPayload{}, fmt.Errorf("discovery: decode relay pairing data: %w", err)
+		}
+	}
+	var payload RelayPairingPayload
+	if err := json.Unmarshal(decoded, &payload); err != nil {
+		return RelayPairingPayload{}, fmt.Errorf("discovery: parse relay pairing JSON: %w", err)
+	}
+	if payload.Version != CompanionProtocolVersion {
+		return RelayPairingPayload{}, fmt.Errorf("discovery: unsupported relay pairing version %d", payload.Version)
+	}
+	pub, err := relaytransport.ParseKey(payload.HostKey)
+	if err != nil {
+		return RelayPairingPayload{}, fmt.Errorf("discovery: invalid host_key: %w", err)
+	}
+	payload.HostKey = relaytransport.EncodeKey(pub)
+	payload.Invite = strings.TrimSpace(payload.Invite)
+	if payload.Invite == "" || len(payload.Invite) > 256 || !isSafeToken(payload.Invite) {
+		return RelayPairingPayload{}, errors.New("discovery: invalid relay pairing invite")
+	}
+	payload.Name = strings.TrimSpace(payload.Name)
+	if payload.Name == "" {
+		payload.Name = "Desktop"
+	}
+	if len(payload.Name) > 128 {
+		payload.Name = payload.Name[:128]
+	}
+	for i := range payload.Relays {
+		payload.Relays[i].URL = strings.TrimRight(strings.TrimSpace(payload.Relays[i].URL), "/")
+		if payload.Relays[i].URL != "" {
+			if err := ValidateRelayURL(payload.Relays[i].URL); err != nil {
+				return RelayPairingPayload{}, err
+			}
+		}
+	}
+	payload.Relay = strings.TrimRight(strings.TrimSpace(payload.Relay), "/")
+	if payload.Relay != "" {
+		if err := ValidateRelayURL(payload.Relay); err != nil {
+			return RelayPairingPayload{}, err
+		}
+	}
+	cleanLAN := make([]string, 0, len(payload.LAN))
+	for _, ep := range payload.LAN {
+		trimmed := strings.TrimRight(strings.TrimSpace(ep), "/")
+		if trimmed == "" {
+			continue
+		}
+		if err := ValidateRelayURL(trimmed); err != nil {
+			return RelayPairingPayload{}, err
+		}
+		cleanLAN = append(cleanLAN, trimmed)
+	}
+	payload.LAN = cleanLAN
+	if len(payload.RelayURLs()) == 0 && len(payload.LAN) == 0 {
+		return RelayPairingPayload{}, errors.New("discovery: relay pairing URI has no relay or LAN endpoints")
+	}
+	return payload, nil
+}
+
+// FormatRelayPairingURI serializes a RelayPairingPayload into a canonical
+// `lingerx://pair?d=<base64url(JSON)>` URI.
+func FormatRelayPairingURI(p RelayPairingPayload) (string, error) {
+	if p.Version == 0 {
+		p.Version = CompanionProtocolVersion
+	}
+	pub, err := relaytransport.ParseKey(p.HostKey)
+	if err != nil {
+		return "", fmt.Errorf("discovery: invalid host_key: %w", err)
+	}
+	p.HostKey = relaytransport.EncodeKey(pub)
+	if strings.TrimSpace(p.Invite) == "" || !isSafeToken(p.Invite) {
+		return "", errors.New("discovery: invalid relay pairing invite")
+	}
+	if len(p.RelayURLs()) == 0 && len(p.LAN) == 0 {
+		return "", errors.New("discovery: relay pairing payload requires at least one endpoint")
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return "", err
+	}
+	q := url.Values{}
+	q.Set("d", base64.RawURLEncoding.EncodeToString(raw))
+	return (&url.URL{
+		Scheme:   PairingScheme,
+		Host:     PairingHost,
+		RawQuery: q.Encode(),
+	}).String(), nil
+}
+
+// ValidateRelayURL checks that raw is a valid ws://, wss://, http://, or
+// https:// endpoint with a host and no embedded credentials.
+func ValidateRelayURL(raw string) error {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("discovery: invalid relay URL: %w", err)
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "ws", "wss", "http", "https":
+	default:
+		return fmt.Errorf("discovery: unsupported relay URL scheme %q", parsed.Scheme)
+	}
+	if parsed.Host == "" {
+		return errors.New("discovery: relay URL is missing host")
+	}
+	if parsed.User != nil {
+		return errors.New("discovery: relay URL must not contain userinfo")
+	}
+	return nil
+}
+
+func isTailscaleHostURL(raw string) bool {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if strings.HasSuffix(host, ".ts.net") {
+		return true
+	}
+	ip := net.ParseIP(host).To4()
+	return ip != nil && ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127
 }
 
 // PrimaryURL builds the primary HTTP(S) base URL for this pairing payload.
@@ -193,6 +467,22 @@ func ParsePairingURI(raw string) (PairingPayload, error) {
 		}
 	}
 
+	relayURL := strings.TrimRight(strings.TrimSpace(q.Get("relay")), "/")
+	if relayURL != "" {
+		if err := ValidateRelayURL(relayURL); err != nil {
+			return PairingPayload{}, err
+		}
+	}
+
+	hostKey := strings.TrimSpace(q.Get("host_key"))
+	if hostKey != "" {
+		pub, err := relaytransport.ParseKey(hostKey)
+		if err != nil {
+			return PairingPayload{}, fmt.Errorf("discovery: invalid host_key: %w", err)
+		}
+		hostKey = relaytransport.EncodeKey(pub)
+	}
+
 	return PairingPayload{
 		Version:        v,
 		Host:           host,
@@ -202,6 +492,8 @@ func ParsePairingURI(raw string) (PairingPayload, error) {
 		Code:           code,
 		Name:           name,
 		TailscaleHost:  ts,
+		RelayURL:       relayURL,
+		HostKey:        hostKey,
 	}, nil
 }
 
@@ -251,6 +543,19 @@ func FormatPairingURI(p PairingPayload) (string, error) {
 	}
 	if p.TailscaleHost != "" {
 		q.Set("ts", p.TailscaleHost)
+	}
+	if p.RelayURL != "" {
+		if err := ValidateRelayURL(p.RelayURL); err != nil {
+			return "", err
+		}
+		q.Set("relay", strings.TrimRight(strings.TrimSpace(p.RelayURL), "/"))
+	}
+	if p.HostKey != "" {
+		pub, err := relaytransport.ParseKey(p.HostKey)
+		if err != nil {
+			return "", fmt.Errorf("discovery: invalid host_key: %w", err)
+		}
+		q.Set("host_key", relaytransport.EncodeKey(pub))
 	}
 	return (&url.URL{
 		Scheme:   PairingScheme,

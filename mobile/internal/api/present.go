@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/oldwinter/linger/mobile/internal/i18n"
+	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
 
 // PresentError translates transport, timeout, and structured APIError values
@@ -35,6 +36,43 @@ func presentErrorMessage(err error) string {
 	}
 	if errors.Is(err, ErrPlainHTTPDisallowed) {
 		return i18n.T("err.plain_http_disallowed")
+	}
+	if errors.Is(err, relaytransport.ErrHandshake) {
+		return i18n.T("err.relay_handshake")
+	}
+	if ce, ok := relaytransport.AsCloseError(err); ok {
+		switch ce.Code {
+		case relaytransport.CloseHostOffline:
+			return i18n.T("err.relay_host_offline")
+		case relaytransport.CloseRateLimited:
+			return i18n.T("err.rate_limited")
+		case relaytransport.CloseHostSilent:
+			return i18n.T("err.timeout")
+		case relaytransport.CloseRefused:
+			return i18n.T("err.session_expired")
+		}
+	}
+	var refusedErr *relaytransport.RefusedError
+	if errors.As(err, &refusedErr) {
+		switch strings.ToUpper(strings.TrimSpace(refusedErr.Code)) {
+		case "PHONE_REMOVED", "PHONE_UNKNOWN":
+			return i18n.T("err.session_expired")
+		case "INVITE_INVALID", "PAIRING_EXPIRED":
+			return i18n.T("err.pairing_closed")
+		case "RATE_LIMITED":
+			return i18n.T("err.rate_limited")
+		default:
+			return i18n.T("err.service_unavailable")
+		}
+	}
+	var resetErr *relaytransport.StreamResetError
+	if errors.As(err, &resetErr) {
+		switch strings.ToUpper(strings.TrimSpace(resetErr.Code)) {
+		case "PAIRING_PENDING":
+			return i18n.T("err.relay_pairing_pending")
+		case "TOO_MANY_STREAMS":
+			return i18n.T("err.rate_limited")
+		}
 	}
 
 	var apiErr *APIError
@@ -87,8 +125,20 @@ func PresentErrorDetail(err error) string {
 	if errors.Is(err, ErrTLSFingerprintMismatch) ||
 		errors.Is(err, ErrPlainHTTPDisallowed) ||
 		errors.Is(err, ErrUnauthorized) ||
+		errors.Is(err, relaytransport.ErrHandshake) ||
 		errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, context.Canceled) {
+		return ""
+	}
+	if _, ok := relaytransport.AsCloseError(err); ok {
+		return ""
+	}
+	var refusedErr *relaytransport.RefusedError
+	if errors.As(err, &refusedErr) {
+		return ""
+	}
+	var resetErr *relaytransport.StreamResetError
+	if errors.As(err, &resetErr) {
 		return ""
 	}
 	var netErr net.Error
@@ -138,6 +188,8 @@ func presentAPIErrorMessage(e *APIError) string {
 		return i18n.T("err.pairing_locked")
 	case "SESSION_UNAVAILABLE":
 		return i18n.T("err.pairing_session_unavailable")
+	case "PUSH_SERVICE_NOT_ALLOWED":
+		return i18n.T("err.push_service_not_allowed")
 	}
 	if isPairingInvalidCodeMessage(e) {
 		return i18n.T("err.pairing_invalid_code")

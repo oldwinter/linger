@@ -3,6 +3,7 @@
 package config
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,6 +36,16 @@ const (
 	HostModeCompanion HostMode = "companion"
 	// HostModeDirect authenticates directly to TeamHub with a session cookie.
 	HostModeDirect HostMode = "direct"
+	// HostModeRelay authenticates via Noise_XK directly to TeamHub Mobile Gateway (LAN/Tailscale/apps/relay).
+	HostModeRelay HostMode = "relay"
+)
+
+// RoutePreference controls 3-tier transport selection for a saved host.
+const (
+	RoutePreferenceAuto      = "auto"
+	RoutePreferenceLAN       = "lan"
+	RoutePreferenceTailscale = "tailscale"
+	RoutePreferenceRelay     = "relay"
 )
 
 // ThemePreference controls whether the app follows the OS theme or forces Light/Dark.
@@ -46,13 +57,25 @@ const (
 	ThemeDark   ThemePreference = "dark"
 )
 
-// HostProfile describes one saved Desktop Companion or direct TeamHub host.
+// HostProfile describes one saved Desktop Companion, Direct TeamHub, or Noise_XK Relay host.
 type HostProfile struct {
 	ID              string    `json:"id"`
 	Name            string    `json:"name"`
 	Mode            HostMode  `json:"mode"`
 	PrimaryURL      string    `json:"primary_url"`
 	TailscaleURL    string    `json:"tailscale_url,omitempty"`
+	RelayURL        string    `json:"relay_url,omitempty"`
+	RelayURLs       []string  `json:"relay_urls,omitempty"`
+	LANNoiseURLs    []string  `json:"lan_noise_urls,omitempty"`
+	HostPublicKey   string    `json:"host_public_key,omitempty"`
+	RelayHostID     string    `json:"relay_host_id,omitempty"`
+	PhoneID         string    `json:"phone_id,omitempty"`
+	PreferredRoute  string    `json:"preferred_route,omitempty"`
+	PushServiceURL  string    `json:"push_service_url,omitempty"`
+	PushEnabled     bool      `json:"push_enabled,omitempty"`
+	PushReplies     *bool     `json:"push_replies,omitempty"`
+	PushDecisions   *bool     `json:"push_decisions,omitempty"`
+	PushWhenActive  bool      `json:"push_when_active,omitempty"`
 	TLS             bool      `json:"tls"`
 	TLSFingerprint  string    `json:"tls_fingerprint,omitempty"`
 	AllowPlainHTTP  bool      `json:"allow_plain_http,omitempty"`
@@ -64,6 +87,74 @@ type HostProfile struct {
 	AddedAt         time.Time `json:"added_at"`
 	LastConnectedAt time.Time `json:"last_connected_at,omitempty"`
 	LastRTTMs       int       `json:"last_rtt_ms,omitempty"`
+}
+
+// HasRelayConfig reports whether this host has a pinned computer static public
+// key and at least one Noise_XK Relay or direct LAN Noise endpoint.
+func (h HostProfile) HasRelayConfig() bool {
+	if strings.TrimSpace(h.HostPublicKey) == "" {
+		return false
+	}
+	return len(h.EffectiveRelayURLs()) > 0 || len(h.LANNoiseURLs) > 0
+}
+
+// EffectiveRelayURLs returns all unique configured relay URLs with RelayURL first.
+func (h HostProfile) EffectiveRelayURLs() []string {
+	seen := map[string]struct{}{}
+	var out []string
+	add := func(raw string) {
+		trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if trimmed == "" {
+			return
+		}
+		if _, dup := seen[trimmed]; dup {
+			return
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	add(h.RelayURL)
+	for _, u := range h.RelayURLs {
+		add(u)
+	}
+	return out
+}
+
+// EffectivePreferredRoute returns the normalized route preference ("auto",
+// "lan", "tailscale", or "relay").
+func (h HostProfile) EffectivePreferredRoute() string {
+	return NormalizeRoutePreference(h.PreferredRoute)
+}
+
+// PushRepliesEnabled reports whether reply push alerts are enabled (default true).
+func (h HostProfile) PushRepliesEnabled() bool {
+	if h.PushReplies == nil {
+		return true
+	}
+	return *h.PushReplies
+}
+
+// PushDecisionsEnabled reports whether approval/blocked-terminal push alerts
+// are enabled (default true).
+func (h HostProfile) PushDecisionsEnabled() bool {
+	if h.PushDecisions == nil {
+		return true
+	}
+	return *h.PushDecisions
+}
+
+// NormalizeRoutePreference maps raw route preference strings onto valid values.
+func NormalizeRoutePreference(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case RoutePreferenceLAN:
+		return RoutePreferenceLAN
+	case RoutePreferenceTailscale:
+		return RoutePreferenceTailscale
+	case RoutePreferenceRelay:
+		return RoutePreferenceRelay
+	default:
+		return RoutePreferenceAuto
+	}
 }
 
 // AppPreferences stores user-level mobile client settings.
@@ -435,14 +526,33 @@ func (s *Store) UpsertHost(profile HostProfile) error {
 	profile.ID = strings.TrimSpace(profile.ID)
 	profile.PrimaryURL = strings.TrimRight(strings.TrimSpace(profile.PrimaryURL), "/")
 	profile.TailscaleURL = strings.TrimRight(strings.TrimSpace(profile.TailscaleURL), "/")
+	profile.RelayURL = strings.TrimRight(strings.TrimSpace(profile.RelayURL), "/")
+	profile.HostPublicKey = strings.TrimSpace(profile.HostPublicKey)
+	profile.PushServiceURL = strings.TrimRight(strings.TrimSpace(profile.PushServiceURL), "/")
+	if profile.PreferredRoute != "" {
+		profile.PreferredRoute = NormalizeRoutePreference(profile.PreferredRoute)
+	}
+	if len(profile.RelayURLs) > 0 {
+		profile.RelayURLs = normalizeURLSlice(profile.RelayURLs)
+		if profile.RelayURL == "" && len(profile.RelayURLs) > 0 {
+			profile.RelayURL = profile.RelayURLs[0]
+		}
+	}
+	if len(profile.LANNoiseURLs) > 0 {
+		profile.LANNoiseURLs = normalizeURLSlice(profile.LANNoiseURLs)
+	}
 	if profile.ID == "" {
 		return errors.New("config: host ID is required")
 	}
-	if profile.PrimaryURL == "" {
-		return errors.New("config: primary URL is required")
+	if profile.PrimaryURL == "" && !profile.HasRelayConfig() {
+		return errors.New("config: primary URL or relay configuration is required")
 	}
 	if profile.Mode == "" {
-		profile.Mode = HostModeCompanion
+		if profile.PrimaryURL == "" && profile.HasRelayConfig() {
+			profile.Mode = HostModeRelay
+		} else {
+			profile.Mode = HostModeCompanion
+		}
 	}
 	if profile.Name == "" {
 		profile.Name = profile.ID
@@ -501,6 +611,99 @@ func (s *Store) UpdateHostMeta(id, name, tailscaleURL string) (bool, error) {
 	return false, nil
 }
 
+// UpdateHostRelayConfig atomically updates a saved host's E2EE Relay URL,
+// pinned computer static public key, and 3-tier route preference.
+func (s *Store) UpdateHostRelayConfig(id, relayURL, hostPublicKey, preferredRoute string) (bool, error) {
+	relayURL = strings.TrimRight(strings.TrimSpace(relayURL), "/")
+	hostPublicKey = strings.TrimSpace(hostPublicKey)
+	pref := NormalizeRoutePreference(preferredRoute)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.hosts {
+		if s.hosts[i].ID == id {
+			s.hosts[i].RelayURL = relayURL
+			if relayURL != "" {
+				s.hosts[i].RelayURLs = normalizeURLSlice(append([]string{relayURL}, s.hosts[i].RelayURLs...))
+			} else {
+				s.hosts[i].RelayURLs = nil
+			}
+			s.hosts[i].HostPublicKey = hostPublicKey
+			s.hosts[i].PreferredRoute = pref
+			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+		}
+	}
+	return false, nil
+}
+
+// UpdateHostRelayDiscovery merges dynamically advertised LAN Noise URLs, Relay
+// URLs, PhoneID, and RelayHostID received from a Noise_XK welcome payload.
+func (s *Store) UpdateHostRelayDiscovery(id string, lanNoiseURLs, relayURLs []string, phoneID, relayHostID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.hosts {
+		if s.hosts[i].ID == id {
+			if len(lanNoiseURLs) > 0 {
+				s.hosts[i].LANNoiseURLs = normalizeURLSlice(lanNoiseURLs)
+			}
+			if len(relayURLs) > 0 {
+				merged := append([]string{}, s.hosts[i].EffectiveRelayURLs()...)
+				merged = append(merged, relayURLs...)
+				s.hosts[i].RelayURLs = normalizeURLSlice(merged)
+				if s.hosts[i].RelayURL == "" && len(s.hosts[i].RelayURLs) > 0 {
+					s.hosts[i].RelayURL = s.hosts[i].RelayURLs[0]
+				}
+			}
+			if strings.TrimSpace(phoneID) != "" {
+				s.hosts[i].PhoneID = strings.TrimSpace(phoneID)
+			}
+			if strings.TrimSpace(relayHostID) != "" {
+				s.hosts[i].RelayHostID = strings.TrimSpace(relayHostID)
+			}
+			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+		}
+	}
+	return false, nil
+}
+
+// UpdateHostPushSettings atomically updates push notification preferences and
+// Push Service URL for a saved host.
+func (s *Store) UpdateHostPushSettings(id string, enabled, replies, decisions, whenActive bool, serviceURL string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.hosts {
+		if s.hosts[i].ID == id {
+			r := replies
+			d := decisions
+			s.hosts[i].PushEnabled = enabled
+			s.hosts[i].PushReplies = &r
+			s.hosts[i].PushDecisions = &d
+			s.hosts[i].PushWhenActive = whenActive
+			if strings.TrimSpace(serviceURL) != "" {
+				s.hosts[i].PushServiceURL = strings.TrimRight(strings.TrimSpace(serviceURL), "/")
+			}
+			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+		}
+	}
+	return false, nil
+}
+
+func normalizeURLSlice(in []string) []string {
+	seen := map[string]struct{}{}
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
 // RemoveHost removes a host profile, clears active host if it matched, and deletes its secret.
 func (s *Store) RemoveHost(id string) error {
 	s.mu.Lock()
@@ -526,6 +729,8 @@ func (s *Store) RemoveHost(id string) error {
 		}
 	}
 	_ = s.secrets.Delete(secretKeyForHost(id))
+	_ = s.secrets.Delete(noiseKeyForHost(id))
+	_ = s.secrets.Delete(pushGrantKeyForHost(id))
 	return nil
 }
 
@@ -601,6 +806,111 @@ func (s *Store) DeleteSecret(hostID string) error {
 	return s.secrets.Delete(secretKeyForHost(hostID))
 }
 
+// SaveNoisePrivateKey stores the phone's 32-byte X25519 private key for hostID
+// in the OS keychain / SecretsBackend (never in preferences JSON).
+func (s *Store) SaveNoisePrivateKey(hostID string, privateKey []byte) error {
+	if strings.TrimSpace(hostID) == "" {
+		return errors.New("config: host ID is required for noise private key")
+	}
+	if len(privateKey) == 0 {
+		return s.DeleteNoisePrivateKey(hostID)
+	}
+	if len(privateKey) != 32 {
+		return fmt.Errorf("config: noise private key has %d bytes, want 32", len(privateKey))
+	}
+	encoded := base64.RawURLEncoding.EncodeToString(privateKey)
+	return s.secrets.Set(noiseKeyForHost(hostID), []byte(encoded))
+}
+
+// LoadNoisePrivateKey loads the phone's 32-byte X25519 private key for hostID.
+func (s *Store) LoadNoisePrivateKey(hostID string) ([]byte, error) {
+	if strings.TrimSpace(hostID) == "" {
+		return nil, ErrSecretNotFound
+	}
+	raw, err := s.secrets.Get(noiseKeyForHost(hostID))
+	if err != nil {
+		return nil, err
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(string(raw)))
+	if err != nil || len(decoded) != 32 {
+		return nil, errors.New("config: corrupted noise private key")
+	}
+	return decoded, nil
+}
+
+// DeleteNoisePrivateKey deletes the phone's X25519 private key for hostID.
+func (s *Store) DeleteNoisePrivateKey(hostID string) error {
+	if strings.TrimSpace(hostID) == "" {
+		return nil
+	}
+	return s.secrets.Delete(noiseKeyForHost(hostID))
+}
+
+// SavePushGrant stores the sealed Push Service grant for hostID in SecretsBackend.
+func (s *Store) SavePushGrant(hostID, grant string) error {
+	if strings.TrimSpace(hostID) == "" {
+		return errors.New("config: host ID is required for push grant")
+	}
+	if strings.TrimSpace(grant) == "" {
+		return s.DeletePushGrant(hostID)
+	}
+	return s.secrets.Set(pushGrantKeyForHost(hostID), []byte(strings.TrimSpace(grant)))
+}
+
+// LoadPushGrant loads the stored Push Service grant for hostID.
+func (s *Store) LoadPushGrant(hostID string) (string, error) {
+	if strings.TrimSpace(hostID) == "" {
+		return "", ErrSecretNotFound
+	}
+	raw, err := s.secrets.Get(pushGrantKeyForHost(hostID))
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(raw)), nil
+}
+
+// DeletePushGrant removes the stored Push Service grant for hostID.
+func (s *Store) DeletePushGrant(hostID string) error {
+	if strings.TrimSpace(hostID) == "" {
+		return nil
+	}
+	return s.secrets.Delete(pushGrantKeyForHost(hostID))
+}
+
+// SaveDevicePushToken stores the device's APNs/FCM/Expo push token in SecretsBackend.
+func (s *Store) SaveDevicePushToken(token string) error {
+	if strings.TrimSpace(token) == "" {
+		return s.DeleteDevicePushToken()
+	}
+	return s.secrets.Set(devicePushTokenKey(), []byte(strings.TrimSpace(token)))
+}
+
+// LoadDevicePushToken loads the stored device push token, or ErrSecretNotFound.
+func (s *Store) LoadDevicePushToken() (string, error) {
+	raw, err := s.secrets.Get(devicePushTokenKey())
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(raw)), nil
+}
+
+// DeleteDevicePushToken deletes the stored device push token.
+func (s *Store) DeleteDevicePushToken() error {
+	return s.secrets.Delete(devicePushTokenKey())
+}
+
 func secretKeyForHost(hostID string) string {
 	return "host:" + strings.TrimSpace(hostID) + ":credential"
+}
+
+func noiseKeyForHost(hostID string) string {
+	return "host:" + strings.TrimSpace(hostID) + ":noise_private_key"
+}
+
+func pushGrantKeyForHost(hostID string) string {
+	return "host:" + strings.TrimSpace(hostID) + ":push_grant"
+}
+
+func devicePushTokenKey() string {
+	return "device:push_token"
 }

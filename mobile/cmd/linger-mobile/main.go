@@ -106,6 +106,7 @@ func main() {
 			upd.Close()
 		}
 		appShell.Close()
+		appStore.StopPushBridge()
 		appStore.StopDiscovery()
 		appStore.Disconnect()
 	})
@@ -194,6 +195,7 @@ func main() {
 		})
 
 		appStore.StartDiscovery(context.Background())
+		appStore.StartPushBridge()
 
 		if upd := appStore.Updater(); upd != nil {
 			go func() {
