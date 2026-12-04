@@ -2,11 +2,18 @@ package integration_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilepush"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -123,5 +130,227 @@ func TestProactiveHerdrEventsAreJudgedLikeAppEventsUnderTheirComputer(t *testing
 	}
 	if outcome, err := day.HandleEvent(t.Context(), blocked(12)); err != nil || outcome.Skipped != "authorization_revoked" {
 		t.Fatalf("removed Computer=%+v err=%v", outcome, err)
+	}
+}
+
+func TestHerdrCoreBlockedTerminalEnqueuesMobilePush(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env, pool := newConnectedAnotherMeEnv(t, nil)
+	roomID := anotherMeRoomID(t, pool, "actor_acme_alice")
+
+	var computerID, aliceAccountID string
+	if err := pool.QueryRow(t.Context(),
+		`SELECT computer_id FROM local_computers WHERE owner_tenant_id=$1 AND owner_actor_id='actor_acme_alice' AND removed_at IS NULL`,
+		acmeTenant,
+	).Scan(&computerID); err != nil {
+		t.Fatalf("lookup computer: %v", err)
+	}
+	if err := pool.QueryRow(t.Context(),
+		`SELECT account_id FROM actors WHERE id='actor_acme_alice' AND tenant_id=$1`,
+		acmeTenant,
+	).Scan(&aliceAccountID); err != nil {
+		t.Fatalf("lookup alice account: %v", err)
+	}
+
+	countPushJobs := func() int {
+		t.Helper()
+		return countRows(t, env, `SELECT count(*) FROM river_job WHERE kind='mobile.push.terminal_blocked' AND queue='mobile' AND args->>'tenant_id'=$1`, acmeTenant)
+	}
+
+	makeBlocked := func(kind string, turn, statusMs int64, msg, tail string) proactive.HerdrCoreReport {
+		return proactive.HerdrCoreReport{
+			ComputerID: computerID,
+			Kind:       kind,
+			Address:    "vps/t7",
+			Machine:    "vps",
+			Turn:       turn,
+			StatusMs:   statusMs,
+			Status:     &proactive.HerdrCoreStatus{State: "blocked", Kind: "permission", App: "codex", Msg: msg},
+			Name:       "deploy",
+			Cwd:        "/srv/app",
+			Title:      "deploy",
+			Labels:     map[string]string{proactive.HerdrCoreLabelRoom: roomID},
+			Tail:       tail,
+		}
+	}
+
+	// 1. Mobile push disabled/unconfigured (nil enqueuer) is a clean no-op.
+	disabledSvc := proactive.New(pool, nil, nil)
+	if err := disabledSvc.EnqueueHerdrCoreEvent(t.Context(), makeBlocked(proactive.HerdrCoreAgentBlocked, 1, 1000, "Approve?", "Approve? [y/N]")); err != nil {
+		t.Fatalf("disabled blocked transition: %v", err)
+	}
+	if got := countPushJobs(); got != 0 {
+		t.Fatalf("push jobs with nil enqueuer = %d, want 0", got)
+	}
+	// Clear alert before testing enabled path.
+	if err := disabledSvc.EnqueueHerdrCoreEvent(t.Context(), proactive.HerdrCoreReport{
+		ComputerID: computerID,
+		Kind:       proactive.HerdrCoreTerminalChanged,
+		Address:    "vps/t7",
+		Turn:       1,
+		StatusMs:   1100,
+		Status:     &proactive.HerdrCoreStatus{State: "running"},
+	}); err != nil {
+		t.Fatalf("clear alert: %v", err)
+	}
+
+	// 2. Enabled push enqueuer with no push-enabled paired phone is also a clean no-op.
+	svc := proactive.New(pool, nil, nil)
+	svc.SetBlockedTerminalPushEnqueuer(proactive.EnqueueBlockedTerminalPushTx)
+	if err := svc.EnqueueHerdrCoreEvent(t.Context(), makeBlocked(proactive.HerdrCoreAgentBlocked, 2, 2000, "Approve?", "Approve? [y/N]")); err != nil {
+		t.Fatalf("no-phone blocked transition: %v", err)
+	}
+	if got := countPushJobs(); got != 0 {
+		t.Fatalf("push jobs without paired phone = %d, want 0", got)
+	}
+	if err := svc.EnqueueHerdrCoreEvent(t.Context(), proactive.HerdrCoreReport{
+		ComputerID: computerID,
+		Kind:       proactive.HerdrCoreTerminalChanged,
+		Address:    "vps/t7",
+		Turn:       2,
+		StatusMs:   2100,
+		Status:     &proactive.HerdrCoreStatus{State: "running"},
+	}); err != nil {
+		t.Fatalf("clear no-phone alert: %v", err)
+	}
+
+	// 3. Register an approved paired phone with an active push grant for Alice.
+	type pushPayload struct {
+		Grant  string `json:"grant"`
+		Kind   string `json:"kind"`
+		Handle struct {
+			HostID  string `json:"host_id"`
+			RoomID  string `json:"room_id"`
+			EventID string `json:"event_id"`
+		} `json:"handle"`
+	}
+	var pushMu sync.Mutex
+	var delivered []pushPayload
+	pushSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req pushPayload
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		pushMu.Lock()
+		delivered = append(delivered, req)
+		pushMu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer pushSrv.Close()
+
+	if _, err := pool.Exec(t.Context(), `
+		INSERT INTO auth_sessions (id, account_id, token_hash, expires_at)
+		VALUES ('sess_phone_herdr_push', $1, decode(repeat('aa', 32), 'hex'), now() + interval '1 day')
+	`, aliceAccountID); err != nil {
+		t.Fatalf("seed paired phone session: %v", err)
+	}
+	if _, err := pool.Exec(t.Context(), `
+		INSERT INTO paired_phones (
+			id, account_id, public_key, name, platform, confirmation_code,
+			approved_at, session_id, push_grant, push_service_url, push_decisions
+		)
+		VALUES (
+			'phone_herdr_push', $1, decode(repeat('11', 32), 'hex'), 'Test iPhone', 'ios', '123456',
+			now(), 'sess_phone_herdr_push', 'grant-herdr-test', $2, true
+		)
+	`, aliceAccountID, pushSrv.URL); err != nil {
+		t.Fatalf("seed paired phone: %v", err)
+	}
+
+	// Fresh transition into blocked enqueues exactly one push job.
+	if err := svc.EnqueueHerdrCoreEvent(t.Context(), makeBlocked(proactive.HerdrCoreAgentBlocked, 4, 4000, "Apply migration?", "Apply migration? [y/N]")); err != nil {
+		t.Fatalf("fresh blocked transition: %v", err)
+	}
+	if got := countPushJobs(); got != 1 {
+		t.Fatalf("push jobs after fresh blocked = %d, want 1", got)
+	}
+
+	// Repeated blocked heartbeats (identical agent_blocked and terminal_changed
+	// with blocked state and updated status_ms/tail) must not enqueue duplicates.
+	if err := svc.EnqueueHerdrCoreEvent(t.Context(), makeBlocked(proactive.HerdrCoreAgentBlocked, 4, 4000, "Apply migration?", "Apply migration? [y/N]")); err != nil {
+		t.Fatalf("duplicate blocked heartbeat: %v", err)
+	}
+	if err := svc.EnqueueHerdrCoreEvent(t.Context(), makeBlocked(proactive.HerdrCoreTerminalChanged, 4, 4500, "Apply migration?", "Still waiting...")); err != nil {
+		t.Fatalf("repeated terminal_changed blocked heartbeat: %v", err)
+	}
+	if got := countPushJobs(); got != 1 {
+		t.Fatalf("push jobs after repeated blocked heartbeats = %d, want 1", got)
+	}
+
+	// Verify the enqueued job payload and deliver it end-to-end through mobilepush.Worker.
+	var rawArgs []byte
+	if err := pool.QueryRow(t.Context(),
+		`SELECT args FROM river_job WHERE kind='mobile.push.terminal_blocked' AND args->>'tenant_id'=$1 ORDER BY id ASC LIMIT 1`,
+		acmeTenant,
+	).Scan(&rawArgs); err != nil {
+		t.Fatalf("read enqueued push job args: %v", err)
+	}
+	var jobArgs mobilepush.TerminalBlockedArgs
+	if err := json.Unmarshal(rawArgs, &jobArgs); err != nil {
+		t.Fatalf("unmarshal TerminalBlockedArgs: %v", err)
+	}
+	if jobArgs.TenantID != acmeTenant || jobArgs.RoomID != roomID ||
+		jobArgs.TerminalID != computerID+"/vps/t7" ||
+		jobArgs.EventID != computerID+"/vps/t7/4/4000" ||
+		jobArgs.Turn != "blocked" {
+		t.Fatalf("unexpected enqueued TerminalBlockedArgs: %+v", jobArgs)
+	}
+	pushWorker := mobilepush.NewWorker(pool, "0123456789abcdef0123456789abcdef", pushSrv.Client(), slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	if err := pushWorker.NotifyBlockedTerminal(t.Context(), mobilepush.BlockedTerminalEvent(jobArgs)); err != nil {
+		t.Fatalf("NotifyBlockedTerminal: %v", err)
+	}
+	pushMu.Lock()
+	deliveredCount := len(delivered)
+	var firstDelivered pushPayload
+	if deliveredCount > 0 {
+		firstDelivered = delivered[0]
+	}
+	pushMu.Unlock()
+	if deliveredCount != 1 || firstDelivered.Grant != "grant-herdr-test" ||
+		firstDelivered.Kind != mobilepush.KindTerminalBlocked ||
+		firstDelivered.Handle.RoomID != mobilepush.SanitizeHandleID(roomID, "needs_you") {
+		t.Fatalf("unexpected delivered push: count=%d first=%+v", deliveredCount, firstDelivered)
+	}
+
+	// Leaving blocked (running) clears the alert without enqueuing a push.
+	if err := svc.EnqueueHerdrCoreEvent(t.Context(), proactive.HerdrCoreReport{
+		ComputerID: computerID,
+		Kind:       proactive.HerdrCoreTerminalChanged,
+		Address:    "vps/t7",
+		Turn:       4,
+		StatusMs:   4900,
+		Status:     &proactive.HerdrCoreStatus{State: "running"},
+	}); err != nil {
+		t.Fatalf("leave blocked: %v", err)
+	}
+	if got := countPushJobs(); got != 1 {
+		t.Fatalf("push jobs after leaving blocked = %d, want 1", got)
+	}
+
+	// Re-entering blocked notifies cleanly again.
+	if err := svc.EnqueueHerdrCoreEvent(t.Context(), makeBlocked(proactive.HerdrCoreAgentBlocked, 5, 5000, "Restart service?", "Restart? [y/N]")); err != nil {
+		t.Fatalf("re-enter blocked: %v", err)
+	}
+	if got := countPushJobs(); got != 2 {
+		t.Fatalf("push jobs after re-entering blocked = %d, want 2", got)
+	}
+
+	// Leaving via agent_finished and re-entering via terminal_changed(blocked) also notifies once.
+	if err := svc.EnqueueHerdrCoreEvent(t.Context(), proactive.HerdrCoreReport{
+		ComputerID: computerID,
+		Kind:       proactive.HerdrCoreAgentFinished,
+		Address:    "vps/t7",
+		Turn:       5,
+		StatusMs:   5500,
+		Status:     &proactive.HerdrCoreStatus{State: "idle"},
+	}); err != nil {
+		t.Fatalf("finish blocked terminal: %v", err)
+	}
+	if err := svc.EnqueueHerdrCoreEvent(t.Context(), makeBlocked(proactive.HerdrCoreTerminalChanged, 6, 6000, "Approve tag?", "Tag? [y/N]")); err != nil {
+		t.Fatalf("re-enter via terminal_changed: %v", err)
+	}
+	if got := countPushJobs(); got != 3 {
+		t.Fatalf("push jobs after second re-entry = %d, want 3", got)
 	}
 }

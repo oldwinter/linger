@@ -1,9 +1,11 @@
 package agentruntimestate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -58,8 +60,11 @@ func (s *Service) ReadMemory(ctx context.Context, agentID string) (json.RawMessa
 // working memory document. Whenever summary or memory text changes, it records
 // a 90-day revision snapshot for audit and conflict-aware Undo.
 func (s *Service) CommitMemory(ctx context.Context, agentID string, revision int64, document json.RawMessage) (json.RawMessage, error) {
-	if revision < 0 || revision >= maxMemoryRevisionNumber || len(document) > maxAgentMemoryDocumentSize || !json.Valid(document) {
+	if revision < 0 || revision >= maxMemoryRevisionNumber {
 		return nil, ErrInvalid
+	}
+	if err := validateMemoryDocument(document); err != nil {
+		return nil, err
 	}
 	return executeTx(ctx, s, func(ctx context.Context, tx pgx.Tx, queries *store.Queries) (json.RawMessage, error) {
 		var beforeDoc []byte
@@ -139,6 +144,49 @@ func extractStoredMemoryFields(raw []byte) storedMemoryTextFields {
 	var fields storedMemoryTextFields
 	_ = json.Unmarshal(raw, &fields)
 	return fields
+}
+
+// validateMemoryDocument enforces the agent_memories schema constraints at the
+// service boundary so invalid payloads return ErrInvalid (HTTP 400) instead of
+// surfacing PostgreSQL CHECK constraint violations as internal errors.
+func validateMemoryDocument(document json.RawMessage) error {
+	if len(document) > maxAgentMemoryDocumentSize || !utf8.Valid(document) || !json.Valid(document) {
+		return ErrInvalid
+	}
+	trimmed := bytes.TrimSpace(document)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ErrInvalid
+	}
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &envelope); err != nil || envelope == nil {
+		return ErrInvalid
+	}
+	if rawMemory, exists := envelope["memory"]; exists {
+		if err := validateMemoryStringField(rawMemory, maxAgentMemoryBytes); err != nil {
+			return err
+		}
+	}
+	if rawSummary, exists := envelope["summary"]; exists {
+		if err := validateMemoryStringField(rawSummary, maxAgentMemorySummaryBytes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateMemoryStringField(raw json.RawMessage, maxBytes int) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return ErrInvalid
+	}
+	var value string
+	if err := json.Unmarshal(trimmed, &value); err != nil {
+		return ErrInvalid
+	}
+	if len(value) > maxBytes {
+		return ErrInvalid
+	}
+	return nil
 }
 
 func attachJournalsToMemoryDocument(raw []byte, journals map[string]string) (json.RawMessage, error) {

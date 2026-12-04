@@ -329,6 +329,9 @@ func lockAgentMemoryRowTx(ctx context.Context, tx pgx.Tx, agentManagementID stri
 }
 
 func writeAgentMemoryDocumentTx(ctx context.Context, tx pgx.Tx, agentManagementID string, currentRevision int64, document []byte) (int64, error) {
+	if err := validateMemoryDocument(document); err != nil {
+		return 0, err
+	}
 	var newRevision int64
 	var err error
 	if currentRevision == 0 {

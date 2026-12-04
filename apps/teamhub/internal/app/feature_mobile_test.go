@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
 )
 
 func TestRegisterMobileRespectsEnabledFlag(t *testing.T) {
@@ -19,7 +20,7 @@ func TestRegisterMobileRespectsEnabledFlag(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	disabled := &App{}
+	disabled := &App{proactive: proactive.New(nil, nil, nil)}
 	disabled.registerMobile(config.MobileConfig{
 		Enabled:         false,
 		StaticKeySecret: secret,
@@ -32,8 +33,11 @@ func TestRegisterMobileRespectsEnabledFlag(t *testing.T) {
 	if disabled.mobileGateway != nil {
 		t.Fatal("disabled app created mobileGateway despite TEAMHUB_MOBILE_ENABLED=false")
 	}
+	if disabled.proactive.HasBlockedTerminalPushEnqueuer() {
+		t.Fatal("disabled app wired blocked-terminal push despite TEAMHUB_MOBILE_ENABLED=false")
+	}
 
-	enabled := &App{}
+	enabled := &App{proactive: proactive.New(nil, nil, nil)}
 	enabled.registerMobile(config.MobileConfig{
 		Enabled:         true,
 		StaticKeySecret: secret,
@@ -45,6 +49,9 @@ func TestRegisterMobileRespectsEnabledFlag(t *testing.T) {
 	}
 	if enabled.mobileGateway == nil {
 		t.Fatal("enabled app did not create mobileGateway")
+	}
+	if !enabled.proactive.HasBlockedTerminalPushEnqueuer() {
+		t.Fatal("enabled app did not wire blocked-terminal push on proactive service")
 	}
 }
 

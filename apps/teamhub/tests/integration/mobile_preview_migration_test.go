@@ -100,6 +100,8 @@ func TestMobileMigrationsUpgradeEarlierVersionHistories(t *testing.T) {
 				`SELECT count(*) FROM local_computer_app_grants`,
 				`SELECT count(*) FROM agent_local_runs WHERE visibility_kind = 'starting' AND queue_ahead >= 0`,
 				`SELECT agent_local_run_visibility_rank('foreground')`,
+				`SELECT count(*) FROM task_subscriptions WHERE source_type = 'webhook'`,
+				`SELECT count(*) FROM task_subscription_deliveries`,
 			} {
 				var count int
 				if err := db.QueryRowContext(ctx, check).Scan(&count); err != nil {

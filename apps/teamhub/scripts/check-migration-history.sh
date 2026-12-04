@@ -124,8 +124,8 @@ published_files = tree_migrations(published_ref)
 corrected_migrations = {
     # The original referenced public.tenants, which no migration creates.
     f"{migration_directory}/00904_voice_settings.sql": "ff49031d69b5f55ea9cb21a6fcd4d626ad9b2a26",
-    # Keep figures reintroduced to the gallery so upgrades avoid a lossy rewrite.
-    f"{migration_directory}/00913_mobile_preview_handoff_repair.sql": "01ddd5240d4434d600e8da6b5ee2d31599a339a7",
+    # Keep figures reintroduced to the gallery and repair fork 00901/00903 on legacy mobile histories.
+    f"{migration_directory}/00913_mobile_preview_handoff_repair.sql": "95e7cddfb216990e1e79a8e60439e78a09d9cfd1",
 }
 
 

@@ -1,12 +1,16 @@
 package proactive
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilepush"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 func blockedHerdrCoreReport(turn, statusMs int64) HerdrCoreReport {
@@ -273,5 +277,94 @@ func TestHerdrCoreReportValidation(t *testing.T) {
 		if err := service.EnqueueHerdrCoreEvent(t.Context(), report); !errors.Is(err, ErrInvalidEvent) {
 			t.Fatalf("report %+v: err=%v", report, err)
 		}
+	}
+}
+
+func TestHerdrCoreBlockedPushArgsAndClassification(t *testing.T) {
+	report := blockedHerdrCoreReport(4, 1732670400000)
+	args := HerdrCoreBlockedPushArgs("tenant_1", report)
+	if args.TenantID != "tenant_1" ||
+		args.RoomID != "room-1" ||
+		args.TerminalID != "computer-1/vps/t7" ||
+		args.EventID != "computer-1/vps/t7/4/1732670400000" ||
+		args.Turn != "blocked" {
+		t.Fatalf("unexpected push args: %+v", args)
+	}
+	kind := mobilepush.ClassifyBlockedTerminal(mobilepush.BlockedTerminalEvent(args), store.ListPushTargetsForRoomRow{
+		PushDecisions:  true,
+		PushGrant:      "grant_1",
+		PushServiceUrl: "https://push.example.com",
+	})
+	if kind != mobilepush.KindTerminalBlocked {
+		t.Fatalf("ClassifyBlockedTerminal = %q, want %q", kind, mobilepush.KindTerminalBlocked)
+	}
+
+	noRoom := blockedHerdrCoreReport(5, 1732670500000)
+	noRoom.Labels = nil
+	noRoom.Address = "  t9  "
+	noRoomArgs := HerdrCoreBlockedPushArgs(" tenant_1 ", noRoom)
+	if noRoomArgs.TenantID != "tenant_1" || noRoomArgs.RoomID != "" ||
+		noRoomArgs.TerminalID != "computer-1/t9" || noRoomArgs.Turn != "blocked" {
+		t.Fatalf("unexpected no-room push args: %+v", noRoomArgs)
+	}
+}
+
+func TestHerdrCoreReportIsBlocked(t *testing.T) {
+	cases := []struct {
+		name   string
+		report HerdrCoreReport
+		want   bool
+	}{
+		{
+			name:   "agent_blocked kind",
+			report: HerdrCoreReport{Kind: HerdrCoreAgentBlocked},
+			want:   true,
+		},
+		{
+			name:   "terminal_changed with blocked state",
+			report: HerdrCoreReport{Kind: HerdrCoreTerminalChanged, Status: &HerdrCoreStatus{State: " BLOCKED "}},
+			want:   true,
+		},
+		{
+			name:   "terminal_changed with running state",
+			report: HerdrCoreReport{Kind: HerdrCoreTerminalChanged, Status: &HerdrCoreStatus{State: "running"}},
+			want:   false,
+		},
+		{
+			name:   "agent_finished",
+			report: HerdrCoreReport{Kind: HerdrCoreAgentFinished, Status: &HerdrCoreStatus{State: "idle"}},
+			want:   false,
+		},
+		{
+			name:   "agent_error without status",
+			report: HerdrCoreReport{Kind: HerdrCoreAgentError},
+			want:   false,
+		},
+	}
+	for _, tc := range cases {
+		if got := herdrCoreReportIsBlocked(tc.report); got != tc.want {
+			t.Errorf("%s: herdrCoreReportIsBlocked = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestSetBlockedTerminalPushEnqueuerPreservedAcrossWithClock(t *testing.T) {
+	service := New(nil, nil, nil)
+	if service.HasBlockedTerminalPushEnqueuer() {
+		t.Fatal("default service should have blocked-terminal push disabled")
+	}
+	service.SetBlockedTerminalPushEnqueuer(func(context.Context, pgx.Tx, mobilepush.TerminalBlockedArgs) error {
+		return nil
+	})
+	if !service.HasBlockedTerminalPushEnqueuer() {
+		t.Fatal("expected blocked-terminal push enqueuer to be set")
+	}
+	clocked := service.WithClock(func() time.Time { return receivedAt })
+	if !clocked.HasBlockedTerminalPushEnqueuer() {
+		t.Fatal("WithClock dropped blocked-terminal push enqueuer")
+	}
+	clocked.SetBlockedTerminalPushEnqueuer(nil)
+	if clocked.HasBlockedTerminalPushEnqueuer() {
+		t.Fatal("expected clearing push enqueuer to disable it")
 	}
 }
