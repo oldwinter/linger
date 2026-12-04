@@ -233,6 +233,9 @@ export function formatCommandError(
       "reason",
       "ready_backends",
       "retry_after_seconds",
+      "blocked",
+      "findings",
+      "stripped",
       "group",
       "commands",
     ]

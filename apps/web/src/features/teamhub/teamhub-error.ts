@@ -45,23 +45,44 @@ export class TeamHubTransportError extends Error {
 }
 
 export async function readTeamHubError(response: Response) {
-  let body: TeamHubErrorResponse | undefined;
+  let raw: unknown;
 
   try {
-    body = (await response.clone().json()) as TeamHubErrorResponse;
+    raw = await response.clone().json();
   } catch {
-    body = undefined;
+    raw = undefined;
   }
 
-  const code = body?.error?.code ?? `HTTP_${response.status}`;
-  const serverMessage = body?.error?.message;
+  const body =
+    raw && typeof raw === "object" ? (raw as TeamHubErrorResponse) : undefined;
+  const blockedPayload =
+    response.status === 422 &&
+    raw &&
+    typeof raw === "object" &&
+    "blocked" in raw &&
+    (raw as { blocked?: unknown }).blocked === true
+      ? (raw as {
+          blocked: true;
+          code?: string;
+          message?: string;
+        })
+      : undefined;
+
+  const code =
+    body?.error?.code ?? blockedPayload?.code ?? `HTTP_${response.status}`;
+  const serverMessage = body?.error?.message ?? blockedPayload?.message;
+  const details =
+    body?.error?.details ??
+    (blockedPayload as unknown as TeamHubErrorResponse["error"]["details"]);
   return new TeamHubError({
     code,
-    details: body?.error?.details,
-    message: teamHubErrorText(
-      { code, message: serverMessage, status: response.status },
-      translate,
-    ),
+    details,
+    message: blockedPayload?.message
+      ? blockedPayload.message
+      : teamHubErrorText(
+          { code, message: serverMessage, status: response.status },
+          translate,
+        ),
     requestId: body?.error?.request_id,
     retryAfterSeconds: parseRetryAfterSeconds(
       response.headers.get("Retry-After"),

@@ -1,0 +1,531 @@
+import {
+  Activity01Icon,
+  Alert02Icon,
+  ArrowRight01Icon,
+  Clock01Icon,
+  GitForkIcon,
+  UserIcon,
+} from "@hugeicons/core-free-icons";
+import { useQuery } from "@tanstack/react-query";
+import { useLayoutEffect, useRef, useState } from "react";
+
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type {
+  TeamHubActorRef,
+  TeamHubTeamMdDocument,
+} from "@/features/teamhub/teamhub-types";
+import { useT } from "@/i18n/use-translation";
+
+import { useRoomBackgroundTasks } from "../chat/use-room-background-tasks";
+import { ActorAvatar } from "../members/actor-avatar";
+import { useRoomRunStatusCollection } from "../runtime-status/use-room-run-statuses";
+import {
+  buildLiveTopologyGraph,
+  liveTopologyStateLabels,
+  type LiveTopologyEdgeKind,
+  type LiveTopologyNode,
+  type LiveTopologyNodeState,
+  type LiveTopologyTaskSummary,
+} from "./live-topology-model";
+import { liveTopologyMessages as m } from "./live-topology.messages";
+
+const STATE_RING_CLASSES: Record<LiveTopologyNodeState, string> = {
+  needs_you: "border-app-danger/80 bg-app-danger/5",
+  working: "border-emerald-500/80 bg-emerald-500/5",
+  waiting: "border-amber-500/80 bg-amber-500/5",
+  idle: "border-app-border bg-app-surface",
+};
+
+const STATE_DOT_CLASSES: Record<LiveTopologyNodeState, string> = {
+  needs_you: "bg-app-danger",
+  working: "bg-emerald-500 animate-pulse motion-reduce:animate-none",
+  waiting: "bg-amber-500",
+  idle: "bg-app-border-strong",
+};
+
+const STATE_BADGE_CLASSES: Record<LiveTopologyNodeState, string> = {
+  needs_you: "bg-app-danger/15 text-app-danger",
+  working: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+  waiting: "bg-amber-500/15 text-amber-700 dark:text-amber-300",
+  idle: "bg-muted text-app-muted",
+};
+
+function edgeStroke(kind: LiveTopologyEdgeKind, active: boolean): string {
+  if (active) {
+    return kind === "report"
+      ? "var(--app-ink)"
+      : "var(--app-border-interactive)";
+  }
+  return kind === "sponsor"
+    ? "var(--app-border-strong)"
+    : kind === "handoff"
+      ? "var(--app-border-interactive)"
+      : "var(--app-border-strong)";
+}
+
+export function LiveTopologyView({
+  actors,
+  document,
+  hidden,
+  onOpenProfile,
+  roomId,
+  tenantId,
+}: {
+  actors: TeamHubActorRef[];
+  document: TeamHubTeamMdDocument;
+  hidden: boolean;
+  onOpenProfile?: (actorId: string) => void;
+  roomId: string;
+  tenantId: string;
+}) {
+  const t = useT();
+  const { client } = useTeamHubRuntime();
+  const [selectedActorId, setSelectedActorId] = useState<string | null>(null);
+  const [canvasWidth, setCanvasWidth] = useState(380);
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const measure = () => {
+      const next = el.clientWidth;
+      if (next > 0) setCanvasWidth(next);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const { items: runStatuses } = useRoomRunStatusCollection({
+    enabled: !hidden,
+    roomId,
+    tenantId,
+  });
+  const backgroundTasks = useRoomBackgroundTasks({
+    client,
+    enabled: !hidden,
+    roomId,
+    tenantId,
+  });
+  const workItemsQuery = useQuery({
+    queryKey: ["teamhub", tenantId, "topology-work-items", roomId] as const,
+    queryFn: () =>
+      teamHubData(
+        client.api.GET("/v0/tenants/{tenantId}/work-items", {
+          params: {
+            path: { tenantId },
+            query: { origin_room_id: roomId, limit: 50, archived: false },
+          },
+        }),
+      ),
+    enabled: !hidden && Boolean(tenantId && roomId),
+    retry: false,
+    staleTime: 10_000,
+  });
+  const needsYouQuery = useQuery({
+    queryKey: ["teamhub", tenantId, "topology-needs-you"] as const,
+    queryFn: () =>
+      teamHubData(
+        client.api.GET("/v0/tenants/{tenantId}/inbox/needs-you", {
+          params: { path: { tenantId } },
+        }),
+      ),
+    enabled: !hidden && Boolean(tenantId),
+    retry: false,
+    staleTime: 10_000,
+  });
+
+  const topology = buildLiveTopologyGraph({
+    document,
+    actors,
+    runStatuses,
+    backgroundTasks,
+    workItems: workItemsQuery.data?.items ?? [],
+    needsYou: needsYouQuery.data,
+    roomId,
+    width: canvasWidth,
+    t,
+  });
+
+  const selectedNode =
+    topology.nodes.find((node) => node.actorId === selectedActorId) ?? null;
+
+  return (
+    <div className="min-w-0 flex-1" data-testid="live-topology-view">
+      <h3 className="mx-4 mb-2.5 mt-1 text-[15px] font-semibold leading-[1.4] text-pretty break-words text-app-ink">
+        {document.task_goal}
+      </h3>
+
+      {/* Live execution telemetry summary strip */}
+      <div className="mx-3 mb-2.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 font-medium text-emerald-700 dark:text-emerald-300">
+          <Icon icon={Activity01Icon} size={11} />
+          {t(m.summaryWorking, { count: topology.summary.workingCount })}
+        </span>
+        <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/12 px-2 py-0.5 font-medium text-amber-700 dark:text-amber-300">
+          <Icon icon={Clock01Icon} size={11} />
+          {t(m.summaryWaiting, { count: topology.summary.waitingCount })}
+        </span>
+        {topology.summary.needsYouCount > 0 ? (
+          <span className="inline-flex items-center gap-1 rounded-full bg-app-danger/12 px-2 py-0.5 font-medium text-app-danger">
+            <Icon icon={Alert02Icon} size={11} />
+            {t(m.summaryNeedsYou, { count: topology.summary.needsYouCount })}
+          </span>
+        ) : null}
+        <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-app-muted">
+          {t(m.summaryActiveTasks, {
+            count: topology.summary.totalActiveTasks,
+          })}
+        </span>
+        {topology.summary.totalWorktrees > 0 ? (
+          <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-app-muted">
+            <Icon icon={GitForkIcon} size={11} />
+            {t(m.summaryWorktrees, {
+              count: topology.summary.totalWorktrees,
+            })}
+          </span>
+        ) : null}
+      </div>
+
+      {/* Responsive SVG + interactive HTML node topology canvas */}
+      <div className="mx-3 overflow-hidden rounded-xl border border-app-border">
+        <div
+          aria-label={t(m.canvasLabel)}
+          className="workspace-scrollbar overflow-x-auto overflow-y-hidden"
+          ref={containerRef}
+          role="group"
+        >
+          <div
+            className="relative mx-auto"
+            data-testid="live-topology-canvas"
+            style={{ width: topology.width, height: topology.height }}
+          >
+            <svg
+              aria-hidden
+              className="pointer-events-none absolute inset-0 overflow-visible"
+              fill="none"
+              height={topology.height}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              viewBox={`0 0 ${topology.width} ${topology.height}`}
+              width={topology.width}
+            >
+              {topology.paths.map((edge) => {
+                const focused =
+                  !selectedNode ||
+                  edge.from === selectedNode.actorId ||
+                  edge.to === selectedNode.actorId;
+                return (
+                  <g
+                    data-edge-active={edge.active ? "true" : undefined}
+                    data-edge-kind={edge.kind}
+                    key={edge.id}
+                    opacity={focused ? (edge.active ? 1 : 0.72) : 0.2}
+                    stroke={edgeStroke(edge.kind, edge.active)}
+                    strokeWidth={edge.active ? 1.75 : 1.25}
+                  >
+                    <path
+                      d={edge.d}
+                      strokeDasharray={
+                        edge.kind === "report"
+                          ? "3 3.5"
+                          : edge.kind === "sponsor"
+                            ? "2 2.5"
+                            : undefined
+                      }
+                    />
+                    <path d={edge.arrow} strokeWidth={1.4} />
+                  </g>
+                );
+              })}
+            </svg>
+
+            {topology.nodes.map((node) => {
+              const selected = selectedNode?.actorId === node.actorId;
+              const statusLabel = t(liveTopologyStateLabels[node.state]);
+              return (
+                <button
+                  aria-label={t(m.nodeAriaLabel, {
+                    name: node.name,
+                    role: node.roleLabel,
+                    status: statusLabel,
+                  })}
+                  aria-pressed={selected}
+                  className={`absolute flex flex-col justify-between rounded-xl border px-2.5 py-2 text-left transition-shadow focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus ${STATE_RING_CLASSES[node.state]} ${
+                    selected
+                      ? "shadow-[0_0_0_2px_var(--app-ink)]"
+                      : "hover:shadow-[0_0_0_1.5px_var(--app-border-strong)]"
+                  }`}
+                  data-actor-id={node.actorId}
+                  data-live-state={node.state}
+                  key={node.actorId}
+                  onClick={() =>
+                    setSelectedActorId(selected ? null : node.actorId)
+                  }
+                  style={{
+                    left: node.x - topology.nodeWidth / 2,
+                    top: node.y - topology.nodeHeight / 2,
+                    width: topology.nodeWidth,
+                    height: topology.nodeHeight,
+                  }}
+                  type="button"
+                >
+                  <div className="flex items-center gap-2">
+                    <ActorAvatar
+                      actorId={node.actorId}
+                      kind={node.kind}
+                      name={node.name}
+                      size="xs"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-xs font-semibold leading-tight text-app-ink">
+                        {node.name}
+                      </p>
+                      <p className="truncate text-[10px] leading-tight text-app-muted">
+                        {node.roleLabel}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-1 text-[10px]">
+                    <span className="inline-flex items-center gap-1 truncate font-medium text-app-body">
+                      <span
+                        aria-hidden
+                        className={`size-1.5 shrink-0 rounded-full ${STATE_DOT_CLASSES[node.state]}`}
+                      />
+                      {statusLabel}
+                    </span>
+                    {node.activeTaskCount > 0 || node.worktreeCount > 0 ? (
+                      <span className="shrink-0 rounded bg-background/80 px-1 py-px font-mono text-[10px] text-app-muted">
+                        {node.activeTaskCount}
+                        {node.worktreeCount > 0
+                          ? `/${node.worktreeCount}w`
+                          : ""}
+                      </span>
+                    ) : null}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div
+          aria-label={t(m.legendLabel)}
+          className="flex flex-wrap items-center gap-3 bg-app-surface-soft/40 px-3 py-1.5 text-[11px] text-app-muted"
+          role="group"
+        >
+          <span className="inline-flex items-center gap-1">
+            <span className="size-2 rounded-full bg-emerald-500" />
+            {t(m.statusWorking)}
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="size-2 rounded-full bg-amber-500" />
+            {t(m.statusWaiting)}
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="size-2 rounded-full bg-app-danger" />
+            {t(m.statusNeedsYou)}
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="size-2 rounded-full bg-app-border-strong" />
+            {t(m.statusIdle)}
+          </span>
+        </div>
+      </div>
+
+      {/* Interactive inspector for selected node */}
+      <div
+        aria-live="polite"
+        className="px-4 pb-4 pt-3.5 text-xs leading-5"
+        data-testid="live-topology-inspector"
+      >
+        {selectedNode ? (
+          <TopologyNodeInspector
+            allNodes={topology.nodes}
+            edges={topology.edges}
+            node={selectedNode}
+            onOpenProfile={onOpenProfile}
+          />
+        ) : (
+          <p className="text-center text-app-subtle">{t(m.selectNodePrompt)}</p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function TopologyNodeInspector({
+  allNodes,
+  edges,
+  node,
+  onOpenProfile,
+}: {
+  allNodes: readonly LiveTopologyNode[];
+  edges: ReadonlyArray<{
+    from: string;
+    to: string;
+    kind: LiveTopologyEdgeKind;
+  }>;
+  node: LiveTopologyNode;
+  onOpenProfile?: (actorId: string) => void;
+}) {
+  const t = useT();
+  const nameOf = (id: string) =>
+    allNodes.find((item) => item.actorId === id)?.name ?? id;
+  const incoming = edges.filter((edge) => edge.to === node.actorId);
+  const outgoing = edges.filter((edge) => edge.from === node.actorId);
+
+  return (
+    <div className="space-y-3 rounded-xl border border-app-border bg-app-surface-soft/30 p-3">
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <ActorAvatar
+            actorId={node.actorId}
+            kind={node.kind}
+            name={node.name}
+            size="sm"
+          />
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <h4 className="truncate text-sm font-semibold text-app-ink">
+                {node.name}
+              </h4>
+              <span
+                className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${STATE_BADGE_CLASSES[node.state]}`}
+              >
+                {t(liveTopologyStateLabels[node.state])}
+              </span>
+            </div>
+            <p className="text-[11px] text-app-muted">{node.roleLabel}</p>
+          </div>
+        </div>
+        {node.kind === "agent" && onOpenProfile ? (
+          <Button
+            onClick={() => onOpenProfile(node.actorId)}
+            size="compact"
+            tone="secondary"
+          >
+            <Icon icon={UserIcon} size={12} />
+            {t(m.openProfile)}
+            <Icon icon={ArrowRight01Icon} size={12} />
+          </Button>
+        ) : null}
+      </div>
+
+      <p className="whitespace-pre-wrap break-words text-xs text-app-body">
+        {node.roleDescription?.trim() || t(m.noRoleDefined)}
+      </p>
+
+      {node.needsYouCount > 0 ? (
+        <p className="rounded-lg bg-app-danger/10 px-2.5 py-1.5 text-xs font-medium text-app-danger">
+          {t(m.pendingDecisionsCount, { count: node.needsYouCount })}
+        </p>
+      ) : null}
+
+      <div className="grid gap-1.5 text-[11px]">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="w-24 shrink-0 text-app-subtle">
+            {t(m.receivesFrom)}
+          </span>
+          {incoming.length > 0 ? (
+            incoming.map((edge) => (
+              <span
+                className="rounded-md bg-app-sidebar px-1.5 py-0.5 text-app-body"
+                key={`in-${edge.from}-${edge.kind}`}
+              >
+                {nameOf(edge.from)}
+              </span>
+            ))
+          ) : (
+            <span className="text-app-subtle">{t(m.none)}</span>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="w-24 shrink-0 text-app-subtle">{t(m.sendsTo)}</span>
+          {outgoing.length > 0 ? (
+            outgoing.map((edge) => (
+              <span
+                className="rounded-md bg-app-sidebar px-1.5 py-0.5 text-app-body"
+                key={`out-${edge.to}-${edge.kind}`}
+              >
+                {nameOf(edge.to)}
+              </span>
+            ))
+          ) : (
+            <span className="text-app-subtle">{t(m.none)}</span>
+          )}
+        </div>
+      </div>
+
+      <div>
+        <div className="mb-1.5 flex items-center justify-between">
+          <h5 className="text-[11px] font-semibold text-app-ink">
+            {t(m.activeTasksHeading)}
+          </h5>
+          <div className="flex items-center gap-1.5 text-[10px] text-app-muted">
+            <span>{t(m.taskCountBadge, { count: node.activeTaskCount })}</span>
+            {node.worktreeCount > 0 ? (
+              <span>
+                · {t(m.worktreeCountBadge, { count: node.worktreeCount })}
+              </span>
+            ) : null}
+          </div>
+        </div>
+        {node.tasks.length > 0 ? (
+          <ul className="space-y-1.5">
+            {node.tasks.map((task) => (
+              <TaskSummaryRow key={task.id} task={task} />
+            ))}
+          </ul>
+        ) : (
+          <p className="text-[11px] text-app-subtle">{t(m.noActiveTasks)}</p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function TaskSummaryRow({ task }: { task: LiveTopologyTaskSummary }) {
+  const t = useT();
+  const stateLabel =
+    task.state === "in_progress"
+      ? t(m.taskStateInProgress)
+      : task.state === "waiting"
+        ? t(m.taskStateWaiting)
+        : task.state === "resolved"
+          ? t(m.taskStateResolved)
+          : t(m.taskStateOpen);
+  return (
+    <li className="rounded-lg border border-app-border bg-app-surface px-2.5 py-1.5">
+      <div className="flex items-center justify-between gap-2">
+        <span className="truncate font-medium text-app-ink">{task.title}</span>
+        <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[10px] text-app-muted">
+          {stateLabel}
+        </span>
+      </div>
+      {task.waitReason ? (
+        <p className="mt-0.5 text-[11px] text-amber-700 dark:text-amber-300">
+          {t(m.waitReasonLabel, { reason: task.waitReason })}
+        </p>
+      ) : null}
+      {task.worktrees.length > 0 ? (
+        <div className="mt-1 flex flex-wrap gap-1">
+          {task.worktrees.map((wt) => (
+            <span
+              className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-app-body"
+              key={wt}
+            >
+              <Icon icon={GitForkIcon} size={10} />
+              {wt}
+            </span>
+          ))}
+        </div>
+      ) : null}
+    </li>
+  );
+}

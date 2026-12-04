@@ -198,6 +198,53 @@ Options:
 {"command":["agent","look-around","set"],"description":"Update this Agent's (or a Sponsor-owned specialist Agent's) proactive Look Around schedule, cadence, or watched repositories and channels.","read_only":false,"input_schema":{"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"maxLength":64},"enabled":{"type":"boolean"},"cadence_preset":{"type":"string","enum":["weekdays_4h","daily","custom_hours"]},"interval_hours":{"type":"integer","minimum":1,"maximum":168},"weekdays_only":{"type":"boolean"},"active_hours_start":{"type":"integer","minimum":0,"maximum":23},"active_hours_end":{"type":"integer","minimum":1,"maximum":24},"timezone":{"type":"string"},"max_duration_sec":{"type":"integer","minimum":60,"maximum":1800},"max_active_suggestions":{"type":"integer","minimum":1,"maximum":20},"featured_suggestions_limit":{"type":"integer","minimum":1,"maximum":10},"scope_repos":{"type":"array","items":{"type":"string"}},"scope_channels":{"type":"array","items":{"type":"string"}}},"additionalProperties":false},"output_schema":{"type":"object","required":["agent_actor_id","enabled","cadence_preset","policy_mode","last_status"],"properties":{"agent_actor_id":{"type":"string"},"enabled":{"type":"boolean"},"cadence_preset":{"type":"string"},"policy_mode":{"type":"string"},"last_status":{"type":"string"}}},"cli":{"usage":["teamhub agent look-around set [--agent-id <actor-id>] [--on|--off] [--preset <weekdays_4h|daily|custom_hours>] [--interval-hours <n>] [--timezone <tz>] [--repo <owner/repo>] [--channel <name>]"],"arguments":[],"options":{"--agent-id":{"description":"Optional active General Agent Actor ID owned by your Sponsor (requires a Room Context with your Sponsor); omit or pass \\"self\\" for yourself."},"--on":{"description":"Enable scheduled Look Around sweeps.","boolean":true},"--off":{"description":"Disable scheduled Look Around sweeps.","boolean":true},"--preset":{"description":"Cadence preset: weekdays_4h, daily, or custom_hours."},"--interval-hours":{"description":"Hours between sweeps (1-168)."},"--weekdays-only":{"description":"Restrict scheduled sweeps to Monday-Friday.","boolean":true},"--all-days":{"description":"Allow scheduled sweeps on weekends too.","boolean":true},"--start-hour":{"description":"Active window start hour (0-23)."},"--end-hour":{"description":"Active window end hour (1-24)."},"--timezone":{"description":"IANA timezone name (for example UTC or Asia/Shanghai)."},"--max-duration":{"description":"Per-sweep time limit in seconds (60-1800)."},"--max-active":{"description":"Maximum active open suggestions in the queue (1-20)."},"--featured-limit":{"description":"Maximum featured suggestions highlighted in UI (1-10)."},"--repo":{"description":"Repository to inspect during sweeps (repeatable).","repeatable":true},"--channel":{"description":"Channel to inspect during sweeps (repeatable).","repeatable":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
 ",
   },
+  "agent package export": {
+    "help": "exit 0
+teamhub agent package export --output <file.linger-agent.zip> [--agent-id <actor_id>] [--no-memory] [--no-skills] [--no-schedules] [--no-mcp] [--force]
+Export a Sponsor-owned Agent as a secret-scanned .linger-agent.zip archive.
+
+Options:
+  --output <value>  Destination path for the exported .linger-agent.zip file.
+  -o <value>  Alias for --output.
+  --agent-id <value>  Optional General Agent Actor ID owned by your Sponsor (defaults to the calling Agent).
+  --no-memory  Exclude curated working memory (MEMORY.md) from export.
+  --no-skills  Exclude bound Skill packages from export.
+  --no-schedules  Exclude Agent schedules from export.
+  --no-mcp  Exclude HTTP/SSE MCP server descriptors from export.
+  --force  Overwrite the destination file if it already exists.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+",
+    "schema": "exit 0
+{"command":["agent","package","export"],"description":"Export a Sponsor-owned Agent as a secret-scanned .linger-agent.zip archive.","read_only":true,"input_schema":{"type":"object","required":["output"],"properties":{"output":{"type":"string","minLength":1},"actor_id":{"type":"string","minLength":1},"include_memory":{"type":"boolean"},"include_skills":{"type":"boolean"},"include_schedules":{"type":"boolean"},"include_mcp_servers":{"type":"boolean"},"force":{"type":"boolean"}},"additionalProperties":false},"output_schema":{"type":"object","required":["output","filename","size_bytes","sha256"],"properties":{"output":{"type":"string"},"filename":{"type":"string"},"size_bytes":{"type":"integer","minimum":0},"sha256":{"type":"string"}}},"cli":{"usage":["teamhub agent package export --output <file.linger-agent.zip> [--agent-id <actor_id>] [--no-memory] [--no-skills] [--no-schedules] [--no-mcp] [--force]"],"arguments":[],"options":{"--output":{"description":"Destination path for the exported .linger-agent.zip file."},"-o":{"description":"Alias for --output."},"--agent-id":{"description":"Optional General Agent Actor ID owned by your Sponsor (defaults to the calling Agent)."},"--no-memory":{"description":"Exclude curated working memory (MEMORY.md) from export.","boolean":true},"--no-skills":{"description":"Exclude bound Skill packages from export.","boolean":true},"--no-schedules":{"description":"Exclude Agent schedules from export.","boolean":true},"--no-mcp":{"description":"Exclude HTTP/SSE MCP server descriptors from export.","boolean":true},"--force":{"description":"Overwrite the destination file if it already exists.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "agent package import": {
+    "help": "exit 0
+teamhub agent package import --file <file.linger-agent.zip> [--dry-run] [--name <display-name>] [--runtime-type <type>] [--model <model-id>] [--reasoning-effort <level>] [--no-memory] [--no-mcp]
+Preview or import a declarative .linger-agent.zip package as a General Agent (schedules disabled by default).
+
+Options:
+  --file <value>  Path to the .linger-agent.zip archive to preview or import.
+  -f <value>  Alias for --file.
+  --dry-run  Validate the archive and display the import plan without creating an Agent.
+  --name <value>  Optional display name override for the imported Agent.
+  --runtime-type <value>  Optional Local Runtime type override (claude, codex, pi, antigravity).
+  --model <value>  Optional Runtime model ID override.
+  --reasoning-effort <value>  Optional reasoning effort override.
+  --no-memory  Skip seeding MEMORY.md from the archive.
+  --no-mcp  Skip registering HTTP/SSE MCP servers from the archive.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+",
+    "schema": "exit 0
+{"command":["agent","package","import"],"description":"Preview or import a declarative .linger-agent.zip package as a General Agent (schedules disabled by default).","read_only":false,"input_schema":{"type":"object","required":["file"],"properties":{"file":{"type":"string","minLength":1},"dry_run":{"type":"boolean"},"name":{"type":"string","minLength":1,"maxLength":120},"runtime_type":{"type":"string","minLength":1,"maxLength":64},"model":{"type":"string","minLength":1,"maxLength":120},"reasoning_effort":{"type":"string","minLength":1,"maxLength":32},"import_memory":{"type":"boolean"},"import_mcp_servers":{"type":"boolean"}},"additionalProperties":false},"output_schema":{"type":"object","required":["dry_run","blocked","manifest","plan","findings"],"properties":{"dry_run":{"type":"boolean"},"blocked":{"type":"boolean"},"manifest":{"type":"object"},"plan":{"type":"object"},"findings":{"type":"array"},"imported_agent":{"type":"object"}}},"cli":{"usage":["teamhub agent package import --file <file.linger-agent.zip> [--dry-run] [--name <display-name>] [--runtime-type <type>] [--model <model-id>] [--reasoning-effort <level>] [--no-memory] [--no-mcp]"],"arguments":[],"options":{"--file":{"description":"Path to the .linger-agent.zip archive to preview or import."},"-f":{"description":"Alias for --file."},"--dry-run":{"description":"Validate the archive and display the import plan without creating an Agent.","boolean":true},"--name":{"description":"Optional display name override for the imported Agent."},"--runtime-type":{"description":"Optional Local Runtime type override (claude, codex, pi, antigravity)."},"--model":{"description":"Optional Runtime model ID override."},"--reasoning-effort":{"description":"Optional reasoning effort override."},"--no-memory":{"description":"Skip seeding MEMORY.md from the archive.","boolean":true},"--no-mcp":{"description":"Skip registering HTTP/SSE MCP servers from the archive.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
   "agent suggest": {
     "help": "exit 0
 teamhub agent suggest --title <title> --summary <summary> [--rationale <text>] [--category <cat>] [--priority <low|medium|high|urgent>] [--dedupe-key <key>] [--source-url <url>]
@@ -5398,6 +5445,41 @@ Options:
   --priority <value>  Priority: low, medium, high, or urgent.
   --dedupe-key <value>  Stable deduplication key so repeated sweeps refresh instead of duplicating.
   --source-url <value>  Optional https/http reference URL without embedded credentials or tokens.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+
+teamhub agent package export --output <file.linger-agent.zip> [--agent-id <actor_id>] [--no-memory] [--no-skills] [--no-schedules] [--no-mcp] [--force]
+Export a Sponsor-owned Agent as a secret-scanned .linger-agent.zip archive.
+
+Options:
+  --output <value>  Destination path for the exported .linger-agent.zip file.
+  -o <value>  Alias for --output.
+  --agent-id <value>  Optional General Agent Actor ID owned by your Sponsor (defaults to the calling Agent).
+  --no-memory  Exclude curated working memory (MEMORY.md) from export.
+  --no-skills  Exclude bound Skill packages from export.
+  --no-schedules  Exclude Agent schedules from export.
+  --no-mcp  Exclude HTTP/SSE MCP server descriptors from export.
+  --force  Overwrite the destination file if it already exists.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+
+teamhub agent package import --file <file.linger-agent.zip> [--dry-run] [--name <display-name>] [--runtime-type <type>] [--model <model-id>] [--reasoning-effort <level>] [--no-memory] [--no-mcp]
+Preview or import a declarative .linger-agent.zip package as a General Agent (schedules disabled by default).
+
+Options:
+  --file <value>  Path to the .linger-agent.zip archive to preview or import.
+  -f <value>  Alias for --file.
+  --dry-run  Validate the archive and display the import plan without creating an Agent.
+  --name <value>  Optional display name override for the imported Agent.
+  --runtime-type <value>  Optional Local Runtime type override (claude, codex, pi, antigravity).
+  --model <value>  Optional Runtime model ID override.
+  --reasoning-effort <value>  Optional reasoning effort override.
+  --no-memory  Skip seeding MEMORY.md from the archive.
+  --no-mcp  Skip registering HTTP/SSE MCP servers from the archive.
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.

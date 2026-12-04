@@ -15,6 +15,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentmessages"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/retention"
@@ -195,6 +196,7 @@ type App struct {
 	// the Gateway one step, so an older read never lands last.
 	mobileRelaySync        sync.Mutex
 	agents                 *agentregistry.Service
+	agentPackages          *agentpackage.Service
 	agentMessages          *agentmessages.Service
 	canvas                 *agentconnectedapps.Canvas
 	mailCanvas             *mailcanvas.Service
@@ -691,6 +693,7 @@ func (a *App) registerCollaboration(runtimeState *agentruntimestate.Service) {
 	a.needsYouInbox = needsyouinbox.New(a.pool, a.typedCards)
 	a.collaboration = collaboration.New(a.pool, a.artifacts, a.documents, a.typedCards, a.signingKey, a.logger)
 	a.agents = agentregistry.New(a.pool, a.artifacts, a.collaboration, a.agentManagement, a.logger)
+	a.registerAgentPackages()
 	runtimeState.OnLocalComputerOnline(a.agents.EnsureAnotherMe)
 	a.typedCards.SetConnectionAuthorizer(a.externalSources)
 	if a.localComputers != nil {

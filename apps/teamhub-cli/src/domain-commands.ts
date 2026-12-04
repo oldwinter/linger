@@ -29,6 +29,7 @@ import { webhookCommandDefinitions } from "./webhook-commands.js";
 import { externalChannelCommandDefinitions } from "./external-channels-commands.js";
 import { mcpCommandDefinitions } from "./mcp-commands.js";
 import { lookAroundCommandDefinitions } from "./look-around-commands.js";
+import { agentPackageCommandDefinitions } from "./agent-package-commands.js";
 import { computerAccountsCommandDefinitions } from "./computer-accounts-commands.js";
 import { publicBusinessSchemas } from "./business-schemas.js";
 import { CliError } from "./errors.js";
@@ -53,6 +54,7 @@ export const commandDefinitions: readonly CommandDefinition[] = [
   ...externalChannelCommandDefinitions,
   ...mcpCommandDefinitions,
   ...lookAroundCommandDefinitions,
+  ...agentPackageCommandDefinitions,
   ...computerAccountsCommandDefinitions,
 ];
 export interface DomainCommand {

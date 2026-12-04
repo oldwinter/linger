@@ -16,6 +16,8 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/agents/dispatch", nil, a.dispatchAgent),
 		route(http.MethodPost, "/api/agent/v1/agents/get", nil, a.getAgent),
 		route(http.MethodPost, "/api/agent/v1/agents/templates", nil, a.listAgentTemplates),
+		route(http.MethodPost, "/api/agent/v1/agents/package/export", nil, a.exportAgentCliPackage),
+		route(http.MethodPost, "/api/agent/v1/agents/package/import", nil, a.importAgentCliPackage),
 		route(http.MethodPost, "/api/agent/v1/agents/updates", nil, a.updateAgent),
 		route(http.MethodPost, "/api/agent/v1/apps/account", nil, a.resolveConnectorAccount),
 		route(http.MethodPost, "/api/agent/v1/apps/auto-reminders/list", nil, a.listConnectorAutoReminders),

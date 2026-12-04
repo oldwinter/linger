@@ -1571,6 +1571,10 @@ paths:
     $ref: "../paths/agent-external-channels.yaml#/leaveThread"
   /api/agent/v1/external-channels/replies/prepare:
     $ref: "../paths/agent-external-channels.yaml#/prepareReply"
+  /api/agent/v1/agents/package/export:
+    $ref: "../paths/agent-package.yaml#/exportPackage"
+  /api/agent/v1/agents/package/import:
+    $ref: "../paths/agent-package.yaml#/importPackage"
 components:
   schemas:
     AgentMessageCommitMetadata:

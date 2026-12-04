@@ -1,8 +1,14 @@
-import { Search01Icon } from "@hugeicons/core-free-icons";
+import {
+  Download01Icon,
+  Search01Icon,
+  Upload01Icon,
+} from "@hugeicons/core-free-icons";
 import { queryOptions } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 
+import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { agentPackageMessages } from "@/features/agents/package/agent-package.messages";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
@@ -89,10 +95,14 @@ export function AgentTemplateGallery({
   templates,
   selectedTemplateId,
   onSelectTemplate,
+  onExportPackage,
+  onImportPackage,
 }: {
   templates: readonly TeamHubAgentTemplatePackage[];
   selectedTemplateId: string | null;
   onSelectTemplate: (template: TeamHubAgentTemplatePackage | null) => void;
+  onExportPackage?: () => void;
+  onImportPackage?: () => void;
 }) {
   const t = useT();
   const [category, setCategory] = useState<CategoryFilter>("all");
@@ -144,20 +154,34 @@ export function AgentTemplateGallery({
             {t(agentTemplateMessages.gallerySubtitle)}
           </p>
         </div>
-        <div className="relative w-full sm:w-56">
-          <Icon
-            className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
-            icon={Search01Icon}
-            size={13}
-          />
-          <input
-            aria-label={t(agentTemplateMessages.searchLabel)}
-            className="h-8 w-full rounded-lg border border-border bg-background pl-8 pr-2.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder={t(agentTemplateMessages.searchPlaceholder)}
-            type="search"
-            value={query}
-          />
+        <div className="flex flex-wrap items-center gap-1.5">
+          {onImportPackage ? (
+            <Button onClick={onImportPackage} size="compact" tone="secondary">
+              <Icon icon={Upload01Icon} size={13} />
+              {t(agentPackageMessages.importButton)}
+            </Button>
+          ) : null}
+          {onExportPackage ? (
+            <Button onClick={onExportPackage} size="compact" tone="ghost">
+              <Icon icon={Download01Icon} size={13} />
+              {t(agentPackageMessages.exportButton)}
+            </Button>
+          ) : null}
+          <div className="relative w-full sm:w-52">
+            <Icon
+              className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
+              icon={Search01Icon}
+              size={13}
+            />
+            <input
+              aria-label={t(agentTemplateMessages.searchLabel)}
+              className="h-8 w-full rounded-lg border border-border bg-background pl-8 pr-2.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder={t(agentTemplateMessages.searchPlaceholder)}
+              type="search"
+              value={query}
+            />
+          </div>
         </div>
       </div>
 
