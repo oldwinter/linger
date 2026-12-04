@@ -42,6 +42,12 @@
   --color-app-status-success-surface: var(--app-status-success-surface);
   --color-app-status-success-text: var(--app-status-success-text);
   --color-app-success: var(--app-status-success-text);
+  --color-app-model-accuracy-surface: var(--app-model-accuracy-surface);
+  --color-app-model-accuracy-text: var(--app-model-accuracy-text);
+  --color-app-model-efficiency-surface: var(--app-model-efficiency-surface);
+  --color-app-model-efficiency-text: var(--app-model-efficiency-text);
+  --color-app-model-multilingual-surface: var(--app-model-multilingual-surface);
+  --color-app-model-multilingual-text: var(--app-model-multilingual-text);
   --color-app-warning: var(--app-status-warning-text);
   --color-app-work-surface: var(--app-work-surface);
   --color-app-link: var(--app-link);

@@ -72,6 +72,7 @@ export type ServiceFeature =
   | "direct_pi_model_source"
   | "local_ai_control"
   | "local_models_catalog_v2"
+  | "local_models_best_for_tier"
   | "quota_limit_metadata"
   | "subscription_pool_sync"
   | "google_direct";
@@ -2376,6 +2377,10 @@ export interface LocalModel {
    * True on the top pick for this host, also after it is downloaded or loaded. Sent only when runner.welcome service_features names local_models_catalog_v2.
    */
   best_for_host?: boolean;
+  /**
+   * True on the row the catalog presents first for this host's hardware tier, even though recommended still names the one-click default. Sent only when runner.welcome service_features names local_models_best_for_tier.
+   */
+  best_for_tier?: boolean;
   /**
    * Sent only when runner.welcome service_features names local_models_catalog_v2.
    */

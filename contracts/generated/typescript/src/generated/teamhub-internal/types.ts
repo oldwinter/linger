@@ -3357,6 +3357,8 @@ export interface components {
       suitability_rank?: number;
       /** @description True on the top pick for this host, also after it is downloaded or loaded. */
       best_for_host?: boolean;
+      /** @description True on the row the Computer presents first for this card's hardware tier, even though recommended still names the one-click default; absent from Computers that do not report it. */
+      best_for_tier?: boolean;
       quant_method?: components["schemas"]["LocalModelQuantMethod"];
       /** @description Average bits per weight of the quantization. */
       bits_per_weight?: number;
@@ -3539,9 +3541,9 @@ export interface components {
       code: components["schemas"]["LocalTtsUnavailableCode"];
       detail?: string;
     };
-    /** @description Stable localmodels tts catalog id, such as kokoro-v1.1-zh, moss-tts-nano-100m, qwen3-tts-0.6b-customvoice, or qwen3-tts-1.7b-customvoice. */
+    /** @description Stable localmodels tts catalog id, such as kokoro-v1.0-int8, moss-tts-nano-100m, qwen3-tts-0.6b-customvoice, or qwen3-tts-1.7b-customvoice. */
     LocalTtsModelId: string;
-    /** @description Voice identifier exposed by a local TTS model, such as zf_001, Junhao, or vivian. */
+    /** @description Voice identifier exposed by a local TTS model, such as zf_xiaoyi, Junhao, or vivian. */
     LocalTtsVoiceId: string;
     /** @enum {string} */
     LocalTtsResponseFormat: "wav" | "pcm";

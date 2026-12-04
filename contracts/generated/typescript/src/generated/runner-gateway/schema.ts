@@ -336,6 +336,7 @@ export const runnerGatewayEnvelopeSchema = {
         "direct_pi_model_source",
         "local_ai_control",
         "local_models_catalog_v2",
+        "local_models_best_for_tier",
         "quota_limit_metadata",
         "subscription_pool_sync",
         "google_direct",
@@ -4759,6 +4760,11 @@ export const runnerGatewayEnvelopeSchema = {
         best_for_host: {
           description:
             "True on the top pick for this host, also after it is downloaded or loaded. Sent only when runner.welcome service_features names local_models_catalog_v2.",
+          type: "boolean",
+        },
+        best_for_tier: {
+          description:
+            "True on the row the catalog presents first for this host's hardware tier, even though recommended still names the one-click default. Sent only when runner.welcome service_features names local_models_best_for_tier.",
           type: "boolean",
         },
         quant_method: {
