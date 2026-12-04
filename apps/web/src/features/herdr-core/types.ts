@@ -98,8 +98,169 @@ export interface HerdrCoreTerminalsResponse {
   readonly hidden_finished?: number;
 }
 
+export interface HerdrCoreWorktreePR {
+  readonly number: number;
+  readonly title: string;
+  readonly url: string;
+  readonly state: string;
+  readonly head_ref_name?: string;
+  readonly base_ref_name?: string;
+  readonly is_draft: boolean;
+}
+
+export interface HerdrCoreWorktreeInfo {
+  readonly id: string;
+  readonly repo_path: string;
+  readonly path: string;
+  readonly branch: string;
+  readonly base_ref?: string;
+  readonly head_sha?: string;
+  readonly slug?: string;
+  readonly task_id?: string;
+  readonly terminal_address?: string;
+  readonly pr?: HerdrCoreWorktreePR | null;
+  readonly dirty_count: number;
+  readonly is_main: boolean;
+  readonly managed: boolean;
+  readonly created_at?: string;
+  readonly metadata?: Readonly<Record<string, string>>;
+}
+
+export interface HerdrCoreWorktreeFileChange {
+  readonly path: string;
+  readonly orig_path?: string;
+  readonly index_status: string;
+  readonly worktree_status: string;
+  readonly staged: boolean;
+  readonly untracked: boolean;
+  readonly additions?: number;
+  readonly deletions?: number;
+}
+
+export interface HerdrCoreWorktreeTreeEntry {
+  readonly name: string;
+  readonly path: string;
+  readonly kind: "dir" | "file";
+  readonly size_bytes: number;
+  readonly modified_at: string;
+  readonly restricted: boolean;
+}
+
+export interface HerdrCoreWorktreeCreateSpec {
+  readonly repo_path: string;
+  readonly base_ref?: string;
+  readonly branch?: string;
+  readonly slug?: string;
+  readonly task_id?: string;
+  readonly worktree_root?: string;
+  readonly metadata?: Readonly<Record<string, string>>;
+}
+
+export interface HerdrCoreWorktreeCreateRequest extends HerdrCoreWorktreeCreateSpec {
+  readonly launch?: {
+    readonly argv?: readonly string[];
+    readonly line?: string;
+    readonly template?: string;
+    readonly task?: string;
+    readonly name?: string;
+    readonly keep?: boolean;
+    readonly labels?: Readonly<Record<string, string>>;
+    readonly parent?: string;
+    readonly rm?: boolean;
+    readonly no_notify?: boolean;
+  };
+}
+
+export interface HerdrCoreWorktreeCreateResponse {
+  readonly worktree: HerdrCoreWorktreeInfo;
+  readonly terminal?: HerdrCoreTerminal;
+}
+
+export interface HerdrCoreWorktreeListResponse {
+  readonly worktrees: readonly HerdrCoreWorktreeInfo[];
+}
+
+export interface HerdrCoreWorktreeStatusQuery {
+  readonly path?: string;
+  readonly address?: string;
+  readonly diff_path?: string;
+  readonly staged?: boolean;
+  readonly include_pr?: boolean;
+}
+
+export interface HerdrCoreWorktreeStatusResponse {
+  readonly worktree: HerdrCoreWorktreeInfo;
+  readonly is_git: boolean;
+  readonly branch: string;
+  readonly head_sha: string;
+  readonly head_subject: string;
+  readonly ahead: number;
+  readonly behind: number;
+  readonly dirty_count: number;
+  readonly files: readonly HerdrCoreWorktreeFileChange[];
+  readonly diff_path: string;
+  readonly staged: boolean;
+  readonly diff: string;
+  readonly diff_truncated: boolean;
+  readonly pr?: HerdrCoreWorktreePR | null;
+}
+
+export interface HerdrCoreWorktreeTreeQuery {
+  readonly path?: string;
+  readonly address?: string;
+  readonly rel_path?: string;
+  readonly q?: string;
+}
+
+export interface HerdrCoreWorktreeTreeResponse {
+  readonly worktree_path: string;
+  readonly path: string;
+  readonly parent_path: string;
+  readonly entries: readonly HerdrCoreWorktreeTreeEntry[];
+  readonly total_entries: number;
+  readonly truncated: boolean;
+}
+
+export interface HerdrCoreWorktreeFileQuery {
+  readonly path?: string;
+  readonly address?: string;
+  readonly rel_path: string;
+  readonly max_bytes?: number;
+}
+
+export interface HerdrCoreWorktreeFileResponse {
+  readonly worktree_path: string;
+  readonly path: string;
+  readonly name: string;
+  readonly size_bytes: number;
+  readonly line_count: number;
+  readonly language: string;
+  readonly is_binary: boolean;
+  readonly truncated: boolean;
+  readonly content: string;
+}
+
+export interface HerdrCoreWorktreeRemoveRequest {
+  readonly repo_path?: string;
+  readonly path?: string;
+  readonly address?: string;
+  readonly force?: boolean;
+  readonly delete_branch?: boolean;
+}
+
+export interface HerdrCoreWorktreeRemoveResponse {
+  readonly removed: boolean;
+  readonly path: string;
+}
+
+export interface HerdrCoreWorktreePruneResponse {
+  readonly pruned_repos: readonly string[];
+  readonly removed_paths: readonly string[];
+}
+
 export interface HerdrCoreTerminalResponse {
   readonly terminal: HerdrCoreTerminal;
+  readonly worktree?: HerdrCoreWorktreeInfo;
 }
 
 export interface HerdrCoreReadResponse {
@@ -123,6 +284,7 @@ export interface HerdrCoreLaunchRequest {
   readonly rm?: boolean;
   readonly no_notify?: boolean;
   readonly size?: { readonly cols: number; readonly rows: number };
+  readonly worktree?: HerdrCoreWorktreeCreateSpec;
 }
 
 export interface HerdrCoreSendRequest {
@@ -277,10 +439,28 @@ export interface DesktopHerdrCoreStartResult {
   readonly error?: string;
 }
 
+export type DesktopWorktreeOpenApp = "vscode" | "cursor" | "finder";
+
+export interface DesktopWorktreeOpenRequest {
+  readonly path: string;
+  readonly app: DesktopWorktreeOpenApp;
+}
+
+export type DesktopWorktreeOpenResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly message?: string;
+    };
+
 export interface DesktopHerdrCoreApi {
   getBridge(): Promise<DesktopHerdrCoreBridgeInfo>;
   detect(): Promise<DesktopHerdrCoreDetection>;
   startServer(): Promise<DesktopHerdrCoreStartResult>;
+  openWorktreeInApp?(
+    request: DesktopWorktreeOpenRequest,
+  ): Promise<DesktopWorktreeOpenResult>;
 }
 
 export type HerdrCoreTransportMode = "desktop_direct" | "teamhub_relay";

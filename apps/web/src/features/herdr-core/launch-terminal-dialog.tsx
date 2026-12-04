@@ -72,6 +72,12 @@ export function LaunchTerminalDialog({
   const [bindRoom, setBindRoom] = useState(Boolean(defaultRoomId));
   const [workItemId, setWorkItemId] = useState(defaultWorkItemId);
   const [spaceName, setSpaceName] = useState("");
+  const [createWorktree, setCreateWorktree] = useState(false);
+  const [worktreeBaseRef, setWorktreeBaseRef] = useState("");
+  const [worktreeSlug, setWorktreeSlug] = useState("");
+  const worktreeToggleId = useId();
+  const worktreeBaseRefId = useId();
+  const worktreeSlugId = useId();
 
   function submitLaunch() {
     if (pending) return;
@@ -87,6 +93,9 @@ export function LaunchTerminalDialog({
       labels["herdr.space"] = spaceName.trim();
     }
 
+    const useIsolatedWorktree =
+      createWorktree && machine === "local" && cwd.trim().length > 0;
+
     const request: HerdrCoreLaunchRequest = {
       ...(selectedTemplate
         ? {
@@ -97,10 +106,26 @@ export function LaunchTerminalDialog({
           ? { line: commandLine.trim() }
           : {}),
       ...(name.trim() ? { name: name.trim() } : {}),
-      ...(cwd.trim() ? { cwd: cwd.trim() } : {}),
+      ...(cwd.trim() && !useIsolatedWorktree ? { cwd: cwd.trim() } : {}),
       ...(machine && machine !== "local" ? { on: machine } : {}),
       ...(keep ? { keep: true } : {}),
       ...(Object.keys(labels).length > 0 ? { labels } : {}),
+      ...(useIsolatedWorktree
+        ? {
+            worktree: {
+              repo_path: cwd.trim(),
+              ...(worktreeBaseRef.trim()
+                ? { base_ref: worktreeBaseRef.trim() }
+                : {}),
+              ...(worktreeSlug.trim()
+                ? { slug: worktreeSlug.trim() }
+                : name.trim()
+                  ? { slug: name.trim() }
+                  : {}),
+              ...(workItemId.trim() ? { task_id: workItemId.trim() } : {}),
+            },
+          }
+        : {}),
     };
 
     void onLaunch(request);
@@ -328,6 +353,64 @@ export function LaunchTerminalDialog({
               />
               <span>{t(m.launchKeepLabel)}</span>
             </label>
+
+            {machine === "local" ? (
+              <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted/25 p-2.5">
+                <div className="flex items-start gap-2 text-xs text-foreground">
+                  <input
+                    checked={createWorktree}
+                    className="mt-0.5 size-3.5 shrink-0 rounded border-border"
+                    data-testid="launch-create-worktree-toggle"
+                    id={worktreeToggleId}
+                    onChange={(event) =>
+                      setCreateWorktree(event.target.checked)
+                    }
+                    type="checkbox"
+                  />
+                  <label
+                    className="flex cursor-pointer flex-col gap-0.5"
+                    htmlFor={worktreeToggleId}
+                  >
+                    <span className="font-medium">
+                      {t(m.launchCreateWorktreeLabel)}
+                    </span>
+                    <span className="text-[11px] text-muted-foreground">
+                      {t(m.launchCreateWorktreeHint)}
+                    </span>
+                  </label>
+                </div>
+                {createWorktree ? (
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <label className="flex flex-col gap-1 text-[11px] font-medium text-foreground">
+                      <span>{t(m.launchWorktreeBaseRefLabel)}</span>
+                      <input
+                        className="h-8 rounded-md border border-border bg-card px-2 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        id={worktreeBaseRefId}
+                        onChange={(event) =>
+                          setWorktreeBaseRef(event.target.value)
+                        }
+                        placeholder={t(m.launchWorktreeBaseRefPlaceholder)}
+                        type="text"
+                        value={worktreeBaseRef}
+                      />
+                    </label>
+                    <label className="flex flex-col gap-1 text-[11px] font-medium text-foreground">
+                      <span>{t(m.launchWorktreeSlugLabel)}</span>
+                      <input
+                        className="h-8 rounded-md border border-border bg-card px-2 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        id={worktreeSlugId}
+                        onChange={(event) =>
+                          setWorktreeSlug(event.target.value)
+                        }
+                        placeholder={t(m.launchWorktreeSlugPlaceholder)}
+                        type="text"
+                        value={worktreeSlug}
+                      />
+                    </label>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
           </div>
 
           {error ? (

@@ -293,6 +293,8 @@ func (a *App) writeHerdrCoreGatewayError(c *gin.Context, operation string, err e
 		switch toolErr.Code {
 		case "not_found", "terminal_not_found", "doc_not_found":
 			a.writeError(c, http.StatusNotFound, "HERDR_CORE_NOT_FOUND", toolErr.Message)
+		case "forbidden":
+			a.writeError(c, http.StatusForbidden, "FORBIDDEN", toolErr.Message)
 		case "invalid_request", "invalid_arguments":
 			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", toolErr.Message)
 		case "version_conflict", "conflict", "terminal_not_blocked", "terminal_closed", "busy":
@@ -506,6 +508,9 @@ func (a *App) createHerdrCoreTerminal(c *gin.Context) {
 	}
 	if request.Size != nil {
 		args["size"] = request.Size
+	}
+	if request.Worktree != nil {
+		args["worktree"] = request.Worktree
 	}
 	result, ok := a.callOwnerHerdrCore(c, "run", args, 0)
 	if !ok {
@@ -738,6 +743,214 @@ func (a *App) putHerdrCoreDoc(c *gin.Context) {
 		args["on"] = strings.TrimSpace(*params.On)
 	}
 	result, ok := a.callOwnerHerdrCore(c, "doc_set", args, 0)
+	if !ok {
+		return
+	}
+	writeHerdrCoreJSON(c, http.StatusOK, result)
+}
+
+func (a *App) listHerdrCoreWorktrees(c *gin.Context) {
+	var params httpapi.ListHerdrCoreWorktreesParams
+	if err := c.ShouldBindQuery(&params); err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid worktree list query parameters")
+		return
+	}
+	args := map[string]any{}
+	if params.RepoPath != nil && strings.TrimSpace(*params.RepoPath) != "" {
+		args["repo_path"] = strings.TrimSpace(*params.RepoPath)
+	}
+	if params.Address != nil && strings.TrimSpace(*params.Address) != "" {
+		args["address"] = strings.TrimSpace(*params.Address)
+	}
+	result, ok := a.callOwnerHerdrCore(c, "worktree_list", args, 0)
+	if !ok {
+		return
+	}
+	writeHerdrCoreJSON(c, http.StatusOK, result)
+}
+
+func (a *App) createHerdrCoreWorktree(c *gin.Context) {
+	var request httpapi.HerdrCoreWorktreeCreateRequest
+	if err := decodeJSON(c, &request); err != nil || strings.TrimSpace(request.RepoPath) == "" {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "repo_path is required")
+		return
+	}
+	args := map[string]any{
+		"repo_path": strings.TrimSpace(request.RepoPath),
+	}
+	if request.BaseRef != nil && strings.TrimSpace(*request.BaseRef) != "" {
+		args["base_ref"] = strings.TrimSpace(*request.BaseRef)
+	}
+	if request.Branch != nil && strings.TrimSpace(*request.Branch) != "" {
+		args["branch"] = strings.TrimSpace(*request.Branch)
+	}
+	if request.Slug != nil && strings.TrimSpace(*request.Slug) != "" {
+		args["slug"] = strings.TrimSpace(*request.Slug)
+	}
+	if request.TaskId != nil && strings.TrimSpace(*request.TaskId) != "" {
+		args["task_id"] = strings.TrimSpace(*request.TaskId)
+	}
+	if request.WorktreeRoot != nil && strings.TrimSpace(*request.WorktreeRoot) != "" {
+		args["worktree_root"] = strings.TrimSpace(*request.WorktreeRoot)
+	}
+	if request.Metadata != nil {
+		args["metadata"] = *request.Metadata
+	}
+	if request.Launch != nil {
+		args["launch"] = request.Launch
+	}
+	result, ok := a.callOwnerHerdrCore(c, "worktree_create", args, 0)
+	if !ok {
+		return
+	}
+	writeHerdrCoreJSON(c, http.StatusCreated, result)
+}
+
+func (a *App) getHerdrCoreWorktreeStatus(c *gin.Context) {
+	var params httpapi.GetHerdrCoreWorktreeStatusParams
+	if err := c.ShouldBindQuery(&params); err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid worktree status query parameters")
+		return
+	}
+	args := map[string]any{}
+	if params.Path != nil && strings.TrimSpace(*params.Path) != "" {
+		args["path"] = strings.TrimSpace(*params.Path)
+	}
+	if params.Address != nil && strings.TrimSpace(*params.Address) != "" {
+		args["address"] = strings.TrimSpace(*params.Address)
+	}
+	if len(args) == 0 {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "path or address query parameter is required")
+		return
+	}
+	if params.DiffPath != nil && strings.TrimSpace(*params.DiffPath) != "" {
+		args["diff_path"] = strings.TrimSpace(*params.DiffPath)
+	}
+	if params.Staged != nil {
+		args["staged"] = *params.Staged
+	}
+	if params.IncludePr != nil {
+		args["include_pr"] = *params.IncludePr
+	}
+	result, ok := a.callOwnerHerdrCore(c, "worktree_status", args, 0)
+	if !ok {
+		return
+	}
+	writeHerdrCoreJSON(c, http.StatusOK, result)
+}
+
+func (a *App) listHerdrCoreWorktreeTree(c *gin.Context) {
+	var params httpapi.ListHerdrCoreWorktreeTreeParams
+	if err := c.ShouldBindQuery(&params); err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid worktree tree query parameters")
+		return
+	}
+	args := map[string]any{}
+	if params.Path != nil && strings.TrimSpace(*params.Path) != "" {
+		args["path"] = strings.TrimSpace(*params.Path)
+	}
+	if params.Address != nil && strings.TrimSpace(*params.Address) != "" {
+		args["address"] = strings.TrimSpace(*params.Address)
+	}
+	if len(args) == 0 {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "path or address query parameter is required")
+		return
+	}
+	if params.RelPath != nil && strings.TrimSpace(*params.RelPath) != "" {
+		args["rel_path"] = strings.TrimSpace(*params.RelPath)
+	}
+	if params.Q != nil && strings.TrimSpace(*params.Q) != "" {
+		args["q"] = strings.TrimSpace(*params.Q)
+	}
+	result, ok := a.callOwnerHerdrCore(c, "worktree_tree", args, 0)
+	if !ok {
+		return
+	}
+	writeHerdrCoreJSON(c, http.StatusOK, result)
+}
+
+func (a *App) readHerdrCoreWorktreeFile(c *gin.Context) {
+	var params httpapi.ReadHerdrCoreWorktreeFileParams
+	if err := c.ShouldBindQuery(&params); err != nil || strings.TrimSpace(params.RelPath) == "" {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "rel_path query parameter is required")
+		return
+	}
+	args := map[string]any{
+		"rel_path": strings.TrimSpace(params.RelPath),
+	}
+	hasTarget := false
+	if params.Path != nil && strings.TrimSpace(*params.Path) != "" {
+		args["path"] = strings.TrimSpace(*params.Path)
+		hasTarget = true
+	}
+	if params.Address != nil && strings.TrimSpace(*params.Address) != "" {
+		args["address"] = strings.TrimSpace(*params.Address)
+		hasTarget = true
+	}
+	if !hasTarget {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "path or address query parameter is required")
+		return
+	}
+	if params.MaxBytes != nil {
+		if *params.MaxBytes < 1024 || *params.MaxBytes > 262144 {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "max_bytes must be between 1024 and 262144")
+			return
+		}
+		args["max_bytes"] = *params.MaxBytes
+	}
+	result, ok := a.callOwnerHerdrCore(c, "worktree_file", args, 0)
+	if !ok {
+		return
+	}
+	writeHerdrCoreJSON(c, http.StatusOK, result)
+}
+
+func (a *App) removeHerdrCoreWorktree(c *gin.Context) {
+	var request httpapi.HerdrCoreWorktreeRemoveRequest
+	if err := decodeJSON(c, &request); err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid worktree remove request")
+		return
+	}
+	args := map[string]any{}
+	if request.RepoPath != nil && strings.TrimSpace(*request.RepoPath) != "" {
+		args["repo_path"] = strings.TrimSpace(*request.RepoPath)
+	}
+	if request.Path != nil && strings.TrimSpace(*request.Path) != "" {
+		args["path"] = strings.TrimSpace(*request.Path)
+	}
+	if request.Address != nil && strings.TrimSpace(*request.Address) != "" {
+		args["address"] = strings.TrimSpace(*request.Address)
+	}
+	if args["path"] == nil && args["address"] == nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "path or address is required")
+		return
+	}
+	if request.Force != nil {
+		args["force"] = *request.Force
+	}
+	if request.DeleteBranch != nil {
+		args["delete_branch"] = *request.DeleteBranch
+	}
+	result, ok := a.callOwnerHerdrCore(c, "worktree_remove", args, 0)
+	if !ok {
+		return
+	}
+	writeHerdrCoreJSON(c, http.StatusOK, result)
+}
+
+func (a *App) pruneHerdrCoreWorktrees(c *gin.Context) {
+	var request httpapi.HerdrCoreWorktreePruneRequest
+	if c.Request.ContentLength > 0 {
+		if err := decodeJSON(c, &request); err != nil {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid worktree prune request")
+			return
+		}
+	}
+	args := map[string]any{}
+	if request.RepoPath != nil && strings.TrimSpace(*request.RepoPath) != "" {
+		args["repo_path"] = strings.TrimSpace(*request.RepoPath)
+	}
+	result, ok := a.callOwnerHerdrCore(c, "worktree_prune", args, 0)
 	if !ok {
 		return
 	}

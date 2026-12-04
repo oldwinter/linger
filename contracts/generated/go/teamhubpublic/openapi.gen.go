@@ -2006,6 +2006,24 @@ func (e HerdrCoreTerminalStatusState) Valid() bool {
 	}
 }
 
+// Defines values for HerdrCoreWorktreeTreeEntryKind.
+const (
+	Dir  HerdrCoreWorktreeTreeEntryKind = "dir"
+	File HerdrCoreWorktreeTreeEntryKind = "file"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCoreWorktreeTreeEntryKind enum.
+func (e HerdrCoreWorktreeTreeEntryKind) Valid() bool {
+	switch e {
+	case Dir:
+		return true
+	case File:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalAgentRuntimeStatusComputerStatus.
 const (
 	LocalAgentRuntimeStatusComputerStatusOffline LocalAgentRuntimeStatusComputerStatus = "offline"
@@ -8664,9 +8682,10 @@ type HerdrCoreCreateTerminalRequest struct {
 	Rm       *bool              `json:"rm,omitempty"`
 
 	// Size Initial PTY size, such as COLSxROWS string (for example 120x36) or {cols, rows}.
-	Size     interface{} `json:"size,omitempty"`
-	Task     *string     `json:"task,omitempty"`
-	Template *string     `json:"template,omitempty"`
+	Size     interface{}                  `json:"size,omitempty"`
+	Task     *string                      `json:"task,omitempty"`
+	Template *string                      `json:"template,omitempty"`
+	Worktree *HerdrCoreWorktreeCreateSpec `json:"worktree,omitempty"`
 }
 
 // HerdrCoreDocGetResponse defines model for HerdrCoreDocGetResponse.
@@ -8843,7 +8862,8 @@ type HerdrCoreTerminalReadResponse struct {
 // HerdrCoreTerminalResponse defines model for HerdrCoreTerminalResponse.
 type HerdrCoreTerminalResponse struct {
 	// Terminal Canonical summary of one herdr-core terminal (local or remote machine). Standard Linger and Herdr label keys are linger.room, linger.work_item, linger.agent, linger.origin, herdr.space, and herdr.tab.
-	Terminal HerdrCoreTerminal `json:"terminal"`
+	Terminal HerdrCoreTerminal      `json:"terminal"`
+	Worktree *HerdrCoreWorktreeInfo `json:"worktree,omitempty"`
 }
 
 // HerdrCoreTerminalSendRequest defines model for HerdrCoreTerminalSendRequest.
@@ -8894,6 +8914,177 @@ type HerdrCoreTerminalStatusState string
 type HerdrCoreTerminalsResponse struct {
 	Machines  []HerdrCoreMachine  `json:"machines"`
 	Terminals []HerdrCoreTerminal `json:"terminals"`
+}
+
+// HerdrCoreWorktreeCreateRequest defines model for HerdrCoreWorktreeCreateRequest.
+type HerdrCoreWorktreeCreateRequest struct {
+	BaseRef      *string                      `json:"base_ref,omitempty"`
+	Branch       *string                      `json:"branch,omitempty"`
+	Launch       *HerdrCoreWorktreeLaunchSpec `json:"launch,omitempty"`
+	Metadata     *map[string]string           `json:"metadata,omitempty"`
+	RepoPath     string                       `json:"repo_path"`
+	Slug         *string                      `json:"slug,omitempty"`
+	TaskId       *string                      `json:"task_id,omitempty"`
+	WorktreeRoot *string                      `json:"worktree_root,omitempty"`
+}
+
+// HerdrCoreWorktreeCreateResponse defines model for HerdrCoreWorktreeCreateResponse.
+type HerdrCoreWorktreeCreateResponse struct {
+	// Terminal Canonical summary of one herdr-core terminal (local or remote machine). Standard Linger and Herdr label keys are linger.room, linger.work_item, linger.agent, linger.origin, herdr.space, and herdr.tab.
+	Terminal *HerdrCoreTerminal    `json:"terminal,omitempty"`
+	Worktree HerdrCoreWorktreeInfo `json:"worktree"`
+}
+
+// HerdrCoreWorktreeCreateSpec defines model for HerdrCoreWorktreeCreateSpec.
+type HerdrCoreWorktreeCreateSpec struct {
+	BaseRef      *string            `json:"base_ref,omitempty"`
+	Branch       *string            `json:"branch,omitempty"`
+	Metadata     *map[string]string `json:"metadata,omitempty"`
+	RepoPath     string             `json:"repo_path"`
+	Slug         *string            `json:"slug,omitempty"`
+	TaskId       *string            `json:"task_id,omitempty"`
+	WorktreeRoot *string            `json:"worktree_root,omitempty"`
+}
+
+// HerdrCoreWorktreeFileChange defines model for HerdrCoreWorktreeFileChange.
+type HerdrCoreWorktreeFileChange struct {
+	Additions      *int    `json:"additions,omitempty"`
+	Deletions      *int    `json:"deletions,omitempty"`
+	IndexStatus    string  `json:"index_status"`
+	OrigPath       *string `json:"orig_path,omitempty"`
+	Path           string  `json:"path"`
+	Staged         bool    `json:"staged"`
+	Untracked      bool    `json:"untracked"`
+	WorktreeStatus string  `json:"worktree_status"`
+}
+
+// HerdrCoreWorktreeFileResponse defines model for HerdrCoreWorktreeFileResponse.
+type HerdrCoreWorktreeFileResponse struct {
+	Content      string `json:"content"`
+	IsBinary     bool   `json:"is_binary"`
+	Language     string `json:"language"`
+	LineCount    int    `json:"line_count"`
+	Name         string `json:"name"`
+	Path         string `json:"path"`
+	SizeBytes    int64  `json:"size_bytes"`
+	Truncated    bool   `json:"truncated"`
+	WorktreePath string `json:"worktree_path"`
+}
+
+// HerdrCoreWorktreeInfo defines model for HerdrCoreWorktreeInfo.
+type HerdrCoreWorktreeInfo struct {
+	BaseRef         *string              `json:"base_ref,omitempty"`
+	Branch          string               `json:"branch"`
+	CreatedAt       *string              `json:"created_at,omitempty"`
+	DirtyCount      int                  `json:"dirty_count"`
+	HeadSha         *string              `json:"head_sha,omitempty"`
+	Id              string               `json:"id"`
+	IsMain          bool                 `json:"is_main"`
+	Managed         bool                 `json:"managed"`
+	Metadata        *map[string]string   `json:"metadata,omitempty"`
+	Path            string               `json:"path"`
+	Pr              *HerdrCoreWorktreePR `json:"pr,omitempty"`
+	RepoPath        string               `json:"repo_path"`
+	Slug            *string              `json:"slug,omitempty"`
+	TaskId          *string              `json:"task_id,omitempty"`
+	TerminalAddress *string              `json:"terminal_address,omitempty"`
+}
+
+// HerdrCoreWorktreeLaunchSpec defines model for HerdrCoreWorktreeLaunchSpec.
+type HerdrCoreWorktreeLaunchSpec struct {
+	Argv     *[]string          `json:"argv,omitempty"`
+	Keep     *bool              `json:"keep,omitempty"`
+	Labels   *map[string]string `json:"labels,omitempty"`
+	Line     *string            `json:"line,omitempty"`
+	Name     *string            `json:"name,omitempty"`
+	NoNotify *bool              `json:"no_notify,omitempty"`
+	Parent   *string            `json:"parent,omitempty"`
+	Rm       *bool              `json:"rm,omitempty"`
+	Task     *string            `json:"task,omitempty"`
+	Template *string            `json:"template,omitempty"`
+}
+
+// HerdrCoreWorktreeListResponse defines model for HerdrCoreWorktreeListResponse.
+type HerdrCoreWorktreeListResponse struct {
+	Worktrees []HerdrCoreWorktreeInfo `json:"worktrees"`
+}
+
+// HerdrCoreWorktreePR defines model for HerdrCoreWorktreePR.
+type HerdrCoreWorktreePR struct {
+	BaseRefName *string `json:"base_ref_name,omitempty"`
+	HeadRefName *string `json:"head_ref_name,omitempty"`
+	IsDraft     bool    `json:"is_draft"`
+	Number      int     `json:"number"`
+	State       string  `json:"state"`
+	Title       string  `json:"title"`
+	Url         string  `json:"url"`
+}
+
+// HerdrCoreWorktreePruneRequest defines model for HerdrCoreWorktreePruneRequest.
+type HerdrCoreWorktreePruneRequest struct {
+	RepoPath *string `json:"repo_path,omitempty"`
+}
+
+// HerdrCoreWorktreePruneResponse defines model for HerdrCoreWorktreePruneResponse.
+type HerdrCoreWorktreePruneResponse struct {
+	PrunedRepos  []string `json:"pruned_repos"`
+	RemovedPaths []string `json:"removed_paths"`
+}
+
+// HerdrCoreWorktreeRemoveRequest defines model for HerdrCoreWorktreeRemoveRequest.
+type HerdrCoreWorktreeRemoveRequest struct {
+	Address      *string `json:"address,omitempty"`
+	DeleteBranch *bool   `json:"delete_branch,omitempty"`
+	Force        *bool   `json:"force,omitempty"`
+	Path         *string `json:"path,omitempty"`
+	RepoPath     *string `json:"repo_path,omitempty"`
+}
+
+// HerdrCoreWorktreeRemoveResponse defines model for HerdrCoreWorktreeRemoveResponse.
+type HerdrCoreWorktreeRemoveResponse struct {
+	Path    string `json:"path"`
+	Removed bool   `json:"removed"`
+}
+
+// HerdrCoreWorktreeStatusResponse defines model for HerdrCoreWorktreeStatusResponse.
+type HerdrCoreWorktreeStatusResponse struct {
+	Ahead         int                           `json:"ahead"`
+	Behind        int                           `json:"behind"`
+	Branch        string                        `json:"branch"`
+	Diff          string                        `json:"diff"`
+	DiffPath      string                        `json:"diff_path"`
+	DiffTruncated bool                          `json:"diff_truncated"`
+	DirtyCount    int                           `json:"dirty_count"`
+	Files         []HerdrCoreWorktreeFileChange `json:"files"`
+	HeadSha       string                        `json:"head_sha"`
+	HeadSubject   string                        `json:"head_subject"`
+	IsGit         bool                          `json:"is_git"`
+	Pr            *HerdrCoreWorktreePR          `json:"pr,omitempty"`
+	Staged        bool                          `json:"staged"`
+	Worktree      HerdrCoreWorktreeInfo         `json:"worktree"`
+}
+
+// HerdrCoreWorktreeTreeEntry defines model for HerdrCoreWorktreeTreeEntry.
+type HerdrCoreWorktreeTreeEntry struct {
+	Kind       HerdrCoreWorktreeTreeEntryKind `json:"kind"`
+	ModifiedAt string                         `json:"modified_at"`
+	Name       string                         `json:"name"`
+	Path       string                         `json:"path"`
+	Restricted bool                           `json:"restricted"`
+	SizeBytes  int64                          `json:"size_bytes"`
+}
+
+// HerdrCoreWorktreeTreeEntryKind defines model for HerdrCoreWorktreeTreeEntry.Kind.
+type HerdrCoreWorktreeTreeEntryKind string
+
+// HerdrCoreWorktreeTreeResponse defines model for HerdrCoreWorktreeTreeResponse.
+type HerdrCoreWorktreeTreeResponse struct {
+	Entries      []HerdrCoreWorktreeTreeEntry `json:"entries"`
+	ParentPath   string                       `json:"parent_path"`
+	Path         string                       `json:"path"`
+	TotalEntries int                          `json:"total_entries"`
+	Truncated    bool                         `json:"truncated"`
+	WorktreePath string                       `json:"worktree_path"`
 }
 
 // HtmlFragmentSegment defines model for HtmlFragmentSegment.
@@ -13920,6 +14111,37 @@ type ListHerdrCoreTerminalsParams struct {
 	Status     *string `form:"status,omitempty" json:"status,omitempty"`
 }
 
+// ListHerdrCoreWorktreesParams defines parameters for ListHerdrCoreWorktrees.
+type ListHerdrCoreWorktreesParams struct {
+	RepoPath *string `form:"repo_path,omitempty" json:"repo_path,omitempty"`
+	Address  *string `form:"address,omitempty" json:"address,omitempty"`
+}
+
+// ReadHerdrCoreWorktreeFileParams defines parameters for ReadHerdrCoreWorktreeFile.
+type ReadHerdrCoreWorktreeFileParams struct {
+	Path     *string `form:"path,omitempty" json:"path,omitempty"`
+	Address  *string `form:"address,omitempty" json:"address,omitempty"`
+	RelPath  string  `form:"rel_path" json:"rel_path"`
+	MaxBytes *int    `form:"max_bytes,omitempty" json:"max_bytes,omitempty"`
+}
+
+// GetHerdrCoreWorktreeStatusParams defines parameters for GetHerdrCoreWorktreeStatus.
+type GetHerdrCoreWorktreeStatusParams struct {
+	Path      *string `form:"path,omitempty" json:"path,omitempty"`
+	Address   *string `form:"address,omitempty" json:"address,omitempty"`
+	DiffPath  *string `form:"diff_path,omitempty" json:"diff_path,omitempty"`
+	Staged    *bool   `form:"staged,omitempty" json:"staged,omitempty"`
+	IncludePr *bool   `form:"include_pr,omitempty" json:"include_pr,omitempty"`
+}
+
+// ListHerdrCoreWorktreeTreeParams defines parameters for ListHerdrCoreWorktreeTree.
+type ListHerdrCoreWorktreeTreeParams struct {
+	Path    *string `form:"path,omitempty" json:"path,omitempty"`
+	Address *string `form:"address,omitempty" json:"address,omitempty"`
+	RelPath *string `form:"rel_path,omitempty" json:"rel_path,omitempty"`
+	Q       *string `form:"q,omitempty" json:"q,omitempty"`
+}
+
 // DownloadDocumentVersionParams defines parameters for DownloadDocumentVersion.
 type DownloadDocumentVersionParams struct {
 	// Range A single RFC 9110 byte range. Multipart ranges are not supported.
@@ -14416,6 +14638,15 @@ type SendHerdrCoreTerminalTextJSONRequestBody = HerdrCoreTerminalSendRequest
 
 // CreateHerdrCoreTerminalJSONRequestBody defines body for CreateHerdrCoreTerminal for application/json ContentType.
 type CreateHerdrCoreTerminalJSONRequestBody = HerdrCoreCreateTerminalRequest
+
+// CreateHerdrCoreWorktreeJSONRequestBody defines body for CreateHerdrCoreWorktree for application/json ContentType.
+type CreateHerdrCoreWorktreeJSONRequestBody = HerdrCoreWorktreeCreateRequest
+
+// PruneHerdrCoreWorktreesJSONRequestBody defines body for PruneHerdrCoreWorktrees for application/json ContentType.
+type PruneHerdrCoreWorktreesJSONRequestBody = HerdrCoreWorktreePruneRequest
+
+// RemoveHerdrCoreWorktreeJSONRequestBody defines body for RemoveHerdrCoreWorktree for application/json ContentType.
+type RemoveHerdrCoreWorktreeJSONRequestBody = HerdrCoreWorktreeRemoveRequest
 
 // ChangeEmailJSONRequestBody defines body for ChangeEmail for application/json ContentType.
 type ChangeEmailJSONRequestBody = EmailChangeRequest

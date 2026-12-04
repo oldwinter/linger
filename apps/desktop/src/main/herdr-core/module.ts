@@ -1,3 +1,7 @@
+import type {
+  DesktopWorktreeOpenRequest,
+  DesktopWorktreeOpenResult,
+} from "../../shared/api.js";
 import type { Module, ModuleContext } from "../modules.js";
 import type { HerdrCoreDetectorDeps } from "./detector.js";
 import { HerdrCoreLocalBridge } from "./local-bridge.js";
@@ -6,17 +10,28 @@ import type {
   HerdrCoreDetection,
   HerdrCoreStartServerResult,
 } from "./types.js";
+import { HerdrCoreWorktreeService } from "./worktree-service.js";
 
 export interface HerdrCoreBridgeHost {
   bridge(): HerdrCoreLocalBridge;
   getConnectionInfo(): Promise<HerdrCoreBridgeConnectionInfo>;
   detect(): Promise<HerdrCoreDetection>;
   startServer(): Promise<HerdrCoreStartServerResult>;
+  openWorktreeInApp?(
+    request: DesktopWorktreeOpenRequest,
+  ): Promise<DesktopWorktreeOpenResult>;
 }
 
 export interface HerdrCoreBridgeModuleOptions {
   readonly port?: number;
+  readonly stateDir?: string;
   readonly detectorDeps?: HerdrCoreDetectorDeps;
+  readonly openPath?: (directoryPath: string) => Promise<string>;
+  readonly openWithXdg?: (directoryPath: string) => Promise<void>;
+  readonly runAppCommand?: (
+    command: string,
+    args: readonly string[],
+  ) => Promise<void>;
 }
 
 /**
@@ -31,6 +46,7 @@ export class HerdrCoreBridgeModule implements Module, HerdrCoreBridgeHost {
   readonly #options: HerdrCoreBridgeModuleOptions;
   #ctx: ModuleContext | undefined;
   #bridge: HerdrCoreLocalBridge | undefined;
+  #worktreeService: HerdrCoreWorktreeService | undefined;
 
   constructor(options: HerdrCoreBridgeModuleOptions = {}) {
     this.#options = options;
@@ -38,9 +54,29 @@ export class HerdrCoreBridgeModule implements Module, HerdrCoreBridgeHost {
 
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
+    const worktreeService = new HerdrCoreWorktreeService({
+      stateDir: this.#options.stateDir,
+      openPath: this.#options.openPath,
+      openWithXdg: this.#options.openWithXdg,
+      runAppCommand: this.#options.runAppCommand,
+      getAllowedOpenRoots: async () => {
+        const roots: string[] = [];
+        for (const grant of this.#ctx?.config.get().workspaceGrants ?? []) {
+          if (grant.path?.trim()) roots.push(grant.path.trim());
+        }
+        if (this.#bridge) {
+          for (const cwd of await this.#bridge.listActiveLocalCwds()) {
+            roots.push(cwd);
+          }
+        }
+        return roots;
+      },
+    });
+    this.#worktreeService = worktreeService;
     const bridge = new HerdrCoreLocalBridge({
       port: this.#options.port,
       detectorDeps: this.#options.detectorDeps,
+      worktreeService,
       getAllowedOrigin: () => this.#ctx?.config.get().serverUrl,
       log: ctx.log,
     });
@@ -51,6 +87,7 @@ export class HerdrCoreBridgeModule implements Module, HerdrCoreBridgeHost {
   async stop(): Promise<void> {
     const bridge = this.#bridge;
     this.#bridge = undefined;
+    this.#worktreeService = undefined;
     if (bridge) {
       await bridge.stop();
     }
@@ -92,5 +129,18 @@ export class HerdrCoreBridgeModule implements Module, HerdrCoreBridgeHost {
 
   async startServer(): Promise<HerdrCoreStartServerResult> {
     return this.bridge().startServer();
+  }
+
+  async openWorktreeInApp(
+    request: DesktopWorktreeOpenRequest,
+  ): Promise<DesktopWorktreeOpenResult> {
+    if (!this.#worktreeService) {
+      return {
+        ok: false,
+        code: "NOT_AVAILABLE",
+        message: "Worktree service is not running.",
+      };
+    }
+    return this.#worktreeService.openInApp(request);
   }
 }

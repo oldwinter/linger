@@ -766,3 +766,382 @@ attach:
         $ref: "../components/common.yaml#/components/responses/BadGateway"
       "503":
         $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+worktrees:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Herdr Core]
+    operationId: listHerdrCoreWorktrees
+    summary: List Git worktrees tracked on an owned Local Computer.
+    parameters:
+      - name: repo_path
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 4096
+      - name: address
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 256
+    responses:
+      "200":
+        description: Matching Git worktrees.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreWorktreeListResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: The Computer did not answer within the request deadline.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+  post:
+    tags: [Herdr Core]
+    operationId: createHerdrCoreWorktree
+    summary: Create an isolated Git worktree and optionally launch a herdr-core terminal in it.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreWorktreeCreateRequest"
+    responses:
+      "201":
+        description: Created Git worktree and optional started terminal.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreWorktreeCreateResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: The Computer did not answer within the request deadline.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+
+worktreeStatus:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Herdr Core]
+    operationId: getHerdrCoreWorktreeStatus
+    summary: Read Git status, changed files, bounded unified diff, and optional PR metadata for a worktree or local terminal.
+    parameters:
+      - name: path
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 4096
+      - name: address
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 256
+      - name: diff_path
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 4096
+      - name: staged
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: false
+      - name: include_pr
+        in: query
+        required: false
+        schema:
+          type: boolean
+          default: true
+    responses:
+      "200":
+        description: Worktree Git status and unified diff.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreWorktreeStatusResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: The Computer did not answer within the request deadline.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+
+worktreeTree:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Herdr Core]
+    operationId: listHerdrCoreWorktreeTree
+    summary: List read-only directory entries or search paths inside a confined worktree root.
+    parameters:
+      - name: path
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 4096
+      - name: address
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 256
+      - name: rel_path
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 4096
+      - name: q
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 120
+    responses:
+      "200":
+        description: Confined directory listing.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreWorktreeTreeResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: The Computer did not answer within the request deadline.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+
+worktreeFile:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Herdr Core]
+    operationId: readHerdrCoreWorktreeFile
+    summary: Read a bounded, read-only preview of one confined file inside a worktree.
+    parameters:
+      - name: path
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 4096
+      - name: address
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 256
+      - name: rel_path
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 4096
+      - name: max_bytes
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1024
+          maximum: 262144
+    responses:
+      "200":
+        description: Bounded file preview.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreWorktreeFileResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: The Computer did not answer within the request deadline.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+
+worktreeRemove:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Herdr Core]
+    operationId: removeHerdrCoreWorktree
+    summary: Remove an isolated Git worktree (refusing dirty removal unless force is true).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreWorktreeRemoveRequest"
+    responses:
+      "200":
+        description: Worktree removed.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreWorktreeRemoveResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: The Computer did not answer within the request deadline.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+
+worktreePrune:
+  parameters:
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Herdr Core]
+    operationId: pruneHerdrCoreWorktrees
+    summary: Prune stale Git worktree metadata entries on an owned Local Computer.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreWorktreePruneRequest"
+    responses:
+      "200":
+        description: Stale worktrees pruned.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/herdr-core.yaml#/components/schemas/HerdrCoreWorktreePruneResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: The Computer did not answer within the request deadline.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"

@@ -47,6 +47,13 @@ export const HERDR_CORE_TOOL_NAMES = [
   "doc_get",
   "doc_set",
   "answer",
+  "worktree_create",
+  "worktree_list",
+  "worktree_status",
+  "worktree_tree",
+  "worktree_file",
+  "worktree_remove",
+  "worktree_prune",
 ] as const;
 
 export type HerdrCoreToolName = (typeof HERDR_CORE_TOOL_NAMES)[number];

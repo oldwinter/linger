@@ -76,6 +76,13 @@ const settingsPatchInput = z
   })
   .strict();
 
+const worktreeOpenInput = z
+  .object({
+    path: z.string().trim().min(1).max(4096),
+    app: z.enum(["vscode", "cursor", "finder"]),
+  })
+  .strict();
+
 const permissionId = z.enum([
   "screen_recording",
   "accessibility",
@@ -485,6 +492,21 @@ export class DesktopIpcModule implements Module {
       handleMainFrame(IPC.herdrCoreStartServer, () =>
         herdrCoreBridge.startServer(),
       );
+      if (herdrCoreBridge.openWorktreeInApp) {
+        const openWorktree =
+          herdrCoreBridge.openWorktreeInApp.bind(herdrCoreBridge);
+        handleMainFrame(IPC.herdrCoreOpenWorktreeInApp, (request) => {
+          const parsed = worktreeOpenInput.safeParse(request);
+          if (!parsed.success) {
+            return {
+              ok: false,
+              code: "INVALID_PATH",
+              message: "Invalid worktree open request.",
+            } as const;
+          }
+          return openWorktree(parsed.data);
+        });
+      }
     }
 
     handleMainFrame(IPC.voiceWindowShowMain, () => {

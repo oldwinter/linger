@@ -299,6 +299,13 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodGet, "/api/v1/computers/:computerId/herdr-core/docs/:name", httpapi.GetHerdrCoreDocParams{}, session, a.getHerdrCoreDoc),
 		route(http.MethodPut, "/api/v1/computers/:computerId/herdr-core/docs/:name", httpapi.PutHerdrCoreDocParams{}, session, a.putHerdrCoreDoc),
 		route(http.MethodGet, "/api/v1/computers/:computerId/herdr-core/attach", httpapi.AttachHerdrCoreTerminalParams{}, session, a.attachHerdrCoreTerminal),
+		route(http.MethodGet, "/api/v1/computers/:computerId/herdr-core/worktrees", httpapi.ListHerdrCoreWorktreesParams{}, session, a.listHerdrCoreWorktrees),
+		route(http.MethodPost, "/api/v1/computers/:computerId/herdr-core/worktrees", nil, session, a.createHerdrCoreWorktree),
+		route(http.MethodGet, "/api/v1/computers/:computerId/herdr-core/worktrees/status", httpapi.GetHerdrCoreWorktreeStatusParams{}, session, a.getHerdrCoreWorktreeStatus),
+		route(http.MethodGet, "/api/v1/computers/:computerId/herdr-core/worktrees/tree", httpapi.ListHerdrCoreWorktreeTreeParams{}, session, a.listHerdrCoreWorktreeTree),
+		route(http.MethodGet, "/api/v1/computers/:computerId/herdr-core/worktrees/file", httpapi.ReadHerdrCoreWorktreeFileParams{}, session, a.readHerdrCoreWorktreeFile),
+		route(http.MethodPost, "/api/v1/computers/:computerId/herdr-core/worktrees/remove", nil, session, a.removeHerdrCoreWorktree),
+		route(http.MethodPost, "/api/v1/computers/:computerId/herdr-core/worktrees/prune", nil, session, a.pruneHerdrCoreWorktrees),
 		// Local AI Lab: Silicon Leaderboard (#1), Compute Mesh (#5), Privacy Airlock & Hybrid Router (#3/#4),
 		// Multi-Model Debate Arena & Blind Battle (#9), Personal LoRA Forge (#10), Offline Voice Companion (#8).
 		route(http.MethodPost, "/v0/local-benchmarks/submissions", nil, session, a.submitLocalBenchmark),

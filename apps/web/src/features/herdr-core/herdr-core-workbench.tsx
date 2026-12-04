@@ -7,6 +7,7 @@ import {
   ComputerTerminal01Icon,
   FlashIcon,
   Folder01Icon,
+  GitBranchIcon,
   Layers01Icon,
   RefreshIcon,
   Tick02Icon,
@@ -57,6 +58,7 @@ import type {
   HerdrCoreTerminal,
 } from "./types";
 import { useHerdrClipboard } from "./use-herdr-clipboard";
+import { WorktreeDiffStepInView } from "./worktree-diff-view";
 
 // Strictly lazy-loaded so Light Mode and initial Room renders never download xterm.
 const LazyXtermView = lazy(() =>
@@ -77,6 +79,7 @@ export interface HerdrCoreWorkbenchProps {
   readonly initialAddress?: string;
   readonly client?: HerdrCoreClient;
   readonly teamHubApi?: TeamHubApi;
+  readonly onSendToRoomChat?: (text: string) => boolean;
   readonly className?: string;
 }
 
@@ -89,6 +92,7 @@ export function HerdrCoreWorkbench({
   initialAddress,
   client: providedClient,
   teamHubApi,
+  onSendToRoomChat,
   className,
 }: HerdrCoreWorkbenchProps) {
   const t = useT();
@@ -150,7 +154,9 @@ export function HerdrCoreWorkbench({
   const [selectedAddress, setSelectedAddress] = useState<string | null>(
     initialAddress ?? null,
   );
-  const [viewMode, setViewMode] = useState<"light" | "interactive">("light");
+  const [viewMode, setViewMode] = useState<"light" | "interactive" | "changes">(
+    "light",
+  );
   // Narrow container (<720px) switches cleanly between list and detail panes.
   const [narrowPane, setNarrowPane] = useState<"list" | "detail">(
     initialAddress ? "detail" : "list",
@@ -459,6 +465,8 @@ export function HerdrCoreWorkbench({
     : null;
   const selectedWorkItem = selectedTerminal?.labels["linger.work_item"]?.trim();
   const selectedRoom = selectedTerminal?.labels["linger.room"]?.trim();
+  const selectedWorktreeBranch =
+    selectedTerminal?.labels["linger.worktree_branch"]?.trim();
 
   return (
     <div
@@ -746,25 +754,25 @@ export function HerdrCoreWorkbench({
                       ) : null}
                     </div>
 
-                    {selectedTerminal.state === "live" ? (
-                      <div
-                        aria-label={t(m.viewModeLabel)}
-                        className="inline-flex shrink-0 rounded-lg border border-border bg-muted/50 p-0.5"
-                        role="group"
+                    <div
+                      aria-label={t(m.viewModeLabel)}
+                      className="inline-flex shrink-0 rounded-lg border border-border bg-muted/50 p-0.5"
+                      role="group"
+                    >
+                      <button
+                        aria-pressed={viewMode === "light"}
+                        className={cn(
+                          "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+                          viewMode === "light"
+                            ? "bg-card text-foreground shadow-outline"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                        onClick={() => setViewMode("light")}
+                        type="button"
                       >
-                        <button
-                          aria-pressed={viewMode === "light"}
-                          className={cn(
-                            "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
-                            viewMode === "light"
-                              ? "bg-card text-foreground shadow-outline"
-                              : "text-muted-foreground hover:text-foreground",
-                          )}
-                          onClick={() => setViewMode("light")}
-                          type="button"
-                        >
-                          {t(m.lightMode)}
-                        </button>
+                        {t(m.lightMode)}
+                      </button>
+                      {selectedTerminal.state === "live" ? (
                         <button
                           aria-pressed={viewMode === "interactive"}
                           className={cn(
@@ -778,8 +786,23 @@ export function HerdrCoreWorkbench({
                         >
                           {t(m.interactiveMode)}
                         </button>
-                      </div>
-                    ) : null}
+                      ) : null}
+                      <button
+                        aria-pressed={viewMode === "changes"}
+                        className={cn(
+                          "inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+                          viewMode === "changes"
+                            ? "bg-card text-foreground shadow-outline"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                        data-testid="herdr-mode-changes"
+                        onClick={() => setViewMode("changes")}
+                        type="button"
+                      >
+                        <Icon icon={GitBranchIcon} size={12} />
+                        <span>{t(m.changesMode)}</span>
+                      </button>
+                    </div>
                   </div>
 
                   <HerdrCoreStatusPill terminal={selectedTerminal} />
@@ -789,11 +812,18 @@ export function HerdrCoreWorkbench({
                   selectedTerminal.template ||
                   selectedWorkItem ||
                   selectedRoom ||
-                  selectedSpace ? (
+                  selectedSpace ||
+                  selectedWorktreeBranch ? (
                     <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
                       {selectedTerminal.template ? (
                         <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground">
                           {selectedTerminal.template}
+                        </span>
+                      ) : null}
+                      {selectedWorktreeBranch ? (
+                        <span className="inline-flex items-center gap-1 rounded bg-[var(--app-status-success-surface)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--app-status-success-text)]">
+                          <Icon icon={GitBranchIcon} size={10} />
+                          <span>{selectedWorktreeBranch}</span>
                         </span>
                       ) : null}
                       {selectedWorkItem ? (
@@ -824,8 +854,23 @@ export function HerdrCoreWorkbench({
                   ) : null}
                 </div>
 
-                {viewMode === "interactive" &&
-                selectedTerminal.state === "live" ? (
+                {viewMode === "changes" ? (
+                  <WorktreeDiffStepInView
+                    client={client}
+                    desktopApi={desktopApi}
+                    isDesktopLocalComputer={isDesktopLocalComputer}
+                    key={selectedTerminal.address}
+                    onRefreshWorkbench={refreshAll}
+                    onSendToRoomChat={onSendToRoomChat}
+                    onTakeOver={
+                      selectedTerminal.state === "live"
+                        ? () => setViewMode("interactive")
+                        : undefined
+                    }
+                    terminal={selectedTerminal}
+                  />
+                ) : viewMode === "interactive" &&
+                  selectedTerminal.state === "live" ? (
                   <Suspense
                     fallback={
                       <div className="grid flex-1 place-items-center text-xs text-muted-foreground">

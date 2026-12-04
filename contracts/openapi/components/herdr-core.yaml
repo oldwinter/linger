@@ -249,6 +249,8 @@ components:
       properties:
         terminal:
           $ref: "#/components/schemas/HerdrCoreTerminal"
+        worktree:
+          $ref: "#/components/schemas/HerdrCoreWorktreeInfo"
     HerdrCoreTerminalReadResponse:
       type: object
       additionalProperties: false
@@ -308,6 +310,8 @@ components:
           type: boolean
         size:
           description: Initial PTY size, such as COLSxROWS string (for example 120x36) or {cols, rows}.
+        worktree:
+          $ref: "#/components/schemas/HerdrCoreWorktreeCreateSpec"
     HerdrCoreTerminalSendRequest:
       type: object
       additionalProperties: false
@@ -537,6 +541,13 @@ components:
         - doc_get
         - doc_set
         - answer
+        - worktree_create
+        - worktree_list
+        - worktree_status
+        - worktree_tree
+        - worktree_file
+        - worktree_remove
+        - worktree_prune
     HerdrCoreAskOption:
       type: object
       additionalProperties: false
@@ -731,3 +742,414 @@ components:
             type: string
             maxLength: 256
           description: Required label key-value pairs; value * matches any non-empty label value.
+    HerdrCoreWorktreePR:
+      type: object
+      additionalProperties: false
+      required: [number, title, url, state, is_draft]
+      properties:
+        number:
+          type: integer
+          minimum: 1
+        title:
+          type: string
+          maxLength: 500
+        url:
+          type: string
+          maxLength: 2048
+        state:
+          type: string
+          maxLength: 64
+        head_ref_name:
+          type: string
+          maxLength: 256
+        base_ref_name:
+          type: string
+          maxLength: 256
+        is_draft:
+          type: boolean
+    HerdrCoreWorktreeInfo:
+      type: object
+      additionalProperties: false
+      required: [id, repo_path, path, branch, dirty_count, is_main, managed]
+      properties:
+        id:
+          type: string
+          maxLength: 128
+        repo_path:
+          type: string
+          maxLength: 4096
+        path:
+          type: string
+          maxLength: 4096
+        branch:
+          type: string
+          maxLength: 256
+        base_ref:
+          type: string
+          maxLength: 256
+        head_sha:
+          type: string
+          maxLength: 64
+        slug:
+          type: string
+          maxLength: 128
+        task_id:
+          type: string
+          maxLength: 128
+        terminal_address:
+          type: string
+          maxLength: 256
+        pr:
+          allOf:
+            - $ref: "#/components/schemas/HerdrCoreWorktreePR"
+          nullable: true
+        dirty_count:
+          type: integer
+          minimum: 0
+        is_main:
+          type: boolean
+        managed:
+          type: boolean
+        created_at:
+          type: string
+          maxLength: 64
+        metadata:
+          type: object
+          additionalProperties:
+            type: string
+            maxLength: 256
+    HerdrCoreWorktreeFileChange:
+      type: object
+      additionalProperties: false
+      required: [path, index_status, worktree_status, staged, untracked]
+      properties:
+        path:
+          type: string
+          maxLength: 4096
+        orig_path:
+          type: string
+          maxLength: 4096
+        index_status:
+          type: string
+          maxLength: 4
+        worktree_status:
+          type: string
+          maxLength: 4
+        staged:
+          type: boolean
+        untracked:
+          type: boolean
+        additions:
+          type: integer
+          minimum: 0
+        deletions:
+          type: integer
+          minimum: 0
+    HerdrCoreWorktreeTreeEntry:
+      type: object
+      additionalProperties: false
+      required: [name, path, kind, size_bytes, modified_at, restricted]
+      properties:
+        name:
+          type: string
+          maxLength: 512
+        path:
+          type: string
+          maxLength: 4096
+        kind:
+          type: string
+          enum: [dir, file]
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        modified_at:
+          type: string
+          maxLength: 64
+        restricted:
+          type: boolean
+    HerdrCoreWorktreeCreateSpec:
+      type: object
+      additionalProperties: false
+      required: [repo_path]
+      properties:
+        repo_path:
+          type: string
+          minLength: 1
+          maxLength: 4096
+        base_ref:
+          type: string
+          maxLength: 128
+        branch:
+          type: string
+          maxLength: 128
+        slug:
+          type: string
+          maxLength: 128
+        task_id:
+          type: string
+          maxLength: 128
+        worktree_root:
+          type: string
+          maxLength: 4096
+        metadata:
+          type: object
+          additionalProperties:
+            type: string
+            maxLength: 256
+    HerdrCoreWorktreeLaunchSpec:
+      type: object
+      additionalProperties: false
+      properties:
+        argv:
+          type: array
+          maxItems: 128
+          items:
+            type: string
+            maxLength: 4096
+        line:
+          type: string
+          maxLength: 16384
+        template:
+          type: string
+          maxLength: 120
+        task:
+          type: string
+          maxLength: 16384
+        name:
+          type: string
+          maxLength: 120
+        keep:
+          type: boolean
+        labels:
+          type: object
+          additionalProperties:
+            type: string
+            maxLength: 256
+        parent:
+          type: string
+          maxLength: 256
+        rm:
+          type: boolean
+        no_notify:
+          type: boolean
+    HerdrCoreWorktreeCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [repo_path]
+      properties:
+        repo_path:
+          type: string
+          minLength: 1
+          maxLength: 4096
+        base_ref:
+          type: string
+          maxLength: 128
+        branch:
+          type: string
+          maxLength: 128
+        slug:
+          type: string
+          maxLength: 128
+        task_id:
+          type: string
+          maxLength: 128
+        worktree_root:
+          type: string
+          maxLength: 4096
+        metadata:
+          type: object
+          additionalProperties:
+            type: string
+            maxLength: 256
+        launch:
+          $ref: "#/components/schemas/HerdrCoreWorktreeLaunchSpec"
+    HerdrCoreWorktreeCreateResponse:
+      type: object
+      additionalProperties: false
+      required: [worktree]
+      properties:
+        worktree:
+          $ref: "#/components/schemas/HerdrCoreWorktreeInfo"
+        terminal:
+          $ref: "#/components/schemas/HerdrCoreTerminal"
+    HerdrCoreWorktreeListResponse:
+      type: object
+      additionalProperties: false
+      required: [worktrees]
+      properties:
+        worktrees:
+          type: array
+          items:
+            $ref: "#/components/schemas/HerdrCoreWorktreeInfo"
+    HerdrCoreWorktreeStatusResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - worktree
+        - is_git
+        - branch
+        - head_sha
+        - head_subject
+        - ahead
+        - behind
+        - dirty_count
+        - files
+        - diff_path
+        - staged
+        - diff
+        - diff_truncated
+      properties:
+        worktree:
+          $ref: "#/components/schemas/HerdrCoreWorktreeInfo"
+        is_git:
+          type: boolean
+        branch:
+          type: string
+          maxLength: 256
+        head_sha:
+          type: string
+          maxLength: 64
+        head_subject:
+          type: string
+          maxLength: 500
+        ahead:
+          type: integer
+          minimum: 0
+        behind:
+          type: integer
+          minimum: 0
+        dirty_count:
+          type: integer
+          minimum: 0
+        files:
+          type: array
+          items:
+            $ref: "#/components/schemas/HerdrCoreWorktreeFileChange"
+        diff_path:
+          type: string
+          maxLength: 4096
+        staged:
+          type: boolean
+        diff:
+          type: string
+        diff_truncated:
+          type: boolean
+        pr:
+          allOf:
+            - $ref: "#/components/schemas/HerdrCoreWorktreePR"
+          nullable: true
+    HerdrCoreWorktreeTreeResponse:
+      type: object
+      additionalProperties: false
+      required:
+        [worktree_path, path, parent_path, entries, total_entries, truncated]
+      properties:
+        worktree_path:
+          type: string
+          maxLength: 4096
+        path:
+          type: string
+          maxLength: 4096
+        parent_path:
+          type: string
+          maxLength: 4096
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/HerdrCoreWorktreeTreeEntry"
+        total_entries:
+          type: integer
+          minimum: 0
+        truncated:
+          type: boolean
+    HerdrCoreWorktreeFileResponse:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          worktree_path,
+          path,
+          name,
+          size_bytes,
+          line_count,
+          language,
+          is_binary,
+          truncated,
+          content,
+        ]
+      properties:
+        worktree_path:
+          type: string
+          maxLength: 4096
+        path:
+          type: string
+          maxLength: 4096
+        name:
+          type: string
+          maxLength: 512
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        line_count:
+          type: integer
+          minimum: 0
+        language:
+          type: string
+          maxLength: 64
+        is_binary:
+          type: boolean
+        truncated:
+          type: boolean
+        content:
+          type: string
+    HerdrCoreWorktreeRemoveRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        repo_path:
+          type: string
+          maxLength: 4096
+        path:
+          type: string
+          maxLength: 4096
+        address:
+          type: string
+          maxLength: 256
+        force:
+          type: boolean
+        delete_branch:
+          type: boolean
+    HerdrCoreWorktreeRemoveResponse:
+      type: object
+      additionalProperties: false
+      required: [removed, path]
+      properties:
+        removed:
+          type: boolean
+        path:
+          type: string
+          maxLength: 4096
+    HerdrCoreWorktreePruneRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        repo_path:
+          type: string
+          maxLength: 4096
+    HerdrCoreWorktreePruneResponse:
+      type: object
+      additionalProperties: false
+      required: [pruned_repos, removed_paths]
+      properties:
+        pruned_repos:
+          type: array
+          items:
+            type: string
+            maxLength: 4096
+        removed_paths:
+          type: array
+          items:
+            type: string
+            maxLength: 4096

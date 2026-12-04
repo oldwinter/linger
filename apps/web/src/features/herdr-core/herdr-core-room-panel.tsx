@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useDesktopComputer } from "@/features/local-computer/desktop-computer";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
+import { useRoomOutletContext } from "@/features/rooms/room-connectivity";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 
@@ -28,6 +29,7 @@ export function HerdrCoreRoomPanel({
 }: HerdrCoreRoomPanelProps) {
   const t = useT();
   const { client } = useTeamHubRuntime();
+  const { insertComposerDraft } = useRoomOutletContext();
   const desktop = useDesktopComputer();
   const [chosenComputerId, setChosenComputerId] = useState<string | null>(null);
 
@@ -113,6 +115,7 @@ export function HerdrCoreRoomPanel({
           preferredComputer.computer_id === desktopComputerId
         }
         key={preferredComputer.computer_id}
+        onSendToRoomChat={insertComposerDraft}
         roomId={roomId}
         teamHubApi={client.api}
       />
