@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 	"sync"
@@ -141,15 +142,20 @@ func DialWS(ctx context.Context, baseURL, hostID string, dialer *websocket.Diale
 
 // Read blocks until the next binary WebSocket frame arrives or ctx expires.
 func (w *WSWire) Read(ctx context.Context) ([]byte, error) {
-	if d, ok := ctx.Deadline(); ok {
-		_ = w.conn.SetReadDeadline(d)
-	} else {
-		_ = w.conn.SetReadDeadline(time.Time{})
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
 	}
+	_ = w.conn.SetReadDeadline(time.Time{})
+	afterDone := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
+		defer close(afterDone)
 		_ = w.conn.SetReadDeadline(time.Now())
 	})
-	defer stop()
+	defer func() {
+		if !stop() {
+			<-afterDone
+		}
+	}()
 	for {
 		kind, msg, err := w.conn.ReadMessage()
 		if err != nil {
@@ -170,26 +176,53 @@ func (w *WSWire) Read(ctx context.Context) ([]byte, error) {
 
 // Write transmits one binary WebSocket message safely under writeMu.
 func (w *WSWire) Write(ctx context.Context, message []byte) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
 	w.writeMu.Lock()
 	defer w.writeMu.Unlock()
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	_, hasDeadline := ctx.Deadline()
 	if d, ok := ctx.Deadline(); ok {
 		_ = w.conn.SetWriteDeadline(d)
 	} else {
 		_ = w.conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
 	}
-	return w.conn.WriteMessage(websocket.BinaryMessage, message)
+	afterDone := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(afterDone)
+		if nc := w.conn.NetConn(); nc != nil {
+			_ = nc.SetWriteDeadline(time.Now())
+		}
+	})
+	defer func() {
+		if !stop() {
+			<-afterDone
+		}
+	}()
+	if err := w.conn.WriteMessage(websocket.BinaryMessage, message); err != nil {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		var netErr net.Error
+		if hasDeadline && errors.As(err, &netErr) && netErr.Timeout() {
+			return context.DeadlineExceeded
+		}
+		return err
+	}
+	return nil
 }
 
 // Close sends a WebSocket close control frame once and closes the socket.
 func (w *WSWire) Close(code int, reason string) {
 	w.closeOnce.Do(func() {
-		w.writeMu.Lock()
 		_ = w.conn.WriteControl(
 			websocket.CloseMessage,
 			websocket.FormatCloseMessage(code, reason),
 			time.Now().Add(time.Second),
 		)
-		w.writeMu.Unlock()
 		_ = w.conn.Close()
 	})
 }

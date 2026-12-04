@@ -192,6 +192,14 @@ func (m *mockGatewayServer) serveConn(ctx context.Context, conn *websocket.Conn)
 	}
 	var streamsMu sync.Mutex
 	streams := map[uint32]*streamPipe{}
+	defer func() {
+		streamsMu.Lock()
+		for _, sp := range streams {
+			sp.cancel()
+			_ = sp.pw.CloseWithError(io.EOF)
+		}
+		streamsMu.Unlock()
+	}()
 
 	for {
 		ct, err := w.Read(ctx)
