@@ -20,6 +20,7 @@ const reservedPathPrefixes = [
   "/install",
   "/readyz",
   "/v0",
+  "/v1/voice-companion",
 ];
 const supportedContentEncodings = ["br", "gzip", "identity"];
 const readyProbeTimeoutMs = 2_000;
@@ -473,6 +474,7 @@ export function serviceProxyRoutes(environment) {
     "/v0": environment.TEAMHUB_BASE_URL,
     "/api/agent": environment.TEAMHUB_BASE_URL,
     "/api/v1": environment.TEAMHUB_BASE_URL,
+    "/v1/voice-companion": environment.TEAMHUB_BASE_URL,
     "/document-collaboration": environment.TEAMHUB_DOCUMENT_RUNTIME_URL,
     "/install": agentService,
     "/v1/runner-gateway": agentService,

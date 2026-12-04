@@ -4,6 +4,7 @@ import { getLanguage, storedLanguage, subscribeToLanguage } from "./language";
 // (`window.lingerDesktop.language`); absent in a browser and in desktop
 // builds whose own menus and windows are English only.
 interface DesktopLanguage {
+  get?(): Promise<string>;
   set(language: string): Promise<void>;
 }
 

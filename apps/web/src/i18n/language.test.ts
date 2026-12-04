@@ -101,4 +101,43 @@ describe("interface language", () => {
     expect(formatLocale()).toBe("zh-CN");
     expect(formatLocale("en")).toBe("en-US");
   });
+
+  it("inherits the Desktop shell language on first run without persisting to localStorage", async () => {
+    const get = vi.fn(async () => "zh-CN");
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      language: { get, set: vi.fn(async () => {}) },
+    };
+    try {
+      await restoreLanguage();
+      expect(get).toHaveBeenCalledOnce();
+      expect(getLanguage()).toBe("zh-CN");
+      expect(document.documentElement.lang).toBe("zh-CN");
+      expect(localStorage.getItem(LANGUAGE_STORAGE_KEY)).toBeNull();
+    } finally {
+      delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+    }
+  });
+
+  it("falls back to navigator.languages on first run in a Chinese browser without persisting", async () => {
+    const originalLanguages = Object.getOwnPropertyDescriptor(
+      navigator,
+      "languages",
+    );
+    Object.defineProperty(navigator, "languages", {
+      configurable: true,
+      value: ["zh-Hans-CN", "en-US"],
+    });
+    try {
+      await restoreLanguage();
+      expect(getLanguage()).toBe("zh-CN");
+      expect(document.documentElement.lang).toBe("zh-CN");
+      expect(localStorage.getItem(LANGUAGE_STORAGE_KEY)).toBeNull();
+    } finally {
+      if (originalLanguages) {
+        Object.defineProperty(navigator, "languages", originalLanguages);
+      } else {
+        Reflect.deleteProperty(navigator, "languages");
+      }
+    }
+  });
 });

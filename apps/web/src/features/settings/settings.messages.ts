@@ -13,6 +13,8 @@ export const settingsMessages = defineMessages("settings", {
   voice: "Voice",
   system: "System",
   localAiLab: "Local AI Lab",
+  localAiLabExperimental: "Experimental",
+  localAiLabToggleLabel: "Toggle experimental Local AI Lab pages",
   localArena: "Silicon Arena & Mesh",
   privacyRouter: "Privacy & Router",
   ambientRecall: "Ambient & Recall",

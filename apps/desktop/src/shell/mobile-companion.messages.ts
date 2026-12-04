@@ -5,6 +5,8 @@ export const mobileCompanionMessages = defineMessages("mobileCompanion", {
   title: "Mobile Companion",
   subtitle: "Expose this LingerX desktop securely over LAN or Tailscale.",
   toggleGatewayTitle: "Enable Mobile Companion Gateway",
+  toggleOn: "On",
+  toggleOff: "Off",
   refreshStatus: "Refresh",
   refreshingStatus: "Refreshing\u2026",
   statusLabel: "Status",
@@ -22,12 +24,18 @@ export const mobileCompanionMessages = defineMessages("mobileCompanion", {
   addrLan: "LAN: {list}",
   addrTailscale: "Tailscale: {list}",
   addrCustom: "Custom: {host}",
+  copyAddress: "Copy Address",
+  addressCopied: "Gateway address copied to clipboard.",
+  noReachableAddressShort: "No LAN or Tailscale address",
+  noReachableAddressHint:
+    "No LAN or Tailscale address detected. Connect to Wi-Fi, enable Tailscale, or set a Custom Host in Gateway Settings.",
   tlsPinLabel: "TLS Pin",
   tlsDisabled: "TLS disabled",
   copyTlsPin: "Copy TLS Pin",
   tlsPinCopied: "TLS Pin copied to clipboard.",
   pairHeading: "Pair Mobile Device",
   pairHint: "Pairing stays closed until you open a 5-minute single-use window.",
+  pairDisabledHint: "Turn on Mobile Companion above to start pairing.",
   openPairing: "Open Pairing",
   openingPairing: "Opening\u2026",
   rotatePairing: "Rotate Pairing Code",
@@ -36,8 +44,14 @@ export const mobileCompanionMessages = defineMessages("mobileCompanion", {
   copyPin: "Copy PIN",
   pinCopied: "Pairing PIN copied to clipboard.",
   expiresIn: "Expires in {min}:{sec}",
+  pairingCompleting: "Completing pairing\u2026",
+  pairingSucceeded: "Paired with {name}.",
   pairingExpired:
     "Pairing code expired \u2014 click Open Pairing to generate a new code.",
+  pairingLocked:
+    "Pairing locked after too many incorrect attempts \u2014 click Open Pairing to generate a new code.",
+  pairingSessionUnavailable:
+    "Sign in to LingerX on this desktop before pairing a mobile device.",
   copyPairingLink: "Copy Pairing Link",
   pairingLinkCopied: "Pairing link copied to clipboard.",
   copied: "Copied",
@@ -78,6 +92,8 @@ export const mobileCompanionMessages = defineMessages("mobileCompanion", {
   advertiseMdns: "Advertise via mDNS",
   portError: "Port must be an integer between 1024 and 65535.",
   errEnableBeforePairing: "Enable Mobile Companion before opening pairing.",
+  errNoReachableAddress:
+    "No LAN or Tailscale address detected. Connect to Wi-Fi, enable Tailscale, or set a Custom Host before opening pairing.",
   errPairingNotOpen: "Pairing is not currently open.",
   errPortInUse:
     "Port {port} is already in use by another app. Change Listen Port in Gateway Settings below and click Save Settings.",

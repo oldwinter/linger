@@ -579,6 +579,7 @@ describe("Web service proxy", () => {
     expect(routes["/api/agent"]).toBe("http://teamhub:8080");
     // Product v1 APIs (including herdr-core HTTP and PTY attach WebSockets).
     expect(routes["/api/v1"]).toBe("http://teamhub:8080");
+    expect(routes["/v1/voice-companion"]).toBe("http://teamhub:8080");
     expect(
       Object.values(serviceProxyRoutes({})).every(
         (target) => target === undefined,

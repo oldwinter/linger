@@ -8,7 +8,11 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { createVoiceCompanionClient } from "./api";
 import type {
@@ -241,5 +245,149 @@ describe("VoiceCompanionPage", () => {
     // Ensure browser Web Storage was never read or written by this feature.
     expect(getItemSpy).not.toHaveBeenCalled();
     expect(setItemSpy).not.toHaveBeenCalled();
+  });
+
+  it("hides the green local-audio badge when all endpoints fail and feeds real Pocket Notes into briefing generation", async () => {
+    const failingFetch = vi.fn<typeof fetch>(async () => {
+      return new Response(
+        JSON.stringify({
+          error: { code: "NOT_FOUND", message: "Voice service offline" },
+        }),
+        { status: 404, headers: { "Content-Type": "application/json" } },
+      );
+    });
+    const failingClient = createVoiceCompanionClient({
+      baseOrigin: "http://127.0.0.1:4100",
+      fetchImpl: failingFetch,
+    });
+
+    const first = render(
+      <QueryClientProvider client={createQueryClient()}>
+        <VoiceCompanionPage client={failingClient} scope="error-scope" />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Service unavailable")).toBeVisible();
+    expect(screen.getByText("Voice service offline")).toBeVisible();
+    expect(screen.queryByText(/100% Local Audio/i)).toBeNull();
+    first.unmount();
+
+    // When connected to TeamHub, real Pocket Notes populate briefingInput.
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/me/pocket-notes", () => ({
+      items: [
+        {
+          date: "2026-12-04",
+          text: "Ship desktop pairing fix",
+          updated_at: "2026-12-04T09:00:00Z",
+        },
+      ],
+      page: { has_more: false },
+      today: "2026-12-04",
+    }));
+
+    let capturedBody: Record<string, unknown> | undefined;
+    const okFetch = vi.fn<typeof fetch>(async (input, init) => {
+      const url = new URL(requestUrlText(input));
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "GET" && url.pathname.endsWith("/voices")) {
+        return Response.json({
+          profiles: [],
+          assignments: { another_me: null, podcast_host: null, co_host: null },
+        });
+      }
+      if (method === "GET" && url.pathname.endsWith("/briefings/latest")) {
+        return Response.json({ briefing: null });
+      }
+      if (method === "GET" && url.pathname.endsWith("/meeting-coach/state")) {
+        return Response.json({
+          privacy: {
+            localOnly: true,
+            cloudUploadBlocked: true,
+            asrEndpointHost: "127.0.0.1",
+            llmEndpointHost: null,
+          },
+          quietMode: false,
+          cards: [],
+          pinnedCardIds: [],
+          windowChunkCount: 0,
+        });
+      }
+      if (method === "POST" && url.pathname.endsWith("/briefings/generate")) {
+        capturedBody = JSON.parse(
+          typeof init?.body === "string" ? init.body : "{}",
+        ) as Record<string, unknown>;
+        return Response.json(
+          {
+            manifest: {
+              id: "brief_1",
+              title: "Daily Briefing",
+              style: "duo",
+              generatedBy: "deterministic_fallback",
+              createdAt: "2026-12-04T09:00:00Z",
+              totalDurationMs: 60_000,
+              targetDurationSec: 240,
+              audioFormat: "script_only",
+              voiceProfiles: {
+                hostProfileId: null,
+                coHostProfileId: null,
+                anotherMeProfileId: null,
+              },
+              chapters: [],
+            },
+            playback: {
+              kind: "idle",
+              positionMs: 0,
+              chapterIndex: 0,
+              playbackRate: 1,
+            },
+          },
+          { status: 201 },
+        );
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    const okClient = createVoiceCompanionClient({
+      baseOrigin: "http://127.0.0.1:4100",
+      fetchImpl: okFetch,
+    });
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter
+            initialEntries={["/t/tenant-northstar/settings/voice-companion"]}
+          >
+            <Routes>
+              <Route
+                element={<VoiceCompanionPage client={okClient} />}
+                path="/t/:tenantId/settings/voice-companion"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByText("No commute briefing generated yet");
+    // Let the pocket-notes query settle before clicking Generate.
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Generate briefing" }),
+      ).toBeEnabled();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Generate briefing" }));
+    await waitFor(() => {
+      expect(capturedBody).toBeDefined();
+    });
+    expect(capturedBody?.input).toMatchObject({
+      dateLabel: "2026-12-04",
+      pocketNotes: [
+        expect.objectContaining({
+          content: "Ship desktop pairing fix",
+        }),
+      ],
+    });
   });
 });

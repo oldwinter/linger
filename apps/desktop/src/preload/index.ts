@@ -11,6 +11,7 @@ import {
   type LingerDesktopApi,
   type PreviewViewState,
 } from "../shared/api.js";
+import type { MobileCompanionState } from "../shared/mobile-companion.js";
 
 // Sandboxed preload: exposes only window.lingerDesktop, never ipcRenderer.
 declare const __DESKTOP_VERSION__: string;
@@ -130,7 +131,25 @@ const api: LingerDesktopApi = {
     showMainWindow: () => ipcRenderer.invoke(IPC.voiceWindowShowMain),
   },
   language: {
+    get: () => ipcRenderer.invoke(IPC.languageGet),
     set: (language) => ipcRenderer.invoke(IPC.languageSet, language),
+  },
+  theme: {
+    get: () => ipcRenderer.invoke(IPC.themeGet),
+    set: (preference) => ipcRenderer.invoke(IPC.themeSet, preference),
+  },
+  mobileCompanion: {
+    getState: () => ipcRenderer.invoke(IPC.mobileCompanionState),
+    onState: (callback) => {
+      const listener = (_event: unknown, state: MobileCompanionState): void =>
+        callback(state);
+      ipcRenderer.on(IPC.mobileCompanionStateEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.mobileCompanionStateEvent, listener);
+      };
+    },
+    run: (command) => ipcRenderer.invoke(IPC.mobileCompanionRun, command),
+    openWindow: () => ipcRenderer.invoke(IPC.mobileCompanionOpenWindow),
   },
   diagnostics: {
     save: () => ipcRenderer.invoke(IPC.diagnosticsSave),

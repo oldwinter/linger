@@ -23,6 +23,19 @@ import type {
   ScreenRecallSnapshot,
 } from "../main/screen-recall/types.js";
 import type { ScreenRecallConfigPatch } from "../main/screen-recall/recall-store.js";
+import type {
+  MobileCompanionCommand,
+  MobileCompanionState,
+} from "./mobile-companion.js";
+
+export type DesktopThemePreference = "system" | "light" | "dark";
+
+export interface DesktopMobileCompanionApi {
+  getState(): Promise<MobileCompanionState>;
+  onState(callback: (state: MobileCompanionState) => void): () => void;
+  run(command: MobileCompanionCommand): Promise<MobileCompanionState>;
+  openWindow(): Promise<void>;
+}
 
 export type {
   DesktopDriverActionResult,
@@ -331,10 +344,20 @@ export interface LingerDesktopApi {
   };
   // The page reports the language the person chose in Settings › Language,
   // and again on every change, so the app's menus, tray, notifications and
-  // own windows follow it. No report means no choice yet.
+  // own windows follow it. `get()` returns the shell's active language so
+  // first-run Web windows inherit the desktop's detected locale.
   readonly language: {
+    get?(): Promise<string>;
     set(language: string): Promise<void>;
   };
+  // Appearance preference ("system" | "light" | "dark") synced to Electron's
+  // nativeTheme.themeSource so titlebars and auxiliary windows match the SPA.
+  readonly theme?: {
+    get(): Promise<DesktopThemePreference>;
+    set(preference: DesktopThemePreference): Promise<void>;
+  };
+  // Local LAN/Tailscale Mobile Companion pairing and device management bridge.
+  readonly mobileCompanion?: DesktopMobileCompanionApi;
   // The tray's Save Diagnostics…: writes the bundle and shows it in its
   // folder. Older apps lack it, so the page shows no entry for it there.
   readonly diagnostics: {
@@ -546,7 +569,14 @@ export const IPC = {
   voiceWindowClosed: "voice-window.closed",
   voiceWindowSetBounds: "voice-window.set-bounds",
   voiceWindowShowMain: "voice-window.show-main",
+  languageGet: "language.get",
   languageSet: "language.set",
+  themeGet: "theme.get",
+  themeSet: "theme.set",
+  mobileCompanionState: "desktop.mobile-companion.state",
+  mobileCompanionStateEvent: "desktop.mobile-companion.state.event",
+  mobileCompanionRun: "desktop.mobile-companion.run",
+  mobileCompanionOpenWindow: "desktop.mobile-companion.open-window",
   diagnosticsSave: "diagnostics.save",
   ambientSentinelGetSnapshot: "ambient-sentinel.get-snapshot",
   ambientSentinelUpdateConfig: "ambient-sentinel.update-config",

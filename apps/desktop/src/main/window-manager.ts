@@ -95,6 +95,8 @@ export interface WindowManagerOptions {
   readonly hideOnClose?: () => boolean | Promise<boolean>;
   // Requests app quit when the main window closes without a tray to hide to.
   readonly requestQuit?: () => void | Promise<void>;
+  // Opens the Mobile Companion pairing window from the non-macOS title bar.
+  readonly openMobileCompanion?: () => void;
 }
 
 export interface UpdatingProgressState {
@@ -123,7 +125,12 @@ const MIN_VISIBLE_TITLEBAR_WIDTH = 300;
 const DEFAULT_WINDOW_WIDTH = 1280;
 const DEFAULT_WINDOW_HEIGHT = 820;
 const REVEAL_FALLBACK_MS = 1_500;
-const COMMANDS = new Set<ShellCommand>(["minimize", "maximize", "close"]);
+const COMMANDS = new Set<ShellCommand>([
+  "minimize",
+  "maximize",
+  "close",
+  "mobile-companion",
+]);
 
 const titleBarOverlayOptions = (colors: ShellColors) => ({
   color: colors.canvas,
@@ -1075,6 +1082,9 @@ export class WindowManagerModule implements Module {
         break;
       case "close":
         window.close();
+        break;
+      case "mobile-companion":
+        this.#options.openMobileCompanion?.();
         break;
     }
   }

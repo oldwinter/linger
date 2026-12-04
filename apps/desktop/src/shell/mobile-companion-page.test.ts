@@ -765,4 +765,122 @@ describe("mobile-companion.html UX, accessibility, security, and dark mode", () 
     expect(rawPage).toContain("--ok: #166528;");
     expect(rawPage).toContain("--danger-solid: #c83717;");
   });
+
+  it("shows pairing completion and success without flashing expired, and surfaces locked/session_unavailable/disabled/loopback guidance", async () => {
+    const mounted = await mountPage({
+      initialState: makeState({
+        reachableUrls: [
+          "https://mac.tailnet.ts.net:48210",
+          "https://192.168.1.42:48210",
+        ],
+      }),
+    });
+
+    // Switch label explicitly shows On, and full https URL is copyable.
+    expect(document.getElementById("toggle-label")?.textContent).toBe("On");
+    expect(document.getElementById("addresses")?.textContent).toContain(
+      "https://mac.tailnet.ts.net:48210",
+    );
+    const copyAddrBtn = document.getElementById(
+      "copy-address-btn",
+    ) as HTMLButtonElement;
+    expect(copyAddrBtn.classList.contains("hidden")).toBe(false);
+    copyAddrBtn.click();
+    await flushMicrotasks();
+    expect(mounted.clipboardWrite).toHaveBeenCalledWith(
+      "https://mac.tailnet.ts.net:48210",
+    );
+
+    const outcomeBox = document.getElementById("pairing-outcome-box")!;
+    const expiredBox = document.getElementById("pairing-expired-box")!;
+
+    // Transition 1: pairing in progress (minting session) shows completing notice, NOT expired.
+    const { pairing: _drop1, ...completingBase } = makeState({
+      pairingInProgress: true,
+    });
+    mounted.pushState(completingBase);
+    expect(outcomeBox.classList.contains("hidden")).toBe(false);
+    expect(outcomeBox.textContent).toContain("Completing pairing");
+    expect(expiredBox.classList.contains("hidden")).toBe(true);
+
+    // Transition 2: pairing succeeds shows positive success notice, NEVER expired.
+    const { pairing: _drop2, ...succeededBase } = makeState({
+      pairingInProgress: false,
+      lastPairingOutcome: {
+        kind: "paired",
+        at: Date.now(),
+        deviceName: "Alex's iPhone 16 Pro",
+      },
+    });
+    mounted.pushState(succeededBase);
+    expect(outcomeBox.classList.contains("hidden")).toBe(false);
+    expect(outcomeBox.classList.contains("notice-ok")).toBe(true);
+    expect(outcomeBox.textContent).toContain(
+      "Paired with Alex's iPhone 16 Pro.",
+    );
+    expect(expiredBox.classList.contains("hidden")).toBe(true);
+
+    // Locked outcome shows locked notice, not expired.
+    const { pairing: _drop3, ...lockedBase } = makeState({
+      lastPairingOutcome: { kind: "locked", at: Date.now() },
+    });
+    mounted.pushState(lockedBase);
+    expect(outcomeBox.classList.contains("hidden")).toBe(false);
+    expect(outcomeBox.textContent).toContain("Pairing locked");
+    expect(expiredBox.classList.contains("hidden")).toBe(true);
+
+    // Session unavailable shows sign-in guidance, not expired.
+    const { pairing: _drop4, ...unavailBase } = makeState({
+      lastPairingOutcome: { kind: "session_unavailable", at: Date.now() },
+    });
+    mounted.pushState(unavailBase);
+    expect(outcomeBox.classList.contains("hidden")).toBe(false);
+    expect(outcomeBox.textContent).toContain("Sign in to LingerX");
+    expect(expiredBox.classList.contains("hidden")).toBe(true);
+
+    // Loopback-only disables Open Pairing and explains how to make host reachable.
+    const { pairing: _drop5, ...loopbackBase } = makeState({
+      addresses: { lan: [], tailscale: [] },
+      reachableUrls: [],
+      config: {
+        enabled: true,
+        port: 48210,
+        advertiseMdns: true,
+        tls: true,
+      },
+    });
+    mounted.pushState(loopbackBase);
+    expect(
+      (document.getElementById("open-pair-btn") as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      document
+        .getElementById("pair-unreachable-hint")
+        ?.classList.contains("hidden"),
+    ).toBe(false);
+    expect(
+      document.getElementById("pair-unreachable-hint")?.textContent,
+    ).toContain("No LAN or Tailscale address detected");
+
+    // Disabled gateway shows Off label and inline enable guidance.
+    const { pairing: _drop6, ...disabledBase } = makeState({
+      running: false,
+      config: {
+        enabled: false,
+        port: 48210,
+        advertiseMdns: true,
+        tls: true,
+      },
+    });
+    mounted.pushState(disabledBase);
+    expect(document.getElementById("toggle-label")?.textContent).toBe("Off");
+    expect(
+      document
+        .getElementById("pair-disabled-hint")
+        ?.classList.contains("hidden"),
+    ).toBe(false);
+    expect(
+      document.getElementById("pair-disabled-hint")?.textContent,
+    ).toContain("Turn on Mobile Companion above to start pairing.");
+  });
 });

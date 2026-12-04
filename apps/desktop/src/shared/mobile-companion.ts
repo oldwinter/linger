@@ -29,6 +29,20 @@ export interface MobileCompanionDeviceState {
   readonly activeConnections: number;
 }
 
+export type MobileCompanionPairingOutcomeKind =
+  | "paired"
+  | "expired"
+  | "locked"
+  | "session_unavailable"
+  | "closed";
+
+export interface MobileCompanionPairingOutcome {
+  readonly kind: MobileCompanionPairingOutcomeKind;
+  readonly at: number;
+  readonly deviceId?: string;
+  readonly deviceName?: string;
+}
+
 export interface MobileCompanionState {
   readonly running: boolean;
   readonly error?: string;
@@ -41,10 +55,13 @@ export interface MobileCompanionState {
     readonly lan: readonly string[];
     readonly tailscale: readonly string[];
   };
+  readonly reachableUrls?: readonly string[];
   readonly listenPort?: number;
   readonly mdnsActive: boolean;
   readonly config: MobileCompanionConfigState;
   readonly pairing?: MobileCompanionPairingState;
+  readonly pairingInProgress?: boolean;
+  readonly lastPairingOutcome?: MobileCompanionPairingOutcome;
   readonly devices: readonly MobileCompanionDeviceState[];
 }
 

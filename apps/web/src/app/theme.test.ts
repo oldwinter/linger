@@ -172,4 +172,30 @@ describe("theme", () => {
     act(() => setThemePreference("light"));
     expect(listener).toHaveBeenCalledTimes(3);
   });
+
+  it("syncs theme preference to the Desktop shell on init and every theme switch", () => {
+    mockColorScheme(false);
+    const setDesktopTheme = vi.fn(async () => "system");
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      theme: {
+        get: vi.fn(async () => "system"),
+        set: setDesktopTheme,
+      },
+    };
+    try {
+      initTheme();
+      expect(setDesktopTheme).toHaveBeenLastCalledWith("system");
+
+      setThemePreference("dark");
+      expect(setDesktopTheme).toHaveBeenLastCalledWith("dark");
+
+      setThemePreference("light");
+      expect(setDesktopTheme).toHaveBeenLastCalledWith("light");
+
+      setThemePreference("system");
+      expect(setDesktopTheme).toHaveBeenLastCalledWith("system");
+    } finally {
+      delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+    }
+  });
 });

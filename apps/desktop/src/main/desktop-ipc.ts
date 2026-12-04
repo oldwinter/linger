@@ -17,7 +17,11 @@ import type { BundleUpdaterModule } from "./bundle-updater.js";
 import type { BundledPiPrewarmHost } from "./bundled-pi-prewarm.js";
 import type { ChangelogReader } from "./changelog.js";
 import type { ComputerDaemonModule } from "./computer-daemon.js";
-import { configuredUpdateFeedUrl, type WorkspaceGrant } from "./config.js";
+import {
+  THEME_PREFERENCES,
+  configuredUpdateFeedUrl,
+  type WorkspaceGrant,
+} from "./config.js";
 import { ConnectorOAuth } from "./connector-oauth.js";
 import type { DiagnosticsModule } from "./diagnostics.js";
 import type { DriverUpdaterHost } from "./driver-updater.js";
@@ -33,6 +37,7 @@ import type { ReleaseOrchestratorModule } from "./release-orchestrator.js";
 import type { ScreenRecallModule } from "./screen-recall/module.js";
 import type { AmbientSentinelModule } from "./sentinel/module.js";
 import type { SentinelRuleInput } from "./sentinel/types.js";
+import { applyShellTheme } from "./shell-theme.js";
 import {
   runDesktopPermissionStep,
   type DesktopPermissionHost,
@@ -47,12 +52,20 @@ import {
 import type { UpdaterModule } from "./updater.js";
 import type { WindowManagerModule } from "./window-manager.js";
 import type { WorkspaceGrantsModule } from "./workspace-grants.js";
+import type { MobileCompanionState } from "../shared/mobile-companion.js";
+
+export interface DesktopMobileCompanionHost {
+  state(): MobileCompanionState;
+  runCommand(rawCommand: unknown): Promise<MobileCompanionState>;
+  show(): void;
+}
 
 const grantIdInput = z.string().min(1).max(128);
 // Electron's badge is a count on the app icon, so it takes only a small
 // non-negative integer.
 const badgeCountInput = z.number().int().min(0).max(1_000_000);
 const languageInput = z.enum(LANGUAGES);
+const themePreferenceInput = z.enum(THEME_PREFERENCES);
 const channelInput = z.enum(["stable", "beta", "canary"]);
 const changelogVersionInput = z
   .string()
@@ -177,6 +190,7 @@ export class DesktopIpcModule implements Module {
   readonly #screenRecall: ScreenRecallModule | undefined;
   readonly #piPrewarmer: BundledPiPrewarmHost | undefined;
   readonly #changelog: ChangelogReader | undefined;
+  readonly #mobileCompanion: DesktopMobileCompanionHost | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
   constructor(options: {
@@ -192,6 +206,7 @@ export class DesktopIpcModule implements Module {
     screenRecall?: ScreenRecallModule;
     piPrewarmer?: BundledPiPrewarmHost;
     changelog?: ChangelogReader;
+    mobileCompanion?: DesktopMobileCompanionHost;
   }) {
     this.#badge = options.badge;
     this.#defaultDisplayName = options.defaultDisplayName;
@@ -205,6 +220,7 @@ export class DesktopIpcModule implements Module {
     this.#screenRecall = options.screenRecall;
     this.#piPrewarmer = options.piPrewarmer;
     this.#changelog = options.changelog;
+    this.#mobileCompanion = options.mobileCompanion;
   }
 
   async start(ctx: ModuleContext): Promise<void> {
@@ -353,9 +369,19 @@ export class DesktopIpcModule implements Module {
       },
     );
 
-    // The language picked in the page's Settings, for the shell's own text.
+    // The language picked in the page's Settings, and current shell language
+    // so first-run Web windows inherit the desktop's detected locale.
+    handle(IPC.languageGet, () => language.current());
     handle(IPC.languageSet, (tag) => {
       language.choose(languageInput.parse(tag));
+    });
+    // Sync appearance preference to Electron's nativeTheme.themeSource so
+    // titlebars and auxiliary windows match manual light/dark overrides.
+    handle(IPC.themeGet, () => ctx.config.get().theme ?? "system");
+    handle(IPC.themeSet, (preference) => {
+      const next = themePreferenceInput.parse(preference);
+      ctx.config.update({ theme: next });
+      applyShellTheme(next);
     });
     handle(IPC.voiceWindowSetBounds, (frameName, bounds) =>
       windows.setVoiceWindowBounds(
@@ -626,6 +652,17 @@ export class DesktopIpcModule implements Module {
       });
     }
 
+    const mobileCompanion = this.#mobileCompanion;
+    if (mobileCompanion) {
+      handleMainFrame(IPC.mobileCompanionState, () => mobileCompanion.state());
+      handleMainFrame(IPC.mobileCompanionRun, (command) =>
+        mobileCompanion.runCommand(command),
+      );
+      handleMainFrame(IPC.mobileCompanionOpenWindow, () => {
+        mobileCompanion.show();
+      });
+    }
+
     const push = (): void => {
       windows.webContents()?.send(IPC.computerStatusEvent, status());
     };
@@ -656,6 +693,15 @@ export class DesktopIpcModule implements Module {
                   IPC.driverUpdateInstallStateEvent,
                   driverUpdater.installState(),
                 ),
+            ),
+          ]
+        : []),
+      ...(mobileCompanion
+        ? [
+            ctx.bus.on("mobile-companion.changed", () =>
+              windows
+                .webContents()
+                ?.send(IPC.mobileCompanionStateEvent, mobileCompanion.state()),
             ),
           ]
         : []),

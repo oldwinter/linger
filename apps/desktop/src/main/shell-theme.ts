@@ -1,5 +1,7 @@
 import { nativeTheme } from "electron";
 
+import type { ThemePreference } from "./config.js";
+
 export interface ShellColors {
   readonly canvas: string;
   readonly content: string;
@@ -24,6 +26,20 @@ export function shellColors(dark: boolean): ShellColors {
 
 export function currentShellColors(): ShellColors {
   return shellColors(nativeTheme?.shouldUseDarkColors ?? false);
+}
+
+/** Syncs Electron's nativeTheme source so titlebars and shell pages match the SPA. */
+export function applyShellTheme(preference: ThemePreference): void {
+  if (!nativeTheme) return;
+  nativeTheme.themeSource = preference;
+}
+
+export function currentShellThemeSource(): ThemePreference {
+  const source = nativeTheme?.themeSource;
+  if (source === "light" || source === "dark" || source === "system") {
+    return source;
+  }
+  return "system";
 }
 
 export function onShellThemeChange(

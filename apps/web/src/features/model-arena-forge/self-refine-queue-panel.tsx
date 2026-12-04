@@ -5,11 +5,13 @@ import {
   RefreshIcon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
+import { errorMessage as formatErrorMessage } from "@linger/service-kit";
 import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
+import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -54,6 +56,7 @@ export function SelfRefineQueuePanel({
   }
 
   async function handleRunPass() {
+    if (!defaultModelId) return;
     setErrorMessage(null);
     try {
       await runPassMutation.mutateAsync(defaultModelId);
@@ -104,6 +107,7 @@ export function SelfRefineQueuePanel({
           </div>
 
           <Button
+            disabled={!defaultModelId || runPassMutation.isPending}
             loading={runPassMutation.isPending}
             onClick={() => void handleRunPass()}
             tone="secondary"
@@ -117,8 +121,11 @@ export function SelfRefineQueuePanel({
           </Button>
         </div>
 
-        <div className="mt-3">
+        <div className="mt-3 space-y-2">
           <FormFeedback tone="info">{t(m.refineSafetyBanner)}</FormFeedback>
+          {!defaultModelId ? (
+            <p className="text-xs text-app-warning">{t(m.refineNoModelHint)}</p>
+          ) : null}
         </div>
       </section>
 
@@ -126,7 +133,25 @@ export function SelfRefineQueuePanel({
         <FormFeedback tone="danger">{errorMessage}</FormFeedback>
       ) : null}
 
-      {proposals.length === 0 ? (
+      {proposalsQuery.isLoading ? (
+        <div className="space-y-3" data-refine-loading="true">
+          <Skeleton className="h-32 w-full rounded-xl" />
+          <Skeleton className="h-32 w-full rounded-xl" />
+        </div>
+      ) : proposalsQuery.isError ? (
+        <div className="space-y-2" data-refine-error="true">
+          <FormFeedback tone="danger">
+            {formatErrorMessage(proposalsQuery.error) || t(m.refineLoadError)}
+          </FormFeedback>
+          <Button
+            onClick={() => void proposalsQuery.refetch()}
+            size="compact"
+            tone="secondary"
+          >
+            {t(m.retryAction)}
+          </Button>
+        </div>
+      ) : proposals.length === 0 ? (
         <div className="rounded-xl border border-border bg-app-surface p-6 text-center text-xs text-muted-foreground">
           {t(m.refineEmpty)}
         </div>

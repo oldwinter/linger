@@ -11,6 +11,15 @@ const handlers = vi.hoisted(
   () => new Map<string, (event: unknown, ...args: unknown[]) => unknown>(),
 );
 const focusApp = vi.hoisted(() => vi.fn());
+const mockNativeTheme = vi.hoisted(
+  (): {
+    themeSource: "system" | "light" | "dark";
+    shouldUseDarkColors: boolean;
+  } => ({
+    themeSource: "system",
+    shouldUseDarkColors: false,
+  }),
+);
 vi.mock("electron", () => ({
   app: { focus: focusApp },
   ipcMain: {
@@ -20,6 +29,7 @@ vi.mock("electron", () => ({
     ) => handlers.set(channel, handler),
     removeHandler: (channel: string) => handlers.delete(channel),
   },
+  nativeTheme: mockNativeTheme,
 }));
 
 const { DesktopIpcModule } = await import("./desktop-ipc.js");
@@ -47,6 +57,12 @@ const fixture = async (
     tray?: { setUnreadCount: (count: number) => void };
     changelog?: ChangelogReader;
     shellVersion?: string;
+    systemLanguages?: () => readonly string[];
+    mobileCompanion?: {
+      state: () => unknown;
+      runCommand: (command: unknown) => Promise<unknown>;
+      show: () => void;
+    };
   } = {},
 ) => {
   const permissionCalls: string[] = [];
@@ -199,7 +215,9 @@ const fixture = async (
     show: vi.fn(),
   };
   const bus = new EventBus();
-  const language = new LanguageModule({ systemLanguages: () => ["en-US"] });
+  const language = new LanguageModule({
+    systemLanguages: options.systemLanguages ?? (() => ["en-US"]),
+  });
   const host = testHost(
     [
       stubModule("Config"),
@@ -225,6 +243,9 @@ const fixture = async (
         localModelsStorage,
         ...(options.badge ? { badge: options.badge } : {}),
         ...(options.tray ? { tray: options.tray } : {}),
+        ...(options.mobileCompanion
+          ? { mobileCompanion: options.mobileCompanion as never }
+          : {}),
         piPrewarmer,
         ...(options.changelog ? { changelog: options.changelog } : {}),
       }),
@@ -292,7 +313,10 @@ const fixture = async (
   };
 };
 
-afterEach(() => handlers.clear());
+afterEach(() => {
+  handlers.clear();
+  mockNativeTheme.themeSource = "system";
+});
 
 describe("DesktopIpcModule local account", () => {
   it("offers the account only for the installed server", async () => {
@@ -1134,6 +1158,102 @@ describe("DesktopIpcModule voiceWindow", () => {
       "Not allowed",
     );
     expect(f.windows.show).toHaveBeenCalledOnce();
+    await f.host.stop("quit");
+  });
+});
+
+describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
+  it("exposes the detected OS language via language.get and rejects untrusted origins", async () => {
+    const f = await fixture({}, { systemLanguages: () => ["zh-Hans-CN"] });
+    expect(await f.invoke(IPC.languageGet)).toBe("zh-CN");
+    expect(() => f.invoke(IPC.languageGet, "https://evil.example.com")).toThrow(
+      "Not allowed",
+    );
+    await f.host.stop("quit");
+  });
+
+  it("persists theme preference and syncs nativeTheme.themeSource across desktop windows", async () => {
+    const f = await fixture();
+    expect(await f.invoke(IPC.themeGet)).toBe("system");
+
+    await f.invoke(IPC.themeSet, SERVER, "dark");
+    expect(mockNativeTheme.themeSource).toBe("dark");
+    expect(await f.invoke(IPC.themeGet)).toBe("dark");
+
+    await f.invoke(IPC.themeSet, SERVER, "light");
+    expect(mockNativeTheme.themeSource).toBe("light");
+    expect(await f.invoke(IPC.themeGet)).toBe("light");
+
+    await f.invoke(IPC.themeSet, SERVER, "system");
+    expect(mockNativeTheme.themeSource).toBe("system");
+    expect(await f.invoke(IPC.themeGet)).toBe("system");
+
+    expect(() => f.invoke(IPC.themeSet, SERVER, "sepia")).toThrow();
+    expect(() =>
+      f.invoke(IPC.themeSet, "https://evil.example.com", "dark"),
+    ).toThrow("Not allowed");
+    await f.host.stop("quit");
+  });
+
+  it("bridges mobileCompanion state, commands, openWindow, and live pushes for main-frame same-origin pages only", async () => {
+    let companionState = {
+      running: false,
+      hostId: "host_1",
+      hostName: "Desk",
+      desktopVersion: "0.16.20",
+      addresses: { lan: ["192.168.1.50"], tailscale: [] },
+      reachableUrls: [],
+      mdnsActive: false,
+      config: { enabled: false, port: 48210, advertiseMdns: true, tls: true },
+      devices: [],
+    };
+    const mobileCompanion = {
+      state: vi.fn(() => companionState),
+      runCommand: vi.fn(async (command: unknown) => {
+        if (
+          typeof command === "object" &&
+          command !== null &&
+          (command as { op?: string }).op === "pairing.open"
+        ) {
+          companionState = { ...companionState, running: true };
+        }
+        return companionState;
+      }),
+      show: vi.fn(),
+    };
+    const f = await fixture({}, { mobileCompanion });
+
+    expect(await f.invoke(IPC.mobileCompanionState)).toEqual(companionState);
+    const updated = await f.invoke(IPC.mobileCompanionRun, SERVER, {
+      op: "pairing.open",
+    });
+    expect(mobileCompanion.runCommand).toHaveBeenCalledWith({
+      op: "pairing.open",
+    });
+    expect(updated).toMatchObject({ running: true });
+
+    await f.invoke(IPC.mobileCompanionOpenWindow);
+    expect(mobileCompanion.show).toHaveBeenCalledOnce();
+
+    f.bus.emit("mobile-companion.changed");
+    expect(f.send).toHaveBeenLastCalledWith(
+      IPC.mobileCompanionStateEvent,
+      companionState,
+    );
+
+    // Untrusted origins and subframes are refused on every channel.
+    for (const channel of [
+      IPC.mobileCompanionState,
+      IPC.mobileCompanionRun,
+      IPC.mobileCompanionOpenWindow,
+    ]) {
+      expect(() =>
+        f.invoke(channel, "https://evil.example.com", { op: "refresh" }),
+      ).toThrow("Not allowed");
+      expect(() =>
+        f.invokeSubframe(channel, SERVER, { op: "refresh" }),
+      ).toThrow("Not allowed");
+    }
     await f.host.stop("quit");
   });
 });

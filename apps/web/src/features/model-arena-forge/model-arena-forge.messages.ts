@@ -9,6 +9,14 @@ export const modelArenaForgeStrings = defineMessages("modelArenaForge", {
   tabBlindBattle: "Blind Battle",
   tabSelfRefine: "Self-Refine Queue",
   tabLoraForge: "LoRA Forge",
+  retryAction: "Try again",
+  noLocalModelsOption: "No local models installed",
+  noLocalModelsNotice:
+    "No downloaded local models found on this computer. Download a model in Settings → Models before launching debates, blind battles, or LoRA training.",
+  noComputerNotice:
+    "Connect a local computer in Settings → Computers and download a local model to use Local Model Arena & LoRA Forge.",
+  openModelsAction: "Open Models",
+  openComputersAction: "Open Computers",
 
   // Cyber Debate
   debateHeading: "Multi-Agent Cyber Debate Room",
@@ -79,6 +87,9 @@ export const modelArenaForgeStrings = defineMessages("modelArenaForge", {
   battleLeaderboardHeading: "Personal Elo Scoreboard",
   battleLeaderboardEmpty:
     "No voted battles in this category yet. Complete a blind battle to seed your personal rankings.",
+  battleMinModelsHint:
+    "Install at least two local models to run a blind battle.",
+  battleScoreboardLoadError: "Unable to load personal Elo scoreboard.",
   battleColRank: "Rank",
   battleColModel: "Local Model",
   battleColElo: "Elo",
@@ -97,6 +108,9 @@ export const modelArenaForgeStrings = defineMessages("modelArenaForge", {
     "Manual approval required: proposals never auto-overwrite your Wiki pages or draft notes.",
   refineEmpty:
     "No pending self-refine proposals. Run an idle review pass or check back after the nightly scan.",
+  refineLoadError: "Unable to load self-refine proposals.",
+  refineNoModelHint:
+    "Install a local model before running an idle review pass.",
   refinePendingCount: "{count} pending",
   refineKindWiki: "Wiki Page",
   refineKindDraft: "Draft Note",
@@ -118,6 +132,7 @@ export const modelArenaForgeStrings = defineMessages("modelArenaForge", {
   forgeIdleGateHeading: "Idle-Gate Hardware Readiness",
   forgeGateReady: "Ready to Train",
   forgeGateBlocked: "Gate Blocked",
+  forgeLoadError: "Unable to load LoRA Forge status from the local service.",
   forgeCheckPower: "AC Power",
   forgeCheckIdleSlots: "Inference Slots",
   forgeCheckUserIdle: "Host Idle",

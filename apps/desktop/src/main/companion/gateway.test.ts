@@ -429,6 +429,15 @@ describe("CompanionGateway end-to-end", () => {
         }),
       });
       expect(res.status).toBe(401);
+      expect(JSON.parse(res.body)).toMatchObject({
+        error: {
+          code: "INVALID_CODE",
+          details: {
+            reason: "invalid_pin",
+            remaining_attempts: 5 - (i + 1),
+          },
+        },
+      });
     }
     const limited = await requestRaw({
       tls: false,

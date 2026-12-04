@@ -1,11 +1,15 @@
 import { Award01Icon, ServerStack01Icon } from "@hugeicons/core-free-icons";
+import { errorMessage } from "@linger/service-kit";
 import { useMemo, useState } from "react";
+import { useInRouterContext, useSearchParams } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import {
   SegmentedTabs,
   type SegmentedTab,
 } from "@/components/ui/segmented-tabs";
+import { ComputerPicker } from "@/features/local-models/computer-picker";
+import { useActiveComputer } from "@/features/settings/use-active-computer";
 import { useTranslation } from "@/i18n/use-translation";
 
 import { createLocalArenaApi, type LocalArenaApi } from "./api";
@@ -63,14 +67,64 @@ export interface LocalArenaPageProps {
 
 const DEFAULT_PAGE_LIMIT = 20;
 
-export function LocalArenaPage({
+interface LocalArenaPageContentProps extends LocalArenaPageProps {
+  readonly inRouter: boolean;
+  readonly queryComputerId?: string;
+  readonly onSelectQueryComputer?: (computerId: string) => void;
+}
+
+function RouterAwareLocalArenaPage(props: LocalArenaPageProps) {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const queryComputerId = searchParams.get("computer")?.trim() || undefined;
+  return (
+    <LocalArenaPageContent
+      {...props}
+      inRouter
+      onSelectQueryComputer={(nextId) => {
+        setSearchParams(
+          (prev) => {
+            const next = new URLSearchParams(prev);
+            next.set("computer", nextId);
+            return next;
+          },
+          { replace: true },
+        );
+      }}
+      queryComputerId={queryComputerId}
+    />
+  );
+}
+
+export function LocalArenaPage(props: LocalArenaPageProps = {}) {
+  const inRouter = useInRouterContext();
+  if (inRouter) {
+    return <RouterAwareLocalArenaPage {...props} />;
+  }
+  const fallbackQueryComputer =
+    typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search).get("computer")?.trim() ||
+        undefined
+      : undefined;
+  return (
+    <LocalArenaPageContent
+      {...props}
+      inRouter={false}
+      queryComputerId={fallbackQueryComputer}
+    />
+  );
+}
+
+function LocalArenaPageContent({
   api,
   baseUrl,
   computerId,
+  inRouter,
   initialSection = "leaderboard",
   localHardware,
   onApplyConfig,
-}: LocalArenaPageProps = {}) {
+  onSelectQueryComputer,
+  queryComputerId,
+}: LocalArenaPageContentProps) {
   const { t } = useTranslation();
   const [section, setSection] = useState<LocalArenaSection>(initialSection);
   const [offset, setOffset] = useState(0);
@@ -81,16 +135,12 @@ export function LocalArenaPage({
     quant: "",
   });
 
-  const resolvedComputerId = useMemo(() => {
-    if (computerId !== undefined) return computerId;
-    if (typeof window !== "undefined") {
-      const fromQuery = new URLSearchParams(window.location.search).get(
-        "computer",
-      );
-      if (fromQuery?.trim()) return fromQuery.trim();
-    }
-    return "local";
-  }, [computerId]);
+  const activeComputer = useActiveComputer({
+    computerIdOverride: computerId,
+    queryComputerId,
+    onSelectQueryComputer,
+  });
+  const resolvedComputerId = activeComputer.computerId ?? "";
 
   const client = useMemo(
     () => api ?? createLocalArenaApi({ baseUrl }),
@@ -112,43 +162,9 @@ export function LocalArenaPage({
     resolvedComputerId,
   );
 
-  const effectiveHardware = useMemo(() => {
-    if (localHardware) return localHardware;
-    const localPeer = computeMeshQuery.data?.peers.find(
-      (peer) => peer.is_local,
-    );
-    const matchedSubmission =
-      leaderboardQuery.data?.entries.find((entry) =>
-        localPeer
-          ? localPeer.display_name
-              .toLowerCase()
-              .includes(entry.submission.normalized_gpu)
-          : false,
-      )?.submission ?? leaderboardQuery.data?.entries[0]?.submission;
-    if (!matchedSubmission) return undefined;
-    return {
-      agentCompositeScore: matchedSubmission.agent_composite_score,
-      bandwidthEfficiencyPct: matchedSubmission.bandwidth_efficiency_pct,
-      bottleneckKind: (matchedSubmission.bottleneck_kind ||
-        "healthy") as BottleneckKind,
-      decodeTokS: matchedSubmission.decode_tok_s,
-      engine: matchedSubmission.engine,
-      gpuModel: matchedSubmission.gpu_model,
-      hardwareClass: matchedSubmission.hardware_class,
-      jsonSchemaCompliancePct: matchedSubmission.json_schema_compliance_pct,
-      memoryGb: matchedSubmission.memory_total_gb,
-      modelId: matchedSubmission.model_id,
-      quant: matchedSubmission.quant,
-      stabilityScore: matchedSubmission.stability_score,
-      thermalThrottled: matchedSubmission.thermal_throttled,
-      toksPerWatt: matchedSubmission.tok_s_per_watt,
-      toolCallFidelityPct: matchedSubmission.tool_call_fidelity_pct,
-    };
-  }, [
-    computeMeshQuery.data?.peers,
-    leaderboardQuery.data?.entries,
-    localHardware,
-  ]);
+  // Only render a Cyber Rig Card and peer recommendations from real local
+  // benchmark hardware — never impersonate another community entry's GPU.
+  const effectiveHardware = localHardware;
 
   const recommendationQuery = useRecommendationsQuery(client, {
     agentCompositeScore: effectiveHardware?.agentCompositeScore,
@@ -213,6 +229,18 @@ export function LocalArenaPage({
     setFilters(next);
   }
 
+  const computersHref =
+    inRouter && activeComputer.tenantId
+      ? `/t/${activeComputer.tenantId}/settings/computers`
+      : undefined;
+
+  const meshError =
+    activeComputer.isError && !resolvedComputerId
+      ? errorMessage(activeComputer.error)
+      : computeMeshQuery.error
+        ? errorMessage(computeMeshQuery.error)
+        : null;
+
   return (
     <div
       className="mx-auto w-full max-w-6xl space-y-5 px-4 py-5"
@@ -228,12 +256,25 @@ export function LocalArenaPage({
           </p>
         </div>
 
-        <SegmentedTabs
-          items={hubTabs}
-          label={t(m.hubTabAriaLabel)}
-          onChange={setSection}
-          value={section}
-        />
+        <div className="flex flex-wrap items-center gap-2">
+          {activeComputer.pickerOptions.length > 0 && resolvedComputerId ? (
+            <ComputerPicker
+              onSelect={(nextId) => {
+                toggleGameModeMutation.reset();
+                activeComputer.selectComputer(nextId);
+              }}
+              options={activeComputer.pickerOptions}
+              value={resolvedComputerId}
+            />
+          ) : null}
+
+          <SegmentedTabs
+            items={hubTabs}
+            label={t(m.hubTabAriaLabel)}
+            onChange={setSection}
+            value={section}
+          />
+        </div>
       </header>
 
       {section === "leaderboard" ? (
@@ -258,14 +299,21 @@ export function LocalArenaPage({
         />
       ) : (
         <ComputeMeshPanel
-          error={
-            computeMeshQuery.error instanceof Error
-              ? computeMeshQuery.error.message
+          computersHref={computersHref}
+          error={meshError}
+          gameModeError={
+            toggleGameModeMutation.error
+              ? errorMessage(toggleGameModeMutation.error)
               : null
           }
-          loading={computeMeshQuery.isFetching}
+          loading={computeMeshQuery.isFetching || activeComputer.isLoading}
           mesh={computeMeshQuery.data}
+          noComputer={!activeComputer.isLoading && !resolvedComputerId}
           onRefresh={() => {
+            if (!resolvedComputerId) {
+              activeComputer.refetch();
+              return;
+            }
             void computeMeshQuery.refetch();
           }}
           onToggleGameMode={

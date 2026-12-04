@@ -24,6 +24,7 @@
         --focus-ring: rgba(26, 26, 22, 0.16);
         --ok: #166528;
         --ok-soft: rgba(22, 101, 40, 0.11);
+        --ok-border: rgba(22, 101, 40, 0.28);
         --warn: #9a5104;
         --warn-soft: rgba(181, 101, 13, 0.11);
         --warn-border: rgba(154, 81, 4, 0.28);
@@ -57,6 +58,7 @@
           --focus-ring: rgba(242, 241, 237, 0.26);
           --ok: #6ee787;
           --ok-soft: rgba(110, 231, 135, 0.14);
+          --ok-border: rgba(110, 231, 135, 0.34);
           --warn: #f5b461;
           --warn-soft: rgba(245, 180, 97, 0.14);
           --warn-border: rgba(245, 180, 97, 0.34);
@@ -215,6 +217,23 @@
         button {
           transition: none;
         }
+      }
+
+      .switch-wrap {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        flex: none;
+      }
+
+      .switch-label {
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--muted);
+      }
+
+      .switch-label[data-on="true"] {
+        color: var(--ok);
       }
 
       .switch {
@@ -396,6 +415,18 @@
         width: 15px;
         height: 15px;
         margin-top: 1px;
+      }
+
+      .notice-ok {
+        background: var(--ok-soft);
+        border: 1px solid var(--ok-border);
+        color: var(--ok);
+      }
+
+      .notice-danger {
+        background: var(--danger-soft);
+        border: 1px solid var(--danger-border);
+        color: var(--danger);
       }
 
       .notice-warn {
@@ -670,21 +701,26 @@
               >Expose this LingerX desktop securely over LAN or Tailscale.</span
             >
           </div>
-          <label
-            class="switch"
-            title="Enable Mobile Companion Gateway"
-            data-t-title="toggleGatewayTitle"
-          >
-            <input
-              type="checkbox"
-              id="toggle-enabled"
-              role="switch"
-              aria-checked="false"
-              aria-label="Enable Mobile Companion Gateway"
-              data-t-aria-label="toggleGatewayTitle"
-            />
-            <span class="track" aria-hidden="true"></span>
-          </label>
+          <div class="switch-wrap">
+            <span id="toggle-label" class="switch-label" data-t="toggleOff"
+              >Off</span
+            >
+            <label
+              class="switch"
+              title="Enable Mobile Companion Gateway"
+              data-t-title="toggleGatewayTitle"
+            >
+              <input
+                type="checkbox"
+                id="toggle-enabled"
+                role="switch"
+                aria-checked="false"
+                aria-label="Enable Mobile Companion Gateway"
+                data-t-aria-label="toggleGatewayTitle"
+              />
+              <span class="track" aria-hidden="true"></span>
+            </label>
+          </div>
         </div>
 
         <div id="error-banner" class="banner hidden" role="alert"></div>
@@ -707,7 +743,17 @@
           <dt data-t="hostLabel">Host</dt>
           <dd id="host-name">—</dd>
           <dt data-t="addressesLabel">Addresses</dt>
-          <dd id="addresses" class="mono">—</dd>
+          <dd class="meta-value-row">
+            <span id="addresses" class="mono">—</span>
+            <button
+              id="copy-address-btn"
+              class="compact hidden"
+              type="button"
+              data-t="copyAddress"
+            >
+              Copy Address
+            </button>
+          </dd>
           <dt data-t="tlsPinLabel">TLS Pin</dt>
           <dd class="meta-value-row">
             <span id="fingerprint" class="mono">—</span>
@@ -771,6 +817,36 @@
               Close Pairing
             </button>
           </div>
+        </div>
+
+        <div
+          id="pair-disabled-hint"
+          class="notice notice-muted hidden"
+          role="status"
+        >
+          <span data-t="pairDisabledHint"
+            >Turn on Mobile Companion above to start pairing.</span
+          >
+        </div>
+
+        <div
+          id="pair-unreachable-hint"
+          class="notice notice-warn hidden"
+          role="status"
+        >
+          <span data-t="noReachableAddressHint"
+            >No LAN or Tailscale address detected. Connect to Wi-Fi, enable
+            Tailscale, or set a Custom Host in Gateway Settings.</span
+          >
+        </div>
+
+        <div
+          id="pairing-outcome-box"
+          class="notice hidden"
+          role="status"
+          aria-live="polite"
+        >
+          <span id="pairing-outcome-text"></span>
         </div>
 
         <div
@@ -929,15 +1005,21 @@
 
       const liveStatus = el("live-status");
       const toggleEnabled = el("toggle-enabled");
+      const toggleLabel = el("toggle-label");
       const errorBanner = el("error-banner");
       const statusBadge = el("status-badge");
       const refreshBtn = el("refresh-btn");
       const hostName = el("host-name");
       const addressesEl = el("addresses");
+      const copyAddressBtn = el("copy-address-btn");
       const fingerprintEl = el("fingerprint");
       const copyTlsPinBtn = el("copy-tls-pin-btn");
       const openPairBtn = el("open-pair-btn");
+      const pairDisabledHint = el("pair-disabled-hint");
+      const pairUnreachableHint = el("pair-unreachable-hint");
       const pairingBox = el("pairing-box");
+      const pairingOutcomeBox = el("pairing-outcome-box");
+      const pairingOutcomeText = el("pairing-outcome-text");
       const pairingExpiredBox = el("pairing-expired-box");
       const qrFrame = el("qr-frame");
       const pinDisplay = el("pin-display");
@@ -982,10 +1064,12 @@
       let copyUriInFlight = false;
       let copyPinInFlight = false;
       let copyTlsInFlight = false;
+      let copyAddressInFlight = false;
       let pendingConfirm = null;
       let activePairingRef = null;
       let pairingExpiredNotice = false;
       let manualClosePending = false;
+      let lastOutcomeKey = null;
       let lastKnownDeviceIds = new Set();
       let lastRenderedQrSvg = null;
       const copyTimers = new Map();
@@ -1051,6 +1135,40 @@
         return t("daysAgo", { n: Math.floor(hr / 24) });
       }
 
+      function computeReachableUrls(state) {
+        if (!state) return [];
+        if (Array.isArray(state.reachableUrls)) {
+          return state.reachableUrls;
+        }
+        const port = state.listenPort || (state.config && state.config.port);
+        if (!port) return [];
+        const scheme = state.config && state.config.tls ? "https" : "http";
+        const hosts = [];
+        if (state.config && state.config.customHost) {
+          hosts.push(state.config.customHost);
+        }
+        if (state.addresses && Array.isArray(state.addresses.lan)) {
+          hosts.push(...state.addresses.lan);
+        }
+        if (state.addresses && Array.isArray(state.addresses.tailscale)) {
+          hosts.push(...state.addresses.tailscale);
+        }
+        const seen = new Set();
+        const urls = [];
+        for (const host of hosts) {
+          if (!host || seen.has(host)) continue;
+          seen.add(host);
+          const formatted =
+            host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+          urls.push(`${scheme}://${formatted}:${port}`);
+        }
+        return urls;
+      }
+
+      function hasReachableAddress(state) {
+        return computeReachableUrls(state).length > 0;
+      }
+
       function hasLivePairing() {
         return Boolean(
           currentState &&
@@ -1084,6 +1202,9 @@
       }
 
       function syncCopyButtonLabels() {
+        copyAddressBtn.textContent = copiedKeys.has("addr")
+          ? t("copied")
+          : t("copyAddress");
         copyTlsPinBtn.textContent = copiedKeys.has("tls")
           ? t("copied")
           : t("copyTlsPin");
@@ -1188,16 +1309,63 @@
 
       function syncPairingVisibility() {
         const live = hasLivePairing();
-        pairingBox.classList.toggle("hidden", !live);
-        pairingExpiredBox.classList.toggle(
-          "hidden",
-          !(
-            currentState &&
-            currentState.running &&
-            pairingExpiredNotice &&
-            !live
-          ),
+        const running = Boolean(currentState && currentState.running);
+        const reachable = Boolean(
+          currentState && hasReachableAddress(currentState),
         );
+        const inProgress = Boolean(
+          running && currentState && currentState.pairingInProgress && !live,
+        );
+        const outcome =
+          running && !live && !inProgress
+            ? currentState && currentState.lastPairingOutcome
+            : null;
+
+        pairDisabledHint.classList.toggle("hidden", !currentState || running);
+        pairUnreachableHint.classList.toggle("hidden", !running || reachable);
+        pairingBox.classList.toggle("hidden", !live);
+
+        let outcomeText = "";
+        let outcomeTone = "";
+        if (inProgress) {
+          outcomeText = t("pairingCompleting");
+          outcomeTone = "notice-muted";
+        } else if (outcome && outcome.kind === "paired") {
+          outcomeText = t("pairingSucceeded", {
+            name: outcome.deviceName || "Mobile",
+          });
+          outcomeTone = "notice-ok";
+        } else if (outcome && outcome.kind === "locked") {
+          outcomeText = t("pairingLocked");
+          outcomeTone = "notice-danger";
+        } else if (outcome && outcome.kind === "session_unavailable") {
+          outcomeText = t("pairingSessionUnavailable");
+          outcomeTone = "notice-danger";
+        }
+
+        pairingOutcomeBox.classList.remove(
+          "notice-ok",
+          "notice-warn",
+          "notice-danger",
+          "notice-muted",
+        );
+        if (outcomeText) {
+          pairingOutcomeText.textContent = outcomeText;
+          pairingOutcomeBox.classList.add(outcomeTone);
+          pairingOutcomeBox.classList.remove("hidden");
+        } else {
+          pairingOutcomeText.textContent = "";
+          pairingOutcomeBox.classList.add("hidden");
+        }
+
+        const showExpired = Boolean(
+          running &&
+          !live &&
+          !inProgress &&
+          !outcomeText &&
+          pairingExpiredNotice,
+        );
+        pairingExpiredBox.classList.toggle("hidden", !showExpired);
       }
 
       function updateCountdown() {
@@ -1292,6 +1460,11 @@
             ? t("refreshingStatus")
             : t("refreshStatus");
 
+        const reachableUrls = computeReachableUrls(currentState);
+        const hasAddress = reachableUrls.length > 0;
+        copyAddressBtn.classList.toggle("hidden", !hasAddress);
+        copyAddressBtn.disabled = !hasAddress || copyAddressInFlight;
+
         const hasTlsPin = Boolean(
           currentState &&
           currentState.config.tls &&
@@ -1300,7 +1473,8 @@
         copyTlsPinBtn.classList.toggle("hidden", !hasTlsPin);
         copyTlsPinBtn.disabled = !hasTlsPin || copyTlsInFlight;
 
-        openPairBtn.disabled = !hydrated || !currentState.running || busy;
+        openPairBtn.disabled =
+          !hydrated || !currentState.running || !hasAddress || busy;
         if (inFlightOp && inFlightOp.kind === "pairing-open") {
           openPairBtn.textContent = inFlightOp.wasOpen
             ? t("rotatingPairing")
@@ -1589,26 +1763,17 @@
         const enabled = Boolean(state.config.enabled);
         toggleEnabled.checked = enabled;
         toggleEnabled.setAttribute("aria-checked", String(enabled));
+        toggleLabel.textContent = enabled ? t("toggleOn") : t("toggleOff");
+        toggleLabel.dataset.on = String(enabled);
 
         showBanner();
 
         hostName.textContent = state.hostName;
-        const addrParts = [];
-        if (state.addresses.lan.length > 0) {
-          addrParts.push(
-            t("addrLan", { list: state.addresses.lan.join(", ") }),
-          );
-        }
-        if (state.addresses.tailscale.length > 0) {
-          addrParts.push(
-            t("addrTailscale", { list: state.addresses.tailscale.join(", ") }),
-          );
-        }
-        if (state.config.customHost) {
-          addrParts.push(t("addrCustom", { host: state.config.customHost }));
-        }
+        const reachableUrls = computeReachableUrls(state);
         addressesEl.textContent =
-          addrParts.length > 0 ? addrParts.join(" · ") : "127.0.0.1";
+          reachableUrls.length > 0
+            ? reachableUrls.join(" · ")
+            : t("noReachableAddressShort");
 
         if (state.config.tls) {
           fingerprintEl.textContent = state.shortFingerprint || "—";
@@ -1622,10 +1787,12 @@
           fingerprintEl.removeAttribute("title");
         }
 
+        const outcome = state.lastPairingOutcome || null;
         if (!state.running) {
           activePairingRef = null;
           pairingExpiredNotice = false;
           manualClosePending = false;
+          lastOutcomeKey = null;
         } else if (state.pairing) {
           if (state.pairing.expiresAt <= Date.now()) {
             pairingExpiredNotice = true;
@@ -1638,11 +1805,38 @@
             };
           }
           manualClosePending = false;
+        } else if (state.pairingInProgress) {
+          pairingExpiredNotice = false;
+          activePairingRef = null;
+          manualClosePending = false;
+        } else if (outcome) {
+          activePairingRef = null;
+          manualClosePending = false;
+          pairingExpiredNotice = outcome.kind === "expired";
+          const key = `${outcome.kind}:${outcome.at}:${outcome.deviceId || ""}`;
+          if (key !== lastOutcomeKey) {
+            lastOutcomeKey = key;
+            if (outcome.kind === "paired") {
+              announce(
+                t("pairingSucceeded", {
+                  name: outcome.deviceName || "Mobile",
+                }),
+              );
+            } else if (outcome.kind === "expired") {
+              announce(t("pairingExpired"));
+            } else if (outcome.kind === "locked") {
+              announce(t("pairingLocked"));
+            } else if (outcome.kind === "session_unavailable") {
+              announce(t("pairingSessionUnavailable"));
+            }
+          }
         } else {
           if (activePairingRef !== null) {
             if (!manualClosePending && !addedDevice) {
               pairingExpiredNotice = true;
               announce(t("pairingExpired"));
+            } else if (addedDevice) {
+              pairingExpiredNotice = false;
             }
             activePairingRef = null;
           }
@@ -1812,6 +2006,27 @@
           announce(localError);
         } finally {
           copyPinInFlight = false;
+          syncControls();
+        }
+      });
+
+      copyAddressBtn.addEventListener("click", async () => {
+        if (copyAddressInFlight || !currentState) return;
+        const primaryUrl = computeReachableUrls(currentState)[0];
+        if (!primaryUrl) return;
+        localError = null;
+        showBanner();
+        copyAddressInFlight = true;
+        syncControls();
+        try {
+          await writeClipboard(primaryUrl);
+          flashCopied("addr", copyAddressBtn, "addressCopied");
+        } catch {
+          localError = t("copyFailed");
+          showBanner();
+          announce(localError);
+        } finally {
+          copyAddressInFlight = false;
           syncControls();
         }
       });

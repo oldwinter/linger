@@ -541,4 +541,55 @@ describe("LocalArenaPage & SiliconLeaderboardPanel", () => {
       screen.getByText("No benchmark entries match these filters"),
     ).toBeInTheDocument();
   });
+
+  it("never impersonates another community GPU as the user's Cyber Rig Card, skips mesh query without a computer, and surfaces Game-Mode toggle errors", async () => {
+    const getLeaderboard = vi.fn().mockResolvedValue(sampleLeaderboard);
+    const getRecommendations = vi.fn().mockResolvedValue(sampleRecommendation);
+    const getComputeMeshStatus = vi.fn().mockResolvedValue(sampleMesh);
+    const setGameModeEnabled = vi
+      .fn()
+      .mockRejectedValue(new Error("Game-Mode control unavailable"));
+
+    const fakeApi: LocalArenaApi = {
+      getComputeMeshStatus,
+      getLeaderboard,
+      getRecommendations,
+      setGameModeEnabled,
+      submitBenchmark: vi.fn(),
+    };
+
+    const { unmount } = renderWithQuery(<LocalArenaPage api={fakeApi} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("NVIDIA GeForce RTX 4090")).toBeInTheDocument();
+    });
+    // Without localHardware, no Cyber Rig Card or recommendations for someone else's GPU.
+    expect(screen.getByText("No local benchmark recorded yet")).toBeVisible();
+    expect(screen.queryByText("Cyber Rig Benchmark Card")).toBeNull();
+    expect(getRecommendations).not.toHaveBeenCalled();
+
+    // Switching to Compute Mesh without a computer shows honest empty state and NEVER queries "local".
+    fireEvent.click(screen.getByRole("tab", { name: /Compute Mesh/i }));
+    expect(
+      await screen.findByText("No local computer connected"),
+    ).toBeVisible();
+    expect(getComputeMeshStatus).not.toHaveBeenCalled();
+    unmount();
+
+    // With a connected computer, Game-Mode toggle failure surfaces cleanly.
+    renderWithQuery(
+      <LocalArenaPage
+        api={fakeApi}
+        computerId="comp_123"
+        initialSection="mesh"
+      />,
+    );
+    const toggle = await screen.findByRole("switch", {
+      name: /Enable Game-Mode Auto-Yield/i,
+    });
+    fireEvent.click(toggle);
+    expect(
+      await screen.findByText("Game-Mode control unavailable"),
+    ).toBeVisible();
+  });
 });

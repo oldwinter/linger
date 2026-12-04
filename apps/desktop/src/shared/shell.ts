@@ -10,7 +10,11 @@ export interface TitlebarState {
   readonly focused: boolean;
 }
 
-export type ShellCommand = "minimize" | "maximize" | "close";
+export type ShellCommand =
+  | "minimize"
+  | "maximize"
+  | "close"
+  | "mobile-companion";
 
 export interface LingerShellApi {
   getState(): Promise<TitlebarState>;

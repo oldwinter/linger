@@ -4,7 +4,7 @@ import { defineMessages } from "@linger/service-kit/messages";
 export const dialogMessages = defineMessages("dialogs", {
   quitConfirm: "Quit LingerX and stop running tasks?",
   quitConfirmDetail:
-    "Quitting closes LingerX, stops in-flight tasks on this computer, and unloads local models. Local background services stay running for web and mobile clients, and stopped tasks will not automatically resume when you reopen LingerX.",
+    "Quitting closes LingerX, stops in-flight tasks on this computer, unloads local models, and stops local web and mobile companion services. Stopped tasks will not automatically resume when you reopen LingerX. Close or minimize the window instead to keep LingerX running in the background.",
   quitAndStop: "Quit and Stop Tasks",
   keepRunning: "Keep Running",
   cancel: "Cancel",

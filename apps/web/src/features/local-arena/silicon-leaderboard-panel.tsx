@@ -467,7 +467,25 @@ export function SiliconLeaderboardPanel({
             />
           ) : null}
         </div>
-      ) : null}
+      ) : (
+        <section
+          aria-label={t(m.localRigEmptyTitle)}
+          className="flex items-start gap-3 rounded-xl border border-border bg-card p-4 shadow-2xs"
+          data-local-arena-card="local-rig-empty"
+        >
+          <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+            <Icon icon={CpuIcon} size={16} />
+          </span>
+          <div className="min-w-0">
+            <h3 className="text-sm font-semibold text-foreground">
+              {t(m.localRigEmptyTitle)}
+            </h3>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              {t(m.localRigEmptyHint)}
+            </p>
+          </div>
+        </section>
+      )}
 
       {/* Main 4-Axis Silicon Leaderboard Card */}
       <section
@@ -607,8 +625,16 @@ export function SiliconLeaderboardPanel({
 
         {/* Rows */}
         {leaderboardError ? (
-          <div className="p-6 text-center text-xs text-app-danger" role="alert">
-            {leaderboardError || t(m.leaderboardLoadError)}
+          <div
+            className="flex flex-col items-center gap-3 p-6 text-center text-xs text-app-danger"
+            role="alert"
+          >
+            <span>{leaderboardError || t(m.leaderboardLoadError)}</span>
+            {onRefresh ? (
+              <Button onClick={onRefresh} size="compact" tone="secondary">
+                {t(m.retryButton)}
+              </Button>
+            ) : null}
           </div>
         ) : leaderboardLoading && !leaderboard ? (
           <div className="flex items-center justify-center py-10">

@@ -32,7 +32,11 @@ import {
   type CompanionRuntimeStatusSnapshot,
 } from "./companion/gateway.js";
 import { MdnsResponder } from "./companion/mdns.js";
-import { discoverAddresses, normalizeCustomHost } from "./companion/network.js";
+import {
+  discoverAddresses,
+  normalizeCustomHost,
+  type DiscoveredAddresses,
+} from "./companion/network.js";
 import {
   PairingManager,
   buildPairingUri,
@@ -86,6 +90,7 @@ export interface MobileCompanionOptions {
     options: CompanionGatewayOptions,
   ) => CompanionGateway;
   readonly mdnsFactory?: (log?: Logger) => MdnsResponder;
+  readonly discoverAddresses?: () => DiscoveredAddresses;
 }
 
 const commandSchema = z.discriminatedUnion("op", [
@@ -123,6 +128,10 @@ function isLoopbackUrl(urlStr: string): boolean {
   } catch {
     return false;
   }
+}
+
+function formatHostForUrl(host: string): string {
+  return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
 }
 
 export class MobileCompanionModule implements Module {
@@ -209,11 +218,7 @@ export class MobileCompanionModule implements Module {
       MOBILE_COMPANION_IPC.run,
       async (event, rawCommand: unknown) => {
         fromCompanion(event);
-        const parsed = commandSchema.parse(
-          rawCommand,
-        ) as MobileCompanionCommand;
-        await this.#runCommand(parsed);
-        return this.state();
+        return this.runCommand(rawCommand);
       },
     );
 
@@ -319,19 +324,28 @@ export class MobileCompanionModule implements Module {
     void window.loadURL(MOBILE_COMPANION_URL).catch(() => undefined);
   }
 
+  async runCommand(rawCommand: unknown): Promise<MobileCompanionState> {
+    const parsed = commandSchema.parse(rawCommand) as MobileCompanionCommand;
+    await this.#runCommand(parsed);
+    return this.state();
+  }
+
   state(): MobileCompanionState {
     const cfg = this.#config();
-    const addresses = discoverAddresses();
+    const addresses = this.#discoverAddresses();
     const listenPort = this.#gateway?.port();
     const activePairing = this.#pairing?.getActivePairing();
+    const reachableHost = this.#reachableHost(cfg, addresses);
+    const reachableUrls = this.#reachableUrls(cfg, addresses, listenPort);
 
     let pairingState: MobileCompanionState["pairing"];
-    if (activePairing && listenPort !== undefined) {
+    if (activePairing && listenPort !== undefined && reachableHost) {
       const pairingUri = this.#buildPairingUri(
         activePairing.pair_secret,
         listenPort,
         cfg,
         addresses,
+        reachableHost,
       );
       pairingState = {
         pairId: activePairing.pair_id,
@@ -367,6 +381,9 @@ export class MobileCompanionModule implements Module {
           `Port ${this.#lastErrorPort ?? cfg.port} is already in use by another app. Change Listen Port in Gateway Settings below and click Save Settings.`)
         : this.#lastError;
 
+    const pairingInProgress = this.#pairing?.isPairingCompleting() ?? false;
+    const lastPairingOutcome = this.#pairing?.lastPairingOutcome();
+
     return {
       running: this.#gateway?.running() ?? false,
       ...(error ? { error } : {}),
@@ -379,10 +396,13 @@ export class MobileCompanionModule implements Module {
         lan: addresses.lan,
         tailscale: addresses.tailscale,
       },
+      reachableUrls,
       ...(listenPort !== undefined ? { listenPort } : {}),
       mdnsActive: this.#mdns?.active() ?? false,
       config: cfg,
       ...(pairingState ? { pairing: pairingState } : {}),
+      ...(pairingInProgress ? { pairingInProgress: true } : {}),
+      ...(lastPairingOutcome ? { lastPairingOutcome } : {}),
       devices,
     };
   }
@@ -417,6 +437,18 @@ export class MobileCompanionModule implements Module {
               ?.get<LanguageModule>("Language")
               .t(mobileCompanionMessages.errEnableBeforePairing) ??
               "Enable Mobile Companion before opening pairing.",
+          );
+        }
+        const reachableHost = this.#reachableHost(
+          this.#config(),
+          this.#discoverAddresses(),
+        );
+        if (!reachableHost) {
+          throw new Error(
+            this.#ctx
+              ?.get<LanguageModule>("Language")
+              .t(mobileCompanionMessages.errNoReachableAddress) ??
+              "No LAN or Tailscale address detected. Connect to Wi-Fi, enable Tailscale, or set a Custom Host before opening pairing.",
           );
         }
         this.#pairing?.openPairingWindow();
@@ -555,11 +587,46 @@ export class MobileCompanionModule implements Module {
     }
   }
 
+  #discoverAddresses(): DiscoveredAddresses {
+    return this.#options.discoverAddresses
+      ? this.#options.discoverAddresses()
+      : discoverAddresses();
+  }
+
+  #reachableHost(
+    cfg: MobileCompanionConfigState,
+    addresses: DiscoveredAddresses,
+  ): string | undefined {
+    return cfg.customHost ?? addresses.lan[0] ?? addresses.tailscale[0];
+  }
+
+  #reachableUrls(
+    cfg: MobileCompanionConfigState,
+    addresses: DiscoveredAddresses,
+    listenPort: number | undefined,
+  ): readonly string[] {
+    const port = listenPort ?? cfg.port;
+    const scheme = cfg.tls ? "https" : "http";
+    const hosts = [
+      ...(cfg.customHost ? [cfg.customHost] : []),
+      ...addresses.lan,
+      ...addresses.tailscale,
+    ];
+    const seen = new Set<string>();
+    const urls: string[] = [];
+    for (const host of hosts) {
+      if (!host || seen.has(host)) continue;
+      seen.add(host);
+      urls.push(`${scheme}://${formatHostForUrl(host)}:${port}`);
+    }
+    return urls;
+  }
+
   #buildMdnsAnnouncement() {
     const port = this.#gateway?.port();
     if (port === undefined) return undefined;
     const cfg = this.#config();
-    const addresses = discoverAddresses();
+    const addresses = this.#discoverAddresses();
     return {
       hostId: this.#hostId,
       hostName: this.#hostName(),
@@ -582,13 +649,9 @@ export class MobileCompanionModule implements Module {
     code: string,
     port: number,
     cfg: MobileCompanionConfigState,
-    addresses: ReturnType<typeof discoverAddresses>,
+    addresses: DiscoveredAddresses,
+    host: string,
   ): string {
-    const host =
-      cfg.customHost ??
-      addresses.lan[0] ??
-      addresses.tailscale[0] ??
-      "127.0.0.1";
     const tailscale =
       addresses.tailscale[0] && addresses.tailscale[0] !== host
         ? addresses.tailscale[0]
@@ -797,6 +860,7 @@ export class MobileCompanionModule implements Module {
     if (contents && !contents.isDestroyed()) {
       contents.send(MOBILE_COMPANION_IPC.stateEvent, this.state());
     }
+    this.#ctx?.bus.emit("mobile-companion.changed");
   }
 
   #session(): Session {

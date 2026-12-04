@@ -5,13 +5,23 @@ import {
   JudgeIcon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
+import { skipToken, useQuery } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
+import { Link, useInRouterContext, useSearchParams } from "react-router";
 
+import { buttonClassName } from "@/components/ui/button";
+import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import {
   SegmentedTabs,
   type SegmentedTab,
 } from "@/components/ui/segmented-tabs";
+import { ComputerPicker } from "@/features/local-models/computer-picker";
+import { localModelsQueryKey } from "@/features/local-models/local-models-queries";
+import { localSwitchTargets } from "@/features/local-models/local-models-rules";
+import { useActiveComputer } from "@/features/settings/use-active-computer";
+import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 
 import { createModelArenaForgeClient, type ModelArenaForgeClient } from "./api";
@@ -36,27 +46,119 @@ export interface ModelArenaForgePageProps {
   readonly initialTab?: ModelArenaForgeTab;
 }
 
-const DEFAULT_LOCAL_MODELS: readonly string[] = [
-  "qwen3-8b-local",
-  "gemma3-12b-local",
-  "llama3.3-8b-local",
-];
+interface ModelArenaForgePageContentProps extends ModelArenaForgePageProps {
+  readonly inRouter: boolean;
+  readonly queryComputerId?: string;
+  readonly onSelectQueryComputer?: (computerId: string) => void;
+}
+
+function RouterAwareModelArenaForgePage(props: ModelArenaForgePageProps) {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const queryComputerId = searchParams.get("computer")?.trim() || undefined;
+  return (
+    <ModelArenaForgePageContent
+      {...props}
+      inRouter
+      onSelectQueryComputer={(nextId) => {
+        setSearchParams(
+          (prev) => {
+            const next = new URLSearchParams(prev);
+            next.set("computer", nextId);
+            return next;
+          },
+          { replace: true },
+        );
+      }}
+      queryComputerId={queryComputerId}
+    />
+  );
+}
 
 /**
- * Lazy-loadable surface combining Feature #9 (Cyber Debate, Blind Battle,
- * Nightly Self-Refine) and Feature #10 (Personal LoRA Forge & Sandbox).
+ * Lazy-loadable surface combining Cyber Debate, Blind Battle, Nightly
+ * Self-Refine, and Personal LoRA Forge & Sandbox backed by the real installed
+ * local models of the active Computer.
  */
-export function ModelArenaForgePage({
+export function ModelArenaForgePage(props: ModelArenaForgePageProps = {}) {
+  const inRouter = useInRouterContext();
+  if (inRouter) {
+    return <RouterAwareModelArenaForgePage {...props} />;
+  }
+  return <ModelArenaForgePageContent {...props} inRouter={false} />;
+}
+
+function ModelArenaForgePageContent({
+  availableModels: availableModelsProp,
   client,
-  availableModels = DEFAULT_LOCAL_MODELS,
+  inRouter,
   initialTab = "cyber_debate",
-}: ModelArenaForgePageProps = {}) {
+  onSelectQueryComputer,
+  queryComputerId,
+}: ModelArenaForgePageContentProps) {
   const t = useT();
+  const runtime = useOptionalTeamHubRuntime();
   const [activeTab, setActiveTab] = useState<ModelArenaForgeTab>(initialTab);
   const resolvedClient = useMemo(
     () => client ?? createModelArenaForgeClient(),
     [client],
   );
+
+  const activeComputer = useActiveComputer({
+    queryComputerId,
+    onSelectQueryComputer,
+  });
+  const shouldLoadInstalledModels = Boolean(
+    availableModelsProp === undefined &&
+    runtime &&
+    activeComputer.tenantId &&
+    activeComputer.computerId,
+  );
+
+  const tenantIdForModels = activeComputer.tenantId;
+  const computerIdForModels = activeComputer.computerId;
+  const localModelsQuery = useQuery({
+    queryFn:
+      shouldLoadInstalledModels &&
+      runtime &&
+      tenantIdForModels &&
+      computerIdForModels
+        ? ({ signal }) =>
+            teamHubData(
+              runtime.client.api.GET(
+                "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models",
+                {
+                  params: {
+                    path: {
+                      computerId: computerIdForModels,
+                      tenantId: tenantIdForModels,
+                    },
+                  },
+                  signal,
+                },
+              ),
+            )
+        : skipToken,
+    queryKey: localModelsQueryKey(
+      tenantIdForModels ?? "disabled",
+      computerIdForModels ?? "disabled",
+    ),
+    refetchOnMount: "always",
+    refetchOnWindowFocus: true,
+    retry: false,
+  });
+
+  const installedModelIds = useMemo(() => {
+    const view = localModelsQuery.data;
+    if (!view) return [];
+    return localSwitchTargets(view).map((model) => model.id);
+  }, [localModelsQuery.data]);
+
+  const availableModels = availableModelsProp ?? installedModelIds;
+  const modelsLoading =
+    availableModelsProp === undefined &&
+    (activeComputer.isLoading ||
+      (shouldLoadInstalledModels && localModelsQuery.isLoading));
+  const defaultModelId = availableModels[0] ?? "";
 
   const tabs: readonly SegmentedTab<ModelArenaForgeTab>[] = [
     {
@@ -97,17 +199,40 @@ export function ModelArenaForgePage({
     },
   ];
 
-  const defaultModelId = availableModels[0] ?? "qwen3-8b-local";
+  const modelsHref =
+    inRouter && activeComputer.tenantId
+      ? `/t/${activeComputer.tenantId}/settings/models`
+      : undefined;
+  const computersHref =
+    inRouter && activeComputer.tenantId
+      ? `/t/${activeComputer.tenantId}/settings/computers`
+      : undefined;
+  const missingComputer =
+    availableModelsProp === undefined &&
+    !activeComputer.isLoading &&
+    !activeComputer.computerId;
 
   return (
     <main className="mx-auto w-full max-w-5xl space-y-5 px-4 py-6">
       <header className="space-y-3">
-        <div>
-          <h1 className="flex items-center gap-2 text-lg font-semibold text-app-ink">
-            <Icon icon={AiBrain01Icon} size={20} />
-            <span>{t(m.pageTitle)}</span>
-          </h1>
-          <p className="mt-1 text-xs text-app-muted">{t(m.pageSubtitle)}</p>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h1 className="flex items-center gap-2 text-lg font-semibold text-app-ink">
+              <Icon icon={AiBrain01Icon} size={20} />
+              <span>{t(m.pageTitle)}</span>
+            </h1>
+            <p className="mt-1 text-xs text-app-muted">{t(m.pageSubtitle)}</p>
+          </div>
+
+          {availableModelsProp === undefined &&
+          activeComputer.pickerOptions.length > 0 &&
+          activeComputer.computerId ? (
+            <ComputerPicker
+              onSelect={activeComputer.selectComputer}
+              options={activeComputer.pickerOptions}
+              value={activeComputer.computerId}
+            />
+          ) : null}
         </div>
 
         <SegmentedTabs
@@ -117,6 +242,39 @@ export function ModelArenaForgePage({
           value={activeTab}
         />
       </header>
+
+      {!modelsLoading && availableModels.length === 0 ? (
+        <div className="space-y-2" data-arena-no-models="true">
+          <FormFeedback tone="info">
+            {missingComputer ? t(m.noComputerNotice) : t(m.noLocalModelsNotice)}
+          </FormFeedback>
+          {missingComputer && computersHref ? (
+            <div>
+              <Link
+                className={buttonClassName({
+                  size: "compact",
+                  tone: "secondary",
+                })}
+                to={computersHref}
+              >
+                {t(m.openComputersAction)}
+              </Link>
+            </div>
+          ) : !missingComputer && modelsHref ? (
+            <div>
+              <Link
+                className={buttonClassName({
+                  size: "compact",
+                  tone: "secondary",
+                })}
+                to={modelsHref}
+              >
+                {t(m.openModelsAction)}
+              </Link>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       <div role="tabpanel">
         {activeTab === "cyber_debate" ? (

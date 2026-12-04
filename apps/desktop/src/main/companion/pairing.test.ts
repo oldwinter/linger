@@ -287,4 +287,93 @@ describe("PairingManager", () => {
       extractSessionFromCookieHeader("foo=bar; teamhub_session=tok456; baz=1"),
     ).toBe("tok456");
   });
+
+  it("normalizes PIN spaces/hyphens, reports structured invalid_pin details, and tracks pairing completion & outcomes without false expiry", async () => {
+    let releaseMint!: () => void;
+    const mintGate = new Promise<void>((resolve) => {
+      releaseMint = resolve;
+    });
+    const { manager } = createManager({
+      mintSession: async () => {
+        await mintGate;
+        return {
+          sessionCookie: "sess_pin_ok",
+          sessionMode: "dedicated",
+        };
+      },
+    });
+
+    const w = manager.openPairingWindow();
+    expect(manager.lastPairingOutcome()).toBeUndefined();
+
+    // Wrong PIN returns structured details distinguishing invalid_pin + remaining attempts.
+    const wrongPin = await manager.pair({
+      pin: w.pin === "000000" ? "999999" : "000000",
+      device_name: "Phone",
+      platform: "ios",
+    });
+    expect(wrongPin).toMatchObject({
+      ok: false,
+      status: 401,
+      code: "INVALID_CODE",
+      details: {
+        reason: "invalid_pin",
+        remaining_attempts: 4,
+      },
+    });
+
+    // Wrong QR secret distinguishes invalid_code.
+    const wrongCode = await manager.pair({
+      code: "totally-wrong-secret",
+      device_name: "Phone",
+      platform: "ios",
+    });
+    expect(wrongCode).toMatchObject({
+      ok: false,
+      status: 401,
+      code: "INVALID_CODE",
+      details: {
+        reason: "invalid_code",
+        remaining_attempts: 3,
+      },
+    });
+
+    // Spaced PIN (matching displayed "123 456" formatting) succeeds cleanly.
+    const formattedPin = `${w.pin.slice(0, 3)} ${w.pin.slice(3)}`;
+    const pairingPromise = manager.pair({
+      pin: formattedPin,
+      device_name: "Alex's iPhone",
+      platform: "ios",
+    });
+    // While mintDeviceSession is awaited, pairingInProgress is true so UI never flashes expired.
+    expect(manager.isPairingCompleting()).toBe(true);
+    releaseMint();
+
+    const paired = await pairingPromise;
+    expect(paired.ok).toBe(true);
+    expect(manager.isPairingCompleting()).toBe(false);
+    expect(manager.lastPairingOutcome()).toMatchObject({
+      kind: "paired",
+      deviceName: "Alex's iPhone",
+    });
+
+    // Session unavailable records session_unavailable instead of expired.
+    const noSession = createManager({
+      mintSession: async () => undefined,
+    }).manager;
+    const w2 = noSession.openPairingWindow();
+    const unavailable = await noSession.pair({
+      pin: `${w2.pin.slice(0, 3)}-${w2.pin.slice(3)}`,
+      device_name: "Phone",
+      platform: "ios",
+    });
+    expect(unavailable).toMatchObject({
+      ok: false,
+      status: 503,
+      code: "SESSION_UNAVAILABLE",
+    });
+    expect(noSession.lastPairingOutcome()).toMatchObject({
+      kind: "session_unavailable",
+    });
+  });
 });
