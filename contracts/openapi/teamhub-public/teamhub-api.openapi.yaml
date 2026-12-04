@@ -6131,6 +6131,18 @@ paths:
     $ref: '../paths/teamhub-public-agent-mcp-servers.yaml#/tenantSharedMcpServers'
   /v0/tenants/{tenantId}/mcp-servers/{mcpServerId}:
     $ref: '../paths/teamhub-public-agent-mcp-servers.yaml#/tenantSharedMcpServerById'
+  /v0/tenants/{tenantId}/agents/{agentId}/look-around:
+    $ref: '../paths/teamhub-public-look-around.yaml#/agentLookAroundConfig'
+  /v0/tenants/{tenantId}/agents/{agentId}/look-around/run:
+    $ref: '../paths/teamhub-public-look-around.yaml#/agentLookAroundRun'
+  /v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions:
+    $ref: '../paths/teamhub-public-look-around.yaml#/agentLookAroundSuggestions'
+  /v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/promote:
+    $ref: '../paths/teamhub-public-look-around.yaml#/agentLookAroundSuggestionPromote'
+  /v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/dismiss:
+    $ref: '../paths/teamhub-public-look-around.yaml#/agentLookAroundSuggestionDismiss'
+  /v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/snooze:
+    $ref: '../paths/teamhub-public-look-around.yaml#/agentLookAroundSuggestionSnooze'
 components:
   schemas:
     VoiceLiveClientEvent:

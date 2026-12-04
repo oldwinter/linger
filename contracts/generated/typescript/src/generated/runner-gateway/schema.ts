@@ -7428,6 +7428,12 @@ export const runnerGatewayEnvelopeSchema = {
           description:
             "Continue the exact native session of this Run after a confirmed scheduler cancellation.",
         },
+        policy_mode: {
+          type: "string",
+          enum: ["default", "read_only_sweep"],
+          description:
+            "Hard local permission policy mode enforced by the Daemon for this Run. read_only_sweep restricts execution to read-only file inspection, strict allowlisted read-only git/gh/teamhub commands, and suggestion creation.",
+        },
         execution_run_ref: {
           $ref: "#/$defs/Id",
         },

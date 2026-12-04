@@ -44,9 +44,16 @@ const AgentMemoryPanel = lazy(() =>
   })),
 );
 
+const AgentLookAroundSection = lazy(() =>
+  import("@/features/look-around/agent-look-around-section").then((module) => ({
+    default: module.AgentLookAroundSection,
+  })),
+);
+
 const AGENT_INFO_TABS = [
   ["basic", agentInfoMessages.tabDetails],
   ["routines", agentInfoMessages.tabRoutines],
+  ["look-around", agentInfoMessages.tabLookAround],
   ["connectors", agentInfoMessages.tabConnectors],
   ["memory", agentInfoMessages.tabMemory],
 ] as const satisfies readonly (readonly [string, Message<string>])[];
@@ -188,6 +195,18 @@ export function AgentInfoContent({
           aria-labelledby={`${tabId}-tab-routines`}
         >
           <AgentRoutines actor={actor} roomId={roomId} tenantId={tenantId} />
+        </div>
+      ) : null}
+      {tab === "look-around" ? (
+        <div
+          className="agent-settings-column workspace-scrollbar min-h-0 flex-1 overflow-y-auto pb-6 [scrollbar-gutter:stable_both-edges]"
+          role="tabpanel"
+          id={`${tabId}-look-around`}
+          aria-labelledby={`${tabId}-tab-look-around`}
+        >
+          <Suspense fallback={null}>
+            <AgentLookAroundSection agentId={actor.id} tenantId={tenantId} />
+          </Suspense>
         </div>
       ) : null}
       {tab === "connectors" ? (

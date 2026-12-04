@@ -1,0 +1,16 @@
+// Package lookaround implements proactive read-only Look Around sweep
+// scheduling, health tracking, and the Suggestions Queue for Agents.
+package lookaround
+
+import "errors"
+
+var (
+	// ErrInvalid indicates invalid Look Around configuration, URL, or suggestion input.
+	ErrInvalid = errors.New("invalid look around request")
+	// ErrNotFound indicates the requested Agent or suggestion does not exist in scope.
+	ErrNotFound = errors.New("look around resource not found")
+	// ErrForbidden indicates the caller lacks permission to modify the target Agent's Look Around state.
+	ErrForbidden = errors.New("look around operation forbidden")
+	// ErrConflict indicates a state transition or concurrent sweep conflict.
+	ErrConflict = errors.New("look around state conflict")
+)

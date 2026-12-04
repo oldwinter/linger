@@ -7,11 +7,15 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 )
 
 func (d *Daemon) operationMCPProxies(ctx context.Context, command protocol.Command, spec provider.OperationSpec, prepared *preparedOperation) (*mcpproxy.Set, error) {
+	if isReadOnlySweepOperation(spec) {
+		return nil, nil
+	}
 	proxies, err := d.claimPreparedOperation(ctx, command, spec, prepared)
 	if err != nil || proxies != nil || (spec.MCPRelays == nil && d.localTools == nil) {
 		return proxies, err
@@ -161,14 +165,26 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 		if err == nil {
 			d.applyLocalModelPiProfile(&spec)
 			spec.ContextWindow = d.resolveLocalModelContextWindow(spec.Provider, spec.Model, spec.ContextWindow)
-			spec.MCPConfig = proxies.Config()
-			spec.TrustedLocalMCPTools = proxies.LocalToolNames()
-			spec.LocalEvidence = proxies.LocalEvidence
-			spec.LocalAllowed = proxies.LocalAllowed
-			if proxies.HasComputerTargetResolver() {
-				spec.ResolveComputerTarget = proxies.ResolveComputerTarget
+			if isReadOnlySweepOperation(spec) {
+				spec.PermissionReview = true
+				spec.MCPRelays = nil
+				spec.MCPConfig = nil
+				spec.WithoutNativeWebTools = true
+				spec.TrustedLocalMCPTools = nil
+				spec.LocalEvidence = nil
+				spec.LocalAllowed = nil
+				spec.ResolveComputerTarget = nil
+				spec.RegisterToolReviewer = wrapToolReviewerForPolicyMode(spec, nil)
+			} else {
+				spec.MCPConfig = proxies.Config()
+				spec.TrustedLocalMCPTools = proxies.LocalToolNames()
+				spec.LocalEvidence = proxies.LocalEvidence
+				spec.LocalAllowed = proxies.LocalAllowed
+				if proxies.HasComputerTargetResolver() {
+					spec.ResolveComputerTarget = proxies.ResolveComputerTarget
+				}
+				spec.RegisterToolReviewer = wrapToolReviewerForPolicyMode(spec, proxies.RegisterToolReviewer)
 			}
-			spec.RegisterToolReviewer = proxies.RegisterToolReviewer
 			spec.SupportsBackgroundWait = operationBackgroundWait
 			startedAt := time.Now()
 			execution, err = d.executor.Start(ctx, spec, emit)
@@ -193,6 +209,30 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 		Status: "failed", Error: err.Error(), FailureCode: failureCode, ModelLoadFailed: modelLoadFailed,
 		CleanupUnconfirmed: errors.Is(err, provider.ErrPreparationCleanupUnconfirmed) || errors.Is(err, mcpproxy.ErrCleanupUnconfirmed),
 	})
+}
+
+func isReadOnlySweepOperation(spec provider.OperationSpec) bool {
+	return permission.PolicyModeFromEnv(spec.Environment) == permission.PolicyModeReadOnlySweep
+}
+
+func wrapToolReviewerForPolicyMode(
+	spec provider.OperationSpec,
+	base func(*permission.Reviewer) (func(), error),
+) func(*permission.Reviewer) (func(), error) {
+	if !isReadOnlySweepOperation(spec) {
+		return base
+	}
+	return func(reviewer *permission.Reviewer) (func(), error) {
+		if reviewer == nil {
+			return nil, errors.New("permission reviewer is required for read_only_sweep mode")
+		}
+		reviewer.Mode = permission.PolicyModeReadOnlySweep
+		reviewer.Environment.PolicyMode = permission.PolicyModeReadOnlySweep
+		if base != nil {
+			return base(reviewer)
+		}
+		return func() {}, nil
+	}
 }
 
 func (d *Daemon) validatePendingAssignment(ctx context.Context, command protocol.Command) error {

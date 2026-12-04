@@ -91,6 +91,10 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/webhooks/deletion", nil, a.deleteAgentWebhook),
 		route(http.MethodPost, "/api/agent/v1/webhooks/deliveries", nil, a.listAgentWebhookDeliveries),
 		route(http.MethodGet, "/api/agent/v1/mcp-servers", nil, a.listAgentCliMcpServers),
+		route(http.MethodGet, "/api/agent/v1/look-around/config", nil, a.getAgentCliLookAroundConfig),
+		route(http.MethodPatch, "/api/agent/v1/look-around/config", nil, a.updateAgentCliLookAroundConfig),
+		route(http.MethodGet, "/api/agent/v1/look-around/suggestions", teamhubagentapi.ListAgentCliLookAroundSuggestionsParams{}, a.listAgentCliLookAroundSuggestions),
+		route(http.MethodPost, "/api/agent/v1/look-around/suggestions", nil, a.createAgentCliLookAroundSuggestion),
 	}
 }
 

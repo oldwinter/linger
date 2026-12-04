@@ -43,6 +43,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localailab"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localidentity"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/lookaround"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mailcanvas"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mcpcontext"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mcpserver"
@@ -161,6 +162,7 @@ type App struct {
 	needsYouInbox                  *needsyouinbox.Service
 	mcpContexts                    mcpContextService
 	mcpServers                     *mcpserver.Service
+	lookAround                     *lookaround.Service
 	agentAuth                      agentauth.Authorizer
 	agentDirectMessages            agentDirectMessageService
 	agentRoomHandoffs              *agentroomhandoff.Service
@@ -229,6 +231,8 @@ type Deps struct {
 	// ReminderPrecheckRunner evaluates a Routine's optional precheck command
 	// before waking an Agent.
 	ReminderPrecheckRunner reminder.PrecheckRunner
+	// LookAroundRunner dispatches read-only proactive Look Around sweeps.
+	LookAroundRunner lookaround.SweepRunner
 	// RealtimeBroker lets a test watch committed-event wakes.
 	RealtimeBroker *realtime.Broker
 	// QueryTracer observes TeamHub database queries.
@@ -555,6 +559,7 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	// Feishu Mail listeners read their inbox through the connection service.
 	a.reminders.SetFeishuMailFeed(a.externalSources)
 	a.registerTasks()
+	a.registerLookAround(deps)
 	a.registerPersonalData(cfg, deps, core.models)
 	if err := a.registerProactive(cfg, deps); err != nil {
 		return err

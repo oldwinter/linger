@@ -1613,6 +1613,42 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/look-around/config": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read the calling Agent's Look Around configuration and schedule health. */
+    get: operations["getAgentCliLookAroundConfig"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Update the calling Agent's Look Around configuration from its Meta context. */
+    patch: operations["updateAgentCliLookAroundConfig"];
+    trace?: never;
+  };
+  "/api/agent/v1/look-around/suggestions": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List Look Around suggestions queued for the calling Agent. */
+    get: operations["listAgentCliLookAroundSuggestions"];
+    put?: never;
+    /** Record an actionable suggestion from a read-only Look Around sweep. */
+    post: operations["createAgentCliLookAroundSuggestion"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -3833,6 +3869,145 @@ export interface components {
     AgentCliMcpServerListResponse: {
       inherit_shared_mcps: boolean;
       servers: components["schemas"]["AgentMcpServer"][];
+    };
+    /**
+     * @description Schedule preset controlling how often an Agent runs Look Around sweeps.
+     * @enum {string}
+     */
+    LookAroundCadencePreset: "weekdays_4h" | "daily" | "custom_hours";
+    /**
+     * @description Outcome state of the latest Look Around sweep execution.
+     * @enum {string}
+     */
+    LookAroundLastStatus:
+      | "idle"
+      | "queued"
+      | "running"
+      | "succeeded"
+      | "failed"
+      | "auto_disabled";
+    /** @description Proactive read-only Look Around sweep configuration and runtime health for one Agent. */
+    AgentLookAroundConfig: {
+      agent_actor_id: components["schemas"]["Id"];
+      enabled: boolean;
+      cadence_preset: components["schemas"]["LookAroundCadencePreset"];
+      interval_hours: number;
+      weekdays_only: boolean;
+      active_hours_start: number;
+      active_hours_end: number;
+      timezone: string;
+      max_duration_sec: number;
+      max_active_suggestions: number;
+      featured_suggestions_limit: number;
+      consecutive_failures: number;
+      /** Format: date-time */
+      auto_disabled_at?: string;
+      auto_disabled_reason?: string;
+      scope_repos: string[];
+      scope_channels: string[];
+      /** @enum {string} */
+      policy_mode: "read_only_sweep";
+      /** Format: date-time */
+      next_run_at?: string;
+      /** Format: date-time */
+      last_run_at?: string;
+      last_status: components["schemas"]["LookAroundLastStatus"];
+      last_error?: string;
+      /** Format: date-time */
+      created_at?: string;
+      /** Format: date-time */
+      updated_at?: string;
+    };
+    /** @description Partial update to an Agent's Look Around configuration. */
+    AgentLookAroundConfigUpdateRequest: {
+      enabled?: boolean;
+      cadence_preset?: components["schemas"]["LookAroundCadencePreset"];
+      interval_hours?: number;
+      weekdays_only?: boolean;
+      active_hours_start?: number;
+      active_hours_end?: number;
+      timezone?: string;
+      max_duration_sec?: number;
+      max_active_suggestions?: number;
+      featured_suggestions_limit?: number;
+      scope_repos?: string[];
+      scope_channels?: string[];
+    };
+    /**
+     * @description Domain category of a proactive Look Around suggestion.
+     * @enum {string}
+     */
+    LookAroundSuggestionCategory:
+      | "pr_review"
+      | "ci_failure"
+      | "issue_triage"
+      | "stale_branch"
+      | "code_health"
+      | "channel_followup"
+      | "general";
+    /**
+     * @description Urgency level of a proactive Look Around suggestion.
+     * @enum {string}
+     */
+    LookAroundSuggestionPriority: "low" | "medium" | "high" | "urgent";
+    /**
+     * @description Lifecycle state of an Agent Look Around suggestion.
+     * @enum {string}
+     */
+    LookAroundSuggestionStatus: "open" | "promoted" | "dismissed" | "snoozed";
+    /** @description One actionable proposal recorded in an Agent's Suggestions Queue during a read-only sweep. */
+    AgentLookAroundSuggestion: {
+      id: components["schemas"]["Id"];
+      agent_actor_id: components["schemas"]["Id"];
+      title: string;
+      summary: string;
+      rationale: string;
+      category: components["schemas"]["LookAroundSuggestionCategory"];
+      priority: components["schemas"]["LookAroundSuggestionPriority"];
+      dedupe_key: string;
+      source_url?: string;
+      status: components["schemas"]["LookAroundSuggestionStatus"];
+      /** Format: date-time */
+      snoozed_until?: string;
+      promoted_work_item_id?: components["schemas"]["Id"];
+      /** Format: date-time */
+      created_at: string;
+      /** Format: date-time */
+      updated_at: string;
+    };
+    /** @description Suggestions Queue snapshot for one Agent. */
+    AgentLookAroundSuggestionListResponse: {
+      items: components["schemas"]["AgentLookAroundSuggestion"][];
+      active_count: number;
+      max_active_suggestions: number;
+      featured_suggestions_limit: number;
+    };
+    /** @description Request from an Agent during a Look Around sweep to record an actionable suggestion. */
+    AgentLookAroundSuggestionCreateRequest: {
+      title: string;
+      summary: string;
+      rationale?: string;
+      category?: components["schemas"]["LookAroundSuggestionCategory"];
+      priority?: components["schemas"]["LookAroundSuggestionPriority"];
+      dedupe_key?: string;
+      source_url?: string;
+    };
+    /**
+     * @description Result of recording a suggestion during a Look Around sweep.
+     * @enum {string}
+     */
+    LookAroundSuggestionCreateOutcome:
+      | "created"
+      | "updated"
+      | "skipped_dismissed"
+      | "capped";
+    /** @description Result of recording a Look Around suggestion with deduplication and active cap enforcement. */
+    AgentLookAroundSuggestionCreateResponse: {
+      outcome: components["schemas"]["LookAroundSuggestionCreateOutcome"];
+      suggestion?: components["schemas"]["AgentLookAroundSuggestion"];
+      reason?: string;
+      active_count: number;
+      max_active_suggestions: number;
     };
   };
   responses: {
@@ -6994,6 +7169,107 @@ export interface operations {
           "application/json": components["schemas"]["AgentCliMcpServerListResponse"];
         };
       };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+    };
+  };
+  getAgentCliLookAroundConfig: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Calling Agent's Look Around configuration. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLookAroundConfig"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+    };
+  };
+  updateAgentCliLookAroundConfig: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentLookAroundConfigUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Look Around configuration. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLookAroundConfig"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+    };
+  };
+  listAgentCliLookAroundSuggestions: {
+    parameters: {
+      query?: {
+        status?: "open" | "promoted" | "dismissed" | "snoozed" | "all";
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Suggestions Queue for the calling Agent. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLookAroundSuggestionListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+    };
+  };
+  createAgentCliLookAroundSuggestion: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentLookAroundSuggestionCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description Suggestion recorded, refreshed, or skipped according to dedupe and cap rules. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLookAroundSuggestionCreateResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
     };

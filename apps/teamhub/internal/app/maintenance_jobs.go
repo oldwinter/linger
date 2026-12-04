@@ -36,6 +36,9 @@ const (
 	// scheduleRepairInterval re-enqueues schedule occurrences that a lost job
 	// left overdue. Pending jobs dedupe, so most sweeps enqueue nothing.
 	scheduleRepairInterval = 5 * time.Minute
+	// lookAroundSweepInterval checks for due proactive read-only Look Around
+	// schedules and wakes expired snoozed suggestions.
+	lookAroundSweepInterval = 5 * time.Minute
 	// proactiveListenerSweepInterval installs missing app listeners.
 	proactiveListenerSweepInterval = 10 * time.Minute
 	agentCredentialGCInterval      = time.Hour
@@ -74,6 +77,7 @@ type (
 	mailSyncSweepArgs            struct{}
 	timelineBackfillSweepArgs    struct{}
 	retentionArgs                struct{}
+	lookAroundSweepArgs          struct{}
 )
 
 func (agentCredentialGCArgs) Kind() string                 { return "maintenance.agent_credential_gc" }
@@ -109,6 +113,9 @@ func (timelineBackfillSweepArgs) InsertOpts() river.InsertOpts { return maintena
 
 func (retentionArgs) Kind() string                 { return "maintenance.retention" }
 func (retentionArgs) InsertOpts() river.InsertOpts { return maintenanceInsertOpts }
+
+func (lookAroundSweepArgs) Kind() string                 { return "maintenance.look_around_sweep" }
+func (lookAroundSweepArgs) InsertOpts() river.InsertOpts { return maintenanceInsertOpts }
 
 func (connectionAuthReconcileArgs) Kind() string {
 	return "typedcard.connection_auth_reconcile"
@@ -202,6 +209,13 @@ func (a *App) maintenanceJobs(workers *river.Workers, lifecycleWorkers bool) []*
 		return a.reminders.EnqueueOverdueOccurrences(ctx)
 	})
 	addSweepWorker[retentionArgs](workers, func(ctx context.Context) error { return a.retention.Sweep(ctx) })
+	addSweepWorker[lookAroundSweepArgs](workers, func(ctx context.Context) error {
+		if a.lookAround == nil {
+			return nil
+		}
+		_, err := a.lookAround.ProcessDueSweeps(ctx)
+		return err
+	})
 
 	var periodic []*river.PeriodicJob
 	if lifecycleWorkers {
@@ -209,6 +223,7 @@ func (a *App) maintenanceJobs(workers *river.Workers, lifecycleWorkers bool) []*
 	}
 	return append(periodic,
 		sweepSchedule[scheduleRepairArgs](scheduleRepairInterval),
+		sweepSchedule[lookAroundSweepArgs](lookAroundSweepInterval),
 		sweepSchedule[retentionArgs](retentionInterval),
 	)
 }

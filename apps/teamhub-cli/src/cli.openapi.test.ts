@@ -762,6 +762,76 @@ async function respond(request: Request): Promise<Response> {
         },
       ],
     });
+  if (
+    endpoint === "/api/agent/v1/look-around/config" &&
+    (request.method === "GET" || request.method === "PATCH")
+  )
+    return Response.json({
+      agent_actor_id: "actor_agent",
+      enabled: true,
+      cadence_preset: "weekdays_4h",
+      interval_hours: 4,
+      weekdays_only: true,
+      active_hours_start: 8,
+      active_hours_end: 20,
+      timezone: "UTC",
+      max_duration_sec: 600,
+      max_active_suggestions: 5,
+      featured_suggestions_limit: 3,
+      consecutive_failures: 0,
+      scope_repos: ["oldwinter/linger"],
+      scope_channels: [],
+      policy_mode: "read_only_sweep",
+      last_status: "idle",
+    });
+  if (
+    endpoint === "/api/agent/v1/look-around/suggestions" &&
+    request.method === "GET"
+  )
+    return Response.json({
+      items: [
+        {
+          id: "suggestion_one",
+          agent_actor_id: "actor_agent",
+          title: "Review stalled PR #252",
+          summary: "PR has been open for 3 days with passing CI.",
+          rationale: "",
+          category: "pr_review",
+          priority: "high",
+          dedupe_key: "pr:252",
+          source_url: "https://github.com/oldwinter/linger/pull/252",
+          status: "open",
+          created_at: "2026-12-04T08:00:00Z",
+          updated_at: "2026-12-04T08:00:00Z",
+        },
+      ],
+      active_count: 1,
+      max_active_suggestions: 5,
+      featured_suggestions_limit: 3,
+    });
+  if (
+    endpoint === "/api/agent/v1/look-around/suggestions" &&
+    request.method === "POST"
+  )
+    return Response.json({
+      outcome: "created",
+      suggestion: {
+        id: "suggestion_one",
+        agent_actor_id: "actor_agent",
+        title: "Review stalled PR #252",
+        summary: "PR has been open for 3 days with passing CI.",
+        rationale: "",
+        category: "pr_review",
+        priority: "high",
+        dedupe_key: "pr:252",
+        source_url: "https://github.com/oldwinter/linger/pull/252",
+        status: "open",
+        created_at: "2026-12-04T08:00:00Z",
+        updated_at: "2026-12-04T08:00:00Z",
+      },
+      active_count: 1,
+      max_active_suggestions: 5,
+    });
   if (endpoint.endsWith("/web/connect"))
     return Response.json({
       status: "connection_requested",

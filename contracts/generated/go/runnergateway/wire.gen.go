@@ -3615,6 +3615,7 @@ type ContextRunContext struct {
 	PermissionReview  *bool    `json:"permission_review,omitempty"`
 	StopHook          *bool    `json:"stop_hook,omitempty"`
 	ResumeAfterYield  *bool    `json:"resume_after_yield,omitempty"`
+	PolicyMode        string   `json:"policy_mode,omitempty"`
 	ExecutionRunRef   string   `json:"execution_run_ref"`
 	SourceInboxIDs    []string `json:"source_inbox_ids"`
 }

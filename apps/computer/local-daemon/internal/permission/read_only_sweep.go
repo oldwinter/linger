@@ -1,0 +1,731 @@
+package permission
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"slices"
+	"strings"
+)
+
+// PolicyMode selects the hard local enforcement mode applied by Reviewer.
+type PolicyMode string
+
+const (
+	// PolicyModeDefault applies standard TeamHub permission review and allowlists.
+	PolicyModeDefault PolicyMode = "default"
+	// PolicyModeReadOnlySweep enforces code-level hard read-only restrictions
+	// for proactive Look Around sweeps regardless of LLM instructions.
+	PolicyModeReadOnlySweep PolicyMode = "read_only_sweep"
+	// EnvPolicyMode is the internal OperationSpec environment key that carries
+	// the resolved PolicyMode into daemon preparation and reviewer wiring.
+	EnvPolicyMode = "LINGER_POLICY_MODE"
+	// ReadOnlySweepBlockedPrefix prefixes denial messages returned under
+	// PolicyModeReadOnlySweep so runtimes and logs can recognize hard blocks.
+	ReadOnlySweepBlockedPrefix = "READ_ONLY_SWEEP_BLOCKED: "
+)
+
+// ParsePolicyMode validates and canonicalizes a wire policy mode value.
+// An empty string defaults to PolicyModeDefault; unknown values are rejected.
+func ParsePolicyMode(raw string) (PolicyMode, error) {
+	switch PolicyMode(strings.TrimSpace(raw)) {
+	case "", PolicyModeDefault:
+		return PolicyModeDefault, nil
+	case PolicyModeReadOnlySweep:
+		return PolicyModeReadOnlySweep, nil
+	default:
+		return "", fmt.Errorf("unsupported permission policy mode %q", raw)
+	}
+}
+
+// PolicyModeFromEnv reads the resolved policy mode from an OperationSpec
+// environment map, defaulting to PolicyModeDefault when unset.
+func PolicyModeFromEnv(env map[string]string) PolicyMode {
+	for key, value := range env {
+		if strings.EqualFold(key, EnvPolicyMode) {
+			if strings.EqualFold(strings.TrimSpace(value), string(PolicyModeReadOnlySweep)) {
+				return PolicyModeReadOnlySweep
+			}
+			return PolicyModeDefault
+		}
+	}
+	return PolicyModeDefault
+}
+
+// PolicyMode returns the effective hard policy mode for this Reviewer.
+func (r *Reviewer) PolicyMode() PolicyMode {
+	if r == nil {
+		return PolicyModeDefault
+	}
+	if r.Mode == PolicyModeReadOnlySweep || r.Environment.PolicyMode == PolicyModeReadOnlySweep {
+		return PolicyModeReadOnlySweep
+	}
+	return PolicyModeDefault
+}
+
+// ClaudeReadOnlySweepDisallowedTools returns the explicit Claude tool denylist
+// used alongside Reviewer enforcement during read_only_sweep runs.
+func ClaudeReadOnlySweepDisallowedTools() []string {
+	return []string{
+		"Write",
+		"Edit",
+		"MultiEdit",
+		"NotebookEdit",
+		"WebFetch",
+		"WebSearch",
+		"Task",
+		"Agent",
+		"TodoWrite",
+		"AskUserQuestion",
+		"Skill",
+		"SlashCommand",
+	}
+}
+
+// CodexReadOnlySweepRules returns a restrictive Codex execpolicy file that
+// allows no shell prefixes without passing through the PermissionRequest hook.
+func CodexReadOnlySweepRules() string {
+	return "# Written by the Linger Computer Daemon for read_only_sweep mode; all shell commands require hard policy review.\n"
+}
+
+var readOnlySweepFileTools = map[string]bool{
+	"Read":              true,
+	"Grep":              true,
+	"Glob":              true,
+	"LS":                true,
+	"ListDir":           true,
+	"ReadFile":          true,
+	"Find":              true,
+	"Search":            true,
+	"View":              true,
+	"read":              true,
+	"grep":              true,
+	"glob":              true,
+	"ls":                true,
+	"read_file":         true,
+	"list_dir":          true,
+	"find_by_name":      true,
+	"grep_search":       true,
+	"view_file":         true,
+	"view_file_outline": true,
+	"view_code_item":    true,
+}
+
+var readOnlySweepShellTools = map[string]bool{
+	"Bash":        true,
+	"bash":        true,
+	"Shell":       true,
+	"shell":       true,
+	"PowerShell":  true,
+	"powershell":  true,
+	"run_command": true,
+}
+
+var readOnlySweepExplicitlyBlockedTools = map[string]string{
+	"Write":               "file write tools are disabled in read_only_sweep mode",
+	"write":               "file write tools are disabled in read_only_sweep mode",
+	"WriteFile":           "file write tools are disabled in read_only_sweep mode",
+	"write_file":          "file write tools are disabled in read_only_sweep mode",
+	"write_to_file":       "file write tools are disabled in read_only_sweep mode",
+	"CreateFile":          "file write tools are disabled in read_only_sweep mode",
+	"Edit":                "file edit tools are disabled in read_only_sweep mode",
+	"edit":                "file edit tools are disabled in read_only_sweep mode",
+	"MultiEdit":           "file edit tools are disabled in read_only_sweep mode",
+	"edit_file":           "file edit tools are disabled in read_only_sweep mode",
+	"NotebookEdit":        "file edit tools are disabled in read_only_sweep mode",
+	"apply_patch":         "patch tools are disabled in read_only_sweep mode",
+	"Patch":               "patch tools are disabled in read_only_sweep mode",
+	"Delete":              "file delete tools are disabled in read_only_sweep mode",
+	"Remove":              "file delete tools are disabled in read_only_sweep mode",
+	"str_replace_editor":  "file edit tools are disabled in read_only_sweep mode",
+	"write_stdin":         "interactive stdin writes are disabled in read_only_sweep mode",
+	"request_permissions": "permission escalation is disabled in read_only_sweep mode",
+	"WebFetch":            "network fetch tools are disabled in read_only_sweep mode",
+	"WebSearch":           "web search tools are disabled in read_only_sweep mode",
+	"Fetch":               "network fetch tools are disabled in read_only_sweep mode",
+	"Task":                "subagent and task spawning tools are disabled in read_only_sweep mode",
+	"Agent":               "subagent and task spawning tools are disabled in read_only_sweep mode",
+	"Subagent":            "subagent and task spawning tools are disabled in read_only_sweep mode",
+	"invoke_subagent":     "subagent and task spawning tools are disabled in read_only_sweep mode",
+	"define_subagent":     "subagent and task spawning tools are disabled in read_only_sweep mode",
+	"Dispatch":            "subagent and task spawning tools are disabled in read_only_sweep mode",
+	"SendMessage":         "messaging tools are disabled in read_only_sweep mode",
+	"send_message":        "messaging tools are disabled in read_only_sweep mode",
+	"TodoWrite":           "state mutation tools are disabled in read_only_sweep mode",
+	"AskUserQuestion":     "interactive user prompts are disabled in read_only_sweep mode",
+	"Skill":               "skill execution tools are disabled in read_only_sweep mode",
+	"SlashCommand":        "slash command execution is disabled in read_only_sweep mode",
+}
+
+// EvaluateReadOnlySweep enforces the deterministic code-level policy for a
+// single tool invocation under PolicyModeReadOnlySweep. It never delegates to
+// an LLM judge or human approval card: every call is strictly Allow or Deny.
+func EvaluateReadOnlySweep(request Request, _ string) Verdict {
+	tool := strings.TrimSpace(request.Action.Tool)
+	if tool == "" {
+		return sweepDeny("missing tool name")
+	}
+	if strings.ContainsRune(request.Action.Input, '\x00') || strings.ContainsRune(request.Action.Command, '\x00') {
+		return sweepDeny("null bytes are forbidden in tool input")
+	}
+	lowerTool := strings.ToLower(tool)
+	if strings.HasPrefix(lowerTool, "mcp__") || strings.Contains(tool, "__") {
+		return sweepDeny("MCP tools are disabled in read_only_sweep mode")
+	}
+	if reason, blocked := readOnlySweepExplicitlyBlockedTools[tool]; blocked {
+		return sweepDeny(reason)
+	}
+	if readOnlySweepFileTools[tool] {
+		return Verdict{Decision: Allow}
+	}
+	if readOnlySweepShellTools[tool] {
+		command := extractSweepCommand(request.Action)
+		if ok, reason := EvaluateReadOnlySweepCommand(command); ok {
+			return Verdict{Decision: Allow}
+		} else {
+			return sweepDeny(reason)
+		}
+	}
+	return sweepDeny(fmt.Sprintf("tool %q is not in the read_only_sweep allowlist", tool))
+}
+
+func sweepDeny(reason string) Verdict {
+	return Verdict{
+		Decision: Deny,
+		Message:  ReadOnlySweepBlockedPrefix + reason,
+	}
+}
+
+func extractSweepCommand(action Action) string {
+	if strings.TrimSpace(action.Command) != "" {
+		return action.Command
+	}
+	if strings.TrimSpace(action.Input) == "" {
+		return ""
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(action.Input), &payload); err != nil {
+		return ""
+	}
+	for _, key := range []string{"command", "CommandLine", "cmd"} {
+		if value, ok := payload[key].(string); ok && strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+// EvaluateReadOnlySweepCommand strictly parses a single shell command and
+// reports whether it is permitted under PolicyModeReadOnlySweep. When denied,
+// reason explains the exact policy violation.
+func EvaluateReadOnlySweepCommand(command string) (bool, string) {
+	words, reason := parseSweepCommand(command)
+	if reason != "" {
+		return false, reason
+	}
+	program := words[0]
+	args := words[1:]
+	switch program {
+	case "git":
+		return validateReadOnlyGit(args)
+	case "gh":
+		return validateReadOnlyGH(args)
+	case "teamhub":
+		return validateReadOnlyTeamHub(args)
+	default:
+		return false, fmt.Sprintf("command %q is not in the read_only_sweep shell allowlist", program)
+	}
+}
+
+// parseSweepCommand parses a single simple command while hard-blocking shell
+// metacharacters, command chaining, pipes, redirections, subshells, command
+// substitution, environment assignments, newlines, and path-qualified binaries.
+func parseSweepCommand(command string) ([]string, string) {
+	if strings.TrimSpace(command) == "" {
+		return nil, "empty shell command"
+	}
+	if strings.ContainsAny(command, "\x00\n\r") {
+		return nil, "multiline commands, heredocs, and null bytes are forbidden"
+	}
+
+	var words []string
+	i := 0
+	for i < len(command) {
+		for i < len(command) && (command[i] == ' ' || command[i] == '\t') {
+			i++
+		}
+		if i >= len(command) {
+			break
+		}
+		var word strings.Builder
+		hasContent := false
+		for i < len(command) {
+			c := command[i]
+			if c == ' ' || c == '\t' {
+				break
+			}
+			switch {
+			case c == '\'':
+				closing := strings.IndexByte(command[i+1:], '\'')
+				if closing < 0 {
+					return nil, "unterminated single quote"
+				}
+				word.WriteString(command[i+1 : i+1+closing])
+				i += closing + 2
+				hasContent = true
+			case c == '"':
+				closing := strings.IndexByte(command[i+1:], '"')
+				if closing < 0 {
+					return nil, "unterminated double quote"
+				}
+				segment := command[i+1 : i+1+closing]
+				if strings.ContainsAny(segment, "$`\\!") {
+					return nil, "expansion and escape characters inside double quotes are forbidden"
+				}
+				word.WriteString(segment)
+				i += closing + 2
+				hasContent = true
+			case c == '|' || c == ';' || c == '&':
+				return nil, "shell chaining and pipes are forbidden"
+			case c == '>' || c == '<':
+				return nil, "shell redirections are forbidden"
+			case c == '$' || c == '`':
+				return nil, "command substitution and variable expansion are forbidden"
+			case c == '(' || c == ')' || c == '{' || c == '}':
+				return nil, "subshells and command groups are forbidden"
+			case c == '\\' || c == '!' || c == '#' || c == '*' || c == '?' || c == '[' || c == ']':
+				return nil, "shell metacharacters and expansions are forbidden"
+			case c == '~':
+				if !hasContent || strings.HasSuffix(word.String(), "=") {
+					return nil, "tilde home expansion is forbidden"
+				}
+				word.WriteByte(c)
+				i++
+				hasContent = true
+			case shellWordByte(c):
+				word.WriteByte(c)
+				i++
+				hasContent = true
+			default:
+				return nil, fmt.Sprintf("unsupported shell character %q", c)
+			}
+		}
+		if !hasContent {
+			return nil, "empty token in command"
+		}
+		words = append(words, word.String())
+	}
+
+	if len(words) == 0 {
+		return nil, "empty shell command"
+	}
+	if strings.Contains(words[0], "=") {
+		return nil, "inline environment variable mutation is forbidden"
+	}
+	if strings.ContainsAny(words[0], "/\\") {
+		return nil, "path-qualified executables are forbidden"
+	}
+	return words, ""
+}
+
+// validateReadOnlyGit permits only safe read-only git subcommands and rejects
+// configuration injection, arbitrary command execution, output redirection flags,
+// and all repository mutations.
+func validateReadOnlyGit(args []string) (bool, string) {
+	if len(args) == 0 {
+		return false, "git requires an allowlisted read-only subcommand"
+	}
+	idx := 0
+	for idx < len(args) && strings.HasPrefix(args[idx], "-") {
+		flag := args[idx]
+		switch {
+		case flag == "--no-pager" || flag == "--literal-pathspecs":
+			idx++
+		case flag == "-C":
+			if idx+1 >= len(args) || strings.TrimSpace(args[idx+1]) == "" || strings.HasPrefix(args[idx+1], "-") {
+				return false, "git -C requires a repository directory path"
+			}
+			idx += 2
+		default:
+			return false, fmt.Sprintf("git global flag %q is forbidden in read_only_sweep mode", flag)
+		}
+	}
+	if idx >= len(args) {
+		return false, "git requires an allowlisted read-only subcommand"
+	}
+	subcommand := args[idx]
+	subArgs := args[idx+1:]
+
+	for _, arg := range subArgs {
+		if reason := checkBannedGitArg(arg); reason != "" {
+			return false, reason
+		}
+	}
+
+	switch subcommand {
+	case "status", "log", "show", "rev-parse", "ls-files", "ls-tree", "rev-list", "merge-base", "describe", "shortlog", "blame":
+		return true, ""
+	case "diff":
+		for _, arg := range subArgs {
+			if arg == "--no-index" {
+				return false, "git diff --no-index is forbidden in read_only_sweep mode"
+			}
+		}
+		return true, ""
+	case "branch":
+		return validateReadOnlyGitBranch(subArgs)
+	case "tag":
+		return validateReadOnlyGitTag(subArgs)
+	case "remote":
+		return validateReadOnlyGitRemote(subArgs)
+	default:
+		return false, fmt.Sprintf("git subcommand %q is not in the read_only_sweep allowlist", subcommand)
+	}
+}
+
+func checkBannedGitArg(arg string) string {
+	bannedPrefixes := []string{
+		"--config-env",
+		"--exec-path",
+		"--exec",
+		"--git-dir",
+		"--work-tree",
+		"--namespace",
+		"--super-prefix",
+		"--ext-diff",
+		"--textconv",
+		"--upload-pack",
+		"--receive-pack",
+		"--output",
+	}
+	for _, prefix := range bannedPrefixes {
+		if arg == prefix || strings.HasPrefix(arg, prefix+"=") {
+			return fmt.Sprintf("git flag %q is forbidden in read_only_sweep mode", arg)
+		}
+	}
+	if arg == "-c" || strings.HasPrefix(arg, "-c") && !strings.HasPrefix(arg, "--") && len(arg) > 2 && arg != "-color" {
+		return fmt.Sprintf("git flag %q is forbidden in read_only_sweep mode", arg)
+	}
+	if arg == "-o" || strings.HasPrefix(arg, "-o=") {
+		return fmt.Sprintf("git flag %q is forbidden in read_only_sweep mode", arg)
+	}
+	return ""
+}
+
+func validateReadOnlyGitBranch(args []string) (bool, string) {
+	hasListMode := false
+	afterDoubleDash := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if !afterDoubleDash && arg == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if !afterDoubleDash && strings.HasPrefix(arg, "--") {
+			name, _, _ := strings.Cut(arg, "=")
+			switch name {
+			case "--list", "--all", "--remotes", "--verbose", "--show-current", "--merged", "--no-merged",
+				"--contains", "--no-contains", "--format", "--sort", "--points-at", "--abbrev", "--no-abbrev", "--color", "--no-color":
+				if name == "--list" {
+					hasListMode = true
+				}
+				if (name == "--merged" || name == "--no-merged" || name == "--contains" || name == "--no-contains" || name == "--format" || name == "--sort" || name == "--points-at") && !strings.Contains(arg, "=") && i+1 < len(args) {
+					i++
+				}
+			default:
+				return false, fmt.Sprintf("git branch flag %q is forbidden in read_only_sweep mode", arg)
+			}
+			continue
+		}
+		if !afterDoubleDash && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			for _, ch := range arg[1:] {
+				switch ch {
+				case 'l':
+					hasListMode = true
+				case 'a', 'r', 'v':
+				default:
+					return false, fmt.Sprintf("git branch flag %q is forbidden in read_only_sweep mode", arg)
+				}
+			}
+			continue
+		}
+		if !hasListMode {
+			return false, "git branch positional arguments require --list in read_only_sweep mode"
+		}
+	}
+	return true, ""
+}
+
+func validateReadOnlyGitTag(args []string) (bool, string) {
+	hasReadMode := false
+	afterDoubleDash := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if !afterDoubleDash && arg == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if !afterDoubleDash && strings.HasPrefix(arg, "--") {
+			name, _, _ := strings.Cut(arg, "=")
+			switch name {
+			case "--list", "--verify", "--sort", "--format", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--color":
+				if name == "--list" || name == "--verify" {
+					hasReadMode = true
+				}
+				if (name == "--sort" || name == "--format" || name == "--contains" || name == "--no-contains" || name == "--merged" || name == "--no-merged" || name == "--points-at") && !strings.Contains(arg, "=") && i+1 < len(args) {
+					i++
+				}
+			default:
+				return false, fmt.Sprintf("git tag flag %q is forbidden in read_only_sweep mode", arg)
+			}
+			continue
+		}
+		if !afterDoubleDash && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			for _, ch := range arg[1:] {
+				switch ch {
+				case 'l', 'v':
+					hasReadMode = true
+				case 'n':
+				default:
+					return false, fmt.Sprintf("git tag flag %q is forbidden in read_only_sweep mode", arg)
+				}
+			}
+			continue
+		}
+		if !hasReadMode {
+			return false, "git tag positional arguments require --list or --verify in read_only_sweep mode"
+		}
+	}
+	return true, ""
+}
+
+func validateReadOnlyGitRemote(args []string) (bool, string) {
+	if len(args) == 0 {
+		return true, ""
+	}
+	if len(args) == 1 && (args[0] == "-v" || args[0] == "--verbose") {
+		return true, ""
+	}
+	if args[0] == "show" && len(args) == 2 && !strings.HasPrefix(args[1], "-") {
+		return true, ""
+	}
+	if args[0] == "get-url" && len(args) >= 2 {
+		positionals := 0
+		for _, arg := range args[1:] {
+			switch arg {
+			case "--all", "--push":
+			default:
+				if strings.HasPrefix(arg, "-") {
+					return false, fmt.Sprintf("git remote get-url flag %q is forbidden in read_only_sweep mode", arg)
+				}
+				positionals++
+			}
+		}
+		if positionals == 1 {
+			return true, ""
+		}
+	}
+	return false, "git remote only allows read-only inspection in read_only_sweep mode"
+}
+
+// validateReadOnlyGH permits only explicit read-only GitHub CLI inspection
+// commands against github.com and rejects write flags, non-GET methods, and
+// non-github.com hosts.
+func validateReadOnlyGH(args []string) (bool, string) {
+	if len(args) == 0 {
+		return false, "gh requires an allowlisted read-only subcommand"
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		name, eqVal, hasEq := strings.Cut(arg, "=")
+
+		// Enforce github.com host only.
+		if name == "--hostname" {
+			host := eqVal
+			if !hasEq {
+				if i+1 >= len(args) {
+					return false, "gh --hostname requires a value"
+				}
+				i++
+				host = args[i]
+			}
+			if !strings.EqualFold(strings.TrimSpace(host), "github.com") {
+				return false, fmt.Sprintf("gh non-github.com host %q is forbidden in read_only_sweep mode", host)
+			}
+			continue
+		}
+		if name == "-R" || name == "--repo" {
+			repo := eqVal
+			if !hasEq {
+				if i+1 >= len(args) {
+					return false, "gh --repo requires a value"
+				}
+				i++
+				repo = args[i]
+			}
+			if reason := checkGHRepoHost(repo); reason != "" {
+				return false, reason
+			}
+			continue
+		}
+		if arg == "-w" || arg == "--web" {
+			return false, "gh --web is forbidden in read_only_sweep mode"
+		}
+		if name == "-X" || name == "--method" {
+			method := eqVal
+			if !hasEq {
+				if i+1 >= len(args) {
+					return false, "gh --method requires a value"
+				}
+				i++
+				method = args[i]
+			}
+			if !strings.EqualFold(strings.TrimSpace(method), "GET") {
+				return false, fmt.Sprintf("gh HTTP method %q is forbidden in read_only_sweep mode", method)
+			}
+			continue
+		}
+		if name == "-f" || name == "-F" || name == "--field" || name == "--raw-field" || name == "--input" {
+			return false, fmt.Sprintf("gh mutating flag %q is forbidden in read_only_sweep mode", arg)
+		}
+		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			if strings.ContainsAny(arg[1:], "fFXw") {
+				return false, fmt.Sprintf("gh flag %q is forbidden in read_only_sweep mode", arg)
+			}
+		}
+	}
+
+	group := args[0]
+	if group == "api" {
+		return validateReadOnlyGHAPI(args[1:])
+	}
+	if len(args) < 2 {
+		return false, fmt.Sprintf("gh %q requires an allowlisted read-only subcommand", group)
+	}
+	sub := args[1]
+	allowedSubcommands := map[string][]string{
+		"pr":      {"list", "view", "checks", "diff", "status"},
+		"issue":   {"list", "view", "status"},
+		"run":     {"list", "view"},
+		"repo":    {"view", "list"},
+		"release": {"list", "view"},
+		"search":  {"issues", "prs", "commits", "code", "repos"},
+	}
+	if allowed, ok := allowedSubcommands[group]; ok && slices.Contains(allowed, sub) {
+		return true, ""
+	}
+	return false, fmt.Sprintf("gh subcommand \"%s %s\" is not in the read_only_sweep allowlist", group, sub)
+}
+
+func checkGHRepoHost(repo string) string {
+	trimmed := strings.TrimSpace(repo)
+	if trimmed == "" {
+		return "gh --repo must not be empty"
+	}
+	if strings.Contains(trimmed, "://") {
+		parsed, err := url.Parse(trimmed)
+		if err != nil || parsed.Scheme != "https" || !strings.EqualFold(parsed.Hostname(), "github.com") || parsed.User != nil {
+			return fmt.Sprintf("gh repo URL %q must target https://github.com without credentials", repo)
+		}
+		return ""
+	}
+	parts := strings.Split(trimmed, "/")
+	if len(parts) >= 3 && !strings.EqualFold(parts[0], "github.com") {
+		return fmt.Sprintf("gh repo host %q is forbidden in read_only_sweep mode", parts[0])
+	}
+	return ""
+}
+
+func validateReadOnlyGHAPI(args []string) (bool, string) {
+	endpoint := ""
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			if i+1 < len(args) && endpoint == "" {
+				endpoint = args[i+1]
+			}
+			break
+		}
+		if strings.HasPrefix(arg, "-") {
+			name, _, hasEq := strings.Cut(arg, "=")
+			if !hasEq && slices.Contains([]string{"--hostname", "-X", "--method", "-H", "--header", "-q", "--jq", "-t", "--template", "--cache", "-p", "--preview"}, name) && i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		if endpoint == "" {
+			endpoint = arg
+		}
+	}
+	if endpoint == "" {
+		return false, "gh api requires a read-only endpoint"
+	}
+	trimmed := strings.TrimLeft(strings.ToLower(strings.TrimSpace(endpoint)), "/")
+	if trimmed == "graphql" || strings.HasPrefix(trimmed, "graphql/") || strings.HasPrefix(trimmed, "graphql?") {
+		return false, "gh api graphql is forbidden in read_only_sweep mode"
+	}
+	if strings.Contains(endpoint, "://") || strings.HasPrefix(endpoint, "//") {
+		parsed, err := url.Parse(endpoint)
+		if err != nil || parsed.Scheme != "https" || parsed.User != nil {
+			return false, fmt.Sprintf("gh api URL %q must use https without embedded credentials", endpoint)
+		}
+		host := strings.ToLower(parsed.Hostname())
+		if host != "api.github.com" && host != "github.com" {
+			return false, fmt.Sprintf("gh api non-github.com host %q is forbidden in read_only_sweep mode", host)
+		}
+		pathLower := strings.TrimLeft(strings.ToLower(parsed.Path), "/")
+		if pathLower == "graphql" || strings.HasPrefix(pathLower, "graphql/") {
+			return false, "gh api graphql is forbidden in read_only_sweep mode"
+		}
+	}
+	return true, ""
+}
+
+var readOnlySweepTeamHubPaths = [][]string{
+	{"message", "read"},
+	{"message", "search"},
+	{"docs", "list"},
+	{"docs", "get"},
+	{"knowledge", "search"},
+	{"knowledge", "read"},
+	{"task", "check"},
+	{"work-items", "list"},
+	{"work-items", "get"},
+	{"work-item", "list"},
+	{"work-item", "get"},
+	{"tracking-items", "list"},
+	{"routine", "list"},
+	{"mcp", "list"},
+	{"agent", "list"},
+	{"agent", "get"},
+	{"agent", "look-around", "get"},
+	{"agent", "look-around", "list"},
+	{"agent", "look-around", "suggest"},
+	{"agent", "suggest"},
+}
+
+func validateReadOnlyTeamHub(args []string) (bool, string) {
+	if len(args) < 2 {
+		return false, "teamhub requires an allowlisted read-only subcommand"
+	}
+	var matched []string
+	for _, allowed := range readOnlySweepTeamHubPaths {
+		if len(args) >= len(allowed) && slices.Equal(args[:len(allowed)], allowed) {
+			if len(allowed) > len(matched) {
+				matched = allowed
+			}
+		}
+	}
+	if len(matched) == 0 {
+		return false, fmt.Sprintf("teamhub subcommand %q is not in the read_only_sweep allowlist", strings.Join(args[:min(len(args), 3)], " "))
+	}
+	rest := args[len(matched):]
+	if slices.Equal(matched, []string{"docs", "get"}) {
+		for _, arg := range rest {
+			if arg == "-o" || arg == "--output" || strings.HasPrefix(arg, "--output=") {
+				return false, "teamhub docs get file output flags are forbidden in read_only_sweep mode"
+			}
+		}
+	}
+	return true, ""
+}

@@ -204,6 +204,33 @@ type AgentLocalRunInput struct {
 	CreatedAt  pgtype.Timestamptz `json:"created_at"`
 }
 
+type AgentLookAroundConfig struct {
+	AgentActorID             string             `json:"agent_actor_id"`
+	TenantID                 string             `json:"tenant_id"`
+	Enabled                  bool               `json:"enabled"`
+	CadencePreset            string             `json:"cadence_preset"`
+	IntervalHours            int32              `json:"interval_hours"`
+	WeekdaysOnly             bool               `json:"weekdays_only"`
+	ActiveHoursStart         int32              `json:"active_hours_start"`
+	ActiveHoursEnd           int32              `json:"active_hours_end"`
+	Timezone                 string             `json:"timezone"`
+	MaxDurationSec           int32              `json:"max_duration_sec"`
+	MaxActiveSuggestions     int32              `json:"max_active_suggestions"`
+	FeaturedSuggestionsLimit int32              `json:"featured_suggestions_limit"`
+	ConsecutiveFailures      int32              `json:"consecutive_failures"`
+	AutoDisabledAt           pgtype.Timestamptz `json:"auto_disabled_at"`
+	AutoDisabledReason       string             `json:"auto_disabled_reason"`
+	ScopeReposJson           []byte             `json:"scope_repos_json"`
+	ScopeChannelsJson        []byte             `json:"scope_channels_json"`
+	NextRunAt                pgtype.Timestamptz `json:"next_run_at"`
+	LastRunAt                pgtype.Timestamptz `json:"last_run_at"`
+	LastStatus               string             `json:"last_status"`
+	LastError                string             `json:"last_error"`
+	UpdatedByActorID         pgtype.Text        `json:"updated_by_actor_id"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+}
+
 type AgentMcpServer struct {
 	McpServerID        string             `json:"mcp_server_id"`
 	TenantID           string             `json:"tenant_id"`
@@ -357,6 +384,24 @@ type AgentSkillBinding struct {
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+}
+
+type AgentSuggestion struct {
+	ID                 string             `json:"id"`
+	TenantID           string             `json:"tenant_id"`
+	AgentActorID       string             `json:"agent_actor_id"`
+	Title              string             `json:"title"`
+	Summary            string             `json:"summary"`
+	Rationale          string             `json:"rationale"`
+	Category           string             `json:"category"`
+	Priority           string             `json:"priority"`
+	DedupeKey          string             `json:"dedupe_key"`
+	SourceUrl          pgtype.Text        `json:"source_url"`
+	Status             string             `json:"status"`
+	SnoozedUntil       pgtype.Timestamptz `json:"snoozed_until"`
+	PromotedWorkItemID pgtype.Text        `json:"promoted_work_item_id"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
 }
 
 type AgentUsageTotal struct {

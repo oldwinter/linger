@@ -1,0 +1,92 @@
+config:
+  get:
+    operationId: getAgentCliLookAroundConfig
+    summary: Read the calling Agent's Look Around configuration and schedule health.
+    security:
+      - agentBearer: []
+    responses:
+      "200":
+        description: Calling Agent's Look Around configuration.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/look-around.yaml#/components/schemas/AgentLookAroundConfig"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+  patch:
+    operationId: updateAgentCliLookAroundConfig
+    summary: Update the calling Agent's Look Around configuration from its Meta context.
+    security:
+      - agentBearer: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/look-around.yaml#/components/schemas/AgentLookAroundConfigUpdateRequest"
+    responses:
+      "200":
+        description: Updated Look Around configuration.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/look-around.yaml#/components/schemas/AgentLookAroundConfig"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+
+suggestions:
+  get:
+    operationId: listAgentCliLookAroundSuggestions
+    summary: List Look Around suggestions queued for the calling Agent.
+    security:
+      - agentBearer: []
+    parameters:
+      - name: status
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [open, promoted, dismissed, snoozed, all]
+    responses:
+      "200":
+        description: Suggestions Queue for the calling Agent.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/look-around.yaml#/components/schemas/AgentLookAroundSuggestionListResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+  post:
+    operationId: createAgentCliLookAroundSuggestion
+    summary: Record an actionable suggestion from a read-only Look Around sweep.
+    security:
+      - agentBearer: []
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/look-around.yaml#/components/schemas/AgentLookAroundSuggestionCreateRequest"
+    responses:
+      "200":
+        description: Suggestion recorded, refreshed, or skipped according to dedupe and cap rules.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/look-around.yaml#/components/schemas/AgentLookAroundSuggestionCreateResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
