@@ -1577,8 +1577,9 @@ describe("ThreadPanel", () => {
 
   it("scrolls to and highlights a deep-linked reply inside the Thread", async () => {
     const runtime = createTestTeamHubRuntime();
-    const scrollIntoView = vi.fn();
-    HTMLElement.prototype.scrollIntoView = scrollIntoView;
+    const scrollIntoView = vi
+      .spyOn(HTMLElement.prototype, "scrollIntoView")
+      .mockImplementation(() => undefined);
     class FakeHighlight {
       ranges: Range[];
       constructor(...ranges: Range[]) {
