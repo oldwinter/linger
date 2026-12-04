@@ -44,7 +44,8 @@ func DecodeNotification(payload []byte) (Notification, error) {
 		len(notification.ResourceID) > maxNotificationFieldBytes {
 		return Notification{}, errors.New("realtime notification field is too large")
 	}
-	if notification.ResourceID == "" || notification.Sequence < 0 || notification.Revision < 0 {
+	if notification.ResourceID == "" || notification.Sequence < 0 || notification.Revision < 0 ||
+		strings.ContainsAny(notification.Topic+notification.Kind+notification.ResourceID, "\r\n\x00") {
 		return Notification{}, errors.New("realtime notification identity or cursor is invalid")
 	}
 	prefix, _, found := strings.Cut(notification.Topic, ":")
@@ -136,7 +137,7 @@ const ContextPrepareKind = "context.prepare"
 func NotifyContextPrepare(ctx context.Context, db interface {
 	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
 }, contextKey string) error {
-	if contextKey == "" || len(contextKey) > maxNotificationFieldBytes || strings.ContainsAny(contextKey, "\r\n") {
+	if contextKey == "" || len(contextKey) > maxNotificationFieldBytes || strings.ContainsAny(contextKey, "\r\n\x00") {
 		return errors.New("realtime Context prepare identity is invalid")
 	}
 	payload, err := json.Marshal(Notification{Topic: AgentInboxWakeTopic, Kind: ContextPrepareKind, ResourceID: contextKey})

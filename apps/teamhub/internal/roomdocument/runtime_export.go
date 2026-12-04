@@ -10,7 +10,9 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
@@ -63,6 +65,7 @@ func (r *HTTPRuntime) Export(
 		return document.ExportRuntimeResult{}, ErrInvalidState
 	}
 	reader, writer := io.Pipe()
+	defer func() { _ = reader.Close() }()
 	finished := make(chan error, 1)
 	go func() {
 		encoder := base64.NewEncoder(base64.StdEncoding, writer)
@@ -110,18 +113,23 @@ func validExportRequest(input document.ExportRuntimeRequest) bool {
 		bytesHash(input.StateBytes) != input.StateBytesSHA256 {
 		return false
 	}
-	for index, warning := range input.Warnings {
+	seenWarnings := make(map[string]struct{}, len(input.Warnings))
+	for _, warning := range input.Warnings {
 		if !utf8.ValidString(warning) || utf8.RuneCountInString(warning) > 1024 {
 			return false
 		}
-		if index > 0 && input.Warnings[index-1] == warning {
+		if _, duplicate := seenWarnings[warning]; duplicate {
 			return false
 		}
+		seenWarnings[warning] = struct{}{}
 	}
 	for index, entry := range input.AssetManifest {
 		if !validDocumentSessionID(entry.ID) || entry.ID != input.CompleteAssetIDs[index] ||
-			entry.MediaType == "" || len(entry.MediaType) > 255 || entry.SizeBytes < 0 ||
-			!sha256Pattern.MatchString(entry.SHA256) || utf8.RuneCountInString(entry.Filename) > 1024 {
+			entry.MediaType == "" || len(entry.MediaType) > 255 ||
+			!utf8.ValidString(entry.MediaType) || strings.ContainsFunc(entry.MediaType, unicode.IsControl) ||
+			entry.SizeBytes < 0 || !sha256Pattern.MatchString(entry.SHA256) ||
+			!utf8.ValidString(entry.Filename) || strings.ContainsFunc(entry.Filename, unicode.IsControl) ||
+			utf8.RuneCountInString(entry.Filename) > 1024 {
 			return false
 		}
 	}
@@ -136,8 +144,8 @@ func validateExportResult(
 	input document.ExportRuntimeRequest,
 	result nodeservicesinternal.ExportDocumentResult,
 ) (document.ExportRuntimeResult, error) {
-	decoded, err := decodeCanonicalBase64(result.Bytes)
-	if err != nil || len(decoded) > 32<<20 || result.SizeBytes != int64(len(decoded)) || result.SizeBytes < 0 ||
+	decoded, err := decodeCanonicalBase64(result.Bytes, 32<<20)
+	if err != nil || result.SizeBytes != int64(len(decoded)) || result.SizeBytes < 0 ||
 		!sha256Pattern.MatchString(result.Sha256) || result.CompleteReferences.DocumentAssetIds == nil ||
 		result.CompleteReferences.DocumentThreadIds == nil || result.Warnings == nil ||
 		!slices.Equal(result.CompleteReferences.DocumentAssetIds, input.CompleteAssetIDs) ||
@@ -160,9 +168,12 @@ func validateExportResult(
 	}, nil
 }
 
-func decodeCanonicalBase64(value string) ([]byte, error) {
+func decodeCanonicalBase64(value string, maxDecodedBytes int) ([]byte, error) {
+	if len(value) > base64.StdEncoding.EncodedLen(maxDecodedBytes) || strings.ContainsAny(value, "\r\n") {
+		return nil, ErrInvalidState
+	}
 	decoded, err := base64.StdEncoding.Strict().DecodeString(value)
-	if err != nil || base64.StdEncoding.EncodeToString(decoded) != value {
+	if err != nil || len(decoded) > maxDecodedBytes {
 		return nil, ErrInvalidState
 	}
 	return decoded, nil

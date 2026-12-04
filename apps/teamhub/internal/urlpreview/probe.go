@@ -7,8 +7,10 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 // Framing is what a probe learned about framing a page.
@@ -35,9 +37,13 @@ const (
 	probeTimeout = 5 * time.Second
 	// Framing rules sit in a few headers; a site sending more is not read.
 	maxHeaderBytes = 64 << 10
+	// Bound request URL length to avoid oversized header/URL allocations.
+	maxURLLength = 8192
 	// Probes in flight across all callers; more answer Unknown at once, so
 	// TeamHub cannot be turned into a request amplifier.
 	maxConcurrentProbes = 8
+	// Cap total pooled idle sockets across distinct probed hosts.
+	maxIdleConns = maxConcurrentProbes * 2
 	// Sites may send other headers to clients they do not recognize, so the
 	// probe presents itself as a mainstream browser.
 	userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -80,7 +86,7 @@ func newProber(s settings) *Prober {
 		Timeout: probeTimeout,
 		Control: func(_, address string, _ syscall.RawConn) error {
 			addrPort, err := netip.ParseAddrPort(address)
-			if err != nil || !s.allowed(addrPort.Addr().Unmap()) {
+			if err != nil || addrPort.Addr().Zone() != "" || !s.allowed(addrPort.Addr().Unmap()) {
 				return errNotProbed
 			}
 			return nil
@@ -95,6 +101,7 @@ func newProber(s settings) *Prober {
 			TLSHandshakeTimeout:    probeTimeout,
 			ResponseHeaderTimeout:  probeTimeout,
 			MaxResponseHeaderBytes: maxHeaderBytes,
+			MaxIdleConns:           maxIdleConns,
 			MaxIdleConnsPerHost:    1,
 			IdleConnTimeout:        30 * time.Second,
 		}
@@ -164,13 +171,26 @@ func (p *Prober) headers(ctx context.Context, target *url.URL) (http.Header, str
 	}
 	// The body is never read; closing it ends the request.
 	_ = response.Body.Close()
-	if response.StatusCode >= 300 && response.StatusCode < 400 {
+	if isRedirectStatus(response.StatusCode) {
 		return response.Header, response.Header.Get("Location"), nil
 	}
 	return response.Header, "", nil
 }
 
+func isRedirectStatus(code int) bool {
+	switch code {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	default:
+		return false
+	}
+}
+
 func (p *Prober) send(ctx context.Context, method string, target *url.URL) (*http.Response, error) {
+	if err := p.checkHostSyntax(target.Hostname()); err != nil {
+		return nil, err
+	}
 	request, err := http.NewRequestWithContext(ctx, method, target.String(), nil)
 	if err != nil {
 		return nil, err
@@ -190,12 +210,100 @@ func (p *Prober) send(ctx context.Context, method string, target *url.URL) (*htt
 	return p.proxied.Do(request)
 }
 
+var ipv4Loopback = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+
+// checkHostSyntax rejects non-canonical IPv4 shorthand literals (such as hex,
+// octal, or integer addresses) that proxy resolvers may interpret differently
+// from netip, as well as local-only hostnames when loopback is disallowed.
+func (p *Prober) checkHostSyntax(host string) error {
+	trimmed := strings.TrimSuffix(strings.ToLower(host), ".")
+	if trimmed == "" {
+		return errNotProbed
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.Zone() != "" || !p.allowed(addr.Unmap()) {
+			return errNotProbed
+		}
+		return nil
+	}
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		if addr.Zone() != "" || !p.allowed(addr.Unmap()) {
+			return errNotProbed
+		}
+		return nil
+	}
+	if isNonCanonicalIPv4Host(trimmed) {
+		return errNotProbed
+	}
+	if !p.allowed(ipv4Loopback) && isLocalOnlyHost(trimmed) {
+		return errNotProbed
+	}
+	return nil
+}
+
+func isLocalOnlyHost(host string) bool {
+	return host == "localhost" ||
+		strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".internal")
+}
+
+// isNonCanonicalIPv4Host reports whether host consists of 1 to 4 dot-separated
+// numeric (decimal, octal, or 0x-prefixed hex) labels, which legacy inet_aton
+// resolvers treat as IPv4 addresses even though netip.ParseAddr rejects them.
+func isNonCanonicalIPv4Host(host string) bool {
+	parts := strings.Split(host, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return false
+	}
+	for _, part := range parts {
+		if !isNumericIPLabel(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func isNumericIPLabel(label string) bool {
+	if label == "" {
+		return false
+	}
+	if strings.HasPrefix(label, "0x") {
+		if len(label) == 2 {
+			return false
+		}
+		for i := 2; i < len(label); i++ {
+			c := label[i]
+			if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(label); i++ {
+		if label[i] < '0' || label[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // checkName requires every address of host to be public. The proxy resolves
 // the name again, so a name that changes its answer in between can still
 // reach the proxy's private network; certificates stop that for https.
 func (p *Prober) checkName(ctx context.Context, host string) error {
+	if err := p.checkHostSyntax(host); err != nil {
+		return err
+	}
+	trimmed := strings.TrimSuffix(host, ".")
 	if addr, err := netip.ParseAddr(host); err == nil {
-		if !p.allowed(addr.Unmap()) {
+		if addr.Zone() != "" || !p.allowed(addr.Unmap()) {
+			return errNotProbed
+		}
+		return nil
+	}
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		if addr.Zone() != "" || !p.allowed(addr.Unmap()) {
 			return errNotProbed
 		}
 		return nil
@@ -208,7 +316,7 @@ func (p *Prober) checkName(ctx context.Context, host string) error {
 		return errNotProbed
 	}
 	for _, addr := range addrs {
-		if !p.allowed(addr.Unmap()) {
+		if addr.Zone() != "" || !p.allowed(addr.Unmap()) {
 			return errNotProbed
 		}
 	}
@@ -230,6 +338,9 @@ func standardPort(page *url.URL) bool {
 }
 
 func parsePage(rawURL string) (*url.URL, error) {
+	if len(rawURL) == 0 || len(rawURL) > maxURLLength || !utf8.ValidString(rawURL) {
+		return nil, ErrInvalidURL
+	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, ErrInvalidURL
@@ -238,11 +349,14 @@ func parsePage(rawURL string) (*url.URL, error) {
 }
 
 func checkPage(page *url.URL) (*url.URL, error) {
-	if (page.Scheme != "http" && page.Scheme != "https") || page.Hostname() == "" || page.User != nil {
+	if (page.Scheme != "http" && page.Scheme != "https") || page.Opaque != "" || page.Hostname() == "" || page.User != nil {
 		return nil, ErrInvalidURL
 	}
 	page.Fragment = ""
 	page.RawFragment = ""
+	if len(page.String()) > maxURLLength {
+		return nil, ErrInvalidURL
+	}
 	return page, nil
 }
 
@@ -252,20 +366,34 @@ var nonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("100.64.0.0/10"),
 	netip.MustParsePrefix("192.0.0.0/24"),
 	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.88.99.0/24"),
 	netip.MustParsePrefix("198.18.0.0/15"),
 	netip.MustParsePrefix("198.51.100.0/24"),
 	netip.MustParsePrefix("203.0.113.0/24"),
 	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("::/96"),
+	netip.MustParsePrefix("::ffff:0:0:0/96"),
 	netip.MustParsePrefix("64:ff9b::/96"),
 	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("100::/64"),
+	netip.MustParsePrefix("2001::/32"),
+	netip.MustParsePrefix("2001:2::/48"),
+	netip.MustParsePrefix("2001:10::/28"),
 	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("3fff::/20"),
+	netip.MustParsePrefix("5f00::/16"),
 	netip.MustParsePrefix("fec0::/10"),
 }
 
 // publicAddress reports whether addr is a public unicast address, never a
-// loopback, private, link-local, shared, documentation, translated or
-// reserved one.
+// loopback, private, link-local, shared, documentation, translated, tunneled,
+// zoned, or reserved one.
 func publicAddress(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return false
+	}
+	addr = addr.Unmap()
 	if !addr.IsGlobalUnicast() || addr.IsPrivate() {
 		return false
 	}

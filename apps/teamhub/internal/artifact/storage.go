@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -77,8 +78,8 @@ func NewLocalStore(root string, maxBytes int64) (*LocalStore, error) {
 	if root == "" {
 		return nil, errors.New("artifact storage root is required")
 	}
-	if maxBytes <= 0 {
-		return nil, errors.New("artifact maximum size must be positive")
+	if maxBytes <= 0 || maxBytes == math.MaxInt64 {
+		return nil, errors.New("artifact maximum size must be positive and less than math.MaxInt64")
 	}
 	abs, err := filepath.Abs(root)
 	if err != nil {
@@ -92,6 +93,9 @@ func NewLocalStore(root string, maxBytes int64) (*LocalStore, error) {
 
 // Put writes a new object and returns its opaque key, size, and content digest.
 func (s *LocalStore) Put(ctx context.Context, source io.Reader) (Object, error) {
+	if source == nil {
+		return Object{}, errors.New("artifact source reader is required")
+	}
 	// The temporary file is in the same directory as the final object; it is published via rename only after the content is flushed and closed.
 	// This boundary is not atomic with the PostgreSQL transaction and does not promise cross-platform power-loss durability.
 	temporary, err := os.CreateTemp(s.root, ".upload-*")
@@ -154,6 +158,9 @@ func (s *LocalStore) PutIfAbsent(
 	expectedSize int64,
 	expectedSHA256 [sha256.Size]byte,
 ) (Object, bool, error) {
+	if source == nil {
+		return Object{}, false, errors.New("artifact source reader is required")
+	}
 	path, err := s.objectPath(key)
 	if err != nil {
 		return Object{}, false, err
@@ -161,7 +168,10 @@ func (s *LocalStore) PutIfAbsent(
 	if expectedSize < 0 || expectedSize > s.maxBytes {
 		return Object{}, false, ErrTooLarge
 	}
-	if _, err := os.Lstat(path); err == nil {
+	if info, err := os.Lstat(path); err == nil {
+		if !info.Mode().IsRegular() {
+			return Object{}, false, ErrInvalidObjectKey
+		}
 		return s.replayPutIfAbsent(ctx, key, source, expectedSize, expectedSHA256)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Object{}, false, err
@@ -263,7 +273,7 @@ func (s *LocalStore) Head(ctx context.Context, key string) (Object, error) {
 	}
 	defer file.Close()
 	hash := sha256.New()
-	size, err := io.Copy(hash, file)
+	size, err := io.Copy(hash, &contextReader{ctx: ctx, reader: file})
 	if err != nil {
 		return Object{}, err
 	}
@@ -289,6 +299,10 @@ func (s *LocalStore) AvailableBytes() (int64, error) {
 
 // Open opens an opaque object key produced by this store.
 func (s *LocalStore) Open(ctx context.Context, key string) (io.ReadCloser, error) {
+	return s.openFile(ctx, key)
+}
+
+func (s *LocalStore) openFile(ctx context.Context, key string) (*os.File, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -304,11 +318,11 @@ func (s *LocalStore) OpenRange(ctx context.Context, key string, offset, length i
 	if offset < 0 || length <= 0 {
 		return nil, ErrInvalidRange
 	}
-	file, err := s.Open(ctx, key)
+	file, err := s.openFile(ctx, key)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := file.(*os.File).Seek(offset, io.SeekStart); err != nil {
+	if _, err := file.Seek(offset, io.SeekStart); err != nil {
 		_ = file.Close()
 		return nil, err
 	}

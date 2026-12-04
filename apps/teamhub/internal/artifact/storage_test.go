@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -386,5 +387,61 @@ func TestDeleteDetachedIgnoresParentCancellationAndIsBounded(t *testing.T) {
 	}
 	if elapsed := time.Since(started); elapsed > time.Second {
 		t.Fatalf("detached delete exceeded bound: %s", elapsed)
+	}
+}
+
+func TestLocalStoreRejectsMaxInt64LimitAndNilReader(t *testing.T) {
+	root := t.TempDir()
+	if _, err := NewLocalStore(root, math.MaxInt64); err == nil {
+		t.Fatal("NewLocalStore accepted math.MaxInt64 limit")
+	}
+	store, err := NewLocalStore(root, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Put(t.Context(), nil); err == nil {
+		t.Fatal("Put accepted nil source reader")
+	}
+	key := "object_0123456789abcdef0123456789abcdef"
+	if _, _, err := store.PutIfAbsent(t.Context(), key, nil, 0, sha256.Sum256(nil)); err == nil {
+		t.Fatal("PutIfAbsent accepted nil source reader")
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("failed nil-reader calls left temp files: %v", entries)
+	}
+}
+
+func TestLocalStoreRejectsDirectoryAtObjectPathAndHonorsCanceledHead(t *testing.T) {
+	root := t.TempDir()
+	store, err := NewLocalStore(root, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirKey := "object_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if err := os.Mkdir(filepath.Join(root, dirKey), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Open(t.Context(), dirKey); !errors.Is(err, ErrInvalidObjectKey) {
+		t.Fatalf("Open(dir) err=%v, want ErrInvalidObjectKey", err)
+	}
+	if _, err := store.Head(t.Context(), dirKey); !errors.Is(err, ErrInvalidObjectKey) {
+		t.Fatalf("Head(dir) err=%v, want ErrInvalidObjectKey", err)
+	}
+	if _, _, err := store.PutIfAbsent(t.Context(), dirKey, bytes.NewReader([]byte("x")), 1, sha256.Sum256([]byte("x"))); !errors.Is(err, ErrInvalidObjectKey) {
+		t.Fatalf("PutIfAbsent(dir) err=%v, want ErrInvalidObjectKey", err)
+	}
+
+	obj, err := store.Put(t.Context(), bytes.NewReader([]byte("payload")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := store.Head(canceled, obj.Key); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Head(canceled) err=%v, want context.Canceled", err)
 	}
 }

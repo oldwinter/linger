@@ -20,6 +20,7 @@ const ListenerApplicationName = "teamhub-realtime-listener"
 const (
 	listenerReconnectMinimum = 100 * time.Millisecond
 	listenerReconnectMaximum = 5 * time.Second
+	listenerConnectTimeout   = 10 * time.Second
 	listenerCloseTimeout     = 5 * time.Second
 	listenerShutdownTimeout  = 10 * time.Second
 )
@@ -44,6 +45,7 @@ type Listener struct {
 	broker           *Broker
 	logger           *slog.Logger
 	connector        listenerConnector
+	connectTimeout   time.Duration
 	closeTimeout     time.Duration
 	shutdownTimeout  time.Duration
 
@@ -76,7 +78,7 @@ func NewListener(databaseURL string, broker *Broker, logger *slog.Logger) (*List
 		connector: func(ctx context.Context, config *pgx.ConnConfig) (listenerConnection, error) {
 			return pgx.ConnectConfig(ctx, config)
 		},
-		closeTimeout: listenerCloseTimeout, shutdownTimeout: listenerShutdownTimeout,
+		connectTimeout: listenerConnectTimeout, closeTimeout: listenerCloseTimeout, shutdownTimeout: listenerShutdownTimeout,
 	}, nil
 }
 
@@ -88,16 +90,25 @@ func (listener *Listener) Start(ctx context.Context) error {
 	if listener.started {
 		return fmt.Errorf("realtime Listener is already started")
 	}
+	if listener.done != nil {
+		select {
+		case <-listener.done:
+			listener.done = nil
+		default:
+			return fmt.Errorf("realtime Listener is still shutting down")
+		}
+	}
 	connection, err := listener.connect(ctx)
 	if err != nil {
 		return err
 	}
 	runContext, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 	listener.cancel = cancel
-	listener.done = make(chan struct{})
+	listener.done = done
 	listener.started = true
 	listener.connected.Store(true)
-	go listener.run(runContext, connection)
+	go listener.run(runContext, connection, done)
 	return nil
 }
 
@@ -130,12 +141,23 @@ func (listener *Listener) closeConnection(connection listenerConnection) {
 	}
 }
 
-func (listener *Listener) run(ctx context.Context, connection listenerConnection) {
-	defer close(listener.done)
+func (listener *Listener) reconnectConnectTimeout() time.Duration {
+	if listener.connectTimeout > 0 {
+		return listener.connectTimeout
+	}
+	return listenerConnectTimeout
+}
+
+func (listener *Listener) run(ctx context.Context, connection listenerConnection, done chan struct{}) {
+	defer close(done)
+	defer listener.connected.Store(false)
 	current := connection
 	for {
 		notification, err := current.WaitForNotification(ctx)
 		if err == nil {
+			if notification == nil {
+				continue
+			}
 			decoded, decodeErr := DecodeNotification([]byte(notification.Payload))
 			if decodeErr != nil {
 				listener.invalidNotifications.Add(1)
@@ -161,11 +183,20 @@ func (listener *Listener) run(ctx context.Context, connection listenerConnection
 				return
 			case <-timer.C:
 			}
-			current, reconnectErr = listener.connect(ctx)
+			connectCtx, connectCancel := context.WithTimeout(ctx, listener.reconnectConnectTimeout())
+			current, reconnectErr = listener.connect(connectCtx)
+			connectCancel()
 			if reconnectErr == nil {
 				break
 			}
+			if ctx.Err() != nil {
+				return
+			}
 			listener.logger.Warn("reconnect realtime Listener", "error", reconnectErr)
+		}
+		if ctx.Err() != nil {
+			listener.closeConnection(current)
+			return
 		}
 		listener.connected.Store(true)
 		listener.reconnects.Add(1)
@@ -189,12 +220,18 @@ func (listener *Listener) Close() {
 	}
 	cancel, done := listener.cancel, listener.done
 	listener.started = false
+	listener.cancel = nil
 	listener.mu.Unlock()
 	cancel()
 	timer := time.NewTimer(listener.shutdownTimeout)
 	defer timer.Stop()
 	select {
 	case <-done:
+		listener.mu.Lock()
+		if listener.done == done {
+			listener.done = nil
+		}
+		listener.mu.Unlock()
 	case <-timer.C:
 		listener.logger.Warn("realtime Listener shutdown timed out")
 	}

@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/contracts-go/nodeservicesinternal"
@@ -77,6 +79,11 @@ func wireDocumentChange(input document.ApplyRequest) (nodeservicesinternal.Docum
 		})
 	case input.CommentAnchor != nil && input.Semantic == nil && input.Restore == nil:
 		anchor := input.CommentAnchor
+		if !validDocumentSessionID(anchor.ThreadID) || strings.TrimSpace(anchor.QuotedText) == "" ||
+			!utf8.ValidString(anchor.QuotedText) || !utf8.ValidString(anchor.BlockID) ||
+			!utf8.ValidString(anchor.ContextBefore) || !utf8.ValidString(anchor.ContextAfter) {
+			return change, ErrInvalidState
+		}
 		err = change.FromCommentAnchorDocumentChange(nodeservicesinternal.CommentAnchorDocumentChange{
 			Kind: "comment_anchor", ThreadId: anchor.ThreadID, QuotedText: anchor.QuotedText,
 			BlockId: anchor.BlockID, ContextBefore: anchor.ContextBefore, ContextAfter: anchor.ContextAfter,
@@ -104,6 +111,7 @@ func validateApplyResult(result nodeservicesinternal.ApplyDocumentChangeResult) 
 		references := applied.CompleteReferences
 		if err != nil || applied.Seq < 1 || !sha256Pattern.MatchString(applied.StateHash) ||
 			(applied.Title != "" && !document.ValidDocumentTitle(applied.Title)) ||
+			references.DocumentAssetIds == nil || references.DocumentThreadIds == nil ||
 			!validReferenceIDs(references.DocumentAssetIds) ||
 			!validReferenceIDs(references.DocumentThreadIds) ||
 			len(references.DocumentAssetIds)+len(references.DocumentThreadIds) > 4096 {

@@ -20,6 +20,10 @@ import (
 // cursors only for the Rooms it displays.
 const maxEventStreamRoomCursors = 50
 
+// maxCachedRoomTenants bounds each SSE connection's Room-to-Tenant lookup cache
+// so global Room traffic from other Tenants cannot grow memory without limit.
+const maxCachedRoomTenants = 1024
+
 var roomCursorPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}:[0-9]{1,19}$`)
 
 type resourceInvalidatedEvent struct {
@@ -87,7 +91,7 @@ func classifyHumanWakes(wakes []realtime.Event, cursors map[string]int64) humanW
 		if !ok {
 			continue
 		}
-		key := hint.Resource + "\x00" + hint.ID
+		key := hint.TenantID + "\x00" + hint.Resource + "\x00" + hint.ID
 		if index, seen := hintIndex[key]; seen {
 			burst.hints[index].RoomSeq = max(burst.hints[index].RoomSeq, hint.RoomSeq)
 			continue
@@ -315,6 +319,9 @@ func (s *humanEventStream) resolveRoomTenants(roomIDs []string) bool {
 	tenants, err := s.app.collaboration.RoomTenants(s.c.Request.Context(), unknown)
 	if err != nil {
 		return false
+	}
+	if len(s.roomTenants)+len(tenants) > maxCachedRoomTenants {
+		clear(s.roomTenants)
 	}
 	for roomID, tenantID := range tenants {
 		s.roomTenants[roomID] = tenantID
