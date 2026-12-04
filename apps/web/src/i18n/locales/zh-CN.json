@@ -1865,6 +1865,8 @@
     "skillToken": "Skill {token}",
     "skillsFor": "{name} 的 Skill",
     "skillsForAgent": "<agent>{name}</agent> 的 Skill",
+    "switchModelCurrent": "切换模型（当前：{model}）",
+    "switchModelCurrentWithEffort": "切换模型（当前：{model}，{effort}）",
     "unavailableMentionsRemove": {
       "other": "{names} 在这个 Room 中不可用。移除提及后即可发送。"
     },
@@ -5803,7 +5805,10 @@
     "quietForHour": "免打扰 1 小时",
     "quietReminders": "静音提醒",
     "quietRemindersHint": "Another Me 仍会在对话中写入消息，此操作仅暂停这台电脑上的系统提醒。",
+    "quietUntil": "免打扰至 {time}",
+    "quietUntilDate": "免打扰至 {day} {time}",
     "quietUntilMorning": "免打扰至明早",
+    "quietUntilTomorrow": "免打扰至明天 {time}",
     "recordingElsewhere": "另一个标签页正在录音",
     "recordingFailed": "无法打开录音",
     "recoveringAttemptHint": "正在恢复转写内容（第 {attempt} 次，共 {max} 次）",
@@ -8043,7 +8048,7 @@
     "sortPriority": "最紧急优先",
     "sortUpdated": "最近更新",
     "stateInProgress": "进行中",
-    "stateOpen": "待处理",
+    "stateOpen": "待办",
     "stateResolved": "已解决",
     "stateWaiting": "等待中",
     "storyLoadFailed": "无法加载动态记录。",

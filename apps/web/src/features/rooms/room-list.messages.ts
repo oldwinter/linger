@@ -88,6 +88,9 @@ export const roomListMessages = defineMessages("roomList", {
   quietReminders: "Quiet reminders",
   quietForHour: "Quiet for an hour",
   quietUntilMorning: "Quiet until morning",
+  quietUntil: "Quiet until {time}",
+  quietUntilTomorrow: "Quiet until {time} tomorrow",
+  quietUntilDate: "Quiet until {time} on {day}",
   endQuiet: "End quiet",
   quietRemindersHint:
     "Another Me still writes in its Chat. This only holds the system reminder on this computer.",

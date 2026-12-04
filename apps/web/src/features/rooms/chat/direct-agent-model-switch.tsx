@@ -91,9 +91,16 @@ function RuntimeSettingsEntry({ client, registration, tenantId, busy }: Props) {
       setOpen(false);
     },
   });
-  const ariaLabel = `Switch model (current: ${label})`;
-  const title = effort
-    ? `Switch model (current: ${label}, ${reasoningEffortLabel(effort, t)})`
+  const effortLabel = effort ? reasoningEffortLabel(effort, t) : undefined;
+  const resolvedLabel = label ?? registration.runtime.model;
+  const ariaLabel = t(composerMessages.switchModelCurrent, {
+    model: resolvedLabel,
+  });
+  const title = effortLabel
+    ? t(composerMessages.switchModelCurrentWithEffort, {
+        effort: effortLabel,
+        model: resolvedLabel,
+      })
     : ariaLabel;
   return (
     <div className="agent-model-switch">
@@ -109,7 +116,9 @@ function RuntimeSettingsEntry({ client, registration, tenantId, busy }: Props) {
           setOpen(true);
         }}
       >
-        <span className="agent-model-switch-trigger-label">{label}</span>
+        <span className="agent-model-switch-trigger-label">
+          {resolvedLabel}
+        </span>
         {/* A long model label shortens with an ellipsis; engine and effort stay. */}
         {engineBadge ? (
           <>
@@ -123,11 +132,11 @@ function RuntimeSettingsEntry({ client, registration, tenantId, busy }: Props) {
             </span>
           </>
         ) : null}
-        {effort ? (
+        {effortLabel ? (
           <>
             {" "}
             <span className="agent-model-switch-trigger-effort">
-              {reasoningEffortLabel(effort, t)}
+              {effortLabel}
             </span>
           </>
         ) : null}

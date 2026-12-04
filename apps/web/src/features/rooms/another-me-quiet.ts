@@ -1,5 +1,14 @@
 import { useEffect, useSyncExternalStore } from "react";
 
+import {
+  formatLocale,
+  getTranslation,
+  type Translation,
+} from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
+
+import { roomListMessages as m } from "./room-list.messages";
+
 const MORNING_HOUR = 8;
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -89,14 +98,28 @@ export function hourQuietUntil(now: Date): number {
   return now.getTime() + HOUR_MS;
 }
 
-const timeFormat = new Intl.DateTimeFormat("en-US", {
-  hour: "numeric",
-  minute: "2-digit",
-});
-const dayFormat = new Intl.DateTimeFormat("en-US", {
-  day: "numeric",
-  month: "short",
-});
+const quietFormatters = new Map<
+  string,
+  { day: Intl.DateTimeFormat; time: Intl.DateTimeFormat }
+>();
+
+function quietFormatter(locale: string) {
+  let formatters = quietFormatters.get(locale);
+  if (!formatters) {
+    formatters = {
+      day: new Intl.DateTimeFormat(locale, {
+        day: "numeric",
+        month: "short",
+      }),
+      time: new Intl.DateTimeFormat(locale, {
+        hour: "numeric",
+        minute: "2-digit",
+      }),
+    };
+    quietFormatters.set(locale, formatters);
+  }
+  return formatters;
+}
 
 function sameCalendarDay(left: Date, right: Date) {
   return (
@@ -107,15 +130,26 @@ function sameCalendarDay(left: Date, right: Date) {
 }
 
 /** What the card and Settings say while reminders are held. */
-export function quietLabel(until: number, now: Date): string {
+export function quietLabel(
+  until: number,
+  now: Date,
+  translation: Translation = getTranslation(),
+): string {
   const end = new Date(until);
+  const { day: dayFormat, time: timeFormat } = quietFormatter(
+    formatLocale(translation.language),
+  );
   const time = timeFormat.format(end);
-  if (sameCalendarDay(end, now)) return `Quiet until ${time}`;
+  if (sameCalendarDay(end, now)) {
+    return translation.t(m.quietUntil, { time });
+  }
   const tomorrow = new Date(now);
   tomorrow.setDate(tomorrow.getDate() + 1);
-  if (sameCalendarDay(end, tomorrow)) return `Quiet until ${time} tomorrow`;
+  if (sameCalendarDay(end, tomorrow)) {
+    return translation.t(m.quietUntilTomorrow, { time });
+  }
   const day = dayFormat.format(end);
-  return `Quiet until ${time} on ${day}`;
+  return translation.t(m.quietUntilDate, { day, time });
 }
 
 /**
@@ -123,6 +157,7 @@ export function quietLabel(until: number, now: Date): string {
  * window, so the hold is not a My Rule and does not change the Chat.
  */
 export function useAnotherMeQuiet(accountId: string | undefined) {
+  const translation = useTranslation();
   const until = useSyncExternalStore(
     subscribe,
     () => (accountId ? (readQuietUntil(accountId) ?? 0) : 0),
@@ -138,7 +173,10 @@ export function useAnotherMeQuiet(accountId: string | undefined) {
   }, [accountId, until]);
   const active = until > 0 ? until : undefined;
   return {
-    label: active === undefined ? undefined : quietLabel(active, new Date()),
+    label:
+      active === undefined
+        ? undefined
+        : quietLabel(active, new Date(), translation),
     until: active,
     quietForHour() {
       if (accountId) writeQuietUntil(accountId, hourQuietUntil(new Date()));
