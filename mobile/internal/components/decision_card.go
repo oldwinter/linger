@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
@@ -32,6 +33,7 @@ type DecisionCardCallbacks struct {
 type DecisionCardState struct {
 	mu           sync.Mutex
 	busyAction   string // "", "approve", "deny", "submit", "connected", "done", "skipped"
+	errorMsg     string
 	denyExpanded bool
 	denyReason   string
 	selectedConn string
@@ -52,6 +54,9 @@ type DecisionCardState struct {
 func (s *DecisionCardState) SetBusy(action string) {
 	s.mu.Lock()
 	s.busyAction = action
+	if action != "" {
+		s.errorMsg = ""
+	}
 	s.mu.Unlock()
 }
 
@@ -60,6 +65,20 @@ func (s *DecisionCardState) BusyAction() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.busyAction
+}
+
+// SetError stores an inline submission error message on the card (or clears it when empty).
+func (s *DecisionCardState) SetError(msg string) {
+	s.mu.Lock()
+	s.errorMsg = strings.TrimSpace(msg)
+	s.mu.Unlock()
+}
+
+// Error returns the latest inline submission error message, or empty if none.
+func (s *DecisionCardState) Error() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.errorMsg
 }
 
 func (s *DecisionCardState) ensureMaps() {
@@ -178,7 +197,7 @@ func EdgeTriageStrip(c *ui.Context, res edgemodel.DecisionTriageResult) {
 	})
 }
 
-// DecisionCardView renders any of Linger's 12 typed DecisionRequestedMessageCard kinds
+// DecisionCardView renders any of Linger's 13 typed DecisionRequestedMessageCard kinds
 // with an editorial left-accent rail and refined action hierarchy.
 func DecisionCardView(
 	c *ui.Context,
@@ -269,7 +288,7 @@ func DecisionCardView(
 			}
 		}
 
-		// Kind-specific rich body & actions (all 12 real TeamHub decision kinds).
+		// Kind-specific rich body & actions (all 13 real TeamHub decision kinds).
 		switch card.Kind {
 		case "runtime_permission":
 			renderRuntimePermissionCard(c, roomID, card, st, pending, busy, busyAction, cb)
@@ -295,8 +314,19 @@ func DecisionCardView(
 			renderProfileSetupAppsCard(c, roomID, card, st, pending, busy, busyAction, cb)
 		case "profile_setup_sources":
 			renderProfileSetupSourcesCard(c, roomID, card, st, pending, busy, busyAction, cb)
+		case "external_access_request":
+			renderExternalAccessRequestCard(c, roomID, card, st, pending, busy, busyAction, cb)
 		default:
 			renderApproveDenyBar(c, roomID, card, st, pending, busy, busyAction, i18n.T("decision.approve"), i18n.T("decision.deny"), false, cb)
+		}
+
+		// Inline submission error feedback (never swallows submit errors).
+		if errMsg := st.Error(); errMsg != "" {
+			errBg, errFg := toneColors(t, ToneDanger)
+			ui.Column(c).FillWidth().Padding(8, 10).Radius(8).Background(errBg).
+				Border(0.75, errFg.Alpha(0.28)).Role(ui.RoleAlert).Children(func() {
+				ui.Text(c, errMsg).FontSize(12).LineHeight(1.35).TextColor(errFg)
+			})
 		}
 
 		// Outcome / resolved summary footer.
@@ -892,9 +922,128 @@ func renderSettingsOrDeclineBar(
 	})
 }
 
+func renderExternalAccessRequestCard(
+	c *ui.Context, roomID string, card api.DecisionRequestedMessageCard,
+	st *DecisionCardState, pending, busy bool, busyAction string, cb DecisionCardCallbacks,
+) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+	var v api.ExternalAccessRequestDecisionView
+	if len(card.ExternalAccessRequest) > 0 {
+		_ = json.Unmarshal(card.ExternalAccessRequest, &v)
+	}
+
+	providerLabel := i18n.ExternalProviderLabel(v.Provider)
+	workspaceName := sanitizeSingleLineText(v.WorkspaceName, 80)
+	workspaceID := sanitizeSingleLineText(v.WorkspaceID, 80)
+	workspaceDisplay := workspaceID
+	if workspaceName != "" && workspaceName != workspaceID {
+		if workspaceID != "" {
+			workspaceDisplay = workspaceName + " (" + workspaceID + ")"
+		} else {
+			workspaceDisplay = workspaceName
+		}
+	} else if workspaceName != "" {
+		workspaceDisplay = workspaceName
+	}
+
+	requesterName := sanitizeSingleLineText(v.ExternalDisplayName, 80)
+	externalUserID := sanitizeSingleLineText(v.ExternalUserID, 80)
+	requesterDisplay := requesterName
+	if requesterDisplay == "" {
+		requesterDisplay = externalUserID
+	} else if externalUserID != "" && externalUserID != requesterName {
+		requesterDisplay = requesterName + " (" + externalUserID + ")"
+	}
+
+	agentName := sanitizeSingleLineText(v.AgentDisplayName, 80)
+	if agentName == "" {
+		agentName = sanitizeSingleLineText(card.Requester.DisplayName, 80)
+	}
+	if agentName == "" {
+		agentName = sanitizeSingleLineText(v.AgentActorID, 80)
+	}
+
+	var threadParts []string
+	if ch := sanitizeSingleLineText(v.ChannelID, 60); ch != "" {
+		threadParts = append(threadParts, ch)
+	}
+	if th := sanitizeSingleLineText(v.ThreadID, 80); th != "" {
+		threadParts = append(threadParts, th)
+	}
+	threadDisplay := strings.Join(threadParts, " · ")
+
+	if providerLabel != "" || workspaceName != "" || workspaceID != "" {
+		ui.Row(c).Wrap().Gap(6).Children(func() {
+			if providerLabel != "" {
+				StatusPill(c, providerLabel, ToneInfo)
+			}
+			pillWS := workspaceName
+			if pillWS == "" {
+				pillWS = workspaceID
+			}
+			if pillWS != "" {
+				StatusPill(c, pillWS, ToneNeutral)
+			}
+		})
+	}
+
+	ui.Column(c).FillWidth().Gap(3).Children(func() {
+		if requesterDisplay != "" {
+			ui.Text(c, i18n.Tf("decision.external_access.requester", map[string]any{"name": requesterDisplay})).
+				FontSize(12.5).FontWeight(500).TextColor(t.Text)
+		}
+		if workspaceDisplay != "" {
+			ui.Text(c, i18n.Tf("decision.external_access.workspace", map[string]any{"workspace": workspaceDisplay})).
+				FontSize(12).TextColor(t.TextMuted)
+		}
+		if agentName != "" {
+			ui.Text(c, i18n.Tf("decision.external_access.agent", map[string]any{"agent": agentName})).
+				FontSize(12).TextColor(t.TextMuted)
+		}
+		if threadDisplay != "" {
+			ui.Text(c, i18n.Tf("decision.external_access.thread", map[string]any{"thread": threadDisplay})).
+				FontSize(12).TextColor(t.TextMuted)
+		}
+	})
+
+	if snippet := sanitizeExternalPreview(v.MessagePreview, 220); snippet != "" {
+		ui.Column(c).FillWidth().Padding(9, 11).Radius(10).Background(ex.MutedBg).
+			Border(0.75, ex.SubtleBorder).Gap(4).Children(func() {
+			ui.Text(c, i18n.T("decision.external_access.preview_label")).
+				FontSize(11).FontWeight(600).TextColor(ex.TextSubtle)
+			ui.Text(c, snippet).FontSize(12.5).LineHeight(1.38).TextColor(t.Text)
+		})
+	}
+
+	if agentName != "" {
+		ui.Text(c, i18n.Tf("decision.external_access.security_note", map[string]any{"agent": agentName})).
+			FontSize(11.5).LineHeight(1.35).TextColor(ex.TextSubtle)
+	}
+
+	renderApproveDenyBarWithBusy(
+		c, roomID, card, st, pending, busy, busyAction,
+		i18n.T("decision.grant_access"), i18n.T("decision.granting_access"),
+		i18n.T("decision.decline"), i18n.T("decision.declining"),
+		false, cb,
+	)
+}
+
 func renderApproveDenyBar(
 	c *ui.Context, roomID string, card api.DecisionRequestedMessageCard,
 	st *DecisionCardState, pending, busy bool, busyAction, approveLabel, denyLabel string, requireDenyReason bool, cb DecisionCardCallbacks,
+) {
+	renderApproveDenyBarWithBusy(
+		c, roomID, card, st, pending, busy, busyAction,
+		approveLabel, i18n.T("decision.approving"),
+		denyLabel, i18n.T("decision.denying"),
+		requireDenyReason, cb,
+	)
+}
+
+func renderApproveDenyBarWithBusy(
+	c *ui.Context, roomID string, card api.DecisionRequestedMessageCard,
+	st *DecisionCardState, pending, busy bool, busyAction, approveLabel, approvingLabel, denyLabel, denyingLabel string, requireDenyReason bool, cb DecisionCardCallbacks,
 ) {
 	if !pending {
 		return
@@ -905,7 +1054,7 @@ func renderApproveDenyBar(
 	ui.Row(c).FillWidth().Gap(8).Children(func() {
 		appTxt := approveLabel
 		if busyAction == "approve" {
-			appTxt = i18n.T("decision.approving")
+			appTxt = approvingLabel
 		}
 		appBtn := PrimaryTouchButton(c, appTxt, busy)
 		appBtn.Grow(1).Basis(0)
@@ -920,7 +1069,7 @@ func renderApproveDenyBar(
 
 		denTxt := denyLabel
 		if busyAction == "deny" {
-			denTxt = i18n.T("decision.denying")
+			denTxt = denyingLabel
 		}
 		denBtn := DangerTouchButton(c, denTxt, busy)
 		denBtn.Grow(1).Basis(0)
@@ -943,6 +1092,58 @@ func renderApproveDenyBar(
 			})
 		}
 	})
+}
+
+func sanitizeSingleLineText(raw string, maxRunes int) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || isBidiControlRune(r) {
+			return ' '
+		}
+		return r
+	}, raw)
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	return truncateEllipsis(cleaned, maxRunes)
+}
+
+func sanitizeExternalPreview(raw string, maxRunes int) string {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	cleaned := strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			if r == '\t' {
+				return ' '
+			}
+			return '\n'
+		}
+		if r < 0x20 || r == 0x7f || isBidiControlRune(r) {
+			return -1
+		}
+		return r
+	}, normalized)
+	lines := strings.Split(cleaned, "\n")
+	compact := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		trimmed := strings.Join(strings.Fields(ln), " ")
+		if trimmed != "" {
+			compact = append(compact, trimmed)
+		}
+	}
+	return truncateEllipsis(strings.Join(compact, "\n"), maxRunes)
+}
+
+func isBidiControlRune(r rune) bool {
+	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) || r == 0x200E || r == 0x200F
+}
+
+func truncateEllipsis(raw string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(raw) <= maxRunes {
+		return raw
+	}
+	runes := []rune(raw)
+	if maxRunes <= 1 {
+		return string(runes[:maxRunes])
+	}
+	return strings.TrimSpace(string(runes[:maxRunes-1])) + "\u2026"
 }
 
 func isPendingDecision(status string) bool {

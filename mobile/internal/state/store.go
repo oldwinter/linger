@@ -159,6 +159,7 @@ type AppStore struct {
 	pushStatus        pushbridge.Status
 	needsYouCounts    api.NeedsYouInboxCounts
 	blockedTerminals  []api.NeedsYouInboxHerdrTerminalItem
+	needsYouDecisions []PendingDecisionItem
 	lastHB            time.Time
 	statusMessage     string
 	transientError    string
@@ -1421,11 +1422,13 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 	var skills []api.SkillManifest
 	var needsYouCounts api.NeedsYouInboxCounts
 	var blockedTerminals []api.NeedsYouInboxHerdrTerminalItem
+	var needsYouDecisions []PendingDecisionItem
 
 	if tenantID != "" {
 		if ny, nyErr := client.GetNeedsYouInbox(ctx, tenantID, false, 100); nyErr == nil {
 			needsYouCounts = ny.Counts
 			blockedTerminals = ny.HerdrTerminals
+			needsYouDecisions = decodeNeedsYouDecisions(ny.Decisions)
 		}
 		if rp, rErr := client.ListRooms(ctx, tenantID, 50, ""); rErr == nil {
 			rooms = rp.Items
@@ -1509,6 +1512,7 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 	s.skillManifests = skills
 	s.needsYouCounts = needsYouCounts
 	s.blockedTerminals = blockedTerminals
+	s.needsYouDecisions = needsYouDecisions
 	s.workItems = append([]api.WorkItem(nil), workItems...)
 	s.routines = append([]api.Routine(nil), routines...)
 	s.pocketNotes = append([]api.PocketNote(nil), notes...)

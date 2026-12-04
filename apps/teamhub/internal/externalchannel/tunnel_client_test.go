@@ -1,0 +1,791 @@
+package externalchannel
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+func freeLoopbackAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("allocate loopback port: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
+func startRealRelayConnectorIngress(t *testing.T, ingressSecret []byte) string {
+	t.Helper()
+	relayDir, err := filepath.Abs(filepath.Join("..", "..", "..", "relay"))
+	if err != nil {
+		t.Fatalf("resolve apps/relay dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(relayDir, "go.mod")); err != nil {
+		t.Skipf("apps/relay module not present at %s: %v", relayDir, err)
+	}
+
+	bin := filepath.Join(t.TempDir(), "relay-connector-e2e")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
+	buildCmd := exec.Command("go", "build", "-o", bin, "./cmd/relay")
+	buildCmd.Dir = relayDir
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build apps/relay: %v\n%s", err, string(out))
+	}
+
+	addr := freeLoopbackAddr(t)
+	relayCmd := exec.Command(bin)
+	relayCmd.Env = append(os.Environ(),
+		"RELAY_HTTP_ADDRESS="+addr,
+		"RELAY_CONNECTOR_INGRESS_SECRET="+base64.StdEncoding.EncodeToString(ingressSecret),
+	)
+	var logs bytes.Buffer
+	relayCmd.Stdout = &logs
+	relayCmd.Stderr = &logs
+	if err := relayCmd.Start(); err != nil {
+		t.Fatalf("start apps/relay: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = relayCmd.Process.Kill()
+		_ = relayCmd.Wait()
+	})
+
+	baseURL := "http://" + addr
+	healthClient := &http.Client{Timeout: 500 * time.Millisecond}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := healthClient.Get(baseURL + "/healthz")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return baseURL
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for apps/relay /healthz; logs:\n%s", logs.String())
+	return ""
+}
+
+func signSlackHeaders(secret string, ts int64, body []byte) http.Header {
+	tsStr := strconv.FormatInt(ts, 10)
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte("v0:" + tsStr + ":"))
+	mac.Write(body)
+	return http.Header{
+		"Content-Type":              []string{"application/json"},
+		"X-Slack-Request-Timestamp": []string{tsStr},
+		"X-Slack-Signature":         []string{"v0=" + hex.EncodeToString(mac.Sum(nil))},
+	}
+}
+
+func signGitHubHeaders(secret, event, deliveryID string, body []byte) http.Header {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	return http.Header{
+		"Content-Type":        []string{"application/json"},
+		"X-Hub-Signature-256": []string{"sha256=" + hex.EncodeToString(mac.Sum(nil))},
+		"X-GitHub-Event":      []string{event},
+		"X-GitHub-Delivery":   []string{deliveryID},
+	}
+}
+
+func signLinearHeaders(secret, deliveryID string, body []byte) http.Header {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	return http.Header{
+		"Content-Type":     []string{"application/json"},
+		"Linear-Signature": []string{hex.EncodeToString(mac.Sum(nil))},
+		"Linear-Delivery":  []string{deliveryID},
+	}
+}
+
+func postSignedWebhook(t *testing.T, baseURL string, provider Provider, routeID string, headers http.Header, body []byte) int {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/v1/connectors/ingress/"+string(provider)+"/"+routeID, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header = headers.Clone()
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode
+}
+
+func pollRelayQueueCount(t *testing.T, baseURL, hostID, token string) int {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, baseURL+"/v1/connectors/hosts/"+hostID+"/poll?wait_ms=0&limit=50", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("poll returned HTTP %d", resp.StatusCode)
+	}
+	var out struct {
+		Envelopes []TunnelEnvelope `json:"envelopes"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	return len(out.Envelopes)
+}
+
+func TestTunnelClientEndToEndRealRelayOfflineDrainLiveWSAndRouteSync(t *testing.T) {
+	ingressSecret := bytes.Repeat([]byte{0x5a}, 32)
+	relayURL := startRealRelayConnectorIngress(t, ingressSecret)
+
+	hostID := "thost_e2e_ws_01"
+	token := DeriveHostToken(ingressSecret, hostID)
+	slackRouteID := "ecrt_slack_e2e_0001"
+	ghRouteID := "ecrt_github_e2e_0001"
+	linRouteID := "ecrt_linear_e2e_0001"
+	slackSecret := "slack_sec_" + "abcdef0123456789"
+	ghSecret := "github_sec_" + "abcdef0123456789"
+	linSecret := "linear_sec_" + "abcdef0123456789"
+
+	// 1. Pre-register Slack & GitHub routes while the local TeamHub host is OFFLINE,
+	//    then send signed webhooks so real apps/relay buffers them in its offline queue.
+	preRegBody, _ := json.Marshal(map[string]any{
+		"routes": []TunnelRoute{
+			{RouteID: slackRouteID, Provider: ProviderSlack, SigningSecret: slackSecret},
+			{RouteID: ghRouteID, Provider: ProviderGitHub, SigningSecret: ghSecret},
+		},
+	})
+	preReq, _ := http.NewRequest(http.MethodPost, relayURL+"/v1/connectors/hosts/"+hostID+"/routes", bytes.NewReader(preRegBody))
+	preReq.Header.Set("Authorization", "Bearer "+token)
+	preReq.Header.Set("Content-Type", "application/json")
+	preResp, err := http.DefaultClient.Do(preReq)
+	if err != nil || preResp.StatusCode != http.StatusOK {
+		t.Fatalf("pre-register routes failed: status=%v err=%v", preResp, err)
+	}
+	_ = preResp.Body.Close()
+
+	now := time.Now().UTC()
+	slackBody := []byte(`{"type":"event_callback","event_id":"EvOffline1","team_id":"T01","event":{"type":"app_mention","user":"U02","channel":"C03","ts":"1750000001.000100","text":"<@UBOT> offline slack ping"}}`)
+	if code := postSignedWebhook(t, relayURL, ProviderSlack, slackRouteID, signSlackHeaders(slackSecret, now.Unix(), slackBody), slackBody); code != http.StatusAccepted {
+		t.Fatalf("expected 202 for offline Slack webhook, got %d", code)
+	}
+	ghBody := []byte(`{"action":"created","repository":{"full_name":"acme/core"},"sender":{"login":"alice","name":"Alice","type":"User"},"issue":{"number":42},"comment":{"id":7001,"body":"@codebot offline gh ping"}}`)
+	if code := postSignedWebhook(t, relayURL, ProviderGitHub, ghRouteID, signGitHubHeaders(ghSecret, "issue_comment", "gh-offline-1", ghBody), ghBody); code != http.StatusAccepted {
+		t.Fatalf("expected 202 for offline GitHub webhook, got %d", code)
+	}
+
+	// 2. Start TunnelClient against real apps/relay; routes include all 3 providers.
+	var routesMu sync.Mutex
+	activeRoutes := []TunnelRoute{
+		{RouteID: slackRouteID, Provider: ProviderSlack, SigningSecret: slackSecret},
+		{RouteID: ghRouteID, Provider: ProviderGitHub, SigningSecret: ghSecret},
+		{RouteID: linRouteID, Provider: ProviderLinear, SigningSecret: linSecret},
+	}
+
+	var ingestedMu sync.Mutex
+	var ingested []TunnelEnvelope
+	ingestedCh := make(chan TunnelEnvelope, 8)
+
+	client, err := NewTunnelClient(TunnelConfig{
+		RelayBaseURL:      relayURL,
+		HostID:            hostID,
+		IngressSecret:     ingressSecret,
+		RouteSyncInterval: 5 * time.Second,
+		InitialBackoff:    20 * time.Millisecond,
+		MaxBackoff:        100 * time.Millisecond,
+		PingInterval:      2 * time.Second,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Routes: func(context.Context) ([]TunnelRoute, error) {
+			routesMu.Lock()
+			defer routesMu.Unlock()
+			return append([]TunnelRoute(nil), activeRoutes...), nil
+		},
+		Ingest: func(_ context.Context, env TunnelEnvelope) (InboundOutcome, error) {
+			hdrs := make(http.Header, len(env.Headers))
+			for k, v := range env.Headers {
+				hdrs.Set(k, v)
+			}
+			parsed, pErr := ParseInboundEvent(env.Provider, "default", "UBOT", "codebot", hdrs, env.Payload)
+			if pErr != nil {
+				return InboundOutcome{}, pErr
+			}
+			if !parsed.DirectTrigger {
+				return InboundOutcome{}, fmt.Errorf("expected direct trigger for %s", env.Provider)
+			}
+			ingestedMu.Lock()
+			ingested = append(ingested, env)
+			ingestedMu.Unlock()
+			ingestedCh <- env
+			return InboundOutcome{Status: "routed", Executed: true}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTunnelClient: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		client.Run(ctx)
+	}()
+
+	// Verify both offline envelopes drain through WS -> Ingest -> ACK.
+	gotOffline := make(map[Provider]bool)
+	deadline := time.After(5 * time.Second)
+	for len(gotOffline) < 2 {
+		select {
+		case env := <-ingestedCh:
+			gotOffline[env.Provider] = true
+		case <-deadline:
+			t.Fatalf("timed out waiting for offline drain, got=%v", gotOffline)
+		}
+	}
+	if !gotOffline[ProviderSlack] || !gotOffline[ProviderGitHub] {
+		t.Fatalf("expected Slack and GitHub offline envelopes, got %+v", gotOffline)
+	}
+
+	// 3. Send live signed Linear webhook over the newly synced Linear route.
+	linBody := []byte(fmt.Sprintf(`{"type":"Comment","action":"create","organizationId":"org_1","webhookTimestamp":%d,"actor":{"id":"usr_1","name":"Carol","type":"user"},"data":{"id":"c_1","issueId":"ENG-9","body":"@codebot live linear ping"}}`, now.UnixMilli()))
+	if code := postSignedWebhook(t, relayURL, ProviderLinear, linRouteID, signLinearHeaders(linSecret, "lin-live-1", linBody), linBody); code != http.StatusAccepted {
+		t.Fatalf("expected 202 for live Linear webhook, got %d", code)
+	}
+	select {
+	case env := <-ingestedCh:
+		if env.Provider != ProviderLinear || env.DeliveryID != "lin-live-1" {
+			t.Fatalf("unexpected live Linear envelope: %+v", env)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for live Linear envelope over WS tunnel")
+	}
+
+	// 4. Remove Linear route and trigger immediate route sync -> Relay rejects new Linear ingress with 404.
+	routesMu.Lock()
+	activeRoutes = activeRoutes[:2]
+	routesMu.Unlock()
+	client.TriggerRouteSync()
+
+	removedDeadline := time.Now().Add(3 * time.Second)
+	routeRemoved := false
+	for time.Now().Before(removedDeadline) {
+		if code := postSignedWebhook(t, relayURL, ProviderLinear, linRouteID, signLinearHeaders(linSecret, "lin-after-delete", linBody), linBody); code == http.StatusNotFound {
+			routeRemoved = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !routeRemoved {
+		t.Fatal("expected deleted Linear route to be removed from real Relay")
+	}
+
+	// 5. Stop tunnel cleanly and confirm zero unacked envelopes remain in real Relay.
+	cancel()
+	select {
+	case <-runDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("TunnelClient.Run did not stop promptly on context cancellation")
+	}
+	if remaining := pollRelayQueueCount(t, relayURL, hostID, token); remaining != 0 {
+		t.Fatalf("expected 0 unacked envelopes remaining on real Relay, got %d", remaining)
+	}
+}
+
+func TestTunnelClientHTTPPollFallbackWithRealRelay(t *testing.T) {
+	ingressSecret := bytes.Repeat([]byte{0x6b}, 32)
+	realRelayURL := startRealRelayConnectorIngress(t, ingressSecret)
+
+	// Front real apps/relay with a reverse proxy that rejects WebSocket upgrades
+	// (simulating a corporate proxy that strips Upgrade headers) while forwarding
+	// HTTP /routes, /poll, /ack, and /ingress/*.
+	parsedTarget, _ := url.Parse(realRelayURL)
+	proxy := httputil.NewSingleHostReverseProxy(parsedTarget)
+	var wsAttempts atomic.Int32
+	var pollAttempts atomic.Int32
+	var ackAttempts atomic.Int32
+	noWSProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/ws") {
+			wsAttempts.Add(1)
+			http.Error(w, "websocket upgrades disabled by proxy", http.StatusUpgradeRequired)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/poll") {
+			pollAttempts.Add(1)
+		}
+		if strings.HasSuffix(r.URL.Path, "/ack") {
+			ackAttempts.Add(1)
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	defer noWSProxy.Close()
+
+	hostID := "thost_e2e_poll_01"
+	token := DeriveHostToken(ingressSecret, hostID)
+	routeID := "ecrt_slack_poll_0001"
+	slackSecret := "slack_poll_" + "0123456789abcdef"
+
+	gotCh := make(chan TunnelEnvelope, 2)
+	client, err := NewTunnelClient(TunnelConfig{
+		RelayBaseURL:      noWSProxy.URL,
+		HostID:            hostID,
+		IngressSecret:     ingressSecret,
+		PollWait:          150 * time.Millisecond,
+		WSPromoteInterval: 5 * time.Second,
+		InitialBackoff:    20 * time.Millisecond,
+		MaxBackoff:        100 * time.Millisecond,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Routes: func(context.Context) ([]TunnelRoute, error) {
+			return []TunnelRoute{{
+				RouteID:       routeID,
+				Provider:      ProviderSlack,
+				SigningSecret: slackSecret,
+			}}, nil
+		},
+		Ingest: func(_ context.Context, env TunnelEnvelope) (InboundOutcome, error) {
+			gotCh <- env
+			return InboundOutcome{Status: "routed", Executed: true}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTunnelClient: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		client.Run(ctx)
+	}()
+
+	// Wait until route sync + fallback poll has started.
+	waitDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(waitDeadline) && pollAttempts.Load() == 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if wsAttempts.Load() == 0 || pollAttempts.Load() == 0 {
+		t.Fatalf("expected WS attempt + HTTP /poll fallback, ws=%d poll=%d", wsAttempts.Load(), pollAttempts.Load())
+	}
+
+	// Send signed Slack webhook to real Relay -> delivered via HTTP /poll -> ACKed via HTTP /ack!
+	slackBody := []byte(`{"type":"event_callback","event_id":"EvPoll1","team_id":"T01","event":{"type":"app_mention","user":"U02","channel":"C03","ts":"1750000002.000100","text":"<@UBOT> poll fallback ping"}}`)
+	if code := postSignedWebhook(t, realRelayURL, ProviderSlack, routeID, signSlackHeaders(slackSecret, time.Now().Unix(), slackBody), slackBody); code != http.StatusAccepted {
+		t.Fatalf("expected 202 from real Relay ingress, got %d", code)
+	}
+
+	select {
+	case env := <-gotCh:
+		if env.Provider != ProviderSlack || env.DeliveryID != "EvPoll1" {
+			t.Fatalf("unexpected polled envelope: %+v", env)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for envelope over HTTP /poll fallback")
+	}
+
+	ackDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(ackDeadline) && ackAttempts.Load() == 0 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if ackAttempts.Load() == 0 {
+		t.Fatal("expected HTTP /ack call after durable ingestion")
+	}
+
+	cancel()
+	select {
+	case <-runDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("TunnelClient.Run did not stop on cancel in poll mode")
+	}
+	if remaining := pollRelayQueueCount(t, realRelayURL, hostID, token); remaining != 0 {
+		t.Fatalf("expected 0 unacked envelopes remaining after HTTP /ack, got %d", remaining)
+	}
+}
+
+func TestTunnelClientTwoPhaseAckDoesNotAckOnIngestFailure(t *testing.T) {
+	ingressSecret := bytes.Repeat([]byte{0x7c}, 32)
+	hostID := "thost_two_phase_01"
+	expectedToken := DeriveHostToken(ingressSecret, hostID)
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	var mu sync.Mutex
+	acked := map[string]int{}
+	env1 := TunnelEnvelope{
+		EnvelopeID: "cenv_retry_01",
+		HostID:     hostID,
+		RouteID:    "ecrt_slack_retry_01",
+		Provider:   ProviderSlack,
+		EventType:  "app_mention",
+		Payload:    json.RawMessage(`{"type":"event_callback"}`),
+	}
+	env2 := TunnelEnvelope{
+		EnvelopeID: "cenv_ok_02",
+		HostID:     hostID,
+		RouteID:    "ecrt_slack_retry_01",
+		Provider:   ProviderSlack,
+		EventType:  "app_mention",
+		Payload:    json.RawMessage(`{"type":"event_callback"}`),
+	}
+
+	var modePoll atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+expectedToken {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/routes") && r.Method == http.MethodPost:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"registered":1}`))
+		case strings.HasSuffix(r.URL.Path, "/ws"):
+			if modePoll.Load() {
+				http.Error(w, "ws disabled", http.StatusUpgradeRequired)
+				return
+			}
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+
+			// Push env1 twice (simulating lease expiry redelivery if unacked).
+			_ = conn.WriteJSON(map[string]any{"type": "envelope", "envelope": env1})
+			// Wait briefly before redelivering unacked env1.
+			go func() {
+				time.Sleep(80 * time.Millisecond)
+				mu.Lock()
+				alreadyAcked := acked[env1.EnvelopeID] > 0
+				mu.Unlock()
+				if !alreadyAcked {
+					_ = conn.WriteJSON(map[string]any{"type": "envelope", "envelope": env1})
+				}
+			}()
+			for {
+				var frame struct {
+					Type        string   `json:"type"`
+					EnvelopeIDs []string `json:"envelope_ids"`
+				}
+				if err := conn.ReadJSON(&frame); err != nil {
+					return
+				}
+				if frame.Type == "ack" {
+					mu.Lock()
+					for _, id := range frame.EnvelopeIDs {
+						acked[id]++
+					}
+					mu.Unlock()
+				}
+			}
+		case strings.HasSuffix(r.URL.Path, "/poll"):
+			mu.Lock()
+			var batch []TunnelEnvelope
+			if acked[env1.EnvelopeID] == 0 {
+				batch = append(batch, env1)
+			}
+			if acked[env2.EnvelopeID] == 0 {
+				batch = append(batch, env2)
+			}
+			mu.Unlock()
+			if len(batch) == 0 {
+				time.Sleep(30 * time.Millisecond)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"envelopes": batch})
+		case strings.HasSuffix(r.URL.Path, "/ack"):
+			var req struct {
+				EnvelopeIDs []string `json:"envelope_ids"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			for _, id := range req.EnvelopeIDs {
+				acked[id]++
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"acknowledged":1}`))
+		}
+	}))
+	defer srv.Close()
+
+	// Part A: WS two-phase ACK — first ingest fails (no ACK), second succeeds (ACK).
+	var wsAttempts atomic.Int32
+	clientWS, err := NewTunnelClient(TunnelConfig{
+		RelayBaseURL:   srv.URL,
+		HostID:         hostID,
+		IngressSecret:  ingressSecret,
+		InitialBackoff: 15 * time.Millisecond,
+		MaxBackoff:     50 * time.Millisecond,
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Ingest: func(_ context.Context, env TunnelEnvelope) (InboundOutcome, error) {
+			if wsAttempts.Add(1) == 1 {
+				return InboundOutcome{}, errors.New("simulated durable write failure")
+			}
+			return InboundOutcome{Status: "routed"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTunnelClient WS: %v", err)
+	}
+	ctxWS, cancelWS := context.WithCancel(context.Background())
+	doneWS := make(chan struct{})
+	go func() {
+		defer close(doneWS)
+		clientWS.Run(ctxWS)
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		c := acked[env1.EnvelopeID]
+		mu.Unlock()
+		if c >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancelWS()
+	<-doneWS
+	if wsAttempts.Load() < 2 {
+		t.Fatalf("expected redelivery after failed WS ingest, attempts=%d", wsAttempts.Load())
+	}
+	mu.Lock()
+	wsAckCount := acked[env1.EnvelopeID]
+	acked = map[string]int{}
+	mu.Unlock()
+	if wsAckCount != 1 {
+		t.Fatalf("expected exactly 1 ACK after retry succeeded, got %d", wsAckCount)
+	}
+
+	// Part B: HTTP poll partial batch failure — env1 fails once, env2 succeeds immediately;
+	// only env2 is ACKed on poll 1, env1 is redelivered and ACKed on poll 2.
+	modePoll.Store(true)
+	var env1Attempts atomic.Int32
+	clientPoll, err := NewTunnelClient(TunnelConfig{
+		RelayBaseURL:      srv.URL,
+		HostID:            hostID,
+		IngressSecret:     ingressSecret,
+		PollWait:          50 * time.Millisecond,
+		WSPromoteInterval: 5 * time.Second,
+		InitialBackoff:    15 * time.Millisecond,
+		MaxBackoff:        50 * time.Millisecond,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Ingest: func(_ context.Context, env TunnelEnvelope) (InboundOutcome, error) {
+			if env.EnvelopeID == env1.EnvelopeID && env1Attempts.Add(1) == 1 {
+				return InboundOutcome{}, errors.New("simulated transient failure on env1")
+			}
+			return InboundOutcome{Status: "routed"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTunnelClient poll: %v", err)
+	}
+	ctxPoll, cancelPoll := context.WithCancel(context.Background())
+	donePoll := make(chan struct{})
+	go func() {
+		defer close(donePoll)
+		clientPoll.Run(ctxPoll)
+	}()
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		bothAcked := acked[env1.EnvelopeID] == 1 && acked[env2.EnvelopeID] == 1
+		mu.Unlock()
+		if bothAcked {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancelPoll()
+	<-donePoll
+
+	mu.Lock()
+	a1, a2 := acked[env1.EnvelopeID], acked[env2.EnvelopeID]
+	mu.Unlock()
+	if a1 != 1 || a2 != 1 || env1Attempts.Load() != 2 {
+		t.Fatalf("unexpected partial-batch ACK results: ack1=%d ack2=%d env1Attempts=%d", a1, a2, env1Attempts.Load())
+	}
+}
+
+func TestTunnelClientReconnectsAndStopsWithoutGoroutineLeaks(t *testing.T) {
+	ingressSecret := bytes.Repeat([]byte{0x8d}, 32)
+	hostID := "thost_reconnect_01"
+	expectedToken := DeriveHostToken(ingressSecret, hostID)
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	var wsConnects atomic.Int32
+	var routeSyncs atomic.Int32
+	deliveredCh := make(chan string, 2)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+expectedToken {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/routes"):
+			routeSyncs.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"registered":1}`))
+		case strings.HasSuffix(r.URL.Path, "/ws"):
+			n := wsConnects.Add(1)
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			if n == 1 {
+				// Abruptly close first connection to verify reconnect + backoff.
+				_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, "restart"), time.Now().Add(time.Second))
+				return
+			}
+			_ = conn.WriteJSON(map[string]any{
+				"type": "envelope",
+				"envelope": TunnelEnvelope{
+					EnvelopeID: "cenv_after_reconnect",
+					HostID:     hostID,
+					RouteID:    "ecrt_slack_reconn_01",
+					Provider:   ProviderSlack,
+					Payload:    json.RawMessage(`{"type":"event_callback"}`),
+				},
+			})
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	beforeGoroutines := runtime.NumGoroutine()
+	client, err := NewTunnelClient(TunnelConfig{
+		RelayBaseURL:      srv.URL,
+		HostID:            hostID,
+		IngressSecret:     ingressSecret,
+		InitialBackoff:    15 * time.Millisecond,
+		MaxBackoff:        40 * time.Millisecond,
+		PingInterval:      50 * time.Millisecond,
+		RouteSyncInterval: 200 * time.Millisecond,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Routes: func(context.Context) ([]TunnelRoute, error) {
+			return []TunnelRoute{{
+				RouteID:       "ecrt_slack_reconn_01",
+				Provider:      ProviderSlack,
+				SigningSecret: "slack_sec_" + "0123456789abcdef",
+			}}, nil
+		},
+		Ingest: func(_ context.Context, env TunnelEnvelope) (InboundOutcome, error) {
+			deliveredCh <- env.EnvelopeID
+			return InboundOutcome{Status: "routed"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTunnelClient: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		client.Run(ctx)
+	}()
+
+	select {
+	case id := <-deliveredCh:
+		if id != "cenv_after_reconnect" {
+			t.Fatalf("unexpected envelope ID %q", id)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for reconnect delivery")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("TunnelClient.Run did not exit on cancel")
+	}
+
+	if wsConnects.Load() < 2 || routeSyncs.Load() < 2 {
+		t.Fatalf("expected reconnect to re-sync routes and reconnect WS, ws=%d routes=%d", wsConnects.Load(), routeSyncs.Load())
+	}
+
+	// Verify goroutines settle back without leaks from TunnelClient.
+	srv.CloseClientConnections()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= beforeGoroutines+2 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("goroutine count did not settle: before=%d after=%d", beforeGoroutines, runtime.NumGoroutine())
+}
+
+func TestTunnelClientValidationAndServiceIngestInboundDefaults(t *testing.T) {
+	secret := bytes.Repeat([]byte{0x11}, 32)
+	if _, err := NewTunnelClient(TunnelConfig{RelayBaseURL: "ws://bad", HostID: "host_1", IngressSecret: secret, Ingest: func(context.Context, TunnelEnvelope) (InboundOutcome, error) { return InboundOutcome{}, nil }}); err == nil {
+		t.Fatal("expected error for ws:// RelayBaseURL")
+	}
+	if _, err := NewTunnelClient(TunnelConfig{RelayBaseURL: "https://relay.example.com", HostID: "x", IngressSecret: secret, Ingest: func(context.Context, TunnelEnvelope) (InboundOutcome, error) { return InboundOutcome{}, nil }}); err == nil {
+		t.Fatal("expected error for too-short HostID")
+	}
+	if _, err := NewTunnelClient(TunnelConfig{RelayBaseURL: "https://relay.example.com", HostID: "host_1", IngressSecret: []byte("short"), Ingest: func(context.Context, TunnelEnvelope) (InboundOutcome, error) { return InboundOutcome{}, nil }}); err == nil {
+		t.Fatal("expected error for short IngressSecret")
+	}
+	if _, err := NewTunnelClient(TunnelConfig{RelayBaseURL: "https://relay.example.com", HostID: "host_1", IngressSecret: secret}); err == nil {
+		t.Fatal("expected error for nil Ingest handler")
+	}
+
+	hostID := DeriveDeterministicHostID(secret)
+	if !tunnelHostIDPattern.MatchString(hostID) || hostID != DeriveDeterministicHostID(secret) {
+		t.Fatalf("unexpected deterministic host ID: %q", hostID)
+	}
+
+	svc := New(nil, nil, nil, "http://localhost:3000")
+	if _, err := svc.IngestInbound(context.Background(), TunnelEnvelope{
+		Provider: ProviderSlack,
+		RouteID:  "ecrt_slack_0001",
+		Headers:  map[string]string{"X-Slack-Request-Timestamp": "1750000000"},
+		Payload:  json.RawMessage(`{}`),
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("IngestInbound with nil pool = %v, want ErrNotFound", err)
+	}
+	routes, err := svc.ListActiveRelayRoutes(context.Background())
+	if err != nil || len(routes) != 0 {
+		t.Fatalf("ListActiveRelayRoutes with nil pool = (%v, %v), want empty", routes, err)
+	}
+}

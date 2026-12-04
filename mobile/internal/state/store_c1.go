@@ -451,12 +451,14 @@ func (s *AppStore) OpenDirectRoom(ctx context.Context, peerActorID string) (api.
 	return rm, nil
 }
 
-// DecideCard submits a decision for any of the 12 TeamHub Decision Card kinds
+// DecideCard submits a decision for any of the 13 TeamHub Decision Card kinds
 // and updates both Room Chat and Tab 2's Pending Approvals Inbox immediately.
 func (s *AppStore) DecideCard(ctx context.Context, roomID, decisionID string, req api.DecisionRequest) (api.Message, error) {
 	client := s.Client()
 	if client == nil {
-		return api.Message{}, errors.New(i18n.T("state.err.not_connected"))
+		err := errors.New(i18n.T("state.err.not_connected"))
+		s.SetTransientError(err.Error())
+		return api.Message{}, err
 	}
 	updated, err := client.DecideDecision(ctx, decisionID, req)
 	if err != nil {
@@ -479,6 +481,21 @@ func (s *AppStore) DecideCard(ctx context.Context, roomID, decisionID string, re
 			}
 		}
 		s.roomMessages[rid] = msgs
+	}
+	// Reconcile Needs You inbox decision entries so resolved cards clear immediately.
+	if len(s.needsYouDecisions) > 0 {
+		kept := s.needsYouDecisions[:0]
+		for _, item := range s.needsYouDecisions {
+			if item.Card.DecisionID != decisionID {
+				kept = append(kept, item)
+				continue
+			}
+			if updated.Card != nil && IsDecisionPending(updated.Card.Status) {
+				item.Card = *updated.Card
+				kept = append(kept, item)
+			}
+		}
+		s.needsYouDecisions = kept
 	}
 	s.rebuildPendingDecisionsLocked()
 	s.transientError = ""
@@ -740,6 +757,40 @@ func (s *AppStore) rebuildWorkingRoomsLocked() {
 	s.workingRoomIDs = working
 }
 
+func decodeNeedsYouDecisions(items []api.NeedsYouInboxDecisionItem) []PendingDecisionItem {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]PendingDecisionItem, 0, len(items))
+	for _, it := range items {
+		if it.Snoozed || len(it.Card) == 0 {
+			continue
+		}
+		var card api.DecisionRequestedMessageCard
+		if err := json.Unmarshal(it.Card, &card); err != nil {
+			continue
+		}
+		if card.DecisionID == "" {
+			card.DecisionID = it.DecisionID
+		}
+		if card.DecisionID == "" || !IsDecisionPending(card.Status) {
+			continue
+		}
+		name := strings.TrimSpace(it.RoomName)
+		if name == "" {
+			name = it.RoomID
+		}
+		out = append(out, PendingDecisionItem{
+			RoomID:    it.RoomID,
+			RoomName:  name,
+			MessageID: it.MessageID,
+			Card:      card,
+			CreatedAt: it.CreatedAt,
+		})
+	}
+	return out
+}
+
 func (s *AppStore) rebuildPendingDecisionsLocked() {
 	roomNames := make(map[string]string, len(s.rooms))
 	for _, rm := range s.rooms {
@@ -747,9 +798,16 @@ func (s *AppStore) rebuildPendingDecisionsLocked() {
 	}
 	var out []PendingDecisionItem
 	seen := map[string]bool{}
+	resolved := map[string]bool{}
 	for roomID, msgs := range s.roomMessages {
 		for _, m := range msgs {
-			if m.Card == nil || !IsDecisionPending(m.Card.Status) {
+			if m.Card == nil {
+				continue
+			}
+			if !IsDecisionPending(m.Card.Status) {
+				if m.Card.DecisionID != "" {
+					resolved[m.Card.DecisionID] = true
+				}
 				continue
 			}
 			if seen[m.Card.DecisionID] {
@@ -768,6 +826,21 @@ func (s *AppStore) rebuildPendingDecisionsLocked() {
 				CreatedAt: m.CreatedAt,
 			})
 		}
+	}
+	for _, item := range s.needsYouDecisions {
+		id := item.Card.DecisionID
+		if id == "" || seen[id] || resolved[id] || !IsDecisionPending(item.Card.Status) {
+			continue
+		}
+		seen[id] = true
+		if item.RoomName == "" {
+			if rn := roomNames[item.RoomID]; rn != "" {
+				item.RoomName = rn
+			} else {
+				item.RoomName = item.RoomID
+			}
+		}
+		out = append(out, item)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].CreatedAt.After(out[j].CreatedAt)

@@ -241,7 +241,7 @@ func StatusLabel(raw string) string {
 	}
 }
 
-// DecisionKindLabel returns the localized category label for any of the 12 decision card kinds.
+// DecisionKindLabel returns the localized category label for any of the 13 decision card kinds.
 func DecisionKindLabel(kind string) string {
 	switch kind {
 	case "runtime_permission":
@@ -268,8 +268,24 @@ func DecisionKindLabel(kind string) string {
 		return T("decision.kind.profile_setup_apps")
 	case "profile_setup_sources":
 		return T("decision.kind.profile_setup_sources")
+	case "external_access_request":
+		return T("decision.kind.external_access_request")
 	default:
 		return kind
+	}
+}
+
+// ExternalProviderLabel returns the localized display name for an external channel provider.
+func ExternalProviderLabel(provider string) string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "slack":
+		return T("decision.external_access.provider_slack")
+	case "github":
+		return T("decision.external_access.provider_github")
+	case "linear":
+		return T("decision.external_access.provider_linear")
+	default:
+		return strings.TrimSpace(provider)
 	}
 }
 

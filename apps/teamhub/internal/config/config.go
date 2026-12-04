@@ -83,6 +83,7 @@ type Config struct {
 	// The optional features: each is assembled from its own group, and one
 	// whose configuration is missing is not built.
 	ExternalApps     ExternalAppsConfig
+	ExternalChannels ExternalChannelsConfig
 	PermissionReview PermissionReviewConfig
 	Voice            VoiceConfig
 	Mobile           MobileConfig
@@ -406,6 +407,7 @@ func applyEnvironment(cfg *Config) {
 	if value := os.Getenv("TEAMHUB_TRUSTED_PROXIES"); value != "" {
 		cfg.TrustedProxies = strings.Split(value, ",")
 	}
+	applyExternalChannelsEnvironment(&cfg.ExternalChannels)
 	applyRoomDocumentEnvironment(&cfg.RoomDocument)
 }
 
@@ -487,6 +489,9 @@ func validate(cfg *Config) error {
 	}
 	if cfg.RoomDocument.RuntimeURL != "" && (cfg.NodeServicesInternalToken == "" || cfg.TeamHubInternalToken == "") {
 		return errors.New("LINGER_SECRET_SEED is required when TEAMHUB_DOCUMENT_RUNTIME_URL is set")
+	}
+	if err := validateExternalChannels(&cfg.ExternalChannels); err != nil {
+		return err
 	}
 	return validateRoomDocument(&cfg.RoomDocument)
 }

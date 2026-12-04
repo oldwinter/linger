@@ -144,6 +144,23 @@ type ProfileSetupDecisionView struct {
 	MoreApps []string `json:"more_apps,omitempty"`
 }
 
+// ExternalAccessRequestDecisionView describes an unauthorized external asker
+// from Slack, GitHub, or Linear awaiting Sponsor approval to trigger an Agent.
+type ExternalAccessRequestDecisionView struct {
+	Prompt              string `json:"prompt"`
+	AgentActorID        string `json:"agent_actor_id"`
+	AgentDisplayName    string `json:"agent_display_name"`
+	Provider            string `json:"provider"`
+	WorkspaceID         string `json:"workspace_id"`
+	WorkspaceName       string `json:"workspace_name,omitempty"`
+	ExternalUserID      string `json:"external_user_id"`
+	ExternalDisplayName string `json:"external_display_name"`
+	ChannelID           string `json:"channel_id,omitempty"`
+	ThreadID            string `json:"thread_id,omitempty"`
+	ExternalURL         string `json:"external_url,omitempty"`
+	MessagePreview      string `json:"message_preview,omitempty"`
+}
+
 // --- Mail Canvas ---
 
 type MailCanvasState struct {

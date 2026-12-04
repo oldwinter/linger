@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -33,6 +34,9 @@ type Service struct {
 	publicBaseURL string
 	now           func() time.Time
 	replayWindow  time.Duration
+
+	bindingsHookMu    sync.RWMutex
+	onBindingsChanged func()
 }
 
 // New constructs an externalchannel Service backed by pool, secretbox
@@ -55,6 +59,30 @@ func (s *Service) SetClock(now func() time.Time) {
 		return
 	}
 	s.now = now
+}
+
+// SetOnBindingsChanged registers an optional callback invoked whenever a
+// channel binding is created, updated, or deleted so an active outbound
+// TunnelClient can immediately reconcile routes with Relay.
+func (s *Service) SetOnBindingsChanged(fn func()) {
+	if s == nil {
+		return
+	}
+	s.bindingsHookMu.Lock()
+	s.onBindingsChanged = fn
+	s.bindingsHookMu.Unlock()
+}
+
+func (s *Service) notifyBindingsChanged() {
+	if s == nil {
+		return
+	}
+	s.bindingsHookMu.RLock()
+	fn := s.onBindingsChanged
+	s.bindingsHookMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // ResolveExternalAttribution reports whether the executing Agent's current
@@ -518,6 +546,7 @@ func (s *Service) createBinding(
 		}
 		return Binding{}, err
 	}
+	s.notifyBindingsChanged()
 	return bindingFromRow(row), nil
 }
 
@@ -634,6 +663,7 @@ func (s *Service) updateBinding(
 		}
 		return Binding{}, err
 	}
+	s.notifyBindingsChanged()
 	return bindingFromRow(row), nil
 }
 
@@ -657,6 +687,7 @@ func (s *Service) DeleteBinding(ctx context.Context, accountID, tenantID, agentA
 	if rows == 0 {
 		return ErrNotFound
 	}
+	s.notifyBindingsChanged()
 	return nil
 }
 
@@ -680,6 +711,7 @@ func (s *Service) DeleteBindingForAgent(ctx context.Context, authz agentauth.Aut
 	if rows == 0 {
 		return ErrNotFound
 	}
+	s.notifyBindingsChanged()
 	return nil
 }
 
@@ -935,6 +967,65 @@ func (s *Service) ReceiveRelayEnvelope(
 		return InboundOutcome{Status: "disabled"}, ErrBindingDisabled
 	}
 	return s.routeVerifiedPayload(ctx, bindingRow, headers, rawBody)
+}
+
+// IngestInbound durably ingests one HMAC-verified TunnelEnvelope delivered by
+// TunnelClient from a trusted Relay connector-ingress node.
+func (s *Service) IngestInbound(ctx context.Context, env TunnelEnvelope) (InboundOutcome, error) {
+	headers := make(http.Header, len(env.Headers))
+	for k, v := range env.Headers {
+		headers.Set(k, v)
+	}
+	return s.ReceiveRelayEnvelope(ctx, env.Provider, env.RouteID, headers, env.Payload)
+}
+
+// ListActiveRelayRoutes loads all enabled external channel bindings that carry
+// a valid decrypted webhook signing secret for registration on Relay
+// connector-ingress.
+func (s *Service) ListActiveRelayRoutes(ctx context.Context) ([]TunnelRoute, error) {
+	if s == nil || s.pool == nil {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT relay_route_id, provider, credentials_ciphertext
+		FROM external_channel_bindings
+		WHERE enabled = true
+		  AND credentials_ciphertext IS NOT NULL
+		ORDER BY updated_at DESC, id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []TunnelRoute
+	for rows.Next() {
+		var routeID, providerRaw string
+		var ciphertext []byte
+		if err := rows.Scan(&routeID, &providerRaw, &ciphertext); err != nil {
+			return nil, err
+		}
+		provider, pErr := ParseProvider(providerRaw)
+		if pErr != nil {
+			continue
+		}
+		creds, openErr := s.openCredentials(ciphertext)
+		if openErr != nil {
+			continue
+		}
+		secret := strings.TrimSpace(creds.SigningSecret)
+		if len(secret) < 8 || len(secret) > 512 {
+			continue
+		}
+		out = append(out, TunnelRoute{
+			RouteID:       strings.TrimSpace(routeID),
+			Provider:      provider,
+			SigningSecret: secret,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (s *Service) routeVerifiedPayload(

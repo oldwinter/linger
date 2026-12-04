@@ -215,6 +215,15 @@
         "RELAY_PUSH_EXPO_URL",
         "RELAY_CONNECTOR_INGRESS_SECRET"
       ]
+    },
+    "connector-tunnel": {
+      "owner": "docs",
+      "description": "Optional outbound Relay connector-ingress tunnel settings read by TeamHub when bridging Slack, GitHub, and Linear webhooks through a self-hosted Relay; unset by default so local deployments have zero tunnel overhead.",
+      "names": [
+        "TEAMHUB_CONNECTOR_RELAY_URL",
+        "TEAMHUB_CONNECTOR_RELAY_SECRET",
+        "TEAMHUB_CONNECTOR_RELAY_HOST_ID"
+      ]
     }
   }
 }

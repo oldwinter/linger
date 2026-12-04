@@ -414,33 +414,34 @@ type DecisionRequest struct {
 	Links               []string                       `json:"links,omitempty"`
 }
 
-// DecisionRequestedMessageCard represents any of the 12 interactive Linger decision card kinds.
+// DecisionRequestedMessageCard represents any of the 13 interactive Linger decision card kinds.
 type DecisionRequestedMessageCard struct {
-	CardType           string               `json:"card_type"`
-	DecisionID         string               `json:"decision_id"`
-	Kind               string               `json:"kind"`
-	Status             string               `json:"status"`
-	Title              string               `json:"title"`
-	Intent             string               `json:"intent"`
-	Version            int64                `json:"version"`
-	Requester          MessageCardActorRef  `json:"requester"`
-	DecisionOwner      MessageCardActorRef  `json:"decision_owner"`
-	DecidedBy          *MessageCardActorRef `json:"decided_by,omitempty"`
-	DecidedAt          *time.Time           `json:"decided_at,omitempty"`
-	ExpiresAt          *time.Time           `json:"expires_at,omitempty"`
-	Outcome            *string              `json:"outcome,omitempty"`
-	Answer             *DecisionAnswer      `json:"answer,omitempty"`
-	AgentChange        json.RawMessage      `json:"agent_change,omitempty"`
-	BrowserConnection  json.RawMessage      `json:"browser_connection,omitempty"`
-	ComputerPermission json.RawMessage      `json:"computer_permission,omitempty"`
-	ConnectionAuth     json.RawMessage      `json:"connection_auth,omitempty"`
-	ConnectorWrite     json.RawMessage      `json:"connector_write,omitempty"`
-	ProfileSetup       json.RawMessage      `json:"profile_setup,omitempty"`
-	ProviderKey        json.RawMessage      `json:"provider_key,omitempty"`
-	Question           json.RawMessage      `json:"question,omitempty"`
-	RoomCreation       json.RawMessage      `json:"room_creation,omitempty"`
-	RuntimePermission  json.RawMessage      `json:"runtime_permission,omitempty"`
-	SearchKey          json.RawMessage      `json:"search_key,omitempty"`
+	CardType              string               `json:"card_type"`
+	DecisionID            string               `json:"decision_id"`
+	Kind                  string               `json:"kind"`
+	Status                string               `json:"status"`
+	Title                 string               `json:"title"`
+	Intent                string               `json:"intent"`
+	Version               int64                `json:"version"`
+	Requester             MessageCardActorRef  `json:"requester"`
+	DecisionOwner         MessageCardActorRef  `json:"decision_owner"`
+	DecidedBy             *MessageCardActorRef `json:"decided_by,omitempty"`
+	DecidedAt             *time.Time           `json:"decided_at,omitempty"`
+	ExpiresAt             *time.Time           `json:"expires_at,omitempty"`
+	Outcome               *string              `json:"outcome,omitempty"`
+	Answer                *DecisionAnswer      `json:"answer,omitempty"`
+	AgentChange           json.RawMessage      `json:"agent_change,omitempty"`
+	BrowserConnection     json.RawMessage      `json:"browser_connection,omitempty"`
+	ComputerPermission    json.RawMessage      `json:"computer_permission,omitempty"`
+	ConnectionAuth        json.RawMessage      `json:"connection_auth,omitempty"`
+	ConnectorWrite        json.RawMessage      `json:"connector_write,omitempty"`
+	ExternalAccessRequest json.RawMessage      `json:"external_access_request,omitempty"`
+	ProfileSetup          json.RawMessage      `json:"profile_setup,omitempty"`
+	ProviderKey           json.RawMessage      `json:"provider_key,omitempty"`
+	Question              json.RawMessage      `json:"question,omitempty"`
+	RoomCreation          json.RawMessage      `json:"room_creation,omitempty"`
+	RuntimePermission     json.RawMessage      `json:"runtime_permission,omitempty"`
+	SearchKey             json.RawMessage      `json:"search_key,omitempty"`
 }
 
 // TenantRoomActivity wraps GET /v0/tenants/:tenantId/room-activity.

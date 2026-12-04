@@ -156,6 +156,7 @@ type App struct {
 	proactive                      *proactive.Service
 	webhooks                       *webhook.Service
 	externalChannels               *externalchannel.Service
+	externalChannelTunnel          *externalchannel.TunnelClient
 	voiceCaptureAnswerer           voicecaptureqa.Answerer
 	voiceQuickNotes                voicequicknotes.Writer
 	agentRuntimeState              *agentruntimestate.Service
@@ -284,6 +285,9 @@ const (
 	SkillPackageProbe
 	// MobileGateway serves Paired Phones on the LAN listener and the Relay.
 	MobileGateway
+	// ExternalChannelTunnel maintains the optional outbound Relay connector
+	// ingress tunnel for Slack, GitHub, and Linear webhooks.
+	ExternalChannelTunnel
 )
 
 const defaultDatabaseMaxConnections int32 = 16
@@ -839,6 +843,13 @@ func (a *App) startWorkersNow(ctx context.Context, skip ...Worker) error {
 			defer a.workerWG.Done()
 			a.startMobileRelays(a.workerContext)
 			a.mobileGateway.Run(a.workerContext)
+		}()
+	}
+	if runs(ExternalChannelTunnel) && a.externalChannelTunnel != nil {
+		a.workerWG.Add(1)
+		go func() {
+			defer a.workerWG.Done()
+			a.externalChannelTunnel.Run(a.workerContext)
 		}()
 	}
 	if runs(PresentationLoop) {

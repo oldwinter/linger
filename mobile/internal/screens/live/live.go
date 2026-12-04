@@ -570,9 +570,16 @@ func (ctl *Controller) viewApprovalsInbox(c *ui.Context, snap state.Snapshot) {
 		},
 		OnDecide: func(roomID, decisionID string, req api.DecisionRequest) {
 			st := ctl.decisionStateFor(decisionID)
+			ctl.store.Notify()
 			go func() {
-				_, _ = ctl.store.DecideCard(context.Background(), roomID, decisionID, req)
+				_, err := ctl.store.DecideCard(context.Background(), roomID, decisionID, req)
 				st.SetBusy("")
+				if err != nil {
+					st.SetError(api.PresentError(err))
+				} else {
+					st.SetError("")
+				}
+				ctl.store.Notify()
 			}()
 		},
 		OnOpenSettingsKey: ctl.nav.OnOpenSettingsKey,
